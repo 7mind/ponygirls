@@ -196,7 +196,7 @@ final class MongoStoreProcessTest extends munit.FunSuite {
     }}
   }
 
-  test("shipped entrances make no archive calls and the test entrance declares an archive on a fresh database") {
+  test("the shipped verbs MongoDB does not offer make no archive calls and the test entrance declares an archive on a fresh database") {
     timed("declared first start and shipped refusals") { f => directory { dir =>
       val c = config()
       val path = file(dir.resolve("same.json"), f, c, None)
@@ -205,10 +205,11 @@ final class MongoStoreProcessTest extends munit.FunSuite {
       assertEquals(MongoDeclaredBootstrap.observe(f.db.endpoint, ponygirls.mongodb.ServerSuite.Limits).unsafeRunSync(), MongoDeclaredBootstrap.Standing.Joined)
       Using.resource(new StatementLog(f)) { log =>
         val operations = log.during {
-          List("serve", "serve-standby", "migrate").foreach { entrance =>
+          // `serve` serves since MongoDB's release (MongoReleaseTest); a standby and a migration are refused by their own verb.
+          List("serve-standby", "migrate").foreach { entrance =>
             val (exit, _, lines) = IdentityCases.command(entrance, path)
             assertEquals(exit, 1)
-            assertEquals(lines.map(_.split(' ').slice(2, 5).toList), List(List("stage=config", "code=config", "error=DomainError")))
+            assertEquals(lines.map(_.split(' ').slice(2, 5).toList), List(List(s"stage=$entrance", "code=config", "error=DomainError")))
           }
         }
         assertEquals(operations, Vector.empty[Statement])
