@@ -114,28 +114,39 @@ private[clickhouse] object Rehearsed {
       .groupBy(_.text("kind")).filter((kind, _) => kind != "commit" && !kind.startsWith("ch.transfer.")).map { (kind, rows) =>
         kind -> Shape(rows.size, rows.map(r => pattern(r.text("key"))).toSet, rows.flatMap(r => io.circe.parser.parse(r.text("body")).toOption.fold(Set("opaque"))(paths(_, ""))).toSet)
       }
-  /** The kinds whose stored form the import states in a form of its own, which the readers take as the native one (each is read through the doors in the cases):
-    * the job's wait in microseconds (`ClickHouseJobTimes`: `waitingSinceUs` beside the native `waitingSince`), the microsecond remainder of an owner request's creation
-    * (`CohortRows`: `createdRemainder`, optional and 0 where absent), and the history, frontier and parts of an upload attempt. */
-  val OwnForm: Set[String] = Set("ch.job", "ch.jobby", "ch.jobsrc", "ch.part", "ch.upload", "ch.reindex", "ch.reindexlatest")
-  /** The stored rows of the import beside those of a native ClickHouse writer's equivalent history, kind by kind, all printed. A difference of count, of the shape
-    * of a key or of a path of a body fails the case for a kind of the archive's own families (`ch.*`) that is not in [[OwnForm]]; the retrieval namespaces are
-    * unbound until the first start and stage a row per head write, which an import does not carry, so they are printed alone. */
+  /** Differences of a body's paths with a traced reader, as (only imported, only native): the job's wait in microseconds (`ClickHouseJobTimes` reads
+    * `waitingSinceUs` beside the native `waitingSince`) and the microsecond remainder of an owner request's creation (`CohortRows`: `createdRemainder`,
+    * optional, 0 where absent). Exactly these paths, with equal rows and key shapes, are asserted. */
+  private val Wait: (Set[String], Set[String]) = (Set(".waitingSinceUs:number"), Set(".waitingSince:number"))
+  private val Remainder: (Set[String], Set[String]) = (Set(".createdRemainder:number"), Set.empty[String])
+  val Traced: Map[String, (Set[String], Set[String])] = Map("ch.job" -> Wait, "ch.jobby" -> Wait, "ch.jobsrc" -> Wait, "ch.reindex" -> Remainder, "ch.reindexlatest" -> Remainder)
+  /** OPEN DIFFERENCES: kinds whose import and native writer differ and whose consumer and effect are not established here (the upload attempt's parts and
+    * rows, the native purge marker of an upload, the native account fence row). They are printed and kept out of the passing expectation: the
+    * strict comparison of them is handed over, not chosen away. */
+  val Open: Set[String] = Set("ch.part", "ch.upload", "ch.uploadpurge", "ch.accountfence")
+  /** The stored rows of the import beside those of a native ClickHouse writer's equivalent history, kind by kind, all printed. Every `ch.*` kind that is not
+    * an open difference must be on both sides with equal rows, equal key shapes (generated coordinates normalized) and equal body paths but the traced ones.
+    * Values, columns, the links between rows and the payload bytes of the data tables are NOT compared. The retrieval namespaces are unbound until the first
+    * start and stage a row per head write, which an import does not carry: printed alone. */
   def compareSeeds(label: String, imported: Map[String, Shape], native: Map[String, Shape]): Unit = {
     val kinds = (imported.keySet ++ native.keySet).toVector.sorted
-    val table = kinds.map { kind => kind -> ((imported.get(kind), native.get(kind)) match {
+    val none = (Set.empty[String], Set.empty[String])
+    val table = kinds.map { kind =>
+      val line = (imported.get(kind), native.get(kind)) match {
         case (Some(i), Some(n)) =>
-          val (keys, body) = ((i.keys -- n.keys, n.keys -- i.keys), (i.body -- n.body, n.body -- i.body))
-          val same = i.rows == n.rows && keys == ((Set.empty[String], Set.empty[String])) && body == ((Set.empty[String], Set.empty[String]))
-          (same, s"${if (same) "same     " else "DIFFERENT"} $kind rows ${i.rows}/${n.rows}; keys only imported ${keys._1.toVector.sorted} only native ${keys._2.toVector.sorted}; " +
+          val keys = (i.keys -- n.keys, n.keys -- i.keys)
+          val body = (i.body -- n.body, n.body -- i.body)
+          val equal = i.rows == n.rows && keys == none && body == Traced.getOrElse(kind, none)
+          (equal, s"${if (equal) "same     " else "DIFFERENT"} $kind rows ${i.rows}/${n.rows}; keys only imported ${keys._1.toVector.sorted} only native ${keys._2.toVector.sorted}; " +
             s"body paths only imported ${body._1.toVector.sorted} only native ${body._2.toVector.sorted}")
-        case (Some(i), None) => (true, s"imported only $kind rows ${i.rows}")
-        case (None, Some(n)) => (true, s"native only   $kind rows ${n.rows}")
+        case (Some(i), None) => (false, s"imported only $kind rows ${i.rows}")
+        case (None, Some(n)) => (false, s"native only   $kind rows ${n.rows}")
         case (None, None) => (true, kind)
-      })
+      }
+      (kind, line._1, (if (Open(kind) && !line._1) "OPEN " else "") + line._2)
     }
-    lines(s"seed comparison $label (imported rows before any start, native writer's equivalent history)", table.map(_._2._2))
-    same(table.filter((kind, answer) => !answer._1 && kind.startsWith("ch.") && !OwnForm(kind)).map(_._2._2), Vector.empty[String], s"the imported rows of $label differ from the native writer's")
+    lines(s"seed comparison $label (imported rows before any start, native writer's equivalent history)", table.map(_._3))
+    same(table.filter((kind, equal, _) => !equal && kind.startsWith("ch.") && !Open(kind)).map(_._3), Vector.empty[String], s"the imported rows of $label differ from the native writer's")
   }
   /** The jobs, the queue and the claim order of an owner, as the doors answer them (no clock of the answer). */
   def queue(d: RehearsedDoors, owner: String): Vector[String] = {
@@ -207,6 +218,8 @@ private[clickhouse] object Rehearsed {
         case SourceStanding.Retired(r) => targetNow(Some(r.reservation.frozen)) match {
           case TargetStanding.Complete(c) =>
             same(c.retirement, r)
+            val evidence = Using.resource(new Database(cfg, db.profiles))(d => run(new PostgresTransferFence(d, authority.bindings).terminalEvidence(id)))
+            same((evidence.standing, evidence.cancellation, evidence.handoff), (SourceStanding.Retired(r), None, None))
             assert(r.verified.readHead.generation < r.verified.verifiedHead.generation && r.verified.verifiedHead.generation < c.head.generation, "heads out of order")
             println(s"  moved: ${done.sealedLine.getOrElse("no sealed line")}; source Retired, target Complete (read ${r.verified.readHead.generation}, verified ${r.verified.verifiedHead.generation}, complete ${c.head.generation})")
           case other => throw new AssertionError(s"the target is ${show(other)}")
@@ -401,7 +414,7 @@ final class PostgresToClickHouseRehearsedAuthorityTest extends munit.FunSuite {
   }
 }
 
-/** The retained-width import, refused today, and its same-width control. */
+/** The retained-width import, refused today, and a same-width space change served twice. */
 final class PostgresToClickHouseRehearsedWidthTest extends munit.FunSuite {
   // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 20.minutes
@@ -425,7 +438,8 @@ final class PostgresToClickHouseRehearsedWidthTest extends munit.FunSuite {
         val earlier = IndexProfileCatalog.current(base).preferred
         val current = IndexProfileCatalog.current(w.cfg).preferred
         assert(earlier.embedding.dimensions != current.embedding.dimensions && earlier.profile != current.profile)
-        println(s"  the source's registry holds both spaces; its space changes: ${spaceChanges(w.db)}")
+        val sourceChanges = spaceChanges(w.db)
+        println(s"  the source's registry holds both spaces; its space changes: $sourceChanges")
         val done = w.invoke("run")
         completed(w, done)
         // The real transfer carried both registrations: the earlier space and its own profile, and the tables of its width.
@@ -434,6 +448,7 @@ final class PostgresToClickHouseRehearsedWidthTest extends munit.FunSuite {
         assert(spaces.exists(_.contains(earlier.embedding.id)) && spaces.exists(_.contains(current.embedding.id)), s"the import holds ${spaces.size} spaces")
         assert(profiles.exists(_.contains(earlier.profile)) && profiles.exists(_.contains(current.profile)), s"the import holds ${profiles.size} profiles")
         assert(w.tables().contains(ChronicleTables.vectors(earlier.embedding.dimensions).name), "the importer made no table of the retained width")
+        same(w.f.db.rows(s"SELECT key, argMax(deleted, seq) AS gone FROM control WHERE kind = '${ChronicleKinds.SpaceChange.name}' GROUP BY key HAVING gone = 0").size, sourceChanges, "the import's space-change rows")
         val SourceStanding.Retired(retirement) = w.sourceNow(): @unchecked
         val before = image(w.f)
         launching(w.cfg, w.f) { path =>
@@ -458,39 +473,39 @@ final class PostgresToClickHouseRehearsedWidthTest extends munit.FunSuite {
     }
   }
 
-  test("the same-width control serves twice: the registry, the owner's retarget and the profile of new work answer what PostgreSQL answered") {
+  test("a same-width space change that retargets an owner, and the control that serves twice: the retargeted owner, its superseded and queued jobs, the claim order and the profile of new work answer what PostgreSQL answered") {
     var cookie = ""
-    timed("same-width control") {
-      // A second deployment with another annotation model: the same width, a profile of its own, and an owner who switches to it.
-      inEvolvedWorld(c => c.copy(annotation = c.annotation.copy(model = "other annotation"))) { (cfg, db) =>
+    timed("same-width space change") {
+      // A second deployment with another embedding space of the same dimensions: the owner holds a job under the earlier profile, and the start retargets it.
+      inEvolvedWorld(c => c.copy(embedding = c.embedding.copy(revision = "same width later space"))) { (cfg, db) =>
         val d = postgresDoors(db, cfg)
         cookie = AccountFixtures.session(d.auth, "a")._1
-        d.archive.ingest("a", ingestion(List(message("w0", 0, "work under the earlier profile"))))
+        d.archive.ingest("a", ingestion(List(message("w0", 0, "work under the earlier space"))))
       } { (w, base) =>
         val earlier = IndexProfileCatalog.current(base).preferred
         val current = IndexProfileCatalog.current(w.cfg).preferred
-        assert(earlier.embedding.dimensions == current.embedding.dimensions && earlier.profile != current.profile)
+        assert(earlier.embedding.dimensions == current.embedding.dimensions && earlier.embedding.id != current.embedding.id && earlier.profile != current.profile)
+        val change = w.db.transaction(c => Sql.one(c, "SELECT owners, jobs_ended, jobs_queued FROM ch_embedding_space_changes ORDER BY changed_at DESC LIMIT 1")(r => (r.getInt(1), r.getInt(2), r.getInt(3))))
+        val sourceChanges = spaceChanges(w.db)
+        println(s"  the source's newest space change (owners, jobs ended, jobs queued): $change")
+        assert(change.exists((owners, ended, queued) => owners > 0 && ended > 0 && queued > 0), s"the start retargeted no owner: $change")
         val pg = postgresDoors(w.db, w.cfg)
-        val ia = pg.auth.browser(cookie)
-        val plan = pg.auth.previewOwnerProfileSwitch(ia)
-        same((plan.currentProfile, plan.targetProfile), (earlier.profile, current.profile))
-        pg.auth.applyOwnerProfileSwitch(ia, OwnerProfileSwitch.Apply(UUID.randomUUID(), plan.targetProfile, plan.selectionHash), Vector(ponygirls.auth.AccountJson.actor("a")))
-        pg.archive.ingest("a", ingestion(List(message("w1", 0, "work under the current profile"))))
+        pg.archive.ingest("a", ingestion(List(message("w1", 0, "work under the current space"))))
         val before = serveLines(pg, cookie)
-        lines("registry and work (PostgreSQL before the freeze)", before)
-        assert(before.exists(_.contains(earlier.profile)) && before.exists(_.contains(current.profile)), "the source's jobs do not show both profiles")
+        lines("registry, retarget and work (PostgreSQL before the freeze)", before)
+        assert(before.exists(_.contains("embedding-space-superseded")) && before.exists(_.contains(current.profile)) && before.exists(_.contains(earlier.profile)), "the source's jobs do not show the retargeting")
         completed(w, w.invoke("run"))
+        val changes = w.f.db.rows(s"SELECT key, argMax(deleted, seq) AS gone FROM control WHERE kind = '${ChronicleKinds.SpaceChange.name}' GROUP BY key HAVING gone = 0")
+        same(changes.size, sourceChanges, "the import's space-change rows")
         launching(w.cfg, w.f) { path =>
-          serving(path) { ch =>
+          val afterNew = serving(path) { ch =>
             same(serveLines(ch, cookie), before, "the first serving")
             val fresh = ch.archive.ingest("a", ingestion(List(message("w2", 0, "work after the move"))))
             val job = ch.activity.jobs("a", ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, 100)).jobs.find(_.job.id == fresh.jobId)
             same(job.map(_.profile), Some(current.profile))
+            serveLines(ch, cookie)
           }
-          serving(path) { ch =>
-            same(ch.auth.previewOwnerProfileSwitch(ch.auth.browser(cookie)).currentProfile, current.profile)
-            assert(queue(ch, "a").exists(_.contains(earlier.profile)), "the second serving lost the earlier profile's job")
-          }
+          serving(path) { ch => same(serveLines(ch, cookie), afterNew, "the second serving") }
         }
       }
     }
