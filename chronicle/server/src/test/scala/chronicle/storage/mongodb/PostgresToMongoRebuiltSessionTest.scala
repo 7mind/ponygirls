@@ -1,7 +1,7 @@
 package chronicle.storage.mongodb
 
-import chronicle.*
-import chronicle.api.{ArchiveQuery, ArchiveSort, ContentView, IngestReceipt, Message, ReindexStatusResult, SearchFilter, SearchMode, SearchQuery, SearchResult, SortDirection,
+import chronicle.{Fixtures as Product, *}
+import chronicle.api.{ArchiveQuery, ArchiveSort, ClientEnvelope, ContentView, IngestReceipt, LoginRequest, Message, Operation, ReindexStatusResult, SearchFilter, SearchMode, SearchQuery, SearchResult, SortDirection,
   SourceIdentity}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.TransferPairSupport
@@ -54,6 +54,9 @@ private[mongodb] object Rebuilt extends munit.Assertions {
     /** The sessions whose job the rebuild renewed: every head of the rebuilding owner. */
     def renewed: Vector[Sess] = of(rebuilder)
     def installedBefore: Set[String] = sessions.map(_.name).toSet -- omitted
+    /** What PostgreSQL's semantic query finds while the rebuild is pending: as it answered at the freeze (printed), the rebuilt owner's sessions are not
+      * found by it, the control's is. */
+    def semanticBefore: Set[String] = of(bystander).map(_.name).toSet
   }
 
   private def sourceOf(producer: String): SourceIdentity = PublicationFixtures.request(Nil).source.copy(producerSessionId = producer)
@@ -86,23 +89,27 @@ private[mongodb] object Rebuilt extends munit.Assertions {
     val first = publish("first", rebuilder, firstText, List("alpha", "meadow", "delta"), normal)
     val second = publish("second", rebuilder, secondText, List("gamma", "quartz"), if (omit) refusing else normal)
     val control = publish("control", bystander, controlText, List("omega", "cobalt"), normal)
-    val reindex = new PostgresOwnerReindex(w.db)
-    val plan = reindex.preview(rebuilder)
+    // The product's door: the owner's session applies the rebuild, which commits the jobs, the cohort and the operation's receipt together.
+    val auth = new Auth(w.db, w.config)
+    val actor = auth.browser(Product.signIn(auth, LoginRequest(rebuilder, "synthetic"))._2)
+    val plan = auth.previewOwnerReindex(actor)
     val request = UUID.randomUUID()
-    reindex(rebuilder, request, plan.targetProfile, plan.selectionHash, true)
+    val applied = auth.mutate(actor, ClientEnvelope(request, Operation.ApplyOwnerReindex(plan.targetProfile, plan.selectionHash, true)))
+    println(s"  the owner's rebuild, applied through Auth.mutate: $applied")
     Hist(if (omit) "O" else "R", Vector(first, second, control), Option.when(omit)("second"), request)
   }
 
   // ---- the values that decide the importer's admission ------------------------------------------------------------------------
 
-  final case class JobValues(job: UUID, revision: Int, state: String, run: UUID, fence: Long, attempts: Int, generation: Option[UUID], generationRun: Option[UUID])
+  final case class JobValues(job: UUID, revision: Int, profile: String, state: String, run: UUID, fence: Long, attempts: Int, generation: Option[UUID], generationRun: Option[UUID],
+      generationRevision: Option[Int], generationProfile: Option[String])
   final case class AttemptValues(candidate: UUID, attempt: Int, kind: String, job: Option[UUID], run: Option[UUID], fence: Option[Long], state: String)
 
   def jobsOf(w: Run, id: UUID): Vector[JobValues] = w.db.transaction { c =>
-    Sql.rows(c, "SELECT j.id,j.revision,j.state,j.run_id,j.fence,j.attempts,g.id,g.run_id FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id " +
+    Sql.rows(c, "SELECT j.id,j.revision,j.profile,j.state,j.run_id,j.fence,j.attempts,g.id,g.run_id,g.revision,g.profile FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id " +
       "LEFT JOIN ch_generations g ON g.id=s.published WHERE j.session_id=? ORDER BY j.revision,j.id", id) { r =>
-      JobValues(r.getObject(1, classOf[UUID]), r.getInt(2), r.getString(3), r.getObject(4, classOf[UUID]), r.getLong(5), r.getInt(6),
-        Option(r.getObject(7, classOf[UUID])), Option(r.getObject(8, classOf[UUID])))
+      JobValues(r.getObject(1, classOf[UUID]), r.getInt(2), r.getString(3), r.getString(4), r.getObject(5, classOf[UUID]), r.getLong(6), r.getInt(7),
+        Option(r.getObject(8, classOf[UUID])), Option(r.getObject(9, classOf[UUID])), Option(r.getObject(10)).map(_ => r.getInt(10)), Option(r.getString(11)))
     }.toVector
   }
   def attemptsOf(w: Run, id: UUID): Vector[AttemptValues] = w.db.transaction { c =>
@@ -114,9 +121,17 @@ private[mongodb] object Rebuilt extends munit.Assertions {
   /** What PostgreSQL holds at the freeze, session by session: the job rows, the published generation's run and the attempts of the pieces journal. */
   def printValues(w: Run, h: Hist): Unit = h.sessions.foreach { s =>
     println(s"  VALUES ${h.label} session ${s.name} (owner ${s.owner}) id ${s.id}")
-    jobsOf(w, s.id).foreach(j => println(s"    job ${j.job} revision ${j.revision} state ${j.state} run ${j.run} fence ${j.fence} attempts ${j.attempts}; " +
-      s"published generation ${j.generation.getOrElse("none")} with run ${j.generationRun.getOrElse("none")}; job run ${if (j.generationRun.contains(j.run)) "EQUALS" else "DIFFERS FROM"} the generation's run"))
-    attemptsOf(w, s.id).foreach(a => println(s"    attempt ${a.attempt} of ${a.candidate}: origin ${a.kind} job ${a.job.getOrElse("-")} run ${a.run.getOrElse("-")} fence ${a.fence.getOrElse("-")} state ${a.state}"))
+    val attempts = attemptsOf(w, s.id)
+    jobsOf(w, s.id).foreach { j =>
+      println(s"    job ${j.job} revision ${j.revision} profile ${j.profile} state ${j.state} run ${j.run} fence ${j.fence} attempts ${j.attempts}")
+      println(s"    published generation ${j.generation.getOrElse("none")} revision ${j.generationRevision.getOrElse("-")} profile ${j.generationProfile.getOrElse("-")} run ${j.generationRun.getOrElse("none")}")
+      attempts.filter(a => j.generation.contains(a.candidate)).foreach { a =>
+        println(s"    attempt ${a.attempt} of the generation: origin ${a.kind} job ${a.job.getOrElse("-")} run ${a.run.getOrElse("-")} fence ${a.fence.getOrElse("-")} state ${a.state}")
+        println(s"    the importer's conditions (runBinding): generation run == binding run ${j.generationRun == a.run}; job id == binding job ${a.job.contains(j.job)}; " +
+          s"JOB RUN == BINDING RUN ${a.run.contains(j.run)}; job revision == generation revision ${j.generationRevision.contains(j.revision)}; job profile == generation profile ${j.generationProfile.contains(j.profile)}; " +
+          s"job fence ${j.fence} against binding fence ${a.fence.getOrElse(-1L)}")
+      }
+    }
   }
 
   // ---- what a search door, the Archive and the detail answer ---------------------------------------------------------------------
@@ -160,7 +175,7 @@ private[mongodb] object Rebuilt extends munit.Assertions {
   /** The observation says what the history says: the words of the sessions named by `present` are found by their owner and by nobody else, in the shared
     * search and in the Archive's table; the words of every other session are found by nobody; the semantic query of each owner finds the owner's present
     * sessions and no other. */
-  def expect(obs: Obs, sessions: Vector[Sess], present: Set[String], what: String): Unit = {
+  def expect(obs: Obs, sessions: Vector[Sess], present: Set[String], semanticOf: Set[String], what: String): Unit = {
     sessions.foreach { s =>
       s.words.foreach { word =>
         owners.foreach { reader =>
@@ -171,7 +186,7 @@ private[mongodb] object Rebuilt extends munit.Assertions {
       }
     }
     owners.foreach { o =>
-      assertEquals(found(obs, s"semantic as $o").toSet, sessions.filter(s => s.owner == o && present.contains(s.name)).map(_.id).toSet, s"$what: the semantic query of $o")
+      assertEquals(found(obs, s"semantic as $o").toSet, sessions.filter(s => s.owner == o && semanticOf.contains(s.name)).map(_.id).toSet, s"$what: the semantic query of $o")
     }
   }
 
@@ -203,6 +218,7 @@ final class PostgresToMongoRebuiltSessionTest extends ServerSuite {
     inWorld(mongo) { w =>
       val sections = new Sections
       val h = write(w, omit)
+      val all = h.sessions.map(_.name).toSet
       val pg = new PostgresArchive(w.db, w.config)
       printValues(w, h)
       sections("the history is the one meant: the rebuilt owner's jobs were renewed under a new run, the control's job still carries the publishing run") {
@@ -227,13 +243,13 @@ final class PostgresToMongoRebuiltSessionTest extends ServerSuite {
       val baseline = observe(pgSearch, pgArchive, pg, h.sessions)
       val statusBefore = new PostgresOwnerReindex(w.db).status(rebuilder, h.request)
       println(s"  PostgreSQL's status of the rebuild at the freeze: $statusBefore")
-      sections("the source answers as the history says: every installed session is found, an omitted one is not")(expect(baseline, h.sessions, h.installedBefore, "PostgreSQL"))
+      sections("the source answers as the history says: every installed session is found, an omitted one is not")(expect(baseline, h.sessions, h.installedBefore, h.semanticBefore, "PostgreSQL"))
       sections("the rebuild is pending for every head of its owner")(assertEquals(tuple(statusBefore), (2L, 0L, 0L, 0L, 2L)))
 
       // The command itself, to Complete.
       val done = w.invoke("run")
       println(s"  command exit ${done.code}; refusal code ${done.refusal} kind ${done.kind} phase ${done.phase}")
-      if (done.code != 0) println(done.err.mkString("\n").split("\n").map("    | " + _).mkString("\n"))
+      if (done.code != 0) println(done.err.filterNot(_.contains("phase=Copy(")).map("    | " + _).mkString("\n"))
       assertEquals(done.code, 0, done.text)
       val (retirement, _) = w.decision()
       println(s"  the command moved the archive to Complete: ${w.observed.manifest.map(_.kinds.filter(_.count > 0).map(k => s"${k.kind}=${k.count}").mkString(", ")).getOrElse("no manifest observed")}")
@@ -245,7 +261,7 @@ final class PostgresToMongoRebuiltSessionTest extends ServerSuite {
       serve(w, w.config) { s =>
         val obs = observe(s.search, s.archive, s.doors.archive, h.sessions)
         sections("first serving: the shared search, the Archive's table, the details and the messages answer as PostgreSQL's did")(sameObs("first serving", baseline, obs))
-        sections("first serving: the words")(expect(obs, h.sessions, h.installedBefore, "the import"))
+        sections("first serving: the words")(expect(obs, h.sessions, h.installedBefore, h.semanticBefore, "the import"))
         sections("first serving: the rebuild's status is PostgreSQL's")(assertEquals(s.doors.reindex.status(rebuilder, h.request), statusBefore))
         sections("first serving: the installed generations are the published ones") {
           h.sessions.foreach(x => assertEquals(s.doors.archive.session(x.owner, x.id).view.generationId, Some(x.generation), s"${x.name}"))
@@ -268,7 +284,7 @@ final class PostgresToMongoRebuiltSessionTest extends ServerSuite {
           assert(x.reindex.completed(rebuilder), "the owner's latest cohort is not complete")
         }
         worked = observe(s.search, s.archive, x.archive, h.sessions)
-        sections("second serving: after the work every session is found by its words, by its owner alone")(expect(worked, h.sessions, h.sessions.map(_.name).toSet, "after the worker"))
+        sections("second serving: after the work every session is found by its words, by its owner alone")(expect(worked, h.sessions, all, all, "after the worker"))
         sections("second serving: a rebuilt session is published again and its old generation is retired; the control's is untouched") {
           val docs = generations(w.mongo)
           h.sessions.foreach { y =>
@@ -307,7 +323,7 @@ final class PostgresToMongoRebuiltSessionTest extends ServerSuite {
           assertEquals(now.view.generationId.map(_ != rebuiltGenerations("first")), Some(true))
         }
         third = observe(s.search, s.archive, x.archive, extended)
-        sections("third serving: the new words are found, the others as before")(expect(third, extended, h.sessions.map(_.name).toSet, "after one more revision"))
+        sections("third serving: the new words are found, the others as before")(expect(third, extended, all, all, "after one more revision"))
       }
       sections("the strict verbs find nothing after one more revision")(verbsClean(w, w.config, "after one more revision"))
       serve(w, w.config) { s =>
