@@ -515,3 +515,176 @@ final class PostgresToMongoRehearsedAuthorityTest extends ServerSuite {
     }
   }
 }
+
+/** The sessions, messages, raw files and uploads of a real PostgreSQL archive, read from the served MongoDB. */
+final class PostgresToMongoRehearsedContentTest extends ServerSuite {
+  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 10.minutes
+  import Rehearsed.*
+  import UploadFixtures.Content
+
+  private final case class Keys(src1: SourceIdentity, s1: UUID, a: IngestReceipt, b: IngestReceipt, requestB: IngestRequest, c1: Content, c2: Content,
+      c3: Content, delta2: Content, src2: SourceIdentity, s2: UUID, declared: UploadOpen, committed: UploadState, abandoned: UploadOpen, aborted: UploadState,
+      src4: SourceIdentity, s4: UUID, big: String) {
+    override def toString: String = "Keys"
+  }
+
+  /** The history, made through the doors of `x`: two revisions of a session, an upload committed in two parts, an upload that
+    * ended without a commit, and a session of one message above the block size of a transferred value. */
+  private def history(x: Doors): Keys = {
+    val src1 = UploadFixtures.source()
+    val c1 = UploadFixtures.header(1) ++ UploadFixtures.pi("first", "s", "user", "base α", 1)
+    val c2 = c1 ++ UploadFixtures.pi("second", "first", "assistant", "extension β", 2)
+    val c3 = c2 ++ UploadFixtures.pi("third", "second", "user", "later γ", 3)
+    val a = x.archive.ingest("a", UploadFixtures.request(src1, 0, c1))
+    val requestB = UploadFixtures.request(src1, 1, c2)
+    val b = x.archive.ingest("a", requestB)
+    assertEquals(a.sessionId, b.sessionId)
+
+    val src2 = UploadFixtures.source()
+    val base2 = UploadFixtures.header(1) ++ UploadFixtures.pi("u1", "s", "user", "upload one", 1)
+    val delta2 = UploadFixtures.pi("u2", "u1", "assistant", "upload two", 2)
+    val declared = UploadFixtures.declaration(src2, 0, base2 ++ delta2, None)
+    val opened = x.uploads.open("a", declared)
+    UploadFixtures.send(x.uploads, "a", opened.uploadId, UploadFixtures.part(0, base2))
+    UploadFixtures.send(x.uploads, "a", opened.uploadId, UploadFixtures.part(1, delta2))
+    val receipt = x.uploads.commit("a", opened.uploadId)
+    val committed = x.uploads.status("a", opened.uploadId)
+    assertEquals(committed.receipt, Some(receipt))
+
+    val c4 = UploadFixtures.header(1) ++ UploadFixtures.pi("x1", "s", "user", "abandoned", 1)
+    val abandoned = UploadFixtures.declaration(UploadFixtures.source(), 0, c4, None)
+    val attempt = x.uploads.open("a", abandoned)
+    UploadFixtures.send(x.uploads, "a", attempt.uploadId, UploadFixtures.part(0, c4))
+    val aborted = x.uploads.abort("a", attempt.uploadId)
+
+    val src4 = UploadFixtures.source()
+    val big = "k" * 1300000
+    val s4 = x.archive.ingest("a", UploadFixtures.request(src4, 0, UploadFixtures.header(1) ++ UploadFixtures.pi("big", "s", "user", big, 1))).sessionId
+    Keys(src1, a.sessionId, a, b, requestB, c1, c2, c3, delta2, src2, receipt.sessionId, declared, committed, abandoned, aborted, src4, s4, big)
+  }
+
+  private val bytesOf = (b: Array[Byte]) => digest(new String(b, java.nio.charset.StandardCharsets.ISO_8859_1))
+
+  /** Every observation of the content doors, each told by its value or its refusal code. */
+  private def observe(x: Doors, k: Keys): Obs = {
+    val out = Vector.newBuilder[(String, Answer)]
+    def put(label: String)(work: => Any): Unit = out += label -> ans(work)
+    val rev1 = ContentView(1, None); val rev2 = ContentView(2, None)
+    Vector("a", "b").foreach { r =>
+      put(s"session $r")(x.archive.session(r, k.s1))
+      put(s"readSession $r head")(x.archive.readSession(r, k.s1, None))
+      put(s"readSession $r pinned 1")(x.archive.readSession(r, k.s1, Some(rev1)))
+      put(s"readSession $r pinned 2")(x.archive.readSession(r, k.s1, Some(rev2)))
+      put(s"messages $r head")(x.archive.messages(r, k.s1, 0, 100, None))
+      put(s"messages $r pinned 1")(x.archive.messages(r, k.s1, 0, 100, Some(rev1)))
+      put(s"messages $r pinned 2")(x.archive.messages(r, k.s1, 0, 100, Some(rev2)))
+      put(s"producer lookup $r")(x.producer(r, k.src1.producerSessionId, ReadBudget.unrestricted))
+    }
+    put("messages across the page boundary")((x.archive.messages("a", k.s1, 1, 1, Some(rev2)), x.archive.messages("a", k.s1, 2, 5, Some(rev2))))
+    put("locate the old anchor in revision 1")(x.archive.locateMessage("a", k.s1, rev1, "first"))
+    put("locate a later message in revision 1")(x.archive.locateMessage("a", k.s1, rev1, "second"))
+    put("locate a later message in revision 2")(x.archive.locateMessage("a", k.s1, rev2, "second"))
+    Vector("extension", "base", "nothing like it").foreach { w =>
+      put(s"find '$w' in revision 1")(x.archive.searchSessionMessages("a", k.s1, rev1, w, None, 10, ReadBudget.unrestricted))
+      put(s"find '$w' in revision 2")(x.archive.searchSessionMessages("a", k.s1, rev2, w, None, 10, ReadBudget.unrestricted))
+    }
+    put("context at an anchor")(x.archive.readMessageContext("a", k.s1, rev2, Span("second", 0, 4), 64, 64))
+    put("context at the old anchor")(x.archive.readMessageContext("a", k.s1, rev1, Span("first", 0, 4), 64, 64))
+    put("job statuses")(x.archive.statuses("a", 0, 100))
+    put("raw head")(x.raws.raw("a", k.s1, None))
+    put("raw revision 1")(x.raws.raw("a", k.s1, Some(1)))
+    put("raw revision 2")(x.raws.raw("a", k.s1, Some(2)))
+    put("raw denied")(x.raws.raw("b", k.s1, Some(1)))
+    put("raw manifest 1")(x.raws.manifest("a", _ => (), k.s1, Some(1)))
+    put("raw manifest 2")(x.raws.manifest("a", _ => (), k.s1, Some(2)))
+    // A window across the point where the first revision's bytes end, read from the first and from the second revision.
+    val edge = k.c1.raw.getBytes("UTF-8").length.toLong
+    Vector(1, 2).foreach { r =>
+      put(s"download of revision $r across the append boundary") {
+        val pin = x.raws.pin("a", _ => (), k.s1, r, x.raws.manifest("a", _ => (), k.s1, Some(r)).files.head.index)
+        x.raws.window("a", _ => (), pin, edge - 6, math.min(edge + 6, pin.file.bytes)).pipe(bytesOf)
+      }
+    }
+    // The whole bytes of the second session (an upload of two parts), and of the session whose one message is above the block size.
+    put("upload session, whole")(x.raws.raw("a", k.s2, None))
+    put("upload session, messages")(x.archive.messages("a", k.s2, 0, 100, None))
+    put("big session, message in full")(x.archive.messages("a", k.s4, 0, 1, None).pipe(m => (m.total, digest(m.messages.map(_.text).mkString))))
+    put("big session, whole raw")(x.raws.raw("a", k.s4, None).pipe(r => digest(r.files.map(_.content).mkString)))
+    put("download across the block boundary of the big file") {
+      val pin = x.raws.pin("a", _ => (), k.s4, 1, x.raws.manifest("a", _ => (), k.s4, Some(1)).files.head.index)
+      val block = 1024L * 1024
+      x.raws.window("a", _ => (), pin, block - 8, block + 8).pipe(bytesOf)
+    }
+    // The uploads: the committed attempt, its replay, a reused id under a changed declaration, the aborted attempt and a stranger.
+    put("committed upload status")(x.uploads.status("a", k.committed.uploadId))
+    put("committed upload replayed open")(x.uploads.open("a", k.declared))
+    put("committed upload replayed commit")(x.uploads.commit("a", k.committed.uploadId))
+    put("committed upload, redaction changed under the id")(x.uploads.open("a", k.declared.copy(redacted = !k.declared.redacted)))
+    put("a part replayed on the committed upload")(UploadFixtures.send(x.uploads, "a", k.committed.uploadId, UploadFixtures.part(1, k.delta2)))
+    put("aborted upload status")(x.uploads.status("a", k.aborted.uploadId))
+    put("stranger's status of the committed upload")(x.uploads.status("b", k.committed.uploadId))
+    put("stranger's commit of the committed upload")(x.uploads.commit("b", k.committed.uploadId))
+    put("ingest replay of revision 2")(x.archive.ingest("a", k.requestB))
+    put("ingest replay under a changed expectation")(x.archive.ingest("a", k.requestB.copy(expectedRevision = 1 + k.requestB.expectedRevision)))
+    put("ingest replay by a stranger")(x.archive.ingest("b", k.requestB))
+    out.result()
+  }
+
+  private val contentReasons = Map(revisionIdentity, headCounter,
+    "ch_raw" -> (("documents differ", "the import writes the byte grid of a revision's file (Manifest.scala, kind FileBlock: a byte grid, not the native line segments); the raw doors answer the same bytes, whole and by window (the sections above)")),
+    "ch_upload_bytes" -> (("native only", "staging bytes of the native aborted attempt, which stays until the sweep; the import carries it as a cleaned terminal attempt (Manifest.scala, kind TerminalUpload: cleaned, tail and parents are scratch, not receipt data)")),
+    "ch_upload_message_ids" -> (("native only", "staging of the native aborted attempt, as above")),
+    "ch_upload_parts" -> (("import-only [.ends,.ends.messages,.ends.raw,.ends.records] native-only [.size,.writer] types [] documents differ",
+      "an imported part is a retained terminal part receipt with its cut (MongoUploadRows.scala:221, MongoUploads.terminalState); the native part is live staging (size, writer)")),
+    "ch_uploads" -> (("import-only [.terminalCut,.terminalCut.baseMessages,.terminalCut.baseRecords,.terminalCut.endMessages,.terminalCut.endMessages.bytes,.terminalCut.endMessages.fragments,.terminalCut.epoch,.terminalCut.expiryRemainder] native-only [] types [.lastPart NULL vs STRING] documents differ",
+      "a retained terminal attempt keeps its cut in terminalCut and no lastPart, which MongoUploads.terminalState derives from the terminal part (MongoUploadRows.scala:34-60 checkedTerminal)")))
+
+  private val sealedKinds = Vector(Kind.Source, Kind.Revision, Kind.Origin, Kind.Message, Kind.RecordKey, Kind.RevisionFile, Kind.File, Kind.FileBlock,
+    Kind.IngestReceipt, Kind.TerminalUpload, Kind.UploadPart, Kind.ValueBlock)
+
+  database.test("a real PostgreSQL archive's sessions, messages, raw files and uploads are answered by the served MongoDB as PostgreSQL answered them") { mongo =>
+    inWorld(mongo) { w =>
+      val pg = pgDoors(w.db, w.config)
+      val keys = history(pg)
+      val expected = observe(pg, keys)
+      Vector("session a", "messages a pinned 1", "locate the old anchor in revision 1", "context at an anchor", "download of revision 1 across the append boundary",
+        "committed upload status", "ingest replay of revision 2", "producer lookup a").foreach(l => assert(get(expected, l).isRight, s"PostgreSQL refused $l"))
+      Vector("session b", "locate a later message in revision 1", "committed upload, redaction changed under the id", "stranger's status of the committed upload",
+        "ingest replay under a changed expectation").foreach(l => assert(get(expected, l).isLeft, s"PostgreSQL answered $l"))
+      w.migrate()
+      w.sections("the sealed manifest holds every assigned kind of the archive family")(w.requireSealed(sealedKinds*))
+
+      var imported = Map.empty[String, Shapes]
+      serve(w, w.config) { p =>
+        val x = mongoDoors(p, w.config)
+        imported = shapes(w.mongo, product)
+        w.sections("the first serving answers every content door as PostgreSQL did")(sameObs("first serving", expected, observe(x, keys)))
+      }
+      serve(w, w.config) { p =>
+        val x = mongoDoors(p, w.config)
+        w.sections("after a restart the same")(sameObs("second serving", expected, observe(x, keys)))
+        w.sections("an append through the second handle keeps the old bytes, messages and receipt") {
+          val third = x.archive.ingest("a", UploadFixtures.request(keys.src1, 2, keys.c3))
+          assertEquals((third.sessionId, third.revision), (keys.s1, 3))
+          assertEquals(x.archive.ingest("a", keys.requestB), keys.b)
+          val after = observe(x, keys)
+          val kept = Vector("messages a pinned 1", "messages a pinned 2", "raw revision 1", "raw revision 2", "locate the old anchor in revision 1", "context at the old anchor",
+            "download of revision 1 across the append boundary", "download of revision 2 across the append boundary", "committed upload status", "ingest replay of revision 2")
+          sameObs("old views after the append", expected.filter(o => kept.contains(o._1)), after.filter(o => kept.contains(o._1)))
+          assertEquals(x.raws.raw("a", keys.s1, None).files.map(_.content), List(keys.c3.raw))
+          assertEquals(x.archive.messages("a", keys.s1, 0, 100, None).total, 3)
+        }
+      }
+      MongoFixture { f =>
+        var native = Map.empty[String, Shapes]
+        serveNative(w, f, w.config) { control => w.sections("the same history through the native doors")(history(control)); native = shapes(f.db, product) }
+        w.sections("the stored rows of the import are those the native writers store, field by field") {
+          println("  stored rows of the archive kinds, imported / native:")
+          explained(differences(imported, native), contentReasons)
+        }
+      }
+      w.sections.done()
+    }
+  }
+}
