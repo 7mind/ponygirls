@@ -146,6 +146,38 @@ private[chronicle] object ClickHouseImportedStoreStart {
   def probe(settings: EngineConfig): IO[Probe] =
     readers(settings).use(_.facts.map(found => new Probe(found.adoption, new Occurrence(found))))
 
+  /** As [[probe]], with `scoped` read in the very snapshot that read the completion: one observation, one reading. The
+    * launcher takes the strict commands' occurrence of the deployment (the placed ledger entry and the newest space
+    * change) there, so that what it binds to the completion is read at the same place. */
+  def probing[A](settings: EngineConfig)(scoped: ReadView => A): IO[(Probe, A)] =
+    readers(settings).use { reader =>
+      (for {
+        first <- reader.identity
+        laid <- reader.engine.laidOut
+        _ <- IO.raiseUnless(laid.control && laid.incarnation)(Refused(Reason.NotImported, "no log"))
+        found <- reader.engine.read(view => ClickHouseImportedStoreEvidence.facts(view, reader.native, reader.client, reader.settings.endpoint.database, first) -> scoped(view))
+        second <- IO.blocking(reader.native.identity())
+        _ <- IO.raiseUnless(second == first)(Refused(Reason.Moved, "the database was replaced"))
+      } yield new Probe(found._1.adoption, new Occurrence(found._1)) -> found._2).adaptError(translate)
+    }
+
+  /** The handle of [[start]], with the engine that owns it and the completion's own comparison: `confirm` reads the
+    * completion in a view of the lent engine (a snapshot or a writer of the caller's) and refuses [[Reason.Moved]] unless
+    * it is the one the start proved. It reads what [[probe]] reads, on the engine's wire; it writes nothing. */
+  final class Lent private[clickhouse] (val ready: ClickHouseDeclaredBootstrap.Ready, val engine: ClickHouseEngine, val confirm: ReadView => Unit)
+
+  /** [[start]], and the comparison of the occurrence that the caller needs inside its own units. The proof is the same. */
+  def lent(settings: EngineConfig, config: Config, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds): Resource[IO, Lent] =
+    for {
+      seen <- Resource.eval(observe(settings, config, resolution, probed, bounds))
+      engine <- ClickHouseEngine.resource(settings)
+      wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes)))
+      reader = new Reader(engine, wire, settings)
+      ready <- Resource.eval(lend(reader, config, seen))
+    } yield new Lent(ready, engine, view =>
+      if (ClickHouseImportedStoreEvidence.facts(view, reader.native, reader.client, settings.endpoint.database, seen.identity) != seen)
+        throw Refused(Reason.Moved, "the completed import changed"))
+
   /** Proves the import of `probed` against the trusted inputs and lends one writable native handle over it. The
     * resource owns the engine and releases it; the observation's engine, wire and importer are closed before the engine
     * of the handle is acquired, whose first act is to read the occurrence again.

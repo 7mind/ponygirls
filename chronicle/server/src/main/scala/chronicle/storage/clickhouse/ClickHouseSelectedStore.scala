@@ -54,9 +54,11 @@ private[chronicle] object ClickHouseSelectedStore {
 
   /** The probe's one classification and the route it takes. `waited` waits for the database (a reported identity is refused
     * before any contact), then probes ONCE: the standing is read, classified and either routed (a new, a prepared or a
-    * kept ordinary archive) or refused typed ([[ClickHouseSelectedFailures.probed]]); a refused standing is never retried
-    * on another route. Serving, the strict commands and the stopped report are separate continuations of the same
-    * immutable observation: none of them observes again, and none holds an engine or a file root across the others. */
+    * kept ordinary archive, a changed declaration, or a completed Store import) or refused typed
+    * ([[ClickHouseSelectedFailures.probed]]); a refused standing is never retried on another route. The completed import
+    * is continued from that same observation ([[ClickHouseSelectedImported.observe]]), not observed by another choice.
+    * Serving, the strict commands and the stopped report are separate continuations of the same immutable observation:
+    * none of them observes again, and none holds an engine or a file root across the others. */
   def launch(file: ConfigFile, selected: NativeStoreSettings.ClickHouse): StoreLaunch = {
     val engine = EngineConfig.production(selected.endpoint)
     val declared: IO[Config] = IO.defer {
@@ -70,9 +72,15 @@ private[chronicle] object ClickHouseSelectedStore {
     def observe(config: Config): IO[StoreLaunch.Observation] =
       ClickHouseDeclaredBootstrap.probe(engine, config, selected.placement).adaptError { case NonFatal(error) => ClickHouseSelectedFailures.started(error) }
         .flatMap { probed =>
-          if (ClickHouseSelectedFailures.routed(probed.standing))
-            IO.pure(new StoreLaunch.Observation(probed.saved, resolution => opened(engine, selected.placement, probed, resolution)))
-          else IO.raiseError(ClickHouseSelectedFailures.probed(probed.standing))
+          probed.standing match {
+            case ClickHouseDeclaredBootstrap.Standing.Transfer(witness, ClickHouseDeclaredBootstrap.Mode.Complete) =>
+              ClickHouseSelectedImported.observe(engine, IndexProfileCatalog.current(config), selected.placement, witness).map { found =>
+                new StoreLaunch.Observation(Some(found.probe.adoption), resolution => imported(engine, found, resolution))
+              }
+            case standing if ClickHouseSelectedFailures.routed(standing) =>
+              IO.pure(new StoreLaunch.Observation(probed.saved, resolution => opened(engine, selected.placement, probed, resolution)))
+            case standing => IO.raiseError(ClickHouseSelectedFailures.probed(standing))
+          }
         }
     // The arguments are judged here, before readiness, identity or any contact with the store.
     new StoreLaunch(Resource.eval(declared).map(observe), command =>
@@ -93,7 +101,22 @@ private[chronicle] object ClickHouseSelectedStore {
       config: Config): StoreLaunch.Serving[ClickHouseSelectedStore] =
     new StoreLaunch.Serving(ClickHouseDeclaredBootstrap.start(engine, config, resolution, placement, probed)
       .adaptError { case NonFatal(error) => ClickHouseSelectedFailures.started(error) }
-      .map(ready => new StoreLaunch.Started(new ClickHouseSelectedStore(ready.native, config, ready.catalog), ready.lines, ready.faulted)))
+      .map(finished(config)))
+
+  private def finished(config: Config)(ready: ClickHouseDeclaredBootstrap.Ready): StoreLaunch.Started[ClickHouseSelectedStore] =
+    new StoreLaunch.Started(new ClickHouseSelectedStore(ready.native, config, ready.catalog), ready.lines, ready.faulted)
+
+  /** The continuations of the observation of a completed Store import: the checked start (the namespaces that the import
+    * left unbound are bound once, on its handle), the strict commands on the same start, and the stopped report. */
+  private def imported(engine: EngineConfig, found: ClickHouseSelectedImported.Observed, resolution: EmbeddingResolution): StoreLaunch.Open = {
+    Check(resolution.saved == Some(found.probe.adoption), "conflict", "the ClickHouse start did not resolve its observed ledger")
+    new StoreLaunch.Open((config, _) => new StoreLaunch.Serving(ClickHouseSelectedImported.start(engine, config, resolution, found).map(finished(config))),
+      (config, operation, print) =>
+        if (operation.name == ClickHouseCollectionControl.CommandName)
+          ClickHouseCollectionReport.command(config, operation, Some(ClickHouseSelectedReport.stopped(engine, found)), print)
+        else Resource.eval(IO(ClickHouseStrictSearchCommands.parse(operation))).flatMap(verb =>
+          ClickHouseSelectedImported.strict(engine, config, resolution, found, verb, print)))
+  }
 
   /** Transfer state is a point read. The ledger reads the whole encoded Chronicle namespace prefix, including its
     * granules, even though its current-occurrence answer holds at most one row. */
@@ -116,9 +139,7 @@ private[chronicle] object ClickHouseSelectedStore {
     if (operation.name == ClickHouseCollectionControl.CommandName)
       ClickHouseCollectionReport.command(config, operation, Some(ClickHouseSelectedReport.stopped(engine, selected, probed)), print)
     else Resource.eval(IO(ClickHouseStrictSearchCommands.parse(operation))).flatMap { verb =>
-      val filed = selected.isInstanceOf[Placement.OnDisk] && !verb.isInstanceOf[ClickHouseStrictSearchCommands.Verb.Verify]
-      if (filed) refuse(DomainError("file-placement", "this command requires native ClickHouse placement"))
-      else probed.standing match {
+      probed.standing match {
         case ClickHouseDeclaredBootstrap.Standing.Archive(witness) => (probed.occurrence, resolution.decision) match {
           case (Some(occurrence), _: Adoption.Kept) => reopen(engine, selected, config, witness, occurrence, verb, print)
           case (Some(_), _) => refuse(ClickHouseSelectedFailures.declaration)
@@ -132,10 +153,16 @@ private[chronicle] object ClickHouseSelectedStore {
       }
     }
 
+  /** A strict command on a kept ordinary archive. On a disk the archive's ready ordinary root is held for the whole command
+    * and confirmed again when it has run: a fill and the held verification hold it exclusively (as the serving start and the
+    * stopped report do), the ordinary verification shares it. The root row, the opened directory and the storage's
+    * placement are that one binding; any other root, a root that is not ready and a transferred directory are refused
+    * (`ClickHouseStrictSearchCommands.bindOn`), and nothing is adopted, repaired or written for it. */
   private def reopen(engineConfig: EngineConfig, selected: Placement, config: Config, witness: ClickHouseDeclaredBootstrap.Witness,
       probed: ClickHouseStrictSearchCommands.Occurrence, verb: ClickHouseStrictSearchCommands.Verb, print: String => Unit): Resource[IO, IO[Boolean]] = {
     val saved = witness.occurrence
     val confirm = (view: ReadView) => Check(observed(view) == saved, "conflict", "the ClickHouse manifest ledger changed after the probe")
+    val shared = verb.isInstanceOf[ClickHouseStrictSearchCommands.Verb.Verify]
     for {
       engine <- ClickHouseEngine.resource(engineConfig)
       root <- Resource.eval(engine.read { view =>
@@ -145,22 +172,34 @@ private[chronicle] object ClickHouseSelectedStore {
         ClickHouseFileRows.archiveRoot(view)
       })
       _ <- Resource.eval(IO(Check(root == witness.root, "conflict", "the ClickHouse file root changed after the probe")))
-      _ <- (selected, root) match {
-        case (Placement.InStore, None) => Resource.unit[IO]
-        case (Placement.OnDisk(path), Some(held)) if held.ready =>
-          Resource.fromAutoCloseable(IO.blocking(DiskImmutableBytes.open(path, held.binding))).void
+      held <- (selected, root) match {
+        case (Placement.InStore, None) => Resource.pure[IO, Option[(ClickHouseFilePlacement.Selection, () => Unit)]](None)
+        case (Placement.OnDisk(path), Some(ready)) if ready.ready =>
+          for {
+            bytes <- Resource.fromAutoCloseable(IO.blocking(
+              if (shared) DiskImmutableBytes.open(path, ready.binding) else DiskImmutableBytes.openExclusive(path, ready.binding)))
+            _ <- Resource.eval(IO.blocking(bytes.confirmOrdinaryRoot()))
+            chosen <- Resource.fromAutoCloseable(IO(ClickHouseFilePlacement.withBytes(ready.binding, bytes)))
+          } yield Some(chosen -> (() => bytes.confirmOrdinaryRoot()))
         case _ => Resource.eval(IO(ClickHouseFileRows.bindingFailure()))
       }
       catalog <- Resource.eval(IO(IndexProfileCatalog.current(config)))
-      native <- Resource.eval(open(engine, StorageLimits.of(engineConfig), config, catalog, None))
+      native <- Resource.eval(open(engine, StorageLimits.of(engineConfig), config, catalog, held.map(_._1)))
+      _ <- Resource.eval(IO.blocking(held.foreach(_._1.activate(native))))
       // The logical walk may never touch a vector table on an empty archive. Check its definition without DDL.
       _ <- Resource.eval(engine.verifyCollectionTables(requiredSearchUnits(native).tables))
-    } yield verb match {
-      case ClickHouseStrictSearchCommands.Verb.Verify(pieces) =>
-        val verify = new SearchVerify(new ClickHouseSearchVerify(native, catalog), IO.sleep(SearchVerify.SecondLookPause))
-        SearchVerify.reporting(print)(verify.run(pieces, _))
-      case held => ClickHouseStrictSearchCommands.run(held, native, catalog, saved, probed, confirm, print)
-    }
+    } yield command(verb, native, catalog, saved, probed, root, confirm, print).flatTap(_ => IO.blocking(held.foreach(_._2())))
+  }
+
+  /** The verb on a started store: the ordinary verification, or a held command bound to the one occurrence of `probed`
+    * (and to `root`, the ready ordinary root that the caller holds, or none). */
+  private[clickhouse] def command(verb: ClickHouseStrictSearchCommands.Verb, native: ClickHouseStorage, catalog: IndexProfileCatalog,
+      saved: Option[AdoptedManifest], probed: ClickHouseStrictSearchCommands.Occurrence, root: Option[ClickHouseFileRows.Root],
+      confirm: ReadView => Unit, print: String => Unit): IO[Boolean] = verb match {
+    case ClickHouseStrictSearchCommands.Verb.Verify(pieces) =>
+      val verify = new SearchVerify(new ClickHouseSearchVerify(native, catalog), IO.sleep(SearchVerify.SecondLookPause))
+      SearchVerify.reporting(print)(verify.run(pieces, _))
+    case held => ClickHouseStrictSearchCommands.runOn(held, native, catalog, saved, probed, root, confirm, print)
   }
 
   private def open(engine: ClickHouseEngine, limits: StorageLimits, config: Config, catalog: IndexProfileCatalog,

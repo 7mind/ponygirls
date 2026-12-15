@@ -39,6 +39,37 @@ private[chronicle] object ClickHouseSelectedFailures {
     case _ => Answer(Unsafe, "the ClickHouse archive is in a state this release does not start")
   }
 
+  /** The answer of each reason that a completed Store import is not started, by reason and never by a message. A grant, a
+    * catalogue and a registry that cannot be proved are the answers they are for an ordinary archive; a change after the
+    * observation is the same change. The others are the import's own, each a code of its own. */
+  def importedAnswer(reason: ClickHouseImportedStoreStart.Reason): Answer = {
+    import ClickHouseImportedStoreStart.Reason as Why
+    reason match {
+      case Why.Grants => answer(Reason.Grants)
+      case Why.Catalogue => answer(Reason.Catalogue)
+      case Why.Registry => answer(Reason.Registry)
+      case Why.NotImported | Why.Moved => Moved
+      case Why.Standing => Answer("store-import-standing", "the transfer that completed into the ClickHouse database is not in a standing that is started: its reservation is not serving, or it was disabled")
+      case Why.Placement => Answer("store-import-placement", "the transfer that completed into the ClickHouse database is not a Store import: a transferred directory is not started by this entrance")
+      case Why.Declaration => Answer("store-import-declaration", "the configuration or the limits are not those that the ClickHouse import was made under")
+      case Why.Evidence => Answer("store-import-evidence", "the evidence of the ClickHouse import's completion is missing or damaged")
+      case Why.Adoption => Answer("store-import-adoption", "the adoption of the ClickHouse import is missing, damaged or not the declared one")
+      case Why.Limit => Answer("store-import-limit", "the evidence of the ClickHouse import is beyond what this entrance reads")
+    }
+  }
+
+  /** A completed import that registers a width whose Manifest tables the first serving binding would not cover: the next start
+    * would refuse it (`ClickHouseCollectionInventory`), so it is refused here, before any write, and stays as imported. */
+  private val Widths = Answer("store-import-widths", "the ClickHouse import registers a width whose Manifest tables are not made: it is not started, and nothing was written")
+  def widths: Throwable = typed(Widths)
+
+  /** The failure of a start, a reopen or an observation of a completed import, as the callers see it: a refusal by its
+    * reason; what is not one is what [[started]] tells. */
+  def importing(error: Throwable): Throwable = error match {
+    case ClickHouseImportedStoreStart.Refused(reason, _) => typed(importedAnswer(reason))
+    case other => started(other)
+  }
+
   private val Imported = Answer("store-imported", "a completed import is not started by this entrance")
   private val Unknown = Answer(Unsafe, "the ClickHouse archive is in a state this release does not start")
   private val Moved = answer(Reason.Moved)

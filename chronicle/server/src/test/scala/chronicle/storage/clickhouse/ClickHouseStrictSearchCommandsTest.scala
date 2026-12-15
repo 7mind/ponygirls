@@ -386,7 +386,7 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
     }
   }
 
-  test("on a file-placed archive both commands are refused by type before any ordinary work; strict verification still runs") {
+  test("on a file-placed archive both held commands run on the held ordinary root; another directory in its place is refused for every command, which writes nothing and repairs nothing") {
     ClickHouseFixture { fixture => filesRoot(fixture.db) { parent =>
       val privateAccess = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
       val root = Files.createDirectory(parent.resolve("raw"), privateAccess)
@@ -394,35 +394,40 @@ final class ClickHouseStrictSearchCommandsTest extends ClickHouseAdmissionLoad {
       prepare(config, fixture.db.endpoint)
       file(config, fixture.db.endpoint, Some(root)) { path =>
         serve(path).use(_ => IO.unit).unsafeRunSync()
-        assert(ok(path, "search-verify", "pieces")._1)
         val engine = fixture.engine()
         val head = engine.read(_.head).unsafeRunSync()
         val tables = tableNames(fixture)
         def listing = Using.resource(Files.list(root))(_.count())
         val files = listing
-        for ((name, arguments) <- List("search-fill" -> List.empty[String], "search-fill" -> List("5"), "search-verify-held" -> List.empty[String]))
-          assertEquals(refusal(run(path, name, arguments*)._1, name).code, "file-placement")
+        val verbs = List("search-verify" -> List("pieces"), "search-fill" -> List.empty[String], "search-fill" -> List("5"), "search-verify-held" -> List.empty[String])
+        // The valid ordinary root: every command runs on it. The archive is empty, so nothing is written either way.
+        for ((name, arguments) <- verbs) assert(ok(path, name, arguments*)._1, s"$name on the held ordinary root")
         assertEquals(engine.read(_.head).unsafeRunSync(), head)
         assertEquals(tableNames(fixture), tables)
         assertEquals(listing, files)
-        // Verification stays on the root it is bound to: another directory in its place is refused by the binding, and
-        // the right one is verified again. Nothing is written either way.
+        // Every command stays on the root it is bound to: another directory in its place is refused by the binding with no
+        // line, and the right one runs again. Nothing is written, adopted or made in either directory.
         val away = parent.resolve("held")
         Files.move(root, away)
         Files.createDirectory(root, privateAccess)
-        try run(path, "search-verify", "pieces")._1 match {
-          case Failure(error) =>
-            val (where, _, cause) = unstage(error)
-            assertEquals(where, "search-verify")
-            assert(cause.isInstanceOf[ByteFailure.Binding], cause.toString)
-          case Success(done) => fail(s"verification answered $done over another root")
+        try for ((name, arguments) <- verbs) {
+          val (answer, lines) = run(path, name, arguments*)
+          answer match {
+            case Failure(error) =>
+              val (where, _, cause) = unstage(error)
+              assertEquals(where, name)
+              assert(cause.isInstanceOf[ByteFailure.Binding], cause.toString)
+            case Success(done) => fail(s"$name answered $done over another root")
+          }
+          assertEquals(lines, Vector.empty[String], s"$name printed a line over another root")
         } finally {
           assertEquals(listing, 0L)
           Files.delete(root)
           Files.move(away, root)
         }
-        assert(ok(path, "search-verify", "pieces")._1)
+        for ((name, arguments) <- verbs) assert(ok(path, name, arguments*)._1, s"$name on the held ordinary root again")
         assertEquals(engine.read(_.head).unsafeRunSync(), head)
+        assertEquals(tableNames(fixture), tables)
       }
     }}
   }
