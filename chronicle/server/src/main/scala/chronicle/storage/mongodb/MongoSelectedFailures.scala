@@ -62,7 +62,7 @@ private[mongodb] object MongoSelectedFailures {
     * and no import completed. The codes are the ones ClickHouse's launcher gives the same standing (`store-catalogue`,
     * `store-unlaid`, `store-incomplete`, `store-placement`, `migration-required`, `config`, `conflict`); a transfer's reservation
     * keeps MongoDB's `transfer-reserved`. */
-  private val Stale = Answer("migration-required", "the MongoDB archive is not laid out or installed as this release reads it: serve it once with this release, or start the release that wrote it")
+  private val Stale = Answer("migration-required", "the MongoDB archive is not laid out or installed as this release reads it")
   private val Unlaid = Answer("store-unlaid", "the MongoDB database holds documents without the archive's layout")
   private val Incomplete = Answer("store-incomplete", "the MongoDB archive lacks a collection or an index that its layout declares")
   private val Located = Answer("store-placement", "the requested placement is not the one of the MongoDB archive")
