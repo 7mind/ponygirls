@@ -26,8 +26,9 @@ import scala.util.Using
   * form and read back through an engine of the fixture before the product is asked; a refusal is told by its code. */
 final class PostgresToClickHouseGenerationVectorFormTest extends ClickHouseTransferFixture {
   // Set by the coordinator at the merge (owner's rule Q626: three times the largest completed time, rounded up to
-  // 15 s). The two cases completed in 315.4 s and 303.1 s (14 Dec, host load 32 to 20 and 20 to 14).
-  override val munitTimeout = 960.seconds
+  // 15 s). The two cases completed in 315.4 s and 303.1 s (14 Dec, host load 32 to 20 and 20 to 14) and, on the
+  // merged tree, in 318.9 s and 363.8 s (15 Dec, host load 25 to 46).
+  override val munitTimeout = 1095.seconds
 
   private val wide = Pair.Wide
   private val search = Vector(Logical.IndexExpectation, Logical.IndexInstallation, Logical.IndexPiece,
