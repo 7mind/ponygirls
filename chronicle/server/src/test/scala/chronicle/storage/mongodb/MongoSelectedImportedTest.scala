@@ -448,4 +448,109 @@ final class MongoSelectedImportedTest extends ServerSuite {
       assertEquals(absent(db), Vector.empty[String])
     } }
   }
+
+  // ---- Part 0 (ruling B, ruling J): the restart of an activated import and of an ordinary archive ----------------------------------
+
+  private val question = UploadFixtures.header(1) ++ UploadFixtures.pi("u1", "s", "user", "a question", 1)
+  private val answered = question ++ UploadFixtures.pi("a1", "u1", "assistant", "an answer", 2)
+
+  /** One owner's work in flight, planted through a served handle as the ordinary start's own cases plant it: revision 1 queued and
+    * CLAIMED (Running under a lease whose worker is gone once the handle is released), then revision 2 ingested, which leaves the
+    * claimed job of revision 1 behind a newer head. */
+  private def inFlight(served: MongoSelectedStore, owner: String, profiles: Set[String]): Unit = {
+    val identity = UploadFixtures.source()
+    val first = served.storage.ingest(owner, UploadFixtures.request(identity, 0, question))
+    val claimed = served.storage.claim(profiles, ClaimScope.Owner(owner), 300).getOrElse(fail("the first revision's job was not claimable"))
+    assertEquals(claimed.jobId, first.jobId)
+    served.storage.ingest(owner, UploadFixtures.request(identity, 1, answered))
+  }
+
+  /** The queue as the server holds it, read by a client of the fixture's own: revision, state, error, whether it waits. */
+  private def queue(db: TestDatabase): Vector[(Int, String, Option[String], Boolean)] = db.rows(JobDocs.collection.name).map { row =>
+    (row.getInt32("revision").getValue, row.getString("state").getValue, Option(row.get("error")).filter(_.isString).map(_.asString.getValue), Option(row.get("waitingSince")).exists(!_.isNull))
+  }.sortBy(job => (job._1, job._2))
+
+  /** The whole import of `w` to Complete under another seed (the registry's history, with its earlier space). */
+  private def completeHistory(w: World): Complete = {
+    // The history's newest adoption is its third, at an earlier time than the fixtures' own: the header is made under that one.
+    val trusted = TransferCommandBindings.authority(w.config, AdoptedManifest(w.manifest, ManifestSource.Declared, F.now.minusSeconds(2L)))
+    val header = trusted.bindings.header(PostgresLifecycle.searchFillSchema._2, w.archive, w.id, Instant.EPOCH)
+    val admitted = for { namespace <- Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace); user <- trusted.declaration.users if user.enabled }
+      yield Record.AdmissionAccount(namespace, user.id): Record
+    val earlier = MongoTransferRegistryImportFixtures.history(w.config, 32)
+    val seed = earlier.copy(header = header, records = earlier.records ++ admitted)
+    val first = new TransferCommandBindings.NativeRequest(trusted, w.archive, w.id, None, production)
+    run(F.memory(seed, F.Options()).use { pair =>
+      MongoTransfer.open(w.db.endpoint, ServerSuite.Limits, MongoCommandEndpoint.deployment(first), production).use { importer =>
+        importer.targetId.flatMap { target =>
+          new StoreMigration(pair.source, importer, None, w.archive, FreezeRequest(w.id, target, Placement.Store), production, IO.pure(false), _ => IO.unit).run
+        }
+      }
+    }) match {
+      case StoreMigration.Result.Finished(complete) => complete
+      case other => throw new AssertionError(s"expected Finished, got $other")
+    }
+  }
+
+  database.test("A3: the work in flight of an activated import is left by a restart as an ordinary archive's is") { db =>
+    timed("A3 restart") {
+      val other = new TestDatabase(ponygirls.mongodb.OwnedMongo.required)
+      try worlds(db) { imported => worlds(other) { ordinary =>
+        imported.complete()
+        def restarted(w: World, at: TestDatabase): (Vector[(Int, String, Option[String], Boolean)], Vector[(Int, String, Option[String], Boolean)]) = {
+          // The first serving starts an ordinary archive and activates an import; the plant is made through that handle.
+          w.serve(w.observe())(served => inFlight(served, w.config.users.head.id, w.catalog.knownProfiles))
+          val planted = queue(at)
+          // The restart: another launch of the same database, its handle released unused.
+          w.serve(w.observe())(_ => ())
+          planted -> queue(at)
+        }
+        val (importedPlanted, importedAfter) = restarted(imported, db)
+        val (ordinaryPlanted, ordinaryAfter) = restarted(ordinary, other)
+        assertEquals(importedPlanted, ordinaryPlanted)
+        assertEquals(importedPlanted.size, 2)
+        // The restart of the ordinary archive does repair the claimed job of the older revision: the comparison is not vacuous.
+        assertNotEquals(ordinaryAfter, ordinaryPlanted)
+        assertEquals(importedAfter, ordinaryAfter)
+      } } finally other.close()
+    }
+  }
+
+  database.test("J: an import whose registry holds an earlier space is served at a first and a second start, each with a read and a write") { db =>
+    timed("J earlier space") { worlds(db) { w =>
+      completeHistory(w)
+      val owner = w.config.users.head.id
+      def through(served: MongoSelectedStore): Unit = {
+        val receipt = served.storage.ingest(owner, UploadFixtures.request(UploadFixtures.source(), 0, answered))
+        assertEquals(served.storage.raws(1 << 20).raw(owner, receipt.sessionId, Some(1)).files.map(_.content), List(answered.raw))
+        assert(served.storage.security() >= 0L)
+      }
+      w.serve(w.observe())(through)
+      // The second start reads the occurrence again, over a registry that retains the earlier space.
+      w.serve(w.observe())(through)
+    } }
+  }
+
+  database.test("A4: search-fill on an installed import takes the checked resource twice and answers and reports as an ordinary archive does") { db =>
+    timed("A4 fill") {
+      val other = new TestDatabase(ponygirls.mongodb.OwnedMongo.required)
+      try worlds(db) { imported => worlds(other) { ordinary =>
+        imported.complete()
+        imported.serve(imported.observe())(_ => ())
+        ordinary.serve(ordinary.observe())(_ => ())
+        def fill(w: World): (Boolean, List[String], Int) = {
+          val lines = scala.collection.mutable.ListBuffer.empty[String]
+          val built = w.reader.built.get
+          val answer = w.strict(w.observe(), Command("search-fill", Nil), line => { lines += line; () })
+          (answer, lines.toList, w.reader.built.get - built)
+        }
+        val (filled, told, builds) = fill(imported)
+        val (ordinaryAnswer, ordinaryTold, _) = fill(ordinary)
+        assert(told.nonEmpty)
+        assertEquals(filled, ordinaryAnswer)
+        assertEquals(told, ordinaryTold)
+        assert(builds >= 2, s"the checked resource was taken $builds times")
+      } } finally other.close()
+    }
+  }
 }

@@ -805,6 +805,26 @@ private[mongodb] object MongoTransfer {
   def over(store: MongoStore, endpoint: MongoEndpoint, config: Deployment, bounds: Bounds): MongoTransfer =
     new MongoTransfer(store, endpoint, config, bounds, Seam.none, composition(bounds, config, None), None)
 
+  /** A loan that lends nothing: the reader below judges standings of a completed import, and no operation of it takes the directory. */
+  private val unlent: TransferCommandBindings.RootLoan = new TransferCommandBindings.RootLoan {
+    def borrowing[A](use: (PostgresTransferPreparation.RootBorrow, PostgresTransferRoot.RootInventory) => IO[A]): IO[A] =
+      IO.raiseError(TransferFailure(Refusal.RootAuthority))
+    def reading[A](bounds: Bounds)(use: ExportView => IO[A]): IO[A] = IO.raiseError(TransferFailure(Refusal.RootAuthority))
+  }
+
+  /** [[over]] for an archive whose upload bytes lie in a directory: the default composition WITH its one placement-specific Archive
+    * family, over a store the CALLER holds and identified, selected by `pin`, the root the operator chose. It prepares nothing and
+    * opens neither a client, a directory nor a loan (`unlent`): `standing`, `journal`, `committed` and `checkedComplete`, which the
+    * checked start of a completed import calls, read the control, the binding row and the journal and take no loan; every operation
+    * that would take the directory refuses (`RootAuthority`). It never calls [[openFiles]], whose genesis a replacement would get. A
+    * required entrance: it has no default of its own. */
+  def overFiles(store: MongoStore, endpoint: MongoEndpoint, config: Deployment, bounds: Bounds, pin: RootBinding): MongoTransfer = {
+    val join = new Join(pin, unlent)
+    val placement = new MongoTransferArchiveFiles.Placement(pin, store, join.borrow, join.inventory, importLimits(bounds),
+      new MongoTransferArchiveFiles.Cuts.Sealed(IO(throw MongoTransferArchiveFiles.refusal(Refusal.NotReady)), bindState))
+    new MongoTransfer(store, endpoint, config, bounds, Seam.none, composition(bounds, config, Some(new MongoTransferArchiveImport(bounds, Some(placement)))), Some(join))
+  }
+
   def open(endpoint: MongoEndpoint, limits: MongoLimits, config: Deployment, bounds: Bounds, seam: Seam = Seam.none): Resource[IO, MongoTransfer] =
     open(endpoint, limits, config, bounds, seam, composition(bounds, config, None))
 

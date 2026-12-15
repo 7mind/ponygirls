@@ -59,11 +59,17 @@ private[mongodb] object MongoImportedStoreEvidence {
     observed.runtime.flatMap(_.uuid).map(TargetId(_, endpoint.database, Backend.MongoDB))
       .filter(_ => observed.generation.nonEmpty).getOrElse(refuse(Reason.NotImported, "the database holds no store"))
 
-  /** The observation, as described above. `wanted` None reads the completion alone (the probe). */
-  def read(store: MongoStore, endpoint: MongoEndpoint, wanted: Option[Wanted]): Read = {
+  /** The observation of a completed STORE import, as described above. `wanted` None reads the completion alone (the probe). */
+  def read(store: MongoStore, endpoint: MongoEndpoint, wanted: Option[Wanted]): Read = read(store, endpoint, wanted, Placement.Store)
+
+  /** The same, for the placement the caller SELECTED (required: a Store import, or a Files import over the root the operator chose).
+    * The decisions come in this order, each its own code: no reservation (`NotImported`), a reservation of the other placement or of
+    * another root (`Placement`), a mode that is not Complete (`Standing`); only then, for a Files import, the extent collections the
+    * transfer makes and the stored binding row (`Catalogue`, `Placement`), and the rest of the evidence. */
+  def read(store: MongoStore, endpoint: MongoEndpoint, wanted: Option[Wanted], selected: Placement): Read = {
     val before = physical(endpoint, store)
     val target = incarnation(before, endpoint)
-    val (completion, served, saved, head) = try store.read(unit => snapshot(unit, target, wanted)) catch {
+    val (completion, served, saved, head) = try store.read(unit => snapshot(unit, target, wanted, selected, () => requireExtents(before))) catch {
       case failure: MongoFailure if failure.kind == MongoFailure.Kind.Layout => refuse(Reason.NotImported, "the store has no head")
     }
     val after = physical(endpoint, store)
@@ -77,25 +83,50 @@ private[mongodb] object MongoImportedStoreEvidence {
     new Read(completion, serving, saved, head)
   }
 
-  private def snapshot(unit: ReadUnit, target: TargetId, wanted: Option[Wanted]): (Completion, Option[(Vector[(String, Boolean)], Option[MongoSearchStartup.Witness])], MongoSearchStartup.Saved, Long) = {
+  /** The collections the transfer itself makes for a directory-placed archive are held: each extent collection with the exact shape
+    * its release declares (as [[catalogue]] judges every other collection), and the binding row as a collection with an identity.
+    * Read-only: the completion of the first serving makes only what is absent and never an index of a collection that exists. The
+    * others of the ordinary file catalogue (the structured upload rows and the purge queue) are made by that completion, as the
+    * ordinary start makes them; they are not demanded. */
+  private def requireExtents(observed: MongoInventory.Database): Unit = {
+    val held = observed.objects.iterator.map(obj => obj.name -> obj).toMap
+    if (!MongoExtentRows.collections.forall(c => held.get(c.name).exists(shaped(_, c.indexes))) ||
+        !held.get(MongoFilePlacement.bindingRows.name).exists(obj => obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation")))
+      refuse(Reason.Catalogue, "the file extent collections of the transfer are incomplete or not as the release declares them")
+  }
+
+  private def snapshot(unit: ReadUnit, target: TargetId, wanted: Option[Wanted], selected: Placement, extents: () => Unit): (Completion, Option[(Vector[(String, Boolean)], Option[MongoSearchStartup.Witness])], MongoSearchStartup.Saved, Long) = {
     val head = unit.head
     val state = MongoTransferJournal.current(unit).getOrElse {
       if (MongoTransferJournal.anchored(unit)) refuse(Reason.Evidence, "an anchor without a control document")
       else refuse(Reason.NotImported, "no transfer left a reservation here")
     }
     val reservation = state.reservation
-    // Placement is known from the reservation alone and from the file kinds' rows: no directory is named or opened.
-    reservation.placement match {
-      case Placement.Store => ()
-      case _: Placement.Files => refuse(Reason.Placement, "a Files reservation")
+    // Placement is known from the reservation alone and from the file kinds' rows: no directory is named or opened. The stored
+    // binding row, the reservation's own root and the selection are three facts; each is compared with the selection here.
+    (reservation.placement, selected) match {
+      case (Placement.Store, Placement.Store) => MongoFilePlacement.requirePlacement(unit, None)
+      case (_: Placement.Files, Placement.Store) => refuse(Reason.Placement, "a Files reservation")
+      case (Placement.Store, _: Placement.Files) => refuse(Reason.Placement, "a Store reservation under a Files selection")
+      case (Placement.Files(held), Placement.Files(pin)) =>
+        if (held != pin) refuse(Reason.Placement, "the reservation's root is not the selected one")
+        // The source archive the header names is the archive the selected root was reserved for.
+        if (reservation.frozen.header.archive != pin.archive) refuse(Reason.Placement, "the header's source archive is not the selected root's")
     }
-    MongoFilePlacement.requirePlacement(unit, None)
     if (state.mode != MongoTransferJournal.Mode.Complete) refuse(Reason.Standing, "a transfer that is not complete")
+    // A Complete Files import holds the extent collections the transfer made and the binding row of the selected root.
+    selected match {
+      case Placement.Store => ()
+      case Placement.Files(pin) => extents(); MongoFilePlacement.requireImported(unit, pin)
+    }
     if (reservation.target != target) refuse(Reason.Evidence, "the reservation names another incarnation")
     MongoTransferJournal.checkAnchor(unit, reservation)
     if (MongoTransferJournal.negative(unit, reservation.id).nonEmpty) refuse(Reason.Standing, "a negative decision")
     val done = try state.completed catch {
-      case TransferFailure(Refusal.RootAuthority, _, _) => refuse(Reason.Placement, "a hand-off")
+      case TransferFailure(Refusal.RootAuthority, _, _) => selected match {
+        case Placement.Store => refuse(Reason.Placement, "a hand-off")
+        case _: Placement.Files => refuse(Reason.Evidence, "the completion's hand-off is missing or is not the exact one of its retirement")
+      }
       case _: NoSuchElementException => refuse(Reason.Evidence, "a completion without its heads")
     }
     val progress = state.progress
@@ -126,20 +157,24 @@ private[mongodb] object MongoImportedStoreEvidence {
       if (Epochs.security(unit) < 0L || Epochs.indexing(unit) < 0L) refuse(Reason.Registry, "a counter")
       if (Registry.registering(unit, w.catalog.profiles).nonEmpty) refuse(Reason.Registry, "a configured profile or space is not registered as configured")
       val rules = MongoSearchStartup.rulesOn(unit, profile)
-      val installed = MongoSearchStartup.installationOn(unit, w.resolved, profile)
+      val installed = MongoSearchStartup.installationOn(unit, w.resolved, profile, selected match {
+        case Placement.Store => None
+        case Placement.Files(pin) => Some(pin)
+      })
       if (installed.nonEmpty && !rules.forall(_._2)) refuse(Reason.Registry, "an installation receipt without both rules")
       (rules, installed)
     }
     (Completion(target, state, last, ordinal, adoption), serving, saved, head)
   }
 
-  /** The reservation that Complete recorded is the trusted bindings': the layout the source ended at, the Store placement,
+  /** The reservation that Complete recorded is the trusted bindings': the layout the source ended at, the placement (Store, or the
+    * Files root the operator selected, which `expected` carries),
     * the account key, the deployment, the adoption and the policy (never taken from the row being checked). The archive
     * identifier in the header has no trusted value here and is not compared. */
   def bound(reservation: Reservation, expected: chronicle.PostgresTransferFence.Bindings): Unit = {
     val header = reservation.frozen.header
-    val agreed = header.sourceLayout == PostgresLifecycle.searchFillSchema._2 && header.placement == Placement.Store &&
-      reservation.frozen.request.placement == Placement.Store && header.freeze == reservation.id.value &&
+    val agreed = header.sourceLayout == PostgresLifecycle.searchFillSchema._2 && header.placement == expected.placement &&
+      reservation.frozen.request.placement == expected.placement && header.freeze == reservation.id.value &&
       header.accountKeyIdentity == expected.accountKeyIdentity && header.deployment == expected.deployment &&
       header.adoption == expected.adoption && header.policy == expected.policy
     if (!agreed) refuse(Reason.Declaration, "the reservation's header is not the trusted deployment's")
@@ -162,20 +197,24 @@ private[mongodb] object MongoImportedStoreEvidence {
     options == expected && options.getDocument("key").entrySet().asScala.toVector == key.entrySet().asScala.toVector
   }
 
+  /** A held collection is a plain collection with an identity, and its indexes are `_id_` and each declared one, exactly. */
+  private def shaped(obj: MongoInventory.Object, declared: Vector[Index]): Boolean = {
+    val codecs = MongoClientSettings.getDefaultCodecRegistry
+    val indexes = obj.indexes.iterator.map(index => index.getString("name").getValue -> index).toMap
+    obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation") &&
+      indexes.get("_id_").exists(matches(_, "_id_", Doc("_id" -> Doc.int(1)), false)) &&
+      declared.forall(index => indexes.get(index.name).exists(matches(_, index.name, index.keys.toBsonDocument(classOf[BsonDocument], codecs), index.unique)))
+  }
+
   /** Each collection of [[known]] that this database holds has exactly its declared shape (a collection of another
     * shape is [[Reason.Catalogue]]); the names it does not hold yet, sorted, are the answer. */
   def catalogue(observed: MongoInventory.Database): Vector[String] = {
-    val codecs = MongoClientSettings.getDefaultCodecRegistry
     val held = observed.objects.iterator.map(obj => obj.name -> obj).toMap
     known.toVector.sortBy(_._1).flatMap { (name, declared) =>
       held.get(name) match {
         case None => Some(name)
         case Some(obj) =>
-          val indexes = obj.indexes.iterator.map(index => index.getString("name").getValue -> index).toMap
-          val shaped = obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation") &&
-            indexes.get("_id_").exists(matches(_, "_id_", Doc("_id" -> Doc.int(1)), false)) &&
-            declared.forall(index => indexes.get(index.name).exists(matches(_, index.name, index.keys.toBsonDocument(classOf[BsonDocument], codecs), index.unique)))
-          if (!shaped) refuse(Reason.Catalogue, s"the collection $name is not as the release declares it")
+          if (!shaped(obj, declared)) refuse(Reason.Catalogue, s"the collection $name is not as the release declares it")
           None
       }
     }

@@ -248,10 +248,14 @@ private[chronicle] object MongoSearchStartup {
   /** The joined installation receipt, when this snapshot holds one: the witness it names for `resolved`'s occurrence,
     * or `config` where the receipt is another one. None where no receipt was ever written. Nothing is written. */
   private[mongodb] def installationOn(unit: ReadUnit, resolved: Resolved, profile: IndexProfile): Option[Witness] =
+    installationOn(unit, resolved, profile, None)
+
+  /** The same, for the placement the caller selected: a receipt must bind exactly this root (`Some`), or none (`None`). */
+  private[mongodb] def installationOn(unit: ReadUnit, resolved: Resolved, profile: IndexProfile, root: Option[RootBinding]): Option[Witness] =
     Layout.collection.in(unit).get(Receipt).map { row =>
-      val _ = installed(unit, None)
+      val _ = installed(unit, root)
       val entry = resolved.entry.getOrElse(throw DomainError("config", StartFirst))
-      Check(row == receipt(entry, profile, None), "config", StartFirst)
+      Check(row == receipt(entry, profile, root), "config", StartFirst)
       Witness(entry.adoption, profile.profile, entry.ordinal)
     }
 

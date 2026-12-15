@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import cats.effect.{IO, Resource}
 import cats.syntax.monadError.*
-import chronicle.{EmbeddingResolution, IndexProfileCatalog}
+import chronicle.{ArchiveLifecycle, EmbeddingResolution, IndexProfileCatalog}
 import chronicle.storage.transfer.Manifest.Bounds
 import ponygirls.mongodb.{MongoEndpoint, MongoLimits, MongoStore}
 import ponygirls.retrieval.AdoptedManifest
@@ -25,7 +25,8 @@ import scala.util.control.NonFatal
   * handle only, it reads the occurrence again, makes the collections of the release's catalogue that the import left absent
   * (the guarded lifecycle requires a bare catalogue before joined preparation), reads it again, and installs the joined
   * rules, the registry's remainder and the receipt in the lifecycle's own unit (`MongoSearchStartup.installing`). A handle that
-  * already holds the receipt is lent without any write. [[strict]] only inspects: it consumes the checked resource, never
+  * already holds the receipt is lent with the one write an ordinary start makes on every launch, the queue's repair ([[repair]]:
+  * job rows, and none where the queue needs none). [[strict]] only inspects: it consumes the checked resource, never
   * activates it and never opens another store beside it; an import without a receipt is refused `migration-required` and nothing
   * is written. */
 private[mongodb] object MongoSelectedImported {
@@ -70,10 +71,27 @@ private[mongodb] object MongoSelectedImported {
       reader: MongoImportedStoreStart.Reader, report: String => Unit): Resource[IO, MongoSearchReady] =
     inspect(settings, resolution, probed, reader).evalMap { ready =>
       IO.blocking {
-        val witness = ready.installed.getOrElse(activate(settings, probed, ready, report))
+        // An activation is the joined start, which repairs the queue as its last act; a handle already installed gets the same
+        // repair that an ordinary archive's start makes on every launch (reused, not repeated here).
+        val witness = ready.installed match {
+          case Some(held) => repair(ready.startup, report); held
+          case None => activate(settings, probed, ready, report)
+        }
         MongoSearchReady.delivered(ready.startup, ready.resolved, witness)
       }.adaptError { case NonFatal(error) => MongoSelectedFailures.started(error) }
     }
+
+  /** The start-time repair of the job queue that the ordinary start makes on every launch (`LifecyclePorts.finishStart`): the same
+    * code path (`startJobs`), at the store's clock, and its one report line. Job rows only: unfinished jobs of older revisions are
+    * ended and missing claim-order values are filled; nothing else of the store and nothing of a directory is written, and a queue
+    * that needs no repair is not written at all. */
+  private[mongodb] def repair(startup: MongoSearchStartup, report: String => Unit): Unit = {
+    val storage = startup.storage
+    val (at, changed) = storage.reading(unit => unit.now -> SpaceChanges.latest(unit))
+    report(ArchiveLifecycle.startFillLine(storage.startJobs(at)))
+    // The ordinary start reports the latest embedding-space change on every launch, after its fill line.
+    changed.foreach(record => report(record.line))
+  }
 
   /** The handle of a strict command: the checked one, installed already, or a refusal; nothing is written either way. */
   def strict(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: MongoImportedStoreStart.Probe,
