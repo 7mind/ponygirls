@@ -1,7 +1,10 @@
 package chronicle.storage.clickhouse
 
+import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.*
+import java.util.UUID
+import ponygirls.clickhouse.Row
 import java.lang.management.ManagementFactory
 import ponygirls.clickhouse.{Wire as NativeWire, WireAnswer, WireRequest}
 import scala.concurrent.duration.Duration
@@ -47,8 +50,10 @@ final class ClickHousePublicationBatchTest extends munit.FunSuite {
     def budget: ReadBudget = ReadBudget.admitted(this)
   }
 
-  private final case class Observed(label: String, sent: Vector[Sent], answer: Vector[String], charges: Vector[Long], millis: Double, before: Double, after: Double) {
+  private final case class Observed(label: String, sent: Vector[Sent], outcome: Either[String, Vector[String]], charges: Vector[Long], millis: Double, before: Double, after: Double) {
     def sends: Int = sent.size
+    /** The complete answer, or the code of the refusal, as one text. */
+    def shown: String = outcome.fold(code => s"refused $code", _.mkString(" // "))
     def families: String = sent.map(_.family).foldLeft(List.empty[(String, Int)]) {
       case ((name, n) :: rest, next) if name == next => (name, n + 1) :: rest
       case (all, next) => (next, 1) :: all
@@ -97,9 +102,9 @@ final class ClickHousePublicationBatchTest extends munit.FunSuite {
       val before = os.getSystemLoadAverage
       val since = wire.sent.size
       val started = System.nanoTime()
-      val answer = request(charges)
+      val outcome = try Right(request(charges)) catch { case refused: DomainError => Left(refused.code) }
       val elapsed = (System.nanoTime() - started) / 1000000.0
-      Observed(name, wire.sent.drop(since), answer, charges.made.toVector, elapsed, before, os.getSystemLoadAverage)
+      Observed(name, wire.sent.drop(since), outcome, charges.made.toVector, elapsed, before, os.getSystemLoadAverage)
     }
     def requests: Vector[(String, Charges => Vector[String])] = Vector(
       "MCP semantic search" -> (_ => searchMcp(ReadBudget.unrestricted)),
@@ -108,6 +113,21 @@ final class ClickHousePublicationBatchTest extends munit.FunSuite {
       "MCP progress" -> (_ => progress()),
       "MCP semantic search, admitted" -> (c => searchMcp(c.budget)),
       "Cards clause search, admitted" -> (c => searchCards(c.budget)))
+
+    private val db = owned.engine()
+    def stored(kind: String, key: String): Option[Row] = db.read(_.get(kind, key)).unsafeRunSync()
+    /** Rows put by a writer of their own, in the store's own stored form, and read back before any reader runs. */
+    def put(rows: Row*): Unit = {
+      db.write(view => rows.foreach(view.put)).unsafeRunSync()
+      rows.foreach(row => assertEquals(stored(row.kind, row.key).map(r => (r.body, r.columns.s1, r.columns.s2, r.columns.n1, r.columns.n2)),
+        Some((row.body, row.columns.s1, row.columns.s2, row.columns.n1, row.columns.n2)), s"planted ${row.kind}"))
+    }
+    def generation(i: Int): StoredGeneration = {
+      import ChronicleKinds.{Gen, Src}
+      val source = SrcRow.value(stored(Src.name, Src.key(sessions(i))).getOrElse(fail("no source")))
+      GenRow.value(stored(Gen.name, GenRow.key(sessions(i), source.published.getOrElse(fail("not published")).generation)).getOrElse(fail("no generation")))
+    }
+    def withoutReceipt(i: Int): Unit = f.replaceInstallWithoutReceipt(sessions(i))
 
     /** The plant read back by a storage of its own, outside the count: what the case's facts are about. */
     def readBack(): Unit = {
@@ -142,35 +162,60 @@ final class ClickHousePublicationBatchTest extends munit.FunSuite {
     run(plant, wire)
   }
 
-  test("the four requests on two ordinary publications: sends, answers and charges") {
-    withPlant { (plant, wire) =>
-      // The unmeasured round: what a first request pays once is not part of a request.
-      plant.requests.foreach { (name, request) =>
-        val observed = plant.observe(s"warm-up $name")(request)
-        println(describe(observed))
-      }
-      val observed = plant.requests.map((name, request) => plant.observe(name)(request))
-      observed.foreach { o =>
-        println(describe(o))
-        println(s"Q2 families ${o.label}: ${o.families}")
-        println(s"Q2 answer ${o.label}: ${o.answer.mkString(" // ")}")
-        println(s"Q2 charges ${o.label}: ${o.charges.mkString("[", ",", "]")}")
-      }
-      assert(wire.sent.nonEmpty)
-      val byName = observed.map(o => o.label -> o).toMap
-      Expected.foreach { (name, expected) =>
-        val o = byName(name)
-        assert(expected.answer.isEmpty || o.answer == expected.answer, s"$name: the complete answer")
-        assert(expected.charges.isEmpty || o.charges == expected.charges, s"$name: the typed charges")
-        assert(expected.sends.isEmpty || o.sends <= expected.sends.get, s"$name: sends ${o.sends} against ${expected.sends}")
+  private def ticket(n: Long): UUID = new UUID(0L, n)
+  private def marker(g: StoredGeneration, by: UUID): Row = PinRetirementRow.row(PinRetirementMarker(g.source, g.id, TicketWitness(g.id, by)))
+  /** The states of the plant that a request meets, each planted by the store's own writers or in its own stored form
+    * and read back: nothing, a marker that no root activates, one that its root activates, an inline retirement, a
+    * lineage row that names another generation, and an installation without its receipt, each on the first or on
+    * the second publication. */
+  private val Scenarios: Vector[(String, Plant => Unit)] = Vector(
+    "clean" -> ((_: Plant) => ()),
+    "an inactive marker on the second pin" -> ((p: Plant) => p.put(marker(p.generation(1), ticket(7)))),
+    "an activated marker on the first pin" -> ((p: Plant) => { val g = p.generation(0); p.put(GenRow.row(g.copy(publishedBy = Some(ticket(8)))), marker(g, ticket(8))) }),
+    "an activated marker on the second pin" -> ((p: Plant) => { val g = p.generation(1); p.put(GenRow.row(g.copy(publishedBy = Some(ticket(8)))), marker(g, ticket(8))) }),
+    "the second pin retired inline" -> ((p: Plant) => p.put(GenRow.row(p.generation(1).copy(retired = true)))),
+    "the lineage row of the first names another generation" -> ((p: Plant) => { val g = p.generation(0); p.put(LVerRow.row(StoredVersion(g.lineage, 0, ticket(9), g.publishingRun, g.publishingJob))) }),
+    "the lineage row of the second names another generation" -> ((p: Plant) => { val g = p.generation(1); p.put(LVerRow.row(StoredVersion(g.lineage, 0, ticket(9), g.publishingRun, g.publishingJob))) }),
+    "the second installation without its receipt" -> ((p: Plant) => p.withoutReceipt(1)))
+
+  Scenarios.foreach { (scenario, damage) =>
+    test(s"the four requests, $scenario: sends, answers, charges and refusals") {
+      withPlant { (plant, wire) =>
+        // The unmeasured round, on the plant as published: what a first request pays once is not part of a request.
+        plant.requests.foreach { (name, request) => println(describe(plant.observe(s"warm-up $name")(request))) }
+        damage(plant)
+        val observed = plant.requests.map((name, request) => plant.observe(name)(request))
+        observed.foreach { o =>
+          println(s"${describe(o)}; scenario: $scenario")
+          println(s"Q2 families $scenario / ${o.label}: ${o.families}")
+          println(s"Q2 answer $scenario / ${o.label}: ${o.shown}")
+          println(s"Q2 charges $scenario / ${o.label}: ${o.charges.mkString("[", ",", "]")}")
+        }
+        assert(wire.sent.nonEmpty)
+        observed.foreach { o =>
+          Expected.get(scenario -> o.label).foreach { before =>
+            before.shown.foreach(shown => assertEquals(o.shown, shown, s"$scenario / ${o.label}: the complete answer or the refusal"))
+            before.charges.foreach(charges => assertEquals(o.charges, charges, s"$scenario / ${o.label}: the charges"))
+            assert(o.sends <= before.sends, s"$scenario / ${o.label}: ${o.sends} sends against ${before.sends} before")
+            // Where the plant is whole, every request that proves publications sends fewer; the progress read proves none.
+            if (scenario == "clean" && o.label.contains("progress")) assertEquals(o.sends, before.sends, s"${o.label}: nothing to batch")
+            if (scenario == "clean" && !o.label.contains("progress")) assert(o.sends < before.sends, s"${o.label}: ${o.sends} sends against ${before.sends} before")
+          }
+        }
       }
     }
   }
 }
 
 private object ClickHousePublicationBatchTest {
-  /** What one request answered, charged and sent on the base of this unit (9655fa0c1), measured with the plant of
-    * the case; an empty value is not compared. */
-  final case class Before(answer: Vector[String], charges: Vector[Long], sends: Option[Int])
-  val Expected: Map[String, Before] = Map.empty
+  /** What one request of a scenario answered or was refused, was charged and sent on the base of this unit
+    * (9655fa0c1), measured with the plant of the cases; a value that is not given is not compared. */
+  final case class Before(shown: Option[String], charges: Option[Vector[Long]], sends: Int)
+  val Expected: Map[(String, String), Before] = Map(
+    ("clean", "MCP semantic search") -> Before(None, None, 82),
+    ("clean", "Table list, mode:semantic") -> Before(None, None, 96),
+    ("clean", "Cards clause search, relevance") -> Before(None, None, 104),
+    ("clean", "MCP progress") -> Before(None, None, 23),
+    ("clean", "MCP semantic search, admitted") -> Before(None, None, 82),
+    ("clean", "Cards clause search, admitted") -> Before(None, None, 104))
 }
