@@ -92,6 +92,8 @@ private[clickhouse] object FilesTransferRehearsal extends munit.Assertions {
     @volatile var beforeVerify: () => Unit = () => ()
     @volatile var afterVerify: () => Unit = () => ()
     @volatile var beforeComplete: () => Unit = () => ()
+    /** The importer of the invocation in progress: the one the command's own opener made (it holds the command's loan). */
+    @volatile var current: StoreImport = null
     /** The longest each kind of call of the importer took in the invocation, in milliseconds. */
     val longest = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
     def note(name: String, took: Long): Unit = { longest.merge(name, took, (a, b) => java.lang.Long.valueOf(a.longValue.max(b.longValue))); () }
@@ -99,6 +101,7 @@ private[clickhouse] object FilesTransferRehearsal extends munit.Assertions {
   }
   /** Delegates every call; a hook runs where the case asks, never in place of the product. */
   final class Tap(base: StoreImport, hooks: Hooks) extends StoreImport {
+    hooks.current = base
     def standing(freeze: Option[FreezeId]): IO[TargetStanding] = base.standing(freeze)
     def preflight(reservation: Reservation, manifest: SealedManifest, source: ExportView): IO[Admission] = base.preflight(reservation, manifest, source)
     def reserve(admission: Admission): IO[TargetStanding] = base.reserve(admission)
@@ -632,8 +635,6 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
         assertEquals((cut.code, cut.unknown, cut.refusal), (1, true, None), cut.text)
         val entry = lostEntry.getOrElse(fail("the revision unit never committed"))
         val reservation = entry.reservation
-        val stored = w.native(_.committed(reservation, entry.expected.sequence))
-        assertEquals(stored, Some(entry))
         val journal = w.live(ClickHouseTransferRows.Journal).map(_._3).toSet
         assert(journal.contains(ClickHouseTransferRows.slot(entry.expected.sequence)) && !journal.contains(ClickHouseTransferRows.slot(entry.next.sequence)))
         val named = w.live(ClickHouseTransferRows.Named).map(_._3).toSet
@@ -655,16 +656,21 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
 
       // 3. The first resumed unit is exactly the next one; the readback is interrupted after a real page, before `verifyAt`.
       var first = Option.empty[(ImportUnit, JournalEntry)]
+      // The lost unit's receipt, read through the command's own importer (a Files importer without a loan reads no journal entry).
+      var peeked = Option.empty[Option[JournalEntry]]
       var paged = 0
       w.hooks.clear()
-      w.hooks.afterCommit = (unit, entry) => if (first.isEmpty) first = Some(unit -> entry)
+      w.hooks.afterCommit = (unit, entry) => if (first.isEmpty) {
+        first = Some(unit -> entry)
+        peeked = Some(run(w.hooks.current.committed(lostEntry.get.reservation, lostEntry.get.expected.sequence)))
+      }
       w.hooks.afterPage = _ => { paged += 1; if (paged == 1) throw TransferFailure(Refusal.Interrupted) }
       val reading = w.invoke("resume")
       steps("the first resumed unit is the lost unit's next cursor; an interrupted readback leaves Ready, Frozen and no Verified") {
         assertEquals((reading.code, reading.unknown, reading.refusal), (1, true, None), reading.text)
         val (unit, entry) = first.getOrElse(fail("no unit was resumed"))
         assertEquals((unit.expected, entry.expected), (lostEntry.get.next, lostEntry.get.next))
-        assertEquals(w.native(_.committed(lostEntry.get.reservation, lostEntry.get.expected.sequence)), lostEntry)
+        assertEquals(peeked, Some(lostEntry))
         assertEquals(paged, 1)
         assert(inOrder(reading.phases, List("Inspect", "Seal", "Copy", "Link", "Fill", "Readback")) && !reading.phases.exists(Set("Freeze", "Preflight", "Reserve", "Verify", "Retire", "Complete")), reading.phases.toString)
         w.targetNow() match {
