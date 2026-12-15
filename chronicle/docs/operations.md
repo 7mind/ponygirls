@@ -4110,7 +4110,11 @@ run" or "a run" without one of the two names is of an earlier run.
     ranking of the same pieces such an answer held 7.70 in the `text` space and 7.67 in the `piece` space, at the mean
     of the 287 searches, and the two forms' answers had 9.18 of the ten in common. The same sessions named as a scope,
     which each form ranks exactly, took 0.57 and 0.63 s in the `text` space and 0.36 and 0.38 s in the `piece` space.
-  - *A filter that leaves too few pieces for a first pass.* A first pass (here and below of the session search of
+  - *A filter that leaves too few pieces for a first pass.*
+    The bounds below are of `search.index: legacy`. Under `shared` the Archive's list and Search by clauses go through
+    the shared index: every ranking is exact by default (`search.indexScan: exact`); with `approximate` a ranking is
+    exact up to 125,000 admitted pieces, and a short index scan is completed exactly up to 500,000.
+    A first pass (here and below of the session search of
     `search.index: legacy`, the default) that returns fewer than 1,000 pieces has its leg's visible set counted, up
     to 250,001 pieces. Where the pass has returned as many pieces as the set holds, the
     answer stands and nothing more is sent. Where it has returned fewer and the set holds at most 250,000 pieces, the
@@ -4226,7 +4230,8 @@ run" or "a run" without one of the two names is of an earlier run.
     answered by clauses) without a required field is as described here: it is walked first and counted after a
     short pass.
     Under a required field, in a mode that is not Lexical, the operands of the archive search are counted first,
-    as a filter of `search_sessions` is; this is of the PostgreSQL storage, the default (a server on the
+    as a filter of `search_sessions` is; this is of the legacy reader (`search.index: legacy`) of the PostgreSQL
+    storage, the default (a server on the
     in-memory store, `storage: memory`, ranks every qualifying piece and counts nothing; the Lexical mode ranks
     nothing by meaning and sends no count).
     A required field is a top-level conjunct of the expression that holds no text (`project:x text`,
@@ -4413,7 +4418,8 @@ run" or "a run" without one of the two names is of an earlier run.
     and wrote 393 MiB of temporary files a statement, the only statement of the rehearsal that did. The release before
     this one builds the count and the exact pass of a `piece` space over the same join (read in its code; it answered
     no search in the rehearsal). The hybrid mode has the same count and exact pass (read in the code; not asked). The
-    archive search (the dashboard's list, and its search with evidence where that is not answered by clauses) has a
+    archive search of `search.index: legacy` (the dashboard's list, and its search with evidence where that is not
+    answered by clauses) has a
     count of its own for an operand whose first pass comes back with fewer than a window's 1,000 pieces, unless a
     count to 250,001 went before that pass (below), and sends nothing more where the pass holds every piece counted.
     Where pieces are missing and the count is within the bound of 250,000 pieces, it has an exact pass of
@@ -4502,7 +4508,7 @@ run" or "a run" without one of the two names is of an earlier run.
     exact pass, is remedied: since the one retrieval of pieces for `search_sessions`, whose count and exact pass read
     the search rows of the sessions that pass the filter alone, and for which the walk through the index before the
     count is gone where the filter leaves at most 250,000 pieces (at most 20,000 where the admitted sessions' recorded
-    pieces sum to more than 250,000); and after it for an operand of the archive search,
+    pieces sum to more than 250,000); and after it for an operand of the archive search of `search.index: legacy`,
     whose count and exact pass ask for the search rows of the sessions that pass the expression's required fields,
     session by session ("Where that time goes" above), and for which, under a required field, the walk before the
     count is gone too where the fields leave at most 250,000 pieces (at most 20,000 where those sessions' recorded
