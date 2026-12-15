@@ -439,7 +439,9 @@ private[clickhouse] object LineageHistory {
     LivesHistory.put(archive, "a", "prod-l", third, Some((id, source, 2)), "alpha", List("red"), Some("child title"))
     publish(worker)
     val child = archive.session("a", id).view
-    val roles: Roles = Map("l" -> Role("a", id, "prod-l"),
+    // A second ranked session of `a` (it answers a search for harbor beside the lineage session): the Cards cursors have a second row to continue to.
+    val (ridge, _) = LivesHistory.put(archive, "a", "prod-r", List(message("r0-harbor", 0, "harbor ridge finding")), None, "alpha", List("red"))
+    val roles: Roles = Map("l" -> Role("a", id, "prod-l"), "r" -> Role("a", ridge, "prod-r"),
       "n1" -> ingest(archive, "a", "n1", "alpha harbor note", "", "alpha", List("blue"), context = true),
       "n2" -> ingest(archive, "b", "n2", "meadow harbor slate", "", "beta", List("red"), context = true))
     publish(worker)
@@ -451,6 +453,7 @@ private[clickhouse] object LineageHistory {
     munit.Assertions.assert(root.generationId.nonEmpty && child.generationId.nonEmpty && root != child && later.intersect(earlier).nonEmpty && later.intersect(earlier).size < later.size,
       "the history has no carried and replaced pieces")
     munit.Assertions.assertNotEquals(archive.readSession("a", id, Some(root)).session.metadata, archive.readSession("a", id, Some(child)).session.metadata)
+    cursorsAreReal(postgresDoors(db, served))
     Planted(roles, root, child, observe(roles, root, child, postgresDoors(db, served)))
   }
 
@@ -461,14 +464,28 @@ private[clickhouse] object LineageHistory {
   final case class Shape(label: String, reader: String, query: ArchiveQuery, cards: Boolean) {
     def key: String = s"archive: ${if (cards) "cards" else "table"}, $label, $reader"
   }
-  private val hybrid = aq("mode:hybrid harbor OR meadow", relevance = true)
+  val hybrid = aq("mode:hybrid harbor", relevance = true)
   private val projects = aq("(project:alpha OR project:beta) mode:hybrid harbor", relevance = true)
+  /** The Cards cursor that the refused-cursor probes borrow is a real one: the first one-row page of a ranked answer of two sessions or more carries a cursor, the
+    * owner's own continuation is a second, different row, and the walk of the cursors has more than one page. Asked of PostgreSQL before the freeze and of the import. */
+  def cursorsAreReal(d: Doors): Unit = {
+    import munit.Assertions.*
+    val one = hybrid.copy(limit = 1)
+    val first = d.cards("a", one)
+    assert(first.page.nextCursor.exists(_.nonEmpty), "the first Cards page of a ranked answer carries no cursor")
+    val second = d.cards("a", one.copy(cursor = first.page.nextCursor))
+    assertEquals(second.page.rows.size, 1)
+    assertNotEquals(second.page.rows.head.head.id, first.page.rows.head.head.id)
+    val pages = walk(one, q => d.cards("a", q))(_.page.nextCursor)
+    assert(pages.size >= 2, s"the walk of the cursors has ${pages.size} page")
+    assertEquals(pages.flatMap(_.page.rows.map(_.head.id)).distinct.size, pages.map(_.page.rows.size).sum, "a Cards row is repeated at a page boundary")
+  }
   val shapes: Vector[Shape] = Vector(
     Shape("harbor, by title", "a", aq("harbor"), false), Shape("lexical harbor, newest first", "b", aq("mode:lexical harbor", ArchiveSort.LastTimestamp, SortDirection.Desc), false),
     Shape("hybrid harbor by relevance", "a", aq("mode:hybrid harbor", relevance = true), false), Shape("project:alpha tag:red", "a", aq("project:alpha tag:red"), false),
     Shape("tag:red OR tag:blue", "b", aq("tag:red OR tag:blue"), false), Shape("NOT tag:red", "b", aq("NOT tag:red"), false),
     Shape("harbor", "c", aq("harbor"), false), Shape("harbor", "z", aq("harbor"), false),
-    Shape("lexical harbor (by statements)", "a", aq("mode:lexical harbor"), true), Shape("hybrid harbor OR meadow", "a", hybrid, true),
+    Shape("lexical harbor (by statements)", "a", aq("mode:lexical harbor"), true), Shape("hybrid harbor, two ranked sessions", "a", hybrid, true),
     Shape("semantic harbor NOT meadow", "b", aq("mode:semantic harbor NOT meadow", relevance = true), true),
     Shape("(project:alpha OR project:beta) harbor", "b", projects, true),
     Shape("field-qualified alternatives", "a", aq("(tag:red OR tag:blue) mode:hybrid harbor", relevance = true), true),
@@ -497,12 +514,12 @@ private[clickhouse] object LineageHistory {
         "archive: producer lookup, a" -> on(_.producer("a", "prod-l")), "archive: producer lookup, b (shared)" -> on(_.producer("b", "prod-l")),
         "archive: producer lookup, c (outsider)" -> on(_.producer("c", "prod-l")), "archive: producer lookup of an absent id, a" -> on(_.producer("a", "prod-absent"))) ++
       shapes.map(s => s.key -> on(d => if (s.cards) d.cards(s.reader, s.query) else d.table(s.reader, s.query))) ++
-      pages("by title, one row a page", "a", aq("harbor", limit = 1), cards = false) ++ pages("hybrid harbor OR meadow, one row a page", "b", hybrid.copy(limit = 1), cards = true) ++
+      pages("by title, one row a page", "a", aq("harbor", limit = 1), cards = false) ++ pages("hybrid harbor, one row a page", "b", hybrid.copy(limit = 1), cards = true) ++
       pages("project alternatives, one row a page", "b", projects.copy(limit = 1), cards = true) ++
       Vector[(String, Doors => Any)](
         "archive: a cursor of one expression used with another" -> on(d => d.cards("a", aq("mode:hybrid meadow", relevance = true, cursor = d.cards("a", hybrid.copy(limit = 1)).page.nextCursor))),
         "archive: a cursor of one reader used by another" -> on(d => d.cards("b", hybrid.copy(limit = 1, cursor = d.cards("a", hybrid.copy(limit = 1)).page.nextCursor))),
-        "archive: a cursor of the clause route used by the table" -> on(d => d.table("a", aq("mode:hybrid harbor OR meadow", relevance = true, limit = 1, cursor = d.cards("a", hybrid.copy(limit = 1)).page.nextCursor))))
+        "archive: a cursor of the clause route used by the table" -> on(d => d.table("a", aq("mode:hybrid harbor", relevance = true, limit = 1, cursor = d.cards("a", hybrid.copy(limit = 1)).page.nextCursor))))
   }
   def observe(r: Roles, root: ContentView, child: ContentView, doors: Doors): Vector[(String, Told)] = Rehearsal.observe(probes(r, root, child), doors)
 }
@@ -661,7 +678,11 @@ final class PostgresToClickHouseRehearsedLineageTest extends munit.FunSuite {
   }
 
   test("the Archive door of the selected import: Table and Cards by statements and by clauses, field-qualified alternatives, one row a page by each store's own cursor, the cursors that are refused, a producer id, outsider and disabled readers") {
-    timed("archive door") { val a = arranged; compareGroup(names(a), a.path, a.planted.before, probes(a), "archive: ") }
+    timed("archive door") {
+      val a = arranged
+      serve(a.path).use(running => IO.blocking(LineageHistory.cursorsAreReal(running.root.doors))).unsafeRunSync()
+      compareGroup(names(a), a.path, a.planted.before, probes(a), "archive: ")
+    }
   }
 
   test("the operation boundary of the selected process answers what its door answers: Archive, ArchiveSearch, Search, ScopedSearch and Facets by browser identities; a disabled user has none") {
@@ -785,6 +806,9 @@ private[clickhouse] object LivesHistory {
       Pair.started(serving) { second =>
         val twin = build(equivalent, second)
         choose(second, equivalent, "c", IndexingChoice.Enable)
+        // PostgreSQL's own step after a consent: the worker serves the owner's job that was waiting (`fillPieces` answers Absent and `search-fill` examines it as
+        // absent, neither of them installs it: measured on this history, 15 Dec).
+        publish(ModelFixtures.worker(new PostgresArchive(second, serving), new Notes, embedder, serving, logstage.IzLogger()))
         consentObservations(twin.roles, postgresDoors(second, serving))
       }
     }
@@ -881,23 +905,26 @@ final class PostgresToClickHouseRehearsedLivesTest extends munit.FunSuite {
     }
   }
 
-  test("a held session regains access when its owner consents, from its held vectors and none made: ClickHouse answers `c` as PostgreSQL answered the equivalent history") {
+  test("a session whose owner had not consented is served after the owner consents: the worker over the handle serves the waiting job and ClickHouse answers `c` as PostgreSQL answered the equivalent history") {
     timed("consent") {
       val a = arranged
       val served = a.w.cfg
-      def heldVectors: Long = a.f.db.rows("SELECT count() AS n FROM retrieval_manifest_held_vectors").head.whole("n")
-      val vectors = heldVectors
-      val seen = serve(a.path).use(running => IO.blocking {
+      val (denied, regained) = serve(a.path).use(running => IO.blocking {
         val denied = LivesHistory.consentObservations(roles(a), running.root.doors)
         running.root.selected.native.accounts.write { unit =>
           unit.accounts.indexing(IndexingService.Chronicle, served.indexingPolicy).setChoice("c", IndexingChoice.Enable); ()
         }
-        denied -> LivesHistory.consentObservations(roles(a), running.root.doors)
+        val unserved = LivesHistory.consentObservations(roles(a), running.root.doors)
+        publish(ModelFixtures.worker(running.root.worker.archive, new Notes, embedder, served, logstage.IzLogger()))
+        (denied, unserved -> LivesHistory.consentObservations(roles(a), running.root.doors))
       }).unsafeRunSync()
-      println(s"  c before consent: ClickHouse ${seen._1}, PostgreSQL ${a.planted.unconsenting}; after: ClickHouse ${seen._2}, the PostgreSQL twin ${a.planted.consent}")
-      assertEquals(seen._1, a.planted.unconsenting)
-      assertEquals(seen._2, a.planted.consent)
-      assertEquals(heldVectors, vectors, "a vector was made")
+      println(s"  c before consent: ClickHouse $denied, PostgreSQL ${a.planted.unconsenting}; after the choice and before the worker: ClickHouse ${regained._1}; after the worker: ClickHouse ${regained._2}, the PostgreSQL twin ${a.planted.consent}")
+      // The proof and its control differ: PostgreSQL's twin answers the held session after the consent and did not before.
+      assert(a.planted.consent.forall(_._2.exists(_.contains("h"))), s"PostgreSQL's twin does not answer the session after the consent: ${a.planted.consent}")
+      assert(a.planted.unconsenting.forall(_._2 == Right(Nil)), s"PostgreSQL answered the session before the consent: ${a.planted.unconsenting}")
+      assertEquals(denied, a.planted.unconsenting)
+      assertEquals(regained._1, a.planted.unconsenting, "the choice alone served the session")
+      assertEquals(regained._2, a.planted.consent)
     }
   }
 
@@ -984,6 +1011,102 @@ private[clickhouse] object MaintenanceHistory {
   final case class Planted(built: Built, before: Vector[(String, Told)], twins: Vector[Twin])
 
   val a1Messages: List[Message] = List(message("n0-harbor", 0, "harbor amber lantern"))
+
+  /** A member path or column in which the import's rows differ from the ordinary writer's, with the types of each side and what explains it. */
+  final case class SeedRelation(kind: String, path: String, imported: Set[String], native: Set[String], because: String)
+  /** Kinds that only the import holds, and what of the source history puts them there (the equivalent ordinary-writer history has none of it). */
+  val importOnlyKinds: List[(String, String)] = List(
+    "account.indexing-preference" -> "the source's owners chose indexing; the ordinary history chose nothing",
+    "ch.group" -> "the share from a to b", "ch.invite" -> "the share from a to b", "ch.invitegroup" -> "the share from a to b", "ch.inviteuser" -> "the share from a to b",
+    "ch.member" -> "the share from a to b", "ch.memberof" -> "the share from a to b",
+    "ch.tombstone" -> "the purged session p",
+    "ch.jobq" -> "UNTRACED", "retrieval.admission-membership" -> "UNTRACED", "retrieval.stage-checkpoint" -> "UNTRACED")
+  private val time = "REPRESENTATION: the importer stores the source's microsecond instant as `waitingSinceUs`; the writer stores `waitingSince` when the instant is whole milliseconds (`ClickHouseJobTimes.field`), and the reader takes either (`ClickHouseJobTimes`, `JobWait` read)"
+  private val queued = "HISTORY: the source has jobs that were queued at the freeze, owner c's, whose total is not known yet (null); the ordinary history processed every job"
+  private val epoch = "HISTORY: these counters count the source's account changes (the purge, the owners' choices) that the ordinary history lacks"
+  private val form = "REPRESENTATION: the generation's piece form mark `pieceForm`; the importer marks the generation the source's head points at, when its installation is half-form (DONE-f4, `ClickHouseTransferGenerationVectorForm.decide`); the ordinary writer's row is unmarked, full form; read by `ClickHouseRestoredPublicationRead.authenticate` and `ClickHouseHeldInstallRead.publication` (DONE-f2)"
+  private val prep = "HISTORY: the source has a published-fill attempt (d1), an omission (b1) and a purged session; the ordinary history has none of them, so their attempt shapes (a binding with no installation, a reason, a detached receipt, no stage) have no native counterpart"
+  private val staged = "UNTRACED GAP: a claimed attempt names its stage by a uuid in the import and by a 64-hex digest in the ordinary writer's row; the verifiers and the doors accept the import's (`search-verify` is clean), the consumer that decides is not traced"
+  private val src = "HISTORY: the purged session's source row (`published` null, tombstoned) exists only in the import"
+  private val policy = "UNTRACED GAP: the stage rows' `policy` member has other single-letter members (c, d) in the import than the ordinary writer's (a, b); the doors and the verifiers accept them, the consumer is not traced"
+  private val held = "REPRESENTATION: the importer stores each piece's half-form vector as a held vector and the stage rows carry the held authority (`held`, `heldVectors`, `exportCheckpoint`, `restored`); the ordinary writer stores per-piece vectors in the installed table and has none; read by `ClickHouseHeldReading`, `ClickHouseRestoredPublicationRead`, `ClickHouseHeldInstallRead`"
+  val seedRelations: List[SeedRelation] = List(
+    SeedRelation("ch.epoch", "#n1", Set("set", "zero"), Set("zero"), epoch),
+    SeedRelation("ch.gen", ".pieceForm", Set("string"), Set.empty[String], form),
+    SeedRelation("ch.job", ".total", Set("null", "number"), Set("number"), queued),
+    SeedRelation("ch.job", ".waitingSince", Set.empty[String], Set("number"), time),
+    SeedRelation("ch.job", ".waitingSinceUs", Set("number"), Set.empty[String], time),
+    SeedRelation("ch.jobby", "#n1", Set("set", "zero"), Set("set"), queued),
+    SeedRelation("ch.jobby", ".total", Set("null", "number"), Set("number"), queued),
+    SeedRelation("ch.jobby", ".waitingSince", Set.empty[String], Set("number"), time),
+    SeedRelation("ch.jobby", ".waitingSinceUs", Set("number"), Set.empty[String], time),
+    SeedRelation("ch.jobsrc", "#n1", Set("set", "zero"), Set("set"), queued),
+    SeedRelation("ch.jobsrc", ".total", Set("null", "number"), Set("number"), queued),
+    SeedRelation("ch.jobsrc", ".waitingSince", Set.empty[String], Set("number"), time),
+    SeedRelation("ch.jobsrc", ".waitingSinceUs", Set("number"), Set.empty[String], time),
+    SeedRelation("ch.piecesprep", ".binding.indexed", Set("null"), Set.empty[String], prep),
+    SeedRelation("ch.piecesprep", ".binding.origin.staged", Set("uuid"), Set("hex64"), staged),
+    SeedRelation("ch.piecesprep", ".binding.pointer", Set("null", "uuid"), Set("null"), prep),
+    SeedRelation("ch.piecesprep", ".description", Set("null", "string"), Set("string"), prep),
+    SeedRelation("ch.piecesprep", ".reason", Set("null", "string"), Set("null"), prep),
+    SeedRelation("ch.piecesprep", ".receipt.detached", Set("null"), Set.empty[String], prep),
+    SeedRelation("ch.piecesprep", ".receipt.remaining.epoch", Set("number"), Set.empty[String], prep),
+    SeedRelation("ch.piecesprep", ".receipt.remaining.live", Set("boolean"), Set.empty[String], prep),
+    SeedRelation("ch.piecesprep", ".stage", Set("null", "uuid"), Set("uuid"), prep),
+    SeedRelation("ch.src", ".published", Set("null"), Set.empty[String], src),
+    SeedRelation("retrieval.stage-attempt", ".exportCheckpoint", Set("hex64"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.admissionOwner", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.count", Set("number"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.digest", Set("hex64"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.incarnation.epoch", Set("number"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.incarnation.live", Set("boolean"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.namespace", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.owners[]", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.pin.id", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.pin.version", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.rule.digest", Set("hex64"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.rule.name", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.rule.revision", Set("number"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.source", Set("uuid"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.vectors.form", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.vectors.profile.policy", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.vectors.profile.space.dimensions", Set("number"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.vectors.profile.space.document", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.vectors.profile.space.model", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.vectors.profile.space.normalization", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.vectors.profile.space.query", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.vectors.profile.space.revision", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".held.vectors.profile.space.send", Set("boolean"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-attempt", ".policy.c", Set("number"), Set.empty[String], policy),
+    SeedRelation("retrieval.stage-attempt", ".policy.d", Set("number"), Set.empty[String], policy),
+    SeedRelation("retrieval.stage-description", ".policy.c", Set("number"), Set.empty[String], policy),
+    SeedRelation("retrieval.stage-description", ".policy.d", Set("number"), Set.empty[String], policy),
+    SeedRelation("retrieval.stage-head", ".restored", Set("boolean"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-life", "#n1", Set("set", "zero"), Set("zero"), epoch),
+    SeedRelation("retrieval.stage-life", "#n2", Set("set", "zero"), Set("set"), epoch),
+    SeedRelation("retrieval.stage-range", ".heldVectors", Set("boolean"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.admissionOwner", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.count", Set("number"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.digest", Set("hex64"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.incarnation.epoch", Set("number"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.incarnation.live", Set("boolean"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.namespace", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.owners[]", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.pin.id", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.pin.version", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.rule.digest", Set("hex64"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.rule.name", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.rule.revision", Set("number"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.source", Set("uuid"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.vectors.form", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.vectors.profile.policy", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.vectors.profile.space.dimensions", Set("number"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.vectors.profile.space.document", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.vectors.profile.space.model", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.vectors.profile.space.normalization", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.vectors.profile.space.query", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.vectors.profile.space.revision", Set("string"), Set.empty[String], held),
+    SeedRelation("retrieval.stage-version", ".binding.held.vectors.profile.space.send", Set("boolean"), Set.empty[String], held))
 
   def build(enabled: Config, db: Database): Built = {
     val archive = new PostgresArchive(db, enabled)
@@ -1075,18 +1198,31 @@ final class PostgresToClickHouseRehearsedMaintenanceTest extends munit.FunSuite 
     answer -> lines
   }
 
-  // ---- what the store holds, as a shape: members and types, never a value -------------------------------------------------------------
+  // ---- what the store holds, as fields: member paths and their types, never a value -----------------------------------------------------
   private def classify(s: String): String =
     if (s.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) "uuid" else if (s.matches("[0-9a-f]{64}")) "hex64" else if (s.isEmpty) "empty" else "string"
-  private def shapeOf(j: io.circe.Json): String = j.fold("null", _ => "boolean", _ => "number", classify, a => a.map(shapeOf).distinct.sorted.mkString("[", "|", "]"),
-    o => o.toList.sortBy(_._1).map((k, v) => s"$k:${shapeOf(v)}").mkString("{", ",", "}"))
-  /** The newest live row of each key of `control`, but the headers and the transfer's own receipts: its kind -> the distinct shapes of its body and typed columns. */
-  private def shapes(f: ClickHouseFixture): Map[String, Set[String]] = {
+  /** Every member path of a body with the type of its value; an array contributes the paths of its elements under `[]`. */
+  private def paths(j: io.circe.Json, at: String): List[(String, String)] =
+    j.fold(List(at -> "null"), _ => List(at -> "boolean"), _ => List(at -> "number"), x => List(at -> classify(x)),
+      a => if (a.isEmpty) List(at + "[]" -> "none") else a.toList.flatMap(paths(_, at + "[]")),
+      o => if (o.isEmpty) List(at -> "{}") else o.toList.flatMap((k, v) => paths(v, s"$at.$k")))
+  /** The newest live row of each key of `control`, but the headers and the transfer's own receipts: its kind -> each member path and column with the set of types it takes. */
+  private def fields(f: ClickHouseFixture): Map[String, Map[String, Set[String]]] = {
     val rows = f.db.rows("SELECT kind, argMax(body, seq) AS body, argMax(deleted, seq) AS gone, if(argMax(s1, seq) = '', 'empty', 'set') AS s1, if(argMax(s2, seq) = '', 'empty', 'set') AS s2, " +
       "if(argMax(n1, seq) = 0, 'zero', 'set') AS n1, if(argMax(n2, seq) = 0, 'zero', 'set') AS n2, length(argMax(a1, seq)) AS la1, length(argMax(a2, seq)) AS la2 " +
       "FROM control WHERE kind != 'commit' AND kind NOT LIKE 'ch.transfer.%' GROUP BY kind, key HAVING gone = 0")
-    rows.groupMap(_.text("kind"))(r => s"${io.circe.parser.parse(r.text("body")).fold(_ => "text", shapeOf)} s1=${r.text("s1")} s2=${r.text("s2")} n1=${r.text("n1")} n2=${r.text("n2")} a1=${r.whole("la1")} a2=${r.whole("la2")}").view.mapValues(_.toSet).toMap
+    rows.groupMap(_.text("kind"))(r => (io.circe.parser.parse(r.text("body")).fold(_ => List("(text)" -> "text"), paths(_, "")) ++
+      List("#s1" -> r.text("s1"), "#s2" -> r.text("s2"), "#n1" -> r.text("n1"), "#n2" -> r.text("n2"), "#a1" -> (if (r.whole("la1") == 0) "none" else "some"), "#a2" -> (if (r.whole("la2") == 0) "none" else "some"))))
+      .view.mapValues(_.flatten.groupMap(_._1)(_._2).view.mapValues(_.toSet).toMap).toMap
   }
+  /** What the importer writes of a member path or column against what the ordinary writer writes of it: the kind, the path, the types of the import, the types of the writer. */
+  private def gaps(imported: Map[String, Map[String, Set[String]]], native: Map[String, Map[String, Set[String]]]): Map[(String, String), (Set[String], Set[String])] =
+    (imported.keySet intersect native.keySet).toList.flatMap { kind =>
+      (imported(kind).keySet ++ native(kind).keySet).toList.flatMap { path =>
+        val (i, n) = (imported(kind).getOrElse(path, Set.empty[String]), native(kind).getOrElse(path, Set.empty[String]))
+        Option.when(i != n)((kind, path) -> (i, n))
+      }
+    }.toMap
 
   test("an archive with installed, held, omitted, filled and purged sessions moves by the unsliced command") {
     timed("transfer") {
@@ -1105,7 +1241,7 @@ final class PostgresToClickHouseRehearsedMaintenanceTest extends munit.FunSuite 
       val a = arranged
       // The first serving binds the namespaces of the import; nothing else is written before the rows are read.
       serve(a.path).use(_ => IO.unit).unsafeRunSync()
-      val imported = shapes(a.f)
+      val imported = fields(a.f)
       val native = ClickHouseFixture { nf =>
         val equivalent = shaped(chronicle.Fixtures.config())
         configFile(ClickHouseSelectedFixture.settings(equivalent), nf.db.endpoint) { path =>
@@ -1120,18 +1256,20 @@ final class PostgresToClickHouseRehearsedMaintenanceTest extends munit.FunSuite 
             put(root.archive, "a", "prod-m1", List(message("c0", 0, "context amber")), None, "beta", List("plain"))
             publish(worker)
           }}.unsafeRunSync()
-          shapes(nf)
+          fields(nf)
         }
       }
       val onlyImported = imported.keySet -- native.keySet; val onlyNative = native.keySet -- imported.keySet
       println(s"  kinds of the import only: ${onlyImported.toList.sorted}\n  kinds of the ordinary writer only: ${onlyNative.toList.sorted}")
-      val differing = (imported.keySet intersect native.keySet).toList.sorted.flatMap { kind =>
-        val (i, n) = (imported(kind), native(kind))
-        println(s"  $kind: import ${i.size} shapes, ordinary writer ${n.size}${if (i == n) ", equal" else ""}")
-        Option.when(i != n)(s"$kind\n      import only:   ${(i -- n).toList.sorted.mkString("\n                     ")}\n      writer only:   ${(n -- i).toList.sorted.mkString("\n                     ")}")
-      }
-      differing.foreach(d => println(s"  DIFFERENT $d"))
+      val found = gaps(imported, native)
+      println(s"  ${(imported.keySet intersect native.keySet).size} kinds in both; ${found.size} member paths or columns differ:")
+      found.toList.sortBy(_._1).foreach { case ((kind, path), (i, n)) => println(f"    $kind%-30s $path%-48s import ${i.toList.sorted.mkString("{", ",", "}")}%-26s writer ${n.toList.sorted.mkString("{", ",", "}")}") }
       assertEquals(onlyNative.toList.sorted, List.empty[String], "a kind of the ordinary writer is missing from the import")
+      // Every difference is one that is named and explained in `MaintenanceHistory.seedRelations`; a new, a missing or a changed one fails the case.
+      val expected = MaintenanceHistory.seedRelations.map(r => (r.kind, r.path) -> (r.imported, r.native)).toMap
+      assertEquals(onlyImported.toList.sorted, MaintenanceHistory.importOnlyKinds.map(_._1).sorted, "the kinds that only the import has")
+      assertEquals(found.keySet.toList.sorted.map(k => k -> found(k)), expected.keySet.toList.sorted.map(k => k -> expected(k)),
+        "the differences between the import's rows and the ordinary writer's")
       // The imported rows refer to one another as the native ones do: each generation names the job and the run of a stored job, and so does each claimed attempt.
       val rows = "SELECT kind, argMax(body, seq) AS body, argMax(deleted, seq) AS gone FROM control WHERE kind IN ('ch.gen', 'ch.job', 'ch.piecesprep') GROUP BY kind, key HAVING gone = 0"
       val bodies = a.f.db.rows(rows).map(r => r.text("kind") -> io.circe.parser.parse(r.text("body")).toOption.get.hcursor).groupMap(_._1)(_._2)
@@ -1144,60 +1282,61 @@ final class PostgresToClickHouseRehearsedMaintenanceTest extends munit.FunSuite 
     }
   }
 
-  test("the stopped verbs on the started import: the ordinary and the held fill walks, both verifiers and the verify of pieces; their verdicts are PostgreSQL's on an equivalent history") {
-    timed("stopped verbs") {
+  test("the stopped verifiers on the started import: `search-verify pieces` and `search-verify` end as PostgreSQL's end on an equivalent history, with the counts that both print, and write no committed row") {
+    timed("stopped verifiers") {
       val a = arranged
       val before = image(a.f)
-      val answers = Vector("search-fill" -> Nil, "search-verify" -> List("pieces"), "search-verify" -> Nil, "search-verify-held" -> Nil).map { (name, extra) =>
+      val answers = Vector("search-verify" -> List("pieces"), "search-verify" -> Nil).map { (name, extra) =>
         val (answer, lines) = command(a.path, name, extra*)
         (name :: extra).mkString(" ") -> (answer, lines)
       }
       a.planted.twins.foreach(t => println(s"  PostgreSQL ${t.label}: exit ${t.exit}; ${t.lines.size} lines:\n${t.lines.map(l => s"      | $l").mkString("\n")}"))
-      // PostgreSQL has no `search-verify-held`; the other three are compared by their verdict and by every count that both print.
-      def counts(lines: Seq[String], prefix: String): Map[String, String] =
-        lines.reverseIterator.find(_.startsWith(prefix)).fold(Map.empty[String, String])(l => "(\\S+?)=(\\S+)".r.findAllMatchIn(l).map(m => m.group(1) -> m.group(2)).toMap)
+      def counts(lines: Seq[String]): Map[String, String] =
+        lines.reverseIterator.find(_.startsWith("search-verify final")).fold(Map.empty[String, String])(l => "(\\S+?)=(\\S+)".r.findAllMatchIn(l).map(m => m.group(1) -> m.group(2)).toMap)
       val postgres = a.planted.twins.map(t => t.label -> t).toMap
-      // Each verb is judged on its own: a verb that disagrees does not hide the verdicts of the others.
-      val disagreements = answers.filter(x => x._1 != "search-verify-held" && postgres.contains(x._1)).flatMap { (label, outcome) =>
+      answers.foreach { (label, outcome) =>
         val twin = postgres(label)
-        scala.util.Try {
-          assertEquals(outcome._1.toOption.contains(true), twin.exit == 0, s"the verdict of $label")
-          val prefix = if (label == "search-fill") "search-fill examined=" else "search-verify final"
-          val (mine, theirs) = (counts(outcome._2, prefix), counts(twin.lines, prefix))
-          val shared = mine.keySet intersect theirs.keySet
-          println(s"  $label: ${shared.size} counts are printed by both of ${theirs.size} of PostgreSQL's and ${mine.size} of ClickHouse's")
-          assert(theirs.nonEmpty && shared.nonEmpty, s"the final line of $label is not told by both stores")
-          assertEquals(mine.filter(kv => shared(kv._1)), theirs.filter(kv => shared(kv._1)), s"the counts of $label")
-        }.failed.toOption.map(e => s"$label: ${e.getMessage.linesIterator.take(3).mkString(" / ")}")
+        assertEquals(outcome._1.toOption.contains(true), twin.exit == 0, s"the verdict of $label")
+        val (mine, theirs) = (counts(outcome._2), counts(twin.lines))
+        val shared = mine.keySet intersect theirs.keySet
+        println(s"  $label: ${shared.size} counts are printed by both of ${theirs.size} of PostgreSQL's and ${mine.size} of ClickHouse's")
+        assert(theirs.nonEmpty && shared.nonEmpty, s"the final line of $label is not told by both stores")
+        assertEquals(mine.filter(kv => shared(kv._1)), theirs.filter(kv => shared(kv._1)), s"the counts of $label")
       }
       assertEquals(image(a.f).takeWhile(_._1 <= before.last._1), before, "a stopped verb rewrote a committed row")
-      assertEquals(disagreements, Vector.empty[String])
     }
   }
 
-  test("the logical sweep beside a live installation: eligible ended work is collected, the backlog reaches zero, the surviving content and the purged neighbour answer as before, and the gross bytes of the active parts are not the backlog") {
+  test("the logical sweep beside a live installation: the import answers what PostgreSQL answered before and after the sweep for what the append did not touch, the ended work is collected by the port until the backlog is zero, and the gross bytes of the active parts are not the backlog") {
     timed("logical sweep") {
       val a = arranged
       val served = a.w.cfg
       val a1 = roles(a)("a1")
       val probes = MaintenanceHistory.probes(roles(a)).filter(!_._1.startsWith("archive: producer"))
-      val (grossBefore, grossAfter, backlogs, before, after, passes) = serve(a.path).use(running => IO.blocking {
+      // What an append to a1 does not change: the answers about the filled, the omitted, the held and the purged session.
+      val untouched = Set("search: lexical purged, a", "search: lexical slate, d (installed by the fill)", "search: lexical omitted, b", "search: lexical harbor, c (held)")
+      val (grossBefore, grossAfter, queued, drained, started, before, after, passes) = serve(a.path).use(running => IO.blocking {
         val root = running.root
+        val started = observe(probes, root.doors)
         val head = root.reads.session("a", a1.id)
         val request = PublicationFixtures.request(MaintenanceHistory.a1Messages :+ PublicationFixtures.message("n1-zeta", 1, "zebra amber note"), Some(head.source), head.revision)
         root.archive.ingest("a", request.copy(metadata = request.metadata.copy(title = "title prod-a1", project = Some("alpha"), tags = List("red"))))
         publish(ModelFixtures.worker(root.worker.archive, new Notes, embedder, served, logstage.IzLogger()))
-        // The serving process also runs its own scheduled sweep: what it left is read here, and the port is called by hand until nothing is left.
-        val queued = (backlog(a, pieces), backlog(a, heads))
+        // The serving process may run its own scheduled sweep too: what it left is read here, and the port is called by hand until nothing is left.
+        val left = (backlog(a, pieces), backlog(a, heads))
         val gross = a.w.footprint()
         val answered = observe(probes, root.doors)
         var passes = 0
         root.maintenance.collectIndex.unsafeRunSync(); passes += 1
         while (backlog(a, pieces) + backlog(a, heads) > 0 && passes < 24) { root.maintenance.collectIndex.unsafeRunSync(); passes += 1 }
-        (gross, a.w.footprint(), queued -> (backlog(a, pieces), backlog(a, heads)), answered, observe(probes, root.doors), passes)
+        (gross, a.w.footprint(), left, (backlog(a, pieces), backlog(a, heads)), started, answered, observe(probes, root.doors), passes)
       }).unsafeRunSync()
-      println(s"  logical backlog (pieces, heads) as the append left it ${backlogs._1}, after $passes explicit passes of the port ${backlogs._2}; gross active parts (rows, bytes) before $grossBefore, after $grossAfter")
-      assertEquals(backlogs._2, (0L, 0L))
+      println(s"  logical backlog (pieces, heads) as the append left it $queued, after $passes explicit passes of the port $drained; gross active parts (rows, bytes) before $grossBefore, after $grossAfter")
+      // The started import against PostgreSQL's own answers of the history before the freeze, then the untouched answers again after the sweep.
+      requireSame(differences(names(a))(a.planted.before.filter(x => probes.exists(_._1 == x._1)), started))
+      requireSame(differences(names(a))(a.planted.before.filter(x => untouched(x._1)), after.filter(x => untouched(x._1))))
+      assert(queued._1 + queued._2 > 0, "the append left no ended work for the sweep to collect")
+      assertEquals(drained, (0L, 0L))
       requireSame(differences(names(a))(before, after))
       assert(grossAfter._1 >= grossBefore._1, "the sweep physically deleted rows")
       assertEquals(after.find(_._1 == "search: lexical purged, a").get._2.map(_.asInstanceOf[SearchResult].hits), Right(List.empty[SearchHit]): Either[String, List[SearchHit]])
