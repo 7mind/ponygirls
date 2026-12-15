@@ -235,21 +235,29 @@ private[clickhouse] object RetirementComparison {
     println(f"  CHALLENGE ${p.label}: completed in ${(System.nanoTime() - started) / 1e9}%.1f s, load $before -> $load")
   }
 
-  /** Every plant in turn; a plant that the comparison does not catch exactly is reported with its case, and the loop ends at the first one after which the source
-    * is no longer Frozen under this request (the world is spent). */
-  def challenges(w: World, r: Ready, base: Standing, plants: Vector[Plant]): Vector[String] = {
+  /** Every plant in turn, each built (its subject read, its change made ready) when its turn comes, so that a plant that cannot be set up is reported as that and
+    * the others are still made. A plant that the comparison does not catch exactly is reported with its case; the loop ends at the first one after which the source is
+    * no longer Frozen under this request (the world is spent). */
+  def challenges(w: World, r: Ready, base: Standing, plants: Vector[(String, () => Plant)]): Vector[String] = {
     val failures = ListBuffer.empty[String]
     var intact = true
-    plants.foreach { p =>
+    plants.foreach { (label, build) =>
       if (intact) {
-        try challenge(w, r, base, p)
-        catch { case NonFatal(e) => failures += s"${p.label}: ${e.getClass.getSimpleName}: ${clip(e.getMessage)}" }
+        try challenge(w, r, base, build())
+        catch { case NonFatal(e) => failures += s"$label: ${e.getClass.getSimpleName}: ${clip(e.getMessage)}" }
         intact = scala.util.Try(w.sourceNow() == SourceStanding.Frozen(r.frozen)).getOrElse(false)
-        if (!intact) failures += s"${p.label}: the source no longer stands Frozen under this request; the remaining plants were not reached"
+        if (!intact) failures += s"$label: the source no longer stands Frozen under this request; the remaining plants were not reached"
       }
     }
     failures.toVector
   }
+
+  /** The product's own codec must write again the row that the importer stored, or the plant is not in the store's own form. */
+  def reproduced(what: String, stored: String, again: String): Unit =
+    if (stored != again) {
+      val at = stored.indices.find(i => i >= again.length || stored(i) != again(i)).getOrElse(stored.length)
+      missing(s"$what: the codec does not reproduce the stored row; they differ at $at (${stored.length}, ${again.length} characters): stored «${stored.slice((at - 20).max(0), at + 40)}», reproduced «${again.slice((at - 20).max(0), at + 40)}»")
+    }
 
   /** The control: with every value restored the same command gets past its readback (it reaches Verify). */
   def restoredControl(w: World, r: Ready, base: Standing): Unit = {
@@ -332,49 +340,51 @@ final class PostgresToClickHouseStoreRetirementComparisonTest extends munit.FunS
       val ready = toReady(w)
       val sealedRecords = sealedSource(w, ready.frozen, Vector(Logical.Profile, Logical.OwnerTarget, Logical.TerminalUpload, Logical.Collector))
       val base = atReady(w, ready)
+      println(s"  records of the sealed source: profiles ${sealedRecords(Logical.Profile).size}, targets ${sealedRecords(Logical.OwnerTarget).size}, headers ${sealedRecords(Logical.TerminalUpload).size}, reports ${sealedRecords(Logical.Collector).size}")
 
-      val profile = sealedRecords(Logical.Profile).collect { case p: Record.Profile => p }.headOption.getOrElse(missing("the source holds no profile"))
-      val profileRow = getRow(f, ProfileRow.kind.name, ProfileRow.kind.key(profile.id)).getOrElse(missing("the target holds no row of the profile"))
-      val space = getRow(f, SpaceRow.kind.name, SpaceRow.kind.key(profile.space)).getOrElse(missing("the target holds no row of the profile's space"))
-      val stored = ProfileRow.value(profileRow)
-      if (ProfileRow.row(stored).body != profileRow.body) missing("the profile's codec does not reproduce its stored row")
-      val changedDescriptor = stored.descriptor.asArray.filter(_.nonEmpty).fold(Json.fromString("changed"))(a => Json.fromValues(a.updated(0, Json.fromString("changed"))))
-      val profileRange = Set(rangeOf(key(profile)))
-      val profileKey = "control row of kind ch.profile, key Text(profile name)"
-      val registry = "the source's Profile record by the profile's name"
-
-      val target = sealedRecords(Logical.OwnerTarget).collect { case t: Record.OwnerTarget if t.owner == "b" => t }.headOption.getOrElse(missing("the source holds no target of b"))
-      val targetRow = getRow(f, TargetRow.kind.name, TargetRow.kind.key("b")).getOrElse(missing("the target holds no row of the target of b"))
-      val neighbourTarget = getRow(f, TargetRow.kind.name, TargetRow.kind.key("c")).getOrElse(missing("the target holds no row of the target of c"))
-      val heldTarget = TargetRow.value(targetRow)
-      val movedTarget = TargetRow.row("b" -> OwnerTarget(heldTarget._2.profile, heldTarget._2.epoch + 1L))
-      if (TargetRow.row(heldTarget).body != targetRow.body) missing("the target codec does not reproduce its stored row")
-
-      val header = sealedRecords(Logical.TerminalUpload).collect { case t: Record.TerminalUpload if t.upload == uploaded => t }.headOption.getOrElse(missing("the source holds no header of the upload"))
-      val headerRow = getRow(f, ChronicleKinds.Upload.name, ChronicleKinds.Upload.key(uploaded)).getOrElse(missing("the target holds no header of the upload"))
-      val heldUpload = ClickHouseUploadRows.attempt(headerRow, 0L)
-      if (heldUpload.history.nonEmpty || ClickHouseUploadRows.attemptRow(heldUpload).body != headerRow.body) missing("the upload's codec does not reproduce its stored header")
-      val movedUpload = ClickHouseUploadRows.attemptRow(heldUpload.copy(lease = heldUpload.lease + 1000L))
-      val partRow = getRow(f, ChronicleKinds.Part.name, ChronicleKinds.Part.key(uploaded, 0))
-        .orElse(getRow(f, ChronicleKinds.Src.name, ChronicleKinds.Src.key(header.session))).getOrElse(missing("the target holds no neighbour of the upload's header"))
-
-      val report = sealedRecords(Logical.Collector).collect { case c: Record.Collector if c.owner == "a" => c }.headOption.getOrElse(missing("the source holds no report of a"))
-      val reportRow = getRow(f, ChronicleKinds.Collector.name, ChronicleKinds.Collector.key(report.owner, report.collector)).getOrElse(missing("the target holds no report of a"))
-      val neighbourReport = getRow(f, ChronicleKinds.Collector.name, ChronicleKinds.Collector.key("b", report.collector)).getOrElse(missing("the target holds no report of b"))
-      val heldReport = CollectorRow.value(reportRow)
-      if (CollectorRow.row(heldReport).body != reportRow.body) missing("the report's codec does not reproduce its stored row")
-      val movedReport = CollectorRow.row(heldReport.copy(received = heldReport.received.plusSeconds(1L)))
-      println(s"  plants: profiles ${sealedRecords(Logical.Profile).size}, targets ${sealedRecords(Logical.OwnerTarget).size}, headers ${sealedRecords(Logical.TerminalUpload).size}, reports ${sealedRecords(Logical.Collector).size}")
-
-      val plants = Vector(
-        controlPlant(f, "Registry: profile descriptor", "registry importer", profileKey, Refusal.ManifestMismatch, Logical.Profile, profileRange, registry,
-          profileRow, profileRow.copy(body = ProfileRow.row(stored.copy(descriptor = changedDescriptor)).body), space),
-        controlPlant(f, "Registry: owner target epoch", "registry importer", "control row of kind ch.target, key Text(owner); body and n1", Refusal.ManifestMismatch, Logical.OwnerTarget,
-          Set(rangeOf(key(target))), "the source's OwnerTarget record of b", targetRow, targetRow.copy(body = movedTarget.body, columns = targetRow.columns.copy(n1 = movedTarget.columns.n1)), neighbourTarget),
-        controlPlant(f, "Archive: terminal upload header (expiry)", "uploads importer", "control row of kind ch.upload, key Id(upload)", Refusal.ManifestMismatch, Logical.TerminalUpload,
-          Set(rangeOf(key(header))), "the source's TerminalUpload record of the upload", headerRow, headerRow.copy(body = movedUpload.body), partRow),
-        controlPlant(f, "Work: collector report (received)", "work-queue importer", "control row of kind ch.collector, key Text(owner)/Text(collector); body", Refusal.ManifestMismatch, Logical.Collector,
-          Set(rangeOf(key(report))), "the source's Collector record of a", reportRow, reportRow.copy(body = movedReport.body), neighbourReport))
+      val plants: Vector[(String, () => Plant)] = Vector(
+        "Registry: profile descriptor" -> (() => {
+          val profile = sealedRecords(Logical.Profile).collect { case p: Record.Profile => p }.headOption.getOrElse(missing("the source holds no profile"))
+          val profileRow = getRow(f, ProfileRow.kind.name, ProfileRow.kind.key(profile.id)).getOrElse(missing("the target holds no row of the profile"))
+          val space = getRow(f, SpaceRow.kind.name, SpaceRow.kind.key(profile.space)).getOrElse(missing("the target holds no row of the profile's space"))
+          val stored = ProfileRow.value(profileRow)
+          reproduced("profile", profileRow.body, ProfileRow.row(stored).body)
+          val changed = stored.descriptor.asArray.filter(_.nonEmpty).fold(Json.fromString("changed"))(a => Json.fromValues(a.updated(0, Json.fromString("changed"))))
+          controlPlant(f, "Registry: profile descriptor", "registry importer", "control row of kind ch.profile, key Text(profile name)", Refusal.ManifestMismatch, Logical.Profile,
+            Set(rangeOf(key(profile))), "the source's Profile record by the profile's name", profileRow, profileRow.copy(body = ProfileRow.row(stored.copy(descriptor = changed)).body), space)
+        }),
+        "Registry: owner target epoch" -> (() => {
+          val target = sealedRecords(Logical.OwnerTarget).collect { case t: Record.OwnerTarget if t.owner == "b" => t }.headOption.getOrElse(missing("the source holds no target of b"))
+          val targetRow = getRow(f, TargetRow.kind.name, TargetRow.kind.key("b")).getOrElse(missing("the target holds no row of the target of b"))
+          val near = getRow(f, TargetRow.kind.name, TargetRow.kind.key("c")).getOrElse(missing("the target holds no row of the target of c"))
+          val held = TargetRow.value(targetRow)
+          reproduced("owner target", targetRow.body, TargetRow.row(held).body)
+          val moved = TargetRow.row("b" -> OwnerTarget(held._2.profile, held._2.epoch + 1L))
+          controlPlant(f, "Registry: owner target epoch", "registry importer", "control row of kind ch.target, key Text(owner); body and n1", Refusal.ManifestMismatch, Logical.OwnerTarget,
+            Set(rangeOf(key(target))), "the source's OwnerTarget record of b", targetRow, targetRow.copy(body = moved.body, columns = targetRow.columns.copy(n1 = moved.columns.n1)), near)
+        }),
+        "Archive: terminal upload header (expiry)" -> (() => {
+          val header = sealedRecords(Logical.TerminalUpload).collect { case t: Record.TerminalUpload if t.upload == uploaded => t }.headOption.getOrElse(missing("the source holds no header of the upload"))
+          val headerRow = getRow(f, ChronicleKinds.Upload.name, ChronicleKinds.Upload.key(uploaded)).getOrElse(missing("the target holds no header of the upload"))
+          val near = getRow(f, ChronicleKinds.Part.name, ChronicleKinds.Part.key(uploaded, 0))
+            .orElse(getRow(f, ChronicleKinds.Src.name, ChronicleKinds.Src.key(header.session))).getOrElse(missing("the target holds no neighbour of the upload's header"))
+          val held = ClickHouseUploadRows.attempt(headerRow, 0L)
+          val history = held.history.getOrElse(missing("the imported header holds no terminal history"))
+          reproduced("terminal upload header", headerRow.body, ClickHouseUploadRows.attemptRow(held).body)
+          val moved = ClickHouseUploadRows.attemptRow(held.copy(history = Some(history.copy(expires = history.expires + 1000000L))))
+          controlPlant(f, "Archive: terminal upload header (expiry)", "uploads importer", "control row of kind ch.upload, key Id(upload); body (history expiry)", Refusal.ManifestMismatch, Logical.TerminalUpload,
+            Set(rangeOf(key(header))), "the source's TerminalUpload record of the upload", headerRow, headerRow.copy(body = moved.body), near)
+        }),
+        "Work: collector report (received)" -> (() => {
+          val report = sealedRecords(Logical.Collector).collect { case c: Record.Collector if c.owner == "a" => c }.headOption.getOrElse(missing("the source holds no report of a"))
+          val reportRow = getRow(f, ChronicleKinds.Collector.name, ChronicleKinds.Collector.key(report.owner, report.collector)).getOrElse(missing("the target holds no report of a"))
+          val near = getRow(f, ChronicleKinds.Collector.name, ChronicleKinds.Collector.key("b", report.collector)).getOrElse(missing("the target holds no report of b"))
+          val held = CollectorRow.value(reportRow)
+          reproduced("collector report", reportRow.body, CollectorRow.row(held).body)
+          val moved = CollectorRow.row(held.copy(received = held.received.plusSeconds(1L)))
+          controlPlant(f, "Work: collector report (received)", "work-queue importer", "control row of kind ch.collector, key Text(owner)/Text(collector); body", Refusal.ManifestMismatch, Logical.Collector,
+            Set(rangeOf(key(report))), "the source's Collector record of a", reportRow, reportRow.copy(body = moved.body), near)
+        }))
       finish(w, ready, base, challenges(w, ready, base, plants))
     } }
   }
@@ -393,6 +403,7 @@ final class PostgresToClickHouseStoreRetirementPublicationComparisonTest extends
       val ready = toReady(w)
       val sealedRecords = sealedSource(w, ready.frozen, Vector(Logical.Job, Logical.Generation, Logical.Piece, Logical.IndexInstallation))
       val base = atReady(w, ready)
+      println(s"  records of the sealed source: jobs ${sealedRecords(Logical.Job).size}, generations ${sealedRecords(Logical.Generation).size}, pieces ${sealedRecords(Logical.Piece).size}, installations ${sealedRecords(Logical.IndexInstallation).size}")
 
       def generation(session: UUID): Record.Generation = sealedRecords(Logical.Generation).collect { case g: Record.Generation if g.id.session == session && !g.retired => g }
         .headOption.getOrElse(missing(s"the source holds no published generation of $session"))
@@ -402,42 +413,53 @@ final class PostgresToClickHouseStoreRetirementPublicationComparisonTest extends
         case i: Record.IndexInstallation if i.id.session == session && i.id.namespace == SessionProjection.piecesNamespace => i }
         .headOption.getOrElse(missing(s"the source holds no installation of $session"))
       def generationRow(g: Record.Generation): Row = getRow(f, GenRow.kind.name, GenRow.key(g.id.session, g.id.id)).getOrElse(missing("the target holds no row of a generation"))
-      val workerGeneration = generation(worker)
-      val workerRow = generationRow(workerGeneration)
-      val fillRow = generationRow(generation(fill))
-      val held = GenRow.value(workerRow)
-      if (GenRow.row(held).body != workerRow.body) missing("the generation's codec does not reproduce its stored row")
-      if (!held.publishingJob.contains(job(worker))) missing("the worker's generation does not name the job that the source holds for it")
-      if (held.pieceForm != ManifestVectorForm.Float16) missing(s"the worker's generation is not in the half form: ${held.pieceForm}")
-      if (installation(worker).vectorForm != Some(HeldVectorForm.Float16)) missing("the worker's sealed installation is not in the half form")
-      val otherJob = job(fill)
-      if (otherJob == job(worker)) missing("the two sessions have one job")
+      /** The worker's generation as the target holds it, and the fill's row as the control. */
+      def workerGeneration: (Record.Generation, Row, StoredGeneration, Row) = {
+        val record = generation(worker)
+        val row = generationRow(record)
+        val held = GenRow.value(row)
+        reproduced("generation", row.body, GenRow.row(held).body)
+        if (!held.publishingJob.contains(job(worker))) missing("the worker's generation does not name the job that the source holds for it")
+        (record, row, held, generationRow(generation(fill)))
+      }
 
-      // The piece: the generation's first piece, through the stage that its batch names, at its ordinal.
-      val named = f.db.rows(s"SELECT s1 FROM control WHERE kind = ${lit(ChronicleKinds.Batch.name)} AND startsWith(key, ${lit(BatchRow.of(held.lineage, Lane.Piece, held.id))})")
-        .map(_.text("s1")).toVector
-      val piece = pieceRows(f, w.owner, worker).find(r => named.contains(r.stage)).getOrElse(missing("none of the worker's pieces is in a stage that its batch names"))
-      val sourcePiece = sealedRecords(Logical.Piece).collect { case p: Record.Piece if p.id.origin == held.id && p.id.ordinal.toLong == piece.ordinal => p }
-        .headOption.getOrElse(missing("the source holds no piece at that stage's ordinal"))
-      val moved = anotherScore(piece.value)
-      if (moved == piece.value || moved.getBytes(UTF_8).length != piece.value.getBytes(UTF_8).length) missing("the changed piece is not another value of the same length")
-      ClickHouseTransferPublicationPiecesRows.chunk(key(sourcePiece), sourcePiece.id.id, worker, parse(moved))
-      if (ReadBudget.bytes(Json.obj("value" -> parse(moved))).toString != piece.cost) missing("the changed piece has another read cost")
-      def pieceSeen(): String = pieceRows(f, w.owner, worker).find(r => r.stage == piece.stage && r.ordinal == piece.ordinal).fold("absent")(r => sha(r.toString))
-      println(s"  plants: pieces of the worker ${pieceRows(f, w.owner, worker).size}, named stages ${named.size}; the piece at ordinal ${piece.ordinal}")
-
-      val plants = Vector(
-        controlPlant(f, "Publication: publishing job of a generation", "publication core importer", "control row of kind ch.gen, key Id(source)/Id(generation); body (job)",
-          Refusal.MissingLink, Logical.Generation, Set(rangeOf(key(workerGeneration))), "the Generation record of the worker's session: its job is read through the job index",
-          workerRow, workerRow.copy(body = GenRow.row(held.copy(publishingJob = Some(otherJob))).body), fillRow),
-        controlPlant(f, "Publication: piece form of an installed generation", "publication core importer", "control row of kind ch.gen, key Id(source)/Id(generation); body (pieceForm)",
-          Refusal.ManifestMismatch, Logical.IndexInstallation, Set(rangeOf(key(installation(worker)))), "the IndexInstallation of the worker's session, which derives the form of its generation",
-          workerRow, workerRow.copy(body = GenRow.row(held.copy(pieceForm = ManifestVectorForm.Float32)).body), fillRow),
-        new Plant("Publication: one piece of a generation", "publication pieces importer", "row of staged table ch_pieces, sort key (namespace, source, stage, ordinal); column value",
-          Refusal.ManifestMismatch, Logical.Piece, Set(rangeOf(key(sourcePiece))), "the source's Piece record at that origin and ordinal",
-          () => pieceSeen(), sha(piece.toString), sha(piece.copy(value = moved).toString),
-          () => setPiece(f, w.owner, worker, piece, moved), () => setPiece(f, w.owner, worker, piece, piece.value),
-          () => sha(pieceRows(f, w.owner, fill).toString)))
+      val plants: Vector[(String, () => Plant)] = Vector(
+        "Publication: publishing job of a generation" -> (() => {
+          val (record, row, held, near) = workerGeneration
+          val other = job(fill)
+          if (other == job(worker)) missing("the two sessions have one job")
+          controlPlant(f, "Publication: publishing job of a generation", "publication core importer", "control row of kind ch.gen, key Id(source)/Id(generation); body (job)",
+            Refusal.MissingLink, Logical.Generation, Set(rangeOf(key(record))), "the Generation record of the worker's session: its job is read through the job index",
+            row, row.copy(body = GenRow.row(held.copy(publishingJob = Some(other))).body), near)
+        }),
+        "Publication: piece form of an installed generation" -> (() => {
+          val (_, row, held, near) = workerGeneration
+          if (held.pieceForm != ManifestVectorForm.Float16) missing(s"the worker's generation is not in the half form: ${held.pieceForm}")
+          if (installation(worker).vectorForm != Some(HeldVectorForm.Float16)) missing("the worker's sealed installation is not in the half form")
+          controlPlant(f, "Publication: piece form of an installed generation", "publication core importer", "control row of kind ch.gen, key Id(source)/Id(generation); body (pieceForm)",
+            Refusal.ManifestMismatch, Logical.IndexInstallation, Set(rangeOf(key(installation(worker)))), "the IndexInstallation of the worker's session, which derives the form of its generation",
+            row, row.copy(body = GenRow.row(held.copy(pieceForm = ManifestVectorForm.Float32)).body), near)
+        }),
+        "Publication: one piece of a generation" -> (() => {
+          val (_, _, held, _) = workerGeneration
+          // The generation's first piece, through the stage that its batch names, at its ordinal.
+          val named = f.db.rows(s"SELECT s1 FROM control WHERE kind = ${lit(ChronicleKinds.Batch.name)} AND startsWith(key, ${lit(BatchRow.of(held.lineage, Lane.Piece, held.id))})")
+            .map(_.text("s1")).toVector
+          val piece = pieceRows(f, w.owner, worker).find(r => named.contains(r.stage)).getOrElse(missing("none of the worker's pieces is in a stage that its batch names"))
+          val sourcePiece = sealedRecords(Logical.Piece).collect { case p: Record.Piece if p.id.origin == held.id && p.id.ordinal.toLong == piece.ordinal => p }
+            .headOption.getOrElse(missing("the source holds no piece at that stage's ordinal"))
+          val moved = anotherScore(piece.value)
+          if (moved == piece.value || moved.getBytes(UTF_8).length != piece.value.getBytes(UTF_8).length) missing("the changed piece is not another value of the same length")
+          ClickHouseTransferPublicationPiecesRows.chunk(key(sourcePiece), sourcePiece.id.id, worker, parse(moved))
+          if (ReadBudget.bytes(Json.obj("value" -> parse(moved))).toString != piece.cost) missing("the changed piece has another read cost")
+          def seen(): String = pieceRows(f, w.owner, worker).find(r => r.stage == piece.stage && r.ordinal == piece.ordinal).fold("absent")(r => sha(r.toString))
+          println(s"  the worker's pieces: ${pieceRows(f, w.owner, worker).size}, named stages ${named.size}; the piece at ordinal ${piece.ordinal}")
+          new Plant("Publication: one piece of a generation", "publication pieces importer", "row of staged table ch_pieces, sort key (namespace, source, stage, ordinal); column value",
+            Refusal.ManifestMismatch, Logical.Piece, Set(rangeOf(key(sourcePiece))), "the source's Piece record at that origin and ordinal",
+            () => seen(), sha(piece.toString), sha(piece.copy(value = moved).toString),
+            () => setPiece(f, w.owner, worker, piece, moved), () => setPiece(f, w.owner, worker, piece, piece.value),
+            () => sha(pieceRows(f, w.owner, fill).toString))
+        }))
       finish(w, ready, base, challenges(w, ready, base, plants))
     } }
   }
@@ -456,6 +478,7 @@ final class PostgresToClickHouseStoreRetirementSearchComparisonTest extends muni
       val ready = toReady(w)
       val sealedRecords = sealedSource(w, ready.frozen, Vector(Logical.Generation, Logical.IndexInstallation, Logical.Profile))
       val base = atReady(w, ready)
+      println(s"  records of the sealed source: generations ${sealedRecords(Logical.Generation).size}, installations ${sealedRecords(Logical.IndexInstallation).size}, profiles ${sealedRecords(Logical.Profile).size}")
 
       def generation(session: UUID): Record.Generation = sealedRecords(Logical.Generation).collect { case g: Record.Generation if g.id.session == session && !g.retired => g }
         .headOption.getOrElse(missing(s"the source holds no published generation of $session"))
@@ -463,42 +486,44 @@ final class PostgresToClickHouseStoreRetirementSearchComparisonTest extends muni
         case i: Record.IndexInstallation if i.id.session == session && i.id.namespace == SessionProjection.piecesNamespace => i }
         .headOption.getOrElse(missing(s"the source holds no installation of $session"))
 
-      // The pointer: the published fill's attempt names the publication it filled; the plant names another generation (the worker's).
-      val journal = attempts(f)
-      val fillAttempt = journal.find(_.key.session == fill).getOrElse(missing("the target holds no attempt of the fill"))
-      val workerAttempt = journal.find(_.key.session == worker).getOrElse(missing("the target holds no attempt of the worker's session"))
-      if (fillAttempt.binding.origin != J.Origin.PublishedFill || !fillAttempt.binding.pointer.contains(generation(fill).id.id)) missing("the fill's attempt is not a published fill with its pointer present")
-      if (!workerAttempt.binding.origin.isInstanceOf[J.Origin.Claimed]) missing("the worker's attempt is not a claimed one")
-      def attemptRow(a: J.Attempt): Row = getRow(f, ClickHousePiecesJournalRows.kind.name, ClickHousePiecesJournalRows.key(a.key, a.number)).getOrElse(missing("the target holds no row of an attempt"))
-      val fillRow = attemptRow(fillAttempt)
-      val workerAttemptRow = attemptRow(workerAttempt)
-      if (ClickHousePiecesJournalRows.row(fillAttempt).body != fillRow.body) missing("the journal's codec does not reproduce the stored row")
-      val repointed = ClickHousePiecesJournalRows.row(fillAttempt.copy(binding = fillAttempt.binding.copy(pointer = Some(generation(worker).id.id))))
-
-      // The held native word: one exact half of the worker's installation, with the fill's words as the neighbour.
-      val words = heldWords(f, worker)
-      val changedWords = flipped(words)
-      if (words.isEmpty || words.head._2.size < 2 || !changedWords.flatMap(_._2).forall(half) || changedWords == words) missing("the held words cannot be changed to another exact half")
-      def wordsSeen(session: UUID): String = sha(heldWords(f, session).toString)
-
-      // The registered profile that the installations derive from (a dependent of the Search family).
-      val profile = sealedRecords(Logical.Profile).collect { case p: Record.Profile => p }.headOption.getOrElse(missing("the source holds no profile"))
-      val profileRow = getRow(f, ProfileRow.kind.name, ProfileRow.kind.key(profile.id)).getOrElse(missing("the target holds no row of the profile"))
-      val space = getRow(f, SpaceRow.kind.name, SpaceRow.kind.key(profile.space)).getOrElse(missing("the target holds no row of the profile's space"))
-      val stored = ProfileRow.value(profileRow)
-      if (ProfileRow.row(stored).body != profileRow.body) missing("the profile's codec does not reproduce its stored row")
-      val changedDescriptor = stored.descriptor.asArray.filter(_.nonEmpty).fold(Json.fromString("changed"))(a => Json.fromValues(a.updated(0, Json.fromString("changed"))))
-
-      val plants = Vector(
-        controlPlant(f, "Search: pointer of a published fill", "search pieces importer", "control row of kind ch.piecesprep, key Id(session)/Id(candidate)/Number(attempt); body (binding.pointer)",
-          Refusal.ManifestMismatch, Logical.IndexInstallation, Set(rangeOf(key(installation(fill)))), "the IndexInstallation of the fill's session, whose binding must name its generation",
-          fillRow, fillRow.copy(body = repointed.body), workerAttemptRow),
-        new Plant("Search: held native word of an installation", "search pieces importer", "row of the held vectors table, sort key by source and ordinal; column embedding",
-          Refusal.ManifestMismatch, Logical.IndexInstallation, Set(rangeOf(key(installation(worker)))), "the IndexInstallation of the worker's session: its pieces are digested from the held words",
-          () => wordsSeen(worker), sha(words.toString), sha(changedWords.toString), () => flip(f, worker), () => flip(f, worker), () => wordsSeen(fill)),
-        controlPlant(f, "Registry: profile descriptor under installations", "registry importer", "control row of kind ch.profile, key Text(profile name)",
-          Refusal.ManifestMismatch, Logical.IndexInstallation, Set(rangeOf(key(installation(worker))), rangeOf(key(installation(fill)))),
-          "the first installation whose derived registry check reads the profile", profileRow, profileRow.copy(body = ProfileRow.row(stored.copy(descriptor = changedDescriptor)).body), space))
+      val plants: Vector[(String, () => Plant)] = Vector(
+        "Search: pointer of a published fill" -> (() => {
+          // The published fill's attempt names the publication it filled; the plant names another generation (the worker's).
+          val journal = attempts(f)
+          val fillAttempt = journal.find(_.key.session == fill).getOrElse(missing("the target holds no attempt of the fill"))
+          val workerAttempt = journal.find(_.key.session == worker).getOrElse(missing("the target holds no attempt of the worker's session"))
+          if (fillAttempt.binding.origin != J.Origin.PublishedFill || !fillAttempt.binding.pointer.contains(generation(fill).id.id)) missing("the fill's attempt is not a published fill with its pointer present")
+          if (!workerAttempt.binding.origin.isInstanceOf[J.Origin.Claimed]) missing("the worker's attempt is not a claimed one")
+          def attemptRow(a: J.Attempt): Row = getRow(f, ClickHousePiecesJournalRows.kind.name, ClickHousePiecesJournalRows.key(a.key, a.number)).getOrElse(missing("the target holds no row of an attempt"))
+          val fillRow = attemptRow(fillAttempt)
+          reproduced("pieces journal attempt", fillRow.body, ClickHousePiecesJournalRows.row(fillAttempt).body)
+          val repointed = ClickHousePiecesJournalRows.row(fillAttempt.copy(binding = fillAttempt.binding.copy(pointer = Some(generation(worker).id.id))))
+          controlPlant(f, "Search: pointer of a published fill", "search pieces importer", "control row of kind ch.piecesprep, key Id(session)/Id(candidate)/Number(attempt); body (binding.pointer)",
+            Refusal.ManifestMismatch, Logical.IndexInstallation, Set(rangeOf(key(installation(fill)))), "the IndexInstallation of the fill's session, whose binding must name its generation",
+            fillRow, fillRow.copy(body = repointed.body), attemptRow(workerAttempt))
+        }),
+        "Search: held native word of an installation" -> (() => {
+          // One exact half of the worker's installation, with the fill's words as the neighbour.
+          val words = heldWords(f, worker)
+          val changed = flipped(words)
+          if (words.isEmpty || words.head._2.size < 2 || !changed.flatMap(_._2).forall(half) || changed == words) missing("the held words cannot be changed to another exact half")
+          def seen(session: UUID): String = sha(heldWords(f, session).toString)
+          new Plant("Search: held native word of an installation", "search pieces importer", "row of the held vectors table, sort key by source and ordinal; column embedding",
+            Refusal.ManifestMismatch, Logical.IndexInstallation, Set(rangeOf(key(installation(worker)))), "the IndexInstallation of the worker's session: its pieces are digested from the held words",
+            () => seen(worker), sha(words.toString), sha(changed.toString), () => flip(f, worker), () => flip(f, worker), () => seen(fill))
+        }),
+        "Registry: profile descriptor under installations" -> (() => {
+          // The registered profile that the installations derive from (a dependent of the Search family).
+          val profile = sealedRecords(Logical.Profile).collect { case p: Record.Profile => p }.headOption.getOrElse(missing("the source holds no profile"))
+          val profileRow = getRow(f, ProfileRow.kind.name, ProfileRow.kind.key(profile.id)).getOrElse(missing("the target holds no row of the profile"))
+          val space = getRow(f, SpaceRow.kind.name, SpaceRow.kind.key(profile.space)).getOrElse(missing("the target holds no row of the profile's space"))
+          val stored = ProfileRow.value(profileRow)
+          reproduced("profile", profileRow.body, ProfileRow.row(stored).body)
+          val changed = stored.descriptor.asArray.filter(_.nonEmpty).fold(Json.fromString("changed"))(a => Json.fromValues(a.updated(0, Json.fromString("changed"))))
+          controlPlant(f, "Registry: profile descriptor under installations", "registry importer", "control row of kind ch.profile, key Text(profile name)",
+            Refusal.ManifestMismatch, Logical.IndexInstallation, Set(rangeOf(key(installation(worker))), rangeOf(key(installation(fill)))),
+            "the first installation whose derived registry check reads the profile", profileRow, profileRow.copy(body = ProfileRow.row(stored.copy(descriptor = changed)).body), space)
+        }))
       finish(w, ready, base, challenges(w, ready, base, plants))
     } }
   }
