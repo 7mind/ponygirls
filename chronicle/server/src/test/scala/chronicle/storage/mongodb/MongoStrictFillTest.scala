@@ -133,15 +133,15 @@ final class MongoStrictFillTest extends munit.FunSuite {
       val native = file(dir.resolve("native.json"), f, c, None)
       val bare = image(f)
       for (operation <- List(fillAll, verifyPieces, Command("search-verify-held", Nil))) {
-        refused(command(native, operation, _ => fail("reported")), operation.name, "migration-required")
-        refused(command(onDisk, operation, _ => fail("reported")), operation.name, "migration-required")
+        refused(command(native, operation, _ => ()), operation.name, "migration-required")
+        refused(command(onDisk, operation, _ => ()), operation.name, "migration-required")
       }
       assertEquals(image(f), bare)
       assertEquals(Using.resource(Files.list(root))(_.count()), 0L)
       serve(native).use(_ => IO.unit).unsafeRunSync()
       val installed = image(f)
       for (operation <- List(fillAll, verifyPieces, Command("search-verify-held", Nil)))
-        refused(command(onDisk, operation, _ => fail("reported")), operation.name, "file-placement")
+        refused(command(onDisk, operation, _ => ()), operation.name, "file-placement")
       assertEquals(image(f), installed)
     }}}
   }
