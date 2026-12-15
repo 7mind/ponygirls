@@ -379,7 +379,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
 
   /** Imported against native, field by field. The ONE difference that republication makes: the installed record of a later
     * publication names, natively, the head that it replaced (`expected`) and, for a carried child, the carry parent; the
-    * import holds neither, and the journal's attempt of the replaced publication, which only the native store kept (ruling J; `.local/ip1/READERS.md`: nothing reads them once the installation completed, and the product
+    * import holds neither, and the journal's attempt of the replaced publication, which only the native store kept, and, not republication's, the staged label of a claimed attempt (ruling J; `.local/ip1/READERS.md`: nothing reads them once the installation completed, and the product
     * itself makes this shape: a head detached by a not-indexable publication and published again, and a fill, which starts
     * headless). Every other field, row for row, is equal. */
   protected def compareSeed(imported: Seed, native: Seed, carried: Boolean): Unit = {
@@ -395,8 +395,17 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     val replaced = native.attempts.filterNot(_.key.candidate == native.current)
     assert(replaced.nonEmpty && replaced.forall(_.receipt.exists(_.isInstanceOf[J.Receipt.Installed])), "the native store keeps no attempt of the replaced publication")
     assert(imported.attempts.forall(_.key.candidate == imported.current), "an imported attempt names a replaced publication")
-    val importedAttempts = imported.attempts.map(a => normalized(a.toString, imported.roles))
-    val nativeStripped = native.attempts.filter(_.key.candidate == native.current).map(a => normalized(stripped(a).toString, native.roles))
+    // The third difference is not republication's: the label of the claimed run's staged generation. The import seeds it as the generation's
+    // id (what its own readback demands of it), a native store holds the scratch stage's digest. Every attempt, first publications too.
+    def staged(a: J.Attempt): Option[String] = a.binding.origin match { case J.Origin.Claimed(_, _, _, label) => Some(label); case _ => None }
+    def unstaged(a: J.Attempt): J.Attempt = a.copy(binding = a.binding.copy(origin = a.binding.origin match {
+      case J.Origin.Claimed(job, run, fence, _) => J.Origin.Claimed(job, run, fence, "")
+      case other => other
+    }))
+    assert(imported.attempts.forall(a => staged(a).contains(a.key.candidate.toString)), "an imported attempt's staged label is not its generation")
+    assert(native.attempts.forall(a => staged(a).exists(_ != a.key.candidate.toString)), "a native attempt's staged label is its generation")
+    val importedAttempts = imported.attempts.map(a => normalized(unstaged(a).toString, imported.roles))
+    val nativeStripped = native.attempts.filter(_.key.candidate == native.current).map(a => normalized(unstaged(stripped(a)).toString, native.roles))
     assert(imported.generations.exists(_.contains("Float16")) && importedAttempts.exists(_.contains("Float16")) && imported.heads.exists(_.contains("Float16")), "the import carries no half form")
     assert(!(native.generations ++ nativeStripped ++ native.heads).exists(_.contains("Float16")), "the native store holds a half form")
     val (importedGens, importedAts, importedHeads) = (half(imported.generations), half(importedAttempts), half(imported.heads))
