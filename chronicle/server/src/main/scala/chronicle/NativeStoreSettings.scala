@@ -7,6 +7,10 @@ import ponygirls.clickhouse.{ClickHouseWait,Endpoint}
 import ponygirls.mongodb.{MongoEndpoint,MongoLimits,MongoLogin}
 import ponygirls.runtime.DatabaseWait
 import ponygirls.storage.{Files,Store}
+import chronicle.storage.clickhouse.ClickHouseRelease
+import chronicle.storage.files.RootBinding
+import chronicle.storage.mongodb.MongoRelease
+import chronicle.storage.transfer.Manifest.Bounds
 import scala.concurrent.duration.FiniteDuration
 
 /** Only the selected native endpoint, after decoding and without having opened a client or a file root. */
@@ -19,6 +23,10 @@ private[chronicle] object NativeStoreSettings {
   enum Placement {
     case InStore
     case OnDisk(root: Path)
+    /** A directory that a completed file-placed transfer handed off: its location, the complete pin the operator selected
+      * independently of the database and of the directory, and the bounds the transfer ran under. No reader of this
+      * revision makes one: a store's release leaf does, from a dedicated member of its own, for its own launcher. */
+    case Inherited(location: Path, pin: RootBinding, bounds: Bounds)
   }
 
   private val mongoKey = "mongodb"
@@ -36,14 +44,16 @@ private[chronicle] object NativeStoreSettings {
   private val mongoLogin = s"$mongoKey.$userKey, $mongoKey.$passwordKey and $mongoKey.$sourceKey must be supplied together"
   private val mongoEndpoint = s"invalid $mongoKey.$urlKey, $mongoKey.$databaseKey, $mongoKey.$userKey or $mongoKey.$sourceKey"
   private val clickHouseEndpoint = s"invalid $clickHouseKey.$urlKey, $clickHouseKey.$databaseKey or $clickHouseKey.$userKey"
-  private def invalid(member: String): String = s"invalid $member"
+  private[chronicle] def invalid(member: String): String = s"invalid $member"
   private[chronicle] val namedFailures: Set[String] =
     common.map(key => invalid(s"$clickHouseKey.$key")) ++ mongoMembers.map(key => invalid(s"$mongoKey.$key")) ++
-      Set(invalid(mongoKey),invalid(clickHouseKey),invalid(filesKey),invalid(rootKey),mongoLogin,mongoEndpoint,clickHouseEndpoint)
+      Set(invalid(mongoKey),invalid(clickHouseKey),invalid(filesKey),invalid(rootKey),mongoLogin,mongoEndpoint,clickHouseEndpoint) ++
+      MongoRelease.namedFailures ++ ClickHouseRelease.namedFailures
 
   def read(cursor: HCursor,choice: Store.AxisChoiceDef): Decoder.Result[Option[NativeStoreSettings]] = choice match {
-    case Store.Mongo => mongo(cursor).map(Some(_))
-    case Store.ClickHouse => clickHouse(cursor).map(Some(_))
+    // Each store's leaf makes what it serves of its validated section, and only on its own selection.
+    case Store.Mongo => mongo(cursor).flatMap(MongoRelease.settings(cursor,_)).map(Some(_))
+    case Store.ClickHouse => clickHouse(cursor).flatMap(ClickHouseRelease.settings(cursor,_)).map(Some(_))
     case _ => Right(None)
   }
 
@@ -51,9 +61,9 @@ private[chronicle] object NativeStoreSettings {
     val down=cursor.downField(key)
     down.success.filter(_.keys.exists(_.forall(members))).toRight(DecodingFailure(invalid(key),down.history))
   }
-  private def string(section: HCursor,prefix: String,key: String): Decoder.Result[String] =
+  private[chronicle] def string(section: HCursor,prefix: String,key: String): Decoder.Result[String] =
     section.get[String](key).left.map(_ => DecodingFailure(invalid(s"$prefix.$key"),section.downField(key).history))
-  private def optional(section: HCursor,prefix: String,key: String): Decoder.Result[Option[String]] =
+  private[chronicle] def optional(section: HCursor,prefix: String,key: String): Decoder.Result[Option[String]] =
     if(section.downField(key).focus.isEmpty) Right(None) else string(section,prefix,key).map(Some(_))
   private def bound(section: HCursor,prefix: String,default: FiniteDuration,checked: Long => Option[FiniteDuration]): Decoder.Result[FiniteDuration] = {
     val down=section.downField(waitKey)
@@ -62,7 +72,7 @@ private[chronicle] object NativeStoreSettings {
   }
   private def validated[A](where: ACursor,reason: String)(read: => A): Decoder.Result[A] =
     try Right(read) catch { case _: IllegalArgumentException | _: java.net.URISyntaxException => Left(DecodingFailure(reason,where.history)) }
-  private def absolute(where: ACursor,member: String,value: String): Decoder.Result[Path] = validated(where,invalid(member)) {
+  private[chronicle] def absolute(where: ACursor,member: String,value: String): Decoder.Result[Path] = validated(where,invalid(member)) {
     val path=Path.of(value)
     require(path.isAbsolute)
     path
