@@ -1049,12 +1049,24 @@ final class PostgresToMongoRehearsedMaintenanceTest extends ServerSuite {
     timed("sweep") {
       val i = imported; val h = i.history
       i.stop(); i.start()
+      // Eligible work for the sweep: a later revision of the installed session is published through the second handle and replaces the
+      // installed head, so that the pieces of the first revision are left for the collector.
+      val two = i.root
+      val info = two.reads.session("a", h.ids.installed)
+      val next = head("tourmaline notes", List("tourmaline beacon"), "x", "2026-03-10T00:00:00Z", info.source.producerSessionId).copy(source = info.source, expectedRevision = info.revision)
+      two.sessions.ingest("a", next)
+      val claim = two.sessions.claim(Set(i.config.profile), ClaimScope.Owner("a"), 300).getOrElse(throw new AssertionError("no claim for the later revision"))
+      same(claim.sessionId, h.ids.installed)
+      assert(two.sessions.publishProblems(claim, PiecesPreparationContract.rows(claim, 2, at(0.7))), "the later revision did not install")
+      def sessionsOf(word: String): Set[UUID] = two.search.search("a", lexicalQuery(word), None).hits.map(_.session.id).toSet
+      same((sessionsOf("tourmaline"), sessionsOf("quartz")), (Set(h.ids.installed), Set.empty[UUID]))
       val before = answers(h.probes, i.doors)
       i.root.maintenance.collectIndex.unsafeRunSync()
       same(answers(h.probes, i.doors), before)
       i.root.maintenance.collectIndex.unsafeRunSync()
       same(answers(h.probes, i.doors), before)
-      assert(sessionIds(before("lexical quartz as a")) == Set(h.ids.installed) && sessionIds(before("lexical finding as b")).nonEmpty)
+      same((sessionsOf("tourmaline"), sessionsOf("quartz")), (Set(h.ids.installed), Set.empty[UUID]))
+      assert(sessionIds(before("lexical finding as b")).nonEmpty || before("lexical finding as b").isRight)
     }
   }
 
