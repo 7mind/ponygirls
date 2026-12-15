@@ -18,6 +18,7 @@ private[clickhouse] final class ClickHouseEmbeddingStanding(storage: ClickHouseS
     def visible(reader: String): Visible = {
       val native = rows
       Check(Keys.fits(reader) && native.enabled(Vector(reader)).nonEmpty, "unauthorized", "owner disabled")
+      native.groupsAndPreference(reader)
       val tally = new Tally
       val owners = reader +: native.enabled(native.peers(reader))
       walk(native, owners, visible = true, rebuilding = false) { (standing, _) =>
@@ -70,18 +71,19 @@ private[clickhouse] final class ClickHouseEmbeddingStanding(storage: ClickHouseS
       (visit: (Option[Class], Long) => Boolean): Boolean = {
     val preferences = rows.indexing(enabled)
     val consenting = enabled.filter(preferences(_).allowed)
+    if (visible) rows.targetsAndHeads(consenting)
     val targets = rows.targets(consenting)
     val owners = if (rebuilding) consenting.filter(owner => targets.get(owner).contains(deployment.profile)) else consenting
     val heads = rows.liveHeads(owners)
     val unknownTargets = if (!visible) false else {
       val withHeads = heads.map(_.owner).distinct
-      rows.loadSpaces(withHeads.flatMap(targets.get))
+      rows.loadSpaces(withHeads.flatMap(targets.get), heads.take(SnapshotTable.MaxPrefixes))
       withHeads.exists(owner => targets.get(owner).flatMap(rows.space).isEmpty)
     }
     if (unknownTargets) visit(None, 0L)
     heads.grouped(SnapshotTable.MaxPrefixes).exists { batch =>
       val publications = rows.publications(rows.sources(batch))
-      rows.loadSpaces(publications.map(_._2.profile))
+      rows.loadSpaces(publications.map(_._2.profile), Vector.empty)
       val eligible = publications.collect { case (source, generation) if generation.revision == source.head &&
           targets.get(source.owner).contains(deployment.profile) && rows.space(generation.profile).exists(_ != deployment.embedding.id) => source }
       val jobs = rows.jobs(eligible, deployment.profile)
