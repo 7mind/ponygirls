@@ -68,10 +68,11 @@ private[clickhouse] object Rehearsed {
   /** The deployment's file of the selected launcher: `ClickHouseSelectedFixture.file`, with the accounts block that it does not render. */
   def launching[A](cfg: Config, f: ClickHouseFixture)(use: String => A): A =
     ClickHouseSelectedFixture.file(ClickHouseSelectedFixture.settings(cfg.copy(accounts = None)), f.db.endpoint, None) { path =>
-      cfg.accounts.foreach { a =>
-        val parsed = Wire.parse(Files.readString(Path.of(path)))
-        Files.writeString(Path.of(path), TransferCommandTestInputs.put(parsed, "accounts", accountsJson(a)).noSpaces)
-      }
+      val policy = cfg.indexingPolicy
+      val parsed = Wire.parse(Files.readString(Path.of(path)))
+      val stated = parsed.mapObject(o => o.add("indexing", o("indexing").getOrElse(Json.obj()).mapObject(_.add("defaultEnabled", Json.fromBoolean(policy.defaultEnabled))
+        .add("allowOptIn", Json.fromBoolean(policy.allowOptIn)).add("allowOptOut", Json.fromBoolean(policy.allowOptOut)))))
+      Files.writeString(Path.of(path), cfg.accounts.fold(stated)(a => TransferCommandTestInputs.put(stated, "accounts", accountsJson(a))).noSpaces)
       use(path)
     }
   /** One serving of the dark launcher on the file, as a process serves; the ports are those of its graph. No `.prepare`. */
@@ -101,6 +102,37 @@ private[clickhouse] object Rehearsed {
         s"row ${row.whole("seq")} ${row.text("kind")} ${digest(row.text("key"))} ${digest(row.text("body"))} ${row.whole("deleted")} ${row.text("commit_id")}") ++
       f.db.rows("SELECT toString(uuid) AS database_id FROM system.databases WHERE name = currentDatabase()").map(row => s"database ${row.text("database_id")}")
 
+  private val Uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}".r
+  private def pattern(text: String): String = Uuid.replaceAllIn(text, "<uuid>").replaceAll("[0-9a-f]{32,}", "<hash>").replaceAll("[0-9]+", "<n>")
+  private def paths(json: Json, at: String): Set[String] = json.fold(Set(s"$at:null"), _ => Set(s"$at:bool"), _ => Set(s"$at:number"), _ => Set(s"$at:string"),
+    items => items.iterator.flatMap(paths(_, at + "[]")).toSet + s"$at:array",
+    fields => fields.toIterable.iterator.flatMap { (name, value) => paths(value, s"$at.$name") }.toSet + s"$at:object")
+  /** What the live rows of one stored kind are: how many, the shapes of their keys (generated coordinates normalized) and the paths of their bodies. */
+  final case class Shape(rows: Int, keys: Set[String], body: Set[String])
+  def shapes(f: ClickHouseFixture): Map[String, Shape] =
+    f.db.rows("SELECT kind, key, argMax(body, seq) AS body, argMax(deleted, seq) AS gone FROM control GROUP BY kind, key HAVING gone = 0")
+      .groupBy(_.text("kind")).filter((kind, _) => kind != "commit" && !kind.startsWith("ch.transfer.")).map { (kind, rows) =>
+        kind -> Shape(rows.size, rows.map(r => pattern(r.text("key"))).toSet, rows.flatMap(r => io.circe.parser.parse(r.text("body")).toOption.fold(Set("opaque"))(paths(_, ""))).toSet)
+      }
+  /** The stored rows of the import beside those of a native ClickHouse writer's equivalent history, kind by kind: a difference of count, of the shape of a
+    * key or of a path of a body is printed and fails the case. A kind that one side alone holds is printed. */
+  def compareSeeds(label: String, imported: Map[String, Shape], native: Map[String, Shape]): Unit = {
+    val kinds = (imported.keySet ++ native.keySet).toVector.sorted
+    val table = kinds.map { kind =>
+      (imported.get(kind), native.get(kind)) match {
+        case (Some(i), Some(n)) =>
+          val (keys, body) = ((i.keys -- n.keys, n.keys -- i.keys), (i.body -- n.body, n.body -- i.body))
+          val same = i.rows == n.rows && keys == ((Set.empty[String], Set.empty[String])) && body == ((Set.empty[String], Set.empty[String]))
+          (same, s"${if (same) "same     " else "DIFFERENT"} $kind rows ${i.rows}/${n.rows}; keys only imported ${keys._1.toVector.sorted} only native ${keys._2.toVector.sorted}; " +
+            s"body paths only imported ${body._1.toVector.sorted} only native ${body._2.toVector.sorted}")
+        case (Some(i), None) => (true, s"imported only $kind rows ${i.rows}")
+        case (None, Some(n)) => (true, s"native only   $kind rows ${n.rows}")
+        case (None, None) => (true, kind)
+      }
+    }
+    lines(s"seed comparison $label (imported rows before any start, native writer's equivalent history)", table.map(_._2))
+    same(table.filterNot(_._1).map(_._2), Vector.empty[String], s"the imported rows of $label differ from the native writer's")
+  }
   /** The jobs, the queue and the claim order of an owner, as the doors answer them (no clock of the answer). */
   def queue(d: RehearsedDoors, owner: String): Vector[String] = {
     val q = ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, 100)
@@ -301,7 +333,7 @@ final class PostgresToClickHouseRehearsedAuthorityTest extends munit.FunSuite {
   test("accounts, sessions, tokens, groups, invites, replay, enrollment and preferences of a real PostgreSQL archive answer the same after the real command and a selected start") {
     timed("authority") { inAccountWorld { base =>
       val on = AccountFixtures.switchedOn(base)
-      on.copy(users = on.users :+ UserConfig("d", "d", base.users.head.passwordHashFile, false, false),
+      on.copy(users = on.users :+ UserConfig("d", "d", base.users.head.passwordHashFile, false, false), indexingPolicy = ponygirls.auth.IndexingPolicy(true, true, true),
         accounts = on.accounts.map(a => a.copy(signup = a.signup.copy(requireApproval = true), enrollment = a.enrollment.copy(enabled = true))))
     } { w =>
       val pg = postgresDoors(w.db, w.cfg)
@@ -394,8 +426,8 @@ final class PostgresToClickHouseRehearsedWidthTest extends munit.FunSuite {
         val done = w.invoke("run")
         completed(w, done)
         // The real transfer carried both registrations: the earlier space and its own profile, and the tables of its width.
-        val spaces = w.f.db.rows("SELECT key, argMax(deleted, seq) AS gone FROM control WHERE kind = 'space' GROUP BY key HAVING gone = 0").map(_.text("key"))
-        val profiles = w.f.db.rows("SELECT key, argMax(deleted, seq) AS gone FROM control WHERE kind = 'profile' GROUP BY key HAVING gone = 0").map(_.text("key"))
+        val spaces = w.f.db.rows(s"SELECT key, argMax(deleted, seq) AS gone FROM control WHERE kind = '${ChronicleKinds.Space.name}' GROUP BY key HAVING gone = 0").map(_.text("key"))
+        val profiles = w.f.db.rows(s"SELECT key, argMax(deleted, seq) AS gone FROM control WHERE kind = '${ChronicleKinds.Profile.name}' GROUP BY key HAVING gone = 0").map(_.text("key"))
         assert(spaces.exists(_.contains(earlier.embedding.id)) && spaces.exists(_.contains(current.embedding.id)), s"the import holds ${spaces.size} spaces")
         assert(profiles.exists(_.contains(earlier.profile)) && profiles.exists(_.contains(current.profile)), s"the import holds ${profiles.size} profiles")
         assert(w.tables().contains(ChronicleTables.vectors(earlier.embedding.dimensions).name), "the importer made no table of the retained width")
@@ -439,7 +471,7 @@ final class PostgresToClickHouseRehearsedWidthTest extends munit.FunSuite {
         val ia = pg.auth.browser(cookie)
         val plan = pg.auth.previewOwnerProfileSwitch(ia)
         same((plan.currentProfile, plan.targetProfile), (earlier.profile, current.profile))
-        pg.auth.applyOwnerProfileSwitch(ia, OwnerProfileSwitch.Apply(UUID.randomUUID(), plan.targetProfile, plan.selectionHash), Vector.empty)
+        pg.auth.applyOwnerProfileSwitch(ia, OwnerProfileSwitch.Apply(UUID.randomUUID(), plan.targetProfile, plan.selectionHash), Vector(ponygirls.auth.AccountJson.actor("a")))
         pg.archive.ingest("a", ingestion(List(message("w1", 0, "work under the current profile"))))
         val before = serveLines(pg, cookie)
         lines("registry and work (PostgreSQL before the freeze)", before)
@@ -499,13 +531,13 @@ final class PostgresToClickHouseRehearsedContentTest extends munit.FunSuite {
         s"$label unknown revision: ${said(d.reads.messages("a", id, 0, 100, Some(ContentView(head + 5, None))))}",
         s"$label unknown revision, raw: ${said(d.raw.raw("a", id, Some(head + 5)))}")
   }
-  private def uploadState(s: UploadState): String =
-    s"${s.uploadId} ${s.requestId} ${s.phase} append=${s.append} parts=${s.receivedParts} raw=${s.receivedRawBytes} messages=${s.receivedMessages} last=${s.lastPartSha256} receipt=${s.receipt} failure=${s.failure}"
-
-  test("a session with a replaced revision, and an uploaded append, a committed and an aborted attempt, read the same through every door after the real command, and appends through a second serving") {
-    timed("content") { inWorld { w =>
-      import UploadFixtures.{declaration, header, part, pi, request, send}
-      val pg = postgresDoors(w.db, w.cfg)
+  private final case class Story(rewritten: IngestReceipt, uploaded: SourceIdentity, base: UploadFixtures.Content, delta: UploadFixtures.Content,
+      later: UploadFixtures.Content, more: UploadFixtures.Content, open: UploadOpen, firstAsk: IngestRequest, first: IngestReceipt, committed: UUID,
+      abandoned: UUID, appended: UUID, receipt3: IngestReceipt)
+  /** The history of the case, through the ports of one writer: a source with a replaced revision, an uploaded source that is appended to by a committed
+    * attempt, an aborted attempt with a part, and a second committed append. */
+  private def story(pg: RehearsedDoors): Story = {
+    import UploadFixtures.{declaration, header, part, pi, request, send}
       // One message to a revision: the importer's census admits eight keyed records an archive.
       val rewritten = UploadFixtures.source()
       val r1 = pg.archive.ingest("a", ingestion(List(message("p1", 0, "pinned revision λ🐎")), Some(rewritten), 0))
@@ -525,12 +557,24 @@ final class PostgresToClickHouseRehearsedContentTest extends munit.FunSuite {
       send(pg.uploads, "a", abandoned, part(0, more))
       pg.uploads.abort("a", abandoned)
       same((receipt.sessionId, receipt.revision), (first.sessionId, 2))
-      val later = pi("z", "r", "user", "third revision", 4)
+      val later = pi("z", "r", "user", "third revision", 3)
       val appended = pg.uploads.open("a", declaration(uploaded, 2, base ++ delta ++ later, Some(base ++ delta))).uploadId
       send(pg.uploads, "a", appended, part(0, later))
       val receipt3 = pg.uploads.commit("a", appended)
       same((receipt3.sessionId, receipt3.revision), (first.sessionId, 3))
-      val subjects = Vector(Subject("rewritten", r2.sessionId, 2, Vector((1, "p1", "revision"), (2, "c1", "revision"))),
+    Story(r2, uploaded, base, delta, later, more, open, firstAsk, first, committed, abandoned, appended, receipt3)
+  }
+
+  private def uploadState(s: UploadState): String =
+    s"${s.uploadId} ${s.requestId} ${s.phase} append=${s.append} parts=${s.receivedParts} raw=${s.receivedRawBytes} messages=${s.receivedMessages} last=${s.lastPartSha256} receipt=${s.receipt} failure=${s.failure}"
+
+  test("a session with a replaced revision, and an uploaded append, a committed and an aborted attempt, read the same through every door after the real command, and appends through a second serving") {
+    timed("content") { inWorld { w =>
+      import UploadFixtures.{declaration, part, pi, send}
+      val pg = postgresDoors(w.db, w.cfg)
+      val st = story(pg)
+      import st.*
+      val subjects = Vector(Subject("rewritten", rewritten.sessionId, 2, Vector((1, "p1", "revision"), (2, "c1", "revision"))),
         Subject("uploaded", first.sessionId, 3, Vector((1, "m", "base"), (2, "r", "delta"), (3, "z", "third"))))
       def uploads(d: RehearsedDoors): Vector[String] = Vector(
         "committed status: " + said(uploadState(d.uploads.status("a", committed))),
@@ -549,6 +593,12 @@ final class PostgresToClickHouseRehearsedContentTest extends munit.FunSuite {
       lines("content (PostgreSQL before the freeze)", before)
       assert(before.exists(_.contains("pinned revision")) && before.exists(_.contains("current revision")) && before.exists(_.contains("first delta")), "the source holds no pinned and current content")
       completed(w, w.invoke("run"))
+      val imported = shapes(w.f)
+      ClickHouseFixture { n =>
+        ClickHouseSelectedFixture.prepare(ClickHouseSelectedFixture.settings(w.cfg), n.db.endpoint)
+        launching(w.cfg, n) { path => serving(path)(story) }
+        compareSeeds("content", imported, shapes(n))
+      }
       launching(w.cfg, w.f) { path =>
         serving(path) { ch =>
           val after = observe(ch, subjects) ++ uploads(ch) ++ Vector(s"statuses: ${said(ch.reads.statuses("a", 0, 100))}")
@@ -557,7 +607,7 @@ final class PostgresToClickHouseRehearsedContentTest extends munit.FunSuite {
         // The second serving appends to the uploaded source through the upload door; the prior revisions are as they were.
         serving(path) { ch =>
           val frozen = pinned(ch, subjects(1), Vector(Some(1), Some(2), Some(3)))
-          val after = pi("y", "z", "user", "appended after the move", 5)
+          val after = pi("y", "z", "user", "appended after the move", 4)
           val fourth = declaration(uploaded, 3, base ++ delta ++ later ++ after, Some(base ++ delta ++ later))
           val live = ch.uploads.open("a", fourth).uploadId
           val sent = send(ch.uploads, "a", live, part(0, after))
