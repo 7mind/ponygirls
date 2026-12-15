@@ -161,7 +161,8 @@ final class MongoOwnedRoleFixture private (binary: String) extends AutoCloseable
   }
 
   private def tail(file: Path): String =
-    try Files.readAllLines(file).asScala.takeRight(LogEndLines).mkString("\n") catch { case NonFatal(_) => "(none)" }
+    // A line that holds a secret of this run (the server logs the user it authenticates or creates) is left out.
+    try Files.readAllLines(file).asScala.filterNot(exposes).takeRight(LogEndLines).mkString("\n") catch { case NonFatal(_) => "(none)" }
 
   private def command(database: String, fields: (String, BsonValue)*): BsonDocument =
     administrator.getDatabase(database).runCommand(document(fields*), classOf[BsonDocument])
