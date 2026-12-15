@@ -59,17 +59,15 @@ final class ClickHouseHeldFillWalkSecondLookTest extends munit.FunSuite {
     def detach(row: SearchFill.Source, point: PiecesSwitch.IndexPoint): Unit = real.detach(row, point)
   }
 
-  /** The first component of the stored legacy vector of the first slot, moved by one half in the store's own form and read back on another connection. */
-  private def plantVector(f: ClickHouseFixture, w: World, id: UUID): Unit = {
+  /** The stored legacy vector of the first slot, deleted in the store's own form and counted again on another connection. */
+  private def dropVector(f: ClickHouseFixture, w: World, id: UUID): Unit = {
     val pub = PubRow.value(w.independent.readSnapshot((view, _, _, _) => view.get(ChronicleKinds.Pub.name, PubRow.key(Owner, id))).get)
     val table = ChronicleTables.vectors(w.config.embedding.dimensions).name
     val addr = s"namespace=${positive(Owner)} AND source=${positive(id.toString)} AND stage=${positive(pub.runs.head.vectors)} AND ordinal=0"
-    def stored = f.db.rows(s"SELECT embedding FROM $table WHERE $addr").map(_.decimals("embedding").map(_.toDouble))
-    val old = stored
-    require(old.size == 1)
-    f.db.command(s"ALTER TABLE $table UPDATE embedding=arrayMap((x, i) -> if(i = 1, x + 0.5, x), embedding, arrayEnumerate(embedding)) WHERE $addr SETTINGS mutations_sync=2")
-    val now = stored
-    require(now.size == 1 && math.abs(now.head.head - old.head.head - 0.5) < 1e-4 && now.head.tail == old.head.tail)
+    def count = f.db.rows(s"SELECT count() AS n FROM $table WHERE $addr").head.whole("n")
+    require(count == 1)
+    f.db.command(s"ALTER TABLE $table DELETE WHERE $addr SETTINGS mutations_sync=2")
+    require(count == 0)
   }
 
   check("damage to the legacy posting under an ordinarily installed head ends the walk as an unproved admission of that publication, not as the reading's own signal") { f =>
@@ -86,11 +84,11 @@ final class ClickHouseHeldFillWalkSecondLookTest extends munit.FunSuite {
     assertEquals(attempt(direct(lane(w), HeldPiecesProof.Reason.Posting)), (answer, seen))
   }
 
-  check("damage to another fact of the legacy evidence under an ordinarily installed head ends the walk as the neutral walk ends for a reading that returns it directly") { f =>
+  check("the loss of a legacy vector, another fact of the legacy evidence, under an ordinarily installed head ends the walk as the neutral walk ends for a reading that returns it directly") { f =>
     val w = world(f)
     val (key, _) = w.root(2)
     assertEquals(w.fill(key), PiecesFill.Outcome.Installed)
-    plantVector(f, w, key.session)
+    dropVector(f, w, key.session)
     val reference = attempt(direct(lane(w), HeldPiecesProof.Reason.Vector))
     val reason = reference._1.failed.get match {
       case invalid: HeldPiecesWork.Invalid => invalid.reason
