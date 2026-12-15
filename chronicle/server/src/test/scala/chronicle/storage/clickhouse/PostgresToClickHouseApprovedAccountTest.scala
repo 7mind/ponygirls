@@ -393,8 +393,9 @@ private[clickhouse] final class Checks {
 final class PostgresToClickHouseApprovedAccountTest extends munit.FunSuite {
   import ApprovedWorld.*
   import ClickHouseSelectedFixture.*
-  // PROVISIONAL (ruling C, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, completed case times: the readback case 485.6 s, 476.7 s and 449.4 s, the moved account
+  // 415.1 s and 380.9 s (host load 45 to 75). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 1470.seconds
 
   private def inWorld[A](use: ApprovedWorld => A): A = Pair.postgres { base =>
     val cfg = configured(base)
@@ -548,10 +549,12 @@ final class PostgresToClickHouseApprovedAccountTest extends munit.FunSuite {
       def planted(label: String, change: => Unit, readBack: => Unit, restore: => Unit, code: Refusal, kind: Logical): Unit = checks(label) {
         change
         try { readBack; refusedAndUnmoved(label, code, kind) } finally restore
-        same(w.stored(story.name), Some(original))
+        // The credential identity of an imperative account is its password hash: a failure prints digests, never the value.
+        same(w.stored(story.name).map(r => r.copy(credential = ApprovedWorld.digest(r.credential))), Some(original.copy(credential = ApprovedWorld.digest(original.credential))))
       }
       planted("a changed credential identity", w.plant(original.copy(credential = original.credential + "-changed")),
-        same(w.stored(story.name).map(_.credential), Some(original.credential + "-changed")), w.plant(original), Refusal.ManifestMismatch, Logical.User)
+        same(w.stored(story.name).map(r => ApprovedWorld.digest(r.credential)), Some(ApprovedWorld.digest(original.credential + "-changed"))), w.plant(original),
+        Refusal.ManifestMismatch, Logical.User)
       planted("a flipped enabled flag", w.plant(original.copy(enabled = false)),
         same(w.stored(story.name).map(_.enabled), Some(false)), w.plant(original), Refusal.MissingLink, Logical.AdmissionAccount)
       val relogin = original.login + "x"
