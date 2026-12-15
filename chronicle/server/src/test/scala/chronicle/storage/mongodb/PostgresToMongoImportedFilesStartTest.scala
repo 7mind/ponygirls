@@ -36,8 +36,10 @@ import MongoTransferProtocolTest.{authoritySeed, deployment}
   * Retired standing, its root receipt and the hand-off stamp are the independent evidence of the other database and of the
   * directory; the directory and the database are compared through independent images around the observation and the admission. */
 final class PostgresToMongoImportedFilesStartTest extends ServerSuite {
-  // PROVISIONAL (ruling F, 14 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout = 15.minutes
+  // The owner's rule for a new case of this campaign: three times its largest completed time, rounded up to 15 s; set by
+  // the coordinator. The one case completed in 140.6 s (host load 51 to 46), 127.7 s (27 to 45) and 124.5 s (about 23),
+  // on 14 and 15 December 2026.
+  override val munitTimeout = 435.seconds
 
   import TransferCommandBindings.{Authority, FilesPlacement, Native, NativeRequest, RootLoan}
 
