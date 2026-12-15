@@ -4,7 +4,7 @@ import chronicle.{Fixtures as Product, PiecesPreparationJournal as J, *}
 import chronicle.api.{ArchiveQuery, ArchiveSort, ClientEnvelope, ContentView, IngestReceipt, JobState, LoginRequest, Message, Operation, ReindexStatusResult, SearchFilter, SearchMode, SearchQuery, SearchResult, SortDirection,
   SourceIdentity}
 import chronicle.storage.transfer.*
-import chronicle.storage.transfer.Manifest.Kind
+import chronicle.storage.transfer.Manifest.{Bounds, Kind}
 import chronicle.storage.transfer.TransferPairSupport
 import java.nio.file.Files
 import java.nio.file.Path
