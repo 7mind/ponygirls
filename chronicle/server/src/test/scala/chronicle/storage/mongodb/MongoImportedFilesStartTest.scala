@@ -693,6 +693,21 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       } finally { Files.deleteIfExists(keys.resolve("key")); Files.delete(keys) }
     }
   }
+  database.test("an extent collection that exists without a declared index is refused before anything is made: the completion is not a repair") { db =>
+    timed("extent index missing") { worlds(db) { w =>
+      w.completed()
+      val segments = MongoExtentRows.Segments
+      assertEquals(db.indexes(segments.name), segments.indexes.map(_.name).toSet + "_id_")
+      // Damage by the fixture's own client, read back before the product is called.
+      Using.resource(com.mongodb.client.MongoClients.create(db.server.uri)) { client =>
+        client.getDatabase(db.name).getCollection(segments.name).dropIndex("file_start")
+      }
+      assertEquals(db.indexes(segments.name), Set("_id_"))
+      refusing(w, "store-catalogue")(serve(w, w.launch(new Reader))(_ => fail("a handle was delivered")))
+      assertEquals(db.indexes(segments.name), Set("_id_"))
+    } }
+  }
+
 }
 
 /** The independent images that these suites compare around every probe, refusal and admission: the directory through a recursive
