@@ -302,7 +302,7 @@ private[mongodb] object PostgresToMongoFilesUploads {
   }
 }
 
-import PostgresToMongoFilesUploads.*
+import PostgresToMongoFilesUploads.{Fixed, Seen, Session, World, aligned, c1, delta, expected, inWorld, isObject, kept, listing, pad, rawBytes, read, stoppedShort, timed, uploaded}
 
 /** RED then green: the committed part upload of 233 raw bytes (not a multiple of 64) crosses with the real command; so does the control whose
   * raw length is 256. Each case prints the exported terminal record's `end.rawBytes`, the size of its `end.rawState` and the size that a
