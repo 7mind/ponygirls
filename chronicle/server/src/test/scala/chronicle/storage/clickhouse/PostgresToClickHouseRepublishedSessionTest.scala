@@ -344,7 +344,9 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   protected def seedOf(f: ClickHouseFixture, config: Config, owner: String, name: String, session: UUID): Seed = {
     val engine = f.engine()
     val gens = engine.read(v => v.range(GenRow.kind.page()(None, 100)).map(GenRow.value)).unsafeRunSync().filter(_.source == session).sortBy(_.revision)
-    val roles = Map(session.toString -> name) ++ gens.map(g => g.id.toString -> s"$name.g${g.revision}") ++ gens.flatMap(g => Option(g.lineage).map(l => l.toString -> s"$name.lineage"))
+    // A root's lineage is its own id: a generation's role wins over its lineage's, so that two roots of one session have two roles.
+    val roles = Map(session.toString -> name) ++ gens.flatMap(g => Option(g.lineage).map(l => l.toString -> s"$name.lineage")) ++
+      gens.map(g => g.id.toString -> s"$name.g${g.revision}")
     val attempts = engine.read(v => v.range(ClickHousePiecesJournalRows.kind.page()(None, 100)).map(ClickHousePiecesJournalRows.value)).unsafeRunSync()
       .filter(_.key.session == session).sortBy(a => (gens.find(_.id == a.key.candidate).fold(0)(_.revision), a.number))
     val index = new ponygirls.retrieval.clickhouse.ClickHouseRetrieval(SessionProjection.piecesNamespace, None, 1, None, ponygirls.retrieval.RetrievalLayout.Manifest)
