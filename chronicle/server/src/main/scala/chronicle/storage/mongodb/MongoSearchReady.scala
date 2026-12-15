@@ -113,7 +113,12 @@ private[chronicle] object MongoSearchReady {
             val binding = store.read { unit =>
               MongoTransferJournal.guard(unit)
               Layout.require(unit)
-              val root = MongoFilePlacement.binding(unit).getOrElse(MongoFilePlacement.invalidSelection())
+              // No binding row: what the native reading asks of this store comes first (it refuses an archive no serving installed,
+              // as under a native selection); an archive that lives in the store is what the directory selection does not match.
+              val root = MongoFilePlacement.binding(unit).getOrElse {
+                val _ = MongoSearchStartup.reopenOn(unit, resolved, catalog, None)
+                MongoFilePlacement.invalidSelection()
+              }
               MongoSearchStartup.reopenOn(unit, resolved, catalog, Some(root))
               root
             }
