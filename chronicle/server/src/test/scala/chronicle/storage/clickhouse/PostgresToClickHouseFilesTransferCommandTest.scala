@@ -5,7 +5,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.PublicationFixtures.{Scripted, Vectors, context, request as publication}
 import chronicle.TransferCommandBindings.{FilesOpener, FilesPlacement, Native, NativeRequest, Release}
-import chronicle.api.{ContentView, MessagesResult, RawFileInfo, RawManifest, RawResult, SessionInfo, UploadPhase}
+import chronicle.api.{ContentView, MessagesResult, PassageSpansResult, PassagesResult, RawFileInfo, RawManifest, RawResult, SessionInfo, StatusResult, UploadPhase}
 import chronicle.storage.clickhouse.ImportedFilesObservations as Observations
 import chronicle.storage.files.{DiskByteFixture, FileLayout, ObjectId, RootBinding}
 import chronicle.storage.transfer.*
@@ -69,7 +69,9 @@ private[clickhouse] object FilesTransferRehearsal extends munit.Assertions {
     * hand-off hard-linked it (`relinked`). */
   def grew(before: Dir, after: Dir, what: String, relinked: Boolean = false)(fresh: String => Boolean): Set[String] = {
     val gone = before.keySet -- after.keySet
-    def same(n: String, a: Entry, b: Entry): Boolean = if (relinked && n == FileLayout.Marker) a.copy(links = 0) == b.copy(links = 0) else a == b
+    // A directory's link count follows its subdirectories (a new shard); that is no change of the directory itself.
+    def same(n: String, a: Entry, b: Entry): Boolean =
+      if (a.kind == "dir" || (relinked && n == FileLayout.Marker)) a.copy(links = 0) == b.copy(links = 0) else a == b
     val changed = before.collect { case (n, e) if after.get(n).exists(now => !same(n, e, now)) => n }.toSet
     assertEquals((gone, changed), (Set.empty[String], Set.empty[String]), s"$what: entries went or changed")
     val added = after.keySet -- before.keySet
@@ -168,6 +170,17 @@ private[clickhouse] object FilesTransferRehearsal extends munit.Assertions {
       Right(Seen(Option.when(head)(reads.session(reader, id)), reads.messages(reader, id, 0, 100, Some(ContentView(revision, None)), ReadBudget.unrestricted), raw,
         raws.manifest(reader, _ => (), id, Some(revision)), (pin.id, pin.revision, pin.file),
         spans.map((from, until) => (from, until, raws.window(reader, _ => (), pin, from, until).toVector))))
+    } catch { case e: DomainError => Left(e.code) }
+
+  /** What the Archive's reading doors answer for a source with a published older revision beside a newer head. */
+  final case class Doors(session: SessionInfo, raws: Vector[RawResult], messages: Vector[MessagesResult], passages: PassagesResult,
+    spans: Vector[PassageSpansResult], statuses: StatusResult)
+  def doors(reads: SessionReads, raws: RawStore, reader: String, id: UUID, published: ContentView): Either[String, Doors] =
+    try {
+      val passages = reads.passages(reader, id, 0, 100, Some(published))
+      Right(Doors(reads.session(reader, id), Vector(1, 2).map(r => raws.raw(reader, id, Some(r))),
+        Vector(1, 2).map(r => reads.messages(reader, id, 0, 100, Some(ContentView(r, None)), ReadBudget.unrestricted)), passages,
+        passages.passages.map(p => reads.passageSpans(reader, id, p.id, 0, 100, Some(published))).toVector, reads.statuses(reader, 0, 100, ReadBudget.unrestricted)))
     } catch { case e: DomainError => Left(e.code) }
 
   final class Serving(val archive: PostgresArchive, val uploads: UploadStore)
@@ -548,24 +561,30 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
 
   /** Source S: revision 1 published by the PostgreSQL worker, revision 2 the head (ingested only; its job retained). Source T: one
     * upload of two parts that ends inside a block. Three revisions, four objects. Returns S's id. */
-  private def rich(w: World): UUID = w.serving { s =>
+  private def rich(w: World): (UUID, ContentView) = w.serving { s =>
     val worker = ModelFixtures.worker(s.archive, new Scripted, new Vectors, w.cfg, new WorkerLog().logger)
     val one = publication(List(context(0)))
     val first = s.archive.ingest("a", one)
     assert(worker.once.unsafeRunSync(), "the worker published nothing")
+    val published = s.archive.session("a", first.sessionId).view
+    assert(published.generationId.nonEmpty, "the first revision is not published")
     s.archive.ingest("a", publication(List(context(0), context(1)), Some(one.source), 1))
     val identity = UploadFixtures.source()
     val twoParts = Vector(UploadFixtures.header(1) ++ UploadFixtures.pi("u1", "s", "user", "question λ🐎", 1), UploadFixtures.pi("a1", "u1", "assistant", "answer é", 2))
     val opened = s.uploads.open("a", UploadFixtures.declaration(identity, 0, twoParts.reduce(_ ++ _), None))
     twoParts.zipWithIndex.foreach((c, i) => UploadFixtures.send(s.uploads, "a", opened.uploadId, UploadFixtures.part(i, c)))
     assertEquals(s.uploads.commit("a", opened.uploadId).revision, 1)
-    first.sessionId
+    first.sessionId -> published
   }
 
   test("a stage reply and a copy reply are lost, the readback is interrupted before verification, a wrong deployment, target and pin advance nothing; the exact resume completes") {
     timed("resume") { inWorld() { w =>
       val steps = new Steps
-      val sourceId = rich(w)
+      val (sourceId, published) = rich(w)
+      // The Archive's doors as PostgreSQL answers them before the freeze: the owner, and an outsider who is denied.
+      val pgDoors = w.serving(s => Vector("a", "b").map(r => r -> doors(s.archive, s.archive, r, sourceId, published)))
+      assertEquals(pgDoors(0)._2.map(_.passages.passages.nonEmpty), Right(true))
+      assertEquals(pgDoors(1)._2, Left("not-found"))
       val untouched = listing(w.root.path)
       assertEquals(w.sourceNow(), SourceStanding.Active(w.archive): SourceStanding)
       val originals = objectsOf(untouched)
@@ -691,6 +710,11 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
         val completeRows = w.live(ClickHouseTransferRows.CompleteEvent)
         assertEquals((verifiedRows.size, completeRows.size), (1, 1))
         w.sourceWriteRefused()
+      }
+      steps("the dark entrance serves the older published revision and the newer head as PostgreSQL answered: raw, messages, passages, spans, statuses") {
+        w.serve { ready =>
+          assertEquals(Vector("a", "b").map(r => r -> doors(ready.native, ready.native.rawStore(64), r, sourceId, published)), pgDoors)
+        }
       }
       steps("a terminal resume is the historical Complete and changes nothing") {
         val done = w.targetNow()
