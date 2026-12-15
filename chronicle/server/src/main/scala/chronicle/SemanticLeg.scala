@@ -22,25 +22,58 @@ final case class SemanticLegBudget(firstScanTuples: Int,exactScanChunks: Int,sec
     "config","invalid semantic leg budget")
 }
 object SemanticLegBudget {
-  /** The pieces up to which a visible set is ranked exactly and not walked (owner decision Q556 of 2026-12-09).
+  /** The pieces up to which a visible set is ranked exactly and not walked (owner decisions Q556 of 2026-12-09,
+    * which made it 125,000 pieces, and Q643 of 2026-12-14, which made it 250,000).
     * Chronicle's own: Haystack and Manure name `SemanticScan.Exact`, rank exactly at every size and read no bound. Under a
     * filter a walk needs about 1,000 times the archive's pieces over the filter's to fill a window with an evenly
-    * spread text, and the second pass cannot complete what the filter left short. Measured on production that day,
-    * read-only, with the product's statements: under a project of 99,905 pieces the walk refused two texts of four
-    * after 15 to 20 s and answered the others in 1.4 to 3.1 s, where the exact ranking answered every text in 1.8
-    * to 2.4 s; under one of 203,569 pieces the walk answered every text in 0.5 to 1.7 s and the exact ranking took
-    * 3.3 to 3.9 s. 125,000 pieces are about 2.5 s of exact ranking, half of the shortest statement deadline that a
-    * search meets (5 s), and about where the two routes cross on an archive of 6.8 million pieces. */
-  val exactPieces = 125000
+    * spread text, and the second pass cannot complete what the filter left short.
+    *
+    * The earlier measurement, which the bound of 125,000 pieces rested on: on production on 2026-12-09, read-only,
+    * with the product's statements, on an archive of 6.8 million pieces. Under a project of 99,905 pieces the walk
+    * refused two texts of four after 15 to 20 s and answered the others in 1.4 to 3.1 s, where the exact ranking
+    * answered every text in 1.8 to 2.4 s; under one of 203,569 pieces the walk answered every text in 0.5 to 1.7 s
+    * and the exact ranking took 3.3 to 3.9 s.
+    *
+    * The measurement that the bound of 250,000 rests on, on the team's deployment on 2026-12-14, read-only, with
+    * the product's statements: under projects of 41,836, 65,221, 100,811 and 106,667 pieces, which were ranked
+    * exactly at once already, the exact ranking took 0.37 to 1.47 s and the pass through the index 1.3 to 8.3 s,
+    * short in 5 of 12 runs; under a project of 217,422 pieces the exact ranking took 2.3 to 3.2 s for each of
+    * eight texts and the pass 3.5 to 8.3 s, short for four of the eight; under a project of 311,669 pieces the
+    * pass took 0.30 to 3.2 s and was never short, and the exact ranking 3.8 to 5.0 s. So the exact ranking won
+    * every run up to 217,422 pieces (20 of 20) and lost every run at 311,669 (8 of 8); it cost 8.8 to 16.2 µs a
+    * piece. No size between the two projects was measured: the bound lies between them, and where the two routes
+    * cross there is not known.
+    *
+    * An exact ranking of 250,000 pieces was not measured. By the measured rates it takes 2.2 to 4.1 s (the 8.8 to
+    * 16.2 µs a piece of 2026-12-14), 4.0 to 4.8 s (the 16.2 to 19.2 µs of the project of 203,569 pieces on
+    * 2026-12-09) or 4.5 to 6.0 s (the 18.0 to 24.0 µs of the project of 99,905 pieces that day). The shortest
+    * statement deadline that a search by this bound meets is the 5 s that end a statement of an admitted read of
+    * the session search of `search.index: legacy` (`ReadMaterialization.admitted`: the tool calls of an MCP test
+    * run; the live MCP endpoint reads without that limit, under the role's statement timeout). Under those 5 s the ranking of a set near the bound is ended at the
+    * slower of these rates, and the request fails as a statement's deadline fails it: the margin is small, and it
+    * was not measured. Of the route of before, the first pass alone was measured under the project of 217,422
+    * pieces: it took 3.5 to 8.3 s and came back short for four of eight texts. Under those 5 s a pass that takes
+    * longer is ended and the request fails; a short pass that returns within them is followed by the second pass,
+    * which has 5 s of its own, and, where that leaves the leg short or is ended, by the count and the exact ranking
+    * that complete it ([[SemanticLeg.counted]]). No time of the second pass or of a completion under that limit was
+    * measured, and no outcome of a request. */
+  val exactPieces = 250000
   /** The sum, over a filter's sessions, of the pieces that their publications recorded under the served embedding
     * space up to which the count before a walk is taken to [[exactPieces]]: that bound itself, so that the long
     * count is sent where the recorded numbers say that the set can be within the bound, and nowhere else.
-    * Measured on production (2026-12-09): under the two largest projects a count to 125,001 takes 0.25 to 0.47 s
-    * where the count to 20,001 takes 0.03 to 0.05 s, on every request. The limit was first chosen by the number of
+    * Measured on production (2026-12-09, the bound at 125,000 pieces and the long count's limit at 125,001): under
+    * the two largest projects a count to 125,001 took 0.25 to 0.47 s where the count to 20,001 took 0.03 to 0.05 s,
+    * on every request. Measured on the team's deployment (2026-12-14, a diagnostic, one run each): the count of a
+    * project's 217,422 pieces, taken whole, took 170 and 200 ms, and of one of 311,669 pieces 251 and 329 ms; the
+    * count that stops at 20,001 took 31 to 76 ms under six filters. A count that stops at 250,001 was not
+    * measured.
+    *
+    * The limit was first chosen by the number of
     * the filter's sessions (1,000), which made every count read the whole relation of the admitted sessions (about
     * 200 ms of a count under a project of 663 sessions) and took a filter of many small sessions for a large one.
-    * Measured on production (2026-12-10, read-only, one reader, a diagnostic statement that puts this gate around
-    * the count of before): in the seven projects read the recorded numbers of the served space summed to the
+    * Measured on production (2026-12-10, read-only, one reader, a diagnostic statement that puts this gate, of
+    * that day's 125,000 pieces, around the count of before): in the seven projects read the recorded numbers of
+    * the served space summed to the
     * visible pieces exactly; the count took 43 ms under a project of 663 sessions where it took 38 to 39 without a
     * gate, 58 to 66 ms under one of 1,281 sessions where it took 20, and 113 to 121 ms under one of 7,113 sessions
     * where it took 23 to 27. The sum itself cost 1.5 ms there: the rest is the relation of the admitted sessions,
@@ -50,16 +83,27 @@ object SemanticLegBudget {
     * the search rows, and a publication of a release before the number was recorded (migration 028) has none and
     * counts as none. The numbers change the limit only where their sum and the rows lie on two sides of
     * `gatePieces`. Where the sum is at most `gatePieces` and the rows are more (the numbers say less), the count
-    * runs to the larger limit, where a true sum would have stopped it at the smaller one. Where the sum is above
+    * runs to the larger limit, where a true sum would have stopped it at the smaller one: to 250,001, where under
+    * the bound of 125,000 pieces it stopped at 125,001 for a sum within that bound and at 20,001 for a sum above
+    * it. Where the sum is above
     * `gatePieces` and the rows are within it (the numbers say more), the count stops at the smaller limit, and a
     * set above that is walked, and completed where the walk comes back short. Numbers that say less or more than
     * the rows on one side of `gatePieces` choose the limit that the rows would: numbers below the rows and above
     * `gatePieces` still choose the smaller one. The count decides in every case. */
   val gatePieces = exactPieces
-  /** The pieces up to which a leg that is still short after its second pass is ranked exactly (the same decision):
-    * about 10 s at the measured rate of 16 to 20 µs a piece, a third of the 30 s of a session's statement timeout
-    * and of the web's statement deadline. Under an admitted read's 5 s a statement the ranking of more than about
-    * 250,000 pieces is ended. */
+  /** The pieces up to which a leg that is still short after its second pass is ranked exactly (owner decision Q556
+    * of 2026-12-09): about 10 s at the rate of 16 to 20 µs a piece measured that day (8.1 to 12.0 s at that day's
+    * 16.2 to 24.0 µs, 4.4 to 8.1 s at the 8.8 to 16.2 µs of 2026-12-14), a third of the 30 s of a session's
+    * statement timeout and of the web's statement deadline. Under an admitted read's 5 s a statement the ranking of
+    * more than about 250,000 pieces is ended at 20 µs a piece, and of more than about 310,000 at the slowest rate
+    * of 2026-12-14 (311,669 pieces took 3.8 to 5.0 s that day): that is [[exactPieces]] and little more. A
+    * completion ranks a set above the bound that its request's count applied: [[exactPieces]], or the 20,000 pieces
+    * of `gatedScanChunks` under a filter whose sessions' recorded pieces sum to more than [[gatePieces]], where a
+    * search gives [[SemanticLeg.counted]] that bound ([[PieceRetrieval.run]]) and a set of 20,001 to 500,000 pieces
+    * that two walks leave short is completed; a larger one is refused after the count that follows them. Whichever
+    * bound applied, under those 5 s the completion of a set
+    * above about 250,000 pieces is ended at the slower of the measured rates; a completion reaches its 500,000
+    * pieces under the longer limits. */
   val completedPieces = 500000
   /** The first pass is today's scan; a visible set of at most `exactScanChunks` is ranked exactly, before a walk
     * where it is counted first and after a short one otherwise; a larger one by an iterative scan of up to

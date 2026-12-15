@@ -47,11 +47,13 @@
 # entries each leg once through the index, no count, no second execution; with them the leg through the index, the
 # count of its visible set and the leg through the index again, the second pass, under two scan settings
 # (hnsw.max_scan_tuples, hnsw.scan_mem_multiplier) that are each larger than the ones the request's first pass ran
-# under, as the log has both (the script holds no copy of their values; the pass's deadline is not read), and,
-# where that pass did not fill the leg, the count
+# under, as the log has both (the script holds no copy of their values; the pass's deadline is not read; the visible
+# set of a request without a filter, the background's 300,000 pieces with the template's 100, is above the 250,000
+# of SemanticLegBudget.exactPieces, and a visible set within that bound would have its leg ranked exactly after the
+# count, which is not the sequence asserted here), and, where that pass did not fill the leg, the count
 # once more and the leg exactly, whether the request is then answered or fails; under each project filter, in every
 # state, through MCP the count and then the leg exactly, with no pass through the index (the medium project's 30,000
-# pieces are within the 125,000 up to which a counted set is ranked exactly, SemanticLegBudget.exactPieces, and above
+# pieces are within the 250,000 up to which a counted set is ranked exactly, SemanticLegBudget.exactPieces, and above
 # the 20,000 of before 2026-12-09, when the count of such a filter was followed by the leg through the index), and of
 # the list the same two statements, the count and then the leg exactly, with no pass through the index: the project is
 # a required field of the list's expression, under which its operand is counted before it is ranked (the list without
@@ -63,7 +65,8 @@
 # An assertion prints `ok - <form>, work_mem <memory>, …` or `not ok - …`; a run that ends normally prints a line of
 # JSON, its summary, at its end, and one that an error ends (a server log that cannot be read) prints none; the script
 # fails if a run fails, and a run that fails does not keep the others from running.
-# The four runs with the native server on 2026-12-08
+# The four runs with the native server on 2026-12-08, on a tree whose bound of the exact ranking was the 20,000
+# pieces of that tree's CandidatePolicy.exactScanChunks, not the 250,000 named above
 # (N = 220,000; beside other work on the host; a run's directory by `du` at the run's end): under 64MB 440 s and
 # 11.7 GiB for the form piece, 448 s and 6.9 GiB for the form text; under 4MB 434 s and 11.7 GiB, 468 s and 6.9 GiB.
 # About 30 minutes and 37 GiB together. From the repository root:

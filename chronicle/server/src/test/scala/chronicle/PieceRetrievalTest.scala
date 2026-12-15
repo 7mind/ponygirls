@@ -2741,13 +2741,14 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(leg,Right(every.take(window)))
       }
     }},
-    "unit MF (the medium filter), ruling 3, the gate stops: where the publications of the same 1,001 sessions recorded 1,000 pieces each, the count's gate reads the admitted relation as far as the session that takes the sum of the recorded numbers past the product's 125,000 and no farther, at most 127 sessions in one scan; the count then stops at 20,001 and the set is walked; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) => reading(s) { reads =>
+    "unit MF (the medium filter), ruling 3, the gate stops: where the publications of the same 1,001 sessions recorded 1,000 pieces each, the count's gate reads the admitted relation as far as the session that takes the sum of the recorded numbers past the product's exact bound and no farther, in one scan: at most the sessions that sum to the bound, the one that passes it and the one that the scan reads ahead; the count then stops at 20,001 and the set is walked; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) => reading(s) { reads =>
       val form=stored(s); val module=retrieval(s)
       val built=admission(s,"a",project("small"))
       val said=1000
       // The sessions whose numbers take the sum past the bound, and the one that the window's node reads ahead.
       val needed=SemanticLegBudget.production.exactScanChunks/said+1+1
-      assertEquals((admittedRows(s,built).size,needed),(smallSessions,127),"the fixture")
+      assertEquals(admittedRows(s,built).size,smallSessions,"the fixture")
+      assert(needed<smallSessions,s"the fixture: its $smallSessions sessions are no more than the $needed that the gate may read, and a gate that read them all would pass")
       recording(s,f,said) {
         assertEquals(countRow(s,module.count(built,form)),(ponygirls.retrieval.postgres.PostgresCandidatePolicy.exactScanChunks+1L,false),"the count's row under the product's budget")
         val (sent,leg)=reads.sent(SemanticLegBudget.production,built,semantic)
