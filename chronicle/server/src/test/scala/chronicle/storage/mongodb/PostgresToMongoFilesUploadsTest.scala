@@ -4,7 +4,8 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.TransferCommandBindings.{Authority, FilesOpener, FilesPlacement, Native, NativeRequest, Release, RootLoan}
-import chronicle.api.{AccountReading, IngestReceipt, Message, RawFile, SourceIdentity}
+import chronicle.Wire
+import chronicle.api.{IngestReceipt, Message, RawFile, SourceIdentity}
 import chronicle.storage.files.{DiskByteFixture, RootBinding}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Admission
