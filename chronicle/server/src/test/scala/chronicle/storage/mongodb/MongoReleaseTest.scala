@@ -5,6 +5,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.*
 import chronicle.storage.files.FileLayout
+import chronicle.storage.mongodb.MongoOwnedRoleFixture.Privilege
 import io.circe.Json
 import java.io.{OutputStream, PrintStream}
 import java.lang.management.ManagementFactory
@@ -19,8 +20,8 @@ import java.util.concurrent.CompletableFuture
 import scala.util.Using
 
 /** MongoDB at the public entry point (`Main.run`, the shipped registry and selector, [[MongoRelease]]): what each verb answers
-  * before anything is contacted, and a declared configuration that serves on either ordinary placement, is released and serves
-  * again. A refusal is told by the stage and the code of its one line. */
+  * before anything is contacted, a declared configuration that serves on either ordinary placement, is released and serves again,
+  * and a start the server refuses for a missing privilege. A refusal is told by the stage and the code of its one line. */
 final class MongoReleaseTest extends munit.FunSuite {
   import IdentityCases.{json, reported, written}
   import MongoSelectedFixture.{config, directory, disk}
@@ -158,5 +159,25 @@ final class MongoReleaseTest extends munit.FunSuite {
         assertEquals(answer("search-verify", inherited), (1, Some("identity" -> "conflict")))
       }
     }}}
+  }
+
+  test("a start the server refuses for a privilege the principal lacks is store-grants on every route; with the grant it serves") {
+    timed("store-grants") { Using.resource(MongoOwnedRoleFixture.start()) { server =>
+      val actions = List("find", "insert", "update", "remove", "listCollections", "listIndexes")
+      val database = server.newDatabase()
+      val principal = server.principal(database, Nil, List(Privilege("", actions)))
+      val c = config()
+      val login = List("user" -> Json.fromString(principal.user), "passwordFile" -> Json.fromString(principal.passwordFile.toString),
+        "authSource" -> Json.fromString(principal.source))
+      val path = server.file(s"store-${UUID.randomUUID()}.json", native(json(c, IdentityCases.declared(c)), server.url, database, login).noSpaces).toString
+      val dispatched = MongoDarkDispatch.run[MongoDarkDispatchTest.Root](List("serve", path), DarkStoreProcess.read,
+        chronicle.plugins.StoreModules.production ++ new distage.ModuleDef { make[MongoDarkDispatchTest.Root] }, MongoSelectedFixture.watch, _ => (),
+        new MongoDarkDispatch.Hooks[MongoDarkDispatchTest.Root](_ => IO.unit, (_, _) => IO.raiseError(new IllegalStateException("a refused start served"))))
+      val line = Main.failureLine(dispatched.attempt.unsafeRunSync().swap.toOption.getOrElse(fail("a refused start served")))
+      assert(line.startsWith("chronicle failure stage=migrate code=store-grants "), line)
+      assertEquals(answer("serve", path), (1, Some("migrate" -> "store-grants")))
+      server.reshape(principal, Nil, List(Privilege("", actions ++ List("createCollection", "createIndex"))))
+      serving(path)(())
+    }}
   }
 }
