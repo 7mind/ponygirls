@@ -303,7 +303,9 @@ final class MongoAuthenticatedStoreTest extends ServerSuite {
       val database = server.newDatabase()
       val principal = server.principal(database, readWriteAdmin, Nil)
       val login = offer(principal)
-      val path = configFile(config(), database, login, Some(1000))
+      // The store's own wait: a server that answers refuses a login at once, and a shorter wait of the test's would turn
+      // a slow answer on a loaded host into another code.
+      val path = configFile(config(), database, login)
       // The sentinels: what the check below looks for is known to it. The user's name and the password in the file are among the
       // fixture's secrets, so a text that held either would be told as exposed.
       login.foreach { who =>
