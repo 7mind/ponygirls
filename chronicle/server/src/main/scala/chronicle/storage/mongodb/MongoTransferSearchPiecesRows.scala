@@ -108,13 +108,15 @@ private[mongodb] object MongoTransferSearchPiecesRows {
         need(r.incarnation >= Initial, at, Refusal.InvalidRecord)
         // An epoch never decreases: a life above the measured cap cannot be carried by any action of an operator.
         need(r.incarnation <= MongoTransferSearchLives.MaxEpoch, at, Refusal.Limit)
-        need(r.incarnation == Initial || !r.live && r.installation.isEmpty, at, Refusal.UnrepresentableStaging)
         need(r.owner.exists(o => o.nonEmpty && RetrievalChecks.idWithinBound(o)), at, Refusal.InvalidRecord)
         r.installation.foreach(i => need(r.live && i.session == r.session && r.publication.contains(candidate(i, at)), at, Refusal.InvalidRecord))
         r.description.foreach(pairs(_, at))
       case r: Record.IndexInstallation =>
         val gen = candidate(r.id, at)
-        need(r.incarnation == Initial && Set(InstallationState.Installed, InstallationState.Held)(r.state), at, Refusal.UnrepresentableStaging)
+        need(r.incarnation >= Initial, at, Refusal.InvalidRecord)
+        // The installation's life is its expectation's (the frozen census and the staged validation bind them), so it is capped as that is.
+        need(r.incarnation <= MongoTransferSearchLives.MaxEpoch, at, Refusal.Limit)
+        need(Set(InstallationState.Installed, InstallationState.Held)(r.state), at, Refusal.UnrepresentableStaging)
         need(r.rule == LexicalRule.id && r.id.version == s"$gen.${r.projectionDigest.hex}", at, Refusal.ManifestMismatch)
         need(r.owners.size == 1 && r.admissionOwner == r.owners.headOption && r.profile.nonEmpty && r.space.nonEmpty && r.vectorForm.nonEmpty, at, Refusal.InvalidRecord)
         need(r.pieceCount >= 0 && r.pieceCount <= limit, at, Refusal.Limit)

@@ -30,7 +30,7 @@ private[mongodb] object MongoTransferSearchOmissions {
     case J.Origin.Claimed(job, run, fence, _) => PreparationOrigin.Claimed(WireRun(job, run), fence)
   }
   def historical(p: LogicalPin, at: Key, scratch: Boolean): ManifestPin = {
-    need(p.version.nonEmpty && RetrievalChecks.idWithinBound(p.version) && p.descriptionDigest.isEmpty &&
+    need(p.version.nonEmpty && RetrievalChecks.idWithinBound(p.version) && publication(p.version).nonEmpty && p.descriptionDigest.isEmpty &&
       p.publication.forall(x => publication(p.version).contains(x)), at, Refusal.UnrepresentableStaging)
     // This is a retired receipt, not a dereferenceable adapter pin. The scratch identity preserves the
     // wire option for frame checking; the product receipt keeps only the formerly held version.
@@ -40,12 +40,20 @@ private[mongodb] object MongoTransferSearchOmissions {
     val at = key(r); val b = r.binding; val remaining = life(r.receipt.remaining)
     need(r.namespace == namespace && r.attempt > 0 && b.revision.session == r.session && b.revision.revision > 0 &&
       b.pieceCount >= 0 && b.targetEpoch >= 0L && b.indexingEpoch >= 0L, at, Refusal.InvalidRecord)
+    need(remaining.epoch >= Initial, at, Refusal.InvalidRecord)
+    // An epoch never decreases: a life above the cap cannot be established by any action of an operator.
+    need(remaining.epoch <= MongoTransferSearchLives.MaxEpoch, at, Refusal.Limit)
+    // A detach takes the one live life that the attempt found to the next epoch, dead. An omission that detached nothing leaves the
+    // life it found, which the session's sealed expectation attests: the frozen census and the staged validation compare the two.
     need(r.receipt.detached match {
-      case Some(d) => d.life == IndexLife(Initial, true) && remaining == Incarnation(Initial + 1L, false)
-      case None => remaining.epoch == Initial
+      case Some(d) => d.life.live && d.life.epoch >= Initial && remaining == Incarnation(d.life.epoch + 1L, false)
+      case None => true
     }, at, Refusal.UnrepresentableStaging)
     val indexed = b.indexed.map { i =>
-      need(i.life == IndexLife(Initial, true) && i.version == s"${r.candidate}.${i.digest.hex}" && i.pairCount >= 0 &&
+      // The life the attempt prepared in was open: it is the one that was detached (with the head the attempt expected, or none) and
+      // no later than the one that remains.
+      need(i.life.live && i.life.epoch >= Initial && i.life.epoch <= remaining.epoch && r.receipt.detached.forall(d => d.life == i.life &&
+        i.expected.map(_.version) == d.pin.map(_.version)) && i.version == s"${r.candidate}.${i.digest.hex}" && i.pairCount >= 0 &&
         i.carryParent.forall(i.expected.contains), at, Refusal.UnrepresentableStaging)
       J.Indexed(life(i.life), i.expected.map(p => ManifestHead(historical(p, at, scratch), "")), form(i.form), i.digest.hex,
         i.pairCount, i.pairDigest.hex, i.carryParent.map(historical(_, at, scratch)))
