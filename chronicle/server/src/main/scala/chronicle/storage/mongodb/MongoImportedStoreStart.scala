@@ -3,7 +3,7 @@ package chronicle.storage.mongodb
 import cats.effect.{IO, Resource}
 import chronicle.{DomainError, EmbeddingResolution, IndexProfileCatalog, TransferCommandBindings, TransferCommandConfig}
 import chronicle.storage.transfer.{Complete, FreezeId, Refusal, Sequence, TargetStanding, TransferFailure}
-import chronicle.storage.transfer.Manifest.Bounds
+import chronicle.storage.transfer.Manifest.{Bounds, Placement}
 import ponygirls.mongodb.{MongoEndpoint, MongoFailure, MongoLimits, MongoStore}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import ponygirls.retrieval.{AdoptedManifest, Adoption, ManifestSource, RetrievalError}
@@ -81,6 +81,11 @@ private[mongodb] object MongoImportedStoreStart {
     case Limit
     /** The occurrence changed between the probe and the acquisition, or during an observation. */
     case Moved
+    /** The directory of a Files import is not the one the transfer handed over: marker, device and inode, the hand-off stamp, or the
+      * service lock's standing. The database's own facts were not the refusal. */
+    case Root
+    /** The directory's service lock is held by a holder that excludes a shared one (an exclusive holder of the root). */
+    case Busy
   }
   final case class Refused(reason: Reason, detail: String = "") extends RuntimeException(s"imported MongoDB store refused: $reason ($detail)")
 
@@ -137,10 +142,14 @@ private[mongodb] object MongoImportedStoreStart {
   /** The completed Store import that this database holds and the adoption it persisted: read-only, with nothing of a
     * deployment to compare against. Refused typed for an empty or an ordinary store, a transfer that is not complete, a
     * Files placement or file residue, and evidence that is not whole. */
-  def probe(endpoint: MongoEndpoint, runtime: MongoLimits): IO[Probe] =
+  def probe(endpoint: MongoEndpoint, runtime: MongoLimits): IO[Probe] = probeOn(endpoint, runtime, Placement.Store)
+
+  /** The same observation for the placement the caller SELECTED: a Store import, or a Files import over `Placement.Files(pin)`, the
+    * root the operator chose independently of the database and of the directory. The directory is not touched. */
+  private[mongodb] def probeOn(endpoint: MongoEndpoint, runtime: MongoLimits, selected: Placement): IO[Probe] =
     MongoStore.resource(endpoint, runtime, "chronicle-imported-probe").use { store =>
       IO.blocking {
-        val found = MongoImportedStoreEvidence.read(store, endpoint, None)
+        val found = MongoImportedStoreEvidence.read(store, endpoint, None, selected)
         new Probe(found.saved, new Occurrence(found.completion))
       }
     }.adaptError(translate)
@@ -152,18 +161,28 @@ private[mongodb] object MongoImportedStoreStart {
     * @param bounds the bounds the import's run was made under (the transfer command's)
     * @param reader the default importer's composition over the store (see above); required, never defaulted */
   def start(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds, reader: Reader): Resource[IO, Ready] =
+    started(settings, resolution, probed, bounds, reader, Placement.Store, MongoFilePlacement.Native)
+
+  /** [[start]] for the placement the caller selected, over the bytes it holds: `Placement.Store` over the database's own
+    * (`MongoFilePlacement.Native`), or `Placement.Files(pin)` over the directory's bytes, which the caller has opened (and holds
+    * until it releases the handle). The settings' placement must be the selected one (a disk path for a Files import). */
+  private[mongodb] def started(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds, reader: Reader,
+      selected: Placement, bytes: MongoFilePlacement): Resource[IO, Ready] =
     for {
-      seen <- Resource.eval(observe(settings, resolution, probed, bounds, reader))
+      seen <- Resource.eval(observe(settings, resolution, probed, bounds, reader, selected))
       store <- MongoStore.resource(settings.endpoint, settings.runtime, "chronicle-imported-start")
-      ready <- Resource.eval(lend(store, settings, seen))
+      ready <- Resource.eval(lend(store, settings, seen, selected, bytes))
     } yield ready
 
   private final case class Seen(authority: TransferCommandBindings.Authority, wanted: MongoImportedStoreEvidence.Wanted, read: MongoImportedStoreEvidence.Read)
 
-  private def trusted(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe): (TransferCommandBindings.Authority, MongoSearchStartup.Resolved) = {
-    settings.placement match {
-      case MongoSearchReady.Placement.Native => ()
-      case _: MongoSearchReady.Placement.Disk => throw Refused(Reason.Placement, "the bytes of an imported Store archive are in the database")
+  private def trusted(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe,
+      selected: Placement): (TransferCommandBindings.Authority, MongoSearchStartup.Resolved) = {
+    (settings.placement, selected) match {
+      case (MongoSearchReady.Placement.Native, Placement.Store) => ()
+      case (_: MongoSearchReady.Placement.Disk, _: Placement.Files) => ()
+      case (_: MongoSearchReady.Placement.Disk, Placement.Store) => throw Refused(Reason.Placement, "the bytes of an imported Store archive are in the database")
+      case (MongoSearchReady.Placement.Native, _: Placement.Files) => throw Refused(Reason.Placement, "the bytes of an imported Files archive are in its directory")
     }
     // Only the kept adoption passes: a changed declared embedding is refused here, and nothing is adopted.
     resolution.decision match {
@@ -175,7 +194,7 @@ private[mongodb] object MongoImportedStoreStart {
     val resolved = try probed.saved.resolve(resolution) catch {
       case _: DomainError => throw Refused(Reason.Declaration, "the resolution was not made on the probed adoption")
     }
-    val authority = try TransferCommandBindings.authority(settings.config, probed.adoption) catch {
+    val authority = try TransferCommandBindings.authority(settings.config, probed.adoption, selected) catch {
       case _: TransferCommandConfig.Invalid => throw Refused(Reason.Declaration, "the configuration cannot be resolved")
     }
     authority -> resolved
@@ -187,12 +206,13 @@ private[mongodb] object MongoImportedStoreStart {
   /** The whole proof, on one store that is closed when it ends: the probe's reading again, the header against the trusted
     * bindings, the default importer's standing, journal and decision, and the reading once more. Every disagreement between
     * two readings is [[Reason.Moved]]. */
-  private def observe(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds, reader: Reader): IO[Seen] =
-    IO.blocking(trusted(settings, resolution, probed)).flatMap { (authority, resolved) =>
+  private def observe(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds, reader: Reader,
+      selected: Placement): IO[Seen] =
+    IO.blocking(trusted(settings, resolution, probed, selected)).flatMap { (authority, resolved) =>
       val wanted = MongoImportedStoreEvidence.Wanted(IndexProfileCatalog.current(settings.config), resolved)
       MongoStore.resource(settings.endpoint, settings.runtime, "chronicle-imported-observe").use { store =>
         (for {
-          first <- IO.blocking(MongoImportedStoreEvidence.read(store, settings.endpoint, Some(wanted)))
+          first <- IO.blocking(MongoImportedStoreEvidence.read(store, settings.endpoint, Some(wanted), selected))
           _ <- IO.raiseUnless(first.completion == probed.occurrence.facts)(Refused(Reason.Moved, "the completed import is not the probed one"))
           _ <- IO(MongoImportedStoreEvidence.bound(first.completion.state.reservation, authority.bindings))
           // The deployment the importer is built under is derived from the trusted authority, as the transfer command derives it.
@@ -200,7 +220,7 @@ private[mongodb] object MongoImportedStoreStart {
             first.completion.state.reservation.frozen.header.archive, FreezeId(first.completion.state.reservation.frozen.header.freeze), None, bounds))
           importer <- IO(reader(store, settings.endpoint, deployment, bounds))
           _ <- prove(importer, first.completion)
-          after <- IO.blocking(MongoImportedStoreEvidence.read(store, settings.endpoint, Some(wanted)))
+          after <- IO.blocking(MongoImportedStoreEvidence.read(store, settings.endpoint, Some(wanted), selected))
           _ <- moved(after, first)
         } yield Seen(authority, wanted, first)).adaptError(translate)
       }
@@ -231,11 +251,11 @@ private[mongodb] object MongoImportedStoreStart {
   }
 
   /** On the store that will serve: the observation again, before the handle exists. */
-  private def lend(store: MongoStore, settings: MongoSearchReady.Settings, seen: Seen): IO[Ready] =
+  private def lend(store: MongoStore, settings: MongoSearchReady.Settings, seen: Seen, selected: Placement, bytes: MongoFilePlacement): IO[Ready] =
     IO.blocking {
-      val again = MongoImportedStoreEvidence.read(store, settings.endpoint, Some(seen.wanted))
+      val again = MongoImportedStoreEvidence.read(store, settings.endpoint, Some(seen.wanted), selected)
       if (!again.same(seen.read)) throw Refused(Reason.Moved, "the completed import changed before its acquisition")
-      val startup = MongoSearchStartup.on(store, settings.endpoint, settings.config, settings.limits, UnitSeam.none, MongoFilePlacement.Native)
+      val startup = MongoSearchStartup.on(store, settings.endpoint, settings.config, settings.limits, UnitSeam.none, bytes)
       val serving = again.serving.get
       new Ready(startup, seen.wanted.resolved, again.completion.state.completed, serving.installed,
         serving.rules.collect { case (namespace, false) => namespace }, serving.absent)

@@ -29,13 +29,19 @@ private[mongodb] object MongoSelectedFailures {
     case Reason.Registry => Answer("store-registry", "the imported MongoDB archive's layout, counters, registry, rules or installation receipt are not as configured")
     case Reason.Adoption => Answer("store-ledger", "the imported MongoDB archive's manifest ledger holds no adoption or a damaged one")
     case Reason.Limit => Answer("store-limit", "reading the imported MongoDB archive exceeded a bound of its unit")
+    case Reason.Root => Answer("store-root", "the directory is not the one the transfer handed to this imported MongoDB archive")
+    case Reason.Busy => Answer("store-root-busy", "the directory of the imported MongoDB archive is held by another holder")
   }
+
+  /** A command (a strict verb, the collection control) given to the entrance that serves an imported Files archive and nothing else. */
+  val ServingOnly: Answer = Answer("store-serving-only", "an imported Files archive is served only: it takes no strict command")
 
   /** The strict command on an import that no serving start has installed. */
   val Inactive: Answer = Answer("migration-required", "the imported MongoDB archive has not been started; serve it once before a strict command")
 
   private def typed(of: Answer): DomainError = DomainError(of.code, of.text)
   def inactive: Throwable = typed(Inactive)
+  def servingOnly: Throwable = typed(ServingOnly)
   def refusal(reason: Reason): Throwable = typed(answer(reason))
 
   /** The failure of the observation or of a start over a completed import, as the callers of the launcher see it. Types only. */

@@ -103,6 +103,14 @@ private[mongodb] object MongoFilePlacement {
       requireSelection(!populated(unit, NativeBytes :+ MongoTransferJournal.control))
   }
 
+  /** An IMPORTED archive whose bytes lie in the directory the transfer inherited: the binding row is the selection's, and no
+    * database-placed bytes were left beside it. The transfer's own control, which an ordinary placement refuses, is the evidence
+    * of the import here, and is judged by the caller (`MongoImportedStoreEvidence`), not by this check. A pure read. */
+  def requireImported(unit: ReadUnit, root: RootBinding): Unit = {
+    requireSelection(binding(unit).contains(root))
+    requireSelection(!populated(unit, NativeBytes))
+  }
+
   def requireFreshDisk(unit: ReadUnit, reserved: Boolean): Unit = {
     val archive = if (reserved) ExistingArchive.filterNot(_ == bindingRows) else ExistingArchive
     requireSelection(!populated(unit, archive :+ MongoTransferJournal.control) && !MongoRetrieval.hasData(unit))

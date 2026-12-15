@@ -4,6 +4,8 @@ import cats.effect.{IO, Resource}
 import cats.syntax.monadError.*
 import chronicle.*
 import chronicle.plugins.StoreLaunch
+import chronicle.storage.files.{DiskImmutableBytes, RootBinding}
+import chronicle.storage.transfer.Manifest.Bounds
 import java.time.Clock
 import java.util.UUID
 import ponygirls.mongodb.MongoLimits
@@ -11,14 +13,15 @@ import ponygirls.retrieval.ManifestSource
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /** The one joined archive acquired by the selected process. The module derives its ports from this handle only. */
-private[chronicle] final class MongoSelectedStore private[mongodb] (ready: MongoSearchReady) {
-  val storage: MongoStorage = ready.storage
+private[chronicle] final class MongoSelectedStore private[mongodb] (val storage: MongoStorage, catalog: IndexProfileCatalog) {
+  private[mongodb] def this(ready: MongoSearchReady) = this(ready.storage, ready.startup.catalog)
 
   def search(settings: SearchDoor.SharedIndex, clock: Clock): SearchIndex = storage.manifestSearch(settings.within, clock)
   def archiveIndex(config: Config, settings: SearchDoor.SharedIndex, clock: Clock): ArchiveIndex =
-    ManifestArchiveMongoDoor(storage, config, ready.startup.catalog.preferred, settings, clock)
+    ManifestArchiveMongoDoor(storage, config, catalog.preferred, settings, clock)
 }
 
 private[chronicle] object MongoSelectedStore {
@@ -84,6 +87,49 @@ private[chronicle] object MongoSelectedStore {
     * it identified. The two entrances above name the product's own (`MongoTransfer.over`). */
   private[mongodb] def launchOver(selected: NativeStoreSettings, offline: Option[MongoCollectionControl.Offline],
       reader: MongoImportedStoreStart.Reader): StoreLaunch = launching(selected, offline, reader)
+
+  /** The dark entrance that STARTS a completed import whose upload bytes lie in the directory the transfer inherited
+    * ([[MongoImportedFilesStart]]). It is NOT [[launch]] with a disk placement: the existing entrances refuse such an import. Every
+    * argument is REQUIRED and decided by the caller:
+    *  - `selected`: the MongoDB endpoint with the directory (`NativeStoreSettings.Placement.OnDisk`);
+    *  - `pin`: the ENTIRE root binding the operator selected, independently of the database, the marker and the header;
+    *  - `bounds`: the bounds the import's run was made under.
+    * The trusted configuration arrives, as for every launch, when the observation's continuation is served. The route serves only:
+    * every strict command (and `collect-store`) is refused `store-serving-only`, at admission and again at the action. */
+  private[mongodb] def launchImportedFiles(selected: NativeStoreSettings, pin: RootBinding, bounds: Bounds): StoreLaunch = selected match {
+    case NativeStoreSettings.Mongo(_, _, NativeStoreSettings.Placement.OnDisk(path)) =>
+      launchImportedFilesAt(selected, DiskImmutableBytes.location(path), pin, bounds,
+        (store, endpoint, deployment, run) => MongoTransfer.overFiles(store, endpoint, deployment, run, pin))
+    case _: NativeStoreSettings.Mongo => throw MongoSelectedFailures.refusal(MongoImportedStoreStart.Reason.Placement)
+    case _ => throw DomainError("config", "the MongoDB module requires MongoDB settings")
+  }
+
+  /** [[launchImportedFiles]] over a location and a reader that the caller names: the directory's opener and the default importer's
+    * Files composition over the store the start identified. */
+  private[mongodb] def launchImportedFilesAt(selected: NativeStoreSettings, location: DiskImmutableBytes.Location, pin: RootBinding, bounds: Bounds,
+      reader: MongoImportedStoreStart.Reader): StoreLaunch = selected match {
+    case NativeStoreSettings.Mongo(endpoint, startWait, NativeStoreSettings.Placement.OnDisk(path)) =>
+      val runtime = MongoLimits.production
+      val probe = runtime.copy(selection = startWait, connect = runtime.connect.min(startWait))
+      def settings(config: Config) = MongoSearchReady.Settings(endpoint, config, runtime, Limits.production, MongoSearchReady.Placement.Disk(path))
+      def open(probed: MongoImportedStoreStart.Probe, resolution: EmbeddingResolution): StoreLaunch.Open = new StoreLaunch.Open(
+        (config, _) => servingFiles(settings(config), resolution, probed, bounds, location, pin, reader),
+        (_, _, _) => Resource.raiseError[IO, IO[Boolean], Throwable](MongoSelectedFailures.servingOnly))
+      val observe = MongoImportedFilesStart.observe(endpoint, probe, pin).map { probed =>
+        new StoreLaunch.Observation(Some(probed.adoption), resolution => open(probed, resolution))
+      }
+      new StoreLaunch(Resource.pure(observe), _ => IO.raiseError(MongoSelectedFailures.servingOnly))
+    case _ => throw DomainError("config", "an imported Files archive is selected with MongoDB settings and a directory")
+  }
+
+  private def servingFiles(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: MongoImportedStoreStart.Probe, bounds: Bounds,
+      location: DiskImmutableBytes.Location, pin: RootBinding, reader: MongoImportedStoreStart.Reader): StoreLaunch.Serving[MongoSelectedStore] =
+    new StoreLaunch.Serving(Resource.suspend(IO {
+      val lines = ListBuffer.empty[String]
+      MongoImportedFilesStart.serve(settings, resolution, probed, bounds, location, pin, reader, line => { lines += line; () })
+        .adaptError { case NonFatal(error) => MongoSelectedFailures.started(error) }
+        .map { startup => new StoreLaunch.Started(new MongoSelectedStore(startup.storage, startup.catalog), lines.toList, IO.never) }
+    }))
 
   private def collecting(command: StoreLaunch.Command): Boolean = command.name == MongoCollectionControl.CommandName
 
