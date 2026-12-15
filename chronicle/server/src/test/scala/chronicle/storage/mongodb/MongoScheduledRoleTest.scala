@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import cats.effect.{Deferred, IO, Resource}
+import cats.effect.{Deferred, ExitCode, IO, Resource}
 import cats.effect.std.Queue
 import cats.effect.unsafe.implicits.global
 import chronicle.*
@@ -19,18 +19,20 @@ import java.util.concurrent.atomic.AtomicReference
 import org.bson.{BsonDocument, BsonInt32}
 import ponygirls.mongodb.ServerSuite
 import ponygirls.retrieval.CollectionBacklog
+import ponygirls.runtime.StartFailure.unstage
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
-/** The scheduled maintenance pass of a MongoDB server, by the role it serves in: `serve` (workers and the pass) and
-  * `serve-standby` (a writable API with neither), through the real launch graph (`StoreModules.production`, the owned
-  * server, `Main.servedOwned`). Each turn is driven through the loop's own wait, which the graph's
-  * [[EpochMaintenance.Schedule]] hands to the test: the test completes a turn's wait, and the next wait acknowledges
-  * the whole pass before it. Nothing here waits for a time.
+/** The scheduled maintenance pass of a MongoDB server, through the real launch graph (`StoreModules.production`, the owned
+  * server, `Main.servedOwned`): the active server's pass, its end before the store is released, and the refusal of
+  * `serve-standby`, which MongoDB does not offer (`MongoDarkDispatch`). Each turn is driven through the loop's own wait, which the
+  * graph's [[EpochMaintenance.Schedule]] hands to the test: the test completes a turn's wait, and the next wait acknowledges
+  * the whole pass before it. Nothing here waits for a time. A process of a case that only seeds the database is served
+  * without a worker, its loop never turned.
   *
   * The steps are recorded around the store's own maintenance, which they delegate to; the store's release is recorded
-  * around its own start. A standby is judged by what it did over its whole life: no wait was asked, no step began, and
-  * what an active server would collect stayed where it was. */
+  * around its own start. */
 final class MongoScheduledRoleTest extends ServerSuite {
   import MongoSelectedFixture.{config, directory, disk, file, prepare, watch}
 
@@ -110,10 +112,11 @@ final class MongoScheduledRoleTest extends ServerSuite {
   private def serve(w: World, path: String, workers: Boolean): Resource[IO, DarkStoreProcess.Running[Seen]] =
     DarkStoreProcess.serve[Seen](path, graph(w), workers, watch, _ => IO.unit)
 
-  private def placed(onDisk: Boolean)(use: (MongoFixture, String) => Unit): Unit = MongoFixture { f => directory { dir =>
+  private def placed(onDisk: Boolean)(use: (MongoFixture, String, java.nio.file.Path) => Unit): Unit = MongoFixture { f => directory { dir =>
     val c = config()
     prepare(f, c)
-    use(f, file(dir.resolve("store.json"), f, c, Option.when(onDisk)(disk(dir, "data"))))
+    val root = if (onDisk) disk(dir, "data") else dir.resolve("data")
+    use(f, file(dir.resolve("store.json"), f, c, Option.when(onDisk)(root)), root)
   }}
 
   /** Two published sources, one of them purged: what the pass has to sweep and to collect. */
@@ -159,30 +162,33 @@ final class MongoScheduledRoleTest extends ServerSuite {
   for (onDisk <- List(false, true)) {
     val label = if (onDisk) "directory" else "database"
 
-    test(s"a standby over its $label accepts a write and runs no step of the pass and no loop that could") {
-      timed(s"standby $label") { placed(onDisk) { (f, path) =>
+    test(s"serve-standby over its $label is refused before any contact, and nothing of the pass is held") {
+      timed(s"standby refused $label") { placed(onDisk) { (f, path, root) =>
         serve(new World, path, workers = false).use(running => IO.blocking(seed(running.root))).unsafeRunSync()
         val w = new World
-        val (before, after) = serve(w, path, workers = false).use { running => for {
-          before <- IO.blocking(backlogs(running.root))
-          receipt <- IO.blocking(running.root.archive.ingest(Owner, request(1, None, 0)))
-          _ <- IO.blocking(running.root.reads.session(Owner, receipt.sessionId))
-          // A turn, were a loop held: its wait is completed, and the next wait acknowledges the whole pass.
-          _ <- w.sleeps.tryTake.flatMap {
-            case Some(tick) => tick.elapsed.complete(()) *> w.sleeps.take.void
-            case None => IO.unit
-          }
-          after <- IO.blocking(backlogs(running.root))
-        } yield (before, after) }.unsafeRunSync()
-        assertEquals(w.steps(w.log), Nil)
+        def listed: Option[List[String]] = Option.when(onDisk)(Using.resource(Files.list(root))(_.iterator.asScala.map(_.getFileName.toString).toList.sorted))
+        val directory = listed
+        val hooks = new MongoDarkDispatch.Hooks[Seen](_ => IO.unit, (_, _) => IO.raiseError(new IllegalStateException("a refused standby served")))
+        var result: Either[Throwable, Option[ExitCode]] = Right(None)
+        val statements = Using.resource(new StatementLog(f)) { log =>
+          log.during { result = MongoDarkDispatch.run[Seen](List("serve-standby", path), DarkStoreProcess.read, graph(w), watch, _ => (), hooks).attempt.unsafeRunSync() }
+        }
+        result match {
+          case Left(error) =>
+            val (stage, _, cause) = unstage(error)
+            assertEquals(stage, "serve-standby")
+            assertEquals(cause.asInstanceOf[DomainError].code, "config")
+          case Right(done) => fail(s"a standby was not refused: $done")
+        }
+        assertEquals(statements, Vector.empty[Statement])
+        assertEquals(listed, directory)
+        assertEquals(w.log, Nil)
         assertEquals(w.sleeps.tryTake.unsafeRunSync().isEmpty, true)
-        assert(before.values.forall(_.items > 0L), s"the standby has what an active server would collect: $before")
-        assertEquals(after, before)
       }}
     }
 
     test(s"the active server over its $label runs the scheduled pass: a refused step ends that pass, the next pass runs every step") {
-      timed(s"active $label") { placed(onDisk) { (f, path) =>
+      timed(s"active $label") { placed(onDisk) { (f, path, root) =>
         serve(new World, path, workers = false).use(running => IO.blocking(seed(running.root))).unsafeRunSync()
         val w = new World
         w.refuse.set(Some("sweepUploads"))
@@ -238,7 +244,7 @@ final class MongoScheduledRoleTest extends ServerSuite {
   }
 
   test("a process cancelled during a pass ends its loop before the store and its directory are released") {
-    timed("cancelled during a pass") { placed(true) { (f, path) =>
+    timed("cancelled during a pass") { placed(true) { (f, path, root) =>
       serve(new World, path, workers = false).use(running => IO.blocking(seed(running.root))).unsafeRunSync()
       val w = new World
       // The pass is held in flight, as a long statement holds it, until the graph's last resource has been released.
@@ -260,7 +266,7 @@ final class MongoScheduledRoleTest extends ServerSuite {
   }
 
   test("a bounded turn that leaves work behind says so, and its queues are those of an independent read") {
-    timed("bounded turn") { placed(false) { (f, path) =>
+    timed("bounded turn") { placed(false) { (f, path, root) =>
       val quiet = logstage.IzLogger(Log.Level.Warn, Nil)
       serve(new World, path, workers = false).use { running => IO.blocking {
         seed(running.root)
