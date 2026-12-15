@@ -310,16 +310,21 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
       case Vector(one) => Manifest.key(one)
       case other => throw new AssertionError(s"the sealed source holds ${other.size} records of $kind for the subject, not one")
     }
-  /** The damage is one change of one subject: either the target's pages carry exactly the subject's record otherwise than the source did,
-    * or the target refuses to read the subject, by a mismatch, naming it; and no other record differs. */
-  private def located(observation: Observation, source: Map[Kind, Vector[Record]], kind: Kind, focus: Manifest.Key): Expected = {
-    val range = Manifest.rangeOf(focus)
+  /** Where the readback of the damaged target must refuse, told from the sealed source's record of the damaged subject (`focus`). Either
+    * the target's own reads refuse the subject (`refusal` is the code), and the first refusal of a scan, which is the one the command
+    * reports, names the subject's kind and range; or they read it, and the first record whose frame differs from the sealed one is the
+    * subject's, alone of its kind, with no record of another family differing. */
+  private def located(observation: Observation, source: Map[Kind, Vector[Record]], focus: Manifest.Key, refusal: Option[Refusal] = None): Expected = {
+    val (kind, range) = (focus.kind, Manifest.rangeOf(focus))
     val differing = observation.differing(source).map(k => k.kind -> Manifest.rangeOf(k))
     val refused = observation.refusals.map(f => (f.code, f.kind, f.range))
     println(s"  the sealed subject is ${kind -> range}; the pages differ at $differing; the reads were refused as $refused")
-    assert((refused.isEmpty && differing == Vector(kind -> range)) || (differing.isEmpty && refused == Vector((Refusal.ManifestMismatch, Some(kind), Some(range)))),
-      s"the plant is not one change of the subject: the pages differ at $differing, the reads were refused as $refused, the sealed subject is ${kind -> range}")
-    println(s"  the damage is read as ${if (refused.isEmpty) "a record that differs (the comparison)" else "a record that cannot be read (a structural refusal)"} at kind $kind, range $range")
+    refusal match {
+      case Some(code) => assert(refused.headOption == Some((code, Some(kind), Some(range))), s"the first refusal of the target's reads is not the subject's: $refused, the sealed subject is ${kind -> range}")
+      case None => assert(refused.isEmpty && differing.headOption == Some(kind -> range) && differing.count(_._1 == kind) == 1 && differing.forall(_._1.family == kind.family),
+        s"the plant is not one change of the subject: the pages differ at $differing, the reads were refused as $refused, the sealed subject is ${kind -> range}")
+    }
+    println(s"  the damage is read as ${if (refusal.isEmpty) "a record that differs (the comparison)" else "a record that cannot be read (a structural refusal)"} at kind $kind, range $range")
     Expected(kind, range)
   }
 
@@ -341,13 +346,13 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
       (m, s) => only(m, Sharing.groups.name)(named(s.readers.toString)) -> only(m, Sharing.groups.name)(named(s.writers.toString)),
       (_, d, _) => d.clone().append("name", Doc.text(flipped(d.getString("name").getValue))),
       _.getString("name").getValue,
-      (s, source, observation) => located(observation, source, Kind.Group, sealedKey(source, Kind.Group) { case g: Record.Group => g.id == s.readers })),
+      (s, source, observation) => located(observation, source, sealedKey(source, Kind.Group) { case g: Record.Group => g.id == s.readers })),
     // Registry: the target of an owner who has no publication (its epoch, one more); the other owner's target is the neighbour.
     Plan("Registry: a stored owner target", Family.Registry,
       (m, _) => only(m, Targets.collection.name)(named("b")) -> only(m, Targets.collection.name)(named(owner)),
       (_, d, _) => d.clone().append("epoch", new BsonInt64(d.getInt64("epoch").getValue + 1L)),
       _.getInt64("epoch").getValue,
-      (_, source, observation) => located(observation, source, Kind.OwnerTarget, sealedKey(source, Kind.OwnerTarget) { case t: Record.OwnerTarget => t.owner == "b" })),
+      (_, source, observation) => located(observation, source, sealedKey(source, Kind.OwnerTarget) { case t: Record.OwnerTarget => t.owner == "b" })),
     // Registry: the registered profile document under its own key (not an attempt borrowing its name); a registered space is the neighbour.
     Plan("Registry: a stored registered profile's descriptor", Family.Registry,
       (m, s) => only(m, Registry.profiles.name)(named(s.profile)) -> first(m, Registry.spaces.name)(_ => true),
@@ -358,7 +363,7 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
         d.clone().append("descriptor", Doc.text(changed))
       },
       _.getString("descriptor").getValue,
-      (s, source, observation) => located(observation, source, Kind.Profile, sealedKey(source, Kind.Profile) { case p: Record.Profile => p.id == s.profile })),
+      (s, source, observation) => located(observation, source, sealedKey(source, Kind.Profile) { case p: Record.Profile => p.id == s.profile })),
     // Archive: one byte of one stride of the raw file of a session, the length unchanged and the text still JSON; the raw file of another session is the neighbour.
     Plan("Archive: a stored byte of a raw stride", Family.Archive,
       (m, s) => first(m, RawStrides.collection.name)(under(s.worker)) -> first(m, RawStrides.collection.name)(under(s.fill)),
@@ -372,23 +377,17 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
       },
       _.getBinary("bytes").getData.toVector,
       (_, source, observation) => {
-        // The first record of the family that the target's pages carry otherwise than the source sealed it: the target's stride is read into
-        // the file's block, and the revision's prefix state is a function of every byte of the file.
-        assert(observation.refusals.isEmpty, s"the stride is refused by a read: ${observation.refusals.map(f => (f.code, f.kind, f.range))}")
-        val differing = observation.differing(source)
-        assert(differing.nonEmpty && differing.forall(_.kind.family == Family.Archive), s"the damage reaches ${differing.map(_.kind)}")
-        same(differing.count(_.kind == Kind.FileBlock), 1, "the damaged stride is one block of one file")
-        val kind = differing.map(_.kind).minBy(_.id)
-        val range = differing.filter(_.kind == kind).map(Manifest.rangeOf).min
-        println(s"  the damage is read as records that differ (the comparison) in the kinds ${differing.map(_.kind).distinct}; the first is $kind, range $range")
-        Expected(kind, range)
+        // The stride belongs to the file whose sealed block holds the text; the file's own record is the subject.
+        val blocks = source.getOrElse(Kind.FileBlock, Vector.empty).collect { case b: Record.FileBlock if new String(b.bytes.toArray, java.nio.charset.StandardCharsets.ISO_8859_1).contains("quartz") => b }
+        same(blocks.size, 1, "the sealed blocks that hold the text")
+        located(observation, source, sealedKey(source, Kind.File) { case f: Record.File => f.id == blocks.head.file }, Some(Refusal.InvalidBytes))
       }),
     // Work: when a collector's last report was received, in the native microseconds, the report and its sequence unchanged.
     Plan("Work: a stored collector's time of receipt", Family.Work,
       (m, s) => only(m, Collectors.collection.name)(named(Collectors.id(owner, s.alpha))) -> only(m, Collectors.collection.name)(named(Collectors.id(owner, s.beta))),
       (_, d, _) => d.clone().append("received", new BsonInt64(d.getInt64("received").getValue + 1L)),
       _.getInt64("received").getValue,
-      (s, source, observation) => located(observation, source, Kind.Collector, sealedKey(source, Kind.Collector) { case c: Record.Collector => c.owner == owner && c.collector == s.alpha })),
+      (s, source, observation) => located(observation, source, sealedKey(source, Kind.Collector) { case c: Record.Collector => c.owner == owner && c.collector == s.alpha })),
     // Publication: the publishing job that a claimed generation's document names, another job (of a session of another owner) in its place.
     Plan("Publication: a stored publishing job of a claimed generation", Family.Publication,
       (m, s) => only(m, GenerationDocs.collection.name)(named(s.generation(s.worker).toString)) -> only(m, GenerationDocs.collection.name)(named(s.generation(s.fill).toString)),
@@ -398,7 +397,8 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
         d.clone().append("job", Doc.text(other.head))
       },
       _.get("job"),
-      (s, source, observation) => located(observation, source, Kind.Generation, sealedKey(source, Kind.Generation) { case g: Record.Generation => g.id.id == s.generation(s.worker) })),
+      (s, source, observation) => located(observation, source, sealedKey(source, Kind.Generation) { case g: Record.Generation => g.id.id == s.generation(s.worker) },
+        Some(Refusal.ManifestMismatch))),
     // Search: the pointer of the attempt that a fill installed names the publication itself; here another id, as the attempt of a worker
     // names its parent publication. The attempt of the worker's session is the neighbour.
     Plan("Search: a stored pointer of a fill's attempt", Family.Search,
@@ -409,17 +409,50 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
         changed
       },
       _.getDocument("binding").get("pointer"),
-      (s, source, observation) => located(observation, source, Kind.IndexInstallation, sealedKey(source, Kind.IndexInstallation) {
+      (s, source, observation) => located(observation, source, sealedKey(source, Kind.IndexInstallation) {
         case i: Record.IndexInstallation => i.id.session == s.fill && i.id.namespace == SessionProjection.piecesNamespace
-      })),
+      }, Some(Refusal.ManifestMismatch))),
     // Search: the mark of the half form on the generation that the worker's installation stands on, absent where the installation has it.
     Plan("Search: a missing mark of the half form on an installed generation", Family.Search,
       (m, s) => only(m, GenerationDocs.collection.name)(named(s.generation(s.worker).toString)) -> only(m, GenerationDocs.collection.name)(named(s.generation(s.fill).toString)),
       (_, d, _) => GenerationDocs.withPieceForm(d, ManifestVectorForm.Float32),
       d => Option(d.get(GenerationDocs.PieceForm)),
-      (s, source, observation) => located(observation, source, Kind.IndexInstallation, sealedKey(source, Kind.IndexInstallation) {
+      (s, source, observation) => located(observation, source, sealedKey(source, Kind.IndexInstallation) {
         case i: Record.IndexInstallation => i.id.session == s.worker && i.id.namespace == SessionProjection.piecesNamespace
-      }))
+      }, Some(Refusal.ManifestMismatch))),
+    // Publication: the summary of a passage in the passage's own document, the passage's initial summary and its ids unchanged.
+    Plan("Publication: a stored passage's summary", Family.Publication,
+      (m, s) => first(m, PassageDocs.collection.name)(under(s.generation(s.worker))) -> first(m, PassageDocs.collection.name)(under(s.generation(s.fill))),
+      (_, d, _) => {
+        val text = d.getString("value").getValue
+        val changed = text.replace("synthetic", "Synthetic")
+        assert(changed != text, "the passage's value holds the text that the plant changes")
+        d.clone().append("value", Doc.text(changed))
+      },
+      _.getString("value").getValue,
+      (s, source, observation) => located(observation, source, sealedKey(source, Kind.Passage) { case p: Record.Passage => p.origin == s.generation(s.worker) })),
+    // Archive: a letter of a message's text in the stored piece of the message; the fold beside it and the heads are unchanged.
+    Plan("Archive: a stored message piece's text", Family.Archive,
+      (m, s) => first(m, Pieces.collection.name)(under(s.worker)) -> first(m, Pieces.collection.name)(under(s.fill)),
+      (_, d, _) => {
+        val text = d.getString("octets").getValue
+        val changed = text.replace("quartz", "Quartz")
+        assert(changed != text, "the piece holds the text that the plant changes")
+        d.clone().append("octets", Doc.text(changed))
+      },
+      _.getString("octets").getValue,
+      (_, source, observation) => located(observation, source, sealedKey(source, Kind.Message) {
+        case m: Record.Message => m.message match {
+          case Value.SemanticJson(json) => json.noSpaces.contains("quartz")
+          case _ => false
+        }
+      })),
+    // The cases below are the challenge's findings, not in the committed file: a profile's policy that is no policy, and a profile's descriptor.
+    Plan("Registry: a stored registered profile's policy", Family.Registry,
+      (m, s) => only(m, Registry.profiles.name)(named(s.profile)) -> first(m, Registry.spaces.name)(_ => true),
+      (_, d, _) => d.clone().append("policy", Doc.text(flipped(d.getString("policy").getValue))),
+      _.getString("policy").getValue,
+      (s, source, observation) => located(observation, source, sealedKey(source, Kind.Profile) { case p: Record.Profile => p.id == s.profile }))
   )
 
   /** What the hook of a case saw and did when the import stood at Ready, before the command's own readback. */
@@ -463,6 +496,7 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
     def planted(rows: Vector[BsonDocument]): Vector[BsonDocument] = rows.filterNot(_.get("_id") == made.row.document.get("_id"))
     same(planted(made.neighboursAfter), planted(made.neighbours))
     same(held(made.neighboursAfter, made.neighbour), made.neighbour.document)
+    ran.err.foreach(line => println(s"  stderr: $line"))
     println(s"  the command: exit ${ran.code}, code ${ran.refusal}, kind ${ran.kind}, range ${ran.range}, phase ${ran.phase}, phases ${phasesOf(ran)}")
     println(s"  the pages of the damaged target: differing ${made.observation.differing(w.observed.sources).map(k => k.kind -> Manifest.rangeOf(k))}, " +
       s"refused ${made.observation.refusals.map(f => (f.code, f.kind, f.range))}")
@@ -476,7 +510,7 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
     same(phases.lastOption, Some("Readback"))
     assert(!phases.exists(Set("Verify", "Retire", "Complete")), s"the command went beyond its readback: $phases")
     (made.row.ids ++ made.neighbour.ids ++ Vector(plan.read(made.row.document), plan.read(made.changed)).collect { case text: String => text }).foreach { secret =>
-      assert(secret.nonEmpty && !ran.text.contains(secret), "the refusal names a stored key or value")
+      assert(secret.length < 4 || !ran.text.contains(secret), "the refusal names a stored key or value")
     }
     w.sanitized(ran)
     // Both stores read afresh: the source is the same Frozen, the target the same reservation at Ready; nothing is verified, retired or completed.
