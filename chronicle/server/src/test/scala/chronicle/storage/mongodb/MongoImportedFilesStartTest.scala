@@ -305,6 +305,7 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       w.completed()
       val reader = new Reader
       val launch = w.launch(reader)
+      val headBefore = head(db)
       val before = mark(w)
       val probe = SuccessorRootLockProbe.on(w.dir.path)
 
@@ -317,7 +318,6 @@ final class MongoImportedFilesStartTest extends ServerSuite {
 
       // The start, under the lease. At the moment the handle exists the directory and the database are as the import left them.
       var newSession = Option.empty[UUID]
-      val headBefore = head(db)
       serveObserved(w, observed) { served =>
         unchanged(w, before)
         assertEquals(reader.built.get, 1)
@@ -599,7 +599,10 @@ private[mongodb] object ImportedFilesObservations {
       val unix = Files.readAttributes(path, "unix:dev,ino,nlink", LinkOption.NOFOLLOW_LINKS)
       def number(name: String): Long = unix.get(name).asInstanceOf[java.lang.Number].longValue
       val kind = if (basic.isSymbolicLink) "link" else if (basic.isDirectory) "dir" else if (basic.isRegularFile) "file" else "other"
-      val (size, digest) = if (kind == "file") {
+      // A lock file is never opened: closing any descriptor of it would release the lock this process holds on it (POSIX), which is the
+      // very standing the lease is judged by. Its identity, links and length (empty) are recorded.
+      val locked = path.getFileName != null && path.getFileName.toString.endsWith(".lock")
+      val (size, digest) = if (kind == "file" && locked) basic.size() -> "" else if (kind == "file") {
         val hash = MessageDigest.getInstance("SHA-256")
         Using.resource(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) { in =>
           val buffer = new Array[Byte](8192)
