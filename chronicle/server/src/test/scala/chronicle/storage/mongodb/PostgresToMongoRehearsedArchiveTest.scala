@@ -259,10 +259,14 @@ private[mongodb] object Rehearsed extends munit.Assertions {
 
   private val uuidText = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
   private val idShape = s"$uuidText|[0-9a-f]{32,}"
-  private val instantText = "\\d{4}-\\d\\d-\\d\\dT[0-9:.]+Z"
-  /** A field that holds a time as microseconds. */
+  private val uuidRx = uuidText.r
+  private val instantRx = "\\d{4}-\\d\\d-\\d\\dT[0-9:.]+Z".r
+  /** A field that holds a time as microseconds, or a time step. */
   private val timeish = ".*\\.(at|since|expires|until|received|created|totpLastStep|[a-z]+(At|Until|Since|Expires|Time))"
-  private val secretish = "(?i).*(hash|digest|secret|credential|token|salt|cookie|totp|password|key|code|nonce|fingerprint).*"
+  /** The fields that carry a writer's own secret: only in the account library's collections; there a value is told by its type and length. */
+  private val credentialPath = "(?i).*(hash|digest|secret|salt|totp|nonce|keyid|password).*"
+  private def credential(collection: String, at: String): Boolean = collection.startsWith("ponygirls_") && at.matches(credentialPath)
+
   /** Every field path of a document with the types found there; the names of fields that are keys of a map (a UUID, a
     * digest) are told by one name, `<id>`. Arrays count as `[]`; a document is itself a type at its path. */
   private def shape(value: BsonValue, at: String, out: mutable.Map[String, mutable.Set[String]]): Unit = {
@@ -273,37 +277,75 @@ private[mongodb] object Rehearsed extends munit.Assertions {
       case other => mark(other.getBsonType.toString)
     }
   }
-  /** One document as text with what differs between two writers of one history told by its role: generated identifiers and
-    * times by their kind, and a field that can carry a secret by its type and length alone (the two writers' secrets are
-    * their own: what the import keeps is the source's, and is read through the doors). */
-  private def normalized(value: BsonValue, at: String): String = value match {
-    case d: BsonDocument => d.entrySet.asScala.toVector.map(e => (e.getKey.replaceAll(idShape, "<id>"), e.getValue)).sortBy(_._1)
-      .map((k, v) => s"$k:${normalized(v, s"$at.$k")}").mkString("{", ",", "}")
-    case a: BsonArray => a.getValues.asScala.map(normalized(_, s"$at[]")).mkString("[", ",", "]")
-    case t: org.bson.BsonString =>
-      val text = t.getValue
-      if (at.matches(secretish) && text.length > 8) s"<secret:${text.length}>"
-      else "\"" + text.replaceAll(uuidText, "<uuid>").replaceAll(instantText, "<time>").replaceAll("change/[0-9]+", "change/<n>").replaceAll("[0-9a-f]{32,}", "<hex>") + "\""
+  /** The order of the documents of a collection: the text of each with identifiers and times told by their kind. It orders; it compares nothing. */
+  private def masked(value: BsonValue): String = value match {
+    case d: BsonDocument => d.entrySet.asScala.toVector.map(e => (e.getKey.replaceAll(idShape, "<id>"), e.getValue)).sortBy(_._1).map((k, v) => s"$k:${masked(v)}").mkString("{", ",", "}")
+    case a: BsonArray => a.getValues.asScala.map(masked).mkString("[", ",", "]")
+    case t: org.bson.BsonString => t.getValue.replaceAll(uuidText, "<uuid>").replaceAll("\\d{4}-\\d\\d-\\d\\dT[0-9:.]+Z", "<time>").replaceAll("[0-9a-f]{32,}", "<hex>")
     case _: org.bson.BsonDateTime => "<time>"
-    case _: org.bson.BsonInt64 if at.matches(timeish) => "<time>"
     case b: org.bson.BsonBinary => s"<binary:${b.getData.length}>"
     case other => other.toString
   }
-  final case class Shapes(documents: Int, fields: Map[String, Set[String]], values: Vector[String])
+  /** The identifiers of one image numbered by role: in the order the documents are read, each distinct UUID gets the next number,
+    * in every collection alike, so that a reference from one row to another is part of what is compared. */
+  private final class Roles {
+    private val numbers = mutable.Map.empty[String, String]
+    def of(id: String): String = numbers.getOrElseUpdate(id, s"u${numbers.size + 1}")
+  }
+  private def leafText(value: BsonValue, collection: String, at: String, roles: Roles): String = value match {
+    case t: org.bson.BsonString =>
+      val text = t.getValue
+      if (credential(collection, at) && text.length > 8) s"<secret:${text.length}>"
+      else {
+        val canonical = if (text.startsWith("{") || text.startsWith("[")) io.circe.parser.parse(text).fold(_ => text, _.noSpacesSortKeys) else text
+        instantRx.replaceAllIn(uuidRx.replaceAllIn(canonical, m => roles.of(m.matched)), "<time>")
+      }
+    case _: org.bson.BsonDateTime => "<time>"
+    case _: org.bson.BsonInt64 if at.matches(timeish) => "<time>"
+    case b: org.bson.BsonBinary =>
+      if (credential(collection, at)) s"<binary:${b.getData.length}>" else s"bin:${b.getData.length}:${digest(new String(b.getData, java.nio.charset.StandardCharsets.ISO_8859_1))}"
+    case other => other.toString
+  }
+  private def leaves(value: BsonValue, collection: String, at: String, roles: Roles, out: mutable.Map[String, mutable.Map[String, Int]]): Unit = {
+    def add(path: String, text: String): Unit = { val seen = out.getOrElseUpdate(path, mutable.Map.empty); seen(text) = seen.getOrElse(text, 0) + 1 }
+    value match {
+      case d: BsonDocument => d.entrySet.asScala.toVector.sortBy(_.getKey).foreach { e =>
+        val key = e.getKey
+        if (key.matches(idShape)) { add(s"$at.<id>", uuidRx.replaceAllIn(key, m => roles.of(m.matched))); leaves(e.getValue, collection, s"$at.<id>", roles, out) }
+        else leaves(e.getValue, collection, s"$at.$key", roles, out)
+      }
+      case a: BsonArray => a.getValues.asScala.foreach(leaves(_, collection, s"$at[]", roles, out))
+      case other => add(at, leafText(other, collection, at, roles))
+    }
+  }
+  /** `fields`: the paths and types; `leaves`: for each path the values found there, with the number of times, identifiers by role. */
+  final case class Shapes(documents: Int, fields: Map[String, Set[String]], leaves: Map[String, Map[String, Int]])
   /** The collections of a database as `Shapes`, read by a client of the fixture's own: the product's collections that `kept` names. */
-  def shapes(db: TestDatabase, kept: String => Boolean): Map[String, Shapes] =
+  def shapes(db: TestDatabase, kept: String => Boolean): Map[String, Shapes] = {
+    val roles = new Roles
     MongoInventory.read(db.endpoint, MongoLimits.production).objects.map(_.name).filter(kept).sorted.map { name =>
-      val rows = db.rows(name)
-      val out = mutable.Map.empty[String, mutable.Set[String]]
-      rows.foreach(shape(_, "", out))
-      name -> Shapes(rows.size, out.view.mapValues(_.toSet).toMap, rows.map(normalized(_, "")).sorted)
+      val rows = db.rows(name).sortBy(masked)
+      val types = mutable.Map.empty[String, mutable.Set[String]]
+      val values = mutable.Map.empty[String, mutable.Map[String, Int]]
+      rows.foreach { row => shape(row, "", types); leaves(row, name, "", roles, values) }
+      name -> Shapes(rows.size, types.view.mapValues(_.toSet).toMap, values.view.mapValues(_.toMap).toMap)
     }.filter(_._2.documents > 0).toMap
+  }
   /** The product's collections that a comparison with a native writer concerns: the shared search library's namespace belongs to
     * the publication unit, and the transfer's own rows are the transfer's. */
   def product(name: String): Boolean = !name.startsWith("retrieval_") && !name.contains("transfer")
-  /** The differences of two images, collection by collection, printed as a table: import-only fields, native-only fields,
-    * fields whose types differ, and the documents that differ once identifiers, times and secrets are told by their role. A
-    * collection only one holds is told by its document count. What a collection differs by is its entry of the result. */
+  /** What a comparison does NOT assert, told here and printed with each row: generated identifiers and the text that embeds them
+    * (`_id`, `binding`, `envelope`, `result`, `epoch`) and counters that follow the order of generated ids (`fence`), in every
+    * collection; and, where the rows of a collection are interchangeable, the references and declarations that carry such ids. Where
+    * rows are interchangeable and the two images hold other documents, the numbering by role is not stable, so these fields are
+    * listed as found and never compared. Every other field is compared, its identifiers by role. */
+  private val unassertedPaths: Set[String] = Set("._id", ".binding", ".envelope", ".result", ".epoch", ".fence")
+  private val unassertedIn: Map[String, Set[String]] = Map("ch_work" -> Set(".source"), "ch_uploads" -> Set(".declaration", ".ended", ".request", ".source"))
+  private def unasserted(collection: String, path: String): Boolean =
+    collection != SpaceChanges.collection.name && (unassertedPaths(path) || unassertedIn.getOrElse(collection, Set.empty)(path))
+  /** The differences of two images, collection by collection, printed as a table and returned: the field paths only one side has,
+    * the paths whose types differ, the document counts where they differ and the exact paths whose values differ (values are
+    * compared as the multiset found at each path, identifiers by role). A collection only one holds is told by its count. */
   def differences(imported: Map[String, Shapes], native: Map[String, Shapes]): Map[String, String] = {
     val rows = (imported.keySet ++ native.keySet).toVector.sorted.map { name =>
       (imported.get(name), native.get(name)) match {
@@ -313,14 +355,14 @@ private[mongodb] object Rehearsed extends munit.Assertions {
           val onlyNative = (n.fields.keySet -- i.fields.keySet).toVector.sorted
           val types = both.toVector.sorted.filter(f => i.fields(f) != n.fields(f)).map(f => s"$f ${i.fields(f).toVector.sorted.mkString("/")} vs ${n.fields(f).toVector.sorted.mkString("/")}")
           val shape = if (onlyImport.isEmpty && onlyNative.isEmpty && types.isEmpty) "" else s"import-only [${onlyImport.mkString(",")}] native-only [${onlyNative.mkString(",")}] types [${types.mkString(",")}]"
-          val onlyIn = i.values.diff(n.values); val onlyNat = n.values.diff(i.values)
-          val values = if (onlyIn.isEmpty && onlyNat.isEmpty) "" else "documents differ"
-          println(f"    $name%-36s documents ${i.documents}%4d / ${n.documents}%4d, fields ${i.fields.size}%3d / ${n.fields.size}%3d: ${if (shape.isEmpty && values.isEmpty) "same fields, same documents by role" else shape + " " + values}")
-          onlyIn.zip(onlyNat).take(3).foreach { (d, e) =>
-            val ti = d.split(",(?=[A-Za-z_.<>]+:)").toSet; val tn = e.split(",(?=[A-Za-z_.<>]+:)").toSet
-            println(s"      differing fields: import ${(ti -- tn).mkString(" ").take(400)} | native ${(tn -- ti).mkString(" ").take(400)}")
-          }
-          name -> (shape + " " + values).trim
+          val counts = if (i.documents == n.documents) "" else s"documents ${i.documents}/${n.documents}"
+          val found = both.toVector.sorted.filter(f => i.leaves.getOrElse(f, Map.empty) != n.leaves.getOrElse(f, Map.empty))
+          val paths = found.filterNot(unasserted(name, _))
+          val values = if (paths.isEmpty) "" else s"values differ at [${paths.mkString(",")}]"
+          if (found.size != paths.size) println(s"    (not asserted in $name: ${found.filter(unasserted(name, _)).mkString(",")})")
+          val verdict = Vector(shape, counts, values).filter(_.nonEmpty).mkString(" ")
+          println(f"    $name%-36s documents ${i.documents}%4d / ${n.documents}%4d, fields ${i.fields.size}%3d / ${n.fields.size}%3d: ${if (verdict.isEmpty) "same fields, same values by role" else verdict}")
+          name -> verdict
         case (Some(i), None) => println(f"    $name%-36s documents ${i.documents}%4d / none: import only"); name -> "import only"
         case (None, Some(n)) => println(f"    $name%-36s documents none / ${n.documents}%4d: native only"); name -> "native only"
         case _ => name -> ""
@@ -328,17 +370,21 @@ private[mongodb] object Rehearsed extends munit.Assertions {
     }
     rows.filter(_._2.nonEmpty).toMap
   }
-
   /** What every comparison with a native writer finds, with the consumer that explains it. */
-  val revisionIdentity: (String, (String, String)) = "ch_revisions" -> (("import-only [.epochIdentity] native-only [] types [] documents differ",
-    "epochIdentity is the portable identity of an origin from another store, on its base revision only (MongoContentRows.scala:219-237), read by the census and the import (MongoTransferArchiveCensus.scala:151-155)"))
-  val headCounter: (String, (String, String)) = "ponygirls_store" -> (("documents differ",
-    "the head's counter n counts committed units of work: the import commits hundreds, a native history a few dozen; the doors read its order, never its value"))
   val accountExclusion: (String, (String, String)) = "ch_account_exclusion" -> (("native only",
     "the exclusion document is made by the first account unit that takes it (MongoAccountUnits.scala:143-156); the imported rows were read before the served process ran one"))
+  val epochIdentity: (String, (String, String)) = "ch_revisions" -> (("import-only [.epochIdentity] native-only [] types []",
+    "epochIdentity is the portable identity of an origin from another store, on its base revision only (MongoContentRows.scala:219-237), read by the census and the import (MongoTransferArchiveCensus.scala:151-155)"))
+  val headCounter: (String, (String, String)) = "ponygirls_store" -> (("values differ at [.n]",
+    "the head's counter n counts committed units of work: the import commits hundreds, a native history a few dozen; the doors read its order, never its value"))
+  val sourceKey: (String, (String, String)) = "ch_sources" -> (("values differ at [.key]",
+    "the source key is the hash of the source identity (Uploads.sourceKey, Uploads.scala:75), which each history generates at random; the import carries PostgreSQL's"))
+  val requestDigest: (String, (String, String)) = "ch_receipts" -> (("values differ at [.digest]",
+    "the receipt's digest is the hash of the request, which carries the request id each history generates (`_id` is not asserted)"))
   /** What a comparison finds is exactly what the case explains: a difference not explained fails it, and so does an explanation
     * whose difference is gone. */
   def explained(found: Map[String, String], reasons: Map[String, (String, String)]): Unit = {
+    found.toVector.sortBy(_._1).foreach((name, verdict) => println(s"    FOUND\t$name\t$verdict"))
     reasons.foreach((name, r) => println(s"    explained $name: ${r._1} -- ${r._2}"))
     assertEquals(found, reasons.view.mapValues(_._1).toMap)
   }
@@ -417,7 +463,9 @@ final class PostgresToMongoRehearsedAuthorityTest extends ServerSuite {
     Keys(ca, cb, cc, cp, ce, cg, kept.secret.get, spent.secret.get, staticSecret, session, group, create, mint)
   }
 
-  private val authorityReasons = Map(revisionIdentity, headCounter, accountExclusion)
+  private val authorityReasons = Map(accountExclusion, epochIdentity, headCounter, sourceKey, requestDigest,
+    "ch_mutations" -> (("values differ at [.digest]", "the digest of a stored request, which carries the request id each history generates")),
+    "ch_users" -> (("values differ at [.credential]", "the three imperative users' credential comes from a salted password hash made at their sign-up; the four declared users' credentials are equal")))
 
   private def secretLabel(label: String): Boolean = label.startsWith("secret")
 
@@ -631,14 +679,14 @@ final class PostgresToMongoRehearsedContentTest extends ServerSuite {
     out.result()
   }
 
-  private val contentReasons = Map(revisionIdentity, headCounter,
-    "ch_raw" -> (("documents differ", "the import writes the byte grid of a revision's file (Manifest.scala, kind FileBlock: a byte grid, not the native line segments); the raw doors answer the same bytes, whole and by window (the sections above)")),
+  private val contentReasons = Map(epochIdentity, headCounter, sourceKey, requestDigest,
+    "ch_raw" -> (("documents 4/6 values differ at [.bytes]", "the import writes the byte grid of a revision's file (Manifest.scala, kind FileBlock: a byte grid, not the native line segments); the raw doors answer the same bytes, whole and by window (the sections above)")),
+    "ch_upload_parts" -> (("import-only [.ends,.ends.messages,.ends.raw,.ends.records] native-only [.size,.writer] types [] documents 3/1 values differ at [.digest]",
+      "an imported part is a retained terminal part receipt with its cut (MongoUploadRows.scala:221, MongoUploads.terminalState); the native part is the live staging of the aborted attempt (size, writer); the digest is of the part's bytes, which carry generated ids")),
+    "ch_uploads" -> (("import-only [.terminalCut,.terminalCut.baseMessages,.terminalCut.baseRecords,.terminalCut.endMessages,.terminalCut.endMessages.bytes,.terminalCut.endMessages.fragments,.terminalCut.epoch,.terminalCut.expiryRemainder] native-only [] types [.lastPart NULL vs STRING] values differ at [.cleaned,.digest,.key,.lastPart,.sha]",
+      "a retained terminal attempt keeps its cut in terminalCut, is cleaned and has no lastPart, which MongoUploads.terminalState derives from the terminal part (MongoUploadRows.scala:34-60 checkedTerminal); the native aborted attempt is not cleaned until the sweep and keeps its lastPart and resumable state; key and digests carry generated ids")),
     "ch_upload_bytes" -> (("native only", "staging bytes of the native aborted attempt, which stays until the sweep; the import carries it as a cleaned terminal attempt (Manifest.scala, kind TerminalUpload: cleaned, tail and parents are scratch, not receipt data)")),
-    "ch_upload_message_ids" -> (("native only", "staging of the native aborted attempt, as above")),
-    "ch_upload_parts" -> (("import-only [.ends,.ends.messages,.ends.raw,.ends.records] native-only [.size,.writer] types [] documents differ",
-      "an imported part is a retained terminal part receipt with its cut (MongoUploadRows.scala:221, MongoUploads.terminalState); the native part is live staging (size, writer)")),
-    "ch_uploads" -> (("import-only [.terminalCut,.terminalCut.baseMessages,.terminalCut.baseRecords,.terminalCut.endMessages,.terminalCut.endMessages.bytes,.terminalCut.endMessages.fragments,.terminalCut.epoch,.terminalCut.expiryRemainder] native-only [] types [.lastPart NULL vs STRING] documents differ",
-      "a retained terminal attempt keeps its cut in terminalCut and no lastPart, which MongoUploads.terminalState derives from the terminal part (MongoUploadRows.scala:34-60 checkedTerminal)")))
+    "ch_upload_message_ids" -> (("native only", "staging of the native aborted attempt, as above")))
 
   private val sealedKinds = Vector(Kind.Source, Kind.Revision, Kind.Origin, Kind.Message, Kind.RecordKey, Kind.RevisionFile, Kind.File, Kind.FileBlock,
     Kind.IngestReceipt, Kind.TerminalUpload, Kind.UploadPart, Kind.ValueBlock)
@@ -765,14 +813,14 @@ final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
   }
   /** What the owner's claims find: their order and, for each, the worker's decisions about the windows of the deferred run. The
     * claims are given back, so that nothing runs at a freeze. */
-  private def claims(x: Doors, k: Keys): Vector[Any] = {
+  private def claims(x: Doors, k: Keys): Vector[(UUID, String)] = {
     val a = x.archive
     val taken = claimAll(a)
     val seen = taken.map { claim =>
       val k0 = IndexCheckpoints.annotation(claim, 0, Input)
       val k1 = IndexCheckpoints.annotation(claim, 1, Input)
-      (claim.sessionId, claim.revision, claim.profile, claim.targetEpoch, ans(a.windowWork(claim, k0)), ans(a.windowDecision(claim, k0, false)), settled(ans(a.loadPartial(claim, k0))), settled(ans(a.loadPartial(claim, k1))),
-        ans(a.checkpoint(claim, k0)), ans(a.checkpoint(claim, IndexCheckpoints.embedding(claim, 0, 0, k.space, List(k.chunk)))))
+      (claim.sessionId, (claim.sessionId, claim.revision, claim.profile, claim.targetEpoch, ans(a.windowWork(claim, k0)), ans(a.windowDecision(claim, k0, false)), settled(ans(a.loadPartial(claim, k0))), settled(ans(a.loadPartial(claim, k1))),
+        ans(a.checkpoint(claim, k0)), ans(a.checkpoint(claim, IndexCheckpoints.embedding(claim, 0, 0, k.space, List(k.chunk))))).toString)
     }
     taken.foreach(c => assert(a.defer(c, 2), "a claim was not returned to the queue"))
     seen
@@ -804,9 +852,9 @@ final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
   private def jobsOf(x: Doors, session: UUID): Vector[(Int, Any, Int)] =
     x.archive.statuses(owner, 0, 100).jobs.filter(_.sessionId == session).map(j => (j.revision, j.state, j.attempts)).sortBy(_._1).toVector
 
-  private val sealedKinds = Vector(Kind.Job, Kind.Collector, Kind.CohortRequest, Kind.CohortMember, Kind.Checkpoint, Kind.Attempt, Kind.Partial)
+  private val sealedKinds = Vector(Kind.Job, Kind.Collector, Kind.CohortRequest, Kind.CohortMember, Kind.Checkpoint, Kind.Attempt, Kind.Partial, Kind.ActiveChain)
 
-  database.test("a real PostgreSQL job queue, its collectors and its deferred run are answered and worked by the served MongoDB, and in-flight work survives a restart as after an ordinary one") { mongo =>
+  database.test("a real PostgreSQL job queue, its collectors and its deferred run are answered and worked by the served MongoDB") { mongo =>
     inWorld(mongo, c => c.copy(indexingPolicy = c.indexingPolicy.copy(allowOptIn = true, allowOptOut = true))) { w =>
       val pg = pgDoors(w.db, w.config)
       val ia = AccountFixtures.session(pg.auth, owner)._2
@@ -815,7 +863,7 @@ final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
       val first = claims(pg, keys)
       val second = claims(pg, keys)
       assert(first.nonEmpty, "PostgreSQL claimed nothing")
-      assertEquals(second.map(_.toString), first.map(_.toString), "PostgreSQL's claim order moved between two claims that were given back")
+      assertEquals(second.map(_._2), first.map(_._2), "PostgreSQL's claim order moved between two claims that were given back")
       val expected = observe(pg, keys)
       w.migrate()
       w.sections("the sealed manifest holds the kinds of work")(w.requireSealed(sealedKinds*))
@@ -827,7 +875,7 @@ final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
         firstHandle = Some(x)
         imported = shapes(w.mongo, product)
         w.sections("jobs, activity, claim order, collectors, rebuild and mass-retry membership answer as PostgreSQL's did")(sameObs("first serving", expected, observe(x, keys)))
-        w.sections("the owner's claims come in PostgreSQL's order with its decisions about the deferred run")(sameText("claims", second.map(_.toString), claims(x, keys).map(_.toString)))
+        w.sections("the owner's claims come in PostgreSQL's order with its decisions about the deferred run")(sameText("claims", second.map(_._2), claims(x, keys).map(_._2)))
         w.sections("a new report of a collector is accepted and a stale one is not") {
           assertEquals(x.collectors.update(owner, report.copy(sequence = keys.sequence + 1), Instant.now()).accepted, keys.newAck.accepted)
           assertEquals(x.collectors.update(owner, report.copy(sequence = keys.sequence + 1), Instant.now()).accepted, false)
@@ -851,11 +899,15 @@ final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
           println(s"  imported, after the restart: ${before.mkString(", ")}")
           val late = Try(firstHandle.get.archive.ingest(owner, UploadFixtures.request(UploadFixtures.source(), 0, UploadFixtures.header(1) ++ UploadFixtures.pi("late", "s", "user", "through the released handle", 1))))
           println(s"  a write through the released first handle: ${late.fold(e => e.getClass.getSimpleName, _ => "took effect")}")
-          assert(late.isFailure, "a write through the released first handle was accepted")
+          assert(late.failed.toOption.exists(_.isInstanceOf[StorageFailure]), s"a write through the released first handle was not refused as a store failure: $late")
           assertEquals(jobsOf(x, session), before)
           assertEquals(x.archive.statuses(owner, 0, 100).total, total)
           val order = x.activity.claimOrderJobs(owner, ActivityClaimOrderJobsQuery(ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, 50), None)).jobs
           println(s"  imported, the superseding job of the session waits: ${order.filter(_.jobId == next).map(_.waiting).mkString}")
+          // The imported deferred run, claimed on this acquisition: order, target epoch, window work and decision, the stored partial
+          // and the accepted checkpoint are PostgreSQL's, as taken before the freeze (the claim's run and fence are this claim's own).
+          val pgSessions = second.map(_._1).toSet
+          sameText("claims on the second handle", second.map(_._2), claims(x, keys).filter(t => pgSessions(t._1)).map(_._2))
           val handle = p.worker.archive
           val current = claimFor(handle, keys.s1)
           assert(handle.publish(current, ManifestSearchAdapter.chunks(current, List(ManifestSearchAdapter.Piece("deferred run text", Nil, List(1.0, 0.0, 0.0))))), "the publication did not install")
@@ -879,10 +931,13 @@ final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
       w.sections.done()
     }
   }
-  private val workReasons = Map(revisionIdentity, headCounter, accountExclusion,
-    "ch_jobs" -> (("documents differ", "a native rebuild stamps a Queued job with the owner's new target epoch, PostgreSQL leaves it at the epoch of the queuing and the import carries PostgreSQL's; the claims above carry the same epochs, as a claim stamps its own from the owner's target (Claims.scala:148-149); the fence counts the history's own units")),
-    "ch_ledger" -> (("documents differ", "the fence of an authorization row is the job's fence at that unit, which counts the history's own units")),
-    "ch_values" -> (("documents differ", "the kept parts' text: PostgreSQL's jsonb text has sorted keys, a native writer's the insertion order; the consumer parses it and hashes the parsed value (ProblemPassages.resumable, ProblemPassages.scala:364)")))
+  private val workReasons = Map(accountExclusion, epochIdentity, headCounter, sourceKey, requestDigest,
+    "ch_jobs" -> (("values differ at [.targetEpoch]", "a native rebuild stamps a Queued job with the owner's new target epoch, PostgreSQL leaves it at the epoch of the queuing and the import carries PostgreSQL's; a claim stamps its own epoch from the owner's target (Claims.scala:148-149), and the claims above carry PostgreSQL's epochs")),
+    "ch_ledger" -> (("values differ at [.input]", "an input hash binds the run and the revision binding, which each history generates (IndexCheckpoints.key, IndexCheckpoints.scala:262-265)")),
+    "ch_work" -> (("values differ at [.input]", "an input hash binds the run and the revision binding, as above")),
+    "ch_windows" -> (("values differ at [.partial.input]", "the partial's input hash binds the run and the revision binding, as above")),
+    "ch_mutations" -> (("values differ at [.digest]", "the digest of a stored request, which carries the request id each history generates")),
+    "ch_rebuilds" -> (("values differ at [.hash]", "the selection hash is over the owner's heads, which carry generated session ids")))
 }
 
 /** What stops a business write at a target that is not Complete, and what lets it pass at one that is. */
@@ -994,6 +1049,15 @@ final class PostgresToMongoRehearsedWidthTest extends ServerSuite {
     Registry(changes.lastOption.map(_._2), store.read(Targets.all).toVector.map((o, t) => (o, t.profile, t.epoch)).sorted, m.rows("ch_spaces").size, m.rows("ch_profiles").size)
   }
 
+  /** The current selection as a door tells it: what the owner's claims find, each with the profile and target epoch it is stamped
+    * with, given back. */
+  private def selection(x: Doors): Vector[(UUID, Int, String, Long)] = {
+    val a = x.archive
+    val taken = Iterator.continually(a.claim(a.knownProfiles, ClaimScope.Owner(owner), 300)).take(8).takeWhile(_.nonEmpty).map(_.get).toVector
+    taken.foreach(c => a.defer(c, 1))
+    taken.map(c => (c.sessionId, c.revision, c.profile, c.targetEpoch))
+  }
+
   private final case class Keys(session: UUID, view: ContentView)
   private def observe(x: Doors, k: Keys): Obs = {
     val out = Vector.newBuilder[(String, Answer)]
@@ -1032,7 +1096,11 @@ final class PostgresToMongoRehearsedWidthTest extends ServerSuite {
       assert(view.generationId.nonEmpty, "the earlier view names no generation")
       val keys = Keys(session, view)
       val pg = pgDoors(w.db, w.config)
+      val currentProfile = IndexProfileCatalog.current(w.config).preferred.profile
+      val earlierProfile = IndexProfileCatalog.current(earlier(w.config)).preferred.profile
+      val chosen = selection(pg)
       val expected = observe(pg, keys)
+      assert(chosen.nonEmpty && chosen.forall(_._3 == currentProfile) && currentProfile != earlierProfile, s"PostgreSQL's current selection is not the current profile: $chosen")
       val registry = pgRegistry(w.db)
       assert(registry.latest.exists(_.earlierProfiles > 0), "PostgreSQL retained no earlier profile")
       assert(registry.spaces == 2 && registry.profiles >= 2, s"PostgreSQL registered ${registry.spaces} spaces and ${registry.profiles} profiles")
@@ -1046,6 +1114,7 @@ final class PostgresToMongoRehearsedWidthTest extends ServerSuite {
         imported = shapes(w.mongo, registryRows)
         w.sections("the registry, the owner targets and the retained earlier profile are PostgreSQL's")(assertEquals(mongoRegistry(w.mongo), registry))
         w.sections("current selection, earlier content and the permitted earlier view are read as PostgreSQL read them")(sameObs("first serving", expected, observe(x, keys)))
+        w.sections("the current selection, told by the owner's claims, is PostgreSQL's profile and target epoch")(assertEquals(selection(x), chosen))
         written = observe(x, keys)
       }
       w.sections("a declaration of another width does not retarget the import") {
@@ -1067,6 +1136,9 @@ final class PostgresToMongoRehearsedWidthTest extends ServerSuite {
           val info = x.archive.session(owner, session)
           val appended = x.archive.ingest(owner, UploadFixtures.request(info.source, info.revision, UploadFixtures.header(1) ++ UploadFixtures.pi("w1", "s", "user", "appended under the current width", 1)))
           assert(appended.revision > keys.view.revision, "no revision was appended")
+          val later = selection(x)
+          assert(later.exists(_._2 == appended.revision), s"the appended revision queued no claimable job: $later")
+          assert(later.forall(t => t._3 == currentProfile && t._4 == chosen.head._4), s"a job is queued under another profile or target epoch: $later")
           assertEquals(ans(x.archive.messages(owner, session, 0, 100, Some(keys.view))), get(expected, "messages a, the earlier view"))
           assertEquals(mongoRegistry(w.mongo).latest, registry.latest)
         }
@@ -1087,5 +1159,6 @@ final class PostgresToMongoRehearsedWidthTest extends ServerSuite {
     }
   }
   private val registryRows: String => Boolean = Set("ch_spaces", "ch_profiles", "ch_targets", SpaceChanges.collection.name)
-  private val widthReasons = Map.empty[String, (String, String)]
+  private val widthReasons = Map(SpaceChanges.collection.name -> (("values differ at [._id]",
+    "the native id of a change is max(write head, highest id)+1 (SpaceChangeDocs.append, SpaceChangeDocs.scala:72-79), the import keeps PostgreSQL's change id; both are read as an order")))
 }
