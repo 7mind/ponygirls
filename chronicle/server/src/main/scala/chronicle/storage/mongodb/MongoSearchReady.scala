@@ -9,10 +9,35 @@ import ponygirls.mongodb.{MongoEndpoint, MongoInventory, MongoLimits, MongoStore
 
 /** Dark resource, not a store selector. Installation and strict reopen deliberately have separate entrances. */
 private[chronicle] final class MongoSearchReady private (private[mongodb] val startup: MongoSearchStartup,
-    private val resolution: MongoSearchStartup.Resolved, val witness: MongoSearchStartup.Witness) {
+    private val resolution: MongoSearchStartup.Resolved, val witness: MongoSearchStartup.Witness,
+    refusals: PartialFunction[Throwable, Throwable]) {
   val storage: MongoStorage = startup.storage
 
-  private[mongodb] def confirm(unit: ReadUnit): Unit = { startup.confirm(unit, resolution); () }
+  /** The check of THIS acquisition, returning the witness it holds: every deciding read and write of a strict walk is judged by it
+    * ([[MongoStrictCheck]]), on the actual snapshot or writer of the unit. What the acquisition's own placement authority refuses
+    * (its `Refused`, typed) is told by [[MongoSelectedFailures]]'s code where the acquisition declared it; every other failure of the
+    * read passes as it is raised. It writes nothing. */
+  private[mongodb] val check: MongoStrictCheck = new MongoStrictCheck(resolution, unit =>
+    try startup.confirm(unit, resolution) catch { case error if refusals.isDefinedAt(error) => throw refusals(error) })
+
+  private[mongodb] def confirm(unit: ReadUnit): Unit = { check(unit); () }
+}
+
+/** The acquired check of a strict walk: a unit is judged by what its acquisition holds (the kept occurrence of the embedding ledger,
+  * the installation receipt, the rules and the placement authority of the handle it was acquired on), and the witness of that
+  * occurrence is returned. It carries the resolution the occurrence is named by. A path, a root that may be absent or a flag that
+  * something was checked once is none of this: only [[MongoSearchReady.check]] of an acquisition makes one for a command, and
+  * [[MongoStrictCheck.direct]] is the fixtures' own (a walk built directly over a storage that a case opened itself). */
+private[mongodb] final class MongoStrictCheck private[mongodb] (val resolution: MongoSearchStartup.Resolved,
+    judge: ReadUnit => MongoSearchStartup.Witness) {
+  def apply(unit: ReadUnit): MongoSearchStartup.Witness = judge(unit)
+}
+
+private[mongodb] object MongoStrictCheck {
+  /** FIXTURES ONLY: the check of a walk that a case builds directly over `storage`, as the walks judged a unit before they carried one
+    * (the joined reopen for the root of the storage's own bytes). No command constructs a walk through this. */
+  def direct(storage: MongoStorage, catalog: IndexProfileCatalog, resolution: MongoSearchStartup.Resolved): MongoStrictCheck =
+    new MongoStrictCheck(resolution, unit => MongoSearchStartup.reopenOn(unit, resolution, catalog, MongoFilePlacement.rootOf(storage.files)))
 }
 
 private[chronicle] object MongoSearchReady {
@@ -67,7 +92,12 @@ private[chronicle] object MongoSearchReady {
 
   /** The handle that a joined start the caller ran itself (the declared bootstrap's) delivers; the store stays the caller's. */
   private[mongodb] def delivered(startup: MongoSearchStartup, resolved: MongoSearchStartup.Resolved,
-      witness: MongoSearchStartup.Witness): MongoSearchReady = new MongoSearchReady(startup, resolved, witness)
+      witness: MongoSearchStartup.Witness): MongoSearchReady = new MongoSearchReady(startup, resolved, witness, PartialFunction.empty)
+
+  /** The handle of a strict acquisition whose placement authority is the one it derived (the directory import's): `refusals` tells
+    * what that authority refuses inside a unit, by the launcher's typed answer. */
+  private[mongodb] def acquired(startup: MongoSearchStartup, resolved: MongoSearchStartup.Resolved, witness: MongoSearchStartup.Witness,
+      refusals: PartialFunction[Throwable, Throwable]): MongoSearchReady = new MongoSearchReady(startup, resolved, witness, refusals)
 
   def reopen(settings: Settings, resolved: MongoSearchStartup.Resolved): Resource[IO, MongoSearchReady] =
     reopenWith(settings, resolved, DiskAccess.confined)
@@ -105,7 +135,7 @@ private[chronicle] object MongoSearchReady {
       val entry = MongoSearchStartup.on(store, settings.endpoint, settings.config, settings.limits, seam, held.placement)
       val witness = enter(entry)
       held.confirm()
-      new MongoSearchReady(entry, resolved, witness)
+      new MongoSearchReady(entry, resolved, witness, PartialFunction.empty)
     }}
 
   private def native: Resource[IO, HeldFiles] = Resource.pure(HeldFiles(MongoFilePlacement.Native, () => ()))

@@ -8,11 +8,14 @@ import ponygirls.mongodb.{Query, ReadUnit, Stored}
 import ponygirls.retrieval.{RetrievalError, UnavailableReason}
 import scala.collection.immutable.SortedSet
 
-/** An exclusive continuation over source, proof and current restore keys, not a witness of a publication. */
-private[mongodb] final class MongoHeldFillDirectory(storage: MongoStorage, catalog: IndexProfileCatalog,
-    resolution: MongoSearchStartup.Resolved) {
+/** An exclusive continuation over source, proof and current restore keys, not a witness of a publication. Each page is judged by the
+  * acquired check `check` ([[MongoStrictCheck]]) on its own snapshot; the three-argument constructor is the fixtures'. */
+private[mongodb] final class MongoHeldFillDirectory(storage: MongoStorage, catalog: IndexProfileCatalog, check: MongoStrictCheck) {
+  def this(storage: MongoStorage, catalog: IndexProfileCatalog, resolution: MongoSearchStartup.Resolved) =
+    this(storage, catalog, MongoStrictCheck.direct(storage, catalog, resolution))
+
   def seek(after: Option[UUID], limit: Int): List[UUID] = storage.reading { unit =>
-    MongoSearchStartup.reopenOn(unit, resolution, catalog)
+    check(unit)
     MongoHeldFillDirectory.page(unit, after, limit)
   }
 }

@@ -152,23 +152,40 @@ final class MongoStrictFillTest extends munit.FunSuite {
     }}}
   }
 
-  test("a file-placed archive refuses the combined fill before any repair, and its verification keeps working") {
-    timed("file placement") { MongoFixture { f => directory { dir =>
+  /** Whether the purged source of [[residue]] is detached from both indexes now, as a serving process reads it. */
+  private def detached(path: String, id: UUID): Boolean = serve(path).use { running => IO.blocking {
+    running.root.selected.storage.searchUnits.get.readForFill { (_, _, pieces, heads) =>
+      !pieces.incarnation(id.toString).live && !heads.incarnation(id.toString).live
+    }
+  }}.unsafeRunSync()
+
+  test("an ordinary disk-placed archive: the selected fill repairs real missing work and a replay writes nothing; the directory is left as it is, and verification judges before and after") {
+    timed("file placement repair") { MongoFixture { f => directory { dir =>
       val c = config()
       prepare(f, c)
       val root = disk(dir, "data")
-      val path = file(dir.resolve("disk.json"), f, c, Some(root))
-      residue(path)
+      val path = file(dir.resolve("disk-repair.json"), f, c, Some(root))
+      val id = residue(path)
       def bytes = Using.resource(Files.walk(root))(_.iterator().asScala.map(p => root.relativize(p) -> (if (Files.isRegularFile(p)) Files.size(p) else -1L)).toVector.sortBy(_._1.toString))
       val damaged = image(f)
       val stored = bytes
       val (dirty, before) = ran(path, verifyPieces)
       assert(!dirty, before.toString)
-      refused(command(path, fillAll, _ => fail("reported fill")), "search-fill", "file-placement")
       assertEquals(image(f), damaged)
+      val (done, lines) = ran(path, fillAll)
+      assert(done, lines.toString)
+      assertEquals(lines.last, MongoSearchCommands.finalOutcome(true, true))
+      assert(lines.contains(MongoSearchCommands.ordinaryOutcome(true)) && lines.contains(MongoSearchCommands.heldOutcome(true)), lines.toString)
+      assertNotEquals(image(f), damaged)
       assertEquals(bytes, stored)
-      assertEquals(ran(path, verifyPieces), (dirty, before))
-      assertEquals(image(f), damaged)
+      assert(ran(path, verifyPieces)._1)
+      assert(ran(path, Command("search-verify", Nil))._1)
+      val repaired = image(f)
+      val (again, replay) = ran(path, fillAll)
+      assert(again, replay.toString)
+      assertEquals(image(f), repaired)
+      assertEquals(bytes, stored)
+      assert(detached(path, id))
     }}}
   }
 

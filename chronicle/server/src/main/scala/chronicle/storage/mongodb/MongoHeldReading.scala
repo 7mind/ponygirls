@@ -12,29 +12,36 @@ import ponygirls.retrieval.{Incarnation, ManifestRecord, RetrievalReads, StageTo
 private[mongodb] trait MongoHeldReading {
   def open(storage: MongoStorage, catalog: IndexProfileCatalog,
       resolution: MongoSearchStartup.Resolved): HeldSearchVerify.Lane
+
+  /** The lane of a command's acquisition: every snapshot it borrows is judged by `check` ([[MongoStrictCheck]]). A reader that reads
+    * nothing of the database (a case's double) has no snapshot to judge and answers its own lane; the reader that reads
+    * ([[MongoHeldReading]]) overrides this. */
+  def open(storage: MongoStorage, catalog: IndexProfileCatalog, check: MongoStrictCheck): HeldSearchVerify.Lane =
+    open(storage, catalog, check.resolution)
 }
 
 private[mongodb] object MongoHeldReading extends MongoHeldReading {
   import HeldSearchVerify.{InconsistentJournal, Lane, Reading, Step, StoredRange}
 
   override def open(storage: MongoStorage, catalog: IndexProfileCatalog, resolution: MongoSearchStartup.Resolved): Lane =
-    new JoinedLane(storage, catalog, resolution)
+    new JoinedLane(storage, catalog, MongoStrictCheck.direct(storage, catalog, resolution))
+
+  override def open(storage: MongoStorage, catalog: IndexProfileCatalog, check: MongoStrictCheck): Lane =
+    new JoinedLane(storage, catalog, check)
 
   def forRun(lane: Lane): Lane = lane match {
     case joined: JoinedLane => joined.fresh()
     case _ => lane
   }
 
-  private final class JoinedLane(storage: MongoStorage, catalog: IndexProfileCatalog,
-      resolution: MongoSearchStartup.Resolved) extends Lane {
-    private val legacy = new MongoHeldPiecesProof(storage, catalog, resolution)
-    private val root = MongoFilePlacement.rootOf(storage.files)
+  private final class JoinedLane(storage: MongoStorage, catalog: IndexProfileCatalog, check: MongoStrictCheck) extends Lane {
+    private val legacy = new MongoHeldPiecesProof(storage, catalog, check)
     private val seek = new MongoHeldPhysicalEvidence.Seek
 
-    def fresh(): Lane = new JoinedLane(storage, catalog, resolution)
+    def fresh(): Lane = new JoinedLane(storage, catalog, check)
 
     def read[A](step: Step)(work: Reading => A): A = legacy.search.readForHeldVerify { (unit, native, pieces, physical) =>
-      val witness = MongoSearchStartup.reopenOn(unit, resolution, catalog, root)
+      val witness = check(unit)
       val ordinaryJournal = MongoPiecesJournal.read(native)
       scoped { page =>
         var touched = Option.empty[UUID]

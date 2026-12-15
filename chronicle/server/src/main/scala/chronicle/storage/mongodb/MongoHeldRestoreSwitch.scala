@@ -9,11 +9,14 @@ import ponygirls.retrieval.RetrievalReads
   * with one pieces switch and no heads switch, and the restore, its receipt and the journal commit together.
   * Nothing selects this lane. */
 private[mongodb] final class MongoHeldRestoreSwitch(storage: MongoStorage, catalog: IndexProfileCatalog,
-    resolution: MongoSearchStartup.Resolved) extends HeldRestoreSwitch.Lane {
+    check: MongoStrictCheck) extends HeldRestoreSwitch.Lane {
   import MongoHeldRestoreSwitch.*
 
-  val preparation: MongoHeldRestorePreparation = new MongoHeldRestorePreparation(storage, catalog, resolution)
-  private val proof = new MongoHeldPiecesProof(storage, catalog, resolution)
+  def this(storage: MongoStorage, catalog: IndexProfileCatalog, resolution: MongoSearchStartup.Resolved) =
+    this(storage, catalog, MongoStrictCheck.direct(storage, catalog, resolution))
+
+  val preparation: MongoHeldRestorePreparation = new MongoHeldRestorePreparation(storage, catalog, check)
+  private val proof = new MongoHeldPiecesProof(storage, catalog, check)
   private val search = proof.search
 
   def write[A](id: UUID)(work: (HeldRestoreWork.Scope, Option[String]) => A): A = storage.unit(Install) { unit =>

@@ -20,7 +20,9 @@ import java.security.MessageDigest
 import org.bson.BsonDocument
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
+import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingService}
 import ponygirls.mongodb.{Doc, MongoInventory, MongoLimits, ServerSuite, TestDatabase, WriteUnit}
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
 import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval}
@@ -148,11 +150,11 @@ final class MongoImportedFilesStartTest extends ServerSuite {
 
   /** One deployment (its key file lives as long as the world), its trusted authority, an adopted directory bound to the archive,
     * and the real import of a file-placed archive into the database, completed and stamped. */
-  private final class World(val db: TestDatabase, val dir: DiskByteFixture.Root, keyDir: Path) {
+  private final class World(val db: TestDatabase, val dir: DiskByteFixture.Root, keyDir: Path, indexing: IndexingPolicy) {
     val key: Path = keyDir.resolve("key")
     Files.writeString(key, "A" * 43)
     Files.setPosixFilePermissions(key, PosixFilePermissions.fromString("rw-------"))
-    private val base = Product.config()
+    private val base = Product.config().copy(indexingPolicy = indexing)
     val config: Config = base.copy(users = base.users.take(1).map(_.copy(admin = true)), accounts = Some(AccountsConfig(true, Some(key.toString),
       SignupConfig(true, false, AccountsConfig.defaultMaxUsers), EnrollmentConfig(false, AccountsConfig.defaultEnrollmentTtlSeconds), None, Nil)))
     val manifest: EmbeddingManifest = EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding), None)
@@ -247,9 +249,10 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     def stamp: Path = Using.resource(Files.list(dir.path))(_.iterator().asScala.toVector).find(_.getFileName.toString.startsWith(".handoff-v1-")).get
   }
 
-  private def worlds[A](db: TestDatabase)(use: World => A): A = {
+  private def worlds[A](db: TestDatabase)(use: World => A): A = worlds(db, IndexingPolicy.defaults)(use)
+  private def worlds[A](db: TestDatabase, indexing: IndexingPolicy)(use: World => A): A = {
     val keys = Files.createTempDirectory("chronicle-imported-files-key-")
-    try DiskByteFixture.unbound(dir => use(new World(db, dir, keys))) finally {
+    try DiskByteFixture.unbound(dir => use(new World(db, dir, keys, indexing))) finally {
       Files.deleteIfExists(keys.resolve("key")); Files.delete(keys)
     }
   }
@@ -1113,25 +1116,6 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     } }
   }
 
-  database.test("the route serves only: every strict command and the collection control are refused by their code, at admission and at the action") { db =>
-    timed("serving only") { worlds(db) { w =>
-      w.completed()
-      val reader = new Reader
-      val launch = w.launch(reader)
-      val observed = observe(launch)
-      val resolution = EmbeddingResolution.declared(w.config, observed.saved)
-      val before = mark(w)
-      Vector(StoreLaunch.Command("search-verify", Nil), StoreLaunch.Command("search-verify-held", Nil), StoreLaunch.Command("search-fill", Nil),
-        StoreLaunch.Command(MongoCollectionControl.CommandName, Nil)).foreach { command =>
-        assertEquals(code(run(launch.admit(command))), "store-serving-only")
-        assertEquals(code(run(observed.resolve(resolution).strict(w.config.copy(nativeStore = Some(NativeStoreSettings.Mongo(db.endpoint, 30.seconds,
-          NativeStoreSettings.Placement.OnDisk(w.dir.path)))), command, _ => ()).use(identity))), "store-serving-only")
-      }
-      unchanged(w, before)
-      assertEquals(reader.built.get, 0)
-    } }
-  }
-
   database.test("a completion that stopped between two collections is continued by the next serving, and a collection that exists is never rebuilt") { db =>
     timed("continued completion") { worlds(db) { w =>
       w.completed()
@@ -1203,7 +1187,7 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     timed("public entrance") {
       val keys = Files.createTempDirectory("chronicle-imported-files-key-")
       try MongoSelectedFixture.directory { base =>
-        val w = new World(db, DiskByteFixture.Root(base, Files.createDirectory(base.resolve("root"), privateDirectory)), keys)
+        val w = new World(db, DiskByteFixture.Root(base, Files.createDirectory(base.resolve("root"), privateDirectory)), keys, IndexingPolicy.defaults)
         w.completed()
         val launch = MongoSelectedStore.launchImportedFiles(NativeStoreSettings.Mongo(db.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(w.dir.path)), w.pin, production)
         serve(w, launch)(served => assertEquals(raw(served, w.owner, w.session), inherited))
@@ -1224,6 +1208,358 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       assertEquals(db.indexes(segments.name), Set("_id_"))
       refusing(w, "store-catalogue")(serve(w, w.launch(new Reader))(_ => fail("a handle was delivered")))
       assertEquals(db.indexes(segments.name), Set("_id_"))
+    } }
+  }
+
+
+  // ---- the strict commands over a released import -----------------------------------------------------------------------------
+
+  private val opted = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
+  private val verifyOrdinary = StoreLaunch.Command("search-verify", Nil)
+  private val verifyPieces = StoreLaunch.Command("search-verify", List("pieces"))
+  private val verifyHeld = StoreLaunch.Command("search-verify-held", Nil)
+  private val fill = StoreLaunch.Command("search-fill", Nil)
+
+  /** The strict command over the observation, through the launcher as a process runs it: its answer and what it reported. */
+  private def strictly(w: World, observed: StoreLaunch.Observation, command: StoreLaunch.Command): (Boolean, Vector[String]) = {
+    val lines = Vector.newBuilder[String]
+    val answer = run(observed.resolve(EmbeddingResolution.declared(w.config, observed.saved))
+      .strict(w.config, command, line => { lines += line; () }).use(identity))
+    println(s"  imported Files strict ${command.name} ${command.arguments.mkString(" ")} answered $answer: ${lines.result().mkString(" | ")}")
+    answer -> lines.result()
+  }
+  private def resolvedLine(lines: Vector[String], id: UUID): Boolean =
+    lines.exists(line => line.contains(id.toString) && (line.contains("HeldResolvedPrefix") || line.contains("OrdinaryInstalled")))
+
+  private def consentOf(w: World, served: MongoSelectedStore) = {
+    val documents = ponygirls.auth.mongodb.MongoAccounts.preferenceDocuments(IndexingService.Chronicle, w.config.indexingPolicy)
+    served.storage.reading(unit => served.storage.ownerIndexing(unit, w.owner, None)) -> w.db.rows(documents.collection)
+  }
+
+  /** A purged session of the owner whose index entries are then made live again, as a purge interrupted after its commit leaves them,
+    * planted through the typed index operations of the serving handle and read back before the walks are called. */
+  private def residue(served: MongoSelectedStore, w: World): UUID = {
+    val id = served.storage.ingest(w.owner, PiecesPreparationContract.request(1, None, 0)).sessionId
+    MongoAccountHooks.purge(served.storage, id)
+    served.storage.searchUnits.get.writeJoined(MongoSearchUnits.Switches.Facts) { (_, _, pieces, heads) =>
+      for (index <- List(pieces, heads)) index.createIncarnation(id.toString, index.incarnation(id.toString))(true)
+    }
+    served.storage.searchUnits.get.readForFill { (_, _, pieces, heads) => assert(pieces.incarnation(id.toString).live && heads.incarnation(id.toString).live) }
+    id
+  }
+
+  /** A session published in the registry's EARLIER space (the import's history registers it), as a store that served that space left it:
+    * published by a writer that keeps no search index, over the directory under its own lease. The owner is retargeted to that space for the
+    * ingest and claim and back to what the import had; each retargeting is read back. */
+  private def publishedEarlier(w: World): UUID = {
+    val earlier = MongoTransferRegistryImportFixtures.shifted(w.config)
+    val profile = IndexProfileCatalog.current(earlier).preferred.profile
+    run(MongoSuccessorRoot.resource(w.db.endpoint, MongoLimits.production, w.dir.location, w.pin).use { bytes => IO.blocking {
+      val storage = new MongoStorage(w.db.store(), earlier, IndexProfileCatalog.current(earlier), Limits.production, UnitSeam.none,
+        new MongoFilePlacement.External(w.pin, bytes, Limits.production))
+      val target = w.db.store().read(unit => Targets.get(unit, w.owner)).getOrElse(fail("the owner has no target"))
+      def retarget(to: OwnerTarget): Unit = {
+        put(w.db, Targets.collection.name, Targets.document(w.owner, to))
+        assertEquals(row(w.db, Targets.collection.name, w.owner), Targets.document(w.owner, to))
+      }
+      retarget(target.copy(profile = profile))
+      try {
+        val id = storage.ingest(w.owner, PiecesPreparationContract.request(1, None, 0)).sessionId
+        val claim = storage.claim(Set(profile), ClaimScope.Owner(w.owner), 300).getOrElse(fail("the earlier space's job was not claimable"))
+        assertEquals(claim.sessionId, id)
+        assert(storage.publishProblems(claim, PiecesPreparationContract.rows(claim, 2, 1.0 :: List.fill(6)(0.0))))
+        assertEquals(w.db.store().read(unit => Published.get(unit, id).map(_.profile)), Some(profile))
+        id
+      } finally retarget(target)
+    }})
+  }
+
+  /** The import, served once so that it holds its installation, with real work of both walks left behind it: an ordinary discrepancy and a
+    * session of an earlier space that the owner's indexing being off keeps from the ordinary index. Everything is released afterwards. */
+  private def worked(w: World, reader: Reader): (UUID, UUID) = {
+    val purged = serve(w, w.launch(reader))(served => residue(served, w))
+    val earlier = publishedEarlier(w)
+    serve(w, w.launch(reader)) { served =>
+      val _ = served.storage.accounts.write(_.accounts.indexing(IndexingService.Chronicle, w.config.indexingPolicy).setChoice(w.owner, IndexingChoice.Disable))
+      assert(!consentOf(w, served)._1.allowed)
+    }
+    purged -> earlier
+  }
+
+  database.test("the strict commands of a released import: verification judges real work, and the fill does it under two checked acquisitions, with the directory and the consent unchanged") { db =>
+    timed("strict walks") { worlds(db, opted) { w =>
+      w.complete(history = true).getOrElse(fail("the import was stopped"))
+      val reader = new Reader
+      val (purged, earlier) = worked(w, reader)
+      val launch = w.launch(reader)
+      val probe = SuccessorRootLockProbe.on(w.dir.path)
+      var consent: Option[Any] = None
+      serve(w, launch) { served => consent = Some(consentOf(w, served)) }
+      val before = mark(w)
+      println(s"  directory entries ${before.dir.size}; write counters ${before.ran}; collections ${before.db._2.size}")
+
+      // Admission judges the command before anything is read; the observation is one, database-only, and the walks are acquisitions of their own.
+      Vector(verifyOrdinary, verifyPieces, verifyHeld, fill).foreach(command => run(launch.admit(command)))
+      val observed = observe(launch)
+      unchanged(w, before)
+      val built = reader.built.get
+
+      // Verification is non-mutating, judges the damage, and each verb is one acquisition that is released, store and lease, when it ends.
+      val (ordinaryClean, _) = strictly(w, observed, verifyOrdinary)
+      assert(!ordinaryClean)
+      assertEquals(reader.built.get, built + 1)
+      assert(!strictly(w, observed, verifyPieces)._1)
+      val (heldClean, heldBefore) = strictly(w, observed, verifyHeld)
+      assert(!resolvedLine(heldBefore, earlier), s"$heldClean $heldBefore")
+      assertEquals(reader.built.get, built + 3)
+      unchanged(w, before)
+      probe.assertAvailable(shared = false, available = true)
+
+      // The fill is two acquisitions of the same deployment: the ordinary walk, then the held walk. Both did their work.
+      val (done, lines) = strictly(w, observed, fill)
+      assert(done, lines.toString)
+      assertEquals(reader.built.get, built + 5)
+      assertEquals(lines.last, MongoSearchCommands.finalOutcome(true, true))
+      assert(lines.contains(MongoSearchCommands.ordinaryOutcome(true)) && lines.contains(MongoSearchCommands.heldOutcome(true)), lines.toString)
+      assert(lines.contains(MongoSearchCommands.heldLine(earlier, HeldFillWalk.Result.Installed).text), lines.toString)
+      assertEquals(listing(w.dir.path), before.dir)
+      assertNotEquals(image(w.db), before.db)
+      probe.assertAvailable(shared = false, available = true)
+
+      // The held verdict now resolves the restored session; the replay changes nothing and reports nothing per session.
+      val (heldNow, resolved) = strictly(w, observed, verifyHeld)
+      assert(heldNow && resolvedLine(resolved, earlier), resolved.toString)
+      val committed = mark(w)
+      val (again, replay) = strictly(w, observed, fill)
+      assert(again && replay.forall(!_.contains("session=")), replay.toString)
+      assertEquals(image(w.db), committed.db)
+      assertEquals(listing(w.dir.path), before.dir)
+
+      // What the walks did, read through the serving: the purged session is detached from both indexes, the earlier session has its head,
+      // the owner's consent is as it was, and the directory is still served.
+      serve(w, launch) { served =>
+        served.storage.searchUnits.get.readForFill { (_, _, pieces, heads) =>
+          assert(!pieces.incarnation(purged.toString).live && !heads.incarnation(purged.toString).live)
+          assert(pieces.manifestHead(earlier.toString).nonEmpty)
+        }
+        assertEquals[Any, Any](Some(consentOf(w, served)), consent)
+        assertEquals(sessionsOf(served, w, "stranger"), List.empty[UUID])
+        assertEquals(raw(served, w.owner, w.session), inherited)
+      }
+      probe.assertAvailable(shared = false, available = true)
+    } }
+  }
+
+  /** The place around the units of a strict walk's handle: `before` runs on the walk's thread when the unit named `at` is asked for, before its snapshot. */
+  private final class Around(at: String) extends UnitSeam {
+    @volatile var before: () => Unit = () => ()
+    def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = { if (name == at) before(); work }
+    def left(name: String): Unit = ()
+    def part(part: StagedPart): Unit = ()
+  }
+
+  /** The commands over the strict acquisition with `seam` around its units (the product's entrance of a command gives none). */
+  private def commandsAround(w: World, reader: Reader, seam: UnitSeam): MongoSearchCommands = {
+    val probed = run(MongoImportedFilesStart.observe(w.db.endpoint, MongoLimits.production, w.pin))
+    val settings = settingsOf(w, Limits.production)
+    val resolution = EmbeddingResolution.declared(w.config, Some(probed.adoption))
+    new MongoSearchCommands(settings, probed.saved.resolve(resolution),
+      MongoImportedFilesStrict.around(settings, resolution, probed, production, w.dir.location, w.pin, reader.of(w.pin), seam))
+  }
+
+  /** The ledger moves, A to B to A: the observed occurrence is gone, and the later head alone is not it. Read back. */
+  private def moveLedger(w: World): Unit = {
+    val was = w.db.store().read(MongoSearchStartup.newestOn)
+    val moved = w.manifest.copy(space = w.manifest.space.copy(revision = "planted"))
+    w.db.store().write { unit =>
+      val ledger = new MongoManifestLedger(EmbeddingLedger.namespace).on(unit)
+      ledger.adopt(moved, ManifestSource.Declared, unit.now)
+      ledger.adopt(w.manifest, ManifestSource.Declared, unit.now)
+    }
+    assertEquals(w.db.store().read(MongoSearchStartup.newestOn).map(_._1), was.map(_._1 + 2L))
+  }
+
+  database.test("a strict command is refused by the code of what it finds: nothing is written, the lease is released, and collect-store, a bad pace and invalid arguments keep their answers") { db =>
+    timed("strict refusals") { worlds(db) { w =>
+      val done = w.completed()
+      val reader = new Reader
+      val launch = w.launch(reader)
+      val probe = SuccessorRootLockProbe.on(w.dir.path)
+      val observed = observe(launch)
+      def refused(code: String)(command: StoreLaunch.Command): Unit = {
+        refusing(w, code)(strictly(w, observed, command))
+        probe.assertAvailable(shared = false, available = true)
+      }
+
+      // A selection that is not the import's root is refused by the observation itself, before any directory or importer.
+      refusing(w, "store-placement")(observe(w.launch(reader, selected = other(w.pin))))
+      assertEquals(reader.built.get, 0)
+
+      // An import that no serving installed has nothing to be judged against: every verb is refused, and the fill by its first walk alone.
+      Vector(verifyOrdinary, verifyPieces, verifyHeld, fill).foreach(refused("migration-required"))
+      assertEquals(reader.built.get, 4)
+
+      // Admission and the action refuse what they refuse for every launch, before the database is read.
+      val resolution = EmbeddingResolution.declared(w.config, observed.saved)
+      def action(command: StoreLaunch.Command): IO[Boolean] = observed.resolve(resolution).strict(w.config, command, _ => ()).use(identity)
+      val collect = StoreLaunch.Command(MongoCollectionControl.CommandName, Nil)
+      val extra = StoreLaunch.Command(MongoCollectionControl.CommandName, List("now"))
+      Vector(collect -> MongoCollectionControl.Reason.Unavailable, extra -> MongoCollectionControl.Reason.Arguments).foreach { (command, reason) =>
+        assertEquals(intercept[MongoCollectionControl.Refused](run(launch.admit(command))).reason, reason)
+        assertEquals(intercept[MongoCollectionControl.Refused](run(action(command))).reason, reason)
+      }
+      Vector(StoreLaunch.Command("search-fill", List("x")) -> "config", StoreLaunch.Command("search-fill", List("1", "2")) -> "config",
+        StoreLaunch.Command("search-verify", List("all")) -> "invalid", StoreLaunch.Command("search-verify-held", List("x")) -> "invalid").foreach { (command, code) =>
+        refusing(w, code)(run(launch.admit(command)))
+        refusing(w, code)(run(action(command)))
+      }
+      assertEquals(reader.built.get, 4)
+
+      // Served once, the import holds its installation. The receipt is gone: nothing is installed any more, and no strict command installs it.
+      serve(w, launch)(served => assertEquals(raw(served, w.owner, w.session), inherited))
+      val receipted = receipt(db).getOrElse(fail("the first serving wrote no receipt"))
+      remove(db, Layout.collection.name, "chronicle-search-installation")
+      assertEquals(receipt(db), None)
+      refused("migration-required")(verifyOrdinary)
+      put(db, Layout.collection.name, receipted)
+      assertEquals(receipt(db), Some(receipted))
+
+      // The directory is not the one the transfer handed over: the stamp is gone, then restored as the hard link of the marker it was.
+      val stamp = w.stamp
+      val marker = w.dir.path.resolve(FileLayout.Marker)
+      Files.delete(stamp)
+      assert(Files.notExists(stamp))
+      Vector(verifyOrdinary, verifyHeld, fill).foreach(refused("store-binding"))
+      Files.createLink(stamp, marker)
+      assertEquals(inodeOf(stamp), inodeOf(marker))
+
+      // A native payload beside the directory's bytes, and a negative decision of the freeze, each planted in its stored form and read back.
+      val planted = Doc("_id" -> Doc.text("planted"))
+      put(db, RawStrides.collection.name, planted)
+      assert(db.rows(RawStrides.collection.name).contains(planted))
+      Vector(verifyOrdinary, verifyHeld, fill).foreach(refused("store-placement"))
+      remove(db, RawStrides.collection.name, "planted")
+      val frozen = done.verified.reservation.frozen
+      val negative = s"disabled/${frozen.request.id.value}"
+      db.store().write { unit =>
+        unit.admit(1L, 4L)
+        MongoTransferJournal.disable(unit, Cancelling(frozen, UUID.randomUUID()), Disabled(frozen.request.id, done.verified.reservation.target, UUID.randomUUID()))
+      }
+      assert(db.rows(MongoTransferJournal.control.name).exists(_.getString("_id").getValue == negative))
+      Vector(verifyOrdinary, verifyHeld, fill).foreach(refused("transfer-reserved"))
+      remove(db, MongoTransferJournal.control.name, negative)
+
+      // Undamaged again, the same observation is judged and answered; then the ledger moves, A to B to A, and it is gone.
+      val (_, lines) = strictly(w, observed, verifyOrdinary)
+      assert(lines.nonEmpty)
+      moveLedger(w)
+      Vector(verifyOrdinary, verifyPieces, verifyHeld, fill).foreach(refused("conflict"))
+    } }
+  }
+
+  database.test("the standing moves between the two acquisitions of one search-fill: the second is refused, nothing more is written and no success is reported") { db =>
+    timed("moved between acquisitions") { worlds(db, opted) { w =>
+      w.complete(history = true).getOrElse(fail("the import was stopped"))
+      val reader = new Reader
+      val (_, earlier) = worked(w, reader)
+      val observed = observe(w.launch(reader))
+      val probe = SuccessorRootLockProbe.on(w.dir.path)
+      var after = Option.empty[Image]
+      val lines = Vector.newBuilder[String]
+      val refusal = intercept[DomainError](run(observed.resolve(EmbeddingResolution.declared(w.config, observed.saved)).strict(w.config, fill, line => {
+        lines += line
+        // The ordinary walk has ended and released its acquisition; the held walk's is still to come.
+        if (after.isEmpty && line.startsWith("search-fill-ordinary complete=")) { moveLedger(w); after = Some(image(w.db)) }
+        ()
+      }).use(identity)))
+      assertEquals(refusal.code, "conflict")
+      assert(after.nonEmpty, lines.result().toString)
+      assertEquals(image(w.db), after.get)
+      assert(!lines.result().exists(line => line.startsWith("search-fill-held complete=") || line.startsWith("search-fill final") ||
+        line == MongoSearchCommands.heldLine(earlier, HeldFillWalk.Result.Installed).text), lines.result().toString)
+      probe.assertAvailable(shared = false, available = true)
+    } }
+  }
+
+  database.test("the standing moves between a held page and its switch: the switch is refused before it writes, and no success is reported") { db =>
+    timed("moved between page and switch") { worlds(db, opted) { w =>
+      w.complete(history = true).getOrElse(fail("the import was stopped"))
+      val reader = new Reader
+      val (_, earlier) = worked(w, reader)
+      val seam = new Around(MongoHeldRestoreSwitch.Install)
+      val commands = commandsAround(w, reader, seam)
+      val probe = SuccessorRootLockProbe.on(w.dir.path)
+      var after = Option.empty[Image]
+      seam.before = () => { seam.before = () => (); moveLedger(w); after = Some(image(w.db)) }
+      val lines = Vector.newBuilder[String]
+      val outcome = commands.fill(Duration.Zero, line => { lines += line; () }).attempt.unsafeRunSync()
+      assert(after.nonEmpty, s"the held restore reached no switch: $outcome ${lines.result()}")
+      assert(!outcome.contains(true), outcome.toString)
+      outcome.left.foreach(error => assertEquals(error.asInstanceOf[DomainError].code, "conflict"))
+      assertEquals(image(w.db), after.get)
+      assert(!lines.result().contains(MongoSearchCommands.heldLine(earlier, HeldFillWalk.Result.Installed).text), lines.result().toString)
+      assert(!lines.result().contains(MongoSearchCommands.finalOutcome(true, true)))
+      probe.assertAvailable(shared = false, available = true)
+    } }
+  }
+
+  database.test("a cancelled strict walk releases its store and then the lease, and the directory is acquired again") { db =>
+    timed("cancelled walk") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      serve(w, w.launch(reader))(served => residue(served, w))
+      val seam = new Around(MongoSearchFillWalk.Repair)
+      val reached = new CountDownLatch(1)
+      val go = new CountDownLatch(1)
+      seam.before = () => { seam.before = () => (); reached.countDown(); go.await() }
+      val probe = SuccessorRootLockProbe.on(w.dir.path)
+      val commands = commandsAround(w, reader, seam)
+      // The walk is held at its first repair, inside its acquisition: the lease is held. It is cancelled there; the repair that was under way
+      // ends, and then the store and the lease are released.
+      run(for {
+        fiber <- commands.fill(Duration.Zero, _ => ()).start
+        _ <- IO.blocking(reached.await())
+        _ <- IO.blocking(probe.assertAvailable(shared = false, available = false))
+        cancelling <- fiber.cancel.start
+        _ <- IO.blocking(go.countDown())
+        _ <- cancelling.joinWithNever
+        outcome <- fiber.join
+      } yield assert(outcome.isCanceled, outcome.toString))
+      probe.assertAvailable(shared = false, available = true)
+      // Acquired again, and nothing of the cancelled walk is held: the verdict is made, and the directory is released once more.
+      val observed = observe(w.launch(reader))
+      val (_, lines) = strictly(w, observed, verifyOrdinary)
+      assert(lines.nonEmpty)
+      probe.assertAvailable(shared = false, available = true)
+    } }
+  }
+
+
+  /** The calls, documents and longest statement of each strict walk over a released import that holds real work of both walks. */
+  private def profiled[A](db: TestDatabase)(work: => A): (A, Vector[(Int, String)]) = driver(db) { named =>
+    named.getCollection("system.profile").drop()
+    named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(2)).append("slowms", new org.bson.BsonInt32(0)))
+    val answer = try work finally { named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(0))); () }
+    val seen = Vector.newBuilder[(Int, String)]
+    named.getCollection("system.profile", classOf[BsonDocument]).find().forEach { entry =>
+      seen += entry.getNumber("millis", new org.bson.BsonInt32(0)).intValue -> s"${entry.getString("op", new org.bson.BsonString("?")).getValue} ${entry.getString("ns", new org.bson.BsonString("?")).getValue}"
+      ()
+    }
+    answer -> seen.result()
+  }
+
+  database.test("the strict walks of a released import are measured once: calls, documents, statements and the longest of each, beside the limits of a turn") { db =>
+    timed("strict walks measured") { worlds(db, opted) { w =>
+      w.complete(history = true).getOrElse(fail("the import was stopped"))
+      val reader = new Reader
+      worked(w, reader)
+      val observed = observe(w.launch(reader))
+      println(s"  limits: ordinary page ${SearchFillWalk.PageSize}, retries ${SearchFill.Retries}; held ${MongoSearchCommands.HeldTurn}")
+      Vector(verifyOrdinary, verifyPieces, verifyHeld, fill, fill).foreach { command =>
+        val was = serverCost(db); val started = System.nanoTime()
+        val ((answer, _), statements) = profiled(db)(strictly(w, observed, command))
+        println(f"  measured ${command.name} ${command.arguments.mkString(" ")}%s: answered $answer, ${(System.nanoTime() - started) / 1e9}%.3f s, load $load; server cost (requests, bytes sent, documents returned, index keys, documents examined): ${serverCost(db).zip(was).map(_ - _).mkString(", ")}; statements ${statements.size}; longest (ms, op, namespace) ${statements.sortBy(-_._1).take(3).mkString("; ")}")
+      }
     } }
   }
 

@@ -8,8 +8,9 @@ import ponygirls.mongodb.ReadUnit
 /** Dark maintenance entrance for a single published source. No claim, job or serving layout is acquired.
   *
   * A caller that classified the source under a deployment it witnessed (the two fill walks) comes through
-  * `MongoPiecesFill.walked`, which confirms that same occurrence of the embedding ledger on the actual snapshot or
-  * writer of every unit that decides: the entrance reads, each checkpoint, the finish and the observation of a lost
+  * `MongoPiecesFill.walked`, which judges every unit that decides by the walk's acquired check ([[MongoStrictCheck]]: that same
+  * occurrence of the embedding ledger and the placement of its acquisition) on the actual snapshot or
+  * writer of the unit: the entrance reads, each checkpoint, the finish and the observation of a lost
   * reply. The three-argument constructor is for a caller that witnessed nothing and states so by using it. */
 private[mongodb] final class MongoPiecesFill private (storage: MongoStorage, catalog: IndexProfileCatalog, session: UUID,
     occurrence: MongoPiecesFill.Occurrence) extends PiecesFill.Lane {
@@ -94,14 +95,10 @@ private[mongodb] object MongoPiecesFill {
     final class Witnessed(check: ReadUnit => Unit) extends Occurrence { def confirm(unit: ReadUnit): Unit = check(unit) }
   }
 
-  /** The entrance of a walk: every deciding unit confirms `resolution` first, and a stale one is refused with `config`. */
-  def walked(storage: MongoStorage, catalog: IndexProfileCatalog, session: UUID,
-      resolution: MongoSearchStartup.Resolved): MongoPiecesFill = {
-    val root = MongoFilePlacement.rootOf(storage.files)
-    new MongoPiecesFill(storage, catalog, session, new Occurrence.Witnessed(unit => {
-      val _ = MongoSearchStartup.reopenOn(unit, resolution, catalog, root)
-    }))
-  }
+  /** The entrance of a walk: every deciding unit is judged by the walk's acquired check first, and a stale one is refused as that
+    * check refuses it (`config` for an occurrence of the ledger that is not the kept one). */
+  def walked(storage: MongoStorage, catalog: IndexProfileCatalog, session: UUID, check: MongoStrictCheck): MongoPiecesFill =
+    new MongoPiecesFill(storage, catalog, session, new Occurrence.Witnessed(unit => { val _ = check(unit) }))
 }
 
 /** Read publication authority from the caller's snapshot, without entering the fill lane. */

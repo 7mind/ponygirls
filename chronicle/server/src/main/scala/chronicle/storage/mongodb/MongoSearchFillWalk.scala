@@ -9,9 +9,17 @@ import java.util.UUID
 import ponygirls.mongodb.{Doc, MongoFailure, Query, ReadUnit, Stored}
 import ponygirls.retrieval.{RetrievalError, RetrievalReads, RetrievalUnit, UnavailableReason}
 
-/** Dark maintenance only: prepare with normal joined startup, never by walking. */
+/** Dark maintenance only: prepare with normal joined startup, never by walking.
+  *
+  * Every deciding read and write of the walk (the preflight, each page of heads and of pieces decisions, a repair, the proof of a
+  * lineage and each unit of a pieces install) is judged by the acquired check `check` first ([[MongoStrictCheck]]), on the snapshot
+  * or the writer of that very unit. The command's walk is built over the check of its acquisition; the three-argument constructor
+  * is the fixtures', over a storage that a case opened itself. */
 private[mongodb] final class MongoSearchFillWalk(storage: MongoStorage, catalog: IndexProfileCatalog,
-    resolution: MongoSearchStartup.Resolved) extends SearchFillWalk.Lane {
+    check: MongoStrictCheck) extends SearchFillWalk.Lane {
+  def this(storage: MongoStorage, catalog: IndexProfileCatalog, resolution: MongoSearchStartup.Resolved) =
+    this(storage, catalog, MongoStrictCheck.direct(storage, catalog, resolution))
+
   import MongoSearchFillWalk.*
   import SearchFillWalk.{HeadOutcome, PieceDecision}
 
@@ -20,12 +28,13 @@ private[mongodb] final class MongoSearchFillWalk(storage: MongoStorage, catalog:
     "search fill walk requires the joined assembly's executable catalog")
 
   private def prepared(unit: ReadUnit): Unit = {
-    MongoSearchStartup.reopenOn(unit, resolution, catalog)
+    check(unit)
     ()
   }
   def preflight(): Unit = storage.reading(prepared)
 
   def heads(after: Option[UUID], limit: Int): List[(SearchFill.Source, Boolean)] = search.readForVerify { (unit, _, pieces, heads) =>
+    prepared(unit)
     page(unit, after, limit).map { source =>
       val row = walked(source)
       row -> SearchFill.differs(row, pieces, heads)
@@ -80,13 +89,14 @@ private[mongodb] final class MongoSearchFillWalk(storage: MongoStorage, catalog:
     // Each proof borrows a fresh snapshot and re-reads the live pointer; no page keeps a snapshot open.
     var after = Option.empty[UUID]
     var unsafe = 0L
-    var sources = storage.reading(page(_, after, SearchFillWalk.PageSize))
+    def paged(): List[StoredSource] = storage.reading { unit => prepared(unit); page(unit, after, SearchFillWalk.PageSize) }
+    var sources = paged()
     while (sources.nonEmpty) {
       sources.foreach { walked =>
-        if (!storage.reading(unit => Sources.get(unit, walked.id).forall(safeLineage(unit, _)))) unsafe += 1
+        if (!storage.reading { unit => prepared(unit); Sources.get(unit, walked.id).forall(safeLineage(unit, _)) }) unsafe += 1
       }
       after = Some(sources.last.id)
-      sources = storage.reading(page(_, after, SearchFillWalk.PageSize))
+      sources = paged()
     }
     unsafe
   }
@@ -105,13 +115,15 @@ private[mongodb] final class MongoSearchFillWalk(storage: MongoStorage, catalog:
     }
 
   def pieces(after: Option[UUID], limit: Int): List[(UUID, PieceDecision)] = search.readForVerify { (unit, native, pieces, _) =>
+    prepared(unit)
     page(unit, after, limit).map(row => row.id -> decision(native, pieces, row))
   }
   def piece(id: UUID): PieceDecision = search.readForVerify { (unit, native, pieces, _) =>
+    prepared(unit)
     Sources.get(unit, id).fold(PieceDecision.Absent)(decision(native, pieces, _))
   }
   def installPieces(id: UUID): PiecesFill.Outcome =
-    PiecesFill.run(id, MongoPiecesFill.walked(storage, catalog, id, resolution), RetrievalUnit.MaxManifestPieces)
+    PiecesFill.run(id, MongoPiecesFill.walked(storage, catalog, id, check), RetrievalUnit.MaxManifestPieces)
 
   private def safeLineage(unit: ReadUnit, source: StoredSource): Boolean = source.tombstone || source.published.forall { pointer =>
     GenerationDocs.forSwitch(unit, pointer.generation).exists { (gen, exact) =>

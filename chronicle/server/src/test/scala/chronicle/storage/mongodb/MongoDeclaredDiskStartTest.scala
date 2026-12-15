@@ -493,9 +493,9 @@ final class MongoDeclaredDiskStartTest extends munit.FunSuite {
         assertEquals(at, stage)
         rejection(cause)
       }
-      // The strict maintenance command never bootstraps.
+      // The strict maintenance command never bootstraps: a never-started disk archive answers as a never-started native one.
       refusedAtStage(command(path, Command("search-fill", Nil), _ => fail("reported fill")), "search-fill",
-        cause => assertEquals(cause.asInstanceOf[DomainError].code, "file-placement"))
+        cause => assertEquals(cause.asInstanceOf[DomainError].code, "migration-required"))
       assertEquals(image(f), before)
       assertEquals(diskImage(root), NoFiles)
       val offered = request(1, None, 0)

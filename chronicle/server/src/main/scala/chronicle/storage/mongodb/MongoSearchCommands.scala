@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import cats.effect.IO
 import chronicle.SearchVerify
-import chronicle.{DomainError, HeldFillWalk, SearchFill, SearchFillWalk}
+import chronicle.{HeldFillWalk, SearchFill, SearchFillWalk}
 import java.util.UUID
 import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
@@ -23,7 +23,7 @@ private[chronicle] final class MongoSearchCommands(settings: MongoSearchReady.Se
   /** Independent held verdict; ordinary verification keeps its own admission, namespace and piece checks. */
   val verifyHeld: (chronicle.HeldSearchVerify.Finding => Unit) => IO[Boolean] = report =>
     open.use { ready =>
-      val lane = MongoHeldReading.open(ready.storage, ready.startup.catalog, resolution)
+      val lane = MongoHeldReading.open(ready.storage, ready.startup.catalog, ready.check)
       new MongoHeldSearchVerify(lane, IO.sleep(SearchVerify.SecondLookPause)).run(report)
     }
 
@@ -31,31 +31,29 @@ private[chronicle] final class MongoSearchCommands(settings: MongoSearchReady.Se
     * reopen with this saved resolution, so both decide under one witnessed deployment. Each walk reports its own outcome and
     * the answer is true only if both completed with nothing left. A hard error of the ordinary walk is the answer: the held
     * walk is not run behind it. Neither walk is a verification: a true answer certifies no index.
-    * Combined with file placement it refuses before the ordinary half reads or writes anything: the ordinary walk's rootless
-    * reopen and the held walk's refusal of disk are not root-aware over every deciding borrow, and native placement is never
-    * a fallback. Only the ordinary walk's pieces installs are paced; a held turn is bounded by `MongoSearchCommands.HeldTurn`. */
-  val fill: (FiniteDuration, String => Unit) => IO[Boolean] = (pace, report) => settings.placement match {
-    case _: MongoSearchReady.Placement.Disk =>
-      IO.raiseError(DomainError("file-placement", "search-fill requires native MongoDB placement"))
-    case MongoSearchReady.Placement.Native =>
-      val ordinary = open.use { ready =>
-        val lane = new MongoSearchFillWalk(ready.storage, ready.startup.catalog, resolution)
-        SearchFillWalk.run(lane, SearchFill.Retries, SearchFill.RetryPause, pace, report, _ => IO.unit, _ => IO.unit, IO.sleep)
-      }
-      val results = mutable.TreeMap.empty[String, Int]
-      def held = new MongoHeldFillCommands(settings, resolution, MongoHeldReading, open).fill(MongoSearchCommands.HeldTurn) { (id, result) =>
-        val line = MongoSearchCommands.heldLine(id, result)
-        val _ = results.updateWith(line.name)(count => Some(count.getOrElse(0) + 1))
-        if (!MongoSearchCommands.quiet(result)) report(line.text)
-      }
-      for {
-        first <- ordinary
-        _ <- IO(report(MongoSearchCommands.ordinaryOutcome(first)))
-        second <- held.guarantee(IO(report(s"search-fill-held results ${results.map((name, count) => s"$name=$count").mkString(" ")}")))
-        _ <- IO(report(MongoSearchCommands.heldOutcome(second)))
-        both = first && second
-        _ <- IO(report(MongoSearchCommands.finalOutcome(first, second)))
-      } yield both
+    * It runs on whichever placement the strict acquisition `open` gives (native, the ordinary disk, or the directory of a completed
+    * Files import) and takes the acquisition's own check through both walks: each walk is its own acquisition, the second of the
+    * same deployment, so that a standing that changed between the two is refused by the second and nothing more is written.
+    * Only the ordinary walk's pieces installs are paced; a held turn is bounded by `MongoSearchCommands.HeldTurn`. */
+  val fill: (FiniteDuration, String => Unit) => IO[Boolean] = (pace, report) => {
+    val ordinary = open.use { ready =>
+      val lane = new MongoSearchFillWalk(ready.storage, ready.startup.catalog, ready.check)
+      SearchFillWalk.run(lane, SearchFill.Retries, SearchFill.RetryPause, pace, report, _ => IO.unit, _ => IO.unit, IO.sleep)
+    }
+    val results = mutable.TreeMap.empty[String, Int]
+    def held = new MongoHeldFillCommands(MongoHeldReading, open).fill(MongoSearchCommands.HeldTurn) { (id, result) =>
+      val line = MongoSearchCommands.heldLine(id, result)
+      val _ = results.updateWith(line.name)(count => Some(count.getOrElse(0) + 1))
+      if (!MongoSearchCommands.quiet(result)) report(line.text)
+    }
+    for {
+      first <- ordinary
+      _ <- IO(report(MongoSearchCommands.ordinaryOutcome(first)))
+      second <- held.guarantee(IO(report(s"search-fill-held results ${results.map((name, count) => s"$name=$count").mkString(" ")}")))
+      _ <- IO(report(MongoSearchCommands.heldOutcome(second)))
+      both = first && second
+      _ <- IO(report(MongoSearchCommands.finalOutcome(first, second)))
+    } yield both
   }
 }
 
