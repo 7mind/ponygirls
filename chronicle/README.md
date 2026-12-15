@@ -242,20 +242,20 @@ The dashboard's Models view (Activity, Models) reads `/api/models/v1` ([contract
 
 ## Selecting a store
 
-Set `storage` in the server's JSON file to `postgresql` (the default if omitted) or `memory`. `mongodb` and
-`clickhouse` are recognized but refused in `config`; any other value, including `null`, is invalid. The NixOS and
-Home Manager modules do not render `storage` for PostgreSQL; a host that selects a native store is refused by the
-module's release veto. Changing `storage` moves no data.
+Set `storage` in the server's JSON file to `postgresql` (the default if omitted) or `memory`, or to one of the two
+native stores, `mongodb` and `clickhouse`, which each have an operator page that states what this revision does with
+that selection: the [MongoDB page](docs/mongodb-operator.md) and the [ClickHouse page](docs/clickhouse-operator.md).
+Any other value, including `null`, is invalid. The NixOS and Home Manager modules do not render `storage` for
+PostgreSQL; for a native store, the store's page says whether they admit it. Changing `storage` moves no data.
 
-This table is the one place that states what each store is released for in this revision; the two native stores
-have an operator page each, which says what is true of that store today.
+For PostgreSQL and memory:
 
 | `storage` | Can serve | Can import (`migrate-store` target) | Can run a stopped command | Can reclaim |
 |---|---|---|---|---|
 | `postgresql` (default) | yes: `serve`, `serve-standby` | no (it is the source) | yes: `migrate`, `reseed-claim-order`, `search-fill`, `search-verify`, `count-embedding-change` | yes: the background upkeep of `serve` |
 | `memory` | yes, keeping nothing between processes | no | no: each refuses `config` | nothing outlives the process |
-| `mongodb` | no: refused `config` ([MongoDB operator page](docs/mongodb-operator.md)) | no: `NotReady` | no: refused `config` | no |
-| `clickhouse` | no: refused `config` ([ClickHouse operator page](docs/clickhouse-operator.md)) | no: `NotReady` | no: refused `config` | no |
+
+The same four columns for `mongodb` and `clickhouse` are on each store's page.
 
 PostgreSQL requires `jdbcUrl`, `databaseUser`, `databasePasswordFile` and `databaseLimits`, with the existing rules
 for the optional pool sizing and start wait inside `databaseLimits`. For `memory` omit all four, or supply the whole
@@ -271,10 +271,7 @@ no saved adoption to fall back to, fails `model-identity-unknown` if the service
 `search.index: legacy`, memory uses folded unstemmed words without query syntax in the published-piece index and
 folded substring matching in Archive Lexical. With `shared` both readers use the shared index and exact scans.
 
-The `config` refusals for the unfinished stores list the remaining work:
-
-- **ClickHouse:** the archive index, embedding progress and session vector widths; second-space rules; checkpoint reuse precedence and cleanup of staged or obsolete rows; serving wiring.
-- **MongoDB:** the archive index; second-space rules; serving wiring.
+A native store that a revision refuses names the work that remains in its `config` refusal; the store's page lists it.
 
 ClickHouse has a dark native `UploadStore` as described below; neither selection nor filesystem upload placement is enabled by it.
 
@@ -284,10 +281,10 @@ answer by clauses of `ArchiveIndex.sourceSearch`) is built in memory and on Post
 the PostgreSQL storage answers it. In memory its ranking and its cursor are the store's own
 (`chronicle-memory/clauses/v1`), in Hybrid a clause's best 1,000 pieces by its words are added whatever the number
 of pieces that hold them (no bound of 10,000 pieces), and a request reads one snapshot of the archive under the
-archive's lock, not a transaction of a database. The two unfinished stores do not have it until their archive index
+archive's lock, not a transaction of a database. The two native stores do not have it until their archive index
 is built, and its contract suite, `ArchiveClauseSearchContract`, has no leg on either.
 
-Neither unfinished store is required to keep Models readings. The store-specific sections below describe the parts
+Neither native store is required to keep Models readings. The store-specific sections below describe the parts
 that are already built and the limits that remain.
 
 **One vector a piece on MongoDB and ClickHouse** (the owner's decision of 11 December 2026). On PostgreSQL and in the
@@ -311,8 +308,8 @@ For a compressed checkpoint this check uses the codec's worst-case expansion, be
 
 ### `migrate-store`: moving the archive to MongoDB or ClickHouse (offline)
 
-Which target, if any, this revision can carry out is stated by the [store table](#selecting-a-store) and the
-store's operator page; nothing below changes it.
+Whether this revision carries out a request for a target and placement is stated on that store's page
+([MongoDB](docs/mongodb-operator.md), [ClickHouse](docs/clickhouse-operator.md)); nothing below changes it.
 
 ```text
 chronicle-server migrate-store transfer.json run    8bed0306-0991-4d86-b0a2-347ffdb43122
@@ -327,13 +324,11 @@ reuse one, and give the same UUID to `resume` and `cancel`. Nothing else selects
 no environment bypass and no reverse or in-memory route. Files placement, a source that already keeps bytes outside
 the database, mixed placements and a `storage` other than the two native stores are not this command.
 
-**Not released** (see the [store table](#selecting-a-store)). In this build **neither** target can be carried out: MongoDB has its endpoint and a checked,
-read-only reopen, ClickHouse has its checked reopen, but neither has its released opener and its rehearsal on a
-restored representative database yet. A request that is valid in every other way ends `NotReady` before anything is
-frozen or opened at the target, for an empty archive too, and nothing in the configuration changes that. Do not plan a
-cutover from this section; it fixes the operator contract that a release will carry, which the owner has not yet
-approved as final. A successor that completed is not served by this release either: `mongodb` and `clickhouse` stay
-refused as `storage` of the serving configuration.
+**Release standing.** A target and placement whose store has no released opener for it (its page says which) is
+refused: a request that is valid in every other way ends `NotReady` before anything is frozen or opened at the
+target, for an empty archive too, and nothing in the configuration changes that. Do not plan a cutover from this
+section; it fixes the operator contract that a release will carry, which the owner has not yet approved as final.
+Whether a completed successor is served is its store's page's statement too.
 
 **Configuration** is the serving file's flat PostgreSQL settings (`jdbcUrl`, `databaseUser`, `databasePasswordFile`,
 `databaseLimits`, users, embedding, indexing, accounts ...), one section `mongodb` or `clickhouse` (url, database, user,
@@ -404,7 +399,7 @@ established on stored bits and posting words.
 
 ### PostgreSQL transfer source fence (internal)
 
-This is the source decision only; the command that drives it is [`migrate-store`](#migrate-store-moving-the-archive-to-mongodb-or-clickhouse-offline), which carries out a request only for a target the [store table](#selecting-a-store) names. Before a
+This is the source decision only; the command that drives it is [`migrate-store`](#migrate-store-moving-the-archive-to-mongodb-or-clickhouse-offline), which carries out a request only for a target and placement that its store's page names as released. Before a
 transfer, stop both serving modes, all automatic restarts, and other writers. The freeze waits a bounded
 time for existing transactions to leave the owned base tables in Chronicle's schema, then commits the write
 guards and the freeze marker together. A process left running is not stopped by the fence; its later writes fail.
@@ -923,7 +918,7 @@ records and holds, the annotation ledger and the accepted work of a run), and A3
 in parts and made the source's published one by one unit, incremental versions of a lineage, the passages and chunks
 a view reads, retirement, and the upkeep of what publications leave; and the first part of A4b, search: the rows a
 published generation contributes to it, the lexical rule and the port `SearchIndex` under a scope of sessions (the
-archive index is the second part, A4b-2). `storage: clickhouse` is refused; see [Selecting a store](#selecting-a-store).
+archive index is the second part, A4b-2). Whether `storage: clickhouse` is admitted: the [ClickHouse page](docs/clickhouse-operator.md).
 Its code names no PostgreSQL class, `java.sql` type
 or SQL of PostgreSQL. A server on it would have no Models view (`docs/operations.md`, "The Models view"): the store
 of the models' readings and the ledger of adopted manifests are not built for it, so its wiring has to bind the view
@@ -3457,7 +3452,7 @@ account units, run authorization, owner mutations with the rebuild and the mass 
 index, `SearchIndex.embeddingProgress`, the rule of a second registered
 embedding space, and the models' readings. Nor is the stored form of an embedding space's vectors built
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
-`storage: mongodb` is refused; see [Selecting a store](#selecting-a-store).
+Whether `storage: mongodb` is admitted: the [MongoDB page](docs/mongodb-operator.md).
 
 ### MongoDB metadata heads and preparation evidence (not selected for serving)
 
@@ -5252,8 +5247,8 @@ The default ingest body bound remains 8MiB; the named hard maximum is 512MiB. Si
 
 ### MongoDB transfer protocol (offline; reached by `migrate-store`)
 
-Whether `migrate-store` carries out a MongoDB request in this revision is stated by the
-[store table](#selecting-a-store) and the [MongoDB operator page](docs/mongodb-operator.md).
+Whether `migrate-store` carries out a MongoDB request in this revision is stated on the
+[MongoDB operator page](docs/mongodb-operator.md).
 
 Before freezing PostgreSQL, the runner opens the import-only target and obtains the MongoDB UUID of its
 runtime-head collection. Together with the database name this identifies the successor, including on reopen.

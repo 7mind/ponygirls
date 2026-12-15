@@ -707,9 +707,9 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   (`ponygirls.serviceClickhouse`, [`nix/clickhouse/README.md`](nix/clickhouse/README.md)) as it
   brings the PostgreSQL provider's, and a key's `connections.<key>` is a value
   of the `clickhouse` option. Manure and Blabber have no such option yet and
-  stay on PostgreSQL; Chronicle's `storage` option refuses its native stores in
-  this revision (what each store is released for:
-  [`chronicle/README.md`](chronicle/README.md#selecting-a-store)):
+  stay on PostgreSQL; whether Chronicle's `storage` option admits a native store
+  is stated on that store's page
+  ([MongoDB](chronicle/docs/mongodb-operator.md), [ClickHouse](chronicle/docs/clickhouse-operator.md)):
 
   ```nix
   { config, inputs, ... }:

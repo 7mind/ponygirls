@@ -2,8 +2,8 @@
 
 Authoritative schema: `models/chronicle.baboon` (`chronicle.api`, `1.9.0`), the sole self-contained API model. Only this version's Scala and TypeScript codecs are generated; no historical schemas or cross-version converters are retained. Generated Scala: `generated/scala/chronicle/api/`; TypeScript: `generated/typescript/chronicle/api/`, with runtime at `generated/typescript/BaboonRuntime.ts` and `BaboonSharedRuntime.ts`. Use `Type_JsonCodec.instance.encode/decode(BaboonCodecContext.Default, value)`; do not use plain `JSON.stringify` on generated ADTs. ADTs encode as one-key objects (e.g. `{"Whoami":{}}`); enums encode their named string (`Lexical`, `Pi`, `Read`). UUID strings. Optional fields encode null. Timestamp metadata is ISO8601 string or null. Spans use UTF-8 byte offsets, half-open.
 
-Which stores (`storage`) a revision serves is stated in one place, the store table of
-[`README.md`](README.md#selecting-a-store).
+Which stores (`storage`) a revision serves: PostgreSQL and memory in [`README.md`](README.md#selecting-a-store);
+each native store on its own page ([MongoDB](docs/mongodb-operator.md), [ClickHouse](docs/clickhouse-operator.md)).
 
 ## HTTP/auth
 - `POST /api/login`: legacy generated `LoginRequest` -> `LoginResponse`; password authentication sets the same durable session cookie as the account API. HttpOnly, host-only, SameSite=Strict, `Path=/`, no `Domain`. Its name follows `secureCookies`: with it (an `https:` origin) `__Host-chronicle`, with `Secure`; without it (the explicitly configured HTTP development/trusted private-network deployments, where no `__Host-` prefix is possible) `chronicle_session`, without `Secure`. The server reads only its mode's name: a cookie of the other name authenticates nothing and does not make a request ambiguous. That holds within one `Cookie` header field: the account routes, the owner profile switch and raw downloads refuse a request with more than one `Cookie` field, whatever the names, as before (the field count of `accountBoundary`); the WebSocket, the refresh and the legacy sign-out read the cookies of every field.
