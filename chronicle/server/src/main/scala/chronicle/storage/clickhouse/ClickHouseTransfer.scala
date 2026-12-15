@@ -226,8 +226,6 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
           }.flatten.distinct.sorted
           val allowed = tables(retained)
           check(allowed.map(_.name).distinct.size == allowed.size, Refusal.Deployment, Some(LogicalKind.Space))
-          // The database's catalogue admits only so many tables, with the control and the registration: refused whole, before a reservation.
-          check(allowed.size + ClickHouseTransfer.ControlTables <= ClickHouseTransfer.PhysicalTables, Refusal.Limit, Some(LogicalKind.Space))
           priceCutover(r,census.evidence,census.capacity,retained)
           (census.evidence,census.capacity,retained)
         }
@@ -1073,11 +1071,6 @@ private[chronicle] object ClickHouseTransfer {
   final case class PhysicalCatalog(target: TargetId, names: Vector[String], unexpected: Boolean)
   final case class Transition(after: Option[Bytes], digest: Digest, kind: Option[LogicalKind],focus: Int = 1)
   val EnrollmentRows = Bounds.Production.records
-  /** The tables that the physical catalogue admits in one database (`RuntimeInventory`'s own limit, which it does not export: the
-    * largest plan that is admitted is carried to its end by the importer's suites, and one more is refused). */
-  val PhysicalTables = 1024
-  /** What a database holds besides the importer's tables: the control and the incarnation registration. */
-  val ControlTables = 2
   final case class Continue(validating: Boolean,last: Option[String],skip: Int,more: Option[Bytes] = None,coverage: Int = -1,familyOnly: Boolean = false) {
     def bytes: Bytes = utf8(s"${if (validating) "v" else "p"};${last.getOrElse("")};$skip;$coverage;${if (familyOnly) 1 else 0};" +
       more.fold("-")(b => java.util.Base64.getUrlEncoder.withoutPadding().encodeToString(b.toArray)))

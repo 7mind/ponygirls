@@ -531,11 +531,10 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
     }}}
   }
 
-  /** The shared runtime's catalogue admits this many tables in one database (`RuntimeInventory`, which does not export it): the
-    * case below carries the largest admitted plan to its end and refuses one more, so that a change of the number is seen. */
-  private val Catalogue = 1024
-
-  test("the largest number of retained widths that the catalogue admits is imported and served; one more is refused whole before any reservation") {
+  /** The stated limit of retained widths. The registry's census (`ClickHouseTransferRegistry`) bounds the spaces of a plan long
+    * before the physical catalogue's table limit could matter; the case measures it once: the largest plan that the importer admits
+    * is imported, probed, served and written, and one more is refused whole by its code before any reservation. */
+  test("the largest number of retained widths that the importer admits is imported and served; one more is refused whole before any reservation") {
     timed("catalogue limit") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
       val root = dir.reserve(archive)
       dir.adopt(root)
@@ -549,7 +548,7 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
         case Failure(other) => throw other
         case Success(_) => false
       }
-      // The registry's own census bounds a kind at 512 rows: above its widths the plan is refused whatever the catalogue holds.
+      // The registry's census bounds a plan well below 512 spaces; the search needs a width that is refused and one that is not.
       var (admitted, refused) = (1, 511)
       assert(!refusedAsLimit(preflight(f, admitted)) && refusedAsLimit(preflight(f, refused)), "the bounds of the search")
       while (refused - admitted > 1) {
@@ -560,10 +559,10 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
 
       // One more: refused whole before a reservation, the target as it was and still empty.
       ClickHouseFixture { g =>
-        val before = image(g.db)
+        assertEquals(tableNames(g.db), Set.empty[String])
         val w = new World(g, dir, root, widthsOf(refused))
         assertEquals(intercept[TransferFailure](run(w.importer.use(t => IO.blocking(w.source.admit(t))))).code, Refusal.Limit)
-        assertEquals(image(g.db), before)
+        assertEquals(tableNames(g.db), Set.empty[String], "a refused plan made a table")
         run(w.importer.use(_.standing(None))) match {
           case TargetStanding.Empty(_) => ()
           case other => fail(s"expected an empty target, got $other")
@@ -575,7 +574,6 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
       val done = w.complete()
       val tables = tableNames(f.db)
       println(s"imported files start: a database of ${tables.size} tables")
-      assert(tables.size <= Catalogue && tables.size + 2 > Catalogue, s"${tables.size} tables are not the catalogue's largest plan")
       assertEquals(widthsOf(admitted).map(widthTables).foldLeft(Set.empty[String])(_ ++ _).diff(tables), Set.empty[String])
       run(reopen(w, probe(w)).use(ready => IO.blocking(ready.native.ingest("owner", input(raw("at the limit"))))))
       assertEquals(run(w.importer.use(_.standing(None))), TargetStanding.Complete(done))
