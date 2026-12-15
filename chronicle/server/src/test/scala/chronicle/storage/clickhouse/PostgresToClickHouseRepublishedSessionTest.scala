@@ -43,8 +43,9 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   protected final case class Script(name: String, revisions: List[Rev], found: List[String], missing: List[String], third: Option[Third] = None)
   /** The next publication of a session, made through the ClickHouse product's own doors after the import was served: a third revision
     * (all its messages) that is ingested and published, or, for a session whose second revision was waiting, that publication itself
-    * (`ingest = false`: the worker publishes the imported job). The words that the session is found by afterwards and those that it is not. */
-  protected final case class Third(messages: List[chronicle.api.Message], found: List[String], missing: List[String], carried: Boolean = false, ingest: Boolean = true, revision: Int = 3)
+    * (`ingest = false`: the worker publishes the imported job). The words that the session is found by afterwards and those that it is not.
+    * `child`: the third revision appends to the imported one, so the third generation's lineage parent is the imported generation. */
+  protected final case class Third(messages: List[chronicle.api.Message], found: List[String], missing: List[String], carried: Boolean = false, ingest: Boolean = true, revision: Int = 3, child: Boolean = false)
   /** The session as PostgreSQL's product answers after the whole history. */
   protected final case class Story(script: Script, session: UUID, info: SessionInfo, first: ContentView)
   protected final case class Plant(owner: String, stories: Vector[Story])
@@ -204,6 +205,16 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
       assertEquals(rows.map(r => (r.head.id, r.head.revision, r.publishedView, r.matchedView)).toSet,
         Set[(UUID, Int, Option[ContentView], Option[ContentView])]((s.session, revision, Some(view), Some(view))), s"$name: the Table for '$word'")
     }
+    // The tags of the installed description, read through the served index: a history that changed the session's tags is found by the
+    // tag of its published revision and not by a tag it replaced (`ch.metadata` comes from the revision, not from the index).
+    val published = s.script.revisions.filter(_.publish)
+    val current = published.last.tags
+    published.flatMap(_.tags).distinct.filterNot(current.contains).foreach { old =>
+      val word = s.script.found.head
+      def tagged(tag: String) = d.search.search(p.owner, SearchQuery(word, SearchMode.Lexical, SearchFilter(None, None, None, None, List(tag)), 10, 0), None)
+      current.foreach(tag => assertEquals(tagged(tag).hits.map(h => h.session.id -> h.session.view).toSet, Set(s.session -> view), s"$name: the shared search for '$word' under the tag '$tag'"))
+      assertEquals(tagged(old).total, 0, s"$name: the shared search for '$word' under the replaced tag '$old'")
+    }
     third.fold(s.script.missing)(_.missing).foreach { word =>
       assertEquals(d.search.search(p.owner, lexicalFor(word), None).total, 0, s"$name: the shared search for '$word'")
       assert(listed(d.archiveIndex, card(s"mode:lexical $word"), p.owner).rows.isEmpty, s"$name: the Table for '$word'")
@@ -217,8 +228,9 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     ok -> printed.result()
   }
 
-  /** The third publication is the store's own and incremental: its preparation named the IMPORTED head as the one it replaces (and, for
-    * a carried window, as the donor of the carried range), and it installed. */
+  /** The third publication is the store's own and installed over the imported head: its preparation named the IMPORTED head as the one it
+    * replaces (and, for a carried window, as the donor of the carried range), and it installed. Where the third revision appends to the
+    * imported one (`Third.child`), the third generation's lineage parent is the imported generation. */
   private def incremental(w: StoreCommand.World, p: Plant, d: ClickHouseSelectedFixture): Unit = p.stories.foreach { s => s.script.third.foreach { t =>
     val generation = d.reads.session(p.owner, s.session).view.generationId.getOrElse(fail(s"${s.script.name}: nothing is published"))
     val attempt = w.f.engine().read(view => ClickHousePiecesJournal.read(view).latest(PiecesPreparationJournal.Key(s.session, generation))).unsafeRunSync()
@@ -228,6 +240,11 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     println(s"  ${s.script.name}: third generation $generation expects ${indexed.expected.map(_.pin.version.take(8))} (imported $imported), carry parent ${indexed.carryParent.map(_.version.take(8))}")
     assert(indexed.expected.exists(_.pin.version.startsWith(imported.toString)), s"${s.script.name}: the third preparation did not replace the imported head")
     assertEquals(indexed.carryParent.nonEmpty, t.carried, s"${s.script.name}: carry from the imported head")
+    if (t.child) {
+      val row = w.f.engine().read(v => v.get(GenRow.kind.name, GenRow.key(s.session, generation)).map(GenRow.value)).unsafeRunSync()
+        .getOrElse(fail(s"${s.script.name}: no generation row of the third generation"))
+      assertEquals(row.parent, Some(imported), s"${s.script.name}: the lineage parent of the third generation")
+    }
     attempt.receipt match {
       case Some(PiecesPreparationJournal.Receipt.Installed(_)) => ()
       case other => fail(s"${s.script.name}: the third publication is not installed: $other")
@@ -500,7 +517,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   protected val append: Script = Script("append", List(
     Rev(first("app"), List("red"), publish = true),
     Rev(first("app") :+ message("n1-delta", 1, "falconapp two"), List("red"), publish = true)), List("harborapp", "falconapp"), Nil,
-    Some(Third(first("app") :+ message("n1-delta", 1, "falconapp two") :+ message("n2-eps", 2, "zephyrapp three"), List("harborapp", "falconapp", "zephyrapp"), Nil)))
+    Some(Third(first("app") :+ message("n1-delta", 1, "falconapp two") :+ message("n2-eps", 2, "zephyrapp three"), List("harborapp", "falconapp", "zephyrapp"), Nil, child = true)))
   protected val retag: Script = Script("retag", List(
     Rev(first("ret"), List("red"), publish = true),
     Rev(first("ret") :+ message("n1-delta", 1, "falconret two"), List("blue"), publish = true)), List("harborret", "falconret"), Nil,
