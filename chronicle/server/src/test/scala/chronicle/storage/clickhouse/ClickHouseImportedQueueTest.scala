@@ -8,8 +8,10 @@ import chronicle.plugins.{StoreLaunch, StoreModules}
 import chronicle.storage.clickhouse.ClickHouseSelectedImportedFixture.Import
 import chronicle.storage.transfer.Manifest.Bounds
 import java.util.UUID
-import ponygirls.clickhouse.ClickHouseEngine
+import java.util.concurrent.CountDownLatch
+import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, Fault, FaultProxy}
 import ponygirls.retrieval.EmbeddingManifest
+import scala.concurrent.duration.*
 import scala.util.Try
 
 /** What a completed Store import does with its job queue when it is served again. The import is REAL
@@ -173,6 +175,179 @@ final class ClickHouseImportedQueueTest extends ClickHouseAdmissionLoad {
         assertEquals(head(f), settled, "a quiet serving sent a block")
         assertEquals(rows(f, s"seq <= $completed"), original)
         assertEquals(rows(f, "kind = 'retrieval.lex-rule'"), rules)
+      }
+    }
+  }
+
+  // --- the serving writer on its own: bounds, an unknown outcome and a changed completion ---------------------------
+
+  /** The completed import as the one observation reads it, and the continuation of a serving on `settings`. */
+  private def observed(settings: EngineConfig, config: Config): ClickHouseSelectedImported.Observed = {
+    val placement = NativeStoreSettings.Placement.InStore
+    run(ClickHouseDeclaredBootstrap.probe(settings, config, placement)).standing match {
+      case ClickHouseDeclaredBootstrap.Standing.Transfer(witness, ClickHouseDeclaredBootstrap.Mode.Complete) =>
+        run(ClickHouseSelectedImported.observe(settings, IndexProfileCatalog.current(config), placement, witness))
+      case other => fail(s"the import is not complete: $other")
+    }
+  }
+  private def resolution(config: Config, found: ClickHouseSelectedImported.Observed): EmbeddingResolution =
+    EmbeddingResolution.declared(config, Some(found.probe.adoption))
+  /** One checked serving of the import on `settings`, as the launcher makes it (the writer included), released at once. */
+  private def served(settings: EngineConfig, config: Config): Unit = {
+    val found = observed(settings, config)
+    run(ClickHouseSelectedImported.start(settings, config, resolution(config, found), found).use(_ => IO.unit))
+  }
+  /** The checked start's handle on `settings` and the writer's answer on it: what the Files entrance would call. */
+  private def repaired(settings: EngineConfig, config: Config): ClickHouseImportedQueue.Repaired = {
+    val found = observed(settings, config)
+    run(ClickHouseImportedStoreStart.lent(settings, config, resolution(config, found), found.probe, ClickHouseSelectedImported.RunBounds).use { handle =>
+      IO.blocking(ClickHouseImportedQueue.serving(handle.ready.native, handle.ready.catalog, handle.confirm))
+    })
+  }
+  /** A source whose first revision is claimed with a live lease and whose second revision is then the head: the claimed
+    * job is superseded and in flight. The claims of older jobs that stand before it stay as they are (heads, in order). */
+  private def superseded(archive: SessionArchive): (UUID, Claim) = {
+    val request = Fixtures.snapshot()
+    val first = archive.ingest("a", request)
+    val claim = Iterator.continually(archive.claim(archive.knownProfiles, ClaimScope.Owner("a"), Lease)).take(8).flatten.find(_.jobId == first.jobId)
+      .getOrElse(fail("the new job was not claimed"))
+    archive.ingest("a", request.copy(requestId = UUID.randomUUID(), expectedRevision = 1))
+    first.jobId -> claim
+  }
+  private def seeded(path: String): UUID = serve(path).use(running => IO.blocking(superseded(running.root.archive)._1)).unsafeRunSync()
+  private def ended(reader: ClickHouseEngine, id: UUID): Boolean = {
+    val found = seen(reader, id)
+    (found.job.state, found.job.error, found.queued) == ((JobState.Failed, Some(Jobs.supersededRevision), false))
+  }
+  private def inFlight(reader: ClickHouseEngine, id: UUID): Boolean = {
+    val found = seen(reader, id)
+    (found.job.state, found.job.until.isDefined, found.queued) == ((JobState.Running, true, true))
+  }
+  private def commits(f: ClickHouseFixture, from: Long, to: Long): Long =
+    f.db.rows(s"SELECT count() AS n FROM control WHERE kind = 'commit' AND seq > $from AND seq <= $to").head.whole("n")
+
+  test("a serving repairs as many superseded jobs as one unit of the engine holds, and a repair beyond it is refused whole: nothing repaired, the head not advanced, no handle; a later serving repairs it") {
+    ClickHouseFixture { f =>
+      val config = settings(ClickHouseSelectedImportedFixture.configuration())
+      file(config, f.db.endpoint, None) { path =>
+        val world = new Import(f, resolved(path), production, None)
+        world.complete()
+        val trusted = resolved(path)
+        val reader = world.engine
+        def within(rows: Int): EngineConfig = world.settings.copy(units = world.settings.units.copy(rows = rows))
+
+        // One superseded job, repaired under the production unit: the block of the repair is measured.
+        val first = seeded(path)
+        assert(inFlight(reader, first))
+        val at = head(f)
+        served(world.settings, trusted)
+        val block = f.db.rows(s"SELECT count() AS rows, sum(length(key) + length(body)) AS bytes FROM control WHERE seq = ${head(f)}").head
+        val (rowsOne, bytesOne) = (block.whole("rows"), block.whole("bytes"))
+        assertEquals(commits(f, at, head(f)), 1L, "one repair is one block")
+        assert(ended(reader, first))
+
+        // The same repair under a unit of exactly that many rows is carried to its end ...
+        val second = seeded(path)
+        val fitted = head(f)
+        timed("the largest repair that fits")(served(within(rowsOne.toInt), trusted))
+        assertEquals(commits(f, fitted, head(f)), 1L)
+        assert(ended(reader, second))
+
+        // ... and under a unit one row short it is refused whole.
+        val third = seeded(path)
+        val stored = rows(f, "true")
+        val refusal = timed("whole refusal beyond the unit")(Try(served(within(rowsOne.toInt - 1), trusted)))
+        refusal match {
+          case scala.util.Failure(error) => assertEquals(StorageFailure.classOf(error), Some(StorageFailureClass.UnitTooLarge))
+          case scala.util.Success(_) => fail("a repair beyond one unit was served")
+        }
+        assertEquals(rows(f, "true"), stored, "a refused repair changed the database")
+        assert(inFlight(reader, third), "a refused repair ended a job")
+
+        // A later serving acts on what it finds.
+        served(world.settings, trusted)
+        assert(ended(reader, third))
+        println(s"cq1 limit: a superseded job is repaired by $rowsOne rows in one block ($bytesOne bytes); one unit of ${world.settings.units.rows} rows holds " +
+          s"${(world.settings.units.rows - 1L) / (rowsOne - 1L)} such jobs, and the queue's census ${10000} sources")
+      }
+    }
+  }
+
+  private def timed[A](what: String)(work: => A): A = {
+    val started = System.nanoTime()
+    val before = load
+    try work finally println(f"cq1 $what: ${(System.nanoTime() - started) / 1e9}%.3f s; load $before%.2f -> $load%.2f")
+  }
+
+  test("a serving whose repair answer was lost is told an unknown outcome and delivers no handle and no count; the repair is whole in the store, and a later serving finds it and writes nothing") {
+    ClickHouseFixture { f =>
+      val config = settings(ClickHouseSelectedImportedFixture.configuration())
+      file(config, f.db.endpoint, None) { path =>
+        val world = new Import(f, resolved(path), production, None)
+        world.complete()
+        val trusted = resolved(path)
+        val reader = world.engine
+        val job = seeded(path)
+        assert(inFlight(reader, job))
+        val (_, proxy) = f.proxied()
+        val faulty = Engines.config(f.db, Engines.Units.copy(duration = 5.seconds)).copy(endpoint = f.db.endpoint.copy(uri = proxy.uri))
+        val found = observed(world.settings, trusted)
+        val before = head(f)
+        val killed = new CountDownLatch(1)
+        val answered = run(ClickHouseImportedStoreStart.lent(faulty, trusted, resolution(trusted, found), found.probe, ClickHouseSelectedImported.RunBounds).use { handle =>
+          IO.blocking {
+            proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { f.db.server.kill(); killed.countDown() }))
+            val told = Try(ClickHouseImportedQueue.serving(handle.ready.native, handle.ready.catalog, handle.confirm))
+            Engines.await(killed)
+            f.db.server.start()
+            told
+          }
+        })
+        answered match {
+          case scala.util.Failure(error) => assertEquals(StorageFailure.classOf(error), Some(StorageFailureClass.OutcomeUnknown))
+          case scala.util.Success(counted) => fail(s"a repair whose answer was lost reported $counted")
+        }
+        assertEquals(proxy.unused, 0)
+        // The block landed whole: the job ended, and the one block is the repair's.
+        assert(ended(reader, job))
+        assertEquals(commits(f, before, head(f)), 1L)
+        // A later serving reads that state: nothing to repair, no block, and nothing counted of the earlier unit.
+        val settled = head(f)
+        assertEquals(repaired(world.settings, trusted), ClickHouseImportedQueue.Repaired(0, 0))
+        assertEquals(head(f), settled, "a later serving wrote")
+      }
+    }
+  }
+
+  private def rewritten(f: ClickHouseFixture, kind: String, to: String, seq: Long): Unit = {
+    f.db.command(s"ALTER TABLE control UPDATE commit_id = '$to' WHERE kind = '$kind' AND key = '${ClickHouseTransferRows.Archive}' AND seq = $seq SETTINGS mutations_sync = 2")
+    assertEquals(f.db.rows(s"SELECT commit_id FROM control WHERE kind = '$kind' AND key = '${ClickHouseTransferRows.Archive}' AND deleted = 0").head.text("commit_id"), to)
+  }
+
+  test("a completion that changed after the checked start authorizes no repair: the writer refuses, the superseded job is in flight and nothing was written") {
+    ClickHouseFixture { f =>
+      val config = settings(ClickHouseSelectedImportedFixture.configuration())
+      file(config, f.db.endpoint, None) { path =>
+        val world = new Import(f, resolved(path), production, None)
+        val done = world.complete()
+        val trusted = resolved(path)
+        val reader = world.engine
+        val job = seeded(path)
+        val found = observed(world.settings, trusted)
+        val outcome = run(ClickHouseImportedStoreStart.lent(world.settings, trusted, resolution(trusted, found), found.probe, ClickHouseSelectedImported.RunBounds).use { handle =>
+          IO.blocking {
+            rewritten(f, ClickHouseTransferRows.CompleteEvent, UUID.randomUUID().toString, done.head.generation)
+            val stored = rows(f, "true")
+            val told = Try(ClickHouseImportedQueue.serving(handle.ready.native, handle.ready.catalog, handle.confirm))
+            assertEquals(rows(f, "true"), stored, "a repair was written under a completion that changed")
+            told
+          }
+        })
+        outcome match {
+          case scala.util.Failure(_: ClickHouseImportedStoreStart.Refused) => ()
+          case other => fail(s"the changed completion was not refused as the checked start refuses one: $other")
+        }
+        assert(inFlight(reader, job), "a repair ended the job")
       }
     }
   }
