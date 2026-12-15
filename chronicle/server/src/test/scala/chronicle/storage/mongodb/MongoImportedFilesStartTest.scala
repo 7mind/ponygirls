@@ -645,7 +645,7 @@ final class MongoImportedFilesStartTest extends ServerSuite {
         assertEquals(raw(served, w.owner, receipt.sessionId), List(content.raw))
         assert(served.storage.mutations.mutate(w.owner)(_.purge(receipt.sessionId)))
       }
-      // The catalogue now equals an ordinary disk-placed store's of this release: names, options and indexes, listed independently.
+      // The collections of `Catalogue.all` and the external file rows, now held, equal those of an ordinary disk-placed store's: options and indexes, listed independently.
       another { second => MongoSelectedFixture.directory { base =>
         val path = MongoSelectedFixture.disk(base, "root")
         serveWith(observe(MongoSelectedStore.launch(NativeStoreSettings.Mongo(second.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(path)))),

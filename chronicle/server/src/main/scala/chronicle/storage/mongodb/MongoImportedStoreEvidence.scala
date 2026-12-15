@@ -83,13 +83,16 @@ private[mongodb] object MongoImportedStoreEvidence {
     new Read(completion, serving, saved, head)
   }
 
-  /** The collections the transfer itself makes for a directory-placed archive (the extent rows and the binding row) are held, each as
-    * a collection with an identity. The others of the ordinary file catalogue (the structured upload rows and the purge queue) are
-    * made by the first serving's completion (`MongoImportedFilesStart`), as the ordinary start makes them; they are not demanded. */
+  /** The collections the transfer itself makes for a directory-placed archive are held: each extent collection with the exact shape
+    * its release declares (as [[catalogue]] judges every other collection), and the binding row as a collection with an identity.
+    * Read-only: the completion of the first serving makes only what is absent and never an index of a collection that exists. The
+    * others of the ordinary file catalogue (the structured upload rows and the purge queue) are made by that completion, as the
+    * ordinary start makes them; they are not demanded. */
   private def requireExtents(observed: MongoInventory.Database): Unit = {
-    val held = observed.objects.filter(obj => obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation")).map(_.name).toSet
-    if (!(MongoExtentRows.collections :+ MongoFilePlacement.bindingRows).forall(c => held(c.name)))
-      refuse(Reason.Catalogue, "the file extent collections of the transfer are incomplete")
+    val held = observed.objects.iterator.map(obj => obj.name -> obj).toMap
+    if (!MongoExtentRows.collections.forall(c => held.get(c.name).exists(shaped(_, c.indexes))) ||
+        !held.get(MongoFilePlacement.bindingRows.name).exists(obj => obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation")))
+      refuse(Reason.Catalogue, "the file extent collections of the transfer are incomplete or not as the release declares them")
   }
 
   private def snapshot(unit: ReadUnit, target: TargetId, wanted: Option[Wanted], selected: Placement, extents: () => Unit): (Completion, Option[(Vector[(String, Boolean)], Option[MongoSearchStartup.Witness])], MongoSearchStartup.Saved, Long) = {
@@ -194,20 +197,24 @@ private[mongodb] object MongoImportedStoreEvidence {
     options == expected && options.getDocument("key").entrySet().asScala.toVector == key.entrySet().asScala.toVector
   }
 
+  /** A held collection is a plain collection with an identity, and its indexes are `_id_` and each declared one, exactly. */
+  private def shaped(obj: MongoInventory.Object, declared: Vector[Index]): Boolean = {
+    val codecs = MongoClientSettings.getDefaultCodecRegistry
+    val indexes = obj.indexes.iterator.map(index => index.getString("name").getValue -> index).toMap
+    obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation") &&
+      indexes.get("_id_").exists(matches(_, "_id_", Doc("_id" -> Doc.int(1)), false)) &&
+      declared.forall(index => indexes.get(index.name).exists(matches(_, index.name, index.keys.toBsonDocument(classOf[BsonDocument], codecs), index.unique)))
+  }
+
   /** Each collection of [[known]] that this database holds has exactly its declared shape (a collection of another
     * shape is [[Reason.Catalogue]]); the names it does not hold yet, sorted, are the answer. */
   def catalogue(observed: MongoInventory.Database): Vector[String] = {
-    val codecs = MongoClientSettings.getDefaultCodecRegistry
     val held = observed.objects.iterator.map(obj => obj.name -> obj).toMap
     known.toVector.sortBy(_._1).flatMap { (name, declared) =>
       held.get(name) match {
         case None => Some(name)
         case Some(obj) =>
-          val indexes = obj.indexes.iterator.map(index => index.getString("name").getValue -> index).toMap
-          val shaped = obj.kind == "collection" && obj.uuid.nonEmpty && !obj.options.containsKey("collation") &&
-            indexes.get("_id_").exists(matches(_, "_id_", Doc("_id" -> Doc.int(1)), false)) &&
-            declared.forall(index => indexes.get(index.name).exists(matches(_, index.name, index.keys.toBsonDocument(classOf[BsonDocument], codecs), index.unique)))
-          if (!shaped) refuse(Reason.Catalogue, s"the collection $name is not as the release declares it")
+          if (!shaped(obj, declared)) refuse(Reason.Catalogue, s"the collection $name is not as the release declares it")
           None
       }
     }

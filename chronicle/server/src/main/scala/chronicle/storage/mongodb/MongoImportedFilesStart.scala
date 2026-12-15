@@ -26,8 +26,8 @@ import scala.util.control.NonFatal
   * (4) At the FIRST SERVING (ruling K), still under the lease and after every proof has passed, the release's catalogue is completed:
   * the occurrence is read again, the collections the importer left absent are made with their declared indexes (`Catalogue.ensure`
   * and `Catalogue.ensureExternal`, which make only what is absent), and the occurrence is read once more; both readings must equal
-  * the probed one, or nothing is lent. A collection that exists and is not as the release declares it was refused before, as ever:
-  * the completion is not a repair. A completion that stopped between two collections is continued by the next serving.
+  * the probed one, or nothing is lent. A collection of the catalogue or of the transfer's extent rows that exists and is not as the release declares it
+  * (a declared index missing included) was refused before, as ever: the completion is not a repair. A completion that stopped between two collections is continued by the next serving.
   * (5) The ports are bound to the leased bytes, and are served for as long as the lease is held: the lease is released after the
   * ports' store.
   *
