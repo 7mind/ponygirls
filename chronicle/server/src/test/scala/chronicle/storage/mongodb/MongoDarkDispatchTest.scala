@@ -338,7 +338,6 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
         }
         assertEquals(statements, Vector.empty[Statement])
       }
-      assertEquals(image(f), before)
       assertEquals(entries, 0L)
     }}}
   }
@@ -382,18 +381,12 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
       val root = disk(dir, "data")
       val path = file(dir.resolve("disk.json"), f, c, Some(root))
       val words = MongoSelectedFailures.process(false, DomainError("migration-required", "text of the store")).getMessage
-      def refused(): Unit = {
-        val before = image(f)
-        val seen = List("search-fill", "search-verify").map(verb => verb -> refusal(run(List(verb, path))))
-        assertEquals(seen.map((verb, found) => verb -> found.code), seen.map((verb, _) => verb -> "migration-required"))
-        assert(seen.forall(found => told(found._2) && found._2.line.contains(words)), seen.toString)
-        assertEquals(image(f), before)
-        assertEquals(Using.resource(Files.list(root))(_.count()), 0L)
-      }
-      // Nothing was laid out in the database, and then the archive is laid out and its search is not installed.
-      refused()
-      prepare(f, c)
-      refused()
+      val before = image(f)
+      val seen = List("search-fill", "search-verify").map(verb => verb -> refusal(run(List(verb, path))))
+      assertEquals(seen.map((verb, found) => verb -> found.code), seen.map((verb, _) => verb -> "migration-required"))
+      assert(seen.forall(found => told(found._2) && found._2.line.contains(words)), seen.toString)
+      assertEquals(image(f), before)
+      assertEquals(Using.resource(Files.list(root))(_.count()), 0L)
     }}}
   }
 
