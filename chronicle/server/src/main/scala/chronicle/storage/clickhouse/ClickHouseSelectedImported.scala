@@ -2,11 +2,13 @@ package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
-import chronicle.{Check, Config, DomainError, EmbeddingResolution, NativeStoreSettings}
+import chronicle.{Check, Config, DomainError, EmbeddingResolution, IndexProfileCatalog, NativeStoreSettings, SearchPolicy, SearchUnits, SessionProjection}
 import chronicle.storage.clickhouse.ClickHouseDeclaredBootstrap.Witness
 import chronicle.storage.transfer.Manifest.Bounds
-import ponygirls.clickhouse.EngineConfig
-import ponygirls.retrieval.Adoption
+import java.util.UUID
+import ponygirls.clickhouse.{ClickHouseClient, ClickHouseFailure, CollectionNotPermitted, EngineConfig, HttpWire, ReadView, RuntimeInventory}
+import ponygirls.retrieval.{Adoption, EmbeddingSpace, RetrievalLayout, RetrievalProfile}
+import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import scala.util.control.NonFatal
 
 /** What the selected launcher does with a completed Store import: the observation that selects it, the serving start and
@@ -44,18 +46,61 @@ private[clickhouse] object ClickHouseSelectedImported {
   final class Observed(val probe: ClickHouseImportedStoreStart.Probe, val strict: ClickHouseStrictSearchCommands.Occurrence)
 
   /** The continuation of the declared probe's `witness` (a completed import) in the placement that was asked for. The
-    * database is the one that probe saw, by name and by native identity: another is a change after the observation. */
-  def observe(settings: EngineConfig, placement: NativeStoreSettings.Placement, witness: Witness): IO[Observed] =
-    ClickHouseImportedStoreStart.probing(settings)(ClickHouseStrictSearchCommands.occurrence).adaptError { case NonFatal(error) => ClickHouseSelectedFailures.importing(error) }
-      .flatMap { (probe, strict) =>
+    * database is the one that probe saw, by name and by native identity: another is a change after the observation.
+    *
+    * A store that is started is bound once (the first serving binding), and a bound store is observed again at every start
+    * by `ClickHouseCollectionInventory.observing`, which refuses a registered width whose Manifest tables are not among the
+    * tables of the database (its lines 98 and 99; `ManifestCollectionTables.in` answers the Manifest tables that exist). A
+    * completed import whose registry holds such a width would be served once and refused at every later start, so it is
+    * refused here, before any write ([[ClickHouseSelectedFailures.widths]]): from the registry's spaces, read in the same
+    * snapshot as the completion (kind Space, whole, pages of `Users.PageRows`), and the tables of the database
+    * (`RuntimeInventory.catalog`, the names only). */
+  def observe(settings: EngineConfig, catalog: IndexProfileCatalog, placement: NativeStoreSettings.Placement, witness: Witness): IO[Observed] =
+    ClickHouseImportedStoreStart.probing(settings)(view => ClickHouseStrictSearchCommands.occurrence(view) -> spaces(view))
+      .adaptError { case NonFatal(error) => ClickHouseSelectedFailures.importing(error) }
+      .flatMap { (probe, read) =>
+        val (strict, registered) = read
         val facts = probe.occurrence.facts
-        IO {
-          if (facts.database != witness.database || facts.identity != witness.identity) throw ClickHouseSelectedFailures.refusal(ClickHouseDeclaredBootstrap.Reason.Moved)
-          // A Store import is started in the store; a disk is the placement of another archive.
-          if (placement != NativeStoreSettings.Placement.InStore) throw ClickHouseSelectedFailures.refusal(ClickHouseDeclaredBootstrap.Reason.Placement)
-          new Observed(probe, strict)
+        tables(settings).flatMap { (database, names) =>
+          IO {
+            if (facts.database != witness.database || facts.identity != witness.identity || database != facts.identity)
+              throw ClickHouseSelectedFailures.refusal(ClickHouseDeclaredBootstrap.Reason.Moved)
+            // A Store import is started in the store; a disk is the placement of another archive.
+            if (placement != NativeStoreSettings.Placement.InStore) throw ClickHouseSelectedFailures.refusal(ClickHouseDeclaredBootstrap.Reason.Placement)
+            if (!covered(catalog, registered, names)) throw ClickHouseSelectedFailures.widths
+            new Observed(probe, strict)
+          }
         }
       }
+
+  /** The registry's spaces: kind Space, whole, in pages (the inventory's own read). A row that its codec rejects is damage. */
+  private def spaces(view: ReadView): Vector[EmbeddingSpace] =
+    ClickHouseDeclaredBootstrap.decoded(Users.rest(view, ChronicleKinds.Space, view.range(ChronicleKinds.Space.page()(None, Users.PageRows))).map(SpaceRow.checked))
+      .getOrElse(throw ClickHouseImportedStoreStart.Refused(ClickHouseImportedStoreStart.Reason.Registry, "a space row"))
+
+  /** The tables of the database: its native identity and the names. A refusal of what cannot be read is typed as the
+    * ordinary archive's. */
+  private def tables(settings: EngineConfig): IO[(UUID, Set[String])] =
+    Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes))).use { wire =>
+      IO.blocking {
+        val client = new ClickHouseClient(wire, settings.endpoint.database, settings.statements, () => UUID.randomUUID().toString)
+        try { val found = new RuntimeInventory(client, settings.endpoint.database, settings.units).catalog(Nil); found.identity -> found.names.toSet }
+        catch {
+          case _: CollectionNotPermitted => throw ClickHouseSelectedFailures.refusal(ClickHouseDeclaredBootstrap.Reason.Grants)
+          case failure: ClickHouseFailure if failure.kind == ClickHouseFailure.Kind.Layout => throw ClickHouseSelectedFailures.refusal(ClickHouseDeclaredBootstrap.Reason.Catalogue)
+        }
+      }
+    }
+
+  /** The inventory's condition, from the registry and the tables: the tables of both bound indexes and of each registered
+    * width's pieces index (the serving profile in that space) all exist. */
+  private def covered(catalog: IndexProfileCatalog, registered: Vector[EmbeddingSpace], names: Set[String]): Boolean = {
+    val serving = SearchUnits.profile(catalog.preferred)
+    def pieces(profile: RetrievalProfile) = new ClickHouseRetrieval(SessionProjection.piecesNamespace, Some(profile), SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest)
+    val heads = new ClickHouseRetrieval(SessionProjection.headsNamespace, None, SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest)
+    val needed = pieces(serving).tables ++ heads.tables ++ registered.distinctBy(_.dimensions).flatMap(space => pieces(serving.copy(space = space)).tables)
+    needed.forall(table => names(table.name))
+  }
 
   /** Only the adoption that the import persisted: another declared embedding is not rebound to a historical transfer. */
   private def kept(resolution: EmbeddingResolution): IO[Unit] =

@@ -58,6 +58,11 @@ private[chronicle] object ClickHouseSelectedFailures {
     }
   }
 
+  /** A completed import that registers a width whose Manifest tables the first serving binding would not cover: the next start
+    * would refuse it (`ClickHouseCollectionInventory`), so it is refused here, before any write, and stays as imported. */
+  private val Widths = Answer("store-import-widths", "the ClickHouse import registers a width whose Manifest tables are not made: it is not started, and nothing was written")
+  def widths: Throwable = typed(Widths)
+
   /** The failure of a start, a reopen or an observation of a completed import, as the callers see it: a refusal by its
     * reason; what is not one is what [[started]] tells. */
   def importing(error: Throwable): Throwable = error match {

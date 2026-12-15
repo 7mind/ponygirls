@@ -74,7 +74,7 @@ private[chronicle] object ClickHouseSelectedStore {
         .flatMap { probed =>
           probed.standing match {
             case ClickHouseDeclaredBootstrap.Standing.Transfer(witness, ClickHouseDeclaredBootstrap.Mode.Complete) =>
-              ClickHouseSelectedImported.observe(engine, selected.placement, witness).map { found =>
+              ClickHouseSelectedImported.observe(engine, IndexProfileCatalog.current(config), selected.placement, witness).map { found =>
                 new StoreLaunch.Observation(Some(found.probe.adoption), resolution => imported(engine, found, resolution))
               }
             case standing if ClickHouseSelectedFailures.routed(standing) =>

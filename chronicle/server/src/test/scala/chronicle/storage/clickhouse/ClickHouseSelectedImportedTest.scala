@@ -334,23 +334,21 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
     }
   }
 
-  test("a completed import that retains an earlier width is continued by the same observation") {
+  test("a completed import that retains an earlier width is refused before any write: no port, no binding, the database as imported") {
     ClickHouseFixture { f =>
       val config = settings(ClickHouseSelectedImportedFixture.configuration())
       file(config, f.db.endpoint, None) { path =>
         val world = new Import(f, resolved(path), production, Some(5))
         world.complete()
-        // The import made the tables of the retained width, which are not the declaration's: the declared probe's standing is
-        // nevertheless the completed import, and the launcher continues it.
+        // The import made the tables of the retained width, which are not the declaration's, and none of its Manifest tables:
+        // the declared probe's standing is the completed import, which the launcher continues and then refuses by the width.
         run(ClickHouseDeclaredBootstrap.probe(world.settings, resolved(path), chronicle.NativeStoreSettings.Placement.InStore)).standing match {
           case ClickHouseDeclaredBootstrap.Standing.Transfer(_, ClickHouseDeclaredBootstrap.Mode.Complete) => ()
           case other => fail(s"expected the completed import, got $other")
         }
-        val request = Fixtures.snapshot()
-        val receipt = serve(path).use(running => IO.blocking(running.root.archive.ingest("a", request))).unsafeRunSync()
-        assert(bound(world), "the first serving binds both namespaces")
-        serve(path).use(running => IO.blocking(assertEquals(running.root.reads.messages("a", receipt.sessionId, 0, 10, None).messages, request.messages))).unsafeRunSync()
-        assert(command(path, "search-verify", "pieces")._1.get)
+        timed("whole refusal: a retained width")(serving(path))
+        refuses(f, path, code(ClickHouseSelectedFailures.widths), observation = true, report = true)
+        assert(!bound(world), "a refusal bound a namespace")
       }
     }
   }
