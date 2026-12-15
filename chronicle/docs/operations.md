@@ -4305,7 +4305,14 @@ run" or "a run" without one of the two names is of an earlier run.
     measured. That is the release before the one retrieval of pieces: for its count and its exact pass
     `search_sessions` now tests the filter once a session, in the relation of the sessions it admits, and the two
     read the search rows of those sessions alone, each session's by its id (the specification of the one retrieval,
-    section 4.2, "The admitted relation", and section 4.3, "The vector leg, in three ways"). Where more pieces
+    section 4.2, "The admitted relation", and section 4.3, "The vector leg, in three ways"). In an embedding space of
+    the form `text` the exact pass reads some of those search rows a second time, each by its own key: the rows of
+    the nearest 1,000 pieces and of every piece that lies at the distance of the last of them, which is every piece
+    of the set where all lie at one distance. That exact pass ranks the set as a whole: it holds the set's references
+    and their distances while it ranks them, so its working memory grows with the set, where the statement before it
+    kept 1,000 rows whatever the set. Under a `work_mem` that does not hold them it writes temporary files (a
+    `temp_file_limit` has to allow that), and the list of the set's pieces and each owner's list of texts are held in
+    memory whatever `work_mem` is. Where more pieces
     pass the filter than the bound that the count applied (250,000, or 20,000 where the recorded numbers sum to more
     than 250,000: above) and the search goes through the index, the statement of that walk builds no such
     relation for the walk: it tests each row that the walk is given against the row's own session. For that row it
