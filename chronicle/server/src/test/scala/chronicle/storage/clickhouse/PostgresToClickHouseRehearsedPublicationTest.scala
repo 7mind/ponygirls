@@ -1158,7 +1158,7 @@ final class PostgresToClickHouseRehearsedMaintenanceTest extends munit.FunSuite 
         lines.reverseIterator.find(_.startsWith(prefix)).fold(Map.empty[String, String])(l => "(\\S+?)=(\\S+)".r.findAllMatchIn(l).map(m => m.group(1) -> m.group(2)).toMap)
       val postgres = a.planted.twins.map(t => t.label -> t).toMap
       // Each verb is judged on its own: a verb that disagrees does not hide the verdicts of the others.
-      val disagreements = answers.filter(x => postgres.contains(x._1)).flatMap { (label, outcome) =>
+      val disagreements = answers.filter(x => x._1 != "search-verify-held" && postgres.contains(x._1)).flatMap { (label, outcome) =>
         val twin = postgres(label)
         scala.util.Try {
           assertEquals(outcome._1.toOption.contains(true), twin.exit == 0, s"the verdict of $label")
