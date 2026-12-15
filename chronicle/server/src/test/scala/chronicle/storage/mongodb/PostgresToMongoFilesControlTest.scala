@@ -564,12 +564,12 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
         c.name -> uuid
       }.toMap
       val directory = ImportedFilesObservations.listing(w.dir.path)
-      val ran = ImportedFilesObservations.written(mongo)
 
       // One document in the shell is no interrupted creation: refused by its code, nothing delivered, nothing written.
       val kept = made.head.name
       driver(mongo)(_.getCollection(kept, classOf[org.bson.BsonDocument]).insertOne(new org.bson.BsonDocument("_id", new org.bson.BsonString("planted"))))
       assertEquals(listed(mongo, kept).get._4, 1L)
+      val ran = ImportedFilesObservations.written(mongo)
       val damaged = ImportedFilesObservations.image(mongo)
       assertEquals(intercept[DomainError](serving(w)(_ => fail("a handle was delivered"))).code, "store-catalogue")
       assertEquals(ImportedFilesObservations.image(mongo), damaged)
