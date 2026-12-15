@@ -603,8 +603,9 @@ final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with 
 
 /** The proof on a staged import (the real command, interrupted at Ready; the target's own stored form changed by an independent
   * engine and read back; `resume` refuses at the readback, before anything is verified or retired): a changed installation
-  * description, a piece of the first revision that the second publication no longer holds, and an installation that names the first
-  * generation. The restored target then completes. */
+  * description, the replaced content's term in the installed piece, and an installation that names the first generation. The
+  * restored target then completes. What is planted of the first revision is that one term inside the second publication's own piece
+  * row; a whole first-revision piece row is not planted (see the comment at step 2). */
 final class PostgresToClickHouseRepublishedProofTest extends munit.FunSuite with Republished {
   // Measured on 15 Dec 2026, largest completed case time: 397.0 s (host load 22 to 52). The limit is three times the largest,
   // rounded up to 15 s.
@@ -612,7 +613,7 @@ final class PostgresToClickHouseRepublishedProofTest extends munit.FunSuite with
 
   private def hex(text: String): String = java.util.HexFormat.of().formatHex(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
 
-  test("a staged republished import refuses a changed description, a first-revision piece and an installation of the first generation before Verified") {
+  test("a staged republished import refuses a changed description, the replaced content's term in the installed piece and an installation of the first generation before Verified") {
     timed("proof on a staged import") { Pair.postgres { base =>
       val enabled = base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = true))
       Pair.started(enabled) { db =>
@@ -660,15 +661,18 @@ final class PostgresToClickHouseRepublishedProofTest extends munit.FunSuite with
             refusedAndUnmoved("a changed description", Refusal.ManifestMismatch)
             setBody("retrieval.stage-pair-page", pages, pages._3)
 
-            // 2. A piece of the first revision, where the second publication holds its own: the installed piece's terms are the
-            //    replaced content's.
+            // 2. The replaced content's term in the installed piece: the second publication's own piece row, its `terms` holding the
+            //    first revision's word. NOT a whole first-revision piece row (chunk id, body, vector) beside the correct one: the target
+            //    holds no first-revision piece, whose stored form exists only in PostgreSQL's retired generation, so such a row would be
+            //    assembled by hand from the chunk codec's columns and a vector in the vector table, and a refusal of it could not be
+            //    told from a refusal of a malformed row.
             def terms(from: String, to: String): Unit =
               f.db.command(s"ALTER TABLE retrieval_manifest_chunks_v3 UPDATE terms = arrayMap(t -> if(t = '$from', '$to', t), terms) WHERE has(terms, '$from') SETTINGS mutations_sync = 2")
             def holding(word: String): Long = f.db.rows(s"SELECT count() AS n FROM retrieval_manifest_chunks_v3 WHERE has(terms, '$word')").head.whole("n")
             assertEquals((holding("quartzrep"), holding("harborrep")), (1L, 0L))
             terms("quartzrep", "harborrep")
             assertEquals((holding("quartzrep"), holding("harborrep")), (0L, 1L))
-            refusedAndUnmoved("a piece of the first revision", Refusal.ManifestMismatch)
+            refusedAndUnmoved("the replaced content's term in the installed piece", Refusal.ManifestMismatch)
             terms("harborrep", "quartzrep")
             assertEquals((holding("quartzrep"), holding("harborrep")), (1L, 0L))
 
