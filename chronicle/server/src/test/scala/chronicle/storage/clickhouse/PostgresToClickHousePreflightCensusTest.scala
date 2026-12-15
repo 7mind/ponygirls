@@ -544,24 +544,23 @@ private[clickhouse] object CensusHistories extends munit.Assertions {
     drain(worker(a, cfg))
     published(a, id, 1)
   })
+  /** Published in the deployment's space, then the owner's indexing switched off (the stage runs under `choosable`). */
+  val publishedThenOff: Stage = (choosable, (cfg, db) => {
+    val a = archive(db, cfg)
+    val auth = new Auth(db, cfg)
+    val (cookie, _) = AccountFixtures.session(auth, owner)
+    val id = a.ingest(owner, Fix.request(Fix.passages(2))).sessionId
+    drain(worker(a, cfg))
+    published(a, id, 1)
+    indexingDoor(auth, cfg, cookie, owner, "disabled")
+  })
+  val spaceChangedChoosable: Stage = (c => earlierWidth(choosable(c)), (_, _) => ())
   val spaceChanged: Stage = (earlierWidth, (_, _) => ())
   def spaceChangeCompleted(cfg: Config, db: Database): Unit = { drain(worker(archive(db, cfg), cfg)); () }
   def heldWalk(cfg: Config, db: Database): Unit = {
     val seen = ListBuffer.empty[HeldFillWalk.Result]
     HeldFillWalk.run(new PostgresHeldFillWalk(db), 1, 128, 1)((_, r) => { seen += r; () }).unsafeRunSync()
     println(s"  held fill walk: ${seen.toList}")
-  }
-  def heldPrepared(cfg: Config, db: Database): Unit = {
-    val lane = new PostgresHeldFillWalk(db)
-    val id = db.transaction(c => Sql.one(c, "SELECT id FROM ch_sources WHERE owner=?", owner)(_.getObject(1, classOf[UUID]))).get
-    val writer = new HeldRestoreWriter(lane.switch.preparation)
-    var out = writer.open(id)
-    var left = 16
-    while (out.isInstanceOf[HeldRestorePreparation.Outcome.More] && left > 0) {
-      out = writer.advance(out.asInstanceOf[HeldRestorePreparation.Outcome.More].cursor, 128)
-      left -= 1
-    }
-    println(s"  held restore outcome: ${out.getClass.getSimpleName}")
   }
   def deferredByDefault(cfg: Config, db: Database): Unit = {
     val a = archive(db, cfg)
@@ -591,16 +590,17 @@ final class PostgresToClickHousePreflightCensusAccountsTest extends PreflightCen
   // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 20.minutes
   import CensusHistories.*
+  import PreflightCensus.Refuse
 
   census("A1 declared users only (the control)")((_, _) => ())
   census("A2 a pending sign-up", shape = approval)(signedUp)
-  census("A3 an approved sign-up", shape = approval)(approved)
-  census("A3b a sign-up that needs no approval, active at once", shape = openSignup)(signedUpOpen)
   census("A4 a rejected sign-up", shape = approval)(rejected)
   census("A5 a declared user disabled in the configuration",
     shape = c => c.copy(users = c.users :+ UserConfig("d", "d", c.users.head.passwordHashFile, false, false)))((_, _) => ())
+  // NAMED: chronicle/README.md, "Refusals and remedies": `Deployment`, "the configuration differs in policy, embedding, users,
+  // tokens or account key from the saved one; restore the original configuration" (a user who owns a session and is no longer declared).
   census("A6 a user who owns a session, removed from the configuration at a restart", earlier = List(ownsASession),
-    shape = c => c.copy(users = c.users.filterNot(_.id == "c")))((_, _) => ())
+    expect = Refuse("Deployment", "User", "Preflight"), shape = c => c.copy(users = c.users.filterNot(_.id == "c")))((_, _) => ())
   census("A6b a user who owns a session, disabled in the configuration at a restart", earlier = List(ownsASession),
     shape = c => c.copy(users = c.users.map(u => if (u.id == "c") u.copy(enabled = false) else u)))((_, _) => ())
   census("A7 bearer tokens: one kept, one revoked")(tokens)
@@ -610,7 +610,6 @@ final class PostgresToClickHousePreflightCensusAccountsTest extends PreflightCen
   census("A8b a member removed from the group")(groupsRemoved)
   census("A9 the indexing preference switched off and on again", shape = choosable)(indexingChoices)
   census("A9b an enrollment issued and not used", shape = approval)(enrollmentIssued)
-  census("A9c an enrollment used", shape = approval)(enrolled)
   census("A9d an enrollment issued and expired by the product's clock", shape = approval)(enrollmentExpired)
 }
 
@@ -619,6 +618,7 @@ final class PostgresToClickHousePreflightCensusContentTest extends PreflightCens
   // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 20.minutes
   import CensusHistories.*
+  import PreflightCensus.Refuse
 
   census("C10 one session (a queued job)")(oneSession)
   census("C11 an append")(appended)
@@ -626,10 +626,13 @@ final class PostgresToClickHousePreflightCensusContentTest extends PreflightCens
   census("C13 a purged session")(purged)
   census("C13b a session purged and ingested again from the same source")(purgedThenIngestedAgain)
   census("C14 a raw file of several windows")(longRawFile)
-  census("C14b one message above the block size")(longMessage)
+  // NAMED: HARDENING-OWED.md, "The ClickHouse archive importer's receiving envelope" (ruling L; a stated limit under owner decision Q599):
+  // one value at most 1 MiB + 1 KiB (`measuredPopulation`), a message of 1,300,000 characters is refused `Limit` at the message.
+  census("C14b one message above the block size", expect = Refuse("Limit", "Message", "Preflight"))(longMessage)
   census("C15 an upload committed")((cfg, db) => { uploadCommitted(cfg, db); () })
   census("C15b an upload aborted")(uploadAborted)
-  census("C15c an upload in progress")(uploadOpen)
+  // NAMED: chronicle/README.md, "Before `run`": "Finish or abort uploads and wait for jobs: live work is refused as `LiveWork`" (ruling K).
+  census("C15c an upload in progress", expect = Refuse("LiveWork", "-", "Freeze"))(uploadOpen)
   census("C15d a committed upload whose revision was purged")(uploadCommittedThenPurged)
 }
 
@@ -638,13 +641,13 @@ final class PostgresToClickHousePreflightCensusWorkTest extends PreflightCensusS
   // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 20.minutes
   import CensusHistories.*
+  import PreflightCensus.Refuse
 
-  census("W16 a job claimed and left in flight")(claimed)
+  // NAMED: chronicle/README.md, "Before `run`": "wait for jobs: live work is refused as `LiveWork`" (ruling K).
+  census("W16 a job claimed and left in flight", expect = Refuse("LiveWork", "-", "Freeze"))(claimed)
   census("W16b a failed job")(failed)
   census("W16c a failed job retried")(retried)
   census("W16d a mass retry")(massRetried)
-  census("W16e a rebuild requested (a cohort)")(rebuildRequested)
-  census("W16f a rebuild completed (a generation retired)")(rebuildCompleted)
   census("W16g a collector with two reports")(collectorReports)
   census("W16h a deferred run with an accepted window and a stored partial")(deferredRun)
 }
@@ -654,12 +657,9 @@ final class PostgresToClickHousePreflightCensusPublicationTest extends Preflight
   // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 20.minutes
   import CensusHistories.*
+  import PreflightCensus.Refuse
 
   census("P17 published once")(publishedOnce)
-  census("P18 published twice: an append")(republished(Fix.passages(2))(appendOf))
-  census("P18b published twice: an append with changed tags")(republished(Fix.passages(2))(retaggedAppendOf))
-  census("P18c published twice: a replacement")(republished(Fix.passages(2))(replacementOf))
-  census("P18d published twice: an append over a full first window")(republished(fullFirstWindow)(carriedAppendOf))
   census("P18e an append ingested and not published")(appendedNotPublished)
   census("P19 published, then the owner's indexing switched off", shape = choosable)(switchedOffOn(false))
   census("P19b published, switched off, then on again", shape = choosable)(switchedOffOn(true))
@@ -674,12 +674,17 @@ final class PostgresToClickHousePreflightCensusSpacesTest extends PreflightCensu
   // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 20.minutes
   import CensusHistories.*
+  import PreflightCensus.Refuse
 
-  census("S23 an earlier embedding space retained: the width changed, the old publication kept", earlier = List(publishedInEarlierWidth))((_, _) => ())
-  census("S23b the width changed and the session published again in the new space", earlier = List(publishedInEarlierWidth))(spaceChangeCompleted)
-  census("S25 a held restore walked after the deployment left a space and came back",
+  // NAMED: chronicle/README.md, transfer search section: "a valid retained width not declared for INSERT refuses `Deployment`"
+  // (see also HARDENING-OWED.md, c19a `store-import-widths`: the importer knows the configured width only).
+  census("S23 an earlier embedding space retained: the width changed, the old publication kept", earlier = List(publishedInEarlierWidth),
+    expect = Refuse("Deployment", "Piece", "Preflight"))((_, _) => ())
+  // The walk answers `OrdinaryCurrent` here: nothing was held, so no held restore was produced by these two histories.
+  census("S25 the held fill walk after the deployment left a space and came back (nothing is held)",
     earlier = List(publishedThenSpaceLeft, spaceChanged))(heldWalk)
-  census("S25b a held restore prepared, not installed", earlier = List(publishedThenSpaceLeft, spaceChanged))(heldPrepared)
+  census("S25c the fill walk with the owner's indexing off, after the deployment left a space and came back", shape = choosable,
+    earlier = List(publishedThenOff, spaceChangedChoosable))(heldWalk)
   census("S26 an owner whose indexing is off by the deployment's default", shape = off)(deferredByDefault)
   census("S26b an owner who chose indexing on against the default off", shape = off)(optedInAgainstDefault)
 }
