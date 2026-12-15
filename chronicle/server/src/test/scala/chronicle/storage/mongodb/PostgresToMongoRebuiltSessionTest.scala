@@ -182,7 +182,8 @@ private[mongodb] object Rebuilt extends munit.Assertions {
   }
   /** The observation says what the history says: the words of the sessions named by `present` are found by their owner and by nobody else, in the shared
     * search and in the Archive's table; the words of every other session are found by nobody. The semantic query is observed and compared with
-    * PostgreSQL's answer (`sameObs`) but not asserted: PostgreSQL's own answer for the controlled history is empty for both owners. */
+    * PostgreSQL's answer (`sameObs`) and its answers are printed; no hit is asserted for it, because what the scripted embedder's vectors find is not what
+    * this history is about. */
   def expect(obs: Obs, sessions: Vector[Sess], present: Set[String], what: String): Unit = {
     sessions.foreach { s =>
       s.words.foreach { word =>
@@ -193,6 +194,24 @@ private[mongodb] object Rebuilt extends munit.Assertions {
         }
       }
     }
+  }
+
+  /** The strict verbs on the installed import, before any work. For a history without an omitted session they find nothing. Where a claimed run omitted a
+    * session's index, the verbs say so and say nothing else: `search-verify` counts it (not-indexable-count=1), `search-verify-held` names that publication
+    * as an ordinary omission by count and the others as installed, and `search-fill` is printed. */
+  def verbsAfterImport(w: Run, h: Hist): Unit = h.omitted match {
+    case None => Republished.verbsClean(w, w.config, "after the import")
+    case Some(name) =>
+      val omitted = h.named(name)
+      val answers = Republished.verbs(w, w.config).map(v => v._1 -> v).toMap
+      answers.values.foreach(v => println(s"  after the import: ${v._1} answered ${v._2}: ${v._3.mkString(" | ").take(700)}"))
+      val (verify, held) = (answers("search-verify"), answers("search-verify-held"))
+      assert(verify._2 && verify._3.exists(_.contains("not-indexable-count=1")), s"search-verify: ${verify._3}")
+      assertEquals(held._2, false, "search-verify-held answers that it found something")
+      val omissions = held._3.filter(_.contains("OrdinaryOmission"))
+      assertEquals(omissions.size, 1, s"search-verify-held: ${held._3}")
+      assert(omissions.head.contains("OrdinaryOmission(Count)") && omissions.head.contains(s"session=${omitted.id}"), s"search-verify-held: ${omissions.head}")
+      assert(held._3.filterNot(_.contains("OrdinaryOmission")).forall(_.contains("OrdinaryInstalled")), s"search-verify-held: ${held._3}")
   }
 
   // ---- the worker of the served import ---------------------------------------------------------------------------------------
@@ -249,6 +268,7 @@ final class PostgresToMongoRebuiltSessionTest extends ServerSuite {
       val baseline = observe(pgSearch, pgArchive, pg, h.sessions)
       val statusBefore = new PostgresOwnerReindex(w.db).status(rebuilder, h.request)
       println(s"  PostgreSQL's status of the rebuild at the freeze: $statusBefore")
+      owners.foreach(o => println(s"  PostgreSQL's semantic answer for $o at the freeze: ${Rehearsed.get(baseline, s"semantic as $o")}"))
       sections("the source answers as the history says: an installed session is found by its words, an omitted one is not")(expect(baseline, h.sessions, h.installedBefore, "PostgreSQL"))
       sections("the rebuild is pending for every head of its owner")(assertEquals(tuple(statusBefore), (rebuilt, 0L, 0L, 0L, rebuilt)))
 
@@ -273,7 +293,7 @@ final class PostgresToMongoRebuiltSessionTest extends ServerSuite {
           h.sessions.foreach(x => assertEquals(s.doors.archive.session(x.owner, x.id).view.generationId, Some(x.generation), s"${x.name}"))
         }
       }
-      sections("the strict verbs on the installed import find nothing")(verbsClean(w, w.config, "after the import"))
+      sections("the strict verbs on the installed import find nothing (or only the omitted session)")(verbsAfterImport(w, h))
 
       // The second serving: the import's own worker works the renewed jobs.
       var worked: Rehearsed.Obs = Vector.empty
@@ -412,6 +432,8 @@ final class PostgresToMongoRebuiltProofTest extends ServerSuite {
           putAttempt(withOrigin(claimed.copy(fence = renewedJob.fence))), attempt().binding.origin, putAttempt(original), attempt() == original)
         plant("an installed attempt whose origin has the renewed job's run, not the run that published",
           putAttempt(withOrigin(claimed.copy(run = renewedJob.run))), attempt().binding.origin, putAttempt(original), attempt() == original)
+        plant("an installed attempt whose origin names another session's job",
+          putAttempt(withOrigin(claimed.copy(job = controlJob.job))), attempt().binding.origin, putAttempt(original), attempt() == original)
         plant("an installed attempt that names a job of another revision",
           putJob(originalJob.copy(revision = originalJob.revision + 1)), job(renewedJob.job).revision, putJob(originalJob), job(renewedJob.job) == originalJob)
         plant("the control's job no longer Complete under the same run",
@@ -428,7 +450,9 @@ final class PostgresToMongoRebuiltProofTest extends ServerSuite {
       val clean: Either[(Refusal, Option[Kind]), Unit] = Right(())
       val installation: Either[(Refusal, Option[Kind]), Unit] = Left((Refusal.ManifestMismatch, Some(Kind.IndexInstallation)))
       val jobRecord: Either[(Refusal, Option[Kind]), Unit] = Left((Refusal.ManifestMismatch, Some(Kind.Job)))
-      assertEquals(outcomes.map(_.answer).toList, List(clean, installation, clean, installation, clean, jobRecord, clean, jobRecord, clean))
+      // The named job of another revision is found missing by the readback of the checkpoints, which is walked before the installation's.
+      val checkpoint: Either[(Refusal, Option[Kind]), Unit] = Left((Refusal.MissingLink, Some(Kind.Checkpoint)))
+      assertEquals(outcomes.map(_.answer).toList, List(clean, installation, clean, installation, clean, installation, clean, checkpoint, clean, jobRecord, clean))
       assert(planted.forall { case (l, v) => !l.endsWith("restored") || v == true }, s"a restoration was not read back: $planted")
       w.sanitized(done)
     } }
@@ -536,11 +560,14 @@ final class PostgresToMongoRebuiltSeedTest extends ServerSuite {
         sections("the stored job document, field by field") {
           val d = differing(flat(imported.job, imported.roles), flat(own.job, own.roles))
           println(s"    job: ${if (d.isEmpty) "no difference" else d.toVector.sortBy(_._1).map((p, v) => s"$p: ${v._1} | ${v._2}").mkString("; ")}")
-          assertEquals(d.keySet, Set(".targetEpoch"), "the job document's differences")
+          assertEquals(d, Map.empty[String, (String, String)], "the job document's differences")
         }
         sections("the installed attempt's document, field by field") {
           val d = differing(flat(imported.attemptDoc, imported.roles), flat(own.attemptDoc, own.roles))
           println(s"    attempt: ${if (d.isEmpty) "no difference" else d.toVector.sortBy(_._1).map((p, v) => s"$p: ${v._1} | ${v._2}").mkString("; ")}")
+          // The differences of the republished-session suite's seed for a published revision: the form of a text-form space, the staged identity text and the
+          // seal's call count (`PostgresToMongoRepublishedSeedTest`: `.binding.indexed.form`, `.binding.origin.staged`, `.checked`).
+          assertEquals(d, Map(".binding.indexed.form" -> (("Float16", "Float32")), ".binding.origin.staged" -> (("G1", "G1/2")), ".checked" -> (("4", "2"))), "the attempt's differences")
         }
       }
       sections.done()
