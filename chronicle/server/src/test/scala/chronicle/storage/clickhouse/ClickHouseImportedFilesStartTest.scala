@@ -680,6 +680,7 @@ private[clickhouse] object ClickHouseImportedFilesStartCases {
 }
 final class ClickHouseImportedFilesStartTest extends ClickHouseImportedFilesStartCases(!_.startsWith(ClickHouseImportedFilesStartCases.AtTheLimit))
 final class ClickHouseImportedFilesStartLimitTest extends ClickHouseImportedFilesStartCases(_.startsWith(ClickHouseImportedFilesStartCases.AtTheLimit)) {
-  // PROVISIONAL (the coordinator, 15 Dec): replaced from the measured time after one measuring run on the merged tree.
-  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(45, java.util.concurrent.TimeUnit.MINUTES)
+  // Measured on 15 Dec 2026: the case ran 564.5 s and 749.6 s to its end in the unit's runs (host load 40 to 60) and
+  // 553.8 s on the merged tree (host load 28 to 47). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(2250, java.util.concurrent.TimeUnit.SECONDS)
 }
