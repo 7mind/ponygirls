@@ -287,13 +287,14 @@ final class PostgresFilesCommandBindingsTest extends FilesCommandSuite {
       val alien = placementJson(w.root.path, w.pin.copy(archive = uuid()))
       refused(Refusal.Placement, w.config(source = Some(alien), target = Some(alien)))
       refused(Refusal.Placement, w.config(archiveId = uuid()))
-      // No released opener for the backend, and a Store-only opener is not Files-capable. Neither freezes to find out.
+      // No opener for the backend (given explicitly: each store's shipped Files slot is its own pair cases'), and a
+      // Store-only opener is not Files-capable. Neither freezes to find out.
       val storeOnly = Release(Some(new TransferCommandBindings.Opener {
         def open(target: TransferCommandConfig.Target, request: TransferCommandBindings.NativeRequest): Resource[IO, Native] = {
           w.opens.incrementAndGet(); Resource.eval(IO.raiseError(new AssertionError("a Store opener was given a Files request")))
         }
       }), None)
-      refused(Refusal.NotReady, w.config(), TransferCommand.shipped)
+      refused(Refusal.NotReady, w.config(), Release(None, None, None, None))
       refused(Refusal.NotReady, w.config(), storeOnly)
       // A Files request that reaches the Store entrance refuses, typed, before anything is read, opened or frozen;
       // so does a Store request at the Files entrance.

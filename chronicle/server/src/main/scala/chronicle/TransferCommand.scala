@@ -3,7 +3,9 @@ package chronicle
 import cats.effect.{ExitCode, IO, Ref, Resource}
 import chronicle.TransferCommandBindings.{Release, Seams}
 import chronicle.TransferCommandConfig.{Invalid, Mode}
+import chronicle.storage.clickhouse.ClickHouseRelease
 import chronicle.storage.files.DiskImmutableBytes
+import chronicle.storage.mongodb.MongoRelease
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.LostTargetCancellation.{Confirmation, Outcome, TargetUnobserved}
 import chronicle.storage.transfer.Manifest.Bounds
@@ -22,8 +24,8 @@ import scala.util.control.NonFatal
   * name the mode, the public freeze UUID, codes and counts, never configuration, credentials, native error text, a
   * cursor, a scratch name or a transcript. Terminal outcomes go to standard output, everything else to standard error.
   *
-  * The release decision lives here, outside the runner: a store without a released opener is refused as `NotReady`
-  * before anything is frozen or opened.
+  * The release decision lives outside the runner, in each store's release leaf ([[NativeRelease]]): a store without a
+  * released opener for the selected placement is refused as `NotReady` before anything is frozen or opened.
   *
   * The declaration is offered, never inferred: only an ordinary `cancel` that failed while acquiring or first
   * observing its target prints the confirmation, and only after PostgreSQL was read again independently. The flagged
@@ -36,9 +38,11 @@ private[chronicle] object TransferCommand {
   /** What the declaration establishes, in the one place the lines and the tests take it from. */
   private[chronicle] val DeclaredLine = "cancelled source=active target=declared-lost disable=not-performed"
 
-  /** No store is released yet: every valid request ends `NotReady`. A release registers a store's opener here, together
-    * with its rehearsal, and nowhere else; there is no option, file or environment variable that does it. */
-  val shipped: Release = Release(mongo = None, clickhouse = None)
+  /** The four slots, each its store's leaf's own: a release registers a store's opener for one placement in that store's
+    * leaf, together with that placement's rehearsal, and nowhere else; there is no option, file or environment variable
+    * that does it. */
+  val shipped: Release = Release(mongo = MongoRelease.storeTransfer, clickhouse = ClickHouseRelease.storeTransfer,
+    mongoFiles = MongoRelease.filesTransfer, clickhouseFiles = ClickHouseRelease.filesTransfer)
 
   def run(args: List[String]): IO[ExitCode] = signals.use(stop =>
     execute(args, shipped, IO(stop.get()), line => IO.blocking(System.out.println(line)), line => IO.blocking(System.err.println(line))))

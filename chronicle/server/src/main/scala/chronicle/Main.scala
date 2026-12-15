@@ -19,7 +19,7 @@ final class RuntimeServices(val http: Http,val worker: Worker,val logger: logsta
 object Main extends IOApp {
   private val nonPersistentStore = "the selected store keeps nothing between processes"
 
-  def run(args: List[String]): IO[ExitCode] = unobserved.around(args match {
+  def run(args: List[String]): IO[ExitCode] = unobserved.around(IO(routeKnown.set(PartialFunction.empty)) *> (args match {
     case List("password-hash") => stage("password-hash",IO.blocking {
       val console=System.console()
       val chars=if(console!=null) console.readPassword() else { val line=scala.io.StdIn.readLine(); Check(line!=null,"invalid","password required on stdin"); line.toCharArray }
@@ -27,51 +27,85 @@ object Main extends IOApp {
       try println(Password.hash(chars)) finally java.util.Arrays.fill(chars,'\u0000')
     }).as(ExitCode.Success)
     case List("migrate",path) =>
-      stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
+      stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file => routed(file,"migrate",Nil) {
         val print: String => Unit = line => System.err.println("chronicle " + line)
-        command(file,"migrate",print).use(archive => start(archive.lifecycle,archive.declaration,print))
-      }.as(ExitCode.Success)
+        command(file,"migrate",print).use(archive => start(archive.lifecycle,archive.declaration,print)).as(ExitCode.Success)
+      }}
     case List("reseed-claim-order",path) =>
-      stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
+      stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file => routed(file,"reseed-claim-order",Nil) {
         // The reseed is no start: it settles nothing with the ledger, and tells nothing of it.
-        command(file,"reseed-claim-order",_ => ()).use(archive => reseed(archive.lifecycle,StoreUnits.Repeats.production).flatMap(seeded => IO.println(seeded.line)))
-      }.as(ExitCode.Success)
+        command(file,"reseed-claim-order",_ => ()).use(archive => reseed(archive.lifecycle,StoreUnits.Repeats.production).flatMap(seeded => IO.println(seeded.line))).as(ExitCode.Success)
+      }}
     case "search-fill"::path::arguments =>
       stage("config",IO(SearchFill.pace(arguments))).flatMap { pace =>
-        stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
-          command(file,"search-fill",_ => ()).use(archive => stage("search-fill",archive.fill(pace,line => System.out.println(line))))
-        }
-      }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
+        stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file => routed(file,"search-fill",arguments) {
+          command(file,"search-fill",_ => ()).use(archive => stage("search-fill",archive.fill(pace,line => System.out.println(line)))).map(exitOf)
+        }}
+      }
     case "search-verify"::arguments =>
-      SearchVerify.reporting(System.out.println) { report =>
-        arguments match {
-          case path::options if options.isEmpty || options==List("pieces") =>
-            stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
-              command(file,"search-verify",_ => ()).use(archive => stage("search-verify",archive.verify(options.nonEmpty,report)))
+      // The file is read before the report opens, so that a store with a route of its own reports alone; a cancellation
+      // while it is read still takes effect inside the report, as when the report read it.
+      IO.uncancelable { poll =>
+        (arguments match {
+          case path::options if options.isEmpty || options==List("pieces") => stage("config",IO.blocking(ConfigFile.read(path))).attempt.map(Some(_))
+          case _ => IO.pure(None)
+        }).flatMap {
+          case Some(Right(file)) if NativeRelease.owned(file).nonEmpty => poll(routed(file,"search-verify",arguments.drop(1))(IO.pure(ExitCode.Error)))
+          case read => SearchVerify.reporting(System.out.println) { report =>
+            read match {
+              case Some(file) => poll(IO.fromEither(file).flatMap { file =>
+                command(file,"search-verify",_ => ()).use(archive => stage("search-verify",archive.verify(arguments.drop(1).nonEmpty,report)))
+              })
+              case None => poll(IO.println("usage: chronicle-server search-verify CONFIG.json [pieces]") *>
+                stage("search-verify",IO.raiseError(DomainError("invalid","invalid search-verify arguments"))))
             }
-          case _ => IO.println("usage: chronicle-server search-verify CONFIG.json [pieces]") *>
-            stage("search-verify",IO.raiseError(DomainError("invalid","invalid search-verify arguments")))
+          }.map(exitOf)
         }
-      }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
+      }
     case "count-embedding-change"::path::candidates =>
       // The count is no start: it runs no migration, takes no start lock, settles nothing with the ledger and writes
       // nothing. Its candidates are judged before its configuration or the database is read.
       stage("count-embedding-change",IO(CommandArchive.candidates(candidates))) *>
-      stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
-        command(file,"count-embedding-change",_ => ()).use(archive => stage("count-embedding-change",archive.count(candidates,line => System.out.println(line))))
-      }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
+      stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file => routed(file,"count-embedding-change",candidates) {
+        command(file,"count-embedding-change",_ => ()).use(archive => stage("count-embedding-change",archive.count(candidates,line => System.out.println(line)))).map(exitOf)
+      }}
     case List(mode,path) if mode=="serve" || mode=="serve-standby" =>
       stage("config",IO.blocking { val file=ConfigFile.read(path); listener(file.listenHost,file.listenPort); file }).flatMap { file =>
-        served(file,mode=="serve",EmbeddingIdentity.Watch.production,StoreModules.production)
+        routed(file,mode,Nil)(served(file,mode=="serve",EmbeddingIdentity.Watch.production,StoreModules.production))
       }
     case "migrate-store"::_ => TransferCommand.run(args)
-    case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | search-fill CONFIG.json [PACE_MS] | search-verify CONFIG.json [pieces] | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | migrate-store CONFIG.json {run|resume|cancel} UUID | password-hash (stdin)").as(ExitCode.Error)
-  })(failure)
+    // A verb only a released store knows: its answer on that store's file; usage, as for every unknown verb, otherwise.
+    case verb::path::arguments if NativeRelease.claims(verb) =>
+      stage("config",IO.blocking(ConfigFile.read(path))).attempt.flatMap {
+        case Right(file) if NativeRelease.owned(file).exists(_.verbs(verb)) => routed(file,verb,arguments)(usage)
+        case _ => usage
+      }
+    case _ => usage
+  }))(failure)
+  private val usage: IO[ExitCode] = IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | search-fill CONFIG.json [PACE_MS] | search-verify CONFIG.json [pieces] | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | migrate-store CONFIG.json {run|resume|cancel} UUID | password-hash (stdin)").as(ExitCode.Error)
+  private def exitOf(complete: Boolean): ExitCode = if(complete) ExitCode.Success else ExitCode.Error
+  /** The route of a validated file: the verbs of a store whose release admits it are that store's own
+    * ([[NativeRelease.Owned]]), which names its own failures for the rest of the command; PostgreSQL and memory take `legacy`. */
+  private def routed(file: ConfigFile,verb: String,arguments: List[String])(legacy: => IO[ExitCode]): IO[ExitCode] =
+    NativeRelease.owned(file) match {
+      case None => legacy
+      case Some(route) => IO(routeKnown.set(route.known)) *> route.run(verb,arguments,file)
+    }
+  /** The names of the failures of the route the command took: none until a store's own route is taken, and none on
+    * PostgreSQL and memory. Before the common names, for the command's line and the background's. */
+  private val routeKnown = new java.util.concurrent.atomic.AtomicReference[StartFailure.Known](PartialFunction.empty)
+  /** The production entrances of a store's own route: the serving graph's root is the runtime it builds, and nothing but
+    * the process's own lines observes the plan or the listener; a strict command reports on standard output. */
+  private[chronicle] def ownedServing(file: ConfigFile,workersEnabled: Boolean): IO[ExitCode] =
+    servedOwned[RuntimeServices](file,workersEnabled,EmbeddingIdentity.Watch.production,StoreModules.production,_ => IO.unit,(_,_) => IO.unit)
+  private[chronicle] def ownedCommand(file: ConfigFile,operation: StoreLaunch.Command): IO[Boolean] =
+    strict(file,StoreModules.production,operation,EmbeddingIdentity.Watch.production,line => System.out.println(line))
   /** A refused start names its reason and remedy. Every `migration-required` and `config` detail in this server is fixed
     * text, code constants (table and index names, the operator's remedy), database counts or sizes, and the names of
     * the stored forms of the registered embedding spaces, which are a release's own words; any other detail can
     * carry a value, so only its code is printed. */
-  private val known: StartFailure.Known = {
+  private def known: StartFailure.Known = routeKnown.get().orElse(common)
+  private val common: StartFailure.Known = {
     case refused: DomainError if refused.code=="migration-required" || refused.code=="config" => (refused.code,refused.detail)
     case other: DomainError => (other.code,other.code)
     // A failure of a class that only a second store raises, classified by its adapter: the class's code in the stores'

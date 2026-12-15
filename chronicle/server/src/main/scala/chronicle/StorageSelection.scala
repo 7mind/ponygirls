@@ -5,10 +5,10 @@ import ponygirls.storage.Store
 
 private[chronicle] object StorageSelection {
   private[chronicle] val invalid = s"storage must be one of: ${Store.words.keys.toList.sorted.mkString(", ")}"
-  private[chronicle] val clickhouse = "storage clickhouse is not built for serving: the archive index, embedding progress and session vector widths; second-space rules; checkpoint reuse precedence and cleanup of staged or obsolete rows; serving wiring"
-  private[chronicle] val mongo = "storage mongodb is not built for serving: the archive index; second-space rules; serving wiring"
 
-  val namedFailures: Set[String] = Set(invalid,clickhouse,mongo)
+  /** The selector's named failures: an invalid value's, and the refusal of each native store that its release leaf does
+    * not admit ([[NativeRelease]]). */
+  val namedFailures: Set[String] = NativeRelease.refusals + invalid
 
   def read(cursor: HCursor): Decoder.Result[Store.AxisChoiceDef] = {
     val key=cursor.downField("storage")
@@ -18,8 +18,11 @@ private[chronicle] object StorageSelection {
       case Some(value) => value.asString.flatMap(Store.choice) match {
         case Some(Store.Postgres) => Right(Store.Postgres)
         case Some(Store.Memory) => Right(Store.Memory)
-        case Some(Store.ClickHouse) => refuse(clickhouse)
-        case Some(Store.Mongo) => refuse(mongo)
+        // A native choice is its release leaf's decision.
+        case Some(choice) => NativeRelease.of(choice).fold(refuse(invalid))(_.selection match {
+          case NativeRelease.Selection.Refused(reason) => refuse(reason)
+          case _: NativeRelease.Selection.Admitted => Right(choice)
+        })
         case _ => refuse(invalid)
       }
     }

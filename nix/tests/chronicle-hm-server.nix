@@ -68,6 +68,9 @@ let
   # refusal of a valid deployment; PostgreSQL's files are the ones of before.
   native = import ../lib/chronicle-native-store.nix { inherit lib; };
   context = "smind.hm.services.chronicle";
+  # Each store's expectation, written beside its leaf and not read from it: the release veto a valid deployment meets.
+  expect = { mongodb = import ./chronicle-mongodb-expect.nix; clickhouse = import ./chronicle-clickhouse-expect.nix; };
+  vetoesOf = store: lib.optional expect.${store}.vetoed (native.vetoMessage context store);
   optionsOf = c: c.smind.hm.services.chronicle;
   withoutDatabase = fixture // { smind.hm.services.chronicle = builtins.removeAttrs fixture.smind.hm.services.chronicle [ "database" ]; };
   stores = {
@@ -147,8 +150,9 @@ assert lib.all (a: a.assertion) rawPostgres.assertions && valueOf rawPostgres ==
 assert lib.all (word: builtins.length (additional (smuggled word) cfg) == 1 && rendersNothing (smuggled word)) [ "mongodb" "clickhouse" ];
 assert additional (smuggled "mongodb") cfg == additional (smuggled "clickhouse") cfg;
 assert lib.all (a: a.assertion) (smuggled "memory").assertions && !(rendersNothing (smuggled "memory"));
-# A valid deployment on either native store is refused by the release veto of that store and by nothing else.
-assert failing mongoHm == [ (native.vetoMessage context "mongodb") ] && failing clickhouseHm == [ (native.vetoMessage context "clickhouse") ];
+# A valid deployment on either native store is refused by the release veto of that store, as its expectation says, and
+# by nothing else.
+assert failing mongoHm == vetoesOf "mongodb" && failing clickhouseHm == vetoesOf "clickhouse";
 assert failing mongoLogin == failing mongoHm && failing waitedMongo == failing mongoHm && failing otherReadiness == failing mongoHm && failing renamedFilesystem == failing mongoHm;
 # What the veto leaves of the graph: no migration and no dump (no timer), the server directly requires its setup and the
 # readiness of the store, beside its own dependencies; the setup's dependencies and the restart sources stay.

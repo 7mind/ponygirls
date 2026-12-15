@@ -137,8 +137,17 @@ final class TransferCommandTest extends munit.FunSuite {
     try body finally println(f"command PG case '$name' completed in ${(System.nanoTime() - started) / 1e9}%.1f s, load $before -> $load")
   }
   private def refuses(code: Refusal)(io: IO[?]): Unit = assertEquals(intercept[TransferFailure](run(io)).code, code)
+  /** No opener in any slot, given explicitly: what a store's slot answers while its release leaf registers nothing. */
+  private val unreleased = Release(None, None, None, None)
+  /** `migrate-store` as `Main.run` runs it, with the registry the case gives: exit status, standard output and error. */
+  private def command(args: List[String], release: Release): (Int, String, String) = {
+    val (out, err) = (new StringBuilder, new StringBuilder)
+    def to(sink: StringBuilder): String => IO[Unit] = line => IO { sink.append(line).append('\n'); () }
+    val code = run(TransferCommand.execute(args, release, IO.pure(false), to(out), to(err))).code
+    (code, out.toString, err.toString)
+  }
 
-  test("Main.run: a malformed invocation is exit 2 and a valid request for an unreleased store is NotReady before any freeze") {
+  test("Main.run: a malformed invocation is exit 2; a valid request for a store with no opener is NotReady before any freeze") {
     timed("not ready") { inWorld { w =>
       val canary = "sk-canary-6e1f0c2d"
       def written(config: Json, name: String): String = {
@@ -165,11 +174,12 @@ final class TransferCommandTest extends munit.FunSuite {
         assertEquals(out, "")
         assert(err.nonEmpty && !err.contains(canary))
       }
-      // Both unreleased stores, an empty archive: refused as NotReady, and nothing is frozen or created.
+      // Either store with no opener, an empty archive: refused as NotReady, and nothing is frozen or created. Each store's
+      // shipped slots are its own pair cases' (the release leaves hold them).
       val clickhouseOnly = put(without(w.json, "mongodb"), "clickhouse", TransferCommandTestInputs.clickhouse)
       List(w.json -> "mongo.json", clickhouseOnly -> "clickhouse.json").foreach { (config, name) =>
-        refuses(Refusal.NotReady)(executing(w.spec(config, w.id, "run"), TransferCommand.shipped, Bounds.Production, w.checkScratch).use(IO.pure))
-        val (code, out, err) = mainRun(List("migrate-store", written(config, name), "run", text))
+        refuses(Refusal.NotReady)(executing(w.spec(config, w.id, "run"), unreleased, Bounds.Production, w.checkScratch).use(IO.pure))
+        val (code, out, err) = command(List("migrate-store", written(config, name), "run", text), unreleased)
         assertEquals(code, 1)
         assertEquals(out, "")
         assert(err.contains(s"code=${Refusal.NotReady}"), err)

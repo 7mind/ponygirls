@@ -54,23 +54,7 @@ final class StoreLaunchTest extends munit.FunSuite {
     case Right(_) => fail(s"expected $code at $stage, but the operation completed")
   }
 
-  test("the shipped serving modes and migrate refuse native choices before contacting a provider") {
-    ProviderStub.resource.use { stub => IO.blocking {
-      val cfg=stub.configure(config)
-      List(Store.Mongo -> mongo,Store.ClickHouse -> clickHouse).foreach { (choice,section) =>
-        val inputs=List(Json.obj("storage" -> Json.fromString(Store.word(choice))),native(cfg,reported(cfg,stub.manifestUrl),choice,section))
-        inputs.foreach { input => written(input) { path =>
-          List("serve","serve-standby","migrate").foreach { operation =>
-            val (code,_,lines)=IdentityCases.command(operation,path)
-            assertEquals(code,1)
-            assertEquals(lines.map(_.split(' ').slice(2,5).toList),List(List("stage=config","code=config","error=DomainError")))
-          }
-          assertEquals(intercept[DomainError](Config.load(path)).code,"config")
-        }}
-      }
-      assertEquals(stub.manifestCalls.get,0)
-    }}.unsafeRunSync()
-  }
+  // Each native store's refusal by the selector is its release leaf's case (MongoReleaseTest, ClickHouseReleaseTest).
 
   test("the native file keeps its exact endpoint and placement across embedding resolution without JDBC") {
     import NativeStoreSettings.*

@@ -1247,6 +1247,11 @@
                 # The unit of Haystack's migration between the stores as the Home Manager stack renders it, in a user manager.
                 hm-haystack-migrate-store-unit-graph-vm;
             };
+            # A native Chronicle store's on-demand VM check, as its release leaf gives it (null: none).
+            chronicleVm = store: (import ./nix/lib/chronicle-${store}-release.nix { inherit (pkgs) lib; }).vm {
+              inherit pkgs nixpkgs; chronicleModule = self.nixosModules.chronicle;
+              chronicleHmModule = self.homeManagerModules.chronicleServer; chroniclePackage = packages.chronicle;
+            };
           in {
             verify-chronicle = pkgs.linkFarm "verify-chronicle" chronicle;
             verify-haystack = pkgs.linkFarm "verify-haystack" haystack;
@@ -1263,6 +1268,10 @@
               };
               manure-portable-root = import ./nix/tests/manure-portable-root.nix { inherit pkgs; manurePackage = packages.manure; };
               backend-coassembly = pkgs.callPackage ./nix/tests/backend-coassembly.nix { squishLib = inputs.squish.lib; };
+              # Each native Chronicle store's VM check, from its own release leaf; absent while the leaf gives none:
+              # `nix build .#onDemand.chronicle-mongodb-vm`, `.#onDemand.chronicle-clickhouse-vm`.
+              ${if chronicleVm "mongodb" == null then null else "chronicle-mongodb-vm"} = chronicleVm "mongodb";
+              ${if chronicleVm "clickhouse" == null then null else "chronicle-clickhouse-vm"} = chronicleVm "clickhouse";
             };
           });
       })) // {
