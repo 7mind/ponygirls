@@ -688,7 +688,8 @@ final class PostgresToMongoRehearsedLineageTest extends ServerSuite {
     timed("context")(checked("context"))
   }
   // The children of the lineage and of the swap are published with the index refused: only the plain session is served by content. Search and
-  // Archive content over an incremental child's pieces is NOT REACHED (an installed child over an installed parent is refused by the next case).
+  // Archive content over an incremental child's pieces is NOT REACHED here (the republished-session suite serves an installed child over an
+  // installed parent; the last case of this class moves that history to Complete).
   test("the shared search over the plain session and the metadata-only lineage and swap, its facets and tag counts answer as PostgreSQL did") {
     timed("search")(checked("search"))
   }
@@ -696,24 +697,21 @@ final class PostgresToMongoRehearsedLineageTest extends ServerSuite {
     timed("archive")(checked("archive"))
   }
 
-  /** STORE'S OWN ANSWER (DONE-m14b, "still refused"): an installation that replaces a head. The product's own worker installs the pieces of
-    * each version of an incremental lineage, so the child's installation replaces the parent's installed head. */
-  test("an incremental lineage whose child installs over its parent's installed head is refused at preflight by type, the source stays frozen and the target unreserved") {
-    timed("refused lineage") {
+  /** An installation that replaces a head: the product's own worker installs the pieces of each version of an incremental lineage, so the
+    * child's installation replaces the parent's installed head. Until the exporter stopped sealing the replaced head as the binding's
+    * `previous`, this history was refused at Preflight (UnrepresentableStaging, IndexInstallation); it is moved to Complete now. Its serving
+    * is the republished-session suite's. */
+  test("an incremental lineage whose child installs over its parent's installed head is moved by the command to Complete") {
+    timed("installed lineage") {
       withWorld(published) { w =>
         val (installing, _) = workers(w)
         val source = Product.snapshot().source
         w.pg.ingest("a", requestFor(contents, source, 0)); assert(run(installing.once))
         w.pg.ingest("a", requestFor(contents ++ tail(1), source, 1)); assert(run(installing.once))
         val ran = w.invoke("run")
-        println(s"  the command: exit ${ran.code}, refusal ${ran.refusal}, kind ${ran.kind}, range ${ran.range}, phase ${ran.phase}")
-        same(ran.code, 1, ran.text)
-        same((ran.refusal, ran.kind, ran.range, ran.phase), (Some("UnrepresentableStaging"), Some("IndexInstallation"), Some("99"), Some("Preflight")))
-        val SourceStanding.Frozen(frozen) = w.sourceNow(): @unchecked
-        w.targetNow(Some(frozen)).standing match {
-          case TargetStanding.Empty(_) => ()
-          case other => fail(s"the target stands as $other")
-        }
+        same(ran.code, 0, ran.text)
+        same(phasesOf(ran), Steps)
+        w.decision()
         w.sanitized(ran)
       }
     }
