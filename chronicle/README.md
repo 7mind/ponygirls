@@ -257,6 +257,10 @@ For PostgreSQL and memory:
 
 The same four columns for `mongodb` and `clickhouse` are on each store's page.
 
+On PostgreSQL and in memory the uploads are kept in the store, and a server file with `files: "filesystem"` is refused there
+in this revision, in the stage `config` before anything is contacted; the file-system placement is selectable on MongoDB and
+ClickHouse (their pages above).
+
 PostgreSQL requires `jdbcUrl`, `databaseUser`, `databasePasswordFile` and `databaseLimits`, with the existing rules
 for the optional pool sizing and start wait inside `databaseLimits`. For `memory` omit all four, or supply the whole
 block: supplied settings are validated just as on PostgreSQL, but no database is contacted and no database password

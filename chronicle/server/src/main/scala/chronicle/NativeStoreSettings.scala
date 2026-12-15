@@ -45,17 +45,24 @@ private[chronicle] object NativeStoreSettings {
   private val mongoEndpoint = s"invalid $mongoKey.$urlKey, $mongoKey.$databaseKey, $mongoKey.$userKey or $mongoKey.$sourceKey"
   private val clickHouseEndpoint = s"invalid $clickHouseKey.$urlKey, $clickHouseKey.$databaseKey or $clickHouseKey.$userKey"
   private[chronicle] def invalid(member: String): String = s"invalid $member"
+  /** The one reason PostgreSQL and memory refuse a `files` that selects the file system: their file-system placement has no
+    * entrance in this revision, so the uploads would silently stay in the store. Fixed text: no path, no `data_dir`. */
+  private[chronicle] val filesystemNotSelectable = s"$filesKey: the file-system placement is not selectable on this store in this revision"
   // A method: a leaf's own named failures may be made with `invalid` of this object, which then initialises first.
   private[chronicle] def namedFailures: Set[String] =
     common.map(key => invalid(s"$clickHouseKey.$key")) ++ mongoMembers.map(key => invalid(s"$mongoKey.$key")) ++
-      Set(invalid(mongoKey),invalid(clickHouseKey),invalid(filesKey),invalid(rootKey),mongoLogin,mongoEndpoint,clickHouseEndpoint) ++
+      Set(invalid(mongoKey),invalid(clickHouseKey),invalid(filesKey),invalid(rootKey),mongoLogin,mongoEndpoint,clickHouseEndpoint,filesystemNotSelectable) ++
       MongoRelease.namedFailures ++ ClickHouseRelease.namedFailures
 
   def read(cursor: HCursor,choice: Store.AxisChoiceDef): Decoder.Result[Option[NativeStoreSettings]] = choice match {
     // Each store's leaf makes what it serves of its validated section, and only on its own selection.
     case Store.Mongo => mongo(cursor).flatMap(MongoRelease.settings(cursor,_)).map(Some(_))
     case Store.ClickHouse => clickHouse(cursor).flatMap(ClickHouseRelease.settings(cursor,_)).map(Some(_))
-    case _ => Right(None)
+    // PostgreSQL and memory read the same member by the same rule; only the store's own placement is served there.
+    case _ => selection(cursor).flatMap {
+      case Files.InStore => Right(None)
+      case _ => Left(DecodingFailure(filesystemNotSelectable,cursor.downField(filesKey).history))
+    }
   }
 
   private def section(cursor: HCursor,key: String,members: Set[String]): Decoder.Result[HCursor] = {
@@ -78,10 +85,15 @@ private[chronicle] object NativeStoreSettings {
     require(path.isAbsolute)
     path
   }
-  private def placement(cursor: HCursor): Decoder.Result[Placement] = {
+  /** `files`: absent is the store; a string `Files.choice` knows; anything else is `invalid files`. */
+  private def selection(cursor: HCursor): Decoder.Result[Files.AxisChoiceDef] = {
     val files=cursor.downField(filesKey)
     files.focus.fold[Decoder.Result[Files.AxisChoiceDef]](Right(Files.InStore))(_.asString.flatMap(Files.choice)
-      .toRight(DecodingFailure(invalid(filesKey),files.history))).flatMap {
+      .toRight(DecodingFailure(invalid(filesKey),files.history)))
+  }
+  private def placement(cursor: HCursor): Decoder.Result[Placement] = {
+    val files=cursor.downField(filesKey)
+    selection(cursor).flatMap {
       case Files.InStore => Right(Placement.InStore)
       case Files.Filesystem =>
         val root=cursor.downField(rootKey)
