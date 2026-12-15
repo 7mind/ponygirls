@@ -259,8 +259,9 @@ private[clickhouse] object Rehearsed {
 /** Accounts, tokens and authorization of an archive written through the product on PostgreSQL, moved by the real command and
   * read through the started store's own doors, each answer compared with PostgreSQL's before the freeze. */
 final class PostgresToClickHouseRehearsedAuthorityTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, completed case times: 384.2 s (host load 56 to 60), 258.2 s and 260.6 s.
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 1155.seconds
   import Rehearsed.*
 
   private final class Secrets(val a: String, val b: String, val c: String, val live: String, val dead: String, val member: String) {
@@ -416,8 +417,10 @@ final class PostgresToClickHouseRehearsedAuthorityTest extends munit.FunSuite {
 
 /** The retained-width import, refused today, and a same-width space change served twice. */
 final class PostgresToClickHouseRehearsedWidthTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, completed case times: 391.3 s (host load 54 to 66), 270.0 s and 256.8 s for the same-width
+  // case; 295.8 s at most for the refused one.
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 1185.seconds
   import Rehearsed.*
 
   private def serveLines(d: RehearsedDoors, cookie: String): Vector[String] = {
@@ -514,8 +517,9 @@ final class PostgresToClickHouseRehearsedWidthTest extends munit.FunSuite {
 
 /** Sessions, messages, raw files and uploads, pinned and current. */
 final class PostgresToClickHouseRehearsedContentTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, completed case times: 524.3 s (host load 53 to 55), 351.5 s and 360.8 s.
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 1575.seconds
   import Rehearsed.*
 
   private final case class Subject(label: String, id: UUID, head: Int, finds: Vector[(Int, String, String)])
@@ -651,8 +655,9 @@ final class PostgresToClickHouseRehearsedContentTest extends munit.FunSuite {
 
 /** The cohorts of owner operations, the queue and collectors. */
 final class PostgresToClickHouseRehearsedCohortTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, completed case times: 417.6 s (host load 53 to 56), 277.2 s and 287.3 s.
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 1260.seconds
   import Rehearsed.*
 
   private val older = UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff")
@@ -737,8 +742,9 @@ final class PostgresToClickHouseRehearsedCohortTest extends munit.FunSuite {
 
 /** The worker's door: accepted work, claims, a restart with work in flight, and the fence. */
 final class PostgresToClickHouseRehearsedWorkerTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, completed case times: 263.6 s (host load 34 to 54), 217.9 s, 223.6 s and 240.1 s.
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 795.seconds
   import Rehearsed.*
 
   private val input = Json.obj("transcript" -> Json.fromString("unchanged window input"))
@@ -836,8 +842,9 @@ final class PostgresToClickHouseRehearsedWorkerTest extends munit.FunSuite {
 
 /** A business write at a Reserved target and at a Disabled one. */
 final class PostgresToClickHouseRehearsedGuardTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, completed case times: 44.0 s, 43.4 s and 34.9 s (host load 35 to 48).
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 135.seconds
   import Rehearsed.*
 
   private def written(w: World): Try[CollectorProgressAck] =
@@ -883,8 +890,9 @@ final class PostgresToClickHouseRehearsedGuardTest extends munit.FunSuite {
 
 /** The control of the guard: the same report is admitted at a Complete target. */
 final class PostgresToClickHouseRehearsedGuardControlTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, completed case times: 280.1 s (host load 57), 181.7 s and 199.4 s.
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 855.seconds
   import Rehearsed.*
 
   test("the same collector report is admitted at a Complete target, through a fresh ordinary port, and kept") {
