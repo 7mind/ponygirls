@@ -295,12 +295,12 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     MongoSearchReady.Settings(w.db.endpoint, w.config, runtime, limits, MongoSearchReady.Placement.Disk(w.dir.path))
   /** The checked acquisition alone (the start's proof, before any activation): the directory, the image and the write counters are the
     * import's, and no installation exists. */
-  private def acquired[A](w: World, reader: Reader)(body: MongoImportedStoreStart.Ready => A): A = {
+  private def acquired[A](w: World, reader: Reader)(body: (MongoImportedStoreStart.Probe, MongoImportedStoreStart.Ready) => A): A = {
     val probed = run(MongoImportedFilesStart.observe(w.db.endpoint, MongoLimits.production, w.pin))
     val settings = settingsOf(w, Limits.production)
     run(MongoSuccessorRoot.resource(w.db.endpoint, MongoLimits.production, w.dir.location, w.pin).use { bytes =>
       MongoImportedStoreStart.started(settings, EmbeddingResolution.declared(w.config, Some(probed.adoption)), probed, production, reader.of(w.pin),
-        Placement.Files(w.pin), new MongoFilePlacement.External(w.pin, bytes, settings.limits)).use(ready => IO.blocking(body(ready)))
+        Placement.Files(w.pin), new MongoFilePlacement.External(w.pin, bytes, settings.limits)).use(ready => IO.blocking(body(probed, ready)))
     })
   }
 
@@ -375,8 +375,10 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       probe.assertAvailable(shared = false, available = true)
 
       // The checked acquisition alone writes nothing and holds no installation: the directory, the image and the write counters are the import's.
-      acquired(w, new Reader) { ready =>
+      acquired(w, new Reader) { (_, ready) =>
         assertEquals(ready.installed, None)
+        assertEquals(receipt(db), None)
+        assertEquals(ruled(db).size, 1)
         unchanged(w, before)
       }
       unchanged(w, before)
@@ -514,6 +516,63 @@ final class MongoImportedFilesStartTest extends ServerSuite {
 
   database.test("restart of an import whose registry holds an earlier space: the same, through a second handle") { db =>
     timed("restart, earlier space") { restarted(db, history = true) }
+  }
+
+  database.test("the scoped successor check holds only for the import it was derived from, and the ordinary check still refuses that database") { db =>
+    timed("scoped check") { worlds(db) { w =>
+      w.completed()
+      acquired(w, new Reader) { (probed, ready) =>
+        val authority = MongoSuccessorSearchPlacement.derive(probed, ready, w.pin)
+        def judged(): Unit = db.store().read(unit => authority.requirePlacement(unit))
+        def refusedAs(reason: MongoImportedStoreStart.Reason): Unit = assertEquals(intercept[MongoImportedStoreStart.Refused](judged()).reason, reason)
+        judged()
+        // The ordinary check is not weakened: it refuses the same database, which holds the transfer's control, whatever the successor check says.
+        assertEquals(intercept[DomainError](db.store().read(unit => MongoFilePlacement.requirePlacement(unit, Some(w.pin)))).code, "file-placement")
+        // No authority is derived for another root than the one the proved import is over.
+        assertEquals(intercept[MongoImportedStoreStart.Refused](MongoSuccessorSearchPlacement.derive(probed, ready, other(w.pin))).reason, MongoImportedStoreStart.Reason.Placement)
+
+        // The binding row is gone, then another root's; restored, the check passes again.
+        val binding = MongoFilePlacement.bindingRows.name
+        val stored = row(db, binding, "archive")
+        remove(db, binding, "archive")
+        assertEquals(db.rows(binding), Vector.empty)
+        refusedAs(MongoImportedStoreStart.Reason.Placement)
+        put(db, binding, MongoFilePlacement.bindingRow(other(w.pin)))
+        assertNotEquals(row(db, binding, "archive"), stored)
+        refusedAs(MongoImportedStoreStart.Reason.Placement)
+        put(db, binding, stored)
+        assertEquals(row(db, binding, "archive"), stored)
+        judged()
+
+        // A native payload beside the directory's bytes.
+        val planted = Doc("_id" -> Doc.text("planted"))
+        put(db, RawStrides.collection.name, planted)
+        assert(db.rows(RawStrides.collection.name).contains(planted))
+        refusedAs(MongoImportedStoreStart.Reason.Placement)
+        remove(db, RawStrides.collection.name, "planted")
+        judged()
+
+        // The control document is not the proved one (a hand-off that is another's), then restored.
+        val untouched = control(db)
+        val handed = untouched.clone()
+        handed.put("handoff", Doc.text(UUID.randomUUID().toString))
+        put(db, MongoTransferJournal.control.name, handed)
+        assertNotEquals(control(db), untouched)
+        refusedAs(MongoImportedStoreStart.Reason.Moved)
+        put(db, MongoTransferJournal.control.name, untouched)
+        assertEquals(control(db), untouched)
+        judged()
+
+        // The ledger moves, A to B to A: the proved newest adoption is not the newest any more.
+        val moved = w.manifest.copy(space = w.manifest.space.copy(revision = "planted"))
+        db.store().write { unit =>
+          val ledger = new MongoManifestLedger(EmbeddingLedger.namespace).on(unit)
+          ledger.adopt(moved, ManifestSource.Declared, unit.now)
+          ledger.adopt(w.manifest, ManifestSource.Declared, unit.now)
+        }
+        refusedAs(MongoImportedStoreStart.Reason.Moved)
+      }
+    } }
   }
 
   private def serverCost(db: TestDatabase): Vector[Long] = scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri)) { client =>
