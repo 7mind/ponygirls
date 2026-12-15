@@ -475,7 +475,10 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     * is the first serving's own, the rules are as it left them, and nothing is made again. */
   private def restarted(db: TestDatabase, history: Boolean): Unit = worlds(db) { w =>
     w.complete(history = history).getOrElse(fail("the import was stopped"))
-    val reader = new Reader
+    servedTwice(w, new Reader)(())
+  }
+  /** The same over a world whose import is complete: `afterFirst` runs once the first handle is released and before the second serves. */
+  private def servedTwice(w: World, reader: Reader)(afterFirst: => Unit): Unit = {
     val probe = SuccessorRootLockProbe.on(w.dir.path)
     val identity = UploadFixtures.source()
     val first = serve(w, w.launch(reader)) { served =>
@@ -484,8 +487,10 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       ingested.sessionId
     }
     probe.assertAvailable(shared = false, available = true)
+    val db = w.db
     val installed = receipt(db).getOrElse(fail("the first serving wrote no installation receipt"))
     val rules = ruled(db)
+    afterFirst
     assertEquals(rules.size, 2)
     val made = written(db).slice(4, 8) // create, createIndexes, drop, dropIndexes
     val mid = mark(w)
@@ -516,6 +521,51 @@ final class MongoImportedFilesStartTest extends ServerSuite {
 
   database.test("restart of an import whose registry holds an earlier space: the same, through a second handle") { db =>
     timed("restart, earlier space") { restarted(db, history = true) }
+  }
+
+  // ---- a first serving killed between the two statements that make retrieval_sources ---------------------------------------------
+
+  private val sources = MongoRetrieval.Sources
+  /** `retrieval_sources` as the retrieval library declares it: two secondary indexes, made by the statement after its creation. */
+  private val sourceIndexes = MongoRetrieval.Collections.toMap.apply(sources)
+  private def driver[A](db: TestDatabase)(use: com.mongodb.client.MongoDatabase => A): A =
+    Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri))(client => use(client.getDatabase(db.name)))
+  /** A collection as a client of the fixture's own lists it now: its kind, identity, options, the name and key of each index, and its document count. */
+  private final case class Held(kind: String, uuid: UUID, options: BsonDocument, indexes: Vector[(String, BsonDocument)], rows: Long)
+  private def held(db: TestDatabase, name: String): Option[Held] = driver(db) { named =>
+    Option(named.listCollections(classOf[BsonDocument]).filter(new BsonDocument("name", new org.bson.BsonString(name))).first()).map { info =>
+      val indexes = Vector.newBuilder[(String, BsonDocument)]
+      named.getCollection(name, classOf[BsonDocument]).listIndexes(classOf[BsonDocument]).forEach { index => indexes += index.getString("name").getValue -> index.getDocument("key"); () }
+      Held(info.getString("type").getValue, info.getDocument("info").getBinary("uuid").asUuid(), info.getDocument("options"), indexes.result(), named.getCollection(name).countDocuments())
+    }
+  }
+  private val onlyId = Vector("_id_" -> new BsonDocument("_id", new org.bson.BsonInt32(1)))
+  /** The collection a creation killed before its indexes leaves, made by the fixture's own driver and read back: its identity. */
+  private def bare(db: TestDatabase, name: String): UUID = {
+    driver(db)(_.createCollection(name))
+    val found = held(db, name).getOrElse(fail(s"$name was not made"))
+    assertEquals((found.kind, found.options, found.indexes, found.rows), ("collection", new BsonDocument(), onlyId, 0L))
+    found.uuid
+  }
+
+  database.test("the bare empty retrieval_sources of a first serving killed between its two statements is finished by the next serving: the planted collection keeps its identity and gains its declared indexes, and it is served again") { db =>
+    timed("interrupted retrieval sources") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      // The first serving makes it and no transfer family does: listed as absent, then made alone as a creation killed after its first statement leaves it.
+      assertEquals(held(db, sources), None)
+      assertEquals(receipt(db), None)
+      val planted = bare(db, sources)
+      assertEquals(db.rows(sources), Vector.empty)
+      try servedTwice(w, reader) {
+        val found = held(db, sources).getOrElse(fail("retrieval_sources is gone"))
+        assertEquals((found.uuid, found.options), (planted, new BsonDocument()))
+        assertEquals(found.indexes.map(_._1).toSet, Set("_id_") ++ sourceIndexes.map(_.name))
+        assertEquals(absentNames(db), Vector.empty[String])
+      } catch { case refused: DomainError => fail(s"the serving of the interrupted creation was refused: ${refused.code}") }
+      assertEquals(held(db, sources).map(_.uuid), Some(planted))
+      assertEquals(absentNames(db), Vector.empty[String])
+    } }
   }
 
   database.test("the scoped successor check holds only for the import it was derived from, and the ordinary check still refuses that database") { db =>
