@@ -22,9 +22,11 @@ import scala.util.control.NonFatal
   * native identity). Nothing is probed again by exception, no refusal is retried on another route and nothing is kept
   * live: a refusal is typed by its reason ([[ClickHouseSelectedFailures.importing]]).
   *
-  * '''Serving.''' The checked start lends one native handle that has written nothing. Namespaces that the import left
-  * unbound are bound by this entrance on that handle, once, and only if each is proved empty ([[bind]]); a bound
-  * namespace is not written. Nothing is repaired, no owner mutation is replayed and nothing is adopted.
+  * '''Serving.''' The checked start lends one native handle that has written nothing. Every serving, the first or a later one,
+  * then runs the one serving writer ([[ClickHouseImportedQueue.serving]]): namespaces that the import left unbound are bound,
+  * only if each is proved empty, and the job queue is repaired as an ordinary start repairs it (a job that a newer revision
+  * superseded ends and its claim is rejected; the unfinished heads get their missing waiting time and class), in one unit and
+  * only when there is something to do. No owner mutation is replayed and nothing is adopted.
   *
   * '''Strict commands''' reopen on the same checked start and never bind. A transferred directory (a Files
   * reservation, a hand-off, a file root) is refused by the observation: no disk is opened here.
@@ -33,7 +35,7 @@ import scala.util.control.NonFatal
   *  - the observation: the completion's (`ClickHouseImportedStoreEvidence.facts`, its prefixes are stated there) and, in the
   *    same snapshot, the ledger's namespace prefix, newest row, reversed, and the exact key of that entry, and the newest
   *    space-change row (`SpaceChangeRow.latest`, one row);
-  *  - the first serving binding and the strict commands' acquisition: that completion again (`confirm`, the same reads),
+  *  - the serving writer and the strict commands' acquisition: that completion again (`confirm`, the same reads),
   *    and `ClickHouseImportedStoreEvidence.bindings`: the two rule rows by point key and, for a namespace without its rule,
   *    one range of one row for each kind of the index but its rule row and its admission facts, under the prefix of that
   *    namespace's key (the key of its layout row and the beginning of every key of the namespace);
@@ -110,29 +112,20 @@ private[clickhouse] object ClickHouseSelectedImported {
     Resource.eval(kept(resolution)).flatMap(_ => ClickHouseImportedStoreStart.lent(settings, config, resolution, observed.probe, RunBounds)
       .adaptError { case NonFatal(error) => ClickHouseSelectedFailures.importing(error) })
 
-  /** The serving start: the checked start's handle, with the namespaces that the import left unbound bound. */
+  /** The serving start: the checked start's handle, with the namespaces that the import left unbound bound and the job
+    * queue repaired as an ordinary start repairs it, in one writer ([[ClickHouseImportedQueue.serving]]). */
   def start(settings: EngineConfig, config: Config, resolution: EmbeddingResolution, observed: Observed): Resource[IO, ClickHouseDeclaredBootstrap.Ready] =
-    lent(settings, config, resolution, observed).evalTap(handle => bind(handle).adaptError { case NonFatal(error) => ClickHouseSelectedFailures.importing(error) }).map(_.ready)
+    lent(settings, config, resolution, observed).evalTap(handle => serving(handle).adaptError { case NonFatal(error) => ClickHouseSelectedFailures.importing(error) }).map(_.ready)
 
-  /** The first serving binding. In one snapshot the completion is read again and the namespaces are asked for
+  /** Every serving, the first or a later one. In one snapshot the completion is read again, the namespaces are asked for
     * ([[ClickHouseImportedStoreEvidence.bindings]]: a rule row that is present is exact; an absent one is proved empty by
-    * kind, and a namespace that holds data without its rule is refused). Both bound: nothing is written. Otherwise one
-    * writing unit repeats both readings on its own state, and only if a namespace is still unbound lays out the lexical
-    * binding of both (the serving initialization, which validates a bound one). A failure of the unit is no success: the
-    * next start reads what is there. */
-  private def bind(handle: ClickHouseImportedStoreStart.Lent): IO[Unit] = IO.blocking {
-    val native = handle.ready.native
-    val catalog = handle.ready.catalog
-    val units = native.searchUnits.getOrElse(throw DomainError("internal", "joined ClickHouse storage was not bound"))
-    val done = native.reading { view =>
-      handle.confirm(view)
-      ClickHouseImportedStoreEvidence.bindings(view, catalog)
-    }
-    if (!done) native.writing { view =>
-      handle.confirm(view)
-      if (!ClickHouseImportedStoreEvidence.bindings(view, catalog)) units.initialize(view)
-    }
-  }
+    * kind, and a namespace that holds data without its rule is refused) and the queue is read. Both bound and nothing
+    * superseded or unfilled: nothing is written. Otherwise one writing unit repeats the readings on its own state, lays
+    * out the lexical binding only of a namespace that is still unbound, and repairs the queue. A failure of the unit is
+    * no success: the next start reads what is there. The count of its repair is not reported (the engine's own lines
+    * are the ordinary start's). */
+  private def serving(handle: ClickHouseImportedStoreStart.Lent): IO[Unit] =
+    IO.blocking { ClickHouseImportedQueue.serving(handle.ready.native, handle.ready.catalog, handle.confirm); () }
 
   /** A strict command on the exact Store successor: the checked start (which writes nothing and never binds), the
     * occurrence of the observation compared once more on the lent engine, and then the command. */
