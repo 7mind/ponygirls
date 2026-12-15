@@ -263,8 +263,11 @@ final class PostgresToMongoImportedFilesStartTest extends ServerSuite {
 
       // The start under the lease: the inherited files are the ones PostgreSQL wrote, and a normal write goes to the directory.
       var written = Option.empty[UUID]
+      val declared = (Catalogue.all ++ MongoExternalFileRows.collections).map(_.name).toSet
       serving(w, observed) { served =>
-        unchanged()
+        // The admission wrote nothing; the first serving made the collections that were absent, and nothing else.
+        assertEquals(obs.listing(w.dir.path), directory)
+        assertEquals(obs.completionOnly(image, ran, obs.image(mongo), obs.written(mongo), declared), Vector.empty[String])
         probe.assertAvailable(shared = true, available = true)
         probe.assertAvailable(shared = false, available = false)
         w.sessions.foreach(session => assertEquals(raw(served, session), List(content.raw)))
