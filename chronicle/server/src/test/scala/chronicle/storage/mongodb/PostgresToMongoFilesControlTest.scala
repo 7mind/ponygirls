@@ -597,4 +597,51 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
       assertEquals(made.map(c => c.name -> listed(mongo, c.name).get._1).toMap, planted)
     } }
   }
+
+  // ---- a completed Files import left with the bare retrieval_sources of a first serving killed between its two statements -----
+
+  database.test("a completed Files import holding the bare retrieval_sources of a killed first serving: the first serving finishes it on its own identity, a document keeps the refusal, and it is served again") { mongo =>
+    timed("interrupted retrieval sources") { inWorld(mongo) { w =>
+      finished(w.attempt(None, new Hooks, cancel = false))
+      assertEquals(w.stamps().size, 1)
+      // The first serving makes it and no transfer family does: listed as absent, then made alone as a creation killed after its first statement leaves it.
+      val name = ponygirls.retrieval.mongodb.MongoRetrieval.Sources
+      val declared = ponygirls.retrieval.mongodb.MongoRetrieval.Collections.toMap.apply(name)
+      assertEquals(listed(mongo, name), None)
+      driver(mongo)(_.createCollection(name))
+      val (planted, options, indexes, rows) = listed(mongo, name).get
+      assertEquals((options, indexes, rows), (new org.bson.BsonDocument(), Vector("_id_"), 0L))
+      val directory = ImportedFilesObservations.listing(w.dir.path)
+
+      // One document, then one of the two declared indexes: refused by its code, nothing delivered, nothing written; each plant removed alone restores the shell.
+      def refused(): Unit = {
+        val ran = ImportedFilesObservations.written(mongo)
+        val damaged = ImportedFilesObservations.image(mongo)
+        assertEquals(intercept[DomainError](serving(w)(_ => fail("a handle was delivered"))).code, "store-catalogue")
+        assertEquals(ImportedFilesObservations.image(mongo), damaged)
+        assertEquals(ImportedFilesObservations.written(mongo), ran)
+        assertEquals(ImportedFilesObservations.listing(w.dir.path), directory)
+      }
+      val document = new org.bson.BsonDocument("_id", new org.bson.BsonString("planted"))
+      driver(mongo)(_.getCollection(name, classOf[org.bson.BsonDocument]).insertOne(document))
+      assertEquals(listed(mongo, name).get._4, 1L)
+      refused()
+      driver(mongo)(_.getCollection(name, classOf[org.bson.BsonDocument]).deleteOne(document))
+      driver(mongo)(_.getCollection(name).createIndex(declared.head.keys, new com.mongodb.client.model.IndexOptions().name(declared.head.name)))
+      assertEquals(listed(mongo, name).get._3, Vector("_id_", declared.head.name))
+      refused()
+      driver(mongo)(_.getCollection(name).dropIndex(declared.head.name))
+      assertEquals(listed(mongo, name).map(found => (found._1, found._3, found._4)), Some((planted, Vector("_id_"), 0L)))
+
+      try serving(w)(_ => ()) catch { case failed: DomainError => fail(s"the serving of the interrupted creation was refused: ${failed.code}") }
+      val (uuid, _, held, count) = listed(mongo, name).get
+      assertEquals((uuid, held.toSet, count), (planted, Set("_id_") ++ declared.map(_.name), 0L))
+      assertEquals(MongoImportedStoreEvidence.catalogue(MongoInventory.read(mongo.endpoint, MongoLimits.production)), Vector.empty[String])
+      // Served again: the same collection, no index or collection made, the same catalogue.
+      val made = ImportedFilesObservations.written(mongo).slice(4, 8)
+      serving(w)(_ => ())
+      assertEquals(listed(mongo, name).map(_._1), Some(planted))
+      assertEquals(ImportedFilesObservations.written(mongo).slice(4, 8), made)
+    } }
+  }
 }

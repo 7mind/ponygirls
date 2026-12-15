@@ -465,6 +465,68 @@ final class MongoSelectedImportedTest extends ServerSuite {
     } }
   }
 
+  database.test("on the Store route a bare retrieval_sources is finished only as exactly that: the other secondary index, an unrelated index, a collation and a receipt keep the refusal") { db =>
+    timed("retrieval sources refused") { worlds(db) { w =>
+      w.complete()
+      val name = MongoRetrieval.Sources
+      val declared = MongoRetrieval.Collections.toMap.apply(name)
+      def refused(): Unit = refusing(db, "store-catalogue")(w.serve(w.observe())(_ => fail("a handle was delivered")))
+      def make(index: ponygirls.mongodb.Index): Unit = driver(db)(_.getCollection(name).createIndex(index.keys, new com.mongodb.client.model.IndexOptions().name(index.name)))
+      var shell = bare(db, name)
+      // The queue index alone (the case above plants the audience index alone).
+      make(declared(1))
+      assertEquals(listed(db, name).map(_._3), Some(Vector("_id_", "queue")))
+      refused()
+      driver(db)(_.getCollection(name).dropIndex("queue"))
+      // An unrelated index instead of the declared ones.
+      make(ponygirls.mongodb.Index("other", new BsonDocument("other", new org.bson.BsonInt32(1)), unique = false))
+      assertEquals(listed(db, name).map(_._3), Some(Vector("_id_", "other")))
+      refused()
+      driver(db)(_.getCollection(name).dropIndex("other"))
+      assertEquals(listed(db, name).map(found => (found._1, found._3, found._4)), Some((shell, Vector("_id_"), 0L)))
+      // A collation: another collection of the same name, made so.
+      driver(db)(_.getCollection(name).drop())
+      driver(db)(_.createCollection(name, new com.mongodb.client.model.CreateCollectionOptions().collation(com.mongodb.client.model.Collation.builder().locale("en").build())))
+      assert(listed(db, name).exists(_._2.containsKey("collation")))
+      refused()
+      driver(db)(_.getCollection(name).drop())
+      shell = bare(db, name)
+
+      w.serve(w.observe())(_ => ())
+      assertEquals(listed(db, name).map(found => (found._1, found._3.toSet)), Some((shell, Set("_id_") ++ declared.map(_.name))))
+      assertEquals(absent(db), Vector.empty[String])
+      // The store now holds its receipt: the same missing indexes are damage, each alone and both.
+      declared.foreach { index =>
+        driver(db)(_.getCollection(name).dropIndex(index.name))
+        assertEquals(listed(db, name).map(_._3.contains(index.name)), Some(false))
+        refused()
+        make(index)
+        assertEquals(absent(db), Vector.empty[String])
+      }
+      declared.foreach(index => driver(db)(_.getCollection(name).dropIndex(index.name)))
+      assertEquals(listed(db, name).map(_._3), Some(Vector("_id_")))
+      refused()
+      declared.foreach(make)
+      w.serve(w.observe())(_ => ())
+      assertEquals(listed(db, name).map(_._1), Some(shell))
+    } }
+  }
+
+  database.test("on the Store route a bare collection that the transfer makes and indexes is no interrupted creation, beside a bare retrieval_sources that is") { db =>
+    timed("transfer-made shell refused") { worlds(db) { w =>
+      w.complete()
+      val journal = MongoPiecesJournalDocs.collection
+      assertEquals(listed(db, journal.name).map(_._3.toSet), Some(Set("_id_") ++ journal.indexes.map(_.name)))
+      // The collection as a killed creation would leave it, identity another's: bare and empty.
+      driver(db)(_.getCollection(journal.name).drop())
+      bare(db, journal.name)
+      def refused(): Unit = refusing(db, "store-catalogue")(w.serve(w.observe())(_ => fail("a handle was delivered")))
+      refused()
+      bare(db, MongoRetrieval.Sources)
+      refused()
+    } }
+  }
+
   /** A fixture authority: it proves nothing about a real deployment. */
   private final class Authority(val covers: Control.Target) extends Control.Offline {
     val acquired = new AtomicInteger
