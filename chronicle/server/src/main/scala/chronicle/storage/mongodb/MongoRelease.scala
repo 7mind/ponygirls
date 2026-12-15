@@ -16,8 +16,7 @@ import scala.util.Try
   *    its DEDICATED member `inheritedFiles` (the directory and the complete pin the operator took from the transfer,
   *    never read from the database or the directory), served under the production bounds that the shipped
   *    `migrate-store` runs under;
-  *  - `storeTransfer`, `filesTransfer`: MongoDB's endpoint for each placement whose rehearsal is merged (the Store placement;
-  *    the Files placement below). */
+  *  - `storeTransfer`, `filesTransfer`: MongoDB's endpoint for each placement, whose rehearsals are merged. */
 private[chronicle] object MongoRelease extends NativeRelease {
   val selection: NativeRelease.Selection = NativeRelease.Selection.Admitted(MongoDarkDispatch.Released)
 
@@ -64,5 +63,5 @@ private[chronicle] object MongoRelease extends NativeRelease {
   def namedFailures: Set[String] = Set(Inherited, InheritedDirectory, InheritedPin, InheritedExcludes)
 
   val storeTransfer: Option[Opener] = Some(MongoCommandEndpoint.opener)
-  val filesTransfer: Option[FilesOpener] = None
+  val filesTransfer: Option[FilesOpener] = Some(MongoCommandEndpoint.filesOpener)
 }
