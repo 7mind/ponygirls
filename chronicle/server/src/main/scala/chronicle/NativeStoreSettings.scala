@@ -45,7 +45,8 @@ private[chronicle] object NativeStoreSettings {
   private val mongoEndpoint = s"invalid $mongoKey.$urlKey, $mongoKey.$databaseKey, $mongoKey.$userKey or $mongoKey.$sourceKey"
   private val clickHouseEndpoint = s"invalid $clickHouseKey.$urlKey, $clickHouseKey.$databaseKey or $clickHouseKey.$userKey"
   private[chronicle] def invalid(member: String): String = s"invalid $member"
-  private[chronicle] val namedFailures: Set[String] =
+  // A method: a leaf's own named failures may be made with `invalid` of this object, which then initialises first.
+  private[chronicle] def namedFailures: Set[String] =
     common.map(key => invalid(s"$clickHouseKey.$key")) ++ mongoMembers.map(key => invalid(s"$mongoKey.$key")) ++
       Set(invalid(mongoKey),invalid(clickHouseKey),invalid(filesKey),invalid(rootKey),mongoLogin,mongoEndpoint,clickHouseEndpoint) ++
       MongoRelease.namedFailures ++ ClickHouseRelease.namedFailures
