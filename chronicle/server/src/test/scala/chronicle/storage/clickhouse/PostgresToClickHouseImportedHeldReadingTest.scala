@@ -319,6 +319,21 @@ private[clickhouse] object HeldReading {
     println(s"      lexical postings ${f.lexical.size}, vector postings ${f.vectors.size}, expected pieces ${expected.size}, ranking ordinals ${expected.map(_.ranking)}")
   }
 
+  /** The live rows of the stage kinds, the lineage segments, the parts and, for the report only, the journal's attempts and the generations, as `control` holds them;
+    * a generated id is `<uuid>` and a digest `<hex>`, the rest is the stored value. */
+  val Asserted: Vector[String] = Vector(ChronicleKinds.LSeg.name)
+  val Reported: Vector[String] = Vector(ChronicleKinds.Batch.name, "ch.piecesprep", ChronicleKinds.Gen.name)
+  def image(f: ClickHouseFixture): Map[String, Vector[String]] = {
+    val uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}".r
+    val hex = "[0-9a-f]{64}".r
+    def normal(text: String): String = hex.replaceAllIn(uuid.replaceAllIn(text, "<uuid>"), "<hex>")
+    val list = (Asserted ++ Reported).map(k => s"'$k'").mkString(", ")
+    val rows = f.db.rows("SELECT kind, key, argMax(body, seq) AS body, argMax(deleted, seq) AS gone, argMax(s1, seq) AS s1, argMax(s2, seq) AS s2, argMax(n1, seq) AS n1, " +
+      s"argMax(n2, seq) AS n2, argMax(a1, seq) AS a1, argMax(a2, seq) AS a2 FROM control WHERE kind LIKE 'retrieval.stage-%' OR kind IN ($list) GROUP BY kind, key HAVING gone = 0").toVector
+    rows.groupMap(_.text("kind"))(r => normal(s"${r.text("key")} | ${r.text("body")} | ${r.text("s1")} | ${r.text("s2")} | ${r.whole("n1")} | ${r.whole("n2")} | " +
+      s"${r.texts("a1").mkString(",")} | ${r.texts("a2").mkString(",")}")).view.mapValues(_.sorted).toMap
+  }
+
   // ---- plants: a stored row of the target changed in the store's own stored form, read back on another connection before the product is asked ----------------
 
   def put(f: ClickHouseFixture, row: Row): Unit = {
@@ -394,7 +409,7 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
 
   /** What a ClickHouse store answers after the same history written by its own writers, and after the next publication of `f1` that carries its first window. */
   private final case class NativeControl(ids: Ids, facts: Map[String, Facts], stopped: Verbs, carriedFacts: Map[String, Facts], carried: Verbs,
-      searches: Map[String, Either[String, Set[String]]])
+      searches: Map[String, Either[String, Set[String]]], image: Map[String, Vector[String]])
   private lazy val control: NativeControl = {
     val equivalent = shaped(Fixtures.config())
     ClickHouseFixture { nf =>
@@ -413,11 +428,12 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
           val f1 = put(ordinary, "a", "prod-f1", F1, "alpha", List("tie")); publish(worker(ordinary))
           Map("a1" -> a1, "d1" -> d1, "b1" -> b1, "m1" -> m1, "f1" -> f1)
         }}.unsafeRunSync()
+        val rows = image(nf)
         val stopped = runVerbs(path, Stopped)
         val first = factsOf(nf, equivalent, ids)
         val found = serve(path).use(running => IO.blocking(carry(running.root, equivalent))).unsafeRunSync()
         val carried = runVerbs(path, Carried)
-        NativeControl(ids, first, stopped, factsOf(nf, equivalent, ids).filter(_._1 == "f1"), carried, roleSets(ids)(found))
+        NativeControl(ids, first, stopped, factsOf(nf, equivalent, ids).filter(_._1 == "f1"), carried, roleSets(ids)(found), rows)
       }
     }
   }
@@ -447,6 +463,15 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
         }
       }
       differing.foreach(d => println(s"  DIFFERENT $d"))
+      // The stage rows, the lineage segments, the parts, the journal's attempts and the generations, beside a native store's: the first two are asserted, the others reported.
+      val rows = image(a.f)
+      (rows.keySet ++ control.image.keySet).toVector.sorted.foreach { kind =>
+        val (i, n) = (rows.getOrElse(kind, Vector.empty), control.image.getOrElse(kind, Vector.empty))
+        println(s"  rows of $kind: import ${i.size}, native ${n.size}${if (i == n) ", equal" else ""}")
+        if (i != n) { println(s"      import only: ${i.diff(n).take(4).mkString("\n                   ")}"); println(s"      native only: ${n.diff(i).take(4).mkString("\n                   ")}") }
+      }
+      val stage = (rows.keySet ++ control.image.keySet).filter(k => k.startsWith("retrieval.stage-") || Asserted.contains(k)).toVector.sorted
+      assertEquals(stage.map(k => k -> rows.getOrElse(k, Vector.empty)), stage.map(k => k -> control.image.getOrElse(k, Vector.empty)))
       assertEquals(differing, Vector.empty[String])
     }
   }
