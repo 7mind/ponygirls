@@ -256,23 +256,19 @@ private[clickhouse] object RetirementComparison {
   def reproduced(what: String, stored: String, again: String): Unit =
     if (stored != again) {
       val at = stored.indices.find(i => i >= again.length || stored(i) != again(i)).getOrElse(stored.length)
-      missing(s"$what: the codec does not reproduce the stored row; they differ at $at (${stored.length}, ${again.length} characters): stored «${stored.slice((at - 20).max(0), at + 40)}», reproduced «${again.slice((at - 20).max(0), at + 40)}»")
+      missing(s"$what: the codec does not reproduce the stored row; they differ at $at (${stored.length}, ${again.length} characters; digests ${sha(stored)}, ${sha(again)})")
     }
 
-  /** The control: with every value restored the same command gets past its readback (it reaches Verify). */
+  /** The control: with every value restored the same command passes its readback, verifies, retires and completes. */
   def restoredControl(w: World, r: Ready, base: Standing): Unit = {
     same(standing(w, r), base, "control: both stores do not stand as at Ready")
     val ran = w.invoke("resume")
     val phases = phasesOf(ran)
     println(s"  CONTROL: exit ${ran.code}, phases ${phases.mkString(", ")}, code ${ran.refusal}, kind ${ran.kind}, range ${ran.range}")
     assert(inOrder(phases, List("Inspect", "Seal", "Readback", "Verify")), s"control: the readback was not passed: ${ran.text}")
-    if (ran.code == 0) {
-      w.decision()
-      w.sanitized(ran)
-    } else {
-      w.refused(ran, Refusal.TargetOccupied)
-      same(ran.phaseAtRefusal, Some("Verify"), "control")
-    }
+    same(ran.code, 0, "control: the command did not complete on the restored target")
+    w.decision()
+    w.sanitized(ran)
   }
 
   // ---- the staged tables of the target, read and changed in place --------------------------------------------------------
@@ -328,8 +324,9 @@ private[clickhouse] object RetirementComparison {
 
 /** Registry, Archive and Work: a changed stored profile (descriptor), owner target, terminal upload header and collector report, each alone. */
 final class PostgresToClickHouseStoreRetirementComparisonTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 30.minutes
+  // Measured on 15 Dec 2026: the case completed in 516.9 s (one run, host load 30 to 50). The limit is three times
+  // that, rounded up to 15 s.
+  override val munitTimeout: Duration = 1560.seconds
 
   test("a changed profile descriptor, owner target, terminal upload header or collector report of the target is refused by the readback; nothing is verified or retired") {
     import RetirementComparison.*
@@ -392,8 +389,9 @@ final class PostgresToClickHouseStoreRetirementComparisonTest extends munit.FunS
 
 /** Publication: a wrong publishing job in a generation, a wrong piece form in an installed generation, and one changed piece of the generation. */
 final class PostgresToClickHouseStoreRetirementPublicationComparisonTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 30.minutes
+  // Measured on 15 Dec 2026: the case completed in 657.3 s (one run, host load 30 to 50). The limit is three times
+  // that, rounded up to 15 s.
+  override val munitTimeout: Duration = 1980.seconds
 
   test("a wrong publishing job or piece form of a generation, or a changed piece, of the target is refused by the readback; nothing is verified or retired") {
     import RetirementComparison.*
@@ -467,8 +465,9 @@ final class PostgresToClickHouseStoreRetirementPublicationComparisonTest extends
 
 /** Search: the stored pointer of a published fill, a held native word of an installation, and a registered profile that the installations derive from. */
 final class PostgresToClickHouseStoreRetirementSearchComparisonTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 30.minutes
+  // Measured on 15 Dec 2026: the case completed in 581.2 s (one run, host load 30 to 50). The limit is three times
+  // that, rounded up to 15 s.
+  override val munitTimeout: Duration = 1755.seconds
 
   test("a changed pointer of a published fill, held native word or registered profile of the target is refused by the readback; nothing is verified or retired") {
     import RetirementComparison.*
