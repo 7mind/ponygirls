@@ -419,7 +419,7 @@ private[mongodb] object Republished extends munit.Assertions {
   }
   /** The leaf texts of a document by path: its known identifiers named, every other identifier and digest told by its kind, JSON texts
     * canonical (the stored key order of a text is the writer's). `_id` is left out: a key embeds generated identifiers. */
-  def flat(doc: BsonDocument, ids: Map[String, String]): Map[String, String] = {
+  def flat(doc: BsonDocument, ids: Map[String, String], bytes: Set[String] = Set.empty): Map[String, String] = {
     val out = mutable.LinkedHashMap.empty[String, String]
     def mask(text: String, at: String): String = {
       val canonical = if (text.startsWith("{") || text.startsWith("[")) io.circe.parser.parse(text).fold(_ => text, _.noSpacesSortKeys) else text
@@ -432,7 +432,7 @@ private[mongodb] object Republished extends munit.Assertions {
       case d: BsonDocument => d.entrySet.asScala.toVector.sortBy(_.getKey).foreach(e => walk(e.getValue, s"$at.${e.getKey}"))
       case a: org.bson.BsonArray => a.getValues.asScala.zipWithIndex.foreach((x, i) => walk(x, s"$at[$i]"))
       case t: BsonString => out(at) = if (at == ".encoded") "<b64>" else if (at == ".meta") mask(t.getValue, at).replaceAll("[A-Za-z0-9_-]{24,}", "<b64>") else mask(t.getValue, at)
-      case b: org.bson.BsonBinary => out(at) = s"<binary:${b.getData.length}>"
+      case b: org.bson.BsonBinary => out(at) = if (bytes.contains(at)) s"<bytes:${java.util.HexFormat.of().formatHex(b.getData)}>" else s"<binary:${b.getData.length}>"
       case n if n.isNull => out(at) = "null"
       case l: org.bson.BsonInt64 => out(at) = if (at.matches(timeish)) "<time>" else l.getValue.toString
       case i: org.bson.BsonInt32 => out(at) = i.getValue.toString
@@ -568,7 +568,9 @@ final class PostgresToMongoRepublishedSessionTest extends ServerSuite {
 
 /** The stored documents of a session published twice and imported, against those of a NATIVE MongoDB store after the same history written
   * natively through its own doors, document by document: generations, publications, pieces, the journal's attempts, the library's ledger
-  * and its staged rows (the head and the life of the pieces namespace; the other rows by family). Identifiers the two histories do not share
+  * and its staged rows (the head and the life of both namespaces; the other rows by family) and the installation of the current publication
+  * in each of the two namespaces of the search library (stage, version binding, description root, pair pages, pieces in the logical order of the
+  * ranges, seen markers counted and each checked against its piece, and the layout of ranges and parts). Identifiers the two histories do not share
   * are told by role, digests by kind, every other leaf is compared. Each table of differences is asserted exactly; each entry has its reason. */
 final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
   // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
@@ -623,21 +625,38 @@ final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
     ".attempt.expected.pin.version" -> (("<absent>", "G1.<hex>")), ".attempt.expected.revision" -> (("<absent>", "<uuid>")))
   private val descriptionRoot: Table = Map(".target.expected" -> (("null", "<absent>")), ".target.expected.pin.id" -> (("<absent>", "<uuid>")),
     ".target.expected.pin.version" -> (("<absent>", "G1.<hex>")), ".target.expected.revision" -> (("<absent>", "<uuid>")))
+  /** The heads namespace's installation of the current publication. The import installs it once, through `MongoTransferSearchHeads.promote`, which
+    * requires that no head exists and passes that absence to `MongoHeadDualWrite.install` as the expectation of the stage and of the description root;
+    * a native store installs the heads over the head of the first publication, so both rows name that head (its pin, whose version is the heads
+    * namespace's own revision, and its metadata revision). Nothing else of the installation differs. */
+  private val headsStage: Table = Map(".attempt.expected" -> (("null", "<absent>")), ".attempt.expected.pin.id" -> (("<absent>", "<uuid>")),
+    ".attempt.expected.pin.version" -> (("<absent>", "1")), ".attempt.expected.revision" -> (("<absent>", "<uuid>")))
+  private val headsDescription: Table = Map(".target.expected" -> (("null", "<absent>")), ".target.expected.pin.id" -> (("<absent>", "<uuid>")),
+    ".target.expected.pin.version" -> (("<absent>", "1")), ".target.expected.revision" -> (("<absent>", "<uuid>")))
   private type Rows = (Int, Int, Map[Table, Int])
   private def one(table: Table): Rows = (1, 1, Map(table -> 1))
   private def logical(rows: Int): Rows = (rows, rows, Map(none -> rows))
+  /** The heads namespace of every history: seven heads records in one range and one part, the stage and the description root differing by the
+    * expectation; the import holds one installation of the namespace's rows (a, d, i, p, r, s of the replaced one are the native store's alone, with
+    * the block of its pieces `b` and markers `u`, and the work rows `w` that a native publication leaves). */
+  private val headsOfEveryHistory: Heads = Heads(
+    Map("stage" -> one(headsStage), "version" -> one(none), "description" -> one(headsDescription), "pairs" -> one(none), "pieces" -> logical(7), "seen (counted)" -> logical(7)),
+    Some((Vector((7, false)), Vector((7, 1)), Vector((7, false)), Vector((7, 1)))),
+    Map("a" -> ((1, 2)), "b" -> ((7, 14)), "d" -> ((1, 2)), "h" -> ((1, 1)), "i" -> ((1, 2)), "l" -> ((1, 1)), "p" -> ((1, 2)), "r" -> ((1, 2)), "s" -> ((1, 2)), "u" -> ((7, 14)), "w" -> ((0, 2))))
   /** What the library's installation holds, row by row: the stage with its seal's cursor (the import's restore seals a piece at a time, a native
     * publication once), the version binding, the description root and its pair pages, and the pieces and seen markers in the logical order of the
     * ranges (the physical layout is told apart below). */
   private def rowsOf(count: Int, form: String, stageExtra: Table): Map[String, Rows] = Map(
     "stage" -> one(held(count, form) ++ stageAttempt ++ stageExtra), "version" -> one(held(count, form)), "description" -> one(descriptionRoot), "pairs" -> one(none),
-    "pieces" -> logical(count), "seen" -> logical(count))
+    "pieces" -> logical(count), "seen (counted)" -> logical(count))
   /** The physical layout of the ranges and parts: (rows' counts, whether a range carries) and (a part's count, its references), for the import and for the native store. */
   private type Layout = (Vector[(Int, Boolean)], Vector[(Int, Int)], Vector[(Int, Boolean)], Vector[(Int, Int)])
+  /** What the heads namespace's installation holds, as the pieces namespace's: its rows by table, its layout, and its rows by family. */
+  private final case class Heads(rows: Map[String, Rows], layout: Option[Layout], families: Map[String, (Int, Int)])
 
   /** `pinned`: the tables of the spec are asserted; where not, what a table would assert is printed (a history not yet pinned). */
   private def seeded(mongo: TestDatabase, spec: Spec, pinned: Boolean, attempt: Table, families: Map[String, (Int, Int)],
-      installation: Map[String, Rows], layout: Option[Layout]): Unit = timed(spec.label) { inWorld(mongo, spec) { w =>
+      installation: Map[String, Rows], layout: Option[Layout], headsExpected: Heads): Unit = timed(spec.label) { inWorld(mongo, spec) { w =>
     val sections = new Sections
     val (_, written) = source(w, spec)
     w.migrate()
@@ -703,63 +722,98 @@ final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
         println(s"    staged rows by family (import, native): ${table.toVector.sortBy(_._1).map((k, v) => s"$k $v").mkString(", ")}")
         if (pinned) assertEquals(table, families)
       }
-      sections("the library's installation of the current publication, row by row: stage, version binding, description root and pair pages, ranges, parts, pieces, seen markers") {
-        val ns = namespaceKey(SessionProjection.piecesNamespace)
+      sections("the library's installation of the current publication in each namespace, row by row: stage, version binding, description root and pair pages, ranges, parts, pieces, seen markers") {
         def key(d: BsonDocument): String = d.getString("_id").getValue
-        /** The rows of the installation that the pieces head names: its stage (the library's installed record, with the attempt's expectation and
-          * parent), its version binding, its description root and pair pages, its ranges and the parts and pieces of the origins they name. */
-        def installed(db: TestDatabase, names: Map[String, String]): (Map[String, Vector[BsonDocument]], Map[String, String]) = {
-          val all = db.rows(MongoRetrieval.Staged)
-          val head = all.find(key(_).startsWith(s"h/$ns/")).getOrElse(fail("the store has no head of the pieces namespace"))
-          val pin = head.getDocument("head").getDocument("pin")
-          val (version, pid) = (pin.getString("version").getValue, pin.getString("id").getValue)
-          val description = all.find(key(_) == head.getString("meta").getValue).getOrElse(fail("the head names no description root"))
-          val root = description.getString("root").getValue
-          val ranges = all.filter(key(_).startsWith(s"r/$ns/$pid/"))
-          val origins = ranges.map(_.getString("origin").getValue).distinct
-          (Map("stage" -> all.filter(r => key(r).startsWith(s"s/$ns/") && key(r).endsWith("/" + namespaceKey(pid))),
-            "version" -> all.filter(r => key(r).startsWith(s"i/$ns/") && key(r).endsWith("/" + namespaceKey(version))),
-            "description" -> Vector(description), "pairs" -> all.filter(key(_).startsWith(s"a/$ns/$root/")), "ranges" -> ranges,
-            "parts" -> origins.flatMap(o => all.filter(key(_) == s"p/$ns/$o")), "pieces" -> origins.flatMap(o => all.filter(key(_).startsWith(s"b/$ns/$o/"))),
-            "seen" -> all.filter(key(_).startsWith(s"u/$ns/$pid/"))), names ++ Map(pid -> "P", root -> "R"))
-        }
-        val ((ri, di), (rn, dn)) = (installed(w.mongo, ni), installed(f.db, nn))
-        def tableOf(a: Option[BsonDocument], b: Option[BsonDocument], drop: Set[String]): Table =
-          differing(a.fold(Map.empty[String, String])(flat(_, di) -- drop), b.fold(Map.empty[String, String])(flat(_, dn) -- drop))
-        def ordered(rows: Vector[BsonDocument], names: Map[String, String]): Vector[BsonDocument] = rows.sortBy(r => flat(r, names).toVector.sortBy(_._1).toString)
-        def single(family: String): Rows = {
-          val (a, b) = (ri(family), rn(family))
-          val table = tableOf(a.headOption, b.headOption, Set.empty)
-          println(s"    $family: ${a.size} in the import, ${b.size} in the native store: ${table.toVector.sortBy(_._1).map((p, v) => s"$p: ${v._1} | ${v._2}").mkString("; ")}")
-          (a.size, b.size, Map(table -> 1))
-        }
-        // The pieces in the logical order of the ranges: the slot's physical place is the layout's, the piece's content is the library's.
-        def logicalPieces(rows: Map[String, Vector[BsonDocument]], db: TestDatabase): Vector[BsonDocument] = {
-          val all = db.rows(MongoRetrieval.Staged).map(r => key(r) -> r).toMap
-          rows("ranges").sortBy(_.getInt32("first").getValue).flatMap { r =>
-            val origin = r.getString("origin").getValue
-            val offset = r.getInt32("offset").getValue
-            (0 until r.getInt32("count").getValue).map { k =>
-              val at = f"b/$ns/$origin/${offset + k}%019d"
-              all.getOrElse(at, fail(s"the range names a piece that is not stored: $at"))
+        def compareInstallation(label: String, namespace: String, expected: Map[String, Rows], expectedLayout: Option[Layout]): Unit = {
+          val ns = namespaceKey(namespace)
+          println(s"  $label:")
+          /** The rows of the installation that the namespace's head names: its stage (the library's installed record, with the attempt's expectation and
+            * parent), its version binding, its description root and pair pages, its ranges and the parts and pieces of the origins they name. */
+          def installed(db: TestDatabase, names: Map[String, String]): (Map[String, Vector[BsonDocument]], Map[String, String], String) = {
+            val all = db.rows(MongoRetrieval.Staged)
+            val head = all.find(key(_).startsWith(s"h/$ns/")).getOrElse(fail(s"the store has no head of the $label"))
+            val pin = head.getDocument("head").getDocument("pin")
+            val (version, pid) = (pin.getString("version").getValue, pin.getString("id").getValue)
+            val description = all.find(key(_) == head.getString("meta").getValue).getOrElse(fail("the head names no description root"))
+            val root = description.getString("root").getValue
+            val ranges = all.filter(key(_).startsWith(s"r/$ns/$pid/"))
+            val origins = ranges.map(_.getString("origin").getValue).distinct
+            (Map("stage" -> all.filter(r => key(r).startsWith(s"s/$ns/") && key(r).endsWith("/" + namespaceKey(pid))),
+              "version" -> all.filter(r => key(r).startsWith(s"i/$ns/") && key(r).endsWith("/" + namespaceKey(version))),
+              "description" -> Vector(description), "pairs" -> all.filter(key(_).startsWith(s"a/$ns/$root/")), "ranges" -> ranges,
+              "parts" -> origins.flatMap(o => all.filter(key(_) == s"p/$ns/$o")), "pieces" -> origins.flatMap(o => all.filter(key(_).startsWith(s"b/$ns/$o/"))),
+              "seen" -> all.filter(key(_).startsWith(s"u/$ns/$pid/"))), names ++ Map(pid -> "P", root -> "R"), pid)
+          }
+          val ((ri, di, pi), (rn, dn, pn)) = (installed(w.mongo, ni), installed(f.db, nn))
+          // In a space of the form `piece` both stores hold the single-precision binaries of the embedder's output, and the index pieces' vectors are
+          // compared by their bytes. In a space of the form `text` the source's vectors are the product's stored half-precision text vectors, which the
+          // import writes as they are (a different value from the embedder's single-precision output that a native publication writes: the bytes of
+          // histories a and c differ), so there the vectors are compared by their length only; the byte comparison of the piece form and
+          // `migrate()`'s own scan against the sealed root cover what the import holds.
+          val vectorBytes = if (spec.piece) Set(".vector") else Set.empty[String]
+          def tableOf(a: Option[BsonDocument], b: Option[BsonDocument], drop: Set[String]): Table =
+            differing(a.fold(Map.empty[String, String])(flat(_, di, vectorBytes) -- drop), b.fold(Map.empty[String, String])(flat(_, dn, vectorBytes) -- drop))
+          def single(family: String): Rows = {
+            val (a, b) = (ri(family), rn(family))
+            val table = tableOf(a.headOption, b.headOption, Set.empty)
+            println(s"    $family: ${a.size} in the import, ${b.size} in the native store: ${table.toVector.sortBy(_._1).map((p, v) => s"$p: ${v._1} | ${v._2}").mkString("; ")}")
+            (a.size, b.size, Map(table -> 1))
+          }
+          // The pieces in the logical order of the ranges: the slot's physical place is the layout's, the piece's content is the library's.
+          def logicalSlots(rows: Map[String, Vector[BsonDocument]], db: TestDatabase): Vector[(String, Int, BsonDocument)] = {
+            val all = db.rows(MongoRetrieval.Staged).map(r => key(r) -> r).toMap
+            rows("ranges").sortBy(_.getInt32("first").getValue).flatMap { r =>
+              val origin = r.getString("origin").getValue
+              val offset = r.getInt32("offset").getValue
+              (0 until r.getInt32("count").getValue).map { k =>
+                val at = f"b/$ns/$origin/${offset + k}%019d"
+                (origin, offset + k, all.getOrElse(at, fail(s"the range names a piece that is not stored: $at")))
+              }
             }
           }
+          def logicalFamily(family: String, a: Vector[BsonDocument], b: Vector[BsonDocument], drop: Set[String]): Rows = {
+            val tables = a.zipAll(b, null, null).map((x, y) => tableOf(Option(x), Option(y), drop)).groupBy(identity).view.mapValues(_.size).toMap
+            println(s"    $family: ${a.size} in the import, ${b.size} in the native store: ${tables.toVector.map((t, c) => s"$c x [${t.toVector.sortBy(_._1).map((p, v) => s"$p: ${v._1} | ${v._2}").mkString("; ")}]").mkString(" ; ")}")
+            (a.size, b.size, tables)
+          }
+          // A seen marker holds only its piece's origin and slot, which are the physical place of the piece (the layout's, dropped from the comparison
+          // of rows): so the markers are COUNTED against the other store and, in each store, every logical piece is checked to have exactly one marker
+          // that names that piece's origin and slot.
+          def seenMarkers(rows: Map[String, Vector[BsonDocument]], db: TestDatabase, pid: String): Rows = {
+            val markers = rows("seen").map(r => key(r) -> r).toMap
+            val slots = logicalSlots(rows, db)
+            slots.foreach { (origin, slot, piece) =>
+              val at = s"u/$ns/$pid/" + namespaceKey(piece.getString("chunk").getValue)
+              val marker = markers.getOrElse(at, fail(s"a piece of the $label has no seen marker: $at"))
+              assertEquals((marker.getString("origin").getValue, marker.getInt32("slot").getValue), (origin, slot), s"the marker of a piece of the $label names another place")
+            }
+            assertEquals(markers.size, slots.size, s"the $label holds a marker that no piece of its ranges has")
+            (markers.size, markers.size, Map(none -> markers.size))
+          }
+          val seen = seenMarkers(ri, w.mongo, pi)
+          val seenNative = seenMarkers(rn, f.db, pn)
+          val summary: Map[String, Rows] = Map(
+            "stage" -> single("stage"), "version" -> single("version"), "description" -> single("description"), "pairs" -> single("pairs"),
+            "pieces" -> logicalFamily("pieces", logicalSlots(ri, w.mongo).map(_._3), logicalSlots(rn, f.db).map(_._3), Set(".slot")),
+            "seen (counted)" -> ((seen._1, seenNative._1, seen._3)))
+          println(s"    seen: ${seen._1} in the import, ${seenNative._1} in the native store")
+          if (pinned && expected.nonEmpty) assertEquals(summary, expected)
+          def shapes(rows: Map[String, Vector[BsonDocument]]): (Vector[(Int, Boolean)], Vector[(Int, Int)]) =
+            (rows("ranges").map(r => (r.getInt32("count").getValue, r.containsKey("carry"))).sorted, rows("parts").map(r => (r.getInt32("count").getValue, r.getInt32("references").getValue)).sorted)
+          val ((ir, ip), (nr, np)) = (shapes(ri), shapes(rn))
+          println(s"    layout (ranges as (count, carries), parts as (count, references)): import $ir $ip; native $nr $np")
+          if (pinned) expectedLayout.foreach(layout => assertEquals((ir, ip, nr, np), layout))
         }
-        def logicalFamily(family: String, a: Vector[BsonDocument], b: Vector[BsonDocument], drop: Set[String]): Rows = {
-          val tables = a.zipAll(b, null, null).map((x, y) => tableOf(Option(x), Option(y), drop)).groupBy(identity).view.mapValues(_.size).toMap
-          println(s"    $family: ${a.size} in the import, ${b.size} in the native store: ${tables.toVector.map((t, c) => s"$c x [${t.toVector.sortBy(_._1).map((p, v) => s"$p: ${v._1} | ${v._2}").mkString("; ")}]").mkString(" ; ")}")
-          (a.size, b.size, tables)
-        }
-        val summary: Map[String, Rows] = Map(
-          "stage" -> single("stage"), "version" -> single("version"), "description" -> single("description"), "pairs" -> single("pairs"),
-          "pieces" -> logicalFamily("pieces", logicalPieces(ri, w.mongo), logicalPieces(rn, f.db), Set(".slot")),
-          "seen" -> logicalFamily("seen", ordered(ri("seen"), di), ordered(rn("seen"), dn), Set(".slot", ".origin")))
-        if (pinned && installation.nonEmpty) assertEquals(summary, installation)
-        def shapes(rows: Map[String, Vector[BsonDocument]]): (Vector[(Int, Boolean)], Vector[(Int, Int)]) =
-          (rows("ranges").map(r => (r.getInt32("count").getValue, r.containsKey("carry"))).sorted, rows("parts").map(r => (r.getInt32("count").getValue, r.getInt32("references").getValue)).sorted)
-        val ((ir, ip), (nr, np)) = (shapes(ri), shapes(rn))
-        println(s"    layout (ranges as (count, carries), parts as (count, references)): import $ir $ip; native $nr $np")
-        if (pinned) layout.foreach(expected => assertEquals((ir, ip, nr, np), expected))
+        compareInstallation("the pieces namespace", SessionProjection.piecesNamespace, installation, layout)
+        compareInstallation("the heads namespace", SessionProjection.headsNamespace, headsExpected.rows, headsExpected.layout)
+        // The heads namespace's rows by family: the import installs only the current head, a native store installed it twice.
+        val headsNs = namespaceKey(SessionProjection.headsNamespace)
+        def byFamily(db: TestDatabase): Map[String, Int] =
+          db.rows(MongoRetrieval.Staged).map(_.getString("_id").getValue).filter(_.drop(2).startsWith(headsNs + "/")).groupBy(_.take(1)).view.mapValues(_.size).toMap
+        val (hi, hn) = (byFamily(w.mongo), byFamily(f.db))
+        val headFamilies = (hi.keySet ++ hn.keySet).toVector.sorted.map(k => k -> ((hi.getOrElse(k, 0), hn.getOrElse(k, 0)))).toMap
+        println(s"    the heads namespace's rows by family (import, native): ${headFamilies.toVector.sortBy(_._1).map((k, v) => s"$k $v").mkString(", ")}")
+        if (pinned) assertEquals(headFamilies, headsExpected.families)
       }
       sections("for the record: the document counts of every collection of the product, where the two stores differ") {
         def counts(db: TestDatabase): Map[String, Int] = Rehearsed.shapes(db, name => !name.contains("transfer")).view.mapValues(_.documents).toMap
@@ -792,13 +846,13 @@ final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
   database.test(append.label)(mongo => seeded(mongo, append, true, expectation + (".checked" -> (("4", "2"))),
     Map("a" -> ((2, 4)), "b" -> ((10, 19)), "d" -> ((2, 4)), "h" -> ((2, 2)), "i" -> ((2, 4)), "l" -> ((2, 2)), "p" -> ((4, 4)), "r" -> ((4, 4)), "s" -> ((2, 4)), "u" -> ((10, 19)), "w" -> ((0, 4))),
     rowsOf(3, "Float16", verifiedAppend - ".attempt.parent.id" - ".attempt.parent.version"),
-    Some((Vector.fill(3)((1, false)), Vector.fill(3)((1, 1)), Vector((3, false)), Vector((3, 1))))))
+    Some((Vector.fill(3)((1, false)), Vector.fill(3)((1, 1)), Vector((3, false)), Vector((3, 1)))), headsOfEveryHistory))
   database.test(root.label)(mongo => seeded(mongo, root, true, expectation + (".binding.pointer" -> (("null", "G1"))),
     Map("a" -> ((2, 4)), "b" -> ((8, 17)), "d" -> ((2, 4)), "h" -> ((2, 2)), "i" -> ((2, 4)), "l" -> ((2, 2)), "p" -> ((2, 4)), "r" -> ((2, 4)), "s" -> ((2, 4)), "u" -> ((8, 17)), "w" -> ((0, 4))),
-    rowsOf(1, "Float16", Map.empty), Some((Vector((1, false)), Vector((1, 1)), Vector((1, false)), Vector((1, 1))))))
+    rowsOf(1, "Float16", Map.empty), Some((Vector((1, false)), Vector((1, 1)), Vector((1, false)), Vector((1, 1)))), headsOfEveryHistory))
   database.test(carriedPiece.label)(mongo => seeded(mongo, carriedPiece, true, carry,
     Map("a" -> ((2, 4)), "b" -> ((48, 56)), "d" -> ((2, 4)), "h" -> ((2, 2)), "i" -> ((2, 4)), "l" -> ((2, 2)), "p" -> ((42, 4)), "r" -> ((42, 5)), "s" -> ((2, 4)), "u" -> ((48, 88)), "w" -> ((0, 4))),
-    rowsOf(41, "Float32", verifiedCarry), Some((Vector.fill(41)((1, false)), Vector.fill(41)((1, 1)), Vector((9, false), (32, true)), Vector((9, 1), (33, 2))))))
+    rowsOf(41, "Float32", verifiedCarry), Some((Vector.fill(41)((1, false)), Vector.fill(41)((1, 1)), Vector((9, false), (32, true)), Vector((9, 1), (33, 2)))), headsOfEveryHistory))
 }
 
 /** What the proof still refuses on an import of a session published twice (a replacement with changed tags, so that nothing of the first
