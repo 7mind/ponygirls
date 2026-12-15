@@ -959,3 +959,133 @@ final class PostgresToMongoRehearsedGuardTest extends ServerSuite {
     }
   }
 }
+
+/** A completed import that retains an earlier width of the embedding space, served twice. */
+final class PostgresToMongoRehearsedWidthTest extends ServerSuite {
+  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 10.minutes
+  import Rehearsed.*
+
+  private val owner = "a"
+  private val earlierWidth = 4
+  private def earlier(base: Config): Config = base.copy(embedding = base.embedding.copy(revision = "earlier width", dimensions = earlierWidth))
+
+  private val annotator: ScriptedAnnotator = new ScriptedAnnotator {
+    def annotate(owner: String, window: ProblemPassages.Window, previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO {
+      import ProblemPassages.*
+      Decision(window.fragments.zipWithIndex.map { (f, i) => Part(Point(i, 0), Point(i + 1, 0), false, "stems running run repeated", List("running")) })
+    }
+  }
+  private def embedder(width: Int): Embedder = new Embedder {
+    def documents(owner: String, text: List[String]): IO[List[List[Double]]] = IO(text.map(_ => List.tabulate(width)(i => if (i == 0) 1.0 else 0.0)))
+    def query(owner: String, text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
+  }
+
+  /** What the registry holds: the latest change with the earlier profiles it keeps, the owners' targets, and how many spaces and
+    * profiles are registered. */
+  private final case class Registry(latest: Option[EmbeddingSpaceChange.Record], targets: Vector[(String, String, Long)], spaces: Int, profiles: Int)
+  private def pgRegistry(db: Database): Registry = db.transaction { c =>
+    Registry(EmbeddingSpaceChange.latest(c), Sql.rows(c, "SELECT owner,profile,epoch FROM ch_owner_targets")(r => (r.getString(1), r.getString(2), r.getLong(3))).toVector.sorted,
+      Sql.rows(c, "SELECT id FROM ch_embedding_spaces")(_.getString(1)).size, Sql.rows(c, "SELECT profile FROM ch_index_profiles")(_.getString(1)).size)
+  }
+  private def mongoRegistry(m: TestDatabase): Registry = {
+    val store = m.store(ServerSuite.Limits)
+    val changes = store.read(unit => SpaceChanges.collection.in(unit).all(Query.all.sorted(StoredKeys.ascending)).map(SpaceChanges.decode))
+    Registry(changes.lastOption.map(_._2), store.read(Targets.all).toVector.map((o, t) => (o, t.profile, t.epoch)).sorted, m.rows("ch_spaces").size, m.rows("ch_profiles").size)
+  }
+
+  private final case class Keys(session: UUID, view: ContentView)
+  private def observe(x: Doors, k: Keys): Obs = {
+    val out = Vector.newBuilder[(String, Answer)]
+    def put(label: String)(work: => Any): Unit = out += label -> ans(work)
+    Vector("a", "b").foreach { r =>
+      put(s"session $r")(x.archive.session(r, k.session))
+      put(s"readSession $r, default view")(x.archive.readSession(r, k.session, None))
+      put(s"readSession $r, the earlier view")(x.archive.readSession(r, k.session, Some(k.view)))
+      put(s"chunks $r, the earlier view")(x.archive.pageChunks(r, k.session, 0, 100, Some(k.view)))
+      put(s"messages $r, the earlier view")(x.archive.messages(r, k.session, 0, 100, Some(k.view)))
+    }
+    put("raw")(x.raws.raw("a", k.session, None))
+    put("job statuses")(x.archive.statuses("a", 0, 100))
+    put("epochs")((x.epochs.security(), x.epochs.indexing()))
+    out.result()
+  }
+
+  private def image(db: TestDatabase) = {
+    val observed = MongoInventory.read(db.endpoint, MongoLimits.production)
+    (observed.headRows, observed.objects.map(o => (o.name, o.kind, o.options, o.indexes, o.uuid, db.rows(o.name))).sortBy(_._1))
+  }
+  private def codeOf(t: Throwable): Option[String] = Iterator.iterate(t)(_.getCause).takeWhile(_ != null).collectFirst { case d: DomainError => d.code }
+
+  database.test("a completed import that retains an earlier width of the embedding space is served twice, and its earlier content, registry and permitted earlier view are read as PostgreSQL read them") { mongo =>
+    var first = Option.empty[(UUID, ContentView)]
+    val prior: (Config => Config, (Config, Database) => Unit) = (earlier, (c, db) => {
+      val pg = new PostgresArchive(db, c)
+      val receipt = pg.ingest(owner, Product.snapshot())
+      assert(ModelFixtures.worker(pg, annotator, embedder(earlierWidth), c, logstage.IzLogger()).once.unsafeRunSync(), "the worker of the earlier width did not run")
+      val info = pg.session(owner, receipt.sessionId)
+      assert(info.indexedRevision.contains(receipt.revision), "the earlier width published nothing")
+      first = Some((receipt.sessionId, info.view))
+    })
+    inWorld(mongo, identity, Some(prior)) { w =>
+      val (session, view) = first.getOrElse(throw new AssertionError("no earlier content"))
+      assert(view.generationId.nonEmpty, "the earlier view names no generation")
+      val keys = Keys(session, view)
+      val pg = pgDoors(w.db, w.config)
+      val expected = observe(pg, keys)
+      val registry = pgRegistry(w.db)
+      assert(registry.latest.exists(_.earlierProfiles > 0), "PostgreSQL retained no earlier profile")
+      assert(registry.spaces == 2 && registry.profiles >= 2, s"PostgreSQL registered ${registry.spaces} spaces and ${registry.profiles} profiles")
+      Vector("session a", "readSession a, the earlier view").foreach(l => println(s"  PostgreSQL answered '$l': ${get(expected, l).fold(c => s"refused $c", _ => "a value")}"))
+      w.migrate()
+      w.requireSealed(Kind.Adoption, Kind.Space, Kind.Profile, Kind.OwnerTarget, Kind.SpaceChange)
+      var written = Vector.empty[(String, Answer)]
+      var imported = Map.empty[String, Shapes]
+      serve(w, w.config) { p =>
+        val x = mongoDoors(p, w.config)
+        imported = shapes(w.mongo, registryRows)
+        w.sections("the registry, the owner targets and the retained earlier profile are PostgreSQL's")(assertEquals(mongoRegistry(w.mongo), registry))
+        w.sections("current selection, earlier content and the permitted earlier view are read as PostgreSQL read them")(sameObs("first serving", expected, observe(x, keys)))
+        written = observe(x, keys)
+      }
+      w.sections("a declaration of another width does not retarget the import") {
+        val before = image(w.mongo)
+        val wrong = w.config.copy(embedding = w.config.embedding.copy(revision = "a wrong declaration", dimensions = earlierWidth + 1))
+        val refusal = Try(serve(w, wrong)(_ => ()))
+        assert(refusal.isFailure, "a wrong declaration was served")
+        assertEquals(refusal.failed.toOption.flatMap(codeOf), Some("config"))
+        assert(image(w.mongo) == before, "a wrong declaration moved the import")
+        assertEquals(mongoRegistry(w.mongo), registry)
+      }
+      serve(w, w.config) { p =>
+        val x = mongoDoors(p, w.config)
+        w.sections("the same declaration, after every resource closed, answers as before") {
+          assertEquals(mongoRegistry(w.mongo), registry)
+          sameObs("second serving", written, observe(x, keys))
+        }
+        w.sections("a write through the second handle queues work for the current profile and keeps the earlier view") {
+          val info = x.archive.session(owner, session)
+          val appended = x.archive.ingest(owner, UploadFixtures.request(info.source, info.revision, UploadFixtures.header(1) ++ UploadFixtures.pi("w1", "s", "user", "appended under the current width", 1)))
+          assert(appended.revision > keys.view.revision, "no revision was appended")
+          assertEquals(ans(x.archive.messages(owner, session, 0, 100, Some(keys.view))), get(expected, "messages a, the earlier view"))
+          assertEquals(mongoRegistry(w.mongo).latest, registry.latest)
+        }
+      }
+      MongoFixture { f =>
+        var native = Map.empty[String, Shapes]
+        serveNative(w, f, earlier(w.config)) { c =>
+          c.archive.ingest(owner, Product.snapshot())
+          assert(ModelFixtures.worker(c.archive, annotator, embedder(earlierWidth), earlier(w.config), logstage.IzLogger()).once.unsafeRunSync(), "the worker of the earlier width did not run")
+        }
+        serveNative(w, f, w.config)(_ => native = shapes(f.db, registryRows))
+        w.sections("the registry rows of the import are those two native starts of the same widths store, field by field") {
+          println("  stored rows of the registry kinds, imported / native:")
+          explained(differences(imported, native), widthReasons)
+        }
+      }
+      w.sections.done()
+    }
+  }
+  private val registryRows: String => Boolean = Set("ch_spaces", "ch_profiles", "ch_targets", SpaceChanges.collection.name)
+  private val widthReasons = Map.empty[String, (String, String)]
+}
