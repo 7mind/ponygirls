@@ -157,10 +157,12 @@ final class ClickHouseTransferTest extends ClickHouseTransferFixture {
     assertEquals(ordinary.security(), 71L)
   }}
 
-  test("unknown roles and nonempty deferred kinds refuse before reserve, and deferred copy does not advance") { ClickHouseFixture { fixture =>
+  test("an undeclared user is admitted, never as an administrator; nonempty deferred kinds refuse before reserve, and deferred copy does not advance") { ClickHouseFixture { fixture =>
     val t = target(fixture)
-    val unknown = new FrozenMemory(t.id, authority :+ Record.User("undeclared", "undeclared", false, SourceFixture.testCredential))
-    refused(Refusal.Deployment, Some(LogicalKind.User))(unknown.admit(t.importer))
+    val undeclared = Record.User("undeclared", "undeclared", false, SourceFixture.testCredential)
+    new FrozenMemory(t.id, authority :+ undeclared).admit(t.importer)
+    val stored = ClickHouseTransferAuthority.item(undeclared, binding.directory, Engines.Units, Engines.config(fixture.db, Engines.Units).maxAnswerBytes).rows
+    assertEquals(stored.find(_.kind == UserRow.kind.name).map(UserRow.value).map(u => (u.enabled, u.admin)), Some((false, false)))
     val extra = Record.Space("other", 3, Value.SemanticJson(io.circe.Json.obj()))
     val deferred = new FrozenMemory(t.id, authority :+ extra)
     refused(Refusal.InvalidRecord, Some(LogicalKind.Space))(deferred.admit(t.importer))
