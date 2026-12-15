@@ -125,7 +125,8 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
     val fresh = identities.toVector.distinctBy(_._1).filterNot(i => installed.contains(i._1)).map((id, version, publication) => chosen(id, version, publication))
     val wanted = fresh.filter(_.attempt.isEmpty).flatMap(c => Vector(1, c.gen.revision).filter(_ > 0).distinct.map(RevisionKey(c.id, _)))
     val held = wanted.grouped(SnapshotTable.MaxPrefixes).foldLeft(Map.empty[String, Revision])((all, batch) => all ++ ClickHouseManifestPayload.revisionRows(work, batch))
-    fresh.foreach(c => installed(c.id) = adopted(c, n => held.getOrElse(RevisionKey(c.id, n).key, mismatch())))
+    val witnesses = together(fresh.filter(_.attempt.nonEmpty).map(_.gen))
+    fresh.foreach(c => installed(c.id) = adopted(c, n => held.getOrElse(RevisionKey(c.id, n).key, mismatch()), witnesses))
     val proofs = identities.toVector.flatMap { (id, version, publication) =>
       val at = selected(id, version, publication)
       Option.when(at.restore.nonEmpty) {
@@ -148,7 +149,23 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
     val key = Key(id, g.id)
     Chosen(id, s, g, life, head, ClickHouseRestoredPublicationRead.ordinary(key, evidence(journal.latest(key)), life, head))
   }
-  private def adopted(c: Chosen, revisionOf: Int => Revision): Publication = {
+  /** The rows that prove a publication, read by `read` where a proof asks for them: the lineage's version and the
+    * pin's retirement marker. */
+  private final class Witnesses(read: (String, String) => Option[Row]) {
+    def lineage(g: StoredGeneration): Unit = ClickHouseManifestPayload.lineage(g)(read)
+    def retired(g: StoredGeneration): Boolean = evidence(ClickHouseManifestPayload.retired(native, g)(read))
+  }
+  /** Every point on its own, as an individually selected publication reads them. */
+  private lazy val separately = new Witnesses(native.get)
+  /** The witnesses of the ordinary candidates of one confirmation, in the order their proofs ask for them: the first
+    * proof that asks reads them together on this borrow (no earlier, so no more is sent than point by point
+    * when an earlier proof fails), and every proof is still made where `adopted` made it. */
+  private def together(gens: Vector[StoredGeneration]): Witnesses = {
+    val plan = gens.flatMap(g => ClickHouseManifestPayload.lineageKey(g).toVector ++ ClickHouseManifestPayload.markerKey(g))
+    val rows = new ClickHouseManifestPayload.Together(plan, keys => native.getAll(keys, Vector.empty), native.get)
+    new Witnesses(rows.get)
+  }
+  private def adopted(c: Chosen, revisionOf: Int => Revision, witnesses: Witnesses): Publication = {
     val (id, s, g, life, head) = (c.id, c.source, c.gen, c.life, c.head)
     val pin = head.pin
     val key = Key(id, g.id)
@@ -170,8 +187,8 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
           attempt.pairs == indexed.pairCount && attempt.appended == progress && attempt.checked == g.pieces)
         val status = try point(pieces.stageStatus(token)) catch { case e: RetrievalError if e.code == "stale-claim" => mismatch() }
         requireProof(status == StageStatus(progress, Some(SealProgress(g.pieces, true)), Some(pin)))
-        ClickHouseManifestPayload.lineage(native, g)
-        val retired = evidence(CohortRetirement.retired(native, g))
+        witnesses.lineage(g)
+        val retired = witnesses.retired(g)
         requireProof(g.current || retired)
         val revision = RevisionKey(id, g.revision)
         val digest = binding.revisionBinding.toString
@@ -186,7 +203,7 @@ private[clickhouse] final class ManifestArchiveClickHouseHydration(view: ReadVie
   private def selected(id: UUID, version: String, publication: Option[String]): Publication = {
     check()
     val at = installed.getOrElse(id, {
-      val published = adopted(chosen(id, version, publication), n => ClickHouseManifestPayload.revision(work, id, n))
+      val published = adopted(chosen(id, version, publication), n => ClickHouseManifestPayload.revision(work, id, n), separately)
       installed(id) = published
       published
     })
