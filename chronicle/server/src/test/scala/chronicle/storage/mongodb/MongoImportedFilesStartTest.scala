@@ -6,20 +6,24 @@ import chronicle.{Fixtures as Product, *}
 import chronicle.Wire
 import chronicle.api.{IngestRequest, Message, RawFile}
 import chronicle.plugins.StoreLaunch
-import chronicle.storage.files.{BoundedBlocks, CandidatePage, Cursor as DiskCursor, DiskByteFixture, DiskImmutableBytes, ImmutableBytes, ObjectId,
+import chronicle.storage.clickhouse.SuccessorRootLockProbe
+import chronicle.storage.files.{BoundedBlocks, CandidatePage, Cursor as DiskCursor, DiskByteFixture, DiskImmutableBytes, FileLayout, ImmutableBytes, ObjectId,
   OwnerIdentity, OwnerScope, RootBinding, Sha256, Shard}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.*
 import chronicle.storage.transfer.Manifest.IndexPolicy
 import chronicle.storage.transfer.Fixtures as F
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path}
-import java.nio.file.attribute.PosixFilePermissions
+import java.nio.file.{Files, LinkOption, Path, StandardCopyOption}
+import java.nio.file.attribute.{BasicFileAttributes, PosixFilePermissions}
+import java.security.MessageDigest
+import org.bson.BsonDocument
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
-import ponygirls.mongodb.{MongoLimits, ServerSuite, TestDatabase}
+import ponygirls.mongodb.{Doc, MongoInventory, MongoLimits, ServerSuite, TestDatabase}
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
+import ponygirls.retrieval.mongodb.MongoManifestLedger
 import ponygirls.retrieval.lexical.LexicalRule
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -152,7 +156,7 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     val config: Config = base.copy(users = base.users.take(1).map(_.copy(admin = true)), accounts = Some(AccountsConfig(true, Some(key.toString),
       SignupConfig(true, false, AccountsConfig.defaultMaxUsers), EnrollmentConfig(false, AccountsConfig.defaultEnrollmentTtlSeconds), None, Nil)))
     val manifest: EmbeddingManifest = EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding), None)
-    val adopted: AdoptedManifest = AdoptedManifest(manifest, ManifestSource.Declared, Instant.EPOCH)
+    val adopted: AdoptedManifest = AdoptedManifest(manifest, ManifestSource.Declared, F.now)
     val trusted: TransferCommandBindings.Authority = TransferCommandBindings.authority(config, adopted)
     val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
     val archiveId: UUID = UUID.randomUUID()
@@ -160,12 +164,13 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     val pin: RootBinding = { val reserved = dir.reserve(archiveId); dir.adopt(reserved); reserved }
     val owner: String = trusted.declaration.users.head.id
     val target: TransferCommandConfig.Target = TransferCommandConfig.Target.Mongo(db.endpoint, 3.seconds)
-    /** The session the import carries and the bytes of its second file. */
+    /** The session the import carries. */
     var session: UUID = scala.compiletime.uninitialized
 
-    /** The import to Complete, then the hand-off stamp of its retirement on the real directory. The exclusive handle the import
-      * needs is closed before this returns: nothing of this world holds the directory afterwards. */
-    def complete(files: Vector[Vector[Array[Byte]]] = usual): Complete = {
+    /** The import, to Complete (then the hand-off stamp of its retirement on the real directory) or, with `until`, stopped by the
+      * runner at that step (no stamp). The exclusive handle the import needs is closed before this returns: nothing of this world
+      * holds the directory afterwards. */
+    def complete(files: Vector[Vector[Array[Byte]]] = usual, until: Option[StoreMigration.Step] = None): Option[Complete] = {
       val opened = dir.openExclusive(pin)
       val done = try {
         val disk = new Disk(dir, pin, opened)
@@ -175,7 +180,12 @@ final class MongoImportedFilesStartTest extends ServerSuite {
         val seeded = MongoTransferRegistryImportFixtures.basic(config)
         val (rows, objects, imported) = archive(disk, owner, files)
         session = imported
-        val seed = seeded.copy(header = header, records = seeded.records ++ admitted ++ rows, objects = objects)
+        val seed = seeded.copy(header = header, records = seeded.records ++ admitted ++ rows :+
+          MongoTransferRegistryImportFixtures.adoption(manifest, ManifestSource.Declared, 1L, F.now), objects = objects)
+        val notice: StoreMigration.Notice => IO[Unit] = {
+          case StoreMigration.Notice.At(step) if until.contains(step) => IO.raiseError(TransferFailure(Refusal.Interrupted))
+          case _ => IO.unit
+        }
         run(F.memory(seed, F.Options()).use { pair =>
           val source: StoreRetirement = new Derived(pair.source, pin)
           val loan = new Loan(disk, source)
@@ -192,16 +202,25 @@ final class MongoImportedFilesStartTest extends ServerSuite {
           }
           MongoCommandEndpoint.filesOpener.open(target, new NativeRequest(trusted, archiveId, id, None, production), new FilesPlacement(pin, loan)).use { native =>
             val asked = FreezeRequest(id, native.observed.identity, Placement.Files(pin))
-            new StoreMigration(source, native.importer, Some(roots), archiveId, asked, production, IO.pure(false), _ => IO.unit).run
+            new StoreMigration(source, native.importer, Some(roots), archiveId, asked, production, IO.pure(false), notice).run.attempt
           }
         }) match {
-          case StoreMigration.Result.Finished(complete) => complete
+          case Right(StoreMigration.Result.Finished(complete)) => Some(complete)
+          case Left(_) if until.nonEmpty => None
           case other => throw new AssertionError(s"expected Finished, got $other")
         }
       } finally opened.close()
-      dir.publishHandoff(pin, Sha256(RootAuthority.handoffDigest(pin, done.retirement).hex))
+      done.foreach(c => dir.publishHandoff(pin, Sha256(RootAuthority.handoffDigest(pin, c.retirement).hex)))
       done
     }
+    def completed(): Complete = complete().getOrElse(throw new AssertionError("the import was stopped"))
+
+    /** The launcher of the Files entrance over this world's directory, for the selection `selected` (the operator's pin). */
+    def launch(reader: Reader, selected: RootBinding = pin, bounds: Bounds = production, location: DiskImmutableBytes.Location = dir.location,
+        path: Path = dir.path): StoreLaunch =
+      MongoSelectedStore.launchImportedFilesAt(NativeStoreSettings.Mongo(db.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(path)),
+        location, selected, bounds, reader.of(selected))
+    def stamp: Path = Using.resource(Files.list(dir.path))(_.iterator().asScala.toVector).find(_.getFileName.toString.startsWith(".handoff-v1-")).get
   }
 
   private def worlds[A](db: TestDatabase)(use: World => A): A = {
@@ -213,33 +232,392 @@ final class MongoImportedFilesStartTest extends ServerSuite {
 
   private final class Reader {
     val built = new java.util.concurrent.atomic.AtomicInteger(0)
-    val build: MongoImportedStoreStart.Reader = (store, endpoint, deployment, bounds) => { built.incrementAndGet(); MongoTransfer.over(store, endpoint, deployment, bounds) }
+    def of(pin: RootBinding): MongoImportedStoreStart.Reader = (store, endpoint, deployment, bounds) => {
+      built.incrementAndGet(); MongoTransfer.overFiles(store, endpoint, deployment, bounds, pin)
+    }
   }
 
-  /** One serving through a launcher: observe, resolve on the observation, start, and hand the served store to `body`. */
-  private def serving[A](w: World, launch: StoreLaunch)(body: MongoSelectedStore => A): A = {
-    val observed = run(launch.waited.use(identity))
-    val chosen = EmbeddingResolution.declared(w.config, observed.saved)
-    run(observed.resolve(chosen).serving(w.config, EmbeddingIdentity.declared(chosen, _ => ())).start
+  import ImportedFilesObservations.*
+
+  private final case class Mark(dir: Vector[Entry], db: Image, ran: List[Long])
+  private def mark(w: World): Mark = Mark(listing(w.dir.path), image(w.db), written(w.db))
+  private def unchanged(w: World, before: Mark): Unit = {
+    assertEquals(listing(w.dir.path), before.dir)
+    assertEquals(image(w.db), before.db)
+    assertEquals(written(w.db), before.ran)
+  }
+  /** `work` is refused by `code`, and the directory and the database are as they were, entry by entry and document by document, with
+    * no write command run. */
+  private def refusing(w: World, code: String)(work: => Any): Unit = {
+    val before = mark(w)
+    assertEquals(intercept[DomainError](work).code, code)
+    unchanged(w, before)
+  }
+  private def row(db: TestDatabase, collection: String, id: String): BsonDocument = db.rows(collection).find(_.getString("_id").getValue == id).get
+  private def control(db: TestDatabase): BsonDocument = row(db, MongoTransferJournal.control.name, "target")
+  private def put(db: TestDatabase, collection: String, document: BsonDocument): Unit =
+    db.store().write { unit => unit.admit(1L, 8L); unit.in(collection).put(document) }
+  private def remove(db: TestDatabase, collection: String, id: String): Unit =
+    db.store().write { unit => unit.admit(1L, 8L); assert(unit.in(collection).delete(id)) }
+
+  // ---- serving through the launcher -------------------------------------------------------------------------------------------
+
+  /** One serving of an observation: resolve on it, start, hand the served store to `body`, release. */
+  private def serveWith[A](observed: StoreLaunch.Observation, configured: Config, chosen: Option[EmbeddingResolution])(body: MongoSelectedStore => A): A = {
+    val resolution = chosen.getOrElse(EmbeddingResolution.declared(configured, observed.saved))
+    run(observed.resolve(resolution).serving(configured, EmbeddingIdentity.declared(resolution, _ => ())).start
       .use(started => IO.blocking(body(started.value.asInstanceOf[MongoSelectedStore]))))
   }
+  private def observe(launch: StoreLaunch): StoreLaunch.Observation = run(launch.waited.use(identity))
+  private def serveObserved[A](w: World, observed: StoreLaunch.Observation)(body: MongoSelectedStore => A): A = serveWith(observed, w.config, None)(body)
+  private def serve[A](w: World, launch: StoreLaunch)(body: MongoSelectedStore => A): A = serveObserved(w, observe(launch))(body)
 
+  private val question = UploadFixtures.header(1) ++ UploadFixtures.pi("u1", "s", "user", "a question", 1)
+  private val answered = question ++ UploadFixtures.pi("a1", "u1", "assistant", "an answer", 2)
+  private def raw(served: MongoSelectedStore, owner: String, session: UUID): List[String] =
+    served.storage.raws(1 << 20).raw(owner, session, Some(1)).files.map(_.content)
+  private val inherited = List("", "0123456789abcdef0123456789abcdef")
+  private def queue(db: TestDatabase): Vector[(Int, String, Option[String])] = db.rows(JobDocs.collection.name).map { job =>
+    (job.getInt32("revision").getValue, job.getString("state").getValue, Option(job.get("error")).filter(_.isString).map(_.asString.getValue))
+  }.sortBy(job => (job._1, job._2))
   private def code(work: => Any): String = intercept[DomainError](work).code
 
-  database.test("RED (point 1): the existing launcher entrances refuse a completed Files import, and no checked route delivers it on its stamped directory") { db =>
-    timed("red: no checked Files route") { worlds(db) { w =>
-      w.complete()
+  database.test("the existing launcher entrances still refuse a completed Files import, whichever placement the operator selects") { db =>
+    timed("existing entrances") { worlds(db) { w =>
+      w.completed()
       val reader = new Reader
       val onDisk = NativeStoreSettings.Mongo(db.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(w.dir.path))
       val inStore = NativeStoreSettings.Mongo(db.endpoint, 30.seconds, NativeStoreSettings.Placement.InStore)
-      // What stands today, and must stay: both settings of the existing entrances are refused by code.
-      assertEquals(code(serving(w, MongoSelectedStore.launchOver(inStore, None, reader.build))(_ => ())), "store-placement")
-      assertEquals(code(serving(w, MongoSelectedStore.launchOver(onDisk, None, reader.build))(_ => ())), "store-placement")
-      // The failure to fix: the archive the import inherited is not delivered by any route, whatever the operator selects.
-      val delivered = scala.util.Try(serving(w, MongoSelectedStore.launchOver(onDisk, None, reader.build))(served =>
-        served.storage.raws(1 << 20).raw(w.owner, w.session, Some(1)).files.map(_.content)))
-      assert(delivered.isSuccess, s"no checked route delivers the imported Files archive: ${delivered.failed.toOption.map(_.toString)}")
-      assertEquals(delivered.get, List("", "0123456789abcdef0123456789abcdef"))
+      val before = mark(w)
+      Vector(inStore, onDisk).foreach { selected =>
+        assertEquals(code(serve(w, MongoSelectedStore.launchOver(selected, None, MongoTransfer.over))(_ => ())), "store-placement")
+        assertEquals(code(serve(w, MongoSelectedStore.launch(selected))(_ => ())), "store-placement")
+      }
+      unchanged(w, before)
+      // The Files entrance takes a directory: a selection without one is refused when it is built, before anything is read.
+      assertEquals(intercept[DomainError](MongoSelectedStore.launchImportedFiles(inStore, w.pin, production)).code, "store-placement")
+      assertEquals(reader.built.get, 0)
     } }
   }
+
+  database.test("a never-started import is observed once, started under the directory's lease, read, written and reopened; admission changes nothing") { db =>
+    timed("serve, read, write, reopen") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      val launch = w.launch(reader)
+      val before = mark(w)
+      val probe = SuccessorRootLockProbe.on(w.dir.path)
+
+      // ONE database-only observation: nothing of the directory is read or held, nothing is written, and no importer is built.
+      val observed = observe(launch)
+      assertEquals(observed.saved, Some(w.adopted))
+      assertEquals(reader.built.get, 0)
+      unchanged(w, before)
+      probe.assertAvailable(shared = false, available = true)
+
+      // The start, under the lease. At the moment the handle exists the directory and the database are as the import left them.
+      var newSession = Option.empty[UUID]
+      val headBefore = head(db)
+      serveObserved(w, observed) { served =>
+        unchanged(w, before)
+        assertEquals(reader.built.get, 1)
+        // A holder that excludes a shared one is excluded for as long as the handle lives, and a shared one is not.
+        probe.assertAvailable(shared = true, available = true)
+        probe.assertAvailable(shared = false, available = false)
+        assertEquals(raw(served, w.owner, w.session), inherited)
+        // A normal file-backed write, and its read: not the admission's. Work in flight is left behind it (a claimed job, then a newer head).
+        val identity = UploadFixtures.source()
+        val first = served.storage.ingest(w.owner, UploadFixtures.request(identity, 0, question))
+        val claimed = served.storage.claim(w.catalog.knownProfiles, ClaimScope.Owner(w.owner), 300).getOrElse(fail("the first revision's job was not claimable"))
+        assertEquals(claimed.jobId, first.jobId)
+        served.storage.ingest(w.owner, UploadFixtures.request(identity, 1, answered))
+        assertEquals(served.storage.raws(1 << 20).raw(w.owner, first.sessionId, Some(2)).files.map(_.content), List(answered.raw))
+        newSession = Some(first.sessionId)
+        assertEquals(raw(served, w.owner, w.session), inherited)
+      }
+      probe.assertAvailable(shared = false, available = true)
+      val after = listing(w.dir.path)
+      // Every entry the import left is there, the same inode and, for a file, the same links, length and bytes; objects were added.
+      before.dir.foreach { kept =>
+        val now = after.find(_._1 == kept._1).getOrElse(fail(s"an inherited entry is gone: ${kept._1}"))
+        assertEquals((now._2, now._3, now._4), (kept._2, kept._3, kept._4))
+        if (kept._2 == "file") assertEquals(now, kept)
+      }
+      assert(after.size > before.dir.size)
+      assert(head(db) > headBefore)
+      val planted = queue(db)
+      assertEquals(planted.map(_._1), Vector(1, 2))
+
+      // Release and reopen at the later head: nothing of the directory changes by the start, the inherited bytes and the write are
+      // there, and the restart repairs the claimed job of the older revision as every serving of an ordinary archive does.
+      val reopened = w.launch(reader)
+      val mid = mark(w)
+      serve(w, reopened) { served =>
+        assertEquals(listing(w.dir.path), mid.dir)
+        assertEquals(raw(served, w.owner, w.session), inherited)
+        assertEquals(served.storage.raws(1 << 20).raw(w.owner, newSession.get, Some(2)).files.map(_.content), List(answered.raw))
+      }
+      assertEquals(listing(w.dir.path), mid.dir)
+      assertNotEquals(queue(db), planted)
+      assertEquals(queue(db).head, (1, JobState.Failed.toString, Some(Jobs.supersededRevision)))
+    } }
+  }
+  private def other(root: RootBinding): RootBinding = RootBinding(root.version, root.archive, UUID.randomUUID(), root.device, root.inode)
+  private def inodeOf(path: Path): Long = Files.getAttribute(path, "unix:ino", LinkOption.NOFOLLOW_LINKS).asInstanceOf[java.lang.Number].longValue
+  private val privateDirectory = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+  private def another[A](use: TestDatabase => A): A = {
+    val extra = new TestDatabase(ponygirls.mongodb.OwnedMongo.required)
+    try use(extra) finally extra.close()
+  }
+
+  database.test("the selection, the reservation's root and the stored binding are compared, and so are the declaration, the standing and the evidence: each damage is refused by its code") { db =>
+    timed("database refusals") { worlds(db) { w =>
+      val done = w.completed()
+      val reader = new Reader
+      val probe = SuccessorRootLockProbe.on(w.dir.path)
+      def attempt(): Unit = serve(w, w.launch(reader))(_ => fail("a handle was delivered"))
+
+      // The selection is another root than the reservation's and the stored binding's: refused even before the directory is looked at.
+      refusing(w, "store-placement")(serve(w, w.launch(reader, selected = other(w.pin)))(_ => fail("a handle was delivered")))
+      assertEquals(reader.built.get, 0)
+
+      // The stored binding row is gone, then another root's.
+      val binding = MongoFilePlacement.bindingRows.name
+      val stored = row(db, binding, "archive")
+      remove(db, binding, "archive")
+      assertEquals(db.rows(binding), Vector.empty)
+      refusing(w, "store-placement")(attempt())
+      put(db, binding, MongoFilePlacement.bindingRow(other(w.pin)))
+      assertNotEquals(row(db, binding, "archive"), stored)
+      refusing(w, "store-placement")(attempt())
+      put(db, binding, stored)
+      assertEquals(row(db, binding, "archive"), stored)
+
+      // The header's root is another than the selection's and the binding's.
+      val untouched = control(db)
+      val header = untouched.clone()
+      header.getDocument("source").getDocument("placement").put("nonce", Doc.text(UUID.randomUUID().toString))
+      put(db, MongoTransferJournal.control.name, header)
+      assertNotEquals(control(db), untouched)
+      refusing(w, "store-placement")(attempt())
+      put(db, MongoTransferJournal.control.name, untouched)
+      assertEquals(control(db), untouched)
+
+      // A hand-off that is not the exact one of the retirement.
+      val handed = untouched.clone()
+      handed.put("handoff", Doc.text(UUID.randomUUID().toString))
+      put(db, MongoTransferJournal.control.name, handed)
+      assertNotEquals(control(db).get("handoff"), untouched.get("handoff"))
+      refusing(w, "store-evidence")(attempt())
+      put(db, MongoTransferJournal.control.name, untouched)
+
+      // A native payload beside the directory's bytes.
+      val planted = Doc("_id" -> Doc.text("planted"))
+      put(db, RawStrides.collection.name, planted)
+      assert(db.rows(RawStrides.collection.name).contains(planted))
+      refusing(w, "store-placement")(attempt())
+      remove(db, RawStrides.collection.name, "planted")
+
+      // A negative decision of the freeze.
+      val frozen = done.verified.reservation.frozen
+      db.store().write { unit =>
+        unit.admit(1L, 4L)
+        MongoTransferJournal.disable(unit, Cancelling(frozen, UUID.randomUUID()), Disabled(frozen.request.id, done.verified.reservation.target, UUID.randomUUID()))
+      }
+      val negative = s"disabled/${frozen.request.id.value}"
+      assert(db.rows(MongoTransferJournal.control.name).exists(_.getString("_id").getValue == negative))
+      refusing(w, "transfer-reserved")(attempt())
+      remove(db, MongoTransferJournal.control.name, negative)
+      assertEquals(control(db), untouched)
+
+      // The declaration: a reported resolution, a changed declaration, other bounds. Each is refused after the lease was taken, and the
+      // lease is given back.
+      val observed = observe(w.launch(reader))
+      def declared(configured: Config, chosen: EmbeddingResolution): Unit =
+        refusing(w, "config")(serveWith(observed, configured, Some(chosen))(_ => fail("a handle was delivered")))
+      declared(w.config, EmbeddingResolution(observed.saved, ponygirls.retrieval.Adoption.Kept(w.manifest), ManifestSource.Reported))
+      val changed = w.config.copy(embedding = w.config.embedding.copy(revision = "another revision"))
+      declared(changed, EmbeddingResolution.declared(changed, observed.saved))
+      refusing(w, "config")(serve(w, w.launch(reader, bounds = Bounds(production.records - 1, production.bytes)))(_ => fail("a handle was delivered")))
+      probe.assertAvailable(shared = false, available = true)
+
+      // Restored, the very same import is served: none of the refusals damaged it.
+      serve(w, w.launch(reader))(served => assertEquals(raw(served, w.owner, w.session), inherited))
+    } }
+  }
+
+  database.test("a stale occurrence and a replaced endpoint are refused under the lease and nothing is made") { db =>
+    timed("stale and replaced") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      val observed = observe(w.launch(reader))
+      // The ledger moves, A to B to A: the observed occurrence is gone, and a later head alone is not.
+      val moved = w.manifest.copy(space = w.manifest.space.copy(revision = "planted"))
+      db.store().write { unit =>
+        val ledger = new MongoManifestLedger(EmbeddingLedger.namespace).on(unit)
+        ledger.adopt(moved, ManifestSource.Declared, unit.now)
+        ledger.adopt(w.manifest, ManifestSource.Declared, unit.now)
+      }
+      refusing(w, "conflict")(serveObserved(w, observed)(_ => fail("a handle was delivered")))
+      // Another observation is another occurrence, whose adoption is not the one the import was made under.
+      refusing(w, "config")(serve(w, w.launch(reader))(_ => fail("a handle was delivered")))
+      // The database is replaced under the same URI.
+      scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri))(_.getDatabase(db.name).drop())
+      assertEquals(MongoInventory.read(db.endpoint, MongoLimits.production).objects, Vector.empty)
+      val directory = listing(w.dir.path)
+      assertEquals(code(serveObserved(w, observed)(_ => ())), "conflict")
+      assertEquals(MongoInventory.read(db.endpoint, MongoLimits.production).objects, Vector.empty)
+      assertEquals(listing(w.dir.path), directory)
+    } }
+  }
+
+  database.test("a directory that is not the transferred one is refused under the lease and left as it is; a second holder is excluded; the lease is released by a refusal and by cancellation") { db =>
+    timed("directory refusals, lease") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      val probe = SuccessorRootLockProbe.on(w.dir.path)
+      val marker = w.dir.path.resolve(FileLayout.Marker)
+      def attempt(launch: StoreLaunch = w.launch(reader)): Unit = serve(w, launch)(_ => fail("a handle was delivered"))
+      val stamp = w.stamp
+
+      // No stamp.
+      Files.delete(stamp)
+      assert(Files.notExists(stamp))
+      refusing(w, "store-root")(attempt())
+      probe.assertAvailable(shared = false, available = true)
+      // A byte-identical copy of the stamp on another inode.
+      Files.copy(marker, stamp, StandardCopyOption.COPY_ATTRIBUTES)
+      assertNotEquals(inodeOf(stamp), inodeOf(marker))
+      refusing(w, "store-root")(attempt())
+      Files.delete(stamp)
+      Files.createLink(stamp, marker)
+      assertEquals(inodeOf(stamp), inodeOf(marker))
+      assertEquals(reader.built.get, 0)
+
+      // Another directory of equal content, with its marker, its objects and its stamp copied: other inodes.
+      val target = w.dir.base.resolve("copy")
+      Files.createDirectory(target, privateDirectory)
+      Using.resource(Files.walk(w.dir.path))(_.iterator().asScala.toVector).sortBy(_.toString).filter(_ != w.dir.path).foreach { from =>
+        val to = target.resolve(w.dir.path.relativize(from).toString)
+        if (Files.isDirectory(from, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(to, privateDirectory)
+        else Files.copy(from, to, StandardCopyOption.COPY_ATTRIBUTES)
+      }
+      val copied = listing(target)
+      val copy = DiskByteFixture.Root(w.dir.base, target)
+      refusing(w, "store-root")(attempt(w.launch(reader, location = copy.location, path = copy.path)))
+      assertEquals(listing(target), copied)
+      assertEquals(reader.built.get, 0)
+
+      // A second holder in the process is excluded while the first handle lives, and refused by its own code.
+      serve(w, w.launch(reader)) { _ =>
+        val second = new Reader
+        refusing(w, "store-root-busy")(attempt(w.launch(second)))
+        assertEquals(second.built.get, 0)
+      }
+      probe.assertAvailable(shared = false, available = true)
+
+      // A cancelled serving releases the lease.
+      val observed = observe(w.launch(reader))
+      val resolution = EmbeddingResolution.declared(w.config, observed.saved)
+      run(IO.deferred[Unit].flatMap { held =>
+        observed.resolve(resolution).serving(w.config, EmbeddingIdentity.declared(resolution, _ => ())).start
+          .use(_ => held.complete(()) *> IO.never[Unit]).start.flatMap { fiber =>
+            held.get *> IO.blocking(probe.assertAvailable(shared = false, available = false)) *> fiber.cancel
+          }
+      })
+      probe.assertAvailable(shared = false, available = true)
+    } }
+  }
+
+  database.test("a Reserved and a Verified import are refused by their standing before the directory is looked at") { db =>
+    timed("incomplete standings") { worlds(db) { reserved =>
+      assertEquals(reserved.complete(until = Some(StoreMigration.Step.Readback)), None)
+      val before = mark(reserved)
+      refusing(reserved, "transfer-reserved")(serve(reserved, reserved.launch(new Reader))(_ => fail("a handle was delivered")))
+      unchanged(reserved, before)
+      another { second => worlds(second) { verified =>
+        assertEquals(verified.complete(until = Some(StoreMigration.Step.Retire)), None)
+        refusing(verified, "transfer-reserved")(serve(verified, verified.launch(new Reader))(_ => fail("a handle was delivered")))
+      } }
+    } }
+  }
+
+  database.test("an import of an archive with no file is bound to its root all the same: its selection is compared and it is served") { db =>
+    timed("empty archive") { worlds(db) { w =>
+      w.complete(files = Vector.empty)
+      val reader = new Reader
+      refusing(w, "store-placement")(serve(w, w.launch(reader, selected = other(w.pin)))(_ => fail("a handle was delivered")))
+      serve(w, w.launch(reader))(served => assertEquals(raw(served, w.owner, w.session), List.empty[String]))
+    } }
+  }
+
+  database.test("the route serves only: every strict command and the collection control are refused by their code, at admission and at the action") { db =>
+    timed("serving only") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      val launch = w.launch(reader)
+      val observed = observe(launch)
+      val resolution = EmbeddingResolution.declared(w.config, observed.saved)
+      val before = mark(w)
+      Vector(StoreLaunch.Command("search-verify", Nil), StoreLaunch.Command("search-verify-held", Nil), StoreLaunch.Command("search-fill", Nil),
+        StoreLaunch.Command(MongoCollectionControl.CommandName, Nil)).foreach { command =>
+        assertEquals(code(run(launch.admit(command))), "store-serving-only")
+        assertEquals(code(run(observed.resolve(resolution).strict(w.config.copy(nativeStore = Some(NativeStoreSettings.Mongo(db.endpoint, 30.seconds,
+          NativeStoreSettings.Placement.OnDisk(w.dir.path)))), command, _ => ()).use(identity))), "store-serving-only")
+      }
+      unchanged(w, before)
+      assertEquals(reader.built.get, 0)
+    } }
+  }
+
+  database.test("the public entrance opens the directory by its path, as the production opener does") { db =>
+    timed("public entrance") {
+      val keys = Files.createTempDirectory("chronicle-imported-files-key-")
+      try MongoSelectedFixture.directory { base =>
+        val w = new World(db, DiskByteFixture.Root(base, Files.createDirectory(base.resolve("root"), privateDirectory)), keys)
+        w.completed()
+        val launch = MongoSelectedStore.launchImportedFiles(NativeStoreSettings.Mongo(db.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(w.dir.path)), w.pin, production)
+        serve(w, launch)(served => assertEquals(raw(served, w.owner, w.session), inherited))
+        assertEquals(code(serve(w, MongoSelectedStore.launchImportedFiles(NativeStoreSettings.Mongo(db.endpoint, 30.seconds,
+          NativeStoreSettings.Placement.OnDisk(w.dir.path)), other(w.pin), production))(_ => ())), "store-placement")
+      } finally { Files.deleteIfExists(keys.resolve("key")); Files.delete(keys) }
+    }
+  }
+}
+
+/** The independent images that these suites compare around every probe, refusal and admission: the directory through a recursive
+  * listing that never follows a link, the database through its physical catalogue, its head and every document. */
+private[mongodb] object ImportedFilesObservations {
+  /** One entry of the directory, read without following a link: name, type, device, inode, links, length and SHA-256 (regular files). */
+  type Entry = (String, String, Long, Long, Long, Long, String)
+  def listing(root: Path): Vector[Entry] = {
+    val found = Vector.newBuilder[Entry]
+    def visit(path: Path): Unit = {
+      val basic = Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+      val unix = Files.readAttributes(path, "unix:dev,ino,nlink", LinkOption.NOFOLLOW_LINKS)
+      def number(name: String): Long = unix.get(name).asInstanceOf[java.lang.Number].longValue
+      val kind = if (basic.isSymbolicLink) "link" else if (basic.isDirectory) "dir" else if (basic.isRegularFile) "file" else "other"
+      val (size, digest) = if (kind == "file") {
+        val hash = MessageDigest.getInstance("SHA-256")
+        Using.resource(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) { in =>
+          val buffer = new Array[Byte](8192)
+          Iterator.continually(in.read(buffer)).takeWhile(_ >= 0).foreach(read => hash.update(buffer, 0, read))
+        }
+        basic.size() -> hash.digest().map(b => f"$b%02x").mkString
+      } else 0L -> ""
+      found += ((root.relativize(path).toString, kind, number("dev"), number("ino"), number("nlink"), size, digest))
+      if (kind == "dir") Using.resource(Files.list(path))(_.iterator().asScala.toVector).sortBy(_.toString).foreach(visit)
+    }
+    visit(root)
+    found.result().sortBy(_._1)
+  }
+
+  type Image = (Vector[BsonDocument], Vector[(String, String, BsonDocument, Vector[BsonDocument], Option[UUID], Vector[BsonDocument])])
+  def image(db: TestDatabase): Image = {
+    val observed = MongoInventory.read(db.endpoint, MongoLimits.production)
+    (observed.headRows, observed.objects.map(o => (o.name, o.kind, o.options, o.indexes, o.uuid, db.rows(o.name))).sortBy(_._1))
+  }
+  val Writes = List("insert", "update", "delete", "findAndModify", "create", "createIndexes", "drop", "dropIndexes")
+  def written(db: TestDatabase): List[Long] = Writes.map(command => scala.util.Try(db.ran(command)).getOrElse(0L))
+  def head(db: TestDatabase): Long = db.store().read(_.head)
 }
