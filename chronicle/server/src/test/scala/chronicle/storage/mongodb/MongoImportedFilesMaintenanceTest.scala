@@ -25,6 +25,16 @@ import ponygirls.retrieval.lexical.LexicalRule
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
+import cats.effect.Deferred
+import cats.effect.std.Queue
+import chronicle.api.IngestReceipt
+import chronicle.plugins.StoreModules
+import chronicle.storage.mongodb.MongoPublicEntrance.{Client, answer, serving as entered}
+import distage.{Module, ModuleDef}
+import io.circe.Json
+import ponygirls.retrieval.CollectionBacklog
+import java.net.URI
+import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 
 /** The physical erase of an inherited directory, by runs on a real private directory.
   *
@@ -559,5 +569,193 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
     Vector("first", "later", "ended", "neighbor", "live").foreach(role => assert(last.contains(s"$role/object"), s"the $role role has object rows"))
     Vector("neighbor/tail", "neighbor/epoch", "live/tail", "live/attempt").foreach(key => assert(last.contains(key), s"the compared rows include $key"))
     println(s"  rows compared at the end, by role and kind: ${last.toVector.sortBy(_._1).mkString("; ")}")
+  }
+
+  // ---- the public entrance: Main.run over the completed import, by the server's own file ----------------------------------------
+
+  private val carriedObjects = Vector("first" -> Vector("first-object-0001".getBytes(UTF_8), "first-object-0002".getBytes(UTF_8)),
+    "survivor" -> Vector("survivor-object-1".getBytes(UTF_8), "survivor-object-2".getBytes(UTF_8)))
+  /** A completed file-placed import of two sessions on a real private directory, the import's own deployment, and what the import carried. */
+  private final class Completed(val deployment: Deployment, val dir: DiskByteFixture.Root, val world: Import, val first: Inherited, val survivor: Inherited) {
+    val owner: String = deployment.owner
+    /** The deployment's configuration with a listener of its own. */
+    val listener: Config = { val port = ModelsMountCases.freePort(); deployment.config.copy(listenPort = port, allowedOrigin = s"http://127.0.0.1:$port") }
+  }
+  private def completed(db: TestDatabase, base: Path): Completed = {
+    val deployment = new Deployment(base.resolve("key"))
+    val dir = DiskByteFixture.Root(base, Files.createDirectory(base.resolve("root"), privateDirectory))
+    val world = new Import(db, dir, deployment)
+    val made = world.complete(carriedObjects)
+    new Completed(deployment, dir, world, made(0), made(1))
+  }
+  private def objectBytes(dir: Path, names: Set[String]): Set[Vector[Byte]] = names.map(hex => Files.readAllBytes(dir.resolve(path(hex))).toVector)
+  private def held(tag: String): Set[Vector[Byte]] = carriedObjects.collectFirst { case (`tag`, objects) => objects.map(_.toVector).toSet }.get
+
+  /** The server's file of the import: its own deployment (users, account key, declared embedding identity, indexing default and
+    * policy) on `db`, and the dedicated member `inheritedFiles` with the directory and the pin as given (the import's own binding,
+    * or the same with one field changed). */
+  private def entranceFile(base: Path, name: String, db: TestDatabase, w: Completed, pin: RootBinding): String = {
+    val accounts = w.deployment.config.accounts.get
+    val content = IdentityCases.json(w.listener.copy(accounts = None), IdentityCases.declared(w.listener)).mapObject { fields =>
+      List("jdbcUrl", "databaseUser", "databasePasswordFile", "databaseLimits").foldLeft(fields)(_.remove(_))
+        .add("storage", Json.fromString("mongodb"))
+        .add("mongodb", Json.obj("url" -> Json.fromString(db.endpoint.uri), "database" -> Json.fromString(db.endpoint.database)))
+        .add("search", Json.obj("index" -> Json.fromString("shared"), "indexDeadlineMs" -> Json.fromInt(5000)))
+        .add("accounts", Json.obj("enabled" -> Json.fromBoolean(accounts.enabled), "keyFile" -> Json.fromString(accounts.keyFile.get),
+          "signup" -> Json.obj("enabled" -> Json.fromBoolean(accounts.signup.enabled), "requireApproval" -> Json.fromBoolean(accounts.signup.requireApproval),
+            "maxUsers" -> Json.fromInt(accounts.signup.maxUsers)),
+          "enrollment" -> Json.obj("enabled" -> Json.fromBoolean(accounts.enrollment.enabled), "ttlSeconds" -> Json.fromInt(accounts.enrollment.ttlSeconds))))
+        .add("inheritedFiles", Json.obj("directory" -> Json.fromString(w.dir.path.toString), "pin" -> Json.obj("version" -> Json.fromInt(pin.version),
+          "archive" -> Json.fromString(pin.archive.toString), "nonce" -> Json.fromString(pin.nonce.toString),
+          "device" -> Json.fromLong(pin.device), "inode" -> Json.fromLong(pin.inode))))
+    }
+    Files.writeString(base.resolve(name), content.noSpaces).toString
+  }
+
+  /** The deployment declares no static token (a token in the file would no longer be the import's), so the owner issues one of its own
+    * through the account interface, by a browser session of the owner. */
+  private def issuedIngestToken(c: Config, owner: String): String = Using.resource(new Client(c, "")) { browser =>
+    Using.resource(HttpClient.newHttpClient()) { http =>
+      val request = HttpRequest.newBuilder(URI.create(c.allowedOrigin + "/api/account/v1/tokens")).header("Origin", c.allowedOrigin)
+        .header("Cookie", browser.login(owner)).header("Content-Type", "application/json").header("X-Account-Actor", ponygirls.auth.AccountJson.actor(owner))
+        .POST(HttpRequest.BodyPublishers.ofString(Json.obj("name" -> Json.fromString("entrance"), "scopes" -> Json.arr(Json.fromString("Ingest"))).noSpaces)).build()
+      val reply = http.send(request, HttpResponse.BodyHandlers.ofString())
+      assertEquals(reply.statusCode(), 200)
+      Wire.parse(reply.body()).hcursor.get[String]("secret").toOption.get
+    }
+  }
+  private def carried(session: UUID): IngestReceipt = IngestReceipt(UUID.randomUUID(), session, 1, UUID.randomUUID())
+  private def bytesOf(content: String): Right[Int, Vector[Byte]] = Right(content.getBytes(UTF_8).toVector)
+
+  database.test("Main.run serves a completed file-placed import by inheritedFiles, is released and serves again; the same file with one field of the pin changed is refused and changes nothing") { db =>
+    timed("public entrance, inheritedFiles") { MongoSelectedFixture.directory { base =>
+      val w = completed(db, base)
+      val file = entranceFile(base, "serve.json", db, w, w.world.pin)
+      val other = entranceFile(base, "changed.json", db, w, w.world.pin.copy(nonce = UUID.randomUUID()))
+      // What the import left, read from the directory and the database before the product is called.
+      assertEquals(objectBytes(w.dir.path, w.first.names), held("first"))
+      assertEquals(objectBytes(w.dir.path, w.survivor.names), held("survivor"))
+      val directory = listing(w.dir.path)
+      val imageBefore = image(db)
+      // The control: one field of the pin is another's; no start, nothing written, nothing unlinked.
+      assertEquals(answer("serve", other), (1, Some("identity" -> "store-placement")))
+      assertEquals(listing(w.dir.path), directory, "the refused start changed the directory")
+      assertEquals(image(db), imageBefore, "the refused start changed the database")
+      // Each serving: the carried sessions are read with their bytes through the HTTP API, and a new ingest is written and read back.
+      def through[A](use: Client => A): A = entered(file) { Using.resource(new Client(w.listener, issuedIngestToken(w.listener, w.owner))) { client =>
+        assertEquals(client.raw(w.owner, carried(w.first.session)), bytesOf(w.first.content))
+        assertEquals(client.raw(w.owner, carried(w.survivor.session)), bytesOf(w.survivor.content))
+        use(client)
+      }}
+      val (earlier, later) = (Product.snapshot(), Product.snapshot())
+      val receipt = through { client =>
+        val made = client.ingest(earlier)
+        assertEquals(client.raw(w.owner, made), bytesOf(earlier.files.head.content))
+        made
+      }
+      assertEquals(IdentityCases.command("search-verify", file)._1, 0)
+      through { client =>
+        assertEquals(client.raw(w.owner, receipt), bytesOf(earlier.files.head.content))
+        val written = client.ingest(later)
+        assertEquals(client.raw(w.owner, written), bytesOf(later.files.head.content))
+      }
+      // The directory still holds every imported object, byte for byte, after both servings.
+      assertEquals(objectBytes(w.dir.path, w.first.names), held("first"))
+      assertEquals(objectBytes(w.dir.path, w.survivor.names), held("survivor"))
+    } }
+  }
+
+  // ---- one scheduled turn on the inherited directory ---------------------------------------------------------------------------
+
+  private final case class Wait(delay: FiniteDuration, elapsed: Deferred[IO, Unit], cancelled: Deferred[IO, Unit])
+  /** The ports the case reads: the served store, held as the last resource of the graph. */
+  private final class Held(val selected: MongoSelectedStore)
+
+  /** The graph the public entrance builds (`StoreModules.production`) with ONE binding replaced, as `MongoScheduledRoleTest.graph`
+    * replaces it: the schedule's wait is the case's own gate, completed by the case and by nothing else. */
+  private def scheduled(sleeps: Queue[IO, Wait]): Module = StoreModules.production.overriddenBy(new ModuleDef {
+    make[EpochMaintenance.Schedule].fromValue(EpochMaintenance.Schedule(EpochMaintenance.interval, delay => IO.uncancelable { poll =>
+      for {
+        elapsed <- Deferred[IO, Unit]
+        cancelled <- Deferred[IO, Unit]
+        _ <- sleeps.offer(Wait(delay, elapsed, cancelled))
+        _ <- poll(elapsed.get).onCancel(cancelled.complete(()).void)
+      } yield ()
+    }))
+  }) ++ new ModuleDef { make[Held].from((selected: MongoSelectedStore) => new Held(selected)) }
+
+  private def process(file: String, sleeps: Queue[IO, Wait]) =
+    DarkStoreProcess.serve[Held](file, scheduled(sleeps), workersEnabled = true, MongoSelectedFixture.watch, _ => IO.unit)
+
+  database.test("one scheduled turn on the inherited directory, served by Main's graph through inheritedFiles, erases what a purge and an abandoned upload owe and no object the import still names") { db =>
+    timed("scheduled turn, inheritedFiles") { MongoSelectedFixture.directory { base =>
+      val w = completed(db, base)
+      val file = entranceFile(base, "serve.json", db, w, w.world.pin)
+      val sleeps = Queue.unbounded[IO, Wait].unsafeRunSync()
+      val left = run(process(file, sleeps).use { running =>
+        val selected = running.root.selected
+        def backlogs: Map[PiecesCollection.Namespace, CollectionBacklog] = selected.storage.searchUnits.get.collectionBacklogs
+        for {
+          waiting <- sleeps.take
+          arranged <- IO.blocking {
+            // The debt: the purge of a carried session (its objects stay until a pass erases them) and an upload that was abandoned with a part.
+            assertEquals(read(selected, w.owner, w.first.session), Right(List(w.first.content)))
+            assert(selected.storage.mutations.mutate(w.owner)(_.purge(w.first.session)), "purge of the carried session")
+            val uploads = selected.storage.uploads(w.deployment.config, UploadPolicy.production)
+            val abandoned = uploads.open(w.owner, UploadFixtures.declaration(UploadFixtures.source(), 0, endedContent, None)).uploadId
+            UploadFixtures.send(uploads, w.owner, abandoned, UploadFixtures.part(0, endedContent))
+            uploads.abort(w.owner, abandoned)
+            // Read back from the store's rows and the directory's entries, not from the pass.
+            assertEquals(purgedNames(db), w.first.names, "the rows say the purged session's objects are owed, and they are the importer's own")
+            assert(endedNames(db).nonEmpty, "the rows say the abandoned upload's part is owed")
+            val owed = purgedNames(db) ++ endedNames(db)
+            val entries = listing(w.dir.path)
+            owed.foreach(hex => assertEquals(entries.find(_._1 == path(hex)).map(e => (e._2, e._5)), Some(("file", 1L)), s"$hex is a regular final of one link before the turn"))
+            assertEquals(objectBytes(w.dir.path, w.survivor.names), held("survivor"))
+            assert(backlogs.values.exists(_.items > 0L), s"the purge left index work to collect: $backlogs")
+            (owed, entries, objectRows(db), backlogs)
+          }
+          (owed, entries, rows, queued) = arranged
+          _ <- IO.blocking(assert(selected.storage.upkeep.get.last.isEmpty, "no turn ran before the case released one"))
+          _ <- waiting.elapsed.complete(())
+          next <- sleeps.take // The next wait acknowledges the whole pass before it.
+          done <- IO.blocking {
+            assertEquals(next.delay, EpochMaintenance.interval)
+            assertEquals(purgedNames(db), Set.empty[String], "the debt of the purge is gone")
+            assertEquals(endedNames(db), Set.empty[String], "the debt of the abandoned upload is gone")
+            val after = listing(w.dir.path)
+            assertEquals(after, entries.filterNot(e => owed.map(path)(e._1)), "the directory lost exactly the owed names, every other entry is equal")
+            val now = objectRows(db).map(o => o.hex -> o).toMap
+            rows.foreach { o =>
+              if (owed(o.hex)) assertEquals(now.get(o.hex).map(n => (n.state, n.proof)), Some(("Erased", 0)), s"${o.hex} is erased with an empty proof")
+              else if (o.state != "Erased") assertEquals(now.get(o.hex), Some(o), s"the row of ${o.hex}, which the import or a live write still names, is as it was")
+            }
+            assertEquals(objectBytes(w.dir.path, w.survivor.names), held("survivor"), "the survivor's objects are there, byte for byte")
+            assertEquals(read(selected, w.owner, w.survivor.session), Right(List(w.survivor.content)))
+            assert(read(selected, w.owner, w.first.session).isLeft, "the purged session is no longer served")
+            selected.storage.upkeep.get.last match {
+              case Some(MongoCollectionControl.Outcome.Ran(None, MongoCollectionControl.Collection.Turn(_, pieces, heads))) =>
+                assertEquals((pieces.end, heads.end), (MongoCollectionControl.End.Idle, MongoCollectionControl.End.Idle))
+                assertEquals((pieces.queued, heads.queued), (Right(MongoCollectionControl.Queued(0L, None, None)), Right(MongoCollectionControl.Queued(0L, None, None))))
+                List(PiecesCollection.Namespace.Pieces -> pieces, PiecesCollection.Namespace.Heads -> heads).foreach { (namespace, turn) =>
+                  assertEquals(turn.advanced > 0, queued(namespace).items > 0L, s"the turn advanced the $namespace queue as its independent backlog said")
+                }
+              case other => fail(s"the scheduled turn left no typed account: $other")
+            }
+            assert(backlogs.values.forall(_.items == 0L), s"the turn left index work behind: $backlogs")
+            after
+          }
+        } yield done
+      })
+      // Released and served again through the same route: the carried session reads and the purged one stays refused.
+      assertEquals(listing(w.dir.path), left, "the release changed the directory")
+      run(process(file, Queue.unbounded[IO, Wait].unsafeRunSync()).use(running => IO.blocking {
+        val selected = running.root.selected
+        assertEquals(listing(w.dir.path), left, "the second serving changed the directory")
+        assertEquals(read(selected, w.owner, w.survivor.session), Right(List(w.survivor.content)))
+        assert(read(selected, w.owner, w.first.session).isLeft, "the purged session stays purged")
+        assertEquals(objectBytes(w.dir.path, w.survivor.names), held("survivor"))
+      }))
+    } }
   }
 }
