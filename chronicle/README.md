@@ -244,7 +244,18 @@ The dashboard's Models view (Activity, Models) reads `/api/models/v1` ([contract
 
 Set `storage` in the server's JSON file to `postgresql` (the default if omitted) or `memory`. `mongodb` and
 `clickhouse` are recognized but refused in `config`; any other value, including `null`, is invalid. The NixOS and
-Home Manager modules do not render `storage`; their generated configurations continue to select PostgreSQL.
+Home Manager modules do not render `storage` for PostgreSQL; a host that selects a native store is refused by the
+module's release veto. Changing `storage` moves no data.
+
+This table is the one place that states what each store is released for in this revision; the two native stores
+have an operator page each, which says what is true of that store today.
+
+| `storage` | Can serve | Can import (`migrate-store` target) | Can run a stopped command | Can reclaim |
+|---|---|---|---|---|
+| `postgresql` (default) | yes: `serve`, `serve-standby` | no (it is the source) | yes: `migrate`, `reseed-claim-order`, `search-fill`, `search-verify`, `count-embedding-change` | yes: the background upkeep of `serve` |
+| `memory` | yes, keeping nothing between processes | no | no: each refuses `config` | nothing outlives the process |
+| `mongodb` | no: refused `config` ([MongoDB operator page](docs/mongodb-operator.md)) | no: `NotReady` | no: refused `config` | no |
+| `clickhouse` | no: refused `config` ([ClickHouse operator page](docs/clickhouse-operator.md)) | no: `NotReady` | no: refused `config` | no |
 
 PostgreSQL requires `jdbcUrl`, `databaseUser`, `databasePasswordFile` and `databaseLimits`, with the existing rules
 for the optional pool sizing and start wait inside `databaseLimits`. For `memory` omit all four, or supply the whole
@@ -298,7 +309,10 @@ preparations do not block preparation. The receipt probe compares only the curre
 checkpoint, with the exporter's 2 MiB native JSONB bound; a checkpoint over that bound reports `Limit`.
 For a compressed checkpoint this check uses the codec's worst-case expansion, before expanding the value.
 
-### `migrate-store`: moving the archive to MongoDB or ClickHouse (offline; no store is released)
+### `migrate-store`: moving the archive to MongoDB or ClickHouse (offline)
+
+Which target, if any, this revision can carry out is stated by the [store table](#selecting-a-store) and the
+store's operator page; nothing below changes it.
 
 ```text
 chronicle-server migrate-store transfer.json run    8bed0306-0991-4d86-b0a2-347ffdb43122
@@ -313,7 +327,7 @@ reuse one, and give the same UUID to `resume` and `cancel`. Nothing else selects
 no environment bypass and no reverse or in-memory route. Files placement, a source that already keeps bytes outside
 the database, mixed placements and a `storage` other than the two native stores are not this command.
 
-**Not released.** In this build **neither** target can be carried out: MongoDB has its endpoint and a checked,
+**Not released** (see the [store table](#selecting-a-store)). In this build **neither** target can be carried out: MongoDB has its endpoint and a checked,
 read-only reopen, ClickHouse has its checked reopen, but neither has its released opener and its rehearsal on a
 restored representative database yet. A request that is valid in every other way ends `NotReady` before anything is
 frozen or opened at the target, for an empty archive too, and nothing in the configuration changes that. Do not plan a
@@ -390,7 +404,7 @@ established on stored bits and posting words.
 
 ### PostgreSQL transfer source fence (internal)
 
-This is the source decision only; the command that drives it is [`migrate-store`](#migrate-store-moving-the-archive-to-mongodb-or-clickhouse-offline-no-store-is-released), which carries no request in this build. Before a
+This is the source decision only; the command that drives it is [`migrate-store`](#migrate-store-moving-the-archive-to-mongodb-or-clickhouse-offline), which carries out a request only for a target the [store table](#selecting-a-store) names. Before a
 transfer, stop both serving modes, all automatic restarts, and other writers. The freeze waits a bounded
 time for existing transactions to leave the owned base tables in Chronicle's schema, then commits the write
 guards and the freeze marker together. A process left running is not stopped by the fence; its later writes fail.
@@ -5236,7 +5250,10 @@ Job `completedWindows`/`totalWindows` count actual source windows, advancing onl
 
 The default ingest body bound remains 8MiB; the named hard maximum is 512MiB. Size the explicit body limit for JSON encoding overhead, not raw source bytes alone. The observed import needs a 256MiB body limit, 256MiB per-file bound and 100,000-message bound; configure these explicitly rather than raising every deployment's defaults. Only ingestion uses the larger limit. Login remains capped at 16KiB; MCP, WebSocket frames and collector progress remain capped at 64KiB. Each small transport also respects a smaller configured body limit. Request streams remain bounded. Native resources include migrations001–005.
 
-### MongoDB transfer protocol (offline; reached by `migrate-store`, which is not released)
+### MongoDB transfer protocol (offline; reached by `migrate-store`)
+
+Whether `migrate-store` carries out a MongoDB request in this revision is stated by the
+[store table](#selecting-a-store) and the [MongoDB operator page](docs/mongodb-operator.md).
 
 Before freezing PostgreSQL, the runner opens the import-only target and obtains the MongoDB UUID of its
 runtime-head collection. Together with the database name this identifies the successor, including on reopen.

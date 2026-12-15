@@ -706,8 +706,10 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   brings the options of the managed ClickHouse provider
   (`ponygirls.serviceClickhouse`, [`nix/clickhouse/README.md`](nix/clickhouse/README.md)) as it
   brings the PostgreSQL provider's, and a key's `connections.<key>` is a value
-  of the `clickhouse` option. Manure, Blabber and Chronicle have no such option
-  yet and stay on PostgreSQL:
+  of the `clickhouse` option. Manure and Blabber have no such option yet and
+  stay on PostgreSQL; Chronicle's `storage` option refuses its native stores in
+  this revision (what each store is released for:
+  [`chronicle/README.md`](chronicle/README.md#selecting-a-store)):
 
   ```nix
   { config, inputs, ... }:
