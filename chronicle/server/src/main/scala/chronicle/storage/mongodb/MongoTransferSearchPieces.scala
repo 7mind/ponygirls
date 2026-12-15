@@ -94,10 +94,14 @@ private[mongodb] final class MongoTransferSearchPieces(deploy: MongoTransfer.Dep
     view.next(Kind.IndexOmission, MongoTransferSearchOmissions.keyspace(sid, gid), None).map(_.asInstanceOf[Record.IndexOmission])
   private def pieceAt(view: StageView, id: IndexId, n: Int): Option[Record.IndexPiece] =
     view.next(Kind.IndexPiece, installation(id).parts :+ Part.Num(n), None).map(_.asInstanceOf[Record.IndexPiece])
-  private def runBinding(view: StageView, g: Record.Generation, run: Option[WireRun], at: Key): Unit = run.foreach { r =>
+  /** The job a publication names: of its revision and profile, and either still under the run that made the publication or RENEWED after it (a rebuild,
+    * a mass retry, a retry of a completed job or a change of the embedding space gives the row a new run under a later fence, Queued; a worker that then
+    * fails it leaves it Failed). A renewed job that had completed would have published its own run and replaced this publication, so it is never Complete.
+    * The freeze refuses a job that is Running. */
+  private def runBinding(view: StageView, g: Record.Generation, run: Option[WireRun], fence: Option[Long], at: Key): Unit = run.foreach { r =>
     val job = exact(view, Key(Kind.Job, Vector(Part.Id(r.job))), at).asInstanceOf[Record.Job]
-    need(g.run.contains(r.run) && job.run == r.run && job.revision == RevisionId(g.id.session, g.revision) && job.profile == g.profile,
-      at, Refusal.MissingLink)
+    need(g.run.contains(r.run) && job.revision == RevisionId(g.id.session, g.revision) && job.profile == g.profile &&
+      (job.run == r.run || (fence.exists(_ < job.fence) && job.state != JobState.Complete)), at, Refusal.MissingLink)
   }
   private def stagedMode(view: StageView, g: Record.Generation, r: Record.IndexInstallation): ManifestMode.Vectors = {
     val at = key(r)
@@ -144,7 +148,7 @@ private[mongodb] final class MongoTransferSearchPieces(deploy: MongoTransfer.Dep
         need(expect.installation.contains(i.id) && expect.live && expect.incarnation == i.incarnation && expect.description.contains(i.description) &&
           i.admissionOwner.contains(s.owner) && i.state == (if (held) InstallationState.Held else InstallationState.Installed) &&
           b.revision == r.id && b.revisionBinding == r.binding && g.lineage.exists(_.pieces == i.pieceCount), at, Refusal.ManifestMismatch)
-        runBinding(view, g, b.resumed, at)
+        runBinding(view, g, b.resumed, b.fence, at)
         val m = stagedMode(view, g, i)
         val previous = more.fold(StageProgress.Empty)(readProgress(_, at))
         need(previous.next >= 0 && previous.next <= i.pieceCount, at, Refusal.InvalidCursor)
@@ -168,7 +172,7 @@ private[mongodb] final class MongoTransferSearchPieces(deploy: MongoTransfer.Dep
           b.profile == g.profile && g.lineage.exists(_.pieces == b.pieceCount), at, Refusal.ManifestMismatch)
         MongoTransferSearchOmissions.assemble(o, scratch = false).binding.origin match {
           case J.Origin.PublishedFill => need(b.previousPublication.contains(g.id.id), at, Refusal.ManifestMismatch)
-          case J.Origin.Claimed(job, run, _, _) => runBinding(view, g, Some(WireRun(job, run)), at)
+          case J.Origin.Claimed(job, run, fence, _) => runBinding(view, g, Some(WireRun(job, run)), Some(fence), at)
         }
         val pins = b.indexed.toVector.flatMap(i => i.expected.toVector ++ i.carryParent) ++ o.receipt.detached.toVector.flatMap(_.pin)
         pins.foreach(p => need(p.publication == MongoTransferSearchOmissions.publication(p.version).filter(i =>
