@@ -688,3 +688,199 @@ final class PostgresToMongoRehearsedContentTest extends ServerSuite {
     }
   }
 }
+
+/** The job queue, the collectors and the workers of a real PostgreSQL archive, worked from the served MongoDB. */
+final class PostgresToMongoRehearsedWorkTest extends ServerSuite {
+  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 10.minutes
+  import Rehearsed.*
+  import MongoTransferWorkImportFixtures.{Accepted, Input, report}
+  import UploadFixtures.Content
+
+  private val owner = "a"
+  private val kept = ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), ProblemPassages.Point(1, 0), false, "kept goal", List("synthetic"))))
+
+  private final case class Keys(s1: UUID, src1: SourceIdentity, space: String, chunk: Chunk, massEnvelope: ClientEnvelope, rebuildId: UUID, plan: OwnerReindexPreview,
+      receipt: OwnerReindexOutcome, newAck: CollectorProgressAck, sequence: Long) {
+    override def toString: String = "Keys"
+  }
+
+  private def reserve(a: SessionArchive, claim: Claim, key: CheckpointKey): Int = a.reserveAnnotation(claim, key) match {
+    case AnnotationReservation.Reserved(attempt) => attempt
+    case other => throw new AssertionError(s"the window was not authorized: $other")
+  }
+  private def claimNow(a: SessionArchive): Claim = a.claim(a.knownProfiles, ClaimScope.Owner(owner), 300).getOrElse(throw new AssertionError("no job could be claimed"))
+  /** The claims of the owner's queue, taken in the order the store gives them. */
+  private def claimAll(a: SessionArchive): Vector[Claim] =
+    Iterator.continually(a.claim(a.knownProfiles, ClaimScope.Owner(owner), 300)).take(16).takeWhile(_.nonEmpty).map(_.get).toVector
+  /** The claim of the session's job, the others given back to the queue. */
+  private def claimFor(a: SessionArchive, session: UUID): Claim = {
+    val held = ListBuffer.empty[Claim]
+    val found = Iterator.continually(a.claim(a.knownProfiles, ClaimScope.Owner(owner), 300)).take(16).takeWhile(_.nonEmpty).map(_.get).find { c => held += c; c.sessionId == session }
+    held.toVector.filterNot(c => found.exists(_ eq c)).foreach(c => assert(a.defer(c, 2), "a claim was not returned"))
+    found.getOrElse(throw new AssertionError(s"the session's job was not claimed; claimed ${held.map(c => (c.revision, c.targetEpoch)).mkString(",")}"))
+  }
+
+  /** The history, made through the doors of `x`: a run that accepted a window, stored the embedding of it and kept a window's
+    * partial answer and was deferred; a second session; a rebuild; a failure; a mass retry; a failure; two reports of a collector. */
+  private def history(x: Doors, ia: Identity): Keys = {
+    val a = x.archive
+    val src1 = UploadFixtures.source()
+    val c1 = UploadFixtures.header(1) ++ UploadFixtures.pi("m1", "s", "user", "first window of the deferred run", 1) ++ UploadFixtures.pi("m2", "m1", "assistant", "second window", 2)
+    val r1 = a.ingest(owner, UploadFixtures.request(src1, 0, c1))
+    val claim = claimNow(a)
+    assertEquals(claim.jobId, r1.jobId)
+    val space = EmbeddingSpaceDescriptor.from(x.config.embedding).id
+    val k0 = IndexCheckpoints.annotation(claim, 0, Input)
+    a.acceptAnnotation(claim, k0, reserve(a, claim, k0), 0, Accepted)
+    val chunk = Chunk(UUID.randomUUID(), r1.sessionId, "first window", "a summary", Nil, Nil, 0.0)
+    a.checkpoint(claim, IndexCheckpoints.embedding(claim, 0, 0, space, List(chunk)), CheckpointJson.vectors(List(List(1.0, 0.0, 0.0))))
+    val k1 = IndexCheckpoints.annotation(claim, 1, Input)
+    a.continueAnnotation(claim, k1, reserve(a, claim, k1), AnnotationPartial(kept, 2, 1, 1, Vector(1), UUID.randomUUID()))
+    assert(a.defer(claim, 2), "the deferred run was not returned to the queue")
+    a.ingest(owner, UploadFixtures.request(UploadFixtures.source(), 0, UploadFixtures.header(1) ++ UploadFixtures.pi("n1", "s", "user", "another session", 1)))
+    val plan = x.reindex.preview(owner)
+    val rebuildId = UUID.randomUUID()
+    val receipt = x.reindex(owner, rebuildId, plan.targetProfile, plan.selectionHash, true)
+    a.fail(claimNow(a), UnmatchedDecision.code, IndexingStage.Annotation)
+    val mass = x.auth.previewMassRetry(ia)
+    val massEnvelope = ClientEnvelope(UUID.randomUUID(), Operation.ApplyMassRetry(mass.targetProfile, mass.selectionHash, true))
+    x.auth.mutate(ia, massEnvelope)
+    a.fail(claimNow(a), "model-http", IndexingStage.Embedding)
+    a.claim(a.knownProfiles, ClaimScope.Owner(owner), 300).foreach { last =>
+      val key = IndexCheckpoints.annotation(last, 0, Input)
+      a.continueAnnotation(last, key, reserve(a, last, key), AnnotationPartial(kept, 2, 1, 1, Vector(1), UUID.randomUUID()))
+      assert(a.defer(last, 2), "the last run was not returned to the queue")
+    }
+    assert(x.collectors.update(owner, report, Instant.now()).accepted)
+    val newAck = x.collectors.update(owner, report.copy(sequence = report.sequence + 1), Instant.now())
+    assert(newAck.accepted)
+    Keys(r1.sessionId, src1, space, chunk, massEnvelope, rebuildId, plan, receipt, newAck, report.sequence + 1)
+  }
+
+  /** A stored partial with its kept parts as the product parses them (a store writes the column in its own spacing). */
+  private def settled(answer: Answer): Answer = answer.map {
+    case PartialLoad.Found(row, ledger, chain) => PartialLoad.Found(row.copy(kept = row.kept.map(t => io.circe.parser.parse(t).fold(_ => t, _.noSpacesSortKeys))), ledger, chain)
+    case other => other
+  }
+  /** What the owner's claims find: their order and, for each, the worker's decisions about the windows of the deferred run. The
+    * claims are given back, so that nothing runs at a freeze. */
+  private def claims(x: Doors, k: Keys): Vector[Any] = {
+    val a = x.archive
+    val taken = claimAll(a)
+    val seen = taken.map { claim =>
+      val k0 = IndexCheckpoints.annotation(claim, 0, Input)
+      val k1 = IndexCheckpoints.annotation(claim, 1, Input)
+      (claim.sessionId, claim.revision, claim.profile, claim.targetEpoch, ans(a.windowWork(claim, k0)), ans(a.windowDecision(claim, k0, false)), settled(ans(a.loadPartial(claim, k0))), settled(ans(a.loadPartial(claim, k1))),
+        ans(a.checkpoint(claim, k0)), ans(a.checkpoint(claim, IndexCheckpoints.embedding(claim, 0, 0, k.space, List(k.chunk)))))
+    }
+    taken.foreach(c => assert(a.defer(c, 2), "a claim was not returned to the queue"))
+    seen
+  }
+
+  private def observe(x: Doors, k: Keys): Obs = {
+    val out = Vector.newBuilder[(String, Answer)]
+    def put(label: String)(work: => Any): Unit = out += label -> ans(work)
+    val user = UserInfo(owner, "owner", List(Scope.Read))
+    val ia = AccountFixtures.session(x.auth, owner)._2
+    def jobs(r: ActivityJobsResult): ActivityJobsResult = r.copy(observedAt = "", jobs = r.jobs.map(_.copy(leaseExpiresAt = None, leaseActive = false)))
+    def page(scope: ActivityJobScope) = ActivityJobsQuery(None, scope, "", ActivityJobSort.JobId, SortDirection.Asc, None, 50)
+    Vector("a", "b", "c").foreach(r => put(s"statuses $r")(x.archive.statuses(r, 0, 100)))
+    put("activity summary")(x.activity.summary(user, ActivityQuery("", ActivityCollectorSort.CollectorId, SortDirection.Asc, None, 50)).copy(observedAt = ""))
+    Vector(ActivityJobScope.Current, ActivityJobScope.Historical, ActivityJobScope.All).foreach(scope => put(s"activity jobs $scope")(jobs(x.activity.jobs(owner, page(scope)))))
+    put("claim order summary")(x.activity.claimOrderSummary(user).copy(observedAt = ""))
+    put("claim order jobs")(x.activity.claimOrderJobs(owner, ActivityClaimOrderJobsQuery(page(ActivityJobScope.All), None)).pipe(r => (jobs(r.page), r.claimOrder, r.jobs.map(j => (j.jobId, j.bulk, j.ahead)))))
+    put("collector status")(x.collectors.status(owner).map(_._1))
+    put("collector stale acknowledgment")(x.collectors.update(owner, report.copy(sequence = k.sequence - 1), Instant.now()))
+    put("collector repeated sequence")(x.collectors.update(owner, report.copy(sequence = k.sequence), Instant.now()))
+    put("rebuild status")(x.reindex.status(owner, k.rebuildId))
+    put("rebuild replay")(x.reindex(owner, k.rebuildId, k.plan.targetProfile, k.plan.selectionHash, true))
+    put("rebuild under another selection")(x.reindex(owner, k.rebuildId, k.plan.targetProfile, Wire.hash("another selection"), true))
+    put("mass retry replay")(x.auth.mutate(ia, k.massEnvelope))
+    out.result()
+  }
+
+  /** What a session's jobs are, by revision, once a serving has ended. */
+  private def jobsOf(x: Doors, session: UUID): Vector[(Int, Any, Int)] =
+    x.archive.statuses(owner, 0, 100).jobs.filter(_.sessionId == session).map(j => (j.revision, j.state, j.attempts)).sortBy(_._1).toVector
+
+  private val sealedKinds = Vector(Kind.Job, Kind.Collector, Kind.CohortRequest, Kind.CohortMember, Kind.Checkpoint, Kind.Attempt, Kind.Partial)
+
+  database.test("a real PostgreSQL job queue, its collectors and its deferred run are answered and worked by the served MongoDB, and in-flight work survives a restart as after an ordinary one") { mongo =>
+    inWorld(mongo, c => c.copy(indexingPolicy = c.indexingPolicy.copy(allowOptIn = true, allowOptOut = true))) { w =>
+      val pg = pgDoors(w.db, w.config)
+      val ia = AccountFixtures.session(pg.auth, owner)._2
+      val keys = history(pg, ia)
+      val before = observe(pg, keys)
+      val first = claims(pg, keys)
+      val second = claims(pg, keys)
+      assert(first.nonEmpty, "PostgreSQL claimed nothing")
+      assertEquals(second.map(_.toString), first.map(_.toString), "PostgreSQL's claim order moved between two claims that were given back")
+      val expected = observe(pg, keys)
+      w.migrate()
+      w.sections("the sealed manifest holds the kinds of work")(w.requireSealed(sealedKinds*))
+      var imported = Map.empty[String, Shapes]
+      var inflight: Option[(UUID, Claim, UUID)] = None
+      var firstHandle = Option.empty[Doors]
+      serve(w, w.config) { p =>
+        val x = mongoDoors(p, w.config)
+        firstHandle = Some(x)
+        imported = shapes(w.mongo, product)
+        w.sections("jobs, activity, claim order, collectors, rebuild and mass-retry membership answer as PostgreSQL's did")(sameObs("first serving", expected, observe(x, keys)))
+        w.sections("the owner's claims come in PostgreSQL's order with its decisions about the deferred run")(sameText("claims", second.map(_.toString), claims(x, keys).map(_.toString)))
+        w.sections("a new report of a collector is accepted and a stale one is not") {
+          assertEquals(x.collectors.update(owner, report.copy(sequence = keys.sequence + 1), Instant.now()).accepted, keys.newAck.accepted)
+          assertEquals(x.collectors.update(owner, report.copy(sequence = keys.sequence + 1), Instant.now()).accepted, false)
+        }
+        // Work in flight: a session's job claimed and left, then superseded by a newer revision.
+        w.sections("a claim is left in flight beside a newer revision") {
+          val fresh = UploadFixtures.source()
+          val c1 = UploadFixtures.header(1) ++ UploadFixtures.pi("f1", "s", "user", "in flight", 1)
+          val r1 = x.archive.ingest(owner, UploadFixtures.request(fresh, 0, c1))
+          val claim = claimFor(x.archive, r1.sessionId)
+          val r2 = x.archive.ingest(owner, UploadFixtures.request(fresh, 1, c1 ++ UploadFixtures.pi("f2", "f1", "assistant", "superseding", 2)))
+          inflight = Some((r1.sessionId, claim, r2.jobId))
+        }
+      }
+      serve(w, w.config) { p =>
+        val x = mongoDoors(p, w.config)
+        val (session, _, next) = inflight.getOrElse(throw new AssertionError("no claim was left in flight"))
+        w.sections("after a restart: a real write through the second handle only") {
+          val before = jobsOf(x, session)
+          val total = x.archive.statuses(owner, 0, 100).total
+          println(s"  imported, after the restart: ${before.mkString(", ")}")
+          val late = Try(firstHandle.get.archive.ingest(owner, UploadFixtures.request(UploadFixtures.source(), 0, UploadFixtures.header(1) ++ UploadFixtures.pi("late", "s", "user", "through the released handle", 1))))
+          println(s"  a write through the released first handle: ${late.fold(e => e.getClass.getSimpleName, _ => "took effect")}")
+          assert(late.isFailure, "a write through the released first handle was accepted")
+          assertEquals(jobsOf(x, session), before)
+          assertEquals(x.archive.statuses(owner, 0, 100).total, total)
+          val order = x.activity.claimOrderJobs(owner, ActivityClaimOrderJobsQuery(ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, 50), None)).jobs
+          println(s"  imported, the superseding job of the session waits: ${order.filter(_.jobId == next).map(_.waiting).mkString}")
+          val handle = p.worker.archive
+          val current = claimFor(handle, keys.s1)
+          assert(handle.publish(current, ManifestSearchAdapter.chunks(current, List(ManifestSearchAdapter.Piece("deferred run text", Nil, List(1.0, 0.0, 0.0))))), "the publication did not install")
+          assertEquals(x.archive.session(owner, keys.s1).indexedRevision, Some(1))
+        }
+      }
+      MongoFixture { f =>
+        var native = Map.empty[String, Shapes]
+        serveNative(w, f, w.config) { c =>
+          w.sections("the same history through the native doors") {
+            val own = history(c, AccountFixtures.session(c.auth, owner)._2)
+            observe(c, own); claims(c, own); claims(c, own); observe(c, own)
+          }
+          native = shapes(f.db, product)
+        }
+        w.sections("the stored rows of the import are those the native writers store, field by field") {
+          println("  stored rows of the work kinds, imported / native:")
+          explained(differences(imported, native), workReasons)
+        }
+      }
+      w.sections.done()
+    }
+  }
+  private val workReasons = Map(revisionIdentity, headCounter, accountExclusion,
+    "ch_jobs" -> (("documents differ", "a native rebuild stamps a Queued job with the owner's new target epoch, PostgreSQL leaves it at the epoch of the queuing and the import carries PostgreSQL's; the claims above carry the same epochs, as a claim stamps its own from the owner's target (Claims.scala:148-149); the fence counts the history's own units")),
+    "ch_ledger" -> (("documents differ", "the fence of an authorization row is the job's fence at that unit, which counts the history's own units")),
+    "ch_values" -> (("documents differ", "the kept parts' text: PostgreSQL's jsonb text has sorted keys, a native writer's the insertion order; the consumer parses it and hashes the parsed value (ProblemPassages.resumable, ProblemPassages.scala:364)")))
+}
