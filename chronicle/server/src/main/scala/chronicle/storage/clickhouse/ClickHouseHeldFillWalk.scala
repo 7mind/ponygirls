@@ -19,7 +19,7 @@ private[clickhouse] final class ClickHouseHeldFillWalk(storage: ClickHouseStorag
   private val installer = new ClickHouseHeldRestoreSwitch(storage, units, deployed)
   require(catalog.knownProfiles == storage.knownProfiles && units.publicationProfile == SearchUnits.profile(deployed))
 
-  val reading: HeldSearchVerify.Lane = ClickHouseHeldReading.open(storage, catalog, kept)
+  val reading: HeldSearchVerify.Lane = ClickHouseHeldSearchVerify.secondLook(ClickHouseHeldReading.open(storage, catalog, kept))
   val switch: HeldRestoreSwitch.Lane = installer
   val reconciliation: HeldOmissionReconcile.Lane = new ClickHouseHeldOmissionReconcile(storage, units)
 
