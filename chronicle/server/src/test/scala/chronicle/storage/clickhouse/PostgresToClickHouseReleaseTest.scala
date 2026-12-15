@@ -14,8 +14,9 @@ import scala.concurrent.duration.*
   * whole transfer through the shipped registry is `PostgresToClickHouseStoreCommandTest`'s; through `Main.run` it is shown on a
   * host only (the production scratch and root checks refuse every directory of the build sandbox). */
 final class PostgresToClickHouseReleaseTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 45.minutes
+  // Two cases, 3.3 s and 0.8 s (the unit's run) and 2.9 s and 0.8 s (the merged tree), on 15 December 2026: well inside
+  // the framework's default, which this states. Set by the coordinator.
+  override val munitTimeout: Duration = 30.seconds
 
   /** `json` with a scratch directory that does not exist (absolute and normalized), in a file beside `dir`. */
   private def missingScratch(json: Json, dir: Path): String = {

@@ -45,7 +45,10 @@ final class ClickHouseReleaseTest extends ClickHouseAdmissionLoad with ClickHous
   import ClickHouseSelectedFixture.{file, filesRoot, settings}
   import IdentityCases.{json, reported, written}
 
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // Seven cases; the slowest, the ordinary archive served twice in the store and on a disk, completed in 147.6 s at a host
+  // load of 20 to 37 (the unit's run) and in 146.3 s at 12 to 25 (the merged tree), on 15 December 2026; two others 122 to
+  // 142 s. Three times the largest, rounded up to 15 s (Q604, Q626). Set by the coordinator.
+  override val munitTimeout = 450.seconds
 
   private val database = List("jdbcUrl", "databaseUser", "databasePasswordFile", "databaseLimits")
   /** The stage and the code of each line a command printed. */
