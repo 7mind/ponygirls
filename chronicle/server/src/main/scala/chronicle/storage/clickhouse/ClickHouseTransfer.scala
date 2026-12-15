@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
-import chronicle.PostgresLifecycle
+import chronicle.{PostgresLifecycle, SearchPolicy, SessionProjection}
 import chronicle.TransferCommandBindings.RootLoan
 import chronicle.storage.files.RootBinding
 import chronicle.storage.transfer.*
@@ -12,7 +12,9 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import ponygirls.auth.clickhouse.ClickHouseAccounts
 import ponygirls.clickhouse.{AnswerTooLarge, ClickHouseEngine, ClickHouseFailure, CollectionNotPermitted, Columns, EngineConfig, HttpWire, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable,
-  RuntimeInventory as Physical, Stage as NativeStage, StageTooOld, StagedColumn, StagedRow, StagedValue, WriteView}
+  RuntimeInventory as Physical, Stage as NativeStage, StageTooOld, StagedColumn, StagedRow, StagedTable, StagedValue, WriteView}
+import ponygirls.retrieval.{RetrievalLayout, RetrievalProfile}
+import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** Dark import-only handle. Callers must give the engine and the physical reader the same endpoint. This handle
@@ -44,7 +46,17 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   require(control.forall(c => placement == Placement.Files(c.root)),"a file-placed composition names the placement it was selected with")
   private val importTables = List(AuthorityTable,FamilyTable)
   private val registryInstalled = families.flatMap(ClickHouseTransferParts.partsOf).exists(_.isInstanceOf[ClickHouseTransferRegistryImport])
-  private def tables(retained: Vector[Int]) = (ordinaryTables(retained) ++ families.flatMap(_.tables) ++ importTables).distinct
+  private val searchInstalled = families.exists(_.family == ImportClosure.FamilyOrder.Search)
+  /** The pieces index's Manifest tables of each retained width, as the adapter declares them for a space of that dimension: a
+    * native history that changed its embedding model keeps them, and the collection inventory demands them for every
+    * registered width. Only a composition that registers the Search family has them; the width is a verified run width, and
+    * the space is the trusted serving one with that dimension (a retained profile need not be executable). */
+  private def retainedSearch(retained: Vector[Int]): List[StagedTable] = if (!searchInstalled) Nil else retained.toList.flatMap { width =>
+    val serving = declaration.profiles.preferred.embedding
+    new ClickHouseRetrieval(SessionProjection.piecesNamespace, Some(RetrievalProfile(serving.copy(dimensions = width), SessionProjection.retrievalPolicy)),
+      SearchPolicy.candidatesPerLeg, None, RetrievalLayout.Manifest).tables
+  }
+  private def tables(retained: Vector[Int]) = (ordinaryTables(retained) ++ families.flatMap(_.tables) ++ retainedSearch(retained) ++ importTables).distinct
   require(tables(Vector.empty).map(_.name).distinct == tables(Vector.empty).map(_.name), "ambiguous import table")
   // Splitting a family changes its cursor format and hence its identity; never reopen an in-flight singleton as parts.
   private[clickhouse] val runIdentity = {
@@ -214,6 +226,8 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
           }.flatten.distinct.sorted
           val allowed = tables(retained)
           check(allowed.map(_.name).distinct.size == allowed.size, Refusal.Deployment, Some(LogicalKind.Space))
+          // The database's catalogue admits only so many tables, with the control and the registration: refused whole, before a reservation.
+          check(allowed.size + ClickHouseTransfer.ControlTables <= ClickHouseTransfer.PhysicalTables, Refusal.Limit, Some(LogicalKind.Space))
           priceCutover(r,census.evidence,census.capacity,retained)
           (census.evidence,census.capacity,retained)
         }
@@ -1059,6 +1073,11 @@ private[chronicle] object ClickHouseTransfer {
   final case class PhysicalCatalog(target: TargetId, names: Vector[String], unexpected: Boolean)
   final case class Transition(after: Option[Bytes], digest: Digest, kind: Option[LogicalKind],focus: Int = 1)
   val EnrollmentRows = Bounds.Production.records
+  /** The tables that the physical catalogue admits in one database (`RuntimeInventory`'s own limit, which it does not export: the
+    * largest plan that is admitted is carried to its end by the importer's suites, and one more is refused). */
+  val PhysicalTables = 1024
+  /** What a database holds besides the importer's tables: the control and the incarnation registration. */
+  val ControlTables = 2
   final case class Continue(validating: Boolean,last: Option[String],skip: Int,more: Option[Bytes] = None,coverage: Int = -1,familyOnly: Boolean = false) {
     def bytes: Bytes = utf8(s"${if (validating) "v" else "p"};${last.getOrElse("")};$skip;$coverage;${if (familyOnly) 1 else 0};" +
       more.fold("-")(b => java.util.Base64.getUrlEncoder.withoutPadding().encodeToString(b.toArray)))
