@@ -5,7 +5,7 @@ import chronicle.{AccessEpochs, AccountAdmission, ArchiveDeclaration, ArchiveLif
 import java.time.{Clock, Instant}
 import ponygirls.auth.{AccountFailure, ManagedToken}
 import ponygirls.auth.mongodb.{MongoAccountLifecycle, MongoAccounts}
-import ponygirls.mongodb.WriteUnit
+import ponygirls.mongodb.{ReadUnit, WriteUnit}
 import scala.collection.mutable
 
 /** Archive startup, the imperative account counts, and the archive epochs. Claim order renewal belongs to [[JobPorts]].
@@ -39,21 +39,21 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
 
   /** The bare archive must already make this a non-pristine target; a reservation cannot win while its nonempty
     * layout and committed head remain. The joined DDL is never the operation that takes a pristine target. */
-  private[mongodb] def startJoined(resolution: MongoSearchStartup.Resolved, verifyBare: () => Unit,
+  private[mongodb] def startJoined(resolution: MongoSearchStartup.Resolved, placed: ReadUnit => Unit, verifyBare: () => Unit,
       prepareRetrieval: () => Unit, report: String => Unit): MongoSearchStartup.Witness = {
     val admission = searchAdmission.getOrElse(throw DomainError("config", "joined MongoDB search is not attached"))
     val declaration = ArchiveDeclaration.of(deployment, executable)
     val root = MongoFilePlacement.rootOf(files)
     reading { unit =>
       MongoSearchStartup.requireBareOn(unit)
-      MongoFilePlacement.requirePlacement(unit, root)
+      placed(unit)
       val _ = MongoSearchStartup.installed(unit, root)
     }
     direct(_ => verifyBare())
     direct(Catalogue.ensureJoined)
     direct(_ => prepareRetrieval())
     val ((at, changed), witness) = writing(installation.archiveInstallation { unit =>
-      MongoSearchStartup.installing(unit, resolution, executable.preferred, root) {
+      MongoSearchStartup.installing(unit, resolution, executable.preferred, root, placed) {
         AccountAdmission.boundary(admission.installing(unit)(install(unit, declaration)))
       }
     })
@@ -66,14 +66,14 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
     * collections that are absent are made (statements that leave what exists as it is), the occurrence is read again, and the
     * joined start follows with its own guard, ledger and receipt checks inside its unit. Nothing is made by the caller's
     * strict entrances. An interruption leaves collections that the next call finds and keeps. */
-  private[mongodb] def activateImported(resolution: MongoSearchStartup.Resolved, reconfirm: () => Unit, verifyBare: () => Unit,
-      prepareRetrieval: () => Unit, report: String => Unit): MongoSearchStartup.Witness = {
+  private[mongodb] def activateImported(resolution: MongoSearchStartup.Resolved, placed: ReadUnit => Unit, reconfirm: () => Unit,
+      catalogue: ponygirls.mongodb.Direct => Unit, verifyBare: () => Unit, prepareRetrieval: () => Unit, report: String => Unit): MongoSearchStartup.Witness = {
     reconfirm()
     reading(MongoTransferJournal.guard)
-    direct(Catalogue.ensure)
+    direct(catalogue)
     prepareAccounts()
     reconfirm()
-    startJoined(resolution, verifyBare, prepareRetrieval, report)
+    startJoined(resolution, placed, verifyBare, prepareRetrieval, report)
   }
 
   private def finishStart(at: Instant, changed: Option[EmbeddingSpaceChange.Record], report: String => Unit): Unit = {
