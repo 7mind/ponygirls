@@ -4,24 +4,25 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.{ArchiveDeclaration, Config, DomainError, EmbeddingLedger, EmbeddingResolution, EmbeddingSpaceDescriptor, EpochWriter, IndexProfileCatalog,
   MessageChain, PostgresLifecycle, ResumableSha256, TransferCommandBindings, Uploads, UserConfig, Fixtures as ChronicleFixtures, Wire as ChronicleWire}
-import chronicle.api.{IngestReceipt, SourceFormat, SourceIdentity}
+import chronicle.api.{IngestReceipt, SourceFormat, SourceIdentity, UploadPhase}
 import chronicle.PostgresFrozenTransferArchiveFiles.RootBytes
 import chronicle.PostgresTransferPreparation.RootBorrow
 import chronicle.TransferCommandBindings.RootLoan
-import chronicle.storage.files.{BoundedBlocks, CandidatePage, DiskByteFixture, DiskImmutableBytes, FileLayout, ImmutableBytes, ObjectId, OwnerIdentity,
-  OwnerScope, Prepared, RootBinding, Shard, WriterGeneration, WriterToken}
+import chronicle.storage.files.{BoundedBlocks, ByteFailure, CandidatePage, DiskByteFixture, DiskImmutableBytes, EraseClaim, FileLayout, ImmutableBytes, ObjectId,
+  ObservedImmutableBytes, OwnerIdentity, OwnerScope, Prepared, ReservedObjectBytes, RootBinding, Shard, WriterGeneration, WriterToken}
 import chronicle.storage.files.{Cursor as DiskCursor}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Manifest.{Kind as LogicalKind, *}
 import chronicle.storage.transfer.Fixtures as SourceFixture
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, LinkOption, Path}
+import java.nio.file.{Files, LinkOption, Path, StandardCopyOption}
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, RuntimeInventory as Physical, TestDatabase}
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource}
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
@@ -308,7 +309,7 @@ final class ClickHouseImportedFilesMaintenanceTest extends ClickHouseTransferFix
 
   test("the purge of a session whose files the import inherited finishes: the queue drains and exactly the files that its postings name leave the directory") {
     timed("purge of inherited sessions") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
-      val w = imported(f, dir, Vector(Vector("alpha one", "alpha two"), Vector("beta one", "beta two")))
+      val w = imported(f, dir, Vector(Vector("alpha one", "alpha two"), Vector("beta one")))
       run(serving(w).use(ready => IO.blocking {
         val storage = ready.native
         confirmed(w, storage)
@@ -324,6 +325,238 @@ final class ClickHouseImportedFilesMaintenanceTest extends ClickHouseTransferFix
         run(storage.maintenance.sweepUploads)
         assertEquals(queue(storage), Vector.empty[UUID])
         assertEquals(exact(dir.path), before -- expected)
+      }))
+    }}}
+  }
+
+  // ---- the same operations on an inherited directory and on an ordinary disk store ----
+
+  private val policy = chronicle.UploadPolicy.production
+  private def lineOnly(text: String): UploadFixtures.Content = UploadFixtures.Content(List("\"" + text + "\""), Nil)
+  private def newest(db: TestDatabase, kind: String, key: String): Option[(String, Long)] =
+    db.rows(s"SELECT body, deleted FROM control WHERE kind = '$kind' AND key = '$key' ORDER BY seq DESC LIMIT 1").headOption.map(row => row.text("body") -> row.whole("deleted"))
+
+  /** What a store keeps of its files and uploads that a reader of the live rows sees (the erased fences are counted apart: a
+    * store that never held the same objects has other fences, and each store's own are checked against its own removals). */
+  private final case class Shape(objects: Vector[String], erased: Int, owned: Int, spans: Int, queued: Int, tombstones: Int, parts: Vector[String],
+      proofs: Int, observed: Int, orphans: Int, attempts: Vector[String])
+  private def shapeOf(storage: ClickHouseStorage): Shape = storage.reading { view =>
+    val binding = storage.filePlacement.get.binding
+    val objects = view.range(ChronicleKinds.FileObject.page()(None, 1000)).map(ClickHouseFileRows.entry(binding, _))
+    val live = objects.filter(_.disposition != ClickHouseFileRows.Disposition.Erased)
+    Shape(live.map(e => s"${e.disposition} owner=${e.owner.nonEmpty} upload=${e.upload.map(_.ordinal)} ticket=${e.ticket.nonEmpty}").sorted, objects.size - live.size,
+      view.range(ChronicleKinds.FileOwned.page()(None, 1000)).size, view.range(ChronicleKinds.FileSpan.page()(None, 1000)).size,
+      view.range(ChronicleKinds.PurgeQ.page()(None, 1000)).size, view.range(ChronicleKinds.Tombstone.page()(None, 1000)).size,
+      view.range(ChronicleKinds.Part.page()(None, 1000)).map(ClickHouseUploadRows.part).map(p => s"${p.ordinal} file=${p.file.nonEmpty}").sorted,
+      view.range(ChronicleKinds.UploadFileProof.page()(None, 1000)).size, view.range(ChronicleKinds.FileObserved.page()(None, 1000)).size,
+      view.range(ChronicleKinds.FileOrphan.page()(None, 1000)).size,
+      view.range(ChronicleKinds.Upload.page()(None, 1000)).map(ClickHouseUploadRows.attempt(_, view.stamp)).map(a => s"${a.phase} cleaned=${a.cleaned} parts=${a.parts}").sorted)
+  }
+  private final case class Exercised(shape: Shape, live: UUID, liveContent: String, purged: Vector[UUID], removed: Int, answer: String)
+
+  /** The operations of the cleanup, on any store of a directory, with `inherited` sessions already in it: a live neighbour, a
+    * session written through the handle after an attempt on its source ended with a private part, two ended attempts with a
+    * part each and an open attempt with one. Every source is purged BEFORE the queue is drained (the first by queue order has
+    * one of its objects already claimed by its ticket, as a cut between claim and unlink leaves it); each destructive call is
+    * bracketed by independent listings, and the names it must remove are those that the postings and the attempts name, read
+    * before it. */
+  private def exercise(storage: ClickHouseStorage, db: TestDatabase, dir: Path, inherited: Vector[UUID]): Exercised = {
+    val binding = storage.filePlacement.get.binding
+    val uploads = storage.uploadStore(policy)
+    def objectOf(upload: UUID): ObjectId = entries(storage).find(_.upload.exists(_.id == upload)).get.id
+    def attempt(upload: UUID): StoredUpload = storage.reading(view => ClickHouseUploadRows.required(view, upload))
+    def partOf(upload: UUID): Option[ObjectId] =
+      storage.reading(view => view.get(ChronicleKinds.Part.name, ChronicleKinds.Part.key(upload, 0)).map(ClickHouseUploadRows.part).flatMap(_.file))
+    def accepted(key: SourceIdentity, text: String): UUID = {
+      val data = lineOnly(text)
+      val id = uploads.open(owner, UploadFixtures.declaration(key, 0, data, None)).uploadId
+      UploadFixtures.send(uploads, owner, id, UploadFixtures.part(0, data))
+      id
+    }
+    val liveData = lineOnly("live neighbour")
+    val live = storage.ingest(owner, UploadFixtures.request(UploadFixtures.source(), 0, liveData)).sessionId
+    val sourceOfWritten = UploadFixtures.source()
+    val beforeSession = accepted(sourceOfWritten, "an attempt that ended before its session")
+    val privateOfWritten = objectOf(beforeSession)
+    uploads.abort(owner, beforeSession)
+    val written = storage.ingest(owner, UploadFixtures.request(sourceOfWritten, 0, lineOnly("written through the handle"))).sessionId
+    val endedAttempts = Vector("ended one", "ended two").map(text => accepted(UploadFixtures.source(), text))
+    val ended = endedAttempts.map(id => id -> objectOf(id))
+    endedAttempts.foreach(uploads.abort(owner, _))
+    val open = accepted(UploadFixtures.source(), "still open")
+    val openPart = objectOf(open)
+    // The ended attempts still own their parts: nothing has swept them.
+    (ended :+ (beforeSession -> privateOfWritten)).foreach { (upload, id) =>
+      assertEquals(partOf(upload), Some(id))
+      assertEquals((attempt(upload).phase, attempt(upload).cleaned), (UploadPhase.Aborted, false))
+      assertEquals(entries(storage).find(_.id == id).map(_.disposition), Some(ClickHouseFileRows.Disposition.UploadNamed))
+    }
+    assertEquals((attempt(open).phase, partOf(open)), (UploadPhase.Open, Some(openPart)))
+
+    val purged = inherited :+ written
+    purged.foreach(source => assert(storage.mutations.mutate(owner)(_.purge(source))))
+    val order = queue(storage)
+    assertEquals((order.toSet, order.size), (purged.toSet, purged.size))
+    val owns = purged.map(source => source -> ownedBy(storage, source)).toMap
+    assert(owns.values.forall(_.nonEmpty))
+    val first = order.head
+    val victim = owns(first).head
+    val ticket = UUID.randomUUID()
+    storage.writing(view => view.put(ClickHouseFileRows.objectRow(binding, entries(storage).find(_.id == victim).get
+      .copy(disposition = ClickHouseFileRows.Disposition.PurgeClaim, ticket = Some(ticket)))))
+    assert(newest(db, ChronicleKinds.FileObject.name, ChronicleKinds.FileObject.key(ClickHouseFileRows.keyId(victim))).exists(_._1.contains(ticket.toString)),
+      "the first source's object is claimed, read back")
+    val purgedIds = owns.values.flatten.toVector :+ privateOfWritten
+    val gone = names(dir, purgedIds)
+    val before = exact(dir)
+    assert(gone.forall(before.contains), "every predicted file is in the directory")
+    run(storage.maintenance.deletePurged)
+    assertEquals(queue(storage), Vector.empty[UUID])
+    assertEquals(exact(dir), before -- gone)
+    purged.foreach(source => assertEquals(ownedBy(storage, source), Vector.empty[ObjectId]))
+    val erased = entries(storage).filter(_.disposition == ClickHouseFileRows.Disposition.Erased).map(_.id).toSet
+    assertEquals(erased, purgedIds.toSet)
+    storage.reading(view => purged.foreach(source => assert(view.get(ChronicleKinds.Tombstone.name, ChronicleKinds.Tombstone.key(source)).nonEmpty)))
+    assertEquals((attempt(beforeSession).cleaned, partOf(beforeSession)), (true, None))
+
+    // The sweep: the ended attempts still own their parts, the open one is not due.
+    ended.foreach { (upload, id) => assertEquals((partOf(upload), attempt(upload).cleaned), (Some(id), false)) }
+    val swept = names(dir, ended.map(_._2))
+    val beforeSweep = exact(dir)
+    assert(swept.forall(beforeSweep.contains))
+    run(storage.maintenance.sweepUploads)
+    assertEquals(exact(dir), beforeSweep -- swept)
+    ended.foreach { (upload, id) => assertEquals((partOf(upload), attempt(upload).cleaned, attempt(upload).phase), (None, true, UploadPhase.Aborted)) }
+    assertEquals(entries(storage).filter(_.disposition == ClickHouseFileRows.Disposition.Erased).map(_.id).toSet, purgedIds.toSet ++ ended.map(_._2))
+    assertEquals((attempt(open).phase, partOf(open)), (UploadPhase.Open, Some(openPart)))
+    assertEquals(entries(storage).find(_.id == openPart).map(_.disposition), Some(ClickHouseFileRows.Disposition.UploadNamed))
+
+    // Nothing is left to do, and nothing is recreated or owed by doing it again.
+    val settled = (exact(dir), shapeOf(storage))
+    (1 to 2).foreach { _ =>
+      run(storage.maintenance.deletePurged)
+      run(storage.maintenance.sweepUploads)
+    }
+    assertEquals((exact(dir), shapeOf(storage)), settled)
+    assertEquals(raw(storage, live, 1), liveData.raw)
+    val answer = intercept[DomainError](raw(storage, written, 1)).code
+    inherited.foreach(source => assertEquals(intercept[DomainError](raw(storage, source, 1)).code, answer))
+    Exercised(settled._2, live, liveData.raw, purged, purgedIds.size + ended.size, answer)
+  }
+
+  test("the purge of several sources queued before the drain and the sweep of ended attempts finish through the imported handle: the same live rows as an ordinary disk store, exactly the named files gone, and after a release and a restart nothing is recreated or owed") {
+    timed("imported against ordinary") {
+      val sessions = Vector(Vector("alpha one", "alpha two"), Vector("beta one"))
+      val viaImport = ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+        val w = imported(f, dir, sessions)
+        val first = run(serving(w).use(ready => IO.blocking {
+          confirmed(w, ready.native)
+          exercise(ready.native, f.db, dir.path, w.inherited.map(_.session))
+        }))
+        val listing = exact(dir.path)
+        val owners = versions(f.db, Ownership)
+        // Released, probed and started again: the directory and the rows are those the first service left.
+        run(serving(w).use(ready => IO.blocking {
+          val storage = ready.native
+          assertEquals(exact(dir.path), listing)
+          assertEquals(shapeOf(storage), first.shape)
+          assertEquals(queue(storage), Vector.empty[UUID])
+          assertEquals(raw(storage, first.live, 1), first.liveContent)
+          first.purged.foreach(source => assertEquals(intercept[DomainError](raw(storage, source, 1)).code, first.answer))
+          run(storage.maintenance.deletePurged)
+          run(storage.maintenance.sweepUploads)
+          assertEquals(exact(dir.path), listing)
+          assertEquals(shapeOf(storage), first.shape)
+        }))
+        assertEquals(versions(f.db, Ownership), owners)
+        first
+      }}
+      val ordinary = ClickHouseFilesystemAdapter.withDisk { (o, root) =>
+        Using.resource(ClickHouseFilesystemAdapter.diskSelection(root)) { selection =>
+          val storage = ClickHouseFilesystemAdapter.open(o.engine(), o.limits, deployed, selection, UnitSeam.none)
+          val sources = sessions.map { texts =>
+            val key = UploadFixtures.source()
+            texts.indices.map(i => storage.ingest(owner, UploadFixtures.request(key, i, texts.take(i + 1).map(lineOnly).reduce(_ ++ _))).sessionId).head
+          }
+          exercise(storage, o.db, root.path, sources)
+        }
+      }
+      assertEquals(viaImport.shape.copy(erased = 0), ordinary.shape.copy(erased = 0))
+      assertEquals((viaImport.shape.erased, ordinary.shape.erased), (viaImport.removed, ordinary.removed))
+      assertEquals(viaImport.answer, ordinary.answer)
+    }
+  }
+
+  test("the recovery scan stays shut on the inherited directory, at eligible age too, and beside an outstanding orphan ticket; the named cleanup that finishes beside it unlinks only what its tickets name") {
+    timed("scan stays shut") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
+      val w = imported(f, dir, Vector(Vector("gamma one", "gamma two")))
+      val held = w.inherited.head
+      val shard = held.extents.head.objectId.shard
+      // After Complete: two regular private files that no ownership row names, in a populated shard (copies of an inherited
+      // object with its attributes, under other IDs of the same shard).
+      val model = DiskByteFixture.finalPath(dir.path, held.extents.head.objectId)
+      val unknown = ObjectId(held.extents.head.objectId.high ^ 1L, held.extents.head.objectId.low)
+      val claimed = ObjectId(held.extents.head.objectId.high ^ 2L, held.extents.head.objectId.low)
+      Vector(unknown, claimed).foreach(id => Files.copy(model, DiskByteFixture.finalPath(dir.path, id), StandardCopyOption.COPY_ATTRIBUTES))
+      assertEquals(Vector(unknown, claimed).map(_.shard).distinct, Vector(shard))
+      run(serving(w).use(ready => IO.blocking {
+        val storage = ready.native
+        val placement = storage.filePlacement.get
+        val binding = placement.binding
+        val recovery = new ClickHouseFileRecovery(storage, placement)
+        val shards = exact(dir.path).keys.filter(_.matches("objects/[0-9a-f]{2}")).map(n => Shard(Integer.parseInt(n.split('/').last, 16))).toVector
+        assert(shards.contains(shard))
+        def recorded = (exact(dir.path), versions(f.db, Ownership))
+        def scanned(): Unit = {
+          shards.foreach(s => assertEquals(recovery.scan(s, None), None))
+          run(storage.maintenance.deletePurged)
+          run(storage.maintenance.sweepUploads)
+        }
+        // Before any observation: neither one is observed, ticketed or unlinked.
+        val first = recorded
+        scanned()
+        assertEquals(recorded, first)
+        // An observation older than the orphan age, planted in its stored form against the store's own stamp and read back.
+        storage.writing(view => view.put(ClickHouseFileRows.observation(binding, unknown, view.stamp - (ClickHouseFileRecovery.OrphanAge + 1.hour).toMillis)))
+        val age = storage.reading(view => ClickHouseFileRows.observed(view, binding, unknown).map(at => view.stamp - at))
+        assert(age.exists(_ > ClickHouseFileRecovery.OrphanAge.toMillis), "the observation is older than the orphan age")
+        assertEquals(versions(f.db, Set(ChronicleKinds.FileObserved.name)).size, 1)
+        val eligible = recorded
+        scanned()
+        assertEquals(recorded, eligible)
+        // An outstanding orphan ticket of the shard, also planted and read back: the scan must not replay it before any listing.
+        val ticket = UUID.randomUUID()
+        storage.writing { view =>
+          view.put(ClickHouseFileRows.objectRow(binding, ClickHouseFileRows.Entry(claimed, ClickHouseFileRows.Disposition.OrphanClaim, None, Some(ticket))))
+          view.put(ClickHouseFileRows.orphanRow(binding, claimed))
+        }
+        assertEquals(entries(storage).find(_.id == claimed).map(e => (e.disposition, e.ticket)), Some((ClickHouseFileRows.Disposition.OrphanClaim, Some(ticket))))
+        assertEquals(storage.reading(view => ClickHouseFileRows.orphan(view, binding, shard)), Some(claimed))
+        val outstanding = recorded
+        scanned()
+        assertEquals(recorded, outstanding)
+        // What the capability still refuses.
+        val bytes = placement.bytes
+        assertEquals(bytes.tryReclaim(shard)(fail("a reclaim scope was entered")), None)
+        intercept[ByteFailure.Invalid](bytes.erase(unknown))
+        intercept[ByteFailure.Invalid](bytes.candidates(shard, None, 1))
+        bytes match {
+          case reserved: ReservedObjectBytes => assertEquals(reserved.unnamedReclaimBytes.isEmpty, true)
+          case other => fail(s"not a reserved byte store: $other")
+        }
+        // The purge of the inherited session finishes beside them: its postings' files go, the unknown and the claimed stay,
+        // and so do their rows.
+        assert(storage.mutations.mutate(owner)(_.purge(held.session)))
+        val named = names(dir.path, ownedBy(storage, held.session))
+        assertEquals(named, names(dir.path, held.extents.map(_.objectId)))
+        val scanRows = (versions(f.db, Set(ChronicleKinds.FileObserved.name, ChronicleKinds.FileOrphan.name)),
+          newest(f.db, ChronicleKinds.FileObject.name, ChronicleKinds.FileObject.key(ClickHouseFileRows.keyId(claimed))))
+        val before = exact(dir.path)
+        scanned()
+        assertEquals(queue(storage), Vector.empty[UUID])
+        assertEquals(exact(dir.path), before -- named)
+        assertEquals((versions(f.db, Set(ChronicleKinds.FileObserved.name, ChronicleKinds.FileOrphan.name)),
+          newest(f.db, ChronicleKinds.FileObject.name, ChronicleKinds.FileObject.key(ClickHouseFileRows.keyId(claimed)))), scanRows)
       }))
     }}}
   }
