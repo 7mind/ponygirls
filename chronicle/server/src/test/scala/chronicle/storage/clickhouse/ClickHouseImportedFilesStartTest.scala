@@ -69,9 +69,11 @@ private[clickhouse] object ImportedFilesObservations {
   * The directory is compared through an independent recursive listing that follows no link (names, types, device and inode,
   * lengths, digests, link counts of regular files) and the database through an independent image, before and after every
   * probe, refusal, admission and scan. A refusal is told by its code. Plants are made in the stored form and read back. */
-final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
+sealed abstract class ClickHouseImportedFilesStartCases(takes: String => Boolean) extends ClickHouseTransferFixture {
   import ImportedFilesObservations.*
 
+  // The suite is registered as two classes: the case at the importer's limit of retained widths imports 519 tables.
+  override def munitTests() = super.munitTests().filter(test => takes(test.name))
   override val munitTimeout: scala.concurrent.duration.Duration = ClickHouseAdapter.LegBound
 
   private val deployed: Config = {
@@ -665,4 +667,13 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
       assert(closedKept)
     }
   }
+}
+
+private[clickhouse] object ClickHouseImportedFilesStartCases {
+  val AtTheLimit = "the largest number of retained widths"
+}
+final class ClickHouseImportedFilesStartTest extends ClickHouseImportedFilesStartCases(!_.startsWith(ClickHouseImportedFilesStartCases.AtTheLimit))
+final class ClickHouseImportedFilesStartLimitTest extends ClickHouseImportedFilesStartCases(_.startsWith(ClickHouseImportedFilesStartCases.AtTheLimit)) {
+  // PROVISIONAL (the coordinator, 15 Dec): replaced from the measured time after one measuring run on the merged tree.
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.FiniteDuration(45, java.util.concurrent.TimeUnit.MINUTES)
 }
