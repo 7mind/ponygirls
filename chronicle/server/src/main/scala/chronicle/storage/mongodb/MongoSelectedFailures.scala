@@ -57,6 +57,9 @@ private[mongodb] object MongoSelectedFailures {
     case _: IllegalArgumentException | _: NoSuchElementException => refusal(Reason.Evidence)
   }
 
+  /** The process mapping of a verb's failure (the dispatch's): not built yet. */
+  def process(diskFill: Boolean, error: Throwable): Throwable = error
+
   /** A start on the ordinary route found a completed import: the database changed after the observation selected that route. */
   def afterObservation(standing: MongoDeclaredBootstrap.Standing): Option[Throwable] = standing match {
     case MongoDeclaredBootstrap.Standing.Transfer(Some(MongoTransferJournal.Mode.Complete)) => Some(refusal(Reason.Moved))
