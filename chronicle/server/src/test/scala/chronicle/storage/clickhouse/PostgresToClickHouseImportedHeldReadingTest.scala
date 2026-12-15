@@ -320,13 +320,13 @@ private[clickhouse] object HeldReading {
   }
 
   /** The live rows of the stage kinds, the lineage segments, the parts and, for the report only, the journal's attempts and the generations, as `control` holds them;
-    * a generated id is `<uuid>` and a digest `<hex>`, the rest is the stored value. */
+    * a generated id is `<uuid>` (`<id>` in its base64 form) and a digest `<hex>`, the rest is the stored value. */
   val Asserted: Vector[String] = Vector(ChronicleKinds.LSeg.name)
   val Reported: Vector[String] = Vector(ChronicleKinds.Batch.name, "ch.piecesprep", ChronicleKinds.Gen.name)
   def image(f: ClickHouseFixture): Map[String, Vector[String]] = {
     val uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}".r
     val hex = "[0-9a-f]{64}".r
-    def normal(text: String): String = hex.replaceAllIn(uuid.replaceAllIn(text, "<uuid>"), "<hex>")
+    def normal(text: String): String = hex.replaceAllIn(uuid.replaceAllIn(text, "<uuid>"), "<hex>").replaceAll("[A-Za-z0-9_-]{48}", "<id>")
     val list = (Asserted ++ Reported).map(k => s"'$k'").mkString(", ")
     val rows = f.db.rows("SELECT kind, key, argMax(body, seq) AS body, argMax(deleted, seq) AS gone, argMax(s1, seq) AS s1, argMax(s2, seq) AS s2, argMax(n1, seq) AS n1, " +
       s"argMax(n2, seq) AS n2, argMax(a1, seq) AS a1, argMax(a2, seq) AS a2 FROM control WHERE kind LIKE 'retrieval.stage-%' OR kind IN ($list) GROUP BY kind, key HAVING gone = 0").toVector
@@ -428,8 +428,8 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
           val f1 = put(ordinary, "a", "prod-f1", F1, "alpha", List("tie")); publish(worker(ordinary))
           Map("a1" -> a1, "d1" -> d1, "b1" -> b1, "m1" -> m1, "f1" -> f1)
         }}.unsafeRunSync()
-        val rows = image(nf)
         val stopped = runVerbs(path, Stopped)
+        val rows = image(nf)
         val first = factsOf(nf, equivalent, ids)
         val found = serve(path).use(running => IO.blocking(carry(running.root, equivalent))).unsafeRunSync()
         val carried = runVerbs(path, Carried)
