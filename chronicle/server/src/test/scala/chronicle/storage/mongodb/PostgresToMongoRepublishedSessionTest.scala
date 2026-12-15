@@ -424,7 +424,7 @@ private[mongodb] object Republished extends munit.Assertions {
     def walk(value: BsonValue, at: String): Unit = value match {
       case d: BsonDocument => d.entrySet.asScala.toVector.sortBy(_.getKey).foreach(e => walk(e.getValue, s"$at.${e.getKey}"))
       case a: org.bson.BsonArray => a.getValues.asScala.zipWithIndex.foreach((x, i) => walk(x, s"$at[$i]"))
-      case t: BsonString => out(at) = mask(t.getValue)
+      case t: BsonString => out(at) = if (at == ".encoded") "<b64>" else if (at == ".meta") mask(t.getValue).replaceAll("[A-Za-z0-9_-]{24,}", "<b64>") else mask(t.getValue)
       case b: org.bson.BsonBinary => out(at) = s"<binary:${b.getData.length}>"
       case n if n.isNull => out(at) = "null"
       case l: org.bson.BsonInt64 => out(at) = if (at.matches(timeish)) "<time>" else l.getValue.toString
@@ -592,6 +592,21 @@ final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
     * parent while the parent is current: `PieceDocs.document`, `Generations.scala`). */
   private def archive(generation: Int): Table = Map(".archive" -> ((if (generation == 0) "null" else "<binary:14>", "<absent>")))
 
+  /** The held evidence of a restored installation, which the head row of the staged store carries beside the head: the restore's identity of
+    * the publication (its pin, count, digest, rule, owners and vector mode). A native installation is not restored, so its head row has none; the
+    * mode's form is the half form of the source's text space where MongoDB's own publication writes Float32. `DONE-m14b` names the same
+    * `identity.held` among the differences of the kept lives. */
+  private def held(count: Int): Table = Map(
+    ".identity.held.admissionOwner" -> (("a", "<absent>")), ".identity.held.count" -> ((count.toString, "<absent>")), ".identity.held.digest" -> (("<hex>", "<absent>")),
+    ".identity.held.incarnation.epoch" -> (("0", "<absent>")), ".identity.held.incarnation.live" -> (("true", "<absent>")),
+    ".identity.held.namespace" -> (("chronicle-pieces", "<absent>")), ".identity.held.owners[0]" -> (("a", "<absent>")),
+    ".identity.held.pin.id" -> (("G2.<hex>", "<absent>")), ".identity.held.pin.version" -> (("G2.<hex>", "<absent>")),
+    ".identity.held.rule.digest" -> (("<hex>", "<absent>")), ".identity.held.rule.name" -> (("ponygirls-lexical", "<absent>")), ".identity.held.rule.revision" -> (("1", "<absent>")),
+    ".identity.held.source" -> (("S", "<absent>")), ".identity.held.vectors.dimensions" -> (("3", "<absent>")), ".identity.held.vectors.document" -> (("passage: ", "<absent>")),
+    ".identity.held.vectors.form" -> (("Float16", "<absent>")), ".identity.held.vectors.model" -> (("embed", "<absent>")), ".identity.held.vectors.normalization" -> (("cosine", "<absent>")),
+    ".identity.held.vectors.policy" -> (("chronicle-session-projection-v1", "<absent>")), ".identity.held.vectors.query" -> (("query: ", "<absent>")),
+    ".identity.held.vectors.revision" -> (("v1", "<absent>")), ".identity.held.vectors.send" -> (("false", "<absent>")), ".identity.mode.form" -> (("Float16", "Float32")))
+
   private def seeded(mongo: TestDatabase, spec: Spec, attempt: Table, families: Map[String, (Int, Int)]): Unit = timed(spec.label) { inWorld(mongo, spec) { w =>
     val sections = new Sections
     val (_, written) = source(w, spec)
@@ -640,8 +655,11 @@ final class PostgresToMongoRepublishedSeedTest extends ServerSuite {
       sections("the library's staged rows: the replaced installation's rows and the native work rows are the native store's alone") {
         def prefixed(db: TestDatabase, prefix: String): Option[BsonDocument] = db.rows(MongoRetrieval.Staged).find(_.getString("_id").getValue.startsWith(prefix))
         val ns = namespaceKey(SessionProjection.piecesNamespace)
-        compare("staged head", prefixed(w.mongo, s"h/$ns/"), prefixed(f.db, s"h/$ns/"), None)
-        compare("staged life", prefixed(w.mongo, s"l/$ns/"), prefixed(f.db, s"l/$ns/"), None)
+        compare("staged head of the pieces namespace", prefixed(w.mongo, s"h/$ns/"), prefixed(f.db, s"h/$ns/"), Some(held(written.chunks.last.size)))
+        compare("staged life of the pieces namespace", prefixed(w.mongo, s"l/$ns/"), prefixed(f.db, s"l/$ns/"), Some(none))
+        val heads = namespaceKey(SessionProjection.headsNamespace)
+        compare("staged head of the heads namespace", prefixed(w.mongo, s"h/$heads/"), prefixed(f.db, s"h/$heads/"), None)
+        compare("staged life of the heads namespace", prefixed(w.mongo, s"l/$heads/"), prefixed(f.db, s"l/$heads/"), None)
         def counted(db: TestDatabase): Map[String, Int] = db.rows(MongoRetrieval.Staged).groupBy(_.getString("_id").getValue.takeWhile(_ != '/')).view.mapValues(_.size).toMap
         val (i, n) = (counted(w.mongo), counted(f.db))
         val table = (i.keySet ++ n.keySet).toVector.sorted.map(k => k -> ((i.getOrElse(k, 0), n.getOrElse(k, 0)))).toMap
@@ -758,12 +776,22 @@ final class PostgresToMongoRepublishedProofTest extends ServerSuite {
       assertEquals(outcomes.map(_.label).toList, List("clean", "a description of the first revision", "the description restored", "a piece of the first revision", "the piece restored",
         "an installation of the first generation", "the installation restored"))
       assert(outcomes.forall(_.atReady), s"a target did not stand Reserved at Ready with the source Frozen: $outcomes")
-      assertEquals(outcomes.map(_.answer.isRight).toList, List(true, false, true, false, true, false, true))
+      // The first revision's description and an installation naming the first generation are the installation's own mismatch; its piece is a link
+      // the readback of the archive's pieces finds missing, before the index's pieces are read.
+      assertEquals(outcomes.map(_.answer).toList, List(Right(()), Left((Refusal.ManifestMismatch, Some(Kind.IndexInstallation))), Right(()),
+        Left((Refusal.MissingLink, Some(Kind.Piece))), Right(()), Left((Refusal.ManifestMismatch, Some(Kind.IndexInstallation))), Right(())))
       w.sanitized(done)
 
       // The first pin of the importer's refusal: a copy of a real sealed installation record, given a `previous`.
       val frozen = w.decision()._1.reservation.frozen
-      val installation = w.native(Some(frozen))(_.exporting(Bounds.Production)(_.page(Kind.IndexInstallation, None))).records.collectFirst {
+      def installations(view: ExportView): IO[Vector[Record]] = {
+        def loop(after: Option[Cursor], found: Vector[Record]): IO[Vector[Record]] = view.page(Kind.IndexInstallation, after).flatMap { page =>
+          val all = found ++ page.records
+          page.next.fold(IO.pure(all))(next => IO.defer(loop(Some(next), all)))
+        }
+        loop(None, Vector.empty)
+      }
+      val installation = w.native(Some(frozen))(_.exporting(Bounds.Production)(installations)).collectFirst {
         case i: Record.IndexInstallation if i.id.namespace == MongoTransferSearchPiecesRows.namespace => i
       }.getOrElse(throw new AssertionError("the target exports no installation of the pieces namespace"))
       MongoTransferSearchPiecesRows.admissible(installation)
