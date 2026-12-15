@@ -6,7 +6,7 @@ import chronicle.*
 import chronicle.TransferCommandBindings.{Authority, FilesOpener, FilesPlacement, Native, NativeRequest, Release, RootLoan}
 import chronicle.Wire
 import chronicle.api.{IngestReceipt, Message, RawFile, SourceIdentity}
-import chronicle.storage.files.{DiskByteFixture, RootBinding}
+import chronicle.storage.files.{BoundedBlocks, CandidatePage, Cursor as DiskCursor, DiskByteFixture, ImmutableBytes, ObjectId, Prepared, RootBinding, Shard, WriterToken}
 import chronicle.storage.transfer.*
 import chronicle.storage.transfer.Admission
 import chronicle.storage.transfer.Manifest.*
@@ -53,6 +53,8 @@ private[mongodb] object PostgresToMongoFilesUploads {
     val revisions: ListBuffer[Record.Revision] = ListBuffer.empty
     /** What the importer's preflight cost, when the case measures it: MongoDB statements, bytes and calls of the directory reads of the view. */
     @volatile var preflight: Option[(Long, Long, Long, Long)] = None
+    /** What the importer read of the directory through the command's loan (bytes, reads), when the case measures. */
+    val directoryBytes, directoryReads = new AtomicLong
   }
 
   private def everything(view: ExportView, kind: Kind): IO[Vector[Record]] = {
@@ -70,17 +72,10 @@ private[mongodb] object PostgresToMongoFilesUploads {
       uploads <- everything(source, Kind.TerminalUpload)
       _ <- IO { seen.revisions ++= revisions.collect { case r: Record.Revision => r }; seen.terminals ++= uploads.collect { case t: Record.TerminalUpload => t }; () }
       admitted <- statements.fold(base.preflight(reservation, manifest, source)) { count =>
-        val bytes, calls = new AtomicLong
-        val counted = new ExportView {
-          def witness: ExportWitness = source.witness
-          def validateClosure: IO[Unit] = source.validateClosure
-          def page(kind: Kind, after: Option[Cursor]): IO[Page] = source.page(kind, after)
-          def fileWindow(file: FileId, offset: Long, length: Int): IO[Bytes] =
-            source.fileWindow(file, offset, length).flatTap(got => IO { bytes.addAndGet(got.size.toLong); calls.incrementAndGet(); () })
-          def requireUnchanged: IO[Unit] = source.requireUnchanged
-        }
-        val (before, started) = (count(), System.nanoTime())
-        base.preflight(reservation, manifest, counted).flatTap(_ => IO { seen.preflight = Some((count() - before, bytes.get, calls.get, System.nanoTime() - started)); () })
+        val (statementsBefore, bytesBefore, readsBefore, started) = (count(), seen.directoryBytes.get, seen.directoryReads.get, System.nanoTime())
+        base.preflight(reservation, manifest, source).flatTap(_ => IO {
+          seen.preflight = Some((count() - statementsBefore, seen.directoryBytes.get - bytesBefore, seen.directoryReads.get - readsBefore, System.nanoTime() - started)); ()
+        })
       }
     } yield admitted
     def reserve(admission: Admission): IO[TargetStanding] = base.reserve(admission)
@@ -100,6 +95,24 @@ private[mongodb] object PostgresToMongoFilesUploads {
     private def used[A]: IO[A] = IO.raiseError(new AssertionError("the observation of the target used the directory's loan"))
     def borrowing[A](use: (PostgresTransferPreparation.RootBorrow, PostgresTransferRoot.RootInventory) => IO[A]): IO[A] = used
     def reading[A](bounds: Bounds)(use: ExportView => IO[A]): IO[A] = used
+  }
+
+  /** The command's own loan, every call delegated: the bytes the borrowed root hands out are counted. */
+  final class CountingLoan(base: RootLoan, seen: Seen) extends RootLoan {
+    private def counted(bytes: ImmutableBytes): ImmutableBytes = new ImmutableBytes {
+      def withStaging[A](token: WriterToken)(body: => A): A = bytes.withStaging(token)(body)
+      def tryReclaim[A](shard: Shard)(body: => A): Option[A] = bytes.tryReclaim(shard)(body)
+      def put(writerToken: WriterToken, boundedBlocks: BoundedBlocks): Prepared = bytes.put(writerToken, boundedBlocks)
+      def read(id: ObjectId, offset: Long, count: Int): Array[Byte] = {
+        val got = bytes.read(id, offset, count)
+        seen.directoryBytes.addAndGet(got.length.toLong); seen.directoryReads.incrementAndGet(); got
+      }
+      def erase(id: ObjectId): Unit = bytes.erase(id)
+      def candidates(shard: Shard, after: Option[DiskCursor], limit: Int): CandidatePage = bytes.candidates(shard, after, limit)
+    }
+    def borrowing[A](use: (PostgresTransferPreparation.RootBorrow, PostgresTransferRoot.RootInventory) => IO[A]): IO[A] =
+      base.borrowing((borrow, inventory) => use(borrow.copy(root = borrow.root.copy(bytes = counted(borrow.root.bytes))), inventory))
+    def reading[A](bounds: Bounds)(use: ExportView => IO[A]): IO[A] = base.reading(bounds)(use)
   }
 
   final case class Ran(code: Int, out: List[String], err: List[String], marks: List[(String, Long)], begun: Long, ended: Long) {
@@ -175,7 +188,7 @@ private[mongodb] object PostgresToMongoFilesUploads {
     private val requests = Vector.fill(4)(UUID.randomUUID())
     def request(i: Int): UUID = requests(i)
     /** The fields of an upload document that a native disk-placed store does not hold as an import does (see the seed comparison). */
-    val uploadDifferences: Set[String] = Set("sha", "terminalCut")
+    val uploadDifferences: Set[String] = Set("lastPart", "sha", "terminalCut")
   }
 
   /** One session of the source: its identity, id and the whole content of each revision. */
@@ -215,7 +228,7 @@ private[mongodb] object PostgresToMongoFilesUploads {
     /** The release of the whole history: only `mongoFiles`, the endpoint's own opener over the unchanged placement and loan. */
     val release: Release = Release(None, None, mongoFiles = Some(new FilesOpener {
       def open(t: TransferCommandConfig.Target, request: NativeRequest, files: FilesPlacement): Resource[IO, Native] =
-        MongoCommandEndpoint.filesOpener.open(t, request, files).map(native =>
+        MongoCommandEndpoint.filesOpener.open(t, request, if (measuring) new FilesPlacement(files.pin, new CountingLoan(files.loan, seen)) else files).map(native =>
           new Native(native.observed, new Tap(native.importer, seen, Option.when(measuring)(() => statements()))))
     }))
 
@@ -557,7 +570,8 @@ final class PostgresToMongoFilesUploadsProofTest extends munit.FunSuite {
   override val munitTimeout: Duration = 15.minutes
 
   private val flipBit = "set_bit(raw_state, 0, 1 - get_bit(raw_state, 0))"
-  private val noTriggers = "SET LOCAL session_replication_role = replica"
+  private val noTriggers = "ALTER TABLE ch_revisions DISABLE TRIGGER ch_immutable_revision"
+  private val enableTriggers = "ALTER TABLE ch_revisions ENABLE TRIGGER ch_immutable_revision"
   private val otherLength = "set_byte(raw_state, 39, get_byte(raw_state, 39) # 1)"
 
   private def damaged(name: String, content: UploadFixtures.Content, code: String, phase: String)(plant: World => Unit): Unit =
@@ -574,7 +588,7 @@ final class PostgresToMongoFilesUploadsProofTest extends munit.FunSuite {
 
   test("the frontier and the revision's state both changed by one bit (consistent for the source): refused before Verified") {
     damaged("one bit, both rows", c1, "InvalidBytes", "Seal") { w =>
-      w.plant(noTriggers, s"UPDATE ch_uploads SET raw_state = $flipBit", s"UPDATE ch_revisions SET raw_state = $flipBit WHERE raw_state IS NOT NULL")
+      w.plant(noTriggers, s"UPDATE ch_uploads SET raw_state = $flipBit", s"UPDATE ch_revisions SET raw_state = $flipBit WHERE raw_state IS NOT NULL", enableTriggers)
     }
   }
   test("the frontier alone changed by one bit: the source's own closure refuses it") {
@@ -595,7 +609,7 @@ final class PostgresToMongoFilesUploadsProofTest extends munit.FunSuite {
     }
   }
 
-  test("an upload that ended inside a hash block and was never committed is refused by the exporter before any reservation") {
+  test("an upload that ended inside a hash block and was never committed: its tail survives nowhere; refused by the importer's admission before any reservation") {
     MongoFixture(mongo => timed("ended inside a block") { inWorld(mongo) { w =>
       w.source { (_, uploads) =>
         val id = uploads.open("a", UploadFixtures.declaration(UploadFixtures.source(), 0, c1, None)).uploadId
@@ -607,7 +621,7 @@ final class PostgresToMongoFilesUploadsProofTest extends munit.FunSuite {
       val before = listing(w.root.path)
       val done = w.command("run")
       println(s"  [ended inside a block] exit ${done.code}, code ${done.refusal}, kind ${done.kind}, phase ${done.phase}")
-      assertEquals((done.refusal, done.kind), (Some("UnrepresentableStaging"), Some("TerminalUpload")), done.text)
+      assertEquals((done.refusal, done.kind, done.phase), (Some("InvalidBytes"), Some("TerminalUpload"), Some("Preflight")), done.text)
       stoppedShort(w, done, before)
     } })
   }
@@ -640,7 +654,7 @@ final class PostgresToMongoFilesUploadsMeasurementTest extends munit.FunSuite {
       val done = w.command("run")
       println(s"  64 MiB run: ${done.timings}; exit ${done.code}, code ${done.refusal}, kind ${done.kind}, phase ${done.phase}")
       w.seen.preflight.foreach { (statements, bytes, calls, nanos) =>
-        println(f"  64 MiB preflight of the terminal upload: $statements MongoDB statements, $bytes bytes in $calls window reads of the view's directory reads, ${nanos / 1e9}%.1f s")
+        println(f"  64 MiB preflight of the terminal upload: $statements MongoDB statements, $bytes bytes in $calls reads of the directory through the command's loan, ${nanos / 1e9}%.1f s")
       }
       assertEquals((done.code, done.refusal, done.out.size), (0, None, 1), done.text)
     } })
