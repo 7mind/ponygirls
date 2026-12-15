@@ -14,6 +14,6 @@
   checks = { context, cfg, ... }: { };
   # Members it adds to the rendered file of a ClickHouse selection: none yet.
   render = { cfg, ... }: { };
-  # ClickHouse's on-demand checks (nix build .#onDemand.<name>; never part of verify): none yet.
-  onDemand = { pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }: { };
+  # ClickHouse's on-demand VM check, `nix build .#onDemand.chronicle-clickhouse-vm` (never part of verify): null, none yet.
+  vm = { pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }: null;
 }

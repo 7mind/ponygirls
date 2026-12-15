@@ -62,9 +62,9 @@ rec {
       default = postgresql;
       description = ''
         The store the archive lives in: "postgresql" (the `database` options; the default) or one of the native stores
-        "mongodb" and "clickhouse" (the option of that name). Changing the value moves no data. A native store is
-        not released yet: the server this module ships refuses it at its start, and the module refuses a host that
-        selects it.
+        "mongodb" and "clickhouse" (the option of that name). Changing the value moves no data. A native store that
+        its release leaf (nix/lib/chronicle-<store>-release.nix) does not release is refused by the server this module
+        ships at its start, and the module refuses a host that selects it.
 
         On a native store the module renders no JDBC URL and loads no PostgreSQL credential, creates no migration
         unit, and schedules no backup: there is no backup tool for a native store here, a dump of PostgreSQL is not
@@ -130,7 +130,7 @@ rec {
   } (map (leaf: leaf.options) (lib.attrValues leaves));
 
   # The one assertion per unreleased native store. Not an option: flipping `release` is the release unit's change.
-  vetoMessage = context: store: "${context}: storage = \"${store}\" is not released: the server this module ships refuses it at its start (its configuration reader names the store as not built for serving), so no host may select it yet. The release of that store flips its entry of `release` in nix/lib/chronicle-native-store.nix.";
+  vetoMessage = context: store: "${context}: storage = \"${store}\" is not released: the server this module ships refuses it at its start (its configuration reader names the store as not built for serving), so no host may select it yet. The release of that store flips `released` in its own leaf, nix/lib/chronicle-${store}-release.nix.";
   veto = context: cfg: map (store: { assertion = cfg.storage != store || release.${store}; message = vetoMessage context store; }) native;
 
   # The rendered address of a MongoDB section, and its validity, for what reads the option alone.
