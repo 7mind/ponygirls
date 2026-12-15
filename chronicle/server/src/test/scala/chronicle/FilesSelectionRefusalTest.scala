@@ -87,7 +87,8 @@ final class FilesSelectionRefusalTest extends munit.FunSuite {
       for ((label, storage, _) <- selections; dataDir <- List(None, Some(parent.resolve("absent")), Some(parent))) {
         val failure = refusal(file(base, storage, Some(text("filesystem")), dataDir))
         assertEquals(failure.code, "config", s"$label $dataDir")
-        assertNotEquals(failure.detail, NativeStoreSettings.invalid("files"), s"$label $dataDir")
+        // The store's own reason reaches the failure (taken from its definition), not the reader's generic one.
+        assertEquals(failure.detail, NativeStoreSettings.filesystemNotSelectable, s"$label $dataDir")
         dataDir.foreach(path => assert(!failure.detail.contains(path.toString), s"$label: the reason names the directory"))
         // Only the member selects the refusal: the same file without it decodes.
         assertEquals(decoded(file(base, storage, None, dataDir)), c, s"$label $dataDir")
