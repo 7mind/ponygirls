@@ -5,6 +5,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as Product, *}
 import chronicle.Wire
 import chronicle.api.{IngestRequest, Message, RawFile}
+import chronicle.plugins.StoreLaunch
 import chronicle.storage.files.{BoundedBlocks, CandidatePage, Cursor as DiskCursor, DiskByteFixture, DiskImmutableBytes, ImmutableBytes, ObjectId,
   OwnerIdentity, OwnerScope, RootBinding, Sha256, Shard}
 import chronicle.storage.transfer.*
@@ -236,7 +237,7 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       assertEquals(code(serving(w, MongoSelectedStore.launchOver(onDisk, None, reader.build))(_ => ())), "store-placement")
       // The failure to fix: the archive the import inherited is not delivered by any route, whatever the operator selects.
       val delivered = scala.util.Try(serving(w, MongoSelectedStore.launchOver(onDisk, None, reader.build))(served =>
-        served.storage.raw(w.owner, w.session, Some(1)).files.map(_.content)))
+        served.storage.raws(1 << 20).raw(w.owner, w.session, Some(1)).files.map(_.content)))
       assert(delivered.isSuccess, s"no checked route delivers the imported Files archive: ${delivered.failed.toOption.map(_.toString)}")
       assertEquals(delivered.get, List("", "0123456789abcdef0123456789abcdef"))
     } }

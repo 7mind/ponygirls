@@ -520,7 +520,7 @@ final class MongoSelectedImportedTest extends ServerSuite {
       val owner = w.config.users.head.id
       def through(served: MongoSelectedStore): Unit = {
         val receipt = served.storage.ingest(owner, UploadFixtures.request(UploadFixtures.source(), 0, answered))
-        assertEquals(served.storage.raw(owner, receipt.sessionId, Some(1)).files.map(_.content), List(answered.raw))
+        assertEquals(served.storage.raws(1 << 20).raw(owner, receipt.sessionId, Some(1)).files.map(_.content), List(answered.raw))
         assert(served.storage.security() >= 0L)
       }
       w.serve(w.observe())(through)
