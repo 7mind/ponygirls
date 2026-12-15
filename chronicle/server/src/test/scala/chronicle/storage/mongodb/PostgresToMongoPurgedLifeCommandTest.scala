@@ -32,7 +32,9 @@ final class PostgresToMongoPurgedLifeCommandTest extends ServerSuite {
   // Five cases; the slowest, the kept sessions read through MongoDB's shared search door, completed in 80.8 s at a host
   // load of about 40 and in 71.1 s on 14 December 2026 (purged beside kept 70.8 s; the three readback plants 43 to 48 s).
   // Three times the largest, rounded up to 15 s (Q626). Set by the coordinator.
-  override val munitTimeout = 255.seconds
+  // Since 15 December the class also holds the kept sessions' advanced lives: that case completed in 112.2 s,
+  // 114.3 s and 123.4 s (host load 20, 18 and 35); the limit follows it.
+  override val munitTimeout = 375.seconds
 
   private def run[A](io: IO[A]): A = io.unsafeRunSync()
   private def same(obtained: Any, expected: Any, clue: => Any = ""): Unit = assertEquals[Any, Any](obtained, expected, clue)
