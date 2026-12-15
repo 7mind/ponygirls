@@ -9,7 +9,8 @@ authoritative. Pinned Codegraph **1.6.2** already supports multiple indexes thro
 ## Startup and query routing
 
 - Inside Git, prepare the containing checkout, including linked worktrees.
-- Outside Git, discover immediate child checkouts (`.git` directories or files).
+- Outside Git or in an opted-in Git workspace, also discover immediate child
+  checkouts (`.git` directories or files), including ignored repos and initialized submodules.
   Do not recurse through arbitrary workspace trees or follow directory symlinks.
   Explicit deeper paths are supported.
 - A containing opted-in workspace, or a sole discovered checkout, is the default.
@@ -170,17 +171,24 @@ preference for the entire launch; the settings pane shows this limitation.
 
 `/cg init --workspace /absolute/parent` creates a local
 `.pi/codegraph-workspace.json` marker containing `{"version":1}`, prepares the
-parent's `.codegraph`, and selects it. Ordinary non-Git startup does not create
-this marker or index. Filesystem root, home-directory, Git-contained and symlink
-metadata targets are refused. Existing malformed marker/config/database data is
-not overwritten. Concurrent opt-in publishes a complete marker atomically.
+parent's `.codegraph`, and selects it. Run it at a Git checkout root or in a
+non-Git directory. A Git workspace keeps its checkout index, Git common directory
+and lock. Opting in during startup joins the ongoing sync. Ordinary startup never
+creates the marker. Filesystem roots, home directories, ordinary checkout
+subdirectories and symlink metadata targets are refused. Existing malformed
+marker/config/database data is not overwritten. Concurrent opt-in publishes a
+complete marker atomically.
 
-This is an **alternative explicit scope**, not a fallback after repository failure.
-It indexes child-repository source, skipping `.git` and `.codegraph` internals;
-child indexes are not indexing boundaries. Overlap with separately indexed child
-checkouts is therefore possible and visible in inventory. Explicit child paths
-still select the child's own index. Git scopes take precedence over ancestor
-workspace markers. Without Git, the nearest opted-in workspace marker wins.
+Discovery and indexing are separate. The workspace lists immediate child
+checkouts even if the parent ignores them. Target a child path to prepare and
+query its own index, without changing the parent default. The parent index can
+also contain child source (including checked-out submodules), but respects its
+own ignore rules. To include an ignored `child/` in the parent index too, add
+`"includeIgnored": ["/child/"]` to the parent's `codegraph.json` and run
+`/cg reindex /absolute/parent`. This does not change `.gitignore`.
+
+A child checkout never falls back to an ancestor index. Only the marker at the
+checkout's own root applies. Outside Git the nearest workspace marker wins.
 
 Remove the marker while sessions are stopped to revoke persistent workspace
 opt-in; that does not delete index files. This marker is independent of the

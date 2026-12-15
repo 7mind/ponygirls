@@ -72,7 +72,7 @@ export class CodegraphSession {
   state: State = { phase: "idle", detail: "not started" };
   /** The CLI's refusal when the last attempt found the index locked by another process; null once an attempt starts. */
   busyElsewhere: string | null = null;
-  private active: { controller: AbortController; done: Promise<void> } | undefined;
+  private active: { action: Action; controller: AbortController; done: Promise<void> } | undefined;
   private closed = false;
   private boundary: Boundary;
   private cwd: string;
@@ -104,13 +104,14 @@ export class CodegraphSession {
         this.publish(previous.phase, previous.detail);
       } else this.publish("error", detail);
     }).finally(() => { this.active = undefined; });
-    this.active = { controller, done };
+    this.active = { action, controller, done };
     return done;
   }
   skip(detail: string): void {
     if (this.active) throw new Error("Cannot skip active Codegraph work");
     this.publish("skipped", detail);
   }
+  get syncing(): boolean { return this.active !== undefined && this.active.action === "sync"; }
   wait(): Promise<void> {
     return this.active === undefined ? Promise.resolve() : this.active.done;
   }

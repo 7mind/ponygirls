@@ -73,7 +73,7 @@ const LIST_SHARE = 3;
 const MIN_LIST_ROWS = 3;
 const UNKNOWN = "—";
 const ZERO = "·";
-const EMPTY_TEXT = "No checkouts listed. /cg discover PATH finds them; /cg init --workspace PATH indexes a directory without Git.";
+export const EMPTY_TEXT = "No checkouts listed. /cg discover PATH finds them; /cg init --workspace PATH sets up a workspace.";
 /** What a tab becomes before wrapping, as in pi-tui's Text. */
 const TAB = "   ";
 const DETAILS_KEY = "d";

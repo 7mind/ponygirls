@@ -56,7 +56,7 @@ const CG_COMMANDS = [
   { name: "sync", syntax: "[PATH | --all]", description: "initialize or incrementally synchronize" },
   { name: "reindex", syntax: "[PATH]", description: "full rebuild" },
   { name: "cancel", syntax: "[PATH | --all]", description: "stop extension work only; MCP watcher unchanged" },
-  { name: "init", syntax: "--workspace PATH", description: "opt in to one non-Git workspace-wide index" },
+  { name: "init", syntax: "--workspace PATH", description: "index a workspace at a checkout root or a non-Git directory" },
   { name: "erase", syntax: "PATH", description: "explain safe offline removal; online deletion is refused" },
   { name: "settings", syntax: "", description: "open scoped settings for automatic preparation and routing" },
   ...TOGGLE_ACTIONS.map(action => ({ ...action, description: `${action.description} (session)` })),
@@ -129,7 +129,7 @@ export function completeCommand(prefix: string, directories: DirectoryLister): C
       const path = argument.slice(WORKSPACE_FLAG.length + 1).trimStart();
       items.push(...directoryCompletions(`init ${WORKSPACE_FLAG} `, path, directories));
     } else if (WORKSPACE_FLAG.startsWith(argument)) {
-      items.push({ value: `init ${WORKSPACE_FLAG} `, label: `${WORKSPACE_FLAG} PATH`, description: "explicitly opt in to a non-Git workspace" });
+      items.push({ value: `init ${WORKSPACE_FLAG} `, label: `${WORKSPACE_FLAG} PATH`, description: "opt in to a workspace index and child checkout discovery" });
     }
   } else if (SCOPED_SETTINGS_SCOPES.some(scope => scope === name)) {
     items.push(...TOGGLE_ACTIONS.filter(action => action.name.startsWith(argument)).map(action => ({

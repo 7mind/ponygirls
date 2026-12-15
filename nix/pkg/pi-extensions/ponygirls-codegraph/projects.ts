@@ -72,7 +72,7 @@ export function localCatalog(env: NodeJS.ProcessEnv): Catalog {
       throw new Error("Custom CODEGRAPH_DIR is unsupported; the extension and MCP must both use checkout-local .codegraph");
     }
   };
-  const checkout = async (cwd: string, signal: AbortSignal): Promise<Project | null> => {
+  const gitProject = async (cwd: string, signal: AbortSignal): Promise<Project | null> => {
     const result = await execute("git", ["rev-parse", "--show-toplevel"], cwd, signal, env);
     if (result.code !== 0) {
       if (result.stderr.includes("not a git repository") || result.stderr.includes("must be run in a work tree")) return null;
@@ -80,9 +80,12 @@ export function localCatalog(env: NodeJS.ProcessEnv): Catalog {
     }
     const common = await execute("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd, signal, env);
     if (common.code !== 0) throw new Error(`Git common-directory detection failed: ${common.stderr}`);
-    return { root: await realpath(result.stdout.trim()), kind: "checkout", commonDir: await realpath(common.stdout.trim()) };
+    const root = await realpath(result.stdout.trim());
+    return { root, kind: await workspaceMarker(root) ? "workspace" : "checkout", commonDir: await realpath(common.stdout.trim()) };
   };
-  const workspace = async (cwd: string, signal: AbortSignal): Promise<Project | null> => {
+  const containingProject = async (cwd: string, signal: AbortSignal): Promise<Project | null> => {
+    const git = await gitProject(cwd, signal);
+    if (git !== null) return git;
     for (let root = cwd; ; root = dirname(root)) {
       signal.throwIfAborted();
       if (await workspaceMarker(root)) return { root, kind: "workspace", commonDir: null };
@@ -94,17 +97,16 @@ export function localCatalog(env: NodeJS.ProcessEnv): Catalog {
       checkEnvironment();
       signal.throwIfAborted();
       const cwd = await directory(path, true);
-      return await checkout(cwd, signal) ?? await workspace(cwd, signal);
+      return containingProject(cwd, signal);
     },
     async discover(path, signal) {
       checkEnvironment();
       signal.throwIfAborted();
       const cwd = await directory(path, true);
-      const containing = await checkout(cwd, signal);
-      if (containing !== null) return [containing];
-      const marked = await workspace(cwd, signal);
+      const containing = await containingProject(cwd, signal);
+      if (containing !== null && containing.kind === "checkout") return [containing];
       const projects = new Map<string, Project>();
-      if (marked !== null) projects.set(marked.root, marked);
+      if (containing !== null) projects.set(containing.root, containing);
       const children = await readdir(cwd, { withFileTypes: true });
       children.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
       for (const child of children) {
@@ -113,7 +115,7 @@ export function localCatalog(env: NodeJS.ProcessEnv): Catalog {
         const root = join(cwd, child.name);
         const git = await entry(join(root, ".git"));
         if (git === null || git.isSymbolicLink() || (!git.isDirectory() && !git.isFile())) continue;
-        const project = await checkout(root, signal);
+        const project = await gitProject(root, signal);
         if (project !== null) projects.set(project.root, project);
       }
       signal.throwIfAborted();
@@ -126,7 +128,8 @@ export function localCatalog(env: NodeJS.ProcessEnv): Catalog {
       if (dirname(root) === root) throw new Error("Refusing a filesystem-root Codegraph workspace");
       const home = env.HOME === undefined || env.HOME === "" ? homedir() : env.HOME;
       if (root === await realpath(home)) throw new Error("Refusing a home-directory Codegraph workspace");
-      if (await checkout(root, signal) !== null) throw new Error("Workspace initialization requires a non-Git directory, not a checkout");
+      const git = await gitProject(root, signal);
+      if (git !== null && git.root !== root) throw new Error(`Inside Git, initialize the checkout root: ${git.root}`);
       const index = await entry(join(root, INDEX));
       if (index !== null && (index.isSymbolicLink() || !index.isDirectory())) throw new Error("Refusing non-directory or symlink .codegraph");
       const database = index === null ? null : await entry(join(root, INDEX, DATABASE));
@@ -149,7 +152,7 @@ export function localCatalog(env: NodeJS.ProcessEnv): Catalog {
         }
       }
       signal.throwIfAborted();
-      return { root, kind: "workspace", commonDir: null };
+      return { root, kind: "workspace", commonDir: git === null ? null : git.commonDir };
     },
     async size(root) {
       checkEnvironment();

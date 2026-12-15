@@ -107,6 +107,10 @@ interface ProjectEntry {
   busyElsewhere: Recorded | null;
 }
 
+function sameIndex(a: Project, b: Project): boolean {
+  return a.root === b.root && a.commonDir === b.commonDir;
+}
+
 export class CodegraphWorkspace {
   private entries = new Map<string, ProjectEntry>();
   private selected: string | null = null;
@@ -177,7 +181,10 @@ export class CodegraphWorkspace {
     this.assertOpen();
     const existing = this.entries.get(project.root);
     if (existing !== undefined) {
-      if (existing.project.kind === project.kind && existing.project.commonDir === project.commonDir) return existing;
+      if (sameIndex(existing.project, project)) {
+        existing.project = project;
+        return existing;
+      }
       if (existing.session.state.phase === "working") throw new Error(`Project identity changed while busy at ${project.root}; cancel and rediscover`);
       void existing.session.shutdown();
       this.entries.delete(project.root);
@@ -185,7 +192,7 @@ export class CodegraphWorkspace {
     const boundary: Boundary = {
       root: async (_cwd, signal) => {
         const current = await this.catalog.resolve(project.root, signal);
-        if (current === null || current.root !== project.root || current.kind !== project.kind || current.commonDir !== project.commonDir) {
+        if (current === null || !sameIndex(current, project)) {
           throw new Error(`Project identity changed at ${project.root}; rediscover before indexing`);
         }
         return project.root;
@@ -217,7 +224,7 @@ export class CodegraphWorkspace {
       this.guard(token, null);
       const removed = [...this.entries].filter(([root, { project }]) => {
         const current = found.get(root);
-        return current === undefined || current.kind !== project.kind || current.commonDir !== project.commonDir;
+        return current === undefined || !sameIndex(current, project);
       });
       const working = removed.filter(([, entry]) => entry.session.state.phase === "working");
       if (working.length > 0) {
@@ -346,9 +353,13 @@ export class CodegraphWorkspace {
     this.guard(token, null);
     const project = await this.catalog.initWorkspace(resolve(this.cwd, path), this.controller.signal);
     this.guard(token, project.root);
+    const projects = await this.catalog.discover(project.root, this.controller.signal);
+    this.guard(token, project.root);
     const entry = this.add(project);
+    for (const child of projects) if (child.root !== project.root) this.add(child);
     this.selected = project.root;
-    await this.run(entry, "sync");
+    if (entry.session.syncing) await entry.session.wait();
+    else await this.run(entry, "sync");
   }
   private async run(entry: ProjectEntry, action: Action): Promise<void> {
     this.assertOpen();
@@ -446,7 +457,7 @@ export class CodegraphWorkspace {
         discoveryError: this.discoveryError === null ? null : this.discoveryError.slice(0, 1000) }),
       "Use explicit absolute projectPath to select an index. Multiple scopes without a default are ambiguous; never guess or use an ancestor index.",
       "Each checkout/worktree has its own index. Missing checkout indexes are prepared on first targeted query; failures affect only that project.",
-      "This is routing between independent graphs, not cross-project dependency analysis. New non-Git workspace indexes require explicit /cg init --workspace PATH.",
+      "This is routing between independent graphs, not cross-project dependency analysis. Use /cg init --workspace PATH to opt in at a Git checkout root or a non-Git directory.",
     ].join("\n");
   }
   async erase(path: string): Promise<never> {

@@ -163,6 +163,7 @@ async function fixture(t: TestContext, replies: readonly Reply[], beside: readon
   ({ session } = await createAgentSession({ cwd, agentDir, model, modelRuntime, resourceLoader, sessionManager: manager,
     settingsManager, noTools: "builtin", customTools: [tool] }));
   session.setActiveToolsByName([tool.name]);
+  const initialPrompt = session.systemPrompt;
   const errors: unknown[] = [];
   await session.bindExtensions({ mode: "rpc", onError: (error) => errors.push(error) });
   const persisted = () => manager.getEntries().filter((e): e is CustomMessageEntry => e.type === "custom_message" && e.customType === INVENTORY);
@@ -183,7 +184,7 @@ async function fixture(t: TestContext, replies: readonly Reply[], beside: readon
       if (replies[index] === "summary") {
         assert.match(header.content, /^You are a context summarization assistant\./);
       } else {
-        assert.equal(header.content, `${SYSTEM_PROMPT}\n\n<cwd>\n${cwd}\n</cwd>`);
+        assert.equal(header.content, initialPrompt);
       }
     }
   };

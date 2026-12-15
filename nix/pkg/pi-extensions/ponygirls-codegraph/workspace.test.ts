@@ -391,6 +391,31 @@ test("ready project identity is validated again before forwarding a query", asyn
   await f.workspace.shutdown();
 });
 
+test("opting a checkout into workspace discovery joins its startup sync without replacing the index", async (t) => {
+  const f = fixture();
+  const root = "/workspace/a";
+  const workspace = new CodegraphWorkspace(f.catalog, f.boundary, root, () => {}, () => "checked");
+  t.after(() => workspace.shutdown());
+  const hold = Promise.withResolvers<void>();
+  f.holds.set(root, hold.promise);
+  await workspace.start(true);
+  await until(() => f.calls.length > 0);
+  const query = workspace.query(root);
+  const promoted: Project = { root, kind: "workspace", commonDir: `${root}/.git` };
+  f.catalog.initWorkspace = async () => {
+    f.catalog.resolve = async () => promoted;
+    f.catalog.discover = async () => [promoted];
+    setImmediate(hold.resolve);
+    return promoted;
+  };
+  const [selected] = await Promise.all([query, workspace.initWorkspace(".")]);
+  assert.equal(selected, root);
+  assert.equal(workspace.state.phase, "ready", workspace.state.detail);
+  assert.equal((await workspace.snapshot(root)).scopes[0]!.kind, "workspace");
+  assert.equal(f.calls.filter(call => call === `${root}:init`).length, 1);
+  assert.ok(!f.calls.includes(`${root}:sync`));
+});
+
 test("workspace opt-in is explicit; erase refuses online deletion without changing data", async () => {
   const f = fixture();
   await f.workspace.start(true);

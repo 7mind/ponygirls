@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { PLAIN_THEME, borderBadge, borderBadgeCompact, type PonySummary, type UiTheme } from "@ponygirls/pi-ui";
-import { CodegraphStatusPane, badgePhase, codegraphBadge, codegraphOverview, stateNotice, type CodegraphOverviewStatus } from "./presentation.ts";
+import { CodegraphStatusPane, EMPTY_TEXT, badgePhase, codegraphBadge, codegraphOverview, stateNotice, type CodegraphOverviewStatus } from "./presentation.ts";
 import type { State } from "./runtime.ts";
 import { reportText, type ScopeStatus, type StatusSnapshot } from "./workspace.ts";
 
@@ -378,7 +378,7 @@ test("status pane: no scopes is one sentence that says how to get an index; a di
   const empty = open({ discoveryError: null, lastBatch: [], scopes: [] }, PLAIN_THEME, 40);
   assert.deepEqual(empty.lines(120), [
     `── Codegraph ${"─".repeat(107)}`,
-    "No checkouts listed. /cg discover PATH finds them; /cg init --workspace PATH indexes a directory without Git.",
+    EMPTY_TEXT,
     "─".repeat(120),
     "d details  esc close",
   ]);

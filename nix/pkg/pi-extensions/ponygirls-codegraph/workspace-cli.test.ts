@@ -9,6 +9,63 @@ import { localCatalog } from "./projects.ts";
 import { localBoundary } from "./runtime.ts";
 import { CodegraphWorkspace } from "./workspace.ts";
 
+function indexedFiles(root: string) {
+  const database = new DatabaseSync(join(root, ".codegraph", "codegraph.db"), { readOnly: true });
+  try { return database.prepare("SELECT path FROM files ORDER BY path").all().map((row) => row.path); }
+  finally { database.close(); }
+}
+
+for (const layout of ["gitignored repository", "submodule"]) {
+  test(`CLI: a Git workspace discovers and independently indexes a ${layout}`, {
+    skip: !process.env.PONYGIRLS_CODEGRAPH_BIN ? "set PONYGIRLS_CODEGRAPH_BIN for actual workspace CLI checks" : false,
+  }, async (t) => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), "pi-codegraph-git-workspace-")));
+    t.after(() => rm(base, { recursive: true, force: true }));
+    const env = { ...process.env, HOME: base, CODEGRAPH_NO_WATCH: "1", CODEGRAPH_TELEMETRY: "0" };
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { env, encoding: "utf8" }).trim();
+    const root = join(base, "workspace");
+    const child = join(root, "child");
+    const source = layout === "submodule" ? join(base, "source") : child;
+    git(base, "init", "-q", root);
+    await writeFile(join(root, "parent.ts"), "export const parentValue = 1;\n");
+    git(base, "init", "-q", source);
+    await writeFile(join(source, "child.ts"), "export const childValue = 2;\n");
+    git(source, "add", "child.ts");
+    git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+    if (layout === "submodule") {
+      git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "child");
+    } else {
+      await writeFile(join(root, ".gitignore"), "/child/\n");
+      git(root, "check-ignore", "child/child.ts");
+    }
+    const catalog = localCatalog(env);
+    const boundary = localBoundary(process.env.PONYGIRLS_CODEGRAPH_BIN!, process.env.PONYGIRLS_CODEGRAPH_FLOCK_BIN ?? "flock", env);
+    const workspace = new CodegraphWorkspace(catalog, boundary, root, () => {}, () => "checked");
+    t.after(() => workspace.shutdown());
+    await workspace.start(true);
+    assert.equal(await workspace.query(undefined), root);
+    assert.equal(workspace.scopeCount, 1);
+    await workspace.initWorkspace(".");
+    const expected = [
+      { root, kind: "workspace", commonDir: git(root, "rev-parse", "--absolute-git-dir") },
+      { root: child, kind: "checkout", commonDir: git(child, "rev-parse", "--absolute-git-dir") },
+    ];
+    const { scopes } = await workspace.snapshot(null);
+    assert.deepEqual(scopes.map(({ root, kind, commonDir }) => ({ root, kind, commonDir })), expected);
+    assert.deepEqual(await localCatalog(env).discover(root, new AbortController().signal), expected);
+    assert.equal(indexedFiles(root).includes("child/child.ts"), layout === "submodule");
+    assert.equal(await workspace.query("child/child.ts"), child);
+    assert.ok(indexedFiles(child).includes("child.ts"));
+    assert.equal(await workspace.query(undefined), root);
+    if (layout === "gitignored repository") {
+      await writeFile(join(root, "codegraph.json"), JSON.stringify({ includeIgnored: ["/child/"] }));
+      await workspace.perform("reindex", ".", false);
+      assert.equal(await workspace.query(undefined), root);
+      assert.ok(indexedFiles(root).includes("child/child.ts"));
+    }
+  });
+}
+
 test("CLI: concurrent explicit workspace creation, overlapping child scopes and data-directory exclusions", {
   skip: !process.env.PONYGIRLS_CODEGRAPH_BIN ? "set PONYGIRLS_CODEGRAPH_BIN for actual workspace CLI checks" : false,
 }, async (t) => {
@@ -37,13 +94,10 @@ test("CLI: concurrent explicit workspace creation, overlapping child scopes and 
   await Promise.all([first.initWorkspace(root), second.initWorkspace(root)]);
   assert.equal(await first.query(undefined), root);
   assert.equal(await second.query(root), root);
-  const database = new DatabaseSync(join(root, ".codegraph", "codegraph.db"), { readOnly: true });
-  try {
-    const files = database.prepare("SELECT path FROM files ORDER BY path").all().map((row) => row.path);
-    assert.ok(files.includes("a/example.ts"), JSON.stringify(files));
-    assert.ok(files.includes("b/example.ts"), JSON.stringify(files));
-    assert.equal(files.some((path) => String(path).split("/").some((part) => part === ".git" || part === ".codegraph")), false);
-  } finally { database.close(); }
+  const files = indexedFiles(root);
+  assert.ok(files.includes("a/example.ts"), JSON.stringify(files));
+  assert.ok(files.includes("b/example.ts"), JSON.stringify(files));
+  assert.equal(files.some((path) => String(path).split("/").some((part) => part === ".git" || part === ".codegraph")), false);
   assert.equal(await first.query(children[0]), children[0], "explicit child project must use its own index, not the global ancestor");
   assert.equal(await first.query(undefined), root, "explicit cross-project queries must not change the selected default");
   const size = await catalog.size(root);

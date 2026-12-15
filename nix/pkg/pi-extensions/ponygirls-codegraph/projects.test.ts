@@ -67,7 +67,11 @@ class MemoryCatalog implements Catalog {
   }
   async initWorkspace(path: string, abort: AbortSignal): Promise<Project> {
     abort.throwIfAborted();
-    if (await this.resolve(path, abort) !== null) throw new Error("workspace must be outside Git");
+    if (path === this.project.root) {
+      this.project = { ...this.project, kind: "workspace" };
+      return this.project;
+    }
+    if (path.startsWith(`${this.project.root}/`)) throw new Error("Expected a checkout root");
     this.workspace = { root: path, kind: "workspace", commonDir: null };
     return this.workspace;
   }
@@ -94,7 +98,10 @@ for (const [name, fixture] of [["memory", memoryFixture], ["local", localFixture
     assert.deepEqual(workspace, { root: f.root, kind: "workspace", commonDir: null });
     assert.deepEqual(await f.catalog.discover(f.root, signal()), [workspace, f.project]);
     assert.deepEqual(await f.catalog.resolve(f.project.root, signal()), f.project, "checkout wins over workspace scope");
-    await assert.rejects(f.catalog.initWorkspace(f.project.root, signal()), /Git|checkout/);
+    const nested = await f.catalog.initWorkspace(f.project.root, signal());
+    assert.deepEqual(nested, { ...f.project, kind: "workspace" });
+    assert.deepEqual(await f.catalog.resolve(f.project.root, signal()), nested);
+    assert.deepEqual(await f.catalog.discover(f.root, signal()), [workspace, nested]);
     const abort = new AbortController();
     abort.abort();
     await assert.rejects(f.catalog.resolve(f.root, abort.signal), { name: "AbortError" });
@@ -122,6 +129,18 @@ test("canonical paths, nested checkouts and linked worktrees keep per-tree roots
   assert.deepEqual(await catalog.discover(root, signal()), [
     { root: worktree, kind: "checkout", commonDir: main.commonDir }, main,
   ], "immediate child roots are sorted and symlink aliases are excluded");
+});
+
+test("a Git workspace covers ordinary subdirectories without turning them into separate indexes", async (t) => {
+  const { project, catalog } = await localFixture(t);
+  const src = join(project.root, "src");
+  await mkdir(src);
+  const workspace = await catalog.initWorkspace(project.root, signal());
+  assert.deepEqual(await catalog.resolve(src, signal()), workspace);
+  await assert.rejects(catalog.initWorkspace(src, signal()), /checkout root/);
+  await assert.rejects(lstat(join(src, ".pi")), { code: "ENOENT" });
+  await rm(join(project.root, ".pi", "codegraph-workspace.json"));
+  assert.deepEqual(await catalog.resolve(src, signal()), project);
 });
 
 test("unmarked parent discovery is read-only, shallow, and does not use an ancestor index", async (t) => {
