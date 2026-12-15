@@ -316,6 +316,7 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
     val range = Manifest.rangeOf(focus)
     val differing = observation.differing(source).map(k => k.kind -> Manifest.rangeOf(k))
     val refused = observation.refusals.map(f => (f.code, f.kind, f.range))
+    println(s"  the sealed subject is ${kind -> range}; the pages differ at $differing; the reads were refused as $refused")
     assert((refused.isEmpty && differing == Vector(kind -> range)) || (differing.isEmpty && refused == Vector((Refusal.ManifestMismatch, Some(kind), Some(range)))),
       s"the plant is not one change of the subject: the pages differ at $differing, the reads were refused as $refused, the sealed subject is ${kind -> range}")
     println(s"  the damage is read as ${if (refused.isEmpty) "a record that differs (the comparison)" else "a record that cannot be read (a structural refusal)"} at kind $kind, range $range")
@@ -341,11 +342,22 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
       (_, d, _) => d.clone().append("name", Doc.text(flipped(d.getString("name").getValue))),
       _.getString("name").getValue,
       (s, source, observation) => located(observation, source, Kind.Group, sealedKey(source, Kind.Group) { case g: Record.Group => g.id == s.readers })),
+    // Registry: the target of an owner who has no publication (its epoch, one more); the other owner's target is the neighbour.
+    Plan("Registry: a stored owner target", Family.Registry,
+      (m, _) => only(m, Targets.collection.name)(named("b")) -> only(m, Targets.collection.name)(named(owner)),
+      (_, d, _) => d.clone().append("epoch", new BsonInt64(d.getInt64("epoch").getValue + 1L)),
+      _.getInt64("epoch").getValue,
+      (_, source, observation) => located(observation, source, Kind.OwnerTarget, sealedKey(source, Kind.OwnerTarget) { case t: Record.OwnerTarget => t.owner == "b" })),
     // Registry: the registered profile document under its own key (not an attempt borrowing its name); a registered space is the neighbour.
-    Plan("Registry: a stored registered profile", Family.Registry,
+    Plan("Registry: a stored registered profile's descriptor", Family.Registry,
       (m, s) => only(m, Registry.profiles.name)(named(s.profile)) -> first(m, Registry.spaces.name)(_ => true),
-      (_, d, _) => d.clone().append("policy", Doc.text(flipped(d.getString("policy").getValue))),
-      _.getString("policy").getValue,
+      (_, d, _) => {
+        val text = d.getString("descriptor").getValue
+        val changed = text.replace("descriptor-v2", "descriptor-v3")
+        assert(changed != text && changed.length == text.length, "the descriptor names the version that the plant changes")
+        d.clone().append("descriptor", Doc.text(changed))
+      },
+      _.getString("descriptor").getValue,
       (s, source, observation) => located(observation, source, Kind.Profile, sealedKey(source, Kind.Profile) { case p: Record.Profile => p.id == s.profile })),
     // Archive: one byte of one stride of the raw file of a session, the length unchanged and the text still JSON; the raw file of another session is the neighbour.
     Plan("Archive: a stored byte of a raw stride", Family.Archive,
@@ -448,8 +460,12 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
     assertNotEquals[Any, Any](plan.read(made.row.document), plan.read(made.changed))
     same(fields(made.row.document, made.changed).size, 1, "one field of the row changed")
     same(made.after.filterNot(_.get("_id") == made.row.document.get("_id")), made.before.filterNot(_.get("_id") == made.row.document.get("_id")))
-    same(made.neighboursAfter, made.neighbours)
+    def planted(rows: Vector[BsonDocument]): Vector[BsonDocument] = rows.filterNot(_.get("_id") == made.row.document.get("_id"))
+    same(planted(made.neighboursAfter), planted(made.neighbours))
     same(held(made.neighboursAfter, made.neighbour), made.neighbour.document)
+    println(s"  the command: exit ${ran.code}, code ${ran.refusal}, kind ${ran.kind}, range ${ran.range}, phase ${ran.phase}, phases ${phasesOf(ran)}")
+    println(s"  the pages of the damaged target: differing ${made.observation.differing(w.observed.sources).map(k => k.kind -> Manifest.rangeOf(k))}, " +
+      s"refused ${made.observation.refusals.map(f => (f.code, f.kind, f.range))}")
     val Expected(kind, range) = plan.expect(subjects, w.observed.sources, made.observation)
 
     // The real command refuses in its readback, by a mismatch, naming the kind and the range of the sealed source's record.
