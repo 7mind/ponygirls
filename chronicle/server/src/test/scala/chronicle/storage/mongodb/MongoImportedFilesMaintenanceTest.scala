@@ -397,7 +397,19 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
         attemptSource(live) -> "live", cast.survivor.toString -> "survivor")
       assertEquals(roles.size, 6, "six distinct sources")
       val safe = Set(neighbor.toString, cast.survivor.toString, attemptSource(live), live.toString)
+      def rowsOf(role: String, kind: String): Set[String] = shape(a.db, roles).getOrElse(s"$role/$kind", Set.empty[String])
+      val erased = "state=Erased proofEmpty=true claimed=true"
+      val named = "state=Named proofEmpty=false claimed=false"
+      /** The durable shape of a finished erase of `role`: its objects Erased with an empty proof, its source still a tombstone, its purge cursor
+        * (if it is kept) finished, and no marker left in the queue. */
+      def finishedPurge(role: String): Unit = {
+        assertEquals(rowsOf(role, "object"), Set(erased), s"the objects of the $role role are erased")
+        assertEquals(rowsOf(role, "source"), Set("tombstone=true"), s"the $role source stays a tombstone")
+        assert(rowsOf(role, "cursor").subsetOf(Set("epochsDone=true done=true")), s"the purge cursor of the $role role is finished: ${rowsOf(role, "cursor")}")
+        assertEquals(markedSources(a.db), Set.empty[String], s"the $role marker is completed")
+      }
       def holds(step: String): Unit = {
+        Vector("survivor", "neighbor", "live").foreach(role => assertEquals(rowsOf(role, "object"), Set(named), s"$step: the $role objects are named"))
         assertEquals(read(served, owner, cast.survivor), Right(cast.survivorContent), s"$step: the survivor is served byte for byte")
         assertEquals(read(served, owner, neighbor), Right(List(answered.raw)), s"$step: the neighbour is served")
         assertEquals(state(live), (UploadPhase.Open, 1), s"$step: the live attempt keeps its part")
@@ -431,18 +443,23 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
       // The sweep alone: the one due part goes; no committed revision (the inherited first session included) loses a name.
       assertEquals(purgedNames(a.db), Set.empty[String], "nothing is marked purged when the sweep runs")
       watch.call("sweepUploads: the ended private part")(endedNames(a.db))(sweep())
+      assertEquals(rowsOf("ended", "object"), Set(erased), "the ended part's object is erased")
+      assertEquals(rowsOf("ended", "attempt"), Set("phase=Aborted cleaned=true"), "the ended attempt is cleaned and its history retained")
       holds("after the sweep"); assertEquals(read(served, owner, cast.first), Right(cast.firstContent), "the sweep left the first session served")
       val endedState = state(ended)
 
       watch.call("purge of the first session: the mark")(Set.empty)(purge(cast.first))
       watch.call("deletePurged: the first session", cast.oracle)(purgedNames(a.db))(deletePurged())
       watch.firstGone = true
+      finishedPurge("first")
       val firstRefusal = refused(read(served, owner, cast.first), "the purged first session")
       holds("after the first purge")
 
       watch.call("purge of the later source: the mark, which aborts its attempt")(Set.empty)(purge(later))
       watch.call("deletePurged: the later source and its aborted part")(purgedNames(a.db))(deletePurged())
       val laterRefusal = refused(read(served, owner, later), "the purged later source")
+      finishedPurge("later")
+      assertEquals(rowsOf("later", "attempt"), Set("phase=Aborted cleaned=true"), "the later source's attempt is aborted and cleaned")
       holds("after the later purge")
 
       watch.call("sweepUploads again: nothing is due")(endedNames(a.db))(sweep())
@@ -533,12 +550,16 @@ final class MongoImportedFilesMaintenanceTest extends ServerSuite {
     val theirs = ordinary.getOrElse(fail("the ordinary run did not finish"))
     assertEquals(ours.map(_.name), theirs.map(_.name))
     ours.zip(theirs).foreach { (i, o) =>
-      // The first session is inherited on one store and written on the other: its names are compared as present, the others exactly.
-      assertEquals(i.removed.contains("first"), o.removed.contains("first"), s"${i.name}: the first session's names")
-      assertEquals(i.removed.removed("first"), o.removed.removed("first"), s"${i.name}: the names removed, by role")
+      // The first session is inherited on one store and written on the other: its rows are compared from the step that purged it on.
+      assertEquals(i.removed, o.removed, s"${i.name}: the names removed, by role")
       def comparable(step: CallRecord): Map[String, Set[String]] =
         step.shape.filterNot((key, _) => key.startsWith("survivor/") || (!step.firstGone && key.startsWith("first/")))
       assertEquals(comparable(i), comparable(o), s"${i.name}: the live rows, by role and kind")
     }
+    // What was compared is not empty: every role that the workflow touched has rows of the kinds that carry the debt.
+    val last = ours.last.shape
+    Vector("first", "later", "ended", "neighbor", "live").foreach(role => assert(last.contains(s"$role/object"), s"the $role role has object rows"))
+    Vector("neighbor/tail", "neighbor/epoch", "live/tail", "live/attempt").foreach(key => assert(last.contains(key), s"the compared rows include $key"))
+    println(s"  rows compared at the end, by role and kind: ${last.toVector.sortBy(_._1).mkString("; ")}")
   }
 }
