@@ -127,6 +127,8 @@ let
   # refusal of a valid deployment; PostgreSQL's files are the ones of before. The checks name the assertion that fires
   # (nix/lib/chronicle-native-store.nix names its checks) and take its message from there.
   native = import ../lib/chronicle-native-store.nix { inherit lib; };
+  # Each store's expectation, written beside its leaf and not read from it.
+  expect = { mongodb = import ./chronicle-mongodb-expect.nix; clickhouse = import ./chronicle-clickhouse-expect.nix; };
   chronicleOf = cfg: cfg.smind.services.chronicle;
   nativeBase = (builtins.removeAttrs serverConfig.smind.services.chronicle [ "database" ]) // { search.indexDeadlineMs = 5000; };
   stores = {
@@ -142,9 +144,11 @@ let
   checkNamed = cfg: name:
     let args = { context = "Chronicle"; cfg = chronicleOf cfg; };
     in ((native.renderChecksNamed args) // (native.hostingChecksNamed args)).${name}.message;
-  vetoOf = cfg: native.vetoMessage "Chronicle" (chronicleOf cfg).storage;
-  # Refused by the release veto and by exactly the named checks (no value is told in any message).
-  refusedBy = cfg: names: refusal cfg == byText ([ (vetoOf cfg) ] ++ map (checkNamed cfg) names);
+  # The release veto a deployment of the selected native store is expected to meet: none once that store is released.
+  vetoesOf = cfg: let store = (chronicleOf cfg).storage; in lib.optional expect.${store}.vetoed (native.vetoMessage "Chronicle" store);
+  vetoCount = store: if expect.${store}.vetoed then 1 else 0;
+  # Refused by the expected release veto and by exactly the named checks (no value is told in any message).
+  refusedBy = cfg: names: refusal cfg == byText (vetoesOf cfg ++ map (checkNamed cfg) names);
   refusedAlone = cfg: names: refusal cfg == byText (map (checkNamed cfg) names);
   # What no one gets to build: the file the server would read, forced.
   rendersNothing = cfg: !(builtins.tryEval (builtins.deepSeq (configFile cfg) true)).success;
@@ -310,13 +314,13 @@ assert refusedAlone (server (lib.recursiveUpdate serverConfig { smind.services.c
 assert refusedAlone (server (lib.recursiveUpdate serverConfig { smind.services.chronicle.clickhouse = stores.clickhouse.clickhouse; })) [ "postgresqlWithNative" ];
 assert refusedAlone (server (lib.recursiveUpdate serverConfig { smind.services.chronicle.files.placement = "filesystem"; })) [ "postgresqlWithPlacement" ];
 assert refusedAlone (server (lib.recursiveUpdate serverConfig { smind.services.chronicle.search.indexDeadlineMs = 5000; })) [ "postgresqlWithPlacement" ];
-# A valid deployment on either native store is refused by the release veto of that store and by nothing else, and its
-# file and units are there to look at; the veto is that store's release flag and no other's.
-assert refusal mongoServer == [ (native.vetoMessage "Chronicle" "mongodb") ] && refusal clickhouseNative == [ (native.vetoMessage "Chronicle" "clickhouse") ];
+# A valid deployment on either native store is refused by the release veto of that store, as its expectation says, and
+# by nothing else, and its file and units are there to look at; the veto is that store's release flag and no other's.
+assert refusal mongoServer == vetoesOf mongoServer && refusal clickhouseNative == vetoesOf clickhouseNative;
 assert refusal mongoLoginServer == refusal mongoServer && refusal clickhousePasswordServer == refusal clickhouseNative;
 assert refusal waitedMongo == refusal mongoServer && refusal otherReadiness == refusal mongoServer && refusal renamedFilesystem == refusal mongoServer;
 assert vetoPasses releasedMongodb "mongodb" && !(vetoPasses releasedMongodb "clickhouse") && vetoPasses releasedClickhouse "clickhouse" && !(vetoPasses releasedClickhouse "mongodb");
-assert !(vetoPasses native "mongodb") && !(vetoPasses native "clickhouse") && vetoPasses native "postgresql";
+assert vetoPasses native "mongodb" == !expect.mongodb.vetoed && vetoPasses native "clickhouse" == !expect.clickhouse.vetoed && vetoPasses native "postgresql";
 # On a native store: no migration unit, no PostgreSQL credential, the readiness of the selected store in place of the
 # migration in the server's ordering, and what the models and the network add stays.
 assert !(mongoServer.systemd.services ? chronicle-migrate) && !(clickhouseNative.systemd.services ? chronicle-migrate);
@@ -341,7 +345,7 @@ assert filesystemMongo.systemd.services.chronicle.serviceConfig.ProtectSystem ==
 assert filesystemMongo.systemd.services.chronicle.serviceConfig.ExecStartPre != renamedFilesystem.systemd.services.chronicle.serviceConfig.ExecStartPre;
 assert configFile filesystemMongo != configFile mongoServer && configFile filesystemMongo != configFile renamedFilesystem;
 assert refusal filesystemMongo == refusal mongoServer;
-# Each bad edit is refused by the veto and by the one check named, its file is never built, and no message of the refusal
+# Each bad edit is refused by the expected veto and by the one check named, its file is never built, and no message of the refusal
 # holds what was typed (the secrets here are marked).
 assert lib.all (edit: let cfg = mongoWith edit; in refusedBy cfg [ "mongodbPasswordFile" ] && rendersNothing cfg) [
   { mongodb.login = mongodbLogin // { passwordFile = "relative/synthetic-secret"; }; }
@@ -380,7 +384,7 @@ assert lib.all (unit: refusedBy (clickhouseWith { clickhouse.readinessUnit = uni
 assert refusedBy (mongoWith { search.indexDeadlineMs = null; }) [ "searchDeadline" ];
 # What is not the selected store's is not set beside it: not the other native store, not a PostgreSQL option.
 assert refusedBy (mongoWith { clickhouse = stores.clickhouse.clickhouse; }) [ "unselectedSection" ] && refusedBy (clickhouseWith { mongodb = stores.mongodb.mongodb; }) [ "unselectedSection" ];
-assert lib.all (edit: let cfg = mongoWith edit; in builtins.length (refusal cfg) == 2 && builtins.elem (vetoOf cfg) (refusal cfg)) [
+assert lib.all (edit: let cfg = mongoWith edit; in builtins.length (refusal cfg) == 1 + vetoCount "mongodb" && lib.all (veto: builtins.elem veto (refusal cfg)) (vetoesOf cfg)) [
   { database.readinessUnit = "ponygirls-database-chronicle.service"; }
   { database.jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/chronicle"; }
   { database.passwordFile = "/run/secrets/chronicle-database-password"; }
@@ -390,10 +394,10 @@ assert refusedBy (nativeServer "mongodb" { storage = "mongodb"; mongodb = null; 
 assert lib.all (name: let cfg = mongoWith { files = { placement = "filesystem"; directory = name; }; }; in refusedBy cfg [ "filesDirectory" ] && rendersNothing cfg) directoryNames;
 assert lib.all (name: let cfg = mongoWith { files.directory = name; }; in refusal cfg == refusal mongoServer) directoryNames;
 # The declared identity of a native store (provisional policy): a reported block, a mixed one and a missing one are
-# refused beside the veto, each by more than the veto, and a declared one by nothing more.
-assert builtins.length (refusal (nativeEmbedding "mongodb" (embeddingAccess // embeddingManifest))) == 2 && builtins.length (refusal (nativeEmbedding "clickhouse" (embeddingAccess // embeddingManifest))) == 2;
+# refused beside the expected veto, each by more than the veto, and a declared one by nothing more.
+assert builtins.length (refusal (nativeEmbedding "mongodb" (embeddingAccess // embeddingManifest))) == 1 + vetoCount "mongodb" && builtins.length (refusal (nativeEmbedding "clickhouse" (embeddingAccess // embeddingManifest))) == 1 + vetoCount "clickhouse";
 assert builtins.elem embeddingRule (refusal (nativeEmbedding "mongodb" (embeddingAccess // embeddingIdentity // embeddingManifest))) && builtins.elem embeddingRule (refusal (nativeEmbedding "clickhouse" embeddingAccess));
-assert builtins.length (refusal (nativeEmbedding "mongodb" (embeddingAccess // embeddingIdentity))) == 1;
+assert builtins.length (refusal (nativeEmbedding "mongodb" (embeddingAccess // embeddingIdentity))) == vetoCount "mongodb";
 pkgs.runCommandLocal "chronicle-modules-test" {
   nativeBuildInputs = [ pkgs.jq ];
   declaredEmbedding = builtins.toJSON (renderedAccess // embeddingIdentity // { sendDimensions = false; });

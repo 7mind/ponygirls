@@ -1264,6 +1264,16 @@
               };
               manure-portable-root = import ./nix/tests/manure-portable-root.nix { inherit pkgs; manurePackage = packages.manure; };
               backend-coassembly = pkgs.callPackage ./nix/tests/backend-coassembly.nix { squishLib = inputs.squish.lib; };
+              # Each native Chronicle store's on-demand checks, from its own release leaf (none in this revision):
+              # `nix build .#onDemand.chronicle-mongodb.<name>`, `.#onDemand.chronicle-clickhouse.<name>`.
+              chronicle-mongodb = (import ./nix/lib/chronicle-mongodb-release.nix { inherit (pkgs) lib; }).onDemand {
+                inherit pkgs nixpkgs; chronicleModule = self.nixosModules.chronicle;
+                chronicleHmModule = self.homeManagerModules.chronicleServer; chroniclePackage = packages.chronicle;
+              };
+              chronicle-clickhouse = (import ./nix/lib/chronicle-clickhouse-release.nix { inherit (pkgs) lib; }).onDemand {
+                inherit pkgs nixpkgs; chronicleModule = self.nixosModules.chronicle;
+                chronicleHmModule = self.homeManagerModules.chronicleServer; chroniclePackage = packages.chronicle;
+              };
             };
           });
       })) // {

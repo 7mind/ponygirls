@@ -6,10 +6,21 @@
 # "nothing native is set" and the options' defaults, and it renders no member for it.
 #
 # DARK: the server these modules ship refuses both native stores at its start (StorageSelection.scala), so a host that
-# selects one is refused by an assertion of its own (`veto`). The release of a store flips its entry of `release`
-# below; there is no option that does it.
-{ lib, release ? { mongodb = false; clickhouse = false; } }:
+# selects one is refused by an assertion of its own (`veto`). Each store's release decisions are its own leaf's
+# (chronicle-mongodb-release.nix, chronicle-clickhouse-release.nix): `released` (the entry of `release` below), the
+# options, named checks and rendered members only that store has, and its on-demand checks. There is no option that
+# releases a store; a check passes `release` to vary it.
+{ lib, release ? {
+    mongodb = (import ./chronicle-mongodb-release.nix { inherit lib; }).released;
+    clickhouse = (import ./chronicle-clickhouse-release.nix { inherit lib; }).released;
+  } }:
 let
+  leaves = {
+    mongodb = import ./chronicle-mongodb-release.nix { inherit lib; };
+    clickhouse = import ./chronicle-clickhouse-release.nix { inherit lib; };
+  };
+  # A leaf's options join the shared ones; an option is never merged into, only added.
+  withLeaves = lib.foldl' (lib.recursiveUpdateUntil (_: shared: added: lib.isOption shared || lib.isOption added));
   inherit (lib) mkOption types;
   clickhouseLib = import ./service-clickhouse-options.nix { inherit lib; };
   postgresql = "postgresql";
@@ -42,10 +53,10 @@ let
   filesystem = cfg: cfg.files.placement == "filesystem";
 in
 rec {
-  inherit release native postgresql reservedDirectories;
+  inherit release native postgresql reservedDirectories leaves;
   isNative = cfg: cfg.storage != postgresql;
 
-  options = {
+  options = withLeaves {
     storage = mkOption {
       type = types.enum ([ postgresql ] ++ native);
       default = postgresql;
@@ -116,7 +127,7 @@ rec {
         description = "The deadline, in milliseconds, of a read of the shared search index (search.indexDeadlineMs), explicit and without a default: required on a native store, which serves the shared index (exact scan) only. Null on PostgreSQL, where the module renders no search section.";
       };
     };
-  };
+  } (map (leaf: leaf.options) (lib.attrValues leaves));
 
   # The one assertion per unreleased native store. Not an option: flipping `release` is the release unit's change.
   vetoMessage = context: store: "${context}: storage = \"${store}\" is not released: the server this module ships refuses it at its start (its configuration reader names the store as not built for serving), so no host may select it yet. The release of that store flips its entry of `release` in nix/lib/chronicle-native-store.nix.";
@@ -205,7 +216,7 @@ rec {
   renderChecks = args: lib.attrValues (renderChecksNamed args);
 
   # The checks of what hosting needs beyond a renderable section.
-  hostingChecksNamed = { context, cfg, owned ? [ ], ... }:
+  hostingChecksNamed = { context, cfg, owned ? [ ], ... }@args:
     let
       section = if cfg.storage == postgresql then null else cfg.${cfg.storage};
       unit = if section == null then null else section.readinessUnit;
@@ -222,7 +233,9 @@ rec {
         assertion = unit == null || !(lib.elem unit owned);
         message = "${context}: ${cfg.storage}.readinessUnit must be a unit that this module does not own: its own units cannot be the readiness they wait for.";
       };
-    };
+    } // leafOf cfg (leaf: leaf.checks args);
+  # What the selected store's leaf gives (`{ }` on PostgreSQL).
+  leafOf = cfg: use: lib.optionalAttrs (leaves ? ${cfg.storage}) (use leaves.${cfg.storage});
   hostingChecks = args: lib.attrValues (hostingChecksNamed args);
 
   # The assertions of a module, in the order: the veto of each unreleased store, the render checks, the hosting checks.
@@ -259,7 +272,7 @@ rec {
       ${cfg.storage} = sections.${cfg.storage};
       files = cfg.files.placement;
       search = { index = "shared"; indexDeadlineMs = cfg.search.indexDeadlineMs; indexScan = "exact"; };
-    } // lib.optionalAttrs (filesystem cfg) { data_dir = root; });
+    } // lib.optionalAttrs (filesystem cfg) { data_dir = root; } // leafOf cfg (leaf: leaf.render args));
 
   # The credential file the selected store reads, if it has one: `{ name; source }` for a module that loads it.
   credentialSource = cfg:
