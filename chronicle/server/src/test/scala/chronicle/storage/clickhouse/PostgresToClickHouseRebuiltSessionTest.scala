@@ -153,7 +153,7 @@ private[clickhouse] trait Rebuilt extends ClauseSearchFixtures { self: munit.Fun
   /** What the pieces policy compares of an installed (or omitted) publication and its job, printed for each, with each condition's
     * verdict. The conditions are those of `ClickHouseTransferSearchPiecesPolicy.origin` and `.epochs`, and, for an installation, of the
     * first requirement of `prove`; `refusing` lists the ones that do not hold. */
-  private def observe(names: Map[UUID, String])(view: ExportView): IO[Unit] = for {
+  private def observe(names: Map[UUID, String], omittedAtFreeze: java.util.concurrent.atomic.AtomicReference[Option[Set[UUID]]])(view: ExportView): IO[Unit] = for {
     installations <- drain(view, Logical.IndexInstallation).map(_.collect { case i: Record.IndexInstallation if i.id.namespace == SessionProjection.piecesNamespace => i })
     omissions <- drain(view, Logical.IndexOmission).map(_.collect { case o: Record.IndexOmission => o })
     expectations <- drain(view, Logical.IndexExpectation).map(_.collect { case e: Record.IndexExpectation => e.session -> e }.toMap)
@@ -164,6 +164,7 @@ private[clickhouse] trait Rebuilt extends ClauseSearchFixtures { self: munit.Fun
     epochs <- drain(view, Logical.Epochs).map(_.collect { case e: Record.Epochs => e })
     members <- drain(view, Logical.CohortMember).map(_.collect { case m: Record.CohortMember => m })
   } yield {
+    omittedAtFreeze.set(Some(omissions.map(_.session).toSet))
     println(s"RB1 the frozen export: ${installations.size} installations, ${omissions.size} omissions, ${generations.size} generations, ${jobs.size} jobs, ${members.size} cohort members, epochs ${epochs.map(e => (e.security, e.indexing))}")
     members.sortBy(m => names.getOrElse(m.session, "")).foreach(m => println(s"RB1 cohort member of [${names.getOrElse(m.session, "?")}]: run ${m.run} target epoch ${m.targetEpoch} previous ${m.previous} completed ${m.completed}"))
     def report(kind: String, session: UUID, candidate: UUID, owner: String, origin: PreparationOrigin, targetEpoch: Long, indexingEpoch: Long, first: Option[Boolean]): Unit = {
@@ -209,9 +210,9 @@ private[clickhouse] trait Rebuilt extends ClauseSearchFixtures { self: munit.Fun
     }
   }
 
-  private def release(names: Map[UUID, String]): Release = Release(None, Some(new Opener {
+  private def release(names: Map[UUID, String], omittedAtFreeze: java.util.concurrent.atomic.AtomicReference[Option[Set[UUID]]]): Release = Release(None, Some(new Opener {
     def open(selected: TransferCommandConfig.Target, request: NativeRequest): Resource[IO, Native] =
-      ClickHouseStoreCommandOpener.opener.open(selected, request).map(native => new Native(native.observed, new Spy(native.importer, observe(names))))
+      ClickHouseStoreCommandOpener.opener.open(selected, request).map(native => new Native(native.observed, new Spy(native.importer, observe(names, omittedAtFreeze))))
   }))
 
   // ---- what the dark selected launcher serves of the import ------------------------------------------------------------------------
@@ -348,8 +349,11 @@ private[clickhouse] trait Rebuilt extends ClauseSearchFixtures { self: munit.Fun
       ClickHouseFixture { f => TransferCommandTestInputs.scratch { dir =>
         val w = new StoreCommand.World(enabled, db, f, dir)
         try {
-          val ran = w.invoke("run", via = release(names))
+          // What the frozen export holds as omitted, seen at the importer's own entrance: exactly the sessions planted as omitted.
+          val omittedAtFreeze = new java.util.concurrent.atomic.AtomicReference[Option[Set[UUID]]](None)
+          val ran = w.invoke("run", via = release(names, omittedAtFreeze))
           same((ran.code, ran.refusal), (0, None), ran.text)
+          same(omittedAtFreeze.get, Some(p.stories.filter(_.sess.omitted).map(_.id).toSet), "the sessions the frozen export holds as omitted")
           w.decision()
           serve(w, p)
           same(pg.map(_._2), Vector(0, 0), s"PostgreSQL's walk of the same state: $pg")
@@ -425,8 +429,9 @@ private[clickhouse] object RebuiltSeed {
 
 /** History R: a rebuild requested over published sessions, nothing worked. */
 final class PostgresToClickHouseRebuiltSessionTest extends munit.FunSuite with Rebuilt {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 618.7 s; another run 600.7 s (host load 19 to 47). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 1860.seconds
 
   test("a rebuild requested over published sessions is moved by the real command to Complete, served, worked by the import's own worker and continued") {
     timed("rebuild requested") {
@@ -440,8 +445,9 @@ final class PostgresToClickHouseRebuiltSessionTest extends munit.FunSuite with R
 
 /** History O: the same, with a session of the rebuilt owner whose index was omitted by a claimed run before the rebuild. */
 final class PostgresToClickHouseRebuiltOmittedTest extends munit.FunSuite with Rebuilt {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 580.7 s; another run 553.8 s (host load 19 to 47). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 1755.seconds
 
   test("a rebuild requested over a session whose index was omitted is moved by the real command to Complete, served, worked by the import's own worker and continued") {
     timed("rebuild requested over an omission") {
@@ -456,8 +462,9 @@ final class PostgresToClickHouseRebuiltOmittedTest extends munit.FunSuite with R
 /** The same history after the owner's rebuild was WORKED before the transfer: the same revision published a second time, its
   * predecessor retired. The import has no job to work. */
 final class PostgresToClickHouseRebuiltWorkedTest extends munit.FunSuite with Rebuilt {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 609.0 s; another run 592.7 s (host load 19 to 47). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 1830.seconds
 
   test("a rebuild that was worked before the transfer is moved by the real command to Complete, served and continued") {
     timed("rebuild worked") {
@@ -474,11 +481,13 @@ final class PostgresToClickHouseRebuiltWorkedTest extends munit.FunSuite with Re
   * installed a rebuilt session, given a fence that is not earlier than its renewed job's, a run that is not the generation's publishing
   * run, or the job of another revision of the session; and the control owner's job, no longer Complete under the run that published.
   * The restored target then completes. The attempt's plants are in the pieces family's own rows, which no other family reads: the
-  * family's link check is what refuses them. The job's plant changes a row that the work family reads and that is read back first:
-  * the refusal of that one is the work family's, and the pieces check of that state is the native case of `ClickHouseTransferSearchPiecesTest`. */
+  * family's link check is what refuses them. The job's plant changes a row that the work family also reads; the run shows the same
+  * refusal for it (`ManifestMismatch` at the installation), and the clause for that state is pinned by the native case of
+  * `ClickHouseTransferSearchPiecesTest`. Every plant is refused by that code and kind. */
 final class PostgresToClickHouseRebuiltProofTest extends munit.FunSuite with Rebuilt {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 796.0 s; another run 708.7 s (host load 19 to 47). The limit is three times
+  // the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 2400.seconds
 
   test("a staged rebuilt import refuses a link to a job that no rebuild writes before Verified") {
     timed("proof on a staged rebuilt import") { Pair.postgres { base =>
@@ -513,6 +522,7 @@ final class PostgresToClickHouseRebuiltProofTest extends munit.FunSuite with Reb
               println(s"  $what: refused code ${ran.refusal} kind ${ran.kind} at ${ran.phaseAtRefusal}")
               same((ran.code, ran.phaseAtRefusal), (1, Some("Readback")))
               code.fold(assert(ran.refusal.nonEmpty, ran.text))(c => same(ran.refusal, Some(c.toString), ran.text))
+              same(ran.kind, Some("IndexInstallation"), ran.text)
               same(w.sourceNow(), SourceStanding.Frozen(frozen))
               same(w.targetNow(Some(frozen)), TargetStanding.Reserved(reservation, progress))
               same(w.head(), planted)
@@ -564,7 +574,7 @@ final class PostgresToClickHouseRebuiltProofTest extends munit.FunSuite with Reb
             val was = JobRows.rows(control); val to = JobRows.rows(moved)
             was.zip(to).foreach((before, after) => change(before, after))
             assertEquals(jobs().find(_.id == control.id), Some(moved), "the plant is not what the store holds")
-            refusedAndUnmoved("the control job no longer Complete under its run", None)
+            refusedAndUnmoved("the control job no longer Complete under its run", Some(Refusal.ManifestMismatch))
             to.zip(was).foreach((before, after) => change(before, after))
             assertEquals(jobs().find(_.id == control.id), Some(control), "the restore is not what the store holds")
 
@@ -583,8 +593,9 @@ final class PostgresToClickHouseRebuiltProofTest extends munit.FunSuite with Reb
   * a native store's after the same history written through the ClickHouse product's own doors (publish, request the rebuild, nothing
   * worked). What differs between them is named in `RebuiltSeed.compare`. */
 final class PostgresToClickHouseRebuiltSeedTest extends munit.FunSuite with Rebuilt {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 262.5 s (host load 19 to 47). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 795.seconds
 
   test("an imported renewed job and its installed attempt equal a native store's, the named differences apart") {
     timed("seed: rebuilt session") { Pair.postgres { base =>

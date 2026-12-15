@@ -656,6 +656,7 @@ final class PostgresToClickHousePreflightCensusWorkTest extends PreflightCensusS
   census("W16b a failed job")(failed)
   census("W16c a failed job retried")(retried)
   census("W16d a mass retry")(massRetried)
+  census("W16e a rebuild requested (a cohort)")(rebuildRequested)
   census("W16f a rebuild completed (a generation retired)")(rebuildCompleted)
   census("W16g a collector with two reports")(collectorReports)
   census("W16h a deferred run with an accepted window and a stored partial")(deferredRun)
