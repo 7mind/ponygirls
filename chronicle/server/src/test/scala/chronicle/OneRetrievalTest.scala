@@ -506,7 +506,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(d.product.search("a",asked("copper",mode).copy(offset=limit-1),Some(east)).hits,Nil,mode.toString)
       }
     }},
-    "specified: 4.8, 4.9, 5.1, OR.R16, OR.R22, OR.R51: what a search by meaning sends: the lock statement after the reads before a leg and before every statement that reads a piece; without a filter and a scope the walk, and the count after it where it gave fewer rows than a window; under a filter the count first, then the admitted sessions' pieces exactly where they are at most the exact bound, else the walk; under a scope the scope's ranking alone, whose leg is the leg of before to the character; no count of the lists that hold the words, no relation picked, no question of the session's working memory by a statement of its own and no setting of it, and no statement that reads the words of a revision's metadata" -> { (s,f) => door(s) { d =>
+    "specified: 4.8, 4.9, 5.1, OR.R16, OR.R22, OR.R51: what a search by meaning sends: the lock statement after the reads before a leg and before every statement that reads a piece; without a filter and a scope the walk, and the count after it where it gave fewer rows than a window; under a filter the count first, then the admitted sessions' pieces exactly where they are at most the exact bound, else the walk; under a scope the scope's ranking alone, whose leg is the leg of before to the character; no count of the lists that hold the words, no relation picked, no question of the session's working memory by a statement of its own and no setting of it but around the exact ranking in the form text, and no statement that reads the words of a revision's metadata" -> { (s,f) => door(s) { d =>
       def sends(label: String,ranking: LexicalRanking,budget: SemanticLegBudget,reader: String,q: SearchQuery,scope: Option[List[UUID]],expected: List[String]): List[String] = {
         val index=d.search(ranking,budget)
         val (result,sent)=d.sent(outcome(index.search(reader,q,scoped(scope),Some(east),ReadBudget.unrestricted)))
@@ -515,7 +515,12 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assert(sent.lastIndexWhere(_.startsWith("SET LOCAL hnsw."))<sent.indexOf(lock),s"$label: the lock statement follows the scan's settings\n${sent.mkString("\n")}")
         assert(!sent.contains(index.bound(q).sql) && !sent.exists(_.contains("picked AS")),s"$label: a count of the lists, or the relation picked\n${sent.mkString("\n")}")
         assert(!sent.exists(_.startsWith("SELECT pg_size_bytes(current_setting('work_mem'))")),s"$label: the session's working memory asked by a statement of its own")
-        assert(!sent.exists(_.contains("set_config('work_mem'")),s"$label: the session's working memory is set")
+        // The working memory is set around the exact ranking of the admitted sessions' pieces in a space of the form
+        // `text`, and given back after it (SemanticLeg.underSetMemory): directly before and directly after that
+        // statement, and nowhere else. In the form `piece` no statement sets it.
+        val exact=index.pageStatement(new PieceRetrieval(s.config,budget,ranking).candidates(index.admitted(reader,q.filter,scope.map(literal)),typed(q),stored(s),VectorWay.Sessions),q).sql
+        val around=if(form==SpaceForm.Text) sent.zipWithIndex.collect { case (statement,at) if statement==exact => List(at-1,at+1) }.flatten else Nil
+        assertEquals(sent.zipWithIndex.collect { case (statement,at) if statement.contains("set_config('work_mem'") => at },around,s"$label: where the session's working memory is set")
         for(statement <- sent; alias <- "ch_revision_info ([a-z_]+)".r.findAllMatchIn(statement).map(_.group(1)).toList.distinct)
           assert(s"\\b$alias\\.words\\b".r.findFirstIn(statement).isEmpty,s"$label: the words of a revision's metadata are read\n$statement")
         sent

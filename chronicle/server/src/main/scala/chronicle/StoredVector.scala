@@ -154,6 +154,91 @@ object StoredVector {
       * statement's parameter here, before those of `rows`. */
     def exact(columns: String,rows: String,ties: String,limit: Int): String =
       s"(SELECT $columns,${distance("v.embedding")} AS distance FROM $rows OFFSET 0) ch ORDER BY ch.distance,$ties LIMIT $limit"
+    /** The exact ranking of a set of pieces that a statement gives by their ids (SV.R11): the relation that
+      * [[exact]] gives over [[keyed]] for the same set, read for the set as a whole where those read piece by
+      * piece. `ids` is a select of one column, the ids of the set's chunks, each id once; `columns` are columns of
+      * the search row `ch`, what the statement reads of each piece. The relation, named `ch`, has those columns,
+      * `embedding` and `distance`: the nearest `limit` of the set by the distance and then by `ties` (columns of
+      * `ch`). The query's vector is the statement's parameter here, after those of `ids`.
+      *
+      * What it does, in four steps.
+      *
+      *  1. `set_refs`: the references of the set's pieces, read under one condition, the chunk among the set's
+      *     ids as one array.
+      *  2. For each owner among them, that owner's vectors whose key is one of the set's, each with its distance
+      *     computed there, so that no vector is carried further. The keys are one array an owner, and a key stands
+      *     in it once however many pieces of the set have the text: the references' owners and keys are made
+      *     distinct before they are gathered (a select of its own, which the planner can hash; made distinct
+      *     inside the aggregate they would be sorted for every execution). The query's vector is converted in a
+      *     sub-select of its own, once an execution: a string parameter under a cast is no constant to a plan that
+      *     is made without the values, which would convert it again for every vector.
+      *  3. References and distances are joined by the owner and the key, and the nearest are taken by the
+      *     distance alone, with every row that ties with the last (`WITH TIES`): rows of four narrow columns.
+      *  4. Each of those rows is given its search row, read by its key in a lateral subquery that `OFFSET 0`
+      *     keeps a subquery of its own; they are ordered by the distance and then by `ties`, whose columns are the
+      *     search row's, and `limit` are taken. So a search row is read a second time for every row that step 3
+      *     keeps: the nearest `limit` and all that tie with the last of them, which is the whole set where its
+      *     pieces lie at one distance. Only then is the vector read, by its key in a lateral subquery of its own:
+      *     for at most `limit` rows, whatever ties. The statement's order, by the distance and `ties`, stands
+      *     once more above that last lookup, and `limit` with it.
+      *
+      * How a table is reached is the planner's choice, and nothing here promises it. Neither array is hashed:
+      * PostgreSQL hashes the values of a constant array alone, and both arrays are computed in the statement. And
+      * the planner knows the length of neither: it chooses the path to the references of step 1 and to the
+      * vectors of step 2 on an estimate of ten elements, with the statement's values as without them.
+      *
+      *  - Through the key in its order. PostgreSQL 18 answers a key among an array's values by walking the index
+      *    in the key's order, descending it anew only where the next value lies far from the last, where a lookup
+      *    a piece descends the index once a piece. The cost follows the set.
+      *  - Through a bitmap of the key. While the bitmap holds every page of its rows it reads those rows and no
+      *    other, and the cost follows the set. A bitmap that does not fit `work_mem` keeps whole pages, and every
+      *    row of such a page, of the set or not, is compared with the array's elements one by one: those pages'
+      *    rows by the set's pieces. So the statement is sent under a floor of `work_mem`, under which a bitmap of
+      *    any set that is ranked exactly keeps every page ([[SemanticLegBudget.exactSetWorkMemory]] has the
+      *    measurement and [[SemanticLegBudget.exactSetBitmapPages]] the arithmetic; [[PieceRetrieval.run]] gives
+      *    the floor to this statement and takes it back).
+      *  - A read of the whole table with the array as its filter. The planner takes it where it holds it cheaper
+      *    than ten lookups by the key: a table of fewer pages than about ten times `random_page_cost`, whatever
+      *    the set. It then costs at most the table's rows by the array's elements: for step 1 the set's ids, for
+      *    step 2 an owner's distinct keys, at most that owner's rows of the table. This is recorded, not
+      *    prevented: on a scratch database (2026-12-15) with `random_page_cost` at 50, two tables of 104 pages and
+      *    a set of 10,000 pieces of as many texts, the statement took 939 ms where the ranking by two lookups a
+      *    piece took 157.
+      *
+      * The two lookups of step 4 are each asked once a row that reaches them, as those of [[keyed]] are, by the
+      * key or, where the planner holds that cheaper, by a read of the table.
+      *
+      * Why the join of step 3 is a full join behind a fence. The estimate of the two relations says nothing of
+      * a set of a hundred thousand pieces, and a nested loop over them would read one of them once for every row
+      * of the other. PostgreSQL executes a full join by hashing or by merging, never as a nested loop, and the
+      * two tests that keep the matched rows stand outside the fence, where they cannot make it an inner join. So
+      * the join costs what its rows cost, whatever is estimated. Its matched rows are the inner join's; an
+      * unmatched row would be a reference without its vector, which the reference table's foreign key excludes,
+      * or a vector of no reference of the set, which step 2 does not read.
+      *
+      * Why it is the ranking of [[exact]] over [[keyed]]. The rows: a piece of the set that has a reference
+      * whose text has a vector, as two inner lookups give them; `chunk` is the references' key and the owner with
+      * the text's key the vectors', so each reference is read once and each of its keys names one vector, which
+      * every reference of that key is joined with (several pieces of one text). The distances: the same operator
+      * over the same stored value and the same parameter under the same cast ([[distance]]). The order: each of
+      * the first `limit` rows by the distance and `ties` has a distance no greater than the `limit`th smallest,
+      * so step 3 keeps it; step 4 reads, by its key and in the statement's one snapshot, the search row that
+      * `ids` read, for every row that step 3 keeps, so the rows that it orders by the distance and `ties` and
+      * cuts at `limit` are the first `limit` of the set in that order; and each of them has its vector, which
+      * step 3 joined it with, so the last lookup takes none of them away. No path through the space's vector
+      * index gives the order: the distance is computed behind a fence and ordered above a join.
+      *
+      * What it costs that [[exact]] does not: working memory that grows with the set. [[exact]] sorts for its
+      * `limit` rows and keeps no more; this materializes the set's references, makes their keys distinct, joins
+      * them and sorts the narrow rows of step 3, and what `work_mem` does not hold of those goes to temporary
+      * files. The array of the set's ids and each owner's array of keys are held in memory whatever `work_mem`
+      * is. */
+    def ranked(columns: String,ids: String,ties: String,limit: Int): String = {
+      val distances=s"SELECT o.owner,t.text_key,t.distance FROM (SELECT k.owner,array_agg(k.text_key) AS keys FROM (SELECT DISTINCT g.owner,g.text_key FROM set_refs g) k GROUP BY k.owner) o CROSS JOIN LATERAL(SELECT t.text_key,t.embedding <=> (SELECT ?::$parameter) AS distance FROM $vectors t WHERE t.owner=o.owner AND t.text_key=ANY(o.keys) OFFSET 0) t"
+      val near=s"WITH set_refs AS MATERIALIZED(SELECT p.chunk,p.owner,p.text_key FROM $pieces p WHERE p.chunk=ANY(ARRAY($ids))) SELECT j.chunk,j.owner,j.text_key,j.distance FROM (SELECT r.chunk,r.owner,r.text_key,d.distance,d.text_key AS held FROM set_refs r FULL JOIN ($distances) d ON d.owner=r.owner AND d.text_key=r.text_key OFFSET 0) j WHERE j.chunk IS NOT NULL AND j.held IS NOT NULL ORDER BY j.distance FETCH FIRST $limit ROWS WITH TIES"
+      val first=s"SELECT $columns,near.owner,near.text_key,near.distance FROM ($near) near CROSS JOIN LATERAL(SELECT $columns FROM ch_search_chunks ch WHERE ch.id=near.chunk OFFSET 0) ch ORDER BY near.distance,$ties LIMIT $limit"
+      s"(SELECT $columns,v.embedding,ch.distance FROM ($first) ch CROSS JOIN LATERAL(SELECT t.embedding FROM $vectors t WHERE t.owner=ch.owner AND t.text_key=ch.text_key OFFSET 0) v OFFSET 0) ch ORDER BY ch.distance,$ties LIMIT $limit"
+    }
     /** What the vector index and the references' index are built on and of: the start's statements and the
       * operator's builds that a refused start names take them from here. */
     private val indexDefinition = s"ON $vectors USING hnsw (embedding halfvec_cosine_ops)"

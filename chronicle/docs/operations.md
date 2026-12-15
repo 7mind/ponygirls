@@ -1038,7 +1038,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
     statements: its lexical leg reads at most 10001 matching passages
     (`CONTRACT.md`). Where the search admits less than half of the published sessions it reads them through both
     indexes, and only where its text has an indexable part (a text of negated terms alone has none: it reads through
-    the word index whatever the share) and its session has at least 64 MB of `work_mem`, which it does not set; else
+    the word index whatever the share) and its transaction has at least 64 MB of `work_mem`: the session's value,
+    which the search does not set, except around the exact pass of a filtered search in an embedding space of the
+    form `text`, which is sent under 64 MB ("What the timed rehearsal measured", *Where that time goes*); else
     through the word index. Under a filter and without a scope, where the search goes through the vector index (more
     pieces pass the filter than the bound that its count applied: 250,000, or 20,000 where the numbers of pieces that
     the publications of the filter's sessions recorded sum to more than 250,000), the leg first asks the
@@ -1052,8 +1054,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
     transaction at least 16 MB of `work_mem` before its first statement that reads, the archive search's floor
     (`CONTRACT.md`, "Archive-expression source cards") and not these 64 MB; where its word leg reads (the clause's
     text has a word after its normalization) it chooses between the two ways by the same conditions, so where the
-    transaction's `work_mem` is below 64 MB (the session's value, raised to that floor where it is less) it reads
-    through the word index; and under a field, in the statement of the clause's walk, its word leg first has the
+    transaction's `work_mem` is below 64 MB (the session's value, raised to that floor where it is less, and to 64 MB
+    for the exact pass of a clause in an embedding space of the form `text`) it reads through the word index; and
+    under a field, in the statement of the clause's walk, its word leg first has the
     bounded read of the word index that `search_sessions` has under a filter, unless a field of the clause is
     `tag:` (*Where that time goes*, as above). Production's role has 64 MB. Keep it so,
     and give the
@@ -4337,7 +4340,23 @@ run" or "a run" without one of the two names is of an earlier run.
     measured. That is the release before the one retrieval of pieces: for its count and its exact pass
     `search_sessions` now tests the filter once a session, in the relation of the sessions it admits, and the two
     read the search rows of those sessions alone, each session's by its id (the specification of the one retrieval,
-    section 4.2, "The admitted relation", and section 4.3, "The vector leg, in three ways"). Where more pieces
+    section 4.2, "The admitted relation", and section 4.3, "The vector leg, in three ways"). In an embedding space of
+    the form `text` the exact pass reads some of those search rows a second time, each by its own key: the rows of
+    the nearest 1,000 pieces and of every piece that lies at the distance of the last of them, which is every piece
+    of the set where all lie at one distance. That exact pass ranks the set as a whole: it holds the set's references
+    and their distances while it ranks them, so its working memory grows with the set. The statement before it sorted
+    for its window and kept at most 1,000 rows in that sort; it was not without memory that grows with the set
+    either: its plan kept what its two lookups a piece returned in a cache (PostgreSQL's Memoize), which grows with
+    the set up to `work_mem` times `hash_mem_multiplier`: above 64 MB in the read-only measurement on production of
+    2026-12-15, where the two sets above 250,000 pieces filled it. `search_sessions` and a clause of the web's
+    Search send this exact pass under a floor of 64 MB of `work_mem`, for that one statement: a session that has
+    less is given 64 MB before it and its own value again after it, and a session that has more keeps what it has
+    (in the Hybrid mode the pass's word leg then reads through both indexes where its other conditions hold:
+    "Very frequent words in the MCP search", *Memory*). The floor is there
+    because the pass asks for the set's references and vectors by a key among the values of a list, and a bitmap of
+    that key that does not fit `work_mem` has every row of its pages tested against the whole list. Where 64 MB do
+    not hold what the pass ranks it writes temporary files (a `temp_file_limit` has to allow that), and the list of
+    the set's pieces and each owner's list of texts are held in memory whatever `work_mem` is. Where more pieces
     pass the filter than the bound that the count applied (250,000, or 20,000 where the recorded numbers sum to more
     than 250,000: above) and the search goes through the index, the statement of that walk builds no such
     relation for the walk: it tests each row that the walk is given against the row's own session. For that row it

@@ -20,6 +20,10 @@ import ponygirls.runtime.ServerTimeout
 final case class SemanticLegBudget(firstScanTuples: Int,exactScanChunks: Int,secondScanTuples: Int,secondScanMemoryMultiplier: Int,secondPassMillis: Int,gatePieces: Int,gatedScanChunks: Int,completedScanChunks: Int) {
   Check(firstScanTuples>=1 && exactScanChunks>=0 && secondScanTuples>=firstScanTuples && secondScanMemoryMultiplier>=1 && secondPassMillis>=1 && gatePieces>=0 && gatedScanChunks>=0 && completedScanChunks>=0,
     "config","invalid semantic leg budget")
+  // The largest set that this budget ranks exactly keeps a bitmap of its rows exact under the floor of the
+  // ranking's working memory ([[SemanticLegBudget.exactSetWorkMemory]]).
+  Check(math.max(exactScanChunks,math.max(gatedScanChunks,completedScanChunks))<SemanticLegBudget.exactSetBitmapPages,
+    "config",s"a semantic leg budget ranks exactly at most ${SemanticLegBudget.exactSetBitmapPages-1} pieces: the pages that a bitmap holds exactly under ${SemanticLegBudget.exactSetWorkMemory} of work_mem")
 }
 object SemanticLegBudget {
   /** The pieces up to which a visible set is ranked exactly and not walked (owner decisions Q556 of 2026-12-09,
@@ -105,6 +109,29 @@ object SemanticLegBudget {
     * above about 250,000 pieces is ended at the slower of the measured rates; a completion reaches its 500,000
     * pieces under the longer limits. */
   val completedPieces = 500000
+  /** The least `work_mem` under which the exact ranking of a set runs in a space of the form `text`
+    * ([[SemanticLeg.underSetMemory]], which [[PieceRetrieval.run]] gives that one statement and takes back after
+    * it). That ranking asks for the set's references, and for each owner's vectors, by a key among the values of
+    * an array that the statement itself computes ([[StoredVector.Text.ranked]]). PostgreSQL hashes the values of a
+    * constant array alone, so wherever a row is tested against such an array again it is compared with the
+    * array's elements one by one. Where the planner reads through a bitmap of the key and the bitmap does not fit
+    * `work_mem`, the bitmap keeps whole pages, and every row of such a page is tested so: measured on a scratch
+    * database (2026-12-15: 200,000 references, 10,000 of them of the set and spread through the table,
+    * `work_mem` 64 kB), 5.4 s where the ranking by two lookups a piece took 63 ms, and 51 ms where the bitmap
+    * was exact. Under this floor a bitmap of any set that is ranked exactly is exact ([[exactSetBitmapPages]]).
+    * 64 MB is what the deployment measured gives the service's role, as [[SearchPolicy.minimumListWorkMemory]]
+    * is; a session that has more keeps what it has. A threshold of cost: no answer depends on it. */
+  val exactSetWorkMemory = s"${exactSetMegabytes}MB"
+  private def exactSetMegabytes = 64
+  /** The pages that a bitmap holds exactly under [[exactSetWorkMemory]]: PostgreSQL 18 keeps 64 bytes a page of
+    * a bitmap (`tidbitmap.c`: an entry and its share of the table's two pointers), so 64 MB keep 1,048,576.
+    * The bound that makes the floor one: a bitmap's pages are at most the rows that it matches; those are at most
+    * the set's pieces (a reference a piece, a vector for at most each); and a set is ranked exactly only within
+    * one of a budget's three bounds ([[SemanticLegBudget]]: `exactScanChunks`, `gatedScanChunks`,
+    * `completedScanChunks`; [[SemanticLeg.counted]] and [[SemanticLeg.complete]] rank no other, and the count that
+    * admits a set and its ranking read one snapshot), which a budget holds below this number when it is made.
+    * The product's largest is [[completedPieces]]. */
+  val exactSetBitmapPages = exactSetMegabytes*1024*1024/64
   /** The first pass is today's scan; a visible set of at most `exactScanChunks` is ranked exactly, before a walk
     * where it is counted first and after a short one otherwise; a larger one by an iterative scan of up to
     * 1,000,000 index entries with 64 times `work_mem` of scan memory (≈ 200 B per entry) for at most 5 s, which
@@ -143,6 +170,30 @@ private[chronicle] object SemanticLeg {
   def configure(c: Connection,budget: SemanticLegBudget): Unit = {
     SearchPolicy.configure(c)
     Sql.exec(c,s"SET LOCAL hnsw.max_scan_tuples = ${budget.firstScanTuples}")
+  }
+  /** `run` under at least [[SemanticLegBudget.exactSetWorkMemory]] of `work_mem`, and the transaction's own value
+    * again after it: for the one statement that ranks a set exactly in a space of the form `text`
+    * ([[PieceRetrieval.run]]), and for nothing else of its transaction. The value is read, raised as
+    * [[SearchPolicy.configureLists]] raises the lists' (a session that has more keeps what it has), and after
+    * `run` set again to what was read, as the second pass gives its settings back ([[secondPass]]): `work_mem`
+    * is also what the memory of a walk of the vector index is a multiple of
+    * ([[SearchPolicy.scanMemoryMultiplier]]), and a walk that follows in the transaction must find the session's.
+    * Where `run` fails, nothing is given back and its failure is the caller's: no savepoint surrounds this
+    * statement (the one leg of [[PieceRetrieval.run]] is never ranked exactly inside the second pass), so a
+    * statement that failed has left the transaction aborted, which takes no further statement, and the value is
+    * the transaction's, gone with it. Each statement's one row is read to its end: a read under a budget admits
+    * nothing while a result of its transaction is open or was left unread.
+    *
+    * A hybrid statement reads `work_mem` for its word leg ([[PieceRetrieval]]: through both indexes only where
+    * the transaction has [[SearchPolicy.minimumListWorkMemory]]). Under this floor it has it, so in a session
+    * with less the word leg of the exact ranking reads through both indexes where its other conditions hold,
+    * with the memory that this way asks for; the two ways give the same rows. */
+  def underSetMemory[A](c: Connection)(run: => A): A = {
+    val own=Sql.one(c,"SELECT current_setting('work_mem')")(_.getString(1)).get
+    Sql.rows(c,"SELECT set_config('work_mem',greatest(pg_size_bytes(current_setting('work_mem')),pg_size_bytes(?))::text||'B',true)",SemanticLegBudget.exactSetWorkMemory)(_ => ())
+    val result=run
+    Sql.rows(c,"SELECT set_config('work_mem',?,true)",own)(_ => ())
+    result
   }
   /** Where the bounded count of a visible set stops that is read against the exact bound `exact`: enough to tell a
     * set within the bound and a full window. A count that stopped there is above the bound. */
