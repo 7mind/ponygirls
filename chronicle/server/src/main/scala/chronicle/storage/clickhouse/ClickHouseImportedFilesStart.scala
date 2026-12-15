@@ -4,8 +4,8 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.IORuntime
 import cats.syntax.all.*
 import chronicle.{Config, DomainError, EmbeddingResolution, IndexProfileCatalog, TransferCommandBindings, TransferCommandConfig}
-import chronicle.storage.files.{BoundedBlocks, ByteFailure, CandidatePage, Cursor, ObjectId, Prepared, ReservedObjectBytes, RootBinding, Shard,
-  UnnamedReclaimBytes, WriterToken}
+import chronicle.storage.files.{BoundedBlocks, ByteFailure, CandidatePage, Cursor, EraseClaim, ImmutableBytes, ObjectId, Prepared, ReservedObjectBytes,
+  RootBinding, Shard, UnnamedReclaimBytes, WriterToken}
 import chronicle.storage.files.DiskImmutableBytes.Location
 import chronicle.storage.transfer.{Backend, CommitEvidence, Phase, Refusal, RootAuthority, TargetStanding, TransferFailure}
 import chronicle.storage.transfer.Manifest.{Bounds, Placement, utf8}
@@ -46,11 +46,14 @@ import scala.util.control.NonFatal
   *  5. the one handle, whose file placement is the successor's open directory behind [[sealedBytes]], and the first serving
   *     binding of a namespace that the import left unbound and empty (the launcher's, `ClickHouseSelectedImported`).
   *
-  * '''The directory is never reclaimed from here.''' The one thing that can unlink, move or claim a file of a directory is
-  * `ClickHouseFileRecovery` (the recovery scan, the purge of a source, the upload sweep, each reached from the delivered
-  * storage through `ClickHouseFilePlacement.bytes`), and each begins by entering `ImmutableBytes.tryReclaim`. The handle's
-  * bytes are [[sealedBytes]]: that scope is never entered, so no claim is written, no name is observed and nothing is
-  * unlinked, whatever calls it and however often. Reads and new writes (fresh object IDs, created exclusively) work.
+  * '''The directory is not scanned or listed from here, and what it names is cleaned only by ticket.''' The recovery SCAN of
+  * `ClickHouseFileRecovery` (the claim on files that no ownership row names, its observation and seven-day clock, the replay
+  * of an outstanding orphan ticket, candidate listing, unnamed reclaim) begins by entering `ImmutableBytes.tryReclaim`: on the
+  * handle's bytes ([[sealedBytes]]) that scope is never entered, so no claim is written, no name is observed and nothing is
+  * unlinked, whatever calls it and however often; `erase`, `candidates` and the unnamed reclaim are refused or absent. The two
+  * continuations of the store's own service work that a DATABASE TICKET authorizes, the purge of a source's named object and
+  * the sweep of an ended attempt's private part, enter [[named]] instead: the exclusive scope of ONE object's shard, whose body
+  * can unlink exactly the object that its ticket names. Reads and new writes (fresh object IDs, created exclusively) work.
   *
   * '''Refusals''' are `DomainError` with the launcher's codes (`ClickHouseSelectedFailures`): one code for each standing, and
   * `store-import-root` for the directory. A failure that is no verdict (an unavailable store, an unknown outcome of a read,
@@ -236,10 +239,25 @@ private[chronicle] object ClickHouseImportedFilesStart {
     case _ => refused(Why.Standing, "the importer finds a standing that is not complete")
   }
 
-  /** The directory's bytes, as the storage may use them: everything the archive reads and writes, and nothing that
-    * reclaims. `tryReclaim` never enters its scope, so the recovery of the placement (the scan, the purge of a source, the
-    * upload sweep: each begins there) claims nothing and unlinks nothing; `erase`, `candidates` and the unnamed reclaim of the
-    * disk are not offered at all. */
+  /** What a ticketed continuation may do while it holds ONE object's shard: unlink the object that its ticket names. It is made by
+    * [[named]] only; it takes no bare id and offers neither a claim nor a listing. */
+  final class Unlink private[ClickHouseImportedFilesStart] (id: ObjectId, erase: ObjectId => Unit) {
+    def apply(ticket: EraseClaim.Ticket): Unit = {
+      if (ticket.id != id) throw ByteFailure.Invalid("the ticket names another object than the scope's")
+      erase(id)
+    }
+  }
+  /** The one entry of the store's own service work whose authority is a ticket that its database issued for ONE object (the purge
+    * of a source's named object, the sweep of an ended attempt's private part): the exclusive scope of that object's shard, and
+    * in it the means to unlink exactly that object. Nothing else reaches it: the recovery scan stays on `tryReclaim`. */
+  private[clickhouse] def named[A](bytes: ImmutableBytes, id: ObjectId)(body: Unlink => A): Option[A] = bytes match {
+    case closed: Sealed => closed.within(id)(erase => body(new Unlink(id, erase)))
+    case open => open.tryReclaim(id.shard)(body(new Unlink(id, open.erase)))
+  }
+
+  /** The directory's bytes, as the storage may use them: everything the archive reads and writes, and nothing that reclaims
+    * by scanning. `tryReclaim` never enters its scope, so the scan of the placement claims nothing and unlinks nothing;
+    * `erase`, `candidates` and the unnamed reclaim of the disk are not offered at all. Only [[named]] opens a scope. */
   private final class Sealed(inner: ReservedObjectBytes) extends ReservedObjectBytes {
     def withStaging[A](token: WriterToken)(body: => A): A = inner.withStaging(token)(body)
     def tryReclaim[A](shard: Shard)(body: => A): Option[A] = None
@@ -251,6 +269,7 @@ private[chronicle] object ClickHouseImportedFilesStart {
     def candidates(shard: Shard, after: Option[Cursor], limit: Int): CandidatePage =
       throw ByteFailure.Invalid("an inherited directory is not listed for reclaim from this handle")
     def unnamedReclaimBytes: Option[UnnamedReclaimBytes] = None
+    def within[A](id: ObjectId)(body: (ObjectId => Unit) => A): Option[A] = inner.tryReclaim(id.shard)(body(inner.erase))
   }
   /** `inner` behind the guard of an inherited directory (tests show it over any byte store). */
   private[clickhouse] def sealedBytes(inner: ReservedObjectBytes): ReservedObjectBytes = new Sealed(inner)

@@ -204,8 +204,9 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
       assertEquals(observed, before)
       assertEquals(recoveryRows, 0L)
     }
-    /** After the completion: the dark entrance starts the import on the directory it inherited, twice; nothing reachable from the
-      * admitted storage claims, unlinks or moves an inherited file; the directory and the ownership rows are as they were. */
+    /** After the completion: the dark entrance starts the import on the directory it inherited, twice; the recovery scan of the
+      * admitted storage claims, unlinks and moves nothing, and a purge of the inherited sources finishes and unlinks exactly the
+      * files that their postings name. */
     def admitted(inherited: Map[String, Long]): Unit = {
       val config = resolved
       val before = observed
@@ -245,21 +246,30 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
         assertEquals(recoveryRows, 0L)
       }
       assertEquals(observed._1, before._1)
-      // A second admission, which purges every inherited source, and maintenance, which sweeps uploads: nothing is unlinked.
+      // A second admission, which purges every inherited source, and maintenance, which sweeps uploads: the purges finish, and
+      // exactly the files that the sources' postings name (read before) leave the directory; the rows are an ordinary store's.
       assert(sources.nonEmpty)
+      var named = Set.empty[String]
       serve { ready =>
+        named = sources.flatMap(source => ready.native.reading(view => view.range(ChronicleKinds.FileOwned.page(source)(None, 1000)).map(ClickHouseFileRows.ownedId(source, _))))
+          .map(id => root.path.relativize(DiskByteFixture.finalPath(root.path, id)).toString).toSet
+        assertEquals(named, inherited.keySet)
         sources.foreach(source => assert(ready.native.mutations.mutate("a")(_.purge(source))))
         (1 to 3).foreach { _ =>
           run(ready.native.maintenance.deletePurged)
           run(ready.native.maintenance.sweepUploads)
         }
+        val binding = ready.native.filePlacement.get.binding
+        val finished = ready.native.reading(view => view.range(ChronicleKinds.FileObject.page()(None, 1000)).map(ClickHouseFileRows.entry(binding, _)))
+        assertEquals(finished.map(_.id).toSet, named.map(name => ObjectId.fromHex(name.split('/').last)))
+        assert(finished.forall(_.disposition == ClickHouseFileRows.Disposition.Erased), "every inherited object is an erased fence")
+        assertEquals(ready.native.reading(view => (view.range(ChronicleKinds.FileOwned.page()(None, 1000)).size, view.range(ChronicleKinds.PurgeQ.page()(None, 1000)).size)), (0, 0))
       }
-      assertEquals(observed._1, before._1)
-      assertEquals(Observations.versions(f.db, Observations.Ownership), owners)
+      assertEquals(observed._1, before._1 -- named)
       assertEquals(recoveryRows, 0L)
       // The head is later than the completion's and the import starts a third time.
       serve(_ => ())
-      assertEquals(observed._1, before._1)
+      assertEquals(observed._1, before._1 -- named)
     }
     def recoveryRows: Long = f.db.rows(s"SELECT count() AS n FROM control WHERE deleted = 0 AND kind IN ('${ChronicleKinds.FileObserved.name}', '${ChronicleKinds.FileOrphan.name}')")
       .head.whole("n")
@@ -343,7 +353,7 @@ final class PostgresToClickHouseFilesControlTest extends munit.FunSuite {
           }
         }))
         w.admitted(objects)
-        println("  step 4 (admission) held: the dark entrance started the import twice and a third time after a purge; no scan, purge or sweep claimed or unlinked an inherited file")
+        println("  step 4 (admission) held: the dark entrance started the import twice and a third time after a purge; no scan claimed or unlinked an inherited file, and the purges finished and unlinked exactly the files that their postings name")
         println("  step 4 held: the source Retired, the target Complete with this hand-off, no recovery row, the successor reads what it inherited")
       } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).foreach(Files.delete))
     }}}}}
