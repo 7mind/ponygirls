@@ -3,6 +3,7 @@ package chronicle.storage.clickhouse
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.*
+import chronicle.PiecesPreparationJournal as J
 import chronicle.PublicationFixtures.{message, request as ingestion}
 import chronicle.TransferCommandBindings.{Native, NativeRequest, Opener, Release}
 import chronicle.api.{ContentView, SearchFilter, SearchMode, SearchQuery, SessionInfo}
@@ -43,7 +44,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     * words that the session is found by afterwards and the words that it is not. */
   protected final case class Third(messages: List[chronicle.api.Message], found: List[String], missing: List[String], carried: Boolean = false)
   /** The session as PostgreSQL's product answers after the whole history. */
-  protected final case class Story(script: Script, session: UUID, info: SessionInfo)
+  protected final case class Story(script: Script, session: UUID, info: SessionInfo, first: ContentView)
   protected final case class Plant(owner: String, stories: Vector[Story])
 
   protected def choose(db: Database, config: Config, user: String, choice: IndexingChoice): Unit =
@@ -51,13 +52,14 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
 
   /** The product writes the archive: ingest, the in-process worker publishes (scripted annotator, a vector for each text), the
     * owner chose indexing, the default `text` space. Scripts whose last revision is not published go last. */
-  protected def plant(enabled: Config, db: Database, scripts: List[Script]): Plant = {
+  protected def plant(enabled: Config, db: Database, scripts: List[Script], text: Boolean = true): Plant = {
     val form = PostgresAdapter.stored(db, enabled)
-    assert(form.isInstanceOf[StoredVector.Text], s"a fresh space is not in the form text: $form")
+    assert(form.isInstanceOf[StoredVector.Text] == text, s"the space is in the form $form")
     val archive = new PostgresArchive(db, enabled)
     val worker = ModelFixtures.worker(archive, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors, enabled, logstage.IzLogger())
     val owner = enabled.users.head.id
     choose(db, enabled, owner, IndexingChoice.Enable)
+    val firsts = scala.collection.mutable.Map.empty[UUID, ContentView]
     val ids = scripts.map { script =>
       var at = Option.empty[(UUID, chronicle.api.SourceIdentity, Int)]
       script.revisions.foreach { r =>
@@ -66,6 +68,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
         val receipt = archive.ingest(owner, request)
         at = Some((receipt.sessionId, request.source, receipt.revision))
         if (r.publish) while (worker.once.unsafeRunSync()) ()
+        if (receipt.revision == 1) firsts(receipt.sessionId) = archive.session(owner, receipt.sessionId).view
       }
       at.get._1
     }
@@ -73,7 +76,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
       val info = archive.session(owner, id)
       val published = script.revisions.lastIndexWhere(_.publish) + 1
       assertEquals((info.revision, info.indexedRevision), (script.revisions.size, Some(published)), s"the history of ${script.name} did not happen in PostgreSQL")
-      Story(script, id, info)
+      Story(script, id, info, firsts(id))
     })
   }
 
@@ -228,11 +231,24 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     }
   }}
 
-  private def verbs(path: String): Unit =
-    Vector("search-fill" -> Nil, "search-verify" -> List("pieces"), "search-verify-held" -> Nil).foreach { (name, arguments) =>
-      val (ok, lines) = verb(path, name, arguments*)
-      println(s"  ClickHouse $name ${arguments.mkString(" ")}: ${if (ok) "clean" else "a finding"}; ${lines.size} lines")
-      assert(ok, s"$name found: ${lines.mkString(" | ")}")
+  /** The strict verbs, each answered: nothing found, or what was found (a finding, or a failure with the point that the held reading
+    * names when it is the held reading that refuses). */
+  private def verbs(path: String): Vector[String] =
+    Vector("search-fill" -> Nil, "search-verify" -> List("pieces"), "search-verify-held" -> Nil).flatMap { (name, arguments) =>
+      scala.util.Try(verb(path, name, arguments*)) match {
+        case scala.util.Success((true, lines)) => println(s"  ClickHouse $name ${arguments.mkString(" ")}: clean; ${lines.size} lines"); None
+        case scala.util.Success((false, lines)) => println(s"  ClickHouse $name ${arguments.mkString(" ")}: a finding: ${lines.mkString(" | ")}"); Some(s"$name found: ${lines.mkString(" | ")}")
+        case scala.util.Failure(error) =>
+          val (stage, _, cause) = ponygirls.runtime.StartFailure.unstage(error)
+          cause match {
+            case n: ClickHouseHeldReading.NeedsSecondLook =>
+              val at = n.at
+              println(s"  ClickHouse $name: the held reading refused at $stage: step ${at.step}, damage ${at.damage}, session ${at.id}, walked published ${at.source.flatMap(_.published)}, " +
+                s"point ${at.point}, ordinary attempt ${at.ordinary.map(a => (a.number, a.state, a.receipt))}, restore row ${at.restore.nonEmpty}")
+            case other => println(s"  ClickHouse $name: failed at $stage: $other")
+          }
+          Some(s"$name failed at $stage: $cause")
+      }
     }
 
   /** The import is served twice, the second time by a store opened after the first was released, and read through both
@@ -245,7 +261,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     ClickHouseSelectedFixture.file(config, w.f.db.endpoint, None) { path =>
       ClickHouseSelectedFixture.serve(path).use(running => IO.blocking(check(running.root, p, "first serving"))).unsafeRunSync()
       ClickHouseSelectedFixture.serve(path).use(running => IO.blocking(check(running.root, p, "second serving"))).unsafeRunSync()
-      verbs(path)
+      var findings = verbs(path)
       if (p.stories.exists(_.script.third.nonEmpty)) {
         ClickHouseSelectedFixture.serve(path).use(running => IO.blocking {
           val worker = ModelFixtures.worker(running.root.archive, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors, config, logstage.IzLogger())
@@ -256,13 +272,14 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
           }}
           while (worker.once.unsafeRunSync()) ()
         }).unsafeRunSync()
-        verbs(path)
+        findings ++= verbs(path)
         ClickHouseSelectedFixture.serve(path).use(running => IO.blocking {
           check(running.root, p, "after the third revision", afterThird = true)
           incremental(w, p, running.root)
         }).unsafeRunSync()
-        verbs(path)
+        findings ++= verbs(path)
       }
+      assert(findings.isEmpty, findings.mkString("; "))
     }
   }
 
@@ -296,6 +313,104 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
           pinned()
           serve(w, p)
           same(pg.map(_._2), Vector(0, 0), s"PostgreSQL's walk of the same state: $pg")
+        } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
+      }}
+    }
+  }
+
+
+  // ---- the seed comparison: the imported search state beside a natively republished one ----------------------------------------
+
+  private val uuidText = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}".r
+  private def normalized(text: String, roles: Map[String, String]): String =
+    "[0-9a-f]{64}".r.replaceAllIn(uuidText.replaceAllIn(text, m => java.util.regex.Matcher.quoteReplacement(roles.getOrElse(m.matched, "<uuid>"))), "<digest>")
+
+  /** What a store holds of the search state of `session` (named `name`): the generation rows, the pieces journal's attempts, the
+    * pieces namespace's heads and the published chunks, each with the ids that differ between two stores replaced by roles and the
+    * digests (of content that carries those ids) by a mark. */
+  protected final case class Seed(generations: Vector[String], attempts: Vector[J.Attempt], heads: Vector[String], chunks: Vector[String], roles: Map[String, String])
+
+  protected def seedOf(f: ClickHouseFixture, config: Config, owner: String, name: String, session: UUID): Seed = {
+    val engine = f.engine()
+    val gens = engine.read(v => v.range(GenRow.kind.page()(None, 100)).map(GenRow.value)).unsafeRunSync().filter(_.source == session).sortBy(_.revision)
+    val roles = Map(session.toString -> name) ++ gens.map(g => g.id.toString -> s"$name.g${g.revision}") ++ gens.flatMap(g => Option(g.lineage).map(l => l.toString -> s"$name.lineage"))
+    val attempts = engine.read(v => v.range(ClickHousePiecesJournalRows.kind.page()(None, 100)).map(ClickHousePiecesJournalRows.value)).unsafeRunSync()
+      .filter(_.key.session == session).sortBy(a => (gens.find(_.id == a.key.candidate).fold(0)(_.revision), a.number))
+    val index = new ponygirls.retrieval.clickhouse.ClickHouseRetrieval(SessionProjection.piecesNamespace, None, 1, None, ponygirls.retrieval.RetrievalLayout.Manifest)
+    val heads = engine.read(v => index.reads(v).manifestRecords(None, 100).toVector).unsafeRunSync().filter(_.source == session.toString)
+    val store = f.storage(f.engine(), config)
+    val view = store.session(owner, session).view
+    val chunks = store.pageChunks(owner, session, 0, 100, Some(view)).chunks
+    Seed(gens.map(g => normalized(g.toString, roles)), attempts, heads.map(h => normalized(h.toString, roles)),
+      chunks.map(c => normalized(c.copy(score = 0.0).toString, roles)).sorted, roles)
+  }
+
+  /** The history of `script` written through the ClickHouse product's own doors on a database of its own: each revision is
+    * ingested and published by the in-process worker, and the search fill installs its pieces. Returns the session. */
+  protected def writtenNatively(f: ClickHouseFixture, config: Config, owner: String, script: Script): UUID = {
+    val settings = ClickHouseSelectedFixture.settings(config)
+    ClickHouseSelectedFixture.prepare(settings, f.db.endpoint)
+    ClickHouseSelectedFixture.file(settings, f.db.endpoint, None) { path =>
+      var at = Option.empty[(UUID, chronicle.api.SourceIdentity, Int)]
+      script.revisions.foreach { r =>
+        ClickHouseSelectedFixture.serve(path).use(running => IO.blocking {
+          val worker = ModelFixtures.worker(running.root.archive, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors, settings, logstage.IzLogger())
+          val base = ingestion(r.messages, at.map(_._2), at.fold(0)(_._3))
+          val request = base.copy(metadata = base.metadata.copy(title = script.name, tags = r.tags))
+          val receipt = running.root.archive.ingest(owner, request)
+          at = Some((receipt.sessionId, request.source, receipt.revision))
+          if (r.publish) while (worker.once.unsafeRunSync()) ()
+        }).unsafeRunSync()
+        assert(verbs(path).isEmpty, "a verb found something on the native store")
+      }
+      at.get._1
+    }
+  }
+
+  /** Imported against native, field by field. The ONE difference that republication makes: the installed record of a later
+    * publication names, natively, the head that it replaced (`expected`) and, for a carried child, the carry parent; the
+    * import holds neither (ruling J; `.local/ip1/READERS.md`: nothing reads them once the installation completed, and the product
+    * itself makes this shape: a head detached by a not-indexable publication and published again, and a fill, which starts
+    * headless). Every other field, row for row, is equal. */
+  protected def compareSeed(imported: Seed, native: Seed, carried: Boolean): Unit = {
+    def show(label: String, a: Vector[String], b: Vector[String]): Unit =
+      if (a != b) println(s"  seed $label differs:\n    imported: ${a.mkString("\n              ")}\n    native:   ${b.mkString("\n              ")}")
+    def stripped(a: J.Attempt): J.Attempt = a.copy(binding = a.binding.copy(indexed = a.binding.indexed.map(_.copy(expected = None, carryParent = None))))
+    val importedAttempts = imported.attempts.map(a => normalized(a.toString, imported.roles))
+    val nativeStripped = native.attempts.map(a => normalized(stripped(a).toString, native.roles))
+    show("generation rows", imported.generations, native.generations)
+    show("journal attempts (the native ones without expected and carry parent)", importedAttempts, nativeStripped)
+    show("heads", imported.heads, native.heads)
+    show("published chunks", imported.chunks, native.chunks)
+    // The difference itself, asserted both ways: absent on every imported attempt, present on every later native one.
+    assert(imported.attempts.forall(a => a.binding.indexed.forall(i => i.expected.isEmpty && i.carryParent.isEmpty)), "an imported installed record names a head")
+    val later = native.attempts.filter(a => a.binding.revision >= 2)
+    assert(later.nonEmpty && later.forall(_.binding.indexed.exists(_.expected.nonEmpty)), "a native later publication does not name the head it replaced")
+    assertEquals(later.exists(_.binding.indexed.exists(_.carryParent.nonEmpty)), carried, "carry parent of the native child")
+    assertEquals(imported.generations, native.generations, "generation rows")
+    assertEquals(importedAttempts, nativeStripped, "pieces journal attempts")
+    assertEquals(imported.heads, native.heads, "heads of the pieces namespace")
+    assertEquals(imported.chunks, native.chunks, "published chunks")
+  }
+
+  protected def seeded(script: Script, carried: Boolean): Unit = Pair.postgres { base =>
+    val enabled = base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = true))
+    Pair.started(enabled) { db =>
+      // The single-precision form: the default `text` form would add the half form's mark and words, which republication does not make.
+      db.transaction(c => Sql.exec(c, "UPDATE ch_embedding_spaces SET vector_form=? WHERE id=?", StoredVector.Piece.form, db.profiles.preferred.embedding.id))
+      val p = plant(enabled, db, List(script), text = false)
+      val story = p.stories.head
+      ClickHouseFixture { importedStore => TransferCommandTestInputs.scratch { dir =>
+        val w = new StoreCommand.World(enabled, db, importedStore, dir)
+        try {
+          val ran = w.invoke("run")
+          same((ran.code, ran.refusal), (0, None), ran.text)
+          w.decision()
+          val imported = seedOf(importedStore, enabled, p.owner, script.name, story.session)
+          ClickHouseFixture { nativeStore =>
+            val session = writtenNatively(nativeStore, enabled, p.owner, script)
+            compareSeed(imported, seedOf(nativeStore, enabled, p.owner, script.name, session), carried)
+          }
         } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
       }}
     }
@@ -359,5 +474,107 @@ final class PostgresToClickHouseRepublishedWindowTest extends munit.FunSuite wit
 
   test("an incremental child that carries the first window's pieces is moved by the real command to Complete and served by the selected launcher") {
     timed("carried window") { moved(List(carried)) }
+  }
+}
+
+/** The importer's seed beside a natively republished session's: an append and a carried window, each written twice (PostgreSQL then
+  * the real command; the ClickHouse product's own doors on a database of its own). */
+final class PostgresToClickHouseRepublishedSeedTest extends munit.FunSuite with Republished {
+  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 20.minutes
+
+  test("an imported append equals a natively republished one except the installed record's expected") {
+    timed("seed: append") { seeded(append, carried = false) }
+  }
+
+  test("an imported carried child equals a natively republished one except the installed record's expected and carry parent") {
+    timed("seed: carried window") { seeded(carried, carried = true) }
+  }
+}
+
+/** The proof on a staged import (the real command, interrupted at Ready; the target's own stored form changed by an independent
+  * engine and read back; `resume` refuses at the readback, before anything is verified or retired): a changed installation
+  * description, a piece of the first revision that the second publication no longer holds, and an installation that names the first
+  * generation. The restored target then completes. */
+final class PostgresToClickHouseRepublishedProofTest extends munit.FunSuite with Republished {
+  // PROVISIONAL (ruling D, 15 Dec): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 20.minutes
+
+  private def hex(text: String): String = java.util.HexFormat.of().formatHex(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+
+  test("a staged republished import refuses a changed description, a first-revision piece and an installation of the first generation before Verified") {
+    timed("proof on a staged import") { Pair.postgres { base =>
+      val enabled = base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = true))
+      Pair.started(enabled) { db =>
+        val story = plant(enabled, db, List(replace)).stories.head
+        val second = story.info.view.generationId.get.toString
+        val first = story.first.generationId.get.toString
+        ClickHouseFixture { f => TransferCommandTestInputs.scratch { dir =>
+          val w = new StoreCommand.World(enabled, db, f, dir)
+          try {
+            w.hooks.afterFill = entry => if (entry.next.phase == Phase.Ready) throw TransferFailure(Refusal.Interrupted)
+            val interrupted = w.invoke("run")
+            same((interrupted.code, interrupted.unknown, interrupted.refusal), (1, true, None), interrupted.text)
+            w.hooks.afterFill = _ => ()
+            val SourceStanding.Frozen(frozen) = w.sourceNow(): @unchecked
+            val TargetStanding.Reserved(reservation, progress) = w.targetNow(Some(frozen)): @unchecked
+            same(progress.phase, Phase.Ready)
+
+            // The newest live control row of `kind` whose body holds `like`, as it is stored.
+            def stored(kind: String, like: String): (String, Long, String) = {
+              val rows = f.db.rows(s"SELECT key, max(seq) AS last, argMax(body, seq) AS newest, argMax(deleted, seq) AS gone FROM control WHERE kind = '$kind' GROUP BY key HAVING gone = 0 AND newest LIKE '%$like%'")
+              assertEquals(rows.size, 1, s"the rows of $kind that hold $like")
+              (rows.head.text("key"), rows.head.whole("last"), rows.head.text("newest"))
+            }
+            def setBody(kind: String, row: (String, Long, String), body: String): Unit = {
+              f.db.command(s"ALTER TABLE control UPDATE body = unhex('${hex(body)}') WHERE kind = '$kind' AND key = '${row._1}' AND seq = ${row._2} SETTINGS mutations_sync = 2")
+              assertEquals(f.db.rows(s"SELECT body FROM control WHERE kind = '$kind' AND key = '${row._1}' AND seq = ${row._2}").head.text("body"), body, "the plant is not what the store holds")
+            }
+            def refusedAndUnmoved(what: String, code: Refusal): Unit = {
+              val planted = w.head(); val receipts = w.ledger()
+              val ran = w.invoke("resume")
+              println(s"  $what: refused code ${ran.refusal} kind ${ran.kind} at ${ran.phaseAtRefusal}")
+              w.refused(ran, code)
+              same(ran.phaseAtRefusal, Some("Readback"))
+              same(w.sourceNow(), SourceStanding.Frozen(frozen))
+              same(w.targetNow(Some(frozen)), TargetStanding.Reserved(reservation, progress))
+              same(w.head(), planted)
+              same(w.ledger(), receipts)
+              assert(!w.ledger().contains("ch.transfer.verified") && !w.ledger().contains("ch.transfer.complete"))
+              w.sanitized(ran)
+            }
+
+            // 1. The installation's description: one of its stored pairs changed (the second revision's tag).
+            val pages = stored("retrieval.stage-pair-page", "omega")
+            setBody("retrieval.stage-pair-page", pages, pages._3.replace("omega", "omegb"))
+            refusedAndUnmoved("a changed description", Refusal.ManifestMismatch)
+            setBody("retrieval.stage-pair-page", pages, pages._3)
+
+            // 2. A piece of the first revision, where the second publication holds its own: the installed piece's terms are the
+            //    replaced content's.
+            def terms(from: String, to: String): Unit =
+              f.db.command(s"ALTER TABLE retrieval_manifest_chunks_v3 UPDATE terms = arrayMap(t -> if(t = '$from', '$to', t), terms) WHERE has(terms, '$from') SETTINGS mutations_sync = 2")
+            def holding(word: String): Long = f.db.rows(s"SELECT count() AS n FROM retrieval_manifest_chunks_v3 WHERE has(terms, '$word')").head.whole("n")
+            assertEquals((holding("quartzrep"), holding("harborrep")), (1L, 0L))
+            terms("quartzrep", "harborrep")
+            assertEquals((holding("quartzrep"), holding("harborrep")), (0L, 1L))
+            refusedAndUnmoved("a piece of the first revision", Refusal.ManifestMismatch)
+            terms("harborrep", "quartzrep")
+            assertEquals((holding("quartzrep"), holding("harborrep")), (1L, 0L))
+
+            // 3. An installation that names the first generation: the stored head's version.
+            val head = stored("retrieval.stage-head", second)
+            setBody("retrieval.stage-head", head, head._3.replace(second, first))
+            refusedAndUnmoved("an installation of the first generation", Refusal.ManifestMismatch)
+            setBody("retrieval.stage-head", head, head._3)
+
+            // The values restored, the same target completes.
+            val done = w.invoke("resume")
+            same((done.code, done.refusal), (0, None), done.text)
+            w.decision()
+          } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
+        }}
+      }
+    }}
   }
 }
