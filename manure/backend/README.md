@@ -947,18 +947,33 @@ start that a unit's limit ended is a failure of the unit, not a `config` error o
   found; then start the new build again, which runs the conversion from the beginning. A statement that ran past its
   limit with no blocker will run past it again: repeating the start is not a remedy, no limit is lengthened, the
   earlier build refuses the store and the new one cannot finish. The owner decides.
-- A connection lost at the COMMIT of the conversion, or a start killed by the unit's limit: the outcome is unknown.
-  Look at both ledgers. The conversion is committed if `SELECT to_regclass('pony_retrieval_direct_ann_fence')` is not
-  NULL. The service step is committed if `SELECT version,name FROM ponygirls_runtime_migrations WHERE
-  namespace='manure' ORDER BY version` ends with `direct-ann-compat`. The service step can be committed without the
-  conversion, never the reverse. Then start the new build again. Each step is one transaction, so a library run finds it done or runs it from the
-  beginning. That was observed for a cancel, a backend termination, a disconnect and a lost COMMIT acknowledgement. A
-  native start killed by the unit's limit was not observed, and what a database session does after its client was
-  killed was not measured.
+  A crash of PostgreSQL during the start prints the same `code=jdbc-57014`; PostgreSQL's log tells the two apart.
+- A connection lost at the COMMIT of the conversion, a start ended by the unit's limit, or a crash of PostgreSQL: the
+  outcome is unknown until you look at both ledgers. The conversion is committed if `SELECT
+  to_regclass('pony_retrieval_direct_ann_fence')` is not NULL. The service step is committed if `SELECT version,name
+  FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version` ends with `direct-ann-compat`. The
+  service step can be committed without the conversion, never the reverse. Then start the new build again: it finds
+  the conversion done or runs it from the beginning. Seen on 15 December 2026, in a test VM with an emulated CPU (so
+  slower than a real host), on 3,000 chunks of 768 dimensions, upgrading from the build deployed that day (revision
+  `74a2d5a33`, library ledger at step 5). One start commits the service steps `store-payloads`,
+  `store-payload-orphan-scan` and `direct-ann-compat` together, then runs library steps 6 to 13 in one transaction:
+  - The unit's limit (11 or 13 s in the test; 180 s in production) ends the unit with SIGTERM. The server finished the
+    transaction, committed and exited with status 143. The unit was `failed` with result `timeout`, the server printed
+    no failure line and no port opened, but the store was converted: the ledgers show it.
+  - If the server outlives the unit's stop time (90 s; 2 s in the test), SIGKILL ends it. The conversion's backend went
+    on for up to about 3 s and rolled back. The service steps stayed committed and the library was as before. The new
+    build then completed.
+  - A killed postmaster: the server exited with status 1 within 0.3 s, `stage=schema code=jdbc-57014
+    error=JdbcFailure message="database-unavailable"`, and no port opened. PostgreSQL restarted, its redo took under
+    1 s, the service steps were committed and the library was as before, and the new build then completed.
+  In all three cases the new build finished the upgrade, and the earlier build could not start (next item).
 - `stage=schema code=migration-history-mismatch` is the earlier build refusing the store, as it should. Never start it
-  against a store whose service step is committed, never delete a ledger row, never drop a foreign index. After the
-  commit a way back is the restore of the backup, with the writes made since reconciled by hand. The refusal is tested
-  with the predecessor's declared migrations, not with an archived executable.
+  against a store whose service step is committed, never delete a ledger row, never drop a foreign index. The deployed
+  build (`74a2d5a33`) started on such a store, converted or not, ends at once with `manure failure stage=schema
+  code=migration-history-mismatch error=RuntimeFailure message="migration-history-mismatch"`; under the Home Manager
+  unit, which restarts on failure, it tries again every 5 s and never opens its port. It changed nothing in the
+  database. After an interrupted start the only way forward is the new build, which finished every time; the other way
+  is the restore of the backup, with the writes made since reconciled by hand.
 
 **Provisioning and activation are separate, and neither is part of this upgrade.** The conversion builds no entries
 index. An absent index does not stop a search on this release. Only on the owner's word, for each dimension in use:
