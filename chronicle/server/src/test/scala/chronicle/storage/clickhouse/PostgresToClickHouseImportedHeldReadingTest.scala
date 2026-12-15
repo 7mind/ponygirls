@@ -197,11 +197,18 @@ private[clickhouse] object HeldReading {
   /** What the held reading is asked of one stored publication; read through a fresh store over the database, before any serving. */
   final case class Facts(pub: PublishedScope, derived: Vector[PieceRun], batches: Vector[StoredBatch], bodyCounts: Map[String, Long],
       vectorCounts: Map[String, Long], lexical: Vector[ClickHouseHeldPiecesRows.Posting], vectors: Vector[ClickHouseHeldPiecesRows.Posting],
-      expected: Vector[Expected], generation: StoredGeneration)
+      expected: Vector[Expected], generation: StoredGeneration, stored: Vector[(Long, String)])
   /** The expected side of a slot's two postings: what the held inventory derives from the publication's own piece. */
   final case class Expected(slot: Int, ranking: Option[Int], chunk: String, words: String, cost: Long, vector: String)
 
-  def facts(storage: ClickHouseStorage, deployed: IndexProfile, session: UUID): Facts = storage.reading { view =>
+  /** The text of each piece's `value` as the table holds it, read on a connection of the fixture. */
+  def storedValues(f: ClickHouseFixture, session: UUID): Vector[(Long, String)] =
+    f.db.rows(s"SELECT ordinal, value FROM ${ChronicleTables.Pieces.name} WHERE source = '$session' ORDER BY ordinal").map(r => r.whole("ordinal") -> r.text("value")).toVector
+
+  /** What the native writer stores as a piece's `value`: the codec's own encoding of the chunk. */
+  def codecForm(text: String): String = Wire.encode(chronicle.api.Chunk.codecJson, Wire.decode(chronicle.api.Chunk.codecJson, Wire.parse(text))).noSpaces
+
+  def facts(f: ClickHouseFixture, storage: ClickHouseStorage, deployed: IndexProfile, session: UUID): Facts = storage.reading { view =>
     import ChronicleKinds.{Batch, Gen, Pub, Src}
     val dims = deployed.embedding.dimensions
     val source = SrcRow.value(view.get(Src.name, Src.key(session)).get)
@@ -223,7 +230,7 @@ private[clickhouse] object HeldReading {
     }
     Facts(pub, derived, batches, ClickHouseHeldPiecesRows.stagedCounts(view, source.owner, session, dims, batches, vectors = false),
       ClickHouseHeldPiecesRows.stagedCounts(view, source.owner, session, dims, batches, vectors = true),
-      ClickHouseHeldPiecesRows.admitted(view, session, dims, vectors = false), ClickHouseHeldPiecesRows.admitted(view, session, dims, vectors = true), expected, g)
+      ClickHouseHeldPiecesRows.admitted(view, session, dims, vectors = false), ClickHouseHeldPiecesRows.admitted(view, session, dims, vectors = true), expected, g, storedValues(f, session))
   }
 
   /** The values of a publication as its store holds them, with each generated stage name replaced by its place of first mention. */
@@ -237,7 +244,8 @@ private[clickhouse] object HeldReading {
       s"batches=${f.batches.map(b => (b.n, stage(b.stage), stage(b.second), b.lo, b.hi, b.step, b.rows))}",
       s"stage counts body=${f.bodyCounts.toVector.map((k, v) => stage(k) -> v).sortBy(_._1)} vectors=${f.vectorCounts.toVector.map((k, v) => stage(k) -> v).sortBy(_._1)}",
       s"lexical=${f.lexical.map(p => (stage(p.stage), p.slot, p.cost))}",
-      s"vectors=${f.vectors.map(p => (stage(p.stage), p.slot, p.cost))}") ++
+      s"vectors=${f.vectors.map(p => (stage(p.stage), p.slot, p.cost))}",
+      s"stored values are the codec's encoding: ${f.stored.map((o, t) => o -> (t == codecForm(t)))}") ++
       f.expected.map(e => s"expected slot=${e.slot} ranking=${e.ranking} cost=${e.cost}")
   }
 
@@ -251,6 +259,10 @@ private[clickhouse] object HeldReading {
       val e = expected.lift(i)
       println(s"      slot $i: lexical slot=${l.slot} digest ${e.map(_.chunk == l.digest)} words ${e.map(_.words == l.words)} cost ${e.map(_.cost == l.cost)} (${l.cost} vs ${e.map(_.cost)}); " +
         s"vector slot=${v.slot} digest ${e.map(_.vector == v.digest)} cost ${v.cost}")
+    }
+    f.stored.foreach { (ordinal, text) =>
+      val native = codecForm(text)
+      println(s"      stored value of ordinal $ordinal is the codec's encoding: ${text == native}; stored: ${text.take(110)}; codec: ${native.take(110)}")
     }
     println(s"      lexical postings ${f.lexical.size}, vector postings ${f.vectors.size}, expected pieces ${expected.size}, ranking ordinals ${expected.map(_.ranking)}")
   }
@@ -294,7 +306,7 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
         }.toMap
         val storage = nf.storage(nf.engine(), equivalent)
         val deployed = IndexProfileCatalog.current(equivalent).preferred
-        val read = ids.map((role, id) => role -> scala.util.Try(facts(storage, deployed, id))).collect { case (role, scala.util.Success(f)) => role -> f }
+        val read = ids.map((role, id) => role -> scala.util.Try(facts(nf, storage, deployed, id))).collect { case (role, scala.util.Success(f)) => role -> f }
         NativeControl(ids, read, verbs)
       }
     }
@@ -313,7 +325,7 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
       val a = arranged
       val deployed = IndexProfileCatalog.current(a.served).preferred
       val storage = a.f.storage(a.f.engine(), a.served)
-      val imported = a.planted.ids.map((role, id) => role -> scala.util.Try(facts(storage, deployed, id)))
+      val imported = a.planted.ids.map((role, id) => role -> scala.util.Try(facts(a.f, storage, deployed, id)))
       val native = control.facts
       imported.toVector.sortBy(_._1).foreach {
         case (role, scala.util.Success(f)) => report(s"the import, $role", f)
