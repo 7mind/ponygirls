@@ -613,8 +613,9 @@ import PostgresToMongoFilesTransferRehearsal.{Answer, Entry, Image, Seeded, Snap
   * `MongoSelectedStore.launchImportedFiles` with the operator's own binding: the inherited files read byte for byte and compared with
   * what PostgreSQL answered before the freeze, a new upload, release, serving AGAIN, read and write through the second handle. */
 final class PostgresToMongoFilesTransferCommandTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // Measured on 15 Dec 2026, largest completed case time a run: 185.6 s, 182.8 s and 168.0 s (host load 26 to 51).
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 570.seconds
 
   test("the real command carries a file-placed archive to Complete; the hand-off stamp; the inherited directory is served, written, released and served again") {
     MongoFixture(mongo => timed("run") { inWorld(mongo) { w =>
@@ -738,8 +739,9 @@ final class PostgresToMongoFilesTransferCommandTest extends munit.FunSuite {
   * readback stops before `verifyAt` commits), each torn down and resumed with the same UUID, deployment, bounds and a new loan; and a
   * lost reply of Complete replayed after a legitimate write to the target. */
 final class PostgresToMongoFilesTransferResumeTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // Measured on 15 Dec 2026, largest completed case time a run: 239.6 s, 209.6 s, 199.9 s and 191.5 s (host load 26 to 51).
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 720.seconds
 
   /** The resumed history ends where an undisturbed one does: the decision, the stamp, and the inheritance served as PostgreSQL answered. */
   private def finish(w: World, soft: Soft, zero: Snap, reservation: Reservation, expected: Vector[Answer], seeded: Seeded, pgObjects: Set[String]): Unit = {
@@ -849,8 +851,9 @@ final class PostgresToMongoFilesTransferResumeTest extends munit.FunSuite {
 
 /** A lost reply of Complete, replayed after a legitimate write to the target (a class of its own: the resumes above take most of ten minutes). */
 final class PostgresToMongoFilesTransferLostCompleteTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // Measured on 15 Dec 2026, largest completed case time a run: 183.3 s, 162.6 s and 158.7 s (host load 26 to 51).
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 555.seconds
 
   test("a lost reply of Complete: the replay tells the same decision after a legitimate write to the target, opens no upload root, and cancel cannot thaw the retired source") {
     MongoFixture(mongo => timed("lost complete") { inWorld(mongo) { w =>
@@ -910,8 +913,9 @@ final class PostgresToMongoFilesTransferLostCompleteTest extends munit.FunSuite 
   * with no live root receipt and no stamp, the replay that thaws and erases nothing again, the directory PostgreSQL's to serve and write
   * again, and the refusal of every entrance of the target that is left. */
 final class PostgresToMongoFilesTransferCancelTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // Measured on 15 Dec 2026, largest completed case time a run: 144.0 s, 119.6 s and 118.3 s (host load 26 to 51).
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 435.seconds
 
   test("an ordinary cancel of an import that stands Ready: Disabled and the closed reclaim agree, the source is Active and serves again; the target's entrances are refused") {
     MongoFixture(mongo => timed("cancel") { inWorld(mongo) { w =>
@@ -1007,8 +1011,9 @@ final class PostgresToMongoFilesTransferCancelTest extends munit.FunSuite {
 /** The challenges of the join, by the real command: equal-content extent ids swapped in the target's stored form, an unowned object of
   * the directory (with Archive rows and without any), a head moved before and after `verifyAt`. */
 final class PostgresToMongoFilesTransferRefusalTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // Measured on 15 Dec 2026, largest completed case time a run: 172.1 s and 170.4 s (host load 26 to 51).
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 525.seconds
 
   test("equal-content objects of two sessions swapped after promotion pass every byte check: ManifestMismatch at FileExtent, the source stays Frozen, no stamp") {
     MongoFixture(mongo => timed("swap") { inWorld(mongo) { w =>
@@ -1090,8 +1095,9 @@ final class PostgresToMongoFilesTransferRefusalTest extends munit.FunSuite {
 /** The unowned object of an archive without a row of the Archive family, and a head moved before and after `verifyAt` (a class of its own: the
   * challenges above take most of ten minutes). */
 final class PostgresToMongoFilesTransferRefusalLateTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // Measured on 15 Dec 2026, largest completed case time a run: 284.5 s and 280.2 s (host load 26 to 51).
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 855.seconds
 
   test("an unowned object met at the admission of a directory whose archive has no row of the Archive family: refused as well, or the missed inventory is told") {
     MongoFixture(mongo => timed("stray at the admission, no archive rows") { inWorld(mongo) { w =>
@@ -1141,8 +1147,9 @@ final class PostgresToMongoFilesTransferRefusalLateTest extends munit.FunSuite {
 /** The measured limits of the real loan: one origin of exactly the stated 256 MiB charged, an object of exactly 64 MiB, and one byte over
   * each. The bytes are generated deterministically; each case's directory is removed with its world. */
 final class PostgresToMongoFilesTransferLimitTest extends munit.FunSuite {
-  // PROVISIONAL (ruling G, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 10.minutes
+  // Measured on 15 Dec 2026, largest completed case time a run: 306.8 s, 301.8 s and 286.2 s (host load 26 to 51).
+  // The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 930.seconds
 
   private def seededWith(w: World, lengths: Vector[Long]): Unit = w.source { (archive, _) => archive.ingest("a", bigRequest(lengths)); () }
 
