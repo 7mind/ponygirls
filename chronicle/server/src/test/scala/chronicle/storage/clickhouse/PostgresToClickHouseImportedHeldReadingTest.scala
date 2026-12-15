@@ -549,12 +549,12 @@ final class PostgresToClickHouseImportedHeldReadingProofTest extends munit.FunSu
             StoreCommand.same(progress.phase, Phase.Ready)
             val stored = storedFacts(f, served, a1)
             // What a refused readback leaves: the source Frozen, the target at the same Ready, nothing verified, retired or completed.
-            def refused(what: String): Unit = {
+            def refused(what: String, code: Refusal): Unit = {
               val head = w.head(); val receipts = w.ledger()
               val ran = w.invoke("resume")
               println(s"  $what: refused code=${ran.refusal} kind=${ran.kind} range=${ran.range} phase=${ran.phaseAtRefusal}")
               StoreCommand.same(ran.code, 1, ran.text)
-              assert(ran.refusal.nonEmpty && !ran.unknown && ran.phaseAtRefusal.exists(Set("Readback", "Verify")), ran.text)
+              StoreCommand.same((ran.refusal, ran.kind, ran.phaseAtRefusal, ran.unknown), (Some(code.toString), Some("Generation"), Some("Readback"), false), ran.text)
               StoreCommand.same(w.sourceNow(), SourceStanding.Frozen(frozen))
               StoreCommand.same(w.targetNow(Some(frozen)), TargetStanding.Reserved(reservation, progress))
               StoreCommand.same(w.head(), head)
@@ -562,9 +562,9 @@ final class PostgresToClickHouseImportedHeldReadingProofTest extends munit.FunSu
               assert(!w.ledger().contains("ch.transfer.verified") && !w.ledger().contains("ch.transfer.complete"))
               w.sanitized(ran)
             }
-            val restoreRun = moveRun(f, stored); refused("a run's bounds changed"); restoreRun()
-            val restoreName = renameGeneration(f, stored); refused("the publication row names another generation"); restoreName()
-            dropPosting(f, stored); refused("a posting row removed")
+            val restoreRun = moveRun(f, stored); refused("a run's bounds changed", Refusal.InvalidInterval); restoreRun()
+            val restoreName = renameGeneration(f, stored); refused("the publication row names another generation", Refusal.ManifestMismatch); restoreName()
+            dropPosting(f, stored); refused("a posting row removed", Refusal.InvalidDensity)
           } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
         }}
       }
