@@ -16,10 +16,14 @@ import scala.util.Try
   * read back from the planting's own table, and a case of its own holds that the stored distances are what the
   * plan says: one distance a level, farther with each level.
   *
-  * ''The oracle'' ([[expected]]): the pieces of the project's sessions that the reader may read, without the one
-  * that has lost its reference, in the order of level, session, place and id, cut at the window. It reads no
-  * stored vector and no statement of the product. The order of two ids is PostgreSQL's order of the type `uuid`,
-  * which is the order of their texts.
+  * ''The oracle'' ([[expected]]): the pieces of the project's sessions that the reader may read, without a piece
+  * that a case has taken the reference from, in the order of level, session, place and id, cut at the window. It
+  * reads no stored vector and no statement of the product. The order of two ids is PostgreSQL's order of the type
+  * `uuid`, which is the order of their texts.
+  *
+  * A piece without a reference is a state that the fixtures' own invariant of a text space refuses at a case's
+  * end ([[TextVectorInvariant]]), so the cases that need one take the reference away for their reads and give it
+  * back ([[withoutReference]]), as PieceRetrievalTest's case of a lost reference does.
   *
   * No case asks anything of a plan, of a statement's text or of a time. PostgreSQL only: the statement is this
   * store's, of this form. */
@@ -51,7 +55,8 @@ class ExactSetRankingTest extends munit.FunSuite {
     *  - 2, `same`: 60 pieces of four texts, fifteen pieces a text, in three sessions.
     *  - 3 and 4, `twin`: the same ten texts under owner `a` (levels 1 to 3) and under owner `b` (levels 6 to 8):
     *    one key, two owners, two vectors.
-    *  - 5, `bare`: twelve pieces; the planting deletes the reference of the first, which lies nearest.
+    *  - 5, `bare`: twelve pieces; a case takes the reference of the first of them, which no piece of the set lies
+    *    nearer than, for its reads ([[withoutReference]]).
     *  - 6, `thousand`: exactly 1,000 pieces. 7, `thousand1`: 1,001.
     *  - 8, `large`: 90,000 pieces of 2,000 texts, 4,500 of them at the nearest level. Its references, three narrow
     *    columns a piece, do not fit in 4 MB of working memory, and neither do the rows that are sorted. */
@@ -65,8 +70,8 @@ class ExactSetRankingTest extends munit.FunSuite {
   private val textOf="""CASE g WHEN 2 THEN 'same text '||(o%4) WHEN 3 THEN 'twin text '||o WHEN 4 THEN 'twin text '||o WHEN 8 THEN 'large text '||((n*1000+o)%2000) ELSE 'own text '||place END"""
   private val plantedAtOnce=1000L
   private final case class Planned(id: UUID,session: UUID,ordinal: Int,owner: String,project: String,level: Int)
-  /** The plan as it was planted, the piece without a reference, and each referred piece's stored distance from the
-    * query's vector. */
+  /** The plan as it was planted, the piece of `bare` that a case takes the reference from, and each piece's stored
+    * distance from the query's vector. */
   private final case class Fixture(plan: List[Planned],lost: UUID,distances: Map[UUID,Double])
 
   private def stored(s: PostgresStore): StoredVector.Text = PostgresAdapter.stored(s.db,s.config) match {
@@ -109,7 +114,6 @@ class ExactSetRankingTest extends munit.FunSuite {
     } finally s.db.transaction { c => Sql.exec(c,"DROP TABLE IF EXISTS exact_set_plan"); () }
     val text=stored(s)
     val distances=s.db.transaction { c =>
-      assertEquals(Sql.exec(c,s"DELETE FROM ${text.pieces} WHERE chunk=?",lost),1,"the reference of the piece that loses it")
       Sql.exec(c,"ANALYZE")
       Sql.rows(c,s"SELECT r.chunk,${text.distance("v.embedding")} FROM ${text.pieces} r JOIN ${text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key",PostgresSearch.queryVector(text,east,s.config))(r => uuid(r,1) -> r.getDouble(2)).toMap
     }
@@ -134,10 +138,18 @@ class ExactSetRankingTest extends munit.FunSuite {
   /** Whether reader `a` may read a session of `owner`. */
   private def readable(owner: String): Boolean = owner!="c"
   /** The pieces of `project` that reader `a` is admitted to and that have a vector, nearest first and then in the
-    * order of the tie-break. */
-  private def admitted(f: Fixture,project: String): List[Planned] =
-    f.plan.filter(piece => piece.project==project && readable(piece.owner) && piece.id!=f.lost).sortBy(piece => (piece.level,piece.session.toString,piece.ordinal,piece.id.toString))
-  private def expected(f: Fixture,project: String): List[UUID] = admitted(f,project).take(window).map(_.id)
+    * order of the tie-break; `without`: the pieces that have no reference while the case reads. */
+  private def admitted(f: Fixture,project: String,without: Set[UUID]=Set.empty): List[Planned] =
+    f.plan.filter(piece => piece.project==project && readable(piece.owner) && !without(piece.id)).sortBy(piece => (piece.level,piece.session.toString,piece.ordinal,piece.id.toString))
+  private def expected(f: Fixture,project: String,without: Set[UUID]=Set.empty): List[UUID] = admitted(f,project,without).take(window).map(_.id)
+  /** `work` while the piece `f.lost` has no reference: its reference is deleted before and written again after,
+    * whatever `work` ends with. The vector of its text stays (no other piece has that text), as it stays in the
+    * product until the erasure that the deletion queued. */
+  private def withoutReference[A](s: PostgresStore,f: Fixture)(work: => A): A = {
+    val text=stored(s)
+    val (owner,key)=s.db.transaction(c => Sql.one(c,s"DELETE FROM ${text.pieces} WHERE chunk=? RETURNING owner,encode(text_key,'hex')",f.lost)(r => (r.getString(1),r.getString(2))).getOrElse(fail("the piece had no reference to take")))
+    try work finally s.db.transaction { c => Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) VALUES(?,?,decode(?,'hex'))",f.lost,owner,key); () }
+  }
   private def statement(s: PostgresStore,name: String): SearchStatement =
     new PieceRetrieval(s.config,SemanticLegBudget.production,LexicalRanking.production).candidates(s.search.admitted("a",project(name),None),semantic,stored(s),VectorWay.Sessions)
   /** The select that a case reads after the statement's relations: the rows of the leg, and the candidates with
@@ -180,13 +192,13 @@ class ExactSetRankingTest extends munit.FunSuite {
   }
 
   cases(
-    "the fixture: the pieces of a level lie at one stored distance from the query's vector, the distance of the level's angle, and a higher level lies farther; the piece that lost its reference has none" -> { (s,f) =>
-      val byLevel=f.plan.filter(piece => piece.id!=f.lost).groupBy(_.level).view.mapValues(_.map(piece => f.distances.getOrElse(piece.id,fail(s"no stored distance of ${piece.id}"))).distinct).toList.sortBy(_._1)
+    "the fixture: the pieces of a level lie at one stored distance from the query's vector, the distance of the level's angle, and a higher level lies farther" -> { (s,f) =>
+      val byLevel=f.plan.groupBy(_.level).view.mapValues(_.map(piece => f.distances.getOrElse(piece.id,fail(s"no stored distance of ${piece.id}"))).distinct).toList.sortBy(_._1)
       assertEquals(byLevel.map((level,distances) => level -> distances.size),byLevel.map((level,_) => level -> 1),"one distance a level")
       val distances=byLevel.map((level,found) => level -> found.head)
       assert(distances.zip(distances.drop(1)).forall { case ((_,nearer),(_,farther)) => farther-nearer>0.005 },s"a higher level lies farther: $distances")
       assert(distances.forall((level,distance) => math.abs(distance-(1-math.cos(first+step*level)))<0.002),s"the distance of the level's angle: $distances")
-      assertEquals((byLevel.map(_._1),f.distances.contains(f.lost)),((0 to 20).toList,false))
+      assertEquals((byLevel.map(_._1),f.distances.size),((0 to 20).toList,f.plan.size))
     },
     "a tie across the cut: where 1,120 pieces of eight sessions lie at one distance behind 400 nearer ones, the leg has the 400 and the first 600 of the tie in the order of session, place and id" -> { (s,f) =>
       val all=admitted(f,"tied")
@@ -207,9 +219,15 @@ class ExactSetRankingTest extends munit.FunSuite {
         (40,10,20),"the fixture: ten keys, each under two owners")
       assertEquals(executed(s,"twin"),wanted(expected(f,"twin")))
     },
-    "a piece without a vector: the piece that has lost its reference, the nearest of its set, is counted with the set and is no row of the leg, which has the eleven others" -> { (s,f) =>
-      assertEquals((f.plan.count(_.project=="bare"),admitted(f,"bare").size,counted(s,"bare")),(12,11,12L),"the fixture")
-      assertEquals(executed(s,"bare"),wanted(expected(f,"bare")))
+    "a piece without a vector: with its reference the first piece of its set is the first row of the leg; while it has none it is counted with the set and is no row of the leg, which has the eleven others" -> { (s,f) =>
+      val whole=expected(f,"bare")
+      assertEquals((whole.size,whole.head,admitted(f,"bare",Set(f.lost)).size),(12,f.lost,11),"the fixture")
+      assertEquals(executed(s,"bare"),wanted(whole),"with its reference")
+      withoutReference(s,f) {
+        assertEquals(counted(s,"bare"),12L,"the count, without the reference")
+        assertEquals(executed(s,"bare"),wanted(expected(f,"bare",Set(f.lost))),"without the reference")
+      }
+      assertEquals(executed(s,"bare"),wanted(whole),"with its reference again")
     },
     "a set of exactly 1,000 pieces is the leg, in the order of distance, session, place and id; of a set of 1,001 the leg has all but the last in that order" -> { (s,f) =>
       assertEquals((admitted(f,"thousand").size,admitted(f,"thousand1").size),(window,window+1),"the fixture")
@@ -228,6 +246,11 @@ class ExactSetRankingTest extends munit.FunSuite {
         val found=withoutValues(s,name)
         assertEquals(found,wanted(expected(f,name)),name)
         assertEquals(found,executed(s,name),name)
+      }
+      withoutReference(s,f) {
+        val found=withoutValues(s,"bare")
+        assertEquals(found,wanted(expected(f,"bare",Set(f.lost))),"bare, without the reference")
+        assertEquals(found,executed(s,"bare"),"bare, without the reference")
       }
     },
     "little working memory: the leg of a set of 90,000 pieces, whose references and whose sorted rows 4 MB of work_mem do not hold, has under 4 MB the rows that it has under 64 MB, the oracle's, planned with its values and without them" -> { (s,f) =>
