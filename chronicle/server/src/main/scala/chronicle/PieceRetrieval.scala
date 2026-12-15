@@ -163,9 +163,15 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
         (s"SELECT ${fields("v.embedding")} FROM ${text.nearest(s"${profile("ch")} AND $admitted",ties,window)}",List[Sql.Param](space)++tested++List[Sql.Param](queryVector))
       case (StoredVector.Piece,VectorWay.Sessions) =>
         (s"SELECT ${fields("ch.embedding")} FROM ${pieces(stored)} ORDER BY ch.embedding <=> ?::vector,$ties LIMIT $window",List[Sql.Param](space,queryVector))
+      // The admitted sessions' pieces of the form text, ranked exactly as a set ([[StoredVector.Text.ranked]]): the
+      // set is the ids of the pieces that [[pieces]] gives, the select of a count and of the form piece; their
+      // references and vectors are read for the set as a whole, not piece by piece, and the search rows of the
+      // nearest with those that tie with the last of them a second time, each by its key (how each table is
+      // reached, and what that costs, is said there). The same rows in the same order as the ranking of each
+      // piece by two lookups, which the Archive's list and a scope's ranking keep. The space is the set's
+      // parameter, before the query's vector.
       case (text: StoredVector.Text,VectorWay.Sessions) =>
-        val referred=text.keyed("ch.id")
-        (s"SELECT ${fields("ch.embedding")} FROM ${text.exact(s"$listed,v.embedding",pieces(stored)+referred,ties,window)}",List[Sql.Param](queryVector,space))
+        (s"SELECT ${fields("ch.embedding")} FROM ${text.ranked(listed,s"SELECT ch.id FROM ${pieces(stored)}",ties,window)}",List[Sql.Param](space,queryVector))
       case (StoredVector.Piece,VectorWay.Scope) =>
         (s"SELECT ${fields("ch.embedding")} FROM ${visibleChunks(scoped.visible.sql,"")} AND vector_dims(ch.embedding)=$dimensions$within ORDER BY ch.embedding <=> ?::vector,$ties LIMIT $window",scoped.visible.args++List[Sql.Param](space,scoped.ids,queryVector))
       case (text: StoredVector.Text,VectorWay.Scope) =>
@@ -310,9 +316,23 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     * after the reads before a leg. Under a scope: the scope's ranking, complete or `unavailable` at the deadline.
     * Under a filter without a scope: the count first, read against the exact bound of the limit that the count's
     * statement applied, then the leg as [[SemanticLeg.counted]] decides. Else as [[SemanticLeg.complete]] decides.
-    * `annRows`: the rows of the leg in an execution's rows. */
+    * `annRows`: the rows of the leg in an execution's rows.
+    *
+    * The statement that ranks the admitted sessions' pieces exactly in a space of the form `text` is sent under
+    * a floor of `work_mem`, which is the transaction's own again when the statement has returned
+    * ([[SemanticLeg.underSetMemory]]). It is given here because this is where the way and the form are known
+    * and the statement is sent, for both doors: the agents' search and a clause of the web's Search send their
+    * legs through this method and nowhere else. The walk of the vector index, the scope's ranking, the count and
+    * the form `piece` run under the transaction's own value. */
   def run[A](c: Connection,admission: Admission,text: PieceText,stored: StoredVector)(select: SearchStatement => SearchStatement)(read: ResultSet => A)(annRows: List[A] => Long): List[A] = {
-    def execute(way: VectorWay): List[A] = { val statement=select(candidates(admission,text,stored,way)); Sql.rows(c,statement.sql,statement.args*)(read) }
+    def execute(way: VectorWay): List[A] = {
+      val statement=select(candidates(admission,text,stored,way))
+      def sent: List[A] = Sql.rows(c,statement.sql,statement.args*)(read)
+      (stored,way) match {
+        case (_: StoredVector.Text,VectorWay.Sessions) => SemanticLeg.underSetMemory(c)(sent)
+        case _ => sent
+      }
+    }
     def way(pass: LegPass): VectorWay = pass match { case LegPass.Index => VectorWay.Index; case LegPass.Exact => VectorWay.Sessions }
     // A count's row: the pieces counted, and whether the admitted sessions' recorded pieces were within the gate.
     def sized(statement: SearchStatement): (Long,Boolean) = Sql.one(c,statement.sql,statement.args*)(r => (r.getLong(1),r.getBoolean(2))).get
