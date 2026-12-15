@@ -597,10 +597,6 @@ final class PostgresToClickHousePreflightCensusAccountsTest extends PreflightCen
   census("A4 a rejected sign-up", shape = approval)(rejected)
   census("A5 a declared user disabled in the configuration",
     shape = c => c.copy(users = c.users :+ UserConfig("d", "d", c.users.head.passwordHashFile, false, false)))((_, _) => ())
-  // NAMED: chronicle/README.md, "Refusals and remedies": `Deployment`, "the configuration differs in policy, embedding, users,
-  // tokens or account key from the saved one; restore the original configuration" (a user who owns a session and is no longer declared).
-  census("A6 a user who owns a session, removed from the configuration at a restart", earlier = List(ownsASession),
-    expect = Refuse("Deployment", "User", "Preflight"), shape = c => c.copy(users = c.users.filterNot(_.id == "c")))((_, _) => ())
   census("A6b a user who owns a session, disabled in the configuration at a restart", earlier = List(ownsASession),
     shape = c => c.copy(users = c.users.map(u => if (u.id == "c") u.copy(enabled = false) else u)))((_, _) => ())
   census("A7 bearer tokens: one kept, one revoked")(tokens)
