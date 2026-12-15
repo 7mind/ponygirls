@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
-import chronicle.{ArchiveDeclaration, Config, DomainError, EmbeddingLedger, EmbeddingResolution, EmbeddingSpaceDescriptor, EpochWriter, IndexProfileCatalog,
+import chronicle.{ArchiveDeclaration, Config, DomainError, UploadFixtures, EmbeddingLedger, EmbeddingResolution, EmbeddingSpaceDescriptor, EpochWriter, IndexProfileCatalog,
   MessageChain, PostgresLifecycle, ResumableSha256, TransferCommandBindings, Uploads, UserConfig, Fixtures as ChronicleFixtures, Wire as ChronicleWire}
 import chronicle.api.{IngestReceipt, SourceFormat, SourceIdentity, UploadPhase}
 import chronicle.PostgresFrozenTransferArchiveFiles.RootBytes
