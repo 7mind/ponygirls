@@ -9,7 +9,7 @@ importer's receiving envelope, so no production archive can be moved to ClickHou
 
 | | Ordinary, in the store (`files: "store"`) | Ordinary, on a disk (`files: "filesystem"`, `data_dir`) | Completed Store import | Completed Files import (inherited directory) |
 |---|---|---|---|---|
-| Can serve | yes | yes | yes | yes |
+| Can serve | yes | not by the shipped executable (`store-binding`, see Hosting) | yes | not by the shipped executable (the same) |
 | Can import (`migrate-store` target) | yes, Store placement | — | — | yes, Files placement |
 | Can run a stopped command | yes | yes | yes, after its first serving | no (`store-serving-only`, `collection-unavailable`) |
 | Can reclaim | no: the inventory is reported, nothing is deleted | same | same | same |
@@ -79,19 +79,24 @@ report. The inventory is logical queued work (items, age of the oldest) and gros
 not reclaimable bytes, not the age of garbage. Logical maintenance (queues, a purged source's named upload object) runs
 as on the other stores; an inherited directory is never scanned for unnamed files.
 
-## Hosting: NOT by the Nix modules in this release (owner's rule, Q660)
+## Hosting (NixOS `smind.services.chronicle`, Home Manager `smind.hm.services.chronicle`)
 
-**The Nix modules do not host a ClickHouse store yet:** `smind.services.chronicle.storage = "clickhouse"` (NixOS) and
-`smind.hm.services.chronicle.storage = "clickhouse"` (Home Manager) are refused by the modules' release veto. The server
-itself is released: run it from a file of your own. The hosted acceptance (`nix build .#onDemand.chronicle-clickhouse-vm`,
-NixOS and Home Manager on the managed ClickHouse provider) is red: every start refused `store-grants`.
+`storage = "clickhouse"` with the `clickhouse` section (`readinessUnit` required: a `NAME.service` of the same service
+manager that is active once the database exists and its user is granted), and `search.indexDeadlineMs`. The password is
+loaded at runtime (NixOS `LoadCredential`, Home Manager a runtime file); nothing secret enters the Nix store. Accepted by
+`nix build .#onDemand.chronicle-clickhouse-vm` (both service managers, store placement: start after readiness, the
+service's own user, a restart that reads what the first process wrote). **The modules do not schedule backups or
+provision standbys** (owner's rule, Q660): backing the store up is the operator's task (a PostgreSQL dump is none), and
+they run one active server. They render no `inherited` member.
 
-**Grants.** Besides creating tables and reading and writing in its database, the store's checked start reads the
-catalogue and proves that no row policy filters its log: the user needs `SHOW TABLES ON <db>.*`, `SELECT ON
+**Grants.** The store's user needs `SELECT, INSERT, CREATE TABLE ON <db>.*`, `SHOW TABLES ON <db>.*`, `SELECT ON
 system.mutations`, `SELECT ON system.detached_tables`, `SELECT ON system.parts`, `SELECT ON system.row_policies` and
-`SHOW ROW POLICIES ON *.*`. The managed provider (`ponygirls.serviceClickhouse`) grants none of the system ones, so a
-store on its user refuses `store-grants`. No deletion grant is needed. Backups and standbys are the operator's: nothing
-here schedules a backup (a PostgreSQL dump is none; a copy of the directory alone is none) or runs a second server.
+`SHOW ROW POLICIES ON *.*`; no deletion grant. A start without them answers `store-grants`. **The repository's managed
+ClickHouse provider (`ponygirls.serviceClickhouse`) gives its users no read of the system tables: a store on such a user
+refuses its start `store-grants`.**
+
+**The shipped executable serves no directory placement (owner's rule, Q660):** with `files: "filesystem"` or an
+`inherited` directory its start is refused `store-binding`; the cause is the executable, not the modules.
 
 ## Offline transfer (`migrate-store`)
 

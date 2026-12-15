@@ -1,15 +1,13 @@
-# Chronicle's ACTUAL exported NixOS module and Home Manager module with `storage = "clickhouse"`, each on the managed
-# ClickHouse provider (ponygirls.serviceClickhouse) of its own service manager, with the packaged server and the real
-# ClickHouse server under real systemd, in three owned VMs: `system` (NixOS units, uploads in the store), `home` (the user
-# manager of a lingering user, uploads in the store) and `disk` (NixOS units, uploads on the filesystem), so that a refusal
-# of the directory placement cannot hide whether the store placement works. Observed on each: the server starts after its
-# readiness unit and runs as the service's own user with the ClickHouse password loaded at runtime; a login, a restart,
-# the first session read back and a new login through the second process; on `disk` also the private upload directory
-# the setup made, and a directory of another owner refused at start with nothing repaired, then served again once its
-# owner is restored. No PostgreSQL is provisioned, migrated or backed up, no standby instance and no deletion grant exist.
-# The passwords are generated inside the VMs and never printed.
+# Chronicle's ACTUAL exported NixOS module and Home Manager module with `storage = "clickhouse"`, with the packaged server
+# under real systemd, in two owned VMs: `system` (NixOS units) and `home` (the user manager of a lingering user), both with
+# the uploads in the store (the shipped executable serves no directory placement: the operator page). Each VM has a plain
+# ClickHouse server of the package set (services.clickhouse) that the test administers as an operator would: one Atomic
+# database and one user that holds EXACTLY the privileges chronicle/docs/clickhouse-operator.md names (`grants` below),
+# granted before the readiness unit is active. Observed on each: the server starts after its readiness unit and runs as
+# the service's own user with the ClickHouse password loaded at runtime; a login, a restart, the first session read back
+# and a new login through the second process. No PostgreSQL is provisioned, migrated or backed up, no standby instance
+# and no deletion grant exist. Passwords are generated in the VMs and never printed.
 # On demand only: `nix build .#onDemand.chronicle-clickhouse-vm` (never part of verify).
-# Last run (15 Dec): red, both service managers' starts refused `store-grants` on the provider's user.
 { pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }:
 let
   lib = pkgs.lib;
@@ -25,9 +23,31 @@ let
     embedding = { endpoint = "http://127.0.0.1:9/v1/embeddings"; model = "embedding-model"; revision = "vm-v1"; credentialFile = "${credentials}/embedding-key"; timeoutSeconds = 60; maxResponseBytes = 4194304; sendDimensions = false;
       dimensions = 3; queryPrefix = "query: "; documentPrefix = "document: "; };
   };
-  # The credential files of the models (empty: no Authorization header) and the login's password hash, made once.
+  # The privileges of the store's user: its database's, and the catalogue and row-policy reads of its checked start.
+  grants = [ "SELECT, INSERT, CREATE TABLE ON chronicle.*" "SHOW TABLES ON chronicle.*" "SELECT ON system.mutations"
+    "SELECT ON system.detached_tables" "SELECT ON system.parts" "SELECT ON system.row_policies" "SHOW ROW POLICIES ON *.*" ];
+  # The administrator's unit: the database and the user with those grants, once the server answers. The readiness unit.
+  administered = passwordFile: { ... }: {
+    services.clickhouse.enable = true;
+    services.clickhouse.usersConfig.users.default.access_management = 1;
+    systemd.services.chronicle-clickhouse-admin = {
+      after = [ "clickhouse.service" ]; requires = [ "clickhouse.service" ]; wantedBy = [ "multi-user.target" ];
+      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+      script = ''
+        q() { ${pkgs.clickhouse}/bin/clickhouse client --query "$1"; }
+        until q 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
+        q 'CREATE DATABASE IF NOT EXISTS chronicle ENGINE = Atomic'
+        q "CREATE USER IF NOT EXISTS chronicle IDENTIFIED WITH sha256_password BY '$(cat ${passwordFile})'"
+        ${lib.concatMapStringsSep "\n" (grant: "q 'GRANT ${grant} TO chronicle'") grants}
+      '';
+    };
+  };
+  endpoint = passwordFile: readinessUnit: { url = "http://127.0.0.1:8123"; database = "chronicle"; user = "chronicle"; inherit passwordFile readinessUnit; };
+  # The credential files of the models (empty: no Authorization header), the login's password hash and the store user's
+  # password, made once.
   fixtures = owner: directory: ''
     install -d -m 0700 -o ${owner} ${directory}
+    [ -e ${directory}/clickhouse-password ] || { (umask 077; ${pkgs.openssl}/bin/openssl rand -hex 24 > ${directory}/clickhouse-password); chown ${owner} ${directory}/clickhouse-password; }
     for key in annotation-key embedding-key; do [ -e ${directory}/$key ] || install -m 0600 -o ${owner} /dev/null ${directory}/$key; done
     [ -e ${directory}/alice.pbkdf2 ] || { printf '%s\n' '${password}' | ${chroniclePackage}/bin/chronicle-server password-hash > ${directory}/alice.pbkdf2; chown ${owner} ${directory}/alice.pbkdf2; chmod 0600 ${directory}/alice.pbkdf2; }
   '';
@@ -48,12 +68,10 @@ let
     virtualisation.qemu.options = [ "-cpu max" ];
   };
   systemNode = { config, ... }: {
-    imports = [ chronicleModule ../nixos/service-clickhouse.nix ];
+    imports = [ chronicleModule (administered "${secrets}/clickhouse-password") ];
     system.stateVersion = "26.11";
     environment.systemPackages = [ pkgs.curl ];
-    systemd.tmpfiles.rules = [ "d ${secrets}-clickhouse 0700 ponygirls-clickhouse ponygirls-clickhouse -" ];
     system.activationScripts.chronicleE2e = { deps = [ "users" "groups" ]; text = fixtures "root" secrets; };
-    ponygirls.serviceClickhouse = { enable = true; databases.chronicle = { passwordFile = "${secrets}-clickhouse/password"; createPassword = true; }; };
     smind.services.chronicle = {
       enable = true;
       package = chroniclePackage;
@@ -61,12 +79,12 @@ let
       allowInsecureHttp = true;
       users.alice = { login = "alice"; passwordHashFile = "${secrets}/alice.pbkdf2"; };
       storage = "clickhouse";
-      clickhouse = config.ponygirls.serviceClickhouse.connections.chronicle;
+      clickhouse = endpoint "${secrets}/clickhouse-password" "chronicle-clickhouse-admin.service";
       search.indexDeadlineMs = 5000;
     } // models secrets;
   };
 in pkgs.testers.runNixOSTest {
-  name = "chronicle-on-managed-clickhouse";
+  name = "chronicle-on-clickhouse";
   defaults = vm;
   sshBackdoor.enable = false;
   # Prefer acceleration if available; TCG is still a real VM, never a skip.
@@ -74,24 +92,31 @@ in pkgs.testers.runNixOSTest {
   requiredFeatures.kvm = false;
   globalTimeout = 3000;
   nodes.system = { config, ... }: { imports = [ systemNode ]; };
-  nodes.disk = { config, ... }: { imports = [ systemNode ]; smind.services.chronicle.files.placement = "filesystem"; };
   nodes.home = { ... }: {
-    imports = [ "${hmTree.outPath}/nixos" ];
+    imports = [ "${hmTree.outPath}/nixos" (administered "${home}/clickhouse-password") ];
     system.stateVersion = "26.11";
     environment.systemPackages = [ pkgs.curl ];
     users.users.alice = { isNormalUser = true; uid = 1000; linger = true; };
     system.activationScripts.chronicleE2e = { deps = [ "users" "groups" ]; text = fixtures "alice" home; };
     home-manager = { useGlobalPkgs = true; users.alice = { config, ... }: {
-      imports = [ chronicleHmModule ../hm/service-clickhouse.nix ];
+      imports = [ chronicleHmModule ];
       home.stateVersion = "26.11";
       systemd.user.startServices = "sd-switch";
-      ponygirls.serviceClickhouse = { enable = true; stateDirectory = "/home/alice/.local/state/e2e-clickhouse";
-        databases.chronicle = { passwordFile = "/home/alice/.local/state/e2e-clickhouse-password/chronicle"; createPassword = true; }; };
+      # The user manager's readiness unit: active once the store's user signs in to the system's server.
+      systemd.user.services.clickhouse-chronicle-ready = {
+        Unit.Description = "The ClickHouse database of Chronicle answers its user";
+        Service = { Type = "oneshot"; RemainAfterExit = true; ExecStart = toString (pkgs.writeShellScript "clickhouse-chronicle-ready" ''
+          # The last grant the administrator makes, held: the user exists and is granted.
+          until ${pkgs.curl}/bin/curl -sf -H "X-ClickHouse-User: chronicle" -H "X-ClickHouse-Key: $(cat ${home}/clickhouse-password)" \
+            --data-binary 'CHECK GRANT ${lib.last grants}' 'http://127.0.0.1:8123/?database=chronicle' | grep -qx 1; do sleep 1; done
+        ''); };
+        Install.WantedBy = [ "default.target" ];
+      };
       smind.hm.services.chronicle = {
         enable = true;
         package = chroniclePackage;
         storage = "clickhouse";
-        clickhouse = config.ponygirls.serviceClickhouse.connections.chronicle;
+        clickhouse = endpoint "${home}/clickhouse-password" "clickhouse-chronicle-ready.service";
         search.indexDeadlineMs = 5000;
         settings = {
           listenHost = "127.0.0.1"; listenPort = 47330; allowedOrigin = "http://127.0.0.1:47330"; secureCookies = false; allowInsecureHttp = true;
@@ -139,14 +164,12 @@ in pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(as_user(machine, user, "systemctl " + ("--user " if user else "") + "is-active " + unit), timeout=1200)
         machine.wait_until_succeeds("curl -sf http://127.0.0.1:47330/api/versions", timeout=1200)
 
-    def accept(machine, user, unit, readiness, uploads, owner):
+    def accept(machine, user, unit, readiness, owner):
         serving(machine, user, unit)
         # The server started after its readiness unit was active.
         assert stamp(machine, user, readiness, "ActiveEnterTimestampMonotonic") <= stamp(machine, user, unit, "ExecMainStartTimestampMonotonic")
         pid = ctl(machine, user, "show -P MainPID " + unit)
         assert machine.succeed("stat -c %U /proc/" + pid).strip() == owner
-        # The upload directory (a directory placement): provisioned, private, the service's own.
-        if uploads: assert machine.succeed("stat -c '%U %a' " + uploads).strip() == owner + " 700"
         # Nothing of PostgreSQL, no standby or backup unit.
         units = machine.succeed(as_user(machine, user, "systemctl " + ("--user " if user else "") + "list-unit-files --no-legend"))
         assert not any(word in units for word in ["postgres", "chronicle-migrate", "chronicle-backup", "standby"]), units
@@ -157,26 +180,10 @@ in pkgs.testers.runNixOSTest {
         # The second process reads the session the first one wrote, and writes again.
         refreshed(machine, first)
         login(machine)
-        if not uploads: return
-        # Another owner of the directory: refused at start, and nothing repaired.
-        ctl(machine, user, "stop " + unit)
-        machine.succeed("chown nobody " + uploads)
-        machine.execute(as_user(machine, user, "systemctl " + ("--user " if user else "") + "start " + unit))
-        machine.wait_until_succeeds(as_user(machine, user, "systemctl " + ("--user " if user else "") + "is-failed " + unit) + " || ! " +
-            as_user(machine, user, "systemctl " + ("--user " if user else "") + "is-active " + unit), timeout=600)
-        machine.fail("curl -sf http://127.0.0.1:47330/api/versions")
-        assert machine.succeed("stat -c %U " + uploads).strip() == "nobody"
-        machine.succeed("chown " + owner + " " + uploads)
-        ctl(machine, user, "reset-failed " + unit)
-        ctl(machine, user, "start " + unit)
-        serving(machine, user, unit)
-        refreshed(machine, first)
 
     start_all()
-    readiness = "ponygirls-clickhouse-database-chronicle.service"
-    accept(system, None, "chronicle.service", readiness, None, "chronicle")
+    accept(system, None, "chronicle.service", "chronicle-clickhouse-admin.service", "chronicle")
     home.wait_for_unit("home-manager-alice.service")
-    accept(home, "alice", "chronicle.service", readiness, None, "alice")
-    accept(disk, None, "chronicle.service", readiness, "/var/lib/chronicle/uploads", "chronicle")
+    accept(home, "alice", "chronicle.service", "clickhouse-chronicle-ready.service", "alice")
   '';
 }
