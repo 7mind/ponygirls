@@ -472,12 +472,14 @@ final class MongoSelectedImportedTest extends ServerSuite {
 
   /** The whole import of `w` to Complete under another seed (the registry's history, with its earlier space). */
   private def completeHistory(w: World): Complete = {
-    val header = w.trusted.bindings.header(PostgresLifecycle.searchFillSchema._2, w.archive, w.id, Instant.EPOCH)
-    val admitted = for { namespace <- Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace); user <- w.trusted.declaration.users if user.enabled }
+    // The history's newest adoption is its third, at an earlier time than the fixtures' own: the header is made under that one.
+    val trusted = TransferCommandBindings.authority(w.config, AdoptedManifest(w.manifest, ManifestSource.Declared, F.now.minusSeconds(2L)))
+    val header = trusted.bindings.header(PostgresLifecycle.searchFillSchema._2, w.archive, w.id, Instant.EPOCH)
+    val admitted = for { namespace <- Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace); user <- trusted.declaration.users if user.enabled }
       yield Record.AdmissionAccount(namespace, user.id): Record
     val earlier = MongoTransferRegistryImportFixtures.history(w.config, 32)
     val seed = earlier.copy(header = header, records = earlier.records ++ admitted)
-    val first = new TransferCommandBindings.NativeRequest(w.trusted, w.archive, w.id, None, production)
+    val first = new TransferCommandBindings.NativeRequest(trusted, w.archive, w.id, None, production)
     run(F.memory(seed, F.Options()).use { pair =>
       MongoTransfer.open(w.db.endpoint, ServerSuite.Limits, MongoCommandEndpoint.deployment(first), production).use { importer =>
         importer.targetId.flatMap { target =>

@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import cats.effect.{IO, Resource}
 import cats.syntax.monadError.*
-import chronicle.{EmbeddingResolution, IndexProfileCatalog}
+import chronicle.{ArchiveLifecycle, EmbeddingResolution, IndexProfileCatalog}
 import chronicle.storage.transfer.Manifest.Bounds
 import ponygirls.mongodb.{MongoEndpoint, MongoLimits, MongoStore}
 import ponygirls.retrieval.AdoptedManifest
@@ -70,10 +70,24 @@ private[mongodb] object MongoSelectedImported {
       reader: MongoImportedStoreStart.Reader, report: String => Unit): Resource[IO, MongoSearchReady] =
     inspect(settings, resolution, probed, reader).evalMap { ready =>
       IO.blocking {
-        val witness = ready.installed.getOrElse(activate(settings, probed, ready, report))
+        // An activation is the joined start, which repairs the queue as its last act; a handle already installed gets the same
+        // repair that an ordinary archive's start makes on every launch (reused, not repeated here).
+        val witness = ready.installed match {
+          case Some(held) => repair(ready.startup, report); held
+          case None => activate(settings, probed, ready, report)
+        }
         MongoSearchReady.delivered(ready.startup, ready.resolved, witness)
       }.adaptError { case NonFatal(error) => MongoSelectedFailures.started(error) }
     }
+
+  /** The start-time repair of the job queue that the ordinary start makes on every launch (`LifecyclePorts.finishStart`): the same
+    * code path (`startJobs`), at the store's clock, and its one report line. Job rows only: unfinished jobs of older revisions are
+    * ended and missing claim-order values are filled; nothing else of the store and nothing of a directory is written, and a queue
+    * that needs no repair is not written at all. */
+  private[mongodb] def repair(startup: MongoSearchStartup, report: String => Unit): Unit = {
+    val storage = startup.storage
+    report(ArchiveLifecycle.startFillLine(storage.startJobs(storage.reading(_.now))))
+  }
 
   /** The handle of a strict command: the checked one, installed already, or a refusal; nothing is written either way. */
   def strict(settings: MongoSearchReady.Settings, resolution: EmbeddingResolution, probed: MongoImportedStoreStart.Probe,
