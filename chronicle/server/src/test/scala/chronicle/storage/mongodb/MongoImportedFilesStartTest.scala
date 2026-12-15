@@ -1391,6 +1391,10 @@ final class MongoImportedFilesStartTest extends ServerSuite {
         probe.assertAvailable(shared = false, available = true)
       }
 
+      // A selection that is not the import's root is refused by the observation itself, before any directory or importer.
+      refusing(w, "store-placement")(observe(w.launch(reader, selected = other(w.pin))))
+      assertEquals(reader.built.get, 0)
+
       // An import that no serving installed has nothing to be judged against: every verb is refused, and the fill by its first walk alone.
       Vector(verifyOrdinary, verifyPieces, verifyHeld, fill).foreach(refused("migration-required"))
       assertEquals(reader.built.get, 4)
@@ -1527,6 +1531,35 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       val (_, lines) = strictly(w, observed, verifyOrdinary)
       assert(lines.nonEmpty)
       probe.assertAvailable(shared = false, available = true)
+    } }
+  }
+
+
+  /** The calls, documents and longest statement of each strict walk over a released import that holds real work of both walks. */
+  private def profiled[A](db: TestDatabase)(work: => A): (A, Vector[(Int, String)]) = driver(db) { named =>
+    named.getCollection("system.profile").drop()
+    named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(2)).append("slowms", new org.bson.BsonInt32(0)))
+    val answer = try work finally { named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(0))); () }
+    val seen = Vector.newBuilder[(Int, String)]
+    named.getCollection("system.profile", classOf[BsonDocument]).find().forEach { entry =>
+      seen += entry.getNumber("millis", new org.bson.BsonInt32(0)).intValue -> s"${entry.getString("op", new org.bson.BsonString("?")).getValue} ${entry.getString("ns", new org.bson.BsonString("?")).getValue}"
+      ()
+    }
+    answer -> seen.result()
+  }
+
+  database.test("the strict walks of a released import are measured once: calls, documents, statements and the longest of each, beside the limits of a turn") { db =>
+    timed("strict walks measured") { worlds(db, opted) { w =>
+      w.complete(history = true).getOrElse(fail("the import was stopped"))
+      val reader = new Reader
+      worked(w, reader)
+      val observed = observe(w.launch(reader))
+      println(s"  limits: ordinary page ${SearchFillWalk.PageSize}, retries ${SearchFill.Retries}; held ${MongoSearchCommands.HeldTurn}")
+      Vector(verifyOrdinary, verifyPieces, verifyHeld, fill, fill).foreach { command =>
+        val was = serverCost(db); val started = System.nanoTime()
+        val ((answer, _), statements) = profiled(db)(strictly(w, observed, command))
+        println(f"  measured ${command.name} ${command.arguments.mkString(" ")}%s: answered $answer, ${(System.nanoTime() - started) / 1e9}%.3f s, load $load; server cost (requests, bytes sent, documents returned, index keys, documents examined): ${serverCost(db).zip(was).map(_ - _).mkString(", ")}; statements ${statements.size}; longest (ms, op, namespace) ${statements.sortBy(-_._1).take(3).mkString("; ")}")
+      }
     } }
   }
 
