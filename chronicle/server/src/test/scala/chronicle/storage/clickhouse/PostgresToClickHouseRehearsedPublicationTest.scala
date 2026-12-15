@@ -1293,28 +1293,34 @@ final class PostgresToClickHouseRehearsedMaintenanceTest extends munit.FunSuite 
     }
   }
 
-  test("the stopped verifiers on the started import: `search-verify pieces` and `search-verify` end as PostgreSQL's end on an equivalent history, with the counts that both print, and write no committed row") {
-    timed("stopped verifiers") {
+  test("the stopped verbs on the started import: the ordinary and the held fill walks, both verifiers and the verify of pieces; their verdicts are PostgreSQL's on an equivalent history") {
+    timed("stopped verbs") {
       val a = arranged
       val before = image(a.f)
-      val answers = Vector("search-verify" -> List("pieces"), "search-verify" -> Nil).map { (name, extra) =>
+      val answers = Vector("search-fill" -> Nil, "search-verify" -> List("pieces"), "search-verify" -> Nil, "search-verify-held" -> Nil).map { (name, extra) =>
         val (answer, lines) = command(a.path, name, extra*)
         (name :: extra).mkString(" ") -> (answer, lines)
       }
       a.planted.twins.foreach(t => println(s"  PostgreSQL ${t.label}: exit ${t.exit}; ${t.lines.size} lines:\n${t.lines.map(l => s"      | $l").mkString("\n")}"))
-      def counts(lines: Seq[String]): Map[String, String] =
-        lines.reverseIterator.find(_.startsWith("search-verify final")).fold(Map.empty[String, String])(l => "(\\S+?)=(\\S+)".r.findAllMatchIn(l).map(m => m.group(1) -> m.group(2)).toMap)
+      // PostgreSQL has no `search-verify-held`; the other three are compared by their verdict and by every count that both print.
+      def counts(lines: Seq[String], prefix: String): Map[String, String] =
+        lines.reverseIterator.find(_.startsWith(prefix)).fold(Map.empty[String, String])(l => "(\\S+?)=(\\S+)".r.findAllMatchIn(l).map(m => m.group(1) -> m.group(2)).toMap)
       val postgres = a.planted.twins.map(t => t.label -> t).toMap
-      answers.foreach { (label, outcome) =>
+      // Each verb is judged on its own: a verb that disagrees does not hide the verdicts of the others.
+      val disagreements = answers.filter(x => x._1 != "search-verify-held" && postgres.contains(x._1)).flatMap { (label, outcome) =>
         val twin = postgres(label)
-        assertEquals(outcome._1.toOption.contains(true), twin.exit == 0, s"the verdict of $label")
-        val (mine, theirs) = (counts(outcome._2), counts(twin.lines))
-        val shared = mine.keySet intersect theirs.keySet
-        println(s"  $label: ${shared.size} counts are printed by both of ${theirs.size} of PostgreSQL's and ${mine.size} of ClickHouse's")
-        assert(theirs.nonEmpty && shared.nonEmpty, s"the final line of $label is not told by both stores")
-        assertEquals(mine.filter(kv => shared(kv._1)), theirs.filter(kv => shared(kv._1)), s"the counts of $label")
+        scala.util.Try {
+          assertEquals(outcome._1.toOption.contains(true), twin.exit == 0, s"the verdict of $label")
+          val prefix = if (label == "search-fill") "search-fill examined=" else "search-verify final"
+          val (mine, theirs) = (counts(outcome._2, prefix), counts(twin.lines, prefix))
+          val shared = mine.keySet intersect theirs.keySet
+          println(s"  $label: ${shared.size} counts are printed by both of ${theirs.size} of PostgreSQL's and ${mine.size} of ClickHouse's")
+          assert(theirs.nonEmpty && shared.nonEmpty, s"the final line of $label is not told by both stores")
+          assertEquals(mine.filter(kv => shared(kv._1)), theirs.filter(kv => shared(kv._1)), s"the counts of $label")
+        }.failed.toOption.map(e => s"$label: ${e.getMessage.linesIterator.take(3).mkString(" / ")}")
       }
       assertEquals(image(a.f).takeWhile(_._1 <= before.last._1), before, "a stopped verb rewrote a committed row")
+      assertEquals(disagreements, Vector.empty[String])
     }
   }
 
