@@ -44,11 +44,30 @@ let
       'PONYGIRLS_TEST_DATABASE_BLABBER=$PONYGIRLS_TEST_DATABASE_HAYSTACK exec bash blabber/scripts/test-postgres.sh'
     rm -r unmarked-fixture refusal.log
   '';
-  # The number of parts is the runner's own (pair_parts of chronicle/scripts/test-transfer-pair.sh), not a second number here.
-  pairParts = let
-    lines = pkgs.lib.splitString "\n" (builtins.readFile ../../chronicle/scripts/test-transfer-pair.sh);
-    found = pkgs.lib.concatMap (line: let m = builtins.match " *pair_parts=([1-9][0-9]*)" line; in if m == null then [ ] else m) lines;
-  in assert builtins.length found == 1; pkgs.lib.toInt (builtins.head found);
+  # The number of parts of a pair lane is the runner's own (pair_parts in that lane's branch of chronicle/scripts/test-transfer-pair.sh),
+  # not a second number here: a branch without exactly one, or with one that is not a positive decimal, fails the evaluation.
+  pairParts = lane: let
+    # The script as its branches: [ before [ label ] branch [ label ] branch ... ], a label being a line `  mongodb)`.
+    pieces = builtins.split "\n  ([a-z]+|\\*)\\)" (builtins.readFile ../../chronicle/scripts/test-transfer-pair.sh);
+    at = pkgs.lib.lists.findFirstIndex (piece: piece == [ lane ]) null pieces;
+    found = if at == null then [ ] else pkgs.lib.concatMap (line: let m = builtins.match " *pair_parts=([1-9][0-9]*)" line; in if m == null then [ ] else m)
+      (pkgs.lib.splitString "\n" (builtins.elemAt pieces (at + 1)));
+  in if builtins.length found == 1 then pkgs.lib.toInt (builtins.head found)
+    else throw "the ${lane} branch of chronicle/scripts/test-transfer-pair.sh needs exactly one pair_parts=<positive decimal>, found ${toString (builtins.length found)}";
+  # A pair lane, a part a check: its own source copy, PostgreSQL and target server, the classes serial inside. One command for the parts of a lane.
+  pairLaneParts = { lane, source, binary }: builtins.listToAttrs (map (i: rec {
+    name = "chronicle-postgres-${lane}-jvm-${toString i}";
+    value = suite {
+      inherit name source;
+      nativeBuildInputs = [ pkgs.util-linux ];
+      runner = "env ${binary} bash chronicle/scripts/test-postgres-${lane}.sh --part ${toString i}";
+      reports = [ "chronicle/target/test-reports" ];
+    };
+  }) (pkgs.lib.range 0 (pairParts lane - 1)));
+  pairLanes = {
+    mongodb = { lane = "mongodb"; source = sources.chroniclePostgresMongodbJvmTests; binary = "MONGODB_BIN=${ownedMongod}"; };
+    clickhouse = { lane = "clickhouse"; source = sources.chroniclePostgresClickhouseJvmTests; binary = "CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse"; };
+  };
 in {
   # Grouped runner: one forked JVM and one cluster per group, group count from NIX_BUILD_CORES.
   chronicle-backend-full = suite {
@@ -79,25 +98,9 @@ in {
     runner = "${trustedRoot} env MONGODB_BIN=${ownedMongod} bash chronicle/scripts/test-mongodb.sh";
     reports = [ "chronicle/target/test-reports" ];
   };
-  # The pair lanes exercise the frozen PostgreSQL reader and the target importer in one run.
-  chronicle-postgres-mongodb-jvm = suite {
-    name = "chronicle-postgres-mongodb-jvm";
-    source = sources.chroniclePostgresMongodbJvmTests;
-    nativeBuildInputs = [ pkgs.util-linux ];
-    runner = "env MONGODB_BIN=${ownedMongod} bash chronicle/scripts/test-postgres-mongodb.sh";
-    reports = [ "chronicle/target/test-reports" ];
-  };
-  # The ClickHouse pair lane, a part a check: its own source copy, PostgreSQL and ClickHouse, the classes serial inside.
-  chronicle-postgres-clickhouse-jvm-parts = builtins.listToAttrs (map (i: {
-    name = "chronicle-postgres-clickhouse-jvm-${toString i}";
-    value = suite {
-      name = "chronicle-postgres-clickhouse-jvm-${toString i}";
-      source = sources.chroniclePostgresClickhouseJvmTests;
-      nativeBuildInputs = [ pkgs.util-linux ];
-      runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash chronicle/scripts/test-postgres-clickhouse.sh --part ${toString i}";
-      reports = [ "chronicle/target/test-reports" ];
-    };
-  }) (pkgs.lib.range 0 (pairParts - 1)));
+  # The pair lanes exercise the frozen PostgreSQL reader and the target importer in one run. The checks of both lanes, one attribute
+  # set: the exported checks and both verify farms (flake.nix) take it whole.
+  chronicle-pair-parts = pkgs.lib.concatMapAttrs (_: pairLaneParts) pairLanes;
   haystack-jvm = suite {
     name = "haystack-jvm";
     source = sources.haystackJvmTests;
