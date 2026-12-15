@@ -432,6 +432,37 @@ final class MongoSelectedImportedTest extends ServerSuite {
     } }
   }
 
+  database.test("the bare empty retrieval_sources of a serving killed inside its first activation is finished by the Store route's next serving; one document or one of its two indexes keeps the refusal") { db =>
+    timed("interrupted retrieval sources") { worlds(db) { w =>
+      w.complete()
+      // The activation, not the transfer, makes it: independently listed as absent after the import, then made alone.
+      val name = MongoRetrieval.Sources
+      val declared = MongoRetrieval.Collections.toMap.apply(name)
+      assertEquals(declared.map(_.name), List("audience", "queue"))
+      assertEquals(listed(db, name), None)
+      def refused(): Unit = refusing(db, "store-catalogue")(w.serve(w.observe())(_ => fail("a handle was delivered")))
+      val planted = bare(db, name)
+
+      // One document, or one of the two indexes alone: refused; each plant removed alone restores the bare shell.
+      driver(db)(_.getCollection(name, classOf[BsonDocument]).insertOne(new BsonDocument("_id", new org.bson.BsonString("planted"))))
+      assertEquals(listed(db, name).get._4, 1L)
+      refused()
+      driver(db)(_.getCollection(name, classOf[BsonDocument]).deleteOne(new BsonDocument("_id", new org.bson.BsonString("planted"))))
+      driver(db)(_.getCollection(name).createIndex(declared.head.keys, new com.mongodb.client.model.IndexOptions().name(declared.head.name)))
+      assertEquals(listed(db, name).get._3, Vector("_id_", "audience"))
+      refused()
+      driver(db)(_.getCollection(name).dropIndex("audience"))
+      assertEquals(listed(db, name).map(found => (found._1, found._3, found._4)), Some((planted, Vector("_id_"), 0L)))
+
+      try w.serve(w.observe())(_ => ()) catch { case failed: DomainError => fail(s"the serving of the interrupted activation was refused: ${failed.code}") }
+      val (uuid, _, indexes, rows) = listed(db, name).get
+      assertEquals(uuid, planted)
+      assertEquals(indexes.toSet, Set("_id_", "audience", "queue"))
+      assertEquals(rows, 0L)
+      assertEquals(absent(db), Vector.empty[String])
+    } }
+  }
+
   /** A fixture authority: it proves nothing about a real deployment. */
   private final class Authority(val covers: Control.Target) extends Control.Offline {
     val acquired = new AtomicInteger
