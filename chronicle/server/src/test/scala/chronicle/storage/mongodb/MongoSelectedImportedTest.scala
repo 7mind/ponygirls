@@ -333,7 +333,10 @@ final class MongoSelectedImportedTest extends ServerSuite {
       val missing = absent(db)
       val shaped = Catalogue.all.find(c => c.indexes.nonEmpty && missing.contains(c.name)).get
       db.store().direct.ensure(shaped.name, Vector.empty)
+      // One document: an empty bare collection of the completion is the shell of an interrupted creation and is let through.
+      put(db, shaped.name, Doc("_id" -> Doc.text("planted")))
       assert(db.indexes(shaped.name) == Set("_id_"))
+      assertEquals(db.rows(shaped.name).size, 1)
       refusing(db, "store-catalogue")(serving())
       scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri))(_.getDatabase(db.name).getCollection(shaped.name).drop())
       assertEquals(absent(db), missing)
@@ -347,6 +350,118 @@ final class MongoSelectedImportedTest extends ServerSuite {
       // Restored, the same observation is served: the import was never damaged by the refusals.
       w.serve(observed)(_ => ())
       assertEquals(rules(db).size, 2)
+    } }
+  }
+
+  /** The collection as a client of the fixture's own lists it now: identity, options, the names of its indexes and its document count. */
+  private def listed(db: TestDatabase, name: String): Option[(UUID, BsonDocument, Vector[String], Long)] =
+    scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri)) { client =>
+      val named = client.getDatabase(db.name)
+      Option(named.listCollections(classOf[BsonDocument]).filter(new BsonDocument("name", new org.bson.BsonString(name))).first()).map { info =>
+        val indexes = Vector.newBuilder[String]
+        named.getCollection(name, classOf[BsonDocument]).listIndexes(classOf[BsonDocument]).forEach { index => indexes += index.getString("name").getValue; () }
+        (info.getDocument("info").getBinary("uuid").asUuid(), info.getDocument("options"), indexes.result(), named.getCollection(name).countDocuments())
+      }
+    }
+  private def driver[A](db: TestDatabase)(use: com.mongodb.client.MongoDatabase => A): A =
+    scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri))(client => use(client.getDatabase(db.name)))
+  private def bare(db: TestDatabase, name: String): UUID = {
+    driver(db)(_.createCollection(name))
+    val (uuid, options, indexes, rows) = listed(db, name).get
+    assertEquals((options, indexes, rows), (new BsonDocument(), Vector("_id_"), 0L))
+    uuid
+  }
+
+  database.test("a first creation killed between its two statements leaves a bare empty collection that the next serving finishes; one document, a collation, another index or a receipt keeps the refusal") { db =>
+    timed("interrupted creation") { worlds(db) { w =>
+      w.complete()
+      // The two collections that only the completion makes and that declare an index: independently listed as absent.
+      val made = Vector(UploadRows.messageIds, PurgedSources.queue)
+      made.foreach(c => assertEquals(listed(db, c.name), None, c.name))
+      // The checked start without a candidate, and (below) with two: what the server was sent, and what the start reports as not yet made.
+      def inspected(label: String): Vector[String] = {
+        val observed = w.observe(); val probed = w.route().probed
+        val before = serverCost(db); val started = System.nanoTime(); val untouched = (image(db), written(db))
+        val absentNames = run(MongoSelectedImported.inspect(w.settings(), w.resolution(observed), probed, w.reader.build).use(ready => IO.blocking(ready.absent)))
+        // Inspection writes nothing: no collection, no index and no document, and no write command of the server.
+        assertEquals((image(db), written(db)), untouched)
+        println(f"  inspection $label: ${(System.nanoTime() - started) / 1e9}%.3f s, load $load; server cost (requests, bytes sent, documents returned, index keys, documents examined; one serverStatus call included): ${serverCost(db).zip(before).map(_ - _).mkString(", ")}")
+        absentNames
+      }
+      val without = inspected("without a candidate")
+      assert(made.forall(c => without.contains(c.name)))
+      def refused(): Unit = refusing(db, "store-catalogue")(w.serve(w.observe())(_ => fail("a handle was delivered")))
+
+      // A collation, or an index beside `_id_`, makes the bare collection something else: refused, and removed again.
+      val queue = PurgedSources.queue.name
+      driver(db)(_.createCollection(queue, new com.mongodb.client.model.CreateCollectionOptions().collation(com.mongodb.client.model.Collation.builder().locale("en").build())))
+      assert(listed(db, queue).get._2.containsKey("collation"))
+      refused()
+      driver(db)(_.getCollection(queue).drop())
+      bare(db, queue)
+      driver(db)(_.getCollection(queue).createIndex(new BsonDocument("other", new org.bson.BsonInt32(1)), new com.mongodb.client.model.IndexOptions().name("other")))
+      assertEquals(listed(db, queue).get._3, Vector("_id_", "other"))
+      refused()
+      driver(db)(_.getCollection(queue).drop())
+      assertEquals(listed(db, queue), None)
+
+      // The interrupted creation itself: each collection made alone, with its identity read back.
+      val planted = made.map(c => c.name -> bare(db, c.name)).toMap
+      val seen = inspected("with two candidates")
+      assert(made.forall(c => seen.contains(c.name)))
+      // One document in the shell is no interrupted creation: refused; removing that plant alone lets the serving through.
+      val kept = made.head.name
+      driver(db)(_.getCollection(kept, classOf[BsonDocument]).insertOne(new BsonDocument("_id", new org.bson.BsonString("planted"))))
+      assertEquals(listed(db, kept).get._4, 1L)
+      refused()
+      driver(db)(_.getCollection(kept, classOf[BsonDocument]).deleteOne(new BsonDocument("_id", new org.bson.BsonString("planted"))))
+      assertEquals(listed(db, kept).get._4, 0L)
+
+      val observed = w.observe()
+      try w.serve(observed)(_ => ()) catch { case failed: DomainError => fail(s"the serving of the interrupted creation was refused: ${failed.code}") }
+      made.foreach { c =>
+        val (uuid, _, indexes, rows) = listed(db, c.name).get
+        assertEquals(uuid, planted(c.name), c.name)
+        assertEquals(indexes.toSet, Set("_id_") ++ c.indexes.map(_.name), c.name)
+        assertEquals(rows, 0L)
+      }
+      assertEquals(absent(db), Vector.empty[String])
+
+      // The store now holds its receipt: an index missing from an empty collection is damage, not an interrupted creation.
+      driver(db)(_.getCollection(queue).dropIndex("owner"))
+      assertEquals(listed(db, queue).get._3, Vector("_id_"))
+      refused()
+    } }
+  }
+
+  database.test("the bare empty retrieval_sources of a serving killed inside its first activation is finished by the Store route's next serving; one document or one of its two indexes keeps the refusal") { db =>
+    timed("interrupted retrieval sources") { worlds(db) { w =>
+      w.complete()
+      // The activation, not the transfer, makes it: independently listed as absent after the import, then made alone.
+      val name = MongoRetrieval.Sources
+      val declared = MongoRetrieval.Collections.toMap.apply(name)
+      assertEquals(declared.map(_.name), List("audience", "queue"))
+      assertEquals(listed(db, name), None)
+      def refused(): Unit = refusing(db, "store-catalogue")(w.serve(w.observe())(_ => fail("a handle was delivered")))
+      val planted = bare(db, name)
+
+      // One document, or one of the two indexes alone: refused; each plant removed alone restores the bare shell.
+      driver(db)(_.getCollection(name, classOf[BsonDocument]).insertOne(new BsonDocument("_id", new org.bson.BsonString("planted"))))
+      assertEquals(listed(db, name).get._4, 1L)
+      refused()
+      driver(db)(_.getCollection(name, classOf[BsonDocument]).deleteOne(new BsonDocument("_id", new org.bson.BsonString("planted"))))
+      driver(db)(_.getCollection(name).createIndex(declared.head.keys, new com.mongodb.client.model.IndexOptions().name(declared.head.name)))
+      assertEquals(listed(db, name).get._3, Vector("_id_", "audience"))
+      refused()
+      driver(db)(_.getCollection(name).dropIndex("audience"))
+      assertEquals(listed(db, name).map(found => (found._1, found._3, found._4)), Some((planted, Vector("_id_"), 0L)))
+
+      try w.serve(w.observe())(_ => ()) catch { case failed: DomainError => fail(s"the serving of the interrupted activation was refused: ${failed.code}") }
+      val (uuid, _, indexes, rows) = listed(db, name).get
+      assertEquals(uuid, planted)
+      assertEquals(indexes.toSet, Set("_id_", "audience", "queue"))
+      assertEquals(rows, 0L)
+      assertEquals(absent(db), Vector.empty[String])
     } }
   }
 

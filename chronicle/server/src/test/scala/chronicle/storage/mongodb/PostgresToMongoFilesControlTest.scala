@@ -6,6 +6,7 @@ import chronicle.{Fixtures as Product, *}
 import chronicle.Wire
 import chronicle.storage.transfer.Manifest.IndexPolicy
 import chronicle.api.{IngestRequest, Message}
+import chronicle.plugins.StoreLaunch
 import chronicle.storage.files.{BoundedBlocks, ByteFailure, CandidatePage, Cursor as DiskCursor, DiskByteFixture, DiskImmutableBytes, ImmutableBytes, ObjectId,
   ObservedImmutableBytes, OwnerIdentity, OwnerScope, Prepared, RootBinding, Shard, WriterToken}
 import chronicle.storage.files.ObservedImmutableBytes.Operation
@@ -520,5 +521,79 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
       assertEquals(refusal(outcome), Some(Refusal.Limit -> Some(Kind.FileExtent)))
       assert(MongoInventory.read(mongo.endpoint, MongoLimits.production).pristine, "a refused admission wrote to the target")
     }
+  }
+
+  // ---- a completed Files import left with the bare collection of a killed first creation ------------------------------------
+
+  private final class StartReader {
+    def of(pin: RootBinding): MongoImportedStoreStart.Reader = (store, endpoint, deployment, bounds) => MongoTransfer.overFiles(store, endpoint, deployment, bounds, pin)
+  }
+  private def launching(w: World): StoreLaunch =
+    MongoSelectedStore.launchImportedFilesAt(NativeStoreSettings.Mongo(w.mongo.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(w.dir.path)),
+      w.dir.location, w.pin, w.bounds, new StartReader().of(w.pin))
+  private def serving[A](w: World)(body: MongoSelectedStore => A): A = {
+    val observed = run(launching(w).waited.use(identity))
+    val resolution = EmbeddingResolution.declared(w.config, observed.saved)
+    run(observed.resolve(resolution).serving(w.config, EmbeddingIdentity.declared(resolution, _ => ())).start
+      .use(started => IO.blocking(body(started.value.asInstanceOf[MongoSelectedStore]))))
+  }
+  /** The collection as a client of the fixture's own lists it now: identity, options, the names of its indexes and its document count. */
+  private def listed(mongo: TestDatabase, name: String): Option[(UUID, org.bson.BsonDocument, Vector[String], Long)] =
+    Using.resource(com.mongodb.client.MongoClients.create(mongo.endpoint.uri)) { client =>
+      val named = client.getDatabase(mongo.name)
+      Option(named.listCollections(classOf[org.bson.BsonDocument]).filter(new org.bson.BsonDocument("name", new org.bson.BsonString(name))).first()).map { info =>
+        val indexes = Vector.newBuilder[String]
+        named.getCollection(name, classOf[org.bson.BsonDocument]).listIndexes(classOf[org.bson.BsonDocument]).forEach { index => indexes += index.getString("name").getValue; () }
+        (info.getDocument("info").getBinary("uuid").asUuid(), info.getDocument("options"), indexes.result(), named.getCollection(name).countDocuments())
+      }
+    }
+  private def driver[A](mongo: TestDatabase)(use: com.mongodb.client.MongoDatabase => A): A =
+    Using.resource(com.mongodb.client.MongoClients.create(mongo.endpoint.uri))(client => use(client.getDatabase(mongo.name)))
+
+  database.test("a completed Files import holding the bare collections of a killed first creation: the first serving finishes them; one document in the shell keeps the refusal") { mongo =>
+    timed("interrupted creation") { inWorld(mongo) { w =>
+      finished(w.attempt(None, new Hooks, cancel = false))
+      assertEquals(w.stamps().size, 1)
+      // Only the completion makes these two and each declares an index: independently listed as absent, then made alone.
+      val made = Vector(UploadRows.messageIds, PurgedSources.queue)
+      made.foreach(c => assertEquals(listed(mongo, c.name), None, c.name))
+      val planted = made.map { c =>
+        driver(mongo)(_.createCollection(c.name))
+        val (uuid, options, indexes, rows) = listed(mongo, c.name).get
+        assertEquals((options, indexes, rows), (new org.bson.BsonDocument(), Vector("_id_"), 0L))
+        c.name -> uuid
+      }.toMap
+      val directory = ImportedFilesObservations.listing(w.dir.path)
+
+      // One document in the shell is no interrupted creation: refused by its code, nothing delivered, nothing written.
+      val kept = made.head.name
+      driver(mongo)(_.getCollection(kept, classOf[org.bson.BsonDocument]).insertOne(new org.bson.BsonDocument("_id", new org.bson.BsonString("planted"))))
+      assertEquals(listed(mongo, kept).get._4, 1L)
+      val ran = ImportedFilesObservations.written(mongo)
+      val damaged = ImportedFilesObservations.image(mongo)
+      def statements(): Vector[Long] = Vector("find", "aggregate", "listCollections", "listIndexes").map(c => scala.util.Try(mongo.ran(c)).getOrElse(0L))
+      val (sent, began) = (statements(), System.nanoTime())
+      assertEquals(intercept[DomainError](serving(w)(_ => fail("a handle was delivered"))).code, "store-catalogue")
+      println(f"  refused serving with two candidates, one filled: ${(System.nanoTime() - began) / 1e9}%.3f s, load $load; statements run (find, aggregate, listCollections, listIndexes): ${statements().zip(sent).map(_ - _).mkString(", ")}")
+      assertEquals(ImportedFilesObservations.image(mongo), damaged)
+      assertEquals(ImportedFilesObservations.written(mongo), ran)
+      assertEquals(ImportedFilesObservations.listing(w.dir.path), directory)
+
+      // Removing that plant alone: the serving is delivered and the declared indexes are on the very collections that were planted.
+      driver(mongo)(_.getCollection(kept, classOf[org.bson.BsonDocument]).deleteOne(new org.bson.BsonDocument("_id", new org.bson.BsonString("planted"))))
+      assertEquals(listed(mongo, kept).get._4, 0L)
+      try serving(w)(_ => ()) catch { case failed: DomainError => fail(s"the serving of the interrupted creation was refused: ${failed.code}") }
+      made.foreach { c =>
+        val (uuid, _, indexes, rows) = listed(mongo, c.name).get
+        assertEquals(uuid, planted(c.name), c.name)
+        assertEquals(indexes.toSet, Set("_id_") ++ c.indexes.map(_.name), c.name)
+        assertEquals(rows, 0L)
+      }
+      // Each now has its declared indexes by keys and uniqueness (the strict catalogue judges them) and the same collection is served again.
+      val absentNames = MongoImportedStoreEvidence.catalogue(MongoInventory.read(mongo.endpoint, MongoLimits.production))
+      assert(made.forall(c => !absentNames.contains(c.name)))
+      serving(w)(_ => ())
+      assertEquals(made.map(c => c.name -> listed(mongo, c.name).get._1).toMap, planted)
+    } }
   }
 }
