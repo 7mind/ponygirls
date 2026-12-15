@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.{Fixtures as Product, *}
 import chronicle.Wire
-import chronicle.api.{IngestRequest, Message, RawFile}
+import chronicle.api.{ArchiveQuery, ArchiveSort, IngestRequest, Message, RawFile, SortDirection}
 import chronicle.plugins.StoreLaunch
 import chronicle.storage.clickhouse.SuccessorRootLockProbe
 import chronicle.storage.files.{BoundedBlocks, CandidatePage, Cursor as DiskCursor, DiskByteFixture, DiskImmutableBytes, FileLayout, ImmutableBytes, ObjectId,
@@ -170,18 +170,21 @@ final class MongoImportedFilesStartTest extends ServerSuite {
     /** The import, to Complete (then the hand-off stamp of its retirement on the real directory) or, with `until`, stopped by the
       * runner at that step (no stamp). The exclusive handle the import needs is closed before this returns: nothing of this world
       * holds the directory afterwards. */
-    def complete(files: Vector[Vector[Array[Byte]]] = usual, until: Option[StoreMigration.Step] = None, beforeCopy: Boolean = false): Option[Complete] = {
+    def complete(files: Vector[Vector[Array[Byte]]] = usual, until: Option[StoreMigration.Step] = None, beforeCopy: Boolean = false,
+        history: Boolean = false): Option[Complete] = {
       val opened = dir.openExclusive(pin)
       val done = try {
         val disk = new Disk(dir, pin, opened)
-        val header = trusted.bindings.header(PostgresLifecycle.searchFillSchema._2, archiveId, id, Instant.EPOCH).copy(placement = Placement.Files(pin))
-        val admitted = for { namespace <- Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace); user <- trusted.declaration.users if user.enabled }
+        // A history's newest adoption is its third, at an earlier time than the fixtures' own: the header is made under that one.
+        val bound = if (history) TransferCommandBindings.authority(config, AdoptedManifest(manifest, ManifestSource.Declared, F.now.minusSeconds(2L))) else trusted
+        val header = bound.bindings.header(PostgresLifecycle.searchFillSchema._2, archiveId, id, Instant.EPOCH).copy(placement = Placement.Files(pin))
+        val admitted = for { namespace <- Vector(SessionProjection.headsNamespace, SessionProjection.piecesNamespace); user <- bound.declaration.users if user.enabled }
           yield Record.AdmissionAccount(namespace, user.id): Record
-        val seeded = MongoTransferRegistryImportFixtures.basic(config)
+        val seeded = if (history) MongoTransferRegistryImportFixtures.history(config, 32) else MongoTransferRegistryImportFixtures.basic(config)
         val (rows, objects, imported) = archive(disk, owner, files)
         session = imported
-        val seed = seeded.copy(header = header, records = seeded.records ++ admitted ++ rows :+
-          MongoTransferRegistryImportFixtures.adoption(manifest, ManifestSource.Declared, 1L, F.now), objects = objects)
+        val seed = seeded.copy(header = header, records = seeded.records ++ admitted ++ rows ++
+          (if (history) Vector.empty else Vector(MongoTransferRegistryImportFixtures.adoption(manifest, ManifestSource.Declared, 1L, F.now))), objects = objects)
         val notice: StoreMigration.Notice => IO[Unit] = {
           case StoreMigration.Notice.At(step) if until.contains(step) => IO.raiseError(TransferFailure(Refusal.Interrupted))
           case StoreMigration.Notice.At(StoreMigration.Step.Copy(_)) if beforeCopy => IO.raiseError(TransferFailure(Refusal.Interrupted))
@@ -201,7 +204,7 @@ final class MongoImportedFilesStartTest extends ServerSuite {
                 }))
               }
           }
-          MongoCommandEndpoint.filesOpener.open(target, new NativeRequest(trusted, archiveId, id, None, production), new FilesPlacement(pin, loan)).use { native =>
+          MongoCommandEndpoint.filesOpener.open(target, new NativeRequest(bound, archiveId, id, None, production), new FilesPlacement(pin, loan)).use { native =>
             val asked = FreezeRequest(id, native.observed.identity, Placement.Files(pin))
             new StoreMigration(source, native.importer, Some(roots), archiveId, asked, production, IO.pure(false), notice).run.attempt
           }
@@ -270,14 +273,35 @@ final class MongoImportedFilesStartTest extends ServerSuite {
   /** The release's whole catalogue as the ruling of the first serving completes it, and the collections of it that a database holds. */
   private val declared: Vector[String] = (Catalogue.all ++ MongoExternalFileRows.collections).map(_.name).distinct
   private def absentNames(db: TestDatabase): Vector[String] = MongoImportedStoreEvidence.catalogue(MongoInventory.read(db.endpoint, MongoLimits.production))
-  private def shapes(db: TestDatabase): Map[String, (BsonDocument, Vector[BsonDocument])] =
-    MongoInventory.read(db.endpoint, MongoLimits.production).objects.filter(o => declared.contains(o.name))
+  private def shapes(db: TestDatabase, among: Set[String] = declared.toSet): Map[String, (BsonDocument, Vector[BsonDocument])] =
+    MongoInventory.read(db.endpoint, MongoLimits.production).objects.filter(o => among.contains(o.name))
       .map(o => o.name -> (o.options, o.indexes.sortBy(_.getString("name").getValue))).toMap
-  /** The first serving made what was absent, and nothing else: the directory, the head, every collection that existed and every
-    * document are as they were, the new collections are declared ones and empty, and no document was written. */
-  private def completedOnly(w: World, before: Mark): Unit = {
+  /** Everything of the release's catalogue that a serving store holds: the collections the importer or the first serving made, as the
+    * release declares them (Chronicle's, the file rows', the retrieval library's, the accounts' and the joined start's journals). */
+  private val released: Set[String] = declared.toSet ++ MongoRetrieval.Collections.map(_._1) ++ ponygirls.auth.mongodb.MongoAccountTransferData.catalogue.keySet ++
+    Vector(MongoPiecesJournalDocs.collection, MongoPiecesSweepNotices.collection, MongoHeldPiecesJournal.collection, MongoHeldRestoreJournal.collection).map(_.name)
+  /** What the transfer and the import own, which a serving never touches: the transfer's control, the file rows of the directory's
+    * extents and binding, and the content and upload rows the import copied. */
+  private val owned : Set[String] = (Vector(MongoTransferJournal.control, MongoTransferJournal.journal, MongoTransferJournal.anchor, MongoFilePlacement.bindingRows) ++
+    MongoExtentRows.collections ++ ContentPorts.collections ++ UploadRows.collections).map(_.name).toSet
+  /** The first serving installed search: the directory is as the import left it, the head moved, no document of a collection that
+    * existed is gone, what the transfer and the import own is exactly as it was, and every collection that was made is one of the release's.
+    * The image `before` is the import's, `after` the store's with the first handle lent and no user write made. */
+  private def installedOnly(w: World, before: Mark): Unit = {
     assertEquals(listing(w.dir.path), before.dir)
-    assertEquals(completionOnly(before.db, before.ran, image(w.db), written(w.db), declared.toSet), Vector.empty[String])
+    assertEquals(installationOf(before.db, image(w.db), owned, released), Vector.empty[String])
+  }
+  private def settingsOf(w: World, limits: Limits, runtime: MongoLimits = MongoLimits.production): MongoSearchReady.Settings =
+    MongoSearchReady.Settings(w.db.endpoint, w.config, runtime, limits, MongoSearchReady.Placement.Disk(w.dir.path))
+  /** The checked acquisition alone (the start's proof, before any activation): the directory, the image and the write counters are the
+    * import's, and no installation exists. */
+  private def acquired[A](w: World, reader: Reader)(body: MongoImportedStoreStart.Ready => A): A = {
+    val probed = run(MongoImportedFilesStart.observe(w.db.endpoint, MongoLimits.production, w.pin))
+    val settings = settingsOf(w, Limits.production)
+    run(MongoSuccessorRoot.resource(w.db.endpoint, MongoLimits.production, w.dir.location, w.pin).use { bytes =>
+      MongoImportedStoreStart.started(settings, EmbeddingResolution.declared(w.config, Some(probed.adoption)), probed, production, reader.of(w.pin),
+        Placement.Files(w.pin), new MongoFilePlacement.External(w.pin, bytes, settings.limits)).use(ready => IO.blocking(body(ready)))
+    })
   }
 
   /** `work` is refused by `code`, and the directory and the database are as they were, entry by entry and document by document, with
@@ -350,10 +374,17 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       unchanged(w, before)
       probe.assertAvailable(shared = false, available = true)
 
-      // The start, under the lease. At the moment the handle exists the directory and the database are as the import left them.
+      // The checked acquisition alone writes nothing and holds no installation: the directory, the image and the write counters are the import's.
+      acquired(w, new Reader) { ready =>
+        assertEquals(ready.installed, None)
+        unchanged(w, before)
+      }
+      unchanged(w, before)
+
+      // The start, under the lease. At the moment the handle exists the first serving has installed search, and nothing else of the import changed.
       var newSession = Option.empty[UUID]
       serveObserved(w, observed) { served =>
-        completedOnly(w, before)
+        installedOnly(w, before)
         assertEquals(reader.built.get, 1)
         // A holder that excludes a shared one is excluded for as long as the handle lives, and a shared one is not.
         probe.assertAvailable(shared = true, available = true)
@@ -428,6 +459,119 @@ final class MongoImportedFilesStartTest extends ServerSuite {
         assertEquals(problems.result(), Vector.empty[String])
         assertEquals(raw(served, w.owner, w.session), inherited)
       }
+    } }
+  }
+
+  private def sessionsOf(served: MongoSelectedStore, w: World, reader: String): List[UUID] = {
+    val door = ManifestArchiveMongoDoorAdapter.door(served.storage, w.config, w.catalog.preferred)
+    val query = ArchiveQuery(s"user:${w.owner}", ArchiveSort.LastTimestamp, SortDirection.Desc, None, ArchiveSearchPolicy.maximumPageSize, true)
+    door.browse(reader, query, ArchiveExpression.parse(query.expression), Nil).rows.map(_.head.id)
+  }
+
+  /** Served, released, and served AGAIN (ruling D): through the second handle the inherited bytes and a session written through the first
+    * are read, another revision is written and read back, the inherited session is found by its owner and not by a stranger; the receipt
+    * is the first serving's own, the rules are as it left them, and nothing is made again. */
+  private def restarted(db: TestDatabase, history: Boolean): Unit = worlds(db) { w =>
+    w.complete(history = history).getOrElse(fail("the import was stopped"))
+    val reader = new Reader
+    val probe = SuccessorRootLockProbe.on(w.dir.path)
+    val identity = UploadFixtures.source()
+    val first = serve(w, w.launch(reader)) { served =>
+      val ingested = served.storage.ingest(w.owner, UploadFixtures.request(identity, 0, question))
+      assertEquals(raw(served, w.owner, ingested.sessionId), List(question.raw))
+      ingested.sessionId
+    }
+    probe.assertAvailable(shared = false, available = true)
+    val installed = receipt(db).getOrElse(fail("the first serving wrote no installation receipt"))
+    val rules = ruled(db)
+    assertEquals(rules.size, 2)
+    val made = written(db).slice(4, 8) // create, createIndexes, drop, dropIndexes
+    val mid = mark(w)
+    serve(w, w.launch(reader)) { served =>
+      // Nothing is installed again: the receipt and the rules are the first serving's, no collection or index is made, none is absent.
+      assertEquals(receipt(db), Some(installed))
+      assertEquals(ruled(db), rules)
+      assertEquals(written(db).slice(4, 8), made)
+      assertEquals(absentNames(db), Vector.empty[String])
+      assertEquals(listing(w.dir.path), mid.dir)
+      probe.assertAvailable(shared = false, available = false)
+      // Read: the inherited bytes and the first handle's write. Write another revision and read it back.
+      assertEquals(raw(served, w.owner, w.session), inherited)
+      assertEquals(raw(served, w.owner, first), List(question.raw))
+      served.storage.ingest(w.owner, UploadFixtures.request(identity, 1, answered))
+      assertEquals(served.storage.raws(1 << 20).raw(w.owner, first, Some(2)).files.map(_.content), List(answered.raw))
+      // Search: the inherited session is found by its owner, and a reader that is no user of the archive is denied it.
+      assert(sessionsOf(served, w, w.owner).contains(w.session))
+      assertEquals(sessionsOf(served, w, "stranger"), List.empty[UUID])
+    }
+    probe.assertAvailable(shared = false, available = true)
+    assertEquals(receipt(db), Some(installed))
+  }
+
+  database.test("restart: serve, release, serve again; the inherited and the new bytes are read, a revision is written, the owner searches and a stranger is denied; the receipt is the first serving's") { db =>
+    timed("restart, search") { restarted(db, history = false) }
+  }
+
+  database.test("restart of an import whose registry holds an earlier space: the same, through a second handle") { db =>
+    timed("restart, earlier space") { restarted(db, history = true) }
+  }
+
+  private def serverCost(db: TestDatabase): Vector[Long] = scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri)) { client =>
+    val status = client.getDatabase("admin").runCommand(new BsonDocument("serverStatus", new org.bson.BsonInt32(1)), classOf[BsonDocument])
+    def number(path: String*): Long = scala.util.Try(path.dropRight(1).foldLeft(status)((document, name) => document.getDocument(name)).getNumber(path.last).longValue).getOrElse(-1L)
+    Vector(number("network", "numRequests"), number("network", "bytesOut"), number("metrics", "document", "returned"),
+      number("metrics", "queryExecutor", "scanned"), number("metrics", "queryExecutor", "scannedObjects"))
+  }
+
+  /** The serving's handle over the runtime `runtime`, released unused, with the product's own entrance and no launcher. */
+  private def serveUnder[A](w: World, reader: Reader, runtime: MongoLimits)(body: MongoSelectedStore => A): A = {
+    val probed = run(MongoImportedFilesStart.observe(w.db.endpoint, MongoLimits.production, w.pin))
+    run(MongoImportedFilesStart.serve(settingsOf(w, Limits.production, runtime), EmbeddingResolution.declared(w.config, Some(probed.adoption)), probed, production, w.dir.location, w.pin,
+      reader.of(w.pin), _ => ()).use(startup => IO.blocking(body(new MongoSelectedStore(startup.storage, startup.catalog)))))
+  }
+
+  database.test("the first serving and the restart are measured once; a unit too small for the installation is refused by its class: no handle, no receipt, no rule, and the next serving resumes") { db =>
+    timed("measure, tight unit") { worlds(db) { w =>
+      w.completed()
+      val reader = new Reader
+      val before = mark(w)
+      def cost[A](label: String)(work: => A): A = {
+        val was = serverCost(db); val started = System.nanoTime()
+        val answer = work
+        println(f"  $label: ${(System.nanoTime() - started) / 1e9}%.3f s, load $load; server cost (requests, bytes sent, documents returned, index keys, documents examined; one serverStatus call included): ${serverCost(db).zip(was).map(_ - _).mkString(", ")}")
+        answer
+      }
+      // A unit too small for the installation: refused whole by its class, with no handle. The collections that were made before the unit stay
+      // (statements that leave what exists as it is, continued by the next serving); the unit's own writes, the rules and the receipt, were
+      // never begun or are rolled back.
+      val tight = MongoLimits.production.copy(unitDocuments = 1)
+      var delivered = false
+      val refused = intercept[Throwable](serveUnder(w, reader, tight)(_ => delivered = true))
+      assert(!delivered, "a handle was delivered")
+      assertEquals(StorageFailure.classOf(refused), Some(StorageFailureClass.UnitTooLarge), s"refused: $refused (${refused.getClass.getName}) cause ${refused.getCause}")
+      assertEquals(receipt(db), None)
+      assertEquals(ruled(db).size, 1)
+      assertEquals(listing(w.dir.path), before.dir)
+      println(s"  collections of the release absent after the refused installation: ${absentNames(db).size}")
+
+      // The installation, measured with the server's own profile (every statement), then switched off; the restart after it.
+      scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri)) { client =>
+        val named = client.getDatabase(db.name)
+        named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(2)).append("slowms", new org.bson.BsonInt32(0)))
+        cost("installation (the first serving after a refused one)")(serveUnder(w, reader, MongoLimits.production)(_ => ()))
+        named.runCommand(new BsonDocument("profile", new org.bson.BsonInt32(0)))
+        val statements = Vector.newBuilder[(Int, String)]
+        named.getCollection("system.profile", classOf[BsonDocument]).find().forEach { entry =>
+          statements += entry.getNumber("millis", new org.bson.BsonInt32(0)).intValue -> s"${entry.getString("op", new org.bson.BsonString("?")).getValue} ${entry.getString("ns", new org.bson.BsonString("?")).getValue}"
+          ()
+        }
+        println(s"  statements of the installation: ${statements.result().size}; longest (ms, op, namespace): ${statements.result().sortBy(-_._1).take(3).mkString("; ")}")
+      }
+      assertEquals(absentNames(db), Vector.empty[String])
+      assertEquals(ruled(db).size, 2)
+      val installed = receipt(db).getOrElse(fail("the serving after the refused one wrote no receipt"))
+      cost("restart (the second serving)")(serveUnder(w, reader, MongoLimits.production)(_ => ()))
+      assertEquals(receipt(db), Some(installed))
     } }
   }
 
@@ -658,8 +802,8 @@ final class MongoImportedFilesStartTest extends ServerSuite {
       assert(!absentNames(db).exists(name => made.exists(_.name == name)))
       val kept = made.map(c => c.name -> shapes(db)(c.name))
       serve(w, w.launch(reader))(_ => ())
-      // Every collection of the catalogue is held; what the joined start alone makes (the held journals, the retrieval's) is not the completion's.
-      assertEquals(absentNames(db).filter(declared.contains), Vector.empty[String])
+      // Every collection of the release is held, those that the joined start makes (the held journals, the retrieval's) included.
+      assertEquals(absentNames(db), Vector.empty[String])
       assertEquals(made.map(c => c.name -> shapes(db)(c.name)), kept)
     } }
   }
@@ -678,14 +822,17 @@ final class MongoImportedFilesStartTest extends ServerSuite {
         assertEquals(raw(served, w.owner, receipt.sessionId), List(content.raw))
         assert(served.storage.mutations.mutate(w.owner)(_.purge(receipt.sessionId)))
       }
-      // The collections of `Catalogue.all` and the external file rows, now held, equal those of an ordinary disk-placed store's: options and indexes, listed independently.
+      // Every collection of the release that an ordinary joined disk start holds (Chronicle's, the file rows', the retrieval library's, the
+      // accounts' and the joined start's journals) is held here with the same options and indexes, listed independently. What this
+      // database holds beyond them is told, and is the transfer's own.
       another { second => MongoSelectedFixture.directory { base =>
         val path = MongoSelectedFixture.disk(base, "root")
         serveWith(observe(MongoSelectedStore.launch(NativeStoreSettings.Mongo(second.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(path)))),
           w.config, None)(_ => ())
-        val ours = shapes(db)
-        assertEquals(ours.keySet, declared.toSet)
-        assertEquals(ours, shapes(second))
+        val ordinary = shapes(second, released)
+        val ours = shapes(db, released)
+        assertEquals(ours.filter((name, _) => ordinary.contains(name)), ordinary)
+        println(s"  collections of the release that an ordinary joined disk start leaves absent and this import holds: ${(ours.keySet -- ordinary.keySet).toVector.sorted}")
       } }
       // The archive starts again, over what the upload and the purge wrote, and reads and writes through the second handle.
       serve(w, w.launch(reader)) { served =>
@@ -782,19 +929,28 @@ private[mongodb] object ImportedFilesObservations {
   def written(db: TestDatabase): List[Long] = Writes.map(command => scala.util.Try(db.ran(command)).getOrElse(0L))
   def head(db: TestDatabase): Long = db.store().read(_.head)
 
-  /** What the first serving of a Files import may do to the database (ruling K): make collections that were absent, and their declared
-    * indexes. The problems found, none when it did exactly that: the head and every collection that existed are as they were, each
-    * new collection is a declared one and holds no document, and no insert, update, delete or findAndModify was run. */
-  def completionOnly(before: Image, ranBefore: List[Long], after: Image, ranAfter: List[Long], declared: Set[String]): Vector[String] = {
-    val had = before._2.map(_._1).toSet
+  /** What the first serving of a Files import may do to the database (ruling K and the installation that follows it): the problems
+    * found, none when the serving did no more than install. The head moved; no document of a collection that existed is gone; each
+    * collection of `kept` (what the transfer and the import own) holds exactly the documents it held; and each collection that was
+    * made is one of the release's (`released`); only the declared accounts' sessions and tokens may lose documents. The writes of the installation itself (the receipt, the rules, the registry, the
+    * owner targets) are compared by their own cases, not listed here. */
+  def installationOf(before: Image, after: Image, kept: Set[String], released: Set[String]): Vector[String] = {
+    // The declared accounts' installation ends the sessions and the managed tokens that its declaration does not name, as every start does.
+    val ended = Set("ponygirls_account_sessions", "ponygirls_account_tokens")
+    val had = before._2.map(c => c._1 -> c).toMap
     val problems = Vector.newBuilder[String]
-    if (after._1 != before._1) problems += "the head moved"
-    if (after._2.filter(c => had(c._1)) != before._2) problems += "a collection that existed changed"
-    after._2.filterNot(c => had(c._1)).foreach { c =>
-      if (!declared(c._1)) problems += s"a collection that is not of the catalogue: ${c._1}"
-      if (c._6.nonEmpty) problems += s"a new collection holds documents: ${c._1}"
+    if (after._1 == before._1) problems += "the head did not move"
+    after._2.foreach { c =>
+      had.get(c._1) match {
+        case None =>
+          if (!released(c._1)) problems += s"a collection that is not of the release: ${c._1}"
+        case Some(was) =>
+          if (kept(c._1) && c._6.map(_.toString).toSet != was._6.map(_.toString).toSet) problems += s"a collection of the transfer or the import changed: ${c._1}"
+          val gone = was._6.filterNot(d => c._6.exists(_.get("_id") == d.get("_id")))
+          if (gone.nonEmpty && !ended(c._1)) problems += s"a document is gone from ${c._1}: ${gone.map(_.toString.take(160))}"
+      }
     }
-    if (ranAfter.take(4) != ranBefore.take(4)) problems += "a document was written"
+    had.keySet.diff(after._2.map(_._1).toSet).foreach(name => problems += s"a collection is gone: $name")
     problems.result()
   }
 }

@@ -265,11 +265,19 @@ final class PostgresToMongoImportedFilesStartTest extends ServerSuite {
 
       // The start under the lease: the inherited files are the ones PostgreSQL wrote, and a normal write goes to the directory.
       var written = Option.empty[UUID]
-      val declared = (Catalogue.all ++ MongoExternalFileRows.collections).map(_.name).toSet
+      val released = (Catalogue.all ++ MongoExternalFileRows.collections).map(_.name).toSet ++ ponygirls.retrieval.mongodb.MongoRetrieval.Collections.map(_._1) ++
+        ponygirls.auth.mongodb.MongoAccountTransferData.catalogue.keySet ++
+        Vector(MongoPiecesJournalDocs.collection, MongoPiecesSweepNotices.collection, MongoHeldPiecesJournal.collection, MongoHeldRestoreJournal.collection).map(_.name)
+      val owned = (Vector(MongoTransferJournal.control, MongoTransferJournal.journal, MongoTransferJournal.anchor, MongoFilePlacement.bindingRows) ++
+        MongoExtentRows.collections ++ ContentPorts.collections ++ UploadRows.collections).map(_.name).toSet
       serving(w, observed) { served =>
-        // The admission wrote nothing; the first serving made the collections that were absent, and nothing else.
+        // The first serving installed search and nothing else of the import changed: the directory is as the transfer left it, what the
+        // transfer and the import own is as it was, the receipt binds the selected root and no collection of the release is absent.
         assertEquals(obs.listing(w.dir.path), directory)
-        assertEquals(obs.completionOnly(image, ran, obs.image(mongo), obs.written(mongo), declared), Vector.empty[String])
+        assertEquals(obs.installationOf(image, obs.image(mongo), owned, released), Vector.empty[String])
+        assertEquals(mongo.rows(Layout.collection.name).filter(_.getString("_id").getValue == "chronicle-search-installation").map(_.get("fileRoot")),
+          Vector(ponygirls.mongodb.Doc.bytes(w.pin.encode)))
+        assertEquals(MongoImportedStoreEvidence.catalogue(MongoInventory.read(mongo.endpoint, MongoLimits.production)), Vector.empty[String])
         probe.assertAvailable(shared = true, available = true)
         probe.assertAvailable(shared = false, available = false)
         w.sessions.foreach(session => assertEquals(raw(served, session), List(content.raw)))
