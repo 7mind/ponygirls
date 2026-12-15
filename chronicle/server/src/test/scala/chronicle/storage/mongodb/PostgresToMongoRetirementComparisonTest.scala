@@ -37,13 +37,15 @@ import scala.util.{Try, Using}
   * the kind and the range of the sealed source's record of the damaged subject, and leave the source Frozen and the target Reserved at
   * Ready. The row is then restored and read back again, and the exact resume (no second freeze, no second reservation) must complete.
   *
-  * Nine cases, at least one for each family of the import (Authority, Registry, Archive, Work, Publication, Search). A damage is either
+  * Twelve cases, at least one for each family of the import (Authority, Registry, Archive, Work, Publication, Search). A damage is either
   * refused by the target's own reads, which cannot read the subject any longer (a raw stride that no longer hashes to the file's
   * digest, a publishing job that is not the one the Job record names, a pointer, a mark), or it is a valid alternate record that
   * the target reads and only the comparison with the sealed manifest can tell (a group, an owner's target, a collector, a passage, an
   * ingest receipt); each case says which it saw. The location of a damage is never taken from the comparator it tests: it is the key
   * of a record that the frozen source sealed. The target's pages are also read independently of the comparator, record by record
-  * against what the source sealed, to show that the plant changed that subject and no other and that the restored row reads clean. */
+  * against what the source sealed, to show that the plant changed that subject and no other and that the restored row reads clean.
+  * Three cases (a profile's descriptor and policy, a message piece) pin a NAMED PROPERTY: the readback refuses, with every safety
+  * assertion, but a reader refuses beside the comparison and the refusal names another place than the damaged row's own kind. */
 final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
   // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 20.minutes
@@ -283,15 +285,19 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
 
   // ---- what a view of the target carries, against what the frozen source sealed -------------------------------------------------
 
-  private def typed[A](attempt: IO[A]): IO[Either[TransferFailure, A]] = attempt.attempt.flatMap {
-    case Right(value) => IO.pure(Right(value))
-    case Left(failure: TransferFailure) => IO.pure(Left(failure))
-    case Left(other) => IO.raiseError(other)
+  /** A typed refusal of a read, or a read that raised something that is no refusal (kept apart, never told as one). */
+  private def typed[A](attempt: IO[A]): IO[Either[Either[Throwable, TransferFailure], A]] = attempt.attempt.map {
+    case Right(value) => Right(value)
+    case Left(failure: TransferFailure) => Left(Right(failure))
+    case Left(other) => Left(Left(other))
   }
 
   /** The closure check of a view and every nonempty kind of the sealed manifest as the view pages it, each kind refused or read. */
-  private final case class Observation(closure: Option[TransferFailure], pages: Vector[(Kind, Either[TransferFailure, Vector[Record]])]) {
-    def refusals: Vector[TransferFailure] = closure.toVector ++ pages.collect { case (_, Left(failure)) => failure }
+  private final case class Observation(closure: Option[Either[Throwable, TransferFailure]], pages: Vector[(Kind, Either[Either[Throwable, TransferFailure], Vector[Record]])]) {
+    private def failures: Vector[Either[Throwable, TransferFailure]] = closure.toVector ++ pages.collect { case (_, Left(failure)) => failure }
+    def refusals: Vector[TransferFailure] = failures.collect { case Right(failure) => failure }
+    /** The reads that raised something that is no refusal. */
+    def crashes: Vector[Throwable] = failures.collect { case Left(error) => error }
     /** The keys, in the order of the kinds, whose record is carried by one side only or in another frame. */
     def differing(source: Map[Kind, Vector[Record]]): Vector[Manifest.Key] = pages.collect { case (kind, Right(found)) =>
       def frames(rows: Vector[Record]): Map[Manifest.Key, Bytes] = rows.map(r => Manifest.key(r) -> Manifest.encode(r)).toMap
@@ -307,7 +313,8 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
     } yield Observation(closure.left.toOption, pages)
   })
 
-  private final case class Expected(kind: Kind, range: Int, code: Refusal)
+  /** What the command must name: the kind (none: no kind) and the ranges it may name (`None`: no range), and the code. */
+  private final case class Expected(kind: Option[Kind], range: Set[Option[Int]], code: Refusal)
   private def sealedKey(source: Map[Kind, Vector[Record]], kind: Kind)(chosen: PartialFunction[Record, Boolean]): Manifest.Key =
     source.getOrElse(kind, Vector.empty).filter(r => chosen.applyOrElse(r, (_: Record) => false)) match {
       case Vector(one) => Manifest.key(one)
@@ -317,6 +324,16 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
     * the target's own reads refuse the subject (`refusal` is the code), and the first refusal of a scan, which is the one the command
     * reports, names the subject's kind and range; or they read it, and the first record whose frame differs from the sealed one is the
     * subject's, alone of its kind, with no record of another family differing. */
+  /** NAMED PROPERTY: a refusal that a reader makes beside the comparison, naming a place that is not the damaged row's own. The first
+    * refusal of the target's reads is the one that the command reports; the damaged subject's own sealed record is shown to be the one
+    * record that differs (where the target's pages could be read), so that the plant is known to be that subject's alone. */
+  private def namedProperty(observation: Observation, source: Map[Kind, Vector[Record]], code: Refusal, kind: Option[Kind], ranges: Set[Option[Int]]): Expected = {
+    val refused = observation.refusals.map(f => (f.code, f.kind, f.range))
+    println(s"  the pages differ at ${observation.differing(source).map(k => k.kind -> Manifest.rangeOf(k))}; the reads were refused as $refused; ${observation.crashes.size} reads raised no refusal")
+    if (observation.crashes.isEmpty) assert(refused.headOption.exists((c, k, r) => c == code && k == kind && ranges.contains(r)), s"the first refusal of the target's reads is not the named one: $refused")
+    else assert(kind.isEmpty && ranges == Set(None), "a read raised no refusal, and the command is then to name no place")
+    Expected(kind, ranges, code)
+  }
   private def located(observation: Observation, source: Map[Kind, Vector[Record]], focus: Manifest.Key, refusal: Option[Refusal] = None): Expected = {
     val (kind, range) = (focus.kind, Manifest.rangeOf(focus))
     val differing = observation.differing(source).map(k => k.kind -> Manifest.rangeOf(k))
@@ -328,7 +345,7 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
         s"the plant is not one change of the subject: the pages differ at $differing, the reads were refused as $refused, the sealed subject is ${kind -> range}")
     }
     println(s"  the damage is read as ${if (refusal.isEmpty) "a record that differs (the comparison)" else "a record that cannot be read (a structural refusal)"} at kind $kind, range $range")
-    Expected(kind, range, refusal.getOrElse(Refusal.ManifestMismatch))
+    Expected(Some(kind), Set(Some(range)), refusal.getOrElse(Refusal.ManifestMismatch))
   }
 
   // ---- the six plants ----------------------------------------------------------------------------------------------------------
@@ -423,6 +440,22 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
       },
       _.getString("value").getValue,
       (s, source, observation) => located(observation, source, sealedKey(source, Kind.Passage) { case p: Record.Passage => p.origin == s.generation(s.worker) })),
+    // Archive: a letter of a message's text in the stored piece of the message; the fold beside it and the heads are unchanged.
+    Plan("Archive: a stored message piece's text", Family.Archive,
+      (m, s) => first(m, Pieces.collection.name)(under(s.worker)) -> first(m, Pieces.collection.name)(under(s.fill)),
+      (_, d, _) => {
+        val text = d.getString("octets").getValue
+        val changed = text.replace("quartz", "Quartz")
+        assert(changed != text, "the piece holds the text that the plant changes")
+        d.clone().append("octets", Doc.text(changed))
+      },
+      _.getString("octets").getValue,
+      (s, source, observation) => {
+        same(observation.differing(source), Vector.empty, "the pages of the target cannot be read past the refusal")
+        // NAMED PROPERTY: refused before or beside the comparison; the refusal names the session's Revision (InvalidRecord), not the damaged row's own kind (Message).
+        val revision = sealedKey(source, Kind.Revision) { case r: Record.Revision => r.id.session == s.worker }
+        namedProperty(observation, source, Refusal.InvalidRecord, Some(Kind.Revision), Set(Some(Manifest.rangeOf(revision))))
+      }),
     // Archive: the digest of the request that an ingest receipt answers, in the receipt's own document, one hexadecimal digit changed.
     Plan("Archive: a stored ingest receipt's request digest", Family.Archive,
       (m, s) => first(m, Receipts.collection.name)(under(s.worker)) -> first(m, Receipts.collection.name)(under(s.fill)),
@@ -436,7 +469,31 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
           case Value.SemanticJson(json) => json.noSpaces.contains(s.worker.toString)
           case _ => false
         }
-      }))
+      })),
+    // Registry: the registered profile document under its own key; a registered space is the neighbour.
+    Plan("Registry: a stored registered profile's descriptor", Family.Registry,
+      (m, s) => only(m, Registry.profiles.name)(named(s.profile)) -> first(m, Registry.spaces.name)(_ => true),
+      (_, d, _) => {
+        val text = d.getString("descriptor").getValue
+        val changed = text.replace("descriptor-v2", "descriptor-v3")
+        assert(changed != text && changed.length == text.length, "the descriptor names the version that the plant changes")
+        d.clone().append("descriptor", Doc.text(changed))
+      },
+      _.getString("descriptor").getValue,
+      (s, source, observation) => {
+        // The profile's own record is the one that differs; the readers of the Search family refuse before the comparison reaches it.
+        same(observation.differing(source), Vector(sealedKey(source, Kind.Profile) { case p: Record.Profile => p.id == s.profile }))
+        // NAMED PROPERTY: refused before or beside the comparison; the refusal names an installation (ManifestMismatch), not the damaged row's own kind (Profile).
+        namedProperty(observation, source, Refusal.ManifestMismatch, Some(Kind.IndexInstallation),
+          source(Kind.IndexInstallation).map(r => Some(Manifest.rangeOf(Manifest.key(r)))).toSet)
+      }),
+    Plan("Registry: a stored registered profile's policy", Family.Registry,
+      (m, s) => only(m, Registry.profiles.name)(named(s.profile)) -> first(m, Registry.spaces.name)(_ => true),
+      (_, d, _) => d.clone().append("policy", Doc.text(flipped(d.getString("policy").getValue))),
+      _.getString("policy").getValue,
+      // NAMED PROPERTY: refused before or beside the comparison; the refusal (InvalidRecord) names no kind and no range, not the damaged row's own kind (Profile).
+      // A read of the target's pages raises no refusal at all: the stored name is no policy.
+      (_, source, observation) => namedProperty(observation, source, Refusal.InvalidRecord, None, Set(None)))
   )
 
   /** What the hook of a case saw and did when the import stood at Ready, before the command's own readback. */
@@ -484,12 +541,13 @@ final class PostgresToMongoRetirementComparisonTest extends ServerSuite {
     println(s"  the command: exit ${ran.code}, code ${ran.refusal}, kind ${ran.kind}, range ${ran.range}, phase ${ran.phase}, phases ${phasesOf(ran)}")
     println(s"  the pages of the damaged target: differing ${made.observation.differing(w.observed.sources).map(k => k.kind -> Manifest.rangeOf(k))}, " +
       s"refused ${made.observation.refusals.map(f => (f.code, f.kind, f.range))}")
-    val Expected(kind, range, code) = plan.expect(subjects, w.observed.sources, made.observation)
+    val Expected(kind, ranges, code) = plan.expect(subjects, w.observed.sources, made.observation)
 
-    // The real command refuses in its readback, by a mismatch, naming the kind and the range of the sealed source's record.
+    // The real command refuses in its readback, with the code, kind and range that the plan names.
     same(ran.code, 1, ran.text)
     same(ran.refusal, Some(code.toString))
-    same((ran.kind, ran.range, ran.phase), (Some(kind.toString), Some(range.toString), Some("Readback")))
+    same((ran.kind, ran.phase), (kind.map(_.toString), Some("Readback")))
+    assert(ranges.contains(ran.range.map(_.toInt)), s"the range type the command names is ${ran.range.map(_ => "a range").getOrElse("none")}, not the expected")
     val phases = phasesOf(ran)
     same(phases.lastOption, Some("Readback"))
     assert(!phases.exists(Set("Verify", "Retire", "Complete")), s"the command went beyond its readback: $phases")
