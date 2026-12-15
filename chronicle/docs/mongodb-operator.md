@@ -2,8 +2,9 @@
 
 This page is the one statement of what this revision does with `storage: "mongodb"` and with a MongoDB target of
 `migrate-store`; the [README](../README.md#selecting-a-store) states PostgreSQL and memory. MongoDB is **released**:
-the shipped server serves a declared MongoDB configuration, and `migrate-store` carries a PostgreSQL archive to
-MongoDB on either placement. Production stays on PostgreSQL; no production transfer is planned. Where a command or a
+the server serves a declared MongoDB configuration, and `migrate-store` carries a PostgreSQL archive to
+MongoDB on either placement; what of that the shipped executable does today is said under "Standing in this
+revision". Production stays on PostgreSQL; no production transfer is planned. Where a command or a
 hosting feature needs a mechanism or an acceptance that does not exist, the server answers with a typed refusal and
 this page names it (the owner's rule); each such answer is marked **(rule)** below.
 
@@ -11,6 +12,12 @@ this page names it (the owner's rule); each such answer is marked **(rule)** bel
 
 S = upload bytes in the store (`files` absent or `"store"`), F = an ordinary directory (`files: "filesystem"`,
 `data_dir`), IF = the directory a completed file-placed transfer handed off (`inheritedFiles`, below).
+
+**(rule)** The F and IF columns, and `migrate-store` itself, hold for the JVM build, on which every test of them
+runs. The shipped executable is a statically linked image that cannot open a directory by descriptor: under it a
+store with `files: "filesystem"` or `inheritedFiles` refuses its start (`store-binding`), and `migrate-store`
+is refused at its scratch directory (`invalid member=transfer.scratchDirectory`, exit 2), whatever the directory and
+before anything is frozen. Only S is served by the shipped executable; both refusals were observed on a host.
 
 | | S | F | completed import, S | IF |
 |---|---|---|---|---|
@@ -85,7 +92,8 @@ exact scans and an explicit positive deadline (no legacy or approximate reader).
   until their readiness unit is active, the service's own user, a restart of each, and reads and writes through the
   second start.
 - **(rule)** Under these modules a MongoDB store with `files.placement = "filesystem"` refuses its start
-  (`store-binding`, observed in the VM check): nothing is served. The server outside the modules accepts a directory.
+  (`store-binding`, observed in the VM check): the modules run the shipped executable, which opens no directory
+  (see "Standing in this revision"). Nothing is served.
 - **(rule)** The modules create neither backups nor a standby: arrange a consistent backup of the database yourself.
   An inherited directory (`inheritedFiles`) is not a module option.
 
