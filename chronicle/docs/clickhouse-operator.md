@@ -9,9 +9,9 @@ importer's receiving envelope, so no production archive can be moved to ClickHou
 
 | | Ordinary, in the store (`files: "store"`) | Ordinary, on a disk (`files: "filesystem"`, `data_dir`) | Completed Store import | Completed Files import (inherited directory) |
 |---|---|---|---|---|
-| Can serve | yes | not by the shipped executable (`store-binding`, see Hosting) | yes | not by the shipped executable (the same) |
-| Can import (`migrate-store` target) | registered, Store placement; not by the shipped executable (see Offline transfer) | — | — | registered, Files placement; not by the shipped executable |
-| Can run a stopped command | yes | not by the shipped executable (`store-binding`) | yes, after its first serving | no (`store-serving-only`, `collection-unavailable`) |
+| Can serve | yes | yes: the shipped executable, observed on a host and accepted in the VM check (see Hosting) | yes | yes: the shipped executable, observed on a host, not under a service manager (see Hosting) |
+| Can import (`migrate-store` target) | registered, Store placement; one run by the shipped executable observed on a host (see Offline transfer) | — | — | registered, Files placement; one run by the shipped executable observed on a host |
+| Can run a stopped command | yes | yes: `search-verify [pieces]`, `search-verify-held`, `search-fill` and `collect-store` by the shipped executable, observed on a host | yes, after its first serving | no (`store-serving-only`, `collection-unavailable`) |
 | Can reclaim | no: the inventory is reported, nothing is deleted | same | same | same |
 
 **One serving process a ClickHouse database.** A second process on the same database is neither supported nor detected:
@@ -84,8 +84,9 @@ as on the other stores; an inherited directory is never scanned for unnamed file
 `storage = "clickhouse"` with the `clickhouse` section (`readinessUnit` required: a `NAME.service` of the same service
 manager that is active once the database exists and its user is granted), and `search.indexDeadlineMs`. The password is
 loaded at runtime (NixOS `LoadCredential`, Home Manager a runtime file); nothing secret enters the Nix store. Accepted by
-`nix build .#onDemand.chronicle-clickhouse-vm` (both service managers, store placement: start after readiness, the
-service's own user, a restart that reads what the first process wrote). **The modules do not schedule backups or
+`nix build .#onDemand.chronicle-clickhouse-vm` (both service managers, each with the uploads in the store and, in a VM
+of its own, in a directory (`files.placement = "filesystem"`): start after readiness, the service's own user, a restart
+that reads what the first process wrote; in the directory, uploads written and read back as above). **The modules do not schedule backups or
 provision standbys** (owner's rule, Q660): backing the store up is the operator's task (a PostgreSQL dump is none), and
 they run one active server. They render no `inherited` member.
 
@@ -95,15 +96,32 @@ system.mutations`, `SELECT ON system.detached_tables`, `SELECT ON system.parts`,
 ClickHouse provider (`ponygirls.serviceClickhouse`) gives its users no read of the system tables: a store on such a user
 refuses its start `store-grants`.**
 
-**The shipped executable serves no directory placement and runs no transfer (owner's rule, Q660):** with `files:
-"filesystem"` or an `inherited` directory its start and its stopped commands are refused `store-binding`, and every
-`migrate-store` is refused before anything is opened (`invalid member=transfer.scratchDirectory`, exit 2); the cause is
-the executable, not the modules.
+**The shipped executable and a directory: what was observed (15 December 2026).** On a host, without a service manager,
+with the executable this revision ships: with `files: "filesystem"` on a fresh store it served an upload written through
+the API, read back byte for byte, and after its stop by TERM a second process read it again and wrote a second one;
+each upload is one regular file in the directory holding exactly its bytes, files `0600` and directories `0700` of the
+service's user, as the JVM writes them; a session purged through the API had its file removed by the serving process's
+own maintenance at its first pass (about 60 s after the start), the other session's file stayed. Its stopped verbs on the
+stopped file gave the JVM's exits and codes and wrote nothing (`collect-store`: the report line, then
+`collection-deletion-disabled`). Through `inherited`, the successor of a native Files transfer
+served a carried upload byte for byte and wrote new ones, released and served again (an import made by the suites,
+served the same way, took sign-ins). A `data_dir` with a group-writable
+ancestor, and a `data_dir` replaced after its binding by another directory of the same name and mode, are refused at
+start, `stage=migrate code=store-binding`, as the JVM refuses the same files. The VM check accepted the directory
+placement under both service managers (upload, restart, read back, second upload; the directory and every entry below
+it the service's own, no access for group or others). **Not shown:** the erase of a purged upload's file under a service
+manager; an inherited directory or a transfer under a service manager (the modules render no `inherited` member); the
+stopped verbs on an imported or inherited store by the shipped executable; any size beyond the fixtures'.
 
 ## Offline transfer (`migrate-store`)
 
-**Not run by the shipped executable** (it refuses `invalid member=transfer.scratchDirectory`, exit 2: Hosting, above).
-Registered for both placements: Store (`transfer` without placements) and Files (`sourcePlacement` and
+**Run by the shipped executable once for each placement, on a host** (15 December 2026, small fixture archives, a
+scratch directory under `/tmp`): the Store placement to `completed source=retired target=complete` (exit 0), its source
+read Retired and its target Complete on fresh connections, its successor then served twice by its ordinary file
+(carried sessions read byte for byte, new ones written); the Files placement to Complete with the hand-off stamp as the
+directory's only addition, its successor served twice through `inherited`. **Not shown with the shipped executable:**
+`resume` after a lost reply, `cancel`, `--target-is-lost`, a refusal of the command, a transfer under a service
+manager. Registered for both placements: Store (`transfer` without placements) and Files (`sourcePlacement` and
 `targetPlacement`, each `{"files":{"directory":ABS,"pin":{…}}}`). The command is the README's (`run|resume|cancel UUID`,
 `cancel UUID --target-is-lost H`); Files moves extent identity and the target inherits the directory by its hand-off.
 Stop every writer first; keep the originating binary and independent recovery material; a foreign write into a
