@@ -402,16 +402,22 @@ private[clickhouse] object CensusHistories extends munit.Assertions {
     auth.mutate(ia, envelope(Operation.ApplyMassRetry(plan.targetProfile, plan.selectionHash, true)))
     ()
   }
+  /** The owner's rebuild through the product's door: the operation's receipt is committed with the jobs and the cohort. (The
+    * port object alone writes no receipt, and the importer refuses a positive cohort without one: README, "Work cohorts".) */
+  private def rebuild(cfg: Config, db: Database): Unit = {
+    val auth = new Auth(db, cfg)
+    val (_, ia) = AccountFixtures.session(auth, owner)
+    val plan = auth.previewOwnerReindex(ia)
+    auth.mutate(ia, envelope(Operation.ApplyOwnerReindex(plan.targetProfile, plan.selectionHash, true)))
+    ()
+  }
   def rebuildRequested(cfg: Config, db: Database): Unit = {
     val a = archive(db, cfg)
     val w = worker(a, cfg)
-    val reindex = new PostgresOwnerReindex(db)
     val id = a.ingest(owner, Fix.request(Fix.passages(2))).sessionId
     drain(w)
     published(a, id, 1)
-    val plan = reindex.preview(owner)
-    reindex.apply(owner, UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true)
-    ()
+    rebuild(cfg, db)
   }
   def rebuildCompleted(cfg: Config, db: Database): Unit = {
     val a = archive(db, cfg)
@@ -419,9 +425,7 @@ private[clickhouse] object CensusHistories extends munit.Assertions {
     val reindex = new PostgresOwnerReindex(db)
     val id = a.ingest(owner, Fix.request(Fix.passages(2))).sessionId
     drain(w)
-    val plan = reindex.preview(owner)
-    val requested = UUID.randomUUID()
-    reindex.apply(owner, requested, plan.targetProfile, plan.selectionHash, true)
+    rebuild(cfg, db)
     drain(w)
     published(a, id, 1)
     assert(reindex.completed(owner), "the rebuild's cohort is not complete")
@@ -587,16 +591,21 @@ private[clickhouse] abstract class PreflightCensusSuite extends munit.FunSuite {
 
 /** Histories of accounts and authority. */
 final class PostgresToClickHousePreflightCensusAccountsTest extends PreflightCensusSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 25.0 s (host load 17 to 65; every case starts its own PostgreSQL database). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 75.seconds
   import CensusHistories.*
   import PreflightCensus.Refuse
 
   census("A1 declared users only (the control)")((_, _) => ())
   census("A2 a pending sign-up", shape = approval)(signedUp)
+  census("A3 an approved sign-up", shape = approval)(approved)
+  census("A3b a sign-up that needs no approval, active at once", shape = openSignup)(signedUpOpen)
   census("A4 a rejected sign-up", shape = approval)(rejected)
   census("A5 a declared user disabled in the configuration",
     shape = c => c.copy(users = c.users :+ UserConfig("d", "d", c.users.head.passwordHashFile, false, false)))((_, _) => ())
+  census("A6 a user who owns a session, removed from the configuration at a restart", earlier = List(ownsASession),
+    shape = c => c.copy(users = c.users.filterNot(_.id == "c")))((_, _) => ())
   census("A6b a user who owns a session, disabled in the configuration at a restart", earlier = List(ownsASession),
     shape = c => c.copy(users = c.users.map(u => if (u.id == "c") u.copy(enabled = false) else u)))((_, _) => ())
   census("A7 bearer tokens: one kept, one revoked")(tokens)
@@ -606,13 +615,15 @@ final class PostgresToClickHousePreflightCensusAccountsTest extends PreflightCen
   census("A8b a member removed from the group")(groupsRemoved)
   census("A9 the indexing preference switched off and on again", shape = choosable)(indexingChoices)
   census("A9b an enrollment issued and not used", shape = approval)(enrollmentIssued)
+  census("A9c an enrollment used", shape = approval)(enrolled)
   census("A9d an enrollment issued and expired by the product's clock", shape = approval)(enrollmentExpired)
 }
 
 /** Histories of content: sessions, raw files and uploads. */
 final class PostgresToClickHousePreflightCensusContentTest extends PreflightCensusSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 30.5 s (host load 17 to 65). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 105.seconds
   import CensusHistories.*
   import PreflightCensus.Refuse
 
@@ -634,8 +645,9 @@ final class PostgresToClickHousePreflightCensusContentTest extends PreflightCens
 
 /** Histories of work: the queue, the owner's operations, the collector, a deferred run. */
 final class PostgresToClickHousePreflightCensusWorkTest extends PreflightCensusSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 34.9 s (host load 17 to 65). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 105.seconds
   import CensusHistories.*
   import PreflightCensus.Refuse
 
@@ -644,18 +656,24 @@ final class PostgresToClickHousePreflightCensusWorkTest extends PreflightCensusS
   census("W16b a failed job")(failed)
   census("W16c a failed job retried")(retried)
   census("W16d a mass retry")(massRetried)
+  census("W16f a rebuild completed (a generation retired)")(rebuildCompleted)
   census("W16g a collector with two reports")(collectorReports)
   census("W16h a deferred run with an accepted window and a stored partial")(deferredRun)
 }
 
 /** Histories of publication and search. */
 final class PostgresToClickHousePreflightCensusPublicationTest extends PreflightCensusSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 43.1 s (host load 33 to 37). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 135.seconds
   import CensusHistories.*
   import PreflightCensus.Refuse
 
   census("P17 published once")(publishedOnce)
+  census("P18 published twice: an append")(republished(Fix.passages(2))(appendOf))
+  census("P18b published twice: an append with changed tags")(republished(Fix.passages(2))(retaggedAppendOf))
+  census("P18c published twice: a replacement")(republished(Fix.passages(2))(replacementOf))
+  census("P18d published twice: an append over a full first window")(republished(fullFirstWindow)(carriedAppendOf))
   census("P18e an append ingested and not published")(appendedNotPublished)
   census("P19 published, then the owner's indexing switched off", shape = choosable)(switchedOffOn(false))
   census("P19b published, switched off, then on again", shape = choosable)(switchedOffOn(true))
@@ -667,8 +685,9 @@ final class PostgresToClickHousePreflightCensusPublicationTest extends Preflight
 
 /** Histories of embedding spaces, held publications and the deployment's default of indexing. */
 final class PostgresToClickHousePreflightCensusSpacesTest extends PreflightCensusSuite {
-  // PROVISIONAL (ruling E, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 36.6 s (host load 17 to 65). The limit is three times the largest,
+  // rounded up to 15 s.
+  override val munitTimeout: Duration = 120.seconds
   import CensusHistories.*
   import PreflightCensus.Refuse
 
@@ -676,6 +695,7 @@ final class PostgresToClickHousePreflightCensusSpacesTest extends PreflightCensu
   // (see also HARDENING-OWED.md, c19a `store-import-widths`: the importer knows the configured width only).
   census("S23 an earlier embedding space retained: the width changed, the old publication kept", earlier = List(publishedInEarlierWidth),
     expect = Refuse("Deployment", "Piece", "Preflight"))((_, _) => ())
+  census("S23b the width changed and the session published again in the new space", earlier = List(publishedInEarlierWidth))(spaceChangeCompleted)
   // The walk answers `OrdinaryCurrent` here: nothing was held, so no held restore was produced by these two histories.
   census("S25 the held fill walk after the deployment left a space and came back (nothing is held)",
     earlier = List(publishedThenSpaceLeft, spaceChanged))(heldWalk)
