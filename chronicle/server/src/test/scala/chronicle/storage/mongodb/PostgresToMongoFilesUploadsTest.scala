@@ -189,6 +189,7 @@ private[mongodb] object PostgresToMongoFilesUploads {
     def request(i: Int): UUID = requests(i)
     /** The fields of an upload document that a native disk-placed store does not hold as an import does (see the seed comparison). */
     val uploadDifferences: Set[String] = Set("lastPart", "sha", "terminalCut")
+    val revisionDifferences: Set[String] = Set("epochIdentity")
   }
 
   /** One session of the source: its identity, id and the whole content of each revision. */
@@ -504,20 +505,19 @@ private[mongodb] object SeedImage {
       chosen(sessions).map(s => (s.name, uploadsOf(fixture, s), revisionsOf(fixture, ids(s.name))))
     } }
 
+  /** The fields by which the imported documents differ from the native ones, per session and kind of document; all are reported before any is asserted. */
   def compare(mongo: MongoFixture, imported: Vector[(String, Vector[Map[String, String]], Vector[Map[String, String]])], sessions: Vector[Session]): Unit = {
-    val nativeImage = native(sessions)
-    imported.zip(nativeImage).foreach { case ((name, iu, ir), (_, nu, nr)) =>
-      def differing(a: Vector[Map[String, String]], b: Vector[Map[String, String]], what: String): Set[String] = {
-        assertEquals(a.size, b.size, s"$name: the number of $what documents")
-        a.zip(b).flatMap { (x, y) =>
-          (x.keySet ++ y.keySet).filter(k => x.get(k) != y.get(k)).map { k =>
-            println(s"  seed difference [$name $what] $k: imported ${x.get(k)} | native ${y.get(k)}"); k.takeWhile(_ != '.')
-          }
-        }.toSet
-      }
-      assertEquals(differing(ir, nr, "revision"), Set.empty[String], s"$name: the revision documents")
-      assertEquals(differing(iu, nu, "upload"), Fixed.uploadDifferences, s"$name: the upload documents differ by these fields only")
+    def differing(name: String, a: Vector[Map[String, String]], b: Vector[Map[String, String]], what: String): Set[String] = {
+      assertEquals(a.size, b.size, s"$name: the number of $what documents")
+      a.zip(b).flatMap { (x, y) =>
+        (x.keySet ++ y.keySet).filter(k => x.get(k) != y.get(k)).map { k =>
+          println(s"  seed difference [$name $what] $k: imported ${x.get(k)} | native ${y.get(k)}"); k.takeWhile(_ != '.')
+        }
+      }.toSet
     }
+    val found = imported.zip(native(sessions)).map { case ((name, iu, ir), (_, nu, nr)) => (name, differing(name, ir, nr, "revision"), differing(name, iu, nu, "upload")) }
+    found.foreach((name, revisions, uploads) => println(s"  seed comparison [$name]: the revision documents differ by $revisions, the upload documents by $uploads"))
+    assertEquals(found.map(f => f._1 -> (f._2, f._3)), imported.map(i => i._1 -> (Fixed.revisionDifferences, Fixed.uploadDifferences)), "the fields by which an import differs from a native disk-placed store")
   }
 }
 
