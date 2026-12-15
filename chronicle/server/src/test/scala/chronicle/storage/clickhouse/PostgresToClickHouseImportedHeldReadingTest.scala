@@ -288,8 +288,9 @@ private[clickhouse] object HeldReading {
       f.expected.map(e => s"expected slot=${e.slot} ranking=${e.ranking} cost=${e.cost}")
   }
 
-  /** What the importer and a native writer store alike, by value: the generation's count and pointer, the scope row's flags, the slots its runs
-    * cover, each slot's two postings (the held inventory's own comparison with the piece: digest, words, cost) and the piece's stored text.
+  /** What the importer and a native writer store alike: the generation's count and pointer, the scope row's flags, the slots its runs cover, each slot's posting
+    * cost, and, for each store by itself, that its postings agree with its pieces (the held inventory's own comparison: digest, words, cost) and that its stored text
+    * is the codec's encoding. The two stores' texts are not compared with each other (their ids differ).
     * The partition of the slots into runs, the parts' numbers and steps and the generation's vector form are the import's own and are only reported. */
   def common(f: Facts): Vector[String] = {
     val g = f.generation
@@ -367,6 +368,22 @@ private[clickhouse] object HeldReading {
     require(original.size == 1)
     val reordered = Wire.parse(original.head).mapObject(o => JsonObject.fromIterable(o.toList.reverse)).noSpaces
     require(reordered != original.head)
+    write(reordered)
+    () => write(original.head)
+  }
+  /** The first slot's `words` text with the same words in the reverse order (the posting evidence counts them in any order, the held proof hashes the text);
+    * the returned action puts the text back. */
+  def reorderWords(f: ClickHouseFixture, stored: Facts): () => Unit = {
+    val at = s"namespace = '${stored.pub.owner}' AND source = '${stored.pub.source}' AND stage = '${stored.pub.runs.head.stage}' AND ordinal = 0"
+    def text = f.db.rows(s"SELECT words FROM ${ChronicleTables.Pieces.name} WHERE $at").map(_.text("words"))
+    def write(value: String): Unit = {
+      f.db.command(s"ALTER TABLE ${ChronicleTables.Pieces.name} UPDATE words = '$value' WHERE $at SETTINGS mutations_sync=2")
+      require(text == Vector(value))
+    }
+    val original = text
+    require(original.size == 1)
+    val reordered = original.head.split(" ").reverse.mkString(" ")
+    require(reordered != original.head && original.head.forall(c => c.isLetterOrDigit || c == ' '))
     write(reordered)
     () => write(original.head)
   }
@@ -537,10 +554,18 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
   test("serve, release, serve again: the verbs and a search through the second handle answer what the first answered") {
     timed("restart") {
       val a = arranged
+      val (nativeVerdict, nativeLines) = control.carried("search-verify-held")
       def round(): (Map[String, Either[String, Set[String]]], Vector[(String, Vector[String])]) = {
         val searched = serve(a.path).use(running => IO.blocking(Map("harbor" -> finds(running.root.search, "a", "harbor"), "slate" -> finds(running.root.search, "d", "slate"),
           "finding" -> finds(running.root.search, "a", "finding")))).unsafeRunSync()
-        val lines = runVerbs(a.path, Stopped).toVector.sortBy(_._1).map((label, answered) => label -> (s"answered ${answered._1.toOption}" +: answered._2.map(named(a.planted.ids))))
+        val answers = runVerbs(a.path, Stopped)
+        // Each round's answers are the expected ones, not only each other's: the fill walks complete, both verifiers pass, the held verifier is the native control's.
+        assertEquals(answers("search-fill")._1.toOption, Some(true))
+        assert(answers("search-fill")._2.contains("search-fill final ordinary=true held=true complete=true"), answers("search-fill")._2.toString)
+        assertEquals((answers("search-verify pieces")._1.toOption, answers("search-verify")._1.toOption), (Some(true), Some(true)))
+        assertEquals(answers("search-verify-held")._1.toOption, nativeVerdict.toOption)
+        assertEquals(answers("search-verify-held")._2.map(named(a.planted.ids)).toSet, nativeLines.map(named(control.ids)).toSet)
+        val lines = answers.toVector.sortBy(_._1).map((label, answered) => label -> (s"answered ${answered._1.toOption}" +: answered._2.map(named(a.planted.ids))))
         (roleSets(a.planted.ids)(searched), lines)
       }
       val first = round()
@@ -609,6 +634,7 @@ final class PostgresToClickHouseImportedHeldReadingProofTest extends munit.FunSu
             val restoreRun = moveRun(f, stored); refused("a run's bounds changed", Refusal.InvalidInterval); restoreRun()
             val restoreName = renameGeneration(f, stored); refused("the publication row names another generation", Refusal.ManifestMismatch); restoreName()
             val restoreText = reorderValue(f, stored); refused("a piece's text in the key order of the source's JSON", Refusal.InvalidBytes); restoreText()
+            val restoreWords = reorderWords(f, stored); refused("a posting's words in another order", Refusal.InvalidPosting); restoreWords()
             dropPosting(f, stored); refused("a posting row removed", Refusal.InvalidDensity)
           } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
         }}
