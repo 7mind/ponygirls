@@ -37,7 +37,10 @@ import scala.util.Using
   * `Main.run migrate-store` is not run to its end here: its scratch check walks the ancestry from `/`, which the build sandbox
   * of this lane does not trust. */
 final class PostgresToMongoLoginTargetTest extends munit.FunSuite {
-  override val munitTimeout = 315.seconds // PROVISIONAL (ruling D, 15 December 2026): replaced by the coordinator at the merge from the measured time.
+  // Seven cases; the slowest, the documented principal's transfer of a published archive with its two servings, completed in
+  // 92.7 s at a host load of 25 to 26 (the merged tree) and in 85.7 s at 54 to 28.5 (the unit's run), on 15 December 2026;
+  // the others 1.0 to 90.2 s. Three times the largest, rounded up to 15 s (Q626). Set by the coordinator.
+  override val munitTimeout = 285.seconds
 
   private val owned = new Fixture[MongoOwnedRoleFixture]("owned MongoDB with authentication enforced") {
     private var held: MongoOwnedRoleFixture = null
