@@ -3453,8 +3453,8 @@ object itself answers `NotBuilt` for the archive index and `SearchIndex.embeddin
 from the shared index's doors (`ManifestArchiveMongoDoor`, `MongoManifestSearch`). Not built on MongoDB: the rule of a
 second registered embedding space, and the models' readings. Nor is the stored form of an embedding space's vectors built
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
-MongoDB is released: a declared `storage: mongodb` configuration serves, and `migrate-store` carries an archive to it;
-its standing, codes and every limit are on the [MongoDB page](docs/mongodb-operator.md).
+Whether `storage: mongodb` is admitted, its standing, its codes and every limit: the
+[MongoDB page](docs/mongodb-operator.md).
 
 ### MongoDB metadata heads and preparation evidence
 
@@ -3472,8 +3472,8 @@ unnamed. This is a fixture envelope, not a production capacity claim.
 The pieces preparation journal records evidence, not piece payloads, with the corresponding retrieval mutation.
 Each candidate admits 16 open attempts; a seventeenth refuses as `UnitTooLarge` even when prior receipts are
 retained. A history read above one BSON document's worth of data refuses instead of returning a prefix.
-This unit does not enable serving or install the journal collection at startup. The transfer importers need a
-hardening review before any production transfer.
+A serving start makes the journal collection with the other collections of the joined start; a stopped command and a
+strict reopen make none. The transfer importers need a hardening review before any production transfer.
 
 ### MongoDB embedding standing
 

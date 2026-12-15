@@ -2,10 +2,11 @@
 # never part of verify). A real single-member replica set that ENFORCES authentication (key file, --auth), with one principal of
 # its own for each server; the shipped package as the NixOS system service and as the Home Manager user service of a lingering
 # user, both with the upload bytes in the store (files.placement = "store", the placement these modules host), each on its own
-# database and port. Observed: the server does not start before its readiness unit is released by the test; the order and the
-# requirement of the units; the service's actual user; the runtime password files (never in the store, the rendered file or the
-# journal); no migration unit and no backup timer; authenticated writes and reads through the API, a restart of each service,
-# and reads and writes after it. Every
+# database and port. Observed for both services: the server is not active before the test releases its readiness unit; the
+# service's actual user; no principal's password in the journal; authenticated writes and reads through the API, a restart, and
+# reads and writes after it. Observed for the system service only: the order and the requirement of the units, the absent
+# migration unit and backup timer, and that the rendered file holds no password (the user unit's text is the subject of the
+# module check `chronicle-hm-server`). Every
 # secret is generated inside the guest; the password of the test's login is a fixed fake one. No host store, directory,
 # socket or network is shared.
 { pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }:

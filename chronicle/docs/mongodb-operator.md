@@ -113,6 +113,8 @@ also on `retrieval_staged` (these are observations, not a proved minimum for eve
    `transfer.sourceArchive`, `transfer.scratchDirectory` (an existing private 0700 directory whose ancestry from `/`
    is trusted), and for Files both `transfer.sourcePlacement` and `targetPlacement` as
    `{"files": {"directory": ABS, "pin": {"version", "archive", "nonce", "device", "inode"}}}`.
+   A target section with a login (`user`, `passwordFile`, `authSource`) is read by the command, but no test runs a
+   transfer into a replica set that enforces access: the privileges an import needs are not established.
 3. `migrate-store CONFIG run UUID` (a fresh UUID, never reused); on interruption the exact `resume UUID`; before
    retirement `cancel UUID`; a lost target only `cancel UUID --target-is-lost H` with the printed confirmation.
    Files transfers keep the objects in place and hand the directory off; nothing is served before Complete.
@@ -152,3 +154,12 @@ precede any production transfer.
 | `store-placement`, `store-binding`, `store-busy` | select the placement, pin and directory the archive has; stop the other holder |
 | `collection-unavailable` | no stopped-store authority: the scheduled pass of `serve` reclaims |
 | offline `NotReady` … `Interrupted` | `migrate-store`'s own codes, as in the README's transfer section |
+
+Where the code depends on the place at which a running command notices a change:
+
+- `search-fill` on IF: a ledger that moves during the held walk is told for that source
+  (`search-fill-held ConflictingPoint session=…`); the command exits 1 and no code reaches the failure line. Nothing
+  is written. On S and F the same event answers `config`.
+- An anchor changed during a walk answers `store-evidence` inside the walk and `conflict` at the walk's next
+  acquisition; a binding row changed during a walk answers `store-placement` inside it and `store-binding` at the
+  next acquisition. A command started afterwards observes first and tells `store-evidence` or `store-placement`.
