@@ -381,7 +381,7 @@ private[chronicle] abstract class PostgresFrozenTransferSearchContract extends m
       assertEquals(expected.policy,Manifest.IndexPolicy.Held(Hold.IndexingDisabled))
       val installations = scan(fence,w,r,Kind.IndexInstallation,one).collect { case i: Record.IndexInstallation if i.id.namespace == pieces => i }
       assertEquals(installations.map(_.id.subject),Vector(IndexSubject.Publication(generation)))
-      assertEquals(installations.head.binding.flatMap(_.previous),Some(IndexId(pieces,session,IndexSubject.Publication(prior),old)))
+      assertEquals(installations.head.binding.flatMap(_.previous),None)
       assertEquals(installations.head.state,InstallationState.Held)
       val refreshedOracle = canonicalJson(io.circe.Json.fromValues(refreshed.map(p =>
         io.circe.Json.arr(io.circe.Json.fromString(p.key.value),io.circe.Json.fromString(p.value.value)))))
