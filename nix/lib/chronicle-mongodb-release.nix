@@ -5,8 +5,7 @@
 { lib }:
 {
   # true: the server these modules ship serves storage = "mongodb", and the hosted acceptance ran green under real service
-  # managers (vm below) with the bytes in the store. A host that selects files.placement = "filesystem" is rendered as for
-  # every native store; that start is refused by the server under the unit (store-binding, a named limit on the operator page).
+  # managers (vm below) with the bytes in the store and with them in a directory (files.placement = "filesystem").
   released = true;
   # Options beside the shared ones that only MongoDB's hosting has: none. An inherited directory (the server's
   # `inheritedFiles`) is not hosted by the modules; the operator page says so.
@@ -17,7 +16,7 @@
   # Members it adds to the rendered file of a MongoDB selection: none.
   render = { cfg, ... }: { };
   # MongoDB's on-demand VM check, `nix build .#onDemand.chronicle-mongodb-vm` (never part of verify): an authenticated
-  # replica set, the system service and the Home Manager user service, their readiness, restart and directory.
+  # replica set, the system service and the Home Manager user service on each placement, their readiness, restart and directory.
   vm = { pkgs, nixpkgs, chronicleModule, chronicleHmModule, chroniclePackage }:
     import ../tests/chronicle-mongodb-vm.nix { inherit pkgs nixpkgs chronicleModule chronicleHmModule chroniclePackage; };
 }

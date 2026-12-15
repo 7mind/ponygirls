@@ -3,8 +3,8 @@
 This page is the one statement of what this revision does with `storage: "mongodb"` and with a MongoDB target of
 `migrate-store`; the [README](../README.md#selecting-a-store) states PostgreSQL and memory. MongoDB is **released**:
 the server serves a declared MongoDB configuration, and `migrate-store` carries a PostgreSQL archive to
-MongoDB on either placement; what of that the shipped executable does today is said under "Standing in this
-revision". Production stays on PostgreSQL; no production transfer is planned. Where a command or a
+MongoDB on either placement; what of that was observed with the shipped executable, and what was not, is said under
+"Standing in this revision". Production stays on PostgreSQL; no production transfer is planned. Where a command or a
 hosting feature needs a mechanism or an acceptance that does not exist, the server answers with a typed refusal and
 this page names it (the owner's rule); each such answer is marked **(rule)** below.
 
@@ -13,18 +13,38 @@ this page names it (the owner's rule); each such answer is marked **(rule)** bel
 S = upload bytes in the store (`files` absent or `"store"`), F = an ordinary directory (`files: "filesystem"`,
 `data_dir`), IF = the directory a completed file-placed transfer handed off (`inheritedFiles`, below).
 
-**(rule)** The F and IF columns, and `migrate-store` itself, hold for the JVM build, on which every test of them
-runs. The shipped executable is a statically linked image that cannot open a directory by descriptor: under it a
-store with `files: "filesystem"` or `inheritedFiles` refuses its start (`store-binding`), and `migrate-store`
-is refused at its scratch directory (`invalid member=transfer.scratchDirectory`, exit 2), whatever the directory and
-before anything is frozen. Only S is served by the shipped executable; both refusals were observed on a host.
+The shipped executable (the statically linked image the package and the modules run) was observed on a host on
+15 December 2026, built from this revision, against an owned replica set without access control and without a
+service manager (marked "host" below); "VM" marks what the on-demand check accepted under the modules; "JVM" marks
+what only the tests on the JVM build show, not shown with the shipped executable.
+
+- F, host: on a fresh database `serve` listened; an upload written through the API was read back byte for byte and
+  its bytes lay in one object file of the directory (`objects/SHARD/ID`, the server's user, mode 0600; directories
+  0700), none in the database; ended by TERM and served again on the same file, the first upload was read back and a
+  second written and read through the second process. The JVM writes the same owner and mode.
+- F reclaim, host: after a session was purged through the browser (`Purge`), the scheduled pass of the running
+  `serve` removed its object file from the directory within 60 s, with no command (the pass runs every 60 s), and
+  kept the other upload's.
+- S transfer, host: `migrate-store CONFIG run UUID` from a PostgreSQL archive with a published session exited 0
+  with `completed source=retired target=complete`; read afterwards, the source was Retired and the target Complete.
+  The successor, served by the transfer's own configuration, read the carried session byte for byte, took a new
+  upload, was ended and served again, and read both and took another.
+- Files transfer, host: the same for a directory archive (Complete, the hand-off stamp in the directory, the objects
+  kept in place); the successor, served with `inheritedFiles` (directory and pin), read the carried revisions byte
+  for byte from the inherited directory and wrote a new object file in each of two servings.
+- Refusals, host: a `data_dir` below a directory its group can write, and a directory replaced after the binding,
+  are refused `store-binding` (stage `migrate`, exit 1), as the JVM refuses the same file.
+- Not shown with the shipped executable: `resume`, `cancel`, `--target-is-lost` and an interrupted transfer; a
+  transfer into a replica set that enforces access (the principal section's transfers ran on the JVM build); the
+  stopped commands on any placement; the sweep of an abandoned part upload; reclaim on S
+  and IF; any transfer or IF serving under a service manager.
 
 | | S | F | completed import, S | IF |
 |---|---|---|---|---|
-| Can serve (`serve`) | yes | yes | yes (checked first serving) | yes (checked first serving) |
-| Can import (`migrate-store` target) | yes | — | — | yes (Files placement) |
-| Can run a stopped command | `search-fill`, `search-verify [pieces]`, `search-verify-held` | the same | the same, after one serving | the same, after one serving |
-| Can reclaim | the scheduled upkeep of `serve` | the same | the same | the same handle's upkeep (see limits) |
+| Can serve (`serve`) | yes (VM) | yes (host, VM) | yes, checked first serving (host) | yes, checked first serving (host) |
+| Can import (`migrate-store` target) | yes (host) | — | — | yes, Files placement (host) |
+| Can run a stopped command | `search-fill`, `search-verify [pieces]`, `search-verify-held` (JVM) | the same (JVM) | the same, after one serving (JVM) | the same, after one serving (JVM) |
+| Can reclaim | the scheduled upkeep of `serve` (JVM) | the same (host: a purged upload's object erased) | the same (JVM) | the same handle's upkeep, see limits (JVM) |
 
 | What the operator runs | Answer | Code (stage) |
 |---|---|---|
@@ -84,16 +104,17 @@ exact scans and an explicit positive deadline (no legacy or approximate reader).
 - NixOS (`smind.services.chronicle`) and Home Manager (`smind.hm.services.chronicle`) host MongoDB with
   `storage = "mongodb"`, the `mongodb` options (`hosts`, `replicaSet`, `tls`, `database`, `login`, `startWaitMs`,
   `readinessUnit`: a `NAME.service` of the same service manager that is active once the replica set accepts the
-  login) and `search.indexDeadlineMs`, with the upload bytes in the store (`files.placement = "store"`, the default).
+  login) and `search.indexDeadlineMs`, with the upload bytes in the store (`files.placement = "store"`, the default)
+  or in the directory `files.directory` below the state directory (`files.placement = "filesystem"`), which the
+  modules create private before the server starts and never repair.
   NixOS loads the password with `LoadCredential`; Home Manager names the runtime file. No password enters the store,
   the rendered file or the journal. The modules render no migration unit, no PostgreSQL credential and no backup unit
   or timer; existing backups are left alone. Accepted under real service managers (the on-demand check
-  `nix build .#onDemand.chronicle-mongodb-vm`): an authenticated replica set, the system and the user service held
-  until their readiness unit is active, the service's own user, a restart of each, and reads and writes through the
-  second start.
-- **(rule)** Under these modules a MongoDB store with `files.placement = "filesystem"` refuses its start
-  (`store-binding`, observed in the VM check): the modules run the shipped executable, which opens no directory
-  (see "Standing in this revision"). Nothing is served.
+  `nix build .#onDemand.chronicle-mongodb-vm`), for each placement on a host of its own: an authenticated replica
+  set, the system and the user service held until their readiness unit is active, the service's own user, a restart
+  of each, and reads and writes through the second start. For `filesystem` also: the directory the service's with
+  mode 0700, every object file in it the service's with no group or other access, and each upload's bytes in an
+  object file there. Not accepted under the modules: the reclaim of F (seen on a host only).
 - **(rule)** The modules create neither backups nor a standby: arrange a consistent backup of the database yourself.
   An inherited directory (`inheritedFiles`) is not a module option.
 
