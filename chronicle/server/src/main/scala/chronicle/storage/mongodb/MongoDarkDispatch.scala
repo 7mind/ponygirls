@@ -9,8 +9,8 @@ import ponygirls.runtime.StartFailure.{StageFailure, stage, unstage}
 
 /** The dark dispatch of the server's commands over a validated native MongoDB configuration: ONE entrance that takes the
   * verb and the path of a configuration, reads it through the caller's reader (the dark entrance; the public selector
-  * still refuses MongoDB), and hands it to the existing owned paths: `servedOwned` for `serve` and `serve-standby`, `strict` for
-  * the strict search commands and `collect-store`. Nothing here opens a store, a JDBC handle or a second lifecycle: the
+  * still refuses MongoDB), and hands it to the existing owned paths: `servedOwned` for `serve`, `strict` for
+  * the strict search commands and `collect-store`. `serve-standby` is refused typed, after the configuration is read and before anything is contacted. Nothing here opens a store, a JDBC handle or a second lifecycle: the
   * graph the caller gives is the one `StoreModules.launch` and `servedOwned` already build once.
   *
   * The verbs that belong to PostgreSQL itself (`migrate`, `reseed-claim-order`, `count-embedding-change`) are answered typed
@@ -24,6 +24,9 @@ private[chronicle] object MongoDarkDispatch {
   /** What the verbs of PostgreSQL itself answer on a MongoDB configuration: fixed words, `config`, as the in-memory store answers a verb
     * that needs a store that keeps something. */
   private val PostgresVerb = "this verb belongs to PostgreSQL: the selected MongoDB store has no schema to migrate, no claim order to reseed and nothing to count"
+
+  /** What `serve-standby` answers on a MongoDB configuration: no acceptance exists of two serving processes on one MongoDB database. */
+  private val Standby = "a standby is not offered on MongoDB: one serving process an archive"
 
   /** The failure of a verb after its configuration was read, with the process answer of what raised it
     * ([[MongoSelectedFailures.process]]), in the stage it was raised in. The stage `config` is the reader's own fixed words. */
@@ -61,10 +64,11 @@ private[chronicle] object MongoDarkDispatch {
       out: String => Unit, hooks: Hooks[A]): IO[ExitCode] = file.nativeStore match {
     case Some(selected: NativeStoreSettings.Mongo) =>
       if (PostgresOnly(verb)) stage(verb, IO.raiseError(DomainError("config", PostgresVerb)))
+      else if (verb == "serve-standby") stage(verb, IO.raiseError(DomainError("config", Standby)))
       else {
         val diskFill = verb == "search-fill" && selected.placement.isInstanceOf[NativeStoreSettings.Placement.OnDisk]
         (verb match {
-          case "serve" | "serve-standby" => Main.servedOwned[A](file, verb == "serve", watch, graph, hooks.inspect, hooks.listening)
+          case "serve" => Main.servedOwned[A](file, true, watch, graph, hooks.inspect, hooks.listening)
           case _ => Main.strict(file, graph, StoreLaunch.Command(verb, extras), watch, out).map(done => if (done) ExitCode.Success else ExitCode.Error)
         }).adaptError(mapped(diskFill))
       }

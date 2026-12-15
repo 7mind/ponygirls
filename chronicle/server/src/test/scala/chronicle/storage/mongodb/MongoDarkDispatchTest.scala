@@ -108,6 +108,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
         List("migrate", path, "more") -> ("migrate" -> "invalid"),
         List("migrate", path) -> ("migrate" -> "config"),
         List("reseed-claim-order", path) -> ("reseed-claim-order" -> "config"),
+        List("serve-standby", path) -> ("serve-standby" -> "config"),
         List("count-embedding-change", path) -> ("count-embedding-change" -> "config"))
       def answers(path: String) = judged(path).map((args, _) => args.head -> refusal(run(args)))
       Using.resource(new StatementLog(f)) { log =>
@@ -127,7 +128,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
         assertEquals(run(args).result.map(_.isDefined), Right(false), args.toString)
       }
       // A valid verb reaches the store that nothing answers at: the store's own code, in the stage that waited for it.
-      val reached = List("search-verify", "search-fill", "search-verify-held", "serve", "serve-standby").map(verb => verb -> refusal(run(List(verb, dead))))
+      val reached = List("search-verify", "search-fill", "search-verify-held", "serve").map(verb => verb -> refusal(run(List(verb, dead))))
       assertEquals(reached.map((verb, found) => verb -> (found.stage -> found.code)), reached.map((verb, _) => verb -> ("identity" -> "store-unavailable")))
       assert(reached.forall(found => told(found._2)), reached.toString)
     }}}
@@ -349,7 +350,8 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
       val c = config()
       prepare(f, c)
       val path = file(dir.resolve("store.json"), f, c, None)
-      for (verb <- List("serve", "serve-standby")) {
+      // serve-standby is refused before any plan (the admission case above), so only serve plans a graph and listens.
+      for (verb <- List("serve")) {
         val program = for {
           keys <- Deferred[IO, Set[DIKey]]
           listening <- Deferred[IO, Unit]
