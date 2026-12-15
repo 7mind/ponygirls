@@ -279,21 +279,27 @@ final class PostgresToMongoTransferCommandTest extends ServerSuite {
   private def kindsOf(manifest: SealedManifest): String =
     manifest.kinds.filter(_.count > 0).map(k => s"${k.kind}=${k.count}").mkString(" ")
 
-  database.test("an undisturbed run moves a real PostgreSQL archive to a real MongoDB; the shipped entrance refuses the same configuration") { mongo =>
+  database.test("an undisturbed run of the shipped registry moves a real PostgreSQL archive to a real MongoDB") { mongo =>
     timed("run") { inWorld(mongo) { w =>
       val expected = w.pgFacts()
       // What makes the equality with MongoDB's answer distinguishing: an empty target answers no login and no credential
       // for every user, so some user of PostgreSQL's answer must have one, and the targets must not be empty either.
       assert(expected.users.exists((_, login, _, credential) => login.nonEmpty || credential.nonEmpty), "no user of the source has a login or a credential")
       assert(expected.targets.nonEmpty, "the source has no owner target")
-      // The shipped entrance, for the very configuration that succeeds below: refused before anything is frozen or opened.
+      // Main.run with the shipped registry passes MongoDB's Store slot and is refused the scratch directory that does not exist (the
+      // next check in the command's order, with one answer on a host and in the build sandbox), before anything is frozen or opened.
       assert(w.inventory.objects.isEmpty, "the database of the case is not empty before the command")
-      w.refused(w.invoke("run", via = TransferCommand.shipped), Refusal.NotReady)
+      val absent = w.dir.resolve("config-absent-scratch.json")
+      Files.writeString(absent, TransferCommandTestInputs.put(TransferCommandTestInputs.settings(w.config, w.archive,
+        w.dir.resolve("absent-scratch")), "mongodb", w.mongoJson(mongo.endpoint.database)).noSpaces)
+      val (exit, _, lines) = IdentityCases.command("migrate-store", absent.toString, "run", w.id.value.toString)
+      same((exit, lines.exists(_.endsWith(" invalid member=transfer.scratchDirectory"))), (2, true), lines)
       same(w.sourceNow(), SourceStanding.Active(w.archive))
       assert(w.inventory.objects.isEmpty && w.inventory.headRows.isEmpty, "the shipped entrance touched the target")
-      same(w.opened.get(), 0)
 
-      val done = w.invoke("run")
+      // The run itself: the shipped registry's own opener (the case's counting opener is never asked).
+      val done = w.invoke("run", via = TransferCommand.shipped)
+      same(w.opened.get(), 0)
       same(done.code, 0)
       same(done.out.size, 1)
       same(phasesOf(done), Steps)
