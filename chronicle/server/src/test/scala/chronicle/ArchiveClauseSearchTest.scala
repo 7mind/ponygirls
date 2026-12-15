@@ -326,7 +326,7 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     }
   }}
 
-  test("OR.R42, OR.R16: in the default mode a request gives its transaction the floor of 16 MB of working memory before its first statement that reads a list, and by meaning it sets none; each sends one lock statement, its mode's, before its first clause's statement") { database { s =>
+  test("OR.R42, OR.R16: in the default mode a request gives its transaction the floor of 16 MB of working memory before its first statement that reads a list, and by meaning it sets none for a clause that walks the index; each sends one lock statement, its mode's, before its first clause's statement") { database { s =>
     publish(s,"a",head("kettle notes",List("a copper kettle")),_ => east)
     door(s) { d =>
       val (_,hybrid)=d.executed(searched(d.index,card("copper NOT iron")))
