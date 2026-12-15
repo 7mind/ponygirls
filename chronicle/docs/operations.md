@@ -4113,7 +4113,8 @@ run" or "a run" without one of the two names is of an earlier run.
   - *A filter that leaves too few pieces for a first pass.*
     The bounds below are of `search.index: legacy`. Under `shared` the Archive's list and Search by clauses go through
     the shared index: every ranking is exact by default (`search.indexScan: exact`); with `approximate` a ranking is
-    exact up to 125,000 admitted pieces, and a short index scan is completed exactly up to 500,000.
+    exact up to 125,000 admitted pieces, and an index scan that is still short after its wider pass is completed
+    exactly up to 500,000.
     A first pass (here and below of the session search of
     `search.index: legacy`, the default) that returns fewer than 1,000 pieces has its leg's visible set counted, up
     to 250,001 pieces. Where the pass has returned as many pieces as the set holds, the
