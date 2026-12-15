@@ -122,10 +122,10 @@ private[clickhouse] object Rehearsed {
     "2026-10-26T00:00:00Z", CollectorCounters(1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 123L), 123L, 123L, None, None)
   val receivedAt: Instant = Instant.parse("2026-03-01T04:05:06.128101Z")
 
-  def indexing(auth: Auth, cfg: Config, method: String, path: String, body: Option[Json], cookie: String): String = {
+  def indexing(auth: Auth, cfg: Config, method: String, path: String, body: Option[Json], cookie: String, actor: Option[String]): String = {
     val reply = AccountPlane.resource(auth.accounts, auth.declared, auth.clock).use { plane =>
       plane.api.handleIndexing(cfg.indexingPolicy, plane.declared, auth.indexing(plane),
-        ponygirls.auth.AccountRequest(method, path, body, Vector.empty, auth.accountSession(cookie), Some(cookie), "192.0.2.251"))
+        ponygirls.auth.AccountRequest(method, path, body, actor.map(ponygirls.auth.AccountJson.actor).toVector, auth.accountSession(cookie), Some(cookie), "192.0.2.251"))
     }.unsafeRunSync()
     s"${reply.status} ${reply.body.noSpaces}"
   }
@@ -185,6 +185,23 @@ private[clickhouse] object Rehearsed {
       try use(new AccountWorld(cfg, db, f, dir))
       finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
     }}}
+  }
+  /** The archive started under the fixture's configuration and seeded by `before`, and then started again under the configuration that
+    * `change` makes of it, as a second deployment does (`PostgresLifecycle.start`): the registry that start leaves holds both. The world
+    * is of the second configuration. */
+  def inEvolvedWorld[A](change: Config => Config)(before: (Config, Database) => Unit)(use: (World, Config) => A): A = Pair.postgres { base =>
+    Pair.started(base) { first =>
+      before(base, first)
+      val next = change(base)
+      Using.resource(new Database(next, IndexProfileCatalog.current(next))) { second =>
+        new PostgresLifecycle(second, next, EmbeddingResolution.declared(next, second.transaction(EmbeddingLedger.saved)), _ => ())
+          .start(ArchiveDeclaration.of(next, IndexProfileCatalog.current(next)), _ => ())
+        ClickHouseFixture { f => TransferCommandTestInputs.scratch { dir =>
+          try use(new World(next, second, f, dir), base)
+          finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
+        }}
+      }
+    }
   }
   /** The checked completion of a command of a `World`: the decision the command left. */
   def completed(w: World, done: Ran): Unit = { same((done.code, done.out.size), (0, 1), done.text); w.decision(); () }
@@ -276,9 +293,9 @@ final class PostgresToClickHouseRehearsedAuthorityTest extends munit.FunSuite {
       "sign-in of the approved account: " + imperative(k.approved),
       "sign-in of the pending account: " + imperative(k.pending),
       "sign-in of the enrolled name, no password yet: " + imperative(k.enrolled),
-      "indexing of a: " + indexing(auth, cfg, "GET", "/indexing", None, s.a),
-      "indexing of b: " + indexing(auth, cfg, "GET", "/indexing", None, s.b),
-      "indexing users: " + indexing(auth, cfg, "GET", "/admin/indexing", None, s.a))
+      "indexing of a: " + indexing(auth, cfg, "GET", "/indexing", None, s.a, Some("a")),
+      "indexing of b: " + indexing(auth, cfg, "GET", "/indexing", None, s.b, Some("b")),
+      "indexing users: " + indexing(auth, cfg, "GET", "/admin/indexing", None, s.a, Some("a")))
   }
 
   test("accounts, sessions, tokens, groups, invites, replay, enrollment and preferences of a real PostgreSQL archive answer the same after the real command and a selected start") {
@@ -314,9 +331,9 @@ final class PostgresToClickHouseRehearsedAuthorityTest extends munit.FunSuite {
       same(dispatch.signUpReply(approved).status, 202)
       same(dispatch.request("POST", s"/admin/users/$approved/approve", Some(Json.obj()), Some(cookieA), Some("a")).status, 200)
       same(dispatch.request("POST", "/admin/enrollments", Some(Json.obj("username" -> Json.fromString(enrolled))), Some(cookieA), Some("a")).status, 200)
-      same(indexing(auth, w.cfg, "POST", "/indexing", Some(Json.obj("choice" -> Json.fromString("disabled"))), cookieA).take(3), "200")
+      same(indexing(auth, w.cfg, "POST", "/indexing", Some(Json.obj("choice" -> Json.fromString("disabled"))), cookieA, Some("a")).take(3), "200")
       same(indexing(auth, w.cfg, "POST", "/admin/indexing", Some(Json.obj("userId" -> Json.fromString("b"), "override" -> Json.fromString("enabled"),
-        "currentPassword" -> Json.fromString(AccountFixtures.password))), cookieA).take(3), "200")
+        "currentPassword" -> Json.fromString(AccountFixtures.password))), cookieA, Some("a")).take(3), "200")
       val secrets = new Secrets(cookieA, cookieB, cookieC, live.secret.get, dead.secret.get, member.secret.get)
       val known = Known(group, groupKey, groupName, session, pending, approved, enrolled)
       val widened = widen(pg, secrets, "rehearsal widening")
@@ -349,7 +366,7 @@ final class PostgresToClickHouseRehearsedAuthorityTest extends munit.FunSuite {
   }
 }
 
-/** The retained-width import, refused today. */
+/** The retained-width import, refused today, and its same-width control. */
 final class PostgresToClickHouseRehearsedWidthTest extends munit.FunSuite {
   // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
   override val munitTimeout: Duration = 20.minutes
@@ -362,81 +379,86 @@ final class PostgresToClickHouseRehearsedWidthTest extends munit.FunSuite {
       "preview of the owner's profile switch: " + said(auth.previewOwnerProfileSwitch(ia)),
       s"epochs: security=${d.epochs.security()} indexing=${d.epochs.indexing()}") ++ queue(d, "a")
   }
+  private def spaceChanges(db: Database): Int = db.transaction(c => Sql.one(c, "SELECT count(*) FROM ch_embedding_space_changes")(_.getInt(1)).get)
 
   test("a completed import that retains an earlier width is refused before any write, twice and by the stopped commands, whole and typed (the stated limit store-import-widths)") {
-    timed("retained width") { inWorld { w =>
-      val current = w.db.profiles.preferred
-      val historical = IndexProfileCatalog.current(w.cfg.copy(embedding = w.cfg.embedding.copy(dimensions = current.embedding.dimensions + 2,
-        revision = "retained earlier space"))).preferred
-      val retained = IndexProfileCatalog.contextAware(historical.embedding, Json.arr(Json.fromString("earlier width descriptor")))
-      w.db.transaction { c => IndexProfiles.register(c, retained) }
-      val pg = postgresDoors(w.db, w.cfg)
-      pg.archive.ingest("a", ingestion(List(message("w0", 0, "kept beside the earlier width"))))
-      val done = w.invoke("run")
-      completed(w, done)
-      // The real transfer carried both registrations: the earlier space and its own profile, and the tables of its width.
-      val spaces = w.f.db.rows("SELECT key, argMax(deleted, seq) AS gone FROM control WHERE kind = 'space' GROUP BY key HAVING gone = 0").map(_.text("key"))
-      val profiles = w.f.db.rows("SELECT key, argMax(deleted, seq) AS gone FROM control WHERE kind = 'profile' GROUP BY key HAVING gone = 0").map(_.text("key"))
-      assert(spaces.exists(_.contains(historical.embedding.id)) && spaces.exists(_.contains(current.embedding.id)), s"the import holds ${spaces.size} spaces")
-      assert(profiles.exists(_.contains(retained.profile)) && profiles.exists(_.contains(current.profile)), s"the import holds ${profiles.size} profiles")
-      assert(w.tables().contains(ChronicleTables.vectors(historical.embedding.dimensions).name), "the importer made no table of the retained width")
-      val SourceStanding.Retired(retirement) = w.sourceNow(): @unchecked
-      val before = image(w.f)
-      launching(w.cfg, w.f) { path =>
-        val widths = code(ClickHouseSelectedFailures.widths)
-        for (attempt <- 1 to 2) {
-          val (stage, cause) = refusedServing(path)
-          same((stage, code(cause)), ("identity", widths), s"serving attempt $attempt")
-          same(image(w.f), before, s"serving attempt $attempt changed the database")
-        }
-        for ((name, arguments) <- Verbs :+ ("collect-store" -> List.empty[String])) {
-          val (answer, printed) = command(path, name, arguments*)
-          answer match {
-            case Failure(error) => val (stage, _, cause) = unstage(error); same((stage, code(cause), printed), ("identity", widths, Vector.empty[String]), name)
-            case Success(clean) => throw new AssertionError(s"$name answered $clean on a retained-width import")
+    timed("retained width") {
+      // The archive is started under a space of one width, holds work under it, and is started again under a space of another width.
+      inEvolvedWorld(c => c.copy(embedding = c.embedding.copy(dimensions = c.embedding.dimensions + 2, revision = "retained later space"))) { (cfg, db) =>
+        postgresDoors(db, cfg).archive.ingest("a", ingestion(List(message("w0", 0, "kept beside the later width"))))
+      } { (w, base) =>
+        val earlier = IndexProfileCatalog.current(base).preferred
+        val current = IndexProfileCatalog.current(w.cfg).preferred
+        assert(earlier.embedding.dimensions != current.embedding.dimensions && earlier.profile != current.profile)
+        println(s"  the source's registry holds both spaces; its space changes: ${spaceChanges(w.db)}")
+        val done = w.invoke("run")
+        completed(w, done)
+        // The real transfer carried both registrations: the earlier space and its own profile, and the tables of its width.
+        val spaces = w.f.db.rows("SELECT key, argMax(deleted, seq) AS gone FROM control WHERE kind = 'space' GROUP BY key HAVING gone = 0").map(_.text("key"))
+        val profiles = w.f.db.rows("SELECT key, argMax(deleted, seq) AS gone FROM control WHERE kind = 'profile' GROUP BY key HAVING gone = 0").map(_.text("key"))
+        assert(spaces.exists(_.contains(earlier.embedding.id)) && spaces.exists(_.contains(current.embedding.id)), s"the import holds ${spaces.size} spaces")
+        assert(profiles.exists(_.contains(earlier.profile)) && profiles.exists(_.contains(current.profile)), s"the import holds ${profiles.size} profiles")
+        assert(w.tables().contains(ChronicleTables.vectors(earlier.embedding.dimensions).name), "the importer made no table of the retained width")
+        val SourceStanding.Retired(retirement) = w.sourceNow(): @unchecked
+        val before = image(w.f)
+        launching(w.cfg, w.f) { path =>
+          val widths = code(ClickHouseSelectedFailures.widths)
+          for (attempt <- 1 to 2) {
+            val (stage, cause) = refusedServing(path)
+            same((stage, code(cause)), ("identity", widths), s"serving attempt $attempt")
+            same(image(w.f), before, s"serving attempt $attempt changed the database")
           }
+          for ((name, arguments) <- Verbs :+ ("collect-store" -> List.empty[String])) {
+            val (answer, printed) = command(path, name, arguments*)
+            answer match {
+              case Failure(error) => val (stage, _, cause) = unstage(error); same((stage, code(cause), printed), ("identity", widths, Vector.empty[String]), name)
+              case Success(clean) => throw new AssertionError(s"$name answered $clean on a retained-width import")
+            }
+          }
+          same(image(w.f), before, "the refused starts changed the database")
+          same(w.sourceNow(), SourceStanding.Retired(retirement), "the source's retirement")
+          println(s"  the retained-width import was refused twice and by four stopped commands with ${before.size} rows and tables unchanged")
         }
-        same(image(w.f), before, "the refused starts changed the database")
-        same(w.sourceNow(), SourceStanding.Retired(retirement), "the source's retirement")
-        println(s"  the retained-width import was refused twice and by four stopped commands with ${before.size} rows and tables unchanged")
       }
-    }}
+    }
   }
 
-  test("the same-width control serves twice: the registry, the owner's retarget history and the profile of new work answer what PostgreSQL answered") {
-    timed("same-width control") { inWorld { w =>
-      val pg = postgresDoors(w.db, w.cfg)
-      val (cookie, _) = AccountFixtures.session(pg.auth, "a")
-      val alternative = IndexProfileCatalog.current(w.cfg.copy(annotation = w.cfg.annotation.copy(model = "other annotation")))
-      w.db.transaction { c =>
-        alternative.register(c)
-        val plan = OwnerProfileSwitch.preview(c, "a", alternative)
-        OwnerProfileSwitch.apply(c, "a", OwnerProfileSwitch.Apply(UUID.randomUUID(), plan.targetProfile, plan.selectionHash), alternative)
-      }
-      pg.archive.ingest("a", ingestion(List(message("w0", 0, "new work after the retarget"))))
-      val before = serveLines(pg, cookie)
-      lines("registry and work (PostgreSQL before the freeze)", before)
-      assert(before.exists(_.contains(alternative.preferred.profile)), "the retarget is not in the source's jobs")
-      completed(w, w.invoke("run"))
-      launching(w.cfg, w.f) { path =>
-        serving(path) { ch =>
-          same(serveLines(ch, cookie), before, "the first serving")
-          // The owner switches back to the declared profile; new work then runs under it.
-          val ia = ch.auth.browser(cookie)
-          val plan = ch.auth.previewOwnerProfileSwitch(ia)
-          ch.auth.applyOwnerProfileSwitch(ia, OwnerProfileSwitch.Apply(UUID.randomUUID(), plan.targetProfile, plan.selectionHash), Vector.empty)
-          same(ch.auth.previewOwnerProfileSwitch(ia).currentProfile, plan.targetProfile)
-          val fresh = ch.archive.ingest("a", ingestion(List(message("w1", 0, "work after the owner's switch"))))
-          val job = ch.activity.jobs("a", ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, 100)).jobs.find(_.job.id == fresh.jobId)
-          same(job.map(_.profile), Some(plan.targetProfile))
+  test("the same-width control serves twice: the registry, the owner's retarget and the profile of new work answer what PostgreSQL answered") {
+    var cookie = ""
+    timed("same-width control") {
+      // A second deployment with another annotation model: the same width, a profile of its own, and an owner who switches to it.
+      inEvolvedWorld(c => c.copy(annotation = c.annotation.copy(model = "other annotation"))) { (cfg, db) =>
+        val d = postgresDoors(db, cfg)
+        cookie = AccountFixtures.session(d.auth, "a")._1
+        d.archive.ingest("a", ingestion(List(message("w0", 0, "work under the earlier profile"))))
+      } { (w, base) =>
+        val earlier = IndexProfileCatalog.current(base).preferred
+        val current = IndexProfileCatalog.current(w.cfg).preferred
+        assert(earlier.embedding.dimensions == current.embedding.dimensions && earlier.profile != current.profile)
+        val pg = postgresDoors(w.db, w.cfg)
+        val ia = pg.auth.browser(cookie)
+        val plan = pg.auth.previewOwnerProfileSwitch(ia)
+        same((plan.currentProfile, plan.targetProfile), (earlier.profile, current.profile))
+        pg.auth.applyOwnerProfileSwitch(ia, OwnerProfileSwitch.Apply(UUID.randomUUID(), plan.targetProfile, plan.selectionHash), Vector.empty)
+        pg.archive.ingest("a", ingestion(List(message("w1", 0, "work under the current profile"))))
+        val before = serveLines(pg, cookie)
+        lines("registry and work (PostgreSQL before the freeze)", before)
+        assert(before.exists(_.contains(earlier.profile)) && before.exists(_.contains(current.profile)), "the source's jobs do not show both profiles")
+        completed(w, w.invoke("run"))
+        launching(w.cfg, w.f) { path =>
+          serving(path) { ch =>
+            same(serveLines(ch, cookie), before, "the first serving")
+            val fresh = ch.archive.ingest("a", ingestion(List(message("w2", 0, "work after the move"))))
+            val job = ch.activity.jobs("a", ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, 100)).jobs.find(_.job.id == fresh.jobId)
+            same(job.map(_.profile), Some(current.profile))
+          }
+          serving(path) { ch =>
+            same(ch.auth.previewOwnerProfileSwitch(ch.auth.browser(cookie)).currentProfile, current.profile)
+            assert(queue(ch, "a").exists(_.contains(earlier.profile)), "the second serving lost the earlier profile's job")
+          }
         }
-        serving(path) { ch =>
-          val ia = ch.auth.browser(cookie)
-          same(ch.auth.previewOwnerProfileSwitch(ia).currentProfile, w.db.profiles.preferred.profile)
-          assert(queue(ch, "a").exists(_.contains(alternative.preferred.profile)), "the second serving lost the first job")
-        }
       }
-    }}
+    }
   }
 }
 
@@ -503,11 +525,18 @@ final class PostgresToClickHouseRehearsedContentTest extends munit.FunSuite {
       send(pg.uploads, "a", abandoned, part(0, more))
       pg.uploads.abort("a", abandoned)
       same((receipt.sessionId, receipt.revision), (first.sessionId, 2))
+      val later = pi("z", "r", "user", "third revision", 4)
+      val appended = pg.uploads.open("a", declaration(uploaded, 2, base ++ delta ++ later, Some(base ++ delta))).uploadId
+      send(pg.uploads, "a", appended, part(0, later))
+      val receipt3 = pg.uploads.commit("a", appended)
+      same((receipt3.sessionId, receipt3.revision), (first.sessionId, 3))
       val subjects = Vector(Subject("rewritten", r2.sessionId, 2, Vector((1, "p1", "revision"), (2, "c1", "revision"))),
-        Subject("uploaded", first.sessionId, 2, Vector((1, "m", "base"), (2, "r", "delta"))))
+        Subject("uploaded", first.sessionId, 3, Vector((1, "m", "base"), (2, "r", "delta"), (3, "z", "third"))))
       def uploads(d: RehearsedDoors): Vector[String] = Vector(
         "committed status: " + said(uploadState(d.uploads.status("a", committed))),
         "aborted status: " + said(uploadState(d.uploads.status("a", abandoned))),
+        "third revision's status: " + said(uploadState(d.uploads.status("a", appended))),
+        "third revision's commit again: " + said(d.uploads.commit("a", appended) == receipt3),
         "open of the committed declaration again: " + said(uploadState(d.uploads.open("a", open))),
         "commit again: " + said(d.uploads.commit("a", committed)),
         "a part to the committed attempt: " + said(d.uploads.appendPart("a", committed, part(2, delta), 10L).phase),
@@ -527,25 +556,25 @@ final class PostgresToClickHouseRehearsedContentTest extends munit.FunSuite {
         }
         // The second serving appends to the uploaded source through the upload door; the prior revisions are as they were.
         serving(path) { ch =>
-          val frozen = pinned(ch, subjects(1), Vector(Some(1), Some(2)))
-          val later = pi("z", "n", "user", "appended after the move", 4)
-          val third = declaration(uploaded, 2, base ++ delta ++ later, Some(base ++ delta))
-          val live = ch.uploads.open("a", third).uploadId
-          val sent = send(ch.uploads, "a", live, part(0, later))
+          val frozen = pinned(ch, subjects(1), Vector(Some(1), Some(2), Some(3)))
+          val after = pi("y", "z", "user", "appended after the move", 5)
+          val fourth = declaration(uploaded, 3, base ++ delta ++ later ++ after, Some(base ++ delta ++ later))
+          val live = ch.uploads.open("a", fourth).uploadId
+          val sent = send(ch.uploads, "a", live, part(0, after))
           same((sent.receivedParts, sent.receivedMessages), (1, 1))
           val done = ch.uploads.commit("a", live)
-          same((done.sessionId, done.revision), (first.sessionId, 3))
-          same(ch.reads.messages("a", first.sessionId, 0, 100, Some(ContentView(3, None))).messages.map(m => (m.id, m.text)), (base ++ delta ++ later).messages.map(m => (m.id, m.text)))
-          same(ch.reads.messages("a", first.sessionId, 0, 100, None).total, 3)
-          same(pinned(ch, subjects(1), Vector(Some(1), Some(2))), frozen, "an append changed a prior revision")
+          same((done.sessionId, done.revision), (first.sessionId, 4))
+          same(ch.reads.messages("a", first.sessionId, 0, 100, Some(ContentView(4, None))).messages.map(m => (m.id, m.text)), (base ++ delta ++ later ++ after).messages.map(m => (m.id, m.text)))
+          same(ch.reads.messages("a", first.sessionId, 0, 100, None).total, 4)
+          same(pinned(ch, subjects(1), Vector(Some(1), Some(2), Some(3))), frozen, "an append changed a prior revision")
           same(ch.uploads.status("a", live).phase, UploadPhase.Committed)
           same(ch.uploads.commit("a", live), done)
           // An attempt opened and aborted on the imported source.
-          val gone = ch.uploads.open("a", declaration(uploaded, 3, base ++ delta ++ later ++ more, Some(base ++ delta ++ later))).uploadId
+          val gone = ch.uploads.open("a", declaration(uploaded, 4, base ++ delta ++ later ++ after ++ more, Some(base ++ delta ++ later ++ after))).uploadId
           same(ch.uploads.abort("a", gone).phase, UploadPhase.Aborted)
         }
         serving(path) { ch =>
-          same(ch.reads.messages("a", first.sessionId, 0, 100, None).total, 3, "the append survives a restart")
+          same(ch.reads.messages("a", first.sessionId, 0, 100, None).total, 4, "the append survives a restart")
         }
       }
     }}
@@ -577,12 +606,6 @@ final class PostgresToClickHouseRehearsedCohortTest extends munit.FunSuite {
       val retry = pg.auth.previewMassRetry(ia)
       val retryOp = Operation.ApplyMassRetry(retry.targetProfile, retry.selectionHash, true)
       val renewed = pg.auth.mutate(ia, ClientEnvelope(newer, retryOp))
-      val alternative = IndexProfileCatalog.current(w.cfg.copy(annotation = w.cfg.annotation.copy(model = "other annotation")))
-      w.db.transaction { c =>
-        alternative.register(c)
-        val switch = OwnerProfileSwitch.preview(c, "a", alternative)
-        OwnerProfileSwitch.apply(c, "a", OwnerProfileSwitch.Apply(UUID.randomUUID(), switch.targetProfile, switch.selectionHash), alternative)
-      }
       same(pg.collectors.update("a", collectorReport(5L), receivedAt), CollectorProgressAck(5L, true))
       same(pg.collectors.update("a", collectorReport(5L), receivedAt.plusSeconds(1)), CollectorProgressAck(5L, false))
       same(pg.collectors.update("a", collectorReport(3L), receivedAt.plusSeconds(2)), CollectorProgressAck(5L, false))
