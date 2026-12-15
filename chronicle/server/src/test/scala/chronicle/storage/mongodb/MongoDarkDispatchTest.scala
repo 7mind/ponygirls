@@ -155,7 +155,7 @@ final class MongoDarkDispatchTest extends munit.FunSuite {
       store.direct.prepare()
       store.write { unit =>
         unit.admit(1L, 2L)
-        MutationReceipts.collection.in(unit).put(Doc("_id" -> Doc.text("stray")))
+        PurgedSources.queue.in(unit).put(Doc("_id" -> Doc.text("stray")))
       }
     }
   }
