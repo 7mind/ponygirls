@@ -62,9 +62,11 @@ OTHER_STATEMENTS = ('LOCK TABLE ch_search_chunks,ch_revision_info,ch_lineage_seg
 # with a field and no field tag:) the walk tests the row by that select and its statement has no such fragment; the
 # script's one Search by clauses has no field.
 RETRIEVAL_INDEX = 'ch.session_id IN (SELECT a.id FROM admitted a)'
-# Exactly, the way Sessions of PieceRetrieval.nearest: what it selects of PieceRetrieval.pieces, of the form piece the
-# row's vector, of the form text the distance (StoredVector.Text.exact).
-RETRIEVAL_EXACT = {'piece': 'ch.embedding FROM admitted c', 'text': 'AS distance FROM admitted c'}[FORM]
+# Exactly, the way Sessions of PieceRetrieval.nearest. Of the form piece: what it selects of PieceRetrieval.pieces, the
+# row's vector. Of the form text: the relation of the set's references, which the ranking of a set as a set makes
+# (StoredVector.Text.ranked) and no other statement does: the scope's ranking and the Archive's operand rank piece
+# by piece (StoredVector.Text.exact) and have no such relation.
+RETRIEVAL_EXACT = {'piece': 'ch.embedding FROM admitted c', 'text': 'set_refs AS MATERIALIZED('}[FORM]
 # The count of the admitted pieces: PieceRetrieval.count.
 RETRIEVAL_COUNT = 'SELECT 1 FROM admitted c'
 # An operand of the Archive (ArchiveIndex.scala, PostgresArchiveIndex.compile), which answers the Archive's list and a
