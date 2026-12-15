@@ -278,6 +278,7 @@ private[clickhouse] object FilesTransferRehearsal extends munit.Assertions {
     }
     /** A write at the source is refused by type while it is Frozen or Retired: the door does not open, or the fence refuses the write. */
     def sourceWriteRefused(): Unit = {
+      val before = listing(root.path)
       val error = Try(serving(s => s.archive.ingest("a", UploadFixtures.request(UploadFixtures.source(), 0, UploadFixtures.header(9) ++ UploadFixtures.pi("w", "s", "user", "refused", 1)))))
       val chain = error.failed.toOption.toList.flatMap(e => Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toList)
       assert(chain.exists {
@@ -286,6 +287,7 @@ private[clickhouse] object FilesTransferRehearsal extends munit.Assertions {
         case s: java.sql.SQLException => s.getSQLState == PostgresTransferFence.GuardState
         case _ => false
       }, s"expected a typed refusal of a source write, got $error")
+      assertEquals(listing(root.path), before, "a refused source write changed the directory")
     }
 
     // ---- ClickHouse, read on newly acquired connections (the fixture's own statements, never the product's) ----
@@ -519,7 +521,9 @@ final class PostgresToClickHouseFilesTransferCommandTest extends munit.FunSuite 
           val now = listing(w.root.path)
           val added = grew(handed, now, "after the first handle")(isFresh)
           val news = added.filter(_.matches(ObjectName))
-          assert(news.size >= 2 && news.forall(n => !originals.contains(n)), s"new objects of a new identity: $news")
+          // One part upload and one new source: exactly two new objects, each of a fresh identity.
+          assertEquals(news.size, 2)
+          assert(news.forall(n => !originals.contains(n)), s"new objects of a new identity: $news")
           assertEquals(stampsOf(now), stampsOf(handed))
           assertEquals(w.targetNow(), TargetStanding.Complete(complete): TargetStanding)
         }
@@ -530,10 +534,12 @@ final class PostgresToClickHouseFilesTransferCommandTest extends munit.FunSuite 
           w.serve { ready =>
             val native = ready.native
             val raws = native.rawStore(64)
+            assertEquals(listing(w.root.path), afterFirst, "the second acquisition changed the directory")
             assertEquals(Vector("a", "b").map(r => r -> seen(native, raws, r, session, 1, spans, head = false).map(_.copy(info = None))),
               before.map((r, s) => r -> s.map(_.copy(info = None))))
             assertEquals(raws.raw("a", session, Some(2)).files.map(_.content), List(appended.raw))
             assertEquals(raws.raw("a", freshSession, Some(1)).files.map(_.content), List(fresh.raw))
+            assertEquals(listing(w.root.path), afterFirst, "the reads of the second handle changed the directory")
             val third = appended ++ UploadFixtures.pi("a3", "a2", "user", "third é", 3)
             val uploadsOf = native.uploadStore(UploadPolicy.production)
             val open = uploadsOf.open("a", UploadFixtures.declaration(identity, 2, third, Some(appended)))
@@ -551,7 +557,9 @@ final class PostgresToClickHouseFilesTransferCommandTest extends munit.FunSuite 
             assertEquals(w.targetNow(), TargetStanding.Complete(complete): TargetStanding)
           }
           val last = listing(w.root.path)
-          grew(afterFirst, last, "after the second handle")(isFresh)
+          val added = grew(afterFirst, last, "after the second handle")(isFresh)
+          // One part upload and one ingest: exactly two new objects, none of an earlier identity.
+          assertEquals(added.count(_.matches(ObjectName)), 2)
           assertEquals(stampsOf(last), stampsOf(handed))
           assert(w.rootNow()._1.isInstanceOf[SourceStanding.Retired])
         }
@@ -608,16 +616,17 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
         case _ => ()
       }
       val proxy = new FaultProxy(w.f.db.server.uri)
-      var lost0 = Ran(1, Nil, Nil)
       try {
         w.endpoint = w.endpoint.copy(uri = proxy.uri)
         proxy.arm(call => call.parameter("query").orElse(Some(call.text)).exists(_.startsWith("INSERT INTO ch_")), Fault.DropAnswer(() => ()))
         w.hooks.afterCommit = revisionCut
         val lost = w.invoke("run")
-        lost0 = lost
         println(s"  STORE'S OWN ANSWER (a stage INSERT reply lost): exit ${lost.code}, refusal ${lost.refusal}, kind ${lost.kind}, unknown ${lost.unknown}, unused faults ${proxy.unused}, cut at the revision unit ${lostEntry.nonEmpty}")
-        steps("a lost stage INSERT reply is reached; the journal holds exactly the receipts of the committed units, none of the lost stage") {
+        steps("a lost stage INSERT reply is reached and answered as unknown: no verdict, nothing resubmitted, no revision unit; the journal holds exactly the committed receipts") {
           assertEquals(proxy.unused, 0, "no stage INSERT statement was seen by the proxy: unreachable")
+          // The invocation ended at the lost reply: unknown outcome (exit 1, no refusal code), before any revision unit committed.
+          assertEquals((lost.code, lost.unknown, lost.refusal), (1, true, None), lost.text)
+          assertEquals(lostEntry, None)
           assert(w.sourceNow().isInstanceOf[SourceStanding.Frozen])
           w.targetNow() match {
             case TargetStanding.Reserved(_, progress) => assertEquals(journalRows(), progress.sequence.value)
@@ -630,7 +639,7 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
 
       // 2. Lose the reply of the first unit that copied revisions (committed and durable); compare the receipt independently.
       w.hooks.afterCommit = revisionCut
-      val cut = if (lostEntry.nonEmpty) lost0 else w.invoke("resume")
+      val cut = w.invoke("resume")
       steps("the lost copy reply is the committed receipt: reservation, sequence, digest, named stages, physical commit, next cursor") {
         assertEquals((cut.code, cut.unknown, cut.refusal), (1, true, None), cut.text)
         val entry = lostEntry.getOrElse(fail("the revision unit never committed"))
@@ -710,7 +719,7 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
         val pinned = w.invoke("resume", w.jsonFor(w.endpoint, wrong))
         println(s"  STORE'S OWN ANSWER (a wrong pin): code ${pinned.refusal}, kind ${pinned.kind}, phase ${pinned.phase}")
         assertEquals(pinned.code, 1, pinned.text)
-        assert(pinned.refusal.exists(Set(Refusal.RootAuthority, Refusal.Placement).map(_.toString)), pinned.text)
+        assertEquals(pinned.refusal, Some(Refusal.Placement.toString), pinned.text)
         unmoved("pin")
       }
 
@@ -729,9 +738,13 @@ final class PostgresToClickHouseFilesTransferResumeTest extends munit.FunSuite {
         w.sourceWriteRefused()
       }
       steps("the dark entrance serves the older published revision and the newer head as PostgreSQL answered: raw, messages, passages, spans, statuses") {
+        val atServe = listing(w.root.path)
         w.serve { ready =>
+          assertEquals(listing(w.root.path), atServe, "the acquisition changed the directory")
           assertEquals(Vector("a", "b").map(r => r -> doors(ready.native, ready.native.rawStore(64), r, sourceId, published)), pgDoors)
+          assertEquals(listing(w.root.path), atServe, "the reads changed the directory")
         }
+        assertEquals(listing(w.root.path), atServe)
       }
       steps("a terminal resume is the historical Complete and changes nothing") {
         val done = w.targetNow()
@@ -838,9 +851,12 @@ final class PostgresToClickHouseFilesTransferEmptyFirstTest extends munit.FunSui
       val untouched = listing(w.root.path)
       assertEquals(w.pgCount("SELECT count(*) FROM ch_users"), 0L)
       assertEquals(objectsOf(untouched), Vector.empty[String])
-      w.hooks.afterCommit = (unit, _) => if (unit.expected.sequence.value == 0L) throw TransferFailure(Refusal.Interrupted)
+      var firstUnit = Option.empty[ImportUnit]
+      w.hooks.afterCommit = (unit, _) => if (unit.expected.sequence.value == 0L) { firstUnit = Some(unit); throw TransferFailure(Refusal.Interrupted) }
       val cut = w.invoke("run")
       steps.gate("the first unit is committed with the root, then the reply is lost") {
+        // The unit that was cut is the first copy unit, of the User kind, and its page holds no record.
+        assertEquals(firstUnit.map(u => (u.expected.phase, u.page.records.isEmpty)), Some((Phase.Copy(Logical.User, None), true)))
         assertEquals((cut.code, cut.unknown, cut.refusal), (1, true, None), cut.text)
         val roots = w.rows(ChronicleKinds.FileRoot.name).filter(_._4 == 0L)
         val receipts = w.rows(ClickHouseTransferRows.Journal).filter(r => r._4 == 0L && r._3 == ClickHouseTransferRows.slot(Sequence(0)))
@@ -902,8 +918,7 @@ final class PostgresToClickHouseFilesTransferWrongParentTest extends munit.FunSu
       println(s"  STORE'S OWN ANSWER (a substituted published parent): code ${refused.refusal}, kind ${refused.kind}, phase ${refused.phase}")
       steps("the substituted parent is refused, localized and typed; the source stays Frozen, nothing is verified, retired or stamped") {
         assertEquals((refused.code, refused.unknown), (1, false), refused.text)
-        assert(refused.refusal.exists(Set(Refusal.MissingLink, Refusal.InvalidRecord, Refusal.InvalidBytes, Refusal.InvalidDensity, Refusal.ManifestMismatch, Refusal.Placement).map(_.toString)), refused.text)
-        assert(refused.kind.nonEmpty, "the refusal is not localized")
+        assertEquals((refused.refusal, refused.kind, refused.phase), (Some(Refusal.MissingLink.toString), Some(Logical.Source.toString), Some("Readback")), refused.text)
         assert(w.sourceNow().isInstanceOf[SourceStanding.Frozen])
         assertEquals(w.rootNow()._2, None)
         assertEquals(w.versions(ClickHouseTransferRows.VerifiedEvent, ClickHouseTransferRows.CompleteEvent), Vector.empty)
@@ -964,8 +979,7 @@ final class PostgresToClickHouseFilesTransferExtentSwapTest extends munit.FunSui
       println(s"  STORE'S OWN ANSWER (swapped extent ids): code ${refused.refusal}, kind ${refused.kind}, phase ${refused.phase}")
       steps("the swap is refused, localized and typed; the source stays Frozen, nothing is verified, retired or stamped") {
         assertEquals((refused.code, refused.unknown), (1, false), refused.text)
-        assert(refused.refusal.exists(Set(Refusal.ManifestMismatch, Refusal.InvalidDensity, Refusal.InvalidBytes, Refusal.MissingLink).map(_.toString)), refused.text)
-        assertEquals(refused.kind, Some(Logical.FileExtent.toString))
+        assertEquals((refused.refusal, refused.kind, refused.phase), (Some(Refusal.InvalidDensity.toString), Some(Logical.FileExtent.toString), Some("Readback")), refused.text)
         assert(w.sourceNow().isInstanceOf[SourceStanding.Frozen])
         assertEquals(w.rootNow()._2, None)
         assertEquals(w.versions(ClickHouseTransferRows.VerifiedEvent, ClickHouseTransferRows.CompleteEvent), Vector.empty)
