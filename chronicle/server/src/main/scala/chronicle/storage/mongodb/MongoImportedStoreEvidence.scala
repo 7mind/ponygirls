@@ -6,7 +6,8 @@ import chronicle.storage.transfer.Manifest.Placement
 import com.mongodb.MongoClientSettings
 import org.bson.BsonDocument
 import ponygirls.auth.mongodb.MongoAccountTransferData
-import ponygirls.mongodb.{Doc, Index, MongoEndpoint, MongoFailure, MongoInventory, MongoStore, ReadUnit}
+import java.util.UUID
+import ponygirls.mongodb.{Doc, Index, MongoEndpoint, MongoFailure, MongoInventory, MongoStore, Query, ReadUnit}
 import ponygirls.retrieval.AdoptedManifest
 import ponygirls.retrieval.mongodb.MongoRetrieval
 import scala.jdk.CollectionConverters.*
@@ -20,6 +21,13 @@ import scala.jdk.CollectionConverters.*
   * journal receipt, the layout, the ledger, and for a start the counters, the registry, each namespace's rule and the
   * installation receipt); the physical catalogue and the incarnation again. The head the snapshot read is the physical
   * head on both sides, or the observation is [[MongoImportedStoreStart.Reason.Moved]].
+  *
+  * '''An interrupted creation''' ([[Shell]]). On an import that holds no installation receipt, a collection that the completion
+  * of the first serving makes (and the transfer does not) may be held bare: with its identity, default options, the implicit
+  * `_id_` index alone and no document. It is the first statement of `Direct.ensure` without the second, and counts as not yet
+  * made: it is listed among the `absent` and the serving's completion gives it its indexes. The proof of its emptiness is one
+  * bounded read of `_id` inside the snapshot, for each such candidate and for nothing else; both physical observations must hold
+  * the very same collection (name and identity, shape, still no document). Anything else of another shape stays [[Reason.Catalogue]].
   *
   * '''What has independent evidence and what has only the control document.''' The target incarnation, the anchor, the
   * reservation's binding digest, the last journal receipt (its generation, its nonce and the measured cost) and the head
@@ -43,7 +51,10 @@ private[mongodb] object MongoImportedStoreEvidence {
     * is present and exact, false where it is absent and the namespace holds nothing that needs one. `installed`: the joined
     * installation receipt, when one exists. `absent`: the collections of the release's catalogue that this database does not
     * hold yet (the first start of a native store makes them). */
-  final case class Serving(rules: Vector[(String, Boolean)], installed: Option[MongoSearchStartup.Witness], absent: Vector[String])
+  final case class Serving(rules: Vector[(String, Boolean)], installed: Option[MongoSearchStartup.Witness], absent: Vector[String], shells: Vector[Shell])
+  /** A bare, empty collection of the completion that a killed first serving left: its name and its identity. `absent` lists it too;
+    * `shells` keeps it apart from a collection that is really absent, and a replaced one is another [[Shell]]. */
+  final case class Shell(name: String, uuid: UUID)
   /** What a start compares: the configured profiles and the caller's resolution. */
   final case class Wanted(catalog: IndexProfileCatalog, resolved: MongoSearchStartup.Resolved)
   final class Read(val completion: Completion, val serving: Option[Serving], val saved: MongoSearchStartup.Saved, val head: Long) {
@@ -69,16 +80,20 @@ private[mongodb] object MongoImportedStoreEvidence {
   def read(store: MongoStore, endpoint: MongoEndpoint, wanted: Option[Wanted], selected: Placement): Read = {
     val before = physical(endpoint, store)
     val target = incarnation(before, endpoint)
-    val (completion, served, saved, head) = try store.read(unit => snapshot(unit, target, wanted, selected, () => requireExtents(before))) catch {
+    val (completion, served, saved, head) = try store.read(unit => snapshot(unit, target, wanted, selected, () => requireExtents(before), candidates(before))) catch {
       case failure: MongoFailure if failure.kind == MongoFailure.Kind.Layout => refuse(Reason.NotImported, "the store has no head")
     }
     val after = physical(endpoint, store)
     if (incarnation(after, endpoint) != target) refuse(Reason.Moved, "the database was replaced during the observation")
     if (!before.exactHead(head) || !after.exactHead(head)) refuse(Reason.Moved, "the head moved during the observation")
-    val serving = served.map { (rules, installed) =>
-      val absent = catalogue(before)
-      if (catalogue(after) != absent) refuse(Reason.Moved, "the catalogue changed during the observation")
-      Serving(rules, installed, absent)
+    val serving = served.map { (rules, installed, proven) =>
+      val names = proven.map(_.name).toSet
+      val absent = judged(before, names)
+      if (judged(after, names) != absent) refuse(Reason.Moved, "the catalogue changed during the observation")
+      // The emptiness was read in the snapshot; the same collection, still bare and with no document, is held on the other side.
+      if (candidates(after).filter(shell => names(shell.name)) != proven || after.objects.exists(obj => names(obj.name) && obj.hasDocuments))
+        refuse(Reason.Moved, "a bare collection changed during the observation")
+      Serving(rules, installed, absent, proven)
     }
     new Read(completion, serving, saved, head)
   }
@@ -95,7 +110,7 @@ private[mongodb] object MongoImportedStoreEvidence {
       refuse(Reason.Catalogue, "the file extent collections of the transfer are incomplete or not as the release declares them")
   }
 
-  private def snapshot(unit: ReadUnit, target: TargetId, wanted: Option[Wanted], selected: Placement, extents: () => Unit): (Completion, Option[(Vector[(String, Boolean)], Option[MongoSearchStartup.Witness])], MongoSearchStartup.Saved, Long) = {
+  private def snapshot(unit: ReadUnit, target: TargetId, wanted: Option[Wanted], selected: Placement, extents: () => Unit, candidates: Vector[Shell]): (Completion, Option[(Vector[(String, Boolean)], Option[MongoSearchStartup.Witness], Vector[Shell])], MongoSearchStartup.Saved, Long) = {
     val head = unit.head
     val state = MongoTransferJournal.current(unit).getOrElse {
       if (MongoTransferJournal.anchored(unit)) refuse(Reason.Evidence, "an anchor without a control document")
@@ -162,7 +177,8 @@ private[mongodb] object MongoImportedStoreEvidence {
         case Placement.Files(pin) => Some(pin)
       })
       if (installed.nonEmpty && !rules.forall(_._2)) refuse(Reason.Registry, "an installation receipt without both rules")
-      (rules, installed)
+      // One bounded read for each candidate, on a store that holds no receipt; none for anything else.
+      (rules, installed, if (installed.nonEmpty) Vector.empty else candidates.filter(shell => unit.in(shell.name).first(Query.all.projected(ContentRows.only("_id"))).isEmpty))
     }
     (Completion(target, state, last, ordinal, adoption), serving, saved, head)
   }
@@ -206,13 +222,29 @@ private[mongodb] object MongoImportedStoreEvidence {
       declared.forall(index => indexes.get(index.name).exists(matches(_, index.name, index.keys.toBsonDocument(classOf[BsonDocument], codecs), index.unique)))
   }
 
+  /** What the completion of the first serving makes and no transfer does: `UploadRows.messageIds` and the queue of the purged
+    * sources (the transfer's families, the accounts, the authority and the extent rows are made, with their indexes, by the
+    * transfer itself and keep the strict rule; the structured rows and the external purge queue declare no index). */
+  private lazy val completionMade: Map[String, Vector[Index]] = Vector(UploadRows.messageIds, PurgedSources.queue).map(c => c.name -> c.indexes).toMap
+
+  /** The collections held bare, as an interrupted creation leaves them, among those the completion makes: a plain collection with
+    * an identity, default options and the implicit `_id_` index alone. Whether one is empty is read in the snapshot, not here. */
+  private def candidates(observed: MongoInventory.Database): Vector[Shell] = observed.objects.flatMap { obj =>
+    completionMade.get(obj.name).filter(declared => declared.nonEmpty && obj.kind == "collection" && obj.options.isEmpty && obj.indexes.size == 1 &&
+      obj.indexes.forall(matches(_, "_id_", Doc("_id" -> Doc.int(1)), false))).flatMap(_ => obj.uuid.map(Shell(obj.name, _)))
+  }.sortBy(_.name)
+
   /** Each collection of [[known]] that this database holds has exactly its declared shape (a collection of another
     * shape is [[Reason.Catalogue]]); the names it does not hold yet, sorted, are the answer. */
-  def catalogue(observed: MongoInventory.Database): Vector[String] = {
+  def catalogue(observed: MongoInventory.Database): Vector[String] = judged(observed, Set.empty)
+
+  /** [[catalogue]], where the `bare` ones are proven shells of an interrupted creation: not yet made, so listed as absent. */
+  private def judged(observed: MongoInventory.Database, bare: Set[String]): Vector[String] = {
     val held = observed.objects.iterator.map(obj => obj.name -> obj).toMap
     known.toVector.sortBy(_._1).flatMap { (name, declared) =>
       held.get(name) match {
         case None => Some(name)
+        case Some(_) if bare(name) => Some(name)
         case Some(obj) =>
           if (!shaped(obj, declared)) refuse(Reason.Catalogue, s"the collection $name is not as the release declares it")
           None

@@ -333,7 +333,10 @@ final class MongoSelectedImportedTest extends ServerSuite {
       val missing = absent(db)
       val shaped = Catalogue.all.find(c => c.indexes.nonEmpty && missing.contains(c.name)).get
       db.store().direct.ensure(shaped.name, Vector.empty)
+      // One document: an empty bare collection of the completion is the shell of an interrupted creation and is let through.
+      put(db, shaped.name, Doc("_id" -> Doc.text("planted")))
       assert(db.indexes(shaped.name) == Set("_id_"))
+      assertEquals(db.rows(shaped.name).size, 1)
       refusing(db, "store-catalogue")(serving())
       scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.endpoint.uri))(_.getDatabase(db.name).getCollection(shaped.name).drop())
       assertEquals(absent(db), missing)
@@ -375,6 +378,16 @@ final class MongoSelectedImportedTest extends ServerSuite {
       // The two collections that only the completion makes and that declare an index: independently listed as absent.
       val made = Vector(UploadRows.messageIds, PurgedSources.queue)
       made.foreach(c => assertEquals(listed(db, c.name), None, c.name))
+      // The checked start without a candidate, and (below) with two: what the server was sent, and what the start reports as not yet made.
+      def inspected(label: String): Vector[String] = {
+        val observed = w.observe(); val probed = w.route().probed
+        val before = serverCost(db); val started = System.nanoTime()
+        val absentNames = run(MongoSelectedImported.inspect(w.settings(), w.resolution(observed), probed, w.reader.build).use(ready => IO.blocking(ready.absent)))
+        println(f"  inspection $label: ${(System.nanoTime() - started) / 1e9}%.3f s, load $load; server cost (requests, bytes sent, documents returned, index keys, documents examined; one serverStatus call included): ${serverCost(db).zip(before).map(_ - _).mkString(", ")}")
+        absentNames
+      }
+      val without = inspected("without a candidate")
+      assert(made.forall(c => without.contains(c.name)))
       def refused(): Unit = refusing(db, "store-catalogue")(w.serve(w.observe())(_ => fail("a handle was delivered")))
 
       // A collation, or an index beside `_id_`, makes the bare collection something else: refused, and removed again.
@@ -392,6 +405,8 @@ final class MongoSelectedImportedTest extends ServerSuite {
 
       // The interrupted creation itself: each collection made alone, with its identity read back.
       val planted = made.map(c => c.name -> bare(db, c.name)).toMap
+      val seen = inspected("with two candidates")
+      assert(made.forall(c => seen.contains(c.name)))
       // One document in the shell is no interrupted creation: refused; removing that plant alone lets the serving through.
       val kept = made.head.name
       driver(db)(_.getCollection(kept, classOf[BsonDocument]).insertOne(new BsonDocument("_id", new org.bson.BsonString("planted"))))
