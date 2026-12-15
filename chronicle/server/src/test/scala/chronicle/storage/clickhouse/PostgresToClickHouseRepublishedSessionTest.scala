@@ -335,7 +335,10 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   /** What a store holds of the search state of `session` (named `name`): the generation rows, the pieces journal's attempts, the
     * pieces namespace's heads and the published chunks, each with the ids that differ between two stores replaced by roles and the
     * digests (of content that carries those ids) by a mark. */
-  protected final case class Seed(generations: Vector[String], attempts: Vector[J.Attempt], heads: Vector[String], chunks: Vector[String], roles: Map[String, String])
+  protected final case class Seed(generations: Vector[String], attempts: Vector[J.Attempt], heads: Vector[String], chunks: Vector[String], roles: Map[String, String], current: UUID)
+
+  /** The same JSON with its members in key order: two stores print one cut with its members in another order. */
+  private def canonical(j: Json): Json = j.arrayOrObject(j, a => Json.fromValues(a.map(canonical)), o => Json.fromFields(o.toList.sortBy(_._1).map((k, v) => k -> canonical(v))))
 
   protected def seedOf(f: ClickHouseFixture, config: Config, owner: String, name: String, session: UUID): Seed = {
     val engine = f.engine()
@@ -348,8 +351,8 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     val store = f.storage(f.engine(), config)
     val view = store.session(owner, session).view
     val chunks = store.pageChunks(owner, session, 0, 100, Some(view)).chunks
-    Seed(gens.map(g => normalized(g.toString, roles)), attempts, heads.map(h => normalized(h.toString, roles)),
-      chunks.map(c => normalized(c.copy(score = 0.0).toString, roles)).sorted.toVector, roles)
+    Seed(gens.map(g => normalized(g.copy(cut = g.cut.map(canonical)).toString, roles)), attempts, heads.map(h => normalized(h.toString, roles)),
+      chunks.map(c => normalized(c.copy(score = 0.0).toString, roles)).sorted.toVector, roles, gens.maxBy(_.revision).id)
   }
 
   /** The history of `script` written through the ClickHouse product's own doors on a database of its own: each revision is
@@ -376,7 +379,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
 
   /** Imported against native, field by field. The ONE difference that republication makes: the installed record of a later
     * publication names, natively, the head that it replaced (`expected`) and, for a carried child, the carry parent; the
-    * import holds neither (ruling J; `.local/ip1/READERS.md`: nothing reads them once the installation completed, and the product
+    * import holds neither, and the journal's attempt of the replaced publication, which only the native store kept (ruling J; `.local/ip1/READERS.md`: nothing reads them once the installation completed, and the product
     * itself makes this shape: a head detached by a not-indexable publication and published again, and a fill, which starts
     * headless). Every other field, row for row, is equal. */
   protected def compareSeed(imported: Seed, native: Seed, carried: Boolean): Unit = {
@@ -387,8 +390,13 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     // generation's mark, the attempt's form, the head's mode) and a ClickHouse store of its own form never does. Read as the same word
     // after it was asserted that the import says it and the native store does not.
     def half(lines: Vector[String]): Vector[String] = lines.map(_.replace("Float16", "Float32"))
+    // The second difference: a native store keeps the journal's attempt of the publication that was replaced (history, prunable at any
+    // time: `PostgresPiecesSweep.seed`, `removePrunable`); the import holds only the installed head's, as no target held the other.
+    val replaced = native.attempts.filterNot(_.key.candidate == native.current)
+    assert(replaced.nonEmpty && replaced.forall(_.receipt.exists(_.isInstanceOf[J.Receipt.Installed])), "the native store keeps no attempt of the replaced publication")
+    assert(imported.attempts.forall(_.key.candidate == imported.current), "an imported attempt names a replaced publication")
     val importedAttempts = imported.attempts.map(a => normalized(a.toString, imported.roles))
-    val nativeStripped = native.attempts.map(a => normalized(stripped(a).toString, native.roles))
+    val nativeStripped = native.attempts.filter(_.key.candidate == native.current).map(a => normalized(stripped(a).toString, native.roles))
     assert(imported.generations.exists(_.contains("Float16")) && importedAttempts.exists(_.contains("Float16")) && imported.heads.exists(_.contains("Float16")), "the import carries no half form")
     assert(!(native.generations ++ nativeStripped ++ native.heads).exists(_.contains("Float16")), "the native store holds a half form")
     val (importedGens, importedAts, importedHeads) = (half(imported.generations), half(importedAttempts), half(imported.heads))
