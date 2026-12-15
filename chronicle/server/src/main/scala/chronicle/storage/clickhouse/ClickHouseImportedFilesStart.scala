@@ -3,7 +3,7 @@ package chronicle.storage.clickhouse
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.IORuntime
 import cats.syntax.all.*
-import chronicle.{Config, DomainError, EmbeddingResolution, IndexProfileCatalog, TransferCommandBindings, TransferCommandConfig}
+import chronicle.{Config, EmbeddingResolution, IndexProfileCatalog, TransferCommandBindings, TransferCommandConfig}
 import chronicle.storage.files.{BoundedBlocks, ByteFailure, CandidatePage, Cursor, EraseClaim, ImmutableBytes, ObjectId, Prepared, ReservedObjectBytes,
   RootBinding, Shard, UnnamedReclaimBytes, WriterToken}
 import chronicle.storage.files.DiskImmutableBytes.Location
@@ -43,8 +43,10 @@ import scala.util.control.NonFatal
   *     stamp as a hard link of the marker (device and inode), the physical completion and the ready root row, observed before
   *     and after the opening;
   *  4. INSIDE that lease, on the engine that will serve, the occurrence again, before any port exists;
-  *  5. the one handle, whose file placement is the successor's open directory behind [[sealedBytes]], and the first serving
-  *     binding of a namespace that the import left unbound and empty (the launcher's, `ClickHouseSelectedImported`).
+  *  5. the one handle, whose file placement is the successor's open directory behind [[sealedBytes]], and the serving writer of
+  *     the launcher's Store route (`ClickHouseImportedQueue.serving`): the first binding of a namespace that the import left
+  *     unbound and empty, and the repair of the job queue as an ordinary start makes it (a job that a newer revision superseded
+  *     ends, an unfinished head gets its waiting time and class), in one unit that writes only where there is something to do.
   *
   * '''The directory is not scanned or listed from here, and what it names is cleaned only by ticket.''' The recovery SCAN of
   * `ClickHouseFileRecovery` (the claim on files that no ownership row names, its observation and seven-day clock, the replay
@@ -302,21 +304,18 @@ private[chronicle] object ClickHouseImportedFilesStart {
       }
     }
 
-  /** The first serving binding, as the launcher makes it for a Store import: in one snapshot the completion is read again and
-    * the namespaces are asked for. Both bound: nothing is written. Otherwise one writing unit repeats both readings on its
-    * own state and, only if a namespace is still unbound, lays out the lexical binding of both. */
+  /** The serving writer of the checked start, the one the launcher makes for a Store import ([[ClickHouseImportedQueue.serving]]), with
+    * this entrance's own confirmation: in one snapshot the completion is read again, the namespaces are asked for and the job queue is
+    * read. Both bound and nothing superseded or unfilled: nothing is written. Otherwise one writing unit repeats the readings on its
+    * own state, lays out the lexical binding only of a namespace that is still unbound, and repairs the queue as an ordinary start
+    * does. It runs here, after the lease, the occurrence again and the sealed handle, and nowhere else: not in the probe, not in the
+    * proof, not in the placement's activation. It repairs the queue and nothing of the directory. A failure of the unit is no
+    * success and no handle: the next start reads what is there. */
   private def bind(ready: ClickHouseDeclaredBootstrap.Ready, reader: Reader, seen: ClickHouseImportedStoreEvidence.FilesFacts): Unit = {
-    val units = ready.native.searchUnits.getOrElse(throw DomainError("internal", "joined ClickHouse storage was not bound"))
     def confirm(view: ReadView): Unit =
       if (ClickHouseImportedStoreEvidence.filesFacts(view, reader.native, reader.client, reader.database, seen.facts.identity) != seen)
         refused(Why.Moved, "the completed import changed")
-    val done = ready.native.reading { view =>
-      confirm(view)
-      ClickHouseImportedStoreEvidence.bindings(view, ready.catalog)
-    }
-    if (!done) ready.native.writing { view =>
-      confirm(view)
-      if (!ClickHouseImportedStoreEvidence.bindings(view, ready.catalog)) units.initialize(view)
-    }
+    ClickHouseImportedQueue.serving(ready.native, ready.catalog, confirm)
+    ()
   }
 }
