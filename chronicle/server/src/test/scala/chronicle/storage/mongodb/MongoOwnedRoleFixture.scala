@@ -173,6 +173,14 @@ final class MongoOwnedRoleFixture private (binary: String) extends AutoCloseable
   /** How many documents `collection` of `database` holds, as the administrator counts them. */
   def documents(database: String, collection: String): Long = administrator.getDatabase(database).getCollection(collection).countDocuments()
 
+  /** The names of the indexes of `collection` of `database`, the one of `_id` among them. */
+  def indexes(database: String, collection: String): Set[String] =
+    administrator.getDatabase(database).getCollection(collection, classOf[BsonDocument]).listIndexes(classOf[BsonDocument]).asScala.map(_.getString("name").getValue).toSet
+
+  /** The documents of `collection` of `database`, as the administrator reads them. */
+  def rows(database: String, collection: String): Vector[BsonDocument] =
+    administrator.getDatabase(database).getCollection(collection, classOf[BsonDocument]).find().asScala.toVector
+
   /** A database name of no one else's. */
   def newDatabase(): String = "ponygirls_auth_" + UUID.randomUUID().toString.replace("-", "")
 

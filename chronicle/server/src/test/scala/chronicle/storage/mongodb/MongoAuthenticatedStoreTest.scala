@@ -406,16 +406,22 @@ final class MongoAuthenticatedStoreTest extends ServerSuite {
       val (raw, rawOutput) = launched(path)
       val other = server.newDatabase()
       val (told, toldOutput) = dispatched(configFile(config(), other, Some(offered(server.principal(other, Nil, withoutCreation)))))
-      // What each refused start left, read back through the administrator: the collections and their document counts. Reported only:
-      // RED 1 (.local/m16g/handover/1-refused-start-leaves-partial-layout) is that it leaves any.
+      // What each refused start left, read back through the administrator: the collections and their document counts.
       def left(name: String): List[(String, Long)] = server.collections(name).toList.sorted.map(collection => collection -> server.documents(name, collection))
       println(s"MongoDB authenticated store observed start without creation: stage=${raw.stage}/${told.stage} code=${raw.code}/${told.code} store=${raw.store} cause=${raw.cause.getClass.getSimpleName} launcher-left=${left(database)} dispatch-left=${left(other)}")
       assert(!server.exposes(List(raw, told).map(found => found.line + found.texts).mkString + rawOutput + toldOutput), "a refusal printed a credential")
       // The server's own refusal, told by its store code and its number, not by `internal` or by a driver's text.
       assertEquals(raw.store, Some("store-fault" -> Some(Unauthorized)))
       assertEquals(told.code, "store-fault")
+      // The residue is the standing the next start re-enters (MongoDeclaredBootstrap header, "What survives an interruption"): the bare
+      // collections without their indexes, no document but the store's head at 0, in both databases (ruling J).
+      for (name <- List(database, other)) {
+        assertEquals(left(name), List(("ch_epochs", 0L), ("ch_layout", 0L), ("ch_users", 0L), ("ponygirls_store", 1L)))
+        for (collection <- left(name).map(_._1)) assertEquals(server.indexes(name, collection), Set("_id_"))
+        assertEquals(server.rows(name, "ponygirls_store").map(_.get("n").asNumber.longValue), Vector(0L))
+      }
       // The grant is given, creation of collections and indexes and nothing else beside what it had: the next start completes what the
-      // refused one left (if any), and the archive serves.
+      // refused one left, and the archive serves.
       server.reshape(principal, Nil, List(Privilege("", creation ++ withoutCreationActions)))
       serve(path).use(running => IO.blocking {
         val id = ingestAndPublish(running, 1)
