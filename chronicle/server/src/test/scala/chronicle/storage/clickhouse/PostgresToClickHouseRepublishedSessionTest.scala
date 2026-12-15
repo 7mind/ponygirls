@@ -41,7 +41,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   protected final case class Script(name: String, revisions: List[Rev], found: List[String], missing: List[String], third: Option[Third] = None)
   /** A third revision written through the ClickHouse product's own doors after the import was served: all its messages, the
     * words that the session is found by afterwards and the words that it is not. */
-  protected final case class Third(messages: List[chronicle.api.Message], found: List[String], missing: List[String])
+  protected final case class Third(messages: List[chronicle.api.Message], found: List[String], missing: List[String], carried: Boolean = false)
   /** The session as PostgreSQL's product answers after the whole history. */
   protected final case class Story(script: Script, session: UUID, info: SessionInfo)
   protected final case class Plant(owner: String, stories: Vector[Story])
@@ -118,6 +118,8 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
 
   /** What the importer's pieces policy compares for each installation of the frozen export, printed with the verdict of the
     * importer's own row check on it. */
+  @volatile private var sealedInstallation: Option[Record.IndexInstallation] = None
+
   private def observe(names: Map[UUID, String])(view: ExportView): IO[Unit] = for {
     expectations <- drain(view, Logical.IndexExpectation).map(_.collect { case e: Record.IndexExpectation => e.session -> e }.toMap)
     installations <- drain(view, Logical.IndexInstallation).map(_.collect { case i: Record.IndexInstallation if i.id.namespace == SessionProjection.piecesNamespace => i })
@@ -134,6 +136,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
         ClickHouseTransferArchiveValues.json(key(r), blocks.filter(b => b.parent == key(r) && b.field == ValueField.Envelope).sortBy(_.offset).flatMap(_.bytes))
       case other => throw new AssertionError(s"envelope $other")
     }
+    sealedInstallation = installations.headOption
     println(s"REPUBLISHED pieces installations ${installations.size}, expectations ${expectations.size}, generations ${generations.size}, Piece rows ${pieces.size} (the pieces part admits ${ClickHouseTransferPublicationPiecesProof.MaxPieces}): " +
       pieces.groupBy(_.id.origin).toVector.map((origin, rows) => s"${names.getOrElse(generations.get(origin).fold(origin)(_.id.session), "?")}/gen${generations.get(origin).map(_.revision)}=${rows.size}").sorted.mkString(", "))
     installations.sortBy(i => names.getOrElse(i.id.session, "")).foreach { i =>
@@ -208,6 +211,23 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
     ok -> printed.result()
   }
 
+  /** The third publication is the store's own and incremental: its preparation named the IMPORTED head as the one it replaces (and, for
+    * a carried window, as the donor of the carried range), and it installed. */
+  private def incremental(w: StoreCommand.World, p: Plant, d: ClickHouseSelectedFixture): Unit = p.stories.foreach { s => s.script.third.foreach { t =>
+    val generation = d.reads.session(p.owner, s.session).view.generationId.getOrElse(fail(s"${s.script.name}: nothing is published"))
+    val attempt = w.f.engine().read(view => ClickHousePiecesJournal.read(view).latest(PiecesPreparationJournal.Key(s.session, generation))).unsafeRunSync()
+      .getOrElse(fail(s"${s.script.name}: no preparation of the third generation"))
+    val indexed = attempt.binding.indexed.getOrElse(fail(s"${s.script.name}: the third generation holds no index binding"))
+    val imported = s.info.view.generationId.getOrElse(fail("no imported generation"))
+    println(s"  ${s.script.name}: third generation $generation expects ${indexed.expected.map(_.pin.version.take(8))} (imported $imported), carry parent ${indexed.carryParent.map(_.version.take(8))}")
+    assert(indexed.expected.exists(_.pin.version.startsWith(imported.toString)), s"${s.script.name}: the third preparation did not replace the imported head")
+    assertEquals(indexed.carryParent.nonEmpty, t.carried, s"${s.script.name}: carry from the imported head")
+    attempt.receipt match {
+      case Some(PiecesPreparationJournal.Receipt.Installed(_)) => ()
+      case other => fail(s"${s.script.name}: the third publication is not installed: $other")
+    }
+  }}
+
   private def verbs(path: String): Unit =
     Vector("search-fill" -> Nil, "search-verify" -> List("pieces"), "search-verify-held" -> Nil).foreach { (name, arguments) =>
       val (ok, lines) = verb(path, name, arguments*)
@@ -237,10 +257,25 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
           while (worker.once.unsafeRunSync()) ()
         }).unsafeRunSync()
         verbs(path)
-        ClickHouseSelectedFixture.serve(path).use(running => IO.blocking(check(running.root, p, "after the third revision", afterThird = true))).unsafeRunSync()
+        ClickHouseSelectedFixture.serve(path).use(running => IO.blocking {
+          check(running.root, p, "after the third revision", afterThird = true)
+          incremental(w, p, running.root)
+        }).unsafeRunSync()
         verbs(path)
       }
     }
+  }
+
+  /** The importer's refusal of a manifest that still names the head the source replaced: a copy of a real sealed installation that was
+    * admitted, given a `previous`, is refused by its code. */
+  private def pinned(): Unit = {
+    val real = sealedInstallation.getOrElse(fail("the observation saw no installation"))
+    ClickHouseTransferSearchPiecesRows.admissible(real)
+    val head = real.binding.getOrElse(fail("a sealed installation has no binding"))
+    assertEquals(head.previous, None, "the exporter seals no previous")
+    val earlier = IndexId(real.id.namespace, real.id.session, IndexSubject.Publication(UUID.randomUUID()), real.id.version)
+    val refused = intercept[TransferFailure](ClickHouseTransferSearchPiecesRows.admissible(real.copy(binding = Some(head.copy(previous = Some(earlier))))))
+    assertEquals(refused.code, Refusal.UnrepresentableStaging)
   }
 
   /** The archive of `scripts` through the real command to Complete, then served, searched and walked. */
@@ -258,6 +293,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
           val ran = w.invoke("run", via = release(names))
           same((ran.code, ran.refusal), (0, None), ran.text)
           w.decision()
+          pinned()
           serve(w, p)
           same(pg.map(_._2), Vector(0, 0), s"PostgreSQL's walk of the same state: $pg")
         } finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder[Path]()).iterator().asScala.filter(_ != dir).toVector).foreach(Files.delete)
@@ -286,7 +322,7 @@ private[clickhouse] trait Republished extends ClauseSearchFixtures { self: munit
   protected val carried: Script = Script("carry", List(
     Rev(padded, List("red"), publish = true),
     Rev(padded :+ message("n4-delta", 4, "falconcar four"), List("red"), publish = true)), List("harborcar", "meadowcar", "quartzcar", "falconcar"), Nil,
-    Some(Third(padded :+ message("n4-delta", 4, "falconcar four") :+ message("n5-eps", 5, "zephyrcar five"), List("harborcar", "meadowcar", "quartzcar", "falconcar", "zephyrcar"), Nil)))
+    Some(Third(padded :+ message("n4-delta", 4, "falconcar four") :+ message("n5-eps", 5, "zephyrcar five"), List("harborcar", "meadowcar", "quartzcar", "falconcar", "zephyrcar"), Nil, carried = true)))
   protected val single: Script = Script("single", List(
     Rev(List(message("n0-alpha", 0, "harboronerev one"), message("n1-beta", 1, "meadowonerev two")), List("red"), publish = true)), List("harboronerev", "meadowonerev"), Nil)
   protected val waiting: Script = Script("waiting", List(
