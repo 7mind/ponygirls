@@ -483,14 +483,25 @@ final class ClickHouseImportedFilesStartTest extends ClickHouseTransferFixture {
     }}}
   }
 
-  test("a completed import that retains an earlier width is refused before any write, as the Store route refuses it") {
+  test("a completed import that retains an earlier width is served, released, served again, read and written through the second handle, as the Store route serves it") {
     timed("retained width") { ClickHouseFixture { f => DiskByteFixture.unbound { dir =>
       val root = dir.reserve(archive)
       dir.adopt(root)
       val w = new World(f, dir, root, Some(5))
-      w.complete()
-      val probed = probe(w)
-      refuses(w, widths)(run(reopen(w, probed).use(delivered)))
+      val done = w.complete()
+      val first = input(raw("first 🐎"))
+      val saved = run(reopen(w, probe(w)).use(ready => IO.blocking(ready.native.ingest("owner", first))))
+      assert(run(w.engine.read(view => ClickHouseImportedStoreEvidence.bindings(view, catalogue))), "the first serving bound both namespaces")
+      // Released whole. The second acquisition rebinds nothing and runs no DDL: the database is as the first handle left it.
+      val settled = image(f.db)
+      val second = appended(first, "second 終")
+      run(reopen(w, probe(w)).use(ready => IO.blocking {
+        assertEquals(contents(ready, saved.sessionId, 1), first.files)
+        assertEquals(image(f.db), settled, "the second acquisition changed the database")
+        ready.native.ingest("owner", second)
+        assertEquals(contents(ready, saved.sessionId, 2), second.files)
+      }))
+      assertEquals(run(w.importer.use(_.standing(None))), TargetStanding.Complete(done))
     }}}
   }
 

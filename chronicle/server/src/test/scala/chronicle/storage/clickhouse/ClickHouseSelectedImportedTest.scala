@@ -344,21 +344,34 @@ final class ClickHouseSelectedImportedTest extends ClickHouseAdmissionLoad {
     }
   }
 
-  test("a completed import that retains an earlier width is refused before any write: no port, no binding, the database as imported") {
+  test("a completed import that retains an earlier width is served, released, served again, read and written through the second handle") {
     ClickHouseFixture { f =>
       val config = settings(ClickHouseSelectedImportedFixture.configuration())
       file(config, f.db.endpoint, None) { path =>
         val world = new Import(f, resolved(path), production, Some(5))
-        world.complete()
-        // The import made the tables of the retained width, which are not the declaration's, and none of its Manifest tables:
-        // the declared probe's standing is the completed import, which the launcher continues and then refuses by the width.
+        val done = world.complete()
         run(ClickHouseDeclaredBootstrap.probe(world.settings, resolved(path), chronicle.NativeStoreSettings.Placement.InStore)).standing match {
           case ClickHouseDeclaredBootstrap.Standing.Transfer(_, ClickHouseDeclaredBootstrap.Mode.Complete) => ()
           case other => fail(s"expected the completed import, got $other")
         }
-        timed("whole refusal: a retained width")(serving(path))
-        refuses(f, path, code(ClickHouseSelectedFailures.widths), observation = true, report = true)
-        assert(!bound(world), "a refusal bound a namespace")
+        assert(!bound(world), "the import leaves both namespaces unbound")
+        val first = Fixtures.snapshot()
+        val receipt = timed("retained width: first serving")(serve(path).use { running => IO.blocking {
+          val written = running.root.archive.ingest("a", first)
+          assertEquals(running.root.reads.messages("a", written.sessionId, 0, 10, None).messages, first.messages)
+          written
+        }}.unsafeRunSync())
+        assert(bound(world), "the first serving binds both namespaces")
+        // Released whole. The second acquisition rebinds nothing and runs no DDL: the database is as the first handle left it.
+        val settled = image(f)
+        val second = Fixtures.snapshot()
+        serve(path).use { running => IO.blocking {
+          assertEquals(running.root.reads.messages("a", receipt.sessionId, 0, 10, None).messages, first.messages)
+          assertEquals(image(f), settled, "the second acquisition changed the database")
+          val written = running.root.archive.ingest("a", second)
+          assertEquals(running.root.reads.messages("a", written.sessionId, 0, 10, None).messages, second.messages)
+        }}.unsafeRunSync()
+        assertEquals(world.standing, TargetStanding.Complete(done))
       }
     }
   }
