@@ -22,8 +22,8 @@ import scala.jdk.CollectionConverters.*
   * installation receipt); the physical catalogue and the incarnation again. The head the snapshot read is the physical
   * head on both sides, or the observation is [[MongoImportedStoreStart.Reason.Moved]].
   *
-  * '''An interrupted creation''' ([[Shell]]). On an import that holds no installation receipt, a collection that the completion
-  * of the first serving makes (and the transfer does not) may be held bare: with its identity, default options, the implicit
+  * '''An interrupted creation''' ([[Shell]]). On an import that holds no installation receipt, a collection that the first
+  * serving makes (and the transfer does not) may be held bare: with its identity, default options, the implicit
   * `_id_` index alone and no document. It is the first statement of `Direct.ensure` without the second, and counts as not yet
   * made: it is listed among the `absent` and the serving's completion gives it its indexes. The proof of its emptiness is one
   * bounded read of `_id` inside the snapshot, for each such candidate and for nothing else; both physical observations must hold
@@ -80,7 +80,7 @@ private[mongodb] object MongoImportedStoreEvidence {
   def read(store: MongoStore, endpoint: MongoEndpoint, wanted: Option[Wanted], selected: Placement): Read = {
     val before = physical(endpoint, store)
     val target = incarnation(before, endpoint)
-    val (completion, served, saved, head) = try store.read(unit => snapshot(unit, target, wanted, selected, () => requireExtents(before), candidates(before))) catch {
+    val (completion, served, saved, head) = try store.read(unit => snapshot(unit, target, wanted, selected, () => requireExtents(before), candidates(before, selected))) catch {
       case failure: MongoFailure if failure.kind == MongoFailure.Kind.Layout => refuse(Reason.NotImported, "the store has no head")
     }
     val after = physical(endpoint, store)
@@ -91,7 +91,7 @@ private[mongodb] object MongoImportedStoreEvidence {
       val absent = judged(before, names)
       if (judged(after, names) != absent) refuse(Reason.Moved, "the catalogue changed during the observation")
       // The emptiness was read in the snapshot; the same collection, still bare and with no document, is held on the other side.
-      if (candidates(after).filter(shell => names(shell.name)) != proven || after.objects.exists(obj => names(obj.name) && obj.hasDocuments))
+      if (candidates(after, selected).filter(shell => names(shell.name)) != proven || after.objects.exists(obj => names(obj.name) && obj.hasDocuments))
         refuse(Reason.Moved, "a bare collection changed during the observation")
       Serving(rules, installed, absent, proven)
     }
@@ -222,15 +222,22 @@ private[mongodb] object MongoImportedStoreEvidence {
       declared.forall(index => indexes.get(index.name).exists(matches(_, index.name, index.keys.toBsonDocument(classOf[BsonDocument], codecs), index.unique)))
   }
 
-  /** What the completion of the first serving makes and no transfer does: `UploadRows.messageIds` and the queue of the purged
-    * sources (the transfer's families, the accounts, the authority and the extent rows are made, with their indexes, by the
-    * transfer itself and keep the strict rule; the structured rows and the external purge queue declare no index). */
+  /** What the first serving makes and no transfer does, by the placement it serves. Both: `UploadRows.messageIds` and the queue of the
+    * purged sources, made by the completion (the transfer's families, the accounts, the authority and the extent rows are made, with
+    * their indexes, by the transfer and keep the strict rule; the structured rows and the external purge queue declare no index). A Store
+    * import also: `retrieval_sources`, which the activation makes before it writes the receipt (no transfer family makes it); nothing on
+    * a Files import makes it, so a bare one there stays refused. */
   private lazy val completionMade: Map[String, Vector[Index]] = Vector(UploadRows.messageIds, PurgedSources.queue).map(c => c.name -> c.indexes).toMap
+  private lazy val activationMade: Map[String, Vector[Index]] = MongoRetrieval.Collections.collect { case (name, indexes) if name == MongoRetrieval.Sources => name -> indexes.toVector }.toMap
+  private def eligible(selected: Placement): Map[String, Vector[Index]] = selected match {
+    case Placement.Store => completionMade ++ activationMade
+    case _: Placement.Files => completionMade
+  }
 
-  /** The collections held bare, as an interrupted creation leaves them, among those the completion makes: a plain collection with
+  /** The collections held bare, as an interrupted creation leaves them, among those the first serving makes: a plain collection with
     * an identity, default options and the implicit `_id_` index alone. Whether one is empty is read in the snapshot, not here. */
-  private def candidates(observed: MongoInventory.Database): Vector[Shell] = observed.objects.flatMap { obj =>
-    completionMade.get(obj.name).filter(declared => declared.nonEmpty && obj.kind == "collection" && obj.options.isEmpty && obj.indexes.size == 1 &&
+  private def candidates(observed: MongoInventory.Database, selected: Placement): Vector[Shell] = observed.objects.flatMap { obj =>
+    eligible(selected).get(obj.name).filter(declared => declared.nonEmpty && obj.kind == "collection" && obj.options.isEmpty && obj.indexes.size == 1 &&
       obj.indexes.forall(matches(_, "_id_", Doc("_id" -> Doc.int(1)), false))).flatMap(_ => obj.uuid.map(Shell(obj.name, _)))
   }.sortBy(_.name)
 

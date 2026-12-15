@@ -381,8 +381,10 @@ final class MongoSelectedImportedTest extends ServerSuite {
       // The checked start without a candidate, and (below) with two: what the server was sent, and what the start reports as not yet made.
       def inspected(label: String): Vector[String] = {
         val observed = w.observe(); val probed = w.route().probed
-        val before = serverCost(db); val started = System.nanoTime()
+        val before = serverCost(db); val started = System.nanoTime(); val untouched = (image(db), written(db))
         val absentNames = run(MongoSelectedImported.inspect(w.settings(), w.resolution(observed), probed, w.reader.build).use(ready => IO.blocking(ready.absent)))
+        // Inspection writes nothing: no collection, no index and no document, and no write command of the server.
+        assertEquals((image(db), written(db)), untouched)
         println(f"  inspection $label: ${(System.nanoTime() - started) / 1e9}%.3f s, load $load; server cost (requests, bytes sent, documents returned, index keys, documents examined; one serverStatus call included): ${serverCost(db).zip(before).map(_ - _).mkString(", ")}")
         absentNames
       }

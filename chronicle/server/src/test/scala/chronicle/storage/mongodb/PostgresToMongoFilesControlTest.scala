@@ -571,7 +571,10 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
       assertEquals(listed(mongo, kept).get._4, 1L)
       val ran = ImportedFilesObservations.written(mongo)
       val damaged = ImportedFilesObservations.image(mongo)
+      def statements(): Vector[Long] = Vector("find", "aggregate", "listCollections", "listIndexes").map(c => scala.util.Try(mongo.ran(c)).getOrElse(0L))
+      val (sent, began) = (statements(), System.nanoTime())
       assertEquals(intercept[DomainError](serving(w)(_ => fail("a handle was delivered"))).code, "store-catalogue")
+      println(f"  refused serving with two candidates, one filled: ${(System.nanoTime() - began) / 1e9}%.3f s, load $load; statements run (find, aggregate, listCollections, listIndexes): ${statements().zip(sent).map(_ - _).mkString(", ")}")
       assertEquals(ImportedFilesObservations.image(mongo), damaged)
       assertEquals(ImportedFilesObservations.written(mongo), ran)
       assertEquals(ImportedFilesObservations.listing(w.dir.path), directory)
@@ -586,6 +589,11 @@ final class PostgresToMongoFilesControlTest extends ServerSuite {
         assertEquals(indexes.toSet, Set("_id_") ++ c.indexes.map(_.name), c.name)
         assertEquals(rows, 0L)
       }
+      // Each now has its declared indexes by keys and uniqueness (the strict catalogue judges them) and the same collection is served again.
+      val absentNames = MongoImportedStoreEvidence.catalogue(MongoInventory.read(mongo.endpoint, MongoLimits.production))
+      assert(made.forall(c => !absentNames.contains(c.name)))
+      serving(w)(_ => ())
+      assertEquals(made.map(c => c.name -> listed(mongo, c.name).get._1).toMap, planted)
     } }
   }
 }
