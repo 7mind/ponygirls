@@ -50,6 +50,13 @@ private[clickhouse] final class ApprovedWorld(val cfg: Config, val db: Database,
   val opened = new AtomicInteger(0)
   val hooks = new Hooks
   val measure = new Measure
+  /** What the commits of the User kind cost (the unit(s) that import the accounts), and the time of the command's phase for it. */
+  val userUnits = ListBuffer.empty[NativeCost.ClickHouse]
+  private val marks = ListBuffer.empty[(String, Long)]
+  def span(phase: String): Double = marks.synchronized {
+    val all = marks.toList
+    all.zip(all.drop(1).map(_._2)).collectFirst { case ((p, at), next) if p == phase => (next - at) / 1e9 }.getOrElse(0.0)
+  }
 
   def json: Json = commandJson(cfg, archive, scratch, f.db.endpoint)
   def spec(file: Json, freeze: FreezeId, mode: String): TransferCommandConfig.Spec =
@@ -72,7 +79,10 @@ private[clickhouse] final class ApprovedWorld(val cfg: Config, val db: Database,
     val out, err = ListBuffer.empty[String]
     val started = System.nanoTime()
     val code = run(TransferCommand.execute(TransferCommandTestInputs.invocation(path.toString, mode, id), release, IO.pure(false),
-      line => IO { out.synchronized { out += line }; () }, line => IO { err.synchronized { err += line }; () }, checkScratch))
+      line => IO { out.synchronized { out += line }; () }, line => IO {
+        err.synchronized { err += line }
+        line.split(" phase=").lift(1).foreach(p => marks.synchronized { marks += (p -> System.nanoTime()) })
+      }, checkScratch))
     println(f"  command '$mode' exit ${code.code} in ${(System.nanoTime() - started) / 1e9}%.1f s (load $load)")
     (out.toList ++ err.toList).foreach(line => println(s"    | $line"))
     Ran(code.code, out.toList, err.toList)
@@ -115,6 +125,13 @@ private[clickhouse] final class ApprovedWorld(val cfg: Config, val db: Database,
 
   /** The command ran to its end: the source Retired and the target Complete, as two fresh connections read them. */
   def moved(): Ran = {
+    hooks.afterCommit = (unit, entry) => unit.expected.phase match {
+      case Phase.Copy(Logical.User, _) => entry.evidence match {
+        case CommitEvidence.ClickHouse(_, cost, _) => userUnits.synchronized { userUnits += cost; () }
+        case _ => ()
+      }
+      case _ => ()
+    }
     val done = invoke("run")
     same((done.code, done.out.size), (0, 1), done.text)
     val SourceStanding.Retired(r) = sourceNow(): @unchecked
@@ -122,6 +139,8 @@ private[clickhouse] final class ApprovedWorld(val cfg: Config, val db: Database,
     same(c.retirement, r)
     same(c.verified, r.verified)
     sanitized(done)
+    println(s"  the commits of the User kind: ${userUnits.size}, elapsed in phase Copy(User) ${span("Copy(User)")} s; rowVersions=${userUnits.map(_.rowVersions).sum} " +
+      s"chargedBytes=${userUnits.map(_.chargedBytes).sum} stagedRows=${userUnits.map(_.stagedRows).sum} statementCharacters=${userUnits.map(_.statementCharacters).sum}")
     println(s"  decision: source Retired, target Complete; sealed ${done.sealedLine.getOrElse("none")}; physical rows/bytes (active parts): ${footprint()}; native units:\n    ${measure.summary}")
     done
   }
@@ -195,6 +214,9 @@ private[clickhouse] final class ApprovedWorld(val cfg: Config, val db: Database,
     val users = db.transaction(c => Sql.rows(c, "SELECT id, login, enabled, credential FROM ch_users ORDER BY id")(r =>
       (r.getString(1), r.getString(2), r.getBoolean(3), r.getString(4)))).toVector
     val answered = ApprovedWorld.answers(auth, cfg, pg, partial)
+    val denied = answered.collect { case (label, (status: Int, _)) if label.startsWith("administrator-only") || label.startsWith("sign-in") => label -> status }
+    println(s"  PostgreSQL's refusals: ${denied.map((label, status) => s"$label $status").mkString("; ")}")
+    assert(denied.size == 3 && denied.forall(_._2 >= 400), "an operation that PostgreSQL refuses the account was not refused")
     assert(users.exists(_._1 == owner) && users.exists(u => u._1 == disabled && !u._3) && !users.exists(_._1 == pending), "the source's users are not as the story made them")
     println(s"  PostgreSQL: ${users.size} rows in ch_users for ${cfg.users.size} declared users; the approved account is enabled and not an administrator; one approved account disabled, one sign-up pending")
     partial.copy(answers = answered, users = users)
