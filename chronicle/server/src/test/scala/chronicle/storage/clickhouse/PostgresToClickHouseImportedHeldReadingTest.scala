@@ -398,8 +398,9 @@ private[clickhouse] object HeldReading {
 }
 
 final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time (the class's one-time transfer): 822.8 s; other runs 733.1 s, 709.7 s and 699.6 s
+  // (host load 12 to 57). The limit is three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 2475.seconds
   import HeldReading.*
 
   private var held: Hold[Arranged] = null
@@ -593,8 +594,9 @@ final class PostgresToClickHouseImportedHeldReadingTest extends munit.FunSuite {
 /** A staged import: the target at Ready, the source Frozen. One stored row of a publication is changed at a time, in the store's own stored form and read back
   * before the command is resumed: each is refused before Verified, by its code, and nothing is verified, completed or retired. */
 final class PostgresToClickHouseImportedHeldReadingProofTest extends munit.FunSuite {
-  // PROVISIONAL (ruling F, 15 Dec): replaced by the coordinator at the merge from the measured time.
-  override val munitTimeout: Duration = 20.minutes
+  // Measured on 15 Dec 2026, largest completed case time: 310.6 s; other runs 304.0 s, 295.1 s and 293.8 s (host load 12 to 42). The limit is
+  // three times the largest, rounded up to 15 s.
+  override val munitTimeout: Duration = 945.seconds
   import HeldReading.*
 
   test("a run's bounds, a publication row naming another generation and a lost posting are each refused before Verified, and nothing is retired") {
