@@ -20,7 +20,7 @@ case "$lane" in
     # The fixture's bound on ONE PART's command, in place of its default of an hour (the owner's rule for a lane's guard:
     # about twice its largest measured whole time). Measured on 15 December 2026 with 49 classes in four parts, built side
     # by side in the Nix sandbox (host load 27 to 65): 8,396 s of suite time together, the fullest part 3,118 s, all four
-    # built in 3,355 s with the compile. With the seed below the fullest part is projected at 2,919 s of suite time and
+    # built in 3,355 s with the compile. With the seed below the fullest part is projected at 3,031 s of suite time and
     # about 250 s of compile and server start: the bound is about twice that.
     bound=(--child-timeout-seconds=6300)
     # Set on 16 Dec for 53 classes from each class's largest measured suite time (11,870 s together), the assignment
