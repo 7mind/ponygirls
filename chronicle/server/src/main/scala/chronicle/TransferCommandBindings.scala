@@ -2,6 +2,7 @@ package chronicle
 
 import cats.effect.{IO, Resource}
 import chronicle.PostgresTransferPreparation.RootBorrow
+import chronicle.posix.{PosixDirectory, PosixIdentity, PosixUnavailable}
 import chronicle.storage.clickhouse.ClickHouseTransfer
 import chronicle.storage.files.{BoundedBlocks, ByteFailure, CandidatePage, DiskImmutableBytes, ImmutableBytes, ObjectId, Prepared, RootBinding, Shard, WriterToken}
 import chronicle.storage.files.{Cursor as DiskCursor}
@@ -9,8 +10,7 @@ import chronicle.storage.transfer.*
 import chronicle.storage.transfer.LostTargetCancellation.{Confirmation, DeclaredLost, Decision, TargetUnobserved}
 import chronicle.storage.transfer.Manifest.*
 import io.circe.Json
-import java.nio.file.{Files, LinkOption, Path, SecureDirectoryStream}
-import java.nio.file.attribute.BasicFileAttributeView
+import java.nio.file.{Files, LinkOption, Path}
 import java.sql.Connection
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
@@ -784,7 +784,11 @@ private[chronicle] object TransferCommandBindings {
     checkedScratchWithin(path.getRoot, path)
   }
 
-  /** Verify each name from an already trusted ancestor (the filesystem root at the command boundary). */
+  /** Verify each name from an already trusted ancestor (the filesystem root at the command boundary). Each directory
+    * from the base to the leaf is held through the POSIX bridge (`chronicle.posix`), opened relative to its held parent
+    * and never followed, and must be the inode its name shows now (no-follow named facts: type, device and inode, read
+    * with the owner and mode the rules judge) before the walk descends into it or returns. Nothing is created or
+    * changed; every directory held is closed on every exit. The bridge's prerequisite refusal is this member's. */
   private[chronicle] def checkedScratchWithin(base: Path, path: Path): Path = configured(ScratchMember) {
     val proc = Path.of("/proc")
     def need(ok: Boolean): Unit = if (!ok) throw Invalid(ScratchMember)
@@ -792,28 +796,27 @@ private[chronicle] object TransferCommandBindings {
     need(Files.getFileStore(proc).`type`() == "proc")
     val uid = Files.getAttribute(proc.resolve("self"), "unix:uid").asInstanceOf[java.lang.Number].intValue()
 
-    def descend(dir: SecureDirectoryStream[Path], name: Path, rest: List[Path]): Unit = {
-      val held = dir.getFileAttributeView(classOf[BasicFileAttributeView]).readAttributes()
-      val named = Files.readAttributes(name, "unix:fileKey,uid,mode,isDirectory", LinkOption.NOFOLLOW_LINKS)
-      def number(key: String): Int = named.get(key).asInstanceOf[java.lang.Number].intValue()
-      val owner = number("uid")
-      val mode = number("mode")
-      need(held.isDirectory && named.get("isDirectory") == java.lang.Boolean.TRUE && held.fileKey() != null && held.fileKey() == named.get("fileKey"))
+    def descend(dir: PosixDirectory, name: Path, rest: List[String]): Unit = {
+      val held = dir.stat()
+      val named = Files.readAttributes(name, "unix:dev,ino,uid,mode,isDirectory", LinkOption.NOFOLLOW_LINKS)
+      def number(key: String): java.lang.Number = named.get(key).asInstanceOf[java.lang.Number]
+      val owner = number("uid").intValue()
+      val mode = number("mode").intValue()
+      need(held.isDirectory && named.get("isDirectory") == java.lang.Boolean.TRUE &&
+        held.identity == PosixIdentity(number("dev").longValue(), number("ino").longValue()))
       rest match {
         case segment :: tail =>
           // A sticky directory protects the next entry only if both owners are trusted.
           need((owner == Superuser || owner == uid) && ((mode & SharedWrite) == 0 || (mode & Sticky) != 0))
-          Using.resource(dir.newDirectoryStream(segment, LinkOption.NOFOLLOW_LINKS))(descend(_, name.resolve(segment), tail))
+          Using.resource(dir.child(segment))(descend(_, name.resolve(segment), tail))
         case Nil =>
           need(owner == uid && (mode & UnixModeBits) == PrivateDirectoryMode)
           checkScratchLeafAccess(name)
       }
     }
-    val rest = if (base == path) Nil else base.relativize(path).iterator().asScala.toList
-    Using.resource(Files.newDirectoryStream(base)) {
-      case dir: SecureDirectoryStream[Path] => descend(dir, base, rest)
-      case _ => need(false)
-    }
+    val rest = if (base == path) Nil else base.relativize(path).iterator().asScala.map(_.toString).toList
+    val opened = try PosixDirectory.openRootSearch(base) catch { case _: PosixUnavailable => throw Invalid(ScratchMember) }
+    Using.resource(opened)(descend(_, base, rest))
     path
   }
 
