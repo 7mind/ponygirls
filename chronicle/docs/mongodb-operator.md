@@ -32,6 +32,10 @@ what only the tests on the JVM build show, not shown with the shipped executable
 - Files transfer, host: the same for a directory archive (Complete, the hand-off stamp in the directory, the objects
   kept in place); the successor, served with `inheritedFiles` (directory and pin), read the carried revisions byte
   for byte from the inherited directory and wrote a new object file in each of two servings.
+- Both transfers through the shipped command, in verify: the transfer test lane runs `migrate-store` through the
+  process entrance with the production scratch and directory checks, for the Store and the Files placement, and
+  serves each successor twice through that entrance (JVM; the lane runs in a private root directory, because the
+  build sandbox's own root belongs to another user).
 - Refusals, host: a `data_dir` below a directory its group can write, and a directory replaced after the binding,
   are refused `store-binding` (stage `migrate`, exit 1), as the JVM refuses the same file.
 - Not shown with the shipped executable: `resume`, `cancel`, `--target-is-lost` and an interrupted transfer; a

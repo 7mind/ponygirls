@@ -27,8 +27,10 @@ case "$lane" in
     # simulated for seeds 1 to 60,000: parts of 2,986, 2,948, 2,945 and 2,990 s (by the times of the last whole build of
     # the lane alone: 2,677, 1,765, 2,572 and 2,784 s). The earlier seed, picked for 52 classes, projected a part of
     # 3,327 s once the 53rd class was added.
+    # Set again on 16 Dec for 54 classes (the whole transfers through the process entrance joined the lane; 12,063 s
+    # together), seeds 1 to 20,000: parts of 3,014, 2,991, 3,029 and 3,031 s.
     pair_parts=4
-    group_seed=13482
+    group_seed=5779
     ;;
   clickhouse)
     config=PostgresClickHouseSuites
@@ -46,8 +48,11 @@ case "$lane" in
     bound=(--child-timeout-seconds=10800)
     # Set on 15 Dec for those 68 classes from that build's suite times, the assignment simulated for seeds 1 to
     # 60,000: parts of 4,939, 4,743, 4,747, 4,803, 4,937 and 4,892 s.
+    # Set again on 16 Dec for 69 classes (the whole transfers through the process entrance joined the lane with about
+    # 970 s; 30,031 s together; the earlier seed would have put 6,426 s into one part), seeds 1 to 20,000: parts of
+    # 5,073, 5,060, 5,165, 4,891, 5,025 and 4,818 s. The bound stays about twice the fullest.
     pair_parts=6
-    group_seed=8
+    group_seed=13704
     ;;
   *) refuse 'expected mongodb or clickhouse' ;;
 esac

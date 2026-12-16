@@ -119,7 +119,10 @@ stopped verbs on an imported or inherited store by the shipped executable; any s
 scratch directory under `/tmp`): the Store placement to `completed source=retired target=complete` (exit 0), its source
 read Retired and its target Complete on fresh connections, its successor then served twice by its ordinary file
 (carried sessions read byte for byte, new ones written); the Files placement to Complete with the hand-off stamp as the
-directory's only addition, its successor served twice through `inherited`. **Not shown with the shipped executable:**
+directory's only addition, its successor served twice through `inherited`. **In verify, on the JVM:** the transfer
+test lane runs `migrate-store` through the process entrance with the production scratch and directory checks for both
+placements and serves each successor twice through that entrance (the lane runs in a private root directory, because
+the build sandbox's own root belongs to another user). **Not shown with the shipped executable:**
 `resume` of any kind, `cancel`, `--target-is-lost`, a refusal of the command, a transfer under a service
 manager. Registered for both placements: Store (`transfer` without placements) and Files (`sourcePlacement` and
 `targetPlacement`, each `{"files":{"directory":ABS,"pin":{…}}}`). The command is the README's (`run|resume|cancel UUID`,
