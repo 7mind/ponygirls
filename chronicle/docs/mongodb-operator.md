@@ -169,6 +169,11 @@ completed the same transfer and served. Beyond serving the import needs `remove`
    declared-lost line; 2 for an invalid invocation or member (e.g. `invalid member=transfer.scratchDirectory`);
    1 for a refusal (`refused code=…`), an interruption (`status=unknown`, not a rollback) or pending cleanup.
 5. Then serve the successor: Store with the ordinary configuration, Files with `inheritedFiles` and the pin of step 2.
+6. Across upgrades: a completed import is served by later builds, whatever PostgreSQL migrations they add. A transfer
+   still in flight (neither Complete nor cancelled) is finished or cancelled only by a build of the PostgreSQL layout
+   that began it; a build with a later migration refuses it `SourceLayout`. Finish or cancel before such an upgrade,
+   or keep the originating binary. Shown by the rule's own cases and a start with the build's layout moved by one
+   (JVM); no later migration exists yet, so no real upgrade was run.
 
 ## Size and shape limits
 

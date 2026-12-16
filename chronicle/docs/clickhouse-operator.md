@@ -127,6 +127,11 @@ manager. Registered for both placements: Store (`transfer` without placements) a
 Stop every writer first; keep the originating binary and independent recovery material; a foreign write into a
 reserved target ends in `TargetOccupied` even after the rows are restored. After an unknown outcome only the exact
 committed receipt counts: `interrupted status=unknown` is no rollback; repeat the exact `resume` or `cancel`.
+Across upgrades: a completed import is served by later builds, whatever PostgreSQL migrations they add. A transfer
+still in flight (neither Complete nor cancelled) is finished or cancelled only by a build of the PostgreSQL layout
+that began it; a build with a later migration refuses it `SourceLayout`. Shown by the rule's own cases and a Store
+start with the build's layout moved by one (JVM); the Files start and the transfer handle rest on the rule alone; no
+later migration exists yet, so no real upgrade was run.
 
 ## Limits a user can meet (first applicable wins; a refusal is whole, never a truncation)
 
