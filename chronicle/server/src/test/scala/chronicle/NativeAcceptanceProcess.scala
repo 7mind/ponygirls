@@ -139,14 +139,16 @@ object NativeAcceptanceProcess extends munit.Assertions {
       val builder = new ProcessBuilder(command.asJava)
       Vector("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS").foreach(builder.environment().remove)
       builder.redirectErrorStream(merged).redirectInput(ProcessBuilder.Redirect.from(new java.io.File("/dev/null")))
-      val started = try builder.start() catch { case e: IOException => fail(s"${arguments.headOption.getOrElse("the process")} did not start from ${command.head}: ${e.getClass.getName}", e) }
-      live.add(this)
-      started
+      try builder.start() catch { case e: IOException => fail(s"${arguments.headOption.getOrElse("the process")} did not start from ${command.head}: ${e.getClass.getName}", e) }
     }
     val pid: Long = process.pid
-    private val out = new Drain(process.getInputStream, s"$pid-out", { case Listening(port) => listening.complete(port.toInt); case _ => () })
-    private val err = if (merged) None else Some(new Drain(process.getErrorStream, s"$pid-err", _ => ()))
-    out.ended.thenRun(() => { listening.completeExceptionally(new IllegalStateException("the output ended")); () })
+    private val (out, err) = try {
+      val out = new Drain(process.getInputStream, s"$pid-out", { case Listening(port) => listening.complete(port.toInt); case _ => () })
+      out.ended.thenRun(() => { listening.completeExceptionally(new IllegalStateException("the output ended")); () })
+      (out, if (merged) None else Some(new Drain(process.getErrorStream, s"$pid-err", _ => ())))
+    } catch { case e: Throwable => process.destroyForcibly(); process.waitFor(bound.toNanos, TimeUnit.NANOSECONDS); throw e }
+    // Owned whole from here: every exit below ends it by this handle.
+    live.add(this)
 
     /** A credential that no clue may show. */
     def hide(secret: String): Unit = { if (secret.nonEmpty) hidden.add(secret); () }
