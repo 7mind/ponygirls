@@ -106,8 +106,11 @@
           PONYGIRLS_POWER_LOSS_TOOLS = "${import ./nix/tests/power-loss/tools.nix { inherit pkgs; }}";
           # The managed provider's manifest for the server nix/tests/with-provisioned-clickhouse.py starts (the provisioned lane).
           PONYGIRLS_CLICKHOUSE_MANIFEST = "${(import ./nix/tests/provisioned-clickhouse-fixture.nix { inherit pkgs; }).manifest}";
-          # Chronicle's POSIX bridge (nix/pkg/chronicle/posix-link.nix): the library its provider loads on the JVM.
+          # Chronicle's POSIX bridge (nix/pkg/chronicle/posix-link.nix): the library its provider loads on the JVM, and the
+          # archive and the packaged image's options (with their store inputs) that chronicle/scripts/native.sh links with.
           CHRONICLE_POSIX_LIBRARY = (pkgs.callPackage ./nix/pkg/chronicle/posix-link.nix { }).library;
+          CHRONICLE_POSIX_STATIC = (pkgs.callPackage ./nix/pkg/chronicle/posix-link.nix { }).staticLibraries;
+          CHRONICLE_NATIVE_IMAGE_FLAGS = pkgs.lib.concatStringsSep " " (pkgs.callPackage ./nix/pkg/chronicle/native-streams.nix { }).options;
         });
         packages = {
           llm-skills = skills.package;

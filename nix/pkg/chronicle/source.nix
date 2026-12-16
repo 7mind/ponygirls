@@ -103,7 +103,7 @@ let
 in {
   # JVM derivations consume the active repository-root build. Non-JVM sources
   # deliberately retain their existing Chronicle-relative layouts and identities.
-  server = backendSource "chronicle-server-source" runtime;
+  server = backendSource "chronicle-server-source" (runtime ++ posixJniImage);
   ontologyServer = backendSource "ontology-server-source" (common ++ shared ++ ontologyRuntime);
   ontologyTests = backendSource "ontology-tests-source" (common ++ shared ++ sharedTests ++ ontologyRuntime ++ ontologyTests);
   ontologyWorker = sourceAt (root + "/ontology") "ontology-worker-source" [
