@@ -120,10 +120,12 @@ final class PosixBlockDirectoryTest extends munit.FunSuite {
     "a FIFO" -> { path => assertEquals(new ProcessBuilder("mkfifo",path.resolve("lock").toString).inheritIO().start().waitFor(),0) },
     "a hard-linked lock" -> { path => privateFile(path.resolve("lock"),Array.emptyByteArray); Files.createLink(path.resolve("alias"),path.resolve("lock")) },
     "a lock readable by others" -> { path => privateFile(path.resolve("lock"),Array.emptyByteArray); Files.setPosixFilePermissions(path.resolve("lock"),PosixFilePermissions.fromString("rw-r--r--")) },
-    "a set-user-id lock" -> { path =>
+    // The sticky bit: invisible to the POSIX permissions view and allowed by the build sandbox, which refuses a chmod
+    // that sets set-user-id or set-group-id.
+    "a sticky lock" -> { path =>
       privateFile(path.resolve("lock"),Array.emptyByteArray)
-      assertEquals(new ProcessBuilder("chmod","4600",path.resolve("lock").toString).inheritIO().start().waitFor(),0)
-      assertEquals(Files.getAttribute(path.resolve("lock"),"unix:mode",NoFollow).asInstanceOf[Integer] & Integer.parseInt("7777",8),Integer.parseInt("4600",8))
+      Files.setAttribute(path.resolve("lock"),"unix:mode",Integer.valueOf(Integer.parseInt("1600",8)))
+      assertEquals(Files.getAttribute(path.resolve("lock"),"unix:mode",NoFollow).asInstanceOf[Integer] & Integer.parseInt("7777",8),Integer.parseInt("1600",8))
     },
     "a nonempty lock" -> { path => privateFile(path.resolve("lock"),Array[Byte](1)) },
     "a directory at the lock's name" -> { path => Files.createDirectory(path.resolve("lock"),PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))) },
