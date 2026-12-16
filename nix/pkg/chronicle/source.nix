@@ -191,6 +191,11 @@ in {
     "chronicle/scripts/test-postgres-mongodb.sh" "chronicle/scripts/test-transfer-pair.sh" "nix/tests/with-owned-mongodb.py" "scripts/junit-gate.py" ]);
   chroniclePostgresClickhouseJvmTests = backendSource "chronicle-postgres-clickhouse-jvm-tests-source" (runtime ++ tests ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ [
     "chronicle/scripts/test-postgres-clickhouse.sh" "chronicle/scripts/test-transfer-pair.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
+  # The native acceptance of the packaged executable (nix/tests/chronicle-posix-native.nix): the same test sources, its runner,
+  # and the fixtures and transfer runners it calls.
+  chroniclePosixNativeTests = backendSource "chronicle-posix-native-tests-source" (runtime ++ tests ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ [
+    "chronicle/scripts/test-posix-native.sh" "chronicle/scripts/test-postgres-mongodb.sh" "chronicle/scripts/test-postgres-clickhouse.sh"
+    "chronicle/scripts/test-transfer-pair.sh" "nix/tests/with-owned-mongodb.py" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
   sharedJvmTests = backendSource "shared-jvm-tests-source" (common ++ shared ++ sharedModuleTests ++ [ "scripts/junit-gate.py" ]);
   # The runner and the fixture it starts: a MongoDB server the run owns.
   mongodbRuntimeJvmTests = backendSource "mongodb-runtime-jvm-tests-source" (common ++ shared ++ mongodbRuntimeTests ++ [
