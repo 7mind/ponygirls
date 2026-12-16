@@ -60,7 +60,7 @@ let
     value = suite {
       inherit name source;
       nativeBuildInputs = [ pkgs.util-linux ];
-      runner = "env ${binary} bash chronicle/scripts/test-postgres-${lane}.sh --part ${toString i}";
+      runner = "${trustedRoot} env ${binary} bash chronicle/scripts/test-postgres-${lane}.sh --part ${toString i}";
       reports = [ "chronicle/target/test-reports" ];
     };
   }) (pkgs.lib.range 0 (pairParts lane - 1)));
