@@ -14,10 +14,10 @@ in runCommand "manure-production-shared-direct-jni-validation" {
   cd source
   mkdir -p classes generated "$out"
   ${tools.graal}/bin/javac -Xlint:all -Werror -h generated -d classes \
-    manure/server/src/main/java/manure/storage/NativeFailure.java \
-    manure/server/src/main/java/manure/storage/PosixNative.java \
+    shared/posix-jni/src/main/java/manure/storage/NativeFailure.java \
+    shared/posix-jni/src/main/java/manure/storage/PosixNative.java \
     manure/server/native-tests/NativeSelfTest.java
-  cmp generated/manure_storage_PosixNative.h manure/server/src/main/c/manure_storage_PosixNative.h
+  cmp generated/manure_storage_PosixNative.h shared/posix-jni/src/main/c/manure_storage_PosixNative.h
   # Run against the actual GCC16 Nix production .so, not a test recompilation.
   timeout 90 ${tools.graal}/bin/java --enable-native-access=ALL-UNNAMED -Xcheck:jni \
     -cp classes manure.storage.NativeSelfTest --shared ${bridge}/lib/libmanure_posix.so \

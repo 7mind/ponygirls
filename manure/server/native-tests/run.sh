@@ -17,13 +17,13 @@ if [[ -n ${SANITIZE:-} ]]; then
 fi
 mkdir -p "$out/classes" "$out/headers"
 "$JAVA_HOME/bin/javac" -Xlint:all -Werror -h "$out/headers" -d "$out/classes" \
-  "$root/manure/server/src/main/java/manure/storage/NativeFailure.java" \
-  "$root/manure/server/src/main/java/manure/storage/PosixNative.java" \
+  "$root/shared/posix-jni/src/main/java/manure/storage/NativeFailure.java" \
+  "$root/shared/posix-jni/src/main/java/manure/storage/PosixNative.java" \
   "$root/manure/server/native-tests/NativeSelfTest.java"
 cmp "$out/headers/manure_storage_PosixNative.h" \
-    "$root/manure/server/src/main/c/manure_storage_PosixNative.h"
+    "$root/shared/posix-jni/src/main/c/manure_storage_PosixNative.h"
 "$cc" "${flags[@]}" -fPIC -shared -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
-  "$root/manure/server/src/main/c/posix_native.c" -o "$out/libmanure_posix.so"
+  "$root/shared/posix-jni/src/main/c/posix_native.c" -o "$out/libmanure_posix.so"
 java_env=()
 if [[ ${SANITIZE:-} == *address* ]]; then
   # Scope preload to the JVM, not timeout/cleanup or host-tool subprocesses.

@@ -13,7 +13,7 @@ export MANURE_SOURCE_ROOT="$PWD"
 if [[ ! -v MANURE_POSIX_LIBRARY ]]; then
   : "${JAVA_HOME:?pinned JDK required}"
   cc -std=c11 -Wall -Wextra -Werror -Wconversion -Wsign-conversion -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes -fPIC -shared \
-   -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" manure/server/src/main/c/posix_native.c -o "$report/libmanure_posix.so"
+   -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" shared/posix-jni/src/main/c/posix_native.c -o "$report/libmanure_posix.so"
   export MANURE_POSIX_LIBRARY="$report/libmanure_posix.so"
 fi
 # The exact-input Nix runner already provides PostgreSQL. The local lane owns one itself.

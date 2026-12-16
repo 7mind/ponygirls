@@ -78,7 +78,8 @@ lazy val manureTestGrouping: Option[TestGrouping] = sys.env.get("MANURE_TEST_GRO
 def manureTestGroupingSettings(isolated: Seq[IsolatedSuite], serial: Seq[IsolatedSuite]): Seq[Setting[?]] =
   manureTestGrouping.toSeq.flatMap(grouping => TestGroupSettings.of(Test, suite => !onClickHouse(suite) && !onMongo(suite), grouping.databases.map(database => Map("MANURE_TEST_JDBC_URL" -> database)), grouping.seed, "manure", isolated, serial))
 lazy val manureStorage = project.in(file("manure/server")).settings(scala3LibrarySettings ++ manureTestChildSettings).settings(
-  name := "manure-storage"
+  name := "manure-storage",
+  Compile / unmanagedSourceDirectories += baseDirectory.value.getParentFile.getParentFile / "shared" / "posix-jni" / "src" / "main" / "java"
 ).settings(manureTestGroupingSettings(Nil, Nil))
 lazy val serviceDependencies = Seq(
   "io.7mind.izumi" %% "distage-core" % "1.2.25",

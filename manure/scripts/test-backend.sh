@@ -57,7 +57,7 @@ unset MANURE_TEST_JDBC_URL
 export MANURE_TEST_JDBC_USER=postgres MANURE_TEST_JDBC_PASSWORD_FILE="$base/password" MANURE_TEST_ALLOW_CREATEDB=1
 export MANURE_SOURCE_ROOT="$PWD"
 cc -std=c11 -Wall -Wextra -Werror -Wconversion -Wsign-conversion -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes -fPIC -shared \
- -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" manure/server/src/main/c/posix_native.c -o "$base/libmanure_posix.so"
+ -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" shared/posix-jni/src/main/c/posix_native.c -o "$base/libmanure_posix.so"
 export MANURE_POSIX_LIBRARY="$base/libmanure_posix.so"
 cmp manure/migration/schema.sql manure/backend/src/main/resources/manure-schema.sql
 status=0

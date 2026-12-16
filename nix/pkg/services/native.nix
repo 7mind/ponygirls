@@ -43,7 +43,7 @@ in stdenv.mkDerivation {
       }
       mkdir hosted-feature
       javac --add-modules org.graalvm.nativeimage -cp "$JAVA_HOME/lib/svm/builder/*" \
-        -d hosted-feature manure/server/native-image/PosixLinkFeature.java
+        -d hosted-feature shared/posix-jni/native-image/PosixLinkFeature.java
     ''}
     native-image -J-Xmx24g --parallelism="$threads" --no-fallback ${lib.escapeShellArgs cpuFlags} \
       --enable-url-protocols=http,https --enable-all-security-services \

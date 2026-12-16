@@ -65,7 +65,7 @@ fi
 export PYTHONPATH="$PWD/manure:$PWD/manure/tests${PYTHONPATH:+:$PYTHONPATH}"
 if [[ $mode == jvm ]]; then
  cc -std=c11 -Wall -Wextra -Werror -Wconversion -Wsign-conversion -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes -fPIC -shared \
-  -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" manure/server/src/main/c/posix_native.c -o "$base/libmanure_posix.so"
+  -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" shared/posix-jni/src/main/c/posix_native.c -o "$base/libmanure_posix.so"
  export MANURE_POSIX_LIBRARY="$base/libmanure_posix.so"
 fi
 set +e

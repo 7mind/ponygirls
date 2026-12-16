@@ -60,7 +60,7 @@ export MANURE_TEST_JDBC_URL="jdbc:postgresql://127.0.0.1:$port/postgres" MANURE_
 # 5. POSIX helper library for the JVM server (the native executable links it)
 unset MANURE_POSIX_LIBRARY
 if [[ -z $elf ]]; then
-  cc -std=c11 -fPIC -shared -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" manure/server/src/main/c/posix_native.c -o "$base/libmanure_posix.so"
+  cc -std=c11 -fPIC -shared -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" shared/posix-jni/src/main/c/posix_native.c -o "$base/libmanure_posix.so"
   export MANURE_POSIX_LIBRARY="$base/libmanure_posix.so"
 fi
 
