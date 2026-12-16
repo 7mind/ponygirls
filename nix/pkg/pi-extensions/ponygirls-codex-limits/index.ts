@@ -1,4 +1,5 @@
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { sessionWindow, validWindow, withSessionWindow } from "../model-window.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CATALOG_URL, HttpCodexCatalog } from "./catalog.ts";
 import { maximumContextProvider, type MaximumContextProvider } from "./provider.ts";
@@ -11,8 +12,19 @@ export function registerCodexLimits(pi: ExtensionAPI, decorated: MaximumContextP
     const selected = ctx.model;
     if (!selected || selected.provider !== decorated.providerId) return;
     const updated = ctx.modelRegistry.find(selected.provider, selected.id);
-    if (updated && (updated.contextWindow !== selected.contextWindow || updated.maxTokens !== selected.maxTokens)) {
-      await pi.setModel(updated);
+    if (updated) {
+      const pin = sessionWindow(selected);
+      const invalid = pin !== undefined && !validWindow(pin, updated.contextWindow);
+      const effective = withSessionWindow(updated, invalid ? undefined : pin);
+      if (effective.contextWindow !== selected.contextWindow || effective.maxTokens !== selected.maxTokens) {
+        const effort = ctx.thinkingLevel;
+        if (!await pi.setModel(effective)) {
+          ctx.ui.notify(`Could not update limits for ${selected.id}: no credentials`, "error");
+          return;
+        }
+        if (pin !== undefined && effort !== undefined) pi.setThinkingLevel(effort);
+        if (invalid) ctx.ui.notify(`Context ${pin} exceeds the new limit for ${selected.id}; using Auto (${updated.contextWindow})`, "warning");
+      }
     }
     // While discovery is still pending nothing is known to be missing; the
     // refresh before the next request decides.
@@ -56,7 +68,7 @@ export function registerCodexLimits(pi: ExtensionAPI, decorated: MaximumContextP
       // The answer first: the selected model's limits; then where they come from.
       const model = ctx.model;
       const limits = model && model.provider === decorated.providerId
-        ? ` for ${model.id}: context ${compactTokens(ctx.modelRegistry.find(model.provider, model.id)?.contextWindow ?? model.contextWindow)}, output ${compactTokens(model.maxTokens)}\n`
+        ? ` for ${model.id}: context ${compactTokens(ctx.modelRegistry.find(model.provider, model.id)?.contextWindow ?? model.contextWindow)}, output ${compactTokens(model.maxTokens)}${sessionWindow(model) === undefined ? "" : `, session context ${compactTokens(model.contextWindow)}`}\n`
         : ": ";
       ctx.ui.notify(`Codex limits${limits}${decorated.status()}`, "info");
     },

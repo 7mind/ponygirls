@@ -34,7 +34,7 @@ async function writer(id) {
   const hooks = {};
   registerStatsCollector({ on: (event, handler) => { hooks[event] = handler; } }, agent);
   let pick, dialog, closed;
-  picker({ on() {}, registerShortcut() {}, setModel: async () => true, events: { on() {}, emit() {} },
+  picker({ on() {}, registerShortcut() {}, setModel: async () => true, getThinkingLevel: () => 'off', events: { on() {}, emit() {} },
     registerCommand(command, spec) { if (command === 'pick-model') pick = spec.handler; } });
   const operations = {
     cuckoo() {
@@ -64,7 +64,8 @@ async function writer(id) {
       new InstructionPreferences(agent).apply({}, { ...ctx, isProjectTrusted: () => false }, 'global', set(id ? 'mainNested' : 'enabled', true));
     },
     open() {
-      closed = pick('', { ...ctx, mode: 'tui', isIdle: () => true, scopedModels: [{ model: { provider: 'fixture', id: name } }],
+      const model = { provider: 'fixture', id: name, contextWindow: 80000 };
+      closed = pick('', { ...ctx, mode: 'tui', isIdle: () => true, scopedModels: [{ model }], modelRegistry: { getAvailable: () => [model] },
         ui: { notify: (message, type) => { if (type !== 'info') assert.fail(message); }, custom: build => new Promise(resolve => {
           dialog = build({ terminal: { rows: 40 } }, { fg: (_colour, text) => text }, {}, resolve);
         }) } });

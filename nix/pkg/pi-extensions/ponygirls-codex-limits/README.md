@@ -16,6 +16,8 @@ The fallbacks follow the existing account/endpoint invalidation and publication 
 
 Metadata-only live reproduction: Pi's refreshed catalog supplied both GPT-6.2 IDs, but authenticated Codex discovery omitted them with client versions `0.165.0`, `0.167.1`, and `0.169.1`. Before the fallback their effective context limits remained 272,000 (Astra) and 500,000 (Sol). The live-check script now reports `catalogContext: null` when a model appeared only during refresh, instead of dereferencing a missing startup entry.
 
+The quick model picker can set a smaller window on the active session model. Synchronization keeps that window without lowering the catalog maximum. If a refresh lowers the maximum below the chosen window, Pi warns and returns to Auto for the session; saved favourites remain unchanged.
+
 **Output limits remain Pi's catalog values.** The inspected Codex discovery contract has no output-token maximum; neither its context window nor its truncation policy is an output limit.
 
 - `/codex-limits`: show discovery state and selected limits.

@@ -29,6 +29,7 @@ import {
 	effortTitle,
 	formatTokenCount,
 	groupDigits,
+	modelColumns,
 	modelOverview,
 	modelRow,
 } from "./ponygirls-model-picker-view.ts";
@@ -885,16 +886,26 @@ function width(text: string): number {
 	return [...plain(text)].length;
 }
 
-test("model rows: ★ in warning, ◆ in the level's thinking colour, full-width selection without a > cursor", () => {
-	const selected = modelRow(TAGGED, 50, { favourite: true, label: "openai-codex/gpt-6.1", effort: "medium" }, true);
-	assert.equal(width(selected), 50);
-	assert.ok(plain(selected).startsWith("▌ ★ openai-codex/gpt-6.1  ◆ medium"));
-	assert.ok(selected.includes(`${fgCode("warning")}★`));
-	assert.ok(selected.includes(`${fgCode("thinkingMedium")}◆`));
-	assert.ok(selected.includes(`${fgCode("muted")}medium`));
-	assert.ok(!plain(selected).includes(">"));
-	const other = modelRow(TAGGED, 50, { favourite: false, label: "openrouter/gpt-6.1" }, false);
-	assert.equal(plain(other), "    openrouter/gpt-6.1");
+test("model rows keep the identity and settings; mouse targets follow the values across wraps", () => {
+	const row = { favourite: true, label: "openai-codex/gpt-6.1-astra", effort: "medium" as const, context: "301234", upgrade: "6.10" };
+	for (const size of [42, 56, 76]) {
+		const columns = modelColumns(size, row.context.length, true);
+		const selected = modelRow(TAGGED, columns, row, true);
+		assert.ok(selected.lines.every(line => width(line) === size));
+		const first = selected.lines[0]!;
+		assert.ok(first.includes(`${fgCode("warning")}★`));
+		if (columns.wide) assert.ok(first.includes(`${fgCode("thinkingMedium")}◆`));
+		assert.ok(plain(first).includes(row.effort));
+		const names = selected.lines.map(line => plain(line).slice(4, 4 + columns.name).trim()).join("");
+		assert.ok(names.startsWith(row.label));
+		for (const [action, value] of [["context", row.context], ["upgrade", row.upgrade]] as const) {
+			const hit = selected.hits.find(item => item.action === action)!;
+			assert.ok(plain(selected.lines[hit.line]!).slice(hit.start, hit.end).includes(value));
+		}
+		const other = modelRow(TAGGED, columns, { favourite: false, label: row.label, context: row.context }, false);
+		assert.ok(!plain(other.lines[0]!).includes("★"));
+		assert.equal(other.hits.length, 0);
+	}
 });
 
 test("effort rows: meter, level, sent value, right-aligned budget, exact width", () => {
@@ -918,17 +929,17 @@ test("effort rows show the alias note and adaptive effort", () => {
 	assert.equal(plain(effortRow(PLAIN_THEME, 60, rows[0]!, false)).trimEnd(), "  ▮▯▯▯▯▯  minimal  adaptive · low · same as low");
 });
 
-test("effort title carries the model and its limits in the box border", () => {
-	const title = effortTitle(PLAIN_THEME, 70, model({ provider: "openai-codex", id: "gpt-6.1-sol" }));
-	assert.equal(width(title.line), 70);
-	assert.ok(title.line.startsWith("┌─ Effort · openai-codex/gpt-6.1-sol · ctx 500k · out 128k ─"));
+test("effort title keeps the model identity and closes its border", () => {
+	const selected = model({ provider: "fixture", id: "another-model" });
+	const title = effortTitle(PLAIN_THEME, 58, selected);
+	assert.equal(width(title.line), 58);
+	assert.ok(title.line.includes(modelKey(selected)));
 	assert.ok(title.line.endsWith("┐"));
-	assert.ok(effortTitle(PLAIN_THEME, 30, undefined).line.startsWith("┌─ Effort ─"));
 });
 
 test("effort footer names the API class and its limit", () => {
-	const codex = model({ api: "openai-codex-responses" });
-	assert.equal(effortFooter(thinkingApi(codex), codex, []), "effort-only API: no thinking-token cap; shares the 128k output");
+	const codex = model({ api: "openai-codex-responses", maxTokens: 43_000 });
+	assert.ok(effortFooter(thinkingApi(codex), codex, []).includes(formatTokenCount(codex.maxTokens)));
 	const haiku = model({ api: "anthropic-messages", maxTokens: 64_000 });
 	assert.equal(
 		effortFooter(thinkingApi(haiku), haiku, effortRows(haiku, ["low"], {})),

@@ -1,7 +1,8 @@
 /**
  * Rendering for the model/effort pickers and the border indicator's compact
- * form. Only the shared kit is imported, so the tests run under plain node.
+ * form. Row drawing and mouse spans use the same terminal-cell measurements.
  */
+import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { MARKER_WIDTH, cutText, fit, frameTitle, keyHints, listRow, type KeyHint, type PonySummary, type RenderedTitle, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
 
 import { METER_STEPS, MIN_ANSWER_TOKENS, type EffortModel, type EffortRow, type ThinkingApi, type ThinkingLevelName, type ThinkingWire } from "./ponygirls-model-picker-effort.ts";
@@ -99,30 +100,69 @@ export interface ModelRowView {
 	favourite: boolean;
 	label: string;
 	effort?: ThinkingLevelName;
+	context: string;
+	upgrade?: string;
+	unavailable?: boolean;
 }
 
-/** Model-picker row content: ★ in warning, the model, and a pinned effort as a coloured ◆ plus its name. */
-export function modelRowContent(theme: UiTheme, row: ModelRowView): string {
+const MODEL_INSET = MARKER_WIDTH + FAVOURITE_CELL_WIDTH;
+const WIDE_MODEL_ROW = 72;
+
+export function modelColumns(width: number, contextWidth: number, upgrades: boolean) {
+	const wide = width >= WIDE_MODEL_ROW;
+	const gap = wide ? COLUMN_GAP : " ";
+	const effort = LEVEL_COLUMN + (wide ? 2 : 0);
+	const context = Math.max(contextWidth, wide ? 8 : 4);
+	const target = wide && upgrades ? 9 : 0;
+	const name = Math.max(1, width - MODEL_INSET - effort - context - target - 2 * gap.length);
+	return { width, name, gap, effort, context, target, wide };
+}
+
+type ModelColumns = ReturnType<typeof modelColumns>;
+
+export function modelHeader(theme: UiTheme, c: ModelColumns): string {
+	const labels = fit("Model", c.name) + c.gap + fit("Effort", c.effort) + c.gap + fit(c.wide ? "Context" : "Ctx", c.context);
+	return " ".repeat(MODEL_INSET) + theme.fg("muted", labels + (c.target ? " Upgrade" : ""));
+}
+
+export function modelRow(theme: UiTheme, c: ModelColumns, row: ModelRowView, selected: boolean): { lines: string[]; hits: Hit[] } {
 	const star = row.favourite ? theme.fg("warning", FAVOURITE_GLYPH) : " ";
-	const effort = row.effort === undefined ? "" : `  ${theme.fg(thinkingColor(row.effort), EFFORT_GLYPH)} ${theme.fg("muted", row.effort)}`;
-	return `${star} ${theme.fg("text", row.label)}${effort}`;
+	const meter = row.effort && c.wide ? theme.fg(thinkingColor(row.effort), EFFORT_GLYPH) + " " : "";
+	const effort = meter + theme.fg(row.effort ? "text" : "muted", row.effort ?? "keep");
+	const context = theme.fg(row.context === "Auto" ? "muted" : "text", row.context);
+	const names = wrapTextWithAnsi(theme.fg("text", row.label), c.name);
+	const hits: Hit[] = [];
+	const contextStart = MODEL_INSET + c.name + c.effort + 2 * c.gap.length;
+	const settings = c.gap + fit(effort, c.effort) + c.gap + fit(context, c.context);
+	if (row.favourite) hits.push({ line: 0, start: contextStart, end: contextStart + visibleWidth(context), action: "context" });
+	let target = "";
+	if (row.upgrade) {
+		const label = theme.fg("warning", `↑ ${row.upgrade}`);
+		let start = contextStart + c.context + 1;
+		let line = 0;
+		if (c.target > visibleWidth(label)) target = " " + label;
+		else {
+			line = names.length - 1;
+			if (visibleWidth(names[line]!) + 2 + visibleWidth(label) > c.name) line = names.push("") - 1;
+			if (names[line]) names[line] += COLUMN_GAP;
+			start = MODEL_INSET + visibleWidth(names[line]!);
+			names[line] += label;
+		}
+		hits.push({ line, start, end: start + visibleWidth(label), action: "upgrade" });
+	}
+	if (row.unavailable) names.push(theme.fg("warning", "unavailable"));
+	const lines = names.map((name, i) => listRow(theme, c.width,
+		i === 0 ? `${star} ${fit(name, c.name)}${settings}${target}` : " ".repeat(FAVOURITE_CELL_WIDTH) + name, selected));
+	return { lines, hits };
 }
 
-export function modelRow(theme: UiTheme, width: number, row: ModelRowView, selected: boolean): string {
-	return listRow(theme, width, modelRowContent(theme, row), selected);
-}
-
-export const EFFORT_TITLE = "Effort";
-
-/** Title facts: the model and its context and output limits; none without a model. */
-export function effortMeta(model: EffortModel | undefined): string | undefined {
-	if (model === undefined) return undefined;
-	return `${model.provider}/${model.id} · ctx ${formatTokenCount(model.contextWindow)} · out ${formatTokenCount(model.maxTokens)}`;
-}
-
-export function effortTitle(theme: UiTheme, width: number, model: EffortModel | undefined): RenderedTitle {
-	const meta = effortMeta(model);
-	return frameTitle(theme, width, meta === undefined ? { title: EFFORT_TITLE } : { title: EFFORT_TITLE, meta }, "box");
+export function effortTitle(theme: UiTheme, width: number, model: EffortModel): RenderedTitle & { continuation: string[] } {
+	const title = "Effort & context";
+	const meta = modelKey(model);
+	const full = frameTitle(theme, width, { title, meta }, "box");
+	if (full.line.includes(meta)) return { ...full, continuation: [] };
+	const continuation = wrapTextWithAnsi(theme.fg("text", meta), Math.max(1, width - 2 - MARKER_WIDTH));
+	return { ...frameTitle(theme, width, { title }, "box"), continuation };
 }
 
 function meter(theme: UiTheme, steps: number, level: ThinkingLevelName, selected: boolean): string {
@@ -159,7 +199,7 @@ export function effortRowContent(theme: UiTheme, width: number, row: EffortRow, 
 	const alias = row.sameAs === undefined ? "" : theme.fg("muted", ` · same as ${row.sameAs}`);
 	const left = `${meter(theme, row.meter, row.level, selected)}${COLUMN_GAP}${fit(theme.fg("text", row.level), LEVEL_COLUMN)}${COLUMN_GAP}${detail}${alias}`;
 	if (!amount) return left;
-	const amountWidth = plainWidth(amount);
+	const amountWidth = visibleWidth(amount);
 	return `${fit(left, Math.max(0, width - amountWidth))}${amount}`;
 }
 
@@ -176,7 +216,7 @@ export function effortFooter(api: ThinkingApi, model: EffortModel, rows: readonl
 	const custom = rows.some((row) => row.wire.kind === "budget" && row.wire.custom) ? " · custom budgets from settings" : "";
 	switch (api.kind) {
 		case "effort-only":
-			return `effort-only API: no thinking-token cap; shares the ${out} output`;
+			return `Thinking shares the ${out} output; no separate cap.`;
 		case "toggle":
 			return "thinking on/off: the API does not receive an effort level";
 		case "budget":
@@ -194,15 +234,6 @@ export function effortFooter(api: ThinkingApi, model: EffortModel, rows: readonl
 		case "unmodelled":
 			return `${api.api}: what is sent per level is not shown`;
 	}
-}
-
-/**
- * Visible width of text whose characters are all single-column (digits, the
- * picker glyphs, ASCII model ids), ignoring SGR escapes. The kit does not
- * export pi-tui's visibleWidth, and pi-tui is not resolvable from the tests.
- */
-function plainWidth(styled: string): number {
-	return [...styled.replace(/\x1b\[[0-9;]*m/g, "")].length;
 }
 
 export interface CompactControls {
@@ -244,9 +275,9 @@ function composeCompact(
 		controls.queuedLevel === undefined
 			? currentStyled
 			: `${currentStyled}${theme.fg("dim", arrow)}${theme.bg("toolPendingBg", levelName(controls.queuedLevel))}`;
-	const modelEnd = plainWidth(modelPlain);
-	const effortStart = modelEnd + plainWidth(separator);
-	const end = effortStart + plainWidth(effortPlain);
+	const modelEnd = visibleWidth(modelPlain);
+	const effortStart = modelEnd + visibleWidth(separator);
+	const end = effortStart + visibleWidth(effortPlain);
 	return {
 		line: `${modelStyled}${theme.fg("dim", separator)}${effortStyled}`,
 		width: end,
@@ -283,7 +314,7 @@ export function modelOverview(model: SessionModel | undefined, level: ThinkingLe
 		state: { text: `${cutText(model.id, OVERVIEW_NAME_LIMIT)} · ${level}`, state: "settled" },
 		facts: [[
 			{ label: MODEL_FACT, value: [{ text: cutText(modelKey(model), OVERVIEW_NAME_LIMIT) }] },
-			{ label: EFFORT_TITLE, value: [{ text: level }] },
+			{ label: "Effort", value: [{ text: level }] },
 		]],
 	};
 }

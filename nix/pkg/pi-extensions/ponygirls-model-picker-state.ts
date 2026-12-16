@@ -1,4 +1,5 @@
 /** Pure ponygirls-model-picker state. No Pi imports, so the tests can run under node. */
+import { newerModelIn } from "./model-generations.ts";
 
 /** Model identity in `provider/id` form. */
 export type ModelKey = `${string}/${string}`;
@@ -36,13 +37,17 @@ export interface Favourite {
 	id: EntryId;
 	key: ModelKey;
 	effort?: string;
+	/** Absent means Auto (the current catalogue limit), not a copy of today's maximum. */
+	windowTokens?: number;
 }
 
 /** A catalog model resolved from a favourite entry, carrying the entry's id and pinned effort (if any). */
 export interface FavouriteModel extends ModelRef {
-	/** The favourite entry this row is; absent on All-tab rows, which aggregate a model's entries. */
+	/** The entry applied by this row, including All's most recently stored variant. */
 	entryId?: EntryId;
 	effort?: string;
+	windowTokens?: number;
+	unavailable?: true;
 }
 
 export interface PickerState {
@@ -83,12 +88,13 @@ export function mintEntryId(favourites: readonly Favourite[], favourite: Pick<Fa
 	}
 }
 
-/**
- * Toggle the bare (no-effort) entry for `key`, leaving effort-pinned entries
- * alone: favouriting twice pins nothing twice, and effort variants survive.
- */
+export function bareFavourite(favourites: readonly Favourite[], key: ModelKey): Favourite | undefined {
+	return favourites.find(item => item.key === key && item.effort === undefined && item.windowTokens === undefined);
+}
+
+/** Toggle only the unpinned entry; effort and window variants survive. */
 export function toggleBareFavourite(favourites: readonly Favourite[], key: ModelKey): Favourite[] {
-	const bare = favourites.find((item) => item.key === key && item.effort === undefined);
+	const bare = bareFavourite(favourites, key);
 	return bare === undefined
 		? [...favourites, { id: mintEntryId(favourites, { key }), key }]
 		: removeFavouriteEntry(favourites, bare.id);
@@ -110,7 +116,9 @@ function nextEffort(current: string | undefined, levels: readonly string[]): str
 function cycleAt(favourites: readonly Favourite[], index: number, levels: readonly string[]): Favourite[] {
 	const current = favourites[index]!;
 	const next = nextEffort(current.effort, levels);
-	const updated: Favourite = next === undefined ? { id: current.id, key: current.key } : { id: current.id, key: current.key, effort: next };
+	const updated = { ...current };
+	if (next === undefined) delete updated.effort;
+	else updated.effort = next;
 	return [...favourites.slice(0, index), updated, ...favourites.slice(index + 1)];
 }
 
@@ -180,27 +188,49 @@ export function allModels(models: readonly ModelRef[]): ModelRef[] {
 export function filterModels<T extends ModelRef>(models: readonly T[], query: string): T[] {
 	const needle = query.trim().toLowerCase();
 	if (!needle) return [...models];
-	return models.filter((model) => `${model.provider} ${model.id} ${model.name ?? ""}`.toLowerCase().includes(needle));
+	return models.filter((model) => `${modelKey(model)} ${model.name ?? ""}`.toLowerCase().includes(needle));
 }
 
 /**
  * Favourite entries that are in the current catalog, most recently selected
  * first. The same model may appear several times with different efforts; each
  * entry keeps its own identity and recency. Entries never selected keep their
- * stored order at the end. A missing catalog entry is omitted but kept in the
- * file.
+ * stored order at the end. Keep a retired model visible if it can be upgraded.
  */
 export function favouriteModels(models: readonly ModelRef[], state: PickerState): FavouriteModel[] {
 	const byKey = new Map(models.map((model) => [modelKey(model), model]));
+	const newer = newerModelIn(models);
 	return state.favourites
 		.flatMap((favourite) => {
 			const model = byKey.get(favourite.key);
-			if (!model) return [];
-			const resolved: FavouriteModel = { ...model, entryId: favourite.id };
-			if (favourite.effort !== undefined) resolved.effort = favourite.effort;
-			return [resolved];
+			if (model) return [withFavourite(model, favourite)];
+			const slash = favourite.key.indexOf("/");
+			const missing = { provider: favourite.key.slice(0, slash), id: favourite.key.slice(slash + 1) };
+			return newer(missing) ? [{ ...withFavourite(missing, favourite), unavailable: true as const }] : [];
 		})
 		.sort((left, right) => selectionAt(state, right.entryId!) - selectionAt(state, left.entryId!));
+}
+
+export function withFavourite(model: ModelRef, entry: Favourite | undefined): FavouriteModel {
+	if (!entry) return model;
+	const { id, key: _key, ...pins } = entry;
+	return { ...model, entryId: id, ...pins };
+}
+
+/** Compare with the entry shown to the user under the file lock, not with the whole stale list. */
+export function currentFavourite(state: PickerState, row: FavouriteModel): Favourite {
+	const current = state.favourites.find(item => item.id === row.entryId);
+	if (!current || current.key !== modelKey(row) || current.effort !== row.effort || current.windowTokens !== row.windowTokens) {
+		throw new Error("Favourite changed in another session; reopen the picker");
+	}
+	return current;
+}
+
+export function replaceFavourite(state: PickerState, row: FavouriteModel, change: { key: ModelKey } | { windowTokens: number | undefined }): PickerState {
+	const current = currentFavourite(state, row);
+	const updated = { ...current, ...change };
+	if (updated.windowTokens === undefined) delete updated.windowTokens;
+	return { ...state, favourites: state.favourites.map(item => item === current ? updated : item) };
 }
 
 /**
@@ -249,9 +279,7 @@ function parseFavourites(items: readonly unknown[]): Favourite[] {
 		const stored = normalizeFavourite(item);
 		const persisted = stored.id;
 		const id = persisted !== undefined && !parsed.some((favourite) => favourite.id === persisted) ? persisted : mintEntryId(parsed, stored);
-		const normalized: Favourite = { id, key: stored.key };
-		if (stored.effort !== undefined) normalized.effort = stored.effort;
-		parsed.push(normalized);
+		parsed.push({ ...stored, id });
 	}
 	return parsed;
 }
@@ -265,7 +293,8 @@ type StoredFavourite = Omit<Favourite, "id"> & { id?: EntryId };
 function isFavourite(item: unknown): item is StoredFavourite | ModelKey {
 	if (typeof item === "string") return isModelKey(item);
 	if (!item || typeof item !== "object") return false;
-	const { id, key, effort } = item as { id?: unknown; key?: unknown; effort?: unknown };
+	const { id, key, effort, windowTokens } = item as { id?: unknown; key?: unknown; effort?: unknown; windowTokens?: unknown };
+	if (windowTokens !== undefined && (typeof windowTokens !== "number" || !Number.isSafeInteger(windowTokens) || windowTokens <= 0)) return false;
 	if (!isModelKey(key)) return false;
 	if (id !== undefined && (typeof id !== "string" || id.length === 0)) return false;
 	return effort === undefined || (typeof effort === "string" && KNOWN_EFFORTS.has(effort));
@@ -275,6 +304,7 @@ function normalizeFavourite(item: StoredFavourite | ModelKey): StoredFavourite {
 	if (typeof item === "string") return { key: item };
 	const normalized: StoredFavourite = item.id === undefined ? { key: item.key } : { id: item.id, key: item.key };
 	if (item.effort !== undefined) normalized.effort = item.effort;
+	if (item.windowTokens !== undefined) normalized.windowTokens = item.windowTokens;
 	return normalized;
 }
 
@@ -320,6 +350,6 @@ const FILTER_CHARS: Readonly<Record<string, string>> = {
 /** A search character from a pi-tui key id, or undefined for chords and commands. */
 export function filterChar(key: string | undefined): string | undefined {
 	if (!key || key.includes("+")) return undefined;
-	if (/^[a-z0-9]$/.test(key)) return key;
+	if (/^[a-z0-9./_:-]$/i.test(key)) return key;
 	return FILTER_CHARS[key];
 }
