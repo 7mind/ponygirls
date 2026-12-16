@@ -21,6 +21,8 @@ import { AGENT_GLYPH, OUTCOME_GLYPH, PHASE_GLYPH, PLAIN_STYLE, homeRelative, out
 import type { StoreFailure } from "./store.ts";
 import type { AgentToolsView, AgentView, TranscriptSource } from "./supervisor.ts";
 import { AgentToolsPane } from "./tool-access-view.ts";
+import { DEFAULT_GATE_COUNT, type GateHistoryReader } from "./gate-stats.ts";
+import { GateStatsPane } from "./gate-stats-view.ts";
 import { parseTranscript, renderConversation, type ReviewBlock, type TranscriptItem } from "./transcript.ts";
 
 export { sanitizeDisplay } from "./display.ts";
@@ -115,6 +117,7 @@ export interface InspectorDeps {
   refresh(): AgentView[];
   describe(agentId: string): AgentDetails;
   onAction(action: InspectorAction): void;
+  onStats(): void;
   onClose(): void;
   /** Terminal height, for sizing the list. */
   rows(): number;
@@ -141,6 +144,7 @@ const CONTEXT_FILL_WARN = 70;
 const ELLIPSIS = "…";
 const TITLE = "Subagents";
 const TOOLS_KEY = "v";
+const STATS_HINT = { key: "s", action: "stats" };
 /** A table cell without a value (conventions: zeros stay quiet). */
 const NO_VALUE = "·";
 
@@ -523,9 +527,9 @@ export class AgentInspector extends PanelLayout {
    */
   private hints(current: AgentView | undefined): KeyHint[] {
     const toggle: KeyHint = { key: "f", action: this.showClosed ? "hide closed" : "show closed" };
-    if (!current) return this.allViews.length > 0 ? [toggle, HINT.close] : [HINT.close];
+    if (!current) return this.allViews.length > 0 ? [toggle, STATS_HINT, HINT.close] : [STATS_HINT, HINT.close];
     const open = current.desiredLifecycle !== "closed";
-    const hints: KeyHint[] = [HINT.select, { key: KEY.enter, action: "transcript" }, { key: TOOLS_KEY, action: "tools" }];
+    const hints: KeyHint[] = [HINT.select, { key: KEY.enter, action: "transcript" }, { key: TOOLS_KEY, action: "tools" }, STATS_HINT];
     if (current.openQuestion !== null) hints.push({ key: "a", action: "answer" });
     if (open && phaseOf(current) !== "settled") hints.push({ key: "i", action: "interrupt" });
     if (acceptsMessages(current)) hints.push({ key: "t", action: "new task" }, { key: "m", action: "note" });
@@ -548,6 +552,7 @@ export class AgentInspector extends PanelLayout {
       this.selected = Math.min(Math.max(0, this.views.length - 1), this.selected + 1);
       return;
     }
+    if (data === STATS_HINT.key) return this.deps.onStats();
     if (data === "f") {
       this.showClosed = !this.showClosed;
       this.refreshViews(this.allViews);
@@ -947,6 +952,7 @@ export function agentPaneRows(host: AgentPaneHost, pane: Component): number {
 }
 
 export interface AgentsScreenDeps {
+  gates: GateHistoryReader;
   list(): AgentView[];
   describe(agentId: string): AgentDetails;
   keys: BodyPagerHost["keys"];
@@ -960,12 +966,13 @@ export interface AgentsScreenDeps {
   theme: UiTheme;
 }
 
-/** The /agents screen: the agent list, or one agent's transcript or tool access. */
+/** The /agents screen: the list, gate history, or one agent's transcript or tool access. */
 export class AgentsScreen extends VStack implements Component, Focusable {
   private deps: AgentsScreenDeps;
   readonly inspector: AgentInspector;
   private transcriptView: TranscriptView | null = null;
   private toolsView: AgentToolsPane | null = null;
+  private statsView: GateStatsPane | null = null;
   private _focused = false;
   /** Read once where the views are composed; they take it as a dependency. */
   private readonly home = homedir();
@@ -980,6 +987,7 @@ export class AgentsScreen extends VStack implements Component, Focusable {
       theme: deps.theme,
       home: this.home,
       onClose: deps.onClose,
+      onStats: () => this.openStats(DEFAULT_GATE_COUNT, true),
       onAction: (action) => {
         if (action.kind === "transcript") this.openTranscript(action.agentId);
         else if (action.kind === "tools") this.openTools(action.agentId);
@@ -1002,8 +1010,8 @@ export class AgentsScreen extends VStack implements Component, Focusable {
     return this.activeView !== this.inspector;
   }
 
-  private get activeView(): AgentInspector | TranscriptView | AgentToolsPane {
-    return this.toolsView ?? this.transcriptView ?? this.inspector;
+  private get activeView(): AgentInspector | TranscriptView | AgentToolsPane | GateStatsPane {
+    return this.statsView ?? this.toolsView ?? this.transcriptView ?? this.inspector;
   }
 
   get transcript(): TranscriptView | null {
@@ -1034,12 +1042,27 @@ export class AgentsScreen extends VStack implements Component, Focusable {
     this.mountActiveView();
   }
 
+  openStats(count: number, back: boolean): void {
+    this.statsView = new GateStatsPane({
+      count, back, history: this.deps.gates, now: Date.now,
+      theme: this.deps.theme, keys: this.deps.keys, rows: this.deps.rows, requestRender: this.deps.requestRender,
+      close: back ? () => this.backToList() : this.deps.onClose,
+    });
+    this.mountActiveView();
+  }
+
+  disposeStats(): void {
+    this.statsView?.dispose();
+    this.statsView = null;
+  }
+
   private mountActiveView(): void {
     this.clear();
     this.addChild(this.activeView, { grow: 1, minSize: 0 });
   }
 
   private backToList(): void {
+    this.disposeStats();
     if (this.transcriptView) this.transcriptView.focused = false;
     this.transcriptView = null;
     this.toolsView = null;

@@ -53,6 +53,7 @@ function inspector(views: AgentView[], opts: { details?: AgentDetails; rows?: nu
     refresh: () => views,
     describe: () => opts.details ?? { result: null, question: null },
     onAction: (a) => actions.push(a),
+    onStats: () => assert.fail("unexpected stats pane"),
     onClose: () => { closed = true; },
     rows: () => opts.rows ?? 40,
     theme: opts.theme ?? PLAIN_THEME,
@@ -280,6 +281,7 @@ test("scrolling moves through history by line, page, and wheel", () => {
 test("the screen switches between the list and a transcript and passes focus to the chat line", () => {
   const views = [view(), view({ id: "closed", path: "/root/closed", desiredLifecycle: "closed", pendingIntent: "closed" })];
   const screen = new AgentsScreen({
+    gates: { read: async () => ({ tasks: [], unreadable: 0 }) },
     list: () => views,
     describe: () => ({ result: null, question: null }),
     keys: TEST_KEYS,
@@ -395,7 +397,7 @@ test("the inspector is framed: title with counts, dim column header, aligned cel
   assert.equal(plain[7], "  workdir  /proj");
   assert.match(tags(lines[6]!), /^ {2}<muted>id {5}<\/> {2}a-1/, "detail keys are muted");
   assert.match(plain[28]!, /^─+$/);
-  assert.equal(plain[29], "↑↓ select  ⏎ transcript  v tools  t new task  m note  c close agent  f show closed  esc close");
+  assert.equal(plain[29], hintLine(inspector(views).ui.render(170)), "the complete footer fits on the last row");
 });
 
 test("the model cell appends the effective effort in the picker colour without adding a column", () => {
@@ -563,7 +565,8 @@ test("target screen at 120 columns: one settled agent", () => {
   assert.ok(lines.every((l) => visibleWidth(l) <= 120));
   assert.equal(visibleWidth(lines[0]!), 120);
   assert.match(lines[0]!, /^── Subagents · 1 ─+ 1 settled ──$/);
-  assert.deepEqual(text(lines).slice(1), [
+  assert.equal(text(lines).at(-1), hintLine(ui.render(170)), "all actions fit below the details");
+  assert.deepEqual(text(lines).slice(1, -1), [
     "  AGENT              KIND               STATE        MODEL                          TOKENS",
     "▌ /root/demo-reader  reader · worktree  ✓ succeeded  openai-codex/gpt-6.1-sol:high  8.8k in · 5 out · 12%",
     "─".repeat(120),
@@ -574,7 +577,6 @@ test("target screen at 120 columns: one settled agent", () => {
     "",
     "",
     "─".repeat(120),
-    "↑↓ select  ⏎ transcript  v tools  t new task  m note  c close agent  f show closed  esc close",
   ]);
 });
 
@@ -810,19 +812,25 @@ test("a failed store is the /pony overview's state and first fact; the agents fo
 });
 
 test("hints name only what applies to the selected agent in its state", () => {
-  const hintsFor = (v: AgentView): string => hintLine(inspector([v]).ui.render(170));
-  assert.equal(hintsFor(demo), "↑↓ select  ⏎ transcript  v tools  t new task  m note  c close agent  f show closed  esc close");
-  assert.equal(hintsFor(view()), "↑↓ select  ⏎ transcript  v tools  i interrupt  t new task  m note  c close agent  f show closed  esc close");
-  assert.equal(hintsFor(crowd[1]!), "↑↓ select  ⏎ transcript  v tools  a answer  i interrupt  t new task  m note  c close agent  f show closed  esc close");
-  assert.equal(hintsFor(crowd[2]!), "↑↓ select  ⏎ transcript  v tools  i interrupt  t new task  m note  c close agent  f show closed  esc close");
-  assert.equal(hintsFor(crowd[3]!), "↑↓ select  ⏎ transcript  v tools  t new task  m note  g gate  c close agent  f show closed  esc close");
-  assert.equal(hintsFor(crowd[4]!), "↑↓ select  ⏎ transcript  v tools  g gate  c close agent  f show closed  esc close", "a gate reviewer takes no notes or tasks");
+  const keys = (ui: AgentInspector) => new Set(hintLine(ui.render(170)).split("  ").map(hint => hint.split(" ")[0]!));
+  const hintsFor = (v: AgentView) => keys(inspector([v]).ui);
+  const settled = hintsFor(demo);
+  const running = hintsFor(view());
+  assert.ok(!settled.has("i") && running.has("i"));
+  assert.deepEqual(hintsFor(crowd[2]!), running, "queued agents can also be interrupted");
+  assert.ok(!running.has("a") && hintsFor(crowd[1]!).has("a"));
+  const gated = hintsFor(crowd[3]!);
+  const reviewer = hintsFor(crowd[4]!);
+  assert.ok(!settled.has("g") && gated.has("g") && reviewer.has("g"));
+  for (const key of ["t", "m"]) assert.ok(gated.has(key) && !reviewer.has(key));
   const closed = inspector([crowd[5]!]);
-  assert.equal(hintLine(closed.ui.render(170)), "f show closed  esc close", "only closed agents: nothing is listed until they are shown");
+  const hidden = keys(closed.ui);
   closed.ui.handleInput("f");
-  assert.equal(hintLine(closed.ui.render(170)), "↑↓ select  ⏎ transcript  v tools  f hide closed  esc close");
-  for (const width of WIDTHS) {
-    for (const v of crowd) assert.doesNotMatch(hintsFor(v) + inspector([v]).ui.render(width).join("\n"), /refresh|show all/);
+  const shown = keys(closed.ui);
+  assert.ok(!hidden.has("v") && shown.has("v"));
+  for (const key of ["c", "t", "m"]) assert.ok(settled.has(key) && !shown.has(key));
+  for (const state of [settled, running, gated, reviewer, hidden, shown]) {
+    assert.ok(state.has("s") && state.has("f") && !state.has("r"));
   }
 });
 
@@ -837,19 +845,24 @@ test("keys that are no longer advertised stay bound", () => {
   assert.equal(ui.selectedId(), "late", "r still refreshes the list");
 });
 
-test("an empty list says how agents appear and offers only esc", () => {
+test("an empty list offers profile actions but no agent actions or closed-agent toggle", () => {
+  const empty = inspector([], { rows: 12 }).ui;
+  const hints = hintLine(empty.render(170));
   for (const width of WIDTHS) {
-    const lines = text(inspector([], { rows: 12 }).ui.render(width));
+    const lines = text(empty.render(width));
     assert.match(lines[0]!, /^── Subagents · 0 ─+$/);
-    assert.equal(lines.slice(1).filter((l) => l !== "" && !/^─+$/.test(l)).map((l) => l.trim()).join(" "), "No subagents yet. The model starts them with spawn_agent. esc close", `${width} columns`);
-    assert.equal(hintLine(lines), "esc close");
+    assert.ok(lines[1]!.trim().length > 0);
+    assert.equal(hintLine(lines), hints);
   }
+  assert.match(hints, /\bs /);
+  assert.doesNotMatch(hints, /\b[fvitmacg] /);
   const tagged = inspector([], { rows: 12, theme: TAG_THEME }).ui.render(120).map(tags);
   assert.equal(tagged[1], "<muted>  No subagents yet. The model starts them with spawn_agent.</>");
-  // Agents exist, all closed and hidden: the way to them is the one key offered besides esc.
+  // Hidden agents add only the action to reveal them.
   const hidden = text(inspector([crowd[5]!], { rows: 12 }).ui.render(120));
   assert.equal(hidden[1], "  No active subagents. f shows the closed ones.");
-  assert.equal(hintLine(hidden), "f show closed  esc close");
+  assert.match(hintLine(hidden), /^f /);
+  assert.equal(hintLine(hidden).split("  ").slice(1).join("  "), hints);
 });
 
 test("paths under the home directory are shown relative to it", () => {
@@ -895,6 +908,7 @@ test("the transcript footer: send, scroll, page, back", () => {
 function screenOf(views: AgentView[], height: number | (() => number), sessionText: string, inspectTools: AgentsScreenDeps["inspectTools"] = null): AgentsScreen {
   const rows = typeof height === "number" ? () => height : height;
   const deps: AgentsScreenDeps = {
+    gates: { read: async () => ({ tasks: [], unreadable: 0 }) },
     list: () => views,
     describe: () => ({ result: "pong", question: null }),
     keys: TEST_KEYS,
@@ -919,6 +933,23 @@ function screenOf(views: AgentView[], height: number | (() => number), sessionTe
   };
   return new AgentsScreen(deps);
 }
+
+test("s opens profile statistics even with no current agents and Esc restores the list selection", async () => {
+  for (const agents of [[], [demo, crowd[2]!]]) {
+    const screen = screenOf(agents, 24, "");
+    screen.handleInput(DOWN);
+    const selected = screen.inspector.selectedId();
+    const before = screen.render(80);
+    screen.handleInput("s");
+    await Promise.resolve();
+    assert.ok(screen.capturesViewportInput);
+    assert.notDeepEqual(screen.render(80), before);
+    screen.handleInput(ESC);
+    assert.equal(screen.inspector.selectedId(), selected);
+    assert.ok(!screen.capturesViewportInput);
+    assert.deepEqual(screen.render(80), before);
+  }
+});
 
 test("fullscreen paging targets the subagent conversation and returns to chat on the agents list", () => {
   let sendKey: (data: string) => void = () => assert.fail("terminal not started");

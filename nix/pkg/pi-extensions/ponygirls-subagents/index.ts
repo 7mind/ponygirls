@@ -10,9 +10,11 @@
 import { Type, type TSchema } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, ScopedSettingsView, borderBadge, borderBadgeCompact, providePonyEntry } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, ScopedSettingsView, borderBadge, borderBadgeCompact, completeArgument, providePonyEntry } from "@ponygirls/pi-ui";
 import { CAPACITY_SESSION_SETTING, CAPACITY_SETTINGS_TITLE, CapacityPreferences, capacityPreferenceFiles, capacitySettingsController, resolveCapacityLimits } from "./src/capacity-settings.ts";
-import { FileRunStore } from "./src/store.ts";
+import { FileJournalArchive, FileRunStore } from "./src/store.ts";
+import { ProfileGates } from "./src/gate-stats.ts";
+import { STATS_ARG, statsCount } from "./src/gate-stats-view.ts";
 import { hostChildContext, type ChildContextContributor } from "../child-context/contract.ts";
 import { HISTORY_CHANNEL, type HistoryRequest } from "./src/history.ts";
 import { CUSTOM_NOTICE, NoticeDelivery, type NoticeSink } from "./src/notice-delivery.ts";
@@ -209,6 +211,7 @@ export default function (pi: ExtensionAPI): void {
   const backends = new BackendRegistry();
   const stopBackendHost = registerBackendHost(pi.events, backends);
   const bindings = new Map<string, SessionBinding>();
+  const gates = new ProfileGates(new FileJournalArchive(join(agentBaseDir(), "subagents")));
   const durableBindings = processRuntime().bindings;
   const capacityPreferences = new CapacityPreferences(agentBaseDir(), capacityPreferenceFiles, record => pi.appendEntry(CAPACITY_SESSION_SETTING, record));
   let settingsView = new ScopedSettingsView("fullscreen");
@@ -231,7 +234,7 @@ export default function (pi: ExtensionAPI): void {
       const pane = binding.pane;
       publishBadge(binding.ui, views.length > 0 ? views : null, () => {
         if (ctx && bindings.get(binding.sessionId) === binding && binding.pane === pane) {
-          void openAgents("", ctx, "toggle").catch((error: unknown) => ctx.ui.notify(`/agents: ${String(error)}`, "error"));
+          void openAgents(undefined, ctx, "toggle").catch((error: unknown) => ctx.ui.notify(`/agents: ${String(error)}`, "error"));
         }
       });
     }, STATUS_THROTTLE_MS);
@@ -708,7 +711,7 @@ export default function (pi: ExtensionAPI): void {
     }),
   );
 
-  const openAgents = async (_args: string, ctx: ExtensionContext, action: "open" | "toggle"): Promise<void> => {
+  const openAgents = async (count: number | undefined, ctx: ExtensionContext, action: "open" | "toggle"): Promise<void> => {
       let binding: SessionBinding;
       try {
         binding = bindingFor(ctx);
@@ -718,6 +721,10 @@ export default function (pi: ExtensionAPI): void {
       }
       const sub = binding.supervisor;
       if (ctx.mode !== "tui" || !ctx.hasUI) {
+        if (count !== undefined) {
+          ctx.ui.notify("Gate statistics require the interactive terminal.", "warning");
+          return;
+        }
         const views = sub.list("user");
         ctx.ui.notify(`${widgetLine(views)}\n${renderHeadless(views)}`, "info");
         return;
@@ -815,7 +822,7 @@ export default function (pi: ExtensionAPI): void {
         };
         const rows = (): number => agentPaneRows(tui, screen);
         const screen = new AgentsScreen({
-          keys,
+          keys, gates,
           list: () => sub.list("user"),
           describe: (agentId) => {
             const read = sub.read("user", agentId, "result", 0, 1, null);
@@ -844,21 +851,27 @@ export default function (pi: ExtensionAPI): void {
           rows,
           theme,
         });
+        if (count !== undefined) screen.openStats(count, false);
         poll = setInterval(() => {
           screen.refresh();
           render();
         }, SCREEN_POLL_MS);
-        return Object.assign(screen, { dispose: () => { if (poll) clearInterval(poll); poll = null; } });
+        return Object.assign(screen, { dispose: () => { screen.disposeStats(); if (poll) clearInterval(poll); poll = null; } });
       });
   };
 
   pi.registerCommand("agents", {
-    description: "Subagents: tree, controls and capacity settings",
+    description: "Subagents: tree, gate statistics and capacity settings",
+    getArgumentCompletions: prefix => completeArgument(prefix, previous => previous.length ? null : [
+      { token: STATS_ARG, label: `${STATS_ARG} [N]`, description: "Review rounds, outcomes and cost", continues: false },
+      { token: SETTINGS_ARG, label: SETTINGS_ARG, description: "Edit capacity limits", continues: false },
+    ]),
     handler: async (args, ctx) => {
       const argument = args.trim();
-      if (argument === "") return openAgents("", ctx, "open");
+      const count = statsCount(argument);
+      if (argument === "" || count !== undefined) return openAgents(count, ctx, "open");
       if (argument !== SETTINGS_ARG) {
-        ctx.ui.notify(`Use /agents or /agents ${SETTINGS_ARG}.`, "warning");
+        ctx.ui.notify(`Use /agents, /agents ${STATS_ARG} [positive integer] or /agents ${SETTINGS_ARG}.`, "warning");
         return;
       }
       await settingsView.show(ctx, () => {
