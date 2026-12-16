@@ -77,9 +77,10 @@ lazy val manureTestGrouping: Option[TestGrouping] = sys.env.get("MANURE_TEST_GRO
 // ClickHouse and MongoDB suites are separate lanes, not members of the PostgreSQL groups.
 def manureTestGroupingSettings(isolated: Seq[IsolatedSuite], serial: Seq[IsolatedSuite]): Seq[Setting[?]] =
   manureTestGrouping.toSeq.flatMap(grouping => TestGroupSettings.of(Test, suite => !onClickHouse(suite) && !onMongo(suite), grouping.databases.map(database => Map("MANURE_TEST_JDBC_URL" -> database)), grouping.seed, "manure", isolated, serial))
-lazy val manureStorage = project.in(file("manure/server")).settings(scala3LibrarySettings ++ manureTestChildSettings).settings(
-  name := "manure-storage",
-  Compile / unmanagedSourceDirectories += baseDirectory.value.getParentFile.getParentFile / "shared" / "posix-jni" / "src" / "main" / "java"
+// The primitive POSIX JNI bridge (the two Java classes; its C and the build-only native-image feature are Nix inputs).
+lazy val posixJni = project.in(file("shared/posix-jni")).settings(name := "posix-jni")
+lazy val manureStorage = project.in(file("manure/server")).dependsOn(posixJni).settings(scala3LibrarySettings ++ manureTestChildSettings).settings(
+  name := "manure-storage"
 ).settings(manureTestGroupingSettings(Nil, Nil))
 lazy val serviceDependencies = Seq(
   "io.7mind.izumi" %% "distage-core" % "1.2.25",
@@ -270,7 +271,7 @@ lazy val ontologyServer = project.in(file("ontology/server")).dependsOn(ontology
   assembly / mainClass := Some("ontology.Main"),
   assembly / assemblyJarName := "ontology-server.jar"
 )
-lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, retrievalMongodb, serviceAuthMongodb, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
+lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, posixJni, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, retrievalMongodb, serviceAuthMongodb, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
   name := "backend-foundation",
   publish / skip := true,
   cleanFiles += baseDirectory.value / "target" / "contracts-coassembly.jar",

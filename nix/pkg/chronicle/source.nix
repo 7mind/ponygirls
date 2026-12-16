@@ -25,7 +25,14 @@ let
     "shared/retrieval-core/src/main" "shared/retrieval-postgres/src/main" "shared/clickhouse-runtime/src/main"
     "shared/service-auth-clickhouse/src/main" "shared/retrieval-clickhouse/src/main" "shared/mongodb-runtime/src/main"
     "shared/retrieval-mongodb/src/main" "shared/service-auth-mongodb/src/main" ];
-  manure = [ "manure/server/src" "shared/posix-jni/src/main/java" "shared/posix-jni/native-image" ];
+  # The primitive POSIX JNI bridge, by what its consumers read: the two Java classes that sbt (posixJni) and javac
+  # compile; its C and the header the library builds compile and compare with javac's; the build-only hosted feature
+  # and the script that compiles and links it into a native image. Not in `shared`: only the builds that read one of
+  # them select it.
+  posixJniJava = [ "shared/posix-jni/src/main/java" ];
+  posixJniC = [ "shared/posix-jni/src/main/c" ];
+  posixJniImage = [ "shared/posix-jni/native-image" "scripts/posix-jni-image.sh" ];
+  manure = [ "manure/server/src" ] ++ posixJniJava ++ posixJniImage;
   manureScripts = [ "scripts/manure-native-image.sh" "scripts/manure-probe-classpath.sh" ];
   # What Manure's suites take of the account module's test sources (sbt test->test dependency): the test-only password
   # hasher, which they give their account plane on both stores, and the guard of the password derivations with the
@@ -107,7 +114,7 @@ in {
   ritesServer = backendSource "rites-native-source" (common ++ shared ++ [ "rites/generated/scala" "rites/models" "rites/server/src/main" "rites/migrations" ]);
   ritesTests = backendSource "rites-tests-source" (common ++ shared ++ [ "rites/generated/scala" "rites/server/src" "rites/migrations" "rites/models" "rites/tests" "rites/scripts" "rites/config.example.json" ]);
   haystackServer = backendSource "haystack-native-source" (common ++ shared ++ [ "haystack/generated/scala" "haystack/models" "haystack/server/src/main" "haystack/migrations" ]);
-  manureServer = backendSource "manure-native-source" (common ++ shared ++ [ "manure/generated/scala" "manure/models" "manure/migration/schema.sql" "manure/backend/src/main" "manure/migrations" "manure/server/src/main" "shared/posix-jni/src/main/java" "shared/posix-jni/native-image" ]);
+  manureServer = backendSource "manure-native-source" (common ++ shared ++ [ "manure/generated/scala" "manure/models" "manure/migration/schema.sql" "manure/backend/src/main" "manure/migrations" "manure/server/src/main" ] ++ posixJniJava ++ posixJniImage);
   haystackTests = backendSource "haystack-native-tests-source" (common ++ shared ++ [ "haystack/generated/scala" "haystack/migrations" "haystack/tests" "haystack/server/tests-current"
     "haystack/scripts/test-current.sh" "haystack/scripts/test-migrate-store-native.sh" "haystack/scripts/register-generated.mjs" "scripts/junit-gate.py"
     "haystack/docs/scala-config.example.json" "haystack/generated/typescript" "haystack/package.json" "haystack/package-lock.json" "haystack/web/package.json" "haystack/server/package.json" ]);
@@ -157,18 +164,18 @@ in {
   blabberNativeTests = backendSource "blabber-native-tests-source" [ "blabber/server/tests-native" "blabber/scripts/test-native.sh" "scripts/junit-gate.py" ];
   # The backend compiles all the contract legs; the ClickHouse and MongoDB fixtures come from test->test dependencies.
   manureJvmTests = backendSource "manure-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ manureSharedTestFixtures ++ manureServedAssets ++ [
-    "manure/generated/scala" "manure/backend/src" "manure/server/src" "shared/posix-jni/src/main/java" "manure/migration/schema.sql" "manure/models/fixtures"
+    "manure/generated/scala" "manure/backend/src" "manure/server/src" "manure/migration/schema.sql" "manure/models/fixtures"
     # LegacyFreeCheckSuite runs the retained post-deployment check.
-    "manure/scripts/check-legacy-free.sql" ]);
+    "manure/scripts/check-legacy-free.sql" ] ++ posixJniJava);
   # The suites of Manure's ClickHouse storage: the same test sources, their runner and the fixture it starts. The
   # served assets are named by the fixture's configuration, as in manureJvmTests.
   manureClickhouseJvmTests = backendSource "manure-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ manureSharedTestFixtures ++ manureServedAssets ++ [
-    "manure/generated/scala" "manure/backend/src" "manure/server/src" "shared/posix-jni/src/main/java"
-    "manure/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
+    "manure/generated/scala" "manure/backend/src" "manure/server/src"
+    "manure/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ] ++ posixJniJava);
   manureMongodbJvmTests = backendSource "manure-mongodb-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ manureSharedTestFixtures ++ manureServedAssets ++ [
-    "manure/generated/scala" "manure/backend/src" "manure/server/src" "shared/posix-jni/src/main/java"
-    "manure/scripts/test-mongodb.sh" "nix/tests/with-owned-mongodb.py" "scripts/junit-gate.py" ]);
-  manureTests = backendSource "manure-native-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ manureSharedTestFixtures ++ [ "manure/generated/scala" "manure/backend/src" "manure/migrations" "manure/server/src" "shared/posix-jni/src/main/java" "shared/posix-jni/native-image" "manure/tests" ]);
+    "manure/generated/scala" "manure/backend/src" "manure/server/src"
+    "manure/scripts/test-mongodb.sh" "nix/tests/with-owned-mongodb.py" "scripts/junit-gate.py" ] ++ posixJniJava);
+  manureTests = backendSource "manure-native-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ manureSharedTestFixtures ++ [ "manure/generated/scala" "manure/backend/src" "manure/migrations" "manure/server/src" "manure/tests" ] ++ posixJniJava);
   # The server's test sources hold the ClickHouse and the MongoDB legs of its suites too, which name the owned-server
   # fixtures of the engine and of the MongoDB runtime (sbt test->test): they compile here and run in
   # chronicle-clickhouse-jvm and chronicle-mongodb-jvm.
@@ -223,24 +230,16 @@ in {
     "chronicle/server/native-image/static_dlsym_test.c" ];
   chronicleJdkCorrection = backendSource "chronicle-jdk-correction-source" [ "chronicle/server/native-image/UnixSecureDirectoryStream.patch" ];
   chronicleNativeStreamsProbe = backendSource "chronicle-native-streams-probe-source" [ "chronicle/server/native-image/NativeStreamsProbe.java" ];
-  manurePosix = backendSource "manure-posix-source" [ "shared/posix-jni/src/main/c"
-    "shared/posix-jni/src/main/java/manure/storage/PosixNative.java"
-    "shared/posix-jni/src/main/java/manure/storage/NativeFailure.java" ];
-  manureDirectJni = backendSource "manure-direct-jni-source" [
-    "shared/posix-jni/src/main/c/posix_native.c"
-    "shared/posix-jni/src/main/c/manure_storage_PosixNative.h"
-    "shared/posix-jni/src/main/java/manure/storage/PosixNative.java"
-    "shared/posix-jni/src/main/java/manure/storage/NativeFailure.java"
-    "manure/server/native-tests/NativeSelfTest.java"
-  ];
+  manurePosix = backendSource "manure-posix-source" (posixJniC ++ posixJniJava);
+  manureDirectJni = backendSource "manure-direct-jni-source" (posixJniC ++ posixJniJava ++ [ "manure/server/native-tests/NativeSelfTest.java" ]);
   manureAcceptance = backendSource "manure-posix-acceptance-source" (common ++ manure ++ manureScripts);
   backendDevelopment = backendSource "backend-development-source" (runtime ++ tests ++ sharedTests ++ ontologyRuntime ++ ontologyTests ++ [
     "haystack/generated/scala" "haystack/server/src" "haystack/migrations"
     "manure/generated/scala" "manure/backend/src" "manure/server/src" "manure/migrations"
-    "manure/migration/schema.sql" "shared/posix-jni/src/main/java" "shared/posix-jni/native-image"
+    "manure/migration/schema.sql"
     "rites/generated/scala" "rites/server/src" "rites/migrations" "rites/models" "rites/config.example.json"
     "blabber/generated/scala" "blabber/server/src" "blabber/migrations"
-  ]);
+  ] ++ posixJniJava);
   protocol = source "chronicle-protocol-source" [ "package.json" "generated/typescript" "models" "server/src/test/fixtures" "scripts/codec-fixtures.mjs" "web/package.json" "web/package-lock.json" ];
   # The dashboard typecheck covers the browser harness components (tsconfig
   # includes tests-browser/*.tsx); the browser scenarios are not package inputs.

@@ -38,12 +38,8 @@ in stdenv.mkDerivation {
     ${lib.optionalString (service == "manure") ''
       # The hosted feature is build-only. Production classes use only the JDK;
       # this is the proven POSIX seam, not a JVM/legacy Python fallback.
-      grep -q 'GRAALVM_VERSION="25.5.5.0.3"' "$JAVA_HOME/release" || {
-        echo 'POSIX hosted feature requires verified Graal CE 25.5.5.0.3' >&2; exit 1;
-      }
-      mkdir hosted-feature
-      javac --add-modules org.graalvm.nativeimage -cp "$JAVA_HOME/lib/svm/builder/*" \
-        -d hosted-feature shared/posix-jni/native-image/PosixLinkFeature.java
+      source scripts/posix-jni-image.sh
+      posix_jni_image "$JAVA_HOME" "$PWD" hosted-feature ${bridge.static}/lib
     ''}
     native-image -J-Xmx24g --parallelism="$threads" --no-fallback ${lib.escapeShellArgs cpuFlags} \
       --enable-url-protocols=http,https --enable-all-security-services \
@@ -51,10 +47,7 @@ in stdenv.mkDerivation {
       --initialize-at-run-time=org.postgresql.Driver,org.postgresql.util.SharedTimer,org.postgresql.core.v3.AuthenticationPluginManager,org.postgresql.ssl.LibPQFactory \
       ${lib.escapeShellArgs environment.tools.nativeImageFlags} \
       ${lib.optionalString (service == "manure") ''
-        --enable-native-access=ALL-UNNAMED \
-        -J--add-exports=org.graalvm.nativeimage.builder/com.oracle.svm.core.jdk=ALL-UNNAMED \
-        -J--add-exports=org.graalvm.nativeimage.builder/com.oracle.svm.hosted.c=ALL-UNNAMED \
-        --features=manure.build.PosixLinkFeature -H:CLibraryPath=${bridge.static}/lib \
+        "''${posix_jni_image_flags[@]}" \
       ''} \
       -cp ${jar}${lib.optionalString (service == "manure") ":hosted-feature"} ${service}.Main ${service}-server
     runHook postBuild

@@ -4,6 +4,9 @@
 This slice implements Linux descriptor primitives needed by `manure/CONTRACT.md`
 §§6.2–6.3/6.6. It implements neither PostgreSQL metadata nor the complete
 publish/ordering/recovery state machine. Successful fsync is not a power-loss test.
+The JNI bridge it calls (`PosixNative`, `NativeFailure`, `posix_native.c` with its generated
+header, the build-only `PosixLinkFeature`) is the shared primitive module `shared/posix-jni`
+(sbt `posixJni`); the confinement policy, root claims, leases and scenarios stay here.
 
 ## Explicit native boundary
 
@@ -216,8 +219,8 @@ contracts on that ELF; `ConfinedDirectorySuite` runs the same contracts on the J
 production shared library with `-Xcheck:jni` (strict and sanitizer runs:
 [`native-tests/README.md`](native-tests/README.md)). Mandatory existing-device rejection
 uses `/dev/null`; the owned-device `mknod` fixture is optional and reported as unavailable
-when the host refuses it. Build-only hosted registration is isolated behind an exact
-Graal CE 25.5.5.0.3 guard and invokes that Java home's tools. Both checks are members of
+when the host refuses it. Build-only hosted registration (`scripts/posix-jni-image.sh`) is
+isolated behind an exact Graal CE 25.5.5.0.3 guard and invokes that Java home's tools. Both checks are members of
 `scripts/verify manure`; individually:
 
 ```sh
