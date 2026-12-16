@@ -6,6 +6,10 @@ import java.util.UUID
 import ponygirls.retrieval.AdmissionEdge
 
 final class MongoStartAdmissionTest extends StartAdmissionContract {
+  // The slowest case, 3,000 accounts and 3,000 edges reconciled across pages, completed in 28.5 s of the default 30 s
+  // in one batch on a loaded host (15 December 2026; 10.1 s and 10.9 s in two others). Within a tenth of its limit:
+  // three times the largest, rounded up to 15 s (Q604). Set by the coordinator.
+  override val munitTimeout = scala.concurrent.duration.Duration(90, "s")
   protected def fixture(initial: Config)(run: Store => Unit): Unit = MongoFixture { fixture =>
     val observer = new Writes
     val prepared = new MongoSearchAdmissionFixture(fixture, observer.seen)

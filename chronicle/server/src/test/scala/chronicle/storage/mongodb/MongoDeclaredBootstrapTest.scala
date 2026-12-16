@@ -23,6 +23,10 @@ import scala.util.control.NonFatal
 /** The declared bootstrap (`MongoDeclaredBootstrap`) on an owned MongoDB server: what it starts, what it refuses
   * by type, what an interruption leaves, and what the entrances it does not replace still refuse. */
 final class MongoDeclaredBootstrapTest extends munit.FunSuite {
+  // The slowest case, the bootstrap's own envelope, completed in 24.9 s, 22.2 s, 14.5 s, 12.2 s, 12.0 s and 11.7 s on
+  // 15 December 2026 (the largest on a loaded host) under the default 30 s. Three times the largest, rounded up to
+  // 15 s (Q626). Set by the coordinator.
+  override val munitTimeout = scala.concurrent.duration.Duration(75, "s")
   private val config = Fixtures.config()
   private val Runtime = "ponygirls_store"
   private val ledger = new MongoManifestLedger(chronicle.EmbeddingLedger.namespace)
