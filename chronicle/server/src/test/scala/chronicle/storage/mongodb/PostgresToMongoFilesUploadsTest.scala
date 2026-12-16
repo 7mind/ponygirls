@@ -29,9 +29,7 @@ import scala.util.{Try, Using}
   * REAL `migrate-store` command (`TransferCommand.executeWith`, a scoped release with only `mongoFiles`, the endpoint's own opener and the
   * command's own loan of the directory). The history of the source is written through the source's own serving door; damage is planted in
   * the source's stored form or as a real file of the directory; the imported archive is started through the dark entrance
-  * `MongoSelectedStore.launchImportedFilesAt` over the fixture's own location of the directory (`DiskByteFixture.Root.location`) and the
-  * reader of the production entrance, with the operator's own pin: the production entrance `launchImportedFiles` walks the directory's
-  * ancestry from `/`, which the Nix build sandbox does not trust, and is the subject of the store lane. A refusal is told by its code. */
+  * `MongoSelectedStore.launchImportedFiles` with the operator's own pin. A refusal is told by its code. */
 private[mongodb] object PostgresToMongoFilesUploads {
   import munit.Assertions.*
 
@@ -282,8 +280,7 @@ private[mongodb] object PostgresToMongoFilesUploads {
 
     // ---- the serving of the inherited directory: the dark entrance with the operator's own pin ----
     def launch(selected: RootBinding = pin): chronicle.plugins.StoreLaunch =
-      MongoSelectedStore.launchImportedFilesAt(NativeStoreSettings.Mongo(mongo.db.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(root.path)), root.location, selected,
-        Bounds.Production, (store, endpoint, deployment, bounds) => MongoTransfer.overFiles(store, endpoint, deployment, bounds, selected))
+      MongoSelectedStore.launchImportedFiles(NativeStoreSettings.Mongo(mongo.db.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(root.path)), selected, Bounds.Production)
     def serving[A](launch: chronicle.plugins.StoreLaunch)(body: MongoSelectedStore => A): A = {
       val observed = run(launch.waited.use(identity))
       val resolution = EmbeddingResolution.declared(cfg, observed.saved)
@@ -484,23 +481,15 @@ private[mongodb] object SeedImage {
   def of(mongo: MongoFixture, sessions: Vector[Session]): Vector[(String, Vector[Map[String, String]], Vector[Map[String, String]])] =
     chosen(sessions).map(s => (s.name, uploadsOf(mongo, s), revisionsOf(mongo, s.id)))
 
-  /** The same uploads on a native store whose bytes lie in a directory: started by `MongoSearchReady.startWith` over the fixture's access to
-    * the directory (reserved, adopted and installed as that start does it), because the ordinary launcher's start of such a store walks the
-    * directory's ancestry from `/` and is the store lane's subject. */
+  /** The same uploads on a native store whose bytes lie in a directory, started as a deployment starts it. */
   def native(sessions: Vector[Session]): Vector[(String, Vector[Map[String, String]], Vector[Map[String, String]])] =
     MongoFixture { fixture => MongoSelectedFixture.directory { dir =>
       val c = MongoSelectedFixture.config()
       MongoSelectedFixture.prepare(fixture, c)
-      val root = DiskByteFixture.Root(dir, MongoSelectedFixture.disk(dir, "data"))
-      def at(path: Path) = DiskByteFixture.Root(root.base, path)
-      val access = MongoSearchReady.DiskAccess((path, archive) => at(path).reserve(archive), (path, binding) => at(path).checkAdoptable(binding),
-        (path, binding) => at(path).adopt(binding), (path, binding) => at(path).open(binding))
-      val target = MongoSearchReady.Settings(fixture.db.endpoint, c, ponygirls.mongodb.MongoLimits.production, Limits.production, MongoSearchReady.Placement.Disk(root.path))
+      val path = MongoSelectedFixture.file(dir.resolve("store.json"), fixture, c, Some(MongoSelectedFixture.disk(dir, "data")))
       val ids = scala.collection.mutable.Map.empty[String, UUID]
-      val saved = PostgresToMongoFilesUploads.run(MongoSearchReady.saved(target.endpoint, target.runtime))
-      val resolved = saved.resolve(EmbeddingResolution.declared(c, saved.adoption))
-      PostgresToMongoFilesUploads.run(MongoSearchReady.startWith(target, resolved, _ => (), IO.unit, UnitSeam.none, access).use(ready => IO.blocking {
-        val uploads = ready.storage.uploads(c, UploadPolicy.production)
+      PostgresToMongoFilesUploads.run(MongoSelectedFixture.serve(path).use(process => IO.blocking {
+        val uploads = process.root.selected.storage.uploads(c, UploadPolicy.production)
         chosen(sessions).foreach { s =>
           var expected = 0
           s.contents.zipWithIndex.foreach { (whole, i) =>
