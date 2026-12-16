@@ -39,6 +39,11 @@
 # 335 suite classes (the contract legs are registered as several classes each); taking each class's largest completed
 # time, that is 50,543 s beside the serial suite. Filled by name alone the fullest side-by-side group would hold
 # 4,975 s; with the seed below it holds 4,287 s (mean 3,888 s): about 85 to 95 minutes for the lane. The bound stays.
+# Chosen again on 16 December: that lane of 335 classes took about 97 minutes on 14 December. The lane now holds 363
+# suite classes (the release of the store, its imported starts, the carried-window and batching suites); taking each
+# class's largest completed time, that is 58,657 s beside the serial suite. Filled by name alone the fullest
+# side-by-side group would hold 6,855 s; with the seed below it holds 4,917 s (mean 4,512 s): about 95 to 105 minutes
+# for the lane. The bound stays (about twice).
 #
 # A server is one run of the fixture (nix/tests/with-owned-clickhouse.py): it starts the server, gives it to one command
 # and removes it when that command has ended, after it has stopped whatever the command left running. This script
@@ -108,7 +113,7 @@ if (( $# == 1 )) && [[ $1 == --docker ]]; then owner=(--docker); elif (( $# != 0
 if (( ${#owner[@]} == 0 )); then : "${CLICKHOUSE_BIN:?use the pinned shell (nix develop .#chronicle), or pass --docker}"; fi
 max_groups=14
 lane_seconds=13200
-group_seed=1687
+group_seed=995
 if [[ -v CHRONICLE_CLICKHOUSE_TEST_GROUPS ]]; then
   groups=$CHRONICLE_CLICKHOUSE_TEST_GROUPS
 else
