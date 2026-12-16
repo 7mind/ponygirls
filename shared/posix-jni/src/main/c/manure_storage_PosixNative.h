@@ -183,6 +183,46 @@ JNIEXPORT jint JNICALL Java_manure_storage_PosixNative_claim
 JNIEXPORT void JNICALL Java_manure_storage_PosixNative_close
   (JNIEnv *, jobject, jint);
 
+/*
+ * Class:     manure_storage_PosixNative
+ * Method:    stat
+ * Signature: (I)[J
+ */
+JNIEXPORT jlongArray JNICALL Java_manure_storage_PosixNative_stat
+  (JNIEnv *, jobject, jint);
+
+/*
+ * Class:     manure_storage_PosixNative
+ * Method:    statAt
+ * Signature: (I[B)[J
+ */
+JNIEXPORT jlongArray JNICALL Java_manure_storage_PosixNative_statAt
+  (JNIEnv *, jobject, jint, jbyteArray);
+
+/*
+ * Class:     manure_storage_PosixNative
+ * Method:    openRootSearch
+ * Signature: ([B)I
+ */
+JNIEXPORT jint JNICALL Java_manure_storage_PosixNative_openRootSearch
+  (JNIEnv *, jobject, jbyteArray);
+
+/*
+ * Class:     manure_storage_PosixNative
+ * Method:    linkNew
+ * Signature: (I[B[B)V
+ */
+JNIEXPORT void JNICALL Java_manure_storage_PosixNative_linkNew
+  (JNIEnv *, jobject, jint, jbyteArray, jbyteArray);
+
+/*
+ * Class:     manure_storage_PosixNative
+ * Method:    readEntries
+ * Signature: (II)[[B
+ */
+JNIEXPORT jobjectArray JNICALL Java_manure_storage_PosixNative_readEntries
+  (JNIEnv *, jobject, jint, jint);
+
 #ifdef __cplusplus
 }
 #endif
