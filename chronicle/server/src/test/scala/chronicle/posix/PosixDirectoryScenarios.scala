@@ -1,9 +1,10 @@
 package chronicle.posix
 
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.{FileChannel, NonReadableChannelException, NonWritableChannelException}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{AccessDeniedException, Files, InvalidPathException, LinkOption, NoSuchFileException, Path, StandardOpenOption}
+import java.nio.file.{AccessDeniedException, Files, InvalidPathException, LinkOption, NoSuchFileException, Path}
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
 import manure.storage.NativeFailure
@@ -97,9 +98,34 @@ private[posix] object PosixDirectoryScenarios {
   }
 
   private def descriptorOwnership(c: PosixScenarioCase): Unit = Using.resource(c.held()) { top =>
+    // Judged by what refers to this scenario's own directory and file, never by the process's count of descriptors or
+    // a number another thread could take. The double close and the late uses come first, while the wrapper has made no
+    // other close in this scenario (the sentinel is planted by the JDK), so that a second close fails on its own line.
+    Files.writeString(c.at("sentinel"), "sentinel")
     top.mkdir("d")
     top.mkdir("e")
-    write(top, "sentinel", "sentinel")
+    val closed = top.child("d")
+    val number = closed.descriptor.observedNumber
+    closed.close()
+    occupying(number, c.at("sentinel")) { sentinel =>
+      val again = try { closed.close(); None } catch { case e: Throwable => Some(e) }
+      same(again, None, "a second close does nothing")
+      sentinel.foreach { channel =>
+        that(numbersOf(c.at("sentinel")).contains(number), "the sentinel holds the closed number after a second close of it")
+        same(readAll(channel), "sentinel", "the sentinel is open and readable after a double close of its number")
+      }
+      refused[PosixClosed]("stat after close")(closed.stat())
+      refused[PosixClosed]("statAt after close")(closed.statAt("sentinel"))
+      refused[PosixClosed]("child after close")(closed.child("x"))
+      refused[PosixClosed]("entries after close")(closed.entries(8))
+      refused[PosixClosed]("force after close")(closed.withForceChannel(_ => ()))
+      sentinel.foreach(_ => that(numbersOf(c.at("sentinel")).contains(number), "the sentinel still holds the number after the late uses"))
+    }
+    Using.resource(top.child("e")) { other =>
+      other.mkdir("only-in-e")
+      refused[PosixClosed]("a late use while the number may name another directory")(closed.statAt("only-in-e"))
+    }
+
     Files.createSymbolicLink(c.at("link"), Path.of("sentinel"))
     Files.createSymbolicLink(c.at("dir-link"), Path.of("d"))
     fifo(c.at("fifo"))
@@ -107,6 +133,7 @@ private[posix] object PosixDirectoryScenarios {
       Using.resource(top.child("d"))(_.stat())
       Using.resource(top.openFile("sentinel", PosixExisting.Read))(pin => Using.resource(pin.channel())(_.size()))
       Using.resource(top.openFile("sentinel", PosixExisting.Read))(_.stat())
+      refused[PosixReopenFailed]("a failed reopen")(top.openFile("sentinel", PosixExisting.Read).channelWith((_, _) => throw new IOException("refused by the scenario")))
       refused[PosixMissing]("openFile of an absent name")(top.openFile("absent", PosixExisting.Read))
       refused[PosixMissing]("child of an absent name")(top.child("absent"))
       refused[PosixMissing]("statAt of an absent name")(top.statAt("absent"))
@@ -117,31 +144,8 @@ private[posix] object PosixDirectoryScenarios {
       causedBy(refused[PosixExists]("createFile of a present name")(top.createFile("sentinel", PosixCreated.ReadWrite)), EEXIST, "createFile", "collision")
       Vector("", ".", "..", "a/b", "a\u0000b", "\uD800").foreach(name => refused[PosixInvalidName](s"name '$name'")(top.statAt(name)))
     }
-    round()
-    val baseline = count()
-    (1 to 20).foreach(_ => round())
-    same(count(), baseline, "descriptors after twenty rounds of refusals and successes")
-
-    val closed = top.child("d")
-    val number = closed.descriptor.observedNumber
-    closed.close()
-    Using.resource(FileChannel.open(c.at("sentinel"), StandardOpenOption.READ)) { sentinel =>
-      same(Files.readSymbolicLink(Path.of("/proc/self/fd/" + number)), c.at("sentinel"), "precondition: the sentinel reused the closed number")
-      closed.close()
-      same(readAll(sentinel), "sentinel", "the sentinel is open and readable after a double close of its number")
-      refused[PosixClosed]("stat after close")(closed.stat())
-      refused[PosixClosed]("statAt after close")(closed.statAt("sentinel"))
-      refused[PosixClosed]("child after close")(closed.child("x"))
-      refused[PosixClosed]("entries after close")(closed.entries(8))
-      refused[PosixClosed]("force after close")(closed.withForceChannel(_ => ()))
-      same(Files.readSymbolicLink(Path.of("/proc/self/fd/" + number)), c.at("sentinel"), "the sentinel still holds the number")
-    }
-    Using.resource(top.child("e")) { reused =>
-      same(reused.descriptor.observedNumber, number, "precondition: another directory reused the closed number")
-      reused.mkdir("only-in-e")
-      refused[PosixClosed]("a late use while the number names another directory")(closed.statAt("only-in-e"))
-    }
-    same(count(), baseline, "descriptors at quiescence")
+    (1 to 21).foreach(_ => round())
+    same(descriptorsUnder(c.root), Vector(c.root.toString), "after twenty-one rounds of refusals and successes, only the held directory is open under the scenario's directory")
   }
 
   private def closePaths(c: PosixScenarioCase): Unit = {
