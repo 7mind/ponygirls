@@ -9,8 +9,8 @@ import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, Da
 import java.nio.ByteBuffer
 import java.nio.channels.{FileChannel, OverlappingFileLockException}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{FileAlreadyExistsException, Files, LinkOption, NoSuchFileException, OpenOption, Path, SecureDirectoryStream, StandardOpenOption}
-import java.nio.file.attribute.{PosixFileAttributeView, PosixFilePermissions}
+import chronicle.posix.{PosixCreated, PosixDirectory, PosixExisting, PosixExists, PosixFilePin, PosixIdentity, PosixListOverflow, PosixListing, PosixStat, PosixUnavailable}
+import java.nio.file.{Files, LinkOption, NoSuchFileException, OpenOption, Path, StandardOpenOption}
 import java.security.MessageDigest
 import java.util.UUID
 import scala.jdk.CollectionConverters.*
@@ -56,13 +56,13 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
   private val NoFollow = LinkOption.NOFOLLOW_LINKS
   private val Read = StandardOpenOption.READ
   private val Write = StandardOpenOption.WRITE
-  private val New = StandardOpenOption.CREATE_NEW
-  private val FilePermissions = PosixFilePermissions.fromString("rw-------")
-  private val DirPermissions = PosixFilePermissions.fromString("rwx------")
-  private val PrivateFile = PosixFilePermissions.asFileAttribute(FilePermissions)
-  private val PrivateDir = PosixFilePermissions.asFileAttribute(DirPermissions)
-  private val Self = Path.of(".")
-  private type Dir = SecureDirectoryStream[Path]
+  /* Names and directories go through the held directory of the POSIX bridge (chronicle.posix), relative and never
+   * followed; bytes and the lock stay on the JDK's FileChannel, opened on the descriptor the bridge pinned (its own
+   * descriptor is closed before the channel is returned, so before any tryLock). Files are created mode 0600 and
+   * directories 0700 before the umask, as the JDK's private attributes created them. */
+  private type Dir = PosixDirectory
+  /** One batch of the terminal scan of the order namespace (bytes of kernel records, at least one legal record). */
+  private val ScanBudget = 16 * 1024
   private val FileMode = Integer.parseInt("600",8)
   private val DirMode = Integer.parseInt("700",8)
   private val ModeBits = Integer.parseInt("7777",8)
@@ -87,31 +87,46 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     check(a.get("isDirectory") == java.lang.Boolean.TRUE && number(a,"uid") == uid && (number(a,"mode") & ModeBits) == DirMode,Refusal.SourceLayout)
     number(a,"dev") -> number(a,"ino")
   }
-  private def regular(path: Path, uid: Long): Unit = {
+  private def asIdentity(p: Physical): PosixIdentity = PosixIdentity(p._1,p._2)
+  /** The named no-follow facts of a private regular file (exact owner, 0600 under 07777, one link) and its named key. */
+  private def regular(path: Path, uid: Long): PosixIdentity = {
     val a = attrs(path)
     check(a.get("isRegularFile") == java.lang.Boolean.TRUE && number(a,"nlink") == 1 &&
       number(a,"uid") == uid && (number(a,"mode") & ModeBits) == FileMode,Refusal.SourceLayout)
+    PosixIdentity(number(a,"dev"),number(a,"ino"))
   }
+  /** `/` and every component of `base` opened readable and not followed, as the JDK's directory streams did; no
+    * ownership policy for ancestors. The bridge is acquired here, at the first use of a transfer's scratch: its
+    * prerequisite refusal is the layout refusal of this base. */
   private def secure(base: Path): Dir = {
-    var dir = Files.newDirectoryStream(base.getRoot) match {
-      case s: SecureDirectoryStream[Path] => s
-      case other => other.close(); throw TransferFailure(Refusal.SourceLayout)
+    var dir = try PosixDirectory.openRootSearch(base.getRoot) catch {
+      case _: PosixUnavailable => throw TransferFailure(Refusal.SourceLayout)
     }
     try {
       base.iterator().asScala.foreach { segment =>
-        val next = dir.newDirectoryStream(segment,NoFollow)
+        val next = dir.child(segment.toString)
         val prior = dir; dir = next; prior.close()
       }
       dir
-    } catch { case e: Throwable => dir.close(); throw e }
+    } catch { case e: Throwable => closeAfter(dir,e); throw e }
   }
-  private def channel(dir: Dir, leaf: Path, flags: OpenOption*): FileChannel =
-    dir.newByteChannel(leaf,(flags.toSet + NoFollow).asJava,PrivateFile) match {
-      case c: FileChannel => c
-      case other => other.close(); throw TransferFailure(Refusal.SourceLayout)
-    }
-  private def sync(dir: Dir): Unit = Using.resource(channel(dir,Self,Read))(_.force(true))
-  private def fileKey(base: Path): AnyRef = Files.readAttributes(base,classOf[java.nio.file.attribute.BasicFileAttributes],NoFollow).fileKey()
+  private def closeAfter(resource: AutoCloseable, primary: Throwable): Unit =
+    try resource.close() catch { case NonFatal(e) if e ne primary => primary.addSuppressed(e) }
+  /** The pinned file's own facts must be the private regular file `expected` names (owner, 0600 under 07777, one
+    * link, the same inode); only then does the JDK's channel open on the pin, whose descriptor is then closed. */
+  private def pinned(pin: PosixFilePin, expected: PosixIdentity, owner: Long): FileChannel = {
+    try {
+      val held = pin.stat()
+      check(held.isRegular && held.links == 1 && held.owner == owner && held.permissions == FileMode && held.identity == expected,Refusal.SourceLayout)
+    } catch { case e: Throwable => closeAfter(pin,e); throw e }
+    pin.channel()
+  }
+  private def access(flags: Seq[OpenOption]): PosixExisting = flags.toSet match {
+    case s if s == Set[OpenOption](Read) => PosixExisting.Read
+    case s if s == Set[OpenOption](Read,Write) => PosixExisting.ReadWrite
+    case _ => throw new IllegalArgumentException("a scratch file is opened for reading, or for reading and writing")
+  }
+  private def sync(dir: Dir): Unit = dir.withForceChannel(_.force(true))
   private def sha(a: Array[Byte]): Digest = Digest(MessageDigest.getInstance("SHA-256").digest(a).toVector)
   private def chain(a: Digest,b: Digest): Digest = sha((a.bytes ++ b.bytes).toArray)
   private def put(c: FileChannel, at: Long, a: Array[Byte]): Unit = {
@@ -300,67 +315,103 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     var file: FileChannel = null
     var anchor: Dir = null
     var handedOff = false
+    var primary: Throwable = null
     try {
       anchor = secure(at)
-      val stamped = anchor.getFileAttributeView(classOf[PosixFileAttributeView]).readAttributes()
-      check(stamped.permissions() == DirPermissions && stamped.fileKey() == fileKey(at) && baseIdentity(at,uid) == identity,Refusal.SourceLayout)
-      val leaf = Path.of(LockFile)
-      def existing(): FileChannel = {
-        regular(at.resolve(LockFile),uid)
-        val a = anchor.getFileAttributeView(leaf,classOf[PosixFileAttributeView],NoFollow).readAttributes()
-        check(a.isRegularFile && a.permissions() == FilePermissions && a.owner() == stamped.owner() && a.fileKey() == fileKey(at.resolve(LockFile)),Refusal.SourceLayout)
-        channel(anchor,leaf,Read,Write)
+      val stamped = anchor.stat()
+      val named = baseIdentity(at,uid)
+      check(stamped.isDirectory && stamped.permissions == DirMode && stamped.identity == asIdentity(named) && named == identity,Refusal.SourceLayout)
+      /* The lock's facts: by its name (no-follow, exact owner, 0600, one link), relative to the held base (not
+       * followed, same owner as the base) and of the inode actually pinned, all one inode. The pin's own stat is the
+       * key this handle keeps; the lock file is never opened again while its lock may be held. */
+      def facts(): PosixIdentity = {
+        val byName = regular(at.resolve(LockFile),uid)
+        val relative = anchor.statAt(LockFile)
+        check(relative.isRegular && relative.permissions == FileMode && relative.owner == stamped.owner && relative.identity == byName,Refusal.SourceLayout)
+        byName
       }
-      file = try existing() catch { case _: NoSuchFileException =>
-        val empty = Using.resource(anchor.newDirectoryStream(Self,NoFollow))(d => !d.iterator().hasNext)
-        if (!empty) existing()
-        else if (terminalOnly) null
-        else try channel(anchor,leaf,New,Read,Write) catch { case _: FileAlreadyExistsException => existing() }
+      def existing(): (FileChannel,PosixIdentity) = {
+        val expected = facts()
+        pinned(anchor.openFile(LockFile,PosixExisting.ReadWrite),expected,stamped.owner) -> expected
       }
-      if (file == null) None
-      else {
+      def created(): (FileChannel,PosixIdentity) = {
+        val pin = anchor.createFile(LockFile,PosixCreated.ReadWrite)
+        val expected = try facts() catch { case e: Throwable => closeAfter(pin,e); throw e }
+        pinned(pin,expected,stamped.owner) -> expected
+      }
+      val opened = try Some(existing()) catch { case _: NoSuchFileException =>
+        val empty = anchor.listing(0) == PosixListing.Complete(Vector.empty)
+        if (!empty) Some(existing())
+        else if (terminalOnly) None
+        else Some(try created() catch { case _: PosixExists => existing() })
+      }
+      opened.flatMap { (channel,lockKey) =>
+        file = channel
         check(file.tryLock() != null,Refusal.SourceBusy)
-        check(baseIdentity(at,uid) == identity && file.size() == 0,Refusal.SourceLayout)
+        // Without opening it: the name still shows the pinned inode, by its name and relative to the held base.
+        check(baseIdentity(at,uid) == identity && regular(at.resolve(LockFile),uid) == lockKey &&
+          anchor.statAt(LockFile).identity == lockKey && file.size() == 0,Refusal.SourceLayout)
         sync(anchor)
-        val listed = Using.resource(anchor.newDirectoryStream(Self,NoFollow))(d => d.iterator().asScala.map(_.getFileName.toString).take(2).toSet)
-        if (terminalOnly && listed == Set(LockFile)) None
+        // A prefix question (more than one entry is not lock-only), not an inventory.
+        val lockOnly = anchor.listing(1) == PosixListing.Complete(Vector(LockFile))
+        if (terminalOnly && lockOnly) None
         else {
-          val result = new Owned(at,anchor,uid,identity,file,frozen,kinds.toVector.sortBy(_.id),terminalOnly)
+          val result = new Owned(at,anchor,uid,identity,file,lockKey,frozen,kinds.toVector.sortBy(_.id),terminalOnly)
           handedOff = true
           Some(result)
         }
       }
-    } finally if (!handedOff) {
-      try if (file != null) file.close() finally {
-        try if (anchor != null) anchor.close() finally claimed.synchronized { claimed.remove(identity) }
-      }
+    } catch { case e: Throwable => primary = e; throw e }
+    finally if (!handedOff) release(primary)(
+      () => if (file != null) file.close(),
+      () => if (anchor != null) anchor.close(),
+      () => claimed.synchronized { claimed.remove(identity); () })
+  }
+
+  /** Runs every step once, in order; with a primary failure in flight each step's failure is suppressed into it,
+    * otherwise the first step failure is thrown after all steps ran. */
+  private def release(primary: Throwable)(steps: (() => Unit)*): Unit = {
+    var first = primary
+    steps.foreach { step =>
+      try step() catch { case NonFatal(e) => if (first == null) first = e else if (e ne first) first.addSuppressed(e) }
     }
+    if (primary == null && first != null) throw first
   }
 
   private def stamp(identity: UUID,space: String,name: String): Array[Byte] =
     sha((identity.toString+":"+space+":"+name).getBytes(UTF_8)).bytes.toArray
 
+  /** Lends a held directory for one unit of point work: the base's anchor itself (never closed by the borrower), or a
+    * fresh checked open of the order namespace, closed when the work returns. */
+  private[chronicle] trait Scope { def apply[A](work: Dir => A): A }
+
   /** Shared stamped-file and atomic frontier primitives. A stamp binds the namespace incarnation and
     * final leaf. Order replacements also bind the pending leaf for terminal cleanup. */
   final class Storage private[PostgresTransferBlockDirectory] (
-    base: Path, uid: Long, openDir: () => Dir, identity: () => UUID, space: String, guard: () => Unit, monitor: Owned
+    base: Path, uid: Long, scope: Scope, identity: () => UUID, space: String, guard: () => Unit, monitor: Owned
   ) {
     private val isOrder = space == OrderSpace
     private val stampDomain = if (isOrder) s"$space/file" else space
     val headerBytes: Int = if (isOrder) 2*DigestBytes else DigestBytes
-    private def leaf(name: String): Path = {
+    private def leaf(name: String): String = {
       val p = Path.of(name)
       check(!p.isAbsolute && p.getNameCount == 1 && p.toString == name && name.nonEmpty && name != "." && name != "..",Refusal.SourceLayout)
-      p
+      name
     }
-    private def in[A](work: Dir => A): A = monitor.synchronized { disk { guard(); Using.resource(openDir())(work) } }
-    private def checked(dir: Dir,name: String): Unit = {
-      val attrs = dir.getFileAttributeView(leaf(name),classOf[PosixFileAttributeView],NoFollow).readAttributes()
-      val owner = dir.getFileAttributeView(classOf[PosixFileAttributeView]).readAttributes().owner()
-      check(attrs.isRegularFile && attrs.owner() == owner && attrs.permissions() == FilePermissions,Refusal.SourceLayout)
-      regular(base.resolve(name),uid)
-      check(attrs.fileKey() == fileKey(base.resolve(name)),Refusal.SourceLayout)
+    private def in[A](work: Dir => A): A = monitor.synchronized { disk { guard(); scope(work) } }
+    /** A private regular file of this namespace: relative to the held directory (not followed, the directory's owner,
+      * 0600) and by its name (no-follow, exact owner, 0600 under 07777, one link), one inode. Absence is a
+      * NoSuchFileException. */
+    private def checked(dir: Dir,name: String): PosixStat = {
+      val attrs = dir.statAt(leaf(name))
+      val owner = dir.stat().owner
+      check(attrs.isRegular && attrs.owner == owner && attrs.permissions == FileMode,Refusal.SourceLayout)
+      check(attrs.identity == regular(base.resolve(name),uid),Refusal.SourceLayout)
+      attrs
     }
+    /** The JDK's channel on the checked file, opened on the bridge's pin of that same inode. */
+    private def channel(dir: Dir,name: String,checkedAs: PosixStat,access: PosixExisting): FileChannel =
+      pinned(dir.openFile(leaf(name),access),checkedAs.identity,checkedAs.owner)
     private def pendingStamp(leaf: String,targetStamp: Array[Byte]): Array[Byte] =
       sha(stamp(identity(),s"$space/pending",leaf) ++ targetStamp).bytes.toArray
     private def requireStamp(file: FileChannel,name: String,allowPending: Boolean): Unit = {
@@ -371,27 +422,33 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         java.util.Arrays.equals(get(file,DigestBytes,DigestBytes,DigestBytes),pendingStamp(name,target))),Refusal.SourceLayout)
     }
     private[PostgresTransferBlockDirectory] def checkedFile[A](name: String, flags: OpenOption*)(use: FileChannel => A): A = in { dir =>
-      checked(dir,name); Using.resource(channel(dir,leaf(name),flags*))(use)
+      Using.resource(channel(dir,name,checked(dir,name),access(flags)))(use)
     }
     def exists(name: String): Boolean = in { dir => present(checked(dir,name)).isDefined }
+    /** Whether `name` is present as a checked private file that is the inode `held`; it is stat'ed, never opened. */
+    private[PostgresTransferBlockDirectory] def existsAs(name: String,held: PosixIdentity): Boolean =
+      in { dir => present(checked(dir,name)).exists(_.identity == held) }
     private def unlink(dir: Dir,name: String): Unit = {
       // A file already gone (an interrupted or concurrent cleaner) is the state this removal wants.
-      val _ = present(dir.deleteFile(leaf(name))); monitor.terminalCut("unlinked:" + name); sync(dir); monitor.terminalCut("unlink-synced:" + name)
+      val _ = present(dir.unlinkFile(leaf(name))); monitor.terminalCut("unlinked:" + name); sync(dir); monitor.terminalCut("unlink-synced:" + name)
     }
     /** Only callers that recognize this leaf as a reserved unfinished creation may use this. */
     def removeEmpty(name: String): Boolean = removeEmptyAfter(name)(())
     private[PostgresTransferBlockDirectory] def removeEmptyAfter(name: String)(authorize: => Unit): Boolean = in { dir =>
-      val empty = present { checked(dir,name); Using.resource(channel(dir,leaf(name),Read))(_.size() == 0) }.contains(true)
+      val empty = present { Using.resource(channel(dir,name,checked(dir,name),PosixExisting.Read))(_.size() == 0) }.contains(true)
       if (empty) { authorize; unlink(dir,name) }
       empty
     }
+    /** Every name is allowed: more names than `allowed` holds, or a name that does not decode, is a layout refusal. */
     def requireNames(allowed: Set[String]): Unit = in { dir =>
-      check(dir.iterator().asScala.take(allowed.size + 1).forall(p => allowed(p.getFileName.toString)),Refusal.SourceLayout)
+      check(dir.listing(allowed.size) match {
+        case PosixListing.Complete(names) => names.forall(allowed)
+        case PosixListing.Exceeds(_) => false
+      },Refusal.SourceLayout)
     }
     def syncNames(): Unit = in(sync)
     def removePending(name: String,target: String): Unit = in { dir =>
-      checked(dir,name)
-      Using.resource(channel(dir,leaf(name),Read)) { c =>
+      Using.resource(channel(dir,name,checked(dir,name),PosixExisting.Read)) { c =>
         requireStamp(c,target,false)
         check(isOrder && java.util.Arrays.equals(get(c,DigestBytes,DigestBytes,DigestBytes),
           pendingStamp(name,stamp(identity(),stampDomain,target))),Refusal.SourceLayout)
@@ -404,7 +461,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
       createFile(name,expected,replacement=false)(use)
     def createObserved[A](name: String,cut: String => Unit)(use: FileChannel => A): A = createFile(name,name,false,cut)(use)
     private def createFile[A](name: String,expected: String,replacement: Boolean,cut: String => Unit = _ => ())(use: FileChannel => A): A = in { dir =>
-      Using.resource(channel(dir,leaf(name),Read,Write,New)) { file =>
+      Using.resource(dir.createFile(leaf(name),PosixCreated.ReadWrite).channel()) { file =>
         cut("created:" + name)
         val target = stamp(identity(),stampDomain,expected)
         put(file,0,if (!isOrder) target else target ++ (if (replacement) pendingStamp(name,target) else new Array[Byte](DigestBytes)))
@@ -416,28 +473,28 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     def removeStamped(name: String,expected: String): Unit = removeFile(name,expected,false)
     /** Terminal cleanup only: an authenticated file is removed, an absent one is not an error. */
     def removeIfPresent(name: String,expected: String): Unit = in { dir =>
-      if (present(checked(dir,name)).nonEmpty) {
-        Using.resource(channel(dir,leaf(name),Read))(requireStamp(_,expected,false))
+      present(checked(dir,name)).foreach { held =>
+        Using.resource(channel(dir,name,held,PosixExisting.Read))(requireStamp(_,expected,false))
         unlink(dir,name)
       }
     }
     private[PostgresTransferBlockDirectory] def removeOrderArtifact(name: String): Unit =
       if (!PostgresTransferOrderDirectory.reserved(name) || !removeEmpty(name)) removeFile(name,name,true)
     private def removeFile(name: String,expected: String,allowPending: Boolean): Unit = in { dir =>
-      checked(dir,name)
-      Using.resource(channel(dir,leaf(name),Read))(requireStamp(_,expected,allowPending))
+      Using.resource(channel(dir,name,checked(dir,name),PosixExisting.Read))(requireStamp(_,expected,allowPending))
       unlink(dir,name)
     }
     def replace(name: String,pending: String)(forceEntries: => Unit)(writeFrontier: FileChannel => Unit): Unit =
       replaceObserved(name,pending,_ => ())(forceEntries)(writeFrontier)
     def replaceObserved(name: String,pending: String,cut: String => Unit)(forceEntries: => Unit)(writeFrontier: FileChannel => Unit): Unit = in { dir =>
       check(leaf(name) != leaf(pending),Refusal.SourceLayout)
-      if (present(checked(dir,name)).isDefined)
-        Using.resource(channel(dir,leaf(name),Read))(requireStamp(_,name,false))
+      present(checked(dir,name)).foreach { held =>
+        Using.resource(channel(dir,name,held,PosixExisting.Read))(requireStamp(_,name,false))
+      }
       forceEntries
       if (!isOrder) removeEmpty(pending)
       createFile(pending,name,true,cut) { c => writeFrontier(c); cut("replacement-written"); c.force(true); cut("replacement-forced") }
-      dir.move(leaf(pending),dir,leaf(name)); cut("renamed"); sync(dir); cut("committed")
+      dir.rename(leaf(pending),leaf(name)); cut("renamed"); sync(dir); cut("committed")
     }
   }
 
@@ -451,25 +508,27 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     result
   }
 
-  final class Owned private[PostgresTransferBlockDirectory] (base: Path, anchor: Dir, uid: Long, physical: Physical, lock: FileChannel, val frozen: Frozen,
-    kinds: Vector[Kind], terminalOnly: Boolean) extends Directory {
+  /** `lockKey` is the stat of the pin the held lock's channel was opened on, captured before that pin was closed. */
+  final class Owned private[PostgresTransferBlockDirectory] (base: Path, anchor: Dir, uid: Long, physical: Physical, lock: FileChannel,
+    lockKey: PosixIdentity, val frozen: Frozen, kinds: Vector[Kind], terminalOnly: Boolean) extends Directory {
     private val snapshot = ExportWitness.Source(frozen).snapshot
     private var closed = false
     private var failed = false
     var terminalCut: String => Unit = _ => ()
-    private val lockIdentity = fileKey(base.resolve(LockFile))
-    private val files: Storage = new Storage(base,uid,() => anchor.newDirectoryStream(Self,NoFollow),() => state.identity,"blocks",() => (),this)
+    private val files: Storage = new Storage(base,uid,new Scope { def apply[A](work: Dir => A): A = work(anchor) },() => state.identity,"blocks",() => (),this)
     private def exists(name: String): Boolean = files.exists(name)
     private def opened[A](name: String, flags: OpenOption*)(use: FileChannel => A): A = files.checkedFile(name,flags*)(use)
-    private def create(name: String)(use: FileChannel => Unit): Unit = Using.resource(channel(anchor,Path.of(name),Read,Write,New))(use)
-    private def names(): Set[String] = Using.resource(anchor.newDirectoryStream(Self,NoFollow)) { stream =>
-      val items = stream.iterator().asScala.take(4*kinds.size+6).map(_.getFileName.toString).toSet
-      check(items.size <= 4*kinds.size+5,Refusal.SourceLayout)
-      items
+    private def create(name: String)(use: FileChannel => Unit): Unit = Using.resource(anchor.createFile(name,PosixCreated.ReadWrite).channel())(use)
+    /** The base's complete inventory, bounded: more than `4*kinds.size+5` entries, or a name that does not decode, is a
+      * layout refusal. */
+    private def names(): Set[String] = {
+      val items = try anchor.entries(4*kinds.size+5) catch { case _: PosixListOverflow => throw TransferFailure(Refusal.SourceLayout) }
+      items.toSet
     }
+    /** The current base and the currently named lock (checked by stat, never opened) are the ones this handle holds. */
     private def active(): Unit = {
       check(!closed && !failed && baseIdentity(base,uid) == physical,Refusal.SourceLayout)
-      check(exists(LockFile) && fileKey(base.resolve(LockFile)) == lockIdentity,Refusal.SourceLayout)
+      check(files.existsAs(LockFile,lockKey),Refusal.SourceLayout)
     }
     private def stateBytes(held: State): Array[Byte] = write(MaxState) { out =>
       text(out,Tag); digest(out,snapshot); out.writeBoolean(held.published); out.writeBoolean(held.terminal); uuid(out,held.pending)
@@ -693,24 +752,28 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     private val logs = kinds.flatMap(k => Vector(fields(k) -> state.spans(k).fields,pages(k) -> state.spans(k).pages))
     private val dataNames = logs.iterator.flatMap(_._1.names).toSet
     private val orderPath = base.resolve(OrderSpace)
+    /** The held order directory `dir` is the private `prepared-order` its name shows now, and the one the coverage
+      * recorded (before the first commit of its identity: only an empty one). Returns its physical pair. */
+    private def orderAccepted(dir: Dir): Physical = {
+      val a = dir.stat()
+      val identity = baseIdentity(orderPath,uid)
+      check(a.isDirectory && a.permissions == DirMode && a.identity == asIdentity(identity),Refusal.SourceLayout)
+      // A crash before committing the new identity can leave only an empty private directory.
+      val accepted = state.order.fold(dir.listing(0) == PosixListing.Complete(Vector.empty))(_ == identity)
+      check(accepted,Refusal.SourceLayout)
+      identity
+    }
     private def orderDirectory(): (Dir,Physical) = {
-      val dir = anchor.newDirectoryStream(Path.of(OrderSpace),NoFollow)
-      try {
-        val a = dir.getFileAttributeView(classOf[PosixFileAttributeView]).readAttributes()
-        val identity = baseIdentity(orderPath,uid)
-        check(a.permissions() == DirPermissions && a.fileKey() == fileKey(orderPath),Refusal.SourceLayout)
-        // A crash before committing the new identity can leave only an empty private directory.
-        val accepted = state.order.fold(Using.resource(dir.newDirectoryStream(Self,NoFollow))(!_.iterator().hasNext))(_ == identity)
-        check(accepted,Refusal.SourceLayout)
-        (dir,identity)
-      } catch { case e: Throwable => dir.close(); throw e }
+      val dir = anchor.child(OrderSpace)
+      try (dir,orderAccepted(dir)) catch { case e: Throwable => closeAfter(dir,e); throw e }
     }
     private def orderDir(): Dir = orderDirectory()._1
-    private def orderFiles(guard: () => Unit): Storage = new Storage(orderPath,uid,() => orderDir(),() => state.identity,OrderSpace,guard,this)
+    private def orderFiles(guard: () => Unit): Storage =
+      new Storage(orderPath,uid,new Scope { def apply[A](work: Dir => A): A = Using.resource(orderDir())(work) },() => state.identity,OrderSpace,guard,this)
     def orderStorage(): Storage = synchronized { disk {
       needReady()
       if (state.order.isEmpty) {
-        try Files.createDirectory(orderPath,PrivateDir) catch { case _: FileAlreadyExistsException => () }
+        try anchor.mkdir(OrderSpace) catch { case _: PosixExists => () }
         val (dir,identity) = orderDirectory()
         Using.resource(dir)(_ => sync(anchor))
         commit(change(state.spans,state.published,false).copy(order=Some(identity)))(())
@@ -968,10 +1031,12 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
         if (outstanding(RangeFile)) ranges.remove(state.ranges)
         if (outstanding(OrderSpace)) {
           val fs = orderFiles(() => ())
-          Using.resource(orderDir()) { dir =>
-            dir.iterator().asScala.foreach(p => fs.removeOrderArtifact(p.getFileName.toString))
+          // A fresh open owns the continuing scan; a name that does not decode abandons it before any lookup.
+          Using.resource(anchor.scan(OrderSpace,ScanBudget)) { scan =>
+            orderAccepted(scan.directory)
+            scan.foreach(fs.removeOrderArtifact)
           }
-          anchor.deleteDirectory(Path.of(OrderSpace)); terminalCut("order-unlinked"); sync(anchor); terminalCut("order-unlink-synced")
+          anchor.unlinkDirectory(OrderSpace); terminalCut("order-unlinked"); sync(anchor); terminalCut("order-unlink-synced")
         }
         kinds.foreach { k => fields(k).removeFiles(span(k).fields); pages(k).removeFiles(span(k).pages) }
         tidyPending()
@@ -992,7 +1057,7 @@ private[chronicle] object PostgresTransferBlockDirectory extends DirectoryFactor
     def close(): Unit = synchronized {
       if (!closed) {
         closed = true
-        disk { try lock.close() finally { try anchor.close() finally claimed.synchronized { claimed.remove(physical) } } }
+        disk { release(null)(() => lock.close(),() => anchor.close(),() => claimed.synchronized { claimed.remove(physical); () }) }
       }
     }
   }
