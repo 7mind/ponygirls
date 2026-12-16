@@ -50,6 +50,11 @@ function release({ provider, id }: ModelIdentity): Release | undefined {
   }
 }
 
+/** Short label for a comparable release; the picker also shows the full destination ID. */
+export function generationLabel(model: ModelIdentity): string {
+  return release(model)?.version.join(".") ?? model.id;
+}
+
 function compareVersion(a: readonly number[], b: readonly number[]): number {
   for (let i = 0; i < Math.max(a.length, b.length); ++i) {
     const diff = (a[i] ?? 0) - (b[i] ?? 0);

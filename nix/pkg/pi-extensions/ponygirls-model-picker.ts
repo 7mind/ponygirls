@@ -15,17 +15,10 @@
  *
  * Favourites and last-selection times persist in
  * $PI_CODING_AGENT_DIR/model-picker.json (default ~/.pi/agent/model-picker.json).
- * A favourite is a model key with an optional pinned effort level; the same
- * model may appear several times with different efforts, each entry with its
- * own stable id, sort position, and selection time. Legacy string entries
- * ("provider/id") read as bare entries with no pinned effort. The Favourites
- * tab lists entries most recently selected first and edits their efforts one
- * entry at a time. The All tab aggregates one row per model with no effort
- * labels and hides older generations; Ctrl+A toggles them for this dialog.
- * A missing catalog entry is kept
- * in the file and omitted from the list until it exists again. Choosing a
- * favourite applies its pinned effort (when still supported by the model);
- * a bare entry changes only the model. Choosing while a turn is running
+ * Each favourite has a stable id, recency and independent effort/window pins.
+ * Ctrl+U upgrades just that entry; Enter switches. All applies the last stored
+ * variant and hides older generations until Ctrl+A. Ctrl+W edits a saved window
+ * on Favourites, or a session-only window in Effort. Choosing during a turn
  * queues the switch instead: it applies automatically at the next turn end,
  * and the border indicator marks queued dimensions with the pending
  * background.
@@ -39,21 +32,23 @@ import { join } from "node:path";
 import { getSupportedThinkingLevels, type Model, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, SizeValue, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { Input, matchesKey, parseKey, visibleWidth } from "@earendil-works/pi-tui";
+import { Input, matchesKey, parseKey, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { KEY, MARKER_WIDTH, PONY_ENTER, PONY_ORDER, ctrlKey, fit, frameTitle, hintAt, providePonyEntry, type RenderedTitle, type Span } from "@ponygirls/pi-ui";
 
-import { latestModelGenerations } from "./model-generations.ts";
+import { generationLabel, latestModelGenerations, newerModelIn } from "./model-generations.ts";
+import { sessionWindow, validWindow, withSessionWindow } from "./model-window.ts";
+import { WindowChoice, WINDOW_HINT, WINDOW_KEY, windowText } from "./ponygirls-model-picker-window.ts";
 import { effortRows, isThinkingLevel, thinkingApi, type EffortCompat, type EffortModel, type EffortRow, type ThinkingBudgets, type ThinkingLevelName } from "./ponygirls-model-picker-effort.ts";
 import {
-	EFFORT_TITLE,
 	FAVOURITE_CELL_WIDTH,
 	actionHints,
 	bodyLine,
 	compactControls,
 	effortFooter,
-	effortMeta,
 	effortRow,
 	effortTitle,
+	modelColumns,
+	modelHeader,
 	modelOverview,
 	modelRow,
 	type ActionHint,
@@ -61,9 +56,11 @@ import {
 
 import {
 	allModels,
+	bareFavourite,
+	currentFavourite,
 	cycleFavouriteEntry,
 	cycleModelEntry,
-	entryIdBase,
+	mintEntryId,
 	favouriteModels,
 	latestEntryForKey,
 	filterModels,
@@ -75,16 +72,16 @@ import {
 	outlineContentPoint,
 	parsePickerState,
 	PICKER_FALLBACK_ROWS,
-	PICKER_HEIGHT_PERCENT,
 	pickerVisibleRows,
 	recordSelection,
 	removeFavouriteEntry,
+	replaceFavourite,
 	serializePickerState,
 	toggleBareFavourite,
 	windowStart,
+	withFavourite,
 	type FavouriteModel,
 	type Hit,
-	type ModelKey,
 	type ModelRef,
 	type PickerState,
 } from "./ponygirls-model-picker-state.ts";
@@ -108,55 +105,28 @@ const THINKING_SHORTCUT_GLYPH = "⌃⇧E";
 const WHEEL_LINES = 3;
 /** Filter line index in ModelPicker.render output (the tabs are in the box's top border). */
 const FILTER_LINE = 0;
-/** Effort popup width floor: fits the meter, level, and the longest sent-value text. */
-const EFFORT_MIN_WIDTH = 56;
-/** Box columns around the effort title text: "┌─ " + at least " ─" + "┐" + one spare. */
-const EFFORT_TITLE_CHROME = 7;
-/** Effort popup rows besides the level rows: borders (2), footer (1), hints (1), one spare for wrapping. */
-const EFFORT_CHROME_ROWS = 5;
+const MODEL_WIDTH = 88;
+const EFFORT_WIDTH = 72;
+const UPGRADE_KEY = "ctrl+u";
 
 type PickerKind = "model" | "thinking";
 type ModelTab = "favourites" | "all";
 
-/**
- * A model/effort switch chosen while a turn was running. Applied at the next
- * `turn_end`; the border indicator marks queued dimensions with a pending
- * background. Dimensions are independent: re-picking one replaces only that
- * half, and picking while idle applies immediately (a leftover queue is stale
- * by definition — its turn already ended — so it is dropped).
- */
+/** A session adjustment is bound to the current model, not an instruction to switch back to it. */
 interface PendingSwitch {
-	model?: ModelRef;
+	kind: PickerKind;
+	model: ModelRef;
 	effort?: ModelThinkingLevel;
+	windowTokens?: number;
 }
 
-let pending: PendingSwitch = {};
+let pending: PendingSwitch | undefined;
 
-function hasPending(): boolean {
-	return pending.model !== undefined || pending.effort !== undefined;
+type PickerAction = "choose" | "favourite" | "cycle" | "switch" | "page" | "close" | "toggle-older" | "upgrade" | "context";
+
+function rule(theme: Theme, width: number): string {
+	return bodyLine(theme.fg("dim", "─".repeat(Math.max(0, width - 2 * MARKER_WIDTH))), width);
 }
-
-type PickerAction = "choose" | "favourite" | "cycle" | "switch" | "page" | "close" | "toggle-older";
-
-const MODEL_HINTS: readonly (readonly ActionHint<PickerAction>[])[] = [
-	[
-		{ key: KEY.enter, action: "select", command: "choose" },
-		{ key: KEY.space, action: "favourite", command: "favourite" },
-		{ key: EFFORT_CYCLE_GLYPH, action: "cycle effort", command: "cycle" },
-	],
-	[
-		{ key: KEY.tab, action: "switch tab", command: "switch" },
-		{ key: KEY.page, action: "page", command: "page" },
-		{ key: KEY.esc, action: "close", command: "close" },
-	],
-];
-
-const EFFORT_HINTS: readonly (readonly ActionHint<PickerAction>[])[] = [
-	[
-		{ key: KEY.enter, action: "select", command: "choose" },
-		{ key: KEY.esc, action: "close", command: "close" },
-	],
-];
 
 const MODEL_TABS: readonly ModelTab[] = ["favourites", "all"];
 const MODEL_TAB_LABELS: readonly string[] = ["★ Favourites", "All"];
@@ -213,8 +183,10 @@ function writePickerState(path: string, state: PickerState): void {
 }
 
 function catalog(ctx: ExtensionContext): Model<any>[] {
-	if (ctx.scopedModels.length > 0) return ctx.scopedModels.map((scoped) => scoped.model);
-	return ctx.modelRegistry.getAvailable();
+	const available = ctx.modelRegistry.getAvailable();
+	if (ctx.scopedModels.length === 0) return available;
+	const scope = new Set(ctx.scopedModels.map(item => modelKey(item.model)));
+	return available.filter(model => scope.has(modelKey(model)));
 }
 
 function thinkingLevels(model: Model<any> | undefined): ModelThinkingLevel[] {
@@ -275,10 +247,13 @@ class Boxed implements Component {
 	}
 }
 
-function popup(width: SizeValue, maxHeight: SizeValue) {
+const POPUP_MARGIN = 1;
+const POPUP_FRAME_ROWS = 2 + 2 * POPUP_MARGIN;
+
+function popup(width: SizeValue) {
 	return {
 		overlay: true as const,
-		overlayOptions: { anchor: "center" as const, width, maxHeight, margin: 1 },
+		overlayOptions: { anchor: "center" as const, width, maxHeight: "100%" as const, margin: POPUP_MARGIN },
 	};
 }
 
@@ -300,11 +275,8 @@ class ControlsBorder implements Component {
 		const thinking = ctx.thinkingLevel || "off";
 		// A queued switch marks its dimension with the pending background until
 		// the turn ends. Queuing the current value is a no-op, so it shows plain.
-		const queuedModel =
-			pending.model && `${pending.model.provider}/${pending.model.id}` !== model
-				? `${pending.model.provider}/${pending.model.id}`
-				: undefined;
-		const queuedEffort = pending.effort && pending.effort !== thinking ? pending.effort : undefined;
+		const queuedModel = pending && modelKey(pending.model) !== model ? modelKey(pending.model) : undefined;
+		const queuedEffort = pending?.effort && pending.effort !== thinking ? pending.effort : undefined;
 		const segments: Segment[] = [
 			queuedModel
 				? {
@@ -330,6 +302,10 @@ class ControlsBorder implements Component {
 						action: "thinking",
 					},
 		];
+		if (pending && pending.windowTokens !== (ctx.model && sessionWindow(ctx.model))) {
+			const label = ` → ${windowText(pending.windowTokens)}`;
+			segments.push({ plain: label, styled: this.theme.bg("toolPendingBg", label), action: "thinking" });
+		}
 		this.hits = [];
 		return [segmentLine(this.hits, 0, 0, segments)];
 	}
@@ -340,10 +316,10 @@ class ControlsBorder implements Component {
 		if (!ctx) return "";
 		const level = ctx.thinkingLevel || "off";
 		const queuedModel =
-			pending.model && (ctx.model === undefined || pending.model.provider !== ctx.model.provider || pending.model.id !== ctx.model.id)
+			pending && (ctx.model === undefined || modelKey(pending.model) !== modelKey(ctx.model))
 				? pending.model.id
 				: undefined;
-		const queuedLevel = pending.effort && pending.effort !== level ? pending.effort : undefined;
+		const queuedLevel = pending?.effort && pending.effort !== level ? pending.effort : undefined;
 		const compact = compactControls(this.theme, width, {
 			modelId: ctx.model ? ctx.model.id : "no-model",
 			level,
@@ -368,7 +344,14 @@ class ModelPicker implements BoxedBody {
 	private showOlder = false;
 	private readonly allRows: ModelRef[];
 	private readonly latestRows: ModelRef[];
+	private readonly newer: (model: ModelRef) => Model<any> | undefined;
 	private readonly filter: Input;
+	private favourites: FavouriteModel[];
+	private undo?: FavouriteModel;
+	private note?: string;
+	private editor?: WindowChoice;
+	private editorLine = 0;
+	private displayed: number[] = [];
 	private selected = 0;
 	private hintHits: Hit[] = [];
 	private listStart = FILTER_LINE + 1;
@@ -376,9 +359,9 @@ class ModelPicker implements BoxedBody {
 
 	constructor(
 		private readonly theme: Theme,
-		private readonly models: ModelRef[],
+		private readonly models: Model<any>[],
 		private state: PickerState,
-		private readonly levelsFor: (key: ModelKey) => readonly string[],
+		private readonly ctx: ExtensionContext,
 		private readonly save: (edit: PickerEdit) => PickerState,
 		private readonly onChoose: (model: FavouriteModel) => void,
 		private readonly onCancel: () => void,
@@ -386,6 +369,8 @@ class ModelPicker implements BoxedBody {
 	) {
 		this.allRows = allModels(models);
 		this.latestRows = latestModelGenerations(this.allRows);
+		this.newer = newerModelIn(models);
+		this.favourites = favouriteModels(models, state);
 		this.filter = new Input({
 			prompt: theme.fg("dim", "filter "),
 			placeholder: "type to search",
@@ -400,10 +385,30 @@ class ModelPicker implements BoxedBody {
 		this.filter.invalidate();
 	}
 
+	private base(): readonly FavouriteModel[] {
+		return this.tab === "favourites" ? this.favourites : this.showOlder ? this.allRows : this.latestRows;
+	}
+
 	private visible(): FavouriteModel[] {
-		const base: readonly FavouriteModel[] =
-			this.tab === "favourites" ? favouriteModels(this.models, this.state) : this.showOlder ? this.allRows : this.latestRows;
-		return filterModels(base, this.filter.getValue());
+		return filterModels(this.base(), this.filter.getValue());
+	}
+
+	private resolve(row: FavouriteModel): FavouriteModel {
+		return this.tab === "favourites" ? row : withFavourite(row, latestEntryForKey(this.state.favourites, modelKey(row)));
+	}
+
+	private edit(change: PickerEdit): boolean {
+		const result = this.save(change);
+		if (result === this.state) return false;
+		this.state = result;
+		this.favourites = favouriteModels(this.models, result);
+		return true;
+	}
+
+	private focus(index: number): void {
+		if (index !== this.selected) this.undo = undefined;
+		this.selected = index;
+		this.note = undefined;
 	}
 
 	private toggleOlder(): void {
@@ -424,91 +429,129 @@ class ModelPicker implements BoxedBody {
 
 	selectTab(index: number): void {
 		const tab = MODEL_TABS[index];
-		if (tab === undefined) return;
+		if (tab === undefined || this.editor) return;
 		this.tab = tab;
-		this.selected = 0;
+		this.undo = undefined;
+		this.focus(0);
+	}
+
+	private footer(width: number, row: FavouriteModel | undefined, pages: boolean): { lines: string[]; hits: Hit[] } {
+		if (this.editor) return { lines: this.editor.render(width, "Favourite"), hits: [] };
+		const saved = this.tab === "favourites";
+		const edits: ActionHint<PickerAction>[] = [];
+		const navigation: ActionHint<PickerAction>[] = [];
+		if (row) {
+			const target = saved ? this.newer(row) : undefined;
+			if (this.undo || target) edits.push({ key: ctrlKey("u"), action: this.undo ? "undo upgrade" : `upgrade to ${target!.id}`, command: "upgrade" });
+			edits.push({ key: EFFORT_CYCLE_GLYPH, action: "effort", command: "cycle" });
+			if (saved) edits.push({ key: WINDOW_HINT, action: "context", command: "context" });
+			if (!row.unavailable) navigation.push({ key: KEY.enter, action: "use", command: "choose" });
+			navigation.push({ key: KEY.space, action: saved ? "remove" : "favourite", command: "favourite" });
+		}
+		if (!saved) edits.push({ key: OLDER_MODELS_GLYPH, action: this.showOlder ? "hide older models" : "show older models", command: "toggle-older" });
+		navigation.push({ key: KEY.tab, action: saved ? "All" : "Favourites", command: "switch" });
+		if (pages) navigation.push({ key: KEY.page, action: "page", command: "page" });
+		navigation.push({ key: KEY.esc, action: "close", command: "close" });
+		const hints = actionHints(this.theme, width, [edits, navigation], MARKER_WIDTH);
+		const current = this.ctx.model;
+		const status = this.note ? this.theme.fg("warning", this.note) : !current ? "No model selected" :
+			this.theme.fg("muted", "In use  ") + this.theme.fg("text", modelKey(current)) + this.theme.fg("muted", ` · ${this.ctx.thinkingLevel} · ${windowText(current.contextWindow)}`);
+		const lines = wrapTextWithAnsi(status, Math.max(1, width - MARKER_WIDTH)).map(s => bodyLine(s, width));
+		const height = this.terminalRows();
+		// Preserve space for the filter, header, rule and a wrapped selection before the in-use summary.
+		if (!this.note && height && lines.length + hints.lines.length + 5 > height - POPUP_FRAME_ROWS) return hints;
+		return { lines: [...lines, ...hints.lines], hits: hints.hits.map(hit => ({ ...hit, line: hit.line + lines.length })) };
 	}
 
 	render(width: number): string[] {
 		const rows = this.visible();
-		if (this.selected >= rows.length) this.selected = Math.max(0, rows.length - 1);
-		const lines = [bodyLine(this.filter.render(Math.max(1, width - MARKER_WIDTH))[0] ?? "", width)];
+		if (this.selected >= rows.length) this.focus(Math.max(0, rows.length - 1));
+		const filter = this.editor ? this.theme.fg("dim", `filter ${this.filter.getValue() || "type to search"}`)
+			: this.filter.render(Math.max(1, width - MARKER_WIDTH))[0] ?? "";
+		const lines = [bodyLine(filter, width)];
+		const terminalHeight = this.terminalRows();
+		const budget = (footer: string[]) => {
+			const preferred = pickerVisibleRows(terminalHeight, footer.length + 2); // header and rule
+			const room = terminalHeight ? terminalHeight - POPUP_FRAME_ROWS - 3 - footer.length : preferred;
+			return Math.max(preferred, Math.min(3, room));
+		};
+		let footer = this.footer(width, rows[this.selected], false);
+		const pages = rows.length > budget(footer.lines);
+		if (pages && !this.editor) footer = this.footer(width, rows[this.selected], true);
+		const capacity = budget(footer.lines);
+		const contextWidth = this.state.favourites.reduce((max, entry) => Math.max(max, windowText(entry.windowTokens).length), 0);
+		const saved = this.tab === "favourites";
+		const columns = modelColumns(pages ? width - 1 : width, contextWidth, saved && this.favourites.some(row => this.newer(row)));
+		lines.push(modelHeader(this.theme, columns));
 		this.listStart = lines.length;
-		const actions: readonly (readonly ActionHint<PickerAction>[])[] = this.tab === "all"
-			? [...MODEL_HINTS, [{ key: OLDER_MODELS_GLYPH, action: this.showOlder ? "hide older models" : "show older models", command: "toggle-older" }]]
-			: MODEL_HINTS;
-		const hints = actionHints(this.theme, width, actions, MARKER_WIDTH);
-		const size = this.listSize = pickerVisibleRows(this.terminalRows(), hints.lines.length);
-		const start = windowStart(this.selected, rows.length, size);
-		const shown = rows.slice(start, start + size);
-		// Scrollbar rail when the list overflows; the thumb tracks the window.
-		const maxStart = Math.max(0, rows.length - size);
-		const thumb = maxStart === 0 ? -1 : Math.round((start / maxStart) * (size - 1));
-		// Exactly `size` rows so the popup height does not jump while filtering.
-		for (let index = 0; index < size; index++) {
-			const model = shown[index];
-			if (!model) {
-				lines.push(
-					index === 0
-						? bodyLine(this.theme.fg("dim", this.tab === "favourites" ? `no favourites — ${KEY.tab} to All models, ${KEY.space} to mark` : "no match"), width)
-						: "",
-				);
-				continue;
-			}
-			const absolute = start + index;
-			// Every Favourites-tab row is an entry; in the All tab the star means
-			// at least one entry (bare or effort-pinned) exists for the model.
-			const favourite = this.tab === "favourites" || this.state.favourites.some((item) => item.key === modelKey(model));
-			const effort = this.rowEffort(model);
-			const view = { favourite, label: `${model.provider}/${model.id}`, ...(effort === undefined ? {} : { effort }) };
-			if (thumb < 0) {
-				lines.push(modelRow(this.theme, width, view, absolute === this.selected));
-				continue;
-			}
-			const rail = index === thumb ? this.theme.fg("accent", "█") : this.theme.fg("dim", "│");
-			const rowWidth = Math.max(MARKER_WIDTH, width - 1);
-			lines.push(fit(modelRow(this.theme, rowWidth, view, absolute === this.selected), rowWidth) + rail);
+		this.hintHits = [];
+		this.displayed = [];
+		if (!rows.length) {
+			const empty = saved && !this.filter.getValue() ? "No favourites available — tab to All, space to mark" : "No match — backspace to edit the filter";
+			lines.push(bodyLine(this.theme.fg("muted", empty), width));
 		}
-		this.hintHits = hints.hits.map((hit) => ({ ...hit, line: hit.line + lines.length }));
-		lines.push(...hints.lines);
-		return lines;
+		// Wrap long identities rather than losing their distinguishing suffix or their pins.
+		let start = windowStart(this.selected, rows.length, capacity);
+		const blocks = rows.slice(start, start + capacity).map((item, index) => {
+			const row = this.resolve(item);
+			const target = saved ? this.newer(row) : undefined;
+			return modelRow(this.theme, columns, {
+				label: modelKey(row), favourite: row.entryId !== undefined, effort: this.rowEffort(row),
+				context: windowText(row.windowTokens), upgrade: target && generationLabel(target), unavailable: row.unavailable,
+			}, start + index === this.selected);
+		});
+		let height = blocks.reduce((sum, block) => sum + block.lines.length, 0);
+		while (height > capacity && blocks.length > 1) {
+			const first = this.selected - start >= blocks.length / 2;
+			height -= (first ? blocks.shift()! : blocks.pop()!).lines.length;
+			if (first) start++;
+		}
+		this.listSize = Math.max(1, blocks.length);
+		const thumb = pages ? Math.round(start / (rows.length - blocks.length) * (height - 1)) : -1;
+		for (const [index, block] of blocks.entries()) {
+			if (saved && !this.editor) this.hintHits.push(...block.hits.map(hit => ({ ...hit, line: hit.line + lines.length })));
+			for (const line of block.lines.slice(0, capacity)) {
+				const rail = this.displayed.length === thumb ? this.theme.fg("accent", "█") : this.theme.fg("dim", "│");
+				lines.push(pages ? fit(line, width - 1) + rail : line);
+				this.displayed.push(start + index);
+			}
+		}
+		while (lines.length < this.listStart + Math.min(capacity, this.base().length)) lines.push("");
+		lines.push(rule(this.theme, width));
+		this.editorLine = lines.length;
+		this.hintHits.push(...footer.hits.map(hit => ({ ...hit, line: hit.line + lines.length })));
+		return [...lines, ...footer.lines];
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (this.editor) {
+			if (event.type === "click" && event.button === "left") this.editorAction(this.editor.click(event.x, event.y - this.editorLine));
+			return { handled: true };
+		}
 		if (event.type === "wheel" && event.wheelDelta) {
 			this.move(event.wheelDelta < 0 ? -WHEEL_LINES : WHEEL_LINES);
 			return { handled: true };
 		}
 		if (event.type !== "click" || (event.button !== "left" && event.button !== "right")) return undefined;
+		const absolute = this.displayed[event.y - this.listStart];
+		if (absolute !== undefined) this.focus(absolute);
 		const hint = hitAt(this.hintHits, event.x, event.y);
-		if (hint) {
-			if (event.button !== "left") return { handled: true };
+		if (hint && event.button === "left") {
 			// "PgUp/PgDn page": the PgUp columns page up, the rest of the hint pages down.
 			if (hint.action === "page") this.move(event.x < hint.start + PAGE_UP_LABEL_WIDTH ? -this.listSize : this.listSize);
 			else this.activate(hint.action as PickerAction);
 			return { handled: true };
 		}
-		// The filter is a real input with its cursor pinned at the end (append
-		// and backspace are the only edits); clicks there select nothing.
-		// Cursor placement is not forwarded: Input maps clicks assuming its
-		// default two-column prompt, and ours is wider.
-		if (event.y === FILTER_LINE) return { handled: true };
-		const row = event.y - this.listStart;
-		const size = this.listSize;
-		if (row < 0 || row >= size) return { handled: true };
-		const rows = this.visible();
-		const start = windowStart(this.selected, rows.length, size);
-		const model = rows[start + row];
-		if (!model) return { handled: true };
-		if (event.button === "right" || event.x < MARKER_WIDTH + FAVOURITE_CELL_WIDTH) {
-			this.toggle(model);
-			return { handled: true };
-		}
-		this.onChoose(model);
+		if (absolute === undefined) return { handled: true };
+		if (event.button === "right" || event.x < MARKER_WIDTH + FAVOURITE_CELL_WIDTH) this.favourite();
+		else this.choose();
 		return { handled: true };
 	}
 
 	handleInput(data: string): void {
+		if (this.editor) return this.editorAction(this.editor.handleInput(data));
+		if (matchesKey(data, UPGRADE_KEY)) return this.upgrade();
+		if (matchesKey(data, WINDOW_KEY)) return this.editWindow();
 		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
 			this.onCancel();
 			return;
@@ -563,7 +606,10 @@ class ModelPicker implements BoxedBody {
 	private editFilter(data: string): void {
 		const before = this.filter.getValue();
 		this.filter.handleInput(data);
-		if (this.filter.getValue() !== before) this.selected = 0;
+		if (this.filter.getValue() !== before) {
+			this.undo = undefined;
+			this.focus(0);
+		}
 	}
 
 	/**
@@ -576,12 +622,66 @@ class ModelPicker implements BoxedBody {
 	private choose(): void {
 		const row = this.visible()[this.selected];
 		if (!row) return;
-		if (this.tab === "favourites") {
-			this.onChoose(row);
+		if (row.unavailable) {
+			this.note = "Unavailable — upgrade this favourite first";
 			return;
 		}
-		const latest = latestEntryForKey(this.state.favourites, modelKey(row));
-		this.onChoose({ ...row, entryId: latest?.id, ...(latest?.effort === undefined ? {} : { effort: latest.effort }) });
+		this.onChoose(this.resolve(row));
+	}
+
+	private upgrade(): void {
+		const row = this.visible()[this.selected];
+		if (!row || this.tab !== "favourites") return;
+		const previous = this.undo;
+		const target = this.newer(row);
+		if (!previous && !target) return;
+		if (!previous && target) {
+			const fresh = catalog(this.ctx).find(model => modelKey(model) === modelKey(target));
+			if (!fresh) this.note = "Upgrade unavailable — reopen the picker";
+			else if (row.effort && !thinkingLevels(fresh).includes(row.effort as ModelThinkingLevel)) this.note = `${fresh.id} does not support ${row.effort} · change effort first`;
+			else if (row.windowTokens !== undefined && !validWindow(row.windowTokens, fresh.contextWindow)) this.note = `${fresh.id} allows ${windowText(fresh.contextWindow)} · change context first`;
+			else this.note = undefined;
+			if (this.note) return;
+		}
+		const key = modelKey(previous ?? target!);
+		if (!this.edit(current => replaceFavourite(current, row, { key }))) return;
+		this.undo = previous ? undefined : row;
+		this.note = undefined;
+		if (!this.visible().some(item => item.entryId === row.entryId)) this.filter.setValue("");
+		this.selected = this.visible().findIndex(item => item.entryId === row.entryId);
+	}
+
+	private windowModel(row: FavouriteModel): Model<any> | undefined {
+		const target = row.unavailable ? this.newer(row) : row;
+		return target && catalog(this.ctx).find(item => modelKey(item) === modelKey(target));
+	}
+
+	private editWindow(): void {
+		const row = this.visible()[this.selected];
+		if (!row || this.tab !== "favourites") return;
+		const model = this.windowModel(row);
+		if (!model || !validWindow(model.contextWindow, model.contextWindow)) {
+			this.note = "Context limit unavailable — refresh the model catalogue";
+			return;
+		}
+		this.editor = new WindowChoice(this.theme, model.contextWindow, row.windowTokens);
+		this.editor.edit();
+	}
+
+	private editorAction(action: "submit" | "back" | undefined): void {
+		if (!action) return;
+		const windowTokens = this.editor!.tokens;
+		this.editor = undefined;
+		if (action === "back") return;
+		const row = this.visible()[this.selected]!;
+		const model = this.windowModel(row);
+		if (!model || (windowTokens !== undefined && !validWindow(windowTokens, model.contextWindow))) {
+			this.note = "Model limits changed — context not saved; reopen the editor";
+			return;
+		}
+		if (!this.edit(current => replaceFavourite(current, row, { windowTokens }))) return;
+		this.undo = undefined;
+		this.note = undefined;
 	}
 
 	private favourite(): void {
@@ -593,27 +693,34 @@ class ModelPicker implements BoxedBody {
 		const row = this.visible()[this.selected];
 		if (!row) return;
 		const key = modelKey(row);
-		const levels = this.levelsFor(key);
+		const levels = thinkingLevels(row.unavailable ? this.newer(row) : this.models.find(m => modelKey(m) === key));
+		this.undo = undefined;
+		this.note = undefined;
 		// Cycling keeps the entry's id, so the row keeps its sort position and
 		// stays distinct from a sibling entry with the same key and effort.
-		this.state = this.save(current => this.tab === "favourites"
-			? cycleFavouriteEntry(current, row.entryId!, levels)
+		this.edit(current => this.tab === "favourites"
+			? cycleFavouriteEntry(current, currentFavourite(current, row).id, levels)
 			: cycleModelEntry(current, key, levels));
 	}
 
 	private switchTab(): void {
-		this.tab = this.tab === "favourites" ? "all" : "favourites";
-		this.selected = 0;
+		this.selectTab(this.tab === "favourites" ? 1 : 0);
 	}
 
 	private move(delta: number): void {
-		this.selected = moveSelection(this.selected, delta, this.visible().length);
+		this.focus(moveSelection(this.selected, delta, this.visible().length));
 	}
 
 	private activate(action: PickerAction): void {
 		switch (action) {
 			case "choose":
 				this.choose();
+				break;
+			case "upgrade":
+				this.upgrade();
+				break;
+			case "context":
+				this.editWindow();
 				break;
 			case "favourite":
 				this.favourite();
@@ -636,13 +743,8 @@ class ModelPicker implements BoxedBody {
 		}
 	}
 
-	/**
-	 * Displayed effort for a row: the entry's own pin on the Favourites tab.
-	 * All-tab rows aggregate a model's entries and show no effort — efforts
-	 * live on entries and are edited on the Favourites tab.
-	 */
 	private rowEffort(model: FavouriteModel): ThinkingLevelName | undefined {
-		if (this.tab !== "favourites" || model.effort === undefined) return undefined;
+		if (model.effort === undefined) return undefined;
 		// parsePickerState keeps only known levels, and cycling uses the model's levels.
 		if (!isThinkingLevel(model.effort)) throw new Error(`Unknown pinned effort '${model.effort}'`);
 		return model.effort;
@@ -656,9 +758,11 @@ class ModelPicker implements BoxedBody {
 	 */
 	private toggle(model: FavouriteModel): void {
 		const key = modelKey(model);
-		const bare = (state: PickerState) => state.favourites.some(item => item.key === key && item.effort === undefined);
-		this.state = this.save(current => {
-			if (this.tab === "favourites") return { ...current, favourites: removeFavouriteEntry(current.favourites, model.entryId!) };
+		this.undo = undefined;
+		this.note = undefined;
+		const bare = (state: PickerState) => bareFavourite(state.favourites, key) !== undefined;
+		this.edit(current => {
+			if (this.tab === "favourites") return { ...current, favourites: removeFavouriteEntry(current.favourites, currentFavourite(current, model).id) };
 			// A second picker may have made this same change already. Don't toggle it back.
 			if (bare(current) !== bare(this.state)) return current;
 			return { ...current, favourites: toggleBareFavourite(current.favourites, key) };
@@ -666,68 +770,110 @@ class ModelPicker implements BoxedBody {
 	}
 }
 
+interface ThinkingChoice {
+	effort: ModelThinkingLevel;
+	windowTokens: number | undefined;
+}
+
 class ThinkingPicker implements BoxedBody {
 	private selected: number;
 	private hintHits: Hit[] = [];
+	private windowLine = 0;
+	private rowStart = 0;
+	private firstLevel = 0;
+	private continuation: string[] = [];
+	private readonly window: WindowChoice;
 
 	constructor(
 		private readonly theme: Theme,
-		private readonly model: EffortModel | undefined,
+		private readonly model: EffortModel,
 		private readonly rows: readonly EffortRow[],
 		private readonly footer: string,
-		current: ModelThinkingLevel,
-		private readonly onChoose: (level: ModelThinkingLevel) => void,
-		private readonly onCancel: () => void,
+		private readonly current: ThinkingChoice,
+		private readonly terminalRows: () => number,
+		private readonly onChoose: (choice: ThinkingChoice | undefined) => void,
 	) {
-		const index = rows.findIndex((row) => row.level === current);
-		this.selected = index >= 0 ? index : 0;
+		this.selected = Math.max(0, rows.findIndex(row => row.level === current.effort));
+		this.window = new WindowChoice(theme, model.contextWindow, current.windowTokens);
 	}
 
 	invalidate(): void {}
 
 	title(width: number): RenderedTitle {
-		return effortTitle(this.theme, width, this.model);
+		const title = effortTitle(this.theme, width, this.model);
+		this.continuation = title.continuation;
+		return title;
 	}
 
 	render(width: number): string[] {
-		const lines = this.rows.map((row, index) => effortRow(this.theme, width, row, index === this.selected));
-		lines.push(bodyLine(this.theme.fg("muted", this.footer), width));
-		const hints = actionHints(this.theme, width, EFFORT_HINTS, MARKER_WIDTH);
-		this.hintHits = hints.hits.map((hit) => ({ ...hit, line: hit.line + lines.length }));
-		lines.push(...hints.lines);
-		return lines;
+		const level = this.rows[this.selected]!.level;
+		const before = `${this.current.effort} · ${windowText(this.current.windowTokens)}`;
+		const after = `${level} · ${windowText(this.window.preview)}`;
+		const change = before === after ? "" : this.theme.fg("muted", "  →  ") + this.theme.bold(after);
+		const lines = this.continuation.map(s => bodyLine(s, width));
+		const summary = this.theme.fg("muted", pending ? "Queued   " : "Session   ") + before + change;
+		lines.push(...wrapTextWithAnsi(summary, Math.max(1, width - MARKER_WIDTH)).map(s => bodyLine(s, width)));
+		const controls = this.window.render(width, "Session");
+		const hints = this.window.editing ? { lines: [], hits: [] } : actionHints(this.theme, width, [[
+			{ key: KEY.upDown, action: "effort", command: "effort" },
+			{ key: KEY.leftRight, action: "context", command: "context" },
+			{ key: KEY.enter, action: "apply", command: "choose" },
+			{ key: KEY.esc, action: "cancel", command: "close" },
+		]], MARKER_WIDTH);
+		const room = this.terminalRows() - POPUP_FRAME_ROWS - lines.length - controls.length - hints.lines.length;
+		const size = Math.max(1, Math.min(this.rows.length, room));
+		this.firstLevel = windowStart(this.selected, this.rows.length, size);
+		this.rowStart = lines.length;
+		for (let index = this.firstLevel; index < this.firstLevel + size; index++) {
+			lines.push(effortRow(this.theme, width, this.rows[index]!, index === this.selected));
+		}
+		const explanation = wrapTextWithAnsi(this.theme.fg("muted", this.footer), Math.max(1, width - MARKER_WIDTH));
+		if (room - size >= explanation.length) lines.push(...explanation.map(s => bodyLine(s, width)));
+		if (room - size > explanation.length) lines.push(rule(this.theme, width));
+		this.windowLine = lines.length;
+		lines.push(...controls);
+		this.hintHits = hints.hits.map(hit => ({ ...hit, line: hit.line + lines.length }));
+		return [...lines, ...hints.lines];
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (event.type !== "click" || event.button !== "left") return undefined;
-		const hint = hitAt(this.hintHits, event.x, event.y);
-		if (hint) {
-			this.activate(hint.action as PickerAction);
-			return { handled: true };
+		if (event.y >= this.windowLine) {
+			const hint = hitAt(this.hintHits, event.x, event.y);
+			if (!hint) this.editorAction(this.window.click(event.x, event.y - this.windowLine));
+			else if (hint.action === "choose") this.choose();
+			else if (hint.action === "close") this.onChoose(undefined);
+			else if (hint.action === "context") this.window.step(event.x === hint.start ? -1 : 1);
+			else this.move(event.x === hint.start ? -1 : 1);
+		} else if (!this.window.editing && event.y >= this.rowStart && this.rows[this.firstLevel + event.y - this.rowStart]) {
+			this.selected = this.firstLevel + event.y - this.rowStart;
+			this.choose();
 		}
-		const row = this.rows[event.y];
-		if (row) this.onChoose(row.level);
 		return { handled: true };
 	}
 
 	handleInput(data: string): void {
-		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
-			this.onCancel();
-			return;
-		}
-		if (matchesKey(data, "up")) this.selected = Math.max(0, this.selected - 1);
-		else if (matchesKey(data, "down")) this.selected = Math.min(this.rows.length - 1, this.selected + 1);
+		if (this.window.editing) return this.editorAction(this.window.handleInput(data));
+		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) this.onChoose(undefined);
+		else if (matchesKey(data, "up")) this.move(-1);
+		else if (matchesKey(data, "down")) this.move(1);
+		else if (matchesKey(data, "left")) this.window.step(-1);
+		else if (matchesKey(data, "right")) this.window.step(1);
+		else if (matchesKey(data, WINDOW_KEY)) this.window.edit();
 		else if (matchesKey(data, "enter")) this.choose();
 	}
 
-	private choose(): void {
-		const row = this.rows[this.selected];
-		if (row) this.onChoose(row.level);
+	private move(delta: number): void {
+		this.selected = moveSelection(this.selected, delta, this.rows.length);
 	}
 
-	private activate(action: PickerAction): void {
-		if (action === "choose") this.choose();
-		else this.onCancel();
+	private editorAction(action: "submit" | "back" | undefined): void {
+		if (action === "submit") this.choose();
+		if (action === "back") this.window.cancel();
+	}
+
+	private choose(): void {
+		this.onChoose({ effort: this.rows[this.selected]!.level, windowTokens: this.window.tokens });
 	}
 }
 
@@ -764,7 +910,6 @@ async function dialog<T>(
 	kind: PickerKind,
 	ctx: ExtensionContext,
 	width: SizeValue,
-	maxHeight: SizeValue,
 	onShortcut: (kind: PickerKind) => void,
 	build: (tui: TUI, theme: Theme, done: (value: T | undefined) => void) => Component,
 ): Promise<T | undefined> {
@@ -791,76 +936,52 @@ async function dialog<T>(
 			},
 			handleMouse: (event: TuiMouseEvent) => inner.handleMouse?.(event),
 		};
-	}, popup(width, maxHeight));
+	}, popup(width));
 	if (activePicker?.kind === kind) activePicker = undefined;
 	return chosen;
 }
 
-/** Apply a favourite now: the model, plus its pinned effort when supported. */
-async function applyFavourite(pi: ExtensionAPI, ctx: ExtensionContext, models: Model<any>[], chosen: FavouriteModel): Promise<void> {
-	const model = models.find((item) => item.provider === chosen.provider && item.id === chosen.id);
-	if (!model) return;
-	const accepted = await pi.setModel(model);
-	if (!accepted) {
-		ctx.ui.notify(`No credentials for ${model.provider}`, "error");
-		return;
+/** Use fresh catalogue metadata for both immediate and turn-boundary switches. */
+async function applySwitch(pi: ExtensionAPI, ctx: ExtensionContext, choice: PendingSwitch): Promise<void> {
+	const label = modelKey(choice.model);
+	if (choice.kind === "thinking" && (!ctx.model || modelKey(ctx.model) !== label)) {
+		return ctx.ui.notify("Model changed; effort and context not applied", "warning");
 	}
-	if (chosen.effort === undefined) {
-		ctx.ui.notify(`Model: ${model.provider}/${model.id}`, "info");
-		return;
+	const model = catalog(ctx).find(item => modelKey(item) === label);
+	if (!model) return ctx.ui.notify(`${label} is no longer available`, "warning");
+	const tokens = choice.windowTokens;
+	if (tokens !== undefined && !validWindow(tokens, model.contextWindow)) {
+		return ctx.ui.notify(`${label} allows ${windowText(model.contextWindow)} tokens, not ${windowText(tokens)} — switch cancelled`, "warning");
 	}
-	const effort = chosen.effort as ModelThinkingLevel;
-	if (!thinkingLevels(model).includes(effort)) {
-		ctx.ui.notify(`Model: ${model.provider}/${model.id} (pinned effort '${chosen.effort}' is not supported, effort unchanged)`, "warning");
-		return;
+	const effort = choice.effort ?? ctx.thinkingLevel;
+	const active = ctx.model;
+	const effective = withSessionWindow(model, tokens);
+	if (!active || modelKey(active) !== label || sessionWindow(active) !== tokens || active.contextWindow !== effective.contextWindow) {
+		if (active && effective.contextWindow < active.contextWindow) {
+			const used = ctx.getContextUsage()?.tokens;
+			if (used != null && used >= effective.contextWindow) {
+				ctx.ui.notify(`Conversation uses ${windowText(used)} tokens; ${windowText(effective.contextWindow)} may require compaction`, "warning");
+			}
+		}
+		if (!await pi.setModel(effective)) return ctx.ui.notify(`No credentials for ${model.provider}`, "error");
 	}
-	pi.setThinkingLevel(effort);
-	ctx.ui.notify(`Model: ${model.provider}/${model.id} • ${chosen.effort}`, "info");
+	// Pi may restore a configured effort even when only the window changed.
+	if (effort !== undefined && thinkingLevels(model).includes(effort)) pi.setThinkingLevel(effort);
+	else if (choice.effort !== undefined) ctx.ui.notify(`${label} does not support effort '${choice.effort}'`, "warning");
+	requestRender?.();
+	ctx.ui.notify(`Model: ${label} • ${pi.getThinkingLevel()} • context ${windowText(effective.contextWindow)}`, "info");
 }
 
-/** Queue a favourite for the next turn end. A pinned effort queues alongside the model. */
-function queueFavourite(ctx: ExtensionContext, chosen: FavouriteModel): void {
-	pending = {
-		...pending,
-		model: { provider: chosen.provider, id: chosen.id },
-		...(chosen.effort === undefined ? {} : { effort: chosen.effort as ModelThinkingLevel }),
-	};
-	const label = chosen.effort === undefined ? modelKey(chosen) : `${modelKey(chosen)} • ${chosen.effort}`;
-	ctx.ui.notify(`Queued ${label} — applies when the turn finishes`, "info");
-	requestRender?.();
-}
-
-/** Apply the queued switch against a fresh catalog; stale entries are dropped with a warning. */
-async function applyPending(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
-	const queued = pending;
-	pending = {};
-	requestRender?.();
-	if (queued.model === undefined && queued.effort === undefined) return;
-	const models = catalog(ctx);
-	let current = ctx.model;
-	if (queued.model) {
-		const label = `${queued.model.provider}/${queued.model.id}`;
-		const model = models.find((item) => item.provider === queued.model!.provider && item.id === queued.model!.id);
-		if (!model) {
-			ctx.ui.notify(`Queued model ${label} is no longer available — dropped`, "warning");
-			return;
-		}
-		const accepted = await pi.setModel(model);
-		if (!accepted) {
-			ctx.ui.notify(`No credentials for ${model.provider} (queued ${label} dropped)`, "error");
-			return;
-		}
-		current = model;
-		ctx.ui.notify(`Model: ${label}`, "info");
+async function switchOrQueue(pi: ExtensionAPI, ctx: ExtensionContext, choice: PendingSwitch): Promise<void> {
+	if (!ctx.isIdle()) {
+		pending = choice;
+		const label = [modelKey(choice.model), choice.effort, `context ${windowText(choice.windowTokens)}`].filter(Boolean).join(" • ");
+		ctx.ui.notify(`Queued ${label} — applies when the turn finishes`, "info");
+		requestRender?.();
+		return;
 	}
-	if (queued.effort !== undefined) {
-		if (!thinkingLevels(current).includes(queued.effort)) {
-			ctx.ui.notify(`Queued effort '${queued.effort}' is not supported by the current model — dropped`, "warning");
-			return;
-		}
-		pi.setThinkingLevel(queued.effort);
-		ctx.ui.notify(`Effort: ${queued.effort}`, "info");
-	}
+	pending = undefined;
+	await applySwitch(pi, ctx, choice);
 }
 
 async function openModelPicker(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
@@ -888,17 +1009,13 @@ async function openModelPicker(pi: ExtensionAPI, ctx: ExtensionContext): Promise
 		}
 		return state;
 	};
-	const levelsFor = (key: ModelKey): readonly string[] => {
-		const model = models.find((item) => modelKey(item) === key);
-		return thinkingLevels(model);
-	};
-	const chosen = await dialog<FavouriteModel>("model", ctx, "66%", `${PICKER_HEIGHT_PERCENT}%`, (kind) => open(pi, kind), (tui, theme, done) =>
+	const chosen = await dialog<FavouriteModel>("model", ctx, MODEL_WIDTH, (kind) => open(pi, kind), (tui, theme, done) =>
 		new Boxed(
 			new ModelPicker(
 				theme,
 				models,
 				state,
-				levelsFor,
+				ctx,
 				save,
 				(model) => done(model),
 				() => done(undefined),
@@ -908,42 +1025,34 @@ async function openModelPicker(pi: ExtensionAPI, ctx: ExtensionContext): Promise
 		),
 	);
 	if (!chosen) return;
-	save(current => recordSelection(current, chosen.entryId ?? entryIdBase({ key: modelKey(chosen), effort: chosen.effort }), Date.now()));
-	if (ctx.isIdle()) {
-		pending = {};
-		requestRender?.();
-		await applyFavourite(pi, ctx, models, chosen);
-	} else {
-		queueFavourite(ctx, chosen);
-	}
+	save(current => recordSelection(current, chosen.entryId ?? mintEntryId(current.favourites, { key: modelKey(chosen) }), Date.now()));
+	await switchOrQueue(pi, ctx, {
+		kind: "model",
+		model: { provider: chosen.provider, id: chosen.id },
+		effort: chosen.effort === undefined ? pending?.effort : chosen.effort as ModelThinkingLevel,
+		windowTokens: chosen.windowTokens,
+	});
 }
 
 async function openThinkingPicker(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
-	const levels = thinkingLevels(ctx.model);
-	const model = ctx.model ? effortModel(ctx.model) : undefined;
+	const target = pending?.model ?? ctx.model;
+	const available = target && catalog(ctx).find(item => modelKey(item) === modelKey(target));
+	if (!available) return ctx.ui.notify("Select an available model first", "warning");
+	const model = effortModel(available);
 	const budgets: ThinkingBudgets = pi.getSettings().thinkingBudgets ?? {};
-	const rows: EffortRow[] = model ? effortRows(model, levels, budgets) : [{ level: "off", meter: 0, wire: { kind: "off" } }];
-	const footer = model ? effortFooter(thinkingApi(model), model, rows) : "no model selected";
-	const meta = effortMeta(model);
-	const titleText = meta === undefined ? EFFORT_TITLE : `${EFFORT_TITLE} · ${meta}`;
-	const width = Math.max(EFFORT_MIN_WIDTH, visibleWidth(titleText) + EFFORT_TITLE_CHROME, visibleWidth(footer) + 2 * MARKER_WIDTH + 2 * OUTLINE_INSET_X);
-	const chosen = await dialog<ModelThinkingLevel>("thinking", ctx, width, rows.length + EFFORT_CHROME_ROWS, (kind) => open(pi, kind), (_tui, theme, done) =>
-		new Boxed(
-			new ThinkingPicker(theme, model, rows, footer, ctx.thinkingLevel ?? "off", (level) => done(level), () => done(undefined)),
-			theme,
-		),
+	const rows = effortRows(model, thinkingLevels(available), budgets);
+	const footer = effortFooter(thinkingApi(model), model, rows);
+	const current = {
+		effort: pending?.effort ?? ctx.thinkingLevel ?? "off",
+		windowTokens: pending ? pending.windowTokens : ctx.model && sessionWindow(ctx.model),
+	};
+	const chosen = await dialog<ThinkingChoice>("thinking", ctx, EFFORT_WIDTH, (kind) => open(pi, kind), (tui, theme, done) =>
+		new Boxed(new ThinkingPicker(theme, model, rows, footer, current, () => tui.terminal.rows, done), theme),
 	);
 	if (!chosen) return;
-	if (ctx.isIdle()) {
-		pending = {};
-		requestRender?.();
-		pi.setThinkingLevel(chosen);
-		ctx.ui.notify(`Effort: ${chosen}`, "info");
-	} else {
-		pending = { ...pending, effort: chosen };
-		ctx.ui.notify(`Queued effort ${chosen} — applies when the turn finishes`, "info");
-		requestRender?.();
-	}
+	const destination = pending?.model ?? ctx.model;
+	if (!destination || modelKey(destination) !== modelKey(available)) return ctx.ui.notify("Model changed; reopen Effort", "warning");
+	await switchOrQueue(pi, ctx, { kind: pending?.kind ?? "thinking", model: { provider: model.provider, id: model.id }, ...chosen });
 }
 
 async function withPicker(ctx: ExtensionContext, run: () => Promise<void>): Promise<void> {
@@ -986,39 +1095,43 @@ export default function (pi: ExtensionAPI): void {
 	});
 	pi.on("model_select", remember);
 	pi.on("thinking_level_select", remember);
-	pi.on("turn_end", (_event, ctx) => {
+	const applyPending = async (_event: unknown, ctx: ExtensionContext) => {
 		latestCtx = ctx;
-		if (!hasPending()) return;
-		void applyPending(pi, ctx).catch((error) => {
-			pending = {};
-			requestRender?.();
-			ctx.ui.notify(`Could not apply queued switch: ${error instanceof Error ? error.message : String(error)}`, "error");
-		});
+		if (!pending) return;
+		const choice = pending;
+		pending = undefined;
+		requestRender?.();
+		try { await applySwitch(pi, ctx, choice); }
+		catch (error) { ctx.ui.notify(`Could not apply queued switch: ${error instanceof Error ? error.message : String(error)}`, "error"); }
+	};
+	pi.on("turn_end", applyPending);
+	pi.on("agent_settled", applyPending);
+	pi.on("session_shutdown", () => {
+		pending = undefined;
+		activePicker?.close();
+		activePicker = undefined;
+		latestCtx = undefined;
+		requestRender = undefined;
 	});
 
+	// Pi shortcuts receive a snapshot. Keep the live event context for the picker and border.
 	pi.registerShortcut(MODEL_SHORTCUT, {
-		description: "Open the model picker (favourites, then all models; queued when a turn is running)",
-		handler: (ctx) => {
-			latestCtx = ctx;
-			open(pi, "model");
-		},
+		description: "Pick a model or edit favourites",
+		handler: () => open(pi, "model"),
 	});
 	pi.registerShortcut(THINKING_SHORTCUT, {
-		description: "Open the effort picker (queued when a turn is running)",
-		handler: (ctx) => {
-			latestCtx = ctx;
-			open(pi, "thinking");
-		},
+		description: "Set session effort and context window",
+		handler: () => open(pi, "thinking"),
 	});
 	pi.registerCommand("pick-model", {
-		description: "Pick a model, mark favourites, pin their effort",
+		description: "Pick or upgrade favourites, pin effort and context",
 		handler: async (_args, ctx) => {
 			latestCtx = ctx;
 			await withPicker(ctx, () => openModelPicker(pi, ctx));
 		},
 	});
 	pi.registerCommand("pick-thinking", {
-		description: "Pick the effort / thinking level",
+		description: "Set session effort and context window",
 		handler: async (_args, ctx) => {
 			latestCtx = ctx;
 			await withPicker(ctx, () => openThinkingPicker(pi, ctx));

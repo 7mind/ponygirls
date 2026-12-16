@@ -339,6 +339,7 @@
             PI_TELEMETRY = "0";
           } ''
             cp -r ${./nix/pkg/pi-extensions/ponygirls-codex-limits} codex-limits
+            cp ${./nix/pkg/pi-extensions/model-window.ts} model-window.ts
             mkdir -p ponygirls-subagents/src
             cp ${./nix/pkg/pi-extensions/ponygirls-subagents/src/parent-models.ts} ponygirls-subagents/src/parent-models.ts
             cp ${./nix/pkg/pi-extensions/ponygirls-subagents/src/errors.ts} ponygirls-subagents/src/errors.ts
@@ -543,7 +544,10 @@
           ponygirls-model-picker = pkgs.runCommand "ponygirls-model-picker-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
           } ''
+            export HOME=$TMPDIR
             cp -r ${./nix/pkg/pi-extensions} pi-extensions
             chmod -R u+w pi-extensions
             cd pi-extensions
@@ -555,9 +559,8 @@
               ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
             done
             ln -s "$PI_SDK_ROOT/node_modules/@types" node_modules/@types
-            # No test loads the file that registers the commands and the /pony entry.
             tsc --noEmit --strict --skipLibCheck --allowImportingTsExtensions --target ES2022 --module ESNext --moduleResolution bundler ponygirls-model-picker.ts
-            node --test ponygirls-model-picker-state.test.ts model-generations.test.ts
+            node --experimental-transform-types --test ponygirls-model-picker-state.test.ts model-generations.test.ts ponygirls-model-picker.test.mjs
             touch $out
           '';
           ponygirls-usage = pkgs.runCommand "ponygirls-usage-test" {
