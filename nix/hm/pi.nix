@@ -1191,6 +1191,7 @@ in
             # file ~/.pi/agent/subagents-policy.json: repos for `sandbox`
             # children, nesting, model, and gate limits).
             "${piExtensions}/ponygirls-subagents"
+            "${piExtensions}/ponygirls-verify-review"
             "${piExtensions}/ponygirls-context-junkie"
             # Shared project journals outside repositories; explicitly selected model, default off.
             "${piExtensions}/ponygirls-historian"
