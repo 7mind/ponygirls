@@ -1,16 +1,20 @@
 package chronicle.storage.files
 
-import chronicle.posix.PosixUnavailable
+import chronicle.posix.{PosixProvider, PosixUnavailable}
 import java.io.IOException
-import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.ByteBuffer
+import java.nio.charset.{CharacterCodingException, Charset, CodingErrorAction}
+import java.nio.charset.StandardCharsets.{US_ASCII, UTF_8}
 import java.nio.file.{Files, LinkOption, Path}
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.HexFormat
 import java.util.concurrent.TimeUnit
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
-/** The byte root on Chronicle's POSIX wrapper: where the bridge is first asked for. Each case reads what the product
-  * wrote independently through the JDK, and ends with no descriptor of this process under its root. */
+/** The byte root on Chronicle's POSIX wrapper: where the bridge is first asked for, the bounded root listing, the
+  * search-only ancestor, the nine-bit permission mask and names that do not decode. Each case reads what it planted or
+  * what the product wrote independently through the JDK, and ends with no descriptor of this process under its root. */
 final class PosixByteRootTest extends munit.FunSuite {
   import DiskByteFixture.*
   import ImmutableBytesContract.{put, token}
@@ -19,6 +23,10 @@ final class PosixByteRootTest extends munit.FunSuite {
   private val content = "posix byte root\n".getBytes(UTF_8)
   private val NoFollow = LinkOption.NOFOLLOW_LINKS
   private def octal(text: String): Int = Integer.parseInt(text, 8)
+  private val privateDirectory = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+  private val privateFile = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+
+  private def mode(path: Path): Int = Files.getAttribute(path, "unix:mode", NoFollow).asInstanceOf[Integer].intValue() & octal("7777")
   private def roundTrip(s: DiskImmutableBytes, at: Shard = shard): ObjectId = {
     val id = put(s, token(at), content).id
     assertEquals(s.read(id, 0, content.length).toVector, content.toVector)
@@ -102,6 +110,127 @@ final class PosixByteRootTest extends munit.FunSuite {
       assertEquals(child(root, Library.Unset, "serve", adopted.stripPrefix("adopted ")), "refused binding Unset")
       assertEquals(snapshot(root.path), bound, "a refused serving start changed the directory")
       Using.resource(root.open(binding))(roundTrip(_))
+      noDescriptorsUnder(root.path)
+    }
+  }
+
+  // --- The root listing is bounded and its overflow is a binding refusal. ---
+
+  test("a root with more entries than the layout allows is refused as a binding at every entrance, unchanged") {
+    bound { (root, binding) =>
+      Using.resource(root.open(binding)) { s =>
+        // The product's own lock files: every shard's and the maintenance lock.
+        (0 to 255).foreach(i => s.withStaging(token(Shard(i)))(()))
+        assert(s.tryMaintenance(()).isDefined)
+      }
+      val written = Using.resource(Files.list(root.path))(_.iterator().asScala.toVector)
+      assertEquals(written.size, 3 + 256 + 1, clue(written.map(_.getFileName)))
+      written.filter(_.getFileName.toString.endsWith(".lock")).foreach { lock =>
+        assert(Files.isRegularFile(lock, NoFollow) && Files.size(lock) == 0L && mode(lock) == octal("600"), clue(lock))
+      }
+      Using.resource(root.open(binding))(_.confirmOrdinaryRoot())
+      Vector("planted-1", "planted-2").foreach(name => Files.createFile(root.path.resolve(name), privateFile))
+      assertEquals(Using.resource(Files.list(root.path))(_.count()), 3L + 256 + 1 + 2)
+      val before = snapshot(root.path)
+      intercept[ByteFailure.Binding](root.open(binding))
+      intercept[ByteFailure.Binding](root.openExclusive(binding))
+      intercept[ByteFailure.Binding](root.checkAdoptable(binding))
+      intercept[ByteFailure.Binding](root.adopt(binding))
+      intercept[ByteFailure.Binding](root.inspectSingleLink(binding))
+      assertEquals(snapshot(root.path), before)
+      noDescriptorsUnder(root.path)
+    }
+  }
+
+  // --- Ancestors of the root need search permission only. ---
+
+  test("a root beneath a trusted search-only ancestor is admitted and serves") { fresh { base =>
+    val middle = Files.createDirectory(base.resolve("middle"), privateDirectory)
+    val root = Root(base, Files.createDirectory(middle.resolve("root"), privateDirectory))
+    Files.setPosixFilePermissions(middle, PosixFilePermissions.fromString("--x------"))
+    try {
+      assertEquals(mode(middle), octal("100"))
+      val binding = root.reserve()
+      root.checkAdoptable(binding)
+      root.adopt(binding)
+      val id = Using.resource(root.open(binding))(roundTrip(_))
+      Using.resource(root.openExclusive(binding))(s => assertEquals(s.read(id, 0, content.length).toVector, content.toVector))
+      assertEquals(mode(middle), octal("100"))
+      noDescriptorsUnder(root.path)
+    } finally Files.setPosixFilePermissions(middle, PosixFilePermissions.fromString("rwx------"))
+  }}
+
+  // --- The byte root compares nine permission bits: a special bit (the sticky bit stands for set-group-id, which the
+  // build sandbox refuses) leaves a private directory private; a group or other bit does not. ---
+
+  test("a private root and objects directory carrying a special bit stay eligible and usable; an exposed root is refused") {
+    unbound { root =>
+      Files.setAttribute(root.path, "unix:mode", octal("1700"))
+      assertEquals(mode(root.path), octal("1700"))
+      val binding = root.reserve()
+      root.checkAdoptable(binding)
+      root.adopt(binding)
+      val objects = root.path.resolve(FileLayout.Objects)
+      Files.setAttribute(objects, "unix:mode", octal("1700"))
+      assertEquals((mode(root.path), mode(objects)), (octal("1700"), octal("1700")))
+      val id = Using.resource(root.open(binding)) { s => s.confirmOrdinaryRoot(); roundTrip(s) }
+      root.checkAdoptable(binding)
+      Files.setAttribute(root.path, "unix:mode", octal("1750"))
+      assertEquals(mode(root.path), octal("1750"))
+      intercept[ByteFailure.Binding](root.open(binding))
+      intercept[ByteFailure.Binding](root.checkAdoptable(binding))
+      Files.setAttribute(root.path, "unix:mode", octal("1700"))
+      Using.resource(root.open(binding))(s => assertEquals(s.read(id, 0, content.length).toVector, content.toVector))
+      noDescriptorsUnder(root.path)
+    }
+  }
+
+  // --- A name that does not decode exactly in the file system's name encoding is a layout refusal. ---
+
+  /** Creates a private regular file with the raw name `raw` in `directory` through the bridge (the JDK cannot name it),
+    * shows independently that it is there and does not decode in this JVM's name encoding, runs `body`, shows it is
+    * still there, and removes it by the same raw name. */
+  private def withRawName(directory: Path, raw: Array[Byte])(body: => Unit): Unit = {
+    val encoding = Charset.forName(System.getProperty("sun.jnu.encoding"))
+    intercept[CharacterCodingException](encoding.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+      .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(raw)))
+    val text = directory.toString
+    assert(US_ASCII.newEncoder().canEncode(text), clue(text))
+    val bridge = PosixProvider.bridge()
+    val held = bridge.openRootSearch(text.getBytes(US_ASCII))
+    def facts(): Vector[Long] = bridge.statAt(held, raw).toVector
+    try {
+      bridge.close(bridge.createFile(held, raw))
+      try {
+        val planted = facts()
+        assertEquals((planted(3).toInt & octal("170000"), planted(3).toInt & octal("7777")), (octal("100000"), octal("600")))
+        body
+        assertEquals(facts(), planted, "the undecodable entry was changed")
+      } finally bridge.unlink(held, raw, false)
+    } finally bridge.close(held)
+  }
+
+  test("an undecodable shard entry or root entry is a binding refusal, never skipped or taken for another name") {
+    bound { (root, binding) =>
+      Using.resource(root.open(binding)) { s =>
+        val id = roundTrip(s)
+        val shardDirectory = finalPath(root.path, id).getParent
+        val raw = 0xff.toByte +: id.hex.drop(1).getBytes(US_ASCII)
+        withRawName(shardDirectory, raw) {
+          assertEquals(Using.resource(Files.list(shardDirectory))(_.count()), 2L)
+          intercept[ByteFailure.Binding](s.candidates(shard, None, 10))
+          intercept[ByteFailure.Binding](s.candidates(shard, None, 1))
+          assertEquals(s.read(id, 0, content.length).toVector, content.toVector)
+        }
+        assertEquals(s.candidates(shard, None, 10), CandidatePage(Vector(Candidate.Final(id)), None))
+        withRawName(root.path, raw) {
+          intercept[ByteFailure.Binding](root.checkAdoptable(binding))
+          intercept[ByteFailure.Binding](s.confirmOrdinaryRoot())
+        }
+        // The serving check latched its refusal on this handle; a new opening is admitted again.
+        intercept[ByteFailure.Binding](s.confirmOrdinaryRoot())
+      }
+      Using.resource(root.open(binding))(_.confirmOrdinaryRoot())
       noDescriptorsUnder(root.path)
     }
   }
