@@ -16,6 +16,9 @@ let
   ownedMongod = "${pkgs.callPackage ./sandboxed-mongod.nix { }}/bin/mongod";
   # The POSIX bridge through which Manure's suites claim their payload roots: the library of manure-backend.
   manurePosix = pkgs.callPackage ../pkg/manure/posix.nix { };
+  # Its library for Chronicle's provider (posix-link.nix), in each Chronicle runner's environment: sbt, the test JVMs and their children inherit it.
+  chronicleLibrary = (pkgs.callPackage ../pkg/chronicle/posix-link.nix { }).library;
+  withChroniclePosix = check: check.overrideAttrs (_: { CHRONICLE_POSIX_LIBRARY = chronicleLibrary; });
   # The fixture interlock of blabber/scripts/test-postgres.sh: outside the owned fixture, with an unmarked fixture
   # root, with a database named by the caller inside the fixture, or with a live fixture's root paired with a
   # descriptor of another cluster or of another database of the same cluster, the runner refuses before it starts sbt.
@@ -65,39 +68,39 @@ let
     };
   }) (pkgs.lib.range 0 (pairParts lane - 1)));
   pairLanes = {
-    mongodb = { lane = "mongodb"; source = sources.chroniclePostgresMongodbJvmTests; binary = "MONGODB_BIN=${ownedMongod}"; };
-    clickhouse = { lane = "clickhouse"; source = sources.chroniclePostgresClickhouseJvmTests; binary = "CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse"; };
+    mongodb = { lane = "mongodb"; source = sources.chroniclePostgresMongodbJvmTests; binary = "MONGODB_BIN=${ownedMongod} CHRONICLE_POSIX_LIBRARY=${chronicleLibrary}"; };
+    clickhouse = { lane = "clickhouse"; source = sources.chroniclePostgresClickhouseJvmTests; binary = "CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse CHRONICLE_POSIX_LIBRARY=${chronicleLibrary}"; };
   };
 in {
   # Grouped runner: one forked JVM and one cluster per group, group count from NIX_BUILD_CORES.
-  chronicle-backend-full = suite {
+  chronicle-backend-full = withChroniclePosix (suite {
     name = "chronicle-backend-full";
     source = sources.backendTests;
     nativeBuildInputs = [ ];
     runner = "bash chronicle/scripts/test-postgres.sh";
     reports = [ "chronicle/target/test-reports" ];
-  };
+  });
   # Chronicle's storage on ClickHouse: the ClickHouse legs of the server's contract suites and what only that store has
   # (the configuration ClickHouseSuites of chronicleServer), against a ClickHouse server the runner owns, as
   # clickhouse-runtime-jvm owns one. The in-memory and PostgreSQL legs of the same suites are chronicle-backend-full.
-  chronicle-clickhouse-jvm = suite {
+  chronicle-clickhouse-jvm = withChroniclePosix (suite {
     name = "chronicle-clickhouse-jvm";
     source = sources.chronicleClickhouseJvmTests;
     nativeBuildInputs = [ ];
     runner = "${trustedRoot} env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash chronicle/scripts/test-clickhouse.sh";
     reports = [ "chronicle/target/test-reports" ];
-  };
+  });
   # Chronicle's storage on MongoDB: the MongoDB legs of the server's contract suites and what only that store has
   # (the configuration MongoSuites of chronicleServer), against MongoDB servers the runner owns, as mongodb-runtime-jvm
   # owns one, each started through `ownedMongod`. The in-memory and PostgreSQL legs of the same suites are
   # chronicle-backend-full.
-  chronicle-mongodb-jvm = suite {
+  chronicle-mongodb-jvm = withChroniclePosix (suite {
     name = "chronicle-mongodb-jvm";
     source = sources.chronicleMongodbJvmTests;
     nativeBuildInputs = [ ];
     runner = "${trustedRoot} env MONGODB_BIN=${ownedMongod} bash chronicle/scripts/test-mongodb.sh";
     reports = [ "chronicle/target/test-reports" ];
-  };
+  });
   # The pair lanes exercise the frozen PostgreSQL reader and the target importer in one run. The checks of both lanes, one attribute
   # set: the exported checks and both verify farms (flake.nix) take it whole.
   chronicle-pair-parts = pkgs.lib.concatMapAttrs (_: pairLaneParts) pairLanes;

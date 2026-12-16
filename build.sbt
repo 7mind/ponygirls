@@ -430,7 +430,7 @@ lazy val chronicleMongoGroupingSettings: Seq[Setting[?]] = chronicleMongoGroupSe
 // their Dummy and Postgres legs, and what only that store has. They need a ClickHouse server the runner owns and run in ClickHouseSuites
 // (chronicle/scripts/test-clickhouse.sh: chronicleServer/ClickHouseSuites/testFull), in groups as the suites of Test do on PostgreSQL: one forked JVM and one
 // owned server a group, the groups side by side (chronicleClickHouseGroupingSettings). Every other suite runs in Test, as before (test-postgres.sh, test-fast.sh).
-lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, retrievalClickhouse, clickhouseRuntime % "compile->compile;test->test", mongodbRuntime % "compile->compile;test->test", serviceAuthMongodb, serviceAuthClickhouse).configs(ClickHouseSuites, MongoSuites, PostgresMongoSuites, PostgresClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(MongoSuites)(Defaults.testTasks)
+lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, retrievalClickhouse, clickhouseRuntime % "compile->compile;test->test", mongodbRuntime % "compile->compile;test->test", serviceAuthMongodb, serviceAuthClickhouse, posixJni).configs(ClickHouseSuites, MongoSuites, PostgresMongoSuites, PostgresClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(MongoSuites)(Defaults.testTasks)
   ++ chroniclePairSettings(PostgresMongoSuites, onChroniclePostgresMongo)
   ++ chroniclePairSettings(PostgresClickHouseSuites, onChroniclePostgresClickHouse)).settings(
   Test / unmanagedSources += (LocalRootProject / baseDirectory).value / "shared/retrieval-postgres/src/test/scala/ponygirls/retrieval/postgres/ManifestAnnFixture.scala",
@@ -445,6 +445,11 @@ lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, se
   Test / fork := true,
   Compile / run / fork := true,
   Compile / run / baseDirectory := baseDirectory.value,
+  // The POSIX bridge's first use (chronicle/posix/PosixProvider.scala) calls System.load, a restricted method: the forked
+  // JVMs of Test, of the configurations that extend it and of `run` allow it without the JDK's warning. The library's
+  // path is not an option: it comes from the environment (CHRONICLE_POSIX_LIBRARY), which their children inherit too.
+  Test / javaOptions += "--enable-native-access=ALL-UNNAMED",
+  Compile / run / javaOptions += "--enable-native-access=ALL-UNNAMED",
   scalacOptions += "-Yretain-trees",
   Compile / unmanagedSourceDirectories ++= Seq(baseDirectory.value / "server/src/main/scala"),
   Test / unmanagedSourceDirectories += baseDirectory.value / "server/src/test/scala",

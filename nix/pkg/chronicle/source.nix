@@ -51,7 +51,8 @@ let
   # Web assets the JVM HTTP suites serve from MANURE_SOURCE_ROOT.
   manureServedAssets = [ "manure/web/dashboard/index.html" "manure/web/dashboard/favicon.svg" "manure/web/dashboard/current"
     "manure/web/unlock" "manure/web/viewer/index.html" "manure/web/viewer/styles.css" ];
-  runtime = common ++ shared ++ [ "chronicle/generated/scala" "chronicle/server/src/main" "chronicle/migrations" ];
+  # The bridge's two Java classes are Chronicle's runtime (chronicleServer depends on posixJni); its feature is the image's.
+  runtime = common ++ shared ++ [ "chronicle/generated/scala" "chronicle/server/src/main" "chronicle/migrations" ] ++ posixJniJava;
   webEntries = [ "package.json" "web" "generated/typescript" "tests/archive-expression-cases.json" "tests/recorded-yolo-profile-cases.json" "tests/archive-search-word-place.json" "tests/archive-row-tags.json" "tests/archive-one-item-terms.json" ];
   # The scripts the fast gate and chronicle-backend-full run; not the inner-loop dispatcher chronicle/scripts/test.sh.
   tests = [ "chronicle/server/src/test" "chronicle/tests" "chronicle/models" "chronicle/config.example.json"
@@ -102,7 +103,7 @@ let
 in {
   # JVM derivations consume the active repository-root build. Non-JVM sources
   # deliberately retain their existing Chronicle-relative layouts and identities.
-  server = backendSource "chronicle-server-source" runtime;
+  server = backendSource "chronicle-server-source" (runtime ++ posixJniImage);
   ontologyServer = backendSource "ontology-server-source" (common ++ shared ++ ontologyRuntime);
   ontologyTests = backendSource "ontology-tests-source" (common ++ shared ++ sharedTests ++ ontologyRuntime ++ ontologyTests);
   ontologyWorker = sourceAt (root + "/ontology") "ontology-worker-source" [
@@ -230,6 +231,10 @@ in {
     "chronicle/server/native-image/static_dlsym_test.c" ];
   chronicleJdkCorrection = backendSource "chronicle-jdk-correction-source" [ "chronicle/server/native-image/UnixSecureDirectoryStream.patch" ];
   chronicleNativeStreamsProbe = backendSource "chronicle-native-streams-probe-source" [ "chronicle/server/native-image/NativeStreamsProbe.java" ];
+  # The probe of Chronicle's POSIX provider (nix/tests/chronicle-posix-link.nix): it links as the image does and reads the
+  # bridge's native methods; Chronicle's classes come from the assembly.
+  chroniclePosixProbe = backendSource "chronicle-posix-probe-source" (posixJniJava ++ posixJniImage
+    ++ [ "chronicle/server/native-image/ChroniclePosixProbe.java" ]);
   manurePosix = backendSource "manure-posix-source" (posixJniC ++ posixJniJava);
   manureDirectJni = backendSource "manure-direct-jni-source" (posixJniC ++ posixJniJava ++ [ "manure/server/native-tests/NativeSelfTest.java" ]);
   # The extension driver with what it is compiled against, compared with and linked by (nix/tests/posix-jni-extensions.nix).
