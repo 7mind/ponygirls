@@ -222,22 +222,26 @@ private[files] object ByteFileRoot {
 
   // The JDK's channel on the pinned inode, after the pin was compared with the name's checked facts. The pin's
   // descriptor is closed (consumed) before the channel is returned, so before any lock is taken on it.
-  private def channel(pin: PosixFilePin, checked: PosixStat): FileChannel =
+  // The pinned inode's identity is read from the pin's own stat before the hand-over.
+  private def keyed(pin: PosixFilePin, checked: PosixStat): (FileChannel, Physical) =
     try {
-      if (pin.stat().identity != checked.identity) throw ByteFailure.Binding("file changed while opening")
-      pin.channel()
+      val held = pin.stat()
+      if (held.identity != checked.identity) throw ByteFailure.Binding("file changed while opening")
+      pin.channel() -> Physical(held.device, held.inode)
     } catch { case e: Throwable => closeAfterFailure(pin, e) }
-  private def existing(dir: Dir, name: String, access: PosixExisting): FileChannel = {
+  private def existingKeyed(dir: Dir, name: String, access: PosixExisting): (FileChannel, Physical) = {
     val checked = checkedFile(dir, name)
-    channel(dir.openFile(name, access), checked)
+    keyed(dir.openFile(name, access), checked)
   }
+  private def existing(dir: Dir, name: String, access: PosixExisting): FileChannel = existingKeyed(dir, name, access)._1
   // Exclusive creation (an existing entry of any type is PosixExists, a FileAlreadyExistsException), then the
   // validation of the created name as before.
-  private def create(dir: Dir, name: String, access: PosixCreated): FileChannel = {
+  private def createKeyed(dir: Dir, name: String, access: PosixCreated): (FileChannel, Physical) = {
     val pin = dir.createFile(name, access)
     val checked = try checkedFile(dir, name) catch { case e: Throwable => closeAfterFailure(pin, e) }
-    channel(pin, checked)
+    keyed(pin, checked)
   }
+  private def create(dir: Dir, name: String, access: PosixCreated): FileChannel = createKeyed(dir, name, access)._1
   def createFile(dir: Dir, name: String): FileChannel = create(dir, name, PosixCreated.Write)
   def readFile(dir: Dir, name: String): FileChannel = existing(dir, name, PosixExisting.Read)
   private def openReservation(dir: Dir, name: String): FileChannel = {
@@ -257,11 +261,13 @@ private[files] object ByteFileRoot {
       throw ByteFailure.Binding("foreign file root reservation contents")
     prefix.capacity()
   }
-  def lockFile(dir: Dir, name: String, mayCreate: Boolean): FileChannel = {
-    def opened(): FileChannel = existing(dir, name, PosixExisting.ReadWrite)
+  def lockFile(dir: Dir, name: String, mayCreate: Boolean): FileChannel = keyedLockFile(dir, name, mayCreate)._1
+  // A lock file's channel with the identity of the inode it is on (the pin's, read before the hand-over).
+  def keyedLockFile(dir: Dir, name: String, mayCreate: Boolean): (FileChannel, Physical) = {
+    def opened(): (FileChannel, Physical) = existingKeyed(dir, name, PosixExisting.ReadWrite)
     if (!mayCreate) opened()
     else absent(opened()).getOrElse {
-      try create(dir, name, PosixCreated.ReadWrite)
+      try createKeyed(dir, name, PosixCreated.ReadWrite)
       catch { case _: FileAlreadyExistsException => opened() }
     }
   }

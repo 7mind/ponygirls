@@ -185,6 +185,51 @@ final class PosixByteRootTest extends munit.FunSuite {
     }
   }
 
+  // --- A lock file that is an alias of a lock this store holds is refused unopened (ruling M): opening it would close a
+  // descriptor of the held inode and so drop the classic record lock. ---
+
+  test("a lock file aliasing a held lock is refused unopened, and the service lock stays held") { bound { (root, binding) =>
+    val service = root.path.resolve(FileLayout.ServiceLock)
+    def key(path: Path): (AnyRef, AnyRef) = (Files.getAttribute(path, "unix:dev", NoFollow), Files.getAttribute(path, "unix:ino", NoFollow))
+    def openedThrough(names: String*): Vector[String] =
+      descriptorsUnder(root.path).filter(target => names.exists(name => target.endsWith("/" + name)))
+    // The outcome is kept so that the contender runs even when the refusal is missing (the red run shows it acquiring).
+    def outcome(body: => Any): Option[Throwable] = try { body; None } catch { case e: Throwable => Some(e) }
+    def refusedAsBinding(failure: Option[Throwable]): Unit = failure match {
+      case Some(_: ByteFailure.Binding) => ()
+      case other => fail(s"expected ByteFailure.Binding, got $other", other.orNull)
+    }
+    val probe = chronicle.storage.clickhouse.SuccessorRootLockProbe.on(root.path)
+    Using.resource(root.open(binding)) { s =>
+      val first = Shard(0x4d)
+      val (aliasA, aliasB) = (Shard(0x4e), Shard(0x4f))
+      val keep = roundTrip(s, aliasA)
+      probe.assertAvailable(shared = false, available = false)
+      val shardAlias = root.path.resolve(FileLayout.shardLock(first))
+      Files.createLink(shardAlias, service)
+      assertEquals(key(shardAlias), key(service))
+      assertEquals(Files.getAttribute(service, "unix:nlink", NoFollow).asInstanceOf[Integer].intValue(), 2)
+      val refusal = outcome(s.withStaging(token(first))(()))
+      probe.assertAvailable(shared = false, available = false)
+      refusedAsBinding(refusal)
+      val maintenanceAlias = root.path.resolve(FileLayout.MaintenanceLock)
+      Files.createLink(maintenanceAlias, service)
+      assertEquals(key(maintenanceAlias), key(service))
+      val leadership = outcome(s.tryMaintenance(()))
+      probe.assertAvailable(shared = false, available = false)
+      refusedAsBinding(leadership)
+      val shardToShard = root.path.resolve(FileLayout.shardLock(aliasB))
+      Files.createLink(shardToShard, root.path.resolve(FileLayout.shardLock(aliasA)))
+      refusedAsBinding(outcome(s.withStaging(token(aliasB))(())))
+      assertEquals(openedThrough(FileLayout.shardLock(first), FileLayout.MaintenanceLock, FileLayout.shardLock(aliasB)), Vector.empty[String])
+      assertEquals(s.read(keep, 0, content.length).toVector, content.toVector)
+      roundTrip(s, Shard(0x50))
+      probe.assertAvailable(shared = false, available = false)
+    }
+    probe.assertAvailable(shared = false, available = true)
+    noDescriptorsUnder(root.path)
+  }}
+
   // --- A name that does not decode exactly in the file system's name encoding is a layout refusal. ---
 
   /** Creates a private regular file with the raw name `raw` in `directory` through the bridge (the JDK cannot name it),

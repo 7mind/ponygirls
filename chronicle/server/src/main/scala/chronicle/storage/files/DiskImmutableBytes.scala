@@ -29,11 +29,12 @@ private[chronicle] final class DiskImmutableBytes private (
     val binding: RootBinding,
     private val root: ByteFileRoot,
     service: FileChannel,
+    serviceKey: ByteFileRoot.Physical,
     objects: ByteFileRoot.Dir
 ) extends ReservedObjectBytes with UnnamedReclaimBytes with AutoCloseable {
   import ByteFileRoot.*
 
-  private final class ShardLock(val channel: FileChannel) {
+  private final class ShardLock(val channel: FileChannel, val key: Physical) {
     private var held: FileLock = null
     private var users = 0
 
@@ -106,7 +107,7 @@ private[chronicle] final class DiskImmutableBytes private (
   private def useLock[A](name: String, shared: Boolean)(body: => A): Option[A] = {
     val acquired = io("acquire file lock") {
       checkBoundRoot()
-      val local = synchronized { locks.getOrElseUpdate(name, new ShardLock(lockFile(root.dir, name, mayCreate = true))) }
+      val local = synchronized { locks.getOrElseUpdate(name, newLock(name)) }
       Option.when(local.acquire(shared))(local)
     }
     acquired.map { local =>
@@ -114,6 +115,18 @@ private[chronicle] final class DiskImmutableBytes private (
         def close(): Unit = io("release file lock")(local.release())
       })(_ => body)
     }
+  }
+  // A classic record lock is dropped by the close of ANY descriptor of its inode in this process, and opening a lock file
+  // closes one (the pin's, at the hand-over). So the name of a lock file is read first, without an open, and a name that
+  // is the inode of the service lock or of a lock file this store already holds or caches is refused unopened.
+  // (Called holding this store's monitor, so `locks` is stable.)
+  private def newLock(name: String): ShardLock = {
+    val held = locks.valuesIterator.map(_.key).toSet + serviceKey
+    absent(regularKey(root.dir, name)).foreach { key =>
+      if (held(key)) throw ByteFailure.Binding("a lock file is an alias of a lock this root holds")
+    }
+    val (channel, key) = keyedLockFile(root.dir, name, mayCreate = true)
+    new ShardLock(channel, key)
   }
   private def scope[A](shard: Shard, state: Either[Shard, WriterToken], shared: Boolean)(body: => A): Option[A] =
     withActive {
@@ -265,8 +278,7 @@ private[chronicle] final class DiskImmutableBytes private (
       def close(): Unit = leader.foreach(_.release())
     }) { _ => work(() => {
       if (leader.nonEmpty) throw ByteFailure.Busy("unnamed maintenance leadership already held")
-      val local = synchronized { locks.getOrElseUpdate(FileLayout.MaintenanceLock,
-        new ShardLock(lockFile(root.dir, FileLayout.MaintenanceLock, mayCreate = true))) }
+      val local = synchronized { locks.getOrElseUpdate(FileLayout.MaintenanceLock, newLock(FileLayout.MaintenanceLock)) }
       leader = Option.when(local.acquire(shared = false))(local)
       leader.nonEmpty
     }) }
@@ -477,7 +489,7 @@ private[chronicle] object DiskImmutableBytes {
       check(root)
       claim(root.physical)
       try {
-        val service = absent(lockFile(root.dir, FileLayout.ServiceLock, mayCreate = false))
+        val (service, serviceKey) = absent(keyedLockFile(root.dir, FileLayout.ServiceLock, mayCreate = false))
           .getOrElse(throw ByteFailure.Binding("service lock missing from adopted root"))
         try {
           lock(service, shared).getOrElse(throw ByteFailure.Busy("file root is in use"))
@@ -486,7 +498,7 @@ private[chronicle] object DiskImmutableBytes {
             .getOrElse(throw ByteFailure.Binding("objects directory missing from adopted root"))
           try {
             root.checkChild(Path.of(FileLayout.Objects), objects)
-            new DiskImmutableBytes(binding, root, service, objects)
+            new DiskImmutableBytes(binding, root, service, serviceKey, objects)
           } catch { case e: Throwable => closeAfterFailure(objects, e) }
         } catch { case e: Throwable => closeAfterFailure(service, e) }
       } catch { case e: Throwable => release(root.physical); throw e }
