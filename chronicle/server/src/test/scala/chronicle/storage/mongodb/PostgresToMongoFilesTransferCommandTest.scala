@@ -423,8 +423,7 @@ private[mongodb] object PostgresToMongoFilesTransferRehearsal {
 
     // ---- the serving of the inherited directory: the dark entrance with the operator's own pin ----
     def launch(selected: RootBinding = pin): StoreLaunch =
-      MongoSelectedStore.launchImportedFilesAt(NativeStoreSettings.Mongo(mongo.db.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(root.path)), root.location, selected,
-        Bounds.Production, (store, endpoint, deployment, bounds) => MongoTransfer.overFiles(store, endpoint, deployment, bounds, selected))
+      MongoSelectedStore.launchImportedFiles(NativeStoreSettings.Mongo(mongo.db.endpoint, 30.seconds, NativeStoreSettings.Placement.OnDisk(root.path)), selected, Bounds.Production)
     def serving[A](launch: StoreLaunch)(body: MongoSelectedStore => A): A = {
       val observed = run(launch.waited.use(identity))
       val resolution = EmbeddingResolution.declared(cfg, observed.saved)
@@ -611,9 +610,7 @@ import PostgresToMongoFilesTransferRehearsal.{Answer, Entry, Image, Seeded, Snap
   idOf, inWorld, isObject, kept, large, listing, lostAtExtents, objectsOf, phasesOf, plantStray, privateMode, refusalOf, run, stampsOf, strayAtAdmission, timed, unexplained, wrongInputs}
 
 /** The undisturbed run to Complete, the hand-off and its stamp, and then the completed import started through the dark entrance
-  * `MongoSelectedStore.launchImportedFilesAt` over the fixture's own location of the directory and the reader of the production
-  * entrance (`launchImportedFiles` walks the directory's ancestry from `/`, which the Nix build sandbox does not trust), with the
-  * operator's own binding: the inherited files read byte for byte and compared with
+  * `MongoSelectedStore.launchImportedFiles` with the operator's own binding: the inherited files read byte for byte and compared with
   * what PostgreSQL answered before the freeze, a new upload, release, serving AGAIN, read and write through the second handle. */
 final class PostgresToMongoFilesTransferCommandTest extends munit.FunSuite {
   // Measured on 15 Dec 2026, largest completed case time a run: 185.6 s, 182.8 s and 168.0 s (host load 26 to 51).
