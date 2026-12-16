@@ -1179,6 +1179,7 @@
           chronicle-models = import ./nix/tests/chronicle-models.nix { inherit pkgs nixpkgs; chronicleModule = self.nixosModules.chronicle; };
           manure-direct-jni = pkgs.callPackage ./nix/pkg/manure/direct-jni.nix { };
           manure-posix-acceptance = pkgs.callPackage ./nix/pkg/manure/posix-acceptance.nix { squishLib = inputs.squish.lib; };
+          posix-jni-extensions = pkgs.callPackage ./nix/tests/posix-jni-extensions.nix { };
           backend-source = import ./nix/tests/backend-source.nix { inherit pkgs; };
           chronicle-sbt-lock = import ./nix/tests/chronicle-sbt-lock.nix { inherit pkgs; };
           chronicle-sbt-lock-helper = let
@@ -1246,6 +1247,8 @@
             manure = {
               inherit (checks) manure manure-backend manure-native manure-client manure-config manure-direct-jni
                 manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser models-web-browser
+                # The bridge's extension primitives on the produced shared library and in a static musl image.
+                posix-jni-extensions
                 # Manure's ClickHouse storage, which no configuration selects yet, and the engine it is built on
                 # (shared/clickhouse-runtime).
                 manure-clickhouse-jvm clickhouse-runtime-jvm

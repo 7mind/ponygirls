@@ -232,6 +232,9 @@ in {
   chronicleNativeStreamsProbe = backendSource "chronicle-native-streams-probe-source" [ "chronicle/server/native-image/NativeStreamsProbe.java" ];
   manurePosix = backendSource "manure-posix-source" (posixJniC ++ posixJniJava);
   manureDirectJni = backendSource "manure-direct-jni-source" (posixJniC ++ posixJniJava ++ [ "manure/server/native-tests/NativeSelfTest.java" ]);
+  # The extension driver with what it is compiled against, compared with and linked by (nix/tests/posix-jni-extensions.nix).
+  posixJniExtensions = backendSource "posix-jni-extensions-source" (posixJniC ++ posixJniJava ++ posixJniImage
+    ++ [ "shared/posix-jni/native-tests/PosixExtensionsProbe.java" ]);
   manureAcceptance = backendSource "manure-posix-acceptance-source" (common ++ manure ++ manureScripts);
   backendDevelopment = backendSource "backend-development-source" (runtime ++ tests ++ sharedTests ++ ontologyRuntime ++ ontologyTests ++ [
     "haystack/generated/scala" "haystack/server/src" "haystack/migrations"
