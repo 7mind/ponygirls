@@ -48,8 +48,21 @@ in stdenv.mkDerivation {
       ${lib.escapeShellArgs environment.tools.nativeImageFlags} \
       ${lib.optionalString (service == "manure") ''
         "''${posix_jni_image_flags[@]}" \
+        -H:NativeLinkerOption=-Xlinker "-H:NativeLinkerOption=-Map=$PWD/../manure-link.map" \
       ''} \
       -cp ${jar}${lib.optionalString (service == "manure") ":hosted-feature"} ${service}.Main ${service}-server
+    ${lib.optionalString (service == "manure") ''
+      # The real link, before native-image strips the executable (the map is not installed): the produced archive's
+      # object is linked, and every JNI entry it defines, the same set as the bridge's native methods, is defined here.
+      grep -q 'libmanure_posix\.a(posix_native\.o)' ../manure-link.map
+      defined=$(nm -g --defined-only ${bridge.static}/lib/libmanure_posix.a | awk '$3 ~ /^Java_manure_storage_PosixNative_/ {print $3}' | sort -u)
+      declared=$(sed -nE 's/.* native [^(]* ([A-Za-z0-9]+)\(.*/Java_manure_storage_PosixNative_\1/p' shared/posix-jni/src/main/java/manure/storage/PosixNative.java | sort -u)
+      [[ -n $defined && $defined == "$declared" ]] || { echo 'bridge archive and native methods disagree' >&2; exit 1; }
+      for symbol in $defined; do
+        grep -Eq "[[:space:]]$symbol\$" ../manure-link.map || { echo "not in the Manure link: $symbol" >&2; exit 1; }
+        echo "manure link defines $symbol"
+      done
+    ''}
     runHook postBuild
   '';
   installPhase = ''
