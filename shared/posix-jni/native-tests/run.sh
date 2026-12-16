@@ -35,5 +35,7 @@ if [[ ${SANITIZE:-} == *address* ]]; then
   java_env+=("ASAN_OPTIONS=detect_leaks=0:handle_segv=0${ASAN_OPTIONS:+:$ASAN_OPTIONS}")
 fi
 export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1${UBSAN_OPTIONS:+:$UBSAN_OPTIONS}"
-timeout 300 env "${java_env[@]}" "$JAVA_HOME/bin/java" --enable-native-access=ALL-UNNAMED -Xcheck:jni \
+# The driver compares raw names with what the JDK decodes: pin the locale the member check uses, so that a caller's
+# single-byte locale cannot turn the undecodable-name case red on a correct bridge.
+timeout 300 env LANG=C.UTF-8 LC_ALL=C.UTF-8 "${java_env[@]}" "$JAVA_HOME/bin/java" --enable-native-access=ALL-UNNAMED -Xcheck:jni \
   -cp "$out/classes" manure.storage.PosixExtensionsProbe --shared "$out/libmanure_posix.so" "$@"
