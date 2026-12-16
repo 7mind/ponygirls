@@ -630,6 +630,38 @@ queued ones). Its colour follows the tree: an agent is asking, work is running
 or queued, or everything is settled. On a narrow border it is the number
 alone, with `?` while an agent is asking (`👥3?`). Clicking it opens `/agents`.
 
+### Gate review statistics
+
+Press `s` on the list, even when it’s empty, or open `/agents stats`.
+The first tab shows the last 50 completed gated tasks across sessions in
+this Pi profile. `/agents stats 20` uses 20 instead. `Tab`, `←`/`→` or a
+click on a tab selects that count or the same rolling periods as `/perf`:
+the last hour, 24 hours or week. The finish time selects the task; its
+whole history contributes, including work before the cutoff. `r` refreshes.
+`Esc` returns to the list or closes a directly opened report.
+
+- **First pass** counts tasks that passed in one review round, out of all
+  completed gated tasks. **Re-review pass** counts passes among tasks with
+  at least two rounds. The distribution groups tasks by rounds, not votes.
+  A panel counts once, even if resumed. A linked retry adds its reviews to
+  the same task; the latest linked outcome wins. A bypass is not a pass.
+  A task that ends before a reviewer starts has zero rounds. Active tasks
+  and one-shot advisory reviews aren't included.
+- **Work** splits the gated agent's initial work and repairs from its
+  reviewers. Token totals include cached input and reasoning once. The
+  amounts use Pi's recorded cost estimates, not invoices. Shares are of the
+  whole task sample. **Rounds 2+** is part of the reviewer total, with its
+  percentage of reviewer cost. Missing data marks known subtotals with `*`
+  and suppresses affected shares; `—` means unavailable.
+- **First round → finish** shows median and 90th percentile elapsed time
+  from first round admission through the final result, including checks,
+  waiting and repairs. Tasks without both timestamps don't enter the timing.
+
+The report reads committed journals under the profile’s `subagents/`
+directory on demand, not worker transcripts. The first scan can take time
+on a large history. Leave the view to cancel. Unchanged session summaries
+are reused in memory. An unreadable session is excluded with a warning.
+
 ## Child tools
 
 Children see pi's built-in tool names and argument shapes, all executed by
