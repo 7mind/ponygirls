@@ -18,10 +18,15 @@ private[postgres] object ManifestAnnIntern {
       SELECT 1 FROM $Entries e WHERE e.namespace=? AND e.profile=? AND e.space=? AND e.digest=v.digest))""",
       (vectors++List[Value](ns,profile,space))*)(_.getBoolean(1)).get
 
-  def ensureEntries(c: Connection,ns: String,profile: String,space: String,vectors: Vector[VectorText]): Unit = {
-    exec(c,s"""INSERT INTO $Entries(namespace,profile,space,digest,embedding)
-      SELECT ?,?,?,v.digest,v.embedding FROM (${distinctVectors(vectors)}) v ORDER BY v.digest
-      ON CONFLICT(namespace,profile,space,digest) DO NOTHING""",(Vector[Value](ns,profile,space)++vectors)*)
-    ()
+  def stored(ns: String,profile: String,space: String,slots: RetrievalPlan): RetrievalPlan =
+    RetrievalPlan(s"""SELECT ?::text AS namespace,slot AS ref_key,?::text AS profile,?::text AS space,embedding
+      FROM (${slots.sql}) v WHERE embedding IS NOT NULL""",List(ns,profile,space)++slots.args)
+
+  def slots(vectors: Vector[(VectorText,Int)]): RetrievalPlan = {
+    val tuples=Vector.fill(vectors.size)("(?::int,?::vector)").mkString(",")
+    RetrievalPlan(s"SELECT slot,embedding FROM (VALUES $tuples) v(slot,embedding)",vectors.flatMap((v,slot) => List[Value](slot,v)).toList)
   }
+
+  def ensureEntries(c: Connection,ns: String,profile: String,space: String,vectors: Vector[VectorText]): Unit =
+    DirectAnnContracts.intern(c,stored(ns,profile,space,slots(vectors.zipWithIndex)))
 }

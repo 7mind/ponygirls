@@ -13,6 +13,7 @@ import ponygirls.clickhouse.EngineConfig
 import ponygirls.runtime.{CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{StageFailure,stage,staged,unstage}
 import ponygirls.retrieval.{EmbeddingService,RetrievalError}
+import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
 import ponygirls.storage.{Files as PayloadFiles,Store}
 import org.http4s.ember.server.EmberServerBuilder
 import scala.concurrent.duration.*
@@ -61,6 +62,7 @@ object Main extends IOApp:
     case DomainError(EmbeddingIdentity.Refused,_) => (EmbeddingIdentity.Refused,EmbeddingIdentity.RefusedMessage)
     case d: DomainError => (d.code,d.code)
     // The embedding service's side of a start (`model-identity-unknown`, `config`): the fixed code, never the detail.
+    case MissingTemporaryPrivilege(cause) => ("config", cause.getMessage)
     case r: RetrievalError => (r.code,r.code)
     case n: manure.storage.NativeFailure => ("posix-" + n.errno(),"native call failed")
     case _: RootLocked => ("root-locked","root locked")

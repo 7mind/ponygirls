@@ -20,8 +20,13 @@ class PostgresAuthorizedCandidateTest extends AuthorizedCandidateTest with OnPos
     * takes for a namespace that is most of its table (as in production) and here once sorts are discouraged. */
   override protected def readers(f: IndexFixture,probe: RetrievalQuery): List[IndexUnderTest] = {
     val approximate=new PostgresRetrieval(f.namespace,f.profile,Window,0)
-    val plan=PostgresBackend.tx { c => Jdbc.exec(c,"SET LOCAL enable_sort = off"); val compiled=approximate.plan(c,probe,Some(leaning(0.0))); Jdbc.rows(c,"EXPLAIN "+compiled.sql,compiled.args*)(_.getString(1)) }
-    assert(plan.exists(_.contains(s"pony_retrieval_hnsw_d$Dimensions")),plan.mkString("\n"))
+    val plan=PostgresBackend.tx { c =>
+      DirectAnnReadFixture.ensureReady(c,Dimensions)
+      Jdbc.exec(c,"SET LOCAL enable_sort = off")
+      CandidateSql.configureStatements.foreach(Jdbc.exec(c,_))
+      DirectAnnReadFixture.explain(c,approximate.plan(c,probe,Some(leaning(0.0))))
+    }
+    assert(DirectAnnReadFixture.walked(plan,Dimensions),plan)
     List(f.index,new IndexUnderTest(PostgresBackend.store(approximate,c => { Jdbc.exec(c,"SET LOCAL enable_sort = off"); () })))
   }
 

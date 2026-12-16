@@ -409,7 +409,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         val pattern="(?::int,?::text,?::bytea,?::bytea,NULLIF(?::text,'')::vector,?::bytea,?::boolean,NULLIF(?,'')::int,?::bytea,?::bytea[],?::bigint[],?::bytea[],?::int[],?::bigint[],?::int[],?::bigint[])"
         val tuples=Vector.fill(entries.size)(pattern).mkString(",")
         val columns="slot,chunk_id,body,provenance,embedding,offered,legacy_tie,tie_ordinal,"+LexicalColumns.names.tail.mkString(",")
-        val vectors=embeddings.flatten
+        val vectors=embeddings.zipWithIndex.collect { case (Some(v),slot) => v -> slot }
         val (entry,lookup,bindingArgs)=if(vectors.isEmpty) ("NULL","",Nil) else {
           val binding=stage.mode match {
             case ManifestMode.Vectors(p,_) => p
@@ -418,20 +418,20 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
           val profile=binding.id; val space=binding.space.id
           ManifestAnn.writerGate(c,ns)
           // A mixed unit must never wait for a unique key while holding a collector's source gate.
-          if(!collecting || !ManifestAnnIntern.hasAllEntries(c,ns,profile,space,vectors)) {
+          if(!collecting || !ManifestAnnIntern.hasAllEntries(c,ns,profile,space,vectors.map(_._1))) {
             if(collecting && !ManifestAnn.trySweepGate(c,ns)) busy()
-            ManifestAnnIntern.ensureEntries(c,ns,profile,space,vectors)
+            DirectAnnContracts.intern(c,ManifestAnnIntern.stored(ns,profile,space,ManifestAnnIntern.slots(vectors)))
           }
-          ("e.id",s"""LEFT JOIN ${ManifestAnn.Entries} e ON e.namespace=origin.namespace AND e.profile=? AND e.space=?
-            AND e.digest=sha256(vector_send(v.embedding)) AND vector_send(e.embedding)=vector_send(v.embedding)
-            WHERE v.embedding IS NULL OR e.id IS NOT NULL""",List[Value](profile,space))
+          val verified=DirectAnnContracts.verified(ManifestAnnIntern.stored(ns,profile,space,RetrievalPlan("SELECT slot,embedding FROM part_input",Nil)))
+          (s"e.${ManifestAnn.EntryId}",s"""LEFT JOIN (${verified.sql}) e ON e.namespace=origin.namespace AND e.ref_key=v.slot
+            WHERE v.embedding IS NULL OR e.${ManifestAnn.EntryId} IS NOT NULL""",verified.args)
         }
-        // Use the next statement's snapshot: a conflicting inserter's committed row may not have been visible to ensureEntries.
-        val inserted=exec(c,s"""WITH origin AS (INSERT INTO pony_retrieval_mf_parts VALUES(?,?,?,?) RETURNING namespace,part)
+        // A conflicting inserter's committed row may not have been visible to intern's snapshot.
+        val inserted=exec(c,s"""WITH part_input($columns) AS (VALUES $tuples),
+          origin AS (INSERT INTO pony_retrieval_mf_parts VALUES(?,?,?,?) RETURNING namespace,part)
           INSERT INTO pony_retrieval_mf_pieces(namespace,part,$columns,${ManifestAnn.EntryId})
-          SELECT origin.namespace,origin.part,v.*,$entry FROM origin CROSS JOIN (VALUES $tuples)
-            v($columns) $lookup ORDER BY v.slot""",
-          (List[Value](ns,partId,pieces.size,digest(StageProgress.Empty).digest)++entries.iterator.flatMap(_.drop(2))++bindingArgs)*)
+          SELECT origin.namespace,origin.part,v.*,$entry FROM origin CROSS JOIN part_input v $lookup ORDER BY v.slot""",
+          (entries.iterator.flatMap(_.drop(2)).toList++List[Value](ns,partId,pieces.size,digest(StageProgress.Empty).digest)++bindingArgs)*)
         if(inserted!=pieces.size) throw new IllegalStateException("missing or inconsistent Manifest ANN entry")
         exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest) VALUES(?,?,?,?,?,0,?)""",
           ns,t.id,first,pieces.size,partId,appended.digest)

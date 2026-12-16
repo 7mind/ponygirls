@@ -551,14 +551,20 @@ final class PostgresSemanticsSuite extends ChatSuite {
     } yield () }
   }
 
-  check("the migration is recorded once and a second start changes nothing") { (world, database) =>
-    session.use { raw => for {
+  check("a repeated service start leaves the recorded history and rooms unchanged") { (world, database) =>
+    val ledger = database.transaction(c => Sql.rows(c,
+      "SELECT version,name,checksum,applied_at FROM ponygirls_runtime_migrations WHERE namespace=? ORDER BY version",PostgresBlabberStorage.Namespace)(
+        r => (r.getInt(1),r.getString(2),r.getString(3),r.getTimestamp(4).toInstant)))
+    val storage = PostgresAdapter.storage(database)
+    for {
       _ <- world.attach(Alice, "pi:a1", "api")
-      _ <- PostgresBlabberStorage.schema(database)
-      _ <- PostgresBlabberStorage.schema(database)
-      recorded <- number(raw, s"SELECT count(*) FROM ponygirls_runtime_migrations WHERE namespace = '${PostgresBlabberStorage.Namespace}' AND name = '0001-initial'")
+      before <- ledger
+      _ <- storage.migrate
+      _ <- storage.migrate
+      recorded <- ledger
       rooms <- world.service.rooms(Root)
-      _ = assertEquals((recorded, rooms.map(_.room.id)), (1L, Vector(MainRoom)))
-    } yield () }
+      _ = assertEquals(recorded,before)
+      _ = assertEquals(rooms.map(_.room.id),Vector(MainRoom))
+    } yield ()
   }
 }

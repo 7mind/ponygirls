@@ -3,7 +3,7 @@ package haystack.storage
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import haystack.domain.*
-import haystack.storage.postgres.Sql
+import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage,Sql}
 import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.sql.{Connection, Driver, DriverManager}
 import java.util.Properties
@@ -67,12 +67,35 @@ final class PostgresExportRowsTest extends ContractSuite {
       untouched <- store.sql(c => Sql.rows(c, "SELECT count(*) FROM pg_tables WHERE schemaname='public'")(_.getLong(1)).head); _ = assertEquals(untouched, 0L)
       _ <- storage.migrate(Activity)
       current <- exported(storage); _ = assertEquals(current, Right(0 -> 0))
-      _ <- store.sql(Sql.update(_, "DELETE FROM schema_migrations WHERE version='0007-node-replay-retired'"))
+      required = Migrations.preFenceVersions.last
+      _ <- store.sql(Sql.update(_, "DELETE FROM schema_migrations WHERE version=?", required))
+      ledger = store.sql(c => Sql.rows(c, "SELECT version,applied_at FROM schema_migrations ORDER BY version")(r => r.getString(1) -> r.getTimestamp(2).toInstant))
+      gap <- ledger
       earlier <- exported(storage); _ = assertEquals(earlier, Left(TransferRefusal.SourceNotCurrent))
-      versions <- store.sql(c => Sql.rows(c, "SELECT count(*) FROM schema_migrations")(_.getLong(1)).head); _ = assertEquals(versions, 6L)
-      _ <- store.sql(Sql.update(_, "INSERT INTO schema_migrations(version) VALUES('0007-node-replay-retired'),('9999-later')"))
+      unchanged <- ledger; _ = assertEquals(unchanged, gap)
+      _ <- store.sql(Sql.update(_, "INSERT INTO schema_migrations(version) VALUES(?),('9999-later')", required))
+      foreign <- ledger
       later <- exported(storage); _ = assertEquals(later, Left(TransferRefusal.SourceNotCurrent))
+      retained <- ledger; _ = assertEquals(retained, foreign)
     } yield () })
+  }
+
+  test("a populated predecessor can export without installing retrieval or changing the service ledger") {
+    run(emptyDatabase.use { db =>
+      val source = PostgresStorage(db, policy, None, indexing)
+      val ledger = db.transaction(c => Sql.rows(c, "SELECT version,applied_at FROM schema_migrations ORDER BY version")(r => r.getString(1) -> r.getTimestamp(2).toInstant))
+      for {
+        _ <- Migrations.initialize(db, Activity, Migrations.preFenceVersions)
+        _ <- new PostgresItemRepository(db).commit(op(), Alice, Now)
+        before <- ledger
+        result <- exported(source)
+        _ = assertEquals(result, Right(1 -> 1))
+        after <- ledger
+        _ = assertEquals(after, before)
+        retrieval <- db.transaction(c => Sql.rows(c,"SELECT to_regclass('pony_retrieval_migrations') IS NULL")(_.getBoolean(1)).head)
+        _ = assert(retrieval)
+      } yield ()
+    })
   }
 
   test("a partially installed retrieval layout is not a transfer source") {

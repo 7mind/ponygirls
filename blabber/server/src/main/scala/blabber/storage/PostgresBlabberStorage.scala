@@ -82,7 +82,8 @@ final class PostgresBlabberStorage(database: JdbcDatabase, retrieval: PostgresRe
 object PostgresBlabberStorage {
   /** The namespace of Blabber's schema in the shared runtime's migration ledger. */
   val Namespace = "blabber"
-  private val versions = Vector("0001-initial")
+  private val preFenceVersions = Vector("0001-initial")
+  private val versions = preFenceVersions :+ "0002-direct-ann-compat"
 
   /** The storage as a server opens it: with the index of [[index]]. */
   def apply(database: JdbcDatabase, policy: ProjectionPolicy, space: Option[EmbeddingSpace], indexing: IndexingPolicy,
@@ -160,11 +161,15 @@ object PostgresBlabberStorage {
     * in one transaction, the shared account tables (sessions, issued tokens, the declared directory, imperative
     * accounts, the indexing preferences) by their own versioned initialisers, as Haystack carries them. Nothing of it
     * needs a superuser. */
-  private[storage] def migrations: List[Migration] =
-    versions.zipWithIndex.map { case (name, index) => Migration(index + 1, name, load(name)) }.toList
+  private def readMigrations(resources: Vector[String]): List[Migration] =
+    resources.zipWithIndex.map { case (name, index) => Migration(index + 1, name, load(name)) }.toList
+  private[storage] def preFenceMigrations: List[Migration] = readMigrations(preFenceVersions)
+  private[storage] def migrations: List[Migration] = readMigrations(versions)
 
-  private[storage] def schema(database: JdbcDatabase): IO[Unit] =
-    database.transaction(PostgresTransfer.requireActive) *> IO.blocking(migrations)
+  private[storage] def schema(database: JdbcDatabase): IO[Unit] = schema(database,migrations)
+
+  private[storage] def schema(database: JdbcDatabase, declared: => List[Migration]): IO[Unit] =
+    database.transaction(PostgresTransfer.requireActive) *> IO.blocking(declared)
       .flatMap(database.migrate(Namespace, _)).recoverWith {
         // If retirement won the schema lock after the first check, the runtime refused its ledger marker.
         case failure @ RuntimeFailure("migration-history-mismatch") =>

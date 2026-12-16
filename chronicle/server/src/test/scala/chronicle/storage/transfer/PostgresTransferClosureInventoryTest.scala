@@ -247,4 +247,46 @@ final class PostgresTransferClosureInventoryTest extends munit.FunSuite {
       refusal(f)
     }
   }
+
+  // The common retrieval ledger creates this serializer heap in every store; it carries no row of the archive.
+  private val DirectFence = "pony_retrieval_direct_ann_fence"
+
+  test("an initialized archive closes with the Direct link serializer heap the common ledger created") {
+    owned { f =>
+      f.db.initialize()
+      val fence = current(f.db)
+      val frozen = fence.freeze(request()).unsafeRunSync()
+      check(fence,frozen)
+    }
+  }
+
+  test("a missing Direct link serializer heap is not supplied by a namesake outside the archive") {
+    owned { f =>
+      f.db.initialize()
+      f.db.transaction { c =>
+        Sql.exec(c,s"DROP TABLE $DirectFence")
+        Sql.exec(c,s"CREATE TABLE ${quote(f.outside)}.$DirectFence(namespace text PRIMARY KEY)")
+      }
+      refusal(f)
+    }
+  }
+
+  test("a view is not the Direct link serializer heap") {
+    owned { f =>
+      f.db.initialize()
+      f.db.transaction { c =>
+        Sql.exec(c,s"DROP TABLE $DirectFence")
+        Sql.exec(c,s"CREATE VIEW $DirectFence AS SELECT ''::text AS namespace")
+      }
+      refusal(f)
+    }
+  }
+
+  test("an extra heap named beside the Direct link serializer heap is still unknown") {
+    owned { f =>
+      f.db.initialize()
+      f.db.transaction(c => Sql.exec(c,s"CREATE TABLE ${DirectFence}_extra(namespace text PRIMARY KEY)"))
+      refusal(f)
+    }
+  }
 }

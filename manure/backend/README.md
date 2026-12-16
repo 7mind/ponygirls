@@ -646,23 +646,26 @@ chunk in the query's scope, keeps each artifact's nearest chunk and takes the ne
 also takes up to 1 000 chunks that match the query's words and fuses the two legs. After the page the service reads
 each hit once more before it delivers it, a statement of the index for each (`RetrievalReads.visible`, in
 `Search.query`), to check that the reader may still see that publication. No count goes before the page, and no
-statement of this service reads the HNSW index, which the library still creates with the index's profile and keeps
-at every publication. So the semantic leg ranks exactly at every size, and what a page costs grows with the chunks
+statement of this service reads an approximate index: the library no longer creates a per-profile graph over the
+chunks, and each publication links its chunks to entries of the shared entries table, which an `Exact` page does not
+read. So the semantic leg ranks exactly at every size, and what a page costs grows with the chunks
 in its scope. `EmbeddingIdentityPostgresSuite` records the statements of a semantic and a hybrid search of a service
-started through `Main.resources`: none is of the approximate path. Beside them it records the same question of the
-adaptive scan above its bound, which sends that path's count, its four settings and its page over the vector
-index's expression.
+started through `Main.resources`: none is of the approximate path. Beside them it records the same question of an
+adaptive handle as a control. Before the entries index is built the control's semantic and hybrid questions are
+refused (`config`, `Absent`); once it is built they send four settings and one page that combines the count and the
+walk of the entries graph.
 
 The scan this replaces, the adaptive one (`SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks)`), counted the
-chunks in the query's scope before every query and answered a scope above 20 000 published chunks from the HNSW
-index. In this layout every chunk (an artifact's name, each path of its manifest, each tag, its host name, its
-project path) has an entry of its own in that index, and a group of more than about 320 chunks with one vector can
+chunks in the query's scope before every query and answered a scope above 20 000 published chunks from an HNSW graph
+over the chunks. In this layout every chunk (an artifact's name, each path of its manifest, each tag, its host name,
+its project path) had a node of its own in that graph, and a group of more than about 320 chunks with one vector could
 end a scan of it early: an answer then came back short, or full and not the nearest, without an error (measured on
-the same index in `haystack/server/README.md`, "The unified search on PostgreSQL"). The exact scan is the owner's
-decision of 2026-12-12 and an interim setting: it holds until the shared library's one-vector index covers this
-layout (one stored vector and one entry of the vector index for each distinct text of an owner, as Chronicle's text
-vectors have them: `chronicle/server/src/main/scala/chronicle/StoredVector.scala`), which the work that unifies
-search across the services extends to Haystack, Manure and Blabber.
+the same graph in `haystack/server/README.md`, "The unified search on PostgreSQL"). The conversion that a start now
+runs retires that graph and gives equal stored vectors one entry; an adaptive handle would walk a graph of entries,
+not of chunks (`shared/retrieval-postgres/README.md`, "What a search reads"). This service does not select it. The
+exact scan is the owner's decision of 2026-12-12 and stays until the owner decides otherwise, after the entries index
+is provisioned and checked ("Upgrading a PostgreSQL store" below). No configuration key chooses the scan; it is
+`PostgresSearch.retrieval`.
 
 **What a page costs** was measured on 2026-12-12 in two synthetic runs on the shared index; the conditions, the
 tables and what was not measured are in `haystack/server/README.md`, "The unified search on PostgreSQL", "What a
@@ -750,7 +753,7 @@ The decision is made durable by the one transaction in which the start makes sur
 root's and brings the index up, in this order: the root's check and the adoption of the root's binding
 (`migration-required`); the index's own lock, which makes starts run one after another from there to the end of the
 transaction; the record (an adoption is written; a kept or an unverified manifest writes nothing); the index under the
-decided manifest's profile, with its profile's row and its vector index. A start that is refused there or before
+decided manifest's profile, with its profile's row. A start that is refused there or before
 leaves the ledger and the profiles as they were, and one that fails later in that transaction as well. The record
 refuses `conflict` when the ledger's last adoption is no longer the one the start read before it asked its service
 (another start adopted meanwhile): the start fails (`stage=start code=conflict`), has written nothing, and decides on
@@ -857,7 +860,7 @@ there is no empty-catalogue adoption. `migrate CONFIG.json` runs schema/retrieva
 bootstrap under the selected placement's writer guard: no HTTP, recovery, sweeper, model call
 or async indexing. It builds no embedding service and asks none, whichever kind of identity the block has: it
 brings the index's tables up to date without a profile and neither reads nor writes the ledger of manifests; the
-profile's row and its vector index are `serve`'s to create, after it adopted. It does not import SQLite or authorize subsequent activation.
+profile's row is `serve`'s to create, after it adopted. It does not import SQLite or authorize subsequent activation.
 
 `check-config CONFIG.json` parses the same current `Config` and prints
 `MANURE_CONFIG_OK` on success. It reads only the explicit config file (bounded
@@ -877,6 +880,108 @@ re-compared after acknowledged new writes; the persisted physical binding remain
 `migration_manifest_max_entries` defaults 1000000. Oversized inventories refuse
 explicitly without adoption; plan higher finite migration capacity before importing
 large source sets. Payload hashing's aggregate byte bound is the exact receipt sum.
+
+### Upgrading a PostgreSQL store
+
+A start of this build converts a populated index in the shared library's tables. `shared/retrieval-postgres/README.md`
+("Direct entry upgrade") says what the conversion does and what it refuses. It is registered: nothing enables or skips
+it, and it does not make this service read the new entries index (the semantic leg stays exact, above).
+
+**Establish before the day, on an isolated copy of the real store.** None of this is known for the deployment.
+
+1. *The role's `TEMPORARY` privilege.* As the service's login, on this database, run
+   `SELECT has_database_privilege(current_user,current_database(),'TEMPORARY')`. If it is false, the administrator
+   grants `TEMPORARY` on this database to this role. The provider in this repository (`nix/postgres/provider.py`) grants
+   `CONNECT, TEMPORARY` to the role it creates, but whether the deployed role holds it has not been read. Both `serve`
+   and `migrate` check it, at stage `start`, **after** the service step and the conversion have committed (below), so a
+   start is not a safe way to find out.
+2. *The inventory.* The physical chunks (`SELECT count(*) FROM pony_retrieval_chunks`), their dimensions, the indexes
+   on that table that use `hnsw` (only `pony_retrieval_hnsw_d<dimension>` graphs are retired; any other refuses the
+   start) and the lexical rows still to rebuild.
+3. *The times.* With the real role, the pool's limits (by default statement 30 s, lock 5 s, idle in transaction 30 s,
+   socket 40 s), the real payload root and the real start unit, time `check-config`, `migrate` to its exit and `serve`
+   to `MANURE_READY`, separately. The migrate unit ends a start after 180 s under Home Manager and under NixOS
+   (`TimeoutStartSec`; `nix/hm/agentic-services-server.nix`, `nix/nixos/manure.nix`), and the lexical rebuild is inside
+   it. The only completed conversions are the library's, at 43,844 chunks (the number of published chunks Manure's
+   index held on the day of the page measurements above) 14.140 s with no old graph and 10.061 s with one retired, plants of 768
+   dimensions (the recorded model has 256), without lexical backlog, under a role with the ordinary deadlines
+   (`shared/retrieval-postgres/README.md`, "Offline conversion of populated Direct stores"). They are not this
+   service's start. **No stop-to-ready time of this service is established.** Do not schedule the upgrade unless the
+   owner accepts the rehearsed stop with margin. Raising the unit's limit for one upgrade is the owner's decision; no
+   database limit is lengthened.
+
+**Where a start commits.** In stage `schema`, `serve` and `migrate` run separate transactions, in this order: the
+service's own ledger step `direct-ann-compat`, which changes no data; the library's migrations, the conversion among
+them; the lexical rebuild, in batches. Only then does the unit of the root binding run: for `serve`, the record of the
+embedding decision and the adoption of the root's binding; for both, the opening of the index, where the privilege is
+checked. So the service step can be committed while the conversion has not (a limit or a lock timeout in the second
+transaction), and the conversion can be committed while the start fails at the privilege. In both cases an earlier
+build refuses the store from then on. `migrate` never adopts a root; the unit that fails rolls back its own adoption.
+
+**The order.**
+
+1. Stop `serve` and every other process that uses this database or this payload root: a second Manure, a stand-by,
+   jobs, the units of `migrate-store`, index builders. Keep the units from restarting by themselves. A process that holds
+   the root's claim makes a second start refuse (`root-locked`).
+2. Take a consistent backup of the database and of the payload root (with `"files": "store"` the payload is in the
+   database; see "Storage selection" and [Store cut-over](../README.md#store-cut-over) for what else a backup holds),
+   and have the database restored once, as the rehearsal.
+3. Install the new build with the same configuration, `data_dir`, root binding mode and root authority. Start only it:
+   the migrate unit (`check-config`, then `migrate`), then `serve`.
+4. Wait for `MANURE_READY` on standard output. It follows migration, reconciliation, projection and bind. A successful
+   exit of `migrate` is not readiness.
+5. Search by words and by meaning. Both answer exactly; the new build reads no entries index.
+
+**If a start fails**, keep `serve` stopped and read its line, `manure failure stage=… code=…`, and the unit status. A
+start that a unit's limit ended is a failure of the unit, not a `config` error of the library.
+
+- `stage=start code=config` with the message "Grant TEMPORARY on the database to the service role.": the service step
+  and the conversion have committed, and the unit that failed has rolled back. Grant the privilege and start the new
+  build again, with the same configuration and root.
+- `stage=schema code=config` with the message `config`: the conversion refused a graph, the lexical constraint or a
+  profile's policy. `code=jdbc-23514`: a chunk does not match its generation and profile, or a link failed its byte
+  check. The conversion committed nothing, and the service step is already committed. Do not start the earlier build,
+  and do not drop the object a refusal names. The owner decides.
+- `stage=schema code=jdbc-57014` (a statement over its limit) or `code=jdbc-55P03` (a lock wait over its limit): the
+  conversion committed nothing, and the service step is already committed. A lock wait can clear once the blocker is
+  found; then start the new build again, which runs the conversion from the beginning. A statement that ran past its
+  limit with no blocker will run past it again: repeating the start is not a remedy, no limit is lengthened, the
+  earlier build refuses the store and the new one cannot finish. The owner decides.
+  A crash of PostgreSQL during the start prints the same `code=jdbc-57014`; PostgreSQL's log tells the two apart.
+- A connection lost at the COMMIT of the conversion, a start ended by the unit's limit, or a crash of PostgreSQL: the
+  outcome is unknown until you look at both ledgers. The conversion is committed if `SELECT
+  to_regclass('pony_retrieval_direct_ann_fence')` is not NULL. The service step is committed if `SELECT version,name
+  FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version` ends with `direct-ann-compat`. The
+  service step can be committed without the conversion, never the reverse. Then start the new build again: it finds
+  the conversion done or runs it from the beginning. Seen on 15 December 2026, in a test VM with an emulated CPU (so
+  slower than a real host), on 3,000 chunks of 768 dimensions, upgrading from the build deployed that day (revision
+  `74a2d5a33`, library ledger at step 5). One start commits the service steps `store-payloads`,
+  `store-payload-orphan-scan` and `direct-ann-compat` together, then runs library steps 6 to 13 in one transaction:
+  - The unit's limit (11 or 13 s in the test; 180 s in production) ends the unit with SIGTERM. The server finished the
+    transaction, committed and exited with status 143. The unit was `failed` with result `timeout`, the server printed
+    no failure line and no port opened, but the store was converted: the ledgers show it.
+  - If the server outlives the unit's stop time (90 s; 2 s in the test), SIGKILL ends it. The conversion's backend went
+    on for up to about 3 s and rolled back. The service steps stayed committed and the library was as before. The new
+    build then completed.
+  - A killed postmaster: the server exited with status 1 within 0.3 s, `stage=schema code=jdbc-57014
+    error=JdbcFailure message="database-unavailable"`, and no port opened. PostgreSQL restarted, its redo took under
+    1 s, the service steps were committed and the library was as before, and the new build then completed.
+  In all three cases the new build finished the upgrade, and the earlier build could not start (next item).
+- `stage=schema code=migration-history-mismatch` is the earlier build refusing the store, as it should. Never start it
+  against a store whose service step is committed, never delete a ledger row, never drop a foreign index. The deployed
+  build (`74a2d5a33`) started on such a store, converted or not, ends at once with `manure failure stage=schema
+  code=migration-history-mismatch error=RuntimeFailure message="migration-history-mismatch"`; under the Home Manager
+  unit, which restarts on failure, it tries again every 5 s and never opens its port. It changed nothing in the
+  database. After an interrupted start the only way forward is the new build, which finished every time; the other way
+  is the restore of the backup, with the writes made since reconciled by hand.
+
+**Provisioning and activation are separate, and neither is part of this upgrade.** The conversion builds no entries
+index. An absent index does not stop a search on this release. Only on the owner's word, for each dimension in use:
+build the index concurrently, outside a transaction, analyze it, check `Ready` from the application's path and read an
+executed broad plan and its answers on an isolated copy (`shared/retrieval-postgres/README.md`, "Operating the
+Manifest vector index"). Choosing `Adaptive` then is a change of `PostgresSearch.retrieval` and a new build. Do not
+rebuild on `Pending`, do not drop a `Foreign` object, and do not drop a dimension's index because one namespace stopped
+using it.
 
 ## Storage ports
 

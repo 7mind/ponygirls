@@ -15,6 +15,8 @@ class PostgresIndexingPreferenceGateTest extends IndexingPreferenceGateTest with
   protected def indexedBodies(namespace: String): Option[List[String]] = Some(PostgresBackend.tx { c =>
     Jdbc.rows(c,"SELECT body FROM pony_retrieval_head_chunks WHERE namespace=? ORDER BY source_id,ordinal",Jdbc.key(namespace))(r => new String(r.getBytes(1),UTF_8))
   })
-  override protected def gateReaders(db: IndexFixture): List[IndexUnderTest] =
+  override protected def gateReaders(db: IndexFixture): List[IndexUnderTest] = {
+    PostgresBackend.tx(c => DirectAnnReadFixture.ensureReady(c,gateProfile.space.dimensions))
     super.gateReaders(db):+new IndexUnderTest(PostgresBackend.store(new PostgresRetrieval(db.namespace,Some(gateProfile),GateWindow,0,Some(PostgresBackend.service -> gatePolicy))))
+  }
 }
