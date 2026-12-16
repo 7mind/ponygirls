@@ -891,6 +891,29 @@
             node --test tests/*.test.ts
             touch $out
           '';
+          ponygirls-verify-review = pkgs.runCommand "ponygirls-verify-review-test" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git pkgs.bash ];
+            PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            PI_VERIFY_REVIEW_EXTENSIONS = self.packages.${system}.ponygirls-pi-extensions;
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            cp -r "$PI_VERIFY_REVIEW_EXTENSIONS/ponygirls-verify-review" extension
+            chmod -R u+w extension
+            cd extension
+            mkdir -p node_modules/@earendil-works
+            ln -s "$PI_VERIFY_REVIEW_EXTENSIONS/node_modules/@ponygirls" node_modules/@ponygirls
+            ln -s "$PI_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$PI_SDK_ROOT/node_modules/typebox" node_modules/typebox
+            ln -s "$PI_SDK_ROOT/node_modules/@types" node_modules/@types
+            tsc -p tsconfig.json
+            node --test tests/*.test.ts
+            touch $out
+          '';
           ponygirls-pony = pkgs.runCommand "ponygirls-pony-test" {
             # git: extensions loaded beside the overview resolve the session's project with it.
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git ];

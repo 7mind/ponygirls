@@ -286,6 +286,7 @@ test("an extension that offers an entry works in a session without the overview"
 const PACKAGED: readonly (readonly [string, string])[] = [
   ["ponygirls-codex-goals", "Goal"],
   ["ponygirls-subagents", "Agents"],
+  ["ponygirls-verify-review", "Verify & review"],
   ["ponygirls-bg-tasks", "Tasks"],
   ["ponygirls-inbox", "Inbox"],
   ["ponygirls-blabber", "Blabber"],

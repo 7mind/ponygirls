@@ -41,6 +41,7 @@ export const PONY_GROUP_SPAN = 100;
 export const PONY_ORDER = {
   goal: 110,
   agents: 120,
+  verifyReview: 125,
   tasks: 130,
   inbox: 140,
   blabber: 150,
