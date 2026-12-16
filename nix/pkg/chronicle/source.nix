@@ -231,6 +231,10 @@ in {
     "chronicle/server/native-image/static_dlsym_test.c" ];
   chronicleJdkCorrection = backendSource "chronicle-jdk-correction-source" [ "chronicle/server/native-image/UnixSecureDirectoryStream.patch" ];
   chronicleNativeStreamsProbe = backendSource "chronicle-native-streams-probe-source" [ "chronicle/server/native-image/NativeStreamsProbe.java" ];
+  # The probe of Chronicle's POSIX provider (nix/tests/chronicle-posix-link.nix): it links as the image does and reads the
+  # bridge's native methods; Chronicle's classes come from the assembly.
+  chroniclePosixProbe = backendSource "chronicle-posix-probe-source" (posixJniJava ++ posixJniImage
+    ++ [ "chronicle/server/native-image/ChroniclePosixProbe.java" ]);
   manurePosix = backendSource "manure-posix-source" (posixJniC ++ posixJniJava);
   manureDirectJni = backendSource "manure-direct-jni-source" (posixJniC ++ posixJniJava ++ [ "manure/server/native-tests/NativeSelfTest.java" ]);
   # The extension driver with what it is compiled against, compared with and linked by (nix/tests/posix-jni-extensions.nix).

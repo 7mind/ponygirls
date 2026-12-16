@@ -1082,6 +1082,8 @@
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
           # The JDK's secure directory streams in a static musl image built as Chronicle's is (nix/pkg/chronicle/native-streams.nix).
           chronicle-native-streams = import ./nix/tests/chronicle-native-streams.nix { inherit pkgs; };
+          # Chronicle's POSIX provider in a static image linked as Chronicle's is (nix/pkg/chronicle/posix-link.nix) and on the JVM.
+          chronicle-posix-link = import ./nix/tests/chronicle-posix-link.nix { inherit pkgs; squishLib = inputs.squish.lib; };
           chronicle-account-e2e = pkgs.callPackage ./nix/tests/chronicle-account-e2e.nix {
             chroniclePackage = self.packages.${system}.chronicle;
             fixtureTools = self.packages.${system}.service-test-fixture-tools;
@@ -1216,7 +1218,7 @@
             packages = self.packages.${system};
             chronicle = {
               inherit (checks) chronicle chronicle-backend-full chronicle-browser chronicle-account-e2e chronicle-models-e2e chronicle-web chronicle-collector chronicle-protocol
-                chronicle-eval chronicle-modules chronicle-models chronicle-hm-server shared-jvm chronicle-native-streams
+                chronicle-eval chronicle-modules chronicle-models chronicle-hm-server shared-jvm chronicle-native-streams chronicle-posix-link
                 # The shared Models view, which all four dashboards mount (shared/models-web).
                 models-web-browser
                 # Chronicle's ClickHouse storage, which no configuration selects yet, and the engine it is built on
