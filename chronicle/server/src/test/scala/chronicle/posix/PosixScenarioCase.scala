@@ -90,10 +90,39 @@ private[posix] object PosixCheck {
     try Some(s"$number -> ${Files.readSymbolicLink(Path.of("/proc/self/fd/" + number))}") catch { case _: IOException => None }
   }
 
-  /** The descriptors whose target lies under `root` (a deleted target included). */
+  /** The descriptors whose target is `root` or lies under it (a deleted target included). */
   def descriptorsUnder(root: Path): Vector[String] = descriptors().flatMap { number =>
     try Some(Files.readSymbolicLink(Path.of("/proc/self/fd/" + number)).toString) catch { case _: IOException => None }
-  }.filter(_.startsWith(root.toString))
+  }.filter(target => target == root.toString || target.startsWith(root.toString + "/"))
+
+  /** The numbers of the descriptors whose target is `path`. */
+  def numbersOf(path: Path): Set[Int] = descriptors().filter { number =>
+    try Files.readSymbolicLink(Path.of("/proc/self/fd/" + number)) == path catch { case _: IOException => false }
+  }.toSet
+
+  /** Opens `path`, a file of the scenario's own that nothing else opens, read-only until one of these channels holds the
+    * descriptor `number` or lands above it; `inspect` gets the channel on `number` if there is one, and every channel is
+    * closed afterwards. Each open takes the lowest free number, so where no other thread opens or closes a descriptor
+    * the first open holds `number`. A lower number that another thread freed meanwhile is held as well (that channel
+    * only fills the hole); a landing above `number` means another thread holds it now, and `inspect` gets None. */
+  def occupying[A](number: Int, path: Path)(inspect: Option[FileChannel] => A): A = {
+    val held = scala.collection.mutable.ListBuffer.empty[(Int, FileChannel)]
+    var primary: Throwable = null
+    try {
+      while (held.forall(_._1 < number)) {
+        val before = numbersOf(path)
+        val channel = FileChannel.open(path, StandardOpenOption.READ)
+        held += Int.MinValue -> channel
+        val landed = (numbersOf(path) -- before).toVector
+        same(landed.size, 1, "precondition: one new descriptor refers to the file after its open")
+        held(held.size - 1) = landed.head -> channel
+      }
+      inspect(held.collectFirst { case (`number`, channel) => channel })
+    } catch { case e: Throwable => primary = e; throw e }
+    finally held.foreach { (_, channel) =>
+      try channel.close() catch { case e: IOException if primary != null => primary.addSuppressed(e) }
+    }
+  }
 
   def identity(path: Path): PosixIdentity = {
     val read = Files.readAttributes(path, "unix:dev,ino", LinkOption.NOFOLLOW_LINKS)

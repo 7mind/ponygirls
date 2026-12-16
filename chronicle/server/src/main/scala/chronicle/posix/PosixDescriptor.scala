@@ -13,30 +13,41 @@ import scala.util.control.NonFatal
   *    inside a use of the same thread (a caller's function lent a channel) cannot wait for itself: the number is then
   *    closed when the last use returns. A second close does nothing;
   *  - after the close every use fails with [[PosixClosed]] instead of acting on a number the kernel may have given to
-  *    another open. */
+  *    another open.
+  *
+  * The uses in flight are kept under this object's monitor and nowhere else: each holds a slot of `holders` with its
+  * thread (a nested use of one thread holds a slot of its own), and `users` counts the taken slots. A use takes its slot
+  * and is counted in one step, and gives both back in one step as the first thing after `body`; the only allocation,
+  * the growth of `holders`, comes before anything changes. So no failure of this bookkeeping leaves a use counted (which
+  * would keep every later close waiting), and nothing of a use stays with its thread once it returned. */
 private[posix] final class PosixDescriptor private (bridge: PosixNative, number: Int) {
   private var open = true
-  private var users = 0
   private var deferred = false
-  private val inUse = new ThreadLocal[Integer] { override def initialValue(): Integer = 0 }
+  private var holders = new Array[Thread](1)
+  private var users = 0
 
   /** Runs `body` with the number; no close acts on it until `body` returns. */
   def use[A](body: Int => A): A = {
-    synchronized {
-      if (!open) throw new PosixClosed()
-      users += 1
-    }
-    inUse.set(inUse.get + 1)
+    val thread = Thread.currentThread()
     var primary: Throwable = null
+    val slot = synchronized {
+      if (!open) throw new PosixClosed()
+      if (users == holders.length) holders = java.util.Arrays.copyOf(holders, users * 2)
+      var free = 0
+      while (holders(free) ne null) free += 1
+      holders(free) = thread
+      users += 1
+      free
+    }
     try body(number)
     catch { case e: Throwable => primary = e; throw e }
     finally {
-      inUse.set(inUse.get - 1)
       val closeNow = synchronized {
+        holders(slot) = null
         users -= 1
-        if (users == 0) notifyAll()
         val last = users == 0 && deferred
         if (last) deferred = false
+        if (users == 0) notifyAll()
         last
       }
       if (closeNow) {
@@ -53,7 +64,7 @@ private[posix] final class PosixDescriptor private (bridge: PosixNative, number:
   def consume[A <: AutoCloseable](body: Int => A): A = {
     synchronized {
       if (!open) throw new PosixClosed()
-      if (inUse.get > 0) throw new IllegalStateException("a descriptor is consumed inside its own use")
+      if (holders.contains(Thread.currentThread())) throw new IllegalStateException("a descriptor is consumed inside its own use")
       open = false
       awaitIdle()
     }
@@ -70,8 +81,9 @@ private[posix] final class PosixDescriptor private (bridge: PosixNative, number:
     val closeNow = synchronized {
       if (!open) false
       else {
+        val inOwnUse = holders.contains(Thread.currentThread())
         open = false
-        if (inUse.get > 0) { deferred = true; false }
+        if (inOwnUse) { deferred = true; false }
         else { awaitIdle(); true }
       }
     }
