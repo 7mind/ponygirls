@@ -13,8 +13,8 @@ import scala.util.control.NonFatal
   *
   * Ownership: every descriptor this class opens is owned by the object it returns (a child directory, a scan, a file
   * pin), independently of this one: closing the parent closes none of them, and closing one of them leaves the parent
-  * open. A use and the close of one handle are serialized; after the close every use fails with [[PosixClosed]] and no
-  * number is ever acted on again. A failure releases every descriptor acquired by the failing call and throws the first
+  * open. Uses of one handle run concurrently and never wait for each other; its close waits for the uses in flight
+  * ([[PosixDescriptor]]), after it every use fails with [[PosixClosed]], and no number is ever acted on again. A failure releases every descriptor acquired by the failing call and throws the first
   * failure. No mutation is repeated after a failure that may have taken effect.
   *
   * Names are single components, given and returned as Strings that stand exactly for their raw bytes
@@ -153,8 +153,9 @@ private[chronicle] final class PosixDirectory private[posix] (
   private[posix] def readEntries(budget: Int): Array[Array[Byte]] = descriptor.use(number => bridge.readEntries(number, budget))
 
   /** Lends `use` a real read-only FileChannel on this held directory (the JDK's open of its /proc/self/fd entry), for
-    * a force; the channel is closed when `use` returns, and this directory stays open and usable. The directory cannot
-    * be closed while the channel is lent. A failing reopen is [[PosixReopenFailed]]. */
+    * a force; the channel is closed when `use` returns, and this directory stays open and usable. While the channel is
+    * lent, other uses of this directory (from any thread) run as usual; a close from another thread waits until `use`
+    * returns, and a close from within `use` takes effect when it returns. A failing reopen is [[PosixReopenFailed]]. */
   def withForceChannel[A](use: FileChannel => A): A = descriptor.use { number =>
     val channel = PosixFilePin.reopen(number, Seq(StandardOpenOption.READ), (path, options) => FileChannel.open(path, options*))
     val result = try use(channel) catch { case e: Throwable => PosixDescriptor.closeAfter(channel, e); throw e }

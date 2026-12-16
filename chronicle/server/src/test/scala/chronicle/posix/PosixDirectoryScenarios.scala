@@ -26,7 +26,7 @@ private[posix] object PosixDirectoryScenarios {
     PosixScenario("a pin and a held directory stay on their inodes when their names are moved and replaced", pinAndName),
     PosixScenario("linkNew never replaces an occupied destination of any type", exclusiveLink),
     PosixScenario("refusals and successes leak no descriptor; a double close or a late use never acts on a reused number", descriptorOwnership),
-    PosixScenario("child, scan, pin and lent channel are owned independently, and a close waits for a lent channel", closePaths),
+    PosixScenario("child, scan, pin and lent channel are owned independently; uses go on during a lend, and a close waits for it", closePaths),
     PosixScenario("absence is established only by ENOENT of a restat under the live parent; a failed reopen is never absence", absence),
     PosixScenario("independent many-batch scans: no shared offset, no restart, early close, empty, errors, undecodable names", scans),
     PosixScenario("a complete listing overflows by type; a prefix question answers more-than-cap", listings),
@@ -175,18 +175,38 @@ private[posix] object PosixDirectoryScenarios {
     val borrowed = new AtomicReference[Throwable]()
     val borrower = new Thread(() =>
       try lender.withForceChannel { channel => lent.countDown(); release.await(); channel.force(true) }
-      catch { case e: Throwable => borrowed.set(e) })
+      catch { case e: Throwable => borrowed.set(e); lent.countDown() })
     borrower.start()
     lent.await()
-    val closer = new Thread(() => lender.close())
-    closer.start()
-    while (closer.isAlive && closer.getState != Thread.State.BLOCKED) Thread.onSpinWait()
-    that(closer.isAlive, "the close waits while a channel is lent")
-    release.countDown()
+    var closer: Thread = null
+    try {
+      same(borrowed.get(), null, "the channel is lent")
+      val observed = new AtomicReference[Either[Throwable, PosixKind]]()
+      val user = new Thread(() => observed.set(try { lender.stat(); Right(lender.statAt("p").kind) } catch { case e: Throwable => Left(e) }))
+      user.start()
+      while (user.isAlive && user.getState != Thread.State.BLOCKED && user.getState != Thread.State.WAITING) Thread.onSpinWait()
+      that(!user.isAlive, s"another thread's stat and statAt complete while the channel is lent (it is ${user.getState})")
+      user.join()
+      same(observed.get(), Right(PosixKind.Regular), "the uses during the lend")
+      closer = new Thread(() => lender.close())
+      closer.start()
+      while (closer.isAlive && closer.getState != Thread.State.WAITING) Thread.onSpinWait()
+      that(closer.isAlive, "the close waits while a channel is lent")
+      refused[PosixClosed]("a use while the close waits")(lender.stat())
+    } finally release.countDown()
     borrower.join()
-    closer.join()
+    if (closer != null) closer.join()
     same(borrowed.get(), null, "the lent channel forced on a live directory")
     refused[PosixClosed]("the directory after the waiting close")(lender.stat())
+
+    val inner = c.held()
+    inner.withForceChannel { channel =>
+      inner.close()
+      refused[PosixClosed]("a use after a close made inside the lend")(inner.stat())
+      channel.force(true)
+    }
+    refused[PosixClosed]("the directory after the lend that closed it")(inner.stat())
+    same(descriptorsUnder(c.root), Vector.empty, "the close made inside the lend took effect when the lend returned")
   }
 
   private def absence(c: PosixScenarioCase): Unit = Using.resource(c.held()) { top =>
