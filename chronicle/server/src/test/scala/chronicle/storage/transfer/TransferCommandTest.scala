@@ -130,6 +130,10 @@ private[transfer] object TransferCommandWorld {
 }
 
 final class TransferCommandTest extends munit.FunSuite {
+  // The slowest case (an interrupted run is resumed only against the same policy and the same target) completed in
+  // 14.6 s to 19.7 s in twelve runs on 15 December 2026 under the default 30 s. Three times the largest, rounded up to
+  // 15 s (Q619). Set by the coordinator on 16 December.
+  override val munitTimeout = 60.seconds
   import TransferCommandWorld.*
 
   private def timed[A](name: String)(body: => A): A = {

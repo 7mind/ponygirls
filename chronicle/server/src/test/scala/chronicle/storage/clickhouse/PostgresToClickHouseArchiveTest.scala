@@ -15,7 +15,10 @@ import scala.util.Using
 
 /** A Store-placement slice on the joined Registry and Archive entrance, not an all-family transfer. */
 final class PostgresToClickHouseArchiveTest extends munit.FunSuite with ClickHouseContentFixtures {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // The one case completed in 110.9 s, 116.6 s, 130.7 s and, in a sandboxed lane part on a loaded host, 183.4 s
+  // (15 December 2026) under the store's 5 minutes for a leg. Three times the largest, rounded up to 15 s (Q626). Set by
+  // the coordinator on 16 December.
+  override val munitTimeout = scala.concurrent.duration.Duration(555, "s")
   private val wide = Pair.Wide
   private val kinds = (Pair.Authority ++ Vector(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget) ++
     ClickHouseTransferArchiveImport.kinds ++ Vector(Logical.ValueBlock)).toSet

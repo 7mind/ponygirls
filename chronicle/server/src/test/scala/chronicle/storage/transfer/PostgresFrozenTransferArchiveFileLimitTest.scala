@@ -13,6 +13,10 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 final class PostgresFrozenTransferArchiveFileLimitTest extends munit.FunSuite {
+  // The slowest case (the measured UTF-8 boundary and its smaller neighbor) completed in 14.9 s, 16.1 s and 17.7 s on
+  // 15 December 2026 under the default 30 s. Three times the largest, rounded up to 15 s (Q619). Set by the coordinator
+  // on 16 December.
+  override val munitTimeout = scala.concurrent.duration.Duration(60, "s")
   import PostgresTransferFenceFixture.{current, request, stored, uuid}
   import PostgresFrozenTransferArchiveFiles.{Reads, RootBytes}
 

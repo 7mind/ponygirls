@@ -10,6 +10,16 @@ sealed abstract class ClickHouseHeldProofLegTest private[clickhouse] (part: Opti
   import ClickHouseHeldProofLegTest.Part
   import HeldPiecesProofContract.EvidenceDamage
 
+  // Limits set by the coordinator on 16 December 2026. This leg ran under the neutral contract's own 2 minutes, unlike
+  // its sibling legs, which declare the store's bound. The Remainder part's one case ("3 pieces: one checkpoint decides
+  // lost replies at every boundary without side effects") completed in 90.9 s, 96.5 s, 97.3 s, 102.5 s and 104.6 s on
+  // 13 to 15 December (host loads 20 to 60), ran out of the 2 minutes after 122.7 s in a verification's lane on
+  // 16 December (load 36, the MongoDB lane beside it) and took 102.2 s in that lane alone: three times the largest
+  // completed time, rounded up to 15 s (the owner's rule Q604). The other parts keep the store's bound for a contract
+  // leg: their slowest cases completed in 66 s and less.
+  override val munitTimeout: scala.concurrent.duration.Duration =
+    if (part.isEmpty) scala.concurrent.duration.Duration(315, "s") else ClickHouseAdapter.LegBound
+
   private lazy val registered = {
     val tests = super.munitTests().filter(test => Part.of(test.name) == part)
     println(s"${getClass.getSimpleName}: inherited cases (${tests.size}):\n${tests.map(_.name).mkString("\n")}")
@@ -20,7 +30,7 @@ sealed abstract class ClickHouseHeldProofLegTest private[clickhouse] (part: Opti
   private val os = ManagementFactory.getOperatingSystemMXBean
   override def beforeEach(context: BeforeEach): Unit = {
     super.beforeEach(context)
-    println(f"held leg start (load ${os.getSystemLoadAverage}%.2f): ${context.test.name}")
+    println(f"held leg start (load ${os.getSystemLoadAverage}%.2f, limit ${munitTimeout.toSeconds} s): ${context.test.name}")
   }
   override def afterEach(context: AfterEach): Unit = try {
     println(f"held leg end (load ${os.getSystemLoadAverage}%.2f): ${context.test.name}")

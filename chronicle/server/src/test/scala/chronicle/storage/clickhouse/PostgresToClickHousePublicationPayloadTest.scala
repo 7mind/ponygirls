@@ -25,7 +25,10 @@ import scala.util.Using
 import ponygirls.clickhouse.{ChroniclePayloadPairEngine, ClickHouseEngine, EngineConfig, Engines, Fault, HttpWire, ReadLimits, RuntimeInventory as Physical, Wire as NativeWire, WireAnswer, WireRequest}
 
 final class PostgresToClickHousePublicationPayloadTest extends munit.FunSuite {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // The slowest case (an owned product-written slice) completed in 165.1 s, 171.3 s, 176.7 s and 181.7 s on 15 December
+  // 2026 under the store's 5 minutes for a leg. Three times the largest, rounded up to 15 s (Q626). Set by the
+  // coordinator on 16 December.
+  override val munitTimeout = scala.concurrent.duration.Duration(555, "s")
 
   test("an owned product-written slice keeps historical passages, Context and opening windows across native recovery") {
     ClickHouseTransferPublicationPayloadPair.joinedHistory()

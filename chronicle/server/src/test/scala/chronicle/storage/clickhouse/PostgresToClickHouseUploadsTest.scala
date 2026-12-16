@@ -14,7 +14,10 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 final class PostgresToClickHouseUploadsTest extends munit.FunSuite with ClickHouseContentFixtures {
-  override val munitTimeout = ClickHouseAdapter.LegBound
+  // The one case completed in 135.7 s, 144.9 s, 154.3 s and, in a sandboxed lane part on a loaded host, 226.3 s
+  // (15 December 2026) under the store's 5 minutes for a leg. Three times the largest, rounded up to 15 s (Q626). Set by
+  // the coordinator on 16 December.
+  override val munitTimeout = scala.concurrent.duration.Duration(690, "s")
   private val wide = Pair.Wide
   private val kinds = (Pair.Authority ++ Vector(Logical.Adoption, Logical.Space, Logical.Profile, Logical.OwnerTarget,
     Logical.TerminalUpload, Logical.UploadPart, Logical.ValueBlock) ++ ClickHouseTransferArchiveImport.kinds).toSet

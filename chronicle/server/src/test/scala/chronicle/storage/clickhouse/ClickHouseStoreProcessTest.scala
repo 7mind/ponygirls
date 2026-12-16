@@ -21,6 +21,10 @@ import ponygirls.runtime.StartFailure.unstage
 import scala.util.Using
 
 final class ClickHouseStoreProcessTest extends ClickHouseAdmissionLoad {
+  // The slowest case (store placement: the listener and the joined worker publication restart) completed in 13.7 s to
+  // 18.9 s in fourteen runs and in 22.2 s once on a loaded host (15 December 2026) under the default 30 s. Three times
+  // the largest, rounded up to 15 s (Q626). Set by the coordinator on 16 December.
+  override val munitTimeout = scala.concurrent.duration.Duration(75, "s")
   import ClickHouseSelectedFixture.*
 
   private def refused(io: IO[Any], stage: String)(check: Throwable => Unit): Unit = io.attempt.unsafeRunSync() match {
