@@ -12,8 +12,10 @@ export SBT_LAUNCH_JAR=/path/to/sbt-launch.jar
 # Complete backend suite on fresh owned clusters; PostgreSQL cases execute, never skip:
 POSTGRES_HOME=/path/to/postgresql-with-pgvector ./scripts/test-postgres.sh
 BABOON=/path/to/baboon ./scripts/generate.sh
-# No JVM fallback; actual native executable:
-GRAALVM_HOME=/path/to/graalvm ./scripts/native.sh
+# No JVM fallback; actual native executable. Linux only: the image links the POSIX bridge's static archive, and the
+# script stops unless CHRONICLE_POSIX_STATIC names its directory (`nix develop .#chronicle` on Linux sets it, with
+# GRAALVM_HOME and the packaged image's options):
+GRAALVM_HOME=/path/to/graalvm CHRONICLE_POSIX_STATIC=/path/to/directory-of-libmanure_posix.a ./scripts/native.sh
 ```
 
 The active sbt build lives at the repository root. `scripts/sbt.sh` selects
