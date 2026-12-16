@@ -1,6 +1,6 @@
 package chronicle.posix
 
-import java.nio.file.Path
+import java.nio.file.{Files, Path}
 import org.graalvm.nativeimage.ImageInfo
 
 /** The entry of a static image (or a JVM) that runs the wrapper's scenarios ([[PosixDirectoryScenarios]], the same ones
@@ -12,7 +12,12 @@ object PosixDirectoryProbe {
     case List("challenge", path) => PosixScenarioChild.answer(Path.of(path))
     case Nil =>
       val runtime = if (ImageInfo.inImageCode()) "static image" else "JVM"
+      // The JDK keeps /dev/random and /dev/urandom open from the first temporary directory on (its SecureRandom names
+      // the directory); a traced image run of this probe showed exactly those two descriptors outliving the scenarios.
+      // One directory made and removed before the count opens them before it.
+      Files.delete(Files.createTempDirectory("pj3-posix-warmup-"))
       val before = PosixCheck.count()
+      val targets = PosixCheck.descriptorTargets()
       PosixDirectoryScenarios.all.foreach { scenario =>
         try scenario.run()
         catch {
@@ -24,7 +29,8 @@ object PosixDirectoryProbe {
       }
       val after = PosixCheck.count()
       if (after != before) {
-        System.err.println(s"FAIL PosixDirectoryProbe ($runtime): descriptors before=$before after=$after")
+        val added = PosixCheck.descriptorTargets().filterNot(targets.toSet).mkString(", ")
+        System.err.println(s"FAIL PosixDirectoryProbe ($runtime): descriptors before=$before after=$after; added: $added")
         System.exit(1)
       }
       println(s"PASS PosixDirectoryProbe ($runtime): ${PosixDirectoryScenarios.all.size} scenarios through chronicle.posix.PosixDirectory; descriptors before=$before after=$after")

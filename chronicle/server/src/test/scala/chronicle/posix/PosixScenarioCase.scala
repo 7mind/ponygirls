@@ -85,6 +85,11 @@ private[posix] object PosixCheck {
 
   def count(): Int = descriptors().size
 
+  /** Each descriptor as "number -> target" (a target that vanished while listing is left out). */
+  def descriptorTargets(): Vector[String] = descriptors().flatMap { number =>
+    try Some(s"$number -> ${Files.readSymbolicLink(Path.of("/proc/self/fd/" + number))}") catch { case _: IOException => None }
+  }
+
   /** The descriptors whose target lies under `root` (a deleted target included). */
   def descriptorsUnder(root: Path): Vector[String] = descriptors().flatMap { number =>
     try Some(Files.readSymbolicLink(Path.of("/proc/self/fd/" + number)).toString) catch { case _: IOException => None }
