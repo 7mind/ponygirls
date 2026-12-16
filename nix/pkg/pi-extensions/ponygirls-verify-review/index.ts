@@ -8,10 +8,10 @@ import { preferences, registerSettings, type RunStatus } from "./src/settings.ts
 
 const DESCRIPTION = "Verify one Git change with Pi Bash checks and read-only same-model reviews. First call: risk + plan; after corrections: risk + followUp ID. " +
   "The suite runs first, then uncovered cases, then primary and any separate approval. Provide authorized check commands only, relative to the worktree. " +
-  "Reviewers receive the requirements, diff and listed sources (192 KiB total), not session history. No edits or submission. Failure tails limited to 1800 characters.";
+  "Reviewers receive the rubric, requirements, check receipts, diff and listed sources (192 KiB for the candidate), not session history. No edits or submission. Failure tails limited to 1800 characters.";
 const GUIDELINES = [
   "When verification and review are required, reproduce the failure first, then use verify_review on a stable candidate in a separate turn. Include all mandatory cases and sign-offs. Never fabricate suite markers or include secrets.",
-  "For verify_review ask one short risk question. Read the receipt; fix findings yourself. Any edit invalidates evidence. Use the returned followUp after corrections; supply a new plan for new requirements. Keep a turn for handoff. Report gaps, never waive checks or human approvals.",
+  "For verify_review ask one short risk question. Send the task contract once; do not restate the review rubric, files or check receipts. Read the result and fix findings yourself. Any edit invalidates evidence. Use the returned followUp after corrections; supply a new plan for new requirements. Keep a turn for handoff. Report gaps, never waive checks or human approvals.",
 ];
 
 interface ActivePlan {

@@ -15,7 +15,7 @@ const plan = Type.Object({
   worktree: Type.Optional(Type.String({ description: "Git root; omit when the session is at the root." })),
   base: Type.Optional(Type.String({ pattern: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", description: "Full base commit; defaults to HEAD on the first call." })),
   files: Type.Array(text(1024), { minItems: 1, maxItems: MAX_FILES, description: "All changed paths plus relevant callers, relative to the root. Only shareable text files." }),
-  requirements: Type.String({ minLength: 1, maxLength: 12000, pattern: "\\S", description: "Binding task contract, supported inputs and relevant instructions with sources. No credentials." }),
+  requirements: Type.String({ minLength: 1, maxLength: 12000, pattern: "\\S", description: "Binding behavior, inputs and task-specific rules with sources. Omit the built-in review rubric, file summaries and check results: supplied automatically. No secrets." }),
   suite: text(MAX_COMMAND),
   cases: Type.Array(check, { minItems: 1, maxItems: MAX_CASES, description: "Required cases. Each command must test its case and exit nonzero on failure. Only an exact VERIFY_REVIEW_PASS <id> line from a successful suite covers it." }),
   second: Type.Boolean({ description: "True when a separate independent approval is required." }),

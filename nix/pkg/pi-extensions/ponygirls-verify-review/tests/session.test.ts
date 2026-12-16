@@ -128,6 +128,14 @@ test("packaged Pi tool: correction, focused review, independent sign-off and exa
   assert.equal(s.session.getSessionStats().tokens.total, s.requests() * 3);
   assert.deepEqual(packets.map(p => p.role), ["initial", "return", "second"]);
   assert.deepEqual(packets[2].previous, []);
+  for (const [i, packet] of packets.entries()) {
+    const result = results[i === 0 ? 0 : 1].content[0];
+    assert.equal(result.type, "text");
+    const { checks, revision, contract } = JSON.parse(result.text);
+    assert.equal(packet.revision, revision);
+    assert.ok("evidence" in packet, "The reviewer did not receive any evidence of the completed checks");
+    assert.deepEqual(packet.evidence, { revision, contract, checks });
+  }
   assert.equal(packets[1].previous[0].revision, packets[0].revision);
   assert.notEqual(packets[1].revision, packets[0].revision);
   assert.ok(s.shell.length > 4);

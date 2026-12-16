@@ -14,6 +14,7 @@ export interface Review extends Decision { readonly role: Role }
 export interface Exchange { readonly revision: string; readonly changes: string; readonly focus: string; readonly answer: Decision }
 export interface Packet extends Candidate {
   readonly requirements: string;
+  readonly evidence: Pick<Receipt, "revision" | "contract" | "checks">;
   readonly focus: string;
   readonly role: Role;
   readonly previous: readonly Exchange[];
@@ -80,10 +81,12 @@ export async function verify(host: VerificationHost, thread: Thread, risk: strin
       await revalidate();
       for (const id of covers) covered.add(id);
     }
+    // Send only this round's successful receipts, never raw command lines, logs or other reviewers' verdicts.
+    const evidence = { revision: candidate.revision, contract, checks };
     for (const role of roles(plan.second, history.length > 0)) {
       const independent = role === "second";
       const focus = independent ? SECOND_FOCUS : risk;
-      const answer = await host.review({ ...candidate, role, focus, requirements: plan.requirements, previous: independent ? [] : history.slice() }, signal);
+      const answer = await host.review({ ...candidate, role, focus, requirements: plan.requirements, evidence, previous: independent ? [] : history.slice() }, signal);
       reviews.push({ role, ...answer });
       await revalidate();
       if (!independent) history.push({ revision: candidate.revision, changes: candidate.changes, focus, answer });
