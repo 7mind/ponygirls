@@ -8,8 +8,8 @@ import java.nio.channels.{FileChannel, FileLock}
 import java.nio.file.{FileAlreadyExistsException, NoSuchFileException, Path}
 import java.security.SecureRandom
 import java.util.UUID
+import chronicle.posix.PosixScan
 import scala.util.Using
-import scala.jdk.CollectionConverters.*
 
 /** Internal placement capability; ordinary byte-store puts do not convey archive inventory authority. */
 private[chronicle] trait ReservedObjectBytes extends ImmutableBytes {
@@ -56,8 +56,14 @@ private[chronicle] final class DiskImmutableBytes private (
       }
     }
   }
-  private final class Scan(val dir: Dir) {
-    val entries = dir.iterator()
+  // An independently owned incremental scan of one shard (its own open of the directory, never rewound). A name
+  // that does not decode exactly abandons it and is a malformed candidate, never skipped.
+  private final class Scan(val names: PosixScan) {
+    def dir: Dir = names.directory
+    object entries {
+      def hasNext: Boolean = decoded("malformed file candidate name")(names.hasNext)
+      def next(): String = decoded("malformed file candidate name")(names.next())
+    }
     var position = 0L
   }
   private final case class Continuation(scan: Scan, position: Long) extends Cursor
@@ -133,6 +139,13 @@ private[chronicle] final class DiskImmutableBytes private (
       root.checkChild(shardPath(shard), directory)
       directory
     } catch { case e: Throwable => closeAfterFailure(directory, e) }
+  }
+  private def scanShard(shard: Shard): PosixScan = {
+    val scan = scanChild(objects, shard.hex, DiskImmutableBytes.ScanBudget)
+    try {
+      root.checkChild(shardPath(shard), scan.directory)
+      scan
+    } catch { case e: Throwable => closeAfterFailure(scan, e) }
   }
   private def confirmObjects(): Unit = root.checkChild(objectPath, objects)
 
@@ -305,9 +318,8 @@ private[chronicle] final class DiskImmutableBytes private (
     root.disk.point(DiskPoint.AfterUnnamedForce)
   }
 
-  private def discard(shard: Shard): Unit = scans.remove(shard).foreach(_.dir.close())
-  private def candidate(dir: Dir, shard: Shard, entry: Path): Candidate = {
-    val name = entry.getFileName.toString
+  private def discard(shard: Shard): Unit = scans.remove(shard).foreach(_.names.close())
+  private def candidate(dir: Dir, shard: Shard, name: String): Candidate = {
     val temporary = name.startsWith(FileLayout.TempPrefix)
     val encoded = if (temporary) name.substring(FileLayout.TempPrefix.length) else name
     val id = try ObjectId.fromHex(encoded) catch {
@@ -326,7 +338,7 @@ private[chronicle] final class DiskImmutableBytes private (
         val selected = after match {
           case None =>
             discard(shard)
-            val next = absent(openShard(shard)).map(new Scan(_))
+            val next = absent(scanShard(shard)).map(new Scan(_))
             next.foreach(scans.update(shard, _))
             next
           case Some(Continuation(scan, position)) if scans.get(shard).contains(scan) && scan.position == position => Some(scan)
@@ -361,7 +373,7 @@ private[chronicle] final class DiskImmutableBytes private (
       if (active != 0) throw ByteFailure.Busy("file root still has active operations")
       closed = true
       try io("close file root") {
-        closeAll(scans.valuesIterator.map(_.dir) ++ locks.valuesIterator.map(_.channel) ++ Iterator(objects, service, root))
+        closeAll(scans.valuesIterator.map(_.names) ++ locks.valuesIterator.map(_.channel) ++ Iterator(objects, service, root))
       } finally release(root.physical)
     }
   }
@@ -369,6 +381,9 @@ private[chronicle] final class DiskImmutableBytes private (
 
 private[chronicle] object DiskImmutableBytes {
   import ByteFileRoot.*
+
+  /** Bytes of one batch of a shard or objects scan (the bound of what a scan holds at once). */
+  private val ScanBudget = 32 * 1024
 
   /** Observe an existing root's device and inode. The caller must persist the reservation before adoption. */
   def reserve(path: Path, archive: UUID): RootBinding = reserveOpened(archive)(ByteFileRoot.open(path, ByteDiskIo))
@@ -437,16 +452,18 @@ private[chronicle] object DiskImmutableBytes {
     // There are exactly 256 possible canonical shard names. Never silently omit a non-shard.
     def shards(): Vector[Shard] = use {
       disk.confirmObjects()
-      Using.resource(child(disk.root.dir,FileLayout.Objects)) { objects =>
-        objects.iterator().asScala.map { path =>
-          val name = path.getFileName.toString
+      Using.resource(scanChild(disk.root.dir,FileLayout.Objects,ScanBudget)) { objects =>
+        val found = Vector.newBuilder[Shard]
+        while (decoded("unexpected object shard")(objects.hasNext)) {
+          val name = decoded("unexpected object shard")(objects.next())
           val octet = try ObjectId.canonicalHex(name,1).head catch {
             case _: ByteFailure.Invalid => throw ByteFailure.Binding("unexpected object shard")
           }
           val shard = Shard(octet & 255)
           Using.resource(disk.openShard(shard))(_ => ())
-          shard
-        }.toVector
+          found += shard
+        }
+        found.result()
       }
     }
     def page(shard: Shard,after: Option[Cursor],limit: Int): CandidatePage = synchronized { disk.candidates(shard,after,limit) }
