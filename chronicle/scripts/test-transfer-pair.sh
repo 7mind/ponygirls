@@ -23,10 +23,12 @@ case "$lane" in
     # built in 3,355 s with the compile. With the seed below the fullest part is projected at 2,919 s of suite time and
     # about 250 s of compile and server start: the bound is about twice that.
     bound=(--child-timeout-seconds=6300)
-    # Set on 15 Dec for 52 classes from each class's largest measured suite time (11,611 s together), the assignment
-    # simulated for seeds 1 to 60,000: parts of 2,905, 2,919, 2,880 and 2,907 s.
+    # Set on 16 Dec for 53 classes from each class's largest measured suite time (11,870 s together), the assignment
+    # simulated for seeds 1 to 60,000: parts of 2,986, 2,948, 2,945 and 2,990 s (by the times of the last whole build of
+    # the lane alone: 2,677, 1,765, 2,572 and 2,784 s). The earlier seed, picked for 52 classes, projected a part of
+    # 3,327 s once the 53rd class was added.
     pair_parts=4
-    group_seed=6564
+    group_seed=13482
     ;;
   clickhouse)
     config=PostgresClickHouseSuites
