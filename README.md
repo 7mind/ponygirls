@@ -187,7 +187,8 @@ Shared modules provide one compiled Baboon runtime, bounded JDBC transactions
 and credential reads, lossless JSON, model HTTP transport, and fenced
 PostgreSQL retrieval/publication. Domain authorization, document policies and
 migration semantics stay service-owned. Chronicle retains both of its search
-contracts. Manure's `manure/server` is the confined POSIX/JNI storage library;
+contracts. `shared/posix-jni` is the primitive POSIX JNI bridge; Manure's
+`manure/server` is the confined storage library on it and keeps Manure's storage policy;
 the actual application is `manure/backend`, including PostgreSQL metadata,
 durable uploads, grants and recovery. Native storage targets x86-64 Linux;
 Manure's standalone CLI/MCP client package does not require that server runtime.

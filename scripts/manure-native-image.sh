@@ -8,17 +8,10 @@ if [[ $# != 2 ]]; then echo "usage: $0 <test-classpath> <absolute-output>" >&2; 
 classpath=$1
 output=$2
 [[ $output = /* && -f $MANURE_POSIX_STATIC/libmanure_posix.a ]]
-# Fail closed on the private SVM ABI pin. No dependency download or runtime fallback.
-grep -q 'GRAALVM_VERSION="25.5.5.0.3"' "$JAVA_HOME/release" || {
-  echo 'POSIX hosted feature requires verified Graal CE 25.5.5.0.3' >&2; exit 1;
-}
 feature=$(mktemp -d)
 trap 'rm -rf "$feature"' EXIT
-"$JAVA_HOME/bin/javac" --add-modules org.graalvm.nativeimage -cp "$JAVA_HOME/lib/svm/builder/*" \
-  -d "$feature" manure/server/native-image/PosixLinkFeature.java
+source scripts/posix-jni-image.sh
+posix_jni_image "$JAVA_HOME" "$PWD" "$feature" "$MANURE_POSIX_STATIC"
 "$JAVA_HOME/bin/native-image" -J-Xmx"${MANURE_NATIVE_IMAGE_HEAP:-6g}" --parallelism="${MANURE_NATIVE_IMAGE_THREADS:-4}" \
-  --static --libc=musl -march=compatibility --enable-native-access=ALL-UNNAMED \
-  -J--add-exports=org.graalvm.nativeimage.builder/com.oracle.svm.core.jdk=ALL-UNNAMED \
-  -J--add-exports=org.graalvm.nativeimage.builder/com.oracle.svm.hosted.c=ALL-UNNAMED \
-  --features=manure.build.PosixLinkFeature -H:CLibraryPath="$MANURE_POSIX_STATIC" \
+  --static --libc=musl -march=compatibility "${posix_jni_image_flags[@]}" \
   -cp "$classpath:$feature" manure.storage.FilesystemCapabilityProbe "$output"
