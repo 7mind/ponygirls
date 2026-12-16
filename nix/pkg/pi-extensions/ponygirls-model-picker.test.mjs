@@ -124,11 +124,45 @@ test('Ctrl+U upgrades every filter match and undoes the batch without losing pin
   assert.equal(h.ctx.model,old);
 });
 
+test('Ctrl+U merges identical destinations, preserves distinct pins, and restores merged rows on undo', async t => {
+  const earlier = {...old, id:'gpt-6.2.1-astra'};
+  const converging = {...high, id:'fixture/converging', key:key(earlier)};
+  const existing = {...high, id:'fixture/target', key:key(next)};
+  const pinned = {...high, id:'fixture/pinned', windowTokens:303007};
+  const before = {favourites:[high,medium,existing,pinned,converging], selections:[{key:existing.id, at:20}]};
+  const h = host(t, [old,earlier,next], before.favourites);
+  h.save(before);
+  await h.models(({send}) => {
+    send(...'6.2',upgrade);
+    assert.deepEqual(h.read(), {...before, favourites:[{...medium,key:key(next)},existing,{...pinned,key:key(next)}]});
+    const added = {id:'fixture/added', key:key(old)};
+    const selections = [...before.selections,{key:pinned.id,at:30}];
+    h.save({favourites:[...h.read().favourites,added], selections});
+    send(upgrade);
+    assert.deepEqual(h.read(), {favourites:[...before.favourites,added],selections});
+  });
+});
+
+test('batch undo refuses to overwrite a merged favourite recreated by another session', async t => {
+  const duplicate = {...high, id:'fixture/duplicate'};
+  const h = host(t, [old,next], [high,duplicate,medium]);
+  await h.models(({send}) => {
+    send(upgrade);
+    const upgraded = [{...high,key:key(next)}, {...medium,key:key(next)}];
+    assert.deepEqual(h.read().favourites,upgraded);
+    const concurrent = {favourites:[...upgraded, {...duplicate,windowTokens:200000}], selections:[]};
+    h.save(concurrent);
+    send(upgrade);
+    assert.deepEqual(h.read(),concurrent);
+  });
+  assert.equal(h.notices.filter(n=>n.type==='error').length,1);
+});
+
 test('the footer upgrades off-screen and retired entries across series but skips incompatible pins and stale targets', async t => {
   const sol = {...next,id:'gpt-6.8-sol',reasoning:false};
   const removed = {...next,id:'gpt-6.5-luna'};
   const models = [next, old, sol, removed];
-  const variants = Array.from({length:18},(_,i)=>({...medium,id:`fixture/variant-${i}`}));
+  const variants = Array.from({length:18},(_,i)=>({...medium,id:`fixture/variant-${i}`,windowTokens:200000+i}));
   const retired = {id:'fixture/retired',key:'fixture/gpt-6.1-sol'};
   const unchanged = [
     {id:'fixture/current',key:key(next)}, {...high,windowTokens:next.contextWindow+1},
