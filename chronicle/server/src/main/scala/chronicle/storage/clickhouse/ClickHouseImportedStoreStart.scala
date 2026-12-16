@@ -169,7 +169,7 @@ private[chronicle] object ClickHouseImportedStoreStart {
   /** [[start]], and the comparison of the occurrence that the caller needs inside its own units. The proof is the same. */
   def lent(settings: EngineConfig, config: Config, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds): Resource[IO, Lent] =
     for {
-      seen <- Resource.eval(observe(settings, config, resolution, probed, bounds))
+      seen <- Resource.eval(observe(settings, config, resolution, probed, bounds, ReleasedLayout, CurrentLayout))
       engine <- ClickHouseEngine.resource(settings)
       wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes)))
       reader = new Reader(engine, wire, settings)
@@ -185,8 +185,16 @@ private[chronicle] object ClickHouseImportedStoreStart {
     * @param resolution `EmbeddingResolution.declared(config, Some(probed.adoption))`, made by the caller
     * @param bounds the bounds the import's run was made under (the transfer command's; production's by default) */
   def start(settings: EngineConfig, config: Config, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds): Resource[IO, ClickHouseDeclaredBootstrap.Ready] =
+    started(settings, config, resolution, probed, bounds, ReleasedLayout, CurrentLayout)
+
+  /** The layouts of [[chronicle.storage.transfer.SourceLayouts]] that every start of this store passes: the release layout and the current one. */
+  private[clickhouse] val ReleasedLayout: Int = chronicle.PostgresLifecycle.transferReleaseLayout
+  private[clickhouse] val CurrentLayout: Int = chronicle.PostgresLifecycle.searchFillSchema._2
+
+  /** [[start]] over the layouts from `released` to `current`. */
+  private[clickhouse] def started(settings: EngineConfig, config: Config, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds, released: Int, current: Int): Resource[IO, ClickHouseDeclaredBootstrap.Ready] =
     for {
-      seen <- Resource.eval(observe(settings, config, resolution, probed, bounds))
+      seen <- Resource.eval(observe(settings, config, resolution, probed, bounds, released, current))
       engine <- ClickHouseEngine.resource(settings)
       wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes)))
       ready <- Resource.eval(lend(new Reader(engine, wire, settings), config, seen))
@@ -208,7 +216,7 @@ private[chronicle] object ClickHouseImportedStoreStart {
   /** The whole proof, in one engine that is closed when it ends: the probe's reading again, the header against the
     * trusted bindings, the inventory and registry on one snapshot, the default importer's standing and journal, and the
     * reading once more. Every disagreement between two readings is [[Reason.Moved]]. */
-  private def observe(settings: EngineConfig, config: Config, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds): IO[ClickHouseImportedStoreEvidence.Facts] =
+  private def observe(settings: EngineConfig, config: Config, resolution: EmbeddingResolution, probed: Probe, bounds: Bounds, released: Int, current: Int): IO[ClickHouseImportedStoreEvidence.Facts] =
     IO.blocking(trusted(config, resolution, probed)).flatMap { authority =>
       readers(settings).use { reader =>
         val catalog = IndexProfileCatalog.current(config)
@@ -218,7 +226,7 @@ private[chronicle] object ClickHouseImportedStoreStart {
         (for {
           first <- reader.facts
           _ <- moved(first, probed.occurrence.facts)
-          _ <- IO(ClickHouseImportedStoreEvidence.bound(first.reservation, expected))
+          _ <- IO(ClickHouseImportedStoreEvidence.bound(first.reservation, expected, released, current))
           identity <- reader.identity
           // Per namespace: a present rule row is exact, an absent one is proved empty (`ClickHouseImportedStoreEvidence.bindings`).
           // Both bound: the collection inventory runs as designed. Otherwise its precondition (a laid-out binding) does not

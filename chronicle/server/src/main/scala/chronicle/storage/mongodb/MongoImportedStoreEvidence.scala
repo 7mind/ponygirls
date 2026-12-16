@@ -1,7 +1,7 @@
 package chronicle.storage.mongodb
 
-import chronicle.{DomainError, IndexProfileCatalog, PostgresLifecycle}
-import chronicle.storage.transfer.{Backend, CommitEvidence, JournalEntry, Phase, Refusal, Reservation, Sequence, TargetId, TransferFailure}
+import chronicle.{DomainError, IndexProfileCatalog}
+import chronicle.storage.transfer.{Backend, CommitEvidence, JournalEntry, Phase, Refusal, Reservation, Sequence, SourceLayouts, TargetId, TransferFailure}
 import chronicle.storage.transfer.Manifest.Placement
 import com.mongodb.MongoClientSettings
 import org.bson.BsonDocument
@@ -184,12 +184,13 @@ private[mongodb] object MongoImportedStoreEvidence {
   }
 
   /** The reservation that Complete recorded is the trusted bindings': the layout the source ended at, the placement (Store, or the
-    * Files root the operator selected, which `expected` carries),
+    * Files root the operator selected, which `expected` carries; the layout is admitted by [[SourceLayouts]] as a COMPLETED transfer's,
+    * between `released` and `current`),
     * the account key, the deployment, the adoption and the policy (never taken from the row being checked). The archive
     * identifier in the header has no trusted value here and is not compared. */
-  def bound(reservation: Reservation, expected: chronicle.PostgresTransferFence.Bindings): Unit = {
+  def bound(reservation: Reservation, expected: chronicle.PostgresTransferFence.Bindings, released: Int, current: Int): Unit = {
     val header = reservation.frozen.header
-    val agreed = header.sourceLayout == PostgresLifecycle.searchFillSchema._2 && header.placement == expected.placement &&
+    val agreed = SourceLayouts.admitted(header.sourceLayout, completed = true, released, current) && header.placement == expected.placement &&
       reservation.frozen.request.placement == expected.placement && header.freeze == reservation.id.value &&
       header.accountKeyIdentity == expected.accountKeyIdentity && header.deployment == expected.deployment &&
       header.adoption == expected.adoption && header.policy == expected.policy

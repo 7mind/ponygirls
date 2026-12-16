@@ -182,11 +182,11 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   /** A Files placement is admitted to the steps of an import only by a composition that holds the loan of its directory;
     * `files` admits it to the exact completion of [[complete]] alone, which needs no directory. The placement is always
     * the one this handle was selected with. */
-  private def bindings(r: Reservation, files: Boolean = false): Unit = {
+  private def bindings(r: Reservation, files: Boolean = false, completed: => Boolean = false): Unit = {
     val h = r.frozen.header
-    // The layout a frozen source carries is the last migration a completed start leaves, which the fence reads
-    // from the same place; the fence's own marker was that migration only until a later one was added.
-    check(h.sourceLayout == PostgresLifecycle.searchFillSchema._2, Refusal.SourceLayout)
+    // The layout a frozen source carries is the last migration a completed start leaves. [[SourceLayouts]] admits it: a completed
+    // transfer (the view holds its completion) from the release layout up to the current one, one in flight only at the current one.
+    check(SourceLayouts.admitted(h.sourceLayout, completed, PostgresLifecycle.transferReleaseLayout, PostgresLifecycle.searchFillSchema._2), Refusal.SourceLayout)
     check(r.placement == placement && (files || r.placement == Placement.Store || control.exists(_.loaned)), Refusal.Placement)
     check(h.accountKeyIdentity == accountKey, Refusal.AccountKey)
     check(h.deployment == deployment.identity && h.adoption == adoption && h.policy == policy, Refusal.Deployment)
@@ -248,7 +248,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     IO(issued.get().filter(_.admission == admission).fold(Vector.empty[Int])(_.retained)).flatMap(standingFor(Some(r.id), _)).flatMap {
       case TargetStanding.Disabled(_) => IO.raiseError(TransferFailure(Refusal.Disabled))
       case found @ TargetStanding.Verified(saved) => IO { check(saved.reservation == r, Refusal.WrongReservation); bindings(r); found }
-      case found @ TargetStanding.Complete(saved) => IO { check(saved.verified.reservation == r, Refusal.WrongReservation); bindings(r); found }
+      case found @ TargetStanding.Complete(saved) => IO { check(saved.verified.reservation == r, Refusal.WrongReservation); bindings(r, completed = true); found }
       case TargetStanding.Reserved(saved, _) => IO(check(saved == r, Refusal.WrongReservation)) *> approved
       case TargetStanding.Empty(_) => for {
         certified <- IO {
@@ -278,7 +278,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   private def matching(view: ReadView, r: Reservation, files: Boolean = false): Unit = {
     check(negative(view, r.id).isEmpty, Refusal.Disabled)
     check(view.get(State, Archive).exists(row => reservation(row) == r), Refusal.WrongReservation)
-    bindings(r, files); runBinding(view, r); ()
+    bindings(r, files, view.get(CompleteEvent, Archive).nonEmpty); runBinding(view, r); ()
   }
   private def importing(view: ReadView, r: Reservation): Unit = {
     matching(view, r)

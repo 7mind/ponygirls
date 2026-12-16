@@ -2,7 +2,7 @@ package chronicle.storage.clickhouse
 
 import chronicle.{EmbeddingLedger, IndexProfile, IndexProfileCatalog, SearchPolicy, SearchUnits, SessionProjection, StorageFailure}
 import chronicle.storage.files.RootBinding
-import chronicle.storage.transfer.{Backend, NativeHead, Reservation, TargetId, TransferFailure}
+import chronicle.storage.transfer.{Backend, NativeHead, Reservation, SourceLayouts, TargetId, TransferFailure}
 import chronicle.storage.transfer.Manifest.Placement
 import java.util.UUID
 import ponygirls.clickhouse.{Answer, ClickHouseClient, ClickHouseFailure, KeyRange, Parameter, Payload, ReadLimits, ReadView, Statement,
@@ -213,10 +213,10 @@ private[clickhouse] object ClickHouseImportedStoreEvidence {
   }
 
   /** The exact reservation that Complete recorded is the trusted bindings' (never taken from the row being checked):
-    * the layout the source ended at, the Store placement, the account key, the deployment, the adoption and the policy. */
-  def bound(reservation: Reservation, expected: chronicle.PostgresTransferFence.Bindings): Unit = {
+    * the layout the source ended at (admitted by [[SourceLayouts]] as a COMPLETED transfer's, between `released` and `current`), the Store placement, the account key, the deployment, the adoption and the policy. */
+  def bound(reservation: Reservation, expected: chronicle.PostgresTransferFence.Bindings, released: Int, current: Int): Unit = {
     val header = reservation.frozen.header
-    val agreed = header.sourceLayout == chronicle.PostgresLifecycle.searchFillSchema._2 && header.placement == expected.placement &&
+    val agreed = SourceLayouts.admitted(header.sourceLayout, completed = true, released, current) && header.placement == expected.placement &&
       reservation.frozen.request.placement == expected.placement && header.freeze == reservation.id.value &&
       header.accountKeyIdentity == expected.accountKeyIdentity && header.deployment == expected.deployment &&
       header.adoption == expected.adoption && header.policy == expected.policy

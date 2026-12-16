@@ -324,4 +324,20 @@ final class ClickHouseImportedStoreStartTest extends ClickHouseTransferFixture {
       starting()(Reason.Placement)
     }}
   }
+
+  test("a completed import one layout below the current layout is started, and a layout outside the range is refused by type and changes nothing") {
+    timed("source layouts below the current one") { ClickHouseFixture { f =>
+      val w = new World(f)
+      val done = w.complete()
+      val probed = probe(w)
+      // The layout the header carries, as the product's reader returns it from the stored rows.
+      val stored = probed.occurrence.facts.reservation.frozen.header.sourceLayout
+      assertEquals(stored, done.verified.reservation.frozen.header.sourceLayout)
+      def start(released: Int, current: Int): Resource[IO, ClickHouseDeclaredBootstrap.Ready] = ClickHouseImportedStoreStart.started(w.settings, deployed,
+        EmbeddingResolution.declared(deployed, Some(probed.adoption)), probed, batches, released, current)
+      run(start(stored, stored + 1).use(ready => IO.blocking(ready.native.security())))
+      unchanged(f.db, Reason.Declaration)(run(start(stored + 1, stored + 2).use(delivered)))
+      unchanged(f.db, Reason.Declaration)(run(start(stored - 2, stored - 1).use(delivered)))
+    }}
+  }
 }
