@@ -652,8 +652,9 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       val others=3L*archive.extraRows
       // Each request with its budget, the admitted sessions, their pieces, and their rows that are no pieces. What a
       // read sends, and so which plans the case holds, follows the size of the visible set against the budget's
-      // exact bound (SemanticLeg.complete, SemanticLeg.counted): the product's 125,000 pieces, and in two requests a
-      // bound under which the set is above it. A request without a required field sends its first pass, which ends
+      // exact bound (SemanticLeg.complete, SemanticLeg.counted): the product's, which every set here is within
+      // (SemanticLegBudget.exactPieces), and in two requests a bound under which the set is above it. A request
+      // without a required field sends its first pass, which ends
       // after one batch here, then the count up to a bound, then the leg once more. A request under a required field
       // (unit LC) sends the count first, behind the gate, and then its page: with the leg exact where the set is
       // within the bound; through the index, and once more under the second pass's settings, where it is above.

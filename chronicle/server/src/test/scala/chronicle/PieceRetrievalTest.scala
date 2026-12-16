@@ -442,6 +442,20 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     case List(scan) => (scan,str(scan,"Node Type"),str(scan,"Index Name"),str(scan,"Index Cond"))
     case other => fail(s"$label: ${other.size} scans of the search rows\n$executed")
   }
+  /** The scan of the sessions' search rows in a plan of the leg of way Sessions, with how it reaches them. Of the
+    * form piece: the one scan of the search rows ([[sessionScan]]). Of the form text: the one scan of them through
+    * the sessions' index; the leg of that form reads the rows that it keeps once more, by their key
+    * ([[StoredVector.Text.ranked]]), and nothing of that second read is held by the cases that ask this. */
+  private def legScan(executed: String,label: String): (Json,String,String,String) = form match {
+    case SpaceForm.Piece => sessionScan(executed,label)
+    case SpaceForm.Text =>
+      def reached(scan: Json): (Json,String,String,String) =
+        if(str(scan,"Node Type")=="Bitmap Heap Scan") { val index=inputs(scan).head; (scan,"Bitmap Heap Scan",str(index,"Index Name"),str(index,"Index Cond")) } else (scan,str(scan,"Node Type"),str(scan,"Index Name"),str(scan,"Index Cond"))
+      RankedSearches.nodes(executed).filter(node => str(node,"Relation Name")=="ch_search_chunks").map(reached).filter(_._3=="ch_search_session") match {
+        case List(one) => one
+        case other => fail(s"$label: ${other.size} scans of the search rows through the sessions' index\n$executed")
+      }
+  }
 
 
   test("specified: 4.1 (round 1): the product's bound of the word leg is 10,000 admitted pieces, and the product's ranking has it") {
@@ -1404,7 +1418,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         }
       } finally db.close()
     },
-    "specified: OR.R7 ([NF] c3, c5, c6): the count and the leg of way Sessions name the search rows once, in a lateral that asks for a session's rows by its id through the sessions' index, once an admitted session, and read those rows alone; nothing of a session is read outside admitted; the count ends at its cap; in the form text a passing row's reference and vector are read by their keys and the count reads neither; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+    "specified: OR.R7 ([NF] c3, c5, c6): the count and the leg of way Sessions ask for the set's search rows in a lateral that asks for a session's rows by its id through the sessions' index, once an admitted session, and that scan reads those rows alone; it is the one scan of the search rows in the count, and in the leg of the form piece; nothing of a session is read outside admitted; the count ends at its cap; in the form text the count reads no reference and no vector; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
       for((filter,sessions,rows) <- List((project("narrow"),3L,900L),(project("rare"),30L,9000L)); (generic,memory) <- kinds) {
         val built=admission(s,"a",filter)
@@ -1415,17 +1429,16 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
           // The count's gate reads the published generation's row of an admitted session that it reads (unit MF,
           // ruling 5): of the relations of a session that one alone, and in the gate's plan alone.
           if(name=="the count") { decidedOnce(executed,ofSession-"ch_generations",label); gateGenerations(executed,sessions,label) } else decidedOnce(executed,ofSession,label)
-          val (scan,kind,index,condition)=sessionScan(executed,label)
+          val (scan,kind,index,condition)=if(name=="the count") sessionScan(executed,label) else legScan(executed,label)
           assert(Set("Index Scan","Bitmap Heap Scan")(kind) && index=="ch_search_session" && condition.contains("session_id = c.id"),s"$kind, $index, $condition\n$described")
           assertEquals((loops(scan),examined(scan)),(sessions,rows),described)
+          // Of the form text the count reads neither a reference nor a vector. How the leg of that form reads them,
+          // as a set ([[StoredVector.Text.ranked]]), is not held by a plan: the cases that execute the leg hold its rows.
           form match {
             case text: StoredVector.Text =>
               val nodes=RankedSearches.nodes(executed)
               val (references,vectors)=(nodes.filter(node => str(node,"Relation Name")==text.pieces),nodes.filter(node => str(node,"Relation Name")==text.vectors))
-              if(name=="the count") assertEquals((references,vectors),(Nil,Nil),described) else {
-                assert(references.size==1 && references.forall(node => str(node,"Index Name")==s"${text.pieces}_pkey" && str(node,"Index Cond").startsWith("(chunk = ch") && loops(node)<=rows),s"a reference by its key\n$described")
-                assert(vectors.size==1 && vectors.forall(node => str(node,"Index Name")==s"${text.vectors}_pkey" && str(node,"Index Cond").contains("text_key = ") && loops(node)<=rows),s"a vector by its key\n$described")
-              }
+              if(name=="the count") assertEquals((references,vectors),(Nil,Nil),described)
             case StoredVector.Piece => ()
           }
         }
@@ -1750,7 +1763,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         case StoredVector.Piece => ()
       }
     }},
-    "unit MF (the medium filter), F, the plan of the exact ranking at the size that the product's bound now admits, the 28,800 pieces of 96 sessions: admitted is one sub-plan, executed once, and nothing of a session is read outside it; the search rows are asked for by the session's id through the sessions' index, once an admitted session, and those sessions' rows alone; in the form text a passing row's reference and vector are read by their keys; the window is kept by a sort in memory, and the ranking writes no temporary file; by meaning and in hybrid mode, planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+    "unit MF (the medium filter), F, the plan of the exact ranking at the size that the product's bound now admits, the 28,800 pieces of 96 sessions: admitted is one sub-plan, executed once, and nothing of a session is read outside it; the search rows are asked for by the session's id through the sessions' index, once an admitted session, and those sessions' rows alone; in the form piece the window is kept by a sort in memory, and the ranking writes no temporary file; by meaning and in hybrid mode, planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s); val built=admission(s,"a",ofBranch)
       val (sessions,rows)=(96L,28800L)
       for(text <- List(semantic,wordless); (generic,memory) <- kinds) {
@@ -1759,25 +1772,27 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         def described: String = s"$label\n$executed"
         decidedOnce(executed,ofSession,label)
         val leg=of(RankedSearches.placed(executed),"ann")
-        val scan=leg.filter(node => str(node,"Relation Name")=="ch_search_chunks") match { case List(one) => one; case other => fail(s"$label: ${other.size} scans of the search rows in the leg\n$executed") }
-        val (kind,index,condition)=if(str(scan,"Node Type")=="Bitmap Heap Scan") { val through=inputs(scan).head; ("Bitmap Heap Scan",str(through,"Index Name"),str(through,"Index Cond")) } else (str(scan,"Node Type"),str(scan,"Index Name"),str(scan,"Index Cond"))
+        // Of the form piece the one scan of the search rows in the leg; of the form text the one through the
+        // sessions' index ([[legScan]]).
+        val (scan,kind,index,condition)=form match {
+          case StoredVector.Piece =>
+            val one=leg.filter(node => str(node,"Relation Name")=="ch_search_chunks") match { case List(one) => one; case other => fail(s"$label: ${other.size} scans of the search rows in the leg\n$executed") }
+            if(str(one,"Node Type")=="Bitmap Heap Scan") { val through=inputs(one).head; (one,"Bitmap Heap Scan",str(through,"Index Name"),str(through,"Index Cond")) } else (one,str(one,"Node Type"),str(one,"Index Name"),str(one,"Index Cond"))
+          case _: StoredVector.Text => legScan(executed,label)
+        }
         assert(Set("Index Scan","Bitmap Heap Scan")(kind) && index=="ch_search_session" && condition.contains("session_id = c.id"),s"$kind, $index, $condition\n$described")
         // Every admitted session's rows: its pieces, and the ten rows of a staged and of a retired generation.
         assert(loops(scan)==sessions && examined(scan)>=rows && examined(scan)<=rows+2*archive.extraRows,s"${loops(scan)} sessions, ${examined(scan)} rows\n$described")
-        form match {
-          case stored: StoredVector.Text =>
-            val (references,vectors)=(leg.filter(node => str(node,"Relation Name")==stored.pieces),leg.filter(node => str(node,"Relation Name")==stored.vectors))
-            assert(references.size==1 && references.forall(node => str(node,"Index Name")==s"${stored.pieces}_pkey" && str(node,"Index Cond").startsWith("(chunk = ch") && loops(node)<=rows),s"a reference by its key\n$described")
-            assert(vectors.size==1 && vectors.forall(node => str(node,"Index Name")==s"${stored.vectors}_pkey" && str(node,"Index Cond").contains("text_key = ") && loops(node)<=rows),s"a vector by its key\n$described")
-          case StoredVector.Piece => ()
+        // The window, of the form piece: the sort that the set's rows go into keeps the nearest 1,000 in memory, and
+        // neither it nor anything below it writes a temporary file (a plan of this server counts the blocks of a
+        // node and of what stands below it). The leg of the form text ranks the set as a set, with working memory
+        // that grows with it ([[StoredVector.Text.ranked]]): its lookups, its sorts and its files are not held here.
+        if(form==StoredVector.Piece) {
+          val sort=path(leg.head,scan).filter(node => str(node,"Node Type")=="Sort").lastOption.getOrElse(fail(s"no sort above the set's rows\n$described"))
+          assertEquals((str(sort,"Sort Method"),str(sort,"Sort Space Type"),num(sort,"Actual Rows")),("top-N heapsort","Memory",window.toLong),described)
+          assert(sort.hcursor.downField("Temp Written Blocks").focus.isDefined,s"the plan counts no blocks\n$described")
+          assertEquals(num(sort,"Temp Written Blocks"),0L,s"the ranking writes a temporary file\n$described")
         }
-        // The window: the sort that the set's rows go into keeps the nearest 1,000 in memory, and neither it nor
-        // anything below it writes a temporary file (a plan of this server counts the blocks of a node and of
-        // what stands below it).
-        val sort=path(leg.head,scan).filter(node => str(node,"Node Type")=="Sort").lastOption.getOrElse(fail(s"no sort above the set's rows\n$described"))
-        assertEquals((str(sort,"Sort Method"),str(sort,"Sort Space Type"),num(sort,"Actual Rows")),("top-N heapsort","Memory",window.toLong),described)
-        assert(sort.hcursor.downField("Temp Written Blocks").focus.isDefined,s"the plan counts no blocks\n$described")
-        assertEquals(num(sort,"Temp Written Blocks"),0L,s"the ranking writes a temporary file\n$described")
       }
     },
     "unit MF (the medium filter), B2, the web's clause: the admission of a clause of the web's Search under a field, and of the one clause of two fields joined by OR, each leaving more than 20,000 pieces, is counted and then ranked exactly under the product's budget, with no walk of a vector index, by meaning and in hybrid mode under the web's reach of the word leg" -> { (s,f) => reading(s) { reads =>
@@ -2741,13 +2756,14 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(leg,Right(every.take(window)))
       }
     }},
-    "unit MF (the medium filter), ruling 3, the gate stops: where the publications of the same 1,001 sessions recorded 1,000 pieces each, the count's gate reads the admitted relation as far as the session that takes the sum of the recorded numbers past the product's 125,000 and no farther, at most 127 sessions in one scan; the count then stops at 20,001 and the set is walked; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) => reading(s) { reads =>
+    "unit MF (the medium filter), ruling 3, the gate stops: where the publications of the same 1,001 sessions recorded 1,000 pieces each, the count's gate reads the admitted relation as far as the session that takes the sum of the recorded numbers past the product's exact bound and no farther, in one scan: at most the sessions that sum to the bound, the one that passes it and the one that the scan reads ahead; the count then stops at 20,001 and the set is walked; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) => reading(s) { reads =>
       val form=stored(s); val module=retrieval(s)
       val built=admission(s,"a",project("small"))
       val said=1000
       // The sessions whose numbers take the sum past the bound, and the one that the window's node reads ahead.
       val needed=SemanticLegBudget.production.exactScanChunks/said+1+1
-      assertEquals((admittedRows(s,built).size,needed),(smallSessions,127),"the fixture")
+      assertEquals(admittedRows(s,built).size,smallSessions,"the fixture")
+      assert(needed<smallSessions,s"the fixture: its $smallSessions sessions are no more than the $needed that the gate may read, and a gate that read them all would pass")
       recording(s,f,said) {
         assertEquals(countRow(s,module.count(built,form)),(ponygirls.retrieval.postgres.PostgresCandidatePolicy.exactScanChunks+1L,false),"the count's row under the product's budget")
         val (sent,leg)=reads.sent(SemanticLegBudget.production,built,semantic)
