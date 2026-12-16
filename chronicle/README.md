@@ -261,7 +261,8 @@ The same four columns for `mongodb` and `clickhouse` are on each store's page.
 
 On PostgreSQL and in memory the uploads are kept in the store, and a server file with `files: "filesystem"` is refused there
 in this revision, in the stage `config` before anything is contacted; the file-system placement is selectable on MongoDB and
-ClickHouse (their pages above).
+ClickHouse (their pages above). There a directory path with a component that contains the Unicode replacement character
+(U+FFFD) is refused `store-binding`.
 
 PostgreSQL requires `jdbcUrl`, `databaseUser`, `databasePasswordFile` and `databaseLimits`, with the existing rules
 for the optional pool sizing and start wait inside `databaseLimits`. For `memory` omit all four, or supply the whole
@@ -349,8 +350,9 @@ credentials stay in files), and
 A single native section is selected by being there; with both, `"storage": "mongodb"` or `"storage": "clickhouse"` selects
 one, and the other is checked but never opened. `sourceArchive` pins the archive the command may act on. The scratch
 directory is persistent, absolute, already exists, is owned by the service account with mode `0700`, lies on a local disk
-under protected ancestors and is not a symbolic link; the command creates nothing outside it. A misspelt member is refused,
-not defaulted.
+under protected ancestors and is not a symbolic link; the command creates nothing outside it. A path with a component that
+contains the Unicode replacement character (U+FFFD) is refused as an invalid `transfer.scratchDirectory`. A misspelt member
+is refused, not defaulted.
 
 **Before `run`.** Back up the PostgreSQL database, the configuration and keys, and the target's configuration together.
 Stop **both** serving modes (`serve` and `serve-standby`), every automatic restart of them, `migrate`, `reseed-claim-order`,

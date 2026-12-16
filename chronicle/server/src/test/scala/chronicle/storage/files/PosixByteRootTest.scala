@@ -62,6 +62,8 @@ final class PosixByteRootTest extends munit.FunSuite {
     case Inherited, Unset
     case Named(path: Path)
   }
+  // A runaway guard for the start of a fresh JVM, not a bound of the product: the four children of this suite took 1.4 s
+  // in all at host load 13 to 18 (16 December 2026). Confirmed by the coordinator at the merge (owner's rule Q626).
   private val ChildDeadlineSeconds = 60L
 
   /** Runs PosixByteRootChild in a fresh JVM with this test's class path and the given bridge library; its one line. */
