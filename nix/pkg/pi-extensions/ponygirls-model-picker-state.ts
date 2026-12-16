@@ -226,11 +226,86 @@ export function currentFavourite(state: PickerState, row: FavouriteModel): Favou
 	return current;
 }
 
-export function replaceFavourite(state: PickerState, row: FavouriteModel, change: { key: ModelKey } | { windowTokens: number | undefined }): PickerState {
+export function replaceFavourite(state: PickerState, row: FavouriteModel, change: { windowTokens: number | undefined }): PickerState {
 	const current = currentFavourite(state, row);
 	const updated = { ...current, ...change };
 	if (updated.windowTokens === undefined) delete updated.windowTokens;
 	return { ...state, favourites: state.favourites.map(item => item === current ? updated : item) };
+}
+
+export interface FavouriteUpgrade {
+	row: FavouriteModel;
+	target: ModelKey;
+}
+
+function variantKey(item: Favourite): string {
+	return JSON.stringify([item.key, item.effort, item.windowTokens]);
+}
+
+export function upgradeFavourites(state: PickerState, changes: readonly FavouriteUpgrade[], deduplicate: boolean) {
+	const updates = new Map<EntryId, Favourite | undefined>();
+	const merged = new Map<EntryId, EntryId>();
+	const destinations = new Set<string>();
+	for (const { row, target } of changes) {
+		const entry = { ...currentFavourite(state, row), key: target };
+		updates.set(entry.id, entry);
+		destinations.add(variantKey(entry));
+	}
+	if (deduplicate) {
+		const groups = new Map<string, Favourite[]>();
+		for (const before of state.favourites) {
+			const entry = updates.get(before.id) ?? before;
+			const variant = variantKey(entry);
+			if (!destinations.has(variant)) continue;
+			const group = groups.get(variant);
+			if (group) group.push(entry);
+			else groups.set(variant, [entry]);
+		}
+		for (const group of groups.values()) {
+			if (group.length < 2) continue;
+			group.sort((a, b) => selectionAt(state, b.id) - selectionAt(state, a.id) ||
+				Number(updates.has(a.id)) - Number(updates.has(b.id)));
+			const [keeper, ...duplicates] = group;
+			updates.set(keeper.id, keeper);
+			for (const entry of duplicates) {
+				updates.set(entry.id, undefined);
+				merged.set(entry.id, keeper.id);
+			}
+		}
+	}
+	const favourites = state.favourites.flatMap(before => {
+		if (!updates.has(before.id)) return [before];
+		const entry = updates.get(before.id);
+		return entry ? [entry] : [];
+	});
+	return { state: { ...state, favourites }, merged, undo: (live: PickerState) => undoUpgrade(live, state.favourites, updates) };
+}
+
+function undoUpgrade(state: PickerState, before: readonly Favourite[], updates: ReadonlyMap<EntryId, Favourite | undefined>): PickerState {
+	const live = new Map(state.favourites.map(entry => [entry.id, entry]));
+	for (const [id, expected] of updates) {
+		const actual = live.get(id);
+		if (expected ? !actual || variantKey(actual) !== variantKey(expected) : actual) {
+			throw new Error("Favourite changed in another session; reopen the picker");
+		}
+	}
+	// Restore removed rows relative to the old list, leaving concurrent additions in place.
+	const favourites = [...state.favourites];
+	const previousIds = new Set(before.map(entry => entry.id));
+	let insertAt = 0;
+	for (const [index, entry] of favourites.entries()) {
+		if (previousIds.has(entry.id)) insertAt = index + 1;
+	}
+	for (const entry of [...before].reverse()) {
+		const index = favourites.findIndex(item => item.id === entry.id);
+		if (index >= 0) {
+			insertAt = index;
+			if (updates.has(entry.id)) favourites[index] = entry;
+		} else if (updates.has(entry.id)) {
+			favourites.splice(insertAt, 0, entry);
+		}
+	}
+	return { ...state, favourites };
 }
 
 /**
