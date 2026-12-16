@@ -91,4 +91,62 @@ final class PosixScratchAdmissionTest extends munit.FunSuite {
       assertEquals(facts(base), before)
     }
   }
+
+  test("a name substituted after its directory is held stops the walk there: at the base, an intermediate and the leaf") {
+    for (depth <- 0 to 2) owned { root =>
+      val base = root.resolve("base")
+      val chain = Vector(base, base.resolve("mid"), base.resolve("mid").resolve("leaf"))
+      chain.foreach(dir(_, "700"))
+      val leaf = chain.last
+      assertEquals(TransferCommandBindings.inspectedScratch(base, leaf, _ => ()), leaf, "control: the same walk with names left alone")
+      val displaced = root.resolve("displaced")
+      val seen = ListBuffer.empty[Path]
+      var substituted = Map.empty[String, List[AnyRef]]
+      // The replacement is as admissible as what it replaces: only the held inode's identity tells them apart.
+      def substitute(name: Path): Unit = {
+        seen += name
+        if (name == chain(depth) && !Files.exists(displaced, NoFollow)) {
+          Files.move(name, displaced)
+          chain.drop(depth).foreach(dir(_, "700"))
+          substituted = facts(root)
+        }
+      }
+      val refused = intercept[Invalid](TransferCommandBindings.inspectedScratch(base, leaf, substitute))
+      assertEquals(refused.member, Member, s"depth $depth")
+      assertEquals(seen.toVector, chain.take(depth + 1), s"the walk went on below the substituted name at depth $depth")
+      assertEquals(heldUnder(root), 0, s"depth $depth")
+      assertEquals(facts(root), substituted, s"depth $depth")
+    }
+  }
+
+  test("a nested walk holds each directory while it descends; repeated refusals of a later component release all and change nothing") {
+    owned { root =>
+      val base = dir(root.resolve("base"), "700")
+      val shared = dir(base.resolve("shared"), "700")
+      val inner = dir(shared.resolve("inner"), "755")
+      val scratch = dir(inner.resolve("scratch"), "700")
+      Files.writeString(scratch.resolve("kept"), "not required to be empty")
+      // Trusted: a sticky shared-writable directory of this uid below the base, and anything above the vouched base.
+      chmod(shared, "1777")
+      chmod(root, "777")
+      val held = ListBuffer.empty[(Path, Int)]
+      assertEquals(TransferCommandBindings.inspectedScratch(base, scratch, name => held += name -> heldUnder(root)), scratch)
+      assertEquals(held.toList, List(base, shared, inner, scratch).zipWithIndex.map((name, i) => name -> (i + 1)))
+      assertEquals(heldUnder(root), 0)
+      chmod(root, "700")
+
+      val replaceable = dir(dir(inner.resolve("replaceable"), "777").resolve("scratch"), "700")
+      val sticky = dir(inner.resolve("sticky"), "1700")
+      val loose = dir(inner.resolve("loose"), "750")
+      val alias = Files.createSymbolicLink(inner.resolve("alias"), scratch)
+      val missing = inner.resolve("missing").resolve("scratch")
+      val before = facts(root)
+      for (_ <- 1 to 20; path <- Vector(replaceable, sticky, loose, alias, missing))
+        assertEquals(intercept[Invalid](TransferCommandBindings.checkedScratchWithin(base, path)).member, Member, path.toString)
+      assertEquals(heldUnder(root), 0)
+      assertEquals(facts(root), before)
+      assertEquals(TransferCommandBindings.checkedScratchWithin(base, scratch), scratch)
+      assertEquals(heldUnder(root), 0)
+    }
+  }
 }

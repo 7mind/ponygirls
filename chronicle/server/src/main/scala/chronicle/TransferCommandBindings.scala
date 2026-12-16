@@ -789,7 +789,10 @@ private[chronicle] object TransferCommandBindings {
     * and never followed, and must be the inode its name shows now (no-follow named facts: type, device and inode, read
     * with the owner and mode the rules judge) before the walk descends into it or returns. Nothing is created or
     * changed; every directory held is closed on every exit. The bridge's prerequisite refusal is this member's. */
-  private[chronicle] def checkedScratchWithin(base: Path, path: Path): Path = configured(ScratchMember) {
+  private[chronicle] def checkedScratchWithin(base: Path, path: Path): Path = inspectedScratch(base, path, _ => ())
+
+  /** `checkedScratchWithin` with `observing` called just before each name's facts are read (a test changes a name there). */
+  private[chronicle] def inspectedScratch(base: Path, path: Path, observing: Path => Unit): Path = configured(ScratchMember) {
     val proc = Path.of("/proc")
     def need(ok: Boolean): Unit = if (!ok) throw Invalid(ScratchMember)
     need(base.isAbsolute && base.normalize() == base && path.startsWith(base) && path.normalize() == path)
@@ -798,6 +801,7 @@ private[chronicle] object TransferCommandBindings {
 
     def descend(dir: PosixDirectory, name: Path, rest: List[String]): Unit = {
       val held = dir.stat()
+      observing(name)
       val named = Files.readAttributes(name, "unix:dev,ino,uid,mode,isDirectory", LinkOption.NOFOLLOW_LINKS)
       def number(key: String): java.lang.Number = named.get(key).asInstanceOf[java.lang.Number]
       val owner = number("uid").intValue()
