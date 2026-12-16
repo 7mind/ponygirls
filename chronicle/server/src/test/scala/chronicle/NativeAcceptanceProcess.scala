@@ -65,11 +65,14 @@ object NativeAcceptanceProcess extends munit.Assertions {
     case loader: java.net.URLClassLoader => loader.getURLs.map(url => Path.of(url.toURI).toString).mkString(java.io.File.pathSeparator)
     case _ => System.getProperty("java.class.path")
   }
-  private def launcher: Path = Path.of(System.getProperty("java.home"), "bin", "java")
+  /** The executable of this test JVM itself. `java.home/bin/java` can be a wrapper script that ends by executing it: a
+    * child started through the script would run the script's shell until then. The child inherits this JVM's
+    * environment, which that script set. */
+  private lazy val launcher: Path = Path.of("/proc/self/exe").toRealPath()
   /** The command line and the identity its process must run under. */
   private def started(entrance: Entrance, arguments: Seq[String]): (Seq[String], Path, Identity) = entrance match {
     case native: Entrance.Native => (native.path.toString +: arguments, native.file, native.identity)
-    case Entrance.Jvm => val file = launcher.toRealPath(); (Seq(launcher.toString, "-cp", classpath, "chronicle.Main") ++ arguments, file, identity(file))
+    case Entrance.Jvm => (Seq(launcher.toString, "-cp", classpath, "chronicle.Main") ++ arguments, launcher, identity(launcher))
   }
 
   private val live = ConcurrentHashMap.newKeySet[Owned]()
