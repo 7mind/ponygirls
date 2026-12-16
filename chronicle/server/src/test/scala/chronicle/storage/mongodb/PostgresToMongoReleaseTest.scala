@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.*
-import chronicle.storage.transfer.{SourceStanding, TransferCommandTestInputs}
+import chronicle.storage.transfer.{RootReceipt, SourceStanding, TransferCommandTestInputs}
 import chronicle.storage.transfer.TransferPairSupport as Pair
 import io.circe.Json
 import java.io.{OutputStream, PrintStream}
@@ -27,6 +27,8 @@ final class PostgresToMongoReleaseTest extends munit.FunSuite {
   // 20); the Store case in 55.0 s. Three times the largest, rounded up to 15 s (Q626). Set by the coordinator.
   override val munitTimeout: Duration = 450.seconds
 
+  /** A request that is not answered fails after the suite's own limit, instead of waiting silently for it. */
+  private def requestLimit: java.time.Duration = java.time.Duration.ofNanos(munitTimeout.toNanos)
   private val privateMode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
   private def load: String = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ')
   private def timed[A](name: String)(body: => A): A = {
@@ -80,7 +82,7 @@ final class PostgresToMongoReleaseTest extends munit.FunSuite {
     def close(): Unit = http.close()
     private val token = Files.readString(Path.of(c.staticTokens.head.tokenFile))
     private def send(path: String, edit: HttpRequest.Builder => HttpRequest.Builder): HttpResponse[Array[Byte]] =
-      http.send(edit(HttpRequest.newBuilder(URI.create(c.allowedOrigin + path)).header("Origin", c.allowedOrigin)).build(), HttpResponse.BodyHandlers.ofByteArray())
+      http.send(edit(HttpRequest.newBuilder(URI.create(c.allowedOrigin + path)).timeout(requestLimit).header("Origin", c.allowedOrigin)).build(), HttpResponse.BodyHandlers.ofByteArray())
     private def post(path: String, body: Json, headers: (String, String)*) = send(path, b =>
       headers.foldLeft(b.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)))((r, h) => r.header(h._1, h._2)))
     private def login(user: String): String =
@@ -130,7 +132,8 @@ final class PostgresToMongoReleaseTest extends munit.FunSuite {
       Pair.started(c) { db =>
         val first = Fixtures.snapshot()
         val receipt = new PostgresArchive(db, c).ingest("a", first)
-        val archive = run(new PostgresTransferFence(db, Pair.inputs(c, db).binding).standing) match {
+        val binding = Pair.inputs(c, db).binding
+        val archive = run(new PostgresTransferFence(db, binding).standing) match {
           case SourceStanding.Active(a) => a
           case other => fail(s"the fresh archive is not Active: $other")
         }
@@ -138,6 +141,9 @@ final class PostgresToMongoReleaseTest extends munit.FunSuite {
         val transfer = TransferCommandTestInputs.put(TransferCommandTestInputs.put(TransferCommandTestInputs.settings(c, archive, scratch), "staticTokens", tokens(c)),
           "mongodb", Json.obj("url" -> Json.fromString(mongo.db.endpoint.uri), "database" -> Json.fromString(mongo.db.endpoint.database)))
         completed(migrate(transfer, dir, UUID.randomUUID()))
+        // The source's own standing, on a connection opened after the command: the command's line is not the witness.
+        val standing = scala.util.Using.resource(new Database(c, db.profiles))(d => run(new PostgresTransferFence(d, binding).standing))
+        assert(standing.isInstanceOf[SourceStanding.Retired], s"the source stands as ${standing.getClass.getSimpleName}")
         twice(serving(c, mongo, dir, Nil), c)(client => assertEquals(client.raw("a", receipt.sessionId, receipt.revision), Right(first.files.head.content)))
       }
     }}}}
@@ -151,6 +157,12 @@ final class PostgresToMongoReleaseTest extends munit.FunSuite {
         val scratch = Files.createDirectory(dir.resolve("scratch"), privateMode)
         val transfer = w.json.hcursor.downField("transfer").focus.get.mapObject(_.add("scratchDirectory", Json.fromString(scratch.toString)))
         completed(migrate(TransferCommandTestInputs.put(TransferCommandTestInputs.put(w.json, "transfer", transfer), "staticTokens", tokens(w.cfg)), dir, w.id.value))
+        // The source's own standing and its hand-off receipt, on a connection opened after the command (the bindings are the world's: its configuration
+        // carries the token; the world's own `authority` is built from a file without it): the command's line is not the witness.
+        scala.util.Using.resource(new Database(w.cfg, w.db.profiles))(d => run(new PostgresTransferFence(d, w.inputs.binding).rootStanding)) match {
+          case (SourceStanding.Retired(_), Some(RootReceipt.Handoff(_))) => ()
+          case other => fail(s"the source stands as ${other._1.getClass.getSimpleName}, receipt ${other._2.map(_.getClass.getSimpleName)}")
+        }
         val inherited = Json.obj("directory" -> Json.fromString(w.root.path.toString), "pin" -> w.pinJson(w.pin))
         twice(serving(w.cfg, mongo, dir, List("inheritedFiles" -> inherited)), w.cfg)(client =>
           assertEquals(client.raw("a", seeded.s1, 2), Right(c2.raw)))
