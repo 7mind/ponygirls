@@ -1295,6 +1295,8 @@
                 toolsHmModule = import ./nix/hm/tools.nix { inherit inputs; };
               };
               manure-portable-root = import ./nix/tests/manure-portable-root.nix { inherit pkgs; manurePackage = packages.manure; };
+              # linkNew under fs.protected_hardlinks=1, as an unprivileged user of an owned VM.
+              posix-jni-extensions-vm = import ./nix/tests/posix-jni-extensions-vm.nix { inherit pkgs; };
               backend-coassembly = pkgs.callPackage ./nix/tests/backend-coassembly.nix { squishLib = inputs.squish.lib; };
               # Each native Chronicle store's VM check, from its own release leaf; absent while the leaf gives none:
               # `nix build .#onDemand.chronicle-mongodb-vm`, `.#onDemand.chronicle-clickhouse-vm`.
