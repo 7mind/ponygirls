@@ -16,7 +16,7 @@
  * Favourites and last-selection times persist in
  * $PI_CODING_AGENT_DIR/model-picker.json (default ~/.pi/agent/model-picker.json).
  * Each favourite has a stable id, recency and independent effort/window pins.
- * Ctrl+U upgrades just that entry; Enter switches. All applies the last stored
+ * Ctrl+U upgrades matching favourites; click ↑ for one. Enter switches. All applies the last stored
  * variant and hides older generations until Ctrl+A. Ctrl+W edits a saved window
  * on Favourites, or a session-only window in Effort. Choosing during a turn
  * queues the switch instead: it applies automatically at the next turn end,
@@ -122,7 +122,12 @@ interface PendingSwitch {
 
 let pending: PendingSwitch | undefined;
 
-type PickerAction = "choose" | "favourite" | "cycle" | "switch" | "page" | "close" | "toggle-older" | "upgrade" | "context";
+type PickerAction = "choose" | "favourite" | "cycle" | "switch" | "page" | "close" | "toggle-older" | "upgrade" | "upgrade-matches" | "context";
+
+interface FavouriteUpgrade {
+	before: FavouriteModel;
+	after: FavouriteModel;
+}
 
 function rule(theme: Theme, width: number): string {
 	return bodyLine(theme.fg("dim", "─".repeat(Math.max(0, width - 2 * MARKER_WIDTH))), width);
@@ -347,7 +352,7 @@ class ModelPicker implements BoxedBody {
 	private readonly newer: (model: ModelRef) => Model<any> | undefined;
 	private readonly filter: Input;
 	private favourites: FavouriteModel[];
-	private undo?: FavouriteModel;
+	private undo?: FavouriteUpgrade[];
 	private note?: string;
 	private editor?: WindowChoice;
 	private editorLine = 0;
@@ -402,11 +407,12 @@ class ModelPicker implements BoxedBody {
 		if (result === this.state) return false;
 		this.state = result;
 		this.favourites = favouriteModels(this.models, result);
+		this.undo = undefined;
+		this.note = undefined;
 		return true;
 	}
 
 	private focus(index: number): void {
-		if (index !== this.selected) this.undo = undefined;
 		this.selected = index;
 		this.note = undefined;
 	}
@@ -431,18 +437,27 @@ class ModelPicker implements BoxedBody {
 		const tab = MODEL_TABS[index];
 		if (tab === undefined || this.editor) return;
 		this.tab = tab;
-		this.undo = undefined;
 		this.focus(0);
 	}
 
-	private footer(width: number, row: FavouriteModel | undefined, pages: boolean): { lines: string[]; hits: Hit[] } {
+	private upgradeHint(rows: readonly FavouriteModel[]): string | undefined {
+		if (this.tab !== "favourites") return undefined;
+		if (this.undo) return this.undo.length === 1 ? "undo upgrade" : `undo ${this.undo.length} upgrades`;
+		const count = rows.filter(row => {
+			const target = this.newer(row);
+			return target && !this.incompatible(row, target);
+		}).length;
+		if (!count) return undefined;
+		return this.filter.getValue() ? `upgrade ${count} ${count === 1 ? "match" : "matches"}` : `upgrade all (${count})`;
+	}
+
+	private footer(width: number, row: FavouriteModel | undefined, upgrade: string | undefined, pages: boolean): { lines: string[]; hits: Hit[] } {
 		if (this.editor) return { lines: this.editor.render(width, "Favourite"), hits: [] };
 		const saved = this.tab === "favourites";
 		const edits: ActionHint<PickerAction>[] = [];
 		const navigation: ActionHint<PickerAction>[] = [];
+		if (upgrade) edits.push({ key: ctrlKey("u"), action: upgrade, command: "upgrade-matches" });
 		if (row) {
-			const target = saved ? this.newer(row) : undefined;
-			if (this.undo || target) edits.push({ key: ctrlKey("u"), action: this.undo ? "undo upgrade" : `upgrade to ${target!.id}`, command: "upgrade" });
 			edits.push({ key: EFFORT_CYCLE_GLYPH, action: "effort", command: "cycle" });
 			if (saved) edits.push({ key: WINDOW_HINT, action: "context", command: "context" });
 			if (!row.unavailable) navigation.push({ key: KEY.enter, action: "use", command: "choose" });
@@ -454,12 +469,18 @@ class ModelPicker implements BoxedBody {
 		navigation.push({ key: KEY.esc, action: "close", command: "close" });
 		const hints = actionHints(this.theme, width, [edits, navigation], MARKER_WIDTH);
 		const current = this.ctx.model;
-		const status = this.note ? this.theme.fg("warning", this.note) : !current ? "No model selected" :
+		const status = !current ? "No model selected" :
 			this.theme.fg("muted", "In use  ") + this.theme.fg("text", modelKey(current)) + this.theme.fg("muted", ` · ${this.ctx.thinkingLevel} · ${windowText(current.contextWindow)}`);
-		const lines = wrapTextWithAnsi(status, Math.max(1, width - MARKER_WIDTH)).map(s => bodyLine(s, width));
+		const message = [
+			saved && this.undo && this.theme.fg("success", `Upgraded ${this.undo.length}`),
+			this.note && this.theme.fg("warning", this.note),
+		].filter(Boolean).join(this.theme.fg("muted", " · "));
+		const wrap = (text: string) => wrapTextWithAnsi(text, Math.max(1, width - MARKER_WIDTH)).map(s => bodyLine(s, width));
+		const lines = message ? wrap(message) : [];
+		const inUse = wrap(status);
 		const height = this.terminalRows();
 		// Preserve space for the filter, header, rule and a wrapped selection before the in-use summary.
-		if (!this.note && height && lines.length + hints.lines.length + 5 > height - POPUP_FRAME_ROWS) return hints;
+		if (!height || inUse.length + lines.length + hints.lines.length + 5 <= height - POPUP_FRAME_ROWS) lines.unshift(...inUse);
 		return { lines: [...lines, ...hints.lines], hits: hints.hits.map(hit => ({ ...hit, line: hit.line + lines.length })) };
 	}
 
@@ -475,9 +496,10 @@ class ModelPicker implements BoxedBody {
 			const room = terminalHeight ? terminalHeight - POPUP_FRAME_ROWS - 3 - footer.length : preferred;
 			return Math.max(preferred, Math.min(3, room));
 		};
-		let footer = this.footer(width, rows[this.selected], false);
+		const upgrade = this.upgradeHint(rows);
+		let footer = this.footer(width, rows[this.selected], upgrade, false);
 		const pages = rows.length > budget(footer.lines);
-		if (pages && !this.editor) footer = this.footer(width, rows[this.selected], true);
+		if (pages && !this.editor) footer = this.footer(width, rows[this.selected], upgrade, true);
 		const capacity = budget(footer.lines);
 		const contextWidth = this.state.favourites.reduce((max, entry) => Math.max(max, windowText(entry.windowTokens).length), 0);
 		const saved = this.tab === "favourites";
@@ -550,7 +572,7 @@ class ModelPicker implements BoxedBody {
 
 	handleInput(data: string): void {
 		if (this.editor) return this.editorAction(this.editor.handleInput(data));
-		if (matchesKey(data, UPGRADE_KEY)) return this.upgrade();
+		if (matchesKey(data, UPGRADE_KEY)) return this.upgrade("matches");
 		if (matchesKey(data, WINDOW_KEY)) return this.editWindow();
 		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
 			this.onCancel();
@@ -629,26 +651,45 @@ class ModelPicker implements BoxedBody {
 		this.onChoose(this.resolve(row));
 	}
 
-	private upgrade(): void {
-		const row = this.visible()[this.selected];
-		if (!row || this.tab !== "favourites") return;
-		const previous = this.undo;
-		const target = this.newer(row);
-		if (!previous && !target) return;
-		if (!previous && target) {
-			const fresh = catalog(this.ctx).find(model => modelKey(model) === modelKey(target));
-			if (!fresh) this.note = "Upgrade unavailable — reopen the picker";
-			else if (row.effort && !thinkingLevels(fresh).includes(row.effort as ModelThinkingLevel)) this.note = `${fresh.id} does not support ${row.effort} · change effort first`;
-			else if (row.windowTokens !== undefined && !validWindow(row.windowTokens, fresh.contextWindow)) this.note = `${fresh.id} allows ${windowText(fresh.contextWindow)} · change context first`;
-			else this.note = undefined;
-			if (this.note) return;
+	private incompatible(row: FavouriteModel, target: Model<any>): string | undefined {
+		if (row.effort && !thinkingLevels(target).includes(row.effort as ModelThinkingLevel)) return `${target.id} does not support ${row.effort}`;
+		if (row.windowTokens !== undefined && !validWindow(row.windowTokens, target.contextWindow)) {
+			return `${target.id} ${windowText(row.windowTokens)} exceeds ${windowText(target.contextWindow)}`;
 		}
-		const key = modelKey(previous ?? target!);
-		if (!this.edit(current => replaceFavourite(current, row, { key }))) return;
-		this.undo = previous ? undefined : row;
-		this.note = undefined;
-		if (!this.visible().some(item => item.entryId === row.entryId)) this.filter.setValue("");
-		this.selected = this.visible().findIndex(item => item.entryId === row.entryId);
+		return undefined;
+	}
+
+	private upgrade(scope: "matches" | "row"): void {
+		if (this.tab !== "favourites") return;
+		const rows = this.visible();
+		const selected = rows[this.selected];
+		if (!selected) return;
+		const undo = scope === "matches" ? this.undo : undefined;
+		const changes: FavouriteUpgrade[] = undo ?? [];
+		const skipped: string[] = [];
+		if (!undo) {
+			const available = new Map(catalog(this.ctx).map(model => [modelKey(model), model]));
+			for (const row of scope === "row" ? [selected] : rows) {
+				const target = this.newer(row);
+				if (!target) continue;
+				const fresh = available.get(modelKey(target));
+				const reason = fresh ? this.incompatible(row, fresh) : `${target.id} unavailable`;
+				if (reason) skipped.push(reason);
+				else changes.push({ before: row, after: { ...row, id: target.id } });
+			}
+		}
+		const note = skipped.length ? `Skipped ${skipped.length}: ${skipped[0]}${skipped.length > 1 ? ` (+${skipped.length - 1} more)` : ""}` : undefined;
+		if (!changes.length) {
+			this.note = note;
+			return;
+		}
+		// Compare every affected entry under one lock, including the post-upgrade pins on undo.
+		if (!this.edit(current => changes.reduce((state, { before, after }) =>
+			replaceFavourite(state, undo ? after : before, { key: modelKey(undo ? before : after) }), current))) return;
+		this.undo = undo ? undefined : changes;
+		this.note = note;
+		if (!this.visible().some(item => item.entryId === selected.entryId)) this.filter.setValue("");
+		this.selected = Math.max(0, this.visible().findIndex(item => item.entryId === selected.entryId));
 	}
 
 	private windowModel(row: FavouriteModel): Model<any> | undefined {
@@ -679,9 +720,7 @@ class ModelPicker implements BoxedBody {
 			this.note = "Model limits changed — context not saved; reopen the editor";
 			return;
 		}
-		if (!this.edit(current => replaceFavourite(current, row, { windowTokens }))) return;
-		this.undo = undefined;
-		this.note = undefined;
+		this.edit(current => replaceFavourite(current, row, { windowTokens }));
 	}
 
 	private favourite(): void {
@@ -694,8 +733,6 @@ class ModelPicker implements BoxedBody {
 		if (!row) return;
 		const key = modelKey(row);
 		const levels = thinkingLevels(row.unavailable ? this.newer(row) : this.models.find(m => modelKey(m) === key));
-		this.undo = undefined;
-		this.note = undefined;
 		// Cycling keeps the entry's id, so the row keeps its sort position and
 		// stays distinct from a sibling entry with the same key and effort.
 		this.edit(current => this.tab === "favourites"
@@ -717,7 +754,10 @@ class ModelPicker implements BoxedBody {
 				this.choose();
 				break;
 			case "upgrade":
-				this.upgrade();
+				this.upgrade("row");
+				break;
+			case "upgrade-matches":
+				this.upgrade("matches");
 				break;
 			case "context":
 				this.editWindow();
@@ -758,8 +798,6 @@ class ModelPicker implements BoxedBody {
 	 */
 	private toggle(model: FavouriteModel): void {
 		const key = modelKey(model);
-		this.undo = undefined;
-		this.note = undefined;
 		const bare = (state: PickerState) => bareFavourite(state.favourites, key) !== undefined;
 		this.edit(current => {
 			if (this.tab === "favourites") return { ...current, favourites: removeFavouriteEntry(current.favourites, currentFavourite(current, model).id) };

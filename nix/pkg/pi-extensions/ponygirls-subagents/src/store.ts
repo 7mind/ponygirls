@@ -26,9 +26,10 @@
  * Dual-test contract: FileRunStore and InMemoryRunStore share RunStore.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, hash, randomUUID } from "node:crypto";
 import {
   closeSync,
+  createReadStream,
   existsSync,
   fsyncSync,
   mkdirSync,
@@ -42,6 +43,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import { lstat, readFile, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { err } from "./errors.ts";
 import { readProcessIdentity, verifyOwnership } from "./process-identity.ts";
@@ -88,6 +90,38 @@ export type JournalKind =
   | "agent.interrupted"
   | "agent.quarantined"
   | "agent.grants";
+
+export interface JournalSnapshot {
+  revision: string;
+  scan(visit: (record: JournalRecord) => void, signal: AbortSignal): Promise<void>;
+}
+
+/** Read-only history. Opening a live RunStore instead would claim ownership and recover it. */
+export interface JournalArchive {
+  roots(): Promise<string[]>;
+  snapshot(rootId: string): Promise<JournalSnapshot>;
+}
+
+export class InMemoryJournalArchive implements JournalArchive {
+  private readonly stores: readonly RunStore[];
+
+  constructor(stores: readonly RunStore[]) { this.stores = stores; }
+
+  async roots(): Promise<string[]> { return this.stores.map(store => store.rootId); }
+
+  async snapshot(rootId: string): Promise<JournalSnapshot> {
+    const store = this.stores.find(item => item.rootId === rootId);
+    if (!store) throw err("NOT_FOUND", "Unknown journal");
+    const boundary = store.durableSeq();
+    return {
+      revision: String(boundary),
+      async scan(visit, signal) {
+        signal.throwIfAborted();
+        for (const record of store.readSince(0, boundary).records) visit(record);
+      },
+    };
+  }
+}
 
 export interface JournalRecord {
   seq: number;
@@ -168,6 +202,10 @@ function frame(record: JournalRecord): Buffer {
   return Buffer.from(`${body.length} ${sum} ${json}\n`, "utf8");
 }
 
+const MAX_FRAME_BYTES = 64 * 1024 * 1024;
+const FRAME_HEADER_BYTES = `${MAX_FRAME_BYTES} 0000000000000000 `.length;
+const SCAN_CHUNK_BYTES = 256 * 1024;
+
 function parseFrame(line: string): { record: JournalRecord } | { torn: true } | { corrupt: string } {
   const first = line.indexOf(" ");
   const second = line.indexOf(" ", first + 1);
@@ -175,9 +213,9 @@ function parseFrame(line: string): { record: JournalRecord } | { torn: true } | 
   const len = Number(line.slice(0, first));
   const sum = line.slice(first + 1, second);
   const json = line.slice(second + 1);
-  if (!Number.isInteger(len) || len < 0 || len > 64 * 1024 * 1024) return { torn: true };
+  if (!Number.isInteger(len) || len < 0 || len > MAX_FRAME_BYTES) return { torn: true };
   if (Buffer.byteLength(json, "utf8") !== len) return { torn: true };
-  const actual = createHash("sha256").update(Buffer.from(json, "utf8")).digest("hex").slice(0, 16);
+  const actual = hash("sha256", json).slice(0, 16);
   if (actual !== sum) return { corrupt: "checksum mismatch" };
   try {
     const record = JSON.parse(json) as JournalRecord;
@@ -338,6 +376,78 @@ const JOURNAL_FILE = "journal.log";
 const MANIFEST_FILE = "MANIFEST.json";
 const CHECKPOINT_PREFIX = "gen-";
 const RESULT_PREFIX = "result-";
+
+function checkManifest(manifest: Manifest, rootId: string): void {
+  if (manifest.version !== STORE_VERSION || manifest.rootId !== rootId) {
+    throw err("RECOVERY_CORRUPT", "manifest version/root mismatch");
+  }
+  if (!Number.isSafeInteger(manifest.durableSeq) || !Number.isSafeInteger(manifest.journalBytes) || manifest.durableSeq < 0 || manifest.journalBytes < 0) {
+    throw err("RECOVERY_CORRUPT", "manifest boundary malformed");
+  }
+}
+
+function committedFrame(line: string, expected: number): JournalRecord {
+  const parsed = parseFrame(line);
+  if (!("record" in parsed)) {
+    throw err("RECOVERY_CORRUPT", `committed journal corruption: ${"corrupt" in parsed ? parsed.corrupt : "malformed frame"}`);
+  }
+  if (parsed.record.seq !== expected) throw err("RECOVERY_CORRUPT", `committed journal seq ${parsed.record.seq} out of order`);
+  return parsed.record;
+}
+
+/** Read through the atomic manifest boundary without taking a root lock or repairing a live journal. */
+export class FileJournalArchive implements JournalArchive {
+  private readonly directory: string;
+
+  constructor(directory: string) { this.directory = directory; }
+
+  async roots(): Promise<string[]> {
+    const entries = await readdir(this.directory, { withFileTypes: true });
+    return entries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
+  }
+
+  async snapshot(rootId: string): Promise<JournalSnapshot> {
+    const directory = join(this.directory, rootId);
+    const manifestFile = join(directory, MANIFEST_FILE);
+    const path = join(directory, JOURNAL_FILE);
+    const info = await lstat(path, { bigint: true });
+    if (!info.isFile() || !(await lstat(manifestFile)).isFile()) throw err("RECOVERY_CORRUPT", "Invalid session files");
+    const manifest = JSON.parse(await readFile(manifestFile, "utf8")) as Manifest;
+    checkManifest(manifest, rootId);
+    const { durableSeq, journalBytes } = manifest;
+    return {
+      revision: `${info.ino}:${info.ctimeNs}:${durableSeq}:${journalBytes}`,
+      async scan(visit, signal) {
+        signal.throwIfAborted();
+        let count = 0;
+        if (journalBytes > 0) {
+          const stream = createReadStream(path, { end: journalBytes - 1, highWaterMark: SCAN_CHUNK_BYTES, signal });
+          const pending: Buffer[] = [];
+          let bytes = 0;
+          for await (const chunk of stream) {
+            signal.throwIfAborted();
+            const data: Buffer = chunk;
+            let start = 0;
+            for (let end = data.indexOf(10); end !== -1; end = data.indexOf(10, start)) {
+              const part = data.subarray(start, end);
+              const line = bytes ? Buffer.concat([...pending, part]) : part;
+              visit(committedFrame(line.toString("utf8"), ++count));
+              bytes = pending.length = 0;
+              start = end + 1;
+            }
+            if (start < data.length) {
+              pending.push(data.subarray(start));
+              bytes += data.length - start;
+              if (bytes > MAX_FRAME_BYTES + FRAME_HEADER_BYTES) throw err("RECOVERY_CORRUPT", "oversized journal frame");
+            }
+          }
+          if (stream.bytesRead !== journalBytes || bytes) throw err("RECOVERY_CORRUPT", "incomplete committed journal");
+        }
+        if (count !== durableSeq) throw err("RECOVERY_CORRUPT", "committed journal length mismatch");
+      },
+    };
+  }
+}
 
 export class FileRunStore implements RunStore {
   readonly rootId: string;
@@ -598,12 +708,7 @@ export class FileRunStore implements RunStore {
     } catch (e) {
       throw err("RECOVERY_CORRUPT", `manifest unreadable: ${(e as Error).message}`);
     }
-    if (manifest.version !== STORE_VERSION || manifest.rootId !== this.rootId) {
-      throw err("RECOVERY_CORRUPT", "manifest version/root mismatch");
-    }
-    if (!Number.isInteger(manifest.durableSeq) || !Number.isInteger(manifest.journalBytes) || manifest.durableSeq < 0 || manifest.journalBytes < 0) {
-      throw err("RECOVERY_CORRUPT", "manifest boundary malformed");
-    }
+    checkManifest(manifest, this.rootId);
     let raw: Buffer;
     try {
       raw = readFileSync(this.journalPath);
@@ -619,14 +724,7 @@ export class FileRunStore implements RunStore {
     }
     const lines = committed.length > 0 ? committed.slice(0, -1).split("\n") : [];
     for (const line of lines) {
-      const parsed = parseFrame(line);
-      if (!("record" in parsed)) {
-        throw err("RECOVERY_CORRUPT", `committed journal corruption: ${"corrupt" in parsed ? parsed.corrupt : "malformed frame"}`);
-      }
-      if (parsed.record.seq !== this.records.length + 1) {
-        throw err("RECOVERY_CORRUPT", `committed journal seq ${parsed.record.seq} out of order`);
-      }
-      this.index(parsed.record);
+      this.index(committedFrame(line, this.records.length + 1));
     }
     if (this.records.length !== manifest.durableSeq) {
       throw err("RECOVERY_CORRUPT", `committed journal holds ${this.records.length} records; manifest says ${manifest.durableSeq}`);
