@@ -17,6 +17,7 @@
 #include <sys/sysmacros.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -507,4 +508,183 @@ JNIEXPORT void JNICALL JNI_METHOD(close)(JNIEnv *env, jobject self, jint fd) {
     const char *op = "close";
     if (!valid_fd(env, fd, op)) return;
     if (close(fd) < 0) failure(env, errno, op); /* no EINTR retry */
+}
+
+/* Facts of an inode and of a name, the search-only root walk, the non-replacing link and the continuing listing.
+ * The conventions above hold: descriptors are validated before any syscall, labels are fixed, errno is saved
+ * before cleanup, every descriptor is closed once and every allocation released; no mutable native state. */
+_Static_assert(sizeof(jlong) >= sizeof(uid_t), "uid must fit jlong");
+_Static_assert(sizeof(jlong) >= sizeof(mode_t), "mode must fit jlong");
+_Static_assert(sizeof(jlong) >= sizeof(nlink_t), "link count must fit jlong");
+
+/* {dev, ino, uid, full st_mode, nlink}: each widened to jlong directly (no signed 32-bit step); unsigned 64-bit
+ * values keep their bit pattern, as in identity. */
+static jlongArray inode_facts(JNIEnv *env, const struct stat *st) {
+    jlong values[5] = {(jlong)st->st_dev, (jlong)st->st_ino, (jlong)st->st_uid, (jlong)st->st_mode,
+                       (jlong)st->st_nlink};
+    jlongArray result = (*env)->NewLongArray(env, 5);
+    if (result != NULL) (*env)->SetLongArrayRegion(env, result, 0, 5, values);
+    return result;
+}
+JNIEXPORT jlongArray JNICALL JNI_METHOD(stat)(JNIEnv *env, jobject self, jint fd) {
+    UNUSED_SELF;
+    const char *op = "stat";
+    if (!valid_fd(env, fd, op)) return NULL;
+    struct stat st;
+    if (stat_fd(fd, &st) < 0) { failure(env, errno, op); return NULL; }
+    return inode_facts(env, &st);
+}
+JNIEXPORT jlongArray JNICALL JNI_METHOD(statAt)(JNIEnv *env, jobject self, jint directory, jbyteArray name) {
+    UNUSED_SELF;
+    const char *op = "statAt";
+    if (!valid_fd(env, directory, op)) return NULL;
+    char *s = component(env, name, op);
+    if (s == NULL) return NULL;
+    struct stat st;
+    int r;
+    /* No child descriptor: a FIFO is not opened (cannot block) and no classic lock can be dropped by a close. */
+    do { r = fstatat(directory, s, &st, AT_SYMLINK_NOFOLLOW); } while (r < 0 && errno == EINTR);
+    int error = errno;
+    free(s);
+    if (r < 0) { failure(env, error, op); return NULL; }
+    return inode_facts(env, &st);
+}
+
+/* openRoot's grammar: '/' then single components separated by one '/', no trailing '/'. */
+static int absolute_path(const char *s, size_t n) {
+    if (s[0] != '/') return 0;
+    for (size_t start = 1; start < n;) {
+        size_t end = start;
+        while (end < n && s[end] != '/') ++end;
+        if (!is_component(s + start, end - start) || end + 1 == n) return 0;
+        start = end + 1;
+    }
+    return 1;
+}
+static int search_at(int fd, const char *name) {
+    int result;
+    do { result = openat(fd, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); }
+    while (result < 0 && errno == EINTR);
+    return result;
+}
+JNIEXPORT jint JNICALL JNI_METHOD(openRootSearch)(JNIEnv *env, jobject self, jbyteArray path) {
+    UNUSED_SELF;
+    const char *op = "openRootSearch";
+    size_t n;
+    char *s = bytes(env, path, op, &n);
+    if (s == NULL) return -1;
+    if (!absolute_path(s, n)) { free(s); failure(env, EINVAL, op); return -1; }
+    /* "/" alone is the final directory and is opened for reading; otherwise it is the first ancestor. */
+    int fd = n == 1 ? directory_at(AT_FDCWD, "/") : search_at(AT_FDCWD, "/");
+    int error = fd < 0 ? errno : 0;
+    for (size_t start = 1; fd >= 0 && start < n;) {
+        size_t end = start;
+        while (end < n && s[end] != '/') ++end;
+        s[end] = '\0';
+        /* Ancestors need search permission only; the final component is opened for reading. The previous
+         * descriptor is closed exactly once, after the errno of this open is saved. */
+        int child = end == n ? directory_at(fd, s + start) : search_at(fd, s + start);
+        error = child < 0 ? errno : 0;
+        discard(fd);
+        fd = child;
+        start = end + 1;
+    }
+    free(s);
+    if (fd < 0) failure(env, error, op);
+    return fd;
+}
+
+JNIEXPORT void JNICALL JNI_METHOD(linkNew)(JNIEnv *env, jobject self, jint parent, jbyteArray source,
+                                            jbyteArray destination) {
+    UNUSED_SELF;
+    const char *op = "linkNew";
+    if (!valid_fd(env, parent, op)) return;
+    char *s = component(env, source, op);
+    if (s == NULL) return;
+    char *d = component(env, destination, op);
+    if (d == NULL) { free(s); return; }
+    /* Flags 0: the source is not followed; linkat never replaces an existing destination (EEXIST). Not retried on
+     * EINTR: after an interrupted success a retry would report EEXIST for this call's own link. */
+    int r = linkat(parent, s, parent, d, 0);
+    int error = errno;
+    free(s); free(d);
+    if (r < 0) failure(env, error, op);
+}
+
+/* struct linux_dirent64: d_ino (8 bytes), d_off (8), d_reclen (2), d_type (1), then the NUL-terminated name. */
+#define DIRENT64_RECLEN ((size_t)16)
+#define DIRENT64_NAME ((size_t)19)
+static int dot_name(const char *name, size_t n) {
+    return (n == 1 && name[0] == '.') || (n == 2 && name[0] == '.' && name[1] == '.');
+}
+static size_t record_length(const char *record) {
+    uint16_t length;
+    memcpy(&length, record + DIRENT64_RECLEN, sizeof(length));
+    return (size_t)length;
+}
+/* Validates every record of one batch of `filled` bytes: the header and a nonempty name with its NUL lie inside
+ * the record, the record inside the batch, and each record advances. Counts the names other than "." and "..". */
+static int batch_names(const char *buffer, size_t filled, size_t *names) {
+    size_t count = 0;
+    for (size_t at = 0; at < filled;) {
+        size_t left = filled - at;
+        if (left < DIRENT64_NAME + 2) return 0;
+        size_t length = record_length(buffer + at);
+        if (length < DIRENT64_NAME + 2 || length > left) return 0;
+        const char *name = buffer + at + DIRENT64_NAME;
+        const char *end = memchr(name, '\0', length - DIRENT64_NAME);
+        if (end == NULL || end == name || memchr(name, '/', (size_t)(end - name)) != NULL) return 0;
+        if (!dot_name(name, (size_t)(end - name))) ++count;
+        at += length;
+    }
+    *names = count;
+    return 1;
+}
+JNIEXPORT jobjectArray JNICALL JNI_METHOD(readEntries)(JNIEnv *env, jobject self, jint directory, jint max_bytes) {
+    UNUSED_SELF;
+    const char *op = "readEntries";
+    if (!valid_fd(env, directory, op)) return NULL;
+    if (max_bytes <= 0) { failure(env, EINVAL, op); return NULL; }
+    char *buffer = allocate(env, (size_t)max_bytes);
+    if (buffer == NULL) return NULL;
+    size_t filled = 0, count = 0;
+    for (;;) {
+        /* The caller's own description: its position advances past what is returned, never rewound. EINTR is
+         * retried: getdents64 advances the position only when it returns records. A record that does not fit
+         * at all is the kernel's EINVAL, never a silent end or a larger request. */
+        long n = syscall(SYS_getdents64, (unsigned int)directory, buffer, (unsigned int)max_bytes);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int error = errno;
+            free(buffer); failure(env, error, op); return NULL;
+        }
+        if ((unsigned long)n > (unsigned long)max_bytes) { free(buffer); failure(env, EIO, op); return NULL; }
+        filled = (size_t)n;
+        if (filled == 0) break; /* kernel end of directory: the only empty answer */
+        if (!batch_names(buffer, filled, &count)) { free(buffer); failure(env, EIO, op); return NULL; }
+        if (count > 0) break; /* a batch of only "." and ".." continues */
+    }
+    if (count > (size_t)INT32_MAX) { free(buffer); failure(env, EOVERFLOW, op); return NULL; }
+    jobjectArray result = NULL;
+    jclass byte_array = (*env)->FindClass(env, "[B");
+    if (byte_array != NULL) {
+        result = (*env)->NewObjectArray(env, (jsize)count, byte_array, NULL);
+        (*env)->DeleteLocalRef(env, byte_array);
+    }
+    for (size_t at = 0, i = 0; result != NULL && i < count && at < filled;) {
+        const char *name = buffer + at + DIRENT64_NAME;
+        size_t length = strlen(name); /* NUL inside the record, validated above */
+        at += record_length(buffer + at);
+        if (dot_name(name, length)) continue;
+        jbyteArray value = (*env)->NewByteArray(env, (jsize)length);
+        if (value != NULL) {
+            (*env)->SetByteArrayRegion(env, value, 0, (jsize)length, (const jbyte *)name);
+            if (!(*env)->ExceptionCheck(env)) (*env)->SetObjectArrayElement(env, result, (jsize)i, value);
+            (*env)->DeleteLocalRef(env, value);
+        }
+        if ((*env)->ExceptionCheck(env)) { (*env)->DeleteLocalRef(env, result); result = NULL; }
+        ++i;
+    }
+    free(buffer);
+    return result;
 }
