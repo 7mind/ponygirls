@@ -11,7 +11,7 @@ importer's receiving envelope, so no production archive can be moved to ClickHou
 |---|---|---|---|---|
 | Can serve | yes | yes: the shipped executable, observed on a host and accepted in the VM check (see Hosting) | yes | yes: the shipped executable, observed on a host, not under a service manager (see Hosting) |
 | Can import (`migrate-store` target) | registered, Store placement; one run by the shipped executable observed on a host (see Offline transfer) | — | — | registered, Files placement; one run by the shipped executable observed on a host |
-| Can run a stopped command | yes | yes: `search-verify [pieces]`, `search-verify-held`, `search-fill` and `collect-store` by the shipped executable, observed on a host | yes, after its first serving | no (`store-serving-only`, `collection-unavailable`) |
+| Can run a stopped command | yes | yes: `search-verify [pieces]`, `search-verify-held`, `search-fill` and `collect-store` by the shipped executable, observed on a host | yes, after its first serving (the same verbs by the shipped executable after its first native serving, observed on a host, as the JVM) | no (`store-serving-only`, `collection-unavailable`; the shipped executable answers so, observed on a host, as the JVM) |
 | Can reclaim | no: the inventory is reported, nothing is deleted | same | same | same |
 
 **One serving process a ClickHouse database.** A second process on the same database is neither supported nor detected:
@@ -110,8 +110,9 @@ ancestor, and a `data_dir` replaced after its binding by another directory of th
 start, `stage=migrate code=store-binding`, as the JVM refuses the same files. The VM check accepted the directory
 placement under both service managers (upload, restart, read back, second upload; the directory and every entry below
 it the service's own, no access for group or others). **Not shown:** the erase of a purged upload's file under a service
-manager; an inherited directory or a transfer under a service manager (the modules render no `inherited` member); the
-stopped verbs on an imported or inherited store by the shipped executable; any size beyond the fixtures'.
+manager; an inherited directory or a transfer under a service manager (the modules render no `inherited` member); any
+size beyond the fixtures'. On 16 December the shipped executable served an inherited directory and ran the stopped verbs
+of a completed Store and an inherited one, as the Standing table says; `migrate` on an inherited file answers `config`.
 
 ## Offline transfer (`migrate-store`)
 
@@ -122,9 +123,20 @@ read Retired and its target Complete on fresh connections, its successor then se
 directory's only addition, its successor served twice through `inherited`. **In verify, on the JVM:** the transfer
 test lane runs `migrate-store` through the process entrance with the production scratch and directory checks for both
 placements and serves each successor twice through that entrance (the lane runs in a private root directory, because
-the build sandbox's own root belongs to another user). **Not shown with the shipped executable:**
-`resume` of any kind, `cancel`, `--target-is-lost`, a refusal of the command, a transfer under a service
-manager. Registered for both placements: Store (`transfer` without placements) and Files (`sourcePlacement` and
+the build sandbox's own root belongs to another user). **Two builds, on a host (16 December 2026):** the packages of
+85c4893e5 (A, before the guarded directory code moved to the JNI bridge) and of a232e2697 (B1: the scratch check and
+the exporter's block directory on the bridge), each action a child process of the build named, read afterwards on fresh
+connections, by a no-follow listing and from `/proc/locks`. A missing scratch leaf and a symlinked one: both builds exit
+2 `invalid member=transfer.scratchDirectory`, nothing frozen, no table made, the directory unchanged; with a real 0700
+leaf each completes. A Store transfer stopped by TERM after its first committed unit (`stopping after the unit in
+progress`, `interrupted status=unknown`, exit 1; Frozen, Reserved) was completed by the other build's `resume`, both
+orders, on the same reservation and journal prefix, the same scratch lock alone left. After such a stop B1's `cancel`
+answered Active and Disabled by one negative decision, its replay changed nothing; on the Files placement B1's
+`resume` reached the hand-off and its `cancel` the reclaim receipt of the pin. With the owned server ended at its
+endpoint B1's ordinary `cancel` offered `confirm-target-lost=H`, a wrong H was refused (`WrongReservation`), the right
+one declared the loss (source Active); started again, the target stood Reserved at the same progress, the replay
+answered the same, an ordinary `cancel` was refused `TargetDeclaredLost`; the same on the Files placement. **Not shown
+with the shipped executable:** a transfer under a service manager. Registered for both placements: Store (`transfer` without placements) and Files (`sourcePlacement` and
 `targetPlacement`, each `{"files":{"directory":ABS,"pin":{…}}}`). The command is the README's (`run|resume|cancel UUID`,
 `cancel UUID --target-is-lost H`); Files moves extent identity and the target inherits the directory by its hand-off.
 Stop every writer first; keep the originating binary and independent recovery material; a foreign write into a
