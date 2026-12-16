@@ -2,10 +2,13 @@
 let
   sources = callPackage ./source.nix { };
   environment = callPackage ./sbt-environment.nix { inherit squishLib; };
+  posix = callPackage ./posix-link.nix { };
 in runCommand "chronicle-fast-backend-validation" {
   nativeBuildInputs = [ environment.tools.graal python3 ];
   LANG = "C.UTF-8";
   LC_ALL = "C.UTF-8";
+  # The POSIX bridge's library, for a suite that asks Chronicle's provider for it (posix-link.nix).
+  CHRONICLE_POSIX_LIBRARY = posix.library;
   passthru = { runtimeSource = sources.server; testSource = sources.backendTests; };
 } ''
   cp -r ${sources.backendTests} source
