@@ -182,7 +182,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   /** A Files placement is admitted to the steps of an import only by a composition that holds the loan of its directory;
     * `files` admits it to the exact completion of [[complete]] alone, which needs no directory. The placement is always
     * the one this handle was selected with. */
-  private def bindings(r: Reservation, files: Boolean = false, completed: => Boolean = false): Unit = {
+  private def bindings(r: Reservation, files: Boolean = false, completed: => Boolean): Unit = {
     val h = r.frozen.header
     // The layout a frozen source carries is the last migration a completed start leaves. [[SourceLayouts]] admits it: a completed
     // transfer (the view holds its completion) from the release layout up to the current one, one in flight only at the current one.
@@ -193,7 +193,7 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
   }
   def preflight(r: Reservation, manifest: SealedManifest, source: ExportView): IO[Admission] = (for {
     _ <- IO {
-      r.matches(manifest); bindings(r)
+      r.matches(manifest); bindings(r, completed = false)
       check(source.witness == ExportWitness.Source(r.frozen), Refusal.WrongReservation)
       // A sealed staged generation is a frontier this import cannot represent. Name it, with its first range, before
       // the generic test below would call the same rows an unregistered kind.
@@ -247,12 +247,12 @@ private[clickhouse] final class ClickHouseTransfer(engine: ClickHouseEngine, nat
     }
     IO(issued.get().filter(_.admission == admission).fold(Vector.empty[Int])(_.retained)).flatMap(standingFor(Some(r.id), _)).flatMap {
       case TargetStanding.Disabled(_) => IO.raiseError(TransferFailure(Refusal.Disabled))
-      case found @ TargetStanding.Verified(saved) => IO { check(saved.reservation == r, Refusal.WrongReservation); bindings(r); found }
+      case found @ TargetStanding.Verified(saved) => IO { check(saved.reservation == r, Refusal.WrongReservation); bindings(r, completed = false); found }
       case found @ TargetStanding.Complete(saved) => IO { check(saved.verified.reservation == r, Refusal.WrongReservation); bindings(r, completed = true); found }
       case TargetStanding.Reserved(saved, _) => IO(check(saved == r, Refusal.WrongReservation)) *> approved
       case TargetStanding.Empty(_) => for {
         certified <- IO {
-          bindings(r); admission.inventory.requireEmpty()
+          bindings(r, completed = false); admission.inventory.requireEmpty()
           issued.get().filter(_.admission == admission).getOrElse(refuse(Refusal.WrongReservation))
         }
         c <- catalog(certified.retained)
