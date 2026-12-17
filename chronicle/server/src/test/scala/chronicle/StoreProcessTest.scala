@@ -144,6 +144,27 @@ final class StoreProcessTest extends munit.FunSuite {
     }
   }
 
+  test("the memory process accepts a bearer report once and the browser reads the same report over the socket") {
+    val config=local
+    written(memory(config,declared(config),false)) { path =>
+      serving(path,false) { Using.resource(HttpClient.newHttpClient()) { client =>
+        browser(config,signIn(client,config)) { socket =>
+          val token=socket.request(Operation.MintToken("fixture-ingest",List(Scope.Ingest))).asInstanceOf[Result.Token].result.secret.get
+          val report=TestCollectorProgress.report("collector",9007199254740993L)
+          def post(): CollectorProgressAck = {
+            val response=send(client,config,"/api/collector/progress",Some(Wire.encode(CollectorProgressUpdate.codecJson,report).noSpaces),"Authorization"->s"Bearer $token")
+            assertEquals(response.statusCode(),200,response.body())
+            Wire.decode(CollectorProgressAck.codecJson,Wire.parse(response.body()))
+          }
+          assertEquals(post(),CollectorProgressAck(report.sequence,true))
+          assertEquals(post(),CollectorProgressAck(report.sequence,false))
+          val status=socket.request(Operation.CollectionStatus()).asInstanceOf[Result.CollectionStatus].result
+          assertEquals(status.collectors.map(_.report),List(report))
+        }
+      }}
+    }
+  }
+
   List(true,false).foreach { workers =>
     val mode=if(workers) "serve" else "serve-standby"
     test(s"$mode on memory serves ingest, reads, lexical Archive, Activity and hints, then restarts empty") {

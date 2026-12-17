@@ -2,14 +2,14 @@ package manure.plugins
 
 import manure.*
 import cats.effect.IO
-import distage.*
+import distage.{ModuleDef,TagKK}
 import izumi.distage.plugins.PluginDef
-import ponygirls.runtime.JdbcDatabase
+import ponygirls.runtime.{CheckedIO,JdbcDatabase}
 import ponygirls.retrieval.EmbeddingClient
 import manure.storage.RootLease
 import manure.storage.postgres.PostgresTransfer
-import ponygirls.auth.PasswordHasher
-import ponygirls.storage.Files
+import ponygirls.auth.{AccountFailure,PasswordHasher}
+import ponygirls.storage.{Files,StorageFailure}
 
 final class RuntimeTransactions(database: JdbcDatabase,root: RootLease) extends JdbcTransactions:
   def transaction[A](body: java.sql.Connection => A): IO[A] = database.transaction(c => root.run { PostgresTransfer.requireActive(c); body(c) })
@@ -24,8 +24,17 @@ final class UnleasedTransactions(database: JdbcDatabase) extends JdbcTransaction
   def transaction[A](body: java.sql.Connection => A): IO[A] = database.transaction { c => PostgresTransfer.requireActive(c); body(c) }
   override lazy val background: JdbcTransactions = new UnleasedTransactions(database.background)
 
+/** The selected store's existing authenticated read. Only declared refusals enter the checked channel. */
+private[manure] final class ArtifactCatalogueRows(artifacts: Artifacts) extends CatalogueRows[CheckedIO]:
+  def select(identity: Identity,selection: CataloguePolicy.Selection): CheckedIO[CatalogueFailure,Vector[Artifact]] =
+    IO.defer(artifacts.catalogue(identity,selection)).map[Either[CatalogueFailure,Vector[Artifact]]](Right(_)).recover {
+      case refused: DomainError => Left(refused)
+      case refused: AccountFailure => Left(refused)
+      case refused: StorageFailure => Left(refused)
+    }
+
 /** The production graph's services and the storage ports the service starts through. */
-final class RuntimeServices(val artifacts: Artifacts,val http: Http,val search: Search,
+final class RuntimeServices(val artifacts: Artifacts,val catalogue: Catalogue[CheckedIO],val http: Http,val search: Search,
   val projection: SearchProjection,val worker: SearchWorker,val accounts: Accounts,
   val metadata: Metadata,val searchStore: SearchStore,val binding: RootBindingStore,
   val embedding: SearchEmbedding,val measurements: Option[ModelMeasurements],val models: ServingModels,
@@ -61,7 +70,13 @@ object ManurePlugin extends PluginDef:
   make[AccountPlane].from { (metadata: Metadata,auth: Auth,accounts: Accounts,gate: ponygirls.auth.CredentialGate,hasher: PasswordHasher,clock: DomainClock,config: Config) =>
     new AccountPlane(metadata,auth,accounts,gate,hasher,clock,config.loginRatePerMinutePerIp)
   }
-  make[Catalogue]
+  private[manure] def catalogueTime(clock: DomainClock): CheckedIO[Nothing,Double] = IO(Right(clock.now))
+  private def catalogue[F[+_,+_]: TagKK]: ModuleDef = new ModuleDef {
+    make[Catalogue[F]].from[Catalogue.Impl[F]]
+  }
+  make[CheckedIO[Nothing,Double]].from((clock: DomainClock) => catalogueTime(clock))
+  make[CatalogueRows[CheckedIO]].from[ArtifactCatalogueRows]
+  include(catalogue[CheckedIO])
   make[Search]
   // The indexing worker on the background admission (restart-robustness spec §5), which the store's `indexing` uses;
   // requests stay on the request admission.

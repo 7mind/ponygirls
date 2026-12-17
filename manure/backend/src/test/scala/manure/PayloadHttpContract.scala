@@ -89,6 +89,25 @@ abstract class PayloadHttpContract(leg: PayloadHttpContract.Leg) extends munit.F
   private def range(response: Response[IO]): Option[String] = response.headers.get(CIString("Content-Range")).map(_.head.value)
   private def run(body: Running => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
 
+  test("catalogue routes list the upload and return a bad cursor under the original request id") { run { server =>
+    val query = wire.CatalogueQuery("",false,None,None,wire.CatalogueSort.Name,wire.SortDirection.Asc,1,None,Nil,None,None)
+    for
+      made <- init(server,last,wire.Visibility.Internal)
+      listed <- command(server,wire.Command.ListArtifacts(query))
+      refused <- submit(server,wire.Command.ListArtifacts(query.copy(cursor=Some("!"))))
+      answer <- refused._2.as[String].map(text => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)))
+      _ <- IO {
+        listed match
+          case wire.Result.Catalogue(page) => assertEquals(page.artifacts.map(_.artifactId),List(made.artifactId))
+          case other => fail(s"expected catalogue, got ${other.getClass.getSimpleName}")
+        assertEquals((refused._2.status,answer.requestId),(Status.BadRequest,refused._1))
+        answer.result match
+          case wire.Result.Error(failure) => assertEquals(failure.code,wire.ErrorCode.BadEnvelope)
+          case other => fail(s"expected refusal, got ${other.getClass.getSimpleName}")
+      }
+    yield ()
+  }}
+
   test("chunk upload resumes from acknowledged ranges, publishes, then fetches whole and across a chunk boundary") { run { server => for
     made <- init(server,whole,wire.Visibility.Public)
     id = made.artifactId

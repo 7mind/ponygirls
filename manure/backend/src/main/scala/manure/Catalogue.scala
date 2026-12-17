@@ -1,7 +1,9 @@
 package manure
 
-import cats.effect.IO
 import io.circe.{Json, parser}
+import izumi.functional.bio.{Error2,F}
+import ponygirls.auth.AccountFailure
+import ponygirls.storage.StorageFailure
 import java.util.Base64
 import manure.{api => wire}
 import baboon.runtime.shared.BaboonCodecContext
@@ -91,14 +93,33 @@ object CataloguePolicy:
       selection.boundary.forall(b => compare(position(a,q),b,q) > 0)
     }.toVector.sortWith((a,b) => compare(position(a,q),position(b,q),q) < 0).take(selection.fetch)
 
+type CatalogueFailure = DomainError | AccountFailure | StorageFailure
+
+/** Revalidate the identity and fetch the bounded selection in the same unit of work. */
+trait CatalogueRows[F[+_,+_]]:
+  def select(identity: Identity,selection: CataloguePolicy.Selection): F[CatalogueFailure,Vector[Artifact]]
+
 /** Exactly one bounded metadata query (LIMIT limit+1); no application-side
   * scan or hydration of unrelated manifests. Cursors are not snapshots/auth.
   */
-final class Catalogue(artifacts: Artifacts, limits: Limits, clock: DomainClock):
-  def list(identity: Identity,q: wire.CatalogueQuery): IO[(Vector[Artifact],Option[String])] =
-    IO(CataloguePolicy.prepare(q,limits,clock.now)).flatMap { selection =>
-      artifacts.catalogue(identity,selection).map { rows =>
-        val page = rows.take(q.limit)
-        (page,if rows.size > q.limit then page.lastOption.map(a => CataloguePolicy.encode(CataloguePolicy.position(a,q),q)) else None)
-      }
+trait Catalogue[F[+_,+_]]:
+  def list(identity: Identity,q: wire.CatalogueQuery): F[CatalogueFailure,Catalogue.Page]
+
+object Catalogue:
+  type Page = (Vector[Artifact],Option[String])
+
+  final class Impl[F[+_,+_]: Error2](rows: CatalogueRows[F],limits: Limits,now: F[Nothing,Double]) extends Catalogue[F]:
+    private def policy[A](value: => A): F[DomainError,A] = F.fromEither {
+      try Right(value) catch case refused: DomainError => Left(refused)
     }
+
+    def list(identity: Identity,q: wire.CatalogueQuery): F[CatalogueFailure,Page] = for
+      at <- now
+      selection <- policy(CataloguePolicy.prepare(q,limits,at))
+      selected <- rows.select(identity,selection)
+      page <- policy {
+        val items = selected.take(q.limit)
+        val cursor = if selected.size > q.limit then items.lastOption.map(a => CataloguePolicy.encode(CataloguePolicy.position(a,q),q)) else None
+        (items,cursor)
+      }
+    yield page

@@ -1,6 +1,6 @@
 package blabber.storage.clickhouse
 
-import blabber.application.SearchService
+import blabber.IndexStart
 import blabber.domain.*
 import blabber.http.{Accounts, Routes}
 import blabber.retrieval.{MessageIndexer, PartBounds}
@@ -647,8 +647,8 @@ final class ClickHouseStorageSuite extends ChatSuite {
         history <- told(world.read(Alice, limit = 10).map(_.messages.map(message => message.seq -> (message.body == body(message.seq)))))
         pull <- told(world.pull(Alice, "pi:a1", after = 0).map(pulled => (pulled.messages.map(_.seq), pulled.omitted, pulled.next)))
         unread <- told(world.entry(AlicePerson).map(_.reading))
-        room <- told(storage.chat.read(_.chatMessages(MainRoom, None, 0, SearchService.ProjectionBatch).map(_.seq)))
-        start <- told(world.search.reproject)
+        room <- told(storage.chat.read(_.chatMessages(MainRoom, None, 0, IndexStart.ProjectionBatch).map(_.seq)))
+        start <- told(world.reproject)
         _ = assertEquals((history, pull, unread, room, start),
           (Right(posted.map(_ -> true)), Right((posted, 0, 10)), Right(Some(Reading(0, 10, 0))), Right(posted), Right(posted.size.toLong)))
       } yield ()
@@ -776,7 +776,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
         read <- storage.chat.read { view =>
           (view.history(room.room, reader, HistoryPage.Newest, 19).map(_.messages.map(_.seq)), view.history(room.room, reader, HistoryPage.After(0), 19).map(_.messages.map(_.seq)),
             view.pending(room.recipients.head, 0, 19, 19).map(pending => pending.messages.map(_.seq) -> pending.omitted),
-            view.rooms(reader, Start, 1000).map(_.reading), view.chatMessages(room.room, None, 0, SearchService.ProjectionBatch).map(_.seq))
+            view.rooms(reader, Start, 1000).map(_.reading), view.chatMessages(room.room, None, 0, IndexStart.ProjectionBatch).map(_.seq))
         }
         _ = assertEquals(read, (Some(seqs), Some(seqs), Some(seqs -> 0), Vector(Some(Reading(0, 19, 0))), seqs))
         _ = assertEquals(serving(9 * row, limits).page(limits.bodyBytes), 9, "each of them in pages of nine")
@@ -804,8 +804,8 @@ final class ClickHouseStorageSuite extends ChatSuite {
         history <- told(world.read(Alice, limit = 8).map(_.messages.map(message => message.seq -> (message.body == body(message.seq)))))
         pull <- told(world.pull(Alice, "pi:a1", after = 0).map(pulled => (pulled.messages.map(_.seq), pulled.omitted, pulled.next)))
         unread <- told(world.entry(AlicePerson).map(_.reading))
-        room <- told(second.chat.read(_.chatMessages(MainRoom, None, 0, SearchService.ProjectionBatch).map(_.seq)))
-        start <- told(world.search.reproject)
+        room <- told(second.chat.read(_.chatMessages(MainRoom, None, 0, IndexStart.ProjectionBatch).map(_.seq)))
+        start <- told(world.reproject)
         _ = assertEquals((earlier, history, pull, unread, room, start),
           (Right(posted), Right(posted.map(_ -> true)), Right((posted, 0, 8)), Right(Some(Reading(0, 8, 0))), Right(posted), Right(posted.size.toLong)))
       } yield ()

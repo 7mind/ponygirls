@@ -108,7 +108,7 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
   }
   test("specified: a term is embedded once, with its text; terms that a written operator joins once each; mode:lexical never") { database { s =>
     val embedder=new CountingEmbedder; val db=s.db; val archive=s.postgres; val config=s.config
-    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
+    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
     stored(s,"lenses and subagents")
     val reader=Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic")
     // The list as the browser's operation, the search as the source read it is (its dispatch needs a browser session).
@@ -149,7 +149,7 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
   }
   test("ruling 6 of unit D of the one retrieval (6.2, OR.R40): a search whose every clause is dropped asks for no embedding: `alpha AND NOT alpha` is answered through the application with no row and a total of zero and sends the embedding service no request, and with an embedding service that fails the answer is the same and not `unavailable`; the list of the same expression embeds its term, and the search of `alpha` is refused `unavailable` by that service") { database { s =>
     val db=s.db; val archive=s.postgres; val config=s.config
-    def application(embedder: Embedder): Application = new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
+    def application(embedder: Embedder): Application = new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
     stored(s,"alpha and beta")
     val reader=Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic")
     val q=query("alpha AND NOT alpha",relevance=true,limit=10)

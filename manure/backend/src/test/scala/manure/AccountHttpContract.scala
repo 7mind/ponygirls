@@ -56,7 +56,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     val auth = new Auth(config.users,config.accounts)
     val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(metadata,auth)
-    new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
+    new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
   protected def app(f: BackendFixture,adjust: Config => Config = c => c): Http = http(f,f.metadata,f.artifacts,adjust)
   /** The adapter over a metadata store that counts the transactions it starts. */
@@ -854,7 +854,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     val auth = new Auth(config.users,config.accounts)
     val artifacts = new Artifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults,later)
     val accounts = new Accounts(metadata,auth,later)
-    (faults,new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,
+    (faults,new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,
       new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None),accounts,
       new AccountPlane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))
   }

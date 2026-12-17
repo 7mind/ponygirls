@@ -2,6 +2,7 @@ package chronicle
 import chronicle.api.*
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
 import distage.*
 import org.http4s.{Http as _,Message as _,*}
 import org.http4s.ember.client.EmberClientBuilder
@@ -46,6 +47,7 @@ class CollectorProgressHttpTest extends munit.FunSuite {
             ingestRequest=request(ingest," "*(9*1024*1024-snapshot.length)+snapshot).withUri(Uri.unsafeFromString("/api/ingest"))
             _ <- expect(ingestRequest,Status.Ok)
             _ <- expect(request(read,payload),Status.Forbidden)
+            _ <- expect(request(read,payload).withBodyStream(fs2.Stream.raiseError[IO](new Exception("body must not be read"))),Status.Forbidden)
             _ <- expect(request(ingest,payload).putHeaders(Header.Raw(CIString("Cookie"),s"chronicle_session=$cookie")),Status.Forbidden)
             _ <- expect(request(ingest,payload).withUri(Uri.unsafeFromString("/api/collector/progress?token=forbidden")),Status.BadRequest)
             _ <- expect(request(ingest,payload).putHeaders(Header.Raw(CIString("Origin"),"https://wrong.invalid")),Status.Forbidden)
@@ -53,11 +55,11 @@ class CollectorProgressHttpTest extends munit.FunSuite {
             _ <- expect(request(ingest," "*(65537-payload.length)+payload),Status.PayloadTooLarge)
             streamed=request(ingest,"").withBodyStream(fs2.Stream.emits(Array.fill[Byte](65537)(32)).covary[IO])
             _ <- expect(streamed,Status.PayloadTooLarge)
-            _ <- IO {
-              val service=new CollectorProgress(new PostgresCollectorProgressStore(s.database),java.time.Clock.systemUTC())
-              assertEquals(service.status(auth.bearer(read)).collectors.head.report,report)
-              assertEquals(service.status(owner.copy(user=owner.user.copy(id="b"))).collectors,Nil)
-            }
+            reader <- IO.blocking(auth.bearer(read))
+            own <- s.collectors.status(reader).rethrow
+            other <- s.collectors.status(owner.copy(user=owner.user.copy(id="b"))).rethrow
+            _ = assertEquals(own.collectors.head.report,report)
+            _ = assertEquals(other.collectors,Nil)
           } yield ()
         })
       } yield () }

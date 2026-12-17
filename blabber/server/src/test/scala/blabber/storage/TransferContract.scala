@@ -178,7 +178,7 @@ abstract class TransferContract extends munit.FunSuite {
         _ = assertEquals(still, head)
         _ <- to.storage.migrate
         targetWorld <- World.create(to.storage.chat, to.storage.background, limits)
-        _ <- targetWorld.time.advance(1.second) *> targetWorld.search.reproject
+        _ <- targetWorld.time.advance(1.second) *> targetWorld.reproject
         found <- targetWorld.find(Alice, "releases").map(_.hits.map(_.message.body))
         _ = assertEquals(found, lexical)
         pulled <- to.storage.chat.pull(Pull, _ => ())

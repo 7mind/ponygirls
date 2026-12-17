@@ -140,7 +140,7 @@ abstract class StoreFailureHttpContract(fixture: StoreFailureHttpFixture) extend
       }
       Auth.over(store.accounts,failing,config,auth.jobs,auth.clock)
     }
-    val collectors=new CollectorProgress(new FailingCollectors(store.collectors,failures),Clock.systemUTC())
+    val collectors=TestCollectorProgress(new FailingCollectors(store.collectors,failures),Clock.systemUTC())
     val app=new Application(store.reads,store.raw,store.search,embedder,auth,store.epochs,collectors,store.archiveIndex,store.activity,store.hints,ModelFixtures.usage(config))
     val protocol=new VersionedWire; val wire=new McpTestWire(protocol)
     (for {

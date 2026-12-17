@@ -1,13 +1,42 @@
 package chronicle
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
 import chronicle.api.*
-import java.time.{Clock,Instant,ZoneOffset}
+import chronicle.plugins.{BlockingCollectorReports,CollectorProgressModule}
+import distage.ModuleDef
+import java.time.{Clock,Instant}
 import java.util.UUID
+import ponygirls.runtime.{CheckedIO,CheckedIOError}
+import scala.concurrent.duration.*
+
+/** For fixtures that assemble Application directly. The contract below uses the production bindings. */
+private[chronicle] object TestCollectorProgress {
+  def apply(store: CollectorProgressStore,clock: Clock): CollectorProgress[CheckedIO] =
+    new CollectorProgress.Impl[CheckedIO](new BlockingCollectorReports(store),CollectorProgressModule.now(clock))(using new CheckedIOError)
+
+  val now=Instant.parse("2026-10-26T00:00:00Z")
+  def report(id: String,seq: Long): CollectorProgressUpdate = CollectorProgressUpdate(id,seq,UUID.randomUUID(),CollectorPhase.Uploading,now.toString,CollectorCounters(1,1,0,0,0,0,2,0,0,0,0,0,9007199254740993L),10000000000L,9000000000L,Some(1000000000L),None)
+}
 
 abstract class CollectorProgressContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  export TestCollectorProgress.{now,report}
   def withStore(f: CollectorProgressStore => Unit): Unit = adapter.store(Fixtures.config())(store => f(store.collectors))
-  val now=Instant.parse("2026-10-26T00:00:00Z")
-  def report(id: String,seq: Long): CollectorProgressUpdate = CollectorProgressUpdate(id,seq,UUID.randomUUID(),CollectorPhase.Uploading,now.toString,CollectorCounters(1,1,0,0,0,0,2,0,0,0,0,0,9007199254740993L),10000000000L,9000000000L,Some(1000000000L),None)
+  private def withService(storage: CollectorProgressStore)(run: (CollectorProgress[CheckedIO],StoreClock) => IO[Unit]): Unit = {
+    val clock=new StoreClock(now)
+    val graph=new ModuleDef {
+      include(CollectorProgressModule)
+      make[CollectorProgressStore].fromValue(storage)
+      make[Clock].fromValue(clock)
+    }
+    ChronicleInjector().produceGet[CollectorProgress[CheckedIO]](graph).use(s => run(s,clock)).unsafeRunSync()
+  }
+  private val ingest=Identity(UserInfo("a","a",List(Scope.Ingest)),false,"")
+  private val read=Identity(UserInfo("a","a",List(Scope.Read)),false,"")
+  private def denied[A](action: CheckedIO[CollectorProgress.Failure,A],code: String): IO[Unit] =
+    action.map(result => assertEquals(result.left.toOption.collect { case refused: DomainError => refused.code },Some(code)))
+
   test("specified: owner scoped durable Long sequences, duplicates never refresh freshness, capacity is per owner") { withStore { s =>
     val r=report("collector",9007199254740993L)
     assertEquals(s.update("a",r,now),CollectorProgressAck(r.sequence,true))
@@ -31,20 +60,71 @@ abstract class CollectorProgressContract(adapter: StoreAdapter) extends munit.Fu
     }
   }
   test("specified: validation denies malformed counters/identifiers/timestamps but allows prior pending uploads") { withStore { storage =>
-    val s=new CollectorProgress(storage,Clock.fixed(now,ZoneOffset.UTC))
-    val ingest=Identity(UserInfo("a","a",List(Scope.Ingest)),false,"")
-    val read=Identity(UserInfo("a","a",List(Scope.Read)),false,"")
-    val r=report("collector",1)
-    assertEquals(s.update(ingest,r),CollectorProgressAck(1,true))
-    List(r.copy(sequence=0),r.copy(collectorId="/raw/path"),r.copy(error=Some("raw error text")),r.copy(startedAt="bad"),r.copy(uploadedBytes=r.totalUploadBytes+1),r.copy(counters=r.counters.copy(scannedBytes= -1))).foreach { bad =>
-      assertEquals(intercept[DomainError](s.update(ingest,bad)).code,"invalid")
+    withService(storage) { (s,clock) =>
+      val r=report("collector",1)
+      val invalid=List(r.copy(sequence=0),r.copy(collectorId="/raw/path"),r.copy(error=Some("raw error text")),r.copy(startedAt="bad"),r.copy(uploadedBytes=r.totalUploadBytes+1),r.copy(counters=r.counters.copy(scannedBytes= -1)))
+      for {
+        ack <- s.update(ingest,r).rethrow
+        _ = assertEquals(ack,CollectorProgressAck(1,true))
+        _ <- invalid.traverse_(bad => denied(s.update(ingest,bad),"invalid"))
+        _ <- denied(s.update(read,r),"forbidden")
+        _ <- denied(s.update(ingest.copy(browser=true),r),"forbidden")
+        _ <- denied(s.status(ingest),"forbidden")
+        _ <- IO(clock.advance(120.seconds))
+        boundary <- s.status(read).rethrow
+        _ = assert(!boundary.collectors.head.stale)
+        _ <- IO(clock.advance(1.second))
+        later <- s.status(read).rethrow
+        _ = assert(later.collectors.head.stale)
+      } yield ()
     }
-    assertEquals(intercept[DomainError](s.update(read,r)).code,"forbidden")
-    assertEquals(intercept[DomainError](s.update(ingest.copy(browser=true),r)).code,"forbidden")
-    assertEquals(intercept[DomainError](s.status(ingest)).code,"forbidden")
-    val later=new CollectorProgress(storage,Clock.fixed(now.plusSeconds(121),ZoneOffset.UTC))
-    assert(later.status(read).collectors.head.stale)
-    assert(!new CollectorProgress(storage,Clock.fixed(now.plusSeconds(120),ZoneOffset.UTC)).status(read).collectors.head.stale)
+  }}
+  test("specified: a refused attempt is timed afresh on execution, but a replay never refreshes the accepted report") { withStore { storage =>
+    val failing=new FailingCollectors(storage)
+    withService(failing) { (s,clock) =>
+      val r=report("later",42)
+      val send=s.update(ingest,r).rethrow
+      val status=s.status(read).rethrow
+      failing.failures.refuse(PortOperation.CollectorReport,() => RaisedAs.Common.failure(StorageFailureClass.ConflictWithWriter))
+      for {
+        before <- status
+        _ = assertEquals(before.collectors,Nil)
+        first <- StoreUnits.unrefused(StoreUnits.Repeats.production,_ => IO(clock.advance(10.seconds)))(send)
+        _ = assertEquals(first,CollectorProgressAck(r.sequence,true))
+        _ <- IO(clock.advance(120.seconds))
+        replay <- send
+        _ = assertEquals(replay,CollectorProgressAck(r.sequence,false))
+        held <- status
+        _ = assertEquals(held.collectors,List(CollectorStatus(r,now.plusSeconds(10).toString,false)))
+        _ <- IO(clock.advance(1.nano))
+        stale <- status
+        _ = assert(stale.collectors.head.stale)
+        other <- s.status(read.copy(user=read.user.copy(id="b"))).rethrow
+        _ = assertEquals(other.collectors,Nil)
+      } yield ()
+    }
+  }}
+  test("specified: access precedes validation and storage; classified failures are values and defects remain failures of IO") { withStore { storage =>
+    val failing=new FailingCollectors(storage)
+    withService(failing) { (s,_) =>
+      val r=report("ordered",1)
+      val invalid=r.copy(sequence=0)
+      val defect=new IllegalStateException("unexpected store failure")
+      val refusals=RaisedAs.values.toList.map(_.failure(StorageFailureClass.UnitTooLarge))
+      refusals.foreach(failure => failing.failures.refuse(PortOperation.CollectorReport,() => failure))
+      failing.failures.refuse(PortOperation.CollectorReport,() => defect)
+      for {
+        _ <- denied(s.update(read,invalid),"forbidden")
+        _ <- denied(s.update(ingest.copy(browser=true),invalid),"forbidden")
+        _ <- denied(s.update(ingest,invalid),"invalid")
+        _ <- refusals.traverse_(failure => s.update(ingest,r).map(result => assert(result.left.exists(_ eq failure))))
+        failed <- s.update(ingest,r).attempt
+        _ = assert(failed.left.exists(_ eq defect))
+        _ <- denied(s.update(ingest.copy(user=ingest.user.copy(id="unknown")),r),"unauthorized")
+        ack <- s.update(ingest,r).rethrow
+        _ = assertEquals(ack,CollectorProgressAck(r.sequence,true))
+      } yield ()
+    }
   }}
 }
 class CollectorProgressDummyTest extends CollectorProgressContract(MemoryAdapter)

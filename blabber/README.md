@@ -1609,7 +1609,7 @@ that records a stage reads the engine's stage floor, as a post does ("An attach"
 below count at five statements costs seven with the floor check and the rule binding, with one more for its unit
 (`shared/clickhouse-runtime/README.md`, "Collection").
 
-*The projection at a start.* `SearchService.reproject` gives the store a batch's projections in one call
+*The projection at a start.* `IndexStart.reproject` gives the store a batch's projections in one call
 (`ChatTransaction.indexSources`); this store asks the index which of them it does not hold as projected
 (`outstanding`: two ranges of the index's keys, whatever the batch holds) and writes those alone (`putAll`).
 

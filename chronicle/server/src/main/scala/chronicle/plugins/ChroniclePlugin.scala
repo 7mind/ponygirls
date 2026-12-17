@@ -35,7 +35,7 @@ object ChroniclePlugin extends PluginDef {
     new Worker(archive.archive,annotator,embedder,config,profiles,admission,logger,backoff,snapshots,leases)
   }
   make[java.time.Clock].fromValue(java.time.Clock.systemUTC())
-  make[CollectorProgress]
+  include(CollectorProgressModule)
   make[Application]
   make[OperationRecord]
   make[SearchDoor.Settings].from((config: Config) => config.search)

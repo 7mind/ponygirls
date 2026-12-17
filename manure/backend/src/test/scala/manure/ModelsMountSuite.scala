@@ -180,7 +180,7 @@ final class ModelsMountPostgresSuite extends FunSuite:
     metadata = counted(services.metadata,lookups)
     accounts = new Accounts(metadata,auth)
     gate <- CredentialGate.resource
-    http = new Http(served,services.artifacts,new Catalogue(services.artifacts,served.limits,SystemDomainClock),auth,SystemDomainClock,services.search,accounts,
+    http = new Http(served,services.artifacts,services.catalogue,auth,SystemDomainClock,services.search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,SystemDomainClock,served.loginRatePerMinutePerIp),models)
     signedIn <- Resource.eval(http.app.run(Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/login")).withEntity("""{"login":"owner","password":"fixture-password"}""")
       .putHeaders(Header.Raw(CIString("Host"),Authority),Header.Raw(CIString("Origin"),Origin),Header.Raw(CIString("Content-Type"),"application/json"))))

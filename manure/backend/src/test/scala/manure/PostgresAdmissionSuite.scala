@@ -266,8 +266,8 @@ final class PostgresAdmissionSuite extends FunSuite:
         assertEquals(after._1,before)
         assertEquals(after._2,Exact.utf8(Exact.matching(a.name)).toVector)
       }
-      result <- new Catalogue(f.artifacts,f.config.limits,f.clock).list(f.other,
-        api.CatalogueQuery("i\u0307\u0000straße𐀀",true,None,None,api.CatalogueSort.Name,api.SortDirection.Asc,1,None,Nil,None,None))
+      result <- f.catalogue.list(f.other,
+        api.CatalogueQuery("i\u0307\u0000straße𐀀",true,None,None,api.CatalogueSort.Name,api.SortDirection.Asc,1,None,Nil,None,None)).rethrow
       _ <- IO(assertEquals(result._1,Vector(a)))
     yield ()
   }}

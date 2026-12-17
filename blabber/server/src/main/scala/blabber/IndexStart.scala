@@ -1,9 +1,9 @@
 package blabber
 
-import blabber.application.SearchService
+import blabber.application.StoreFailures
 import blabber.domain.ConfigFault
-import blabber.retrieval.{EmbeddingClients, SearchIndex}
-import blabber.storage.{BlabberStorage, StoreOpening}
+import blabber.retrieval.{EmbeddingClients, MessageIndexer, MessageProjection, ProjectionPolicy, SearchIndex}
+import blabber.storage.{BlabberStorage, ChatStore, StoreOpening}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import java.time.Instant
@@ -46,11 +46,11 @@ final class Indexed(val storage: BlabberStorage, val embedding: Option[IndexEmbe
   def worker(clock: IO[Instant]): Option[IndexingWorker] = embedding.map { bound =>
     SearchIndex.worker(bound.index, bound.clients.documents, retrieval.batchSize, retrieval.leaseSeconds, retrieval.pollInterval, clock, event => notice(event.line))
   }
-  /** The projection at start (`SearchService.reproject`): every retained message under the current policy and
+  /** The projection at start ([[IndexStart.reproject]]): every retained message under the current policy and
     * profile, which is what queues the work when the profile changed, and nothing else does. After an adoption that
     * replaced another manifest it is followed by the service's own line ([[IndexStart.embeddedAgain]]). */
-  def project(search: SearchService): IO[Unit] =
-    search.reproject.flatMap(sources => IO.whenA(embedding.exists(_.replaced))(notice(IndexStart.embeddedAgain(sources))))
+  def project(reproject: IO[Long]): IO[Unit] =
+    reproject.flatMap(sources => IO.whenA(embedding.exists(_.replaced))(notice(IndexStart.embeddedAgain(sources))))
 }
 
 /** The part of a start that opens the search index: the layout of the store, the identity of what the embedding
@@ -182,6 +182,48 @@ object IndexStart {
     case Adoption.Adopted(manifest, replaced) => ManifestEvent.Adopted(replaced.map(_.id), manifest)
     case Adoption.Unverified(manifest, code) => ManifestEvent.Unverified(manifest.id, code)
   }
+  /** How many messages one unit of work of the projection at start projects again. A constant of the service: a store
+    * that bounds how long a unit lasts has to hold a batch of this size within its bound. */
+  val ProjectionBatch = 256
+
+  /** F10: the smallest body that could need more chunks than the library accepts, by [[MessageProjection.maxChunks]]. */
+  private object ProjectionLimit {
+    def smallestRefusable(maxChunkBytes: Int): Int = {
+      // maxChunks(b) = 2 * (b / (maxChunkBytes + 1)) + 1 exceeds the bound from this many bytes on.
+      val groups = (MessageProjection.MaxSourceChunks - 1) / 2 + 1
+      math.min(Int.MaxValue.toLong, groups.toLong * (maxChunkBytes + 1)).toInt
+    }
+  }
+
+  /** Projects every retained message again, room by room under each room's exclusion, in units of work of at most
+    * [[ProjectionBatch]] messages: at start, so that a changed policy, a changed profile or a changed answer reaches
+    * every message. First it refuses, as a configuration fault naming the
+    * limit and the size found, a retained message the library could not accept under the configured chunk size (F10).
+    * A batch gives the store its projections in one call ([[blabber.storage.ChatTransaction.indexSources]]), or in
+    * one call for each part of a batch that is beyond a bound the indexer was built with: of the bytes of its bodies
+    * (a server's: [[MessageIndexer.PartBodyBytes]]) or of the chunks of its projections (a server's:
+    * [[MessageIndexer.PartChunks]]), as [[MessageIndexer.reproject]] says.
+    * No client makes a unit of it again, and each is the same when it is made twice (a batch stores the projections
+    * its messages have under the policy of this start): one that the store refused for another writer is made again
+    * at once ([[StoreFailures.repeated]]). A store that goes on refusing, and any other failure of the store, ends
+    * the start with that failure. Answers how many sources it gave the index, one for each retained Chat message:
+    * under a profile that none of them was projected for before, each of them is queued to be embedded. */
+  def reproject(background: ChatStore, indexer: MessageIndexer, policy: ProjectionPolicy): IO[Long] = StoreFailures.repeated(background.read { transaction =>
+    transaction.chatMessagesOf(ProjectionLimit.smallestRefusable(policy.maxChunkBytes)).iterator.map(m => MessageProjection.chunkCount(m.body, policy.maxChunkBytes))
+      .find(_ > MessageProjection.MaxSourceChunks).foreach { chunks =>
+        throw ConfigFault(s"retrieval.maxChunkBytes: a retained message needs $chunks chunks, at most ${MessageProjection.MaxSourceChunks}")
+      }
+  }) *> StoreFailures.repeated(background.read(_.roomIds)).flatMap(_.foldLeftM(0L) { (before, id) =>
+    def batch(after: Int, projected: Long): IO[Long] = StoreFailures.repeated(background.transaction { transaction =>
+      transaction.lockRoom(id).flatMap { room =>
+        val messages = transaction.chatMessages(room.id, None, after, ProjectionBatch)
+        val sources = indexer.reproject(transaction, room, messages)
+        messages.lastOption.map(last => (last.seq, sources))
+      }
+    }).flatMap(_.fold(IO.pure(projected))((last, sources) => batch(last, projected + sources)))
+    batch(0, before)
+  })
+
   /** The service's own line after an adoption that replaced another manifest, once the projection at start has
     * queued the work: `sources` is how many sources the projection gave the index, one for each retained Chat
     * message, each of which is embedded again under the adopted manifest. */

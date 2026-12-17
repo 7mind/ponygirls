@@ -1,5 +1,6 @@
 package blabber.support
 
+import blabber.{ChatSearchUnits, IndexStart, QueryVectors, SearchApi}
 import blabber.application.*
 import blabber.domain.*
 import blabber.http.LiveCommits
@@ -14,7 +15,7 @@ import java.util.concurrent.atomic.AtomicLong
 import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.{CandidatePolicy, EmbeddingClient, EmbeddingSpace, RetrievalMode, RetrievalStore}
 import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTables, RetrievalTransactions}
-import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
+import ponygirls.runtime.{CheckedIO, CheckedIOError, JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
 object Fixtures {
@@ -57,7 +58,7 @@ final case class Announced(room: String, head: Int)
   * inspects. Every announcement also reaches `commits`, the live hints' listener, which a test of the live socket
   * hands to its hub. */
 final class World(val store: ObservedStore, val time: ManualTime, val signals: RoomSignals, val limiter: PostLimiter, val service: ChatService,
-  val search: SearchService, val commits: LiveCommits, announcements: Ref[IO, Vector[Announced]], moderation: Ref[IO, Vector[String]]) {
+  val search: SearchApi, val reproject: IO[Long], val commits: LiveCommits, announcements: Ref[IO, Vector[Announced]], moderation: Ref[IO, Vector[String]]) {
   import Fixtures.*
 
   def announced: IO[Vector[Announced]] = announcements.get
@@ -92,7 +93,7 @@ final class World(val store: ObservedStore, val time: ManualTime, val signals: R
   def find(caller: Caller, query: String, mode: RetrievalMode = RetrievalMode.Lexical, room: Option[String] = None, direct: Option[Boolean] = None,
     sender: Option[String] = None, includeArchived: Boolean = false, othersDirect: Boolean = false, offset: Int = 0,
     limit: Int = SearchService.MaxLimit): IO[SearchPage] =
-    search.search(caller, Search(query, mode, room, direct, sender, includeArchived, othersDirect, offset, limit))
+    search.search(caller, Search(query, mode, room, direct, sender, includeArchived, othersDirect, offset, limit)).rethrow
   def participant(caller: Caller, handle: String, room: String = MainRoom): IO[ParticipantView] =
     service.roster(caller, room).map(_.participants.find(_.participant.handle.text == handle).getOrElse(throw new AssertionError("no participant " + handle)))
 }
@@ -130,8 +131,10 @@ object World {
     backgroundStore = if (background eq store) observed else background
     service = new ChatService(observed, backgroundStore, signals, limiter, time, limits, Fixtures.PresenceWindow,
       Fixtures.RetentionDays, othersDirectAllowed, listener, indexer, line => moderation.update(_ :+ line))
-    search = new SearchService(observed, backgroundStore, indexer, setup.projection, time, setup.queries, othersDirectAllowed, setup.candidatesPerLeg)
-  } yield new World(observed, time, signals, limiter, service, search, commits, announcements, moderation)
+    search = new SearchService.Impl[CheckedIO](new ChatSearchUnits(observed), new QueryVectors(setup.queries), time.now.map(Right(_)),
+      SearchSettings(othersDirectAllowed, setup.candidatesPerLeg))(using new CheckedIOError)
+    reproject = IO.defer(IndexStart.reproject(backgroundStore, indexer, setup.projection))
+  } yield new World(observed, time, signals, limiter, service, search, reproject, commits, announcements, moderation)
 }
 
 /** How a world searches: the client of the embedding endpoint (none: lexical search only, as a server without an

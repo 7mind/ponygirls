@@ -1,22 +1,27 @@
 package manure
 
-import cats.effect.IO
+import cats.effect.{IO,Resource}
+import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import io.circe.{Json,parser}
 import java.util.Base64
 import munit.FunSuite
 import manure.{api => wire}
+import ponygirls.auth.AccountFailure
+import ponygirls.runtime.RuntimeFailure
 
-/** Specified-origin dual behavioral contract. Memory is a handwritten dummy;
-  * PostgreSQL uses the real least-privilege runtime role and exact bytea SQL.
+/** Specified-origin behavioral contract on every store, including the volatile in-store payload graph.
+  * Only PostgreSQL also exposes the underlying bytea projection to the fixture.
   */
-abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
-  private def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
+abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: => Resource[IO,Setup],
+  database: Setup => Option[JdbcTransactions]) extends FunSuite:
+  private def run(body: Setup => IO[Unit]): Unit = resource.use(body).unsafeRunSync()
   private def query(sort: wire.CatalogueSort = wire.CatalogueSort.Name,direction: wire.SortDirection = wire.SortDirection.Asc): wire.CatalogueQuery =
     wire.CatalogueQuery("",true,None,None,sort,direction,3,None,Nil,None,None)
-  private def catalogue(f: BackendFixture) = new Catalogue(f.artifacts,f.config.limits,f.clock)
-  private def fixture(f: BackendFixture): Vector[Artifact] =
+  private def badEnvelope(f: Setup,identity: Identity,q: wire.CatalogueQuery): IO[Unit] =
+    f.catalogue.list(identity,q).map(result => assertEquals(result,Left(DomainError("bad-envelope"))))
+  private def fixture(f: Setup): Vector[Artifact] =
     val names = Vector("same","same","\ue000","𐀀","İ\u0000X","i\u0307\u0000x","Straße","STRASSE","Σ","σ","a%_'\\\u0000","🦄")
     names.zipWithIndex.map { (name,i) =>
       val expiry = if i%3 == 0 then None else Some(f.clock.now + (if i%3 == 1 then 60 else -60))
@@ -27,7 +32,7 @@ abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
         Vector(UploadState.Uploading,UploadState.Publishing,UploadState.Ready)(i%3),
         (i%3).toLong,(i%2).toLong,(i%3).toLong,None,f.clock.now,"[]",Vector.empty,None,None)
     }
-  private def seed(f: BackendFixture): IO[Vector[Artifact]] =
+  private def seed(f: Setup): IO[Vector[Artifact]] =
     val values = fixture(f)
     f.metadata.transaction(tx => values.foreach(tx.put)).as(values)
   // Deliberately independent expected ordering: no CataloguePolicy comparator.
@@ -53,8 +58,8 @@ abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
         val comparison = if primary == 0 then java.util.Arrays.compareUnsigned(Exact.utf8(a.id),Exact.utf8(b.id)) else primary
         if q.direction == wire.SortDirection.Asc then comparison < 0 else comparison > 0
     }
-  private def walk(f: BackendFixture,q: wire.CatalogueQuery,after: Option[String] = None,seen: Vector[Artifact] = Vector.empty): IO[Vector[Artifact]] =
-    catalogue(f).list(f.other,q.copy(cursor=after)).flatMap { (page,next) =>
+  private def walk(f: Setup,q: wire.CatalogueQuery,after: Option[String] = None,seen: Vector[Artifact] = Vector.empty): IO[Vector[Artifact]] =
+    f.catalogue.list(f.other,q.copy(cursor=after)).rethrow.flatMap { (page,next) =>
       IO { assert(page.size <= q.limit); assert(seen.size < 100); assert(!page.exists(a => seen.exists(_.id == a.id))) } *>
         next.fold(IO.pure(seen++page))(token => walk(f,q,Some(token),seen++page))
     }
@@ -104,9 +109,7 @@ abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
   test("metadata filter bounds reject before metadata lookup") { run { f =>
     Vector(query().copy(tags=List("x","x")),query().copy(tags=List("𐀀"*129)),
       query().copy(hostname=Some("\u00a0\ufeff")),query().copy(projectPath=Some("x"*4097))).traverse_ { q =>
-      catalogue(f).list(f.other,q).attempt.map { result =>
-        assertEquals(result.left.toOption.collect { case e: DomainError => e.code },Some("bad-envelope"))
-      }
+      badEnvelope(f,f.other,q)
     }
   }}
   test("expiry authorization and state/visibility filtering happen before keyset LIMIT") { run { f => for
@@ -126,23 +129,19 @@ abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
   test("cursor binds every effective option and enforces typed count/time/text/null positions") { run { f => for
     _ <- seed(f)
     q=query()
-    first <- catalogue(f).list(f.identity,q)
+    first <- f.catalogue.list(f.identity,q).rethrow
     cursor=first._2.get
     _ <- Vector("",cursor+"=",cursor.reverse,"x"*8193,"_w").traverse_ { invalid =>
-      catalogue(f).list(f.other,q.copy(cursor=Some(invalid))).attempt.map { result =>
-        assertEquals(result.left.toOption.collect { case e: DomainError => e.code },Some("bad-envelope"))
-      }
+      badEnvelope(f,f.other,q.copy(cursor=Some(invalid)))
     }
     _ <- Vector(q.copy(query="x"),q.copy(includeExpired=false),q.copy(visibility=Some(wire.Visibility.Public)),
       q.copy(state=Some(wire.ArtifactState.Ready)),q.copy(sort=wire.CatalogueSort.State),
       q.copy(direction=wire.SortDirection.Desc),q.copy(limit=2),q.copy(tags=List("tag")),q.copy(hostname=Some("host")),q.copy(projectPath=Some("/project"))).traverse_ { changed =>
-      catalogue(f).list(f.other,changed.copy(cursor=Some(cursor))).attempt.map { result =>
-        assertEquals(result.left.toOption.collect { case e: DomainError => e.code },Some("bad-envelope"))
-      }
+      badEnvelope(f,f.other,changed.copy(cursor=Some(cursor)))
     }
     _ <- wire.CatalogueSort.all.traverse_ { sort =>
       val current=query(sort)
-      catalogue(f).list(f.identity,current).flatMap { (_,token) =>
+      f.catalogue.list(f.identity,current).rethrow.flatMap { (_,token) =>
         val obj=parser.parse(Exact.string(Base64.getUrlDecoder.decode(token.get))).toOption.get
         val invalid = sort match
           case wire.CatalogueSort.TotalBytes | wire.CatalogueSort.FileCount => Vector(Json.fromDoubleOrNull(0.5),Json.fromBigInt(BigInt(Long.MaxValue)+1),Json.fromString("1"),Json.Null)
@@ -152,9 +151,7 @@ abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
         invalid.traverse_ { bad =>
           val json=obj.mapObject(_.add("value",bad))
           val forged=Base64.getUrlEncoder.withoutPadding().encodeToString(Exact.utf8(json.noSpaces))
-          catalogue(f).list(f.identity,current.copy(cursor=Some(forged))).attempt.map { result =>
-            assertEquals(result.left.toOption.collect { case e: DomainError => e.code },Some("bad-envelope"))
-          }
+          badEnvelope(f,f.identity,current.copy(cursor=Some(forged)))
         }
       }
     }
@@ -162,7 +159,7 @@ abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
   test("deleting a cursor boundary does not require a boundary-row lookup") { run { f => for
     values <- seed(f)
     q=query()
-    first <- catalogue(f).list(f.identity,q)
+    first <- f.catalogue.list(f.identity,q).rethrow
     removed=first._1.last
     _ <- f.metadata.transaction(_.delete(removed.id))
     rest <- walk(f,q,first._2)
@@ -178,7 +175,7 @@ abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
     _ <- IO(assert(rollback.isLeft))
     afterRollback <- walk(f,query().copy(query="new\u0000i\u0307𐀀"))
     _ <- IO(assertEquals(afterRollback,Vector(changed)))
-    _ <- f.database.traverse_(_.transaction { c =>
+    _ <- database(f).traverse_(_.transaction { c =>
       val stored=Jdbc.rows(c,"SELECT name,name_match,created_at_s FROM manure.artifacts WHERE id=?",Exact.utf8(changed.id)) { r =>
         (r.getBytes(1).toVector,r.getBytes(2).toVector,r.getBytes(3).toVector)
       }.head
@@ -217,11 +214,46 @@ abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
   }}
   test("catalogue forwarding revalidates authenticated management identity") { run { f => for
     _ <- seed(f)
-    rejected <- catalogue(f).list(f.identity.copy(tokenDigest="0"*64),query()).attempt
-    _ <- IO(assertEquals(rejected.left.toOption.collect { case e: DomainError => e.code },Some("unauthorized")))
+    rejected <- f.catalogue.list(f.identity.copy(tokenDigest="0"*64),query())
+    _ <- IO(assertEquals(rejected,Left(DomainError("unauthorized"))))
     accepted <- walk(f,query())
     _ <- IO(assertEquals(accepted.size,12))
   yield () }}
+
+  test("each execution of a listing samples the clock, excluding the row from its exact expiry") { run { f =>
+    val row = fixture(f)(1)
+    val listing = f.catalogue.list(f.other,query().copy(includeExpired=false)).rethrow
+    for
+      _ <- f.metadata.transaction(_.put(row))
+      before <- listing
+      _ <- IO { f.clock.now = row.expiresAtSeconds.get }
+      expired <- listing
+      _ <- IO { assertEquals(before._1,Vector(row)); assertEquals(expired._1,Vector.empty) }
+    yield ()
+  }}
+
+  test("the configured limit precedes the read; declared refusals are values and other failures escape unchanged") { run { f =>
+    val faults = new StoreFaults
+    val limits = f.config.limits.copy(maxListLimit=2)
+    for
+      gate <- Semaphore[IO](1L)
+      artifacts = new Artifacts(faults.metadata(f.metadata),f.payloads,limits,f.clock,f.auth,f.lease,gate,f.faults)
+      catalogue = BackendFixture.catalogue(artifacts,limits,f.clock)
+      listing = catalogue.list(f.other,query().copy(limit=2))
+      _ <- Vector[CatalogueFailure](AccountFailure("unauthorized"),StoreFaults.unknown).traverse_ { refused => for
+        _ <- faults.fail("metadata",refused,FaultPoint.Refused,0)
+        invalid <- catalogue.list(f.other,query().copy(limit=3))
+        result <- listing
+        _ <- IO { assertEquals(invalid,Left(DomainError("bad-envelope"))); assert(result.left.exists(_ eq refused)) }
+      yield () }
+      _ <- Vector(RuntimeFailure("admission-full") -> FaultPoint.Refused,
+        new IllegalStateException("unexpected failure") -> FaultPoint.AfterCommit).traverse_ { (cause,point) => for
+        _ <- faults.fail("metadata",cause,point,0)
+        result <- listing.attempt
+        _ <- IO(assert(result.left.exists(_ eq cause)))
+      yield () }
+    yield ()
+  }}
 
   test("accepted wide owner strings do not acquire a PostgreSQL btree-width admission limit") { run { f =>
     val owner=Vector.tabulate(64)(i => SecretCodec.sha256("wide-owner-"+i)).mkString
@@ -251,21 +283,19 @@ abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
       _ <- Vector("cat" -> "CAT","Straße" -> "strasse","σ" -> "ς","ΟΣ" -> "ος").traverse_ { (left,right) =>
         val q=query().copy(query=left,limit=1)
         for
-          first <- catalogue(f).list(f.identity,q)
+          first <- f.catalogue.list(f.identity,q).rethrow
           token=first._2.get
           _ <- IO {
             val current=parser.parse(Exact.string(Base64.getUrlDecoder.decode(token))).toOption.get
             assertEquals(current.hcursor.get[String]("policy").toOption,Some("utf8-casefold-16.0.0-v1"))
           }
-          originalNext <- catalogue(f).list(f.other,q.copy(cursor=Some(token)))
-          equivalentNext <- catalogue(f).list(f.other,q.copy(query=right,cursor=Some(token)))
+          originalNext <- f.catalogue.list(f.other,q.copy(cursor=Some(token))).rethrow
+          equivalentNext <- f.catalogue.list(f.other,q.copy(query=right,cursor=Some(token))).rethrow
           _ <- IO { assertEquals(equivalentNext,originalNext); assertEquals(equivalentNext._1.size,1) }
-          equivalentFirst <- catalogue(f).list(f.other,q.copy(query=right))
+          equivalentFirst <- f.catalogue.list(f.other,q.copy(query=right)).rethrow
           _ <- IO(assertEquals(equivalentFirst,first))
           _ <- Vector(q.copy(query=right+" "),q.copy(limit=2),q.copy(direction=wire.SortDirection.Desc),q.copy(sort=wire.CatalogueSort.State)).traverse_ { changed =>
-            catalogue(f).list(f.other,changed.copy(cursor=Some(token))).attempt.map { result =>
-              assertEquals(result.left.toOption.collect { case e: DomainError => e.code },Some("bad-envelope"))
-            }
+            badEnvelope(f,f.other,changed.copy(cursor=Some(token)))
           }
         yield ()
       }
@@ -275,16 +305,15 @@ abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
     _ <- seed(f)
     _ <- Vector("x"*1025,"x"*4096,"𐐀"*2048,"ﬃ"*4096).traverse_ { text =>
       val q=query().copy(query=text,limit=1)
-      catalogue(f).list(f.other,q).map { (page,next) => assertEquals(page,Vector.empty); assertEquals(next,None) }
+      f.catalogue.list(f.other,q).rethrow.map { (page,next) => assertEquals(page,Vector.empty); assertEquals(next,None) }
     }
   yield () }}
   test("unpaired UTF16 query surrogates still reject before metadata lookup") { run { f =>
     Vector("\ud800","\udc00","x\ud800y").traverse_ { text =>
-      catalogue(f).list(f.other,query().copy(query=text)).attempt.map { result =>
-        assertEquals(result.left.toOption.collect { case e: DomainError => e.code },Some("bad-envelope"))
-      }
+      badEnvelope(f,f.other,query().copy(query=text))
     }
   }}
 
+abstract class CatalogueContract(leg: StoreLeg) extends PortableCatalogueContract[BackendFixture](leg.resource,_.database)
 final class MemoryCatalogueSuite extends CatalogueContract(MemoryLeg)
 final class PostgresCatalogueSuite extends CatalogueContract(PostgresLeg)
