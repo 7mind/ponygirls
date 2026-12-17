@@ -111,16 +111,18 @@ start, `stage=migrate code=store-binding`, as the JVM refuses the same files. Th
 placement under both service managers (upload, restart, read back, second upload; the directory and every entry below
 it the service's own, no access for group or others). **Not shown:** the erase of a purged upload's file under a service
 manager; an inherited directory or a transfer under a service manager (the modules render no `inherited` member); any
-size beyond the fixtures'. On 16 December the shipped executable served an inherited directory and ran the stopped verbs
-of a completed Store and an inherited one, as the Standing table says; `migrate` on an inherited file answers `config`.
+size beyond the fixtures'. On 16 December the shipped executable started on an inherited directory (listening, its lock
+held, one sign-in; no object read or written) and ran the stopped verbs of a completed Store and an inherited one, as the
+Standing table says; `migrate` on an inherited file answers `config`.
 
 **Two builds on one directory (16 December 2026).** With the package of 85c4893e5 (A) and that of 23e1add51 (B2, where
 the byte root and its object store use the JNI bridge), each a child process, the lock read from `/proc/locks`: a
 serving of a directory holds its `.service.lock` exclusively; while A served, B2's start was refused `store-busy` twice
 and A's lock stayed; once A ended B2 served and A was refused; the reverse order the same. Shared and exclusive JDK
 contenders were refused against either; a JDK holder, shared or exclusive, made both builds' start fail `store-busy`,
-and a killed one freed the directory. B2 (as B1 before it) completed a Files transfer and served the inherited directory,
-its lock exclusive too, and refused that directory's stopped verbs and `migrate` as the JVM does.
+and a killed one freed the directory. B2 (as B1 before it) completed a Files transfer and started on the inherited
+directory (its lock exclusive too, one sign-in; no object read or written through it), and refused that directory's
+stopped verbs and `migrate` as the JVM does.
 
 ## Offline transfer (`migrate-store`)
 
@@ -143,8 +145,11 @@ answered Active and Disabled by one negative decision, its replay changed nothin
 `resume` reached the hand-off and its `cancel` the reclaim receipt of the pin. With the owned server ended at its
 endpoint B1's ordinary `cancel` offered `confirm-target-lost=H`, a wrong H was refused (`WrongReservation`), the right
 one declared the loss (source Active); started again, the target stood Reserved at the same progress, the replay
-answered the same, an ordinary `cancel` was refused `TargetDeclaredLost`; the same on the Files placement. **Not shown
-with the shipped executable:** a transfer under a service manager. Registered for both placements: Store (`transfer` without placements) and Files (`sourcePlacement` and
+answered the same, an ordinary `cancel` was refused `TargetDeclaredLost`. On the Files placement: the ordinary `cancel`
+offered H, a wrong H was refused `WrongReservation`, the right one declared the loss (source Active), started again the
+target stood Reserved at the same progress, and an ordinary `cancel` was refused `TargetDeclaredLost`. **Not shown with
+the shipped executable:** the declaration's replay on the Files placement; a `run` or `resume` repeated on a completed
+transfer; a transfer under a service manager. Registered for both placements: Store (`transfer` without placements) and Files (`sourcePlacement` and
 `targetPlacement`, each `{"files":{"directory":ABS,"pin":{…}}}`). The command is the README's (`run|resume|cancel UUID`,
 `cancel UUID --target-is-lost H`); Files moves extent identity and the target inherits the directory by its hand-off.
 Stop every writer first; keep the originating binary and independent recovery material; a foreign write into a

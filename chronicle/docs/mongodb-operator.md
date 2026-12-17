@@ -75,12 +75,13 @@ what only the tests on the JVM build show, not shown with the shipped executable
     place, the carried revisions read, new uploads written); B2's serving erased a purged upload's object from IF at its
     scheduled pass; a run stopped under A was resumed by B2 as above.
   - `.service.lock` of an F directory (`/proc/locks`): servings of A and B2 on distinct listeners both held READ locks
-    (two servings of one database are not supported, see Roles; observed for the lock alone); against either build's
-    serving an exclusive JDK contender was refused twice and freed nothing, a shared one was granted; an exclusive JDK
+    (two servings of one database are not supported, see Roles; observed for the lock alone); against those two
+    holders together an exclusive JDK contender was refused twice and freed nothing, a shared one was granted; an exclusive JDK
     holder made each build's start fail `store-busy` until it was released or killed, a shared one admitted it.
 - Not shown with the shipped executable: the sweep of an abandoned part upload; a declared loss on the Files placement
   (no way to isolate the plain owned server at its endpoint); a transfer by a principal that held its privileges from
-  the start (only the denied-then-granted run above); any transfer or IF serving under a service manager.
+  the start (only the denied-then-granted run above); a `run` or `resume` repeated on a completed transfer; any
+  transfer or IF serving under a service manager.
 
 | | S | F | completed import, S | IF |
 |---|---|---|---|---|
