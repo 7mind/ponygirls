@@ -4,8 +4,8 @@ let
   sources = callPackage ./source.nix { };
   nativeImageHeapGiB = 24;
   nativeImageMaximumThreads = 8;
-  # The JDK's secure directory streams: the options, the dlsym object and the corrected class (native-streams.nix).
-  streams = callPackage ./native-streams.nix { };
+  # The general options of Chronicle's images and the link map posix.checkLink reads (image-options.nix).
+  imageOptions = callPackage ./image-options.nix { };
   # The POSIX bridge, statically linked from the archive Manure ships, with the build-only feature (posix-link.nix).
   posix = callPackage ./posix-link.nix { };
 in stdenv.mkDerivation {
@@ -27,9 +27,8 @@ in stdenv.mkDerivation {
     if (( nativeImageThreads > ${toString nativeImageMaximumThreads} )); then
       nativeImageThreads=${toString nativeImageMaximumThreads}
     fi
-    native-image -J-Xmx${toString nativeImageHeapGiB}g --parallelism="$nativeImageThreads" ${streams.arguments} ${posix.arguments} \
+    native-image -J-Xmx${toString nativeImageHeapGiB}g --parallelism="$nativeImageThreads" ${imageOptions.arguments} ${posix.arguments} \
       -cp chronicle/target/chronicle-server.jar:hosted-feature chronicle.Main chronicle-server
-    ${streams.checkLink "chronicle-server"}
     # No server code calls the bridge yet: the link takes none of it, and whatever it takes must be the archive's.
     ${posix.checkLink "$NIX_BUILD_TOP/native-link.map" "chronicle-server" [ ]}
     runHook postBuild

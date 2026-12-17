@@ -5,7 +5,7 @@
 #
 # The image links the archive Manure ships (nix/pkg/manure/posix.nix) through the build-only feature of
 # scripts/posix-jni-image.sh, compiled into a directory that is on the image builder's classpath and installed nowhere.
-# The image takes these arguments beside those of native-streams.nix, whose link map (ld -Map with --cref) checkLink
+# The image takes these arguments beside those of image-options.nix, whose link map (ld -Map with --cref) checkLink
 # reads. It fails the build unless the archive is an input of the link and its JNI entries are the bridge's native
 # methods; unless every bridge entry the link defines is defined by the archive's object and by nothing else; unless
 # the image calls each entry named in `called` (then the object must be linked); and unless the executable has no

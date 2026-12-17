@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${GRAALVM_HOME:?set GRAALVM_HOME to the pinned GraalVM25.5.5.0.3}"
 # The POSIX bridge's archive, the one Manure ships (nix/pkg/chronicle/posix-link.nix); the Linux shell sets it, and
-# CHRONICLE_NATIVE_IMAGE_FLAGS to the packaged image's options (nix/pkg/chronicle/native-streams.nix).
+# CHRONICLE_NATIVE_IMAGE_FLAGS to the packaged image's general options (nix/pkg/chronicle/image-options.nix).
 : "${CHRONICLE_POSIX_STATIC:?set CHRONICLE_POSIX_STATIC to the directory of libmanure_posix.a (nix develop .#chronicle on Linux)}"
 ./scripts/sbt.sh assembly
 mkdir -p target/native

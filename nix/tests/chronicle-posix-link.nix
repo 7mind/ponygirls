@@ -1,17 +1,17 @@
 # Chronicle's POSIX provider (chronicle/server/src/main/scala/chronicle/posix/PosixProvider.scala) on both runtimes,
 # through the probe chronicle/server/native-image/ChroniclePosixProbe.java compiled against Chronicle's assembly (the
 # package's offline assembly of the server's source):
-#   1. a static musl image of the probe and the assembly, built with the real image's options, interim object, corrected
-#      JDK class and bridge wiring (native-streams.nix, posix-link.nix) and the same guards of its link; only the entry
-#      and the probe's classes differ. Run in this build's own directories without CHRONICLE_POSIX_LIBRARY and with it
-#      naming an unusable file, it must take the linked bridge and use it; the image must not hold the variable's name.
+#   1. a static musl image of the probe and the assembly, built with the real image's options and bridge wiring
+#      (image-options.nix, posix-link.nix) and the same guard of its link; only the entry and the probe's classes differ.
+#      Run in this build's own directories without CHRONICLE_POSIX_LIBRARY and with it naming an unusable file, it must
+#      take the linked bridge and use it; the image must not hold the variable's name.
 #   2. fresh JVMs on the same assembly: the production library (posix-link.nix) is given out on the first use and mapped
 #      only then; an unset variable, a relative path, a missing file, a file that is no library and a library that is not
 #      the bridge are each refused with their own case, only when the provider is asked.
 # This proves callable linkage of the provider, not the server's use of the bridge: the server does not call it.
 { pkgs, squishLib }:
 let
-  streams = pkgs.callPackage ../pkg/chronicle/native-streams.nix { };
+  imageOptions = pkgs.callPackage ../pkg/chronicle/image-options.nix { };
   posix = pkgs.callPackage ../pkg/chronicle/posix-link.nix { };
   tools = pkgs.callPackage ../pkg/chronicle/toolchain.nix { };
   assembly = (pkgs.callPackage ../pkg/chronicle/server.nix { inherit squishLib; }).offlineAssemblyCheck;
@@ -51,9 +51,8 @@ in pkgs.stdenv.mkDerivation {
     ${posix.prepare "hosted-feature"}
     threads=$NIX_BUILD_CORES
     if (( threads > 8 )); then threads=8; fi
-    native-image -J-Xmx8g --parallelism="$threads" ${streams.arguments} ${posix.arguments} \
+    native-image -J-Xmx8g --parallelism="$threads" ${imageOptions.arguments} ${posix.arguments} \
       -cp "$jar:hosted-feature:probe" ChroniclePosixProbe chronicle-posix-probe
-    ${streams.checkLink "chronicle-posix-probe"}
     # The provider calls check and the five linkage witnesses, the probe openRootSearch, stat, statAt, readEntries, close.
     ${posix.checkLink "$NIX_BUILD_TOP/native-link.map" "chronicle-posix-probe" [ "check" "stat" "statAt" "linkNew" "readEntries" "openRootSearch" "close" ]}
     if grep -qa CHRONICLE_POSIX_LIBRARY chronicle-posix-probe; then
