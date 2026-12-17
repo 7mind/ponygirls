@@ -288,9 +288,10 @@ await check("Markdown width menu resizes the rendered column and remembers the c
   assert.ok(await trigger.isVisible(), 'rendered Markdown has a Document width action in the top bar');
   const top = page.getByRole('banner');
   const copy = top.getByRole('button', { name: 'Copy raw', exact: true });
+  const formattedCopy = top.getByRole('button', { name: 'Copy formatted', exact: true });
   const download = top.getByRole('link', { name: 'Download original', exact: true });
   const theme = top.getByRole('button', { name: 'Theme', exact: true });
-  for (const action of [copy, download, top.getByRole('button', { name: 'Document width', exact: true })]) {
+  for (const action of [copy, formattedCopy, download, top.getByRole('button', { name: 'Document width', exact: true })]) {
     assert.equal((await action.innerText()).trim(), '', 'top bar action is icon-only');
     assert.ok(await action.getAttribute('title'), 'icon has a tooltip');
     await action.locator('svg').waitFor();
@@ -360,7 +361,7 @@ await check("Markdown width menu resizes the rendered column and remembers the c
   await trigger.waitFor({ state: 'hidden' });
   await widthIs(preview, await viewportWidth());
   const pdf = top.getByRole('button', { name: 'Download PDF', exact: true });
-  for (const action of [copy, download, pdf, theme]) {
+  for (const action of [copy, formattedCopy, download, pdf, theme]) {
     await action.waitFor();
     const box = await action.boundingBox();
     assert.ok(box && box.x >= 0 && box.x + box.width <= 320, `${await action.getAttribute('aria-label')} fits at 320 px`);

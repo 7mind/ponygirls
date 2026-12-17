@@ -340,6 +340,32 @@ function rawCopy(text, success, failure) {
   copy.hidden = false; copy.disabled = false;
   bindCopy(copy, text, success, failure);
 }
+async function copyFormatted(article) {
+  if (!navigator.clipboard || !navigator.clipboard.write || typeof ClipboardItem !== 'function') throw new Error('Formatted clipboard access is unavailable.');
+  const clone = article.cloneNode(true);
+  for (const controls of clone.querySelectorAll(`[${VIEWER_UI_ATTRIBUTE}]`)) controls.remove();
+  const html = clone.innerHTML;
+  // innerText needs layout even when Raw is selected; a clipped fixed clone supplies it without changing the view.
+  clone.style.cssText = 'position:fixed;top:0;left:0;right:0;height:0;overflow:hidden;pointer-events:none';
+  document.body.append(clone);
+  let text;
+  try { text = clone.innerText; } finally { clone.remove(); }
+  await navigator.clipboard.write([new ClipboardItem({
+    'text/html': new Blob([html], {type:'text/html'}),
+    'text/plain': new Blob([text], {type:'text/plain'}),
+  })]);
+  toast('Formatted Markdown copied.');
+}
+function formattedCopy(article) {
+  const copy = document.querySelector('#copy-formatted');
+  copy.hidden = false; copy.disabled = false;
+  copy.addEventListener('click', async () => {
+    copy.disabled = true;
+    try { await copyFormatted(article); }
+    catch { toast(SELECT_FORMATTED); }
+    finally { copy.disabled = false; }
+  });
+}
 /** The bar's two-way switch between a rendered and a raw panel; returns select('rendered' | 'raw'). */
 function viewModes(label, renderedLabel, rendered, raw, onSelect) {
   const modes = document.querySelector('#view-mode');
@@ -358,6 +384,7 @@ function viewModes(label, renderedLabel, rendered, raw, onSelect) {
 }
 const SELECT_TEXT = 'Could not copy. Select the text and copy it instead.';
 const SELECT_RAW = 'Could not copy. Select and copy the text in Raw instead.';
+const SELECT_FORMATTED = 'Could not copy formatted Markdown. Switch to Rendered, select the text and copy it instead.';
 function lineCount(text) { return (text.match(/\n/g) || []).length + (text.endsWith('\n') || !text ? 0 : 1); }
 /** 20,763: digit groups as the rest of the chrome writes numbers. */
 function grouped(count) { return count.toLocaleString('en-US'); }
@@ -900,7 +927,7 @@ async function main() {
       const preview = markdownControls(text);
       try {
         const article = await markdown(text, preview);
-        if (!embedded) enableMarkdownPdf(article);
+        if (!embedded) { formattedCopy(article); enableMarkdownPdf(article); }
       } catch (error) { fail(error, preview); }
     }
     else if (['mermaid','graphviz'].includes(meta.kind)) {

@@ -223,5 +223,7 @@
   .tool-value { min-width: 0; }
 }
 @media (max-width: 360px) {
+  .viewer-bar { gap: var(--space-1); padding-inline: var(--space-2); }
+  .viewer-bar .masthead-end { gap: 0; }
   .viewer-bar #view-mode > button { padding: 0 var(--space-1); }
 }

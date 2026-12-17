@@ -24,9 +24,10 @@ for (const scenario of ['markdown', 'render-failure', 'image', 'no-shell']) {
         try {
           await until(() => !document.querySelector('#status').textContent, 'preview did not finish loading');
           const copy = document.querySelector('#copy-raw');
+          const formatted = document.querySelector('#copy-formatted');
           const modes = document.querySelector('[role=group][aria-label="Markdown view"]');
           if (${JSON.stringify(scenario)} === 'image') {
-            check(copy.hidden, 'copy must be hidden for images');
+            check(copy.hidden && formatted.hidden, 'copy controls must be hidden for images');
             check(modes.hidden, 'no Markdown view switch for images');
           } else if (${noShell}) {
             check(copy.innerText === 'Copy raw', 'without hydrated icons, Copy raw keeps visible text');
@@ -56,6 +57,32 @@ for (const scenario of ['markdown', 'render-failure', 'image', 'no-shell']) {
             press();
             await until(() => toast() === 'Raw Markdown copied.', 'success feedback');
             check(copied === ${JSON.stringify(text)}, 'copy must preserve raw text');
+            if (${JSON.stringify(scenario)} === 'render-failure') check(formatted.hidden && formatted.disabled, 'no formatted copy without a preview');
+            else {
+              check(!formatted.hidden && !formatted.disabled, 'formatted copy offered');
+              raw.click();
+              let rich;
+              class ClipboardItemProbe { constructor(values) { this.values = values; } }
+              Object.defineProperty(window, 'ClipboardItem', {configurable:true,value:ClipboardItemProbe});
+              navigator.clipboard.write = async items => {
+                const item = items[0];
+                rich = {count:items.length, types:Object.keys(item.values).sort(),
+                  html:await item.values['text/html'].text(), plain:await item.values['text/plain'].text()};
+              };
+              document.querySelector('#toasts').replaceChildren(); formatted.click();
+              await until(() => rich && toast(), 'formatted copy feedback');
+              check(rich.count === 1 && rich.types.join(',') === 'text/html,text/plain', 'rich and plain clipboard representations');
+              check(panels[0].hidden && !panels[1].hidden, 'formatted copy does not change the selected view');
+              const fragment = document.createElement('template'); fragment.innerHTML = rich.html;
+              check(fragment.content.querySelector('h1').textContent.trim() === 'Héllo', 'rendered heading copied');
+              check(fragment.content.querySelector('blockquote') && fragment.content.querySelector('li'), 'rendered quote and list copied');
+              check(!fragment.content.querySelector('script,button,[data-manure-viewer-ui]'), 'viewer controls and active content excluded');
+              check(rich.plain.includes('Héllo') && rich.plain.includes('quote') && rich.plain.includes('item'), 'plain-text fallback copied');
+              check(!rich.plain.includes('Copy'), 'plain-text fallback excludes viewer controls');
+              navigator.clipboard.write = async () => {throw new Error('denied');};
+              document.querySelector('#toasts').replaceChildren(); formatted.click();
+              await until(() => toast() && !formatted.disabled, 'formatted copy denial feedback and retry');
+            }
             navigator.clipboard.writeText = async () => {throw new Error('denied');};
             press();
             await until(() => toast().includes('Could not copy'), 'denial feedback');
