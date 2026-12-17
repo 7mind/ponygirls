@@ -166,13 +166,13 @@ object ProviderBackoffFixtures {
   /** A worker of `config` over the stub through the production annotator, embedder and ModelHttp. */
   def worker(archive: SessionArchive,config: Config,client: org.http4s.client.Client[IO],logger: logstage.IzLogger): Worker = {
     val http=ProviderBackoffFixtures.http(client,config)
-    new Worker(archive,new OpenAIProblemPassageAnnotator(http,config),ModelFixtures.embedder(http,config),config,IndexProfileCatalog.current(config),
+    WorkerFixture(archive,new OpenAIProblemPassageAnnotator(http,config),ModelFixtures.embedder(http,config),config,IndexProfileCatalog.current(config),
       ModelAdmission.make(config.indexing).unsafeRunSync(),logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots)
   }
   /** As `worker`, with its model admission and its lanes' cool-down given. */
   def workerWith(archive: SessionArchive,config: Config,client: org.http4s.client.Client[IO],logger: logstage.IzLogger,admission: ModelAdmission,coolDown: Worker.CoolDown): Worker = {
     val http=ProviderBackoffFixtures.http(client,config)
-    new Worker(archive,new OpenAIProblemPassageAnnotator(http,config),ModelFixtures.embedder(http,config),config,IndexProfileCatalog.current(config),
+    WorkerFixture(archive,new OpenAIProblemPassageAnnotator(http,config),ModelFixtures.embedder(http,config),config,IndexProfileCatalog.current(config),
       admission,logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots,Worker.Leases.production,coolDown)
   }
   /** The production ModelHttp of `config` (its statuses typed when `indexing.providerBackoff` is on) over `client`. */

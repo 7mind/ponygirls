@@ -68,7 +68,7 @@ abstract class ClaimOrderLargeContinuationContract(adapter: StoreAdapter) extend
       }
     }
     def worker(model: ScriptedAnnotator,log: WorkerLog): Worker =
-      new Worker(ClaimOrderFixtures.traced(ClaimOrderSetting.Waiting,trace,observed),model,ClaimOrderFixtures.embedder,config,IndexProfileCatalog.current(config),
+      WorkerFixture(ClaimOrderFixtures.traced(ClaimOrderSetting.Waiting,trace,observed),model,ClaimOrderFixtures.embedder,config,IndexProfileCatalog.current(config),
         ModelAdmission.make(config.indexing).unsafeRunSync(),log.logger,Worker.FailureBackoff(50.millis),ModelFixtures.snapshots)
     def attempts(id: UUID): (String,Int,Option[Int],Option[java.time.Instant]) = { val r=f.queueRow(id); (r.state.toString,r.attempts,r.total,r.waitingSince) }
     def retained(id: UUID): List[(Int,Int,Int)] = f.partials(id).map(partial => (partial.window,partial.covered,partial.continuations))

@@ -41,7 +41,7 @@ abstract class TransientPublicationCases(form: SpaceForm) extends munit.FunSuite
   }
   private val backoff=Worker.FailureBackoff(50.millis)
   private def lane(archive: SessionArchive,config: Config,logger: logstage.IzLogger,leases: Worker.Leases,annotator: ProblemPassageAnnotator=new Annotator,pause: Worker.FailureBackoff=backoff): Worker =
-    new Worker(archive,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),logger,pause,ModelFixtures.snapshots,leases)
+    WorkerFixture(archive,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),logger,pause,ModelFixtures.snapshots,leases)
   /** Request statements bounded at one second, publication statements at `publication`. */
   private def bounded(config: Config,publication: FiniteDuration): Config =
     config.copy(databaseLimits=config.databaseLimits.copy(statementTimeout=1.second),indexing=config.indexing.copy(publicationStatementTimeout=Some(publication)))

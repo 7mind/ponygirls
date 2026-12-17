@@ -72,7 +72,7 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
   private def worker(archive: SessionArchive,config: Config,model: ProblemPassageAnnotator,embedding: Embedder,backoff: Worker.FailureBackoff): Worker =
     worker(archive,config,model,embedding,backoff,logstage.IzLogger())
   private def worker(archive: SessionArchive,config: Config,model: ProblemPassageAnnotator,embedding: Embedder,backoff: Worker.FailureBackoff,logger: logstage.IzLogger): Worker =
-    new Worker(archive,model,embedding,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),logger,backoff,ModelFixtures.snapshots)
+    WorkerFixture(archive,model,embedding,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),logger,backoff,ModelFixtures.snapshots)
   protected def one(window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): ProblemPassages.Decision =
     ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0,0),window.terminal,previous.nonEmpty,"synthetic goal",Nil)))
   test("BG/GoodCommunication: a worker lane stays idle for the failure back-off after the failed job is recorded, and not shorter") { withFixture { f =>
@@ -247,6 +247,59 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     val ended=worker(f.opened(),config,model,embedding).run.attempt.timeout(10.seconds).unsafeRunSync()
     assertEquals(ended.left.map { case error: DomainError => error.code; case error => error.toString },Left("model-telemetry-invariant"))
     assertEquals(f.failureStage(receipt.jobId),None,"nothing is recorded for the job")
+  }}
+  test("a fatal failure stops every lane, joins the other dispatch's cancellation and leaves both attempts leased") { withFixture { f =>
+    val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=2))
+    val archive=f.opened()
+    val jobs=List("a","b").map(owner => archive.ingest(owner,request(List("user"->s"task $owner"))).jobId)
+    val fatal=DomainError("model-telemetry-invariant","synthetic invariant")
+    val (ended,joined)=(for {
+      entered <- Deferred[IO,Unit]
+      cancelled <- Deferred[IO,Unit]
+      model=new ScriptedAnnotator {
+        def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
+          if(owner=="a") (entered.complete(()) *> IO.never[ProblemPassages.Decision]).onCancel(cancelled.complete(()).void)
+          else entered.get *> IO.raiseError(fatal)
+      }
+      stopped <- worker(archive,config,model,ClaimOrderFixtures.embedder).run.attempt.timeout(10.seconds)
+      joined <- cancelled.tryGet
+    } yield (stopped,joined)).unsafeRunSync()
+    assert(ended.left.exists(_ eq fatal),s"the lane's fatal error, unchanged: $ended")
+    assertEquals(joined,Some(()))
+    jobs.foreach { job =>
+      assertEquals(f.evidence(job),WorkerEvidence(1,1,0))
+      assertEquals(f.job(job).state,JobState.Running)
+      assertEquals(f.failureStage(job),None)
+    }
+  }}
+  test("a refused reservation stops the guarded HTTP call and finishes its telemetry as failed; the next claim dispatches normally") { withFixture { f =>
+    val config=f.config
+    val id=f.archive.ingest("a",request(List("user"->"synthetic task"))).jobId
+    f.failing(StoreFault(StoreOperation.ReserveAnnotation,StorageFailureClass.LockTimeout,FaultEffect.Refused,1))
+    val archive=f.opened()
+    val decision=ProblemPassages.Decision(Vector(ProblemPassages.Part.context(ProblemPassages.Point(0,0),ProblemPassages.Point(1,0))))
+    val reply=ProblemPassageFixtures.envelope(CheckpointJson.decision(decision).noSpaces,"stop")
+    val clock=new ModelTelemetryClock { def read: IO[ModelTelemetryTime] = IO.pure(ModelTelemetryTime(0L,java.time.Instant.EPOCH)) }
+    val (before,after)=(for {
+      dispatched <- cats.effect.Ref.of[IO,Int](0)
+      telemetry <- ModelTelemetry.make(clock)
+      admission <- ModelAdmission.make(config.indexing)
+      app: org.http4s.HttpApp[IO]=cats.data.Kleisli(_ => dispatched.update(_+1).as(org.http4s.Response[IO](org.http4s.Status.Ok).withEntity(reply.noSpaces)))
+      http=new ModelHttp(org.http4s.client.Client.fromHttpApp(app),telemetry,admission,ModelFixtures.marks)
+      lane=WorkerFixture(archive,new OpenAIProblemPassageAnnotator(http,config),ModelFixtures.embedder(http,config),config,
+        IndexProfileCatalog.current(config),admission,new WorkerLog().logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots)
+      once=for {
+        claimed <- lane.once
+        count <- dispatched.get
+        usage <- telemetry.snapshot("a").map(_.samples.find(_.purpose==ModelWorkload.IndexAnnotation).get)
+        spent <- IO.blocking(f.evidence(id))
+      } yield (claimed,count,usage.inFlight,usage.finishedCalls,usage.failedCalls,spent)
+      first <- once
+      second <- once
+    } yield (first,second)).unsafeRunSync()
+    assertEquals(before,(true,0,0,1L,1L,WorkerEvidence(1,0,0)))
+    assertEquals(after,(true,1,0,2L,1L,WorkerEvidence(2,1,0)))
+    assertEquals(f.job(id).state,JobState.Complete)
   }}
   test("BG/GoodCommunication regression: a fatal domain error raised while recording a job failure still ends the worker run") { withFixture { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=1))

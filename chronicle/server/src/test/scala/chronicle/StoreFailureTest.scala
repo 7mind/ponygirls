@@ -48,7 +48,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     stop: Int => Option[Int]=_ => None,fits: Boolean=true,embedding: Int => IO[Unit]=_ => IO.unit) {
     val failing=new FailingArchive(store.opened()); val log=new WorkerLog; val annotator=new Annotator(answer,stop,fits); val embedder=new Embeddings(embedding)
     def failures: ArmedFailures = failing.failures
-    val worker=new Worker(failing,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),log.logger,pause,ModelFixtures.snapshots,leases,Worker.CoolDown.production,repeats)
+    val worker=WorkerFixture(failing,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),log.logger,pause,ModelFixtures.snapshots,leases,Worker.CoolDown.production,repeats)
     def once(): Boolean = worker.once.unsafeRunSync()
     /** One claim of `lane` in the waiting order. */
     def onceIn(lane: ClaimLane): Boolean = worker.onceInLane(lane).unsafeRunSync()

@@ -190,7 +190,7 @@ private[chronicle] object ClaimOrderFixtures extends munit.Assertions {
     def query(owner: String,text: String): cats.effect.IO[List[Double]] = cats.effect.IO.raiseError(new AssertionError("worker queried embedding"))
   }
   def worker(archive: SessionArchive,config: Config,admission: ModelAdmission,log: WorkerLog,model: ProblemPassageAnnotator = annotator,leases: Worker.Leases = Worker.Leases.production): Worker =
-    new Worker(archive,model,embedder,config,IndexProfileCatalog.current(config),admission,log.logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots,leases)
+    WorkerFixture(archive,model,embedder,config,IndexProfileCatalog.current(config),admission,log.logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots,leases)
   /** A source of `windows` windows of the problem-passage source (ProblemPassages.maximumWindowFragments short messages each). */
   def windows(count: Int,tag: String = "synthetic"): IngestRequest = messages(count*ProblemPassages.maximumWindowFragments,tag)
   def messages(count: Int,tag: String = "synthetic"): IngestRequest = {
