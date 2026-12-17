@@ -1,0 +1,49 @@
+# Reins — remote Pi
+
+Answer a project's inbox or send a prompt to one connected Pi session. Reins runs a shared Scala service. Browsers reach it directly or through a personal Tailscale node. **Both paths require the same account login**, including a second factor where configured. The bridge connects outbound; it opens no listening port on the Pi machine.
+
+## Try it locally
+
+From the `ponygirls` checkout:
+
+```sh
+nix develop .#reins
+cd reins
+./scripts/build.sh
+java -cp 'target/server/lib/*' reins.Launcher -u repo:dummy :reins-server
+```
+
+Open http://127.0.0.1:8723 and sign in as `demo` with password `reins-demo-only`. This mode uses in-memory accounts and simulates tailnet enrollment. **Use only a disposable Pi home and project.** The sockets are real; anyone on the host can use this known login. Do not proxy the demo or enter a real Tailscale key.
+
+## Pair a Pi host
+
+1. In the authenticated web app, issue one API token per host under **Access tokens**. Save it to a private, owner-only file on the Pi machine. Treat it as a credential. Do not put it in a repository or a command line.
+2. Set `PI_REINS_URL` to the canonical HTTPS origin (the demo uses the loopback URL above). Set `PI_REINS_TOKEN_FILE` to the token file's absolute path. Start Pi with the Reins extension loaded.
+3. In `/pony` → Reins → settings, enable **Share project inbox**, **Accept prompts**, or both. Both start off. Either shares session metadata. A prompt has the authority of the local Pi session; use a server trusted to exercise that authority.
+
+The local inbox remains authoritative. No transcript is uploaded. No action is replayed after reconnect. If delivery is uncertain, check Pi or reload the item before deciding whether to send again.
+
+See [protocol and trust boundaries](PROTOCOL.md), [accounts](accounts.md) and [the tsnet gateway](tsnet/README.md).
+
+## Run the shared service
+
+Use one running instance, a dedicated OS user and a fresh PostgreSQL database. The relay has no shared session bus: do not load-balance the two sides over independent JVMs. Build as above. Install `target/server/lib/` and `target/reins-tsnet` together. Alternatively `nix build .#reins-tsnet` at the checkout root produces the gateway alone.
+
+1. Start the server with `java -cp 'target/server/lib/*' reins.Launcher -c /etc/reins/server.conf :reins-server`. The `auth` section of [accounts.md](accounts.md) is a starting point for the file. `listen.port` defaults to 8723, `gateway.socket` to `/run/reins/control.sock`. Omitting `-u repo:dummy` selects PostgreSQL and the real control socket. Missing production credentials do not select a demo.
+2. Terminate direct HTTPS at a trusted reverse proxy on the same host. Forward the site and API to `http://127.0.0.1:8723`. Preserve WebSocket upgrades and subprotocols, allow idle intervals longer than the 12-second heartbeat, disable caching, and follow the Host, Origin and forwarding rules in [accounts.md](accounts.md#transport). Restrict local access to the listener. Keep request bodies, passwords and cookies out of logs.
+3. Run the gateway under the same UID. Create the private parent directories first, with mode 0700. Use the same `auth.allowedOrigin` as at the direct edge:
+
+```sh
+target/reins-tsnet --socket /run/reins/control.sock --state-dir /var/lib/reins/nodes \
+  --target http://127.0.0.1:8723 --origin https://reins.example.org
+```
+
+4. Sign in directly. In **Hosts**, pair the Pi hosts. For personal access, enable MagicDNS and HTTPS in the tailnet, then add a short-lived, single-use Tailscale auth key. Open the returned address from a device on that tailnet and sign in there too. TLS certificate transparency can publish the node DNS name. `Online` means the gateway opened its listener, not that any given device can reach it.
+
+Treat the gateway state directory as credentials. Disconnecting forgets local node state, not the device entry in the Tailscale console. Disable the node there too when retiring one. Removing an account does not remove its transport; disconnect before deprovisioning. Do not reuse account IDs.
+
+## Development
+
+`./scripts/test.sh` builds the components, runs the Go, Scala, TypeScript and cross-language suites, and uses temporary PostgreSQL and demo instances. No Tailscale account is needed. The Scala build is separate because the role launcher and testkit require different dependencies from the root service build. It still uses the shared accounts, Baboon runtime and lossless JSON sources.
+
+Regenerate both clients' and the server's codecs with `./scripts/generate.sh`. The lock protects the original wire signatures. Change the model first, not its generated output.

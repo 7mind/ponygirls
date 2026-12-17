@@ -8,7 +8,7 @@ and any required MFA. No Funnel, subnet routing or identity headers.
 CGO_ENABLED=0 go test -tags ts_omit_logtail ./...
 CGO_ENABLED=0 go build -tags ts_omit_logtail -o reins-tsnet .
 ./reins-tsnet --socket /run/reins/control.sock --state-dir /var/lib/reins/nodes \
-  --target http://127.0.0.1:8080 --origin https://reins.example.org
+  --target http://127.0.0.1:8723 --origin https://reins.example.org
 ```
 
 Real mode requires ACME and disabled Tailscale log upload. Put the socket

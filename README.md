@@ -25,8 +25,8 @@ Five kinds of thing live here, and they build on each other:
 4. **The configuration** — Home Manager and NixOS modules that install and
    configure all of the above declaratively, including the shared skills and
    context documents each agent reads.
-5. **Shared services** — Haystack memory, Manure artifacts, and Chronicle's
-   searchable archive of harness sessions.
+5. **Shared services** — Haystack memory, Manure artifacts, Chronicle's
+   searchable archive of harness sessions, and [Reins](reins/README.md) for live Pi access.
 
 Every package is under `packages.<system>` and can be built or run standalone
 (`nix build .#pi-coding-agent`, `nix run .#tokemon`, …) — the modules are
@@ -74,7 +74,8 @@ implemented by the shared `@ponygirls/pi-ui` kit.
 | `ponygirls-bg-tasks` | **Background shell tasks**: a `bg_task` tool for long-running commands, a `/bg` screen to read their terminal output, and completion notices that wake an idle session. |
 | `ponygirls-tokemon` | Provider quota info *inside* Pi: a `tokemon` tool for the model (how many credits are left before it plans a big refactor) and a `/tokemon` pane, plus a small quota widget on the input border (top right). Covers the providers the running Pi is configured for. The tool lists the latest model generations with `include_models: true`; add `include_older_models: true` for the full list. |
 | [`ponygirls-tools-explorer`](nix/pkg/pi-extensions/ponygirls-tools-explorer/README.md) | The `/tools` pane: **every tool the session has registered** (built-in, extension, package and MCP tools, declared to the model or deferred) with its state, its source, an estimate of what its definition costs in context, and its parameter schema. Loads and unloads tools for the session; token ratios are measured per model family and can be re-measured with one script. |
-| [`ponygirls-pony`](nix/pkg/pi-extensions/ponygirls-pony/README.md) | The `/pony` pane (`ctrl+alt+p`): **one overview of the extensions that offer it an entry** (19 today: goal, agents, tasks, inbox, Blabber, Cuckoo, Historian, the Chronicle collector, compaction, context archive, Context junkie, code index, quotas, usage, performance, tools, model, fast mode, web search). One row each with its state, the selected one's essential facts under its row, and keys that open its panes and settings by its own commands. It lists the extensions that are loaded and offer an entry; none of them depends on it, and it does not depend on any of them. |
+| [`ponygirls-reins`](nix/pkg/pi-extensions/ponygirls-reins/README.md) | Opt-in bridge to [Reins](reins/README.md): review a project inbox and send prompts to individual live sessions from a phone or desktop. `/reins settings` controls the two permissions separately. |
+| [`ponygirls-pony`](nix/pkg/pi-extensions/ponygirls-pony/README.md) | The `/pony` pane (`ctrl+alt+p`): **one overview of the extensions that offer it an entry** (20 today: goal, agents, tasks, inbox, Reins, Blabber, Cuckoo, Historian, the Chronicle collector, compaction, context archive, Context junkie, code index, quotas, usage, performance, tools, model, fast mode, web search). One row each with its state, the selected one's essential facts under its row, and keys that open its panes and settings by its own commands. It lists the extensions that are loaded and offer an entry; none of them depends on it, and it does not depend on any of them. |
 | `ponygirls-quirk-kimi-401-retry` | Works around a Pi defect with Kimi coding OAuth: short-lived access tokens are not refreshed on an API-level 401, so a perfectly valid subscription dies mid-turn. This re-drives the turn after a bounded re-auth once Pi has settled. |
 
 ### Quota dashboards
