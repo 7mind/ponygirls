@@ -144,7 +144,7 @@
           ponygirls-pi-search = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-search/package.nix { inherit (self.packages.${system}) pi-coding-agent usearch-node; };
           usearch-node = pkgs.callPackage ./nix/pkg/usearch-node/package.nix { };
           ponygirls-pi-extensions = pkgs.callPackage ./nix/pkg/pi-extensions/package.nix {
-            inherit (self.packages.${system}) ponygirls-pi-ui ponygirls-pi-settings ponygirls-pi-search;
+            inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-ui ponygirls-pi-settings ponygirls-pi-search;
           };
           pi-search-hub = pkgs.callPackage ./nix/pkg/pi-search-hub/package.nix {
             inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-ui ponygirls-pi-settings;

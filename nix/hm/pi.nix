@@ -143,6 +143,7 @@ let
   # The ponygirls extensions as one tree, linking the shared UI/settings
   # libraries into its node_modules; see pkg/pi-extensions/package.nix.
   piExtensions = pkgs.callPackage ../pkg/pi-extensions/package.nix {
+    pi-coding-agent = piBase;
     ponygirls-pi-ui = piUi;
     ponygirls-pi-settings = piSettings;
     ponygirls-pi-search = piSearch;
