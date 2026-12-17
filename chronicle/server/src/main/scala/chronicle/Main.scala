@@ -336,13 +336,18 @@ object Main extends IOApp {
   private[chronicle] def serve(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String] = Nil): IO[Nothing] =
     serveListening(config,s,workersEnabled,startLines,_ => IO.unit)
 
-  private def serveListening(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String],listening: InetSocketAddress => IO[Unit]): IO[Nothing] = stage("accounts",s.http.accountPlane.use { accounts => for {
+  private def serveListening(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String],listening: InetSocketAddress => IO[Unit]): IO[Nothing] =
+    listen(config,s,workersEnabled,startLines,IO(unobserved.settle(None)),listening)
+
+  /** The listener and its workers, without a process's failure reporter. Only the standalone process settles its
+    * pending diagnostics at bind; `listening` runs after the start has been logged, inside the listener's lifetime. */
+  private[chronicle] def listen(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String],settle: IO[Unit],listening: InetSocketAddress => IO[Unit]): IO[Nothing] = stage("accounts",s.http.accountPlane.use { accounts => for {
     _ <- reportAccounts(s,accounts)
     (host,port) = listener(config.listenHost,config.listenPort)
     // The loop of the models' readings (ModelsMount.recording), from here to the listener's end: it stops after the
     // worker and the listener, and writes its last minute while the pool is open.
     _ <- stage("models",s.models.recording(line => IO(s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(s"chronicle $line")))).surround(stage("bind",EmberServerBuilder.default[IO].withHost(host).withPort(port).withMaxConnections(128).withMaxHeaderSize(16384).withHttpWebSocketApp(ws => s.http.routes(ws,accounts).orNotFound).build.use { server =>
-      IO(unobserved.settle(None)) *> IO(s.logger.info(s"chronicle listening address=${server.address} workersEnabled=$workersEnabled")) *>
+      settle *> IO(s.logger.info(s"chronicle listening address=${server.address} workersEnabled=$workersEnabled")) *>
         IO(startLines.foreach(line => s.logger.info(s"chronicle start $line"))) *>
         // The configured claim order, once serving (a failed start prints only its failure line): the evidence of the mode.
         IO(s.logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(ClaimOrder.startLine(config)))) *>
