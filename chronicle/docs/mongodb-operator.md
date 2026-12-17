@@ -14,7 +14,7 @@ S = upload bytes in the store (`files` absent or `"store"`), F = an ordinary dir
 `data_dir`), IF = the directory a completed file-placed transfer handed off (`inheritedFiles`, below).
 
 The shipped executable (the statically linked image the package and the modules run) was observed on a host on
-15 December 2026, built from this revision, against an owned replica set without access control and without a
+15 December 2026, built from that day's revision, against an owned replica set without access control and without a
 service manager (marked "host" below); "VM" marks what the on-demand check accepted under the modules; "JVM" marks
 what only the tests on the JVM build show, not shown with the shipped executable.
 
@@ -38,17 +38,57 @@ what only the tests on the JVM build show, not shown with the shipped executable
   build sandbox's own root belongs to another user).
 - Refusals, host: a `data_dir` below a directory its group can write, and a directory replaced after the binding,
   are refused `store-binding` (stage `migrate`, exit 1), as the JVM refuses the same file.
-- Not shown with the shipped executable: `resume`, `cancel`, `--target-is-lost` and an interrupted transfer; a
-  transfer into a replica set that enforces access (the principal section's transfers ran on the JVM build); the
-  stopped commands on any placement; the sweep of an abandoned part upload; reclaim on S
-  and IF; any transfer or IF serving under a service manager.
+- Two builds, host (16 December 2026): the package of 85c4893e5 (A, before the guarded directory code moved to the
+  JNI bridge) and the package of a232e2697 (B1: the transfer's scratch check and the exporter's block directory on the
+  bridge); each action below was made by a child process of the build named (its executable read from the live
+  process), the databases and directories read afterwards on fresh handles and by a no-follow listing, locks from
+  `/proc/locks`.
+  - Scratch admission, A and B1 on the same file: a missing scratch leaf, and a leaf that is a symlink to a private
+    directory, answer exit 2 `invalid member=transfer.scratchDirectory` and the usage line; the source stays Active,
+    the target empty, the directory unchanged. With a real 0700 leaf each runs to Complete, B1 also with
+    `CHRONICLE_POSIX_LIBRARY` naming a text file in its environment.
+  - Interrupted S transfer: TERM after the first committed unit; the command printed `stopping after the unit in
+    progress` and `interrupted status=unknown phase=Copy(…)`, exit 1: source Frozen, target Reserved, the scratch under
+    its permanent lock (A and B1 left the same names, modes and sizes). `resume` by the other build, both orders, and B1
+    after B1, completed on the same reservation and journal prefix; the target's reads equal the source's; the same
+    lock inode alone stayed in the scratch.
+  - `cancel` by B1 after such an interruption: `cancelled source=active target=disabled`, the source Active with the
+    closed cancellation of that freeze, the target Disabled by the same decision; the replay changed nothing. The same
+    for F→IF: B1's `resume` reached the hand-off (one stamp, objects in place), B1's `cancel` the reclaim receipt of the pin.
+  - Access-enforcing replica set, a principal without `remove`: B1's `run` stopped at `phase=Link`; after the grant
+    B1's `resume` completed. With the principal's role emptied (the target unobservable at its endpoint) B1's ordinary
+    `cancel` exited 1 and offered `confirm-target-lost=H`; a wrong H was refused (`WrongReservation`), nothing moved;
+    the right one answered the declared-lost line (source Active, the loss durable, the target untouched); restored,
+    the target stood Reserved with the same journal; the replay answered the same, an ordinary `cancel` was refused
+    `TargetDeclaredLost`, `resume` was refused.
+  - Stopped commands by B1 on S and F after one native serving, on a completed S import after its first serving and
+    on IF after two: `search-verify [pieces]`, `search-verify-held`, `search-fill` exit 0, as the JVM on the same file.
+  - Reclaim by B1's running `serve` (no command): on S a purged session's raw strides left the store 60 s after the
+    purge, on IF a purged upload's object file left the inherited directory 60 s after it; the other upload, and every
+    object the import names, kept.
+  - The byte root, with the package of 23e1add51 (B2: the byte root and its object store on the bridge) as the later
+    build: an F directory adopted and written by one build was served by the other on the same database, directory and
+    file (the first's upload read byte for byte, a new one written), then by the first again (both read), both orders;
+    every earlier file kept its inode and bytes, the marker and `.service.lock` their inodes, and every name and mode
+    stayed the format's (0700 directories, 0600 files, empty locks). A Files transfer completed by one build was served
+    twice through `inheritedFiles` by the other, both orders (the stamp a hard link of the marker, the original objects in
+    place, the carried revisions read, new uploads written); B2's serving erased a purged upload's object from IF at its
+    scheduled pass; a run stopped under A was resumed by B2 as above.
+  - `.service.lock` of an F directory (`/proc/locks`): servings of A and B2 on distinct listeners both held READ locks
+    (two servings of one database are not supported, see Roles; observed for the lock alone); against those two
+    holders together an exclusive JDK contender was refused twice and freed nothing, a shared one was granted; an exclusive JDK
+    holder made each build's start fail `store-busy` until it was released or killed, a shared one admitted it.
+- Not shown with the shipped executable: the sweep of an abandoned part upload; a declared loss on the Files placement
+  (no way to isolate the plain owned server at its endpoint); a transfer by a principal that held its privileges from
+  the start (only the denied-then-granted run above); a `run` or `resume` repeated on a completed transfer; any
+  transfer or IF serving under a service manager.
 
 | | S | F | completed import, S | IF |
 |---|---|---|---|---|
 | Can serve (`serve`) | yes (VM) | yes (host, VM) | yes, checked first serving (host) | yes, checked first serving (host) |
 | Can import (`migrate-store` target) | yes (host) | — | — | yes, Files placement (host) |
-| Can run a stopped command | `search-fill`, `search-verify [pieces]`, `search-verify-held` (JVM) | the same (JVM) | the same, after one serving (JVM) | the same, after one serving (JVM) |
-| Can reclaim | the scheduled upkeep of `serve` (JVM) | the same (host: a purged upload's object erased) | the same (JVM) | the same handle's upkeep, see limits (JVM) |
+| Can run a stopped command | `search-fill`, `search-verify [pieces]`, `search-verify-held` (host, JVM) | the same (host, JVM) | the same, after one serving (host) | the same, after one serving (host) |
+| Can reclaim | the scheduled upkeep of `serve` (host: a purged session's strides removed) | the same (host: a purged upload's object erased) | the same (JVM) | the same handle's upkeep, see limits (host: a purged upload's object erased) |
 
 | What the operator runs | Answer | Code (stage) |
 |---|---|---|
