@@ -239,7 +239,8 @@ private[retrieval] enum FailurePoint {
   * number, after the unit and outside it. Only an unknown outcome can follow a commit: the other classes say that
   * nothing of the unit exists. A unit that `work` itself fails is not refused. Every other unit is the inner store's,
   * and so is its own `claim`, failed as a unit that makes [[IndexCall.Claim]] (its Scaladoc says how). */
-private[retrieval] final class FailingStore(inner: RetrievalStore) extends RetrievalStore {
+private[retrieval] final class FailingStore(inner: RetrievalStore,afterPublication: IO[Unit]) extends RetrievalStore {
+  def this(inner: RetrievalStore) = this(inner,IO.unit)
   private final class Plan(val call: IndexCall,val failureClass: StorageFailureClass,val point: FailurePoint,val which: Int => Boolean,val refused: Int => Unit) {
     val units=new AtomicInteger
   }
@@ -287,11 +288,15 @@ private[retrieval] final class FailingStore(inner: RetrievalStore) extends Retri
   private def failing[A](run: ((IndexCall => Unit),(A => A)) => IO[A]): IO[A] = IO.defer {
     val taken=new AtomicReference(Option.empty[(Plan,Int)])
     val counted=new AtomicBoolean(false)
+    val publishes=new AtomicBoolean(false)
     // A unit counts once among those that make the call, however often it makes it.
-    def made(call: IndexCall): Unit = armed.get.filter(_.call==call).foreach { plan =>
-      if(counted.compareAndSet(false,true)) {
-        val number=plan.units.incrementAndGet()
-        if(plan.which(number)) taken.set(Some((plan,number)))
+    def made(call: IndexCall): Unit = {
+      if(call==IndexCall.Publish) publishes.set(true)
+      armed.get.filter(_.call==call).foreach { plan =>
+        if(counted.compareAndSet(false,true)) {
+          val number=plan.units.incrementAndGet()
+          if(plan.which(number)) taken.set(Some((plan,number)))
+        }
       }
     }
     // Inside the unit, once `work` has returned: a refused unit throws there, so the inner store keeps nothing of it.
@@ -299,7 +304,8 @@ private[retrieval] final class FailingStore(inner: RetrievalStore) extends Retri
       case Some((plan,_)) if plan.point==FailurePoint.Refused => throw StorageFailure(plan.failureClass,None)
       case _ => result
     }
-    run(made,ended).attempt.flatMap {
+    // A response can lag a committed publication. No unit or database lock is held during the delay.
+    run(made,ended).flatTap(_ => IO.whenA(publishes.get())(afterPublication)).attempt.flatMap {
       case Right(result) => taken.get match {
         case Some((plan,_)) if plan.point==FailurePoint.AfterCommit => IO.raiseError(StorageFailure(plan.failureClass,None))
         case _ => IO.pure(result)

@@ -87,6 +87,68 @@ abstract class IndexingWorkerTest extends BackendSuite {
     assertEquals(worker.once.timeout(10.seconds).unsafeRunSync(),true)
     assertEquals(f.index.search(query(RetrievalMode.Semantic)).total,1L)
   }
+  List(false,true).foreach { unknown =>
+    test(s"a heartbeat after publication cannot replace the delayed publication result (unknown outcome: $unknown)") {
+      val f=fixture(); val calls=new AtomicInteger(); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+      f.index.put(source("one","alpha",Set("reader")))
+      // A three-second lease gives a heartbeat every second. Hold only the receipt, not the commit.
+      val store=new FailingStore(f.index.store,IO.sleep(2.seconds))
+      if(unknown) store.failNext(IndexCall.Publish,StorageFailureClass.OutcomeUnknown,FailurePoint.AfterCommit)
+      val worker=new IndexingWorker(store,counting(calls),1,3,100.millis,IO.realTimeInstant,recorded(events))
+      val answer=worker.once.attempt.unsafeRunSync()
+      assertEquals(f.index.search(query(RetrievalMode.Semantic)).hits.map(_.id),List("one"))
+      assertEquals(calls.get(),1)
+      if(unknown) {
+        assertEquals(answer,Left(StorageFailure(StorageFailureClass.OutcomeUnknown,None)))
+        assertEquals(events.asScala.toList,List(IndexingEvent.AttemptFailed(f.namespace,"one",1,None,"outcome-unknown")))
+      } else {
+        assertEquals(answer,Right(true))
+        assertEquals(events.asScala.toList,Nil)
+      }
+    }
+  }
+  test("a stale heartbeat cancels a provider still working on a removed source") {
+    val f=fixture(); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+    f.index.put(source("one","alpha",Set("reader")))
+    (for {
+      cancelled <- Deferred[IO,Unit]
+      provider = new EmbeddingClient {
+        def documents(text: List[String]): IO[List[List[Double]]] =
+          (f.index.store.unit(_.remove("one")) *> IO.never).onCancel(cancelled.complete(()).void)
+        def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("not a query"))
+      }
+      worker = new IndexingWorker(f.index.store,provider,1,3,100.millis,IO.realTimeInstant,recorded(events))
+      answer <- worker.once.attempt
+      stopped <- cancelled.tryGet
+      _ <- IO {
+        assertEquals(answer.left.map(refusal),Left("stale-claim"))
+        assertEquals(stopped,Some(()))
+        assertEquals(events.asScala.toList,List(IndexingEvent.AttemptFailed(f.namespace,"one",1,None,"stale-claim")))
+      }
+    } yield ()).timeout(10.seconds).unsafeRunSync()
+  }
+  test("a heartbeat failure during embedding cancels the call and returns the job") {
+    val f=fixture(); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+    f.index.put(source("one","alpha",Set("reader")))
+    val store=new FailingStore(f.index.store)
+    (for {
+      cancelled <- Deferred[IO,Unit]
+      provider = new EmbeddingClient {
+        def documents(text: List[String]): IO[List[List[Double]]] =
+          (IO(store.failNext(IndexCall.Renew,StorageFailureClass.UnitTooLarge,FailurePoint.Refused)) *> IO.never).onCancel(cancelled.complete(()).void)
+        def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("not a query"))
+      }
+      worker = new IndexingWorker(store,provider,1,3,100.millis,IO.pure(start),recorded(events))
+      answer <- worker.once.attempt
+      stopped <- cancelled.tryGet
+      _ <- IO {
+        assertEquals(answer,Left(StorageFailure(StorageFailureClass.UnitTooLarge,None)))
+        assertEquals(stopped,Some(()))
+        assertEquals(events.asScala.toList,List(IndexingEvent.AttemptFailed(f.namespace,"one",1,Some(start.plusSeconds(2)),"unit-too-large")))
+        assertEquals(f.index.search(query(RetrievalMode.Semantic)).total,0L)
+      }
+    } yield ()).timeout(10.seconds).unsafeRunSync()
+  }
   test("R1: five failed embeddings, then a recovered embedder: the job backs off, is never terminal, and publishes") {
     val f=fixture(); val calls=new AtomicInteger()
     val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
