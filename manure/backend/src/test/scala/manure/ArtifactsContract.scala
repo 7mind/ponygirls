@@ -1,6 +1,6 @@
 package manure
 
-import cats.effect.{Deferred,IO}
+import cats.effect.{Deferred,IO,Resource}
 import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
@@ -9,16 +9,25 @@ import manure.{api => wire}
 import manure.storage.memory.MemoryChoices
 import munit.FunSuite
 
-/** Specified-origin shared business contract. Memory metadata is a handwritten
-  * dummy; BOTH legs use actual no-follow filesystem payloads. BG + controlled
-  * Good-Communication. Exact PostgreSQL locks are separately tested, not faked.
-  */
-abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
-  private def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
-  private val bytes = Exact.utf8("durable 馬 payload")
-  private def request(visibility: Visibility = Visibility.Internal,data: Array[Byte] = bytes): InitUpload =
+/** The same business rules over a fresh service on each placement. Where the metadata store offers
+  * choices, those cases use the same payload placement too. Only the fixture can arrange corruption or
+  * inspect payloads independently of the metadata (including trees unknown to the service). */
+abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: => Resource[IO,Setup],
+  chooseMemory: Option[MemoryChoices => Resource[IO,Setup]]) extends FunSuite:
+  protected def live(f: Setup,a: Artifact): Boolean
+  protected def anyPayload(f: Setup,a: Artifact): Boolean
+  protected def plantOrphan(f: Setup,a: Artifact): Unit
+  protected def corrupt(f: Setup,a: Artifact,data: Array[Byte]): Unit
+  protected def assertStaged(f: Setup,a: Artifact): Unit
+  protected def emptyTopology(f: Setup,a: Artifact): (Boolean,Long)
+  /** Interruption points inside the payload adapter's publication, between the two metadata commits. */
+  protected def publishWindows: List[String]
+
+  protected def run(body: Setup => IO[Unit]): Unit = resource.use(body).unsafeRunSync()
+  protected val bytes = Exact.utf8("durable 馬 payload")
+  protected def request(visibility: Visibility = Visibility.Internal,data: Array[Byte] = bytes): InitUpload =
     InitUpload("name\u0000É",ArtifactKind.File,visibility,Vector(ManifestEntry("資料/file.txt",false,data.length,SecretCodec.sha256(data))),None,Vector.empty,None,None)
-  private def uploaded(f: BackendFixture,visibility: Visibility = Visibility.Internal): IO[Artifact] = for
+  private def uploaded(f: Setup,visibility: Visibility = Visibility.Internal): IO[Artifact] = for
     initialized <- f.artifacts.init(f.identity,request(visibility))
     _ <- f.artifacts.putChunk(f.identity,initialized.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
     ready <- f.artifacts.finish(f.identity,initialized.artifact.id)
@@ -209,22 +218,27 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     retry <- f.artifacts.finish(f.other,second.artifact.id)
     _ <- IO(assertEquals(retry.lastActivityAt,ready.lastActivityAt))
   yield () }}
-  test("chunk ACK follows file+parent fsync and durable receipt commit; retry heals corrupt bytes") { run { f => for
+  test("chunk ACK follows the payload write and receipt commit; retry heals corrupt bytes") { run { f => for
     a <- f.artifacts.init(f.identity,request())
     _ <- IO { f.faults.armed = Set("before_receipt_commit") }
     _ <- fails("unavailable",f.artifacts.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes)))
     missing <- f.artifacts.status(f.identity,a.artifact.id)
     _ <- IO(assertEquals(missing.files.head.receivedBytes,0L))
     _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
-    _ <- IO.blocking(Files.write(f.rootPath.resolve("staging/" + a.artifact.id + "/tree/資料/file.txt"),Exact.utf8("corrupt")))
+    _ <- IO.blocking(corrupt(f,a.artifact,Exact.utf8("corrupt")))
     _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
-    data <- IO.blocking(Files.readAllBytes(f.rootPath.resolve("staging/" + a.artifact.id + "/tree/資料/file.txt")))
-    _ <- IO(assertEquals(data.toVector,bytes.toVector))
+    _ <- IO.blocking(assertStaged(f,a.artifact))
     conflict = bytes.updated(0,'X'.toByte)
     _ <- fails("chunk-conflict",f.artifacts.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,conflict,SecretCodec.sha256(conflict)))
+    // Rejecting the conflict must not overwrite the bytes restored by the retry.
+    ready <- f.artifacts.finish(f.identity,a.artifact.id)
+    _ <- f.artifacts.openContent(ready.id,"資料/file.txt",None,None,Some(f.identity)).use { (_,file) =>
+      IO.blocking(assertEquals(file.read(0,1024).toVector,bytes.toVector))
+    }
   yield () }}
-  test("each publish crash window remains unserved then restart reconciles ready or resumable") { run { f =>
-    List("publishing_commit","after_publishing_commit","after_tree_fsync","after_rename","fsync_live_dir","fsync_data_dir","before_ready_commit","ready_commit").traverse_ { window => for
+  test("each interrupted publication remains unserved then reconciles ready or resumable") { run { f =>
+    val windows = List("publishing_commit","after_publishing_commit") ++ publishWindows ++ List("before_ready_commit","ready_commit")
+    windows.traverse_ { window => for
       a <- f.artifacts.init(f.identity,request(Visibility.Public))
       _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
       _ <- IO { f.faults.armed = Set(window) }
@@ -242,7 +256,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
   test("hash mismatch repairs receipts before reporting and never serves a partial ready tree") { run { f => for
     a <- f.artifacts.init(f.identity,request(Visibility.Public))
     _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
-    _ <- IO.blocking(Files.write(f.rootPath.resolve("staging/" + a.artifact.id + "/tree/資料/file.txt"),Array.fill(bytes.length)('x'.toByte)))
+    _ <- IO.blocking(corrupt(f,a.artifact,Array.fill(bytes.length)('x'.toByte)))
     _ <- fails("hash-mismatch",f.artifacts.finish(f.identity,a.artifact.id))
     progress <- f.artifacts.status(f.identity,a.artifact.id)
     _ <- IO(assertEquals(progress.files.head.receivedBytes,0L))
@@ -255,7 +269,8 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     for
       a <- f.artifacts.init(f.identity,InitUpload("dirs",ArtifactKind.Directory,Visibility.Public,entries,None,Vector.empty,None,None))
       ready <- f.artifacts.finish(f.identity,a.artifact.id)
-      _ <- IO { assert(Files.isDirectory(f.rootPath.resolve("live/"+ready.id+"/empty/deep"))); assertEquals(Files.size(f.rootPath.resolve("live/"+ready.id+"/zero")),0L) }
+      (directory,size) <- IO.blocking(emptyTopology(f,ready))
+      _ <- IO { assert(directory); assertEquals(size,0L) }
     yield ()
   }}
   test("external password one-time disclosure, original grant expiry/binding and rotation") { run { f => for
@@ -336,29 +351,17 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     _ <- fails("unauthorized",f.artifacts.downloadable(f.other,id))
     _ <- fails("unauthorized",f.artifacts.downloadable(f.other,"f"*32))
   yield () }}
-  test("symlink payload parent/leaf cannot redirect writes, hashes, serving or deletion") { run { f => for
-    a <- f.artifacts.init(f.identity,request())
-    outside <- IO.blocking(Files.createTempDirectory(f.rootPath.getParent,"outside-"))
-    sentinel <- IO.blocking(Files.writeString(outside.resolve("sentinel"),"untouched"))
-    parent = f.rootPath.resolve("staging/" + a.artifact.id + "/tree/資料")
-    _ <- IO.blocking { Files.delete(parent); Files.createSymbolicLink(parent,outside) }
-    result <- f.artifacts.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes)).attempt
-    _ <- IO { assert(result.isLeft); assertEquals(Files.readString(sentinel),"untouched"); assert(!Files.exists(outside.resolve("file.txt"))) }
-    _ <- f.artifacts.delete(f.identity,a.artifact.id)
-    _ <- IO(assertEquals(Files.readString(sentinel),"untouched"))
-  yield () }}
 
   // ---- The store's own failures at the callers of this service (slice S2-PM, design 2.1). ----
 
   /** The fixture's service over a store that fails the units a case names ([[StoreFaults]]), with a gate of its own. */
-  private def failing(f: BackendFixture): IO[(StoreFaults,Artifacts)] = Semaphore[IO](1L).map { gate =>
+  private def failing(f: Setup): IO[(StoreFaults,Artifacts)] = Semaphore[IO](1L).map { gate =>
     val faults = new StoreFaults
     (faults,new Artifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults))
   }
   private def raises[A](failure: Throwable,work: IO[A]): IO[Unit] = work.attempt.map(result => assertEquals(result.left.toOption,Some(failure)))
-  private def stored(f: BackendFixture,id: String): IO[Option[UploadState]] = f.metadata.transaction(_.artifact(id).map(_.state))
-  private def live(f: BackendFixture,id: String): Boolean = Files.isDirectory(f.rootPath.resolve("live").resolve(id))
-  test("filesystem publishing repair counts receipts only in its preflight read") { run { f => for
+  private def stored(f: Setup,id: String): IO[Option[UploadState]] = f.metadata.transaction(_.artifact(id).map(_.state))
+  test("publishing repair inside a unit counts receipts only in its preflight read") { run { f => for
     gate <- Semaphore[IO](1L)
     calls = new StoreCalls(f.metadata)
     service = new Artifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
@@ -377,7 +380,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
   yield () }}
 
   /** An upload with all its bytes, not finished. */
-  private def staged(f: BackendFixture): IO[Artifact] = for
+  private def staged(f: Setup): IO[Artifact] = for
     initialized <- f.artifacts.init(f.identity,request())
     _ <- f.artifacts.putChunk(f.identity,initialized.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
   yield initialized.artifact
@@ -388,7 +391,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
       _ <- faults.fail("metadata",failure,FaultPoint.Refused,1)
       _ <- raises(failure,service.finish(f.identity,a.id))
       refused <- stored(f,a.id)
-      _ <- IO { assertEquals(refused,Some(UploadState.Uploading),failure.failureClass.code); assert(!live(f,a.id)) }
+      _ <- IO { assertEquals(refused,Some(UploadState.Uploading),failure.failureClass.code); assert(!live(f,a)) }
       first <- service.finish(f.identity,a.id)
       // The unit that marks it ready is refused: it stays publishing with its tree published; the next finish recovers
       // it and answers the conflict once.
@@ -396,7 +399,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
       _ <- faults.fail("metadata",failure,FaultPoint.Refused,2)
       _ <- raises(failure,service.finish(f.identity,b.id))
       marked <- stored(f,b.id)
-      _ <- IO { assertEquals(marked,Some(UploadState.Publishing),failure.failureClass.code); assert(live(f,b.id)) }
+      _ <- IO { assertEquals(marked,Some(UploadState.Publishing),failure.failureClass.code); assert(live(f,b)) }
       _ <- fails("state-conflict",service.finish(f.identity,b.id))
       second <- service.finish(f.identity,b.id)
       _ <- IO(assertEquals((first.state,second.state),(UploadState.Ready,UploadState.Ready),failure.failureClass.code))
@@ -406,14 +409,14 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,1)
     _ <- raises(StoreFaults.unknown,service.finish(f.identity,c.id))
     marked <- stored(f,c.id)
-    _ <- IO { assertEquals(marked,Some(UploadState.Publishing)); assert(!live(f,c.id)) }
+    _ <- IO { assertEquals(marked,Some(UploadState.Publishing)); assert(!live(f,c)) }
     _ <- fails("state-conflict",service.finish(f.identity,c.id))
     recovered <- service.finish(f.identity,c.id)
     d <- staged(f)
     _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,2)
     _ <- raises(StoreFaults.unknown,service.finish(f.identity,d.id))
     answered <- service.finish(f.identity,d.id)
-    _ <- IO { assertEquals((recovered.state,answered.state),(UploadState.Ready,UploadState.Ready)); assert(live(f,c.id) && live(f,d.id)) }
+    _ <- IO { assertEquals((recovered.state,answered.state),(UploadState.Ready,UploadState.Ready)); assert(live(f,c) && live(f,d)) }
   yield () }}}
   test("a deletion that the store fails leaves the artifact as it was, or deleted with its trees left to the cleaner; a pass of the sweeper ends at the deletion that failed, and the next pass makes it") { run { f => failing(f).flatMap { (faults,service) => for
     _ <- StoreFaults.classes.traverse_ { failure => for
@@ -421,19 +424,19 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
       _ <- faults.fail("metadata",failure,FaultPoint.Refused,0)
       _ <- raises(failure,service.delete(f.identity,a.id))
       kept <- f.artifacts.info(f.identity,a.id)
-      _ <- IO { assertEquals(kept.state,UploadState.Ready,failure.failureClass.code); assert(live(f,a.id)) }
+      _ <- IO { assertEquals(kept.state,UploadState.Ready,failure.failureClass.code); assert(live(f,a)) }
       _ <- service.delete(f.identity,a.id)
       _ <- fails("not-found",service.delete(f.identity,a.id))
-      _ <- IO(assert(!live(f,a.id)))
+      _ <- IO(assert(!live(f,a)))
     yield () }
     // The deletion kept its work and the answer was lost: the artifact is gone, its trees are the cleaner's.
     b <- uploaded(f)
     _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,0)
     _ <- raises(StoreFaults.unknown,service.delete(f.identity,b.id))
     _ <- fails("not-found",service.delete(f.identity,b.id))
-    _ <- IO(assert(live(f,b.id)))
+    _ <- IO(assert(live(f,b)))
     _ <- service.sweep()
-    _ <- IO(assert(!live(f,b.id)))
+    _ <- IO(assert(!live(f,b)))
     // The sweeper, over two expired artifacts: the first deletion is refused.
     _ <- StoreFaults.classes.traverse_ { failure => for
       x <- f.artifacts.init(f.identity,request().copy(expiresInSeconds=Some(60)))
@@ -524,10 +527,10 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
       published <- units(service.finish(f.identity,upload.id))
       _ <- IO(assertEquals(published.map(_.kind),Vector("read","transaction","transaction")))
       // An orphan tree beside three stored artifacts, with pages of two: the cleaner reads the ids in two pages.
-      orphan = f.rootPath.resolve("live").resolve("0"*32)
-      _ <- IO.blocking(Files.createDirectory(orphan))
+      orphan = ready.copy(id="0"*32)
+      _ <- IO.blocking(plantOrphan(f,orphan))
       recovered <- units(service.reconcile())
-      _ <- IO.blocking(Files.createDirectory(orphan))
+      _ <- IO.blocking { assert(!anyPayload(f,orphan)); plantOrphan(f,orphan) }
       swept <- units(service.sweep())
       _ <- IO {
         val cleaner = StoreCalls.Seen("transaction",Vector("ids","ids"))
@@ -537,7 +540,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
         assertEquals(swept.filter(_.calls.contains("due")),Vector.fill(2)(StoreCalls.Seen("read",Vector("due"))),"a page of the sweeper")
         assertEquals(swept.last,cleaner)
         assert(!swept.exists(_.calls.contains("artifacts")),"the sweeper or the cleaner read whole artifacts: " + swept)
-        assert(!Files.exists(orphan) && Vector(ready,second,upload).forall(a => live(f,a.id)),"the cleaner's trees")
+        assert(!anyPayload(f,orphan) && Vector(ready,second,upload).forall(a => live(f,a)),"the cleaner's trees")
       }
     yield ()
   }}}
@@ -546,7 +549,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     * publication that is not running, a ready one without an expiry, and an upload that receives a chunk after the
     * page was read. For each, whether the pass deleted it and how many units of work the pass opened for it; and what
     * the pass says it removed. */
-  private def swept(f: BackendFixture): IO[(Map[String,Boolean],Map[String,Int],Int)] = Semaphore[IO](1L).flatMap { gate =>
+  private def swept(f: Setup): IO[(Map[String,Boolean],Map[String,Int],Int)] = Semaphore[IO](1L).flatMap { gate =>
     val calls = new StoreCalls(f.metadata)
     val service = new Artifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
     val sha = SecretCodec.sha256(bytes)
@@ -575,20 +578,21 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     // holds the gate, so the mark a pass meets is of one that is not.
     val deletes = Map("expired" -> true,"idle" -> true,"publishing" -> false,"expired publishing" -> true,"ready" -> false,"fresh" -> false)
     // The leg's store answers every id: a unit for every artifact of the page, as before the port had the call.
-    val (deleted,units,removed) = leg.resource.use(swept).unsafeRunSync()
+    val (deleted,units,removed) = resource.use(swept).unsafeRunSync()
     assertEquals((deleted,removed),(deletes,3))
     assertEquals(units,deletes.map((label,_) => label -> 1))
-    if leg.memory then
-      val (dueDeleted,dueUnits,dueRemoved) = BackendFixture.memory(MemoryChoices(dueOnly=true,part=None)).use(swept).unsafeRunSync()
+    chooseMemory.foreach { memory =>
+      val (dueDeleted,dueUnits,dueRemoved) = memory(MemoryChoices(dueOnly=true,part=None)).use(swept).unsafeRunSync()
       assertEquals((dueDeleted,dueRemoved),(deletes,3))
       assertEquals(dueUnits,Map("expired" -> 1,"idle" -> 1,"publishing" -> 0,"expired publishing" -> 1,"ready" -> 0,"fresh" -> 1))
+    }
   }
   /** An upload without an expiry that is idle when a pass begins and receives a chunk after the pass read its page;
     * the clock then moves on by the idle time, or by a second more when `past`, before the pass goes on to the
     * upload's unit. What the chunk was acknowledged with and by how many seconds the upload was past the idle time
     * since that chunk when the pass went on; whether the pass left it stored, what the pass says it removed, how many
     * units of work it opened for the upload, and whether anything of it is left under the root after the pass. */
-  private def idleAgain(past: Boolean)(f: BackendFixture): IO[(Option[(Long,Double)],Boolean,Int,Int,Boolean)] = Semaphore[IO](1L).flatMap { gate =>
+  private def idleAgain(past: Boolean)(f: Setup): IO[(Option[(Long,Double)],Boolean,Int,Int,Boolean)] = Semaphore[IO](1L).flatMap { gate =>
     val calls = new StoreCalls(f.metadata)
     val service = new Artifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
     val idle = f.config.limits.incompleteSessionTtl
@@ -608,7 +612,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
       seen <- calls.units
       committed <- chunk.tryGet
       stored <- f.metadata.read(_.artifact(id).nonEmpty)
-      left <- IO.blocking(Vector("staging/"+id,"staging/"+id+".json","live/"+id).exists(name => Files.exists(f.rootPath.resolve(name))))
+      left <- IO.blocking(anyPayload(f,upload.artifact))
     yield (committed,stored,removed,seen.count(unit => unit.kind == "transaction" && unit.calls.contains("artifact " + id)),left)
   }
   test("an upload that received a chunk after its page was read is judged by its unit's own clock: it is kept while it has not been idle for the idle time since that chunk, and deleted in that pass, with its trees, when it has, on a store that answers every id and on one that answers only what may be due") {
@@ -617,13 +621,14 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     val kept = (Option((bytes.length.toLong,0.0)),true,0,1,true)
     val deleted = (Option((bytes.length.toLong,1.0)),false,1,1,false)
     // The leg's store answers every id, as PostgreSQL does: the unit's clock decides, as before the port had `due`.
-    assertEquals(leg.resource.use(idleAgain(past=false)).unsafeRunSync(),kept)
-    assertEquals(leg.resource.use(idleAgain(past=true)).unsafeRunSync(),deleted)
-    if leg.memory then
+    assertEquals(resource.use(idleAgain(past=false)).unsafeRunSync(),kept)
+    assertEquals(resource.use(idleAgain(past=true)).unsafeRunSync(),deleted)
+    chooseMemory.foreach { memory =>
       // An upload is among the ids that may be due whatever its age: its unit is opened there too, and decides.
       val dueOnly = MemoryChoices(dueOnly=true,part=None)
-      assertEquals(BackendFixture.memory(dueOnly).use(idleAgain(past=false)).unsafeRunSync(),kept)
-      assertEquals(BackendFixture.memory(dueOnly).use(idleAgain(past=true)).unsafeRunSync(),deleted)
+      assertEquals(memory(dueOnly).use(idleAgain(past=false)).unsafeRunSync(),kept)
+      assertEquals(memory(dueOnly).use(idleAgain(past=true)).unsafeRunSync(),deleted)
+    }
   }
 
   // ---- The four operations in parts, and the limits check (slice S2-PM, design 2.5). ----
@@ -632,7 +637,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
   private val twoACall = MemoryChoices(dueOnly=false,part=Some(2))
   /** The fixture's service over a store that tells its units and calls ([[StoreCalls]]) under one that fails the
     * units a case names ([[StoreFaults]]): an operation in parts is counted, and interrupted between two parts. */
-  private final class Parted(val f: BackendFixture,val faults: StoreFaults,val calls: StoreCalls,val service: Artifacts,val search: Search):
+  private final class Parted(val f: Setup,val faults: StoreFaults,val calls: StoreCalls,val service: Artifacts,val search: Search):
     /** How many units of work that may write `work` took, and how often it made the watched call. */
     def counted[A](call: String)(work: IO[A]): IO[(Int,Int)] = calls.units *> work *> calls.units.map { seen =>
       (seen.count(_.kind == "transaction"),seen.map(_.calls.count(_.startsWith(call))).sum)
@@ -661,7 +666,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     }.map(pairs => pairs.map(_._1) ++ pairs.map(_._2))
     def found(name: String): IO[List[String]] = search.query(f.other,wire.SearchQuery(name,wire.SearchMode.Lexical,wire.SearchFilter(None,None,None,Nil,None,None),10,None),f.config.apiOrigin)
       .map(_.hits.map(_.artifact.artifactId))
-  private def parted[A](f: BackendFixture)(body: Parted => IO[A]): IO[A] = Semaphore[IO](1L).flatMap { gate =>
+  private def parted[A](f: Setup)(body: Parted => IO[A]): IO[A] = Semaphore[IO](1L).flatMap { gate =>
     val calls = new StoreCalls(f.metadata)
     val faults = new StoreFaults
     val metadata = faults.metadata(calls.metadata)
@@ -672,12 +677,12 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     * removes two a call. */
   private def wholeAndParts[A](scenario: Parted => IO[A])(whole: A => Unit,parts: A => Unit): Unit = wholeAndPartsOf(twoACall)(scenario)(whole,parts)
   private def wholeAndPartsOf[A](choices: MemoryChoices)(scenario: Parted => IO[A])(whole: A => Unit,parts: A => Unit): Unit =
-    whole(leg.resource.use(parted(_)(scenario)).unsafeRunSync())
-    if leg.memory then parts(BackendFixture.memory(choices).use(parted(_)(scenario)).unsafeRunSync())
+    whole(resource.use(parted(_)(scenario)).unsafeRunSync())
+    chooseMemory.foreach(memory => parts(memory(choices).use(parted(_)(scenario)).unsafeRunSync()))
   /** A case of the in-memory legs alone, on a store that removes two a call: PostgreSQL removes everything in one
     * unit and has no later part to fail. */
   private def inParts(name: String)(body: Parted => IO[Unit]): Unit =
-    if leg.memory then test(name) { BackendFixture.memory(twoACall).use(parted(_)(body)).unsafeRunSync() }
+    chooseMemory.foreach { memory => test(name) { memory(twoACall).use(parted(_)(body)).unsafeRunSync() } }
   /** Each later unit of an operation of three units, failed both ways: its place, how it failed, and how many of
     * the operation's six grants are stored after it. */
   private val laterUnits = Vector((1,FaultPoint.Refused,4),(1,FaultPoint.AfterCommit,2),(2,FaultPoint.Refused,2),(2,FaultPoint.AfterCommit,0))
@@ -720,11 +725,11 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
       a <- uploaded(f)
       values <- granted(f.identity,a.id)
       first <- interrupted(service.delete(f.identity,a.id))
-      between <- (f.artifacts.info(f.identity,a.id).attempt.map(_.map(_.state).left.map(_ => ())),left(values),IO(live(f,a.id))).tupled
+      between <- (f.artifacts.info(f.identity,a.id).attempt.map(_.map(_.state).left.map(_ => ())),left(values),IO(live(f,a))).tupled
       served <- f.artifacts.openContent(a.id,"資料/file.txt",None,None,Some(f.identity)).use((_,file) => IO.blocking(file.read(0,bytes.length).toVector)).attempt.map(_.toOption)
       (units,asked) <- counted("delete")(if first.isLeft then service.delete(f.identity,a.id) else IO.unit)
       _ <- fails("not-found",f.artifacts.info(f.identity,a.id))
-      after <- (left(values),IO(live(f,a.id))).tupled
+      after <- (left(values),IO(live(f,a))).tupled
     yield (first.left.toOption,between,served,(units,asked),after) }(
       whole => assertEquals(whole,(None,(Left(()),0,false),None,(0,0),(0,false))),
       // Six grants and a snapshot: two grants a unit, then the unit that finds no more than a part.
@@ -827,10 +832,10 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
       values <- granted(f.identity,a.id)
       (failure,begun) <- failedAt(skip,point)(service.delete(f.identity,a.id))
       between <- (f.artifacts.info(f.identity,a.id).attempt.map(_.isRight),left(values)).tupled
-      trees <- IO(live(f,a.id))
+      trees <- IO(live(f,a))
       again <- service.delete(f.identity,a.id).attempt.map(_.left.toOption.collect { case e: DomainError => e.code })
       _ <- if again.nonEmpty then service.sweep().void else IO.unit
-      after <- (f.artifacts.info(f.identity,a.id).attempt.map(_.isRight),left(values),IO(live(f,a.id))).tupled
+      after <- (f.artifacts.info(f.identity,a.id).attempt.map(_.isRight),left(values),IO(live(f,a))).tupled
       _ <- IO {
         assertEquals((failure,begun),(Option[Throwable](StoreFaults.unknown),skip+1),s"unit $skip, $point")
         assertEquals((between,trees,again),(expected,true,if expected._1 then None else Some("not-found")),s"unit $skip, $point")
@@ -848,9 +853,9 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
       // A pass over one stored artifact: its page, then the four units of the artifact's deletion.
       (failure,begun) <- failedAt(skip,point)(service.sweep())
       between <- (f.metadata.read(_.artifact(a.id).nonEmpty),left(values)).tupled
-      trees <- IO(live(f,a.id))
+      trees <- IO(live(f,a))
       again <- service.sweep().attempt
-      after <- (f.metadata.read(_.artifact(a.id).nonEmpty),left(values),IO(live(f,a.id))).tupled
+      after <- (f.metadata.read(_.artifact(a.id).nonEmpty),left(values),IO(live(f,a))).tupled
       _ <- IO {
         assertEquals((failure,begun),(Option[Throwable](StoreFaults.unknown),skip+1),s"unit $skip, $point")
         assertEquals((between,trees,again),(expected,true,Right(removed)),s"unit $skip, $point")
@@ -899,8 +904,8 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
       }
     yield () }
   }
-  if leg.memory then test("a later part of a rotation that fails: a failure of the store is discarded with one line that says the operation and the failure's code, and the rotation's answer is its new password; anything else is raised, the rotation standing") {
-    BackendFixture.memory(twoACall).use { f => Gate.single.flatMap { gate =>
+  chooseMemory.foreach { memory => test("a later part of a rotation that fails: a failure of the store is discarded with one line that says the operation and the failure's code, and the rotation's answer is its new password; anything else is raised, the rotation standing") {
+    memory(twoACall).use { f => Gate.single.flatMap { gate =>
       val faults = new StoreFaults
       val lines = new java.util.concurrent.ConcurrentLinkedQueue[String]
       val service = new Artifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults,
@@ -927,7 +932,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
         _ <- IO { assertEquals((answer.left.toOption,said),(Option[Throwable](defect),Vector.empty[String])); assert(current.exists(_ != old),"the rotation stands") }
       yield ()
     }}.unsafeRunSync()
-  }
+  }}
   test("a pass of the grants' sweep keeps the cutoff of its first unit: grants that become due while a pass removes in parts are not that pass's, which ends, and are the next pass's; a store that removes everything reads the clock in its one unit, as before") {
     wholeAndParts { p => import p.*; for
       a <- uploaded(f)
@@ -950,7 +955,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     * past the second's expiry after the page was read: which of the two the pass left stored and what it says it
     * removed, what a reader of the second is answered then (its information, its file), what the next pass
     * removes, and whether the second is stored after it. */
-  private def crossed(f: BackendFixture): IO[((Boolean,Boolean),Int,(String,String),Int,Boolean)] = Semaphore[IO](1L).flatMap { gate =>
+  private def crossed(f: Setup): IO[((Boolean,Boolean),Int,(String,String),Int,Boolean)] = Semaphore[IO](1L).flatMap { gate =>
     val calls = new StoreCalls(f.metadata)
     val service = new Artifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
     def ready(seconds: Int): IO[Artifact] = for
@@ -973,9 +978,10 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
   }
   test("an expiry that passes during a pass, after its page was read: a store that answers every id deletes the artifact in that pass, a store that answers only what may be due leaves it to the next pass, which deletes it; it is refused to every reader from its expiry on either way") {
     // The leg's store answers every id, and the artifact's unit judges by the clock as it is then: as at the base.
-    assertEquals(leg.resource.use(crossed).unsafeRunSync(),((false,false),2,("not-found","not-found"),0,false))
-    if leg.memory then
-      assertEquals(BackendFixture.memory(MemoryChoices(dueOnly=true,part=None)).use(crossed).unsafeRunSync(),((false,true),1,("expired","not-found"),1,false))
+    assertEquals(resource.use(crossed).unsafeRunSync(),((false,false),2,("not-found","not-found"),0,false))
+    chooseMemory.foreach { memory =>
+      assertEquals(memory(MemoryChoices(dueOnly=true,part=None)).use(crossed).unsafeRunSync(),((false,true),1,("expired","not-found"),1,false))
+    }
   }
   test("a finish that finds the artifact publishing and whose recovery the store fails fails with the store's failure, whatever the class, and leaves the artifact publishing; a later finish completes it and answers the conflict") { run { f => failing(f).flatMap { (faults,service) =>
     StoreFaults.classes.traverse_ { cause => for
@@ -997,7 +1003,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
   // ---- The three answers of a finish that finds its artifact publishing (slice M-R1, owner decision Q354). ----
 
   /** An upload with all its bytes that a publication marked `publishing` and left there: its tree is still staged. */
-  private def leftPublishing(f: BackendFixture): IO[Artifact] = for
+  private def leftPublishing(f: Setup): IO[Artifact] = for
     a <- staged(f)
     publishing = a.copy(state=UploadState.Publishing)
     _ <- f.metadata.transaction(_.put(publishing))
@@ -1017,7 +1023,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     def recovering(a: Artifact): IO[(Either[Throwable,Artifact],Option[UploadState],Boolean)] = for
       answer <- service.finish(f.identity,a.id).attempt
       state <- stored(f,a.id)
-    yield (answer,state,live(f,a.id))
+    yield (answer,state,live(f,a))
     def conflict(answer: Either[Throwable,Artifact]): Boolean = answer.left.exists { case e: DomainError => e.code == "state-conflict"; case _ => false }
     for
       // The recovery succeeded: the conflict is real. This finish completed another publication's work.
@@ -1099,6 +1105,35 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     assertEquals((refused(limits.copy(maxGrantsPerArtifact=100000)),refused(limits.copy(maxGrantsPerArtifact=100001))),(None,Some("config")))
     assertEquals((refused(limits.copy(maxRequestBodyBytes=16777216)),refused(limits.copy(maxRequestBodyBytes=16777217))),(None,Some("config")))
   }
+
+/** Every existing metadata leg keeps its no-follow filesystem payloads and physical observations. */
+abstract class ArtifactsContract(leg: StoreLeg) extends PortableArtifactsContract[BackendFixture](
+  leg.resource,Option.when(leg.memory)(BackendFixture.memory)):
+  protected def publishWindows: List[String] = List("after_tree_fsync","after_rename","fsync_live_dir","fsync_data_dir")
+  protected def live(f: BackendFixture,a: Artifact): Boolean = Files.isDirectory(f.rootPath.resolve("live").resolve(a.id))
+  protected def anyPayload(f: BackendFixture,a: Artifact): Boolean =
+    Vector("staging/"+a.id,"staging/"+a.id+".json","live/"+a.id).exists(name => Files.exists(f.rootPath.resolve(name)))
+  protected def plantOrphan(f: BackendFixture,a: Artifact): Unit =
+    Files.createDirectory(f.rootPath.resolve("live").resolve(a.id))
+  private def stagedFile(f: BackendFixture,a: Artifact) = f.rootPath.resolve("staging/" + a.id + "/tree/資料/file.txt")
+  protected def corrupt(f: BackendFixture,a: Artifact,data: Array[Byte]): Unit =
+    Files.write(stagedFile(f,a),data)
+  protected def assertStaged(f: BackendFixture,a: Artifact): Unit =
+    assertEquals(Files.readAllBytes(stagedFile(f,a)).toVector,bytes.toVector)
+  protected def emptyTopology(f: BackendFixture,a: Artifact): (Boolean,Long) =
+    (Files.isDirectory(f.rootPath.resolve("live/"+a.id+"/empty/deep")),Files.size(f.rootPath.resolve("live/"+a.id+"/zero")))
+
+  test("symlink payload parent/leaf cannot redirect writes, hashes, serving or deletion") { run { f => for
+    a <- f.artifacts.init(f.identity,request())
+    outside <- IO.blocking(Files.createTempDirectory(f.rootPath.getParent,"outside-"))
+    sentinel <- IO.blocking(Files.writeString(outside.resolve("sentinel"),"untouched"))
+    parent = f.rootPath.resolve("staging/" + a.artifact.id + "/tree/資料")
+    _ <- IO.blocking { Files.delete(parent); Files.createSymbolicLink(parent,outside) }
+    result <- f.artifacts.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes)).attempt
+    _ <- IO { assert(result.isLeft); assertEquals(Files.readString(sentinel),"untouched"); assert(!Files.exists(outside.resolve("file.txt"))) }
+    _ <- f.artifacts.delete(f.identity,a.artifact.id)
+    _ <- IO(assertEquals(Files.readString(sentinel),"untouched"))
+  yield () }}
 
 final class ArtifactsMemorySuite extends ArtifactsContract(MemoryLeg)
 final class ArtifactsPostgresSuite extends ArtifactsContract(PostgresLeg)
