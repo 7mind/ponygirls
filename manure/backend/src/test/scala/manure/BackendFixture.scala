@@ -56,12 +56,26 @@ trait StoreBackend:
   def bootstrap(config: Config): IO[Unit]
   /** The start-up port over the fixture's data and root lease, as a start with `config` builds it. */
   def binding(config: Config): RootBindingStore
+/** The service, ports and controls used by the artifact contract, without requiring a filesystem payload root. */
+trait ArtifactsFixture:
+  def config: Config
+  def lease: RootLease
+  def auth: Auth
+  def identity: Identity
+  def other: Identity
+  def clock: TestClock
+  def faults: TestFaults
+  def metadata: Metadata
+  def artifacts: Artifacts
+  def payloads: Payloads
+  def search: SearchStore
+
 /** `metadata` and `search` are the stores of `config`; `database` and `postgres` are their PostgreSQL side and exist on
   * that backend only, for the suites and assertions that are about PostgreSQL itself. */
 final case class BackendFixture(config: Config,rootPath: Path,root: ConfinedDirectory,lease: RootLease,
   auth: Auth,identity: Identity,other: Identity,clock: TestClock,faults: TestFaults,metadata: Metadata,
   artifacts: Artifacts,payloads: Payloads,token: String,database: Option[JdbcTransactions],postgres: Option[PostgresSearch],
-  search: SearchStore,backend: StoreBackend)
+  search: SearchStore,backend: StoreBackend) extends ArtifactsFixture
 /** The storage ports a start uses, as one deployment builds them: what a case that fails a unit of a start wraps. */
 final case class StartStores(metadata: Metadata,search: SearchStore,binding: RootBindingStore)
 /** A started service as the suites use it, on either backend. `embedding` is its embedding service and the binding
@@ -181,10 +195,15 @@ object BackendFixture:
     new ServingModels(measurements,new SearchEmbedding(None,None),IO.realTimeInstant,duration => IO.sleep(duration),_ => IO.unit)
   /** PBKDF2 at the production iteration count costs about 0.2 s of CPU; every fixture verifies the same fixture password. */
   private lazy val fixturePasswordHash: String = ponygirls.auth.Password.hash("fixture-password".toCharArray)
-  def config(path: Path,url: String,token: String,otherToken: String,quota: Long): Config =
+  private[manure] def users(path: Path,token: String,otherToken: String): Json =
     val hash = path.resolve("owner.hash"); Files.writeString(hash,SecretCodec.sha256(token)+"\n")
     val otherHash = path.resolve("other.hash"); Files.writeString(otherHash,SecretCodec.sha256(otherToken)+"\n")
     val passwordHash = path.resolve("owner-password.hash"); Files.writeString(passwordHash,fixturePasswordHash+"\n")
+    Json.arr(Json.obj("id" -> Json.fromString("owner\u0000馬"),"type" -> Json.fromString("human"),"login" -> Json.fromString("owner"),"passwordHashFile" -> Json.fromString(passwordHash.toString),"tokens" -> Json.arr(Json.obj("id" -> Json.fromString("primary"),"hashFile" -> Json.fromString(hash.toString)))),
+      Json.obj("id" -> Json.fromString("other"),"type" -> Json.fromString("agent"),"tokens" -> Json.arr(Json.obj("id" -> Json.fromString("primary"),"hashFile" -> Json.fromString(otherHash.toString)))),
+      Json.obj("id" -> Json.fromString("loginonly"),"type" -> Json.fromString("human"),"login" -> Json.fromString("loginonly"),"passwordHashFile" -> Json.fromString(passwordHash.toString),"tokens" -> Json.arr()))
+  def config(path: Path,url: String,token: String,otherToken: String,quota: Long): Config =
+    val declared = users(path,token,otherToken)
     val configFile = path.resolve("config.json")
     val root = Files.createDirectory(path.resolve("payloads"))
     val password = sys.env.getOrElse("MANURE_TEST_JDBC_PASSWORD_FILE",path.resolve("dummy-password").toString)
@@ -195,9 +214,7 @@ object BackendFixture:
       "native_mode" -> Json.fromString("shared"),"posix_library" -> Json.fromString(sys.env("MANURE_POSIX_LIBRARY")),
       "dashboard_dir" -> Json.fromString(source.resolve("manure/web/dashboard").toString),
       "unlock_shell_dir" -> Json.fromString(source.resolve("manure/web/unlock").toString),
-      "users" -> Json.arr(Json.obj("id" -> Json.fromString("owner\u0000馬"),"type" -> Json.fromString("human"),"login" -> Json.fromString("owner"),"passwordHashFile" -> Json.fromString(passwordHash.toString),"tokens" -> Json.arr(Json.obj("id" -> Json.fromString("primary"),"hashFile" -> Json.fromString(hash.toString)))),
-        Json.obj("id" -> Json.fromString("other"),"type" -> Json.fromString("agent"),"tokens" -> Json.arr(Json.obj("id" -> Json.fromString("primary"),"hashFile" -> Json.fromString(otherHash.toString)))),
-        Json.obj("id" -> Json.fromString("loginonly"),"type" -> Json.fromString("human"),"login" -> Json.fromString("loginonly"),"passwordHashFile" -> Json.fromString(passwordHash.toString),"tokens" -> Json.arr())),
+      "users" -> declared,
       "database" -> Json.obj("jdbcUrl" -> Json.fromString(url),"user" -> Json.fromString(sys.env.getOrElse("MANURE_TEST_JDBC_USER","postgres")),"passwordFile" -> Json.fromString(password),
         "limits" -> Json.obj("maxConnections" -> Json.fromInt(4),"maxQueued" -> Json.fromInt(16),"queueTimeoutMs" -> Json.fromInt(5000),"connectTimeoutMs" -> Json.fromInt(5000),"statementTimeoutMs" -> Json.fromInt(30000),"lockTimeoutMs" -> Json.fromInt(5000),"idleTransactionTimeoutMs" -> Json.fromInt(30000),"socketTimeoutMs" -> Json.fromInt(30000))))
     Files.writeString(configFile,json.noSpaces); Config.load(configFile)
