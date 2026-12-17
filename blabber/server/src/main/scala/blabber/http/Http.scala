@@ -1,7 +1,7 @@
 package blabber.http
 
 import baboon.runtime.shared.BaboonJsonCodec
-import blabber.api
+import blabber.{api, SearchApi}
 import blabber.application.{ChatService, SearchService, StoreFailures}
 import blabber.storage.TransferRefused
 import blabber.domain.{Caller, Fault, FaultCode, Limits}
@@ -28,7 +28,7 @@ import scala.concurrent.duration.*
   * view of a server whose storage keeps the models' readings, answered under `/api/models/`; none where the storage
   * keeps none, and then that path is as unknown as any other. */
 final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunction[Request[IO], IO[Response[IO]]], service: ChatService,
-  search: SearchService, hub: LiveHub, connections: Connections, page: WebRoot, models: Option[blabber.ServingModels], maxRequestBytes: Int,
+  search: SearchApi, hub: LiveHub, connections: Connections, page: WebRoot, models: Option[blabber.ServingModels], maxRequestBytes: Int,
   log: String => IO[Unit]) {
   import Http.*
 
@@ -204,7 +204,7 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
     // Both credential kinds (owner decision Q208); the scope follows the account, for a token as for a browser session.
     case POST -> Root / "api" / "v1" / "search" =>
       "search" -> callWithin(request, Admission.Either, api.SearchRequest.codecJson, api.SearchResult.codecJson, SearchRequestBytes)((caller, input) =>
-        search.search(caller.caller, Wire.search(input)).map(Wire.searchResult))
+        search.search(caller.caller, Wire.search(input)).rethrow.map(Wire.searchResult))
     case GET -> Root / "api" / "v1" / "capabilities" =>
       "capabilities" -> read(request, Admission.EitherRead, api.SearchCapabilities.codecJson)(_ => IO.pure(Wire.capabilities(search.capabilities)))
     // The Models view, where the storage keeps the models' readings: no operation of the contract.

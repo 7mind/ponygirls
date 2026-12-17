@@ -151,7 +151,7 @@ final class PostgresModelsMountSuite extends ChatSuite {
     _ <- Resource.eval(accounts.install(Accounts.auth))
     services <- Resource.eval(World.create(index.storage.chat, index.storage.background, limits, PostLimiter.Capacity, othersDirectAllowed = true,
       SearchSetup(index.queries, CandidatePolicy.candidatesPerLeg, Projection), at))
-    _ <- Resource.eval(index.project(services.search))
+    _ <- Resource.eval(index.project(services.reproject))
     reads = new AtomicInteger
     kept = index.storage.models.getOrElse(fail("the PostgreSQL storage keeps the models' readings"))
     models = new ServingModels(new Observed(kept, reads, before), index.embedding.flatMap(_.measured), world.time.now, world.time.sleep, log)

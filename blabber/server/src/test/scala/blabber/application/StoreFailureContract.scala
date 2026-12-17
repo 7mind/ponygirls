@@ -253,7 +253,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
     def projected: IO[(Option[Throwable], Int, Int)] = for {
       reads <- f.store.units(StoreEntry.Read)
       writes <- f.store.units(StoreEntry.Transaction)
-      raised <- failed(world.search.reproject)
+      raised <- failed(world.reproject)
       readsAfter <- f.store.units(StoreEntry.Read)
       writesAfter <- f.store.units(StoreEntry.Transaction)
     } yield (raised, readsAfter - reads, writesAfter - writes)
@@ -284,7 +284,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
         _ = assertEquals((reading, writing), ((Some(failure), 1, 0), (Some(failure), 2, 1)), failure.failureClass.code)
       } yield () }
       pending <- f.store.pending
-      _ <- world.search.reproject
+      _ <- world.reproject
       found <- world.find(Alice, "harbour")
       _ = assertEquals((pending, found.total), (0, 1L))
     } yield ()

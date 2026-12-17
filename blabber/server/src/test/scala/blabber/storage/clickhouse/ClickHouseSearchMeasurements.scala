@@ -155,13 +155,13 @@ object ClickHouseSearchMeasurements {
       _ <- say(s"  members: $scopes")
       _ <- quiet
       before <- IO(load)
-      (_, everything, sentEverything) <- counted(wire)(world.search.reproject)
+      (_, everything, sentEverything) <- counted(wire)(world.reproject)
       batches = timed.taken(timed.writing)
       _ <- say(s"a start that projects every message (load $before before, $load after): ${f"${everything / 1e9}%.0f"} s, ${f"${everything / 1e6 / size}%.1f"} ms a message; $sentEverything")
       _ <- say(s"  a batch's unit (at most 256 messages; the engine's bound of a unit is 60 s): ${spread(batches.filter(_ > 0))}")
       _ <- quiet
       again <- IO(load)
-      (_, nothing, sentNothing) <- counted(wire)(world.search.reproject)
+      (_, nothing, sentNothing) <- counted(wire)(world.reproject)
       unchanged = timed.taken(timed.writing)
       _ <- say(s"a start that changes nothing (load $again before, $load after): ${f"${nothing / 1e9}%.1f"} s; $sentNothing")
       _ <- say(s"  a batch's unit: ${spread(unchanged)}")
@@ -265,7 +265,7 @@ object ClickHouseSearchMeasurements {
       world <- World.create(timedStore, limits)
       _ <- quiet
       at <- IO(load)
-      (outcome, nanos, sent) <- counted(wire)(world.search.reproject.attempt)
+      (outcome, nanos, sent) <- counted(wire)(world.reproject.attempt)
       units = timedStore.taken(timedStore.writing)
       held <- storage.chat.read(_.searchIndex(RetrievalQuery(ponygirls.retrieval.Principals.of(Set("r:bound-a", "r:bound-b")), "word1", RetrievalMode.Lexical, Vector.empty, true, 0, 1,
         ponygirls.retrieval.EpochSeconds.fromInstant(Start), None), None).total)
@@ -293,7 +293,7 @@ object ClickHouseSearchMeasurements {
         world <- World.create(storage.chat, Fixtures.limits.copy(bodyBytes = Limits.MaxBodyBytes))
         _ <- quiet
         at <- IO(load)
-        (outcome, nanos, sent) <- counted(wire)(world.search.reproject.attempt)
+        (outcome, nanos, sent) <- counted(wire)(world.reproject.attempt)
         held <- storage.chat.read(_.searchIndex(RetrievalQuery(ponygirls.retrieval.Principals.one("r:bound-b"), "word1", RetrievalMode.Lexical, Vector.empty, true, 0, 1,
           ponygirls.retrieval.EpochSeconds.fromInstant(Start), None), None).total)
         _ <- say(s"a start over one batch of 64 such messages, in a store of its own, with the engine's bound of a unit set to 10 s (load $at before, $load after): " +

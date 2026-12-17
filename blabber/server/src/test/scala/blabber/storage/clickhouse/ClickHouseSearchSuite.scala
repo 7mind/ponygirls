@@ -99,7 +99,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
 
   test("the projection at start costs what changed: a start over messages the index does not hold stages each one's chunks, a batch a unit and a block; a start that changes nothing asks the index, for each batch, which of its projections it does not hold, in six statements a batch and without a block; a message stored since is the only one written") {
     run(recorded.use { (engine, wire) =>
-      val batch = blabber.application.SearchService.ProjectionBatch
+      val batch = blabber.IndexStart.ProjectionBatch
       val beyond = 44
       for {
         storage <- built(engine, Production)
@@ -107,10 +107,10 @@ final class ClickHouseSearchSuite extends ChatSuite {
         alice <- storage.chat.transaction(session(_, "alice", "pi:a1"))
         // A batch of Chat messages and some more, stored without their sources: a store whose index is to be built.
         _ <- storage.chat.transaction(unit => (1 to batch + beyond).foreach(n => append(unit, alice, s"harbour $n", Start, indexed = false)))
-        (_, everything) <- sent(wire)(world.search.reproject)
-        (_, nothing) <- sent(wire)(world.search.reproject)
+        (_, everything) <- sent(wire)(world.reproject)
+        (_, nothing) <- sent(wire)(world.reproject)
         _ <- storage.chat.transaction(append(_, alice, "harbour stored since", Start, indexed = false))
-        (_, one) <- sent(wire)(world.search.reproject)
+        (_, one) <- sent(wire)(world.reproject)
         found <- world.find(Alice, "harbour", limit = 1)
         sources <- held(engine)
         unchanged = List("opening read", "several reads", "range of blabber.message", RuleRead, "index: range of retrieval.source", "index: range of retrieval.publication")
@@ -198,9 +198,9 @@ final class ClickHouseSearchSuite extends ChatSuite {
         world <- World.create(storage.chat, storage.chat, limits, PostLimiter.Capacity, othersDirectAllowed = true, SearchSetup.lexical, Start, PartBounds(bodyBytes = 1, chunks = 1))
         alice <- storage.chat.transaction(session(_, "alice", "pi:a1"))
         _ <- storage.chat.transaction(unit => (1 to 3).foreach(n => append(unit, alice, s"harbour $n", Start)))
-        (_, nothing) <- sent(wire)(world.search.reproject)
+        (_, nothing) <- sent(wire)(world.reproject)
         _ <- storage.chat.transaction(append(_, alice, "harbour stored since", Start, indexed = false))
-        (_, one) <- sent(wire)(world.search.reproject)
+        (_, one) <- sent(wire)(world.reproject)
         found <- world.find(Alice, "harbour", limit = 1)
         byKey = "index: key of retrieval.source"
         _ = assertEquals(units(nothing).drop(2), List(List("opening read", "several reads", "range of blabber.message", RuleRead, byKey, RuleRead, byKey, RuleRead, byKey),
@@ -227,13 +227,13 @@ final class ClickHouseSearchSuite extends ChatSuite {
         _ = assertEquals(hidden.total, 0L)
         // The next start: the answer on, and an endpoint. The index holds both sources, as the first run left them.
         _ <- embeddedOver(engine, wire, IndexingPolicy.defaults, at) { e => for {
-          (_, start) <- sent(wire)(e.world.search.reproject)
+          (_, start) <- sent(wire)(e.world.reproject)
           lexical <- e.world.find(Alice, Common)
           pending <- answers(e.world, Alice, Common)
           embeddedNow <- e.drain
           semantic <- answers(e.world, Alice, Common)
           whole <- spans(e.world)
-          (_, again) <- sent(wire)(e.world.search.reproject)
+          (_, again) <- sent(wire)(e.world.reproject)
           idle <- e.drain
           _ = assertEquals((names(start).count(_ == "index: staged insert"), names(start).count(_ == "block")), (2, 1), "both sources are written again, in the room's one unit")
           _ = assertEquals((lexical.total, pending, embeddedNow, semantic), (2L, Vector.fill(2)((Set.empty[Int], 0L, 2L)), 2, Vector.fill(2)((Set(1, 2), 2L, 0L))))
@@ -242,7 +242,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
         } yield () }
         // A start under another chunk size: every source is held, under the other policy.
         _ <- embeddedOver(engine, wire, IndexingPolicy.defaults, at, projection = small) { e => for {
-          (_, start) <- sent(wire)(e.world.search.reproject)
+          (_, start) <- sent(wire)(e.world.reproject)
           cut <- spans(e.world)
           pending <- answers(e.world, Alice, Common)
           embeddedNow <- e.drain

@@ -146,7 +146,7 @@ abstract class SearchPortContract extends ChatSuite {
       _ <- e.world.attach(Bob, "pi:b1", "reviewer")
       _ <- e.world.post(Bob, "pi:b1", "harbour of bob")
       _ <- e.world.post(Alice, "pi:a1", "harbour for bob", to = Vector("bob/reviewer"))
-      _ <- e.world.search.reproject
+      _ <- e.world.reproject
       worked <- e.drain
       _ = assertEquals((worked, e.embedding.sent), (0, Vector.empty))
       pages <- Vector(RetrievalMode.Lexical, RetrievalMode.Semantic, RetrievalMode.Hybrid).flatTraverse(mode =>
@@ -374,7 +374,7 @@ abstract class SearchPortContract extends ChatSuite {
         _ <- first.post(Alice, "pi:a1", body)
         smaller <- World.create(e.chat, e.chat, roomy, PostLimiter.Capacity, othersDirectAllowed = true,
           SearchSetup(None, CandidatePolicy.candidatesPerLeg, blabber.retrieval.ProjectionPolicy(4)), at)
-        refused <- smaller.search.reproject.attempt
+        refused <- smaller.reproject.attempt
         _ = assertEquals(refused.left.toOption.collect { case fault: ConfigFault => fault.message },
           Some(s"retrieval.maxChunkBytes: a retained message needs ${blabber.retrieval.MessageProjection.MaxSourceChunks + 1} chunks, at most ${blabber.retrieval.MessageProjection.MaxSourceChunks}"))
       } yield ()

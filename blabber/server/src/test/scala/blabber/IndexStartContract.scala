@@ -75,7 +75,7 @@ abstract class IndexStartContract extends ChatSuite {
         for {
           world <- World.create(index.storage.chat, index.storage.background, limits, PostLimiter.Capacity, othersDirectAllowed = true,
             SearchSetup(index.queries, CandidatePolicy.candidatesPerLeg, Projection), at)
-          _ <- index.project(world.search)
+          _ <- index.project(world.reproject)
           answer <- body(new Serving(index, world, index.worker(world.time.now), lines, at))
         } yield answer
       }

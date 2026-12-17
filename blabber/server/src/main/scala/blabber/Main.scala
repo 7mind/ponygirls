@@ -1,6 +1,6 @@
 package blabber
 
-import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchService, Sweeper, TimeSource}
+import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchSettings, Sweeper, TimeSource}
 import blabber.auth.{AccountLayer, BlabberAuth, DeclaredIds, PublishedAuth, Standing}
 import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
@@ -25,7 +25,7 @@ import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
 import ponygirls.runtime.{CatsIOInjector, StartFailure}
 import scala.concurrent.duration.*
 
-final class Services(val http: Http, val sweeper: Sweeper, val search: SearchService)
+final class Services(val http: Http, val sweeper: Sweeper)
 
 object Main extends IOApp {
   private[blabber] val Service = "blabber"
@@ -150,7 +150,7 @@ object Main extends IOApp {
       }
     loop(None)
   }
-  /** The indexer of a serving process, which its chat service and its search service share: the configured
+  /** The indexer of a serving process, which its chat service and the projection at start share: the configured
     * projection, and for the projection at start the production bounds of one call of the index
     * ([[PartBounds.Production]]), whatever the configuration. The only place where the server builds one. */
   private[blabber] def messageIndexer(config: Config): MessageIndexer = new MessageIndexer(config.retrieval.policy, PartBounds.Production)
@@ -174,8 +174,6 @@ object Main extends IOApp {
     val service = new ChatService(storage.chat, storage.background, signals,
       new PostLimiter(config.limits.postsPerMinute, Duration.ofMillis(config.limits.duplicateWindow.toMillis), PostLimiter.Capacity),
       time, config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect, commits, indexer, notice)
-    val search = new SearchService(storage.chat, storage.background, indexer, config.retrieval.policy, time, index.queries, config.administrators.othersDirect,
-      CandidatePolicy.candidatesPerLeg)
     // The library's worker on the storage's index (the background admission, beside retention, as Haystack starts it):
     // requests never wait behind it. It sends through the documents' client, whose admission is not the queries'.
     // Without an endpoint the index has no profile and there is no worker: nothing is embedded.
@@ -188,9 +186,9 @@ object Main extends IOApp {
     LiveHub.resource(service, service, commits, config.live, LiveTiming.Production, time, IO.println(_)).evalTap(accounts.attach).use { hub =>
       val graph = new ModuleDef {
         make[ChatService].fromValue(service)
-        make[SearchService].fromValue(search)
+        include(new SearchModule(storage.chat, index.queries, time, SearchSettings(config.administrators.othersDirect, CandidatePolicy.candidatesPerLeg)))
         make[LiveHub].fromValue(hub)
-        make[Http].from((service: ChatService, search: SearchService, hub: LiveHub) =>
+        make[Http].from((service: ChatService, search: SearchApi, hub: LiveHub) =>
           new Http(accounts.callers, accounts.origins, accounts.accounts, service, search, hub, connections, new WebRoot(pages, accounts.origins),
             models, Http.maxRequestBytes(config.limits), IO.println(_)))
         make[Sweeper].from((service: ChatService) => new Sweeper(service, time, config.retention.sweepInterval, notice))
@@ -198,7 +196,8 @@ object Main extends IOApp {
       }
       stage("wiring", CatsIOInjector().produceGet[Services](graph).use { services =>
         // Every retained message under the current policy and profile, before the first request.
-        stage("projection", index.project(services.search)) *> stage("bind", EmberServerBuilder.default[IO](using IO.asyncForIO, connections.network(Network[IO])).withHost(address._1).withPort(address._2)
+        stage("projection", index.project(IndexStart.reproject(storage.background, indexer, config.retrieval.policy))) *>
+          stage("bind", EmberServerBuilder.default[IO](using IO.asyncForIO, connections.network(Network[IO])).withHost(address._1).withPort(address._2)
           .withShutdownTimeout(2.seconds).withMaxConnections(config.maxConnections).withMaxHeaderSize(16384)
             // The listener refuses a frame whose declared length exceeds this before it reads the frame's payload.
             .withMaxWebSocketMessageSize(config.live.frameBytes).withHttpWebSocketApp(services.http.app).build.use { _ =>

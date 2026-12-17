@@ -1,5 +1,6 @@
 package blabber.application
 
+import blabber.{IndexStart, SearchApi, SearchModule}
 import blabber.domain.*
 import blabber.retrieval.{MessageProjection, PartBounds, SearchIndex}
 import blabber.storage.{ChatReads, ChatStore, ChatTransaction, Pending, PullRule, SessionPull}
@@ -12,6 +13,8 @@ import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.{CandidatePolicy, ChunkProvenance, CountScope, IndexingWorker, InputChunk, RetrievalError, RetrievalMode, SourceProjection, UnavailableReason}
+import ponygirls.runtime.CatsIOInjector
+import ponygirls.storage.StorageFailureClass
 import scala.concurrent.duration.*
 
 /** Search across stores, by words and across a restart that enables indexing with an embedding profile. */
@@ -103,6 +106,38 @@ trait SearchContract { self: ContractBase =>
     _ = assertEquals(world.search.capabilities, Capabilities(Vector(RetrievalMode.Lexical), Vector(RetrievalMode.Lexical)))
   } yield () }
 
+  test(s"search refusals abort their read; classified store failures are values without retry or provider translation, defects fail the effect [$label]") {
+    run(around(new FailingChatStore(_)).use { (store, failures) =>
+      val module = new SearchModule(store, None, TimeSource.system, SearchSettings(othersDirectAllowed = true, CandidatePolicy.candidatesPerLeg))
+      CatsIOInjector().produceGet[SearchApi](module).use { service =>
+        val request = Search("harbour", RetrievalMode.Lexical, None, None, None, false, false, 0, 1)
+        val conflict = FailingChatStore.failure(StorageFailureClass.ConflictWithWriter)
+        val retrieval = RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
+        val defect = new IllegalStateException("synthetic read failure")
+        for {
+          _ <- failures.failNext(StoreEntry.Read, conflict, FailurePoint.Refused)
+          invalid <- service.search(Alice, request.copy(room = Some("Bad Room")))
+          _ = assertEquals(invalid.left.toOption.collect { case fault: Fault => fault.code }, Some(FaultCode.Invalid))
+          // Invalid syntax used no read. A valid request meets the still-armed failure and does not retry it.
+          refused <- service.search(Alice, request)
+          _ = assert(refused.left.exists(_ eq conflict))
+          // The store fails only after its callback returns. An unreadable room must instead abort that callback.
+          _ <- failures.failNext(StoreEntry.Read, defect, FailurePoint.Refused)
+          hidden <- service.search(Alice, request.copy(room = Some(MainRoom), limit = 0))
+          _ = assertEquals(hidden.left.toOption.collect { case fault: Fault => fault.code }, Some(FaultCode.NotFound))
+          _ <- failures.failNext(StoreEntry.Read, retrieval, FailurePoint.Refused)
+          failed <- service.search(Alice, request)
+          _ = assert(failed.left.exists(_ eq retrieval))
+          _ <- failures.failNext(StoreEntry.Read, defect, FailurePoint.Refused)
+          unexpected <- service.search(Alice, request).attempt
+          _ = assert(unexpected.left.exists(_ eq defect))
+          again <- service.search(Alice, request)
+          _ = assert(again.exists(_.hits.isEmpty))
+        } yield ()
+      }
+    })
+  }
+
   check("a search covers at most 512 rooms: more is invalid, archived rooms count only when they are included") { world => for {
     rooms <- IO.pure((0 to SearchService.MaxRooms).map(i => f"room-$i%03d").toVector)
     _ <- rooms.traverse_(room => world.attach(Alice, "pi:a1", "api", room = room))
@@ -140,7 +175,7 @@ trait SearchContract { self: ContractBase =>
           SearchSetup(Some(embedding.client), CandidatePolicy.candidatesPerLeg, Projection), restartedAt)
         index = storage.index.getOrElse(fail("a storage with a profile has the worker's index"))
         worker = SearchIndex.worker(index, embedding.client, batchSize, leaseSeconds, pollInterval, world.time.now, _ => IO.unit)
-        _ <- world.search.reproject
+        _ <- world.reproject
         lexical <- world.find(Alice, "harbour")
         _ = assertEquals(lexical.total, 2L)
         pending <- world.find(Alice, "harbour", RetrievalMode.Semantic)
@@ -148,7 +183,7 @@ trait SearchContract { self: ContractBase =>
         _ <- drain(worker)
         semantic <- world.find(Alice, "harbour", RetrievalMode.Semantic)
         _ = assertEquals((semantic.total, semantic.pending), (2L, 0L))
-        _ <- world.search.reproject
+        _ <- world.reproject
         again <- drain(worker)
         _ = assertEquals((again, embedding.sent.size), (0, 2))
       } yield ()
@@ -332,7 +367,7 @@ trait SearchContract { self: ContractBase =>
       _ <- world.post(Bob, "pi:b1", "harbour direct of bob", to = Vector("alice/api"))
       pages <- Vector(world.find(Alice, "harbour"), world.find(Bob, "harbour"), world.find(Root, "harbour", room = Some(MainRoom), othersDirect = true)).sequence
       _ = assertEquals(pages.map(page => (page.total, page.pending)), Vector.fill(3)((0L, 0L)))
-      _ <- world.search.reproject
+      _ <- world.reproject
       again <- world.find(Alice, "harbour")
       _ = assertEquals(again.total, 0L)
       index <- world.store.transaction(_.searchIndex(ponygirls.retrieval.RetrievalQuery(ponygirls.retrieval.Principals.of(Set(blabber.retrieval.Labels.room(MainRoom),
@@ -343,7 +378,7 @@ trait SearchContract { self: ContractBase =>
     } yield () })
   }
 
-  test(s"the projection at start reads twice and then projects each room in units of work of at most ${SearchService.ProjectionBatch} messages, the Chat messages of a unit by one call of the index in their order; a unit that finds no message asks the index nothing, and what was projected is found [${label}]") {
+  test(s"the projection at start reads twice and then projects each room in units of work of at most ${IndexStart.ProjectionBatch} messages, the Chat messages of a unit by one call of the index in their order; a unit that finds no message asks the index nothing, and what was projected is found [${label}]") {
     val roomy = limits.copy(postsPerMinute = 6000)
     val beyond = 3
     run(around(new IndexCallsStore(_)).use { (store, index) => World.create(store, roomy).flatMap { world => for {
@@ -351,20 +386,20 @@ trait SearchContract { self: ContractBase =>
       // three more. A second room holds no message at all.
       _ <- world.attach(Alice, "pi:a1", "api", topic = Some("harbour topic"))
       _ <- world.attach(Bob, "pi:b1", "reviewer", room = "z-quiet")
-      _ <- (1 to SearchService.ProjectionBatch + beyond).toList.traverse_(n => world.post(Alice, "pi:a1", s"harbour $n"))
+      _ <- (1 to IndexStart.ProjectionBatch + beyond).toList.traverse_(n => world.post(Alice, "pi:a1", s"harbour $n"))
       before <- (world.store.used, index.units).tupled
-      _ <- world.search.reproject
+      _ <- world.reproject
       after <- (world.store.used, index.units).tupled
       sources = (first: Int, last: Int) => (first to last).toVector.map(blabber.storage.SearchSource.id(MainRoom, _))
       // The reads of the large messages and of the room ids; the room's two batches and the unit that finds no more;
       // the quiet room's one unit.
       _ = assertEquals(after._1.ended - before._1.ended, 2 + 3 + 1)
       _ = assertEquals(after._2.drop(before._2.size), Vector(
-        IndexCalls(Vector.empty, Vector(sources(2, SearchService.ProjectionBatch + 1))),
-        IndexCalls(Vector.empty, Vector(sources(SearchService.ProjectionBatch + 2, SearchService.ProjectionBatch + beyond + 1))),
+        IndexCalls(Vector.empty, Vector(sources(2, IndexStart.ProjectionBatch + 1))),
+        IndexCalls(Vector.empty, Vector(sources(IndexStart.ProjectionBatch + 2, IndexStart.ProjectionBatch + beyond + 1))),
         IndexCalls(Vector.empty, Vector.empty), IndexCalls(Vector.empty, Vector.empty)))
       found <- world.find(Alice, "harbour", limit = 1)
-      _ = assertEquals(found.total, (SearchService.ProjectionBatch + beyond).toLong)
+      _ = assertEquals(found.total, (IndexStart.ProjectionBatch + beyond).toLong)
     } yield () } })
   }
 
@@ -387,7 +422,7 @@ trait SearchContract { self: ContractBase =>
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- bodies.traverse_(body => world.post(Alice, "pi:a1", body))
       before <- (world.store.used, index.units, index.handed).tupled
-      _ <- world.search.reproject
+      _ <- world.reproject
       after <- (world.store.used, index.units, index.handed).tupled
       sources = (seqs: Range) => seqs.toVector.map(blabber.storage.SearchSource.id(MainRoom, _))
       // Two reads, the batch's unit and the unit that finds no more. The batch's unit calls the index four times: three
@@ -416,7 +451,7 @@ trait SearchContract { self: ContractBase =>
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- bodies.traverse_(body => world.post(Alice, "pi:a1", body))
       before <- (world.store.used, index.units, index.handed).tupled
-      _ <- world.search.reproject
+      _ <- world.reproject
       after <- (world.store.used, index.units, index.handed).tupled
       sources = (seqs: Range) => seqs.toVector.map(blabber.storage.SearchSource.id(MainRoom, _))
       _ = assertEquals(after._1.ended - before._1.ended, 2 + 2)

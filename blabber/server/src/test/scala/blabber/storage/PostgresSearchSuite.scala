@@ -251,7 +251,7 @@ final class PostgresSearchSuite extends ChatSuite {
       _ <- e.world.attach(Bob, "pi:b1", "reviewer")
       _ <- e.world.post(Bob, "pi:b1", "harbour of bob")
       _ <- e.world.post(Alice, "pi:a1", "harbour for bob", to = Vector("bob/reviewer"))
-      _ <- e.world.search.reproject
+      _ <- e.world.reproject
       worked <- e.drain
       _ = assertEquals((worked, e.embedding.sent), (0, Vector.empty))
       pages <- Vector(RetrievalMode.Lexical, RetrievalMode.Semantic, RetrievalMode.Hybrid).flatTraverse(mode =>
@@ -280,7 +280,7 @@ final class PostgresSearchSuite extends ChatSuite {
         } yield () }
         _ <- withEmbeddedAt(database, PostgresAdapter.chatStore(database, embeddedOff), PostgresAdapter.chatStore(database, embeddedOff), embeddedOff, othersDirectAllowed = true, None,
           CandidatePolicy.candidatesPerLeg, at) { e => for {
-          _ <- e.world.search.reproject
+          _ <- e.world.reproject
           worked <- e.drain
           _ = assertEquals((worked, e.embedding.sent), (0, Vector.empty))
           pages <- Vector(RetrievalMode.Lexical, RetrievalMode.Semantic, RetrievalMode.Hybrid).traverse(mode => e.world.find(Alice, "harbour", mode))
