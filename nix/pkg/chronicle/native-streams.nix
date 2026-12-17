@@ -19,6 +19,7 @@ let
   tools = callPackage ./toolchain.nix { };
   sources = callPackage ./source.nix { };
   staticDlsym = callPackage ./static-dlsym.nix { };
+  imageOptions = callPackage ./image-options.nix { };
   audited = tools.auditedPkgs;
   # The release the object, the lookups and the corrected class were audited against.
   auditedGraalRelease = "25.5.5.0.3";
@@ -114,13 +115,13 @@ let
       cp -r classes "$out"
     '';
   };
-  options = [ "--no-fallback" "-march=compatibility" "--enable-url-protocols=http,https"
-    "-H:IncludeResources=.*\\.sql|org/postgresql/.*|META-INF/services/.*" ] ++ tools.nativeImageFlags
+  # The general options of Chronicle's images (image-options.nix) and the three of the object and the corrected class.
+  options = imageOptions.options
     ++ [ "-J--patch-module=java.base=${corrected}" "-H:NativeLinkerOption=-Wl,--wrap=dlsym" "-H:NativeLinkerOption=${objectPath}" ];
 in {
   inherit options staticDlsym corrected audit;
   # The options as arguments of native-image in a build script, with the link map checkLink reads.
-  arguments = ''${lib.escapeShellArgs options} "-H:NativeLinkerOption=-Wl,-Map=$NIX_BUILD_TOP/native-link.map,--cref"'';
+  arguments = "${lib.escapeShellArgs options} ${imageOptions.linkMap}";
   # Fails the build unless the image just linked to the executable $1 takes dlsym as the guards above say.
   checkLink = executable: ''
     ${staticDlsym.linkedThrough objectPath [ ]}
