@@ -7,7 +7,7 @@ import java.util.UUID
 import java.util.concurrent.{CompletableFuture, CountDownLatch}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import ponygirls.auth.IndexingChoice
-import ponygirls.clickhouse.{Engines, ManualPace, Wire, WireAnswer, WireLost, WireRequest, WriteView}
+import ponygirls.clickhouse.{Engines, ManualPace, Sent, Wire, WireAnswer, WireLost, WireRequest, WriteView}
 import ponygirls.retrieval.*
 import scala.concurrent.duration.*
 import scala.util.Try
@@ -28,6 +28,20 @@ final class ClickHouseHeldInstallTest extends munit.FunSuite with ClickHouseCont
     val before = state(f)
     val start = slots(f)
     assert(!h.row.seal.binding.fence.consent.enabled)
+    // Count only this one inventory, not the independent probes of the subsequent install.
+    val (engine, wire) = f.recorded()
+    val storage = e.handle(engine)
+    val subject = new ClickHouseSearchUnits(storage, e.deployed).readSnapshot { (view, _, index, _) =>
+      ClickHouseHeldPiecesInventory(view, index, id, storage, e.deployed).subject
+    }
+    subject match {
+      case HeldPiecesWork.Subject.Ready(binding, _, _) => assertEquals(binding, h.row.seal.binding)
+      case other => fail(s"expected a held publication, got $other")
+    }
+    val points = wire.requests.map(Sent.of).collect {
+      case p: Sent.Point if p.kind.startsWith(ChronicleKinds.Prefix) => p
+    }
+    assert(points.contains(Sent.Point(ChronicleKinds.Src.name, ChronicleKinds.Src.key(id))))
     val receipt = new HeldRestoreSwitch(e.lane()).install(h)
     assertEquals(e.point(id), PiecesSwitch.IndexPoint(t.incarnation, Some(receipt.head)))
     assertEquals(e.status(t), StageStatus(h.row.appended, h.row.verification, Some(receipt.head.pin)))
@@ -44,6 +58,7 @@ final class ClickHouseHeldInstallTest extends munit.FunSuite with ClickHouseCont
     assertEquals(new HeldRestoreSwitch(e.lane(e.handle(f.engine()))).install(h), receipt)
     assertEquals(new HeldRestoreSwitch(new ClickHouseHeldRestoreSwitch(w.storage, w.units, w.catalog.preferred)).install(h), receipt)
     assertEquals(slots(f), after)
+    assertEquals(points, points.distinct)
   }
 
   check("a lost install reply needs the exact native receipt, not a row with a different nonce") { f =>
