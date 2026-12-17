@@ -68,6 +68,16 @@
         '';
       in
       {
+        devShells.reins = pkgs.mkShell {
+          packages = [ chronicleTools.graal chronicleTools.baboon chronicleTools.sbt chronicleTools.postgres
+            pkgs.go_1_27 pkgs.nodejs_24 pkgs.typescript pkgs.git pkgs.python3 ];
+          JAVA_HOME = chronicleTools.graal.home;
+          BABOON = "${chronicleTools.baboon}/bin/baboon";
+          PG_BIN = "${chronicleTools.postgres}/bin";
+          PI_MONOREPO_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+          PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
+        };
         # One pinned JVM/toolchain environment for all common-build modules.
         devShells.backend = self.devShells.${system}.chronicle.overrideAttrs (old:
           pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
