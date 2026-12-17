@@ -1,0 +1,241 @@
+import { ClientFrame_Finish, ClientFrame_Publish } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
+import { Command_Prompt, type Command } from "@ponygirls/reins-api/reins/api/Command.js";
+import { Failure } from "@ponygirls/reins-api/reins/api/Failure.js";
+import { Presence } from "@ponygirls/reins-api/reins/api/Presence.js";
+import { type Result, Result_Refused, Result_Submitted } from "@ponygirls/reins-api/reins/api/Result.js";
+import type { ProjectInbox } from "./inbox.ts";
+import { abbreviated, dispatch, encode } from "./protocol.ts";
+import type { Access } from "./settings.ts";
+
+export const TIMING = Object.freeze({ pollMs: 1_000, handshakeMs: 15_000, pingTimeoutMs: 60_000, retryMs: 1_000, maxRetryMs: 60_000 });
+const LABEL_LENGTH = 256;
+const HOST_LENGTH = 255;
+
+export interface Clock {
+  now(): number;
+  timestamp(): string;
+  every(ms: number, fn: () => void): () => void;
+}
+
+export interface Session {
+  readonly sessionId: string;
+  current(): boolean;
+  access(): Access;
+  name(): string;
+  isIdle(): boolean;
+  offer(text: string): void;
+}
+
+export interface LocalProject {
+  readonly host: string;
+  readonly project: string;
+  readonly projectKey: string;
+  openInbox(): Pick<ProjectInbox, "inboxVersion" | "execute" | "close">;
+}
+
+export interface Credentials { readonly url: string; readonly token: string }
+export interface Events {
+  opened(): void;
+  ping(): void;
+  received(text: string): void;
+  disconnected(): void;
+}
+export interface Connection {
+  isOpen(): boolean;
+  send(text: string): void;
+  close(): void;
+}
+/** The first event follows return from connect, including on handshake failure. */
+export interface Transport { connect(credentials: Credentials, events: Events): Connection }
+export interface Ports {
+  readonly credentials: (() => Credentials) | null;
+  readonly clock: Clock;
+  readonly transport: Transport;
+  project(): LocalProject;
+}
+
+interface Link {
+  socket: Connection;
+  expires: number;
+  ticket: string;
+  published: string | null;
+  access: Access | null;
+}
+
+export type BridgeState = "stopped" | "unconfigured" | "disabled" | "settings-error" | "configuration-error" |
+  "project-error" | "inbox-error" | "connecting" | "online" | "disconnected" | "protocol-error";
+
+/** A connection owns its ticket watermark. Neither messages nor replies outlive it. */
+export class Bridge {
+  private readonly ports: Ports;
+  private readonly session: Session;
+  private cancel: (() => void) | null = null;
+  private project: LocalProject | null = null;
+  private inbox: ReturnType<LocalProject["openInbox"]> | null = null;
+  private link: Link | null = null;
+  private retryAt = 0;
+  private delay: number = TIMING.retryMs;
+  private busySince: string | undefined;
+  private state: BridgeState = "stopped";
+
+  constructor(session: Session, ports: Ports) {
+    this.session = session;
+    this.ports = ports;
+  }
+
+  get status(): BridgeState { return this.state; }
+
+  start(): void {
+    if (this.cancel !== null) throw new Error("Reins is already running");
+    if (this.ports.credentials === null) { this.state = "unconfigured"; return; }
+    this.cancel = this.ports.clock.every(TIMING.pollMs, () => this.refresh());
+    this.refresh();
+  }
+
+  startedRun(): void {
+    this.busySince ??= this.ports.clock.timestamp();
+    this.refresh();
+  }
+
+  settled(): void {
+    this.busySince = undefined;
+    this.refresh();
+  }
+
+  stop(): void {
+    if (this.cancel !== null) this.cancel();
+    this.cancel = null;
+    this.retire("stopped");
+  }
+
+  private closeInbox(): void {
+    const inbox = this.inbox;
+    this.inbox = null;
+    if (inbox !== null) inbox.close();
+  }
+
+  private retire(state: BridgeState): void {
+    const old = this.link;
+    this.link = null;
+    this.state = state;
+    this.retryAt = 0;
+    if (old !== null) old.socket.close();
+    try { this.closeInbox(); } catch { this.state = "inbox-error"; }
+  }
+
+  private retry(state: BridgeState): void {
+    this.retire(state);
+    this.retryAt = this.ports.clock.now() + this.delay;
+    this.delay = Math.min(this.delay * 2, TIMING.maxRetryMs);
+  }
+
+  private access(): Access | null {
+    try {
+      if (!this.session.current()) { this.stop(); return null; }
+      const flags = this.session.access();
+      if (flags.inbox || flags.prompts) return flags;
+      this.retire("disabled");
+      this.delay = TIMING.retryMs;
+    } catch { this.retire("settings-error"); }
+    return null;
+  }
+
+  refresh(): void {
+    if (this.cancel === null) return;
+    const access = this.access();
+    if (access === null) return;
+    const now = this.ports.clock.now();
+    if (now < this.retryAt) return;
+    if (this.link === null) { this.connect(); return; }
+    if (now >= this.link.expires) { this.retry("disconnected"); return; }
+    if (!this.link.socket.isOpen()) return;
+    this.publish(this.link, access);
+  }
+
+  private connect(): void {
+    if (this.ports.credentials === null) throw new Error("Missing credential source");
+    let credentials: Credentials;
+    try { credentials = this.ports.credentials(); } catch { this.retry("configuration-error"); return; }
+    try {
+      this.project ??= this.ports.project();
+      if (!this.project.host.trim() || this.project.host.length > HOST_LENGTH ||
+          !this.session.sessionId.trim() || this.session.sessionId.length > LABEL_LENGTH) throw new Error("Invalid Reins identity");
+    } catch { this.retry("project-error"); return; }
+    try {
+      const clock = this.ports.clock;
+      const socket = this.ports.transport.connect(credentials, {
+        opened: () => {
+          if (this.link !== link) return;
+          link.expires = clock.now() + TIMING.pingTimeoutMs;
+          this.refresh();
+        },
+        ping: () => {
+          if (this.link !== link) return;
+          link.expires = clock.now() + TIMING.pingTimeoutMs;
+          this.delay = TIMING.retryMs;
+        },
+        received: text => { if (this.link === link) this.receive(link, text); },
+        disconnected: () => { if (this.link === link) this.retry("disconnected"); },
+      });
+      const link: Link = { socket, expires: clock.now() + TIMING.handshakeMs, ticket: "", published: null, access: null };
+      this.link = link;
+      this.state = "connecting";
+    } catch { this.retry("disconnected"); }
+  }
+
+  private publish(link: Link, access: Access): void {
+    const project = this.project;
+    if (project === null) throw new Error("Unbound Reins socket");
+    let version = "";
+    try {
+      if (access.inbox) {
+        this.inbox ??= project.openInbox();
+        version = this.inbox.inboxVersion();
+      } else this.closeInbox();
+    } catch {
+      if (!access.prompts) { this.retry("inbox-error"); return; }
+      try { this.closeInbox(); } catch { this.retry("inbox-error"); return; }
+    }
+    try {
+      const busy = !this.session.isIdle();
+      const presence = new Presence(project.host, project.projectKey, abbreviated(project.project, LABEL_LENGTH),
+        this.session.sessionId, abbreviated(this.session.name(), LABEL_LENGTH), busy, busy ? this.busySince : undefined,
+        this.inbox !== null, access.prompts, version);
+      const frame = encode(new ClientFrame_Publish(presence));
+      if (link.published !== frame) link.socket.send(frame);
+      link.published = frame;
+      link.access = { inbox: presence.inbox, prompts: presence.prompts };
+      this.state = access.inbox && !presence.inbox ? "inbox-error" : "online";
+    } catch { this.retry("disconnected"); }
+  }
+
+  private perform(command: Command | null, advertised: Access, current: Access): Result {
+    if (command === null) return new Result_Refused(Failure.Invalid);
+    if (command instanceof Command_Prompt) {
+      if (!advertised.prompts || !current.prompts) return new Result_Refused(Failure.Offline);
+      const busy = !this.session.isIdle();
+      try { this.session.offer(command.text); } catch { return new Result_Refused(Failure.Uncertain); }
+      return new Result_Submitted(busy);
+    }
+    if (!advertised.inbox || !current.inbox || this.inbox === null) return new Result_Refused(Failure.Offline);
+    return this.inbox.execute(command);
+  }
+
+  private receive(link: Link, text: string): void {
+    if (!link.socket.isOpen() || link.access === null || this.ports.clock.now() >= link.expires) { this.retry("disconnected"); return; }
+    let request;
+    try { request = dispatch(text, link.ticket); } catch { this.retry("protocol-error"); return; }
+    link.ticket = request.ticket;
+    const current = this.access();
+    if (current === null || this.link !== link) return;
+    try {
+      const result = this.perform(request.command, link.access, current);
+      if (this.link !== link || !link.socket.isOpen()) return;
+      const sending = this.access();
+      if (sending === null || this.link !== link) return;
+      const allowed = request.command === null || (request.command instanceof Command_Prompt ? sending.prompts : sending.inbox);
+      link.socket.send(encode(new ClientFrame_Finish(request.ticket, allowed ? result : new Result_Refused(Failure.Offline))));
+      this.publish(link, sending);
+    } catch { this.retry("disconnected"); }
+  }
+}
