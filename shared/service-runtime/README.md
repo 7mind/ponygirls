@@ -1,5 +1,10 @@
 # Shared service runtime
 
+`CatsIOInjector` supplies `Error2[CheckedIO]` for components written against Izumi BIO. The interpreter represents
+`CheckedIO[E, A]` as `IO[Either[E, A]]` on the calling fiber. Adapters lift only the failures their callers handle;
+unexpected exceptions and cancellation stay in the underlying `IO`. At a cats-effect boundary, use `.rethrow` for
+declared errors that the boundary already handles as exceptions.
+
 Current API (all configuration fields required; no constructor defaults):
 
 ```scala

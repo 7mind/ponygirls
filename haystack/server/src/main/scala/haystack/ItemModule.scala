@@ -6,16 +6,15 @@ import haystack.application.*
 import haystack.domain.*
 import haystack.query.{FindInput, FindPage, InvalidCursor, InvalidQuery, SearchInput, SearchResult}
 import haystack.storage.{CommitSuccess, ItemRepository}
-import izumi.functional.bio.Error2
 import java.time.Instant
 import ponygirls.retrieval.RetrievalError
+import ponygirls.runtime.CheckedIO
 import ponygirls.storage.StorageFailure
 
 type ItemApi = ItemService[CheckedIO]
 
 object ItemModule extends ModuleDef {
   include(logic[CheckedIO])
-  make[Error2[CheckedIO]].from[CheckedIOError]
   make[ItemStore[CheckedIO]].from[RepositoryItems]
 
   def logic[F[+_, +_]: TagKK]: ModuleDef = new ModuleDef {

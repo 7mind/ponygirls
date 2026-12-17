@@ -3,9 +3,9 @@ package haystack.application
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import distage.ModuleDef
-import haystack.{CheckedIO, ItemApi, ItemModule}
+import haystack.{ItemApi, ItemModule}
 import haystack.domain.*
-import ponygirls.runtime.CatsIOInjector
+import ponygirls.runtime.{CatsIOInjector, CheckedIO}
 import haystack.query.{SearchInput, SearchSort}
 import haystack.storage.*
 import haystack.storage.TestSupport.*

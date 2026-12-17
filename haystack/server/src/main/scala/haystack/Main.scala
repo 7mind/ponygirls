@@ -4,7 +4,7 @@ import cats.effect.{IO,IOApp,ExitCode}
 import cats.syntax.all.*
 import distage.*
 import ponygirls.clickhouse.{ClickHouseStart,EngineConfig}
-import ponygirls.runtime.{CatsIOInjector,StartFailure}
+import ponygirls.runtime.{CatsIOInjector,CheckedIO,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage,StageFailure}
 import ponygirls.retrieval.{BoundEmbedding,EmbeddingTelemetry,ManifestLedger,RetrievalError,RetrievalProfile}
 import ponygirls.retrieval.postgres.MissingTemporaryPrivilege

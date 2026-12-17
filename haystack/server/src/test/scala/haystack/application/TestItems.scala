@@ -1,7 +1,8 @@
 package haystack.application
 
 import cats.effect.IO
-import haystack.{CheckedIO, CheckedIOError, ItemApi, ItemModule, RepositoryItems}
+import haystack.{ItemApi, ItemModule, RepositoryItems}
+import ponygirls.runtime.{CheckedIO, CheckedIOError}
 import haystack.storage.ItemRepository
 import java.time.Instant
 

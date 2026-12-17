@@ -1,4 +1,4 @@
-package haystack
+package ponygirls.runtime
 
 import cats.effect.IO
 import izumi.functional.bio.Error2
