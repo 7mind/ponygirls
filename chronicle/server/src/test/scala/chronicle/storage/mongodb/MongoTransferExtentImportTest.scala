@@ -45,8 +45,6 @@ final class MongoTransferExtentImportTest extends munit.FunSuite with MongoConte
     val bytes: ObservedImmutableBytes = DiskByteFixture.observed(disk)
     val product = new MongoExternalContractStore(of, src, Limits.production, root, bytes, new ExternalFileFaults)
     product.initialize()
-    private val twin = new MongoExternalContractStore(of, dst, Limits.production, root, bytes, new ExternalFileFaults)
-    twin.initialize()
     val from: MongoStore = src.store()
     val to: MongoStore = dst.store()
     val archive: Digest = Digest.hash(utf8(dst.db.name))
@@ -116,8 +114,12 @@ final class MongoTransferExtentImportTest extends munit.FunSuite with MongoConte
       disk.withStaging(token)(disk.put(token, BoundedBlocks(size.toLong, None, Iterator(data)))).id
     }
   }
-  private def using[A](work: Lab => A): A = usingWith(config)(work)
-  private def usingWith[A](of: Config)(work: Lab => A): A = MongoFixture { src => MongoFixture { dst =>
+  private def using[A](work: Lab => A): A = withSource(config) { s =>
+    val twin = new MongoExternalContractStore(config, s.dst, Limits.production, s.root, s.bytes, new ExternalFileFaults)
+    twin.initialize()
+    work(s)
+  }
+  private def withSource[A](of: Config)(work: Lab => A): A = MongoFixture { src => MongoFixture { dst =>
     DiskByteFixture.bound { (dir, root) => Using.resource(dir.openExclusive(root)) { disk => work(new Lab(src, dst, dir, root, disk, of)) }}
   }}
   private def extent(cut: RevisionCut, file: Int, id: ObjectId, at: Long, content: Vector[Byte], root: RootBinding): Record.FileExtent =
@@ -373,7 +375,13 @@ final class MongoTransferExtentImportTest extends munit.FunSuite with MongoConte
     refusal(Refusal.RootAuthority)(MongoTransferExtentImport.plan(input, s.held.get, limits))
   }}}
 
-  test("the stated envelope installs with its joined costs and walks back; one byte over the joined budget writes nothing") { measured("envelope") { usingWith(config.copy(maxFiles = 400)) { s =>
+  test("the stated envelope installs with its joined costs and walks back; one byte over the joined budget writes nothing") { measured("envelope") { withSource(config.copy(maxFiles = 400)) { s =>
+    // At promotion the target needs the Files archive family's layout and first-copy binding, not a second serving installation.
+    s.to.direct.prepare()
+    val placement = new MongoTransferArchiveFiles.Placement(s.root, s.to, s.held.get, s.inventory, limits)
+    val family = new MongoTransferArchiveImport(limits.page, Some(placement))
+    family.collections.foreach(c => s.to.direct.ensure(c.name, c.indexes))
+    s.to.write(family.firstCopy.get.initialize)
     val count = 400
     val fs = (0 until count).map(i => file(s"f$i.jsonl", List(header, line(s"m$i", "x" * 20)))).toList
     val big = revision(identity(), 0, Nil).copy(files = fs, digest = Wire.hash(fs.map(_.content).mkString))
