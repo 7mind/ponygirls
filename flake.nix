@@ -143,6 +143,7 @@
           ponygirls-pi-settings = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-settings/package.nix { pi-coding-agent = self.packages.${system}.pi-coding-agent; };
           ponygirls-pi-search = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-search/package.nix { inherit (self.packages.${system}) pi-coding-agent usearch-node; };
           usearch-node = pkgs.callPackage ./nix/pkg/usearch-node/package.nix { };
+          reins-tsnet = pkgs.callPackage ./nix/pkg/reins/tsnet.nix { };
           ponygirls-pi-extensions = pkgs.callPackage ./nix/pkg/pi-extensions/package.nix {
             inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-ui ponygirls-pi-settings ponygirls-pi-search;
           };
@@ -797,6 +798,28 @@
             tsc -p tsconfig.json
             # A case that waits for ever fails at this bound instead of holding the build.
             node --test --test-timeout=60000 tests/*.test.mjs
+            touch $out
+          '';
+          ponygirls-reins = pkgs.runCommand "ponygirls-reins-test" {
+            nativeBuildInputs = [ pkgs.nodejs_24 pkgs.typescript pkgs.git ];
+            sdk = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR PI_CODING_AGENT_DIR=$TMPDIR/agent
+            cp -r ${self.packages.${system}.ponygirls-pi-extensions} pi-extensions
+            chmod -R u+w pi-extensions
+            cd pi-extensions
+            mkdir -p node_modules/@earendil-works
+            ln -s "$sdk" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$sdk/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$sdk/node_modules/@types" node_modules/@types
+            ln -s "$sdk/node_modules/typebox" node_modules/typebox
+            cd ponygirls-reins
+            tsc -p tsconfig.json
+            node --test tests/*.test.ts tests/*.test.mjs
             touch $out
           '';
           ponygirls-inbox = pkgs.runCommand "ponygirls-inbox-test" {
