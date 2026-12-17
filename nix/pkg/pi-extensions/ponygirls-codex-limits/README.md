@@ -8,7 +8,7 @@ At session startup and subsequent Pi model-catalog refreshes, query Codex's auth
 
 ### Rollout fallbacks
 
-For `gpt-6.3-astra`, successful authenticated discovery without a limit uses **872,000 tokens** (`max_context_window` from `codex debug models --bundled` in Codex 0.177.3).
+For `gpt-6.3-astra`, successful authenticated discovery without a limit uses **872,000 tokens** (`max_context_window` from `codex debug models --bundled` in Codex 0.178.0). OpenAI's direct Responses API documentation separately states a 1,050,000-token context window; that value is not the Codex CLI's maximum context override.
 
 After a successful authenticated discovery against the official endpoint, missing limits for exact IDs `gpt-6.2-astra` and `gpt-6.2-sol` use **872,000 tokens**, from OpenAI's [bundled Codex catalog at `6c0cee502d215e5df2dd9a303cf2e252229c9e12`](https://github.com/openai/codex/blob/6c0cee502d215e5df2dd9a303cf2e252229c9e12/codex-rs/models-manager/models.json). Any defined live limit takes precedence, including a smaller value. `/codex-limits` identifies loaded bundled fallbacks separately from live limits. No other family members, aliases, or future versions inherit them.
 

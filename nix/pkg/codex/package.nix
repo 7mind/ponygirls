@@ -45,31 +45,31 @@
 }:
 
 let
-  version = "0.177.3";
+  version = "0.178.0";
   binaryAssets = {
     aarch64-darwin = {
       asset = "codex-aarch64-apple-darwin.tar.gz";
-      hash = "sha256-9rCqmlR6PlHBYBA+e8ddUHCELomG2bE0tS0l7ktwujQ=";
+      hash = "sha256-oo2epitW/ToUdp8EX0MwIPZU68ciVcuZjYK1muC8u/c=";
       codeModeHostAsset = "codex-code-mode-host-aarch64-apple-darwin.tar.gz";
-      codeModeHostHash = "sha256-CIYG+0YofMPh7pduTsFfMcbJtuJg14I8xyvQCl90TNY=";
+      codeModeHostHash = "sha256-k7GQY5EPLnb2Fx/zUeAw64Dfw017RsVBluUUwVrCNnM=";
     };
     aarch64-linux = {
       asset = "codex-aarch64-unknown-linux-musl.tar.gz";
-      hash = "sha256-iNtZaVyM+WN66ayZeOA32WnRHB2GL34mhHr0SAN0YIA=";
+      hash = "sha256-uxLCtwz73d+aMCZ5mYCgJlfpG/KVqUoUkLVPdguGneo=";
       codeModeHostAsset = "codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz";
-      codeModeHostHash = "sha256-LpCtrgotSMRSe7DWamzXz32Vl+xshBQXdzcAM80BTb4=";
+      codeModeHostHash = "sha256-RNCU1Fotc2Bf9/zibGe2s4SZGUp1hePuutwvL9JuFRg=";
     };
     x86_64-darwin = {
       asset = "codex-x86_64-apple-darwin.tar.gz";
-      hash = "sha256-AaXslIh7KukIeZ3hCmj59+VVXnJalw57JV8+t0rcvvQ=";
+      hash = "sha256-2mb+vnXsq4YoTxIHVE05XNBKZPkefc6WsUdjDuvorEk=";
       codeModeHostAsset = "codex-code-mode-host-x86_64-apple-darwin.tar.gz";
-      codeModeHostHash = "sha256-nFHD4sX3zeYtCObaZTR8Qucm82uQSptDgjaF5sUQIww=";
+      codeModeHostHash = "sha256-H4TP8yRyCp8HlyNN0b3mBqjvT4zG6j0SZNtVUYRG+xI=";
     };
     x86_64-linux = {
       asset = "codex-x86_64-unknown-linux-musl.tar.gz";
-      hash = "sha256-vZg/KgUlzvc2KH6G7Mx0G1GGclLuqJHswpZ61sg+GRo=";
+      hash = "sha256-BQljD9KmXG3Zazu2/dfjkix4iZsyS+hnSPb8NTW4cF8=";
       codeModeHostAsset = "codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz";
-      codeModeHostHash = "sha256-86BtbLsJN5anuwXk/Vv0mDD09PfBrRNwvz1qGRMlEs4=";
+      codeModeHostHash = "sha256-ZmhcNed3uwGUWHld8KGsSGXdPj58SJ/HA9RcIZgQgRI=";
     };
   };
   system = stdenv.hostPlatform.system;
