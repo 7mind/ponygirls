@@ -133,7 +133,13 @@ read Retired and its target Complete on fresh connections, its successor then se
 directory's only addition, its successor served twice through `inherited`. **In verify, on the JVM:** the transfer
 test lane runs `migrate-store` through the process entrance with the production scratch and directory checks for both
 placements and serves each successor twice through that entrance (the lane runs in a private root directory, because
-the build sandbox's own root belongs to another user). **Two builds, on a host (16 December 2026):** the packages of
+the build sandbox's own root belongs to another user). **In verify, the packaged executable** (`chronicle-posix-native`,
+in the same private root directory) serves `files: "filesystem"` on a fresh store by two processes in turn: an upload
+read back with its file in the directory, read again by the second process, which writes a second; a session purged as
+its browser purges it has its file removed by the serving's schedule, the other stays. Its two transfers by the packaged
+executable (both placements, each successor served twice) are a check built on demand,
+`onDemand.chronicle-clickhouse-native-transfer`, not part of verify. **Two builds, on a host (16 December 2026):** the
+packages of
 85c4893e5 (A, before the guarded directory code moved to the JNI bridge) and of a232e2697 (B1: the scratch check and
 the exporter's block directory on the bridge), each action a child process of the build named, read afterwards on fresh
 connections, by a no-follow listing and from `/proc/locks`. A missing scratch leaf and a symlinked one: both builds exit
