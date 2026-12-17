@@ -167,7 +167,13 @@ export function fullToolVersion(message: NonNullable<JournalEntry["message"]>, p
   }).join("");
   try {
     const row = object(JSON.parse(text));
-    if (row === null || row.project !== project || !Object.hasOwn(row, "context") || (row.activityOffset !== undefined && row.activityOffset !== 0)) return null;
+    if (row === null || !Object.hasOwn(row, "context") || (row.activityOffset !== undefined && row.activityOffset !== 0)) return null;
+    const details = object(message.details);
+    const delivery = details === null ? null : object(details.delivery);
+    // A legacy SQLite result has only the canonical path. A remote-backed
+    // result also identifies its database in the hidden delivery receipt.
+    const canonical = project.slice(project.indexOf("\0") + 1);
+    if (row.project !== canonical || (delivery?.project ?? row.project) !== project) return null;
     const question = typeof row.question === "string" && Object.hasOwn(row, "answer");
     const action = typeof row.request === "string" && Object.hasOwn(row, "note");
     const version = itemVersion(row);
@@ -197,7 +203,7 @@ export function deliveryHistory(entries: readonly JournalEntry[], project: strin
  */
 export class DeliveryLedger {
   private readonly tail = new JournalTail();
-  private readonly project: string;
+  readonly project: string;
   private readonly sessionId: string;
   private history: DeliveryHistory = { initialized: false, versions: new Map(), full: new Set(), outcomes: new Map() };
   private failure: { readonly error: unknown } | null = null;

@@ -1,6 +1,7 @@
 // Run with an empty environment except for the pinned SDK and tools. Both the
 // model and the inputs are synthetic; the browser, HTTP service and Pi are real.
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -22,7 +23,7 @@ async function startPi(root, base, secret) {
   await writeFile(join(agentDir, 'reins.json'), JSON.stringify({ version: 1, inbox: true, prompts: true }));
   const pi = await import(join(sdk, 'dist/index.js'));
   const { createAssistantMessageEventStream } = await import(join(sdk, 'node_modules/@earendil-works/pi-ai/dist/index.js'));
-  const { SqliteInboxStore } = await import(join(extensions, 'ponygirls-inbox/src/store.ts'));
+  const { openInboxStore } = await import(join(extensions, 'ponygirls-inbox/src/backend.ts'));
   const settingsManager = pi.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   settingsManager.setProjectTrusted(true);
   const turns = [], errors = [];
@@ -52,7 +53,7 @@ async function startPi(root, base, secret) {
       model: modelRuntime.getModel('fixture', 'local'), thinkingLevel: 'off', settingsManager, resourceLoader, tools: ['inbox'] });
     return { ...result, services: { modelRuntime, agentDir, cwd }, diagnostics: [] };
   }, { agentDir, cwd, sessionManager: pi.SessionManager.inMemory(cwd) });
-  const store = new SqliteInboxStore(join(agentDir, 'decisions', 'questions.sqlite'));
+  const store = openInboxStore(join(agentDir, 'decisions', 'questions.sqlite'), process.env.PI_INBOX_POSTGRES_CONFIG);
   const bindings = { mode: 'tui', uiContext: { setWidget() {}, notify(_, level) { if (level === 'error') errors.push(level); } }, onError: e => errors.push(e.name) };
   runtime.setRebindSession(s => s.bindExtensions(bindings));
   return { runtime, store, cwd, bindings, errors, turns };
@@ -79,7 +80,7 @@ async function waitForTurn(session, turns, expected, text) {
   assert.ok(JSON.stringify(turns[expected - 1]).includes(text));
 }
 
-await withDemo(async ({ root, base }) => {
+const exercise = backend => withDemo(async ({ root, base }) => {
   process.env.HOME = root;
   const browser = await chromium.launch({ headless: true });
   try {
@@ -111,7 +112,18 @@ await withDemo(async ({ root, base }) => {
       await desktop.locator('[data-act=prompt]').click();
       await waitForTurn(session, turns, 2, prompt);
       assert.deepEqual(errors, []);
-      console.log('Reins: mobile answer → SQLite and origin turn; desktop prompt → Pi provider');
+      assert.equal(existsSync(join(root, 'agent', 'decisions', 'questions.sqlite')), backend === 'SQLite');
+      console.log(`Reins: mobile answer → ${backend} and origin turn; desktop prompt → Pi provider`);
     } finally { await runtime.dispose(); store.close(); }
   } finally { await browser.close(); }
 });
+
+// Neither leg can inherit a database supplied by the operator.
+delete process.env.PI_INBOX_POSTGRES_CONFIG;
+await exercise('SQLite');
+const { ownedPostgres } = await import(join(extensions, 'ponygirls-inbox/tests/postgres-fixture.ts'));
+const cluster = await ownedPostgres();
+try {
+  process.env.PI_INBOX_POSTGRES_CONFIG = cluster.create().path;
+  await exercise('PostgreSQL');
+} finally { cluster.stop(); }

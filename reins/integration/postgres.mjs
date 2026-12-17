@@ -1,7 +1,6 @@
 // Exercise the packaged server as an unprivileged database owner, not the cluster superuser.
 // This fixture intentionally accepts no database or application endpoint from its caller.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { pbkdf2Sync, randomBytes } from 'node:crypto';
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
@@ -23,25 +22,14 @@ async function privateFile(root, name, value) {
   return path;
 }
 
-async function cluster(root, run) {
-  const bin = process.env.PG_BIN;
-  if (!bin || !isAbsolute(bin)) throw new Error('PG_BIN must name the PostgreSQL tools');
-  const data = join(root, 'pgdata');
-  const port = await loopbackPort();
-  const password = secret();
-  const adminFile = await privateFile(root, 'admin', secret());
-  const pg = (program, args, input) => execFileSync(join(bin, program), args, {
-    cwd: root, env: { HOME: root, LC_ALL: 'C' }, timeout: 30000, input, stdio: ['pipe', 'ignore', 'inherit'],
-  });
-  pg('initdb', ['-D', data, '-U', 'fixture_admin', '--auth-local=trust', '--auth-host=scram-sha-256', '--no-sync',
-    '--locale=C', '-E', 'UTF8', '--pwfile=' + adminFile]);
-  pg('pg_ctl', ['-D', data, '-o', `-h 127.0.0.1 -p ${port} -k '${root}'`, '-l', join(root, 'pg.log'), '-w', 'start']);
+async function cluster(run) {
+  const { ownedPostgres } = await import(join(process.env.PI_REINS_EXTENSIONS, 'ponygirls-inbox/tests/postgres-fixture.ts'));
+  const fixture = await ownedPostgres();
   try {
-    pg('psql', ['-X', '-v', 'ON_ERROR_STOP=1', '-U', 'fixture_admin', '-d', 'postgres', '-h', root, '-p', String(port)],
-      `CREATE ROLE reins LOGIN PASSWORD '${password}';\nCREATE DATABASE reins OWNER reins;\n`);
-    await run({ jdbcUrl: `jdbc:postgresql://127.0.0.1:${port}/reins`, databaseUser: 'reins',
-      databasePasswordFile: await privateFile(root, 'db-password', password) });
-  } finally { pg('pg_ctl', ['-D', data, '-w', '-m', 'fast', 'stop']); }
+    const { config } = fixture.create();
+    await run({ jdbcUrl: `jdbc:postgresql://${config.host}:${config.port}/${config.database}`, databaseUser: config.user,
+      databasePasswordFile: config.passwordFile });
+  } finally { fixture.stop(); }
 }
 
 function api(port) {
@@ -122,6 +110,6 @@ async function verify(root, database) {
 
 test('native PostgreSQL login, assets, enrollment, persisted session and token after restart, logout', { timeout: 120000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'reins-pg-'));
-  try { await cluster(root, db => verify(root, db)); }
+  try { await cluster(db => verify(root, db)); }
   finally { await rm(root, { recursive: true, force: true }); }
 });

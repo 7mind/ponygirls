@@ -7,7 +7,8 @@ import { FileTogglePreferenceStore, FileProjectTogglePreferenceStore, SharedScop
 import { Box, Container, Markdown, Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, cutText, formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type BorderBadge, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { projectDisplayName, resolveProject } from "./src/project.ts";
-import { INBOX_LIMITS, InboxStoreError, SqliteInboxStore, awaitsMarker, blockerOf, isDecision, isWaiting, parseItemId, type Answer, type DiscussionUpdate, type InboxItem, type InboxStore, type MarkedAction, type Resolution } from "./src/store.ts";
+import { openInboxStore } from "./src/backend.ts";
+import { INBOX_LIMITS, InboxStoreError, awaitsMarker, blockerOf, isDecision, isWaiting, parseItemId, type Answer, type DiscussionUpdate, type InboxItem, type InboxStore, type MarkedAction, type Resolution } from "./src/store.ts";
 import { assistantTextBefore, locateQuestion, questionPrefix, type BranchEntry } from "./src/anchor.ts";
 import { InboxPane, type RetainedDrafts } from "./src/pane.ts";
 import { contextLine, summarizeContext } from "./src/context.ts";
@@ -66,6 +67,7 @@ export interface InboxDependencies {
   preferences: TogglePreferenceStore;
   openStore(path: string): InboxStore;
   projectFor(cwd: string): string;
+  deliveryProject(project: string, store: InboxStore | null): string;
   watch(refresh: () => void): () => void;
   /** Whether a marker is there as a file, as this process sees the path. */
   fileExists(path: string): boolean;
@@ -268,8 +270,17 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
 
   const storeFor = (b: Binding): InboxStore => {
     if (b.store === null) {
-      b.store = deps.openStore(deps.databasePath);
-      b.snapshot = null;
+      const store = deps.openStore(deps.databasePath);
+      try {
+        const scope = deps.deliveryProject(b.project, store);
+        if (scope !== b.ledger.project) {
+          const ledger = new DeliveryLedger(scope, b.sessionId);
+          ledger.read(journalOf(b.ctx.sessionManager));
+          b.ledger = ledger;
+        }
+        b.store = store;
+        b.snapshot = null;
+      } catch (error) { store.close(); throw error; }
     }
     return b.store;
   };
@@ -401,7 +412,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         if (delivered.has(key) || b.admitted.has(key)) continue;
         pi.enqueueMessage({
           customType: item.kind === "answer" ? ANSWER_NOTICE_TYPE : NOTICE_TYPE, content: notice(item, b.sessionId), display: true,
-          details: { ...receipt(b.project, b.sessionId, "full", [version]), ...version },
+          details: { ...receipt(b.ledger.project, b.sessionId, "full", [version]), ...version },
         }, { triggerTurn: true, deliverAs: "steer" });
         b.admitted.add(key);
         admitted++;
@@ -471,7 +482,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     try {
       const project = deps.projectFor(ctx.cwd);
       const sessionId = ctx.sessionManager.getSessionId();
-      const ledger = new DeliveryLedger(project, sessionId);
+      const ledger = new DeliveryLedger(deps.deliveryProject(project, null), sessionId);
       // An invalid receipt in the journal fails the start, before anything is published.
       ledger.read(journalOf(ctx.sessionManager));
       const b: Binding = { ctx, project, sessionId, store: null, snapshot: null, ledger, admitted: new Set(), decided: new Map(), outcomeFault: false,
@@ -521,14 +532,14 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       if (message.role === "custom" && isNoticeType(message.customType)) {
         const data = messageMetadata(message.details);
         const version = noticeVersion(message.details);
-        if (b !== null && data !== null && data.project === b.project && version !== null) {
+        if (b !== null && data !== null && data.project === b.ledger.project && version !== null) {
           const key = versionKey(version);
           if (firstOfVersion.has(key)) repeated.add(index);
           else { firstOfVersion.add(key); lastNotice.set(version.id, index); }
         }
       }
       if (b !== null && message.role === "toolResult") {
-        const read = fullToolVersion(message, b.project);
+        const read = fullToolVersion(message, b.ledger.project);
         if (read !== null) readVersions.add(versionKey(read));
       }
     }
@@ -555,14 +566,14 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     return { messages: messages.flatMap((message, index) => {
       if (message.role === "custom" && isIndexType(message.customType)) {
         const data = messageMetadata(message.details);
-        if (b === null || data === null || data.version !== 1 || data.project !== b.project || data.recipientSessionId !== b.sessionId ||
+        if (b === null || data === null || data.version !== 1 || data.project !== b.ledger.project || data.recipientSessionId !== b.sessionId ||
             (data.kind !== "snapshot" && data.kind !== "changes") || !Array.isArray(data.records) || data.records.some(record => itemVersion(record) === null)) return [];
       }
       if (message.role !== "custom" || !isNoticeType(message.customType)) return [message];
       const data = messageMetadata(message.details);
       const version = noticeVersion(message.details);
       // Nothing is decided for a notice that cannot be verified at all: it is the same warning in every request.
-      if (b === null || recorded === null || data === null || data.project !== b.project || version === null) return [{ ...message, content: UNVERIFIED }];
+      if (b === null || recorded === null || data === null || data.project !== b.ledger.project || version === null) return [{ ...message, content: UNVERIFIED }];
       if (repeated.has(index)) return [];
       const key = versionKey(version);
       let outcome = recorded.get(key) ?? b.decided.get(key);
@@ -570,7 +581,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         outcome = decide(b, message, version, index);
         b.decided.set(key, outcome);
         try {
-          pi.appendEntry(message.customType === ANSWER_NOTICE_TYPE ? ANSWER_OUTCOME_TYPE : OUTCOME_TYPE, outcomeRecord(b.project, b.sessionId, version, outcome));
+          pi.appendEntry(message.customType === ANSWER_NOTICE_TYPE ? ANSWER_OUTCOME_TYPE : OUTCOME_TYPE, outcomeRecord(b.ledger.project, b.sessionId, version, outcome));
         } catch (error) {
           // The outcome holds while this binding lives; a reload checks the notice again.
           if (!b.outcomeFault) ctx.ui.notify(`Inbox: what a notice said to the model could not be recorded (${plain(error instanceof Error ? error.message : String(error))}); it is checked again after a reload.`, "warning");
@@ -591,7 +602,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     if (update === null) return;
     return { message: {
       customType: INDEX_TYPE, display: true, content: update.content,
-      details: receipt(b.project, b.sessionId, update.kind, update.records),
+      details: receipt(b.ledger.project, b.sessionId, update.kind, update.records),
     } };
   });
 
@@ -601,7 +612,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     const shown = { ...item, isCurrentSession: item.sessionId === b.sessionId, blocker: blockerOf(item), activity: item.activity.slice(start, end),
       activityOffset, nextActivityOffset: start === 0 ? null : item.activity.length - start };
     const version = activityOffset === 0 ? deliveryVersionOf(item) : null;
-    const delivery = version === null ? undefined : receipt(b.project, b.sessionId, "full", [version]);
+    const delivery = version === null ? undefined : receipt(b.ledger.project, b.sessionId, "full", [version]);
     return { content: [{ type: "text" as const, text: JSON.stringify(shown, null, 2) }], details: { ...shown, delivery } };
   };
 
@@ -915,10 +926,15 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
 }
 
 export default function inboxExtension(pi: ExtensionAPI): void {
+  const postgresConfig = process.env.PI_INBOX_POSTGRES_CONFIG;
   registerInbox(pi, {
     databasePath: join(getAgentDir(), ...DATABASE_PATH),
     preferences: new FileTogglePreferenceStore(join(getAgentDir(), PREFERENCE_FILENAME), true),
-    openStore: (path) => new SqliteInboxStore(path), projectFor: resolveProject,
+    openStore: path => openInboxStore(path, postgresConfig), projectFor: resolveProject,
+    // A project path cannot contain NUL. Keep the legacy SQLite form, but
+    // never claim a local receipt before a PostgreSQL connection is bound.
+    deliveryProject: (project, store) => postgresConfig === undefined ? project :
+      store === null ? "" : `${store.storeIdentity()}\0${project}`,
     // Any failure to look (no entry, no permission on the way) is a marker that is not there; a directory is not one.
     fileExists: (path) => { try { return statSync(path).isFile(); } catch { return false; } },
     exchangeDirectory: process.env.SMIND_EXCHANGE_DIR === undefined || process.env.SMIND_EXCHANGE_DIR === "" ? null : process.env.SMIND_EXCHANGE_DIR,

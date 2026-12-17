@@ -186,6 +186,41 @@ test("real Pi: async ask returns, answer wakes idle agent, receipt survives relo
   assert.deepEqual(f.errors, []);
 });
 
+test("real Pi: switching from SQLite to PostgreSQL does not suppress a different Q1 of the same revision", async t => {
+  const { ownedPostgres } = await import('./postgres-fixture.ts');
+  const { PostgresInboxStore } = await import('../src/postgres.ts');
+  const cluster = await ownedPostgres();
+  t.after(() => cluster.stop());
+  const saved = process.env.PI_INBOX_POSTGRES_CONFIG;
+  delete process.env.PI_INBOX_POSTGRES_CONFIG;
+  t.after(() => {
+    if (saved === undefined) delete process.env.PI_INBOX_POSTGRES_CONFIG;
+    else process.env.PI_INBOX_POSTGRES_CONFIG = saved;
+  });
+  const f = await fixture(t, [[ask], 'Waiting', 'Saw the first answer', 'Saw the second answer', 'Next prompt']);
+  await f.session.prompt('Ask');
+  await f.session.prompt('/inbox answer Q1 first-store-response');
+  await eventually(() => f.calls() === 3, 'the SQLite receipt must exist');
+  await f.session.waitForIdle();
+  const { path } = cluster.create();
+  const other = new PostgresInboxStore(path);
+  try {
+    const item = other.ask(f.dir, { ...ask.arguments, question: 'Different decision?', recommended: [],
+      sessionId: f.manager.getSessionId(), toolCallId: 'pg' });
+    other.resolve(f.dir, item.id, item.revision, { status: 'answered', answer: 'second-store-response' });
+  } finally { other.close(); }
+  process.env.PI_INBOX_POSTGRES_CONFIG = path;
+  await f.session.reload();
+  await eventually(() => f.calls() === 4, 'PostgreSQL Q1 must not be hidden by the SQLite receipt');
+  await f.session.waitForIdle();
+  assert.match(f.contexts[3], /second-store-response/);
+  assert.doesNotMatch(f.contexts[3], /first-store-response/);
+  await f.session.reload();
+  await f.session.prompt('Continue');
+  assert.equal(f.calls(), 5);
+  assert.deepEqual(f.errors, []);
+});
+
 test("real Pi: a notice in the context leaves a system message that stands after it in its place", { timeout: 15000 }, async (t) => {
   const f = await fixture(t, [[ask], "Continuing independent work", "Answer received", "After the tool change"]);
   await f.session.prompt("Ask which storage, then continue independent work");

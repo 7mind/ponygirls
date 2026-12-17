@@ -4,7 +4,9 @@ import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, syml
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { describe, test, type TestContext } from "node:test";
+import { after, describe, test, type TestContext } from "node:test";
+import { PostgresInboxStore } from "../src/postgres.ts";
+import { ownedPostgres } from "./postgres-fixture.ts";
 import { promisify } from "node:util";
 import {
 	INBOX_LIMITS,
@@ -80,11 +82,13 @@ function databasePath(t: TestContext): string {
 	return join(temporary(t), "decisions", "questions.sqlite");
 }
 
-// Behavioral-Active-Blackbox contract: Atomic with the dummy, GoodCommunication
-// with SQLite. Consumers can use this same two-run pattern without SQL knowledge.
+// Run the same rules without exposing the implementation to the cases.
+const postgres = await ownedPostgres();
+after(() => postgres.stop());
 for (const adapter of [
 	{ name: "memory", create: (_t: TestContext): InboxStore => new MemoryInboxStore() },
 	{ name: "sqlite", create: (t: TestContext): InboxStore => new SqliteInboxStore(databasePath(t)) },
+	{ name: "postgres", create: (): InboxStore => new PostgresInboxStore(postgres.create().path) },
 ]) {
 	describe(`${adapter.name}: shared InboxStore contract`, () => {
 		function fresh(t: TestContext): InboxStore {

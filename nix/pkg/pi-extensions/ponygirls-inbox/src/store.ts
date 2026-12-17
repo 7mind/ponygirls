@@ -1,4 +1,5 @@
 import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, chmodSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 
@@ -157,6 +158,8 @@ export interface InboxStore {
 	 * While it is equal, a list read at the earlier value is still current; reading it does not read the items.
 	 */
 	generation(): string;
+	/** Stable across connections to the same database. Used for delivery, never as authorization. */
+	storeIdentity(): string;
 	close(): void;
 }
 
@@ -181,7 +184,7 @@ export const INBOX_LIMITS = Object.freeze({
 	toolCallId: 4_096,
 });
 
-export type InboxStoreErrorCode = "validation" | "not_found" | "conflict" | "closed" | "schema";
+export type InboxStoreErrorCode = "validation" | "not_found" | "conflict" | "closed" | "schema" | "storage" | "uncertain";
 
 export class InboxStoreError extends Error {
 	readonly code: InboxStoreErrorCode;
@@ -470,6 +473,8 @@ function newAnswer(project: string, number: number, question: string, answer: st
 
 /** A strict in-memory implementation for consumers and the shared contract tests. */
 export class MemoryInboxStore implements InboxStore {
+	private readonly identity = randomUUID();
+	storeIdentity(): string { this.ensureOpen(); return this.identity; }
 	private readonly projects = new Map<string, { question: Question[]; action: OperatorAction[]; answer: Answer[] }>();
 	private changes = 0;
 	private closed = false;

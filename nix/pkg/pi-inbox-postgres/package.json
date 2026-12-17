@@ -1,0 +1,6 @@
+{
+  "name": "@ponygirls/inbox-postgres-driver",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": { "pg": "8.23.1" }
+}

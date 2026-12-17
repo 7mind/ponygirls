@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { resolve } from "node:path";
 import { readJsonPreferences, withFileLock, writeJsonPreferences } from "@ponygirls/pi-settings";
 import WebSocket from "ws";
 import { projectDisplayName, resolveProject } from "../../ponygirls-inbox/src/project.ts";
-import { SqliteInboxStore } from "../../ponygirls-inbox/src/store.ts";
+import { openInboxStore, storageKey } from "../../ponygirls-inbox/src/backend.ts";
 import { TIMING, type Clock, type Connection, type Credentials, type Events, type LocalProject, type Transport } from "./bridge.ts";
 import type { TokenFile } from "./configuration.ts";
 import { ProjectInbox } from "./inbox.ts";
@@ -41,17 +41,16 @@ export class DiskTokenFile implements TokenFile {
 
 export function localProject(host: string, agentDir: string, cwd: string): LocalProject {
   const path = resolve(agentDir, "decisions", "questions.sqlite");
+  const postgresConfig = process.env.PI_INBOX_POSTGRES_CONFIG;
   const identity = resolveProject(cwd);
   const key = (database: string) => createHash("sha256").update(JSON.stringify([host, path, identity, database])).digest("hex");
   let projectKey = key("");
   return {
     host, project: projectDisplayName(identity), get projectKey() { return projectKey; },
     openInbox() {
-      const store = new SqliteInboxStore(path);
+      const store = openInboxStore(path, postgresConfig);
       try {
-        // A copy of the database also copies its id. Distinguish files at the same path after a restore.
-        const { dev, ino, birthtimeNs } = statSync(path, { bigint: true });
-        projectKey = key(`${store.storeIdentity()}:${dev}:${ino}:${birthtimeNs}`);
+        projectKey = key(storageKey(store, path));
         return new ProjectInbox(store, identity);
       } catch (error) {
         store.close();

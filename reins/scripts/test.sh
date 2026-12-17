@@ -7,6 +7,6 @@ chronicle-sbt 'set Test / unmanagedSourceDirectories += baseDirectory.value / "i
 (cd web && npm test)
 node --test integration/live.mjs integration/client.mjs
 node web/tests/browser.mjs
-env -i PATH="$PATH" PI_OFFLINE=1 PI_TELEMETRY=0 PI_MONOREPO_ROOT="$PI_MONOREPO_ROOT" \
+env -i PATH="$PATH" PG_BIN="$PG_BIN" PI_OFFLINE=1 PI_TELEMETRY=0 PI_MONOREPO_ROOT="$PI_MONOREPO_ROOT" \
   PI_REINS_EXTENSIONS="$PI_REINS_EXTENSIONS" PLAYWRIGHT_BROWSERS_PATH="$PLAYWRIGHT_BROWSERS_PATH" \
   node integration/pi.mjs
