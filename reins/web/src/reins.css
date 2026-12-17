@@ -1,13 +1,5 @@
 /* Reins web view. Every class is prefixed "r-" and lives under .r-app, so that nothing here touches the shared
  * account pages; colours, type and sizes come from shared/ui-web/tokens.css. */
-:root[data-app="reins"] {
-  --accent: #0a688c; --accent-solid: #0b739b; --accent-solid-hover: #095c7d;
-  --accent-soft: #e3f1f7; --accent-soft-border: #a9d2e4; --focus: #0b739b;
-}
-:root[data-app="reins"][data-theme="dark"] {
-  --accent: #66c5ea; --accent-solid: #0e7aa5; --accent-solid-hover: #1590bf;
-  --accent-soft: #10293a; --accent-soft-border: #1e4d66; --focus: #66c5ea;
-}
 .r-app {
   --s0: var(--space-0); --s1: var(--space-1); --s2: var(--space-2); --s3: var(--space-3); --s4: var(--space-4); --s5: var(--space-5); --s6: var(--space-6); --s7: var(--space-7);
   --r-sm: var(--radius-sm); --r-md: var(--radius-md); --r-lg: var(--radius-lg); --r-full: var(--radius-full);

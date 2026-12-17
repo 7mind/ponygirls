@@ -5,7 +5,7 @@
  * Theme contract: a tiny blocking script (theme-init.js) always sets
  *   <html data-theme="light|dark" data-theme-choice="system|light|dark">
  * so there is exactly one dark block and no duplicated prefers-color-scheme copy.
- * App identity: <html data-app="chronicle|haystack|manure|blabber"> selects the accent ramp only.
+ * App identity: <html data-app="chronicle|haystack|manure|blabber|reins"> selects the accent ramp only.
  */
 /* Inter 4.1 variable (upright), SIL OFL 1.1 — fonts/LICENSE.txt. Italic is synthesised. */
 @font-face {
@@ -179,6 +179,14 @@
 :root[data-app="blabber"][data-theme="dark"] {
   --accent: #f28cc9; --accent-solid: #b8338c; --accent-solid-hover: #cf47a3;
   --accent-soft: #3a1530; --accent-soft-border: #6a2a57; --focus: #f28cc9;
+}
+:root[data-app="reins"] {
+  --accent: #0a688c; --accent-solid: #0b739b; --accent-solid-hover: #095c7d;
+  --accent-soft: #e3f1f7; --accent-soft-border: #a9d2e4; --focus: #0b739b;
+}
+:root[data-app="reins"][data-theme="dark"] {
+  --accent: #66c5ea; --accent-solid: #0e7aa5; --accent-solid-hover: #1590bf;
+  --accent-soft: #10293a; --accent-soft-border: #1e4d66; --focus: #66c5ea;
 }
 
 /* ── Responsive layout tokens ───────────────────────────────────────────── */
