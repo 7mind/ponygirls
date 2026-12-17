@@ -10,6 +10,24 @@ final case class TestGrouping(databases: Seq[String], seed: Long) {
 }
 
 object TestGroups {
+  // distage-testkit scans the classpath once and freezes a JVM-wide registry. A fresh registry for
+  // each selected ScalaTest suite plus a class guard in that suite keeps testOnly and the DB lanes exact.
+  private val OwnerPrefix = "test-fixture:"
+  val oneForkPerFixture = Tags.customLimit(_.forall { case (tag, count) => count <= 1 || !tag.name.startsWith(OwnerPrefix) })
+
+  def isolateTestkit(groups: Seq[Tests.Group]): Seq[Tests.Group] = groups.flatMap { group =>
+    val (specs, others) = group.tests.partition(_.fingerprint match {
+      case fingerprint: sbt.testing.SubclassFingerprint => fingerprint.superclassName == "org.scalatest.Suite"
+      case _ => false
+    })
+    if (specs.isEmpty) Seq(group)
+    else {
+      val owned = group.withTags(group.tags :+ (Tags.Tag(OwnerPrefix + group.name) -> 1))
+      val forks = specs.map(spec => owned.withName(group.name + ":" + spec.name).withTests(Seq(spec)))
+      if (others.isEmpty) forks else owned.withTests(others) +: forks
+    }
+  }
+
   /** Partitions suites into at most `groupCount` groups. While groups remain, each isolated suite gets its own group; all
     * other suites go round-robin over the rest, in sorted order (seed 0) or shuffled by `seed`. Inside a group, suites keep
     * their order in `tests` (the serial run's order), so no pair runs in an order the serial run does not use. Fails unless
@@ -69,7 +87,7 @@ object TestGroupSettings {
       configuration / parallelExecution := true,
       configuration / testForkedParallel := false,
       // sbt 2.0.12 defaultRestrictions with the forked-test-group limit (default 1) raised to the group count.
-      Global / concurrentRestrictions := Seq(Tags.limitAll(EvaluateTask.SystemProcessors), Tags.limit(Tags.ForkedTestGroup, environments.size), Tags.exclusiveGroup(Tags.Clean), Tags.exclusive(ExclusiveGroup))
+      Global / concurrentRestrictions := Seq(Tags.limitAll(EvaluateTask.SystemProcessors), Tags.limit(Tags.ForkedTestGroup, environments.size), Tags.exclusiveGroup(Tags.Clean), Tags.exclusive(ExclusiveGroup), TestGroups.oneForkPerFixture)
     )
   }
 }

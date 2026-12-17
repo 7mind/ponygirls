@@ -1,10 +1,11 @@
 package ponygirls.retrieval
 
 import cats.effect.{Deferred, IO, Ref, Resource}
-import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host, Port}
 import distage.{Activation, ModuleDef}
+import izumi.distage.testkit.model.TestConfig
+import ponygirls.testkit.{BackendSpec, CatsFixture}
 import distage.StandardAxis.World
 import io.circe.Json
 import java.nio.file.Files
@@ -13,38 +14,50 @@ import org.http4s.ember.server.EmberServerBuilder
 import ponygirls.runtime.CatsIOInjector
 import scala.concurrent.duration.*
 
-abstract class DeclaredEmbeddingContract extends munit.FunSuite {
+abstract class DeclaredEmbeddingContract extends BackendSpec {
   protected val dimensions = 8
   protected val limits = EmbeddingRequestLimits(5.seconds, 2, 16, 160)
-  protected def service: Resource[IO, EmbeddingService]
+  protected def inputs: Resource[IO, ModuleDef]
+  protected def world: World.AxisChoiceDef
 
-  protected def wired(config: ModuleDef, world: World.AxisChoiceDef): Resource[IO, EmbeddingService] =
-    CatsIOInjector().produceGet[EmbeddingService](DeclaredEmbeddings ++ config, Activation(World -> world)).toCats[IO]
+  override protected def config: TestConfig = {
+    val base = super.config
+    val selected = base.activation ++ Activation(World -> world)
+    base.copy(activation = selected, moduleOverrides = base.moduleOverrides ++ new ModuleDef {
+      make[Resource[IO, EmbeddingService]].from { () => inputs.flatMap { module =>
+        CatsIOInjector().produceGet[EmbeddingService](DeclaredEmbeddings ++ module, selected).toCats[IO]
+      }}
+    })
+  }
 
-  private def check(body: EmbeddingClient => IO[Unit]): Unit = service.use { provider =>
+  private def binding(name: String)(body: EmbeddingService => IO[Unit]): Unit = name in {
+    (service: Resource[IO, EmbeddingService], fixture: CatsFixture) => fixture.run(service.use(body).timeout(30.seconds))
+  }
+
+  private def check(name: String)(body: EmbeddingClient => IO[Unit]): Unit = binding(name) { provider =>
     provider.current.flatMap(m => provider.bind(m, verified = true).use { bound =>
       bound.client(1, 0, EmbeddingTelemetry.noop).flatMap(body)
     })
-  }.unsafeRunSync()
+  }
 
   private def refusal[A](work: IO[A], code: String): IO[Unit] = work.attempt.map {
-    case Left(error: RetrievalError) => assertEquals(error.code, code)
+    case Left(error: RetrievalError) => assert(error.code == code)
     case Left(other) => throw other
     case Right(_) => fail(s"expected $code")
   }
 
-  test("the binding keeps its own declared identity and refuses another revision") {
-    service.use { provider => for {
+  binding("the binding keeps its own declared identity and refuses another revision") { provider =>
+    for {
       own <- provider.current
       other = own.copy(space = own.space.copy(revision = own.space.revision + "-other"))
       _ <- refusal(provider.bind(other, verified = true).use_, "model-identity")
       _ <- provider.bind(own, verified = false).use { binding => binding.state.map { state =>
-        assertEquals((binding.source, binding.manifest, state), (ManifestSource.Declared, own, IdentityState.Declared))
+        assert((binding.source, binding.manifest, state) == (ManifestSource.Declared, own, IdentityState.Declared))
       }}
-    } yield () }.unsafeRunSync()
+    } yield ()
   }
 
-  test("without prefixes a query agrees with its document; batches preserve input order and repeats") { check { client => for {
+  check("without prefixes a query agrees with its document; batches preserve input order and repeats") { client => for {
     a <- client.query("a")
     b <- client.query("b")
     empty <- client.query("")
@@ -52,15 +65,15 @@ abstract class DeclaredEmbeddingContract extends munit.FunSuite {
     repeated <- client.documents(List("a", "a"))
     _ <- IO {
       List(a, b, empty).foreach(Vectors.validate(_, dimensions))
-      assertNotEquals(a, b)
-      assertEquals(pair, List(b, a))
-      assertEquals(repeated, List(a, a))
+      assert(a != b)
+      assert(pair == List(b, a))
+      assert(repeated == List(a, a))
     }
-  } yield () }}
+  } yield () }
 
-  test("the worker and query client use the bound space and expose only a published source") {
+  binding("the worker and query client use the bound space and expose only a published source") { provider =>
     import ponygirls.retrieval.contract.ControlledFixtures
-    service.use { provider => provider.current.flatMap { manifest =>
+    provider.current.flatMap { manifest =>
       provider.bind(manifest, verified = true).use { binding =>
         val profile = RetrievalProfile(binding.manifest.space, ControlledFixtures.profile.policy)
         val now = java.time.Instant.parse("2026-01-03T00:00:00Z")
@@ -76,16 +89,16 @@ abstract class DeclaredEmbeddingContract extends munit.FunSuite {
           worked <- worker.once
           after <- store.read(_.search(query, vector))
           _ <- IO {
-            assertEquals((before.hits, before.pending), (Nil, 1L))
+            assert((before.hits, before.pending) == (Nil, 1L))
             assert(worked)
-            assertEquals((after.hits.map(_.id), after.pending), (List("one"), 0L))
+            assert((after.hits.map(_.id), after.pending) == (List("one"), 0L))
           }
         } yield ()
       }
-    }}.unsafeRunSync()
+    }
   }
 
-  test("reject invalid inputs before admission and admit a valid batch only once") { check { client => for {
+  check("reject invalid inputs before admission and admit a valid batch only once") { client => for {
     calls <- Ref.of[IO, Int](0)
     admit = calls.update(_ + 1)
     _ <- List(Nil, List.fill(limits.maxBatch + 1)("b"), List("馬" * 6), List("\ud800"), List.fill(2)("\u0000" * 16))
@@ -93,9 +106,9 @@ abstract class DeclaredEmbeddingContract extends munit.FunSuite {
     before <- calls.get
     result <- client.documents(List("a", "b"), admit)
     after <- calls.get
-  } yield assertEquals((before, result.size, after), (0, 2, 1)) }}
+  } yield { assert((before, result.size, after) == (0, 2, 1)); () } }
 
-  test("a held document owns the only slot; cancellation and an admission refusal each return it") { check { client => for {
+  check("a held document owns the only slot; cancellation and an admission refusal each return it") { client => for {
     entered <- Deferred[IO, Unit]
     _ <- client.documents(List("a"), entered.complete(()).void *> IO.never).background.use { _ =>
       entered.get *> refusal(client.query("b"), "model-busy")
@@ -103,14 +116,15 @@ abstract class DeclaredEmbeddingContract extends munit.FunSuite {
     denied = new IllegalStateException("admission denied")
     refused <- client.documents(List("a"), IO.raiseError(denied)).attempt
     next <- client.query("b")
-    _ <- IO { assertEquals(refused.left.toOption, Some(denied)); Vectors.validate(next, dimensions) }
-  } yield () }}
+    _ <- IO { assert(refused.left.toOption == Some(denied)); Vectors.validate(next, dimensions) }
+  } yield () }
 }
 
 final class DummyDeclaredEmbeddingTest extends DeclaredEmbeddingContract {
-  protected def service: Resource[IO, EmbeddingService] = wired(new ModuleDef {
+  protected def world = World.Mock
+  protected def inputs: Resource[IO, ModuleDef] = Resource.pure(new ModuleDef {
     make[DummyEmbeddingSettings].fromValue(DummyEmbeddingSettings(dimensions, limits))
-  }, World.Mock)
+  })
 }
 
 final class HttpDeclaredEmbeddingTest extends DeclaredEmbeddingContract {
@@ -124,11 +138,11 @@ final class HttpDeclaredEmbeddingTest extends DeclaredEmbeddingContract {
     Response[IO](Status.Ok).withEntity(Json.obj("data" -> Json.arr(rows*)).noSpaces)
   }}
 
-  protected def service: Resource[IO, EmbeddingService] = for {
+  protected def world = World.Real
+  protected def inputs: Resource[IO, ModuleDef] = for {
     credential <- Resource.make(IO.blocking(Files.createTempFile("embedding-test-", ".empty")))(file => IO.blocking(Files.delete(file)))
     server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpApp(app).build
     endpoint = EmbeddingEndpoint(s"http://127.0.0.1:${server.address.getPort}/embeddings", "test", "v1", dimensions, true, "", "", "cosine",
       credential.toString, limits.deadline, 4096, limits.maxBatch, limits.maxInputBytes, limits.maxRequestBytes)
-    provider <- wired(new ModuleDef { make[EmbeddingEndpoint].fromValue(endpoint) }, World.Real)
-  } yield provider
+  } yield new ModuleDef { make[EmbeddingEndpoint].fromValue(endpoint) }
 }
