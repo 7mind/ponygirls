@@ -3,7 +3,7 @@ package haystack.http
 import cats.effect.{Deferred,IO,Resource}
 import cats.syntax.all.*
 import haystack.{api,domain}
-import haystack.application.ItemService
+import haystack.application.TestItems
 import haystack.auth.{AccountService,Auth,RequestHeaders}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
 import haystack.storage.{ContractSuite,ItemRepository,MemoryStorageAdapter,StorageAdapter,TestSupport}
@@ -94,7 +94,7 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
       _<-configured.worker(_=>IO.unit).get.once.iterateWhile(identity)
       // Committed and queued after the worker ran: never published.
       _<-commit(unpublished,published.length+1)
-      service=new ItemService(repository,(_,_)=>IO.unit)
+      service=TestItems(repository)
       http=(retrieval:HaystackRetrieval)=>new Http(()=>auth,service,hub,None,retrieval,accounts,None)
     } yield Servers(http(lexical),http(configured),http(failing),embeddings))
   } yield servers
@@ -410,7 +410,7 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
       shown<-delivered.as[String]
       _=assertEquals((delivered.status,shown.contains(secret)),(Status.Ok,true))
       (response,text)<-(for {
-        held<-server.routes(new ItemService(delayed,(_,_)=>IO.unit),server.retrieval).routes(ws).orNotFound(asked).background
+        held<-server.routes(TestItems(delayed),server.retrieval).routes(ws).orNotFound(asked).background
         // On every exit, and before the request's fiber is ended: a wait that times out or a revocation that fails leaves no find held.
         _<-Resource.onFinalize(release.complete(()).void)
       } yield held).use { held=>for {

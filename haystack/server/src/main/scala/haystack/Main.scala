@@ -14,7 +14,7 @@ import haystack.storage.{ItemRepository,StoreMigrationRefused,TransferRefused}
 import haystack.storage.postgres.MigrationRefused
 import haystack.storage.clickhouse.StoreCollection
 import haystack.storage.mongodb.MongoReadiness
-import haystack.application.ItemService
+import haystack.application.ItemChanges
 import haystack.http.{Http,LiveHub}
 import haystack.retrieval.HaystackRetrieval
 import haystack.domain.Fault
@@ -146,10 +146,12 @@ object Main extends IOApp {
         val graph=new ModuleDef{
           make[ItemRepository].fromValue(storage.items)
           make[LiveHub].fromValue(hub)
-          make[ItemService].from((repo:ItemRepository,live:LiveHub)=>new ItemService(repo,(key,revision)=>live.changed(key,revision,accounts)))
+          include(ItemModule)
+          make[CheckedIO[Nothing,java.time.Instant]].fromValue(IO.realTimeInstant.map(Right(_)))
+          make[ItemChanges[CheckedIO]].from((live:LiveHub)=>ItemModule.notifications((key,revision)=>live.changed(key,revision,accounts)))
           make[HaystackRetrieval].fromValue(retrieval)
           make[Option[BoundEmbedding]].fromValue(bound.map(_.binding))
-          make[Http].from((service:ItemService,live:LiveHub)=>new Http(getAuth,service,live,config.webRoot,retrieval,accounts,models))
+          make[Http].from((service:ItemApi,live:LiveHub)=>new Http(getAuth,service,live,config.webRoot,retrieval,accounts,models))
           make[Services]
         }
         stage("wiring",CatsIOInjector().produceGet[Services](graph).use { services=>

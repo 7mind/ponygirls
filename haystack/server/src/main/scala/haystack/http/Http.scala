@@ -6,7 +6,8 @@ import fs2.{Chunk,Stream}
 import haystack.{api,domain}
 import haystack.domain.Fault
 import haystack.auth.*
-import haystack.application.{FindService,ItemService}
+import haystack.ItemApi
+import haystack.application.FindService
 import haystack.query.{SearchInput,SearchSort,Search,Query,InvalidQuery,QueryDiagnostic,Span}
 import org.http4s.*
 import org.http4s.dsl.io.*
@@ -24,9 +25,9 @@ import java.nio.file.{Files,Path}
 
 /** Transport owns credentials and bounded decoding only. All mutation and
   * search semantics live in the application/repository shared with MCP. */
-final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option[Path],retrieval:haystack.retrieval.HaystackRetrieval,accounts:AccountService,models:Option[haystack.ServingModels]) {
+final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Path],retrieval:haystack.retrieval.HaystackRetrieval,accounts:AccountService,models:Option[haystack.ServingModels]) {
   private val limiter=new RateLimiter
-  private val finder=new FindService(service.find,retrieval.modes,retrieval.embedding,haystack.query.FindBounds.Production,IO.realTimeInstant)
+  private val finder=new FindService(input=>service.find(input).rethrow,retrieval.modes,retrieval.embedding,haystack.query.FindBounds.Production,IO.realTimeInstant)
   /** The principal a route authenticated for the response it returns. The access log labels its row with it and looks
     * the caller up itself only for a response without one. */
   private val authenticatedPrincipal:Key[domain.Principal]=Key.newKey[SyncIO,domain.Principal].unsafeRunSync()
@@ -244,15 +245,15 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     case r @ GET -> Root / "api" / "v1" / "whoami" =>handled {authedPure(r) { a=>ok(api.Identity.codecJson,Wire.identity(a.principal,getAuth().config.activityProjectId)) }}
     case r @ POST -> Root / "api" / "v1" / "get" =>handled {authed(r) { (_,raw)=>
       val input=Wire.decode(api.GetRequest.codecJson,raw)
-      service.get(input.key,input.revision.map(_.toLong)).map(item=>ok(api.Item.codecJson,Wire.item(item)))
+      service.get(input.key,input.revision.map(_.toLong)).rethrow.map(item=>ok(api.Item.codecJson,Wire.item(item)))
     }}
     case r @ POST -> Root / "api" / "v1" / "put" =>handled {authed(r,true) { (a,raw)=>
       val input=Wire.decode(api.PutRequest.codecJson,raw)
-      service.put(input.key,input.document.json,input.expectedRevision,input.requestId.toString,a.principal).map(result=>ok(api.PutResult.codecJson,api.PutResult(input.key,result.revision.toInt,Wire.metadata(result.metadata),result.replayed)))
+      service.put(input.key,input.document.json,input.expectedRevision,input.requestId.toString,a.principal).rethrow.map(result=>ok(api.PutResult.codecJson,api.PutResult(input.key,result.revision.toInt,Wire.metadata(result.metadata),result.replayed)))
     }}
     case r @ POST -> Root / "api" / "v1" / "search" =>handled {authed(r) { (_,raw)=>
       val input=Wire.decode(api.SearchRequest.codecJson,raw)
-      service.search(SearchInput(input.query,input.project,input.limit,input.cursor,SearchSort(input.sort.field,input.sort.direction))).map(result=>ok(api.SearchResult.codecJson,api.SearchResult(result.items.map(Wire.summary).toList,result.cursor)))
+      service.search(SearchInput(input.query,input.project,input.limit,input.cursor,SearchSort(input.sort.field,input.sort.direction))).rethrow.map(result=>ok(api.SearchResult.codecJson,api.SearchResult(result.items.map(Wire.summary).toList,result.cursor)))
     }}
     case r @ POST -> Root / "api" / "v1" / "find" =>handled {authed(r) { (_,raw)=>
       val input=Wire.decode(api.FindRequest.codecJson,raw)
@@ -271,7 +272,7 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     case r @ GET -> Root / "api" / "v1" / "capabilities" =>handled {authedPure(r) { _=>ok(api.RetrievalCapabilities.codecJson,Wire.capabilities(retrieval)) }}
     case r @ POST -> Root / "api" / "v1" / "history" =>handled {authed(r) { (_,raw)=>
       val input=Wire.decode(api.HistoryRequest.codecJson,raw)
-      service.history(input.key).map(revisions=>ok(api.HistoryResult.codecJson,api.HistoryResult(revisions.map(v=>api.RevisionInfo(v.revision.toInt,v.modifiedAt.toString,v.modifiedBy,v.tokenId)).toList)))
+      service.history(input.key).rethrow.map(revisions=>ok(api.HistoryResult.codecJson,api.HistoryResult(revisions.map(v=>api.RevisionInfo(v.revision.toInt,v.modifiedAt.toString,v.modifiedBy,v.tokenId)).toList)))
     }}
     case r @ POST -> Root / "api" / "v1" / "query" / "analyze" =>handled {authedBodyPure(r) { raw=>
       val input=Wire.decode(api.QueryRequest.codecJson,raw); val diagnostics=Search.analyze(input.query)
@@ -283,9 +284,9 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
       if(input.caret<0 || input.caret>input.query.length ||
           input.caret>0 && input.caret<input.query.length && Character.isHighSurrogate(input.query.charAt(input.caret-1)) && Character.isLowSurrogate(input.query.charAt(input.caret)))
         throw Fault("bad-envelope","invalid caret")
-      service.complete(input.query.take(input.caret).split("\\s+").lastOption.getOrElse("")).map(values=>ok(api.CompletionResult.codecJson,api.CompletionResult(values.toList)))
+      service.complete(input.query.take(input.caret).split("\\s+").lastOption.getOrElse("")).rethrow.map(values=>ok(api.CompletionResult.codecJson,api.CompletionResult(values.toList)))
     }}
-    case r @ POST -> Root / "api" / "v1" / "values" =>handled {authed(r) { (_,raw)=>service.values(Wire.decode(api.ValuesRequest.codecJson,raw).field).map(values=>ok(api.ValuesResult.codecJson,api.ValuesResult(values.toList))) }}
+    case r @ POST -> Root / "api" / "v1" / "values" =>handled {authed(r) { (_,raw)=>service.values(Wire.decode(api.ValuesRequest.codecJson,raw).field).rethrow.map(values=>ok(api.ValuesResult.codecJson,api.ValuesResult(values.toList))) }}
     case r @ GET -> Root / "api" / "v1" / "live" =>handled {socket(r,ws)}
     case r @ POST -> Root / "mcp" =>IO.defer {
       IO(version(r)) *> accounts.resolve(headers(r),mcp=true).flatMap { a=>

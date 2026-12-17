@@ -3,7 +3,7 @@ package haystack.http
 import cats.effect.{IO,Resource}
 import cats.syntax.all.*
 import haystack.api
-import haystack.application.ItemService
+import haystack.application.TestItems
 import haystack.auth.{AccountService,Auth}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
 import haystack.storage.{ContractSuite,ItemRepository,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
@@ -63,7 +63,7 @@ abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends Contract
       // Committed and queued, never published: no worker runs in this suite.
       _<-repository.commit(TestSupport.op("p:a",document=TestSupport.doc("harbour notes")),TestSupport.Bot,TestSupport.Now)
       _<-(1 to LongItems).toList.traverse_(i=>repository.commit(TestSupport.op(f"$LongProject:i$i%02d",document=TestSupport.doc(LongTitle)),TestSupport.Bot,TestSupport.Now))
-      service=new ItemService(repository,(_,_)=>IO.unit)
+      service=TestItems(repository)
       http=(retrieval:HaystackRetrieval)=>new Http(()=>auth,service,hub,None,retrieval,accounts,None)
     } yield Servers(http(lexical),http(configured),http(failing)))
   } yield servers
@@ -185,7 +185,7 @@ abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends Contract
         repo=storage.items
         _<-storage.initializeProjection
         accounts=new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts),()=>auth,imperative)
-      } yield (new Http(()=>auth,new ItemService(repo,(_,_)=>IO.unit),hub,None,retrieval,accounts,None),repo)
+      } yield (new Http(()=>auth,TestItems(repo),hub,None,retrieval,accounts,None),repo)
       def browseKeys(http:Http,query:String):List[String]={
         val search=api.SearchRequest(query,Some("p"),10,None,api.SearchSort("key","asc"))
         val (status,browse)=call(http,Method.POST,"/api/v1/search",Some(Wire.encode(api.SearchRequest.codecJson,search)))

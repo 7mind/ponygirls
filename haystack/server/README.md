@@ -382,8 +382,13 @@ command gives it the two storages. Their contract suites are `StoreExportContrac
 
 The Scaladoc of `HaystackStorage` and `ItemRepository` states the guarantees in backend-neutral words (what is atomic,
 what a reader sees, what is recorded, what start-up does); the shared ports state theirs. `AccountService` takes
-`storage.accounts`, `HaystackRetrieval` takes `storage.index` and `storage.background`, `ItemService` takes
-`storage.items`. No handle of a backend passes through a port: each backend composes the three in one place.
+`storage.accounts`, `HaystackRetrieval` takes `storage.index` and `storage.background`, and `RepositoryItems` adapts
+`storage.items` for `ItemService[F]`. No handle of a backend passes through a port: each backend composes the three in one place.
+
+`ItemModule` wires the item service over BIO `Error2`. Its `CheckedIO` interpreter keeps requests on the cats-effect
+fiber that owns the transaction. Domain and classified storage refusals are values until the HTTP or MCP edge;
+unexpected failures and cancellation stay in the underlying effect. `ServiceContract` uses the same module with each
+store, a controlled clock and an in-memory notification sink.
 
 What the ports say of a store that is not PostgreSQL, which PostgreSQL keeps as before:
 

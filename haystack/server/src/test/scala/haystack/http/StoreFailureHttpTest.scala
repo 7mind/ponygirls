@@ -4,7 +4,7 @@ import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import com.comcast.ip4s.{IpAddress, Port, SocketAddress}
 import haystack.api
-import haystack.application.ItemService
+import haystack.application.TestItems
 import haystack.auth.{AccountService, Auth, AuthFixtures, ImperativeRuntime}
 import haystack.domain.QualifiedId
 import haystack.storage.*
@@ -65,7 +65,7 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
       hub <- LiveHub.create
       notified <- Ref.of[IO, Vector[(String, Long)]](Vector.empty)
       server = new ServerUnderTest(storage, accounts, hub, () => auth, None)
-      http = server.routes(new ItemService(storage.items, (key, revision) => notified.update(_ :+ (key -> revision))), server.retrieval)
+      http = server.routes(TestItems(storage.items, (key, revision) => notified.update(_ :+ (key -> revision)), IO.realTimeInstant), server.retrieval)
       ws <- WebSocketBuilder2[IO]
       _ <- body(new Served(storage, store, http, ws, notified))
     } yield () } })

@@ -2,7 +2,8 @@ package haystack.storage
 
 import cats.effect.IO
 import cats.syntax.all.*
-import haystack.application.ItemService
+import haystack.ItemApi
+import haystack.application.TestItems
 import haystack.domain.*
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import io.circe.Json
@@ -45,13 +46,13 @@ class PointerProjectionTest extends ContractSuite {
   */
 abstract class PointerDomainContract(adapter:StorageAdapter) extends ContractSuite {
   import PointerFixtures.*
-  private def ready(f:(StoreUnderTest,HaystackStorage,HaystackRetrieval,ItemService)=>IO[Unit]):Unit=
+  private def ready(f:(StoreUnderTest,HaystackStorage,HaystackRetrieval,ItemApi)=>IO[Unit]):Unit=
     run(adapter.store.use { store=>for{
       storage<-IO(store.open(policy,None,IndexingPolicy.defaults))
       _<-storage.migrate(Activity)
       retrieval=new HaystackRetrieval(policy,None,storage.index,storage.background,None,16)
       _<-storage.initializeProjection
-      service=new ItemService(storage.items,(_,_)=>IO.unit,IO.pure(Now))
+      service=TestItems(storage.items,(_,_)=>IO.unit,IO.pure(Now))
       _<-f(store,storage,retrieval,service)
     }yield() })
   private def exact(storage:HaystackStorage,retrieval:HaystackRetrieval,field:String,id:String):IO[Unit]=for{
@@ -68,21 +69,21 @@ abstract class PointerDomainContract(adapter:StorageAdapter) extends ContractSui
 
   test("short approved key commits and replays with exact content under live retrieval filters ["+adapter.label+"]") { ready { (_,storage,retrieval,service)=>for{
     request<-IO(requestId())
-    first<-service.put("p:short",document("public/~literal"),0L,request,Alice)
+    first<-service.put("p:short",document("public/~literal"),0L,request,Alice).rethrow
     _=assert(first.revision==1L && !first.replayed)
-    replay<-service.put("p:short",document("public/~literal"),0L,request,Alice)
+    replay<-service.put("p:short",document("public/~literal"),0L,request,Alice).rethrow
     _=assert(replay.replayed && replay.revision==1L)
     _<-exact(storage,retrieval,"public/~literal","p:short")
   }yield() } }
 
   test("approved incompressible 4096 ASCII key PUT and lexical retrieval preserve exact document and pointer ["+adapter.label+"]") { ready { (_,storage,retrieval,service)=>for{
     request<-IO(requestId())
-    first<-service.put("p:wide",document(wide),0L,request,Alice)
+    first<-service.put("p:wide",document(wide),0L,request,Alice).rethrow
     _=assert(first.revision==1L && !first.replayed)
     _<-exact(storage,retrieval,wide,"p:wide")
-    read<-service.get("p:wide",None)
+    read<-service.get("p:wide",None).rethrow
     _=assertEquals(read.documentCanonical,op(key="p:wide",document=document(wide)).documentCanonical)
-    replay<-service.put("p:wide",document(wide),0L,request,Alice)
+    replay<-service.put("p:wide",document(wide),0L,request,Alice).rethrow
     _=assert(replay.replayed && replay.revision==1L)
   }yield() } }
 

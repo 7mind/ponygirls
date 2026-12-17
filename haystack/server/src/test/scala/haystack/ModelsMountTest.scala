@@ -2,7 +2,7 @@ package haystack
 
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
-import haystack.application.ItemService
+import haystack.application.TestItems
 import haystack.auth.{AccountService, Auth, RequestHeaders}
 import haystack.http.{Http, LiveHub, Wire}
 import haystack.retrieval.HaystackRetrieval
@@ -181,7 +181,7 @@ final class PostgresModelsMountTest extends ContractSuite {
       world.time.clock, world.time.sleep, _ => IO.unit)
     retrieval = new HaystackRetrieval(config.policy, start.map(_.profile), storage.index, storage.background, embedding.map(_.client), config.batchSize)
     hub <- Resource.eval(LiveHub.create)
-    http = new Http(() => world.auth.get, new ItemService(storage.items, (_, _) => IO.unit), hub, None, retrieval, accounts, Some(models))
+    http = new Http(() => world.auth.get, TestItems(storage.items), hub, None, retrieval, accounts, Some(models))
     signed <- Resource.eval(signIn(accounts, "alice", AlicePassword, None))
     // As `Main` runs it beside its other loops: started once the server is composed, cancelled before its store closes.
     _ <- Resource.make(models.loop.getOrElse(IO.never).start)(_.cancel)

@@ -3,14 +3,14 @@ package haystack.http
 import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.{Fault,Principal}
-import haystack.application.ItemService
+import haystack.ItemApi
 import haystack.query.{SearchInput,InvalidQuery,InvalidCursor}
 import haystack.retrieval.HaystackRetrieval
 import io.circe.{Json,HCursor}
 import ponygirls.retrieval.{RetrievalError,RetrievalMode,RetrievalPage,UnavailableReason}
 
 /** External JSON-RPC MCP stays MCP, not a generated application envelope. */
-final class Mcp(service:ItemService,retrieval:HaystackRetrieval) {
+final class Mcp(service:ItemApi,retrieval:HaystackRetrieval) {
   private def obj(fields:(String,Json)*):Json=Json.obj(fields*)
   private def str(s:String):Json=Json.fromString(s)
   private def bool(v:Boolean):Json=Json.fromBoolean(v)
@@ -72,20 +72,20 @@ final class Mcp(service:ItemService,retrieval:HaystackRetrieval) {
     def optionalNumber(key:String):Option[Long]={if(c.downField(key).focus.exists(j=> !j.isNull && !j.isNumber))throw Fault("bad-envelope","invalid tool arguments");c.get[Option[Long]](key).fold(_=>throw Fault("bad-envelope","invalid tool arguments"),identity)}
     def optionalFlag(key:String):Option[Boolean]=c.get[Option[Boolean]](key).fold(_=>throw Fault("bad-envelope","invalid tool arguments"),identity)
     name match {
-      case "get"=>service.get(text("key"),optionalNumber("revision")).map { item=>
+      case "get"=>service.get(text("key"),optionalNumber("revision")).rethrow.map { item=>
         content(s"${item.key.qualified} revision ${item.revision}\nmodified ${item.metadata.modifiedAt} by ${item.metadata.modifiedBy}\ndocument_json:\n${item.documentCanonical}",obj("key"->str(item.key.qualified),"revision"->Json.fromLong(item.revision),"document_json"->str(item.documentCanonical),"metadata"->Wire.encode(haystack.api.Metadata.codecJson,Wire.metadata(item.metadata))))
       }
       case "put"=>
         val key=text("key")
         val expected=number("expected_revision")
         if(expected<0 || expected>Int.MaxValue) throw Fault("bad-envelope","invalid expected_revision")
-        service.put(key,text("document_json"),expected,text("request_id"),principal).map { receipt=>
+        service.put(key,text("document_json"),expected,text("request_id"),principal).rethrow.map { receipt=>
           content(s"put $key revision ${receipt.revision}"+(if(receipt.replayed) " (replayed)" else ""),obj("key"->str(key),"revision"->Json.fromLong(receipt.revision),"metadata"->Wire.encode(haystack.api.Metadata.codecJson,Wire.metadata(receipt.metadata)),"replayed"->bool(receipt.replayed)))
         }
       case "search"=>
         val limit=optionalNumber("limit").getOrElse(20L)
         if(limit<1||limit>100) throw Fault("bad-envelope","invalid limit")
-        service.search(SearchInput(text("query"),optionalText("project"),limit.toInt,optionalText("cursor"))).map { page=>
+        service.search(SearchInput(text("query"),optionalText("project"),limit.toInt,optionalText("cursor"))).rethrow.map { page=>
           val summaries=page.items.map(Wire.summary)
           content(summaries.map(s=>s"${s.key} r${s.revision} [${s.docType}/${s.status}] ${s.title.take(120)}").mkString("\n").take(8000),Wire.encode(haystack.api.SearchResult.codecJson,haystack.api.SearchResult(summaries.toList,page.cursor)))
         }

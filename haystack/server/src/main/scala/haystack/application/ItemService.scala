@@ -1,34 +1,68 @@
 package haystack.application
 
-import cats.effect.IO
-import cats.syntax.all.*
 import haystack.domain.*
-import haystack.storage.{ItemRepository,CommitSuccess}
-import haystack.query.{FindInput,FindPage,Search,SearchInput,SearchResult}
+import haystack.query.{FindInput, FindPage, InvalidCursor, InvalidQuery, SearchInput, SearchResult}
+import haystack.storage.CommitSuccess
+import izumi.functional.bio.{Error2, F}
 import java.time.Instant
+import ponygirls.retrieval.RetrievalError
+import ponygirls.storage.StorageFailure
+
+type ItemFailure = Fault | StorageFailure
+type QueryFailure = ItemFailure | InvalidQuery | InvalidCursor | RetrievalError
+
+trait ItemQueries[F[+_, +_]] {
+  def search(input: SearchInput): F[QueryFailure, SearchResult]
+  def find(input: FindInput): F[QueryFailure, FindPage]
+  def complete(fragment: String): F[ItemFailure, Vector[String]]
+  def values(field: String): F[ItemFailure, Vector[String]]
+}
+
+trait ItemStore[F[+_, +_]] extends ItemQueries[F] {
+  def read(key: ItemKey, revision: Option[Long]): F[ItemFailure, Option[StoredItem]]
+  def history(key: ItemKey): F[ItemFailure, Vector[RevisionMeta]]
+  def commit(operation: AcceptedOperation, principal: Principal, now: Instant): F[ItemFailure, CommitSuccess]
+}
+
+trait ItemChanges[F[+_, +_]] {
+  def changed(key: String, revision: Long): F[ItemChanges.Disconnected.type, Unit]
+}
+object ItemChanges {
+  case object Disconnected
+}
 
 /** The item operations of the routes and of the MCP tools over the items' port. A failure of the store is raised as
   * the port raised it, whatever its class: `put` then tells nobody of a change, and its caller sends the same request
   * again under the same request id (`ItemRepository`: recorded if the write took effect, decided afresh if not). */
-final class ItemService(repo: ItemRepository, changed: (String,Long) => IO[Unit], clock: IO[Instant] = IO.realTimeInstant) {
-  def get(key: String, revision: Option[Long] = None): IO[StoredItem] = IO(QualifiedId.decodeKey(key)).flatMap { decoded =>
-    revision match {
-      case Some(n) if n <= 0 || n > Int.MaxValue => IO.raiseError(Fault("bad-envelope","revision must be positive"))
-      case Some(n) => repo.revision(decoded,n)
-      case None => repo.current(decoded)
+trait ItemService[F[+_, +_]] extends ItemQueries[F] {
+  def get(key: String, revision: Option[Long]): F[ItemFailure, StoredItem]
+  def history(key: String): F[ItemFailure, Vector[RevisionMeta]]
+  def put(key: String, documentJson: String, expectedRevision: Long, requestId: String, principal: Principal): F[ItemFailure, CommitSuccess]
+}
+
+object ItemService {
+  final class Impl[F[+_, +_]: Error2](store: ItemStore[F], changes: ItemChanges[F], now: F[Nothing, Instant]) extends ItemService[F] {
+    export store.{search, find, complete, values}
+
+    private def decode[A](value: => A): F[Fault, A] = F.fromEither {
+      try Right(value) catch { case refused: Fault => Left(refused) }
     }
-  }.flatMap(_.fold(IO.raiseError[StoredItem](Fault("not-found","item not found")))(IO.pure))
-  def history(key: String): IO[Vector[RevisionMeta]] = IO(QualifiedId.decodeKey(key)).flatMap(repo.history)
-  def put(key: String, documentJson: String, expectedRevision: Long, requestId: String, principal: Principal): IO[CommitSuccess] = for {
-    operation <- IO(OperationEnvelope.accept(key,documentJson,expectedRevision,requestId))
-    now <- clock
-    result <- repo.commit(operation,principal,now)
-    // Only acknowledged fresh commits invalidate. Failure/replay never does.
-    // Notification is advisory; a disconnect cannot undo a committed write.
-    _ <- if (result.replayed) IO.unit else changed(key,result.revision).handleErrorWith(_ => IO.unit)
-  } yield result
-  def search(input: SearchInput): IO[SearchResult] = repo.search(input)
-  def find(input: FindInput): IO[FindPage] = repo.find(input)
-  def complete(fragment: String): IO[Vector[String]] = repo.complete(fragment)
-  def values(field: String):IO[Vector[String]]=repo.observedValues(field)
+
+    def get(key: String, revision: Option[Long]): F[ItemFailure, StoredItem] = for {
+      decoded <- decode(QualifiedId.decodeKey(key))
+      _ <- F.ifThenFail(revision.exists(n => n <= 0 || n > Int.MaxValue))(Fault("bad-envelope", "revision must be positive"))
+      item <- store.read(decoded, revision).fromOption(Fault("not-found", "item not found"))
+    } yield item
+
+    def history(key: String): F[ItemFailure, Vector[RevisionMeta]] = decode(QualifiedId.decodeKey(key)).flatMap(store.history)
+
+    def put(key: String, documentJson: String, expectedRevision: Long, requestId: String, principal: Principal): F[ItemFailure, CommitSuccess] = for {
+      operation <- decode(OperationEnvelope.accept(key, documentJson, expectedRevision, requestId))
+      at <- now
+      result <- store.commit(operation, principal, at)
+      // Only acknowledged fresh commits invalidate. Failure/replay never does.
+      // Notification is advisory; a disconnect cannot undo a committed write.
+      _ <- F.unless(result.replayed)(changes.changed(key, result.revision).catchAll(_ => F.unit))
+    } yield result
+  }
 }

@@ -2,7 +2,7 @@ package haystack
 
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
-import haystack.application.ItemService
+import haystack.application.TestItems
 import haystack.auth.{AccountService, Auth}
 import haystack.domain.Fault
 import haystack.http.{Http, LiveHub, Wire}
@@ -220,7 +220,7 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     auth <- IO.blocking(Auth.load(authConfig(world.dir)))
     hub <- LiveHub.create
     accounts = new AccountService(ponygirls.auth.UnitsOpen.counted(server.storage.accounts), () => auth, imperative)
-  } yield new Surface(new Http(() => auth, new ItemService(server.storage.items, (_, _) => IO.unit), hub, None, server.retrieval, accounts, None))
+  } yield new Surface(new Http(() => auth, TestItems(server.storage.items), hub, None, server.retrieval, accounts, None))
 
   check("a first start with a reported identity adopts the manifest its service reports: the adoption is recorded with its source and the start's time, the index is opened under the manifest's profile, everything the store holds is embedded and found by a semantic query; the service is asked for its manifest once and bound verified") { world =>
     val config = reported(world)

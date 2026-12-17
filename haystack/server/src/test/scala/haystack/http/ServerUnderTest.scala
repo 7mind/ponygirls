@@ -1,7 +1,8 @@
 package haystack.http
 
 import cats.effect.IO
-import haystack.application.ItemService
+import haystack.ItemApi
+import haystack.application.TestItems
 import haystack.auth.{AccountService, Auth, ImperativeRuntime}
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import haystack.storage.{HaystackStorage, StoreUnderTest, TestSupport}
@@ -12,10 +13,10 @@ import ponygirls.auth.IndexingPolicy
   * storage's ports only, so the same wiring serves every backend. */
 final class ServerUnderTest(val storage: HaystackStorage, val accounts: AccountService, val hub: LiveHub, getAuth: () => Auth, webRoot: Option[Path]) {
   val retrieval: HaystackRetrieval = ServerUnderTest.retrieval(storage)
-  val service: ItemService = new ItemService(storage.items, (_, _) => IO.unit)
+  val service: ItemApi = TestItems(storage.items)
   val http: Http = routes(service, retrieval)
   /** The routes over another application service or retrieval of the same storage (one that a case holds or delays). */
-  def routes(service: ItemService, retrieval: HaystackRetrieval): Http = new Http(getAuth, service, hub, webRoot, retrieval, accounts, None)
+  def routes(service: ItemApi, retrieval: HaystackRetrieval): Http = new Http(getAuth, service, hub, webRoot, retrieval, accounts, None)
 }
 object ServerUnderTest {
   /** The corpus of the suites that state none: title, description and tags. */

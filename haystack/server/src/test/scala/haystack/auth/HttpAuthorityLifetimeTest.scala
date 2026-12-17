@@ -4,7 +4,7 @@ import cats.effect.{Deferred,IO,Resource}
 import cats.syntax.all.*
 import fs2.Stream
 import haystack.{api,domain}
-import haystack.application.ItemService
+import haystack.application.TestItems
 import haystack.http.{Http,LiveHub,ServerUnderTest,Wire}
 import haystack.retrieval.HaystackRetrieval
 import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,FailingStorage,FailurePoint,ItemRepository,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,StorageOperation,StoreFailures,StoreUnderTest,TestSupport}
@@ -102,7 +102,7 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
           export repo.{revision,history,allCurrent,commit,find}
           def current(key:domain.ItemKey):IO[Option[domain.StoredItem]]=repo.current(key).flatTap(_=>entered.complete(()).void *> release.get)
         }
-        http=server.routes(new ItemService(delayed,(_,_)=>IO.unit),server.retrieval)
+        http=server.routes(TestItems(delayed),server.retrieval)
         ws<-WebSocketBuilder2[IO]
         input=if(transport=="http")Wire.encode(api.GetRequest.codecJson,api.GetRequest(key,None))else io.circe.Json.obj("jsonrpc"->io.circe.Json.fromString("2.0"),"id"->io.circe.Json.fromInt(1),"method"->io.circe.Json.fromString("tools/call"),"params"->io.circe.Json.obj("name"->io.circe.Json.fromString("get"),"arguments"->io.circe.Json.obj("key"->io.circe.Json.fromString(key))))
         request=Request[IO](Method.POST,Uri.unsafeFromString(if(transport=="http")"/api/v1/get"else"/mcp")).withEntity(input.noSpaces).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+issued.secret),Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Accept"),"application/json, text/event-stream"))
@@ -246,10 +246,10 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
   /** The routes of `server` over a repository whose read of a current item says that it has ended and then waits. */
   private def readHeld(server:ServerUnderTest,entered:Deferred[IO,Unit],release:Deferred[IO,Unit]):Http={
     val repo=server.storage.items
-    server.routes(new ItemService(new ItemRepository {
+    server.routes(TestItems(new ItemRepository {
       export repo.{revision,history,allCurrent,commit,find}
       def current(key:domain.ItemKey):IO[Option[domain.StoredItem]]=repo.current(key).flatTap(_=>entered.complete(()).void *> release.get)
-    },(_,_)=>IO.unit),server.retrieval)
+    }),server.retrieval)
   }
   /** `POST path` by `bearer` with a body that says when its reading begins, waits for `release` and then is `text`. */
   private def heldBody(path:String,bearer:String,text:String,entered:Deferred[IO,Unit],release:Deferred[IO,Unit]):Request[IO]=
