@@ -1,0 +1,291 @@
+import io.circe.Decoder.{decodeList, decodeString}
+import io.circe.Json
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonAdtMemberMeta, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+
+
+package reins.api {
+  sealed trait ServerFrame extends BaboonGeneratedLatest {
+    override def baboonDomainVersion: String = ServerFrame.baboonDomainVersion
+    override def baboonDomainIdentifier: String = ServerFrame.baboonDomainIdentifier
+    override def baboonTypeIdentifier: String = ServerFrame.baboonTypeIdentifier
+    override def baboonSameInVersions: List[String] = ServerFrame.baboonSameInVersions
+    override def baboonForwardReadable: Map[String, String] = ServerFrame.baboonForwardReadable
+    override def baboonMinReaderVersions: Map[String, String] = ServerFrame.baboonMinReaderVersions
+  }
+  
+  object ServerFrame {
+    final case class Roster(
+      sessions: List[Session]
+    ) extends ServerFrame with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = ServerFrame.Roster.baboonDomainVersion
+      override def baboonDomainIdentifier: String = ServerFrame.Roster.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = ServerFrame.Roster.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = ServerFrame.Roster.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = ServerFrame.Roster.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = ServerFrame.Roster.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = ServerFrame.Roster.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = ServerFrame.Roster.baboonAdtType
+    }
+    
+    object Roster {
+      def baboonDomainVersion: String = "0.1.0"
+      def baboonDomainIdentifier: String = "reins.api"
+      def baboonTypeIdentifier: String = "reins.api/[reins.api/:#ServerFrame]#Roster"
+      private lazy val _baboonSameInVersions: List[String] = List("0.1.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("0.1.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "reins.api/:#ServerFrame"
+      def baboonAdtType: _root_.java.lang.Class[?] = ServerFrame.getClass
+      def codecJson: BaboonJsonCodec[ServerFrame.Roster] = ServerFrame.Roster_JsonCodec.instance
+    }
+    
+    object Roster_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[ServerFrame.Roster, BaboonJsonCodec[ServerFrame.Roster]] {
+      def encode(ctx: BaboonCodecContext, value: ServerFrame.Roster): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "sessions" -> Json.fromValues(value.sessions.map(e => Session_JsonCodec.instance.encode(ctx, e)))
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, ServerFrame.Roster] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              sessions <- getField(jsonObject, "sessions").flatMap(v => decodeList(Session_JsonCodec.circeDecoder)(v.hcursor))
+            } yield ServerFrame.Roster(sessions)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to Roster: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = ServerFrame.Roster.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = ServerFrame.Roster.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = ServerFrame.Roster.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = ServerFrame.Roster.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = ServerFrame.Roster.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ServerFrame.Roster]] = Lazy(ServerFrame.Roster_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[ServerFrame.Roster]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[ServerFrame.Roster] = LazyInstance.value
+    }
+    
+    
+    final case class Dispatch(
+      ticket: String,
+      command: Command
+    ) extends ServerFrame with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = ServerFrame.Dispatch.baboonDomainVersion
+      override def baboonDomainIdentifier: String = ServerFrame.Dispatch.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = ServerFrame.Dispatch.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = ServerFrame.Dispatch.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = ServerFrame.Dispatch.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = ServerFrame.Dispatch.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = ServerFrame.Dispatch.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = ServerFrame.Dispatch.baboonAdtType
+    }
+    
+    object Dispatch {
+      def baboonDomainVersion: String = "0.1.0"
+      def baboonDomainIdentifier: String = "reins.api"
+      def baboonTypeIdentifier: String = "reins.api/[reins.api/:#ServerFrame]#Dispatch"
+      private lazy val _baboonSameInVersions: List[String] = List("0.1.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("0.1.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "reins.api/:#ServerFrame"
+      def baboonAdtType: _root_.java.lang.Class[?] = ServerFrame.getClass
+      def codecJson: BaboonJsonCodec[ServerFrame.Dispatch] = ServerFrame.Dispatch_JsonCodec.instance
+    }
+    
+    object Dispatch_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[ServerFrame.Dispatch, BaboonJsonCodec[ServerFrame.Dispatch]] {
+      def encode(ctx: BaboonCodecContext, value: ServerFrame.Dispatch): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "ticket" -> Json.fromString(value.ticket),
+          "command" -> Command_JsonCodec.instance.encode(ctx, value.command)
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, ServerFrame.Dispatch] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              ticket <- getField(jsonObject, "ticket").flatMap(v => decodeString(v.hcursor))
+              command <- getField(jsonObject, "command").flatMap(v => Command_JsonCodec.circeDecoder(v.hcursor))
+            } yield ServerFrame.Dispatch(ticket,command)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to Dispatch: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = ServerFrame.Dispatch.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = ServerFrame.Dispatch.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = ServerFrame.Dispatch.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = ServerFrame.Dispatch.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = ServerFrame.Dispatch.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ServerFrame.Dispatch]] = Lazy(ServerFrame.Dispatch_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[ServerFrame.Dispatch]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[ServerFrame.Dispatch] = LazyInstance.value
+    }
+    
+    
+    final case class Reply(
+      id: Int,
+      result: Result
+    ) extends ServerFrame with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = ServerFrame.Reply.baboonDomainVersion
+      override def baboonDomainIdentifier: String = ServerFrame.Reply.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = ServerFrame.Reply.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = ServerFrame.Reply.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = ServerFrame.Reply.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = ServerFrame.Reply.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = ServerFrame.Reply.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = ServerFrame.Reply.baboonAdtType
+    }
+    
+    object Reply {
+      def baboonDomainVersion: String = "0.1.0"
+      def baboonDomainIdentifier: String = "reins.api"
+      def baboonTypeIdentifier: String = "reins.api/[reins.api/:#ServerFrame]#Reply"
+      private lazy val _baboonSameInVersions: List[String] = List("0.1.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("0.1.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "reins.api/:#ServerFrame"
+      def baboonAdtType: _root_.java.lang.Class[?] = ServerFrame.getClass
+      def codecJson: BaboonJsonCodec[ServerFrame.Reply] = ServerFrame.Reply_JsonCodec.instance
+    }
+    
+    object Reply_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[ServerFrame.Reply, BaboonJsonCodec[ServerFrame.Reply]] {
+      def encode(ctx: BaboonCodecContext, value: ServerFrame.Reply): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "id" -> Json.fromInt(value.id),
+          "result" -> Result_JsonCodec.instance.encode(ctx, value.result)
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, ServerFrame.Reply] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              id <- getField(jsonObject, "id").flatMap(v => BaboonJsonCodec.decodeInt(v.hcursor))
+              result <- getField(jsonObject, "result").flatMap(v => Result_JsonCodec.circeDecoder(v.hcursor))
+            } yield ServerFrame.Reply(id,result)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to Reply: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = ServerFrame.Reply.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = ServerFrame.Reply.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = ServerFrame.Reply.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = ServerFrame.Reply.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = ServerFrame.Reply.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ServerFrame.Reply]] = Lazy(ServerFrame.Reply_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[ServerFrame.Reply]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[ServerFrame.Reply] = LazyInstance.value
+    }
+    def baboonDomainVersion: String = "0.1.0"
+    def baboonDomainIdentifier: String = "reins.api"
+    def baboonTypeIdentifier: String = "reins.api/:#ServerFrame"
+    private lazy val _baboonSameInVersions: List[String] = List("0.1.0")
+    def baboonSameInVersions: List[String] = _baboonSameInVersions
+    private lazy val _baboonForwardReadable: Map[String, String] = Map("0.1.0" -> "identical")
+    def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+    private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
+    def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+    def codecJson: BaboonJsonCodec[ServerFrame] = ServerFrame_JsonCodec.instance
+  }
+  
+  object ServerFrame_JsonCodec extends BaboonJsonCodec.BaseGenerated[ServerFrame, BaboonJsonCodec[ServerFrame]] {
+    def encode(ctx: BaboonCodecContext, value: ServerFrame): Json = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.encode(ctx, value)
+      }
+      
+      value match {
+        case roster: ServerFrame.Roster => Json.obj("Roster" -> ServerFrame.Roster_JsonCodec.instance.encode(ctx, roster))
+        
+        case dispatch: ServerFrame.Dispatch => Json.obj("Dispatch" -> ServerFrame.Dispatch_JsonCodec.instance.encode(ctx, dispatch))
+        
+        case reply: ServerFrame.Reply => Json.obj("Reply" -> ServerFrame.Reply_JsonCodec.instance.encode(ctx, reply))
+      
+        case _ => throw new IllegalArgumentException(s"Cannot encode $value: unexpected subclass")
+      }
+    }
+    
+    def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, ServerFrame] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      wire.asObject match {
+        case Some(jsonObject) =>
+          jsonObject.toList.headOption match {
+            case Some((key, json)) =>
+              key match {
+                case "Roster" =>
+                  ServerFrame.Roster_JsonCodec.instance.decode(ctx, json)
+                
+                case "Dispatch" =>
+                  ServerFrame.Dispatch_JsonCodec.instance.decode(ctx, json)
+                
+                case "Reply" =>
+                  ServerFrame.Reply_JsonCodec.instance.decode(ctx, json)
+      
+                case _ => Left(new IllegalArgumentException(s"Cannot decode $wire to ServerFrame: no matching value"))
+              }
+            case _ => Left(new IllegalArgumentException(s"Cannot decode $wire to ServerFrame: empty json object"))
+          }
+        case _ => Left(new IllegalArgumentException(s"Cannot decode $wire to ServerFrame: object expected"))
+      }
+    }
+  
+    def baboonDomainVersion: String = ServerFrame.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = ServerFrame.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = ServerFrame.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ServerFrame]] = Lazy(ServerFrame_JsonCodec)
+    override protected def LazyInstance: Lazy[BaboonJsonCodec[ServerFrame]] = cachedLazyInstance
+    override def instance: BaboonJsonCodec[ServerFrame] = LazyInstance.value
+  }
+}

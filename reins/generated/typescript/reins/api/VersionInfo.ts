@@ -1,0 +1,110 @@
+import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+
+export class VersionInfo implements BaboonGeneratedLatest {
+    private readonly _current: string;
+    private readonly _minimum: string;
+
+    constructor(current: string, minimum: string) {
+        this._current = current
+        this._minimum = minimum
+    }
+
+    public get current(): string {
+        return this._current;
+    }
+    public get minimum(): string {
+        return this._minimum;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            current: this._current,
+            minimum: this._minimum
+        };
+    }
+
+    public with(overrides: {current?: string; minimum?: string}): VersionInfo {
+        return new VersionInfo(
+            'current' in overrides ? overrides.current! : this._current,
+            'minimum' in overrides ? overrides.minimum! : this._minimum
+        );
+    }
+
+    public static fromPlain(obj: {current: string; minimum: string}): VersionInfo {
+        return new VersionInfo(
+            obj.current,
+            obj.minimum
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return VersionInfo.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return VersionInfo.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/:#VersionInfo'
+    public baboonTypeIdentifier() {
+        return VersionInfo.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public baboonSameInVersions() {
+        return VersionInfo.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public baboonForwardReadable() {
+        return VersionInfo.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public baboonMinReaderVersions() {
+        return VersionInfo.BaboonMinReaderVersions
+    }
+    public static jsonCodec(): VersionInfo_JsonCodec {
+        return VersionInfo_JsonCodec.instance
+    }
+}
+
+export class VersionInfo_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: VersionInfo): unknown {
+        if (this !== VersionInfo_JsonCodec.lazyInstance.value) {
+          return VersionInfo_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "current": value.current,
+            "minimum": value.minimum,
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): VersionInfo {
+        if (this !== VersionInfo_JsonCodec .lazyInstance.value) {
+            return VersionInfo_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new VersionInfo (
+            obj["current"] as string,
+            obj["minimum"] as string,
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return VersionInfo_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return VersionInfo_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/:#VersionInfo'
+    public baboonTypeIdentifier() {
+        return VersionInfo_JsonCodec.BaboonTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new VersionInfo_JsonCodec())
+    public static get instance(): VersionInfo_JsonCodec {
+        return VersionInfo_JsonCodec.lazyInstance.value
+    }
+}

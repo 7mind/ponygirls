@@ -1,0 +1,550 @@
+import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {Change, Change_JsonCodec} from './Change.js'
+
+export type Command = Command_ListInbox | Command_ReadItem | Command_UpdateItem | Command_Prompt
+
+export const Command = {
+    BaboonDomainVersion: '0.1.0',
+    BaboonDomainIdentifier: 'reins.api',
+    BaboonTypeIdentifier: 'reins.api/:#Command',
+    BaboonSameInVersions: ["0.1.0"],
+    BaboonForwardReadable: { "0.1.0": "identical" } as { readonly [version: string]: string },
+    BaboonMinReaderVersions: { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" } as { readonly [tier: string]: string },
+    BaboonAdtTypeIdentifier: 'reins.api/:#Command',
+    jsonCodec(): Command_JsonCodec {
+        return Command_JsonCodec.instance
+    }
+} as const
+
+export class Command_ListInbox implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'reins.api/[reins.api/:#Command]#ListInbox' as const;
+    private readonly _pendingOnly: boolean;
+    private readonly _offset: number;
+
+    constructor(pendingOnly: boolean, offset: number) {
+        this._pendingOnly = pendingOnly
+        this._offset = offset
+    }
+
+    public get pendingOnly(): boolean {
+        return this._pendingOnly;
+    }
+    public get offset(): number {
+        return this._offset;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            pendingOnly: this._pendingOnly,
+            offset: this._offset
+        };
+    }
+
+    public with(overrides: {pendingOnly?: boolean; offset?: number}): Command_ListInbox {
+        return new Command_ListInbox(
+            'pendingOnly' in overrides ? overrides.pendingOnly! : this._pendingOnly,
+            'offset' in overrides ? overrides.offset! : this._offset
+        );
+    }
+
+    public static fromPlain(obj: {pendingOnly: boolean; offset: number}): Command_ListInbox {
+        return new Command_ListInbox(
+            obj.pendingOnly,
+            obj.offset
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Command_ListInbox.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Command_ListInbox.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#Command]#ListInbox'
+    public baboonTypeIdentifier() {
+        return Command_ListInbox.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public baboonSameInVersions() {
+        return Command_ListInbox.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public baboonForwardReadable() {
+        return Command_ListInbox.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public baboonMinReaderVersions() {
+        return Command_ListInbox.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Command'
+    public baboonAdtTypeIdentifier() {
+        return Command_ListInbox.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Command_ListInbox_JsonCodec {
+        return Command_ListInbox_JsonCodec.instance
+    }
+}
+
+export class Command_ListInbox_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Command_ListInbox): unknown {
+        if (this !== Command_ListInbox_JsonCodec.lazyInstance.value) {
+          return Command_ListInbox_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "pendingOnly": value.pendingOnly,
+            "offset": value.offset,
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Command_ListInbox {
+        if (this !== Command_ListInbox_JsonCodec .lazyInstance.value) {
+            return Command_ListInbox_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Command_ListInbox (
+            obj["pendingOnly"] as boolean,
+            obj["offset"] as number,
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Command_ListInbox_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Command_ListInbox_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#Command]#ListInbox'
+    public baboonTypeIdentifier() {
+        return Command_ListInbox_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Command'
+    public baboonAdtTypeIdentifier() {
+        return Command_ListInbox_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Command_ListInbox_JsonCodec())
+    public static get instance(): Command_ListInbox_JsonCodec {
+        return Command_ListInbox_JsonCodec.lazyInstance.value
+    }
+}
+
+export class Command_ReadItem implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'reins.api/[reins.api/:#Command]#ReadItem' as const;
+    private readonly _id: string;
+    private readonly _activityOffset: number;
+
+    constructor(id: string, activityOffset: number) {
+        this._id = id
+        this._activityOffset = activityOffset
+    }
+
+    public get id(): string {
+        return this._id;
+    }
+    public get activityOffset(): number {
+        return this._activityOffset;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            id: this._id,
+            activityOffset: this._activityOffset
+        };
+    }
+
+    public with(overrides: {id?: string; activityOffset?: number}): Command_ReadItem {
+        return new Command_ReadItem(
+            'id' in overrides ? overrides.id! : this._id,
+            'activityOffset' in overrides ? overrides.activityOffset! : this._activityOffset
+        );
+    }
+
+    public static fromPlain(obj: {id: string; activityOffset: number}): Command_ReadItem {
+        return new Command_ReadItem(
+            obj.id,
+            obj.activityOffset
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Command_ReadItem.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Command_ReadItem.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#Command]#ReadItem'
+    public baboonTypeIdentifier() {
+        return Command_ReadItem.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public baboonSameInVersions() {
+        return Command_ReadItem.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public baboonForwardReadable() {
+        return Command_ReadItem.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public baboonMinReaderVersions() {
+        return Command_ReadItem.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Command'
+    public baboonAdtTypeIdentifier() {
+        return Command_ReadItem.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Command_ReadItem_JsonCodec {
+        return Command_ReadItem_JsonCodec.instance
+    }
+}
+
+export class Command_ReadItem_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Command_ReadItem): unknown {
+        if (this !== Command_ReadItem_JsonCodec.lazyInstance.value) {
+          return Command_ReadItem_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "id": value.id,
+            "activityOffset": value.activityOffset,
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Command_ReadItem {
+        if (this !== Command_ReadItem_JsonCodec .lazyInstance.value) {
+            return Command_ReadItem_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Command_ReadItem (
+            obj["id"] as string,
+            obj["activityOffset"] as number,
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Command_ReadItem_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Command_ReadItem_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#Command]#ReadItem'
+    public baboonTypeIdentifier() {
+        return Command_ReadItem_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Command'
+    public baboonAdtTypeIdentifier() {
+        return Command_ReadItem_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Command_ReadItem_JsonCodec())
+    public static get instance(): Command_ReadItem_JsonCodec {
+        return Command_ReadItem_JsonCodec.lazyInstance.value
+    }
+}
+
+export class Command_UpdateItem implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'reins.api/[reins.api/:#Command]#UpdateItem' as const;
+    private readonly _id: string;
+    private readonly _revision: number;
+    private readonly _change: Change;
+
+    constructor(id: string, revision: number, change: Change) {
+        this._id = id
+        this._revision = revision
+        this._change = change
+    }
+
+    public get id(): string {
+        return this._id;
+    }
+    public get revision(): number {
+        return this._revision;
+    }
+    public get change(): Change {
+        return this._change;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            id: this._id,
+            revision: this._revision,
+            change: this._change
+        };
+    }
+
+    public with(overrides: {id?: string; revision?: number; change?: Change}): Command_UpdateItem {
+        return new Command_UpdateItem(
+            'id' in overrides ? overrides.id! : this._id,
+            'revision' in overrides ? overrides.revision! : this._revision,
+            'change' in overrides ? overrides.change! : this._change
+        );
+    }
+
+    public static fromPlain(obj: {id: string; revision: number; change: Change}): Command_UpdateItem {
+        return new Command_UpdateItem(
+            obj.id,
+            obj.revision,
+            obj.change
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Command_UpdateItem.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Command_UpdateItem.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#Command]#UpdateItem'
+    public baboonTypeIdentifier() {
+        return Command_UpdateItem.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public baboonSameInVersions() {
+        return Command_UpdateItem.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public baboonForwardReadable() {
+        return Command_UpdateItem.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public baboonMinReaderVersions() {
+        return Command_UpdateItem.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Command'
+    public baboonAdtTypeIdentifier() {
+        return Command_UpdateItem.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Command_UpdateItem_JsonCodec {
+        return Command_UpdateItem_JsonCodec.instance
+    }
+}
+
+export class Command_UpdateItem_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Command_UpdateItem): unknown {
+        if (this !== Command_UpdateItem_JsonCodec.lazyInstance.value) {
+          return Command_UpdateItem_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "id": value.id,
+            "revision": value.revision,
+            "change": Change_JsonCodec.instance.encode(BaboonCodecContext.Default, value.change),
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Command_UpdateItem {
+        if (this !== Command_UpdateItem_JsonCodec .lazyInstance.value) {
+            return Command_UpdateItem_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Command_UpdateItem (
+            obj["id"] as string,
+            obj["revision"] as number,
+            Change_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["change"]),
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Command_UpdateItem_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Command_UpdateItem_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#Command]#UpdateItem'
+    public baboonTypeIdentifier() {
+        return Command_UpdateItem_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Command'
+    public baboonAdtTypeIdentifier() {
+        return Command_UpdateItem_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Command_UpdateItem_JsonCodec())
+    public static get instance(): Command_UpdateItem_JsonCodec {
+        return Command_UpdateItem_JsonCodec.lazyInstance.value
+    }
+}
+
+export class Command_Prompt implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'reins.api/[reins.api/:#Command]#Prompt' as const;
+    private readonly _text: string;
+
+    constructor(text: string) {
+        this._text = text
+    }
+
+    public get text(): string {
+        return this._text;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            text: this._text
+        };
+    }
+
+    public with(overrides: {text?: string}): Command_Prompt {
+        return new Command_Prompt(
+            'text' in overrides ? overrides.text! : this._text
+        );
+    }
+
+    public static fromPlain(obj: {text: string}): Command_Prompt {
+        return new Command_Prompt(
+            obj.text
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Command_Prompt.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Command_Prompt.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#Command]#Prompt'
+    public baboonTypeIdentifier() {
+        return Command_Prompt.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public baboonSameInVersions() {
+        return Command_Prompt.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public baboonForwardReadable() {
+        return Command_Prompt.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public baboonMinReaderVersions() {
+        return Command_Prompt.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Command'
+    public baboonAdtTypeIdentifier() {
+        return Command_Prompt.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Command_Prompt_JsonCodec {
+        return Command_Prompt_JsonCodec.instance
+    }
+}
+
+export class Command_Prompt_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Command_Prompt): unknown {
+        if (this !== Command_Prompt_JsonCodec.lazyInstance.value) {
+          return Command_Prompt_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "text": value.text,
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Command_Prompt {
+        if (this !== Command_Prompt_JsonCodec .lazyInstance.value) {
+            return Command_Prompt_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Command_Prompt (
+            obj["text"] as string,
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Command_Prompt_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Command_Prompt_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#Command]#Prompt'
+    public baboonTypeIdentifier() {
+        return Command_Prompt_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Command'
+    public baboonAdtTypeIdentifier() {
+        return Command_Prompt_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Command_Prompt_JsonCodec())
+    public static get instance(): Command_Prompt_JsonCodec {
+        return Command_Prompt_JsonCodec.lazyInstance.value
+    }
+}
+
+
+export class Command_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Command): unknown {
+        if (this !== Command_JsonCodec.lazyInstance.value) {
+          return Command_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        if (value instanceof Command_ListInbox) {
+                return { "ListInbox": Command_ListInbox_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
+            if (value instanceof Command_ReadItem) {
+                return { "ReadItem": Command_ReadItem_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
+            if (value instanceof Command_UpdateItem) {
+                return { "UpdateItem": Command_UpdateItem_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
+            if (value instanceof Command_Prompt) {
+                return { "Prompt": Command_Prompt_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
+        throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Command {
+        if (this !== Command_JsonCodec .lazyInstance.value) {
+            return Command_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        const key = Object.keys(obj)[0];
+        switch (key) {
+            case "ListInbox": return Command_ListInbox_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "ReadItem": return Command_ReadItem_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "UpdateItem": return Command_UpdateItem_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "Prompt": return Command_Prompt_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+            default: throw new Error("Unknown ADT branch: " + key);
+        }
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Command_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Command_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/:#Command'
+    public baboonTypeIdentifier() {
+        return Command_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Command'
+    public baboonAdtTypeIdentifier() {
+        return Command_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Command_JsonCodec())
+    public static get instance(): Command_JsonCodec {
+        return Command_JsonCodec.lazyInstance.value
+    }
+}

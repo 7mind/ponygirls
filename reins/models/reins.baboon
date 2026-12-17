@@ -1,0 +1,89 @@
+model reins.api
+version "0.1.0"
+
+// GET /api/versions. Both WebSockets require subprotocol reins.<current>.
+root data VersionInfo { current: str minimum: str }
+
+// A fresh opaque route for each connection, not a reusable session id.
+// projectKey identifies one local database and project, not a display name.
+data Presence {
+  host: str
+  projectKey: str
+  project: str
+  sessionId: str
+  name: str
+  busy: bit
+  busySince: opt[str]
+  inbox: bit
+  prompts: bit
+  inboxVersion: str
+}
+data Session { route: str presence: Presence }
+
+enum ItemStatus { Pending Blocked Answered Done Dismissed Asked Unread Viewed }
+data Summary { id: str revision: i32 status: ItemStatus title: str updatedAt: str }
+data Activity { kind: str text: str at: str }
+adt Content {
+  data Question { options: lst[str] recommended: lst[i32] recommendation: str answer: opt[str] }
+  data OperatorAction { instructions: str note: opt[str] }
+  data Answer { text: opt[str] }
+}
+data Item {
+  summary: Summary
+  title: str
+  context: str
+  sessionId: str
+  blocker: opt[str]
+  content: Content
+  activity: lst[Activity]
+  nextActivityOffset: opt[i32]
+}
+
+adt Change {
+  data Answer { text: str }
+  data Done { note: opt[str] }
+  data Dismiss { note: opt[str] }
+  data FollowUp { text: str }
+  data Viewed {}
+}
+adt Target {
+  data Project { projectKey: str }
+  data Session { route: str }
+}
+adt Command {
+  data ListInbox { pendingOnly: bit offset: i32 }
+  data ReadItem { id: str activityOffset: i32 }
+  data UpdateItem { id: str revision: i32 change: Change }
+  data Prompt { text: str }
+}
+
+enum Failure { Offline Conflict Invalid Unavailable Uncertain NotFound Busy }
+adt Result {
+  data Page { items: lst[Summary] nextOffset: opt[i32] }
+  data Detail { item: Item }
+  data Saved { id: str revision: i32 }
+  data Submitted { busy: bit }
+  data Refused { code: Failure }
+}
+
+// Browser ids strictly increase on one connection. Only the server assigns
+// tickets; a reply is valid only on the exact bridge that received it.
+root adt ClientFrame {
+  data Publish { presence: Presence }
+  data Finish { ticket: str result: Result }
+  data Call { id: i32 target: Target command: Command }
+}
+root adt ServerFrame {
+  data Roster { sessions: lst[Session] }
+  data Dispatch { ticket: str command: Command }
+  data Reply { id: i32 result: Result }
+}
+
+// Browser-only, same session and actor checks as account mutations.
+root adt NetworkRequest {
+  data Status {}
+  data Connect { authKey: str }
+  data Disconnect {}
+}
+enum NetworkState { Off Connecting Online Failed }
+root data NetworkStatus { state: NetworkState url: str }

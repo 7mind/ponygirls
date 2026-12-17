@@ -1,0 +1,11 @@
+{
+  "scheme" : 3,
+  "locks" : {
+    "reins.api" : [
+      {
+        "version" : "0.1.0",
+        "sigId" : "ab7eaa90549fda3b22d82036ad7f4751f66a591d6e0c39650bc2da2b2a58ab87"
+      }
+    ]
+  }
+}
