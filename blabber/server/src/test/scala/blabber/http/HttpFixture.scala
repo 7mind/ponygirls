@@ -2,6 +2,7 @@ package blabber.http
 
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
+import blabber.application.{ChatFailure, LiveReads}
 import blabber.auth.{AccountLayer, AuthConfig, BlabberAuth, DeclaredIds, PublishedAuth}
 import blabber.domain.{Caller, Limits, LiveLimits}
 import blabber.storage.{BlabberStorage, ChatStore, MemoryBlabberStorage, PostgresBlabberStorage}
@@ -15,7 +16,7 @@ import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.auth.{ImperativeRuntime, IndexingPolicy, PasswordHasher, Totp, UnitsOpen}
 import ponygirls.retrieval.postgres.PostgresRetrieval
-import ponygirls.runtime.JdbcDatabase
+import ponygirls.runtime.{CheckedIO, JdbcDatabase}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
 import scala.concurrent.duration.*
 
@@ -262,15 +263,15 @@ object Routes {
     _ <- Resource.eval(accounts.install(Accounts.auth))
     world <- Resource.eval(World.create(built, built, limits, blabber.application.PostLimiter.Capacity, othersDirectAllowed = true, search))
     // The service's reads; while `readsFail` is set, what an account may read cannot be read.
-    reads = new blabber.application.LiveReads {
-      def members(rooms: Set[String]): IO[Map[String, Set[String]]] = world.service.members(rooms)
-      def readableRooms(caller: Caller): IO[Map[String, Int]] =
-        readsFail.get.ifM(IO.raiseError(new IllegalStateException("store unavailable")), world.service.readableRooms(caller))
+    reads = new LiveReads[CheckedIO] {
+      def members(rooms: Set[String]): CheckedIO[ChatFailure, Map[String, Set[String]]] = world.chat.members(rooms)
+      def readableRooms(caller: Caller): CheckedIO[ChatFailure, Map[String, Int]] =
+        readsFail.get.ifM(IO.raiseError(new IllegalStateException("store unavailable")), world.chat.readableRooms(caller))
     }
-    hub <- LiveHub.resource(reads, world.service, world.commits, live, LiveTiming(Heartbeat), world.time, log)
+    hub <- LiveHub.resource(reads, world.chat, world.commits, live, LiveTiming(Heartbeat), world.time, log)
     _ <- Resource.eval(IO.whenA(told)(accounts.attach(hub)))
     ws <- Resource.eval(WebSocketBuilder2[IO])
-  } yield (new Routes(world, new Http(accounts.callers, accounts.origins, accounts.accounts, world.service, world.search, hub, connections,
+  } yield (new Routes(world, new Http(accounts.callers, accounts.origins, accounts.accounts, world.chat, world.search, hub, connections,
     new WebRoot(pages, accounts.origins), None, Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws, storage), built)
   def create(limits: Limits, store: ChatStore => ChatStore, live: LiveLimits): Resource[IO, Routes] = create(limits, store, live, Backend.memory, told = true)
   def create(limits: Limits, store: ChatStore => ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)

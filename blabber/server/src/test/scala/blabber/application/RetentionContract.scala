@@ -3,17 +3,17 @@ package blabber.application
 import blabber.domain.*
 import blabber.storage.Expired
 import blabber.support.Fixtures.*
-import cats.effect.{IO, Ref}
+import cats.effect.IO
 import cats.syntax.all.*
 import scala.concurrent.duration.*
 
 trait RetentionContract { self: ContractBase =>
   /** The interval a test injects; the production interval is the one of `blabber/docs/config.example.json`. */
-  private val Interval = 5.minutes
+  private val Interval = SweepInterval
 
   check("the sweeper deletes, at each interval, the messages older than their room's retention and the participants that left before it") { world => for {
-    reports <- Ref.of[IO, Vector[String]](Vector.empty)
-    sweeper <- new Sweeper(world.service, world.time, Interval, line => reports.update(_ :+ line)).run.start
+    sweeper <- world.sweeping.start
+    reports = world.notices
     swept = (passes: Int) => eventually(s"$passes sweeps ended")((world.time.sleepers, world.time.now, world.store.used).mapN((timers, now, used) =>
       timers == Vector(now.plusMillis(Interval.toMillis)) && used.open == 0))
     _ <- world.attach(Alice, "pi:a1", "api", topic = Some("old topic"))

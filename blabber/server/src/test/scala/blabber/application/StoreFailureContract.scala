@@ -1,10 +1,10 @@
 package blabber.application
 
 import blabber.domain.*
-import blabber.storage.Expired
+import blabber.storage.{Expired, TransferRefused}
 import blabber.support.*
 import blabber.support.Fixtures.*
-import cats.effect.{IO, Ref}
+import cats.effect.IO
 import cats.syntax.all.*
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
@@ -36,6 +36,57 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
   private def bodies(messages: Vector[Message]): Vector[String] = messages.map(_.body)
   private def refuse(f: Failing, failure: StorageFailure, times: Int = 1): IO[Unit] = f.store.failNext(StoreEntry.Transaction, failure, FailurePoint.Refused, times)
   private def failed[A](program: IO[A]): IO[Option[Throwable]] = program.attempt.map(_.left.toOption)
+
+  check("re-running one post returns refusals by identity, leaves defects on the fiber and replays a lost commit without announcing or charging it twice",
+    Fixtures.limits.copy(postsPerMinute = 1)) { f => import f.*; for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    before <- world.announced
+    command = Post(MainRoom, "pi:a1", Vector.empty, "one body", None, "one request")
+    post = world.chat.post(Alice, command)
+    _ <- refuse(f, conflict)
+    invalid <- world.chat.post(Alice, command.copy(body = ""))
+    _ = assertEquals(invalid.left.toOption.collect { case fault: Fault => fault.code }, Some(FaultCode.Invalid))
+    // Validation did not consume the armed refusal, and the service must not make a client's write again.
+    refused <- post
+    _ = assert(refused.left.exists(_ eq conflict))
+    _ <- store.failNext(StoreEntry.Transaction, TransferRefused.RetiredWrite, FailurePoint.Refused)
+    retired <- post
+    _ = assert(retired.left.exists(_ eq TransferRefused.RetiredWrite))
+    _ = assertEquals(world.limiter.participants, 0)
+    // These failures fire only if the synchronous callback returns normally. Both refusals must abort it.
+    didNotAbort = new IllegalStateException("a refused unit returned normally")
+    _ <- store.failNext(StoreEntry.Transaction, didNotAbort, FailurePoint.Refused)
+    denied <- world.chat.post(Bob, command)
+    _ = assertEquals(denied.left.toOption.collect { case fault: Fault => fault.code }, Some(FaultCode.Forbidden))
+    _ <- store.failNext(StoreEntry.Read, didNotAbort, FailurePoint.Refused)
+    hidden <- world.chat.history(Bob, History(MainRoom, None, None, 0, othersDirect = true))
+    _ = assertEquals(hidden.left.toOption.collect { case fault: Fault => fault.code }, Some(FaultCode.NotFound))
+    defect = new IllegalStateException("lost answer")
+    _ <- store.failNext(StoreEntry.Transaction, defect, FailurePoint.AfterCommit)
+    lost <- post.attempt
+    _ = assert(lost.left.exists(_ eq defect))
+    replay <- post
+    _ = assert(replay.exists(p => p.seq == 1 && p.replayed))
+    _ <- expectFault(world.post(Alice, "pi:a1", "another body"), FaultCode.RateLimited)
+    stored <- world.all()
+    after <- world.announced
+    _ = assertEquals((bodies(stored), after), (Vector(command.body), before))
+  } yield () }
+
+  check("a refusal on the second read of a waiting pull ends that pull with the same failure and releases both the subscription and timer") { f => import f.*; for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    before <- world.store.used
+    pull <- world.chat.pull(Alice, Pull(MainRoom, "pi:a1", 0, 1, limits.pullMaxWait.toMillis.toInt, Activity.Idle)).start
+    _ <- eventually("the pull has read once and is waiting")((world.store.used, world.signals.subscribers(MainRoom), world.time.sleepers).mapN {
+      (used, waiting, timers) => used == StoreUse(0, before.ended + 1) && waiting == 1 && timers.size == 1
+    })
+    _ <- refuse(f, conflict)
+    _ <- world.signals.publish(MainRoom)
+    result <- pull.joinWithNever
+    _ = assert(result.left.exists(_ eq conflict))
+    left <- (world.store.used, world.signals.rooms, world.time.sleepers).tupled
+    _ = assertEquals(left, (StoreUse(0, before.ended + 2), 0, Vector.empty))
+  } yield () }
 
   check("a post the store refused is not counted, whatever the refusal: nothing is stored, nobody is told, another request with the same body is no duplicate, and the minute's count is free",
     Fixtures.limits.copy(postsPerMinute = 2)) { f => import f.*; for {
@@ -150,10 +201,10 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
   }
 
   check("a retention pass ends on a failure of the store that leaves the outcome unknown; the sweeper reports rooms it left by number and code, a failed pass by the code, and nothing for a refusal it made good") { f => import f.*
-    val Interval = 5.minutes
+    val Interval = SweepInterval
     for {
-      reports <- Ref.of[IO, Vector[String]](Vector.empty)
-      sweeper <- new Sweeper(world.service, world.time, Interval, line => reports.update(_ :+ line)).run.start
+      sweeper <- world.sweeping.start
+      reports = world.notices
       // The sweeper waits for its first interval before the clock moves: a barrier, not a poll.
       _ <- world.time.sleeping(_ == Start.plusMillis(Interval.toMillis))
       pass = (passes: Int) => eventually(s"$passes sweeps ended")((world.time.sleepers, world.time.now, world.store.used).mapN((timers, now, used) =>
@@ -178,6 +229,15 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
       _ <- world.time.advance(Interval)
       quiet <- pass(4)
       _ = assertEquals(quiet, Vector.empty)
+      // Even an unclassified defect ends just this pass. Its message must not reach the report.
+      defect = new IllegalStateException("private store detail")
+      _ <- store.failNext(StoreEntry.Read, defect, FailurePoint.Refused)
+      _ <- world.time.advance(Interval)
+      failedPass <- pass(5)
+      _ = assert(failedPass.exists(_.contains(defect.getClass.getSimpleName)) && !failedPass.exists(_.contains(defect.getMessage)))
+      _ <- world.time.advance(Interval)
+      resumed <- pass(6)
+      _ = assertEquals(resumed, Vector.empty)
       _ <- sweeper.cancel
     } yield ()
   }

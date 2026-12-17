@@ -1,13 +1,12 @@
-package blabber.support
+package blabber.application
 
-import blabber.application.TimeSource
 import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
 import java.time.Instant
 import scala.concurrent.duration.FiniteDuration
 
-/** A clock that moves only when a test moves it. A sleeper wakes when the clock reaches its time, never earlier; a
-  * cancelled sleeper is forgotten. */
+/** A clock for the controlled world that moves only when advanced. A sleeper wakes when the clock reaches its
+  * time, never earlier; a cancelled sleeper is forgotten. */
 final class ManualTime private (state: Ref[IO, ManualTime.State]) extends TimeSource {
   import ManualTime.*
 

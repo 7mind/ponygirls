@@ -19,7 +19,7 @@ final class PostLimiterSuite extends munit.FunSuite {
   private def admitted(limiter: PostLimiter, participant: Long, body: String, at: Instant): PostLimiter.Charge = admitted(post(limiter, participant, body, at))
 
   test("the map never holds more participants than its capacity: one that does not fit is refused until a window has passed, and no open window is dropped for it") {
-    val limiter = new PostLimiter(2, minute, capacity = 3)
+    val limiter = new PostLimiter(PostLimiter.Settings(2, minute, capacity = 3))
     admitted(limiter, 1L, "a", start)
     admitted(limiter, 2L, "a", start.plusSeconds(10))
     admitted(limiter, 3L, "a", start.plusSeconds(20))
@@ -41,7 +41,7 @@ final class PostLimiterSuite extends munit.FunSuite {
   }
 
   test("what was counted for a participant when it left is dropped, and makes room at once; what it posts after returning stays") {
-    val limiter = new PostLimiter(2, minute, capacity = 1)
+    val limiter = new PostLimiter(PostLimiter.Settings(2, minute, capacity = 1))
     admitted(limiter, 1L, "a", start)
     assertEquals(post(limiter, 2L, "a", start), Admission.Saturated(minute))
     val leaving = limiter.held(1L)
@@ -60,7 +60,7 @@ final class PostLimiterSuite extends munit.FunSuite {
   }
 
   test("a request that is already counted is admitted on that count: neither a duplicate nor a second count") {
-    val limiter = new PostLimiter(2, minute, PostLimiter.Capacity)
+    val limiter = new PostLimiter(PostLimiter.Settings(2, minute, PostLimiter.Capacity))
     val first = admitted(limiter.admit(1L, "call-1", "same words", start))
     assertEquals(limiter.admit(1L, "call-2", "same words", start.plusSeconds(1)), Admission.Duplicate)
     val again = admitted(limiter.admit(1L, "call-1", "same words", start.plusSeconds(2)))
@@ -76,14 +76,14 @@ final class PostLimiterSuite extends munit.FunSuite {
   }
 
   test("entries live as long as the longer of the two windows") {
-    val limiter = new PostLimiter(20, Duration.ofSeconds(600), PostLimiter.Capacity)
+    val limiter = new PostLimiter(PostLimiter.Settings(20, Duration.ofSeconds(600), PostLimiter.Capacity))
     admitted(limiter, 1L, "hello", start)
     limiter.prune(start.plusSeconds(599))
     assertEquals(limiter.participants, 1)
     assertEquals(post(limiter, 1L, "hello", start.plusSeconds(599)), Admission.Duplicate)
     limiter.prune(start.plusSeconds(600))
     assertEquals(limiter.participants, 0)
-    val short = new PostLimiter(1, Duration.ofSeconds(1), PostLimiter.Capacity)
+    val short = new PostLimiter(PostLimiter.Settings(1, Duration.ofSeconds(1), PostLimiter.Capacity))
     admitted(short, 1L, "hello", start)
     short.prune(start.plusSeconds(59))
     assertEquals(post(short, 1L, "other", start.plusSeconds(59)), Admission.RateLimited(Duration.ofSeconds(1)))
@@ -92,7 +92,7 @@ final class PostLimiterSuite extends munit.FunSuite {
   }
 
   test("a refused post is not counted and a refunded post is forgotten") {
-    val limiter = new PostLimiter(2, minute, PostLimiter.Capacity)
+    val limiter = new PostLimiter(PostLimiter.Settings(2, minute, PostLimiter.Capacity))
     admitted(limiter, 1L, "one", start)
     val second = admitted(limiter, 1L, "two", start.plusSeconds(10))
     assertEquals(post(limiter, 1L, "three", start.plusSeconds(20)), Admission.RateLimited(Duration.ofSeconds(40)))
@@ -104,7 +104,7 @@ final class PostLimiterSuite extends munit.FunSuite {
   }
 
   test("the limiter holds a digest of a body, never the body") {
-    val limiter = new PostLimiter(2, minute, PostLimiter.Capacity)
+    val limiter = new PostLimiter(PostLimiter.Settings(2, minute, PostLimiter.Capacity))
     val charge = admitted(limiter, 1L, "a body that must not be retained", start)
     assertEquals(charge.counted.getClass.getDeclaredFields.map(_.getType).toSet, Set[Class[?]](classOf[Instant], classOf[String], classOf[Array[Byte]]))
     assert(charge.counted.requestId.startsWith("request-"))

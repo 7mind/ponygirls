@@ -1,6 +1,6 @@
 package blabber.application
 
-import cats.effect.IO
+import izumi.functional.bio.{Applicative2, F}
 
 /** Told after a commit that changed a room (a message, the roster, the topic, an archive): the room and a head the
   * room had no later than that commit. It is the head after the commit where the commit's unit held the room's
@@ -10,9 +10,9 @@ import cats.effect.IO
   * that may not have committed. Like the room signals it is an optimisation: a reader that
   * misses a call catches up from the store. `committed` must not fail; a failure reaches the caller of the operation,
   * whose change is committed. The live hints plug in here. */
-trait CommitListener {
-  def committed(room: String, head: Int): IO[Unit]
+trait CommitListener[F[+_, +_]] {
+  def committed(room: String, head: Int): F[Nothing, Unit]
 }
 object CommitListener {
-  val none: CommitListener = (_, _) => IO.unit
+  def none[F[+_, +_]: Applicative2]: CommitListener[F] = (_, _) => F.unit
 }
