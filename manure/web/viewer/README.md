@@ -19,7 +19,7 @@ origin under `<mount>/__manure/shell/` independently of the dashboard and the vi
 (spec `docs/drafts/20261117-2130-dashboard-redesign-spec.md` §3.3). The shell hydrates
 `span[data-icon]` placeholders and displays `manure:toast` events. Without a shell
 directory the viewer still renders, without shared icons, toasts or the shared styles;
-Copy raw and Download original keep visible text in that case.
+Copy formatted, Copy raw and Download original keep visible text in that case.
 
 ## Build and check
 
@@ -148,10 +148,12 @@ Markdown previews have a **Rendered | Raw** switch in the bar. Raw displays the
 fetched UTF-8 source as inert, selectable, line-numbered text, with local highlighting
 for headings, quotes, lists and fenced blocks. Switching views does not refetch or
 rerender the file. **Copy raw**, beside **Download original**, copies that same source
-text and confirms with a toast. The two actions are icons in the bar, with their
-names shown as tooltips. Clipboard failure is reported with guidance to select
-the raw text manually. Directory READMEs are rendered only; their section head links to
-the full viewer. Clipboard
+text and confirms with a toast. **Copy formatted** copies the sanitized rendered
+preview as rich HTML with a plain-text alternative, excluding viewer controls;
+pasting into a rich-text editor preserves its formatting. Both actions are icons
+in the bar, with their names shown as tooltips. Clipboard failure is reported
+with guidance to select the corresponding text manually. Directory READMEs are
+rendered only; their section head links to the full viewer. Clipboard
 access requires a secure browser context and permission. Download original remains
 available for byte-exact downloads, including files outside the text preview limit.
 Source/copy controls remain usable if Markdown rendering fails after loading.
