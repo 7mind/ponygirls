@@ -3,6 +3,7 @@ import type { JournalSource } from "@ponygirls/pi-settings";
 import type { Clock, Connection, Credentials, Events, Session, Transport } from "./bridge.ts";
 import type { Access, Overrides, Preferences, SettingsContext } from "./settings.ts";
 import type { TokenFile } from "./configuration.ts";
+import type { RemoteAction } from "./activity.ts";
 
 export class MemoryTokenFile implements TokenFile {
   readonly files = new Map<string, string>();
@@ -30,6 +31,7 @@ export class MemorySession implements Session, SettingsContext {
   label = "";
   flags: Access = { inbox: false, prompts: false };
   readonly prompts: string[] = [];
+  readonly activity: RemoteAction[] = [];
   readonly entries: SessionEntry[] = [];
   readonly sessionManager: JournalSource = {
     getSessionId: () => this.sessionId,
@@ -47,6 +49,7 @@ export class MemorySession implements Session, SettingsContext {
   name(): string { return this.label; }
   isIdle(): boolean { return this.idle; }
   offer(text: string): void { this.prompts.push(text); this.idle = false; }
+  record(action: RemoteAction): void { this.activity.push(action); }
 }
 
 export class MemoryClock implements Clock {

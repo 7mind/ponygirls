@@ -1,10 +1,12 @@
 import { hostname } from "node:os";
 import { CONFIG_DIR_NAME, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { journalOf } from "@ponygirls/pi-settings";
+import { ACTIVITY_ENTRY, readAction, type RemoteAction } from "./src/activity.ts";
 import { Bridge, type Session } from "./src/bridge.ts";
-import { childProcess, credentials } from "./src/configuration.ts";
+import { childProcess, credentials, serverOrigin } from "./src/configuration.ts";
 import { DiskPreferences, DiskTokenFile, localProject, SystemClock, WebSocketTransport } from "./src/node.ts";
 import { ReinsSettings } from "./src/settings.ts";
+import { registerUI, ReinsView, type ViewContext } from "./src/ui.ts";
 
 function bind(pi: ExtensionAPI, ctx: ExtensionContext) {
   const agentDir = getAgentDir();
@@ -16,17 +18,41 @@ function bind(pi: ExtensionAPI, ctx: ExtensionContext) {
     ctx.sessionManager === journal && journal.getSessionId() === sessionId && journal.getHeader() === header;
   const settings = new ReinsSettings(pi, { cwd, sessionManager: journal, isProjectTrusted: () => ctx.isProjectTrusted() },
     new DiskPreferences(), agentDir, CONFIG_DIR_NAME, current);
+  let recent: RemoteAction | null | undefined;
   const session: Session = {
     sessionId, current, access: () => settings.access(), name: () => pi.getSessionName() ?? "", isIdle: () => ctx.isIdle(),
     // Pi checks busy again after async input hooks. Specify the race policy even when idle now.
     offer: text => pi.sendUserMessage(text, { deliverAs: "followUp", expandPromptTemplates: false }),
+    record(action) {
+      recent = action;
+      try { pi.appendEntry(ACTIVITY_ENTRY, { version: 1, sessionId, ...action }); }
+      catch { ctx.ui.notify("Reins: the remote action occurred but its transcript entry could not be saved.", "error"); }
+    },
   };
+  const clock = new SystemClock(), server = serverOrigin(process.env.PI_REINS_URL);
   const bridge = new Bridge(session, {
-    credentials: credentials(process.env, new DiskTokenFile()), clock: new SystemClock(), transport: new WebSocketTransport(),
+    credentials: credentials(process.env, new DiskTokenFile()), clock, transport: new WebSocketTransport(),
     project: () => localProject(hostname(), agentDir, cwd),
   });
+  const context: ViewContext = {
+    sessionId, current, clock, settings, server, refresh: () => bridge.refresh(),
+    reading() {
+      if (recent === undefined) {
+        const last = journal.getEntries().findLast(entry => entry.type === "custom" && entry.customType === ACTIVITY_ENTRY);
+        recent = last?.type === "custom" ? readAction(last.data, sessionId) : null;
+      }
+      let snapshot;
+      try { snapshot = settings.read(); } catch { snapshot = null; }
+      return { server, connection: bridge.connection(), settings: snapshot, recent, now: Date.parse(clock.timestamp()) };
+    },
+  };
+  let view = new ReinsView(context);
   bridge.start();
-  return { settings, bridge, stop: () => { active = false; bridge.stop(); } };
+  return {
+    get view() { return view; }, bridge,
+    navigate() { view.dispose(); view = new ReinsView(context); bridge.refresh(); },
+    stop() { active = false; bridge.stop(); view.dispose(); },
+  };
 }
 
 export default function reins(pi: ExtensionAPI): void {
@@ -38,8 +64,9 @@ export default function reins(pi: ExtensionAPI): void {
     if (ctx.mode === "tui" && ctx.hasUI) binding = bind(pi, ctx);
   });
   pi.on("session_shutdown", stop);
-  pi.on("session_tree", () => binding?.bridge.refresh());
+  pi.on("session_tree", () => binding?.navigate());
   pi.on("session_info_changed", () => binding?.bridge.refresh());
   pi.on("agent_start", () => binding?.bridge.startedRun());
   pi.on("agent_settled", () => binding?.bridge.settled());
+  registerUI(pi, () => binding?.view);
 }

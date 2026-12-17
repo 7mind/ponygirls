@@ -10,10 +10,10 @@ export interface Access { inbox: boolean; prompts: boolean }
 export type Overrides = ScopedSettingOverrides<Access>;
 export const FILENAME = "reins.json";
 export const SESSION_SETTING = "ponygirls.reins.settings";
-const KEYS = ["inbox", "prompts"] as const;
-const FIELDS = {
-  inbox: scopedBooleanField("Share project inbox", "Read and update this project's inbox."),
-  prompts: scopedBooleanField("Accept prompts", "Submit user messages to this session."),
+export const KEYS = ["inbox", "prompts"] as const;
+export const FIELDS = {
+  inbox: scopedBooleanField("Share project inbox", "Your signed-in browsers can read and update this project's inbox, including items from closed sessions. Trust the server with those items and session details."),
+  prompts: scopedBooleanField("Accept prompts", "Your signed-in browsers can prompt this session with all its permissions. Trust the server with prompts and session details."),
 };
 
 export interface Preferences {
@@ -32,6 +32,12 @@ export function overrides(record: unknown, session: boolean): Overrides {
     values[key] = value;
   }
   return Object.freeze(values);
+}
+
+export function permission(snapshot: ScopedSettingsSnapshot<Access>, key: keyof Access) {
+  const { value, origin } = resolveScopedSetting(snapshot, key, "effective");
+  const blocked = value && !snapshot.projectTrusted && origin !== "session";
+  return { enabled: value && !blocked, origin, blocked };
 }
 
 export interface SettingsContext {
@@ -71,11 +77,7 @@ export class ReinsSettings {
 
   access(): Access {
     const snapshot = this.read();
-    const allowed = (key: keyof Access) => {
-      const { value, origin } = resolveScopedSetting(snapshot, key, "effective");
-      return value && (snapshot.projectTrusted || origin === "session");
-    };
-    return { inbox: allowed("inbox"), prompts: allowed("prompts") };
+    return { inbox: permission(snapshot, "inbox").enabled, prompts: permission(snapshot, "prompts").enabled };
   }
 
   apply(scope: ScopedSettingsScope, changes: readonly ScopedSettingChange<Access>[], signal: AbortSignal): void {
