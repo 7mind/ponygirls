@@ -29,12 +29,12 @@ lazy val reins = project.in(file(".")).dependsOn(contracts).settings(
     "io.7mind.izumi" %% "logstage-adapter-slf4j" % izumiVersion,
     "io.7mind.izumi" %% "distage-testkit-scalatest" % izumiVersion % Test,
     "dev.zio" %% "zio" % "2.1.26",
-    "org.typelevel" %% "cats-effect" % "3.7.1" cross CrossVersion.for3Use2_13,
+    ("org.typelevel" %% "cats-effect" % "3.7.1").cross(CrossVersion.for3Use2_13),
     "org.typelevel" % "scalac-compat-annotation_2.13" % "0.1.4",
     "org.postgresql" % "postgresql" % "42.7.14",
     "com.zaxxer" % "HikariCP" % "7.1.0",
-    "org.http4s" %% "http4s-ember-server" % http4sVersion cross CrossVersion.for3Use2_13,
-    "org.http4s" %% "http4s-dsl" % http4sVersion cross CrossVersion.for3Use2_13
+    ("org.http4s" %% "http4s-ember-server" % http4sVersion).cross(CrossVersion.for3Use2_13),
+    ("org.http4s" %% "http4s-dsl" % http4sVersion).cross(CrossVersion.for3Use2_13)
   ),
   Compile / run / fork := true,
   Test / fork := true

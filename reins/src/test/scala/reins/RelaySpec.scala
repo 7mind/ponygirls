@@ -1,5 +1,6 @@
 package reins
 
+import distage.ModuleDef
 import distage.plugins.PluginConfig
 import izumi.distage.testkit.model.TestConfig
 import izumi.distage.testkit.scalatest.Spec2
@@ -27,16 +28,18 @@ private[reins] trait Scene {
   def bridge: IO[Throwable, Client]
 }
 
+trait SceneFactory {
+  def start: ZIO[zio.Scope, Throwable, Scene]
+}
+
 abstract class Conversations extends Spec2[IO] {
   import Examples.*
-  protected def scene(relay: Relay[IO]): ZIO[zio.Scope, Throwable, Scene]
-
-  private def check(relay: Relay[IO])(test: Scene => IO[Throwable, Unit]): IO[Throwable, Unit] =
-    ZIO.scoped(scene(relay).flatMap(test)).timeoutFail(new AssertionError("no response from Reins"))(zio.Duration.fromSeconds(10))
+  private def check(factory: SceneFactory)(test: Scene => IO[Throwable, Unit]): IO[Throwable, Unit] =
+    ZIO.scoped(factory.start.flatMap(test)).timeoutFail(new AssertionError("no response from Reins"))(zio.Duration.fromSeconds(10))
 
   "A live project" should {
-    "route a prompt only to its selected connection and return the bridge receipt to the sender" in { (relay: Relay[IO]) =>
-      check(relay) { s => for {
+    "route a prompt only to its selected connection and return the bridge receipt to the sender" in { (factory: SceneFactory) =>
+      check(factory) { s => for {
         browser <- s.browser
         zero <- browser.read
         _ <- ZIO.succeed(assert(zero == Roster(Nil)))
@@ -70,8 +73,8 @@ abstract class Conversations extends Spec2[IO] {
       } yield () }
     }
 
-    "report an interrupted write as uncertain and remove the last disconnected project" in { (relay: Relay[IO]) =>
-      check(relay) { s => for {
+    "report an interrupted write as uncertain and remove the last disconnected project" in { (factory: SceneFactory) =>
+      check(factory) { s => for {
         browser <- s.browser
         _ <- browser.read
         a <- s.bridge
@@ -98,7 +101,13 @@ trait RelayEnv extends Spec2[IO] {
 }
 
 final class DirectConversations extends Conversations with RelayEnv {
-  protected def scene(relay: Relay[IO]): ZIO[zio.Scope, Throwable, Scene] = ZIO.succeed(new Scene {
+  override protected def config: TestConfig = super.config.copy(moduleOverrides = super.config.moduleOverrides ++ new ModuleDef {
+    make[SceneFactory].from[Direct]
+  })
+}
+
+final class Direct(relay: Relay[IO]) extends SceneFactory {
+  def start: ZIO[zio.Scope, Throwable, Scene] = ZIO.succeed(new Scene {
     def browser = connect(Side.Browser)
     def bridge = connect(Side.Bridge)
     private def connect(side: Side) = relay.open(Owner("me"), side).mapError(e => new IllegalStateException(e.toString)).map { peer =>
