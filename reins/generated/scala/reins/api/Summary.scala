@@ -8,7 +8,9 @@ package reins.api {
     revision: Int,
     status: ItemStatus,
     title: String,
-    updatedAt: String
+    updatedAt: String,
+    sessionId: String,
+    createdAt: String
   ) extends BaboonGeneratedLatest {
     override def baboonDomainVersion: String = Summary.baboonDomainVersion
     override def baboonDomainIdentifier: String = Summary.baboonDomainIdentifier
@@ -42,7 +44,9 @@ package reins.api {
         "revision" -> Json.fromInt(value.revision),
         "status" -> ItemStatus_JsonCodec.instance.encode(ctx, value.status),
         "title" -> Json.fromString(value.title),
-        "updatedAt" -> Json.fromString(value.updatedAt)
+        "updatedAt" -> Json.fromString(value.updatedAt),
+        "sessionId" -> Json.fromString(value.sessionId),
+        "createdAt" -> Json.fromString(value.createdAt)
       )
     }
     
@@ -58,7 +62,9 @@ package reins.api {
             status <- getField(jsonObject, "status").flatMap(v => ItemStatus_JsonCodec.circeDecoder(v.hcursor))
             title <- getField(jsonObject, "title").flatMap(v => decodeString(v.hcursor))
             updatedAt <- getField(jsonObject, "updatedAt").flatMap(v => decodeString(v.hcursor))
-          } yield Summary(id,revision,status,title,updatedAt)
+            sessionId <- getField(jsonObject, "sessionId").flatMap(v => decodeString(v.hcursor))
+            createdAt <- getField(jsonObject, "createdAt").flatMap(v => decodeString(v.hcursor))
+          } yield Summary(id,revision,status,title,updatedAt,sessionId,createdAt)
         case _ => Left(new IllegalArgumentException("Cannot decode $wire to Summary: object expected"))
       }
     }

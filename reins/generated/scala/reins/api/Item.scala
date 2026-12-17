@@ -7,7 +7,6 @@ package reins.api {
     summary: Summary,
     title: String,
     context: String,
-    sessionId: String,
     blocker: Option[String],
     content: Content,
     activity: List[Activity],
@@ -44,7 +43,6 @@ package reins.api {
         "summary" -> Summary_JsonCodec.instance.encode(ctx, value.summary),
         "title" -> Json.fromString(value.title),
         "context" -> Json.fromString(value.context),
-        "sessionId" -> Json.fromString(value.sessionId),
         "blocker" -> value.blocker.map(v => Json.fromString(v)).getOrElse(Json.Null),
         "content" -> Content_JsonCodec.instance.encode(ctx, value.content),
         "activity" -> Json.fromValues(value.activity.map(e => Activity_JsonCodec.instance.encode(ctx, e))),
@@ -62,12 +60,11 @@ package reins.api {
             summary <- getField(jsonObject, "summary").flatMap(v => Summary_JsonCodec.circeDecoder(v.hcursor))
             title <- getField(jsonObject, "title").flatMap(v => decodeString(v.hcursor))
             context <- getField(jsonObject, "context").flatMap(v => decodeString(v.hcursor))
-            sessionId <- getField(jsonObject, "sessionId").flatMap(v => decodeString(v.hcursor))
             blocker <- getField(jsonObject, "blocker").flatMap(v => decodeOption(decodeString)(v.hcursor))
             content <- getField(jsonObject, "content").flatMap(v => Content_JsonCodec.circeDecoder(v.hcursor))
             activity <- getField(jsonObject, "activity").flatMap(v => decodeList(Activity_JsonCodec.circeDecoder)(v.hcursor))
             nextActivityOffset <- getField(jsonObject, "nextActivityOffset").flatMap(v => decodeOption(BaboonJsonCodec.decodeInt)(v.hcursor))
-          } yield Item(summary,title,context,sessionId,blocker,content,activity,nextActivityOffset)
+          } yield Item(summary,title,context,blocker,content,activity,nextActivityOffset)
         case _ => Left(new IllegalArgumentException("Cannot decode $wire to Item: object expected"))
       }
     }

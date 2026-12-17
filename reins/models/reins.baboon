@@ -21,7 +21,7 @@ data Presence {
 data Session { route: str presence: Presence }
 
 enum ItemStatus { Pending Blocked Answered Done Dismissed Asked Unread Viewed }
-data Summary { id: str revision: i32 status: ItemStatus title: str updatedAt: str }
+data Summary { id: str revision: i32 status: ItemStatus title: str updatedAt: str sessionId: str createdAt: str }
 data Activity { kind: str text: str at: str }
 adt Content {
   data Question { options: lst[str] recommended: lst[i32] recommendation: str answer: opt[str] }
@@ -32,7 +32,6 @@ data Item {
   summary: Summary
   title: str
   context: str
-  sessionId: str
   blocker: opt[str]
   content: Content
   activity: lst[Activity]

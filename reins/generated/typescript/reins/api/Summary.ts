@@ -8,13 +8,17 @@ export class Summary implements BaboonGeneratedLatest {
     private readonly _status: ItemStatus;
     private readonly _title: string;
     private readonly _updatedAt: string;
+    private readonly _sessionId: string;
+    private readonly _createdAt: string;
 
-    constructor(id: string, revision: number, status: ItemStatus, title: string, updatedAt: string) {
+    constructor(id: string, revision: number, status: ItemStatus, title: string, updatedAt: string, sessionId: string, createdAt: string) {
         this._id = id
         this._revision = revision
         this._status = status
         this._title = title
         this._updatedAt = updatedAt
+        this._sessionId = sessionId
+        this._createdAt = createdAt
     }
 
     public get id(): string {
@@ -32,6 +36,12 @@ export class Summary implements BaboonGeneratedLatest {
     public get updatedAt(): string {
         return this._updatedAt;
     }
+    public get sessionId(): string {
+        return this._sessionId;
+    }
+    public get createdAt(): string {
+        return this._createdAt;
+    }
 
     public toJSON(): Record<string, unknown> {
         return {
@@ -39,27 +49,33 @@ export class Summary implements BaboonGeneratedLatest {
             revision: this._revision,
             status: this._status,
             title: this._title,
-            updatedAt: this._updatedAt
+            updatedAt: this._updatedAt,
+            sessionId: this._sessionId,
+            createdAt: this._createdAt
         };
     }
 
-    public with(overrides: {id?: string; revision?: number; status?: ItemStatus; title?: string; updatedAt?: string}): Summary {
+    public with(overrides: {id?: string; revision?: number; status?: ItemStatus; title?: string; updatedAt?: string; sessionId?: string; createdAt?: string}): Summary {
         return new Summary(
             'id' in overrides ? overrides.id! : this._id,
             'revision' in overrides ? overrides.revision! : this._revision,
             'status' in overrides ? overrides.status! : this._status,
             'title' in overrides ? overrides.title! : this._title,
-            'updatedAt' in overrides ? overrides.updatedAt! : this._updatedAt
+            'updatedAt' in overrides ? overrides.updatedAt! : this._updatedAt,
+            'sessionId' in overrides ? overrides.sessionId! : this._sessionId,
+            'createdAt' in overrides ? overrides.createdAt! : this._createdAt
         );
     }
 
-    public static fromPlain(obj: {id: string; revision: number; status: ItemStatus; title: string; updatedAt: string}): Summary {
+    public static fromPlain(obj: {id: string; revision: number; status: ItemStatus; title: string; updatedAt: string; sessionId: string; createdAt: string}): Summary {
         return new Summary(
             obj.id,
             obj.revision,
             obj.status,
             obj.title,
-            obj.updatedAt
+            obj.updatedAt,
+            obj.sessionId,
+            obj.createdAt
         );
     }
 
@@ -104,6 +120,8 @@ export class Summary_JsonCodec {
             "status": ItemStatus_JsonCodec.instance.encode(BaboonCodecContext.Default, value.status),
             "title": value.title,
             "updatedAt": value.updatedAt,
+            "sessionId": value.sessionId,
+            "createdAt": value.createdAt,
         }
     }
     public decode(ctx: BaboonCodecContext, json: unknown): Summary {
@@ -118,6 +136,8 @@ export class Summary_JsonCodec {
             ItemStatus_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["status"]),
             obj["title"] as string,
             obj["updatedAt"] as string,
+            obj["sessionId"] as string,
+            obj["createdAt"] as string,
         )
     }
 
