@@ -75,6 +75,7 @@
           BABOON = "${chronicleTools.baboon}/bin/baboon";
           PG_BIN = "${chronicleTools.postgres}/bin";
           PI_MONOREPO_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+          PI_REINS_EXTENSIONS = self.packages.${system}.ponygirls-pi-extensions;
           PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
         };
