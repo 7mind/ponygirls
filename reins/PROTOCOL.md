@@ -1,0 +1,48 @@
+# Reins: what a connection can do
+
+Reins is a live relay, not a second inbox. The Pi host owns every answer, user action and prompt. The server knows which bridges are connected and holds messages in transit. It has no history database, offline delivery or replay. A project can remain available through another bridge on the same host after a particular session has closed.
+
+The server is trusted. A compromised server can send instructions to every enabled session, including through answers to questions. Pair Pi only with a server trusted to that extent. This is not end-to-end encryption between a browser and Pi. Both public transport and tailnet transport require HTTPS and application authentication. Never expose the loopback HTTP listener to untrusted clients or let an untrusted process serve the gateway control socket.
+
+## Identity and transport
+
+```text
+Pi on host A ── WSS · bearer ──┐
+Pi on host B ── WSS · bearer ──┤ direct TLS proxy ───┐
+Browser ─ HTTPS/WSS · cookie ──┘                     │
+                                                     ├── loopback http4s ── account service
+Browser ─ HTTPS/WSS · cookie ── tsnet node ──────────┘         │             live BIO relay
+                                  │                             │
+                                  └─ Go gateway ─ private Unix socket
+```
+
+- The direct reverse proxy and the gateway are alternative transports. The private HTTPS endpoint verifies its own external host and origin before forwarding the canonical origin. Neither the network address nor a Tailscale identity authenticates an operator. Log in separately on each domain. Browser credentials are host-only. A Pi API token is not a browser credential.
+- `/api/account/v1` is the [shared HTTP account protocol](../shared/service-auth/README.md#account-http-protocol-v1), including configured accounts, opt-in runtime accounts, TOTP when required and revocable API tokens. Reins does not index inboxes or prompts.
+- Each upgrade authenticates to **one** account. Neither a frame nor the request body may select the owner. Every incoming action and outgoing delivery checks the credential again. Periodic checks also retire idle connections. Revocation does not undo an action that has already been accepted.
+- `POST /api/v1/network` takes a Baboon `NetworkRequest` and returns `NetworkStatus`. Browser only, exact origin and `X-Account-Actor`. The controls are `Status`, `Connect` with a one-time Tailscale auth key, and `Disconnect`. HTTP 409 means a node already exists. On a lost response check status rather than repeating the operation. The gateway receives the account's opaque actor as its node key, never a user-provided path, host to proxy, or account name.
+
+## Live protocol
+
+The wire authority is [reins.baboon](models/reins.baboon). This is the first version, with no older client or stored frame format. The service advertises `current` and `minimum` at `GET /api/versions`. Both endpoints require the exact `reins.<version>` subprotocol. Browser clients additionally offer `actor.<actor>` from the account response as their second protocol; the server selects the first only if the second names the actual cookie owner. The actor is a public account binding, not a secret. Revalidate the account before reconnecting. Never put a credential in a URL or subprotocol.
+
+One generated JSON value per text message, at most 1 MiB. The server rejects duplicate fields, unknown fields, ambiguous alternatives and invalid Unicode. Fields whose type is `opt` use explicit JSON `null` when absent. Check the discriminator as well as a reply's correlation id.
+
+| Sender | Frame | Meaning |
+| --- | --- | --- |
+| Bridge, `/api/v1/bridge` | `Publish` | Announce the session and enabled capabilities; repeat on status or inbox changes. No transcript or inbox body. Host, session id and project key cannot change on a connection. |
+| Server → browser, `/api/v1/browser` | `Roster` | Replace the previous roster, including on initial connection. Collapse inboxes by project key, never by display name. Changes in `inboxVersion` invalidate a prior read. |
+| Browser | `Call` | Strictly increasing positive id on this socket. `Target.Project` for inbox commands; `Target.Session` for a prompt, using the exact current route. |
+| Server → bridge | `Dispatch` | Single command and a fresh ticket. Only that connection can finish it. No alternate recipient after dispatch. |
+| Bridge | `Finish` | Return the result for this ticket. Late replies to expired calls are discarded. |
+| Server → browser | `Reply` | Result sent only to the requesting browser with its original call id. |
+
+A bridge's project key represents the host's selected inbox store and canonical project identity. The optional PostgreSQL store supplies its own persistent database UUID. The relay never opens that database. When sharing starts, SQLite records a random store ID once. Bridges to the same file use it together with filesystem identity, host, path and project; switching stores needs a new connection. Fully cloned machines retaining every identifier must have distinct hostnames before pairing. The key is not a credential.
+
+**Restoring an inbox:** stop the Pi processes using that database, close remote views and restore to a fresh file before restarting. Never overwrite the existing inode in place: a rollback can retain the store ID and file identity while reusing an old item number and revision for a different question. A session route is random and changes on reconnect even for the same session id. Never silently retarget a drafted prompt. The server makes pending calls and rosters private to one owner; even an administrator cannot select another account through these endpoints.
+
+## Results and interruption
+
+- `ListInbox` returns paged summaries; `ReadItem` gives full detail. `UpdateItem` carries the revision actually reviewed, including for follow-ups. A `Conflict` must lead to a fresh read and user reconciliation. The local inbox's own delivery rules apply; saving an answer does not prove that the originating model saw it.
+- A plain `Prompt` can be offered to an idle Pi or handed to its in-process follow-up mechanism when busy. `Submitted` is not proof of execution or persistence. It is never a remote shell or a Pi command channel.
+- Before dispatch, a vanished target is `Offline`. After dispatch, a missing acknowledgement is `Uncertain`. A lost browser connection can also leave the result unknown. Re-read the inbox or inspect Pi before taking further action. Neither reconnects nor timeouts replay prompts or answers.
+- Calls expire after 30 seconds; the next activity or heartbeat collects expired calls. An overloaded bridge can return `Busy`. A browser that stops consuming results is disconnected rather than accumulating an unbounded outbox.

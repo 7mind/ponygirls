@@ -1,0 +1,39 @@
+import _root_.baboon.runtime.shared.{AbstractBaboonConversions, AbstractBaboonJsonCodecs, AbstractBaboonUebaCodecs, Lazy}
+
+package reins.api {
+  trait RequiredConversions {
+      
+  }
+  
+  class BaboonConversions(@scala.annotation.unused required: RequiredConversions) extends AbstractBaboonConversions {
+      
+  
+      override def versionsFrom: List[String] = List()
+      override def versionTo: String = "0.1.0"
+  }
+  
+  object BaboonCodecsUeba extends AbstractBaboonUebaCodecs{
+    
+  }
+  
+  object BaboonCodecsJson extends AbstractBaboonJsonCodecs{
+    register("reins.api/:#ClientFrame", Lazy(ClientFrame_JsonCodec))
+    register("reins.api/:#ServerFrame", Lazy(ServerFrame_JsonCodec))
+    register("reins.api/:#Session", Lazy(Session_JsonCodec))
+    register("reins.api/:#Failure", Lazy(Failure_JsonCodec))
+    register("reins.api/:#VersionInfo", Lazy(VersionInfo_JsonCodec))
+    register("reins.api/:#NetworkRequest", Lazy(NetworkRequest_JsonCodec))
+    register("reins.api/:#Change", Lazy(Change_JsonCodec))
+    register("reins.api/:#Summary", Lazy(Summary_JsonCodec))
+    register("reins.api/:#NetworkState", Lazy(NetworkState_JsonCodec))
+    register("reins.api/:#ItemStatus", Lazy(ItemStatus_JsonCodec))
+    register("reins.api/:#Item", Lazy(Item_JsonCodec))
+    register("reins.api/:#Content", Lazy(Content_JsonCodec))
+    register("reins.api/:#Target", Lazy(Target_JsonCodec))
+    register("reins.api/:#Presence", Lazy(Presence_JsonCodec))
+    register("reins.api/:#Activity", Lazy(Activity_JsonCodec))
+    register("reins.api/:#NetworkStatus", Lazy(NetworkStatus_JsonCodec))
+    register("reins.api/:#Result", Lazy(Result_JsonCodec))
+    register("reins.api/:#Command", Lazy(Command_JsonCodec))
+  }
+}

@@ -515,9 +515,29 @@ conversation history still replays; deduplication prevents new automatic inserti
 
 ## Persistence and isolation
 
-Storage is `<agent-dir>/decisions/questions.sqlite`, normally
-`~/.pi/agent/decisions/questions.sqlite`; `PI_CODING_AGENT_DIR` selects another Pi
-home. Node 24's built-in SQLite is used, with no npm runtime dependency.
+**SQLite is the default.** With `PI_INBOX_POSTGRES_CONFIG` unset, Pi uses
+`<agent-dir>/decisions/questions.sqlite`, normally `~/.pi/agent/decisions/questions.sqlite`.
+`PI_CODING_AGENT_DIR` selects another Pi home. There are no PostgreSQL connections in this mode.
+
+**PostgreSQL is opt-in.** Set `PI_INBOX_POSTGRES_CONFIG` to the absolute path of a JSON file before starting Pi, or use the [Home Manager module](../../../../reins/modules.md). The inbox and Reins bridge in that Pi use the same backend. The backend selection is independent of whether the Reins bridge is enabled. No connection setting belongs in project files or session settings. Example:
+
+```json
+{
+  "version": 1,
+  "host": "127.0.0.1",
+  "port": 5432,
+  "database": "pi_inbox",
+  "user": "pi_operator",
+  "passwordFile": "/run/user/1000/pi-inbox.password",
+  "caFile": null
+}
+```
+
+Provision an empty UTF-8 PostgreSQL 18 database and an unprivileged database owner **per operator**. Do not reuse the Reins account database, share the inbox role between people or point it at unrelated machines whose canonical project paths collide. Pi initializes the private `pi_inbox` schema on first use. Protect its contents and backups like the local inbox. Only literal loopback (`127.0.0.1`, `::1`) allows a null CA. Otherwise supply an absolute CA bundle path for verified TLS. The password file must be a private regular file owned by the operator, mode `0600` or tighter, no symlinks, with one password and at most one final newline. The packaged extension includes the locked `pg` driver. The worker does not use ambient `PG*` settings.
+
+Switching backends selects another inbox; it does **not** copy, merge or delete decisions. Stop Pi and close remote views before switching. Item numbers can coincide; review the item in the selected store before acting. Delivery receipts distinguish PostgreSQL databases from one another and from SQLite. Reins does not acquire inbox credentials and cannot read a project without a live, enabled bridge. Use the same backend in all Pi processes that should share a given inbox. For backups use PostgreSQL tools on PostgreSQL, not the SQLite instructions below.
+
+The synchronous store API uses a dedicated PostgreSQL worker connection per open store. A slow or unreachable database can pause Pi for up to four seconds per operation. An unavailable or malformed configuration is an error, never a request to switch to SQLite. After correcting a connection failure, run `/reload` to reconnect; the inbox will not start a new handshake on every poll. After a lost commit response, check the current item before trying again; writes are not replayed.
 
 The canonical Git common directory defines a project: checkout subdirectories,
 symlinks, and linked worktrees share its two sequences, Q1, Q2, … for questions
@@ -535,7 +555,7 @@ Creation timestamps are retained permanently. Every successful save updates the
 modification timestamp and revision, including follow-ups and blocker changes.
 Reads, duplicate posts, and rejected stale writes change neither.
 
-Questions live in the tables of the first schema (`projects`, `decisions`). What
+In SQLite, questions live in the tables of the first schema (`projects`, `decisions`). What
 came later is added to that schema in place, without a new schema version: a
 column of recommended options, a second sequence per project, the table
 `operator_actions` and its two marker columns, the table `answers` and a third
@@ -561,8 +581,8 @@ claiming the inbox is empty. Disabling still clears it even during a storage out
 
 A poll, a frame or a key press that finds nothing changed reads neither the
 items nor the session journal. The store reports a generation (SQLite's
-`data_version` for other connections' commits, a counter for its own), and the
-project's items are read again only after it moved. The journal is read
+`data_version` for other connections' commits and a counter for its own, or a PostgreSQL
+metadata counter committed in the same transaction), and the project's items are read again only after it moved. The journal is read
 whole once per session, then only its new entries. A poll also asks the file
 system for each marker that a pending action of this session waits for: one status
 call each, and usually there is none. The badge is repainted when
@@ -577,7 +597,7 @@ for its new height (Pi draws the frame it asks for itself from the output of the
 frame before). A list of both kinds is read inside one read transaction, so it is
 a state that existed.
 
-The database and its immediate directory are private to the Unix user. Questions,
+The SQLite database and its immediate directory are private to the Unix user. Questions,
 requests, context, answers, notes and discussion remain plaintext local data and appear in
 relevant session transcripts. Do not put credentials in them. Back up the database with
 SQLite's backup facility, or close Pi sessions before copying it (including any

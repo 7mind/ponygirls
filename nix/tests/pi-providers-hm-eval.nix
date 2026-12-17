@@ -42,7 +42,7 @@ let
     pi-coding-agent = piBase;
     usearch-node = pkgs.callPackage ../pkg/usearch-node/package.nix { };
   };
-  extensions = pkgs.callPackage ../pkg/pi-extensions/package.nix { ponygirls-pi-settings = piSettings; ponygirls-pi-ui = piUi; ponygirls-pi-search = piSearch; };
+  extensions = pkgs.callPackage ../pkg/pi-extensions/package.nix { pi-coding-agent = piBase; ponygirls-pi-settings = piSettings; ponygirls-pi-ui = piUi; ponygirls-pi-search = piSearch; };
   addonPackage = pkgs.callPackage ../pkg/pi-claude-code-subagents/package.nix {
     pi-coding-agent = piBase;
     pi-claude-code = package;

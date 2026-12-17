@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SqliteInboxStore } from "../src/store.ts";
 
+delete process.env.PI_INBOX_POSTGRES_CONFIG;
 const root = process.env.PI_INBOX_SDK_ROOT;
 assert.ok(root, "PI_INBOX_SDK_ROOT must point to pinned pi-monorepo; host tests may not silently skip");
 const sdk = await import(pathToFileURL(join(root, "dist/index.js")));
@@ -183,6 +184,36 @@ test("real Pi: async ask returns, answer wakes idle agent, receipt survives relo
   await f.session.prompt("Check the resumed decisions summary");
   assert.doesNotMatch(f.contexts[3], /\[this session\]/);
   assert.equal(receipts().length, 1, "a later prompt does not reinsert a delivered answer");
+  assert.deepEqual(f.errors, []);
+});
+
+test("real Pi: switching from SQLite to PostgreSQL does not suppress a different Q1 of the same revision", async t => {
+  const { ownedPostgres } = await import('./postgres-fixture.ts');
+  const { PostgresInboxStore } = await import('../src/postgres.ts');
+  const cluster = await ownedPostgres();
+  t.after(() => cluster.stop());
+  t.after(() => { delete process.env.PI_INBOX_POSTGRES_CONFIG; });
+  const f = await fixture(t, [[ask], 'Waiting', 'Saw the first answer', 'Saw the second answer', 'Next prompt']);
+  await f.session.prompt('Ask');
+  await f.session.prompt('/inbox answer Q1 first-store-response');
+  await eventually(() => f.calls() === 3, 'the SQLite receipt must exist');
+  await f.session.waitForIdle();
+  const { path } = cluster.create();
+  const other = new PostgresInboxStore(path);
+  try {
+    const item = other.ask(f.dir, { ...ask.arguments, question: 'Different decision?', recommended: [],
+      sessionId: f.manager.getSessionId(), toolCallId: 'pg' });
+    other.resolve(f.dir, item.id, item.revision, { status: 'answered', answer: 'second-store-response' });
+  } finally { other.close(); }
+  process.env.PI_INBOX_POSTGRES_CONFIG = path;
+  await f.session.reload();
+  await eventually(() => f.calls() === 4, 'PostgreSQL Q1 must not be hidden by the SQLite receipt');
+  await f.session.waitForIdle();
+  assert.match(f.contexts[3], /second-store-response/);
+  assert.doesNotMatch(f.contexts[3], /first-store-response/);
+  await f.session.reload();
+  await f.session.prompt('Continue');
+  assert.equal(f.calls(), 5);
   assert.deepEqual(f.errors, []);
 });
 

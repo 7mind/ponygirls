@@ -69,7 +69,7 @@ function fixture(t, { exchangeDirectory = null } = {}) {
       setWidget: (...args) => widgets.push(args),
     },
   };
-  registerInbox(pi, { preferences, databasePath: path, openStore: (file) => {
+  registerInbox(pi, { preferences, databasePath: path, deliveryProject: project => project, openStore: (file) => {
     const store = new SqliteInboxStore(file);
     const list = store.list.bind(store);
     const get = store.get.bind(store);

@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "outDir": ".cache/test" },
+  "include": ["src", "tests/*.ts"]
+}

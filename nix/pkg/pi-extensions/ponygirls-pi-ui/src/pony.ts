@@ -44,6 +44,7 @@ export const PONY_ORDER = {
   verifyReview: 125,
   tasks: 130,
   inbox: 140,
+  reins: 145,
   blabber: 150,
   cuckoo: 210,
   historian: 220,

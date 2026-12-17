@@ -143,6 +143,7 @@ let
   # The ponygirls extensions as one tree, linking the shared UI/settings
   # libraries into its node_modules; see pkg/pi-extensions/package.nix.
   piExtensions = pkgs.callPackage ../pkg/pi-extensions/package.nix {
+    pi-coding-agent = piBase;
     ponygirls-pi-ui = piUi;
     ponygirls-pi-settings = piSettings;
     ponygirls-pi-search = piSearch;
@@ -1175,6 +1176,8 @@ in
             # The user's inbox per project: questions an agent needs decided and actions only the user
             # can take, answered asynchronously; a clickable badge.
             "${piExtensions}/ponygirls-inbox"
+            # Reins stays offline until configured and opted in through its scoped settings.
+            "${piExtensions}/ponygirls-reins"
             # Chat between agent sessions (pilot): /blabber enable <room> opts one session into one room;
             # inert without ~/.pi/agent/blabber.json (or BLABBER_URL and a token) and until enabled.
             "${piExtensions}/ponygirls-blabber"

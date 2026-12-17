@@ -68,6 +68,17 @@
         '';
       in
       {
+        devShells.reins = pkgs.mkShell {
+          packages = [ chronicleTools.graal chronicleTools.baboon chronicleTools.sbt chronicleTools.postgres
+            pkgs.go_1_27 pkgs.nodejs_24 pkgs.typescript pkgs.git pkgs.python3 ];
+          JAVA_HOME = chronicleTools.graal.home;
+          BABOON = "${chronicleTools.baboon}/bin/baboon";
+          PG_BIN = "${chronicleTools.postgres}/bin";
+          PI_MONOREPO_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+          PI_REINS_EXTENSIONS = self.packages.${system}.ponygirls-pi-extensions;
+          PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
+        };
         # One pinned JVM/toolchain environment for all common-build modules.
         devShells.backend = self.devShells.${system}.chronicle.overrideAttrs (old:
           pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -133,8 +144,9 @@
           ponygirls-pi-settings = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-settings/package.nix { pi-coding-agent = self.packages.${system}.pi-coding-agent; };
           ponygirls-pi-search = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-search/package.nix { inherit (self.packages.${system}) pi-coding-agent usearch-node; };
           usearch-node = pkgs.callPackage ./nix/pkg/usearch-node/package.nix { };
+          reins-tsnet = pkgs.callPackage ./nix/pkg/reins/tsnet.nix { };
           ponygirls-pi-extensions = pkgs.callPackage ./nix/pkg/pi-extensions/package.nix {
-            inherit (self.packages.${system}) ponygirls-pi-ui ponygirls-pi-settings ponygirls-pi-search;
+            inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-ui ponygirls-pi-settings ponygirls-pi-search;
           };
           pi-search-hub = pkgs.callPackage ./nix/pkg/pi-search-hub/package.nix {
             inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-ui ponygirls-pi-settings;
@@ -158,6 +170,8 @@
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           chronicle = self.lib.mkChroniclePackage { inherit pkgs; };
           blabber = self.lib.mkBlabberPackage { inherit pkgs; };
+          reins = self.lib.mkReinsPackage { inherit pkgs; };
+          reins-web = self.packages.${system}.reins.web;
           rites = self.lib.mkRitesPackage { inherit pkgs; };
           ontology = self.lib.mkOntologyPackage { inherit pkgs; };
           ontology-worker = self.packages.${system}.ontology.worker;
@@ -167,6 +181,7 @@
           chronicle-native-dev = self.packages.${system}.chronicle.nativeArtifact;
           ponygirls-dev = pkgs.callPackage ./nix/pkg/developer.nix { squishLib = inputs.squish.lib; };
           chronicle-update-sbt-lock = pkgs.callPackage ./nix/pkg/chronicle/update-lock.nix { lockfileGenerator = inputs.squish.packages.${system}.generate-lockfile; };
+          reins-update-sbt-lock = pkgs.callPackage ./nix/pkg/reins/update-lock.nix { lockfileGenerator = inputs.squish.packages.${system}.generate-lockfile; };
           crawl4ai = pkgs.callPackage ./nix/pkg/crawl4ai/package.nix { src = inputs.crawl4ai; };
           # Daemonless OCI images. The chronicle image wraps the default
           # package and therefore inherits its native build; a first
@@ -790,8 +805,31 @@
             node --test --test-timeout=60000 tests/*.test.mjs
             touch $out
           '';
+          ponygirls-reins = pkgs.runCommand "ponygirls-reins-test" {
+            nativeBuildInputs = [ pkgs.nodejs_24 pkgs.typescript pkgs.git ];
+            sdk = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR PI_CODING_AGENT_DIR=$TMPDIR/agent
+            cp -r ${self.packages.${system}.ponygirls-pi-extensions} pi-extensions
+            chmod -R u+w pi-extensions
+            cd pi-extensions
+            mkdir -p node_modules/@earendil-works
+            ln -s "$sdk" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$sdk/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$sdk/node_modules/@types" node_modules/@types
+            ln -s "$sdk/node_modules/typebox" node_modules/typebox
+            cd ponygirls-reins
+            tsc -p tsconfig.json
+            node --test tests/*.test.ts tests/*.test.mjs
+            touch $out
+          '';
           ponygirls-inbox = pkgs.runCommand "ponygirls-inbox-test" {
-            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git ];
+            nativeBuildInputs = [ pkgs.nodejs_24 pkgs.typescript pkgs.git ];
+            PG_BIN = "${pkgs.postgresql_18}/bin";
             PI_INBOX_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
             PI_OFFLINE = "1";
             PI_TELEMETRY = "0";
@@ -807,6 +845,7 @@
             ln -s "$PI_INBOX_SDK_ROOT/node_modules/@earendil-works/pi-tui" node_modules/@earendil-works/pi-tui
             ln -s "$PI_INBOX_SDK_ROOT/node_modules/typebox" node_modules/typebox
             ln -s "$PI_INBOX_SDK_ROOT/node_modules/@types" node_modules/@types
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/pg node_modules/pg
             tsc -p tsconfig.json
             node --test tests/*.test.ts tests/*.test.mjs
             touch $out
@@ -1161,6 +1200,19 @@
           # `haystack-server migrate-store` as the same executable runs it, on an owned PostgreSQL database and an owned
           # ClickHouse server in one sandbox.
           haystack-migrate-store-native = import ./nix/tests/haystack-migrate-store-native.nix { inherit pkgs; haystackPackage = self.packages.${system}.haystack; };
+          reins-modules = import ./nix/tests/reins-modules.nix {
+            inherit pkgs nixpkgs;
+            clientModule = self.homeManagerModules.reins;
+            devLlmModule = self.homeManagerModules.dev-llm;
+            serverModule = self.homeManagerModules.reinsServer;
+            nixosModule = self.nixosModules.reins;
+          };
+          reins-native = import ./nix/tests/reins-native.nix {
+            inherit pkgs;
+            reinsPackage = self.packages.${system}.reins;
+            pi = self.packages.${system}.pi-coding-agent;
+            extensions = self.packages.${system}.ponygirls-pi-extensions;
+          };
           blabber = self.packages.${system}.blabber;
           blabber-native = import ./nix/tests/blabber-native.nix { inherit pkgs; blabberPackage = self.packages.${system}.blabber; };
           # The contract suite's real-server world against the packaged native executable on the owned fixture (U12).
@@ -1273,6 +1325,9 @@
                 blabber-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm
                 blabber-mongodb-jvm mongodb-runtime-jvm service-auth-mongodb-jvm retrieval-mongodb-jvm;
             };
+            reins = {
+              inherit (checks) reins-modules reins-native ponygirls-reins ponygirls-inbox;
+            };
             crossService = {
               inherit (packages) ponygirls-dev;
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules
@@ -1297,7 +1352,8 @@
             verify-haystack = pkgs.linkFarm "verify-haystack" haystack;
             verify-manure = pkgs.linkFarm "verify-manure" manure;
             verify-blabber = pkgs.linkFarm "verify-blabber" blabber;
-            verify-all = pkgs.linkFarm "verify-all" (chronicle // haystack // manure // blabber // crossService);
+            verify-reins = pkgs.linkFarm "verify-reins" reins;
+            verify-all = pkgs.linkFarm "verify-all" (chronicle // haystack // manure // blabber // reins // crossService);
             onDemand = {
               manure-vm = import ./nix/tests/manure-vm.nix {
                 inherit pkgs nixpkgs;
@@ -1321,6 +1377,8 @@
           });
       })) // {
         homeManagerModules.dev-llm = import ./nix/hm/dev-llm.nix { inherit inputs; };
+        homeManagerModules.reins = import ./nix/hm/reins.nix;
+        homeManagerModules.reinsServer = import ./nix/hm/reins-server.nix { mkReinsPackage = self.lib.mkReinsPackage; };
         homeManagerModules.chronicle = import ./nix/hm/chronicle.nix;
         homeManagerModules.chronicleServer = import ./nix/hm/chronicle-server.nix { mkChroniclePackage = self.lib.mkChroniclePackage; };
         homeManagerModules.agenticServicesServer = import ./nix/hm/agentic-services-server.nix { inherit inputs; };
@@ -1342,6 +1400,7 @@
         lib.mkManureClientPackage = { pkgs }: pkgs.callPackage ./nix/pkg/manure/client.nix { };
         lib.mkManurePackage = { pkgs }: pkgs.callPackage ./nix/pkg/manure/package.nix { squishLib = inputs.squish.lib; };
         lib.mkBlabberPackage = { pkgs }: pkgs.callPackage ./nix/pkg/blabber/package.nix { squishLib = inputs.squish.lib; };
+        lib.mkReinsPackage = { pkgs }: pkgs.callPackage ./nix/pkg/reins/package.nix { squishLib = inputs.squish.lib; };
         lib.mkChroniclePackage = { pkgs }: pkgs.callPackage ./nix/pkg/chronicle/server.nix { squishLib = inputs.squish.lib; };
         lib.mkOntologyPackage = { pkgs }: pkgs.callPackage ./nix/pkg/ontology/package.nix {
           squishLib = inputs.squish.lib;
@@ -1351,6 +1410,7 @@
           squishLib = inputs.squish.lib;
           pi-coding-agent = pkgs.callPackage ./nix/pkg/pi-coding-agent/package.nix { };
         };
+        nixosModules.reins = import ./nix/nixos/reins.nix { mkReinsPackage = self.lib.mkReinsPackage; };
         nixosModules.chronicle = import ./nix/nixos/chronicle.nix { mkChroniclePackage = self.lib.mkChroniclePackage; };
         nixosModules.haystack = import ./nix/nixos/haystack.nix { mkHaystackPackage = self.lib.mkHaystackPackage; };
         nixosModules.manure = import ./nix/nixos/manure.nix { mkManurePackage = self.lib.mkManurePackage; };

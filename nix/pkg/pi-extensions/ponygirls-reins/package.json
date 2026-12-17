@@ -1,0 +1,15 @@
+{
+  "name": "ponygirls-reins",
+  "version": "0.1.0",
+  "description": "Opt-in live project inbox and prompt bridge for Pi",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "dependencies": {
+    "@ponygirls/pi-settings": "0.1.0",
+    "@ponygirls/pi-ui": "0.1.0",
+    "@ponygirls/reins-api": "*",
+    "ws": "8.21.0"
+  },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "*", "@earendil-works/pi-tui": "*" },
+  "scripts": { "test": "node --test tests/*.test.ts tests/*.test.mjs" }
+}
