@@ -144,7 +144,20 @@ lazy val baboonAssemblySettings = Seq(
     built
   }
 )
-lazy val serviceRuntime = project.in(file("shared/service-runtime")).settings(serviceSettings).settings(name := "service-runtime")
+// Baboon's generated domains own the Scala 2.13 Circe/Cats graph. Do not mix in their Scala 3 artifacts.
+lazy val bioRuntime = Seq(
+  ("io.7mind.izumi" %% "distage-framework" % "1.2.25").exclude("io.circe" %% "circe-core"),
+  "dev.zio" %% "zio" % "2.1.28"
+)
+lazy val bioTestkit = ("io.7mind.izumi" %% "distage-testkit-scalatest" % "1.2.25" % Test).exclude("io.circe" %% "circe-core")
+lazy val productionRun = Seq(
+  Compile / run / fork := true,
+  Compile / run / javaOptions += "--sun-misc-unsafe-memory-access=allow"
+)
+lazy val serviceRuntime = project.in(file("shared/service-runtime")).settings(serviceSettings).settings(
+  name := "service-runtime",
+  libraryDependencies ++= bioRuntime
+)
 lazy val serviceAuth = project.in(file("shared/service-auth")).dependsOn(serviceRuntime, losslessJson).settings(serviceSettings).settings(name := "service-auth")
 // Its test sources hold the contract suites of the retrieval index (ponygirls.retrieval.contract), which name the account
 // library's indexing policy: the modules that run them on a store take them by a test-to-test dependency.
@@ -205,7 +218,7 @@ lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystack
   Compile / mainClass := Some("haystack.Main"),
   assembly / mainClass := Some("haystack.Main"),
   assembly / assemblyJarName := "haystack-server.jar"
-)
+).settings(productionRun)
 // Suites that run while no other test group runs: each of its 17 child JVMs had to finish within 2 s (now 30 s), which failed in
 // 2 of 11 grouped runs (CPU contention from the other groups) and was marginal even serially (1.5 s observed).
 lazy val manureSerialSuites = Seq(
@@ -232,7 +245,7 @@ lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContr
   Compile / mainClass := Some("manure.Main"),
   assembly / mainClass := Some("manure.Main"),
   assembly / assemblyJarName := "manure-server.jar"
-).settings(manureTestGroupingSettings(manureIsolatedSuites, manureSerialSuites))
+).settings(productionRun).settings(manureTestGroupingSettings(manureIsolatedSuites, manureSerialSuites))
 // The server's test sources hold the contract legs for both owned server fixtures (test->test).
 // ClickHouseSuites and MongoSuites select their database legs; Test runs the other suites. Each lane owns its reports.
 lazy val blabberServer = project.in(file("blabber/server")).dependsOn(blabberContracts, serviceRuntime, serviceAuth % "compile->compile;test->test", losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime % "compile->compile;test->test", serviceAuthMongodb, retrievalMongodb).configs(ClickHouseSuites, MongoSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(MongoSuites)(Defaults.testTasks)).settings(
@@ -244,7 +257,7 @@ lazy val blabberServer = project.in(file("blabber/server")).dependsOn(blabberCon
   Compile / mainClass := Some("blabber.Main"),
   assembly / mainClass := Some("blabber.Main"),
   assembly / assemblyJarName := "blabber-server.jar"
-)
+).settings(productionRun)
 lazy val ritesServer = project.in(file("rites/server")).dependsOn(ritesContracts, serviceRuntime).settings(serviceSettings ++ baboonAssemblySettings ++ validationInventorySettings).settings(
   name := "rites-server",
   Compile / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "migrations",
@@ -274,12 +287,7 @@ lazy val ontologyServer = project.in(file("ontology/server")).dependsOn(ontology
 // The developer JVM consumes the four applications; none of their native assemblies depends on it.
 lazy val developer = project.in(file("developer")).dependsOn(haystackServer, manureServer, blabberServer, chronicleServer).settings(serviceSettings ++ baboonAssemblySettings).settings(
   name := "ponygirls-dev",
-  // Baboon's generated domains own the Scala 2.13 Circe/Cats graph. Do not mix in their Scala 3 artifacts.
-  libraryDependencies ++= Seq(
-    ("io.7mind.izumi" %% "distage-framework" % "1.2.25").exclude("io.circe" %% "circe-core"),
-    ("io.7mind.izumi" %% "distage-testkit-scalatest" % "1.2.25" % Test).exclude("io.circe" %% "circe-core"),
-    "dev.zio" %% "zio" % "2.1.28"
-  ),
+  libraryDependencies += bioTestkit,
   Compile / run / fork := true,
   Compile / mainClass := Some("ponygirls.dev.Launcher"),
   assembly / mainClass := Some("ponygirls.dev.Launcher"),
@@ -463,7 +471,6 @@ lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, se
   // Tests use Chronicle-relative fixture/config paths. Forking keeps the real
   // process cwd at this project's base, rather than the common build root.
   Test / fork := true,
-  Compile / run / fork := true,
   Compile / run / baseDirectory := baseDirectory.value,
   // The POSIX bridge's first use (chronicle/posix/PosixProvider.scala) calls System.load, a restricted method: the forked
   // JVMs of Test, of the configurations that extend it and of `run` allow it without the JDK's warning. The library's
@@ -478,4 +485,4 @@ lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, se
   assembly / mainClass := Some("chronicle.Main"),
   assembly / assemblyJarName := "chronicle-server.jar",
   assembly / assemblyMergeStrategy := { case PathList("META-INF", "services", _*) => MergeStrategy.concat; case PathList("META-INF", "native-image", _*) => MergeStrategy.first; case PathList("META-INF", _*) => MergeStrategy.discard; case path if path.startsWith("baboon/runtime/") => MergeStrategy.deduplicate; case _ => MergeStrategy.first }
-).settings(chronicleTestGroupingSettings).settings(chronicleClickHouseGroupingSettings).settings(chronicleMongoGroupingSettings)
+).settings(productionRun).settings(chronicleTestGroupingSettings).settings(chronicleClickHouseGroupingSettings).settings(chronicleMongoGroupingSettings)

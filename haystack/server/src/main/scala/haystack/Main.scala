@@ -1,10 +1,10 @@
 package haystack
 
-import cats.effect.{IO,IOApp,ExitCode,Resource}
+import cats.effect.{IO,ExitCode,Resource}
 import cats.syntax.all.*
 import distage.*
 import ponygirls.clickhouse.{ClickHouseStart,EngineConfig}
-import ponygirls.runtime.{CatsIOInjector,CheckedIO,StartFailure}
+import ponygirls.runtime.{CatsIOInjector,CheckedIO,ProductionLauncher,ServerCommand,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage,StageFailure}
 import ponygirls.retrieval.{BoundEmbedding,EmbeddingEndpoint,EmbeddingService,EmbeddingTelemetry,HttpEmbeddingService,ManifestLedger,RetrievalError,RetrievalProfile}
 import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
@@ -28,13 +28,16 @@ import scala.concurrent.duration.*
 /** `embedding`: the binding of the server's embedding service to the manifest its index is built with (its manifest,
   * its source, its state); none for a lexical-only server. */
 final class Services(val http:Http,val retrieval:HaystackRetrieval,val embedding:Option[BoundEmbedding])
-object Main extends IOApp {
-  def run(args:List[String]):IO[ExitCode]=runWithCollectionTiming(args,IO.sleep(StoreCollection.Interval),identity)
-  private[haystack] def runWithCollectionTiming(args:List[String],delay:IO[Unit],adjustEngine:EngineConfig=>EngineConfig):IO[ExitCode]=unobserved.around(args match{
+final class Main extends ServerCommand {
+  import Main.*
+  private val unobserved=new StartFailure.Unobserved(error=>System.err.println(StartFailure.line("haystack","background",StartFailure.classify(error,known),None)))
+  def reportFailure(error:Throwable):Unit=unobserved.report(error)
+  def execute(args:List[String]):IO[ExitCode]=executeWith(args,IO.sleep(StoreCollection.Interval),identity)
+  private def executeWith(args:List[String],delay:IO[Unit],adjustEngine:EngineConfig=>EngineConfig):IO[ExitCode]=unobserved.around(args match{
     case List(command,path) if Set("serve","migrate","check-config").contains(command)=>
       stage("config",IO.blocking { val file=Path.of(path);val c=Config.load(file);Auth.load(c.auth);val address=Option.when(command!="migrate")(listener(c));(file,c,address) }).flatMap { (file,config,address)=>
         if(command=="check-config")IO.unit
-        else withStore(config,address.nonEmpty,adjustEngine)(store=>address.fold(IO.unit)(serve(config,file,store,_,delay)))
+        else withStore(config,address.nonEmpty,adjustEngine)(store=>address.fold(IO.unit)(serve(config,file,store,_,delay,unobserved)))
       }.as(ExitCode.Success)
     case List(StoreCollection.Stage,path)=>
       stage("config",IO.blocking { val config=Config.load(Path.of(path)); StoreModules.requireCollection(config); config }).flatMap { config=>
@@ -48,7 +51,12 @@ object Main extends IOApp {
     case List("revert-store",path)=>stage("config",IO.blocking(StoreCommands.bothStores(path))).flatMap(StoreCommands.revertStore(_,_,_,withoutTarget=false)).as(ExitCode.Success)
     case List("revert-store",path,RevertStoreWithoutTarget)=>stage("config",IO.blocking(StoreCommands.bothStores(path))).flatMap(StoreCommands.revertStore(_,_,_,withoutTarget=true)).as(ExitCode.Success)
     case _=>IO.println("usage: haystack-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json | migrate-store CONFIG.json | revert-store CONFIG.json ["+RevertStoreWithoutTarget+"] | collect-store CONFIG.json\n"+StoreCollection.Help).as(ExitCode.Error)
-  })(failure)
+  })(failure(_,unobserved))
+}
+
+object Main extends ProductionLauncher[Main]("haystack",Set("serve")) {
+  private[haystack] def runWithCollectionTiming(args:List[String],delay:IO[Unit],adjustEngine:EngineConfig=>EngineConfig):IO[ExitCode]=
+    withCommand(_.executeWith(args,delay,adjustEngine))
 
   /** What `revert-store` is told when the ClickHouse server of its file cannot be reached and it is to go on. */
   private val RevertStoreWithoutTarget="--target-unreachable"
@@ -80,13 +88,10 @@ object Main extends IOApp {
     case MissingTemporaryPrivilege(cause) => ("config", cause.getMessage)
     case retrieval:RetrievalError=>(retrieval.code,retrieval.code)
   }
-  private def failure(error:Throwable):IO[ExitCode]={
+  private def failure(error:Throwable,unobserved:StartFailure.Unobserved):IO[ExitCode]={
     val (name,port,cause)=unstage(error)
     IO { unobserved.settle(Some(cause)); System.err.println(StartFailure.line("haystack",name,StartFailure.classify(cause,known),port)) }.as(ExitCode.Error)
   }
-  /** IOApp's default prints the stack trace of a failure no fiber observed; one sanitized `background` line instead. */
-  private val unobserved=new StartFailure.Unobserved(error=>System.err.println(StartFailure.line("haystack","background",StartFailure.classify(error,known),None)))
-  override protected def reportFailure(error:Throwable):IO[Unit]=IO(unobserved.report(error))
 
   private def listener(config:Config):(Host,Port)=
     (Host.fromString(config.listenHost).getOrElse(throw Fault("config","invalid listen host")),Port.fromInt(config.listenPort).getOrElse(throw Fault("config","invalid port")))
@@ -103,7 +108,7 @@ object Main extends IOApp {
         stage("migrate",store.storage(stated(config.retrieval)).migrate(config.auth.activityProjectId)) *> use(store)
       }
     }
-  private def serve(config:Config,file:Path,store:Opened,address:(Host,Port),delay:IO[Unit]):IO[Unit]=GracefulShutdown.resource.use { stop=>
+  private def serve(config:Config,file:Path,store:Opened,address:(Host,Port),delay:IO[Unit],unobserved:StartFailure.Unobserved):IO[Unit]=GracefulShutdown.resource.use { stop=>
     val ready=IO(unobserved.settle(None)) *> IO.println("haystack: ready")
     serveOwned(config,()=>Config.load(file).auth,store,address,delay,HttpEmbeddingService.declared,ready).race(stop).void
   }

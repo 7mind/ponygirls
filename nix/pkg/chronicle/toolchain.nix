@@ -64,6 +64,9 @@ let
     in assert lib.assertMsg (g.version == auditedGraalRelease)
       "native toolchain: audited Graal CE ${auditedGraalRelease} required, resolved ${g.version}"; g;
   nativeImageFlags = lib.optionals stdenvNoCC.hostPlatform.isLinux [ "--static" "--libc=musl" ];
+  # The pinned distage uses Scala's old LazyVals at boot. Graal folds the builder JVM's warning
+  # policy into the executable; an option passed to the executable cannot keep stderr clean.
+  roleImageFlags = [ "-J--sun-misc-unsafe-memory-access=allow" ] ++ nativeImageFlags;
   postgres = postgresql_18.withPackages (p: [ p.pgvector ]);
   sbt = writeShellScriptBin "chronicle-sbt" ''
     exec ${graal}/bin/java \
@@ -74,5 +77,5 @@ let
   '';
 in
 {
-  inherit baboon launcher repositories graal nativeImageFlags postgres sbt auditedPkgs;
+  inherit baboon launcher repositories graal nativeImageFlags roleImageFlags postgres sbt auditedPkgs;
 }

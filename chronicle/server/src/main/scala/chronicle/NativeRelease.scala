@@ -34,7 +34,7 @@ private[chronicle] object NativeRelease {
     /** The verbs beyond `Main`'s own that the store answers; for every other store `Main` answers them with its usage. */
     def verbs: Set[String]
     /** `verb`, with the arguments after the configuration's path, over `file`. */
-    def run(verb: String, arguments: List[String], file: ConfigFile): IO[ExitCode]
+    def run(verb: String, arguments: List[String], file: ConfigFile, serve: ConfigFile => IO[ExitCode]): IO[ExitCode]
     /** The names of what fails on this route, in the foreground and in the background, before the common names. */
     def known: StartFailure.Known
   }

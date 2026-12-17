@@ -1,6 +1,6 @@
 package manure
 
-import cats.effect.{ExitCode,IO,IOApp,Resource}
+import cats.effect.{ExitCode,IO,Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host,Port}
@@ -10,7 +10,7 @@ import manure.storage.clickhouse.StoreCollection
 import manure.storage.{ConfinedDirectory,RelativeName,RootLease,RootLocked,TransferFailure,TransferRoot}
 import ponygirls.auth.CredentialGate
 import ponygirls.clickhouse.EngineConfig
-import ponygirls.runtime.{CatsIOInjector,StartFailure}
+import ponygirls.runtime.{CatsIOInjector,ProductionLauncher,ServerCommand,StartFailure}
 import ponygirls.runtime.StartFailure.{StageFailure,stage,staged,unstage}
 import ponygirls.retrieval.{EmbeddingService,RetrievalError}
 import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
@@ -20,11 +20,15 @@ import scala.concurrent.duration.*
 import java.nio.file.{Files,Path,NoSuchFileException}
 import io.circe.Json
 
-object Main extends IOApp:
-  def run(args: List[String]): IO[ExitCode] = runWithError(args,standardError)
-  private[manure] def runWithError(args: List[String],errorLog: String => IO[Unit]): IO[ExitCode] = unobserved.around { args match
+final class Main extends ServerCommand:
+  import Main.*
+  private val unobserved = StartFailure.Unobserved(error => System.err.println(StartFailure.line("manure","background",StartFailure.classify(error,category),None)))
+  def reportFailure(error: Throwable): Unit = unobserved.report(error)
+  def execute(args: List[String]): IO[ExitCode] = executeWith(args,standardError)
+  private def ready(origin: String,port: Int): IO[Unit] = IO(unobserved.settle(None)) *> reportReady(origin,port)
+  private def executeWith(args: List[String],errorLog: String => IO[Unit]): IO[ExitCode] = unobserved.around { args match
     case List("check-casefold") => IO.blocking(UnicodeCaseFoldProbe.main(Array.empty[String])).as(ExitCode.Success)
-    case List("serve",path) => runServer(path).as(ExitCode.Success)
+    case List("serve",path) => runServer(path,ready).as(ExitCode.Success)
     case List("check-config",path) => stage("config",servingConfig(path)).flatMap(_ => IO.println("MANURE_CONFIG_OK")).as(ExitCode.Success)
     case List("migrate",path) => stage("config",IO.blocking(Config.load(Path.of(path)))).flatMap(config => buildResources(config,false,config.rootAuthority.map(RootAuthorityProvider.kubernetes),SearchEmbedding.Watch.production,standardError).use(_ => IO.unit)).as(ExitCode.Success)
     case List(StoreCollection.Stage,path) => stage(StoreCollection.Stage,IO.blocking(Config.load(Path.of(path)))
@@ -45,9 +49,13 @@ object Main extends IOApp:
       result <- RootIdentityMigration.applyPlan(config,store,RootAuthorityProvider.configured(config),plan,expected,RootMigrationCheckpoints.quiet)
       _ <- IO.println(Json.obj("status" -> Json.fromString(if result.replayed then "replayed" else "applied"),"planSha256" -> Json.fromString(result.planSha256),"contextRefreshed" -> Json.fromBoolean(result.contextRefreshed)).noSpaces)
     yield ExitCode.Success)
-    case List("--config",path) => runServer(path).as(ExitCode.Success)
+    case List("--config",path) => runServer(path,ready).as(ExitCode.Success)
     case _ => IO.println("usage: manure-server serve CONFIG.json | migrate CONFIG.json | migrate-store CONFIG.json | collect-store CONFIG.json | check-config CONFIG.json | --config CONFIG.json | plan-root-identity CONFIG.json PRIVATE_PLAN.json PRIOR_VOLUME_EVIDENCE | migrate-root-identity CONFIG.json PRIVATE_PLAN.json EXPECTED_SHA256").as(ExitCode.Error)
-  }(safeFailure(_,errorLog))
+  }(safeFailure(_,errorLog,unobserved))
+
+object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
+  private[manure] def runWithError(args: List[String],errorLog: String => IO[Unit]): IO[ExitCode] =
+    withCommand(_.executeWith(args,errorLog))
   /** Enumerated category by exact failure type only; never message, path or cause detail. StartFailure walks causes and
     * suppressed exceptions: distage wraps any provisioning-step failure into izumi.* (ProvisioningException) with no
     * cause and the actual failure attached only as a SUPPRESSED exception (FailedProvision.toThrowable). A
@@ -94,12 +102,9 @@ object Main extends IOApp:
     val failure = if classified.code == StartFailure.Internal && cause.getClass.getName.startsWith("izumi.") then classified.copy(code = "wiring") else classified
     // Enumerated stage/category and fixed text ONLY. No stack/cause/SQL/path/provider detail.
     (cause,StartFailure.line("manure",label,failure,port))
-  private def safeFailure(error: Throwable,errorLog: String => IO[Unit]): IO[ExitCode] =
+  private def safeFailure(error: Throwable,errorLog: String => IO[Unit],unobserved: StartFailure.Unobserved): IO[ExitCode] =
     val (cause,line) = failureLine(error)
     (IO(unobserved.settle(Some(cause))) *> errorLog(line)).as(ExitCode.Error)
-  /** IOApp's default prints the stack trace of a failure no fiber observed; one sanitized `background` line instead. */
-  private val unobserved = StartFailure.Unobserved(error => System.err.println(StartFailure.line("manure","background",StartFailure.classify(error,category),None)))
-  override protected def reportFailure(error: Throwable): IO[Unit] = IO(unobserved.report(error))
   /** The first database use: its JDBC, credential and admission failures are the database stage's, while its domain
     * refusals stay raw (Main.resources callers match them). */
   private val firstUse: PartialFunction[Throwable,Throwable] =
@@ -269,8 +274,7 @@ object Main extends IOApp:
     runServer(path,ready,IO.sleep(StoreCollection.Interval),standardError,identity)
   private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit],collectionDelay: IO[Unit],
     collectionLog: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig): IO[Unit] = stage("config",servingConfig(path)).flatMap { (config,address) =>
-    serve(config,address,embedding(config,SearchEmbedding.Watch.production,standardError),
-      (origin,port) => IO(unobserved.settle(None)) *> ready(origin,port),collectionDelay,collectionLog,clickHouseLimits)
+    serve(config,address,embedding(config,SearchEmbedding.Watch.production,standardError),ready,collectionDelay,collectionLog,clickHouseLimits)
   }
   /** In-process serving takes its own declared embedding provider and readiness signal, not the command's
     * process-wide failure reporter. Never open a persistent store or a payload root with this provider. */

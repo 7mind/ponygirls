@@ -45,7 +45,7 @@ in stdenv.mkDerivation {
       --enable-url-protocols=http,https --enable-all-security-services \
       '-H:IncludeResources=.*\.sql|org/postgresql/.*|META-INF/services/.*' \
       --initialize-at-run-time=org.postgresql.Driver,org.postgresql.util.SharedTimer,org.postgresql.core.v3.AuthenticationPluginManager,org.postgresql.ssl.LibPQFactory \
-      ${lib.escapeShellArgs environment.tools.nativeImageFlags} \
+      ${lib.escapeShellArgs environment.tools.roleImageFlags} \
       ${lib.optionalString (service == "manure") ''
         "''${posix_jni_image_flags[@]}" \
         -H:NativeLinkerOption=-Xlinker "-H:NativeLinkerOption=-Map=$PWD/../manure-link.map" \

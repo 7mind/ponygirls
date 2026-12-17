@@ -7,7 +7,7 @@ import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoo
 import blabber.retrieval.{MessageIndexer, PartBounds}
 import blabber.storage.TransferRefused
 import blabber.storage.clickhouse.StoreCollection
-import cats.effect.{ExitCode, IO, IOApp, Resource}
+import cats.effect.{ExitCode, IO, Resource}
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host, Port}
 import distage.*
@@ -22,17 +22,17 @@ import ponygirls.clickhouse.{ClickHouseStart, EngineConfig}
 import ponygirls.mongodb.MongoFailure
 import ponygirls.retrieval.{CandidatePolicy, RetrievalError}
 import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
-import ponygirls.runtime.{CatsIOInjector, StartFailure}
+import ponygirls.runtime.{CatsIOInjector, ProductionLauncher, ServerCommand, StartFailure}
 import scala.concurrent.duration.*
 
 final class Services(val http: Http, val sweeper: Sweeper)
 
-object Main extends IOApp {
-  private[blabber] val Service = "blabber"
-  private val Commands = Set("serve", "migrate", "migrate-store", "check-config")
-
-  def run(args: List[String]): IO[ExitCode] = runWithCollectionTiming(args, IO.sleep(StoreCollection.Interval), identity)
-  private[blabber] def runWithCollectionTiming(args: List[String], delay: IO[Unit], adjustEngine: EngineConfig => EngineConfig): IO[ExitCode] = unobserved.around(args match {
+final class Main extends ServerCommand {
+  import Main.*
+  private val unobserved = new StartFailure.Unobserved(error => System.err.println(StartFailure.line(Service, "background", StartFailure.classify(error, known), None)))
+  def reportFailure(error: Throwable): Unit = unobserved.report(error)
+  def execute(args: List[String]): IO[ExitCode] = executeWith(args, IO.sleep(StoreCollection.Interval), identity)
+  private def executeWith(args: List[String], delay: IO[Unit], adjustEngine: EngineConfig => EngineConfig): IO[ExitCode] = unobserved.around(args match {
     case List(StoreCollection.Stage, path) =>
       stage("config", IO.blocking {
         val config = Config.load(Path.of(path))
@@ -61,7 +61,15 @@ object Main extends IOApp {
         }
       }.as(ExitCode.Success)
     case _ => IO.println("usage: blabber-server serve CONFIG.json | migrate CONFIG.json | migrate-store CONFIG.json | check-config CONFIG.json | collect-store CONFIG.json\n" + StoreCollection.Help).as(ExitCode.Error)
-  })(failure)
+  })(failure(_, unobserved))
+}
+
+object Main extends ProductionLauncher[Main]("blabber", Set("serve")) {
+  private[blabber] val Service = "blabber"
+  private val Commands = Set("serve", "migrate", "migrate-store", "check-config")
+
+  private[blabber] def runWithCollectionTiming(args: List[String], delay: IO[Unit], adjustEngine: EngineConfig => EngineConfig): IO[ExitCode] =
+    withCommand(_.executeWith(args, delay, adjustEngine))
 
   private final case class StageFailure(stage: String, port: Option[Int], error: Throwable) extends RuntimeException(stage, error)
   /** Names the start step that failed; the innermost stage wins, a failure outside every stage is `start`. */
@@ -103,16 +111,13 @@ object Main extends IOApp {
   private def knownIn(stage: String): StartFailure.Known = known.orElse {
     case RetrievalError(code, detail, _) if stage == IndexStart.ManifestStage && IndexStart.Refusals(code) => (code, detail)
   }
-  private def failure(error: Throwable): IO[ExitCode] = {
+  private def failure(error: Throwable, unobserved: StartFailure.Unobserved): IO[ExitCode] = {
     val (name, port, cause) = error match {
       case failed: StageFailure => (failed.stage, failed.port, failed.error)
       case other => ("start", None, other)
     }
     IO { unobserved.settle(Some(cause)); System.err.println(StartFailure.line(Service, name, StartFailure.classify(cause, knownIn(name)), port)) }.as(ExitCode.Error)
   }
-  /** IOApp's default prints the stack trace of a failure no fiber observed; one sanitized `background` line instead. */
-  private val unobserved = new StartFailure.Unobserved(error => System.err.println(StartFailure.line(Service, "background", StartFailure.classify(error, known), None)))
-  override protected def reportFailure(error: Throwable): IO[Unit] = IO(unobserved.report(error))
 
   private[blabber] def listener(config: Config): (Host, Port) =
     (Host.fromString(config.listenHost).getOrElse(throw ConfigFault("invalid configuration: listenHost")), Port.fromInt(config.listenPort).getOrElse(throw ConfigFault("invalid configuration: listenPort")))

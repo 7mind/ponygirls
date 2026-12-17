@@ -214,8 +214,8 @@ For the default PostgreSQL deployment, copy `config.example.json` outside the st
 database and role with pgvector extension permission, then:
 
 ```bash
-java -jar target/chronicle-server.jar password-hash < /protected/password-input > /protected/password-hash
-java -jar target/chronicle-server.jar serve /protected/config.json
+java --sun-misc-unsafe-memory-access=allow -jar target/chronicle-server.jar password-hash < /protected/password-input > /protected/password-hash
+java --sun-misc-unsafe-memory-access=allow -jar target/chronicle-server.jar serve /protected/config.json
 # or the identical native CLI:
 target/native/chronicle-server serve /protected/config.json
 ```

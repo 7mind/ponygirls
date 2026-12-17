@@ -29,11 +29,11 @@ private[chronicle] object ClickHouseReleaseLaunch extends NativeRelease.Owned {
 
   val verbs: Set[String] = Set("search-verify-held", ClickHouseCollectionControl.CommandName)
 
-  def run(verb: String, arguments: List[String], file: ConfigFile): IO[ExitCode] = file.nativeStore match {
+  def run(verb: String, arguments: List[String], file: ConfigFile, serve: ConfigFile => IO[ExitCode]): IO[ExitCode] = file.nativeStore match {
     case Some(_: NativeStoreSettings.ClickHouse) =>
       if (PostgresOnly(verb)) stage(verb, IO.raiseError(DomainError("config", PostgresVerb)))
       else if (verb == "serve-standby") stage(verb, IO.raiseError(DomainError("config", Standby)))
-      else if (verb == "serve") Main.ownedServing(file, true)
+      else if (verb == "serve") serve(file)
       else if (Strict(verb)) Main.ownedCommand(file, StoreLaunch.Command(verb, arguments)).map(done => if (done) ExitCode.Success else ExitCode.Error)
       else stage(verb, IO.raiseError(DomainError("invalid", "this ClickHouse entrance does not support that command")))
     case _ => stage("config", IO.raiseError(DomainError("config", "the ClickHouse route takes a ClickHouse configuration")))

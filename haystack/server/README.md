@@ -2739,7 +2739,7 @@ HAYSTACK_SERVER_COMMAND=/absolute/path/haystack-server \
   bash haystack/scripts/test-current.sh
 ```
 
-For JVM use command `java -jar /absolute/path/haystack-server.jar`. This is
+For the pinned JVM use `java --sun-misc-unsafe-memory-access=allow -jar /absolute/path/haystack-server.jar` to keep JDK deprecation notices off stderr. This is
 explicit selection, never a native fallback.
 Required tools: pinned Node24+, locked `haystack/package-lock.json` npm tree
 (`cd haystack && npm ci --offline --ignore-scripts`), PostgreSQL18 **with pgvector**

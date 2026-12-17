@@ -5,7 +5,7 @@
 let
   tools = callPackage ./toolchain.nix { };
   options = [ "--no-fallback" "-march=compatibility" "--enable-url-protocols=http,https"
-    "-H:IncludeResources=.*\\.sql|org/postgresql/.*|META-INF/services/.*" ] ++ tools.nativeImageFlags;
+    "-H:IncludeResources=.*\\.sql|org/postgresql/.*|META-INF/services/.*" ] ++ tools.roleImageFlags;
   # The link map with its cross-reference table, which posix-link.nix's checkLink reads; it stays in the build directory.
   linkMap = ''"-H:NativeLinkerOption=-Wl,-Map=$NIX_BUILD_TOP/native-link.map,--cref"'';
 in {

@@ -85,7 +85,7 @@ object StartFailure {
     case other => ("start", None, other)
   }
 
-  /** cats-effect hands IOApp's `reportFailure` the failures no fiber observed. A failed listener acquisition reaches both
+  /** The Cats runtime reports failures no fiber observed. A failed listener acquisition reaches both
     * that hook (Ember's background fiber) and the command's handler, in either order. Reports are held until the command
     * settles; then the failure the handler reports (the same instance) is dropped and every other report is printed. */
   final class Unobserved(print: Throwable => Unit) {

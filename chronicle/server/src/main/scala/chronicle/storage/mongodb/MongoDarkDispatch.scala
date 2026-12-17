@@ -48,8 +48,8 @@ private[chronicle] object MongoDarkDispatch {
     * failure of the serving process) is told by the same mapping, by type. */
   val Released: NativeRelease.Owned = new NativeRelease.Owned {
     val verbs: Set[String] = Set("search-verify-held", MongoCollectionControl.CommandName)
-    def run(verb: String, arguments: List[String], file: ConfigFile): IO[ExitCode] =
-      on(verb, arguments, file, Main.ownedServing(_, true), Main.ownedCommand)
+    def run(verb: String, arguments: List[String], file: ConfigFile, serve: ConfigFile => IO[ExitCode]): IO[ExitCode] =
+      on(verb, arguments, file, serve, Main.ownedCommand)
     val known: StartFailure.Known = Function.unlift { (error: Throwable) =>
       error match {
         case _: DomainError => None

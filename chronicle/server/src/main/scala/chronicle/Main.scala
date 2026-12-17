@@ -1,5 +1,5 @@
 package chronicle
-import cats.effect.{Deferred,IO,IOApp,ExitCode,Resource}
+import cats.effect.{Deferred,IO,ExitCode,Resource}
 import cats.effect.std.Queue
 import chronicle.plugins.{CommandArchive,StoreLaunch,StoreModules,StoreProcess}
 import cats.syntax.all.*
@@ -9,17 +9,20 @@ import distage.*
 import izumi.distage.model.plan.Roots
 import java.net.InetSocketAddress
 import ponygirls.retrieval.{AdoptedManifest,EmbeddingManifest,ManifestEvent,RetrievalError}
-import ponygirls.runtime.StartFailure
+import ponygirls.runtime.{ProductionLauncher,ServerCommand,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,unstage}
 import ponygirls.storage.Store
 
 /** What the graph hands `Main`. `lifecycle` and `declaration`: the start and its diagnostics, through the port.
   * `models`: the dashboard's Models view as the store has it, held from the start to the listener's end. */
 final class RuntimeServices(val http: Http,val worker: Worker,val logger: logstage.IzLogger,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val models: ModelsMount)
-object Main extends IOApp {
-  private val nonPersistentStore = "the selected store keeps nothing between processes"
+final class Main extends ServerCommand {
+  import Main.*
+  private val unobserved = new StartFailure.Unobserved(error => System.err.println(StartFailure.line("chronicle","background",StartFailure.classify(error,known),None)))
+  private val settle = IO(unobserved.settle(None))
+  def reportFailure(error: Throwable): Unit = unobserved.report(error)
 
-  def run(args: List[String]): IO[ExitCode] = unobserved.around(IO(routeKnown.set(PartialFunction.empty)) *> (args match {
+  def execute(args: List[String]): IO[ExitCode] = unobserved.around(args match {
     case List("password-hash") => stage("password-hash",IO.blocking {
       val console=System.console()
       val chars=if(console!=null) console.readPassword() else { val line=scala.io.StdIn.readLine(); Check(line!=null,"invalid","password required on stdin"); line.toCharArray }
@@ -71,7 +74,7 @@ object Main extends IOApp {
       }}
     case List(mode,path) if mode=="serve" || mode=="serve-standby" =>
       stage("config",IO.blocking { val file=ConfigFile.read(path); listener(file.listenHost,file.listenPort); file }).flatMap { file =>
-        routed(file,mode,Nil)(served(file,mode=="serve",EmbeddingIdentity.Watch.production,StoreModules.production))
+        routed(file,mode,Nil)(served(file,mode=="serve",EmbeddingIdentity.Watch.production,StoreModules.production,settle))
       }
     case "migrate-store"::_ => TransferCommand.run(args)
     // A verb only a released store knows: its answer on that store's file; usage, as for every unknown verb, otherwise.
@@ -81,7 +84,7 @@ object Main extends IOApp {
         case _ => usage
       }
     case _ => usage
-  }))(failure)
+  })(failure)
   private val usage: IO[ExitCode] = IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | search-fill CONFIG.json [PACE_MS] | search-verify CONFIG.json [pieces] | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | migrate-store CONFIG.json {run|resume|cancel} UUID | password-hash (stdin)").as(ExitCode.Error)
   private def exitOf(complete: Boolean): ExitCode = if(complete) ExitCode.Success else ExitCode.Error
   /** The route of a validated file: the verbs of a store whose release admits it are that store's own
@@ -89,22 +92,30 @@ object Main extends IOApp {
   private def routed(file: ConfigFile,verb: String,arguments: List[String])(legacy: => IO[ExitCode]): IO[ExitCode] =
     NativeRelease.owned(file) match {
       case None => legacy
-      case Some(route) => IO(routeKnown.set(route.known)) *> route.run(verb,arguments,file)
+      case Some(route) => IO(routeKnown.set(route.known)) *> route.run(verb,arguments,file,ownedServing)
     }
   /** The names of the failures of the route the command took: none until a store's own route is taken, and none on
     * PostgreSQL and memory. Before the common names, for the command's line and the background's. */
   private val routeKnown = new java.util.concurrent.atomic.AtomicReference[StartFailure.Known](PartialFunction.empty)
   /** The production entrances of a store's own route: the serving graph's root is the runtime it builds, and nothing but
     * the process's own lines observes the plan or the listener; a strict command reports on standard output. */
-  private[chronicle] def ownedServing(file: ConfigFile,workersEnabled: Boolean): IO[ExitCode] =
-    servedOwned[RuntimeServices](file,workersEnabled,EmbeddingIdentity.Watch.production,StoreModules.production,_ => IO.unit,(_,_) => IO.unit)
+  private def ownedServing(file: ConfigFile): IO[ExitCode] =
+    servedOwned[RuntimeServices](file,true,EmbeddingIdentity.Watch.production,StoreModules.production,_ => IO.unit,(_,_) => IO.unit,settle)
+  private def known: StartFailure.Known = routeKnown.get().orElse(common)
+  private def failure(error: Throwable): IO[ExitCode] = {
+    val (_,_,cause) = unstage(error)
+    IO.blocking { unobserved.settle(Some(cause)); System.err.println(failureLine(error,known)) }.as(ExitCode.Error)
+  }
+}
+
+object Main extends ProductionLauncher[Main]("chronicle",Set("serve","serve-standby")) {
+  private val nonPersistentStore = "the selected store keeps nothing between processes"
   private[chronicle] def ownedCommand(file: ConfigFile,operation: StoreLaunch.Command): IO[Boolean] =
     strict(file,StoreModules.production,operation,EmbeddingIdentity.Watch.production,line => System.out.println(line))
   /** A refused start names its reason and remedy. Every `migration-required` and `config` detail in this server is fixed
     * text, code constants (table and index names, the operator's remedy), database counts or sizes, and the names of
     * the stored forms of the registered embedding spaces, which are a release's own words; any other detail can
     * carry a value, so only its code is printed. */
-  private def known: StartFailure.Known = routeKnown.get().orElse(common)
   private val common: StartFailure.Known = {
     case refused: DomainError if refused.code=="migration-required" || refused.code=="config" => (refused.code,refused.detail)
     case other: DomainError => (other.code,other.code)
@@ -115,17 +126,11 @@ object Main extends IOApp {
       (StorageFailure.code(failure).get,StorageFailure.code(failure).get)
   }
   /** The one line of a failed start or command: its stage and the code of its cause. */
-  private[chronicle] def failureLine(error: Throwable): String = {
+  private[chronicle] def failureLine(error: Throwable): String = failureLine(error,common)
+  private def failureLine(error: Throwable,known: StartFailure.Known): String = {
     val (name,port,cause) = unstage(error)
     StartFailure.line("chronicle",name,StartFailure.classify(cause,known),port)
   }
-  private def failure(error: Throwable): IO[ExitCode] = {
-    val (_,_,cause) = unstage(error)
-    IO.blocking { unobserved.settle(Some(cause)); System.err.println(failureLine(error)) }.as(ExitCode.Error)
-  }
-  /** IOApp's default prints the stack trace of a failure no fiber observed; one sanitized `background` line instead. */
-  private val unobserved = new StartFailure.Unobserved(error => System.err.println(StartFailure.line("chronicle","background",StartFailure.classify(error,known),None)))
-  override protected def reportFailure(error: Throwable): IO[Unit] = IO.blocking(unobserved.report(error))
   private def start(lifecycle: ArchiveLifecycle,declaration: ArchiveDeclaration,report: String => Unit): IO[Unit] = start(lifecycle,declaration,report,StoreUnits.Repeats.production)
   /** The stage `migrate`: the archive's start. A start whose unit the store refused because another writer committed
     * first (another process's start, or a serving process, on a store that cannot make the later of two wait) is made
@@ -217,7 +222,9 @@ object Main extends IOApp {
     * be asked, reports the bound manifest again) are logged from the end of the start on, one line each as they
     * happen; those before it are logged then ([[transitionQueue]]). */
   private[chronicle] def served(file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module): IO[ExitCode] =
-    runServing[Unit,Unit](file,workersEnabled,graph)(
+    served(file,workersEnabled,watch,graph,IO.unit)
+  private def served(file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module,settle: IO[Unit]): IO[ExitCode] =
+    runServing[Unit,Unit](file,workersEnabled,graph,settle)(
       (activation,events) => StoreModules.process(file,graph,activation).flatMap(store => identified(file,store,watch,events)),
       (input,activation,_,_,run) => ChronicleInjector().produceGet[RuntimeServices](input,activation).toCats[IO]
         .use(runtime => untilFault(IO.never)(run(new Built(runtime,None,())))),
@@ -232,7 +239,10 @@ object Main extends IOApp {
 
   private[chronicle] def servedOwned[A: Tag](file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module,
       inspect: Set[DIKey] => IO[Unit],listening: (InetSocketAddress,A) => IO[Unit]): IO[ExitCode] =
-    stage("config",IO(listener(file.listenHost,file.listenPort))) *> runServing[(StoreLaunch,StoreLaunch.Open),A](file,workersEnabled,graph)(
+    servedOwned[A](file,workersEnabled,watch,graph,inspect,listening,IO.unit)
+  private def servedOwned[A: Tag](file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module,
+      inspect: Set[DIKey] => IO[Unit],listening: (InetSocketAddress,A) => IO[Unit],settle: IO[Unit]): IO[ExitCode] =
+    stage("config",IO(listener(file.listenHost,file.listenPort))) *> runServing[(StoreLaunch,StoreLaunch.Open),A](file,workersEnabled,graph,settle)(
       (activation,events) => StoreModules.launch(file,graph,activation).flatMap { store =>
         identifyLaunch(file,store,watch,events).map(found => new Identified(found.config,found.resolution,found.bound,(store,found.opened)))
       },
@@ -264,7 +274,7 @@ object Main extends IOApp {
     held(serving)
   }
 
-  private def runServing[S,A](file: ConfigFile,workersEnabled: Boolean,graph: Module)(
+  private def runServing[S,A](file: ConfigFile,workersEnabled: Boolean,graph: Module,settle: IO[Unit])(
       prepare: (Activation,ManifestEvent => IO[Unit]) => Resource[IO,Identified[S]],
       build: (Module,Activation,Identified[S],EmbeddingIdentity,Built[A] => IO[Nothing]) => IO[Nothing],
       listening: (InetSocketAddress,A) => IO[Unit]): IO[ExitCode] =
@@ -288,7 +298,7 @@ object Main extends IOApp {
                 initialize.adaptError(sharedIndexStartFailure) *> preflight *> IO(line(settings.startLine))
             }
             checked *>
-              transitions(events,services.logger).background.surround(IO.defer(serveListening(config,services,workersEnabled,started.toArray(Array.empty[String]).toList,
+              transitions(events,services.logger).background.surround(IO.defer(listen(config,services,workersEnabled,started.toArray(Array.empty[String]).toList,settle,
                 address => listening(address,built.root))))
           })
         }).adaptError {
@@ -334,10 +344,7 @@ object Main extends IOApp {
     }
   }
   private[chronicle] def serve(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String] = Nil): IO[Nothing] =
-    serveListening(config,s,workersEnabled,startLines,_ => IO.unit)
-
-  private def serveListening(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String],listening: InetSocketAddress => IO[Unit]): IO[Nothing] =
-    listen(config,s,workersEnabled,startLines,IO(unobserved.settle(None)),listening)
+    listen(config,s,workersEnabled,startLines,IO.unit,_ => IO.unit)
 
   /** The listener and its workers, without a process's failure reporter. Only the standalone process settles its
     * pending diagnostics at bind; `listening` runs after the start has been logged, inside the listener's lifetime. */

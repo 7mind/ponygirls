@@ -242,6 +242,22 @@ migrations fail closed. SQL and ledger inserts commit together; failure rolls ba
 both. Migration SQL is trusted service/library-owned input, never user SQL.
 No application tables or domain auth policy belong here.
 
+## Process lifetime
+
+`ProductionLauncher` hosts the four server executables on distage BIO. It selects the serving or maintenance role
+without treating a configuration path as a framework option. The services still validate their own JSON; the
+launcher reads no ambient HOCON. Framework banners and exception dumps must not enter the command streams.
+
+Each process graph owns one `ServerCommand`, its background failure reporter and a Cats runtime for the
+http4s, filesystem and storage resources. Interruption waits for the command's finalizers before closing that
+runtime. A completed command supplies its own exit code, including a failure after the listener started.
+`Main.run` is the in-process entrance to the same command, not another process or signal owner.
+
+For direct execution on the pinned JDK 25, use `java --sun-misc-unsafe-memory-access=allow -jar SERVER.jar …`.
+Without that option, the JDK prints a four-line deprecation notice on stderr when distage first uses Scala's
+older `LazyVals` implementation, even for usage or configuration errors. `sbt run` and the native server builds
+supply the option. It does not change the service's error handling.
+
 ## distage / pinned Cats IO
 
 `CatsIOInjector.apply(): izumi.distage.model.Injector[IO]` is the shared distage
