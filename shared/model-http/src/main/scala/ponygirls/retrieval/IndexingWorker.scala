@@ -1,6 +1,6 @@
 package ponygirls.retrieval
 
-import cats.effect.{IO,Outcome}
+import cats.effect.{Deferred,IO,Outcome}
 import cats.syntax.all.*
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import java.time.Instant
@@ -78,7 +78,7 @@ final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batch
   private def process(claim: WorkClaim): IO[Unit] = {
     def again[A](unit: IO[A]): IO[A] = unrefused(claim,unit)
     val batches=claim.chunks.zipWithIndex.grouped(batchSize).toList
-    val work=batches.traverse_ { batch =>
+    val prepare=batches.traverse_ { batch =>
       val first=batch.head._2
       again(store.read(_.accepted(claim,first,batch.size))).flatMap {
         case Some(_) => IO.unit
@@ -91,9 +91,18 @@ final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batch
               again(store.unit(_.accept(claim,first,vectors)))
           }
       }
-    } *> again(store.unit(_.publish(claim))).void
-    val heartbeat=(IO.sleep((leaseSeconds/3).seconds) *> again(store.unit(_.renew(claim,leaseSeconds)))).foreverM
-    IO.race(work,heartbeat).void.guaranteeCase {
+    }
+    Deferred[IO,Unit].flatMap { publishing =>
+      val work=prepare *> publishing.complete(()) *> again(store.unit(_.publish(claim))).void
+      val renew=store.unit(_.renew(claim,leaseSeconds)).recoverWith {
+        // A commit ends the claim before its receipt arrives. During publication the fenced write
+        // decides the outcome, including a real refusal or a lost receipt. The race cancels this wait.
+        case lost: RetrievalError if lost.code=="stale-claim" =>
+          publishing.tryGet.flatMap(started => if(started.isDefined) IO.never else IO.raiseError(lost))
+      }
+      val heartbeat=(IO.sleep((leaseSeconds/3).seconds) *> again(renew)).foreverM
+      IO.race(work,heartbeat).void
+    }.guaranteeCase {
       case Outcome.Succeeded(_) => IO.unit
       case outcome =>
         val failure=outcome match {
