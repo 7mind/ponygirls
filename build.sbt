@@ -271,7 +271,27 @@ lazy val ontologyServer = project.in(file("ontology/server")).dependsOn(ontology
   assembly / mainClass := Some("ontology.Main"),
   assembly / assemblyJarName := "ontology-server.jar"
 )
-lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, posixJni, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, retrievalMongodb, serviceAuthMongodb, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
+// The developer JVM consumes the four applications; none of their native assemblies depends on it.
+lazy val developer = project.in(file("developer")).dependsOn(haystackServer, manureServer, blabberServer, chronicleServer).settings(serviceSettings ++ baboonAssemblySettings).settings(
+  name := "ponygirls-dev",
+  // Baboon's generated domains own the Scala 2.13 Circe/Cats graph. Do not mix in their Scala 3 artifacts.
+  libraryDependencies ++= Seq(
+    ("io.7mind.izumi" %% "distage-framework" % "1.2.25").exclude("io.circe" %% "circe-core"),
+    ("io.7mind.izumi" %% "distage-testkit-scalatest" % "1.2.25" % Test).exclude("io.circe" %% "circe-core"),
+    "dev.zio" %% "zio" % "2.1.28"
+  ),
+  Compile / run / fork := true,
+  Compile / mainClass := Some("ponygirls.dev.Launcher"),
+  assembly / mainClass := Some("ponygirls.dev.Launcher"),
+  assembly / assemblyJarName := "ponygirls-dev.jar",
+  // Izumi scans every suite in a test jar before sbt has finished selecting suites. Each selected suite
+  // owns one registry; the testkit suites also restrict discovery to their own class.
+  Test / testGrouping := Def.uncached {
+    val fork = (Test / forkOptions).value
+    (Test / definedTests).value.map(t => Tests.Group(t.name, Seq(t), Tests.SubProcess(fork)))
+  }
+)
+lazy val root = project.in(file(".")).aggregate(developer, ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, posixJni, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, retrievalMongodb, serviceAuthMongodb, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
   name := "backend-foundation",
   publish / skip := true,
   cleanFiles += baseDirectory.value / "target" / "contracts-coassembly.jar",

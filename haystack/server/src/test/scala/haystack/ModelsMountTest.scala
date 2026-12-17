@@ -169,7 +169,7 @@ final class PostgresModelsMountTest extends ContractSuite {
   private def serving(world: World, config: RetrievalConfig, timing: EmbeddingStart.Timing, before: IO[Unit]): Resource[IO, Server] = for {
     stated <- Resource.pure[IO, PostgresStorage](world.store.serving(config.policy, Main.stated(config), indexing))
     _ <- Resource.eval(stated.migrate(Activity))
-    start <- EmbeddingStart(config, stated.saved, timing, world.time.clock, _ => IO.unit)
+    start <- EmbeddingStart(config, stated.saved, timing, world.time.clock, _ => IO.unit, HttpEmbeddingService.declared)
     storage = world.store.serving(config.policy, start.map(_.profile), indexing)
     accounts = new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts), () => world.auth.get, imperative, indexing)
     _ <- Resource.eval(accounts.install(world.auth.get))

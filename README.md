@@ -150,18 +150,21 @@ happen during builds/tests.
 
 ### Unified Scala services
 
-Chronicle, Haystack and Manure are independent Scala/distage/cats-effect/http4s
-applications with separate PostgreSQL databases, credentials and authorization.
+Chronicle, Haystack, Manure and Blabber ship as independent Scala applications with separate storage,
+credentials and authorization. For local API development, `nix run .#ponygirls-dev` starts all four in one JVM
+with in-memory storage, synthetic models and temporary credentials. See [the developer launcher](developer/README.md)
+for ports, individual roles and authentication.
+
 See [indexing preferences](docs/indexing-preferences.md) for server defaults,
 self-service choices, and administrator overrides.
 
 The common sbt build and pinned dependency lock live at repository root:
 
 ```bash
-nix develop .#backend --command bash scripts/backend-sbt.sh 'chronicleServer/compile' 'haystackServer/compile' 'manureServer/compile'
+nix develop .#backend --command bash scripts/backend-sbt.sh 'chronicleServer/compile' 'haystackServer/compile' 'manureServer/compile' 'blabberServer/compile'
 # Inner loop: the shared modules' suites on an owned PostgreSQL cluster, and the account web UI:
 nix develop .#chronicle --command shared/scripts/test.sh
-# Full verification of all three services and the cross-service checks (`scripts/verify <service>` for one):
+# All services and cross-service checks (`scripts/verify <service>` for one):
 scripts/verify all
 ```
 

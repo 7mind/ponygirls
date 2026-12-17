@@ -119,7 +119,7 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     failed <- Resource.eval(Ref.of[IO, List[IndexingEvent]](Nil))
     stated = world.store.serving(config.policy, Main.stated(config), indexing)
     _ <- Resource.eval(stated.migrate(Activity))
-    start <- EmbeddingStart(config, stated.saved, timing, IO.pure(now), line => world.said.update(_ :+ line)).map(_.getOrElse(fail("the configuration has no embedding block")))
+    start <- EmbeddingStart(config, stated.saved, timing, IO.pure(now), line => world.said.update(_ :+ line), HttpEmbeddingService.declared).map(_.getOrElse(fail("the configuration has no embedding block")))
     storage = world.store.serving(config.policy, Some(start.profile), indexing)
     _ <- Resource.eval(storage.openIndex(recording(start)).flatMap(projection => start.opened *> projection))
     embedding <- start.bound(EmbeddingTelemetry.noop)

@@ -111,7 +111,7 @@ object EmbeddingStart {
     * A declared identity goes through the same steps, and its adoption is recorded too. `declared` acquires that
     * service for the lifetime of the server; a reported identity always uses its own HTTP transport and watch. */
   def apply(retrieval:RetrievalConfig,saved:IO[Option[AdoptedManifest]],timing:Timing,clock:IO[Instant],say:String=>IO[Unit],
-    declared:EmbeddingEndpoint=>Resource[IO,EmbeddingService]=HttpEmbeddingService.declared):Resource[IO,Option[EmbeddingStart]]=
+    declared:EmbeddingEndpoint=>Resource[IO,EmbeddingService]):Resource[IO,Option[EmbeddingStart]]=
     retrieval.embedding.traverse(block=>service(block,timing,clock,say,declared).evalMap { service=>for {
       last<-saved
       answer<-service.current.attempt.flatMap[Either[String,EmbeddingManifest]] {

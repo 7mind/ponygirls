@@ -165,6 +165,7 @@
           manure-posix-shared = (pkgs.callPackage ./nix/pkg/manure/posix.nix { }).shared;
           manure-posix-static = (pkgs.callPackage ./nix/pkg/manure/posix.nix { }).static;
           chronicle-native-dev = self.packages.${system}.chronicle.nativeArtifact;
+          ponygirls-dev = pkgs.callPackage ./nix/pkg/developer.nix { squishLib = inputs.squish.lib; };
           chronicle-update-sbt-lock = pkgs.callPackage ./nix/pkg/chronicle/update-lock.nix { lockfileGenerator = inputs.squish.packages.${system}.generate-lockfile; };
           crawl4ai = pkgs.callPackage ./nix/pkg/crawl4ai/package.nix { src = inputs.crawl4ai; };
           # Daemonless OCI images. The chronicle image wraps the default
@@ -1273,6 +1274,7 @@
                 blabber-mongodb-jvm mongodb-runtime-jvm service-auth-mongodb-jvm retrieval-mongodb-jvm;
             };
             crossService = {
+              inherit (packages) ponygirls-dev;
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules
                 # The agents' texts of Haystack, Chronicle and Manure as the Home Manager modules render them together.
                 agent-memory-hm-eval

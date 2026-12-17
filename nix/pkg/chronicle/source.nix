@@ -240,7 +240,13 @@ in {
   posixJniExtensions = backendSource "posix-jni-extensions-source" (posixJniC ++ posixJniJava ++ posixJniImage
     ++ [ "shared/posix-jni/native-tests/PosixExtensionsProbe.java" ]);
   manureAcceptance = backendSource "manure-posix-acceptance-source" (common ++ manure ++ manureScripts);
+  developer = backendSource "ponygirls-dev-source" (runtime ++ posixJniJava ++ [
+    "developer/src" "haystack/generated/scala" "haystack/server/src/main" "haystack/migrations"
+    "manure/generated/scala" "manure/backend/src/main" "manure/server/src/main" "manure/migrations" "manure/migration/schema.sql"
+    "blabber/generated/scala" "blabber/server/src/main" "blabber/migrations"
+  ]);
   backendDevelopment = backendSource "backend-development-source" (runtime ++ tests ++ sharedTests ++ ontologyRuntime ++ ontologyTests ++ [
+    "developer/src"
     "haystack/generated/scala" "haystack/server/src" "haystack/migrations"
     "manure/generated/scala" "manure/backend/src" "manure/server/src" "manure/migrations"
     "manure/migration/schema.sql"

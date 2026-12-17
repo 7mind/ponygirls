@@ -8,7 +8,7 @@ case "$1" in chronicle | haystack | manure | blabber | all) service=$1 ;; *) ech
 cd "$(git rev-parse --show-toplevel)"
 # Flake builds see tracked files only: an untracked source file would silently be left out of the verified inputs.
 source_roots=(build.sbt deps.lock.json lockfile-config.json flake.nix flake.lock project nix scripts shared chronicle haystack manure
-  blabber ontology rites)
+  blabber developer ontology rites)
 untracked=$(git status --porcelain --untracked-files=all -- "${source_roots[@]}" | sed -n 's/^?? //p')
 if [[ -n "$untracked" ]]; then
   printf 'Refusing to verify: untracked files under source roots are invisible to flake builds (git add or remove them):\n%s\n' \

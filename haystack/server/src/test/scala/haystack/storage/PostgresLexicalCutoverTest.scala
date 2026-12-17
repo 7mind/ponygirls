@@ -195,7 +195,7 @@ package haystack.storage {
           _ <- rawItems.commit(operation,TestSupport.Alice,TestSupport.Now)
           item <- rawItems.current(operation.key).map(_.get)
           old <- rehearsal.prepare(policy.project(item))
-          _ <- EmbeddingStart(retrieval,storage.saved,EmbeddingStart.Timing(1.hour,5.seconds),IO.realTimeInstant,_ => IO.unit).use { started =>
+          _ <- EmbeddingStart(retrieval,storage.saved,EmbeddingStart.Timing(1.hour,5.seconds),IO.realTimeInstant,_ => IO.unit,ponygirls.retrieval.HttpEmbeddingService.declared).use { started =>
             val start = started.get
             storage.openIndex(start.record).flatMap(project => start.opened *> project) *> rehearsal.verify(old,storage.index)
           }

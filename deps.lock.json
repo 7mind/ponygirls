@@ -266,6 +266,14 @@
       "sha256": "1wr7nn03nznqgjxlg6mywh7w1q9rywdvrkfr2xb5cq5jqnpz0583"
     },
     {
+      "url": "https://repo.maven.apache.org/maven2/com/github/pureconfig/pureconfig-core_3/0.17.10/pureconfig-core_3-0.17.10.jar",
+      "sha256": "0pak7yx1inq4a9dshq47azl4fcfk21y4i1d41940b79n8n3cks1j"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/com/github/pureconfig/pureconfig-core_3/0.17.10/pureconfig-core_3-0.17.10.pom",
+      "sha256": "17q46yr576dd4md3kahvxbs0sjbirlbmfp6b7apx2mqmqhb2ylqa"
+    },
+    {
       "url": "https://repo.maven.apache.org/maven2/com/github/sbt/sbt2-compat_sbt2_3/0.1.0/sbt2-compat_sbt2_3-0.1.0.jar",
       "sha256": "15z32xby1880backs98ppm68ryrp4zwcjcmzs0zfi3fz406n7i4m"
     },
@@ -610,6 +618,14 @@
       "sha256": "1kxc819wbjyjp2axvcvs2knxp9lzz22xwxvjlzpka03nxb0cw9b4"
     },
     {
+      "url": "https://repo.maven.apache.org/maven2/dev/zio/izumi-reflect-thirdparty-boopickle-shaded_3/3.0.11/izumi-reflect-thirdparty-boopickle-shaded_3-3.0.11.jar",
+      "sha256": "0qcm9f42lfx1qsgb8ml1mjykzsz45cjpaahla0hxxdrmdm5ql3r9"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/dev/zio/izumi-reflect-thirdparty-boopickle-shaded_3/3.0.11/izumi-reflect-thirdparty-boopickle-shaded_3-3.0.11.pom",
+      "sha256": "0xqx3ys8ir6yn73gndk0ivrx4vphfji6rchxcbp65337cmcjjgv5"
+    },
+    {
       "url": "https://repo.maven.apache.org/maven2/dev/zio/izumi-reflect-thirdparty-boopickle-shaded_3/3.0.5/izumi-reflect-thirdparty-boopickle-shaded_3-3.0.5.jar",
       "sha256": "00fvbsa86d6h14f5gr38pb9vnjg0x3b92gfj76iflg10p8plhmzg"
     },
@@ -618,12 +634,28 @@
       "sha256": "1q2wgib0mqw346s3gi1pryq5mbrd6vbx11fqy6m62xs4hi3bw9rc"
     },
     {
+      "url": "https://repo.maven.apache.org/maven2/dev/zio/izumi-reflect_3/3.0.11/izumi-reflect_3-3.0.11.jar",
+      "sha256": "0r06xb4b16qkv3wnm5zy5c45vsi7cl4qmaps3cydl5r6yfkv99v5"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/dev/zio/izumi-reflect_3/3.0.11/izumi-reflect_3-3.0.11.pom",
+      "sha256": "08b7h4idrgz790djbnpzwlvy6m0q7vq7jsdwvf8i1lj4j0y8rf14"
+    },
+    {
       "url": "https://repo.maven.apache.org/maven2/dev/zio/izumi-reflect_3/3.0.5/izumi-reflect_3-3.0.5.jar",
       "sha256": "1dcl9h3df6fc4s5xzx9i71z6q42dykig95xn16dkq4909prf8fls"
     },
     {
       "url": "https://repo.maven.apache.org/maven2/dev/zio/izumi-reflect_3/3.0.5/izumi-reflect_3-3.0.5.pom",
       "sha256": "1dpbi69vychvzbqahahds3ypij7r9y8wjchqb88a8ibqv31cszh5"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/dev/zio/zio-internal-macros_3/2.1.28/zio-internal-macros_3-2.1.28.jar",
+      "sha256": "1xc9l0i243zlp5fcy2pxs3ww1bqylkljj0dcxpf3kjdbvsy9wm2v"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/dev/zio/zio-internal-macros_3/2.1.28/zio-internal-macros_3-2.1.28.pom",
+      "sha256": "0a94ypyk4224l5v1q9ql59jd7w84r2gzjvw9jzf3krvcsp839jw0"
     },
     {
       "url": "https://repo.maven.apache.org/maven2/dev/zio/zio-interop-tracer_3/23.1.0.5/zio-interop-tracer_3-23.1.0.5.jar",
@@ -640,6 +672,22 @@
     {
       "url": "https://repo.maven.apache.org/maven2/dev/zio/zio-stacktracer_3/2.1.14/zio-stacktracer_3-2.1.14.pom",
       "sha256": "0p19b38m29p3cfls2gig73yijbspfjpnmbw0kmm96ychfxnz3drf"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/dev/zio/zio-stacktracer_3/2.1.28/zio-stacktracer_3-2.1.28.jar",
+      "sha256": "1mk8zw8dhnsnxaw05r63jsh2h1x0331w8yrxhgb5xb91bm5y241x"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/dev/zio/zio-stacktracer_3/2.1.28/zio-stacktracer_3-2.1.28.pom",
+      "sha256": "1zrldl3ci0m88gli585jjfrbshk3xyjq93dg63cbav3vwribyqxj"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/dev/zio/zio_3/2.1.28/zio_3-2.1.28.jar",
+      "sha256": "11kfigi2cckw0f6yif6cp1rphyvijzzma8s8lhgpprwpgcqk89fm"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/dev/zio/zio_3/2.1.28/zio_3-2.1.28.pom",
+      "sha256": "1gvn1km0ymaqmksj6pvapd6hd9j5hr8gsvlrvybblfsnh34nnhcd"
     },
     {
       "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-core-api_3/1.2.25/distage-core-api_3-1.2.25.jar",
@@ -666,6 +714,22 @@
       "sha256": "1r7ydapijk85jzhg7dfwhkl4w7mlfz0j650h0h48w7lnxqkbmgnd"
     },
     {
+      "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-extension-config_3/1.2.25/distage-extension-config_3-1.2.25.jar",
+      "sha256": "06avg9p2dypv5lyk3z4l8s59pc2igb8cnp10bkjhqddb04f33blj"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-extension-config_3/1.2.25/distage-extension-config_3-1.2.25.pom",
+      "sha256": "12vahrkrikdhfwbpyc7qy21hwhrkblddvyhd1cvp890anwri4ys8"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-extension-logstage_3/1.2.25/distage-extension-logstage_3-1.2.25.jar",
+      "sha256": "1n72i57xxs2d4zjn6qkxn0gn0mmrhcb0fbyxnbixq5f0hpcv7fa7"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-extension-logstage_3/1.2.25/distage-extension-logstage_3-1.2.25.pom",
+      "sha256": "16kqn9nnpnr7i0d8siyqvbi43rjc9xwgz4k5c94fhiad8af7xv9s"
+    },
+    {
       "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-extension-plugins_3/1.2.25/distage-extension-plugins_3-1.2.25.jar",
       "sha256": "0gay85f6jdfq98zwbg5h8yjc8grdahlkphsmjix8fqiqf355k7c6"
     },
@@ -680,6 +744,30 @@
     {
       "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-framework-api_3/1.2.25/distage-framework-api_3-1.2.25.pom",
       "sha256": "1w15gjwsyqr258ygpsq72dmw48v0wsw687nn5vfx20l3p14vi8my"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-framework_3/1.2.25/distage-framework_3-1.2.25.jar",
+      "sha256": "093m7jyz7xpka8ddk10wi654ppia6lrybg0061ycin2xrxw17dhv"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-framework_3/1.2.25/distage-framework_3-1.2.25.pom",
+      "sha256": "09c1w8csjjyhni1wkf3h93z00n3akcgf8n6pmidcmip31gb2pwxd"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-testkit-core_3/1.2.25/distage-testkit-core_3-1.2.25.jar",
+      "sha256": "0ipqxd8lm2yjprp7jhf4m95ymbpa160jx80lpqwsml88g0hvkh4d"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-testkit-core_3/1.2.25/distage-testkit-core_3-1.2.25.pom",
+      "sha256": "0hanpq36m5a1qrla1f1flx87n2vdy93bzj23wgm6fa0iifbi8v5g"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-testkit-scalatest_3/1.2.25/distage-testkit-scalatest_3-1.2.25.jar",
+      "sha256": "1jggj7dw46lrrjl1yq6sf8gkkc4g1ak41q2bj96y1z55d4ypya8s"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/distage-testkit-scalatest_3/1.2.25/distage-testkit-scalatest_3-1.2.25.pom",
+      "sha256": "1nv2mh4wahn6p6f3wxm7qa86m3z1gy2956zjxbm7akm7svfj9ksr"
     },
     {
       "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/fundamentals-basics_3/1.2.25/fundamentals-basics_3-1.2.25.jar",
@@ -760,6 +848,14 @@
     {
       "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/logstage-core_3/1.2.25/logstage-core_3-1.2.25.pom",
       "sha256": "09anjl7r8zl72x0b5v8spx2byyivl5nv466fmzbxwhb51qczjif1"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/logstage-rendering-circe_3/1.2.25/logstage-rendering-circe_3-1.2.25.jar",
+      "sha256": "0bx8lrqhikjb8prsik0q3wp501j64gi84y861bsv6l8w9l12hhd5"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/io/7mind/izumi/logstage-rendering-circe_3/1.2.25/logstage-rendering-circe_3-1.2.25.pom",
+      "sha256": "0shv85iriz0sppl7z1kmdvjj9r5xn3aynkpcmyik6dw7zbdfcmrx"
     },
     {
       "url": "https://repo.maven.apache.org/maven2/io/circe/circe-core_2.13/0.14.17/circe-core_2.13-0.14.17.jar",
@@ -1818,6 +1914,14 @@
       "sha256": "1lb7gjjn7zw82z2adyq74k25zchn205hqd4z696i0mc8ki90hrdz"
     },
     {
+      "url": "https://repo.maven.apache.org/maven2/org/scala-lang/modules/scala-xml_3/2.1.0/scala-xml_3-2.1.0.jar",
+      "sha256": "1kgfrfsflgw9imfh2by74c1d787hnza45k7fa1jisjszax1j7wj8"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scala-lang/modules/scala-xml_3/2.1.0/scala-xml_3-2.1.0.pom",
+      "sha256": "0270xfwi4rpn9ci2bl6kzgbdjsgp5kiq19akvsylgj7jkyz2jq6r"
+    },
+    {
       "url": "https://repo.maven.apache.org/maven2/org/scala-lang/modules/scala-xml_3/2.5.0/scala-xml_3-2.5.0.jar",
       "sha256": "0433jw3f905wnl4bkb9sz25wrghbkf0lyawzvcqychrivrpz0743"
     },
@@ -2306,6 +2410,14 @@
       "sha256": "0paca8fqizclkljjq814jin0f5az3x2bvnj8ba5hklp3sa371184"
     },
     {
+      "url": "https://repo.maven.apache.org/maven2/org/scalactic/scalactic_3/3.2.19/scalactic_3-3.2.19.jar",
+      "sha256": "13lm9gmx87phry7kcw3b6drv70gz33dbm4wnip902cwrs2k73vr6"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalactic/scalactic_3/3.2.19/scalactic_3-3.2.19.pom",
+      "sha256": "0900g0va7rpv7j4j7vbbqplwvm07ff8hkwdrfnqznz8f1vzpnbmg"
+    },
+    {
       "url": "https://repo.maven.apache.org/maven2/org/scalameta/junit-interface/1.3.6/junit-interface-1.3.6.jar",
       "sha256": "1r70yha0943mbrmk9sair7r14fmmchb99n17hqppvv8xdzng4b5p"
     },
@@ -2328,6 +2440,126 @@
     {
       "url": "https://repo.maven.apache.org/maven2/org/scalameta/munit_3/1.3.6/munit_3-1.3.6.pom",
       "sha256": "108idhrzayn6cdf5hviw1jv5jbvz663khyfaq9hgihaqyznbnwbq"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-compatible/3.2.19/scalatest-compatible-3.2.19.jar",
+      "sha256": "18qdrmrsdsyk6q3fghydf0kykcwf98bxywibghd9xzlnagxbiijx"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-compatible/3.2.19/scalatest-compatible-3.2.19.pom",
+      "sha256": "1h53v8a5dl8bw9ihliy71a677hj8x5r4wrwqc2yp5l5n5j90kwz7"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-core_3/3.2.19/scalatest-core_3-3.2.19.jar",
+      "sha256": "08v2h9x44slifv604l7k3wjbbw9vjf54sr1z66vwma9l426d7qzn"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-core_3/3.2.19/scalatest-core_3-3.2.19.pom",
+      "sha256": "1nqzkkd060cyhrv0vmjmc011g73r9s6h9nf5j1b2aslnvfk5b5h6"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-diagrams_3/3.2.19/scalatest-diagrams_3-3.2.19.jar",
+      "sha256": "0pi51dj9vx4zp1yqdz3js4larz99j09y4bh5n6z3j3fbqa7cynl3"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-diagrams_3/3.2.19/scalatest-diagrams_3-3.2.19.pom",
+      "sha256": "1wj8y36mgiqjy5mkjp1smj39xln916fdwnrchp9wkjq7hr5p5ifb"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-featurespec_3/3.2.19/scalatest-featurespec_3-3.2.19.jar",
+      "sha256": "1nq2fgsm6vwhqk1mvhrhccxgsjkksxi5h1ipw1w1bl1cvvpdwj9x"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-featurespec_3/3.2.19/scalatest-featurespec_3-3.2.19.pom",
+      "sha256": "10zdch38lnfwq2j688zrqqidx61f888faxf1049lk04h7r9mv6sq"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-flatspec_3/3.2.19/scalatest-flatspec_3-3.2.19.jar",
+      "sha256": "1aan3v3bs0j2yyvglcmd5969xadwqfca9037bihla17jhligp9l5"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-flatspec_3/3.2.19/scalatest-flatspec_3-3.2.19.pom",
+      "sha256": "0w57ym6cqylvxxwk9rryx3zx83znys57nfcac34idczx04xvmg6m"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-freespec_3/3.2.19/scalatest-freespec_3-3.2.19.jar",
+      "sha256": "1h7cv9687l1gba5w176wha06vjhczv6msjb6ccqnhqvnfhw5gj7b"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-freespec_3/3.2.19/scalatest-freespec_3-3.2.19.pom",
+      "sha256": "0yw5ipd31n62fwizsyplm8h6nyz8ai32n23azxgc6b4cjlxwlr0b"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-funspec_3/3.2.19/scalatest-funspec_3-3.2.19.jar",
+      "sha256": "19w90ghnnaqlf2jiisv1b9w0f13ii4g5zyr17n0slxy7za4nhaw7"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-funspec_3/3.2.19/scalatest-funspec_3-3.2.19.pom",
+      "sha256": "1h9bxsajivyr8ic2hhcx053579iiqrwg3rnydnrlwwsgnymzxfi5"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-funsuite_3/3.2.19/scalatest-funsuite_3-3.2.19.jar",
+      "sha256": "1q1ljd4akl4ixv5phqcgy6msnhpw05qdbarqlkcpi2dxav0rq4j2"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-funsuite_3/3.2.19/scalatest-funsuite_3-3.2.19.pom",
+      "sha256": "0y1l57j2c91mf2vcamm3h1rgg4l8b4kp8i5ggfw5p8rn4i0dfia0"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-matchers-core_3/3.2.19/scalatest-matchers-core_3-3.2.19.jar",
+      "sha256": "0zhq9b4ni4q7jz3zzdnwld2j3k859s60cx2ixx3jjm541vgyqgvj"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-matchers-core_3/3.2.19/scalatest-matchers-core_3-3.2.19.pom",
+      "sha256": "05h0c80yk3qspvvhbrgr7hfnp84kaalrhgqgam24z4gidwj6l7wb"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-mustmatchers_3/3.2.19/scalatest-mustmatchers_3-3.2.19.jar",
+      "sha256": "132mw399hfdg2nyd46kla81c1nf9nx7gy2ms91kzp6gj7yvpczw3"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-mustmatchers_3/3.2.19/scalatest-mustmatchers_3-3.2.19.pom",
+      "sha256": "17jvngkczwik1dkiwm6ad0chrs41f0b13ha5p4xc9lc6khxzkgqn"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-propspec_3/3.2.19/scalatest-propspec_3-3.2.19.jar",
+      "sha256": "1qxw6hlr6dxr5yk2vi18l3laz81142p3ak8d5aiifdx5ydrkw0vb"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-propspec_3/3.2.19/scalatest-propspec_3-3.2.19.pom",
+      "sha256": "09nkq8fqbha2jakzvhq7np2dqlgbfsgc0pg2dlxa8ksk2d4dwrgw"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-refspec_3/3.2.19/scalatest-refspec_3-3.2.19.jar",
+      "sha256": "0yifrvy8dm57az9hyq1r5klzm1f74hg739s7yx5dr895bjk7hyw2"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-refspec_3/3.2.19/scalatest-refspec_3-3.2.19.pom",
+      "sha256": "0fh74dwmyaijkkwnkjdmpnx8kjyv75i1mb8v6dyxqj7zrh3ykf8n"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-shouldmatchers_3/3.2.19/scalatest-shouldmatchers_3-3.2.19.jar",
+      "sha256": "08va9cl2igf9fk6agfifzdqgq9811axv9g7fnfyrdshhywvwxpbn"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-shouldmatchers_3/3.2.19/scalatest-shouldmatchers_3-3.2.19.pom",
+      "sha256": "0xasl0k8pfvdimn40clbpkx1aqxvw37k8y67w5q4g8wkhlhvnvl2"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-wordspec_3/3.2.19/scalatest-wordspec_3-3.2.19.jar",
+      "sha256": "1ir9w89951m0sda1y9gsdnj6cq9vj1zi19jdgj2wp1mhb04wxb66"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest-wordspec_3/3.2.19/scalatest-wordspec_3-3.2.19.pom",
+      "sha256": "1pj3yr8gfz4lhz0y9k84painaq0phiqldgj0scd6q5zjjjq7ihdf"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest_3/3.2.19/scalatest_3-3.2.19.jar",
+      "sha256": "1y6w1xy9fz3mv72xid6hrxib1vjkxvk9fwfm1mrhvzhm4sj6p26d"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/scalatest/scalatest_3/3.2.19/scalatest_3-3.2.19.pom",
+      "sha256": "0vrjx650czi483n82sn4rhbdwvvympkqdnnkahkdmnrczzscnvxj"
     },
     {
       "url": "https://repo.maven.apache.org/maven2/org/scodec/scodec-bits_2.13/1.2.5/scodec-bits_2.13-1.2.5.jar",
