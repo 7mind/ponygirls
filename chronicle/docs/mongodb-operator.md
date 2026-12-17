@@ -36,6 +36,11 @@ what only the tests on the JVM build show, not shown with the shipped executable
   process entrance with the production scratch and directory checks, for the Store and the Files placement, and
   serves each successor twice through that entrance (JVM; the lane runs in a private root directory, because the
   build sandbox's own root belongs to another user).
+- The packaged executable in verify (`chronicle-posix-native`, in the same private root directory), every `serve` and
+  `migrate-store` a process of that executable: F on a fresh database served by two processes in turn (an upload read
+  back with its object file in the directory, read again by the second process, which took a second; a session purged
+  as its browser purges it had its file removed by the serving's schedule, the other kept), and both transfers above,
+  the Store and the Files placement, each successor served twice.
 - Refusals, host: a `data_dir` below a directory its group can write, and a directory replaced after the binding,
   are refused `store-binding` (stage `migrate`, exit 1), as the JVM refuses the same file.
 - Two builds, host (16 December 2026): the package of 85c4893e5 (A, before the guarded directory code moved to the

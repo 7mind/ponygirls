@@ -549,8 +549,12 @@ Reopening after an injected failure checks operation ordering, not survival of p
 
 Use a local Linux filesystem that honors file and directory forcing, atomic hard links and interprocess file locks.
 The mount-type check refuses common network and user-space filesystems; accepting a type is not proof of those
-guarantees. The adapter uses descriptor-relative no-follow opens and unlinks, private 0700 directories and 0600
-regular files. Directory creation, hard links and directory forcing use checked paths with fixed or generated names.
+guarantees. Names and directories go through the primitive JNI bridge Chronicle shares with Manure (`shared/posix-jni`);
+bytes and locks stay on the JDK's file channels, opened on the inode the bridge pinned. The adapter uses
+descriptor-relative no-follow opens and unlinks, private 0700 directories and 0600 regular files. Directory creation
+and hard links (which never replace a name) are calls relative to the directory descriptor the adapter holds, and a
+directory is forced through a file channel opened on that descriptor (through `/proc/self/fd`); before each, the root
+and the directory are rechecked by path against the held identity. Names are fixed or generated.
 In production the root must be service-owned (checked against Linux procfs), and any ancestor up to the
 filesystem root owned by neither the service nor the superuser causes refusal, including ancestors with
 unmapped owners in rootless containers or the Nix build sandbox. Deployments cannot set a different starting
