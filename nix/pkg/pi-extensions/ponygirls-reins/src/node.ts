@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { readJsonPreferences, withFileLock, writeJsonPreferences } from "@ponygirls/pi-settings";
 import WebSocket from "ws";
@@ -42,9 +42,23 @@ export class DiskTokenFile implements TokenFile {
 export function localProject(host: string, agentDir: string, cwd: string): LocalProject {
   const path = resolve(agentDir, "decisions", "questions.sqlite");
   const identity = resolveProject(cwd);
-  const projectKey = createHash("sha256").update(JSON.stringify([host, path, identity])).digest("hex");
-  return { host, projectKey, project: projectDisplayName(identity),
-    openInbox: () => new ProjectInbox(new SqliteInboxStore(path), identity) };
+  const key = (database: string) => createHash("sha256").update(JSON.stringify([host, path, identity, database])).digest("hex");
+  let projectKey = key("");
+  return {
+    host, project: projectDisplayName(identity), get projectKey() { return projectKey; },
+    openInbox() {
+      const store = new SqliteInboxStore(path);
+      try {
+        // A copy of the database also copies its id. Distinguish files at the same path after a restore.
+        const { dev, ino, birthtimeNs } = statSync(path, { bigint: true });
+        projectKey = key(`${store.storeIdentity()}:${dev}:${ino}:${birthtimeNs}`);
+        return new ProjectInbox(store, identity);
+      } catch (error) {
+        store.close();
+        throw error;
+      }
+    },
+  };
 }
 
 export class SystemClock implements Clock {

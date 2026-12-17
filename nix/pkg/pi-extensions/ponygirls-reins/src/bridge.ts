@@ -219,6 +219,13 @@ export class Bridge {
       try { this.closeInbox(); } catch { this.retry("inbox-error"); return; }
     }
     try {
+      // A route may acquire an inbox after starting with prompts only. Do
+      // not accept a dispatch for the previous store on a new binding.
+      if (link.presence !== null && link.presence.projectKey !== project.projectKey) {
+        this.retire("connecting");
+        this.connect();
+        return;
+      }
       const busy = !this.session.isIdle();
       const presence = new Presence(project.host, project.projectKey, abbreviated(project.project, LABEL_LENGTH),
         this.session.sessionId, abbreviated(this.session.name(), LABEL_LENGTH), busy, busy ? this.busySince : undefined,

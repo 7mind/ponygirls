@@ -183,7 +183,9 @@ export class LiveClient implements Live {
     for (;;) {
       const result = await this.request(new api.Target_Project(item.project), new api.Command_ReadItem(item.id, offset));
       if (!result.ok) return result;
-      if (!this.projects.has(item.project) || this.connection !== 'live' || this.closed) return fail('offline');
+      const current = this.projects.get(item.project);
+      if (!current || !this.active(current)) return fail('offline');
+      if (!current.items.some(i => i.key === item.key && i.rev === item.rev && i.session === item.session)) return fail('conflict');
       if (!(result.value instanceof api.Result_Detail)) return fail('unavailable');
       const page = result.value.item;
       if (page.summary.id !== item.id || page.summary.sessionId !== item.session) return fail('unavailable');

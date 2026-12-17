@@ -47,6 +47,24 @@ test('collapse duplicate bridges but not same-named projects and ignore supersed
   client.close();
 });
 
+test('a late detail cannot roll back the newer revision already visible in the list', async () => {
+  const held = Promise.withResolvers();
+  let rev = 1;
+  const link = new LocalLink(async (_, command) => command instanceof api.Command_ListInbox
+    ? success(new api.Result_Page([summary('Q1', rev)], undefined)) : held.promise, unused);
+  let state;
+  const client = new LiveClient(link, s => { state = s; });
+  link.publish([session('1', 'old')]);
+  await until(() => !state.loading);
+  const old = client.read(state.items[0]);
+  rev++;
+  link.publish([session('1', 'new')]);
+  await until(() => state.items[0]?.rev === 2);
+  held.resolve(success(full(summary('Q1', 1), 1)));
+  assert.deepEqual(await old, { ok: false, error: 'conflict' });
+  client.close();
+});
+
 test('refuse a detail whose revision changed between activity pages', async () => {
   let rev = 1;
   const link = new LocalLink(async (_, command) => {

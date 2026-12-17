@@ -753,6 +753,21 @@ export class SqliteInboxStore implements InboxStore {
 		}
 	}
 
+	/** Created only on explicit remote sharing. Local item numbers and revisions are not unique across databases. */
+	storeIdentity(): string {
+		return this.transaction(() => {
+			this.database.exec(`
+				CREATE TABLE IF NOT EXISTS inbox_identity (
+					singleton INTEGER PRIMARY KEY CHECK(singleton = 1), id TEXT NOT NULL
+				) STRICT;
+				INSERT INTO inbox_identity VALUES (1, lower(hex(randomblob(32)))) ON CONFLICT DO NOTHING;
+			`);
+			const id = this.database.prepare("SELECT id FROM inbox_identity WHERE singleton = 1").get()?.id;
+			if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) throw new Error("Invalid inbox database identity");
+			return id;
+		});
+	}
+
 	private initialize(): void {
 		const version = this.database.prepare("PRAGMA user_version").get()!.user_version;
 		if (version !== 0 && version !== SCHEMA_VERSION) {

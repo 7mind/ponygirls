@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -7,7 +7,8 @@ import { SqliteInboxStore } from "../../ponygirls-inbox/src/store.ts";
 import { childProcess, credentials } from "../src/configuration.ts";
 import { DiskPreferences, DiskTokenFile, localProject } from "../src/node.ts";
 import { FILENAME, ReinsSettings, SESSION_SETTING } from "../src/settings.ts";
-import { MemorySession } from "../src/memory.ts";
+import { Bridge } from "../src/bridge.ts";
+import { MemoryClock, MemorySession, MemoryTransport } from "../src/memory.ts";
 import { credentialsContract, inboxContract, settingsContract } from "./contracts.ts";
 
 function temporary(t: TestContext): string {
@@ -90,6 +91,56 @@ test("project routing follows resolved identity and is partitioned by host and s
   assert.notEqual(project.projectKey, localProject("test", root, second).projectKey);
   assert.notEqual(project.projectKey, localProject("other", root, first).projectKey);
   assert.notEqual(project.projectKey, localProject("test", join(root, "other"), first).projectKey);
+});
+
+test("a replacement store at the same host and paths cannot inherit a reviewed item's routing key", t => {
+  const root = temporary(t), db = join(root, "decisions", "questions.sqlite");
+  const seed = (origin: string) => {
+    const store = new SqliteInboxStore(db);
+    try {
+      return store.ask(root, { sessionId: origin, toolCallId: origin, question: origin, options: [],
+        recommended: [], recommendation: "", context: "" });
+    } finally { store.close(); }
+  };
+  const attached = () => {
+    const project = localProject("workstation", root, root);
+    const inbox = project.openInbox();
+    try { return project.projectKey; } finally { inbox.close(); }
+  };
+  const original = seed("first"), key = attached();
+  assert.equal(attached(), key);
+  renameSync(db, `${db}.previous`);
+  const replacement = seed("second");
+  assert.equal(replacement.id, original.id);
+  assert.equal(replacement.revision, original.revision);
+  assert.notEqual(attached(), key);
+  renameSync(db, `${db}.second`);
+  copyFileSync(`${db}.previous`, db);
+  assert.notEqual(attached(), key, "copied database no longer shares a backing file");
+});
+
+test("opting into the inbox retires a prompt-only route before it can address the store", t => {
+  const root = temporary(t), db = join(root, "decisions", "questions.sqlite");
+  const session = new MemorySession(), transport = new MemoryTransport();
+  const bridge = new Bridge(session, { clock: new MemoryClock(), transport,
+    credentials: () => ({ url: "ws://127.0.0.1", token: "dummy" }), project: () => localProject("test", root, root) });
+  t.after(() => bridge.stop());
+  session.flags.prompts = true;
+  bridge.start();
+  const original = transport.sockets[0];
+  original.accept();
+  const before = bridge.connection().presence;
+  assert.ok(before?.prompts && !before.inbox);
+  assert.equal(existsSync(db), false);
+  session.flags.inbox = true;
+  bridge.refresh();
+  assert.equal(original.isOpen(), false);
+  transport.sockets[1].accept();
+  const shared = bridge.connection().presence;
+  assert.ok(shared?.inbox && shared.prompts);
+  assert.notEqual(shared.projectKey, before.projectKey);
+  original.events.received(JSON.stringify({ Dispatch: { ticket: "1", command: { Prompt: { text: "obsolete" } } } }));
+  assert.deepEqual(session.prompts, []);
 });
 
 test("Pi worker and nested tool processes may not attach a bridge", () => {
