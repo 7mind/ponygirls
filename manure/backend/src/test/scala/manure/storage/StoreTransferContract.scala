@@ -262,7 +262,7 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
             _ <- binding.initialize(_.adopt(RootBinding.physical(dirs.payload)))
             _ <- new Accounts(meta,auth,LaterParts.classified).initialize()
             gate <- cats.effect.std.Semaphore[IO](1L)
-            artifacts = new Artifacts(meta,new FilesystemPayloads(dirs.payload,config.limits),config.limits,
+            artifacts = TestArtifacts(meta,new FilesystemPayloads(dirs.payload,config.limits),config.limits,
               SystemDomainClock,auth,dirs.lease,gate,NoFaults)
             _ <- artifacts.initialize()
             upload <- artifacts.init(identity,InitUpload("pre-fence payload",ArtifactKind.File,Visibility.Public,

@@ -35,7 +35,7 @@ object ClickHouseLeg extends StoreLeg:
     clock = new TestClock(1700000000.125)
     faults = new TestFaults
     payloads = new FilesystemPayloads(files.payload,config.limits)
-    artifacts = new Artifacts(stores.metadata,new GatedPayloads(payloads,gate),config.limits,clock,auth,files.lease,gate,faults,wired)
+    artifacts = TestArtifacts(stores.metadata,new GatedPayloads(payloads,gate),config.limits,clock,auth,files.lease,gate,faults,wired)
     _ <- Resource.eval(storage.binding.migrate() *> storage.binding.initialize(_ => ()) *>
       new Accounts(stores.metadata,auth,wired).initialize() *> artifacts.initialize())
   yield BackendFixture(config,config.dataDir,files.payload,files.lease,auth,auth.authenticate(deployment.ownerToken).get,
@@ -78,7 +78,7 @@ final class ClickHouseDeployment(val database: TestDatabase,val own: ClickHouseE
     stores = around(StartStores(storage.metadata,storage.search,storage.binding))
     gate <- Resource.eval(process.gate)
     auth = new Auth(config.users,config.accounts)
-    artifacts = new Artifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,
+    artifacts = TestArtifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,
       auth,files.lease,gate,NoFaults,ClickHouseLeg.wired)
     accounts = new Accounts(stores.metadata,auth,ClickHouseLeg.wired)
     models <- (if recover then config.embedding else None) match

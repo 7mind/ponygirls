@@ -204,7 +204,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
     for
       gate <- Semaphore[IO](1L)
       // The service with the model configured: every ready artifact gets a job for the worker.
-      artifacts=new Artifacts(stores.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+      artifacts=TestArtifacts(stores.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
       _ <- f.backend.bootstrap(configured)
       initialized <- artifacts.init(f.identity,named("versionneedle early"))
       first <- artifacts.finish(f.identity,initialized.artifact.id)
@@ -320,7 +320,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
       identity=auth.authenticate(token).get
       stores=f.backend.stores(config)
       gate <- Semaphore[IO](1L)
-      artifacts=new Artifacts(stores.metadata,f.payloads,config.limits,f.clock,auth,f.lease,gate,f.faults)
+      artifacts=TestArtifacts(stores.metadata,f.payloads,config.limits,f.clock,auth,f.lease,gate,f.faults)
       search=new Search(stores.search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
       // The service is started again with the wide manager configured.
       _ <- new Accounts(stores.metadata,auth).initialize()
@@ -383,7 +383,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
       // the worker tries the next source, regardless of how long the intervening database operations took.
       worker = new SearchWorker(faults.search(stores.search).indexing,Some(embedding),configured.embedding,IO.pure(now))
       gate <- Semaphore[IO](1L)
-      artifacts=new Artifacts(stores.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+      artifacts=TestArtifacts(stores.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
       ready=(name: String) => artifacts.init(f.identity,named(name)).flatMap(initialized => artifacts.finish(f.identity,initialized.artifact.id))
       _ <- f.backend.bootstrap(configured)
       // One job as the worker makes it when nothing fails: its units, the last of which publishes.

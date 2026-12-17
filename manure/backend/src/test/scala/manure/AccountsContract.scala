@@ -81,7 +81,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
     for
       _ <- accounts.initialize()
       gate <- Semaphore[IO](1L)
-      service = new Artifacts(f.metadata,f.payloads,f.config.limits,f.clock,auth,f.lease,gate,f.faults)
+      service = TestArtifacts(f.metadata,f.payloads,f.config.limits,f.clock,auth,f.lease,gate,f.faults)
       (_,prior) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       priorIdentity <- accounts.browser(prior.secret).map(_.get)
       initialized <- service.init(priorIdentity,InitUpload("replacement grants",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
@@ -246,7 +246,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         }
         def read[A](body: MetadataReads => A): IO[A] = transaction(body)
       gate <- Semaphore[IO](1L)
-      service = new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+      service = TestArtifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
       _ <- rejected(service.finish(principal,initialized.artifact.id),"unauthorized")
       current <- f.artifacts.info(f.identity,initialized.artifact.id)
       _ <- IO(assertEquals(current.state,UploadState.Uploading))

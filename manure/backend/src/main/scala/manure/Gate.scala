@@ -2,6 +2,17 @@ package manure
 
 import cats.effect.{IO,Resource}
 import cats.effect.std.Semaphore
+import ponygirls.runtime.CheckedIO
+
+/** Hold a side through the whole operation, including every store unit and intervening byte step.
+  * A checked refusal must release the permit just as a defect or cancellation does. */
+private[manure] trait ArtifactGate[F[+_,+_]]:
+  def reading[E,A](work: F[E,A]): F[E,A]
+  def mutating[E,A](work: F[E,A]): F[E,A]
+
+private[manure] final class CheckedGate(gate: Gate) extends ArtifactGate[CheckedIO]:
+  def reading[E,A](work: CheckedIO[E,A]): CheckedIO[E,A] = gate.reading(work)
+  def mutating[E,A](work: CheckedIO[E,A]): CheckedIO[E,A] = gate.mutating(work)
 
 /** The process's exclusion of artifact operations ([[Artifacts]]), with two sides. An operation that changes
   * artifacts or their files holds the mutating side from before its first unit of work until its last file work is

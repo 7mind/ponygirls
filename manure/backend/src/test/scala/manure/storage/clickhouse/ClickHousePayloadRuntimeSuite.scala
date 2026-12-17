@@ -50,7 +50,7 @@ final class ClickHousePayloadRuntimeSuite extends munit.FunSuite:
         session <- ClickHousePayloadSession.resource(engine)
         storage = new ClickHouseStorage(engine,lease,config,Clock.systemUTC(),Some(session))
         gate <- Resource.eval(Gate.shared)
-        artifacts = new Artifacts(storage.metadata,storage.payloads,config.limits,SystemDomainClock,auth,lease,gate,NoFaults,ClickHouseLeg.wired)
+        artifacts = TestArtifacts(storage.metadata,storage.payloads,config.limits,SystemDomainClock,auth,lease,gate,NoFaults,ClickHouseLeg.wired)
         skipped <- Resource.eval(storage.binding.migrate() *> storage.binding.initialize(_ => ()) *>
           new Accounts(storage.metadata,auth,ClickHouseLeg.wired).initialize() *> artifacts.initialize())
       yield (storage,artifacts,skipped)

@@ -103,6 +103,22 @@ private[manure] final class HeldContent(patience: IO[Unit]):
     }
   }
 private[manure] object HeldContent:
+  /** The pin is registered synchronously inside the authorization unit, *before* commit can fail.
+    * Until acquisition returns, even a lost store answer or cancellation must close the file. On
+    * success the open file outlives the read gate; its resource belongs to the body owner above. */
+  def pin(acquire: (OpenedPayload => Unit) => IO[(Artifact,OpenedPayload)]): Resource[IO,(Artifact,OpenedPayload)] =
+    Resource.eval(IO(new java.util.concurrent.atomic.AtomicReference[OpenedPayload](null))).flatMap { acquired =>
+      def cleanup: IO[Unit] = IO.blocking(Option(acquired.getAndSet(null)).foreach(_.close()))
+      Resource.makeFull[IO,(Artifact,OpenedPayload)] { poll =>
+        poll(acquire(acquired.set)).handleErrorWith { primary =>
+          cleanup.attempt.flatMap { closed =>
+            closed.left.foreach(primary.addSuppressed)
+            IO.raiseError(primary)
+          }
+        }.onCancel(cleanup)
+      }(_ => cleanup)
+    }
+
   /** Content that is open for an answer: `value`, and the answer's body. */
   final class Opened[A] private[HeldContent] (val value: A,claimed: Stream[IO,Byte] => Stream[IO,Byte]):
     /** The body of the answer over `read`, a stream that reads `value`. Its first pull claims the content, its end

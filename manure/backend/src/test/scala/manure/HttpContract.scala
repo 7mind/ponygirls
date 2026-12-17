@@ -57,7 +57,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       def transaction[A](body: MetadataTxn => A): IO[A] =
         IO(transactions.incrementAndGet()).flatMap(n => f.metadata.transaction(body).flatTap(_ => afterCommit(n)))
       def read[A](body: MetadataReads => A): IO[A] = transaction(body)
-    new Counted(adapter(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c,FastPasswordHasher),transactions)
+    new Counted(adapter(f,metadata,TestArtifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c,FastPasswordHasher),transactions)
   }
   private def command(c: wire.Command,token: Option[String],origin: Option[String] = None): Request[IO] =
     request(Method.POST,"/api/current",token,origin).withEntity(CurrentWire.encode(wire.ClientEnvelope.codecJson,
@@ -1505,7 +1505,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val config = f.config.copy(apiOrigin=ApiOrigin.parse("http://127.0.0.1:47329"),port=47329)
     val auth = new Auth(config.users,config.accounts)
     val metadata = faults.metadata(f.metadata)
-    val artifacts = new Artifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults)
+    val artifacts = TestArtifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults)
     val search = new Search(faults.search(f.backend.stores(config).search),f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(metadata,auth)
     (faults,new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
@@ -1686,7 +1686,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val faults = new StoreFaults
     val units = new CountedUnits(faults.metadata(f.metadata))
     val files = new OpenedFiles(f.payloads)
-    val artifacts = new Artifacts(units,files,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults)
+    val artifacts = TestArtifacts(units,files,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults)
     FileRoutes(adapter(f,units,artifacts,adjust,FastPasswordHasher),files,faults,units)
   }
   /** A ready artifact of the one file `a.txt` with `content`, uploaded chunk by chunk, as its creation answered it. */

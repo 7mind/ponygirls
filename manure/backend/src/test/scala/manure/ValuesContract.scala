@@ -31,7 +31,7 @@ abstract class ValuesContract(leg: StoreLeg) extends FunSuite:
   }
   /** The service over the fixture's store with other limits. */
   private def limited(f: BackendFixture,limits: Limits): IO[Artifacts] =
-    Semaphore[IO](1L).map(gate => new Artifacts(f.metadata,f.payloads,limits,f.clock,f.auth,f.lease,gate,f.faults))
+    Semaphore[IO](1L).map(gate => TestArtifacts(f.metadata,f.payloads,limits,f.clock,f.auth,f.lease,gate,f.faults))
   /** Everything the store holds of the artifact's values. */
   private def stored(f: BackendFixture,id: String): IO[(Option[Editing],Vector[ValueEntry],Vector[Edit])] =
     f.metadata.read(tx => (tx.editing(id),tx.values(id),tx.edits(id,None,10000)))

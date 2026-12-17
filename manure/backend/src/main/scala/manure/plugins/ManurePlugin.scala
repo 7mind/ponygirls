@@ -65,7 +65,7 @@ object ManurePlugin extends PluginDef:
   }
   make[Payloads].from[FilesystemPayloads].tagged(Files.Filesystem)
   make[LaterParts].fromValue(StorageWiring.laterParts(line => System.err.println(line)))
-  make[Artifacts]
+  include(ArtifactModule)
   make[Accounts]
   make[AccountPlane].from { (metadata: Metadata,auth: Auth,accounts: Accounts,gate: ponygirls.auth.CredentialGate,hasher: PasswordHasher,clock: DomainClock,config: Config) =>
     new AccountPlane(metadata,auth,accounts,gate,hasher,clock,config.loginRatePerMinutePerIp)
