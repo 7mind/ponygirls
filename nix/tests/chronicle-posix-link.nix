@@ -8,7 +8,8 @@
 #   2. fresh JVMs on the same assembly: the production library (posix-link.nix) is given out on the first use and mapped
 #      only then; an unset variable, a relative path, a missing file, a file that is no library and a library that is not
 #      the bridge are each refused with their own case, only when the provider is asked.
-# This proves callable linkage of the provider, not the server's use of the bridge: the server does not call it.
+# This proves callable linkage of the provider in an image, not the server's use of the bridge, which the server's own
+# link guard (nix/pkg/chronicle/native.nix) and chronicle-posix-native cover.
 { pkgs, squishLib }:
 let
   imageOptions = pkgs.callPackage ../pkg/chronicle/image-options.nix { };

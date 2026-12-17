@@ -10,8 +10,8 @@
 # methods; unless every bridge entry the link defines is defined by the archive's object and by nothing else; unless
 # the image calls each entry named in `called` (then the object must be linked); and unless the executable has no
 # interpreter and no NEEDED entry. ld takes the object only when the image calls an entry: an image whose code never
-# reaches the bridge (the server, until a directory uses it) links none of it, so `called` names the entries a probe
-# or a consumer actually calls.
+# reaches the bridge links none of it, so `called` names the entries the image's code calls (the server: its provider's
+# first acquisition).
 { lib, callPackage }:
 let
   tools = callPackage ./toolchain.nix { };

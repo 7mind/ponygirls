@@ -29,8 +29,9 @@ in stdenv.mkDerivation {
     fi
     native-image -J-Xmx${toString nativeImageHeapGiB}g --parallelism="$nativeImageThreads" ${imageOptions.arguments} ${posix.arguments} \
       -cp chronicle/target/chronicle-server.jar:hosted-feature chronicle.Main chronicle-server
-    # No server code calls the bridge yet: the link takes none of it, and whatever it takes must be the archive's.
-    ${posix.checkLink "$NIX_BUILD_TOP/native-link.map" "chronicle-server" [ ]}
+    # The provider's first acquisition (chronicle/server/src/main/scala/chronicle/posix/PosixProvider.scala) calls check
+    # (PosixNative.linked) and its five linkage witnesses; whatever the link takes of the bridge must be the archive's.
+    ${posix.checkLink "$NIX_BUILD_TOP/native-link.map" "chronicle-server" [ "check" "stat" "statAt" "linkNew" "readEntries" "openRootSearch" ]}
     runHook postBuild
   '';
   installPhase = ''
