@@ -1,0 +1,352 @@
+package reins.accounts
+
+import cats.effect.{IO, Ref, Resource}
+import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
+import distage.{Activation, DIKey, Lifecycle, ModuleDef}
+import distage.StandardAxis.Repo
+import io.circe.Json
+import izumi.distage.testkit.model.TestConfig
+import izumi.distage.testkit.scalatest.Spec2
+import java.net.URI
+import java.time.Instant
+import org.http4s.{Header, Headers, Method, Request, Response, SameSite, Status, Uri}
+import org.typelevel.ci.CIString
+import ponygirls.auth.{AccountEventKind, AccountJson, AccountSql, ImperativeAccountSql, IndexingAccountEndpoint, Totp}
+import ponygirls.auth.http4s.AccountPlane
+import scala.util.Using
+import zio.{Task, ZIO}
+
+private object Fixtures {
+  val demo = AccountsConfig("http://127.0.0.1:8123", Vector.empty,
+    DynamicAccounts(true, "", Signup(true, true, 11), Enrollment(true, 400), "Contract", Vector("excluded")), "", "", "")
+
+  def fromCats[A](body: IO[A]): Task[A] = ZIO.async { done =>
+    body.unsafeRunAsync(result => done(ZIO.fromEither(result)))
+  }
+
+  def lifecycle[A](resource: Resource[IO, A]): Lifecycle[Task, A] =
+    Lifecycle.make[Task, (A, IO[Unit])](fromCats(resource.allocated))(pair => fromCats(pair._2).orDie).map(_._1)
+
+  def managed(start: (String => IO[Unit]) => Resource[IO, Accounts]): Lifecycle[Task, Running] = {
+    val resources = for {
+      events <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
+      accounts <- start(kind => events.update(_ :+ kind))
+    } yield new Running(accounts, events.get)
+    lifecycle(resources)
+  }
+
+  final class Running(val accounts: Accounts, val events: IO[Vector[String]])
+  def header(name: String, value: String): Header.Raw = Header.Raw(CIString(name), value)
+  def bearer(secret: String): Header.Raw = header("Authorization", "Bearer " + secret)
+  def actor(value: String): Header.Raw = header(AccountPlane.ActorHeader, value)
+  val empty: Json = Json.obj()
+  val credentials: Json = Json.obj("login" -> Json.fromString(Snapshot.DemoLogin), "password" -> Json.fromString(Snapshot.DemoPassword))
+  val issue: Json = Json.obj("name" -> Json.fromString("test bridge"), "scopes" -> Json.arr(Json.fromString("api")))
+
+  final class Session(val name: String, val secret: String, val owner: String) {
+    def cookie: Header.Raw = header("Cookie", s"$name=$secret")
+    def binding: Header.Raw = actor(owner)
+  }
+
+  final class Client(accounts: Accounts) {
+    val origin = header("Origin", accounts.origin)
+    val host = header("Host", URI.create(accounts.origin).getRawAuthority)
+    val sameSite = header("Sec-Fetch-Site", "same-origin")
+    def request(method: Method, path: String, extra: Header.Raw*): Request[IO] =
+      Request[IO](method, Uri.unsafeFromString(path), headers = Headers(host :: extra.toList))
+    def browser(session: Session): Request[IO] = request(Method.GET, "/api/v1/browser", origin, session.cookie)
+    def bridge(secret: String): Request[IO] = request(Method.GET, "/api/v1/bridge", bearer(secret))
+    def post(path: String, body: Json, extra: Header.Raw*): Request[IO] =
+      request(Method.POST, AccountPlane.AccountRoot + path, (origin +: extra)*).withEntity(body.noSpaces)
+        .putHeaders(header("Content-Type", "application/json"))
+    def get(path: String, extra: Header.Raw*): Request[IO] =
+      request(Method.GET, AccountPlane.AccountRoot + path, (sameSite +: extra)*)
+
+    def reply(request: Request[IO], expected: Status): IO[Response[IO]] = accounts.account(request).flatTap { response => IO {
+      assert(response.status == expected, s"${request.method} ${request.uri.path}: ${response.status} instead of $expected")
+      assert(response.headers.headers.filter(_.name == CIString("Cache-Control")).map(_.value) == List("no-store"))
+    }}
+    def json(request: Request[IO], expected: Status): IO[Json] = reply(request, expected).flatMap(_.as[String]).map(AccountJson.parse)
+    def signedIn(request: Request[IO]): IO[Session] = reply(request, Status.Ok).flatMap { response =>
+      response.as[String].map { raw =>
+        val user = AccountJson.parse(raw).hcursor.downField("user")
+        val owner = user.get[String]("actor").toOption.get
+        assert(owner == AccountJson.actor(user.get[String]("id").toOption.get))
+        assert(response.cookies.size == 1)
+        val cookie = response.cookies.head
+        assert(cookie.httpOnly && cookie.domain.isEmpty && cookie.path.contains("/") && cookie.sameSite.contains(SameSite.Strict))
+        assert(cookie.secure == accounts.origin.startsWith("https://") && cookie.name.startsWith("__Host-") == cookie.secure)
+        new Session(cookie.name, cookie.content, owner)
+      }
+    }
+    def login: IO[Session] = signedIn(post("/login", credentials))
+    def issued(session: Session): IO[(String, String)] = json(post("/tokens", issue, session.cookie, session.binding), Status.Ok).map { body =>
+      body.hcursor.downField("token").get[String]("id").toOption.get -> body.hcursor.get[String]("secret").toOption.get
+    }
+    def admitted(request: Request[IO], use: Use): IO[Access] = accounts.authorize(request, use).flatMap {
+      case Left(status) => IO.raiseError(new AssertionError(s"$use rejected: $status"))
+      case Right(access) => IO.pure(access)
+    }
+    def denied(request: Request[IO], use: Use, expected: Status): IO[Unit] = accounts.authorize(request, use).map { outcome =>
+      assert(outcome.left.toOption.contains(expected), s"$use: ${outcome.left.toOption} instead of $expected")
+    }
+  }
+}
+
+abstract class AccountsContract extends Spec2[zio.IO] {
+  import Fixtures.*
+
+  protected def repo: Activation
+  override protected def config: TestConfig = super.config.copy(
+    activation = super.config.activation ++ repo,
+    memoizationRoots = Set(DIKey[Running]),
+    moduleOverrides = super.config.moduleOverrides ++ new ModuleDef {
+      make[Running].tagged(Repo.Dummy).fromResource(managed(audit => Accounts.memory(demo, audit)))
+      make[AccountsConfig].tagged(Repo.Prod).fromResource(lifecycle(OwnedPostgres.cluster(demo)))
+      make[Running].tagged(Repo.Prod).fromResource((settings: AccountsConfig) => managed(audit => Accounts.postgres(settings, audit)))
+      make[Accounts].from((scene: Running) => scene.accounts)
+    })
+
+  "The shared account boundary" should {
+    "require the exact authority and same-origin proof without breaking a browser GET" in { (accounts: Accounts) =>
+      val c = new Client(accounts)
+      val attempts = c.post("/login", credentials)
+      val elsewhere = header("Origin", "https://elsewhere.invalid")
+      fromCats(for {
+        _ <- c.reply(attempts.putHeaders(elsewhere), Status.Forbidden)
+        _ <- c.reply(attempts.removeHeader(CIString("Origin")).putHeaders(c.sameSite), Status.Forbidden)
+        _ <- c.reply(attempts.putHeaders(header("Host", URI.create(accounts.origin).getHost + ":5911")), Status.Forbidden)
+        _ <- c.reply(c.post("/login", credentials.mapObject(_.add("password", Json.fromString("invalid")))), Status.Unauthorized)
+        session <- c.login
+        profile <- c.json(c.get("", session.cookie), Status.Ok)
+        _ <- IO(assert(profile.hcursor.downField("user").get[String]("actor").contains(session.owner)))
+        _ <- c.reply(c.get("", session.cookie).removeHeader(CIString("Sec-Fetch-Site")), Status.Forbidden)
+        _ <- c.reply(c.get("", session.cookie, elsewhere), Status.Forbidden)
+        _ <- c.reply(c.get("", session.cookie, c.host), Status.Forbidden)
+        _ <- c.reply(c.get("", session.cookie, session.cookie), Status.Unauthorized)
+        _ <- c.reply(c.post("/tokens", issue, session.cookie), Status.BadRequest)
+        _ <- c.reply(c.post("/tokens", issue, session.cookie, actor(AccountJson.actor("other"))), Status.Conflict)
+      } yield ())
+    }
+
+    "bind network writes to the offered actor and never substitute an Origin, path or method" in { (accounts: Accounts) =>
+      val c = new Client(accounts)
+      fromCats(for {
+        session <- c.login
+        request = c.request(Method.POST, "/api/v1/network", session.cookie, c.origin, session.binding)
+        granted <- c.admitted(request, Use.Network)
+        _ <- IO(assert(granted.actor == session.owner))
+        _ <- c.denied(request.removeHeader(CIString(AccountPlane.ActorHeader)), Use.Network, Status.BadRequest)
+        _ <- c.denied(request.putHeaders(actor(AccountJson.actor("other"))), Use.Network, Status.Conflict)
+        _ <- c.denied(c.request(Method.POST, "/api/v1/network", session.cookie, c.origin, session.binding, session.binding), Use.Network, Status.BadRequest)
+        _ <- c.denied(request.removeHeader(CIString("Origin")).putHeaders(c.sameSite), Use.Network, Status.Forbidden)
+        _ <- c.denied(request.withMethod(Method.GET), Use.Network, Status.NotFound)
+        _ <- c.denied(request, Use.Browser, Status.NotFound)
+        _ <- c.denied(c.browser(session).removeHeader(CIString("Origin")), Use.Browser, Status.Forbidden)
+        _ <- c.denied(c.request(Method.GET, "/api/v1/browser", session.cookie, c.origin, c.origin), Use.Browser, Status.Forbidden)
+        _ <- c.denied(c.request(Method.GET, "/api/v1/browser", session.cookie, c.origin, c.host), Use.Browser, Status.Forbidden)
+        _ <- c.denied(c.request(Method.GET, "/api/v1/browser?owner=x", session.cookie, c.origin), Use.Browser, Status.BadRequest)
+      } yield ())
+    }
+
+    "separate browser sessions from bridge tokens, including ambiguous credentials" in { (accounts: Accounts) =>
+      val c = new Client(accounts)
+      fromCats(for {
+        session <- c.login
+        issued <- c.issued(session)
+        token = issued._2
+        _ <- c.denied(c.bridge(session.secret), Use.Bridge, Status.Unauthorized)
+        _ <- c.denied(c.bridge(token).putHeaders(c.origin), Use.Bridge, Status.Forbidden)
+        _ <- c.denied(c.bridge(token).putHeaders(header("Cookie", "unrelated=value")), Use.Bridge, Status.Unauthorized)
+        _ <- c.denied(c.bridge(token).putHeaders(session.cookie), Use.Bridge, Status.Unauthorized)
+        _ <- c.denied(c.request(Method.GET, "/api/v1/bridge", bearer(token), bearer(token)), Use.Bridge, Status.Unauthorized)
+        _ <- c.denied(c.request(Method.GET, "/api/v1/browser", c.origin, bearer(token)), Use.Browser, Status.Unauthorized)
+        _ <- c.denied(c.request(Method.GET, "/api/v1/browser", c.origin, header("Cookie", s"${session.name}=$token")), Use.Browser, Status.Unauthorized)
+        _ <- c.denied(c.browser(session).putHeaders(bearer(token)), Use.Browser, Status.Unauthorized)
+        _ <- c.denied(c.request(Method.GET, "/api/v1/browser", c.origin, session.cookie, session.cookie), Use.Browser, Status.Unauthorized)
+        _ <- c.denied(c.request(Method.POST, "/api/v1/network", c.origin, bearer(token), session.binding), Use.Network, Status.Unauthorized)
+        _ <- c.reply(c.get("", bearer(token)), Status.Unauthorized)
+      } yield ())
+    }
+
+    "recheck the exact credential on a live connection after revocation, session replacement and logout" in { (accounts: Accounts) =>
+      val c = new Client(accounts)
+      fromCats(for {
+        session <- c.login
+        browser <- c.admitted(c.browser(session), Use.Browser)
+        issued <- c.issued(session)
+        bridge <- c.admitted(c.bridge(issued._2), Use.Bridge)
+        _ <- IO(assert(browser.actor == session.owner && bridge.actor == session.owner))
+        _ <- bridge.current.map(value => assert(value))
+        _ <- c.reply(c.post(s"/tokens/${issued._1}/revoke", empty, session.cookie, session.binding), Status.Ok)
+        _ <- bridge.current.map(value => assert(!value))
+        _ <- c.denied(c.bridge(issued._2), Use.Bridge, Status.Unauthorized)
+        _ <- browser.current.map(value => assert(value))
+        replacement <- c.signedIn(c.post("/login", credentials, session.cookie))
+        _ <- browser.current.map(value => assert(!value))
+        next <- c.admitted(c.browser(replacement), Use.Browser)
+        _ <- next.current.map(value => assert(value))
+        _ <- c.reply(c.post("/logout", empty, replacement.cookie, replacement.binding), Status.Ok)
+        _ <- next.current.map(value => assert(!value))
+        _ <- c.denied(c.browser(replacement), Use.Browser, Status.Unauthorized)
+      } yield ())
+    }
+
+    "require approval and TOTP, isolate owners and stop both grants after deactivation" in { (scene: Running) =>
+      val c = new Client(scene.accounts)
+      val login = "candidate"
+      val password = Json.fromString("test-password-for-candidate")
+      val identity = Json.obj("login" -> Json.fromString(login), "password" -> password)
+      val encoded = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+      val secret = Totp.decodeSecret(encoded).get
+      def proof(step: Long): Json = Json.fromString(Totp.code(secret, step))
+      fromCats(for {
+        admin <- c.login
+        step <- IO(Totp.stepAt(Instant.now()))
+        signup = Json.obj("username" -> Json.fromString(login), "email" -> Json.fromString("test@example.invalid"), "password" -> password,
+          "totpSecret" -> Json.fromString(encoded), "totpCode" -> proof(step), "requireTotp" -> Json.True)
+        pending <- c.reply(c.post("/signup", signup), Status.Accepted)
+        _ <- IO(assert(pending.cookies.isEmpty))
+        _ <- c.reply(c.post(s"/admin/users/$login/approve", empty, admin.cookie, admin.binding), Status.Ok)
+        missing <- c.json(c.post("/login", identity), Status.Unauthorized)
+        _ <- IO(assert(missing.hcursor.downField("error").get[String]("code").contains("totp-required")))
+        next <- IO(Totp.stepAt(Instant.now()).max(step + 1))
+        member <- c.signedIn(c.post("/login", identity.mapObject(_.add("totp", proof(next)))))
+        browser <- c.admitted(c.browser(member), Use.Browser)
+        token <- c.issued(member)
+        bridge <- c.admitted(c.bridge(token._2), Use.Bridge)
+        _ <- IO(assert(browser.actor == member.owner && bridge.actor == member.owner && member.owner != admin.owner))
+        _ <- c.reply(c.post(s"/tokens/${token._1}/revoke", empty, admin.cookie, admin.binding), Status.NotFound)
+        _ <- c.reply(c.get("/admin/users", member.cookie), Status.Forbidden)
+        _ <- bridge.current.map(value => assert(value))
+        _ <- browser.current.map(value => assert(value))
+        _ <- c.reply(c.post(s"/admin/users/$login/enabled", Json.obj("enabled" -> Json.False), admin.cookie, admin.binding), Status.Ok)
+        _ <- bridge.current.map(value => assert(!value))
+        _ <- browser.current.map(value => assert(!value))
+        _ <- c.denied(c.browser(member), Use.Browser, Status.Unauthorized)
+        _ <- c.denied(c.bridge(token._2), Use.Bridge, Status.Unauthorized)
+        events <- scene.events
+        _ <- IO {
+          assert(events.contains(AccountEventKind.Disabled.text))
+          assert(events.forall(event => AccountEventKind.values.exists(_.text == event)))
+        }
+      } yield ())
+    }
+
+    "issue an invitation and invalidate its code on revocation" in { (accounts: Accounts) =>
+      val c = new Client(accounts)
+      fromCats(for {
+        admin <- c.login
+        invited = Json.obj("username" -> Json.fromString("invitee"))
+        created <- c.json(c.post("/admin/enrollments", invited, admin.cookie, admin.binding), Status.Ok)
+        id = created.hcursor.downField("enrollment").get[String]("id").toOption.get
+        inspect = c.post("/enrollments/inspect", Json.obj("code" -> created.hcursor.downField("code").focus.get))
+        available <- c.json(inspect, Status.Ok)
+        _ <- IO(assert(available.hcursor.get[String]("username").contains("invitee")))
+        _ <- c.reply(c.post(s"/admin/enrollments/$id/revoke", empty, admin.cookie, admin.binding), Status.Ok)
+        _ <- c.reply(inspect, Status.NotFound)
+      } yield ())
+    }
+
+    "keep indexing outside the account plane even for an authenticated administrator" in { (accounts: Accounts) =>
+      val c = new Client(accounts)
+      fromCats(c.login.flatMap { admin =>
+        IndexingAccountEndpoint.values.toList.traverse_ { endpoint =>
+          val req = if (endpoint.method == Method.GET.name) c.get(endpoint.path, admin.cookie) else c.post(endpoint.path, empty, admin.cookie, admin.binding)
+          c.reply(req, Status.NotFound).void
+        }
+      })
+    }
+  }
+}
+
+final class AccountsMemorySpec extends AccountsContract {
+  import Fixtures.*
+  override protected def repo: Activation = Activation(Repo -> Repo.Dummy)
+
+  "The demo" should {
+    "work without a key when dynamic accounts are disabled and refuse non-loopback origins" in { () =>
+      val local = demo.copy(accounts = demo.accounts.copy(enabled = false, signup = demo.accounts.signup.copy(enabled = false),
+        enrollment = demo.accounts.enrollment.copy(enabled = false)))
+      fromCats(for {
+        _ <- Accounts.memory(local, _ => IO.unit).use { accounts =>
+          val c = new Client(accounts)
+          for {
+            session <- c.login
+            _ <- c.reply(c.get("/policy"), Status.NotFound)
+            _ <- c.admitted(c.browser(session), Use.Browser)
+          } yield ()
+        }
+        remote <- Accounts.memory(local.copy(allowedOrigin = "http://remote.invalid:8723"), _ => IO.unit).use_.attempt
+        _ <- IO(assert(remote.left.toOption.exists(_.isInstanceOf[IllegalArgumentException])))
+      } yield ())
+    }
+  }
+}
+
+final class AccountsPostgresSpec extends AccountsContract {
+  import Fixtures.*
+  override protected def repo: Activation = Activation(Repo -> Repo.Prod)
+  // One owned cluster, but a fresh service per case: the process has one pool and restart is part of the contract.
+  override protected def config: TestConfig = super.config.copy(memoizationRoots = Set(DIKey[AccountsConfig]),
+    parallelTests = TestConfig.Parallelism.Sequential)
+
+  "The installed declaration" should {
+    "refuse another service's directory without reconciling its users" in { () =>
+      fromCats(OwnedPostgres.cluster(demo).use { settings =>
+        for {
+          _ <- OwnedPostgres.transaction(settings) { connection =>
+            AccountSql.initialize(connection)
+            ImperativeAccountSql.initialize(connection)
+            Using.resource(connection.createStatement())(_.executeUpdate(
+              "INSERT INTO ponygirls_account_users(id, identity, enabled) VALUES ('foreign-owner', repeat('0',64), true)"))
+          }
+          started <- Accounts.postgres(settings, _ => IO.unit).use_.attempt
+          untouched <- OwnedPostgres.transaction(settings) { connection =>
+            Using.resource(connection.createStatement()) { statement =>
+              Using.resource(statement.executeQuery("SELECT id, enabled FROM ponygirls_account_users")) { result =>
+                result.next() && result.getString(1) == "foreign-owner" && result.getBoolean(2) && !result.next()
+              }
+            }
+          }
+          _ <- IO(assert(untouched, s"foreign account directory changed; started=${started.isRight}"))
+          _ <- IO(assert(started.left.toOption.exists(_.isInstanceOf[IllegalStateException])))
+        } yield ()
+      })
+    }
+
+    "reopen an owned directory without reviving access through the closed pool" in { (settings: AccountsConfig) =>
+      val service = Accounts.postgres(settings, _ => IO.unit)
+      fromCats(for {
+        grant <- service.use { accounts =>
+          val c = new Client(accounts)
+          c.login.flatMap(session => c.admitted(c.browser(session), Use.Browser).map(session -> _))
+        }
+        _ <- grant._2.current.map(value => assert(!value))
+        _ <- service.use { accounts =>
+          val c = new Client(accounts)
+          c.admitted(c.browser(grant._1), Use.Browser).map(fresh => assert(fresh.actor == grant._2.actor))
+        }
+      } yield ())
+    }
+
+    "accept a configured digest only for the bridge and refuse browser revocation of a configured token" in { (accounts: Accounts) =>
+      val c = new Client(accounts)
+      fromCats(for {
+        admin <- c.login
+        token = OwnedPostgres.configuredToken
+        bridge <- c.admitted(c.bridge(token), Use.Bridge)
+        _ <- IO(assert(bridge.actor == admin.owner))
+        _ <- c.denied(c.request(Method.GET, "/api/v1/browser", c.origin, bearer(token)), Use.Browser, Status.Unauthorized)
+        _ <- c.reply(c.post(s"/tokens/${OwnedPostgres.configuredId}/revoke", empty, admin.cookie, admin.binding), Status.Forbidden)
+        _ <- bridge.current.map(value => assert(value))
+      } yield ())
+    }
+
+    "refuse a plain HTTP production origin before opening any database" in { () =>
+      fromCats(Accounts.postgres(demo, _ => IO.unit).use_.attempt.map(result =>
+        assert(result.left.toOption.exists(_.isInstanceOf[IllegalArgumentException]))))
+    }
+  }
+}

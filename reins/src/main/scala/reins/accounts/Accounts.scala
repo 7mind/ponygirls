@@ -1,0 +1,175 @@
+package reins.accounts
+
+import cats.effect.{IO, Resource}
+import io.circe.Json
+import java.nio.file.Path
+import java.sql.Connection
+import java.time.Clock
+import org.http4s.{Header, Method, Request, Response, Status}
+import org.typelevel.ci.CIString
+import ponygirls.auth.{AccountFailure, AccountJson, AccountLifecycle, AccountRefusal, AccountRefused, AccountSql, AccountStorage, BearerSecretPasswords,
+  CallerReads, CallerRefusal, CallerRefused, Captured, ClientAddress, ConnectionTransactions, DeclarativeAccountService, DeclaredInstallation,
+  ImperativeAccountSql, ImperativeRuntime, IndexingAccountEndpoint, IndexingPolicy, IndexingService, MemoryAccountStorage, PasswordHasher, SharedAccountStorage}
+import ponygirls.auth.boundary.{BoundaryRefused, CookieValue, CredentialAccept, Refusal, SecureAttribute, SessionCookie, SessionCookies}
+import ponygirls.auth.http4s.{AccountPlane, AccountPlaneSettings, ActorRule, CallerRoute, RequestAmbiguity, RouteCredential, ServiceCallerSettings, ServiceCallers}
+import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
+import scala.concurrent.duration.*
+import scala.util.Using
+
+trait Accounts {
+  def account(request: Request[IO]): IO[Response[IO]]
+  def authorize(request: Request[IO], use: Use): IO[Either[Status, Access]]
+  def origin: String
+}
+
+enum Use { case Browser, Bridge, Network }
+
+/** A public actor binding and a fresh check of the captured credential, not a cached grant. */
+final case class Access(actor: String, current: IO[Boolean])
+
+object Accounts {
+  def memory(config: AccountsConfig, audit: String => IO[Unit]): Resource[IO, Accounts] = for {
+    snapshot <- Resource.eval(Snapshot.memory(config))
+    clock = Clock.systemUTC()
+    adapter <- open(snapshot, new MemoryAccountStorage(clock), clock, audit)
+  } yield adapter
+
+  private val DatabaseLimits = JdbcLimits(maxConnections = 4, maxQueued = 64, queueTimeout = 5.seconds, connectTimeout = 5.seconds,
+    statementTimeout = 10.seconds, lockTimeout = 5.seconds, idleTransactionTimeout = 15.seconds, socketTimeout = 20.seconds)
+
+  def postgres(config: AccountsConfig, audit: String => IO[Unit]): Resource[IO, Accounts] = for {
+    snapshot <- Resource.eval(Snapshot.postgres(config))
+    jdbc = JdbcConfig(config.jdbcUrl, config.databaseUser, Path.of(config.databasePasswordFile), DatabaseLimits)
+    database <- JdbcDatabase.service(jdbc, JdbcPoolSizing.compatible(DatabaseLimits))
+    _ <- Resource.eval(database.transaction(initialize).flatMap(IO.fromEither))
+    storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (_, fingerprints) => fingerprints)
+    adapter <- open(snapshot, storage, Clock.systemUTC(), audit)
+  } yield adapter
+
+  // Take the same transaction lock as AccountSql.initialize and ImperativeAccountSql.initialize before testing first use.
+  private val SharedSchemaLock = 71393723
+  private def initialize(connection: Connection): Either[IllegalStateException, Unit] = Using.resource(connection.createStatement()) { statement =>
+    statement.execute(s"SELECT pg_advisory_xact_lock($SharedSchemaLock)")
+    val (fresh, owned) = Using.resource(statement.executeQuery("""
+      SELECT count(*) = 0, bool_or(relname = 'reins_accounts_owner' AND relkind = 'r')
+        AND bool_and(nspname = current_schema() AND pg_get_userbyid(relowner) = current_user)
+      FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON relnamespace = pg_namespace.oid
+      WHERE relname = 'reins_accounts_owner' OR starts_with(relname, 'ponygirls_account_') OR starts_with(relname, 'ponygirls_imperative_')
+    """)) { rows =>
+      rows.next()
+      rows.getBoolean(1) -> rows.getBoolean(2)
+    }
+    if (!fresh && !owned) Left(new IllegalStateException("refusing an existing account schema not owned by Reins and its database role"))
+    else {
+      if (fresh) statement.execute("CREATE TABLE reins_accounts_owner ()")
+      AccountSql.initialize(connection)
+      ImperativeAccountSql.initialize(connection)
+      Right(())
+    }
+  }
+
+  private def open(snapshot: Snapshot, storage: AccountStorage, clock: Clock, audit: String => IO[Unit]): Resource[IO, Accounts] = for {
+    runtime <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2)
+    // The shared constructor requires a service even with indexing off. No indexing endpoint reaches this service.
+    service = new DeclarativeAccountService[Snapshot](storage, () => snapshot, runtime, IndexingService.Blabber,
+      IndexingPolicy(defaultEnabled = false, allowOptIn = false, allowOptOut = false), BearerSecretPasswords.Refused,
+      DeclaredInstallation.Reconciled, AccountLifecycle.Unobserved)
+    _ <- Resource.eval(service.install(snapshot))
+  } yield new Adapter(snapshot, service, audit)
+
+  private val Cookies = SessionCookies("__Host-reins", "reins-dev", CookieValue.Exact)
+  private val BodyTimeout = 10.seconds
+  private val IndexingPaths = IndexingAccountEndpoint.values.map(endpoint => AccountPlane.AccountRoot + endpoint.path).toSet
+
+  private final case class Door(method: Method, path: String, rule: CallerRoute)
+  private val Browser = Door(Method.GET, "/api/v1/browser",
+    CallerRoute(CredentialAccept.BearerOrCookie, RouteCredential.BrowserSession, mutate = true, ActorRule.NotRequired))
+  private val Network = Door(Method.POST, "/api/v1/network",
+    CallerRoute(CredentialAccept.BearerOrCookie, RouteCredential.BrowserSession, mutate = true, ActorRule.Required))
+  private val Bridge = Door(Method.GET, "/api/v1/bridge",
+    CallerRoute(CredentialAccept.BearerOnly, RouteCredential.Bearer, mutate = false, ActorRule.NotRequired))
+
+  private def values(request: Request[IO], name: String): List[String] =
+    request.headers.headers.filter(_.name == CIString(name)).map(_.value)
+
+  private def respond(status: Status, body: Json): Response[IO] =
+    Response[IO](status).withEntity(body.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"), "application/json"),
+      Header.Raw(CIString("Cache-Control"), "no-store"))
+
+  private def code(failure: Throwable): String = failure match {
+    case AccountFailure(value) => AccountJson.code(value)
+    case AccountRefused(AccountRefusal.InvalidTokenScopes | AccountRefusal.ConfiguredTokenImmutable) => "forbidden"
+    case AccountRefused(AccountRefusal.InvalidCredentials | AccountRefusal.AuthorityChanged | AccountRefusal.BrowserSessionRequired) => "unauthorized"
+    case CallerRefused(CallerRefusal.CredentialKindNotServed) => "unauthorized"
+    case CallerRefused(CallerRefusal.ActorRequired) => "invalid"
+    case CallerRefused(CallerRefusal.ActorMismatch) => "conflict"
+    case BoundaryRefused(reason) => reason match {
+      case Refusal.DisallowedHost | Refusal.AmbiguousHost | Refusal.DisallowedOrigin | Refusal.AmbiguousOrigin |
+           Refusal.OriginHostMismatch | Refusal.OriginRequired | Refusal.SameOriginProofMissing => "forbidden"
+      case Refusal.InvalidCredentials | Refusal.AmbiguousCredentials | Refusal.CookieNotAccepted | Refusal.BrowserSessionRequired |
+           Refusal.DuplicateSessionCookie => "unauthorized"
+      case Refusal.QueryParameters | Refusal.JsonRequired | Refusal.OneContentTypeRequired | Refusal.BodyOnGet | Refusal.EmptyObjectRequired => "invalid"
+      case Refusal.BodyTooLarge => "too-large"
+    }
+    case _ => "unavailable"
+  }
+
+  private def status(code: String): Status = code match {
+    case "unauthorized" | "totp-required" => Status.Unauthorized
+    case "forbidden" | "pending-approval" | "proof-rejected" => Status.Forbidden
+    case "not-found" => Status.NotFound
+    case "conflict" | "username-unavailable" => Status.Conflict
+    case "rate-limited" => Status.TooManyRequests
+    case "too-large" => Status.PayloadTooLarge
+    case "unavailable" => Status.ServiceUnavailable
+    case _ => Status.BadRequest
+  }
+
+  private final class Adapter(snapshot: Snapshot, service: DeclarativeAccountService[Snapshot], audit: String => IO[Unit]) extends Accounts {
+    override val origin: String = snapshot.origin.toString
+    private val secure = snapshot.origin.getScheme == "https"
+    private val callers = new ServiceCallers[Snapshot, Captured](service, ServiceCallerSettings(_.policy, Cookies, SecureAttribute.Last,
+      RequestAmbiguity.OneHostAnyCookie, CallerReads.CredentialOnly))
+    private val plane = new AccountPlane[Snapshot](service, AccountPlaneSettings(
+      current = () => snapshot, origins = _.policy, cookies = Cookies, cookieOrder = SecureAttribute.Last,
+      respond = respond, failureCode = code, status = status, audit = event => audit(event.kind.text), endSession = _ => IO.unit,
+      clientAddress = request => ClientAddress.resolve(request.remoteAddr.fold("unknown")(_.toString), values(request, "X-Forwarded-For").toVector,
+        peer => secure && (peer == "127.0.0.1" || peer == "::1")),
+      admitted = _ => (), delivered = (response, _) => response, bodyTimeout = BodyTimeout, retryAfterOn503 = true))
+
+    private def pinned(request: Request[IO]): Boolean =
+      values(request, "Host") == List(snapshot.origin.getRawAuthority) && request.uri.authority.isEmpty && request.uri.scheme.isEmpty &&
+        request.uri.fragment.isEmpty && (values(request, "Sec-Fetch-Site") match {
+          case Nil | List("same-origin") => true
+          case _ => false
+        })
+
+    override def account(request: Request[IO]): IO[Response[IO]] = {
+      def reject(reason: String): IO[Response[IO]] = IO.pure(respond(status(reason), AccountJson.failure(reason)))
+      if (!pinned(request)) reject("forbidden")
+      else if (IndexingPaths(request.uri.path.renderString)) reject("not-found")
+      // A same-origin GET can omit Origin; the shared plane verifies its Fetch Metadata or demo header proof.
+      else if (request.method != Method.GET && values(request, "Origin") != List(origin)) reject("forbidden")
+      else plane.routes.applyOrElse(request, _ => reject("not-found"))
+    }
+
+    override def authorize(request: Request[IO], use: Use): IO[Either[Status, Access]] = {
+      val door = use match {
+        case Use.Browser => Browser
+        case Use.Network => Network
+        case Use.Bridge => Bridge
+      }
+      val headers = AccountPlane.headers(request)
+      val bridge = use == Use.Bridge
+      val mixed = if (bridge) headers.cookie.nonEmpty else headers.authorization.nonEmpty || SessionCookie.present(headers.cookie, Cookies.name(!secure))
+      if (request.method != door.method || request.uri.path.renderString != door.path) IO.pure(Left(Status.NotFound))
+      else if (request.uri.query.nonEmpty) IO.pure(Left(Status.BadRequest))
+      else if (!pinned(request) || headers.origin != (if (bridge) Vector.empty else Vector(origin))) IO.pure(Left(Status.Forbidden))
+      else if (mixed) IO.pure(Left(Status.Unauthorized))
+      else callers.admit(request, door.rule).attempt.map {
+        case Left(error) => Left(status(code(error)))
+        case Right(captured) => Right(Access(AccountJson.actor(captured.authority.userId), service.live(captured).handleError(_ => false)))
+      }
+    }
+  }
+}
