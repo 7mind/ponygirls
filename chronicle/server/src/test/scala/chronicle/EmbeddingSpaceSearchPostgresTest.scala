@@ -38,7 +38,7 @@ abstract class EmbeddingSpaceSearchPostgresCases(adapter: StoreAdapter) extends 
       def query(owner: String,text: String): IO[List[Double]] = embedding
       def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("a search embeds no document"))
     }
-    new Application(store.postgres,store.postgres,store.search,embedder,new Auth(store.db,store.config),store.epochs,new CollectorProgress(store.collectors,Clock.systemUTC()),store.archiveIndex,
+    new Application(store.postgres,store.postgres,store.search,embedder,new Auth(store.db,store.config),store.epochs,TestCollectorProgress(store.collectors,Clock.systemUTC()),store.archiveIndex,
       new PostgresActivity(store.db,Clock.systemUTC()),new PostgresExpressionHintIndex(store.db,store.postgres,Clock.systemUTC()),ModelFixtures.usage(store.config))
   }
   /** The MCP tool `search_sessions` as a client of `reader` calls it. */

@@ -1,6 +1,7 @@
 package chronicle
 import chronicle.api.*
-import java.time.{Clock,Instant}
+import izumi.functional.bio.{Error2,F}
+import java.time.Instant
 
 trait CollectorProgressStore {
   def update(owner: String,report: CollectorProgressUpdate,receivedAt: Instant): CollectorProgressAck
@@ -22,19 +23,42 @@ final class PostgresCollectorProgressStore(db: Database) extends CollectorProgre
     Sql.rows(c,"SELECT report,received_at FROM ch_collector_progress WHERE owner=? ORDER BY collector_id LIMIT 100",owner)(r => (Wire.decode(CollectorProgressUpdate.codecJson,Sql.json(r,"report")),r.getTimestamp("received_at").toInstant))
   }
 }
-final class CollectorProgress(store: CollectorProgressStore,clock: Clock) {
-  def update(i: Identity,r: CollectorProgressUpdate): CollectorProgressAck = {
-    i.requireScope(Scope.Ingest); Check(!i.browser,"forbidden","bearer transport required")
-    CollectorProgress.validate(r)
-    store.update(i.user.id,r,clock.instant())
-  }
-  def status(i: Identity): CollectorStatusResult = {
-    i.requireScope(Scope.Read)
-    val now=clock.instant()
-    CollectorStatusResult(store.status(i.user.id).map { case (r,at) => CollectorStatus(r,at.toString,now.isAfter(at.plusSeconds(CollectorProgress.staleSeconds))) })
-  }
+
+trait CollectorProgress[F[+_,+_]] {
+  def update(i: Identity,r: CollectorProgressUpdate): F[CollectorProgress.Failure,CollectorProgressAck]
+  def status(i: Identity): F[CollectorProgress.Failure,CollectorStatusResult]
 }
 object CollectorProgress {
+  type Failure = DomainError | StorageFailure | ponygirls.storage.StorageFailure
+
+  /** One operation of the selected CollectorProgressStore. The enabled-owner, capacity and sequence checks
+    * belong to its atomic update; a rejected sequence never advances the receipt time. */
+  trait Reports[F[+_,+_]] {
+    def update(owner: String,report: CollectorProgressUpdate,receivedAt: Instant): F[Failure,CollectorProgressAck]
+    def status(owner: String): F[Failure,List[(CollectorProgressUpdate,Instant)]]
+  }
+
+  final class Impl[F[+_,+_]: Error2](reports: Reports[F],now: F[Nothing,Instant]) extends CollectorProgress[F] {
+    // Identity and the shared report validator signal refusals with DomainError. No other error is a refusal.
+    private def checked(check: => Unit): F[DomainError,Unit] = F.fromEither {
+      try Right(check) catch { case refused: DomainError => Left(refused) }
+    }
+
+    def update(i: Identity,r: CollectorProgressUpdate): F[Failure,CollectorProgressAck] = for {
+      _ <- checked(i.requireScope(Scope.Ingest))
+      _ <- F.ifThenFail(i.browser)(DomainError("forbidden","bearer transport required"))
+      _ <- checked(validate(r))
+      at <- now
+      ack <- reports.update(i.user.id,r,at)
+    } yield ack
+
+    def status(i: Identity): F[Failure,CollectorStatusResult] = for {
+      _ <- checked(i.requireScope(Scope.Read))
+      observed <- now
+      rows <- reports.status(i.user.id)
+    } yield CollectorStatusResult(rows.map { case (r,at) => CollectorStatus(r,at.toString,observed.isAfter(at.plusSeconds(staleSeconds))) })
+  }
+
   val maxCollectors=100
   val maxBodyBytes=64*1024
   val staleSeconds=120L

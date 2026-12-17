@@ -366,7 +366,7 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
     val raw = unused.raws(RawStream.Policy.production.epochWindowBytes)
     val activity = new ClickHouseActivity(writer, unused.catalog, ActivityClaimOrderView.of(config), now)
     val hints = new CorpusExpressionHintIndex(new ClickHouseExpressionHints(writer, activity, now))
-    val app = new Application(writer, raw, writer, embeddings, auth, writer, new CollectorProgress(unused.collectors, now),
+    val app = new Application(writer, raw, writer, embeddings, auth, writer, TestCollectorProgress(unused.collectors, now),
       unused.archiveIndex, activity, hints, ModelFixtures.usage(config))
     val protocol = new VersionedWire
     val wire = new McpTestWire(protocol)

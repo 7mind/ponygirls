@@ -52,7 +52,7 @@ private[mongodb] object MongoHeldServingFixture extends munit.Assertions {
       }
       val order = ActivityClaimOrderView.of(config)
       val app = new Application(storage, storage.raws(4096), search, embedder, auth, storage,
-        new CollectorProgress(storage.collectors, clock), archive, storage.activity(order, clock), storage.hints(order, clock), ModelFixtures.usage(config))
+        TestCollectorProgress(storage.collectors, clock), archive, storage.activity(order, clock), storage.hints(order, clock), ModelFixtures.usage(config))
       new Mcp(app, new OperationRecord(logstage.IzLogger(), Clock[IO]), SearchDoor.SharedIndex(contractDeadline, SearchDoor.Scan.Exact))
     }
 

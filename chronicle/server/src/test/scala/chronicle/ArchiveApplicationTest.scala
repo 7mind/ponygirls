@@ -24,7 +24,7 @@ class ArchiveApplicationTest extends munit.FunSuite {
       PostgresAdapter.unregistered(c,config)
     }
     val archive=new PostgresArchive(db,config); val embedder=new FailingEmbedder
-    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
+    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
     try f(config,db,archive,app,embedder) finally db.close()
   }
   private val reader=Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic")

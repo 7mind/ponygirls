@@ -4,10 +4,11 @@ import cats.effect.IO
 import chronicle.plugins.StoreModules
 import distage.*
 import izumi.distage.model.definition.Lifecycle
+import ponygirls.runtime.CheckedIO
 import ponygirls.storage.Store
 
 /** PostgreSQL fixtures can inspect the same pool and archive the process uses without making them service roots. */
-final class PostgresTestServices(services: RuntimeServices,val database: Database,val archive: PostgresArchive) {
+final class PostgresTestServices(services: RuntimeServices,val database: Database,val archive: PostgresArchive,val collectors: CollectorProgress[CheckedIO]) {
   export services.{http,worker}
 }
 

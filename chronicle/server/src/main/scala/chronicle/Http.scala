@@ -313,8 +313,10 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     // As under the upload API: a Failure body on every path, so that clients never mistake it for a server without the API.
     case r if r.uri.path.renderString=="/api/raw" || r.uri.path.renderString.startsWith("/api/raw/") => handle(IO.raiseError[Response[IO]](DomainError("not-found","no such raw endpoint")))
     case r @ POST -> Root / "api" / "collector" / "progress" => handle {
-      IO.blocking { noUrlSecrets(r); origin(r,false); val i=bearer(r); i.requireScope(Scope.Ingest); i }.flatMap { i =>
-        boundedBody(r,math.min(config.maxBodyBytes,CollectorProgress.maxBodyBytes)).flatMap(raw => IO.blocking(Wire.decode(CollectorProgressUpdate.codecJson,Wire.parse(raw))).flatMap(report => written(app.collectorProgress(i,report))))
+      ingestBearer(r).flatMap { i =>
+        boundedBody(r,math.min(config.maxBodyBytes,CollectorProgress.maxBodyBytes)).flatMap { raw =>
+          IO.blocking(Wire.decode(CollectorProgressUpdate.codecJson,Wire.parse(raw))).flatMap(report => writtenIO(app.collectorProgress(i,report)))
+        }
       }.map(ack => json(Status.Ok,Wire.encode(CollectorProgressAck.codecJson,ack)))
     }
     case r @ POST -> Root / "api" / "jobs" / "v1" => handle(jobOperation(r))
@@ -414,7 +416,8 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     * answered `rate-limited` for a mutation that never ran. It is made once; a refusal is answered 503 with
     * Retry-After by `handle`, and the client's repeat under the same request id is decided afresh. The units of
     * `Auth` (the sessions, the tokens, the account plane) are made once as well. */
-  private def written[A](unit: => A): IO[A] = StoreUnits.unrefused(StoreUnits.Repeats.production)(IO.blocking(unit))
+  private def writtenIO[A](unit: IO[A]): IO[A] = StoreUnits.unrefused(StoreUnits.Repeats.production)(unit)
+  private def written[A](unit: => A): IO[A] = writtenIO(IO.blocking(unit))
   /** What a request is answered when the store itself failed it, by the failure's class alone (StorageFailureClass):
     *  - the store cannot take the request now, or this process's access to it is closing: 503 `unavailable` with
     *    Retry-After;
