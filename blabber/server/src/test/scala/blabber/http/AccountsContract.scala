@@ -801,6 +801,36 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
     } yield ()
   }
 
+  check("the reload loop publishes every outcome before its next wait, reports a change only once and keeps failure text out of the log") { f =>
+    val routes = f.routes
+    val privateValue = "synthetic private value"
+    val first = new IllegalStateException(privateValue)
+    val second = new IllegalStateException(privateValue + " (changed)")
+    val changed = new IllegalArgumentException(privateValue)
+    val stop = new RuntimeException("stop at the last wait")
+    val loads = Vector(None, Some(first), Some(second), Some(changed), None, None)
+    for {
+      before <- routes.lines.get
+      observations <- IO.ref(Vector.empty[(Option[Throwable], Int)])
+      waitForNext = for {
+        state <- IO(routes.accounts.current).attempt
+        lines <- routes.lines.get
+        count <- observations.updateAndGet(_ :+ (state.left.toOption -> (lines.size - before.size))).map(_.size)
+        _ <- IO.raiseWhen(count > loads.size)(stop)
+      } yield ()
+      load = observations.get.flatMap(seen => loads(seen.size - 1).fold(IO.pure(Accounts.auth))(IO.raiseError))
+      ended <- routes.accounts.reloads(waitForNext, load).attempt
+      seen <- observations.get
+      lines <- routes.lines.get
+      _ = assertEquals(ended, Left(stop))
+      _ = assertEquals(seen.map(_._1), None +: loads)
+      _ = assertEquals(seen.map(_._2), Vector(0, 0, 1, 1, 2, 3, 3))
+      _ = assert(!lines.drop(before.size).exists(_.contains(privateValue)))
+      repaired <- routes.get("/api/v1/whoami", Some(Accounts.Alice))
+      _ = assertEquals(repaired.status, 200)
+    } yield ()
+  }
+
   check("the account plane under /api/account/v1: the account read renews the cookie and names the actor; a bearer token is unauthorized there; the indexing preference is Blabber's") { f =>
     val routes = f.routes
     def renews(reply: Reply, cookie: String): Boolean = reply.all("Set-Cookie").exists(_.startsWith(cookie + ";"))

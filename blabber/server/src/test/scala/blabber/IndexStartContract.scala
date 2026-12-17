@@ -104,6 +104,41 @@ abstract class IndexStartContract extends ChatSuite {
   private def attached(serving: Serving): IO[Unit] = serving.world.attach(Alice, Session, "api").void
   private def posted(serving: Serving, body: String): IO[Unit] = serving.world.post(Alice, Session, body).void
 
+  check("a host's in-process provider opens only a declared identity, serves both clients and is released on a failed serving scope") { (held, server) =>
+    val transport = server.transport(credential())
+    val settings = DummyEmbeddingSettings(NativeDimensions, transport.endpoint(First.space).limits)
+    val configured = Some(EmbeddingConfig.Declared(transport.endpoint(settings.space)))
+    val stop = new IllegalStateException("synthetic failure after serving")
+    for {
+      lines <- Ref.of[IO, Vector[String]](Vector.empty)
+      acquired <- Ref.of[IO, Int](0)
+      released <- Ref.of[IO, Int](0)
+      provider = Resource.make(acquired.update(_ + 1) *> DummyEmbeddingService.declared(settings))(_ => released.update(_ + 1))
+      at <- IO.realTimeInstant.map(_.truncatedTo(ChronoUnit.MILLIS))
+      open = (embedding: Option[EmbeddingConfig]) => held.process.evalMap(start(_, embedding, lines, at).layout).flatMap(_.openedDeclared(provider))
+      _ <- List(None, reported(server)).traverse_ { other =>
+        open(other).use(_ => IO.unit).attempt.map(result => assert(result.left.exists(_.isInstanceOf[ConfigFault])))
+      }
+      before <- (acquired.get, released.get, held.history).tupled
+      _ = assertEquals(before, (0, 0, Nil))
+      result <- open(configured).use { index => for {
+        world <- World.create(index.storage.chat, index.storage.background, limits, PostLimiter.Capacity, othersDirectAllowed = true,
+          SearchSetup(index.queries, CandidatePolicy.candidatesPerLeg, Projection), at)
+        _ <- index.project(world.reproject)
+        serving = new Serving(index, world, index.worker(world.time.now), lines, at)
+        _ <- attached(serving) *> posted(serving, Common)
+        done <- serving.drain
+        found <- answers(world)
+        active <- (acquired.get, released.get).tupled
+        _ = assertEquals((done, found, active), (1, all(Set(1), 1L, 0L), (1, 0)))
+        _ <- IO.raiseError[Unit](stop)
+      } yield () }.attempt
+      after <- (acquired.get, released.get, held.history.map(_.map(_.manifest.space)), server.questions, server.received).tupled
+      _ = assertEquals(result, Left(stop))
+      _ = assertEquals(after, (1, 1, List(settings.space), 0, Vector.empty))
+    } yield ()
+  }
+
   check("a first start with a reported identity adopts the manifest the service reports, embeds every message the store holds under it, and semantic and hybrid search find them; a second start under the same manifest keeps it, queues no job and asks the service for no vector") { (held, server) =>
     for {
       // A run without an endpoint: two messages, found by words, and nothing of an identity.

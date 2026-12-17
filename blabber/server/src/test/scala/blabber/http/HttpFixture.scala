@@ -2,7 +2,7 @@ package blabber.http
 
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
-import blabber.auth.{AccountLayer, AuthConfig, BlabberAuth, DeclaredIds, PublishedAuth}
+import blabber.auth.{AccountLayer, AuthConfig, BlabberAuth, PublishedAuth}
 import blabber.domain.{Caller, Limits, LiveLimits}
 import blabber.storage.{BlabberStorage, ChatStore, MemoryBlabberStorage, PostgresBlabberStorage}
 import blabber.support.{Credentials, Fixtures, PostgresAdapter, TempPaths, World}
@@ -255,7 +255,7 @@ object Routes {
     accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2).evalMap { runtime =>
       // The units of work of the account storage are counted for the guard of the password derivations (owner decision
       // Q266; `ChatSuite`), on whichever store the backend chose and under whichever chat store the routes get.
-      AccountLayer.create(UnitsOpen.counted(storage.accounts), new DeclaredIds(log).installation(storage.declared), published, runtime,
+      AccountLayer.create(UnitsOpen.counted(storage.accounts), storage.declared, published, runtime,
         IndexingPolicy.defaults, Http.json, Http.labelled, Http.BodyReadTimeout, log)
     }
     built = store(storage.chat)

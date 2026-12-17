@@ -3,13 +3,17 @@ package blabber
 import blabber.application.StoreFailures
 import blabber.domain.ConfigFault
 import blabber.retrieval.{EmbeddingClients, MessageIndexer, MessageProjection, ProjectionPolicy, SearchIndex}
-import blabber.storage.{BlabberStorage, ChatStore, StoreOpening}
+import blabber.storage.{BlabberStorage, ChatReads, ChatStore, ChatTransaction, StoreOpening, TransferRefused}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
+import distage.{ModuleDef, TagKK}
+import izumi.functional.bio.{Error2, F}
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
-import ponygirls.retrieval.{AdoptedManifest, Adoption, BoundEmbedding, EmbeddingClient, EmbeddingManifest, EmbeddingService, EmbeddingTelemetry, HttpEmbeddingService,
-  IndexingWorker, ManifestEvent, RetrievalError, RetrievalStore}
+import ponygirls.retrieval.{AdoptedManifest, Adoption, BoundEmbedding, EmbeddingClient, EmbeddingManifest, EmbeddingService, EmbeddingSpace, EmbeddingTelemetry,
+  HttpEmbeddingService, IndexingWorker, ManifestEvent, ManifestLedger, ManifestSource, RetrievalError, RetrievalStore}
+import ponygirls.runtime.{CatsIOInjector, CheckedIO}
+import ponygirls.storage.StorageFailure
 import scala.concurrent.duration.FiniteDuration
 
 /** How a serving process asks an embedding service that reports its identity: `watchInterval`, after which the
@@ -38,7 +42,8 @@ final class IndexEmbedding(val binding: BoundEmbedding, val adoption: Adoption, 
 /** What a start opened: `storage`, laid out, whose index has the profile of the manifest the start goes on with (no
   * profile without an endpoint), and `embedding`, what embeds for it (none without an endpoint: nothing is embedded
   * and search is by words). */
-final class Indexed(val storage: BlabberStorage, val embedding: Option[IndexEmbedding], retrieval: RetrievalConfig, notice: String => IO[Unit]) {
+final class Indexed private[blabber] (val storage: BlabberStorage, val embedding: Option[IndexEmbedding], retrieval: RetrievalConfig,
+    notice: String => IO[Unit], startup: IndexStart.Startup[CheckedIO]) {
   /** The client of the queries; none without an endpoint. */
   def queries: Option[EmbeddingClient] = embedding.map(_.clients.queries)
   /** The library's worker on the storage's index, sending through the documents' client, whose admission is not the
@@ -50,7 +55,7 @@ final class Indexed(val storage: BlabberStorage, val embedding: Option[IndexEmbe
     * profile, which is what queues the work when the profile changed, and nothing else does. After an adoption that
     * replaced another manifest it is followed by the service's own line ([[IndexStart.embeddedAgain]]). */
   def project(reproject: IO[Long]): IO[Unit] =
-    reproject.flatMap(sources => IO.whenA(embedding.exists(_.replaced))(notice(IndexStart.embeddedAgain(sources))))
+    startup.project(IndexStart.checked(reproject), embedding.exists(_.replaced)).rethrow
 }
 
 /** The part of a start that opens the search index: the layout of the store, the identity of what the embedding
@@ -102,13 +107,26 @@ final class IndexStart(opening: StoreOpening, retrieval: RetrievalConfig, timing
   /** The layout of the store without an index profile: the chat data, the accounts and the index's own tables, or
     * their verification; a layout this binary does not know is refused. The whole of the command `migrate`, and the
     * first step of a serving start. It needs no identity: no embedding service is asked and nothing is adopted. */
-  def layout: IO[LaidOut] = opening.unprofiled.adaptError(staged(MigrateStage)).map(new LaidOut(_))
+  def layout: IO[LaidOut] = opening.unprofiled.adaptError(staged(MigrateStage)).flatMap { unprofiled =>
+    // The store is already open and owned by the surrounding scope. This graph has no resources of its own.
+    val graph = new ModuleDef {
+      include(logic[CheckedIO])
+      make[StoreOpening].fromValue(opening)
+      make[RetrievalConfig].fromValue(retrieval)
+      make[IO[Instant]].fromValue(clock)
+      make[String => PartialFunction[Throwable, Throwable]].fromValue(staged)
+      make[Opening[CheckedIO]].from[OpeningUnits]
+      make[String => CheckedIO[Nothing, Unit]].fromValue(line => notice(line).map(Right(_)))
+      make[CheckedIO[Nothing, ModelsRecording]].fromValue(ModelsRecording.draw.map(Right(_)))
+    }
+    CatsIOInjector().produceGet[Startup[CheckedIO]](graph).use(startup => IO.pure(new LaidOut(unprofiled, startup)))
+  }
 
   /** The store after [[layout]]; `unprofiled`: the storage without a profile that was laid out. */
-  final class LaidOut private[IndexStart] (unprofiled: BlabberStorage) {
+  final class LaidOut private[IndexStart] (unprofiled: BlabberStorage, startup: Startup[CheckedIO]) {
     /** The open index of a serving process, as [[IndexStart]] says. */
     def opened: Resource[IO, Indexed] = retrieval.embedding match {
-      case None => Resource.pure(new Indexed(unprofiled, None, retrieval, notice))
+      case None => Resource.pure(new Indexed(unprofiled, None, retrieval, notice, startup))
       case Some(configured) => open(configured, IndexStart.service(configured, timing, event => notice(event.line), clock))
     }
 
@@ -118,49 +136,25 @@ final class IndexStart(opening: StoreOpening, retrieval: RetrievalConfig, timing
       case _ => Resource.eval(IO.raiseError(ConfigFault("retrieval.embedding: a declared identity is required")))
     }
 
+    /** Both the provider and its binding belong to the server's Resource. Asking for an identity is a separate,
+      * deferred operation, run only after the saved adoption has been read and its transaction has ended. */
+    private def current(service: EmbeddingService): CheckedIO[RetrievalError, EmbeddingManifest] =
+      IO.defer(service.current).map[Either[RetrievalError, EmbeddingManifest]](Right(_)).recover {
+        case refusal: RetrievalError => Left(refusal)
+      }.adaptError(identity)
+
     private def open(configured: EmbeddingConfig, provider: Resource[IO, EmbeddingService]): Resource[IO, Indexed] =
       for {
         service <- provider.adaptError(unusable).adaptError(identity)
-        (saved, adoption) <- Resource.eval(decided(configured, service).adaptError(identity))
-        (built, adopted) <- Resource.eval(profiled(saved, adoption, service))
-        index <- Resource.eval(IO.fromOption(built.index)(new IllegalStateException("start invariant: a storage with an embedding profile has no index for the worker")))
-        recording <- Resource.eval(built.models.traverse(_ => ModelsRecording.draw))
-        binding <- service.bind(adoption.manifest, adoption.verified).adaptError(unusable).adaptError(identity)
-        clients <- Resource.eval(SearchIndex.clients(binding, retrieval.maxConcurrent, retrieval.maxQueued, recording.fold(EmbeddingTelemetry.noop)(_.recorder.embedding))
+        ready <- Resource.eval(startup.prepare(configured, current(service), service.source).flatMap {
+          case Left(Refused(stage, error)) => IO.raiseError(staged(stage).applyOrElse(error, (other: Throwable) => other))
+          case Right(prepared) => IO.pure(prepared)
+        })
+        binding <- service.bind(ready.adoption.manifest, ready.adoption.verified).adaptError(unusable).adaptError(identity)
+        clients <- Resource.eval(SearchIndex.clients(binding, retrieval.maxConcurrent, retrieval.maxQueued, ready.telemetry)
           .adaptError(unusable).adaptError(identity))
-      } yield new Indexed(built, Some(new IndexEmbedding(binding, adoption, clients, index, recording.map(new MeasuredEmbedding(binding, adopted, _)))), retrieval, notice)
+      } yield new Indexed(ready.storage, Some(ready.bound(binding, clients)), retrieval, notice, startup)
   }
-
-  /** Steps 1 to 4: the adoption the record holds, and what the start makes of it and of the service's answer. */
-  private def decided(configured: EmbeddingConfig, service: EmbeddingService): IO[(Option[AdoptedManifest], Adoption)] = for {
-    saved <- opening.saved
-    reported <- service.current.attempt.flatMap[Either[String, EmbeddingManifest]] {
-      case Right(manifest) => IO.pure(Right(manifest))
-      case Left(RetrievalError(code, _, _)) if code != Unusable => IO.pure(Left(code))
-      case Left(error) => IO.raiseError(unusable.applyOrElse(error, (other: Throwable) => other))
-    }
-    adoption <- IO(Adoption.decide(saved, reported))
-    _ <- configured match {
-      case EmbeddingConfig.Reported(transport, _) => IO(Config.fits(transport.endpoint(adoption.manifest.space), retrieval.policy, retrieval.batchSize))
-      // Asked where the configuration was read: the manifest of a declared identity is the configuration's.
-      case _: EmbeddingConfig.Declared => IO.unit
-    }
-  } yield (saved, adoption)
-
-  /** Step 5: the storage under the decided manifest's profile, laid out, with the decision made durable in the unit
-    * that initialises its index, and the adoption of the manifest the record holds as its last when that unit has
-    * recorded the decision; then the decision's line. The adoption's time is the record's, cut as the record cuts
-    * it, so it is the key the readings of the index are kept under (`AdoptionKey.of`). The refusal of a record that
-    * changed is the identity's; every other failure is the layout's. */
-  private def profiled(saved: Option[AdoptedManifest], adoption: Adoption, service: EmbeddingService): IO[(BlabberStorage, AdoptedManifest)] = clock.flatMap { at =>
-    val recorded = new AtomicReference(Option.empty[AdoptedManifest])
-    opening.profiled(adoption.manifest.space, ledger => {
-      Adoption.record(ledger, saved, adoption, service.source, at)
-      recorded.set(ledger.current)
-    }).flatMap(built => IO.fromOption(recorded.get)(new IllegalStateException("start invariant: the record of manifests holds no adoption after the unit that recorded the start's decision"))
-      .map(built -> _))
-  }.adaptError { case changed @ RetrievalError(RecordChanged, _, _) => identity.applyOrElse(changed, (other: Throwable) => other) }
-    .adaptError(staged(MigrateStage)) <* notice(event(adoption).line)
 }
 
 object IndexStart {
@@ -177,7 +171,8 @@ object IndexStart {
   val Refusals: Set[String] = Set(IdentityUnknown, RecordChanged)
   /** A configuration of the embedding endpoint that cannot be used, named as a fault of the configuration with the
     * shared layer's fixed text, which holds no value. */
-  private val unusable: PartialFunction[Throwable, Throwable] = { case RetrievalError(Unusable, detail, _) => ConfigFault("retrieval.embedding: " + detail) }
+  private def badConfiguration(detail: String): ConfigFault = ConfigFault("retrieval.embedding: " + detail)
+  private val unusable: PartialFunction[Throwable, Throwable] = { case RetrievalError(Unusable, detail, _) => badConfiguration(detail) }
 
   /** The embedding service of a configuration, of the kind the configuration names; neither stands in for the other.
     * A reported one tells `events` the transitions of its binding and reads the times of its states from `clock`. */
@@ -191,6 +186,92 @@ object IndexStart {
     case Adoption.Adopted(manifest, replaced) => ManifestEvent.Adopted(replaced.map(_.id), manifest)
     case Adoption.Unverified(manifest, code) => ManifestEvent.Unverified(manifest.id, code)
   }
+
+  private[blabber] type Failure = ConfigFault | RetrievalError | StorageFailure | TransferRefused
+  private[blabber] final case class Refused(stage: String, error: Failure)
+  private[blabber] final case class Prepared(storage: BlabberStorage, index: RetrievalStore, adoption: Adoption, adopted: AdoptedManifest,
+      recording: Option[ModelsRecording]) {
+    def telemetry: EmbeddingTelemetry = recording.fold(EmbeddingTelemetry.noop)(_.recorder.embedding)
+    def bound(binding: BoundEmbedding, clients: EmbeddingClients): IndexEmbedding =
+      new IndexEmbedding(binding, adoption, clients, index, recording.map(new MeasuredEmbedding(binding, adopted, _)))
+  }
+
+  /** The two non-overlapping units of the start. Only the second may write; the callback runs before it commits. */
+  private[blabber] trait Opening[F[+_, +_]] {
+    def saved: F[Failure, Option[AdoptedManifest]]
+    def profiled(space: EmbeddingSpace, record: (ManifestLedger, Instant) => Unit): F[Failure, (BlabberStorage, AdoptedManifest)]
+  }
+  private[blabber] trait Startup[F[+_, +_]] {
+    def prepare(configured: EmbeddingConfig, current: F[RetrievalError, EmbeddingManifest], source: => ManifestSource): F[Refused, Prepared]
+    def project(reproject: F[Failure, Long], replaced: Boolean): F[Failure, Unit]
+  }
+  private[blabber] final class Prepare[F[+_, +_]: Error2](opening: Opening[F], retrieval: RetrievalConfig, draw: F[Nothing, ModelsRecording],
+      notice: String => F[Nothing, Unit]) extends Startup[F] {
+    /** The shared decision and configuration validators are synchronous. A refused endpoint configuration
+      * must never be treated as an unreachable service, even with a previously saved manifest. */
+    private def decide(configured: EmbeddingConfig, saved: Option[AdoptedManifest], answer: Either[RetrievalError, EmbeddingManifest]): Either[Refused, Adoption] =
+      answer match {
+        case Left(RetrievalError(Unusable, detail, _)) => Left(Refused(ManifestStage, badConfiguration(detail)))
+        case _ => try {
+          val adoption = Adoption.decide(saved, answer.left.map(_.code))
+          configured match {
+            case EmbeddingConfig.Reported(transport, _) => Config.fits(transport.endpoint(adoption.manifest.space), retrieval.policy, retrieval.batchSize)
+            case _: EmbeddingConfig.Declared => () // Already checked when the configuration was read.
+          }
+          Right(adoption)
+        } catch {
+          case refusal: RetrievalError => Left(Refused(ManifestStage, refusal))
+          case refusal: ConfigFault => Left(Refused(ManifestStage, refusal))
+        }
+      }
+
+    def prepare(configured: EmbeddingConfig, current: F[RetrievalError, EmbeddingManifest], source: => ManifestSource): F[Refused, Prepared] = for {
+      saved <- opening.saved.leftMap(Refused(ManifestStage, _))
+      answer <- current.attempt
+      adoption <- F.fromEither(decide(configured, saved, answer))
+      (storage, adopted) <- opening.profiled(adoption.manifest.space, (ledger, at) => Adoption.record(ledger, saved, adoption, source, at)).leftMap {
+        case changed @ RetrievalError(RecordChanged, _, _) => Refused(ManifestStage, changed)
+        case other => Refused(MigrateStage, other)
+      }
+      _ <- notice(event(adoption).line)
+      index = storage.index.getOrElse(throw new IllegalStateException("start invariant: a storage with an embedding profile has no index for the worker"))
+      recording <- if (storage.models.isDefined) draw.map(Some(_)) else F.pure(None)
+    } yield Prepared(storage, index, adoption, adopted, recording)
+
+    def project(reproject: F[Failure, Long], replaced: Boolean): F[Failure, Unit] =
+      reproject.flatMap(sources => F.when(replaced)(notice(embeddedAgain(sources))))
+  }
+
+  private[blabber] def logic[F[+_, +_]: TagKK]: ModuleDef = new ModuleDef {
+    make[Startup[F]].from[Prepare[F]]
+    make[Projection[F]].from[Reproject[F]]
+  }
+
+  /** Only the store's declared failures cross into the decision. An unexpected IO failure keeps its original
+    * cause and stage, and cancellation never turns into a refusal. */
+  private[blabber] def checked[A](work: IO[A]): CheckedIO[Failure, A] = work.map[Either[Failure, A]](Right(_)).recover {
+    case refusal: ConfigFault => Left(refusal)
+    case refusal: RetrievalError => Left(refusal)
+    case refusal: StorageFailure => Left(refusal)
+    case refusal: TransferRefused => Left(refusal)
+  }
+
+  private[blabber] final class OpeningUnits(opening: StoreOpening, clock: IO[Instant], staged: String => PartialFunction[Throwable, Throwable])
+      extends Opening[CheckedIO] {
+    def saved: CheckedIO[Failure, Option[AdoptedManifest]] = checked(opening.saved).adaptError(staged(ManifestStage))
+
+    /** The key for model readings uses the time as the ledger stored it. Read that row in the recording unit,
+      * not in a second unit after a competing start might have committed. */
+    def profiled(space: EmbeddingSpace, record: (ManifestLedger, Instant) => Unit): CheckedIO[Failure, (BlabberStorage, AdoptedManifest)] = checked(clock.flatMap { at =>
+      val recorded = new AtomicReference(Option.empty[AdoptedManifest])
+      opening.profiled(space, ledger => {
+        record(ledger, at)
+        recorded.set(ledger.current)
+      }).flatMap(built => IO.fromOption(recorded.get)(new IllegalStateException("start invariant: the record of manifests holds no adoption after the unit that recorded the start's decision"))
+        .map(built -> _))
+    }).adaptError(staged(MigrateStage))
+  }
+
   /** How many messages one unit of work of the projection at start projects again. A constant of the service: a store
     * that bounds how long a unit lasts has to hold a batch of this size within its bound. */
   val ProjectionBatch = 256
@@ -217,21 +298,54 @@ object IndexStart {
     * at once ([[StoreFailures.repeated]]). A store that goes on refusing, and any other failure of the store, ends
     * the start with that failure. Answers how many sources it gave the index, one for each retained Chat message:
     * under a profile that none of them was projected for before, each of them is queued to be embedded. */
-  def reproject(background: ChatStore, indexer: MessageIndexer, policy: ProjectionPolicy): IO[Long] = StoreFailures.repeated(background.read { transaction =>
-    transaction.chatMessagesOf(ProjectionLimit.smallestRefusable(policy.maxChunkBytes)).iterator.map(m => MessageProjection.chunkCount(m.body, policy.maxChunkBytes))
-      .find(_ > MessageProjection.MaxSourceChunks).foreach { chunks =>
-        throw ConfigFault(s"retrieval.maxChunkBytes: a retained message needs $chunks chunks, at most ${MessageProjection.MaxSourceChunks}")
-      }
-  }) *> StoreFailures.repeated(background.read(_.roomIds)).flatMap(_.foldLeftM(0L) { (before, id) =>
-    def batch(after: Int, projected: Long): IO[Long] = StoreFailures.repeated(background.transaction { transaction =>
+  def reproject(background: ChatStore, indexer: MessageIndexer, policy: ProjectionPolicy): IO[Long] = {
+    val graph = new ModuleDef {
+      include(logic[CheckedIO])
+      make[ChatStore].fromValue(background)
+      make[MessageIndexer].fromValue(indexer)
+      make[ProjectionPolicy].fromValue(policy)
+      make[ProjectionUnits[CheckedIO]].from[BackgroundUnits]
+    }
+    CatsIOInjector().produceGet[Projection[CheckedIO]](graph).use(_.reproject.rethrow)
+  }
+
+  private[blabber] trait ProjectionUnits[F[+_, +_]] {
+    def read[A](work: ChatReads => A): F[Failure, A]
+    def transaction[A](work: ChatTransaction => A): F[Failure, A]
+  }
+  private[blabber] final class BackgroundUnits(background: ChatStore) extends ProjectionUnits[CheckedIO] {
+    def read[A](work: ChatReads => A): CheckedIO[Failure, A] = checked(StoreFailures.repeated(background.read(work)))
+    def transaction[A](work: ChatTransaction => A): CheckedIO[Failure, A] = checked(StoreFailures.repeated(background.transaction(work)))
+  }
+  private[blabber] trait Projection[F[+_, +_]] {
+    def reproject: F[Failure, Long]
+  }
+  private[blabber] final class Reproject[F[+_, +_]: Error2](background: ProjectionUnits[F], indexer: MessageIndexer, policy: ProjectionPolicy)
+      extends Projection[F] {
+    private def check(transaction: ChatReads): Unit = {
+      transaction.chatMessagesOf(ProjectionLimit.smallestRefusable(policy.maxChunkBytes)).iterator.map(m => MessageProjection.chunkCount(m.body, policy.maxChunkBytes))
+        .find(_ > MessageProjection.MaxSourceChunks).foreach { chunks =>
+          throw ConfigFault(s"retrieval.maxChunkBytes: a retained message needs $chunks chunks, at most ${MessageProjection.MaxSourceChunks}")
+        }
+    }
+
+    private def batch(id: String, after: Int, projected: Long): F[Failure, Long] = background.transaction { transaction =>
       transaction.lockRoom(id).flatMap { room =>
         val messages = transaction.chatMessages(room.id, None, after, ProjectionBatch)
         val sources = indexer.reproject(transaction, room, messages)
         messages.lastOption.map(last => (last.seq, sources))
       }
-    }).flatMap(_.fold(IO.pure(projected))((last, sources) => batch(last, projected + sources)))
-    batch(0, before)
-  })
+    }.flatMap {
+      case None => F.pure(projected)
+      case Some((last, sources)) => batch(id, last, projected + sources)
+    }
+
+    def reproject: F[Failure, Long] = background.read(check).flatMap(_ => background.read(_.roomIds)).flatMap { rooms =>
+      def next(i: Int, total: Long): F[Failure, Long] =
+        if (i == rooms.size) F.pure(total) else batch(rooms(i), 0, total).flatMap(count => next(i + 1, count))
+      next(0, 0L)
+    }
+  }
 
   /** The service's own line after an adoption that replaced another manifest, once the projection at start has
     * queued the work: `sources` is how many sources the projection gave the index, one for each retained Chat

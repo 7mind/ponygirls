@@ -41,6 +41,10 @@ final class MeasuredEmbedding(val binding: BoundEmbedding, adopted: AdoptedManif
   * or a credential, and none is in a series, a stored value, a line of the loop or an answer. */
 final class ServingModels(measurements: ModelMeasurements, embedding: Option[MeasuredEmbedding], clock: IO[Instant], sleep: FiniteDuration => IO[Unit],
   say: String => IO[Unit]) {
+  /** The empty history, if needed, belongs to this serving scope and cannot retain another run's readings. */
+  private lazy val nothingRead: ModelReadingsStore = ModelReadingsStore.memory(
+    new MemoryModelReadings(SearchIndex.Namespace, new MemoryModelReadings.Rows, ServingModels.ExpiryPart))
+
   /** The loop a serving process starts once, beside its other loops, and cancels with them while its store is open
     * (`ModelReadingsWriter.run`): each minute what the recorder held and the index's state, under the process's
     * writer id and the adoption of its bound manifest. None for a server without an endpoint: it calls no model, so
@@ -54,18 +58,14 @@ final class ServingModels(measurements: ModelMeasurements, embedding: Option[Mea
     * one, whatever an earlier process read under another adoption. `rebuilding` is a constant false: what Blabber
     * embeds again after a change of manifest is seen in the index's counts. Blabber calls no annotation model. A
     * server without an endpoint answers `embedding: null`, and its histories nothing: the plane reads a history of
-    * whatever store it is given, so it is given [[ServingModels.NothingRead]], and it asks the record of manifests
+    * whatever store it is given, so it is given [[nothingRead]], and it asks the record of manifests
     * nothing without a binding. */
   def plane(settings: ModelsPlaneSettings): ModelsPlane =
-    new ModelsPlane(embedding.fold(ServingModels.NothingRead)(_ => measurements.readings),
+    new ModelsPlane(embedding.fold(nothingRead)(_ => measurements.readings),
       embedding.map(measured => ModelsBinding.of(measured.binding, measured.adoption, ServingModels.NotRebuilding)), measurements.adoptions, None, clock, settings)
 }
 object ServingModels {
   private val NotRebuilding: IO[Boolean] = IO.pure(false)
-  /** The rows one expiry of [[NothingRead]] takes at the most, the least a store may be given: none is ever there. */
+  /** The least expiry part a store may be given: there is never a row to expire. */
   private val ExpiryPart = 1
-  /** Readings that hold nothing, for the plane of a server without an endpoint: the shared in-memory readings over
-    * rows that nothing ever writes (such a server has no loop, and a plane only reads). Every range a history asks
-    * of them is checked as a store checks it and answers no point. */
-  private val NothingRead: ModelReadingsStore = ModelReadingsStore.memory(new MemoryModelReadings(SearchIndex.Namespace, new MemoryModelReadings.Rows, ExpiryPart))
 }
