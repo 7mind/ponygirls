@@ -13,15 +13,20 @@ import java.nio.file.Path
 import ponygirls.runtime.BoundedSecretFile
 import scala.concurrent.duration.*
 
+final case class EmbeddingRequestLimits(deadline: FiniteDuration,maxBatch: Int,maxInputBytes: Int,maxRequestBytes: Int) {
+  def validate(): Unit = RetrievalChecks(deadline>Duration.Zero && deadline<=1.day && maxBatch>=1 && maxBatch<=1024 && maxInputBytes>0 && maxRequestBytes>0,"config","invalid embedding bounds")
+}
+
 /** Full operation URL and explicit credential reference. Empty file contents mean no auth;
   * an absent/unreadable file is an error, never an ambient credential fallback.
   */
 final case class EmbeddingEndpoint(operationUrl: String,model: String,revision: String,dimensions: Int,sendDimensions: Boolean,documentPrefix: String,queryPrefix: String,normalization: String,credentialFile: String,deadline: FiniteDuration,maxResponseBytes: Int,maxBatch: Int,maxInputBytes: Int,maxRequestBytes: Int) {
   override def toString: String = "EmbeddingEndpoint(<redacted>)"
   def space: EmbeddingSpace = EmbeddingSpace(model,revision,dimensions,sendDimensions,queryPrefix,documentPrefix,normalization)
+  def limits: EmbeddingRequestLimits = EmbeddingRequestLimits(deadline,maxBatch,maxInputBytes,maxRequestBytes)
   def validate(): Unit = {
-    JsonHttp.operationUri(operationUrl); space.validate()
-    RetrievalChecks(credentialFile.nonEmpty && deadline>Duration.Zero && deadline<=1.day && maxResponseBytes>0 && maxRequestBytes>0 && maxInputBytes>0 && maxBatch>=1 && maxBatch<=1024,"config","invalid embedding bounds")
+    JsonHttp.operationUri(operationUrl); space.validate(); limits.validate()
+    RetrievalChecks(credentialFile.nonEmpty && maxResponseBytes>0,"config","invalid embedding bounds")
   }
 }
 
@@ -193,8 +198,23 @@ object EmbeddingClient {
     * call begins, and again when the call holds its running slot and its credential, immediately before the caller's
     * `admit`: a failure fails the call there; `admit` does not run and nothing is sent. `answer` is the check of the
     * answer's headers ([[JsonHttp.postChecked]]): a failure fails the call, and no vector of the answer is given. */
-  private[retrieval] def guarded(client: Client[IO],config: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry,guard: EmbeddingGuard): IO[EmbeddingClient] = for {
-    _ <- IO { config.validate(); RetrievalChecks(maxConcurrent>0 && maxQueued>=0,"config","invalid model admission limits") }
+  private[retrieval] def guarded(client: Client[IO],config: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry,guard: EmbeddingGuard): IO[EmbeddingClient] =
+    IO(config.validate()) *> bounded(config.space,config.limits,maxConcurrent,maxQueued,telemetry,guard) { (batch,admit) =>
+      JsonHttp.credential(config.credentialFile).flatMap { key =>
+        guard.before *> admit *> JsonHttp.postChecked(client,config.operationUrl,key,config.deadline,config.maxResponseBytes,batch.payload)(guard.answer) { json =>
+          batch.completed(EmbeddingCodec.decode(json,batch.inputs.size,config.dimensions),EmbeddingCodec.inputTokens(json))
+        }
+      }
+    }
+
+  private[retrieval] final class Batch(val inputs: List[String],val payload: Json,bytes: Long) {
+    def completed(vectors: List[List[Double]],tokens: Option[Long]): (List[List[Double]],EmbeddingCallEnd) =
+      vectors -> EmbeddingCallEnd.Completed(inputs.size,bytes,tokens)
+  }
+
+  private[retrieval] def bounded(space: EmbeddingSpace,limits: EmbeddingRequestLimits,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry,guard: EmbeddingGuard)(
+    send: (Batch,IO[Unit]) => IO[(List[List[Double]],EmbeddingCallEnd)]): IO[EmbeddingClient] = for {
+    _ <- IO(RetrievalChecks(maxConcurrent>0 && maxQueued>=0,"config","invalid model admission limits"))
     running <- Semaphore[IO](maxConcurrent.toLong)
     admitted <- Semaphore[IO](maxConcurrent.toLong+maxQueued.toLong)
   } yield new EmbeddingClient {
@@ -214,26 +234,22 @@ object EmbeddingClient {
       * the running slot, so it precedes the slot's release on every path: an answer, a failure, a cancellation, the
       * deadline. */
     private def call(purpose: EmbeddingPurpose,text: List[String],admit: IO[Unit]): IO[List[List[Double]]] = marks(purpose).bracketCase { seen => guard.before *> IO.defer {
-      val prefix=if(purpose==EmbeddingPurpose.Query) config.queryPrefix else config.documentPrefix
+      val prefix=if(purpose==EmbeddingPurpose.Query) space.queryPrefix else space.documentPrefix
       val inputs=text.map(prefix+_)
-      RetrievalChecks(inputs.nonEmpty && inputs.size<=config.maxBatch,"invalid","embedding batch bound")
+      RetrievalChecks(inputs.nonEmpty && inputs.size<=limits.maxBatch,"invalid","embedding batch bound")
       // The bound check encodes every input: the bytes of the request's inputs are what it measured, added.
       val bytes=inputs.foldLeft(0L) { (sum,input) =>
         RetrievalChecks(UTF_8.newEncoder().canEncode(input),"invalid","embedding input bound including prefix")
         val length=input.getBytes(UTF_8).length
-        RetrievalChecks(length<=config.maxInputBytes,"invalid","embedding input bound including prefix")
+        RetrievalChecks(length<=limits.maxInputBytes,"invalid","embedding input bound including prefix")
         sum+length
       }
-      val payload=EmbeddingCodec.payload(config.model,inputs,config.dimensions,config.sendDimensions)
-      RetrievalChecks(payload.noSpaces.getBytes(UTF_8).length<=config.maxRequestBytes,"invalid","embedding request byte bound")
+      val payload=EmbeddingCodec.payload(space.model,inputs,space.dimensions,space.sendDimensions)
+      RetrievalChecks(payload.noSpaces.getBytes(UTF_8).length<=limits.maxRequestBytes,"invalid","embedding request byte bound")
       val admission=Resource.make(admitted.tryAcquire.flatMap(ok => if(ok) IO.unit else IO.raiseError(RetrievalError("model-busy","model admission queue full"))))(_ => admitted.release)
       admission.use { _ => told(seen.queued) *> running.permit.use { _ =>
-        (told(seen.started) *> JsonHttp.credential(config.credentialFile).flatMap { key =>
-          guard.before *> admit *> JsonHttp.postChecked(client,config.operationUrl,key,config.deadline,config.maxResponseBytes,payload)(guard.answer) { json =>
-            (EmbeddingCodec.decode(json,inputs.size,config.dimensions),EmbeddingCallEnd.Completed(inputs.size,bytes,EmbeddingCodec.inputTokens(json)))
-          }
-        }).guarantee(told(seen.left))
-      } }.timeoutTo(config.deadline,IO.raiseError(RetrievalError("model-timeout","model deadline exceeded")))
+        (told(seen.started) *> send(new Batch(inputs,payload,bytes),admit)).guarantee(told(seen.left))
+      } }.timeoutTo(limits.deadline,IO.raiseError(RetrievalError("model-timeout","model deadline exceeded")))
     } } { (seen,outcome) => end(outcome).flatMap(ended => told(seen.ended(ended))) }.map(_._1)
     def documents(text: List[String]): IO[List[List[Double]]] = documents(text,IO.unit)
     override def documents(text: List[String],admit: IO[Unit]): IO[List[List[Double]]] = call(EmbeddingPurpose.Document,text,admit)

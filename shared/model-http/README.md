@@ -27,6 +27,12 @@ No endpoint means construct no client and declare lexical-only; no automatic mod
 
 `HttpEmbeddingService.declared(endpoint: EmbeddingEndpoint): Resource[IO,EmbeddingService]` is an endpoint that reports nothing. `current` is the manifest of the endpoint's space without details, and no call is made; an invalid endpoint is `config` and a space outside a manifest's bounds `model-identity`, both at construction. `bind` takes a valid manifest of that id only (else `model-identity`); the binding is `Declared` throughout, its clients are `EmbeddingClient.make`'s for the endpoint, its guard is `EmbeddingGuard.none`, and no stamp is asked for.
 
+`DeclaredEmbeddings` binds this declared HTTP service (`World.Real`, `EmbeddingEndpoint`) or an in-process
+`DummyEmbeddingService` (`World.Mock`, `DummyEmbeddingSettings`). The latter needs no credential or network.
+Its own declared space uses hashed word counts, with a nonzero vector even for text without words. It supports
+indexing and query workflow tests, not relevance measurements or a simulation of reported-identity changes.
+The two clients share admission, cancellation, telemetry and input bounds. No failed real request switches to the dummy.
+
 ## Index store, worker and query vector
 
 Backend-neutral code over the index port of `shared/retrieval-core`; nothing here names a database.

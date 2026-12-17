@@ -91,22 +91,9 @@ object HttpEmbeddingService {
     * bounds ([[EmbeddingManifest.validate]]). */
   def declared(endpoint: EmbeddingEndpoint): Resource[IO,EmbeddingService] = {
     val stated=EmbeddingManifest(endpoint.space,None)
-    Resource.eval(IO { endpoint.validate(); stated.validate() }).flatMap(_ => JsonHttp.client(endpoint.deadline)).map { http => new EmbeddingService {
-      def source: ManifestSource = ManifestSource.Declared
-      def current: IO[EmbeddingManifest] = IO.pure(stated)
-      def bind(manifest: EmbeddingManifest,verified: Boolean): Resource[IO,BoundEmbedding] = Resource.eval(IO {
-        manifest.validate()
-        RetrievalChecks(manifest.id==stated.id,"model-identity","the manifest is not the one the configuration declares")
-        val bound=manifest
-        new BoundEmbedding {
-          def manifest: EmbeddingManifest = bound
-          def source: ManifestSource = ManifestSource.Declared
-          def state: IO[IdentityState] = IO.pure(IdentityState.Declared)
-          def guard: EmbeddingGuard = EmbeddingGuard.none
-          def client(maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry): IO[EmbeddingClient] = EmbeddingClient.make(http,endpoint,maxConcurrent,maxQueued,telemetry)
-        }
-      })
-    } }
+    Resource.eval(IO { endpoint.validate(); stated.validate() }).flatMap(_ => JsonHttp.client(endpoint.deadline)).map { http =>
+      EmbeddingService.declared(stated)((running,queued,telemetry) => EmbeddingClient.make(http,endpoint,running,queued,telemetry))
+    }
   }
 
   private final class Reported(transport: EmbeddingTransport,manifestUrl: String,watchInterval: FiniteDuration,manifestDeadline: FiniteDuration,events: ManifestEvent => IO[Unit],clock: IO[Instant],http: Client[IO]) extends EmbeddingService {

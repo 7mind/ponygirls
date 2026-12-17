@@ -14,7 +14,8 @@ final case class EmbeddingTransport(operationUrl: String,credentialFile: String,
     * `config`. A service checks them where it reads its configuration, before anything is bound. */
   def validate(): Unit = {
     JsonHttp.operationUri(operationUrl)
-    RetrievalChecks(credentialFile.nonEmpty && deadline>Duration.Zero && deadline<=1.day && maxResponseBytes>0 && maxRequestBytes>0 && maxInputBytes>0 && maxBatch>=1 && maxBatch<=1024,"config","invalid embedding bounds")
+    EmbeddingRequestLimits(deadline,maxBatch,maxInputBytes,maxRequestBytes).validate()
+    RetrievalChecks(credentialFile.nonEmpty && maxResponseBytes>0,"config","invalid embedding bounds")
   }
   def endpoint(space: EmbeddingSpace): EmbeddingEndpoint =
     EmbeddingEndpoint(operationUrl,space.model,space.revision,space.dimensions,space.sendDimensions,space.documentPrefix,space.queryPrefix,space.normalization,credentialFile,deadline,maxResponseBytes,maxBatch,maxInputBytes,maxRequestBytes)
@@ -64,6 +65,23 @@ trait EmbeddingService {
 object EmbeddingService {
   /** The header of an embedding answer that names the id of the manifest its vectors were made under. */
   val SpaceHeader = "X-Embedding-Space"
+
+  private[retrieval] def declared(stated: EmbeddingManifest)(makeClient: (Int,Int,EmbeddingTelemetry) => IO[EmbeddingClient]): EmbeddingService = new EmbeddingService {
+    def source: ManifestSource = ManifestSource.Declared
+    def current: IO[EmbeddingManifest] = IO.pure(stated)
+    def bind(manifest: EmbeddingManifest,verified: Boolean): Resource[IO,BoundEmbedding] = Resource.eval(IO {
+      manifest.validate()
+      RetrievalChecks(manifest.id==stated.id,"model-identity","the manifest is not the one the configuration declares")
+      val bound=manifest
+      new BoundEmbedding {
+        def manifest: EmbeddingManifest = bound
+        def source: ManifestSource = ManifestSource.Declared
+        def state: IO[IdentityState] = IO.pure(IdentityState.Declared)
+        def guard: EmbeddingGuard = EmbeddingGuard.none
+        def client(maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry): IO[EmbeddingClient] = makeClient(maxConcurrent,maxQueued,telemetry)
+      }
+    })
+  }
 }
 
 /** What a binding asks of every embedding request to its service: the two checks by which the clients of
