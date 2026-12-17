@@ -1,0 +1,86 @@
+// A hand-written in-memory Live for the view's tests: one world of sessions and items that answers as the real
+// client is specified to (live.ts, model.ts). It lives with the tests because the production page has no way to
+// choose a transport: the bundle must not be able to show invented data.
+import type { Answer, Change, Detail, Live, Network, NetworkAction, Problem, Session, Snapshot, Summary, User } from '../src/live.js';
+
+export interface World { connection: Snapshot['connection']; sessions: Session[]; items: Detail[]; network: Network }
+type Call = 'read' | 'update' | 'prompt' | 'network';
+
+export class DummyLive implements Live {
+  readonly calls: { readonly call: Call; readonly key: string; readonly text: string }[] = [];
+  refreshes = 0;
+  closed = false;
+  /** Answer of the next call of a kind, once. */
+  private readonly failures = new Map<Call, Problem>();
+  /** When set, answers wait until `release()`. */
+  private held: (() => void)[] | null = null;
+
+  constructor(readonly world: World, readonly user: User, private readonly receive: (snapshot: Snapshot) => void) { queueMicrotask(() => this.emit()); }
+
+  failNext(call: Call, problem: Problem): void { this.failures.set(call, problem); }
+  hold(): void { this.held = []; }
+  release(): void { const held = this.held ?? []; this.held = null; for (const run of held) run(); }
+  emit(): void {
+    if (this.closed) return;
+    const { connection, sessions, items } = this.world;
+    this.receive({ connection, sessions: sessions.map((session) => ({ ...session })), items: items.map(summary), loading: false, error: null });
+  }
+  private answer<T>(call: Call, key: string, text: string, work: () => Answer<T>): Promise<Answer<T>> {
+    this.calls.push({ call, key, text });
+    const failure = this.failures.get(call);
+    this.failures.delete(call);
+    const result: Answer<T> = failure !== undefined ? { ok: false, error: failure } : this.world.connection !== 'live' ? { ok: false, error: 'offline' } : work();
+    return new Promise((resolve) => {
+      const settle = (): void => { resolve(result); if (result.ok) queueMicrotask(() => this.emit()); };
+      if (this.held !== null) this.held.push(settle); else setTimeout(settle, 0);
+    });
+  }
+  read(item: Summary): Promise<Answer<Detail>> {
+    return this.answer('read', item.key, '', () => {
+      const found = this.world.items.find((candidate) => candidate.key === item.key);
+      return found === undefined ? { ok: false, error: 'notfound' } : { ok: true, value: { ...found, activity: [...found.activity] } };
+    });
+  }
+  update(item: Summary, change: Change, text: string): Promise<Answer<{ rev: number }>> {
+    return this.answer('update', item.key, text, () => {
+      const found = this.world.items.find((candidate) => candidate.key === item.key);
+      if (found === undefined) return { ok: false, error: 'notfound' };
+      if (found.rev !== item.rev) return { ok: false, error: 'conflict' };
+      apply(found, change, text);
+      return { ok: true, value: { rev: found.rev } };
+    });
+  }
+  prompt(session: Session, text: string): Promise<Answer<{ busy: boolean }>> {
+    return this.answer('prompt', session.key, text, () => {
+      const found = this.world.sessions.find((candidate) => candidate.key === session.key);
+      if (found === undefined) return { ok: false, error: 'offline' };
+      if (!found.prompts) return { ok: false, error: 'unavailable' };
+      const busy = found.busy;
+      found.busy = true;
+      return { ok: true, value: { busy } };
+    });
+  }
+  network(action: NetworkAction): Promise<Answer<Network>> {
+    return this.answer('network', typeof action === 'string' ? action : 'connect', '', () => {
+      if (action === 'disconnect') this.world.network = { state: 'off', url: '' };
+      else if (action !== 'status') this.world.network = { state: 'connecting', url: '' };
+      return { ok: true, value: { ...this.world.network } };
+    });
+  }
+  refresh(): void { this.refreshes++; this.emit(); }
+  close(): void { this.closed = true; }
+}
+
+export function summary(detail: Detail): Summary {
+  const { key, project, projectName, host, id, kind, status, session, rev, title, created, updated } = detail;
+  return { key, project, projectName, host, id, kind, status, session, rev, title, created, updated };
+}
+/** What Pi does with a change, as far as the views can see it. */
+export function apply(item: Detail, change: Change, text: string): void {
+  item.rev += 1; item.updated += 1000;
+  if (change === 'answer') { item.status = 'answered'; item.answer = text; }
+  else if (change === 'done') { item.status = 'done'; item.answer = text === '' ? null : text; }
+  else if (change === 'dismiss') item.status = 'dismissed';
+  else if (change === 'viewed') item.status = 'viewed';
+  item.activity.push({ kind: change, text, at: item.updated });
+}
