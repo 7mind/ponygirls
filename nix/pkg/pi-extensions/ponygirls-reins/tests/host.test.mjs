@@ -10,6 +10,9 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createAgentSession, createAgentSessionRuntime, createSyntheticSourceInfo, DefaultResourceLoader,
   ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { WebSocketServer } from "ws";
+import { checkPonySummary, collectPonyEntries, PLAIN_THEME, PONY_ENTER, PONY_ORDER } from "@ponygirls/pi-ui";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { ACTIVITY_ENTRY } from "../src/activity.ts";
 import { SqliteInboxStore } from "../../ponygirls-inbox/src/store.ts";
 import { FILENAME, SESSION_SETTING } from "../src/settings.ts";
 
@@ -52,7 +55,7 @@ async function host(t, flags, scenario) {
   await once(server, "listening");
   const clients = [], requests = [], inputs = [], errors = [];
   const release = Promise.withResolvers();
-  let runtime;
+  let runtime, api;
   t.after(async () => {
     release.resolve();
     if (runtime) await runtime.dispose();
@@ -98,6 +101,7 @@ async function host(t, flags, scenario) {
       promptsOverride: () => ({ prompts: [{ name: "template", filePath: "/synthetic/template.md", description: "synthetic",
         sourceInfo: createSyntheticSourceInfo("/synthetic/template.md", { source: "sdk" }), content: "expanded template" }], diagnostics: [] }),
       extensionFactories: [pi => {
+        api = pi;
         pi.on("input", event => {
           inputs.push(event);
           if (event.text === "transform") return { action: "transform", text: "/template" };
@@ -142,7 +146,17 @@ async function host(t, flags, scenario) {
     await until(() => clients[index]?.presence(), `Pi did not publish on connection ${index}`);
     return clients[index];
   };
-  return { runtime, agentDir, cwd, requests, inputs, errors, release, save, settingsManager, bindings, peer, clients };
+  return { runtime, agentDir, cwd, requests, inputs, errors, release, save, settingsManager, bindings, peer, clients, get api() { return api; } };
+}
+
+function activity(session) {
+  return session.sessionManager.getEntries().filter(entry => entry.type === "custom" && entry.customType === ACTIVITY_ENTRY).map(entry => entry.data);
+}
+
+function reinsRow(api) {
+  const row = collectPonyEntries(api.events).find(value => value.order === PONY_ORDER.reins);
+  assert.ok(row);
+  return row;
 }
 
 function users(request) {
@@ -180,6 +194,14 @@ test("Pi SDK: real busy turn delivers a follow-up only after its tools and next 
   assert.equal(users(f.requests[3]).at(-1), "/template");
   await session.prompt("/template");
   assert.equal(users(f.requests[4]).at(-1), "expanded template");
+  const receipts = activity(session);
+  assert.deepEqual(receipts.map(entry => entry.busy), [true, false]);
+  for (const receipt of receipts) {
+    assert.equal(receipt.sessionId, session.sessionId);
+    assert.equal(receipt.kind, "prompt");
+    assert.ok(!JSON.stringify(receipt).includes("remote"));
+    assert.ok(!JSON.stringify(f.requests).includes(receipt.at));
+  }
 });
 
 test("Pi SDK: replacing a session while a provider is held does not transfer queued prompts to the new route", { timeout: 15_000 }, async t => {
@@ -198,6 +220,7 @@ test("Pi SDK: replacing a session while a provider is held does not transfer que
   const replacement = await f.peer(1);
   assert.notEqual(original.presence().sessionId, replacement.presence().sessionId);
   assert.deepEqual(f.runtime.session.getFollowUpMessages(), []);
+  assert.deepEqual(activity(f.runtime.session), []);
   await replacement.call({ Prompt: { text: "new run" } });
   await until(() => f.requests.some(r => r.sessionId === replacement.presence().sessionId), "replacement did not receive new prompt");
   await f.runtime.session.waitForIdle();
@@ -239,6 +262,13 @@ test("Pi SDK + inbox extension: remote CAS wakes only the origin once; reload pu
   await session.prompt("next turn");
   const notices = session.sessionManager.getEntries().filter(e => e.type === "custom_message" && e.customType === "inbox-notice");
   assert.deepEqual(notices.map(e => e.details.id), [own.id]);
+  const saved = activity(session);
+  assert.deepEqual(saved.map(action => action.id), [other.id, own.id]);
+  assert.ok(saved.every(action => action.kind === "answer"));
+  assert.ok(!JSON.stringify(saved).includes("reply"));
+  const latest = checkPonySummary(reinsRow(f.api).summary({}));
+  assert.ok(JSON.stringify(latest).includes(own.id));
+  assert.ok(!JSON.stringify(latest).includes("origin reply"));
   assert.equal(f.requests.length, 2);
   for (const client of [peer, reopened]) for (const publication of client.frames.filter(f => f.Publish)) {
     for (const hidden of [own.question, other.context, own.toolCallId, f.cwd, "closed reply", "origin reply"]) {
@@ -269,4 +299,47 @@ test("Pi SDK: no RPC, print, JSON or headless link; trust loss revokes global op
   await until(() => f.requests.length > 0, "session opt-in not honored");
   await session.waitForIdle();
   assert.deepEqual(f.requests.map(users), [["explicit session grant"]]);
+});
+
+test("Pi SDK: overview actions open real kit panes, title survives narrowing, staged settings die at shutdown", { timeout: 15_000 }, async t => {
+  const f = await host(t, { inbox: true, prompts: true }, "normal");
+  const { session } = f.runtime;
+  const panes = [];
+  f.bindings.uiContext.custom = async factory => {
+    const closed = Promise.withResolvers();
+    const tui = { terminal: { rows: 24, columns: 120 }, requestRender() {} };
+    const view = await factory(tui, PLAIN_THEME, { matches: () => false }, () => closed.resolve());
+    panes.push({ view, tui });
+    await closed.promise;
+    view.dispose?.();
+  };
+  await session.bindExtensions(f.bindings);
+  const peer = await f.peer(0);
+  const row = reinsRow(f.api);
+  const overview = checkPonySummary(row.summary({}));
+  assert.equal(overview.state.state, "ok");
+  assert.ok(overview.facts.flat().length <= 4);
+  const commands = new Set(f.api.getCommands().map(cmd => cmd.name));
+  for (const action of row.actions) assert.ok(commands.has(action.command.split(" ")[0]));
+  const main = row.actions.find(action => action.key === PONY_ENTER);
+  const run = session.prompt(`/${main.command}`);
+  const { view, tui } = await until(() => panes[0], "status pane not opened");
+  for (const width of [120, 36, 58, 120]) {
+    tui.terminal.columns = width;
+    view.invalidate();
+    const lines = view.render(width);
+    assert.ok(lines[0].includes(row.title), `lost pane identity at ${width} columns: ${lines[0]}`);
+    assert.ok(lines.every(line => visibleWidth(line) <= width));
+    assert.ok(!lines.join("\n").includes("operator-token"));
+  }
+  view.handleInput(row.actions.find(action => action !== main).key);
+  const settings = await until(() => panes[1], "settings pane not opened");
+  settings.view.handleInput(" ");
+  assert.ok(peer.presence().inbox);
+  await f.runtime.newSession();
+  await run;
+  settings.view.handleInput("\x13");
+  const restarted = await f.peer(1);
+  assert.ok(restarted.presence().inbox);
+  assert.equal(f.requests.length, 0);
 });

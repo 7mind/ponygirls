@@ -3,6 +3,7 @@ import { Command_Prompt, type Command } from "@ponygirls/reins-api/reins/api/Com
 import { Failure } from "@ponygirls/reins-api/reins/api/Failure.js";
 import { Presence } from "@ponygirls/reins-api/reins/api/Presence.js";
 import { type Result, Result_Refused, Result_Submitted } from "@ponygirls/reins-api/reins/api/Result.js";
+import { completed, type RemoteAction } from "./activity.ts";
 import type { ProjectInbox } from "./inbox.ts";
 import { abbreviated, dispatch, encode } from "./protocol.ts";
 import type { Access } from "./settings.ts";
@@ -24,6 +25,7 @@ export interface Session {
   name(): string;
   isIdle(): boolean;
   offer(text: string): void;
+  record(action: RemoteAction): void;
 }
 
 export interface LocalProject {
@@ -59,11 +61,19 @@ interface Link {
   expires: number;
   ticket: string;
   published: string | null;
-  access: Access | null;
+  presence: Presence | null;
+  openedAt: number | null;
 }
 
 export type BridgeState = "stopped" | "unconfigured" | "disabled" | "settings-error" | "configuration-error" |
   "project-error" | "inbox-error" | "connecting" | "online" | "disconnected" | "protocol-error";
+
+export interface ConnectionStatus {
+  readonly state: BridgeState;
+  readonly presence: Presence | null;
+  readonly connectedMs: number | null;
+  readonly retryMs: number | null;
+}
 
 /** A connection owns its ticket watermark. Neither messages nor replies outlive it. */
 export class Bridge {
@@ -84,6 +94,16 @@ export class Bridge {
   }
 
   get status(): BridgeState { return this.state; }
+
+  connection(): ConnectionStatus {
+    const now = this.ports.clock.now();
+    const open = this.link !== null && this.link.socket.isOpen() && this.link.expires > now ? this.link : null;
+    return {
+      state: this.state, presence: open?.presence ?? null,
+      connectedMs: open && open.openedAt !== null ? now - open.openedAt : null,
+      retryMs: this.retryAt > 0 ? Math.max(0, this.retryAt - now) : null,
+    };
+  }
 
   start(): void {
     if (this.cancel !== null) throw new Error("Reins is already running");
@@ -166,7 +186,8 @@ export class Bridge {
       const socket = this.ports.transport.connect(credentials, {
         opened: () => {
           if (this.link !== link) return;
-          link.expires = clock.now() + TIMING.pingTimeoutMs;
+          link.openedAt = clock.now();
+          link.expires = link.openedAt + TIMING.pingTimeoutMs;
           this.refresh();
         },
         ping: () => {
@@ -177,7 +198,8 @@ export class Bridge {
         received: text => { if (this.link === link) this.receive(link, text); },
         disconnected: () => { if (this.link === link) this.retry("disconnected"); },
       });
-      const link: Link = { socket, expires: clock.now() + TIMING.handshakeMs, ticket: "", published: null, access: null };
+      const link: Link = { socket, expires: clock.now() + TIMING.handshakeMs, ticket: "", published: null, presence: null, openedAt: null };
+      this.retryAt = 0;
       this.link = link;
       this.state = "connecting";
     } catch { this.retry("disconnected"); }
@@ -204,7 +226,7 @@ export class Bridge {
       const frame = encode(new ClientFrame_Publish(presence));
       if (link.published !== frame) link.socket.send(frame);
       link.published = frame;
-      link.access = { inbox: presence.inbox, prompts: presence.prompts };
+      link.presence = presence;
       this.state = access.inbox && !presence.inbox ? "inbox-error" : "online";
     } catch { this.retry("disconnected"); }
   }
@@ -222,14 +244,17 @@ export class Bridge {
   }
 
   private receive(link: Link, text: string): void {
-    if (!link.socket.isOpen() || link.access === null || this.ports.clock.now() >= link.expires) { this.retry("disconnected"); return; }
+    if (!link.socket.isOpen() || link.presence === null || this.ports.clock.now() >= link.expires) { this.retry("disconnected"); return; }
     let request;
     try { request = dispatch(text, link.ticket); } catch { this.retry("protocol-error"); return; }
     link.ticket = request.ticket;
     const current = this.access();
     if (current === null || this.link !== link) return;
     try {
-      const result = this.perform(request.command, link.access, current);
+      const result = this.perform(request.command, link.presence, current);
+      // A committed local change is still real when its acknowledgement is lost.
+      const action = completed(request.command, result, this.ports.clock.timestamp());
+      if (action !== null && this.session.current()) this.session.record(action);
       if (this.link !== link || !link.socket.isOpen()) return;
       const sending = this.access();
       if (sending === null || this.link !== link) return;
