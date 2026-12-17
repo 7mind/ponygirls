@@ -608,7 +608,24 @@ const QUESTION_COLUMNS = "project, number, question, context, options, recommend
 const ANSWER_COLUMNS = "project, number, question, answer, context, entry_id, status, revision, created_at, updated_at, session_id, tool_call_id";
 const ACTION_COLUMNS = "project, number, request, instructions, context, status, note, revision, created_at, updated_at, session_id, tool_call_id, marker, marker_revision";
 
-type Row = Record<string, unknown>;
+export type Row = Record<string, unknown>;
+export type Parameter = string | number | null;
+
+export interface InboxStatement {
+	get(...parameters: Parameter[]): Row | undefined;
+	all(...parameters: Parameter[]): Row[];
+	run(...parameters: Parameter[]): void;
+}
+
+/** A write reserves the store before the first read; a list reads one consistent snapshot. */
+export interface InboxDatabase {
+	prepare(sql: string): InboxStatement;
+	write<T>(operation: () => T): T;
+	read<T>(operation: () => T): T;
+	generation(): string;
+	storeIdentity(): string;
+	close(): void;
+}
 
 function readActivity(value: unknown): ItemActivity[] {
 	const parsed: unknown = JSON.parse(value as string);
@@ -733,18 +750,17 @@ function privateDatabasePath(path: string): string {
  * table of operator actions and its two marker columns, the table of answers. Earlier code names its columns and tables, so sessions that still
  * run it keep reading and writing what they know in the same file and do not see the rest.
  */
-export class SqliteInboxStore implements InboxStore {
+class SqliteDatabase implements InboxDatabase {
 	private readonly database: DatabaseSync;
 	private readonly dataVersion: StatementSync;
 	private commits = 0;
-	private closed = false;
 
 	constructor(path: string) {
 		this.database = new DatabaseSync(privateDatabasePath(path));
 		try {
 			// A write reservation before reading sequences or revisions prevents deferred-transaction races.
 			this.database.exec("PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON;");
-			this.transaction(() => this.initialize());
+			this.write(() => this.initialize());
 			this.dataVersion = this.database.prepare("PRAGMA data_version");
 		} catch (cause) {
 			this.database.close();
@@ -755,7 +771,7 @@ export class SqliteInboxStore implements InboxStore {
 
 	/** Created only on explicit remote sharing. Local item numbers and revisions are not unique across databases. */
 	storeIdentity(): string {
-		return this.transaction(() => {
+		return this.write(() => {
 			this.database.exec(`
 				CREATE TABLE IF NOT EXISTS inbox_identity (
 					singleton INTEGER PRIMARY KEY CHECK(singleton = 1), id TEXT NOT NULL
@@ -877,11 +893,15 @@ export class SqliteInboxStore implements InboxStore {
 		}
 	}
 
-	private ensureOpen(): void {
-		if (this.closed) throw new InboxStoreError("closed", "Inbox store is closed");
+	prepare(sql: string): InboxStatement { return this.database.prepare(sql); }
+
+	read<T>(operation: () => T): T {
+		this.database.exec("BEGIN");
+		try { return operation(); }
+		finally { this.database.exec("COMMIT"); }
 	}
 
-	private transaction<T>(operation: () => T): T {
+	write<T>(operation: () => T): T {
 		this.database.exec("BEGIN IMMEDIATE");
 		try {
 			const result = operation();
@@ -894,20 +914,39 @@ export class SqliteInboxStore implements InboxStore {
 		}
 	}
 
+	generation(): string {
+		// data_version moves with other connections' commits and not with this one's, so the two are combined.
+		return `${this.dataVersion.get()!.data_version}.${this.commits}`;
+	}
+
+	close(): void { this.database.close(); }
+}
+
+export class RelationalInboxStore implements InboxStore {
+	private readonly database: InboxDatabase;
+	private closed = false;
+
+	constructor(database: InboxDatabase) { this.database = database; }
+
+	private ensureOpen(): void {
+		if (this.closed) throw new InboxStoreError("closed", "Inbox store is closed");
+	}
+
+	storeIdentity(): string {
+		this.ensureOpen();
+		return this.database.storeIdentity();
+	}
+
 	list(project: string): InboxItem[] {
 		this.ensureOpen();
 		validateProject(project);
-		// Read every kind from one state: no other connection commits between the reads.
-		// It is not a change, so it does not go through transaction() and leaves the generation alone.
-		this.database.exec("BEGIN");
-		try {
+		// Read every kind from one state, without advancing the generation.
+		return this.database.read(() => {
 			const questions = this.database.prepare(`SELECT ${QUESTION_COLUMNS}, activity FROM decisions WHERE project = ? ORDER BY number`).all(project).map(questionFromRow);
 			const actions = this.database.prepare(`SELECT ${ACTION_COLUMNS}, activity FROM operator_actions WHERE project = ? ORDER BY number`).all(project).map(actionFromRow);
 			const answers = this.database.prepare(`SELECT ${ANSWER_COLUMNS}, activity FROM answers WHERE project = ? ORDER BY number`).all(project).map(answerFromRow);
 			return interleave(questions, actions, answers);
-		} finally {
-			this.database.exec("COMMIT");
-		}
+		});
 	}
 
 	get(project: string, id: string): InboxItem {
@@ -928,7 +967,7 @@ export class SqliteInboxStore implements InboxStore {
 
 	/** Takes the project's next number of one sequence inside the caller's transaction. */
 	private allocate(project: string, sequence: "next_number" | "next_action_number" | "next_answer_number"): number {
-		this.database.prepare("INSERT INTO projects(project, next_number) VALUES (?, 1) ON CONFLICT(project) DO NOTHING").run(project);
+		this.database.prepare("INSERT INTO projects(project, next_number) VALUES (?, 1) ON CONFLICT DO NOTHING").run(project);
 		const number = this.database.prepare(`SELECT ${sequence} AS next FROM projects WHERE project = ?`).get(project)!.next as number;
 		if (!Number.isSafeInteger(number) || number < 1 || number >= Number.MAX_SAFE_INTEGER) {
 			throw new InboxStoreError("schema", "Project sequence is invalid or exhausted");
@@ -940,7 +979,7 @@ export class SqliteInboxStore implements InboxStore {
 	ask(project: string, input: AskInput): Question {
 		this.ensureOpen();
 		validateAsk(project, input);
-		return this.transaction(() => {
+		return this.database.write(() => {
 			const existing = this.database.prepare(`SELECT ${QUESTION_COLUMNS}, activity FROM decisions WHERE project = ? AND session_id = ? AND tool_call_id = ?`)
 				.get(project, input.sessionId, input.toolCallId);
 			if (existing) return questionFromRow(existing);
@@ -960,7 +999,7 @@ export class SqliteInboxStore implements InboxStore {
 	request(project: string, input: RequestInput): OperatorAction {
 		this.ensureOpen();
 		validateRequest(project, input);
-		return this.transaction(() => {
+		return this.database.write(() => {
 			const existing = this.database.prepare(`SELECT ${ACTION_COLUMNS}, activity FROM operator_actions WHERE project = ? AND session_id = ? AND tool_call_id = ?`)
 				.get(project, input.sessionId, input.toolCallId);
 			if (existing) return actionFromRow(existing);
@@ -976,7 +1015,7 @@ export class SqliteInboxStore implements InboxStore {
 	pose(project: string, input: PoseInput): Answer {
 		this.ensureOpen();
 		validatePose(project, input);
-		return this.transaction(() => {
+		return this.database.write(() => {
 			const existing = this.answerByOrigin(project, input);
 			if (existing) return existing;
 			const number = this.allocate(project, "next_answer_number");
@@ -989,7 +1028,7 @@ export class SqliteInboxStore implements InboxStore {
 	respond(project: string, input: RespondInput): Answer {
 		this.ensureOpen();
 		validateRespond(project, input);
-		return this.transaction(() => {
+		return this.database.write(() => {
 			if (input.id !== null) {
 				const item = this.get(project, input.id);
 				const updated = answered(item, input, new Date().toISOString());
@@ -1030,7 +1069,7 @@ export class SqliteInboxStore implements InboxStore {
 	private change(project: string, id: string, revision: number, apply: (item: InboxItem) => InboxItem): InboxItem {
 		this.ensureOpen();
 		validateRevision(revision);
-		return this.transaction(() => {
+		return this.database.write(() => {
 			const item = this.get(project, id);
 			checkRevision(item, revision);
 			const updated = apply(item);
@@ -1052,7 +1091,7 @@ export class SqliteInboxStore implements InboxStore {
 
 	closeOnMarker(project: string, id: string): OperatorAction {
 		this.ensureOpen();
-		return this.transaction(() => {
+		return this.database.write(() => {
 			const closed = markerClosure(this.get(project, id), new Date().toISOString());
 			this.database.prepare("UPDATE operator_actions SET status = ?, note = ?, revision = ?, marker_revision = ?, updated_at = ? WHERE project = ? AND number = ? AND revision = ?")
 				.run(closed.status, closed.note, MARKER_REVISION, MARKER_REVISION, closed.updatedAt, project, closed.number, FIRST_REVISION);
@@ -1062,8 +1101,7 @@ export class SqliteInboxStore implements InboxStore {
 
 	generation(): string {
 		this.ensureOpen();
-		// data_version moves with other connections' commits and not with this one's, so the two are combined.
-		return `${this.dataVersion.get()!.data_version}.${this.commits}`;
+		return this.database.generation();
 	}
 
 	close(): void {
@@ -1071,4 +1109,8 @@ export class SqliteInboxStore implements InboxStore {
 		this.database.close();
 		this.closed = true;
 	}
+}
+
+export class SqliteInboxStore extends RelationalInboxStore {
+	constructor(path: string) { super(new SqliteDatabase(path)); }
 }
