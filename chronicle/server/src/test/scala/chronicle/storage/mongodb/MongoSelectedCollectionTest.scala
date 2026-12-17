@@ -440,13 +440,11 @@ final class MongoSelectedCollectionTest extends munit.FunSuite {
           case Left(_) => IO.unit
           case Right(outcome) => IO(fail(s"the command ended before its report: $outcome"))
         }
-        cancelling <- fiber.cancel.start
-        _ <- IO.blocking {
+        _ <- CancelWhileBlocked(fiber)(IO.blocking {
           assertEquals(three.held, 1)
           assertEquals(busy(third.another()), Some(Control.Reason.Busy))
-        }
-        _ <- IO(release.countDown())
-        _ <- cancelling.join
+          release.countDown()
+        })
         ended <- fiber.join
       } yield ended).guarantee(IO(release.countDown())).unsafeRunSync()
       assert(ended.isCanceled, ended.toString)

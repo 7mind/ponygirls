@@ -1520,9 +1520,7 @@ final class MongoImportedFilesStartTest extends ServerSuite {
         fiber <- commands.fill(Duration.Zero, _ => ()).start
         _ <- IO.blocking(reached.await())
         _ <- IO.blocking(probe.assertAvailable(shared = false, available = false))
-        cancelling <- fiber.cancel.start
-        _ <- IO.blocking(go.countDown())
-        _ <- cancelling.joinWithNever
+        _ <- CancelWhileBlocked(fiber)(IO.blocking(go.countDown()))
         outcome <- fiber.join
       } yield assert(outcome.isCanceled, outcome.toString))
       probe.assertAvailable(shared = false, available = true)

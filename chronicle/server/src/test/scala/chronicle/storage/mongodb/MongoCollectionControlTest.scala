@@ -602,9 +602,7 @@ final class MongoCollectionControlTest extends munit.FunSuite {
       val result = (for {
         fiber <- Control.once(site.target, provider, site.seamed(seam), everything, quiet, Clock.systemUTC()).start
         _ <- IO.blocking(assert(entered.await(UploadHooks.patience.toSeconds, TimeUnit.SECONDS), "the pass did not reach its unit"))
-        cancelling <- fiber.cancel.start
-        _ <- IO(release.countDown())
-        _ <- cancelling.join
+        _ <- CancelWhileBlocked(fiber)(IO(release.countDown()))
         ended <- fiber.join
       } yield ended).guarantee(IO(release.countDown())).unsafeRunSync()
       val end = image(site, Some(planted))
