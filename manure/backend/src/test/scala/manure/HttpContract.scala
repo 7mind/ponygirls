@@ -38,7 +38,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   private def adapter(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config,hasher: PasswordHasher): Http =
     val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse("http://127.0.0.1:47329"),port=47329))
     val auth = new Auth(config.users,config.accounts)
-    val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
+    val search = SearchFixture.query(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(metadata,auth)
     new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,hasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
@@ -1506,7 +1506,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val auth = new Auth(config.users,config.accounts)
     val metadata = faults.metadata(f.metadata)
     val artifacts = new Artifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults)
-    val search = new Search(faults.search(f.backend.stores(config).search),f.lease,config,auth,f.clock,new SearchProjection(config),None)
+    val search = SearchFixture.query(faults.search(f.backend.stores(config).search),f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(metadata,auth)
     (faults,new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))

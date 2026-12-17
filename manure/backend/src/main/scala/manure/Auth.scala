@@ -139,8 +139,6 @@ final class DirectoryChanged extends RuntimeException("declared-directory-change
 private[manure] object Reconciled:
   def read[A](metadata: Metadata)(work: MetadataReads => A): IO[A] =
     metadata.read(work).recoverWith { case _: DirectoryChanged => metadata.transaction(work) }
-  def query[A](store: SearchStore)(work: SearchReads => A): IO[A] =
-    store.read(work).recoverWith { case _: DirectoryChanged => store.transaction(work) }
 
 /** What a unit of work reads of Manure's accounts: the view of a unit that only reads, and the reading half of
   * [[AuthTxn]]. It has one implementation, [[StoreAuthReads]], over the account library's reads of the unit. */

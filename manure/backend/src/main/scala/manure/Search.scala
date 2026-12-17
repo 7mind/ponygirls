@@ -3,6 +3,7 @@ package manure
 import cats.effect.{IO,Resource}
 import cats.syntax.all.*
 import ponygirls.retrieval.*
+import ponygirls.runtime.CheckedIO
 import scala.concurrent.duration.FiniteDuration
 import manure.{api => wire}
 import io.circe.Json
@@ -196,60 +197,11 @@ final class SearchProjection(config: Config):
   def pinned(tx: SearchReads,id: String,version: String): wire.Artifact =
     tx.snapshot(id,version).map(metadata => storedSnapshot(CurrentWire.parse(metadata))).getOrElse(throw DomainError("search-not-ready"))
 
-final class Search(store: SearchStore, root: manure.storage.RootLease, config: Config,
-  auth: Auth, clock: DomainClock, projection: SearchProjection,
-  embedding: Option[EmbeddingClient]):
-  def modes: List[wire.SearchMode] = if embedding.nonEmpty then List(wire.SearchMode.Lexical,wire.SearchMode.Semantic,wire.SearchMode.Hybrid) else List(wire.SearchMode.Lexical)
-  private def filter(key: String,value: String): AttributeFilter = AttributeFilter.Equal(AttributeKey.parse(key),AttributeValue(value))
-  /** Both units of a query only read: each is run as a unit that only reads, and again as one that may write when
-    * it finds the declared directory changed ([[Reconciled]]). */
-  def query(identity: Identity,q: wire.SearchQuery,origin: ApiOrigin): IO[wire.SearchPage] = Reconciled.query(store) { tx =>
-    Require(auth.live(tx.accounts,identity), "unauthorized")
-  } *> IO {
-    Require(q.query.nonEmpty && q.query.length <= 4096 && q.limit > 0 && q.limit <= config.limits.maxListLimit && q.cursor.isEmpty, "bad-envelope")
-    MetadataRules.validate(q.filter.tags,q.filter.hostname,q.filter.projectPath)
-    val mode = q.mode match
-      case wire.SearchMode.Lexical => RetrievalMode.Lexical
-      case wire.SearchMode.Semantic => RetrievalMode.Semantic
-      case wire.SearchMode.Hybrid => RetrievalMode.Hybrid
-    if mode != RetrievalMode.Lexical && embedding.isEmpty then throw RetrievalError.unavailable(UnavailableReason.NotConfigured)
-    val filters = q.filter.visibility.map(v => filter("visibility",CurrentWire.visibility(v).wire)).toVector ++
-      q.filter.kind.map(k => filter("kind",CurrentWire.kind(k).wire)).toVector ++ q.filter.createdByUser.map(u => filter("createdByUser",u)).toVector ++
-      q.filter.tags.map(tag => filter(projection.tagKey(tag),tag)) ++ q.filter.hostname.map(filter("hostname",_)) ++ q.filter.projectPath.map(filter("projectPath",_))
-    (mode,filters)
-  }.flatMap { (mode,filters) =>
-    QueryVector(embedding,mode,q.query).flatMap { values => Reconciled.query(store) { tx => root.run {
-      Require(auth.live(tx.accounts,identity), "unauthorized")
-      val query = RetrievalQuery(Principals.one(ManagementSearchPrincipal.all.value),q.query,mode,filters,false,0,q.limit,EpochSeconds.fromDouble(clock.now))
-      val page = tx.index.search(query,values)
-      val hits = page.hits.flatMap { hit =>
-        // Reauthorize the exact head/publication before returning its pinned metadata.
-        if !auth.live(tx.accounts,identity) || !tx.index.visible(query.copy(now=EpochSeconds.fromDouble(clock.now)),hit) then None
-        else
-          val a = projection.pinned(tx,hit.id,hit.version).copy(contentUrl=config.contentUrl(hit.id,origin))
-          val field = hit.chunk.provenance.field match
-            case "name" => wire.EvidenceField.Name
-            case "manifest-path" => wire.EvidenceField.ManifestPath
-            case "tag" => wire.EvidenceField.Tag
-            case "hostname" => wire.EvidenceField.Hostname
-            case "project-path" => wire.EvidenceField.ProjectPath
-            case _ => throw DomainError("unavailable")
-          Some(wire.SearchHit(a,hit.version,hit.generation,projection.policy,hit.profile,hit.embeddingSpace,
-            List(wire.SearchEvidence(field,hit.chunk.provenance.pointer,hit.chunk.text,hit.score)),hit.score))
-      }
-      wire.SearchPage(hits,page.total,if page.countScope == CountScope.ExactMatches then wire.SearchCountScope.ExactMatches else wire.SearchCountScope.CandidateWindow,page.rankingLimit,None,page.pending)
-    }}}
-  }.handleErrorWith {
-    // Only the closed reason crosses the boundary; provider codes/text never do.
-    case error: RetrievalError => IO.raiseError(DomainError("search-unavailable",error.reason))
-    case error => IO.raiseError(error)
-  }
-
 /** The embedding service of a server for the server's life, and what the server's start makes of it: the manifest the
   * index is opened under, and the binding that the one client of queries and of the indexing worker comes from.
   *
-  * `service` is the embedding service the configuration names ([[SearchEmbedding.service]]) and `settings` its block;
-  * without either the server is lexical only: a configuration without the block, and a command that asks nothing of an
+  * `configured` pairs the embedding service ([[SearchEmbedding.service]]) with its configuration block. Without
+  * either the server is lexical only: a configuration without the block, and a command that asks nothing of an
   * embedding service (`migrate`).
   *
   * A start calls [[decide]] after the schema is brought up and [[bind]] when everything else of it is done. Between
@@ -261,11 +213,7 @@ final class Search(store: SearchStore, root: manure.storage.RootLease, config: C
   * No embedding call of a server passes another client than the one [[bind]] makes, and that client is given the
   * recorder of the server's measurements: what the recorder is told is every call ([[measured]]).
   */
-final class SearchEmbedding(service: Option[EmbeddingService],settings: Option[EmbeddingSettings]):
-  private val configured = for
-    embedding <- service
-    block <- settings
-  yield (embedding,block)
+final class SearchEmbedding(configured: Option[ConfiguredModel],adoption: SearchAdoption[CheckedIO]) extends MeasurementSource:
   private val bound = new java.util.concurrent.atomic.AtomicReference(Option.empty[(MeasuredEmbedding,EmbeddingClient)])
   /** What the start bound; asked before that, a fault. */
   private def started: (MeasuredEmbedding,EmbeddingClient) =
@@ -306,22 +254,7 @@ final class SearchEmbedding(service: Option[EmbeddingService],settings: Option[E
     * [[SearchEmbedding.clock]]: the unit that records it refuses `conflict` when another start adopted meanwhile.
     *
     * Without a service nothing is asked or read: the index is opened without a profile, and the answer is None. */
-  def decide(store: SearchStore): IO[Option[IndexOpening]] = configured match
-    case None => store.opening(None).as(None)
-    case Some((embedding,_)) =>
-      val answered: IO[Either[String,EmbeddingManifest]] = embedding.current.attempt.flatMap {
-        case Right(manifest) => IO.pure(Right(manifest))
-        case Left(error: RetrievalError) if error.code != SearchEmbedding.Unusable => IO.pure(Left(error.code))
-        case Left(error) => IO.raiseError(error)
-      }
-      for
-        saved <- store.adopted()
-        answer <- answered
-        decision <- IO(Adoption.decide(saved,answer))
-        at <- SearchEmbedding.clock
-        opening = IndexOpening(saved,decision,embedding.source,at)
-        _ <- store.opening(Some(opening))
-      yield Some(opening)
+  def decide(): IO[Option[IndexOpening]] = adoption.decide().rethrow
   /** Binds the service to the manifest of `opening`'s decision ([[decide]]'s answer, once the start's unit recorded
     * it) for the life of the resource: [[binding]], [[measured]] and the calls of [[client]] are of this binding from
     * here on. The server's recorder and writer id are drawn here, before the one client exists, and the client is
@@ -330,7 +263,7 @@ final class SearchEmbedding(service: Option[EmbeddingService],settings: Option[E
     * service without an opening, is a fault. */
   def bind(opening: Option[IndexOpening]): Resource[IO,Unit] = (configured,opening) match
     case (None,None) => Resource.unit
-    case (Some((embedding,block)),Some(opened)) =>
+    case (Some(ConfiguredModel(embedding,block)),Some(opened)) =>
       Resource.eval(ModelsRecording.draw).flatMap { recording =>
         embedding.bind(opened.decision.manifest,opened.decision.verified)
           .evalMap(binding => binding.client(block.maxConcurrent,block.maxQueued,recording.recorder.embedding).map(serving => (new MeasuredEmbedding(binding,opened.adopted,recording),serving)))
@@ -345,8 +278,6 @@ object SearchEmbedding:
     val production: Watch = Watch(HttpEmbeddingService.WatchInterval,HttpEmbeddingService.ManifestDeadline)
   /** The clock of an adoption's time and of a binding's states. */
   val clock: IO[java.time.Instant] = IO.realTimeInstant
-  /** The code of a failure of the service's answer that fails a start itself: the configuration cannot be used. */
-  private val Unusable = "config"
   /** What a start says after an adoption that replaced another manifest: the consequence for the index, which the
     * shared line of the adoption leaves to the service. The start does not know how many sources that is: the
     * projection that queues them counts nothing. */
@@ -364,18 +295,3 @@ object SearchEmbedding:
   def service(settings: EmbeddingSettings,watch: Watch,events: ManifestEvent => IO[Unit]): Resource[IO,EmbeddingService] = settings.identity match
     case EmbeddingIdentity.Declared(space) => HttpEmbeddingService.declared(settings.transport.endpoint(space))
     case EmbeddingIdentity.Reported(manifestUrl) => HttpEmbeddingService.reported(settings.transport,manifestUrl,watch.interval,watch.deadline,events,clock)
-
-/** Explicit durable indexing worker. It never runs on writes/serving, calls the
-  * model outside units of work and commits each accepted batch under the source/run/
-  * profile/fence checks of the index (`index` is [[SearchStore.indexing]]).
-  */
-final class SearchWorker(index: RetrievalStore,client: Option[EmbeddingClient],settings: Option[EmbeddingSettings],clock: IO[java.time.Instant]):
-  def this(index: RetrievalStore,client: Option[EmbeddingClient],settings: Option[EmbeddingSettings]) =
-    this(index,client,settings,IO.realTimeInstant)
-  private val worker = for
-    model <- client
-    config <- settings
-  yield new IndexingWorker(index,model,config.batchSize,config.leaseSeconds,config.pollInterval,clock,
-    event => IO(System.err.println("manure " + event.line)))
-  def once(): IO[Boolean] = worker.fold(IO.pure(false))(_.once)
-  def run: IO[Nothing] = worker.fold(IO.never)(_.run)

@@ -92,17 +92,17 @@ object MongoLeg extends StoreLeg:
       models <- settings match
         case None => Resource.pure[IO,Option[EmbeddingService]](None)
         case Some(settings) => SearchEmbedding.service(settings,watch,event => lines("manure " + event.line)).map(Some(_)).adaptError(staged("embedding"))
-      embedding = new SearchEmbedding(models,config.embedding)
       gate <- Resource.eval(process.gate)
       storage = new MongoStorage(store,files.lease,config,clock,finishDocumentReserve)
       ports = around(StartStores(storage.metadata,storage.search,storage.binding))
       auth = new Auth(config.users,config.accounts)
       artifacts = new Artifacts(ports.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,gate,NoFaults,laterParts)
       accounts = new Accounts(ports.metadata,auth,laterParts)
-      search = new Search(ports.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
+      embedding = SearchFixture.embedding(models,config.embedding,ports.search)
+      search = SearchFixture.query(ports.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
       decision <- Resource.eval(Main.startup(config,recover,authority,files,ports.binding,accounts,artifacts,ports.search,embedding,lines))
       _ <- embedding.bind(decision).adaptError(staged("embedding"))
-    yield Started(artifacts,search,new SearchWorker(ports.search.indexing,embedding.client,config.embedding),ports.metadata,accounts,embedding)
+    yield Started(artifacts,search,SearchFixture.worker(ports.search.indexing,embedding.client,config.embedding),ports.metadata,accounts,embedding)
 
     def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] =
       service(config,true,authority,identity,stderr,SearchEmbedding.Watch.production)

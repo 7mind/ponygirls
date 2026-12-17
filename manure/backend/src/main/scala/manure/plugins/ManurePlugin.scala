@@ -5,7 +5,7 @@ import cats.effect.IO
 import distage.{ModuleDef,TagKK}
 import izumi.distage.plugins.PluginDef
 import ponygirls.runtime.{CheckedIO,JdbcDatabase}
-import ponygirls.retrieval.EmbeddingClient
+import ponygirls.retrieval.{EmbeddingClient,RetrievalStore}
 import manure.storage.RootLease
 import manure.storage.postgres.PostgresTransfer
 import ponygirls.auth.{AccountFailure,PasswordHasher}
@@ -57,9 +57,12 @@ object ManurePlugin extends PluginDef:
   // The embedding service is acquired by Main for the life of the server (`serve` only) and bound here to the manifest
   // a start decides on; the one client of queries and of the worker is the binding's. The ledger of the manifests is
   // the index's own, in the same database and transactions.
-  make[SearchEmbedding]
+  include(SearchModule)
   make[Option[EmbeddingClient]].from((embedding: SearchEmbedding) => embedding.client)
   make[SearchProjection]
+  // Indexing uses the store's background admission, never the request admission.
+  make[RetrievalStore].from((store: SearchStore) => store.indexing)
+  make[IO[java.time.Instant]].fromValue(SearchEmbedding.clock)
   make[ServingModels].from { (measurements: Option[ModelMeasurements],embedding: SearchEmbedding) =>
     new ServingModels(measurements,embedding,IO.realTimeInstant,duration => IO.sleep(duration),line => IO(System.err.println("manure " + line)))
   }
@@ -77,11 +80,5 @@ object ManurePlugin extends PluginDef:
   make[CheckedIO[Nothing,Double]].from((clock: DomainClock) => catalogueTime(clock))
   make[CatalogueRows[CheckedIO]].from[ArtifactCatalogueRows]
   include(catalogue[CheckedIO])
-  make[Search]
-  // The indexing worker on the background admission (restart-robustness spec §5), which the store's `indexing` uses;
-  // requests stay on the request admission.
-  make[SearchWorker].from { (store: SearchStore,client: Option[EmbeddingClient],settings: Option[EmbeddingSettings]) =>
-    new SearchWorker(store.indexing,client,settings)
-  }
   make[Http]
   make[RuntimeServices]

@@ -85,11 +85,11 @@ final class ClickHouseDeployment(val database: TestDatabase,val own: ClickHouseE
       case None => Resource.pure[IO,Option[EmbeddingService]](None)
       case Some(settings) => SearchEmbedding.service(settings,watch,event => lines("manure " + event.line)).map(Some(_))
         .adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
-    embedding = new SearchEmbedding(models,config.embedding)
-    search = new Search(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
+    embedding = SearchFixture.embedding(models,config.embedding,stores.search)
+    search = SearchFixture.query(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
     decision <- Resource.eval(Main.startup(config,recover,authority,files,stores.binding,accounts,artifacts,stores.search,embedding,lines))
     _ <- embedding.bind(decision).adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
-  yield Started(artifacts,search,new SearchWorker(stores.search.indexing,embedding.client,config.embedding),stores.metadata,accounts,embedding)
+  yield Started(artifacts,search,SearchFixture.worker(stores.search.indexing,embedding.client,config.embedding),stores.metadata,accounts,embedding)
   def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] =
     serve(config,true,authority,identity,stderr,SearchEmbedding.Watch.production)
   def watching(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Started] =
