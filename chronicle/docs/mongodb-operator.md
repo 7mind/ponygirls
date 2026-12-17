@@ -66,6 +66,18 @@ what only the tests on the JVM build show, not shown with the shipped executable
   - Reclaim by B1's running `serve` (no command): on S a purged session's raw strides left the store 60 s after the
     purge, on IF a purged upload's object file left the inherited directory 60 s after it; the other upload, and every
     object the import names, kept.
+  - The byte root, with the package of 23e1add51 (B2: the byte root and its object store on the bridge) as the later
+    build: an F directory adopted and written by one build was served by the other on the same database, directory and
+    file (the first's upload read byte for byte, a new one written), then by the first again (both read), both orders;
+    every earlier file kept its inode and bytes, the marker and `.service.lock` their inodes, and every name and mode
+    stayed the format's (0700 directories, 0600 files, empty locks). A Files transfer completed by one build was served
+    twice through `inheritedFiles` by the other, both orders (the stamp a hard link of the marker, the original objects in
+    place, the carried revisions read, new uploads written); B2's serving erased a purged upload's object from IF at its
+    scheduled pass; a run stopped under A was resumed by B2 as above.
+  - `.service.lock` of an F directory (`/proc/locks`): servings of A and B2 on distinct listeners both held READ locks
+    (two servings of one database are not supported, see Roles; observed for the lock alone); against either build's
+    serving an exclusive JDK contender was refused twice and freed nothing, a shared one was granted; an exclusive JDK
+    holder made each build's start fail `store-busy` until it was released or killed, a shared one admitted it.
 - Not shown with the shipped executable: the sweep of an abandoned part upload; a declared loss on the Files placement
   (no way to isolate the plain owned server at its endpoint); a transfer by a principal that held its privileges from
   the start (only the denied-then-granted run above); any transfer or IF serving under a service manager.

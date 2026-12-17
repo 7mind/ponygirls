@@ -114,6 +114,14 @@ manager; an inherited directory or a transfer under a service manager (the modul
 size beyond the fixtures'. On 16 December the shipped executable served an inherited directory and ran the stopped verbs
 of a completed Store and an inherited one, as the Standing table says; `migrate` on an inherited file answers `config`.
 
+**Two builds on one directory (16 December 2026).** With the package of 85c4893e5 (A) and that of 23e1add51 (B2, where
+the byte root and its object store use the JNI bridge), each a child process, the lock read from `/proc/locks`: a
+serving of a directory holds its `.service.lock` exclusively; while A served, B2's start was refused `store-busy` twice
+and A's lock stayed; once A ended B2 served and A was refused; the reverse order the same. Shared and exclusive JDK
+contenders were refused against either; a JDK holder, shared or exclusive, made both builds' start fail `store-busy`,
+and a killed one freed the directory. B2 (as B1 before it) completed a Files transfer and served the inherited directory,
+its lock exclusive too, and refused that directory's stopped verbs and `migrate` as the JVM does.
+
 ## Offline transfer (`migrate-store`)
 
 **Run by the shipped executable once for each placement, on a host** (15 December 2026, small fixture archives, a
