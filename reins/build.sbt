@@ -37,7 +37,7 @@ lazy val reins = project.in(file(".")).dependsOn(contracts).settings(
     ("org.http4s" %% "http4s-ember-server" % http4sVersion).cross(CrossVersion.for3Use2_13),
     ("org.http4s" %% "http4s-dsl" % http4sVersion).cross(CrossVersion.for3Use2_13)
   ),
-  Compile / unmanagedResourceDirectories += baseDirectory.value / "web/dist",
+  Compile / unmanagedResourceDirectories ++= Seq(baseDirectory.value / "web/dist", shared / "service-runtime/src/main/resources"),
   Compile / run / fork := true,
   Test / fork := true,
   stageServer := Def.uncached {

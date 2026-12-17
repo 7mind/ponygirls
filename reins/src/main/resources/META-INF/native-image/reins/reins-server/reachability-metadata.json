@@ -1,0 +1,13 @@
+{
+  "reflection": [
+    {"type": {"proxy": ["fs2.io.net.Network"]}},
+    {"type": {"proxy": ["fs2.io.net.ServerSocket"]}},
+    {"type": "org.http4s.websocket.WebSocketFrame[]"}
+  ],
+  "resources": [
+    {"glob": "*.conf"},
+    {"glob": "reins-web/**"},
+    {"glob": "org/postgresql/**"},
+    {"glob": "META-INF/services/**"}
+  ]
+}
