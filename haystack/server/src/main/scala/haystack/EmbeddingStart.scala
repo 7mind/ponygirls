@@ -2,7 +2,7 @@ package haystack
 
 import cats.effect.{IO,Resource}
 import cats.syntax.all.*
-import ponygirls.retrieval.{AdoptedManifest,Adoption,BoundEmbedding,EmbeddingClient,EmbeddingManifest,EmbeddingService,EmbeddingTelemetry,HttpEmbeddingService,ManifestEvent,ManifestLedger,RetrievalError,RetrievalProfile}
+import ponygirls.retrieval.{AdoptedManifest,Adoption,BoundEmbedding,EmbeddingClient,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTelemetry,HttpEmbeddingService,ManifestEvent,ManifestLedger,RetrievalError,RetrievalProfile}
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.FiniteDuration
@@ -79,8 +79,9 @@ object EmbeddingStart {
     * reported identity, by the line of its event; `clock` gives the times of a binding's states. Constructing it asks
     * nothing of the service, and refuses a block the service cannot be made of with the shared code's own codes, as
     * `Config.load` refused it before. */
-  private def service(block:EmbeddingConfig,timing:Timing,clock:IO[Instant],say:String=>IO[Unit]):Resource[IO,EmbeddingService]=block match {
-    case EmbeddingConfig.Declared(endpoint)=>HttpEmbeddingService.declared(endpoint)
+  private def service(block:EmbeddingConfig,timing:Timing,clock:IO[Instant],say:String=>IO[Unit],
+    declared:EmbeddingEndpoint=>Resource[IO,EmbeddingService]):Resource[IO,EmbeddingService]=block match {
+    case EmbeddingConfig.Declared(endpoint)=>declared(endpoint)
     case EmbeddingConfig.Reported(transport,manifestUrl)=>
       HttpEmbeddingService.reported(transport,manifestUrl,timing.watchInterval,timing.manifestDeadline,event=>say(event.line),clock)
   }
@@ -107,10 +108,11 @@ object EmbeddingStart {
     * projection at start runs; the service is bound ([[EmbeddingStart.bound]]). `clock` gives the time of an
     * adoption and of the binding's states.
     *
-    * A declared identity goes through the same steps, and its adoption is recorded too. The resource holds the
-    * service's HTTP transport: it lasts as long as the server. */
-  def apply(retrieval:RetrievalConfig,saved:IO[Option[AdoptedManifest]],timing:Timing,clock:IO[Instant],say:String=>IO[Unit]):Resource[IO,Option[EmbeddingStart]]=
-    retrieval.embedding.traverse(block=>service(block,timing,clock,say).evalMap { service=>for {
+    * A declared identity goes through the same steps, and its adoption is recorded too. `declared` acquires that
+    * service for the lifetime of the server; a reported identity always uses its own HTTP transport and watch. */
+  def apply(retrieval:RetrievalConfig,saved:IO[Option[AdoptedManifest]],timing:Timing,clock:IO[Instant],say:String=>IO[Unit],
+    declared:EmbeddingEndpoint=>Resource[IO,EmbeddingService]=HttpEmbeddingService.declared):Resource[IO,Option[EmbeddingStart]]=
+    retrieval.embedding.traverse(block=>service(block,timing,clock,say,declared).evalMap { service=>for {
       last<-saved
       answer<-service.current.attempt.flatMap[Either[String,EmbeddingManifest]] {
         case Right(manifest)=>IO.pure(Right(manifest))
