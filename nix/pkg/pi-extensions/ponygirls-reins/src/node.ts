@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { readJsonPreferences, withFileLock, writeJsonPreferences } from "@ponygirls/pi-settings";
 import WebSocket from "ws";
 import { projectDisplayName, resolveProject } from "../../ponygirls-inbox/src/project.ts";
-import { openInboxStore, storageKey } from "../../ponygirls-inbox/src/backend.ts";
+import { inboxOpener, storageKey } from "../../ponygirls-inbox/src/backend.ts";
 import { TIMING, type Clock, type Connection, type Credentials, type Events, type LocalProject, type Transport } from "./bridge.ts";
 import type { TokenFile } from "./configuration.ts";
 import { ProjectInbox } from "./inbox.ts";
@@ -41,14 +41,14 @@ export class DiskTokenFile implements TokenFile {
 
 export function localProject(host: string, agentDir: string, cwd: string): LocalProject {
   const path = resolve(agentDir, "decisions", "questions.sqlite");
-  const postgresConfig = process.env.PI_INBOX_POSTGRES_CONFIG;
+  const open = inboxOpener(process.env.PI_INBOX_POSTGRES_CONFIG);
   const identity = resolveProject(cwd);
   const key = (database: string) => createHash("sha256").update(JSON.stringify([host, path, identity, database])).digest("hex");
   let projectKey = key("");
   return {
     host, project: projectDisplayName(identity), get projectKey() { return projectKey; },
     openInbox() {
-      const store = openInboxStore(path, postgresConfig);
+      const store = open(path);
       try {
         projectKey = key(storageKey(store, path));
         return new ProjectInbox(store, identity);

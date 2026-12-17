@@ -39,11 +39,17 @@ class PostgresDatabase implements InboxDatabase {
 
 	private query(sql: string, parameters: Parameter[]): Row[] {
 		if (this.stopped) throw new InboxStoreError("storage", "PostgreSQL inbox connection lost; /reload to reconnect");
-		const remaining = this.deadline === null ? OPERATION_MS : this.deadline - performance.now();
-		if (remaining > 0) {
+		const deadline = this.deadline ?? performance.now() + OPERATION_MS;
+		if (deadline > performance.now()) {
 			Atomics.store(this.signal, 0, 0);
 			this.port.postMessage({ sql, parameters });
-			if (Atomics.wait(this.signal, 0, 0, remaining) !== "timed-out") {
+			// A delayed notify from the preceding response can wake this wait.
+			// Only the new response's store to the signal proves completion.
+			while (Atomics.load(this.signal, 0) === 0) {
+				const remaining = deadline - performance.now();
+				if (remaining <= 0 || Atomics.wait(this.signal, 0, 0, remaining) === "timed-out") break;
+			}
+			if (Atomics.load(this.signal, 0) === 1) {
 				const reply = receiveMessageOnPort(this.port)?.message;
 				if (Array.isArray(reply?.rows)) return reply.rows.map(decoded);
 				if (reply?.error === "configuration") {
@@ -59,10 +65,16 @@ class PostgresDatabase implements InboxDatabase {
 		throw new InboxStoreError("storage", "PostgreSQL inbox unavailable or deadline expired; check access and /reload");
 	}
 
+	private bounded<T>(operation: () => T): T {
+		if (this.deadline !== null) return operation();
+		this.deadline = performance.now() + OPERATION_MS;
+		try { return operation(); } finally { this.deadline = null; }
+	}
+
 	private initialize(): string {
 		if (this.identity !== null) return this.identity;
 		try {
-			this.query("BEGIN", []);
+			this.query("BEGIN ISOLATION LEVEL READ COMMITTED", []);
 			this.query("SELECT pg_advisory_xact_lock(hashtextextended('ponygirls.pi_inbox.install', 0))", []);
 			const schema = this.query("SELECT pg_get_userbyid(nspowner) = current_user AS owned FROM pg_namespace WHERE nspname = 'pi_inbox'", [])[0];
 			if (!schema) this.query(readFileSync(new URL("./postgres.sql", import.meta.url), "utf8"), []);
@@ -81,8 +93,7 @@ class PostgresDatabase implements InboxDatabase {
 	}
 
 	private transaction<T>(write: boolean, operation: () => T): T {
-		this.deadline = performance.now() + OPERATION_MS;
-		try {
+		return this.bounded(() => {
 			const id = this.initialize();
 			this.query(write ? "BEGIN ISOLATION LEVEL READ COMMITTED" : "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", []);
 			let result: T;
@@ -104,7 +115,7 @@ class PostgresDatabase implements InboxDatabase {
 				throw error;
 			}
 			return result;
-		} finally { this.deadline = null; }
+		});
 	}
 
 	private metadata(sql: string, id: string): string {
@@ -116,18 +127,18 @@ class PostgresDatabase implements InboxDatabase {
 	prepare(sql: string): InboxStatement {
 		let next = 0;
 		const statement = sql.replaceAll("?", () => `$${++next}`);
-		const all = (...args: Parameter[]) => {
+		const all = (...args: Parameter[]) => this.bounded(() => {
 			this.initialize();
 			return this.query(statement, args);
-		};
+		});
 		return { all, get: (...args) => all(...args)[0], run: (...args) => { all(...args); } };
 	}
 
 	read<T>(operation: () => T): T { return this.transaction(false, operation); }
 	write<T>(operation: () => T): T { return this.transaction(true, operation); }
-	storeIdentity(): string { return this.initialize(); }
+	storeIdentity(): string { return this.bounded(() => this.initialize()); }
 	generation(): string {
-		return this.metadata("SELECT generation FROM pi_inbox.metadata WHERE singleton AND identity = $1", this.initialize());
+		return this.bounded(() => this.metadata("SELECT generation FROM pi_inbox.metadata WHERE singleton AND identity = $1", this.initialize()));
 	}
 
 	close(): void {

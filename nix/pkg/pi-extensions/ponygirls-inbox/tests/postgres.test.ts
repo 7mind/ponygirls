@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { openInboxStore } from "../src/backend.ts";
+import { inboxOpener, openInboxStore } from "../src/backend.ts";
 import { PostgresInboxStore } from "../src/postgres.ts";
 import { INBOX_LIMITS, InboxStoreError, type AskInput } from "../src/store.ts";
 import { ownedPostgres } from "./postgres-fixture.ts";
@@ -92,6 +92,18 @@ test("a foreign or unsupported schema is refused without replacing it", t => {
 	assert.throws(() => reader(t, database.path).generation(), { code: "schema" });
 	database.sql("UPDATE pi_inbox.metadata SET version=1;");
 	assert.deepEqual(reader(t, database.path).list("repo"), [item]);
+});
+
+test("failed PostgreSQL startup is not retried on each poll; a new binding can recover", () => {
+	const { path, config } = cluster.create();
+	const open = inboxOpener(path);
+	writeFileSync(path, "{}");
+	assert.throws(() => open("unused"), (error: unknown) => error instanceof InboxStoreError && error.code === "storage");
+	writeFileSync(path, JSON.stringify(config));
+	assert.throws(() => open("unused"), (error: unknown) => error instanceof InboxStoreError && error.code === "storage");
+	const replacement = inboxOpener(path)("unused");
+	try { assert.deepEqual(replacement.list("new project"), []); }
+	finally { replacement.close(); }
 });
 
 test("invalid selection or unsafe credentials never open SQLite or expose submitted content", t => {

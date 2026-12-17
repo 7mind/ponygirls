@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SqliteInboxStore } from "../src/store.ts";
 
+delete process.env.PI_INBOX_POSTGRES_CONFIG;
 const root = process.env.PI_INBOX_SDK_ROOT;
 assert.ok(root, "PI_INBOX_SDK_ROOT must point to pinned pi-monorepo; host tests may not silently skip");
 const sdk = await import(pathToFileURL(join(root, "dist/index.js")));
@@ -191,12 +192,7 @@ test("real Pi: switching from SQLite to PostgreSQL does not suppress a different
   const { PostgresInboxStore } = await import('../src/postgres.ts');
   const cluster = await ownedPostgres();
   t.after(() => cluster.stop());
-  const saved = process.env.PI_INBOX_POSTGRES_CONFIG;
-  delete process.env.PI_INBOX_POSTGRES_CONFIG;
-  t.after(() => {
-    if (saved === undefined) delete process.env.PI_INBOX_POSTGRES_CONFIG;
-    else process.env.PI_INBOX_POSTGRES_CONFIG = saved;
-  });
+  t.after(() => { delete process.env.PI_INBOX_POSTGRES_CONFIG; });
   const f = await fixture(t, [[ask], 'Waiting', 'Saw the first answer', 'Saw the second answer', 'Next prompt']);
   await f.session.prompt('Ask');
   await f.session.prompt('/inbox answer Q1 first-store-response');

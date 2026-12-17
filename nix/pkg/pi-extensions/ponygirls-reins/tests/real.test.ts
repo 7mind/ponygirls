@@ -11,6 +11,8 @@ import { Bridge } from "../src/bridge.ts";
 import { MemoryClock, MemorySession, MemoryTransport } from "../src/memory.ts";
 import { credentialsContract, inboxContract, settingsContract } from "./contracts.ts";
 
+delete process.env.PI_INBOX_POSTGRES_CONFIG;
+
 function temporary(t: TestContext): string {
   const root = mkdtempSync(join(tmpdir(), "reins-contract-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

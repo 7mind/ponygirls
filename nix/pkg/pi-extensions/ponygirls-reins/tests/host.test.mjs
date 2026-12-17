@@ -16,6 +16,7 @@ import { ACTIVITY_ENTRY } from "../src/activity.ts";
 import { SqliteInboxStore } from "../../ponygirls-inbox/src/store.ts";
 import { FILENAME, SESSION_SETTING } from "../src/settings.ts";
 
+delete process.env.PI_INBOX_POSTGRES_CONFIG;
 const extension = resolve(import.meta.dirname, "../index.ts");
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const usage = { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } };

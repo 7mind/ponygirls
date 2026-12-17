@@ -7,7 +7,7 @@ import { FileTogglePreferenceStore, FileProjectTogglePreferenceStore, SharedScop
 import { Box, Container, Markdown, Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, cutText, formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type BorderBadge, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { projectDisplayName, resolveProject } from "./src/project.ts";
-import { openInboxStore } from "./src/backend.ts";
+import { inboxOpener } from "./src/backend.ts";
 import { INBOX_LIMITS, InboxStoreError, awaitsMarker, blockerOf, isDecision, isWaiting, parseItemId, type Answer, type DiscussionUpdate, type InboxItem, type InboxStore, type MarkedAction, type Resolution } from "./src/store.ts";
 import { assistantTextBefore, locateQuestion, questionPrefix, type BranchEntry } from "./src/anchor.ts";
 import { InboxPane, type RetainedDrafts } from "./src/pane.ts";
@@ -930,7 +930,7 @@ export default function inboxExtension(pi: ExtensionAPI): void {
   registerInbox(pi, {
     databasePath: join(getAgentDir(), ...DATABASE_PATH),
     preferences: new FileTogglePreferenceStore(join(getAgentDir(), PREFERENCE_FILENAME), true),
-    openStore: path => openInboxStore(path, postgresConfig), projectFor: resolveProject,
+    openStore: inboxOpener(postgresConfig), projectFor: resolveProject,
     // A project path cannot contain NUL. Keep the legacy SQLite form, but
     // never claim a local receipt before a PostgreSQL connection is bound.
     deliveryProject: (project, store) => postgresConfig === undefined ? project :
