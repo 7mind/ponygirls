@@ -6,6 +6,7 @@ val izumiVersion = "1.2.25"
 val http4sVersion = "0.23.38"
 val circeVersion = "0.14.17"
 val shared = file("../shared").getCanonicalFile
+lazy val stageServer = taskKey[File]("Package the runnable Reins server and its runtime dependencies")
 
 lazy val contracts = project.in(file("generated/.build")).settings(
   scalaVersion := "2.13.18",
@@ -36,6 +37,20 @@ lazy val reins = project.in(file(".")).dependsOn(contracts).settings(
     ("org.http4s" %% "http4s-ember-server" % http4sVersion).cross(CrossVersion.for3Use2_13),
     ("org.http4s" %% "http4s-dsl" % http4sVersion).cross(CrossVersion.for3Use2_13)
   ),
+  Compile / unmanagedResourceDirectories += baseDirectory.value / "web/dist",
   Compile / run / fork := true,
-  Test / fork := true
+  Test / fork := true,
+  stageServer := Def.uncached {
+    val converter = fileConverter.value
+    val jars = (Runtime / fullClasspath).value.map(entry => converter.toPath(entry.data).toFile)
+    require(jars.forall(jar => jar.isFile && jar.getName.endsWith(".jar")), "Expected an all-JAR runtime classpath")
+    require(jars.map(_.getName).distinct.size == jars.size, "Duplicate runtime JAR name")
+    val output = baseDirectory.value / "target/server"
+    val lib = output / "lib"
+    IO.createDirectory(lib)
+    val names = jars.map(_.getName).toSet
+    (lib * "*.jar").get().filterNot(jar => names.contains(jar.getName)).foreach(jar => IO.delete(jar))
+    jars.foreach(jar => IO.copyFile(jar, lib / jar.getName))
+    output
+  }
 )
