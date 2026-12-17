@@ -7,7 +7,7 @@ import cats.syntax.all.*
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import java.time.Instant
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.{AtomicLong,AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean,AtomicLong,AtomicReference}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -28,7 +28,9 @@ class ModelReadingsWriterTest extends munit.FunSuite {
 
   private final class Moved extends MonotonicNanos {
     private val nanos=new AtomicLong(7000000000L)
-    def read(): Long = nanos.get
+    private val broken = new AtomicBoolean(false)
+    def failNext(): Unit = broken.set(true)
+    def read(): Long = if (broken.getAndSet(false)) throw new IllegalStateException("private clock detail") else nanos.get
     def pass(time: FiniteDuration): Unit = { nanos.addAndGet(time.toNanos); () }
   }
   /** What the store does with a unit of work that writes. */
@@ -89,6 +91,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
     def sleep(time: FiniteDuration): IO[Unit] = Deferred[IO,Unit].flatMap(wake => (if(time==Deadline) deadlines.offer(wake) else boundaries.offer(time->wake)) *> wake.get)
     def report(line: String): IO[Unit] = lines.update(_:+line)
     def told: IO[Vector[String]] = lines.get
+    def failNextRecorderRead: IO[Unit] = IO(monotonic.failNext())
     /** Waits until the loop sleeps to a boundary: what it did before that is done. Answers how long it asked for.
       * A loop that ended instead fails the case at once: no case waits for a loop that is gone. */
     def asleep: IO[FiniteDuration] = parked.get.flatMap {
@@ -210,6 +213,18 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       _ <- IO(assertEquals(loop.store.calls("record"),Vector(s"record $first",s"record ${first+1}")))
       _ <- loop.told.map(assertEquals(_,Vector.empty))
     } yield () }
+  }
+  test("Writer: if the recorder clock fails before a drain, the next pass still writes the calls and their whole elapsed interval") {
+    loopAt("2026-12-05T10:20:30Z") { loop =>
+      val first = minuteAt("2026-12-05T10:20:00Z")
+      for {
+        _ <- loop.call *> loop.failNextRecorderRead *> loop.minute
+        _ <- loop.stored(first, first + 1).map(assertEquals(_, Nil))
+        _ <- loop.minute
+        _ <- loop.minutes(first, first + 2).map(assertEquals(_, called(first + 1, 1) ++ indexed.map(_.copy(start = first + 1)) :+ present(first + 1, 90)))
+        _ <- loop.told.map(lines => assert(lines.size == 1 && !lines.head.contains("private clock detail")))
+      } yield ()
+    }
   }
   test("Writer: a probe that fails, answers numbers outside their bounds, or gives nothing leaves the minute its other readings and no reading of the index; a failure is told by its code") {
     val answers=new AtomicReference[IO[Option[IndexState]]](IO.raiseError(RetrievalError("unavailable","controlled text of a failure")))

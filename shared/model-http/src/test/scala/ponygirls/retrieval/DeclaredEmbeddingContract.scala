@@ -85,6 +85,21 @@ abstract class DeclaredEmbeddingContract extends munit.FunSuite {
     }}.unsafeRunSync()
   }
 
+  test("query vectors bypass a full client for lexical mode and hide its refusal for hybrid mode") { check { client => for {
+    entered <- Deferred[IO, Unit]
+    _ <- client.documents(List("a"), entered.complete(()).void *> IO.never).background.use { _ => for {
+      _ <- entered.get
+      skipped <- QueryVector(Some(client), RetrievalMode.Lexical, "b")
+      denied <- QueryVector(Some(client), RetrievalMode.Hybrid, "b").attempt
+      _ <- IO {
+        assertEquals(skipped, None)
+        assertEquals(denied, Left(RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)))
+      }
+    } yield () }
+    expected <- client.query("b")
+    available <- QueryVector(Some(client), RetrievalMode.Hybrid, "b")
+  } yield assertEquals(available, Some(expected)) }}
+
   test("reject invalid inputs before admission and admit a valid batch only once") { check { client => for {
     calls <- Ref.of[IO, Int](0)
     admit = calls.update(_ + 1)
