@@ -106,16 +106,24 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
 
     def watch(key: Key): Unit = if(!keys.contains(key)) keys=keys :+ key
     def snapshot: Observed = observe(f,id,keys)
-    def unchanged[A](action: String)(run: => A): A = {
-      val before=snapshot
+    def unchanged[A](action: String,before: Observed=snapshot)(run: => A): A =
+      unchangedWithSnapshot(action,before)(run)._1
+    // In this isolated fixture two adjacent actions can share their boundary: no store call or change
+    // of watched keys in between. Pass only the materialized result, never a view or a transaction.
+    def unchangedWithSnapshot[A](action: String,before: Observed=snapshot)(run: => A): (A,Observed) = {
       val writes=Vector.newBuilder[(String,String)]
-      try f.observeTransitionWrites((namespace,operation) => { writes+=((namespace,operation)); () })(run)
+      var after=Option.empty[Observed]
+      val result=try f.observeTransitionWrites((namespace,operation) => { writes+=((namespace,operation)); () })(run)
       finally {
         assertEquals(writes.result(),Vector.empty,s"$action must not invoke a retrieval write")
-        assertEquals(snapshot,before,action)
+        val current=snapshot
+        assertEquals(current,before,action)
+        after=Some(current)
       }
+      result -> after.get
     }
-    def claimed(): Claim = unchanged("claim") {
+    def claimed(): Claim = claimedWithSnapshot()._1
+    def claimedWithSnapshot(before: Observed=snapshot): (Claim,Observed) = unchangedWithSnapshot("claim",before) {
       val c=take(jobs,config).getOrElse(fail("expected a queued job"))
       assertEquals(f.job(c.jobId),JobState.Running)
       c
@@ -123,8 +131,7 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
     def denied(old: Claim): Unit = unchanged("a stale execution could not advance publication") {
       assert(!publish(jobs,old))
     }
-    def installed(c: Claim,on: SessionArchive): Unit = {
-      val before=snapshot
+    def installed(c: Claim,on: SessionArchive,before: Observed=snapshot): Unit = {
       assert(publish(on,c),s"authorised successor did not publish revision ${c.revision}")
       assertEquals(f.job(c.jobId),JobState.Complete)
       val view=archive.session(Owner,c.sessionId).view
@@ -187,8 +194,8 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
       assertEquals(auth.receipt(owner,e.requestId),result)
       assertEquals(f.job(job),JobState.Queued)
     }
-    def failAs(c: Claim,code: String,state: JobState): Unit = {
-      unchanged(s"failure record: $code")(jobs.fail(c,code,publication))
+    def failAs(c: Claim,code: String,state: JobState,before: Observed=snapshot): Unit = {
+      unchanged(s"failure record: $code",before)(jobs.fail(c,code,publication))
       assertEquals(f.job(c.jobId),state)
       assertEquals(f.verdict(c.jobId),Some(code))
     }
@@ -364,24 +371,24 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
       s.revoked(stop,old) { _ =>
         // Make the selection go A -> AB with distinct source histories. Only A was in the stale preview.
         s.failAs(old,terminal,JobState.Failed)
-        def plan(): Operation = if(mass) {
-          val p=s.unchanged("mass retry plan")(s.auth.previewMassRetry(s.owner))
-          Operation.ApplyMassRetry(p.targetProfile,p.selectionHash,true)
+        def plan(): (ClientEnvelope,Observed) = if(mass) {
+          val (p,after)=s.unchangedWithSnapshot("mass retry plan")(s.auth.previewMassRetry(s.owner))
+          envelope(Operation.ApplyMassRetry(p.targetProfile,p.selectionHash,true)) -> after
         } else {
-          val p=s.unchanged("bulk retry plan")(s.auth.previewRetryFailed(s.owner))
-          Operation.ApplyRetryFailed(p.targetProfile,p.selectionHash,true)
+          val (p,after)=s.unchangedWithSnapshot("bulk retry plan")(s.auth.previewRetryFailed(s.owner))
+          envelope(Operation.ApplyRetryFailed(p.targetProfile,p.selectionHash,true)) -> after
         }
-        val stale=envelope(plan())
+        val (stale,_)=plan()
         val sibling=s.archive.ingest(Owner,request(1,None,0))
-        val other=s.claimed()
+        val (other,afterClaim)=s.claimedWithSnapshot()
         assertEquals(other.jobId,sibling.jobId)
-        s.failAs(other,AnnotationAttempts.exhaustedCode,JobState.Failed)
+        s.failAs(other,AnnotationAttempts.exhaustedCode,JobState.Failed,afterClaim)
         val refused=s.unchanged("stale selection")(s.auth.mutate(s.owner,stale))
         refused match { case Result.Error(e) => assertEquals(e.code,"conflict"); case other => fail(s"applied stale selection: $other") }
         assertEquals(s.f.job(old.jobId),JobState.Failed)
         assertEquals(s.f.job(sibling.jobId),JobState.Failed)
-        val fresh=envelope(plan())
-        val applied=s.unchanged("apply retries without rewriting either index")(s.auth.mutate(s.owner,fresh))
+        val (fresh,afterPlan)=plan()
+        val applied=s.unchanged("apply retries without rewriting either index",afterPlan)(s.auth.mutate(s.owner,fresh))
         applied match {
           case Result.MassRetried(r) if mass => assertEquals((r.counts.renewed,r.counts.requeued),(1L,1L))
           case Result.RetryFailed(r) if !mass => assertEquals(r.counts.eligibleCurrentFailed,2L)
@@ -389,12 +396,15 @@ abstract class PiecesJobTransitionsContract(backend: PiecesPreparationContract.B
         }
         assertEquals(s.f.job(old.jobId),JobState.Queued)
         assertEquals(s.f.job(sibling.jobId),JobState.Queued)
-        assertEquals(s.unchanged("accepted receipt replay")(s.auth.mutate(s.owner,fresh)),applied)
-        assertEquals(s.unchanged("refused receipt replay")(s.auth.mutate(s.owner,stale)),refused)
+        val (replayed,afterReplay)=s.unchangedWithSnapshot("accepted receipt replay")(s.auth.mutate(s.owner,fresh))
+        assertEquals(replayed,applied)
+        assertEquals(s.unchanged("refused receipt replay",afterReplay)(s.auth.mutate(s.owner,stale)),refused)
       }
-      val next=List(s.claimed(),s.claimed()).find(_.jobId==old.jobId).get
+      val (first,afterFirst)=s.claimedWithSnapshot()
+      val (second,afterSecond)=s.claimedWithSnapshot(afterFirst)
+      val next=List(first,second).find(_.jobId==old.jobId).get
       if(mass) assertNotEquals(next.runId,old.runId) else assertEquals(next.runId,old.runId)
-      s.installed(next,s.jobs)
+      s.installed(next,s.jobs,afterSecond)
     }
 
     on(setting,stop,"rebuild moves authority to a new run; receipt replay does not invalidate it") { s =>

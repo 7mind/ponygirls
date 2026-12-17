@@ -30,9 +30,19 @@ final class ClickHouseTransferPublicationCoreRetirementTest extends munit.FunSui
       assertEquals(code(db.pageChunks("a",s.id,0,10,Some(pin)))._1,"indexed-view-retired")
       val ticket=db.reading(_.range(RetirementTicketRow.kind.page(s.id)(None,2)).map(RetirementTicketRow.value)).head
       var steps=0; var more=true
-      while(more) { val before=slots(f); more=db.writing(RetirementCleanup.step(_,ticket,1)); if(more) {
-        assertEquals(slots(f)-before,1L); assert(block(f,before+1).getOrElse(Batch.name,Nil).size<=1); steps+=1
-      }; assert(steps<64) }
+      // Only this loop writes to the fixture; the block read between steps leaves the slot count unchanged.
+      var before=slots(f)
+      while(more) {
+        more=db.writing(RetirementCleanup.step(_,ticket,1))
+        if(more) {
+          val after=slots(f)
+          assertEquals(after-before,1L)
+          assert(block(f,before+1).getOrElse(Batch.name,Nil).size<=1)
+          before=after
+          steps+=1
+        }
+        assert(steps<64)
+      }
       assert(db.reading(held).retired)
       assert(db.reading(_.range(Batch.page(p.generation)(None,1))).isEmpty)
     }

@@ -4,7 +4,7 @@ import chronicle.*
 import chronicle.api.{Chunk, Metadata}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import ponygirls.clickhouse.{Parameter, ReadView}
+import ponygirls.clickhouse.{Parameter, ReadView, Row as NativeRow}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.LexicalRule
 
@@ -17,7 +17,7 @@ import ponygirls.retrieval.lexical.LexicalRule
   * neither: a stage holding MORE rows than acknowledged (an extra tail), and a gap, overlap or malformed
   * interval or batch directory. */
 private[clickhouse] object ClickHouseHeldPiecesInventory {
-  import ChronicleKinds.{Gen, LVer, Rev, Src, Pub, PubTag, LSeg, LTag, Batch, User, Target, Profile, Space}
+  import ChronicleKinds.{Gen, LVer, Rev, Src, Pub, PubTag, LSeg, LTag, Batch, User, Target, Profile, Space, PinRetirement}
   import ClickHouseHeldPiecesRows.*
   import HeldPiecesProof.*
   import HeldPiecesWork.{Invalid, Subject, fixed, piece, requireFact}
@@ -35,8 +35,22 @@ private[clickhouse] object ClickHouseHeldPiecesInventory {
   def forVerify(view: ReadView, index: RetrievalReads, session: UUID, storage: StorageUnits, deployed: IndexProfile): Inventory =
     inventory(view, index, session, storage, deployed, Use.Verify)
 
-  private def inventory(view: ReadView, index: RetrievalReads, session: UUID, storage: StorageUnits,
+  private def inventory(raw: ReadView, index: RetrievalReads, session: UUID, storage: StorageUnits,
       deployed: IndexProfile, use: Use): Inventory = {
+    // The publication plan, vector form and pieces recheck the same control rows. This build runs
+    // synchronously on one snapshot, with no writes or callbacks into the owner of the writer overlay.
+    // Keep only the first key per kind below, never the lineage. Each authority probe and receipt
+    // image builds its own view. Staged reads, selects and their floor checks always go to the engine.
+    val view = new ReadView {
+      export raw.{get as _, *}
+      private val first = scala.collection.mutable.Map.empty[String, (String, Option[NativeRow])]
+      def get(kind: String, key: String): Option[NativeRow] = kind match {
+        case Src.name | Gen.name | PinRetirement.name | LVer.name | Profile.name | Space.name | Pub.name =>
+          val (saved, row) = first.getOrElseUpdate(kind, key -> raw.get(kind, key))
+          if (saved == key) row else raw.get(kind, key)
+        case _ => raw.get(kind, key)
+      }
+    }
     val source = view.get(Src.name, Src.key(session)).map(SrcRow.value).filterNot(_.tombstone)
     source.flatMap(_.published) match {
       case None => empty(Subject.Absent)
