@@ -323,7 +323,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
       artifacts=new Artifacts(stores.metadata,f.payloads,config.limits,f.clock,auth,f.lease,gate,f.faults)
       search=new Search(stores.search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
       // The service is started again with the wide manager configured.
-      _ <- new Accounts(stores.metadata,auth).initialize()
+      _ <- AccountFixture.accounts(stores.metadata,auth).initialize()
       own <- artifacts.init(identity,named("wideneedle own")).flatMap(a => artifacts.finish(identity,a.artifact.id))
       others <- artifacts.init(f.identity,named("wideneedle others")).flatMap(a => artifacts.finish(f.identity,a.artifact.id))
       byWide <- (found(search,identity,wide),found(search,identity,f.identity.userId)).tupled

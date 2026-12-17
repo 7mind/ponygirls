@@ -39,9 +39,9 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse("http://127.0.0.1:47329"),port=47329))
     val auth = new Auth(config.users,config.accounts)
     val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
-    val accounts = new Accounts(metadata,auth)
+    val accounts = AccountFixture.accounts(metadata,auth)
     new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      new AccountPlane(metadata,auth,accounts,gate,hasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
+      AccountFixture.plane(metadata,auth,accounts,gate,hasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
   /** The adapter over accounts and artifacts that count the metadata transactions they start (on PostgreSQL each one
     * pooled database transaction); `afterCommit` follows the commit of the n-th of them. */
   private final class Counted(val http: Http,transactions: AtomicInteger):
@@ -88,7 +88,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     (bearer,_,bearerTransactions) <- c.run(request(Method.GET,"/api/account/v1",Some(f.token)))
     (ambiguous,_,ambiguousTransactions) <- c.run(request(Method.GET,"/api/account/v1",Some(f.token)).putHeaders(Header.Raw(CIString("Cookie"),cookie)))
     (anonymous,_,anonymousTransactions) <- c.run(account)
-    _ <- new Accounts(f.metadata,f.auth).logout(cookie.split("=",2)(1))
+    _ <- AccountFixture.accounts(f.metadata,f.auth).logout(cookie.split("=",2)(1))
     (stale,_,staleTransactions) <- c.run(account.putHeaders(Header.Raw(CIString("Cookie"),cookie)))
     _ <- IO {
       assertEquals(read.status.code,200)
@@ -130,7 +130,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   }}
   test("stale browser cookies do not prevent public shell loading and password reauthentication") { run { (f,h) => for
     cookie <- browserCookie(h)
-    _ <- new Accounts(f.metadata,f.auth).logout(cookie.split("=",2)(1))
+    _ <- AccountFixture.accounts(f.metadata,f.auth).logout(cookie.split("=",2)(1))
     shell <- h.app.run(request(Method.GET,"/").putHeaders(Header.Raw(CIString("Cookie"),cookie)))
     _ <- IO(assertEquals(shell.status.code,200))
     relogin <- h.app.run(request(Method.POST,"/api/account/v1/login",None,Some("http://127.0.0.1:47329"))
@@ -145,7 +145,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Cookie"),cookie),
         Header.Raw(CIString("X-Account-Actor"),"0"*64)))
     _ <- IO(assertEquals(response.status.code,409))
-    tokens <- new Accounts(f.metadata,f.auth).read(cookie.split("=",2)(1))
+    tokens <- AccountFixture.accounts(f.metadata,f.auth).read(cookie.split("=",2)(1))
     _ <- IO(assert(!tokens._2.exists(_.name == "stale-owner")))
   yield () }}
   test("settings actor from owner A cannot issue/revoke/logout after another tab changes the cookie to owner B") { run { (f,_) =>
@@ -366,7 +366,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   }}
   test("legacy form logout invalidates the server session as well as credential-bound content grants") { run { (f,h) => for
     cookie <- browserCookie(h)
-    identity <- new Accounts(f.metadata,f.auth).browser(cookie.split("=",2)(1)).map(_.get)
+    identity <- AccountFixture.accounts(f.metadata,f.auth).browser(cookie.split("=",2)(1)).map(_.get)
     initialized <- f.artifacts.init(identity,InitUpload("logout",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
     id = initialized.artifact.id
     _ <- f.artifacts.finish(identity,id)
@@ -721,7 +721,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   test("a management download authorises its bearer and the artifact in one transaction, and once more when it is opened") { run { (f,_) =>
     val text = "0123456789"
     val bytes = Exact.utf8(text)
-    val accounts = new Accounts(f.metadata,f.auth)
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
     def failure(body: Array[Byte]): wire.ErrorCode =
       CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(Exact.string(body))).result.asInstanceOf[wire.Result.Error].failure.code
     for
@@ -1507,9 +1507,9 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val metadata = faults.metadata(f.metadata)
     val artifacts = new Artifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults)
     val search = new Search(faults.search(f.backend.stores(config).search),f.lease,config,auth,f.clock,new SearchProjection(config),None)
-    val accounts = new Accounts(metadata,auth)
+    val accounts = AccountFixture.accounts(metadata,auth)
     (faults,new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))
+      AccountFixture.plane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))
   }
   test("a unit that the store fails is answered 503 unavailable with Retry-After 5 at every route, whatever the class: the credential's unit and the operation's, of a command, a query and a file, the unit in which the file is opened included; nothing of a refused unit is stored") { leg.resource.use { f => failingApp(f).flatMap { (faults,h) =>
     /** The status, the failure's code and the Retry-After of `r` when the unit `skip` units on of `port` fails. */

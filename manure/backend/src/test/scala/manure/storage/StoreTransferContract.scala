@@ -260,7 +260,7 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
           for
             _ <- migrate(db)
             _ <- binding.initialize(_.adopt(RootBinding.physical(dirs.payload)))
-            _ <- new Accounts(meta,auth,LaterParts.classified).initialize()
+            _ <- AccountFixture.accounts(meta,auth,LaterParts.classified).initialize()
             gate <- cats.effect.std.Semaphore[IO](1L)
             artifacts = new Artifacts(meta,new FilesystemPayloads(dirs.payload,config.limits),config.limits,
               SystemDomainClock,auth,dirs.lease,gate,NoFaults)

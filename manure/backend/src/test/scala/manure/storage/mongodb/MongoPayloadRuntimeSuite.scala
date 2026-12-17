@@ -45,7 +45,7 @@ final class MongoPayloadRuntimeSuite extends munit.FunSuite:
       identity = auth.authenticate(token).getOrElse(fail("fixture token not accepted"))
       storage = new MongoStorage(metadataStore,root,config,Clock.systemUTC())
       _ <- Resource.eval(storage.binding.migrate() *> storage.search.opening(None) *> storage.binding.initialize(_ => ()) *>
-        new Accounts(storage.metadata,auth,later).initialize())
+        AccountFixture.accounts(storage.metadata,auth,later).initialize())
       service = new Artifacts(storage.metadata,new Paced(payloads,beforeHash,beforeReceipt),config.limits,
         SystemDomainClock,auth,root,gate,NoFaults,later)
     yield Running(service,storage.metadata,payloads,identity)

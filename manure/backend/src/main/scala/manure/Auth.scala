@@ -4,9 +4,10 @@ import java.nio.file.Path
 import ponygirls.runtime.BoundedSecretFile
 import java.security.{MessageDigest, SecureRandom}
 import cats.effect.IO
-import cats.syntax.all.*
+import izumi.functional.bio.{Error2,F,Monad2}
+import ponygirls.storage.StorageFailure
 import ponygirls.auth.boundary.{ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
-import ponygirls.auth.{AccountCredential,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReads,AccountReply,AccountRequest,AccountSession,AccountStore,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,Password,PasswordDerivations,PasswordHasher,Secrets,SignedIn,TotpVault}
+import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReads,AccountReply,AccountRequest,AccountSession,AccountStore,AccountToken,AccountUser,DeclaredDirectory,Derived,IdentityHistory,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccounts,ImperativeSettings,LoginAttempt,Password,Secrets,TotpVault}
 
 object SecretCodec:
   private val random = new SecureRandom()
@@ -50,11 +51,23 @@ object UserConfigs:
   def declared(users: Vector[UserConfig]): Vector[DeclaredUserConfig] = users.map(u => DeclaredUserConfig(u.id,u.userType,u.displayName,
     u.tokens.map(t => DeclaredTokenConfig(t.id,t.hashFile.toString)),u.login,u.passwordHashFile.map(_.toString),u.enabled,u.admin))
 
+/** Synchronous checks against the files and the account rows of the current unit. */
+private[manure] trait AccountDirectory:
+  def imperative: Option[ImperativeSettings]
+  def declared: DeclaredDirectory
+  def install(tx: AuthTxn): Unit
+  def named(tx: AuthReads): Vector[AccountUser]
+  def current(tx: AuthReads): Vector[AccountUser]
+  def current(tx: AuthTxn): Vector[AccountUser]
+  def bearer(tx: AuthReads,secret: String): Option[Identity]
+  def browser(tx: AuthReads,secret: String): Option[Identity]
+  def configuredTokens(owner: String): Vector[AccountToken]
+
 /** Reads provisioned hashes for each authentication and grant authorization (the shared per-check configured tokens).
   * Runtime file revocation/rotation therefore cannot leave cached grants live.
   * Plain tokens never enter object identity, logs, exception messages or storage.
   */
-final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig]):
+final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig]) extends AccountDirectory:
   /** Declarative users only, imperative accounts switched off. */
   def this(users: Vector[UserConfig]) = this(users,None)
   UserConfig.validate(users)
@@ -252,34 +265,68 @@ private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit
   def issue(users: Vector[AccountUser],session: AccountCredential,name: String): AccountIssued = store.issue(keyed(users),stored(session),name)
   def revoke(users: Vector[AccountUser],session: AccountCredential,id: String): Unit = store.revoke(keyed(users),stored(session),id)
 
+private[manure] type AccountProblem = DomainError | AccountFailure | StorageFailure
+
+private[manure] object DirectoryRetry:
+  def read[F[+_,+_]: Error2,A](attempt: F[DirectoryChanged | AccountProblem,A])(write: => F[AccountProblem,A]): F[AccountProblem,A] =
+    attempt.catchAll {
+      case _: DirectoryChanged => write
+      case refused: AccountProblem => F.fail(refused)
+    }
+
+/** Only a failure the store recognises can become a warning after a committed revocation. */
+private[manure] final class FailedGrantPart[F[+_,+_]](val report: String => F[Nothing,Unit])
+
+private[manure] trait AccountUnits[F[+_,+_]]:
+  def read[A](work: MetadataReads => A): F[DirectoryChanged | AccountProblem,A]
+  def transaction[A](work: MetadataTxn => A): F[AccountProblem,A]
+  def laterPart[A](work: MetadataTxn => A): F[FailedGrantPart[F],A]
+
+private[manure] trait DeclaredPasswords[F[+_,+_]]:
+  def consume(attempt: LoginAttempt): F[Nothing,Unit]
+  def deriving[A](unit: Derived => F[AccountProblem,A]): F[AccountProblem,A]
+
+private[manure] type AccountCore = (MetadataTxn,Derived) => ImperativeAccounts
+private[manure] type IndexingCore = (MetadataTxn,Derived) => (ImperativeAccounts,IndexingPreferences)
+
+private[manure] trait AccountService[F[+_,+_]]:
+  def initialize(): F[AccountProblem,Unit]
+  def bearer(secret: String): F[AccountProblem,Option[Identity]]
+  def browser(secret: String): F[AccountProblem,Option[Identity]]
+  def session(secret: String): F[AccountProblem,Option[AccountCredential]]
+  def login(attempt: LoginAttempt,login: String,password: String,previous: Option[String]): F[AccountProblem,(AccountUser,AccountSession)]
+  def imperativeLogin(attempt: LoginAttempt,api: AccountDispatcher[F],settings: ImperativeSettings,declared: DeclaredDirectory,
+    core: AccountCore,request: AccountRequest): F[AccountProblem,AccountReply]
+  def read(secret: String): F[AccountProblem,(AccountUser,Vector[AccountToken])]
+  def issue(secret: String,name: String,actor: Vector[String]): F[AccountProblem,AccountIssued]
+  def revoke(secret: String,id: String,actor: Vector[String]): F[AccountProblem,Unit]
+  def logout(secret: String): F[AccountProblem,Unit]
+  def logoutAccount(secret: String,actor: Vector[String]): F[AccountProblem,Unit]
+
 /** All browser/account mutations share the root-protected metadata transaction;
   * grant revocation and credential invalidation commit together.
   *
   * No password is verified while a metadata transaction is open (owner decision Q266): the declared sign-in runs through
   * `derivations`, which verify between two of its transactions.
   */
-final class Accounts(metadata: Metadata,auth: Auth,later: LaterParts):
-  /** The accounts where no wiring names its store's own failure type ([[LaterParts.classified]]). */
-  def this(metadata: Metadata,auth: Auth) = this(metadata,auth,LaterParts.classified)
-  /** A declared sign-in is always checked by PBKDF2 (`Derivation.SignIn`), whatever hasher the imperative core has. */
-  private val derivations = new PasswordDerivations(PasswordHasher.Pbkdf2)
-  def initialize(): IO[Unit] = metadata.transaction { tx => tx.accounts.initialize(); auth.install(tx.accounts) }
+private[manure] final class AccountServiceImpl[F[+_,+_]: Error2](metadata: AccountUnits[F],auth: AccountDirectory,
+  derivations: DeclaredPasswords[F]) extends AccountService[F]:
+  def initialize(): F[AccountProblem,Unit] = metadata.transaction { tx => tx.accounts.initialize(); auth.install(tx.accounts) }
   /** A unit of work that judges a credential and writes nothing: one that only reads, and again as one that may
-    * write when it finds the declared directory changed ([[Reconciled]]). */
-  private def reading[A](work: MetadataReads => A): IO[A] = Reconciled.read(metadata)(work)
-  def bearer(secret: String): IO[Option[Identity]] = reading(tx => auth.bearer(tx.accounts,secret))
-  def browser(secret: String): IO[Option[Identity]] = reading(tx => auth.browser(tx.accounts,secret))
+    * write when it finds the declared directory changed ([[DirectoryRetry]]). */
+  private def reading[A](work: MetadataReads => A): F[AccountProblem,A] = DirectoryRetry.read(metadata.read(work))(metadata.transaction(work))
+  def bearer(secret: String): F[AccountProblem,Option[Identity]] = reading(tx => auth.bearer(tx.accounts,secret))
+  def browser(secret: String): F[AccountProblem,Option[Identity]] = reading(tx => auth.browser(tx.accounts,secret))
   /** The live browser session of the merged directory that `secret` names. */
-  def session(secret: String): IO[Option[AccountCredential]] = reading(tx => tx.accounts.browser(auth.current(tx.accounts),secret))
+  def session(secret: String): F[AccountProblem,Option[AccountCredential]] = reading(tx => tx.accounts.browser(auth.current(tx.accounts),secret))
   /** The declared password sign-in of an admitted attempt, which it uses first. */
-  def login(attempt: LoginAttempt,login: String,password: String,previous: Option[String]): IO[(AccountUser,AccountSession)] =
-    IO(attempt.use()) *> signIn(login,password,previous)
+  def login(attempt: LoginAttempt,login: String,password: String,previous: Option[String]): F[AccountProblem,(AccountUser,AccountSession)] =
+    derivations.consume(attempt).flatMap(_ => signIn(login,password,previous))
   /** `POST /login` while the master switch is on: `api.login`, which uses `attempt` first, with the declared path as its
     * fallback. That fallback is handed to nobody else. */
-  def imperativeLogin(attempt: LoginAttempt,api: ImperativeAccountApi,settings: ImperativeSettings,declared: DeclaredDirectory,
-    transactions: ImperativeTransactions,request: AccountRequest): IO[AccountReply] =
-    api.login(attempt,settings,declared,transactions,declarativeLogin,request)
-  private val declarativeLogin: DeclarativeLogin = (login,password,previous) => signIn(login,password,previous).map((user,session) => SignedIn(user,session))
+  def imperativeLogin(attempt: LoginAttempt,api: AccountDispatcher[F],settings: ImperativeSettings,declared: DeclaredDirectory,
+    core: AccountCore,request: AccountRequest): F[AccountProblem,AccountReply] =
+    api.login(attempt,settings,declared,core,signIn,request)
   /** One transaction per unit of the sign-in (`PasswordDerivations.deriving`). The first names the hash to check, of the
     * user the login selects in the directory it reads or the dummy hash, and ends `DerivationRequired`, which rolls it
     * back; the password is then verified with no transaction open; the next one finds the result made for exactly that
@@ -290,25 +337,24 @@ final class Accounts(metadata: Metadata,auth: Auth,later: LaterParts):
     * `DerivationRequired` or is refused for its form before any lock and any write. Every unit that holds a derivation
     * reconciles first, as every other unit of the accounts does: the one that decides, and one before it that asks for a
     * second derivation (the hash was replaced under the sign-in) and is rolled back. */
-  private def signIn(login: String,password: String,previous: Option[String]): IO[(AccountUser,AccountSession)] = derivations.deriving { derived =>
+  private def signIn(login: String,password: String,previous: Option[String]): F[AccountProblem,(AccountUser,AccountSession)] = derivations.deriving { derived =>
     metadata.transaction { tx =>
       val users = if derived.isEmpty then auth.named(tx.accounts) else auth.current(tx.accounts)
       val result = tx.accounts.loginReplacing(users,login,password,derived,previous)
       val left = result.replaced.filter(prior => tx.revokeCredential(prior.userId,prior.tokenId))
       (users.find(_.id == result.session.credential.userId).getOrElse(throw DomainError("unavailable")),result.session,left)
     }
-  }.flatMap((user,session,left) => left.traverse_(prior => remaining("sign-in",true,prior.userId,prior.tokenId)).as((user,session)))
+  }.flatMap { (user,session,left) =>
+    left.fold(F.unit)(prior => remaining("sign-in",true,prior.userId,prior.tokenId)).as((user,session))
+  }
   /** The grants of a credential that a unit of work ended, where that unit's store removed a part of them and said
     * that more is left ([[MetadataTxn.revokeCredential]]): asked for again, a unit of work each, until none is left.
     * The credential is ended whatever happens here, and none of its grants is honoured: a failure of the store ends
     * the asking with one line ([[LaterParts]]), and what is left leaves with the grants' sweep when it expires; any
     * other failure is raised. */
-  private def remaining(operation: String,more: Boolean,user: String,token: String): IO[Unit] =
-    if !more then IO.unit
-    else metadata.transaction(_.revokeCredential(user,token)).attempt.flatMap {
-      case Right(again) => remaining(operation,again,user,token)
-      case Left(error) => later.failed(operation,error)
-    }
+  private def remaining(operation: String,more: Boolean,user: String,token: String): F[Nothing,Unit] =
+    if !more then F.unit
+    else metadata.laterPart(_.revokeCredential(user,token)).redeem(_.report(operation),again => remaining(operation,again,user,token))
   /** The session `secret` names among `users`, the directory the unit judges by. */
   private def session(accounts: AuthReads,users: Vector[AccountUser],secret: String): (Vector[AccountUser],AccountCredential,AccountUser) =
     val principal = accounts.browser(users,secret).getOrElse(throw DomainError("unauthorized"))
@@ -316,16 +362,16 @@ final class Accounts(metadata: Metadata,auth: Auth,later: LaterParts):
     (users,principal,user)
   private def session(tx: MetadataTxn,secret: String): (Vector[AccountUser],AccountCredential,AccountUser) =
     session(tx.accounts,auth.current(tx.accounts),secret)
-  def read(secret: String): IO[(AccountUser,Vector[AccountToken])] = reading { tx =>
+  def read(secret: String): F[AccountProblem,(AccountUser,Vector[AccountToken])] = reading { tx =>
     val (_,principal,user) = session(tx.accounts,auth.current(tx.accounts),secret)
     (user,auth.configuredTokens(principal.userId) ++ tx.accounts.tokens(principal.userId))
   }
-  def issue(secret: String,name: String,actor: Vector[String]): IO[AccountIssued] = metadata.transaction { tx =>
+  def issue(secret: String,name: String,actor: Vector[String]): F[AccountProblem,AccountIssued] = metadata.transaction { tx =>
     val (users,principal,_) = session(tx,secret)
     AccountJson.requireActor(actor,principal.userId)
     tx.accounts.issue(users,principal,name)
   }
-  def revoke(secret: String,id: String,actor: Vector[String]): IO[Unit] = metadata.transaction { tx =>
+  def revoke(secret: String,id: String,actor: Vector[String]): F[AccountProblem,Unit] = metadata.transaction { tx =>
     val (users,principal,_) = session(tx,secret)
     AccountJson.requireActor(actor,principal.userId)
     Require(!auth.configuredTokens(principal.userId).exists(_.id == id), "forbidden")
@@ -336,15 +382,21 @@ final class Accounts(metadata: Metadata,auth: Auth,later: LaterParts):
   private def endSession(tx: MetadataTxn,users: Vector[AccountUser],principal: AccountCredential,secret: String): Boolean =
     tx.accounts.logout(users,secret)
     tx.revokeCredential(principal.userId,principal.tokenId)
-  def logout(secret: String): IO[Unit] = metadata.transaction { tx =>
+  def logout(secret: String): F[AccountProblem,Unit] = metadata.transaction { tx =>
     val (users,principal,_) = session(tx,secret)
     (principal,endSession(tx,users,principal,secret))
   }.flatMap((principal,more) => remaining("sign-out",more,principal.userId,principal.tokenId))
-  def logoutAccount(secret: String,actor: Vector[String]): IO[Unit] = metadata.transaction { tx =>
+  def logoutAccount(secret: String,actor: Vector[String]): F[AccountProblem,Unit] = metadata.transaction { tx =>
     val (users,principal,_) = session(tx,secret)
     AccountJson.requireActor(actor,principal.userId)
     (principal,endSession(tx,users,principal,secret))
   }.flatMap((principal,more) => remaining("sign-out",more,principal.userId,principal.tokenId))
+
+private[manure] trait AccountEndpoints[F[+_,+_]]:
+  def handle(request: AccountRequest): F[AccountProblem,AccountReply]
+  def handleIndexing(policy: IndexingPolicy,request: AccountRequest): F[AccountProblem,AccountReply]
+  def login(attempt: LoginAttempt,settings: ImperativeSettings,request: AccountRequest): F[AccountProblem,AccountReply]
+  def declaredLogin(attempt: LoginAttempt,login: String,password: String,previous: Option[String]): F[AccountProblem,Option[(AccountUser,AccountSession)]]
 
 /** The account endpoints added for imperative accounts (shared `ImperativeAccountApi`), each unit of an operation in one
   * root-protected metadata transaction that commits whatever the operation returns (design D27). No password is
@@ -355,42 +407,26 @@ final class Accounts(metadata: Metadata,auth: Auth,later: LaterParts):
   * makes the derivations of signed-in callers in its second bound (owner decision Q280). The service
   * boundary, cookie serialization and event logging stay in `Http`.
   */
-final class AccountPlane(metadata: Metadata,auth: Auth,accounts: Accounts,gate: CredentialGate,hasher: PasswordHasher,clock: DomainClock,loginAttempts: Int):
-  private val instants: java.time.Clock = new java.time.Clock:
-    def getZone: java.time.ZoneId = java.time.ZoneOffset.UTC
-    override def withZone(zone: java.time.ZoneId): java.time.Clock = this
-    def instant(): java.time.Instant =
-      val now = clock.now
-      val seconds = math.floor(now)
-      java.time.Instant.ofEpochSecond(seconds.toLong,((now-seconds)*AccountPlane.NanosPerSecond).toLong)
-  private val limiter = new AttemptLimiter(AttemptLimiter.Capacity,loginAttempts,instants)
-  private val api = new ImperativeAccountApi(limiter,gate,new PasswordDerivations(hasher))
-  private def transactions(declared: DeclaredDirectory): ImperativeTransactions = new ImperativeTransactions:
-    def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] =
-      metadata.transaction(tx => work(tx.accounts.imperative(auth.imperative,declared,derived,instants)))
-  def handle(request: AccountRequest): IO[AccountReply] =
-    IO.blocking(auth.declared).flatMap(declared => api.handle(auth.imperative,declared,transactions(declared),request))
-  def handleIndexing(policy: IndexingPolicy,request: AccountRequest): IO[AccountReply] =
-    val indexing = new IndexingAccountTransactions:
-      def run[A](derived: Derived)(work: (ImperativeAccounts,IndexingPreferences) => A): IO[A] = metadata.transaction { tx =>
-        val core = tx.accounts.imperative(auth.imperative,auth.declared,derived,instants)
-        work(core,tx.accounts.indexingPreferences(policy))
-      }
-    IO.blocking(auth.declared).flatMap(declared => api.handleIndexing(policy,declared,indexing,request))
-  /** One password sign-in attempt of `clientAddress` in its window (`AttemptLimiter.signIn`): `Left` is the wait of a full
-    * window, and `attempt` does not run; the slot is given back when `attempt` completed and `established` holds. */
-  def signIn[A](clientAddress: String)(attempt: LoginAttempt => IO[A])(established: A => Boolean): IO[Either[java.time.Duration,A]] =
-    limiter.signIn(clientAddress)(attempt)(established)
+private[manure] final class AccountEndpointsImpl[F[+_,+_]: Monad2](auth: AccountDirectory,accounts: AccountService[F],
+  api: AccountDispatcher[F],instants: java.time.Clock,snapshot: F[DomainError | AccountFailure,DeclaredDirectory]) extends AccountEndpoints[F]:
+  private def core(declared: DeclaredDirectory): AccountCore = (tx,derived) =>
+    tx.accounts.imperative(auth.imperative,declared,derived,instants)
+  def handle(request: AccountRequest): F[AccountProblem,AccountReply] =
+    snapshot.flatMap(declared => api.handle(auth.imperative,declared,core(declared),request))
+  def handleIndexing(policy: IndexingPolicy,request: AccountRequest): F[AccountProblem,AccountReply] =
+    // Indexing re-reads the files in each unit as well as reading them for the request.
+    val indexing: IndexingCore = (tx,derived) =>
+      val account = tx.accounts.imperative(auth.imperative,auth.declared,derived,instants)
+      (account,tx.accounts.indexingPreferences(policy))
+    snapshot.flatMap(declared => api.handleIndexing(policy,declared,indexing,request))
   /** `POST /login` while the master switch is on: declared logins take the declared path, others the imperative core, both
     * in the credential gate; the dispatcher uses `attempt` first. */
-  def login(attempt: LoginAttempt,settings: ImperativeSettings,request: AccountRequest): IO[AccountReply] =
-    IO.blocking(auth.declared).flatMap(declared => accounts.imperativeLogin(attempt,api,settings,declared,transactions(declared),request))
+  def login(attempt: LoginAttempt,settings: ImperativeSettings,request: AccountRequest): F[AccountProblem,AccountReply] =
+    snapshot.flatMap(declared => accounts.imperativeLogin(attempt,api,settings,declared,core(declared),request))
   /** `POST /login` with accounts from the configuration only: the declared sign-in in the credential gate; `None` when the
     * gate refused it, and nothing was verified. */
-  def declaredLogin(attempt: LoginAttempt,login: String,password: String,previous: Option[String]): IO[Option[(AccountUser,AccountSession)]] =
-    gate.run(accounts.login(attempt,login,password,previous))
-object AccountPlane:
-  private val NanosPerSecond = 1e9
+  def declaredLogin(attempt: LoginAttempt,login: String,password: String,previous: Option[String]): F[AccountProblem,Option[(AccountUser,AccountSession)]] =
+    api.gated(accounts.login(attempt,login,password,previous))
 
 object Cookies:
   /** First name wins; credential values are deliberately not trimmed/unquoted. */

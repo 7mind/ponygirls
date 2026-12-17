@@ -52,7 +52,7 @@ final class ClickHousePayloadRuntimeSuite extends munit.FunSuite:
         gate <- Resource.eval(Gate.shared)
         artifacts = new Artifacts(storage.metadata,storage.payloads,config.limits,SystemDomainClock,auth,lease,gate,NoFaults,ClickHouseLeg.wired)
         skipped <- Resource.eval(storage.binding.migrate() *> storage.binding.initialize(_ => ()) *>
-          new Accounts(storage.metadata,auth,ClickHouseLeg.wired).initialize() *> artifacts.initialize())
+          AccountFixture.accounts(storage.metadata,auth,ClickHouseLeg.wired).initialize() *> artifacts.initialize())
       yield (storage,artifacts,skipped)
       def upload(artifacts: Artifacts): IO[Artifact] = artifacts.init(identity,request).flatMap { made =>
         offsets.traverse_ { at =>

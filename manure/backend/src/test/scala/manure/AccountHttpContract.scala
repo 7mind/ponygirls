@@ -55,9 +55,9 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329))
     val auth = new Auth(config.users,config.accounts)
     val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
-    val accounts = new Accounts(metadata,auth)
+    val accounts = AccountFixture.accounts(metadata,auth)
     new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      new AccountPlane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
+      AccountFixture.plane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
   protected def app(f: BackendFixture,adjust: Config => Config = c => c): Http = http(f,f.metadata,f.artifacts,adjust)
   /** The adapter over a metadata store that counts the transactions it starts. */
   private def counted(f: BackendFixture,adjust: Config => Config = c => c): IO[(Http,AtomicInteger)] = countedGated(f,adjust,gate)
@@ -568,7 +568,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
 
   test("account-plane sign-out and a replacing sign-in end the session's content grants with the session: no metadata transaction ends with one gone and the other left") { run { f =>
     def granted(cookie: String): IO[(String,String,String)] = for
-      identity <- new Accounts(f.metadata,f.auth).browser(cookie.stripPrefix("manure-dev=")).map(_.get)
+      identity <- AccountFixture.accounts(f.metadata,f.auth).browser(cookie.stripPrefix("manure-dev=")).map(_.get)
       initialized <- f.artifacts.init(identity,InitUpload("grants",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
       id = initialized.artifact.id
       _ <- f.artifacts.finish(identity,id)
@@ -853,10 +853,10 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329))
     val auth = new Auth(config.users,config.accounts)
     val artifacts = new Artifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults,later)
-    val accounts = new Accounts(metadata,auth,later)
+    val accounts = AccountFixture.accounts(metadata,auth,later)
     (faults,new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,
       new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None),accounts,
-      new AccountPlane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))
+      AccountFixture.plane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))
   }
   /** The plane's one `Retry-After`: the account protocol's. */
   private val ComeBack = List(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)
@@ -1072,7 +1072,7 @@ final class AccountHttpPostgresSuite extends AccountHttpContract(PostgresLeg):
   test("account-plane sign-out and a replacing sign-in delete the session's content grants in the transaction that ends the session") { recorded { (f,recorder) =>
     val h = app(f)
     def granted(cookie: String): IO[(String,String,String)] = for
-      identity <- new Accounts(f.metadata,f.auth).browser(cookie.stripPrefix("manure-dev=")).map(_.get)
+      identity <- AccountFixture.accounts(f.metadata,f.auth).browser(cookie.stripPrefix("manure-dev=")).map(_.get)
       initialized <- f.artifacts.init(identity,InitUpload("grants",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
       id = initialized.artifact.id
       _ <- f.artifacts.finish(identity,id)
