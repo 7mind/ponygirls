@@ -1,7 +1,7 @@
 package blabber
 
 import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchSettings, Sweeper, TimeSource}
-import blabber.auth.{AccountLayer, BlabberAuth, DeclaredIds, PublishedAuth, Standing}
+import blabber.auth.{AccountLayer, BlabberAuth, PublishedAuth, Standing}
 import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
 import blabber.retrieval.{MessageIndexer, PartBounds}
@@ -140,23 +140,6 @@ object Main extends IOApp {
     opened: Resource[IO, Indexed], fault: IO[Nothing], collection: IO[Nothing], address: (Host, Port), ready: IO[Unit]): IO[Unit] =
     (opened, ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2)).tupled
       .use((index, runtime) => serveOwned(config, reload, auth, published, pages, index, fault, collection, runtime, address, ready))
-  /** Every `authReloadMs` the accounts are loaded again, installed and published (design 4.3); a
-    * refused reload is published as the failure, so every account decision fails closed until it is repaired. One line
-    * when the outcome changes, never a value. Members outside `auth` take effect at the next start. */
-  private def reloads(config: Config, reload: IO[BlabberAuth], accounts: AccountLayer, time: TimeSource, notice: String => IO[Unit]): IO[Nothing] = {
-    def describe(error: Throwable): String = error match {
-      case fault: ConfigFault => fault.message
-      case TransferRefused.RetiredWrite => TransferRefused.RetiredWrite.text
-      case other => other.getClass.getSimpleName
-    }
-    def loop(refused: Option[String]): IO[Nothing] = time.sleep(config.authReload) *>
-      accounts.reload(reload).flatMap { result =>
-        val now = result.left.toOption.map(describe)
-        IO.whenA(now != refused)(now.fold(notice("accounts: configuration reload applied"))(text => notice(s"accounts: configuration reload refused: $text"))) *>
-          loop(now)
-      }
-    loop(None)
-  }
   /** The indexer of a serving process, which its chat service and the projection at start share: the configured
     * projection, and for the projection at start the production bounds of one call of the index
     * ([[PartBounds.Production]]), whatever the configuration. The only place where the server builds one. */
@@ -172,7 +155,7 @@ object Main extends IOApp {
     // The Models view of the dashboard, where the storage keeps the models' readings (`BlabberStorage.models`): its
     // loop, on the service's clock, and what its routes answer. A server on a store that keeps none has neither.
     val models = storage.models.map(kept => new ServingModels(kept, index.embedding.flatMap(_.measured), time.now, time.sleep, notice))
-    AccountLayer.create(storage.accounts, new DeclaredIds(notice).installation(storage.declared), published, runtime, config.indexing,
+    AccountLayer.create(storage.accounts, storage.declared, published, runtime, config.indexing,
       Http.json, Http.labelled, Http.BodyReadTimeout, notice).flatMap { accounts =>
     val indexer = messageIndexer(config)
     // Requests through the storage's chat store; retention through its background one (where the store separates
@@ -211,7 +194,7 @@ object Main extends IOApp {
             ready *>
               // Beside what serves, the store's fault: it ends the process when the store cannot be continued from; and
               // the loop that writes the models' readings, where the server measures its embedding calls.
-              stage("serve", (services.sweeper.run, worker, reloads(config, reload, accounts, time, notice), fault,
+              stage("serve", (services.sweeper.run, worker, accounts.reloads(time.sleep(config.authReload), reload), fault,
                 models.flatMap(_.loop).getOrElse(IO.never), collection).parTupled.void)
           }, Some(config.listenPort))
       })

@@ -1,18 +1,21 @@
 package blabber.auth
 
-import blabber.domain.{AccountType, Caller, CallerCheck, CallerStanding, CredentialKind, Fault, FaultReason}
-import blabber.http.{Admission, Admitted, Callers, LiveSessions, Served}
-import cats.effect.IO
+import blabber.domain.{AccountType, Caller, CallerCheck, CallerStanding, ConfigFault, CredentialKind, Fault, FaultReason}
+import blabber.http.{Admission, Admitted, Callers, LiveHub, LiveSessions, Served}
+import blabber.storage.TransferRefused
+import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
+import distage.{ModuleDef, Tag, TagKK}
 import io.circe.Json
 import org.http4s.{Header, Request, Response, Status}
 import org.typelevel.ci.CIString
 import ponygirls.auth.{AccountFailure, AccountLifecycle, AccountReads, AccountUser, Authority, Captured, AccountRefusal, AccountRefused, AccountStorage, BearerSecretPasswords, CallerReads,
   CallerRefusal, CallerRefused, ClientAddress, DeclarativeAccountService, DeclaredInstallation, Identified, ImperativeRuntime,
   IndexingPolicy, IndexingService}
-import ponygirls.auth.boundary.{BoundaryRefused, ConfigRefused, CookieValue, CredentialAccept, Refusal, SecureAttribute, SessionCookies}
-import ponygirls.auth.http4s.{AccountPlane, AccountPlaneSettings, AccountReplies, ActorRule, CallerRoute, RequestAmbiguity, RouteCredential,
-  ServiceCallerSettings, ServiceCallers}
+import ponygirls.auth.boundary.{BoundaryRefused, CookieValue, Refusal, SecureAttribute, SessionCookies}
+import ponygirls.auth.http4s.{AccountPlane, AccountPlaneSettings, AccountReplies, CallerRoute, RequestAmbiguity, ServiceCallerSettings, ServiceCallers}
+import ponygirls.runtime.{CatsIOInjector, CheckedIO}
+import ponygirls.storage.StorageFailure
 import scala.concurrent.duration.FiniteDuration
 
 /** Blabber's accounts on the shared module (`shared/service-auth`, "What a new service passes"): the declared users'
@@ -32,9 +35,9 @@ object Accounts {
     new ServiceCallers[BlabberAuth, Identified](service, ServiceCallerSettings[BlabberAuth, Identified](_.originPolicy, Cookies, SecureAttribute.Last,
       RequestAmbiguity.OneHostAnyCookie, CallerReads.WithAdministrator))
 
-  /** Blabber's failure for a refusal of the shared module on its own routes; anything else unchanged. `served`: the kind
-    * of credential the route serves, which names what a refused caller needs. */
-  def fault(error: Throwable, served: Served): Throwable = error match {
+  /** Blabber's failure for a refusal of the shared module on its own routes. `served`: the kind of credential the
+    * route serves, which names what a refused caller needs. */
+  private[auth] def fault(error: CredentialRefusal, served: Served): Fault = error match {
     case BoundaryRefused(refusal) => refusal match {
       case Refusal.DisallowedHost => Fault.forbidden("disallowed host")
       case Refusal.AmbiguousHost => Fault.forbidden("exactly one Host required")
@@ -55,7 +58,6 @@ object Accounts {
     }
     case CallerRefused(CallerRefusal.ActorRequired) => Fault.invalid("a browser session's request needs exactly one X-Account-Actor")
     case CallerRefused(CallerRefusal.ActorMismatch) => Fault.conflict("X-Account-Actor names another account", FaultReason.ActorMismatch)
-    case other => other
   }
   private val NeedsBearer = Fault.forbidden("this operation needs a bearer token")
   private val NeedsBrowser = Fault.forbidden("this operation needs a browser session")
@@ -76,10 +78,8 @@ object Accounts {
   def accountCode(error: Throwable): String = error match {
     case AccountFailure(code) => code
     case fault: Fault => fault.code.wire
-    case BoundaryRefused(_) | AccountRefused(_) => Accounts.fault(error, Served.Either) match {
-      case fault: Fault => fault.code.wire
-      case _ => "unavailable"
-    }
+    case refusal: BoundaryRefused => fault(refusal, Served.Either).code.wire
+    case refusal: AccountRefused => fault(refusal, Served.Either).code.wire
     case _ => "unavailable"
   }
   def accountStatus(code: String): Status = code match {
@@ -99,39 +99,35 @@ object Accounts {
   private val UnknownPeer = "unknown"
 }
 
-/** The callers of Blabber's own routes through the shared `ServiceCallers`: each route's kind of credential, the same-origin
-  * proof of a write, the actor rule; the shared `recheck` after the body and after every wait; the cookie renewed on the
-  * response. */
-final class AccountCallers(callers: ServiceCallers[BlabberAuth, Identified]) extends Callers {
-  private def route(admission: Admission): CallerRoute = CallerRoute(CredentialAccept.BearerOrCookie, admission.served match {
-    case Served.Bearer => RouteCredential.Bearer
-    case Served.BrowserSession => RouteCredential.BrowserSession
-    case Served.Either => RouteCredential.Either
-  }, admission.write, if (admission.actor) ActorRule.Required else ActorRule.NotRequired)
-  /** The caller, read again in a chat transaction through that transaction's `standing`: the same account and
-    * credential, the role now. */
-  private def check(captured: Captured): CallerCheck = new CallerCheck {
-    def current(caller: Caller, standing: CallerStanding): Caller =
-      standing.of(captured).fold(throw Fault.unauthorized)(Accounts.caller(_, this))
-  }
-  private def admitted(identified: Identified): Admitted = Admitted(Accounts.caller(identified, check(identified.captured)), identified.captured)
-  private def faults(admission: Admission)(work: IO[Identified]): IO[Admitted] =
-    work.adaptError { case error => Accounts.fault(error, admission.served) }.map(admitted)
-  /** R50 after the transport rule: the shared module refuses a bearer token beside a session cookie before it validates
-    * `Host` and `Origin`, so such a request is judged again without either credential, which validates the transport and
-    * evaluates no credential. Its transport refusal is the answer (`forbidden`, as for any other request); otherwise the
-    * two credentials are (`unauthorized`). */
-  def admit(request: Request[IO], admission: Admission): IO[Admitted] = faults(admission) {
-    val schemed = AccountCallers.schemed(request)
-    callers.admit(schemed, route(admission)).recoverWith { case ambiguous @ BoundaryRefused(Refusal.AmbiguousCredentials) =>
-      callers.admit(AccountCallers.uncredentialed(schemed), route(admission)).attempt.flatMap {
-        case Left(transport @ BoundaryRefused(refusal)) if refusal != Refusal.InvalidCredentials => IO.raiseError(transport)
-        case _ => IO.raiseError(ambiguous)
-      }
+/** Only the shared credential refusals are decisions. A failed store or a refused published configuration stays
+  * a failure of the request. */
+private[auth] final class HttpCredentialReads(callers: ServiceCallers[BlabberAuth, Identified], published: PublishedAuth)
+    extends CredentialReads[CheckedIO, Request[IO]] {
+  private def read(work: IO[Identified]): CheckedIO[CredentialRefusal, Identified] =
+    work.map[Either[CredentialRefusal, Identified]](Right(_)).recover {
+      case refusal: BoundaryRefused => Left(refusal)
+      case refusal: AccountRefused => Left(refusal)
+      case refusal: CallerRefused => Left(refusal)
     }
+  def admit(request: Request[IO], route: CallerRoute): CheckedIO[CredentialRefusal, Identified] = read(callers.admit(request, route))
+  def recheck(request: Request[IO], route: CallerRoute, credential: Captured): CheckedIO[CredentialRefusal, Identified] =
+    read(callers.recheck(request, route, credential))
+  /** Only asked after ambiguity: ServiceCallers already counted exactly one Host. Validate transport with the
+    * configuration published now. If a failed reload intervened there is no transport judgement to override the
+    * original refusal. Neither credential is ever looked up. */
+  def transport(request: Request[IO]): CheckedIO[BoundaryRefused, Unit] = IO {
+    try {
+      published.available.foreach(_.originPolicy.validateTransport(AccountPlane.headers(AccountCallers.uncredentialed(request))))
+      Right(())
+    } catch { case refusal: BoundaryRefused => Left(refusal) }
   }
+}
+
+/** The http4s edge: normalize the scheme, return the admission decision, renew the cookie on delivery. */
+final class AccountCallers private[auth] (callers: ServiceCallers[BlabberAuth, Identified], policy: CallerAdmission[CheckedIO, Request[IO]]) extends Callers {
+  def admit(request: Request[IO], admission: Admission): IO[Admitted] = policy.admit(AccountCallers.schemed(request), admission).rethrow
   def recheck(request: Request[IO], admission: Admission, admitted: Admitted): IO[Admitted] =
-    faults(admission)(callers.recheck(AccountCallers.schemed(request), route(admission), admitted.credential))
+    policy.recheck(AccountCallers.schemed(request), admission, admitted).rethrow
   def delivered(response: Response[IO], admitted: Admitted): Response[IO] = callers.renewed(response, admitted.credential)
 }
 
@@ -139,10 +135,10 @@ object AccountCallers {
   private val AuthorizationName = CIString("Authorization")
   private val CookieName = CIString("Cookie")
   private val Scheme = "Bearer "
-  /** R49: the scheme of `Authorization` is case-insensitive (HTTP); the shared module reads `Bearer ` only, so the scheme
-    * of each such header is spelled `Bearer` here, at Blabber's edge, and nothing else of the request changes. */
   /** The request without its credentials: no `Authorization`, no `Cookie`. */
   def uncredentialed(request: Request[IO]): Request[IO] = request.removeHeader(AuthorizationName).removeHeader(CookieName)
+  /** R49: the scheme of `Authorization` is case-insensitive (HTTP); the shared module reads `Bearer ` only, so the scheme
+    * of each such header is spelled `Bearer` here, at Blabber's edge, and nothing else of the request changes. */
   def schemed(request: Request[IO]): Request[IO] =
     if (!request.headers.headers.exists(h => h.name == AuthorizationName && h.value.regionMatches(true, 0, Scheme, 0, Scheme.length) && !h.value.startsWith(Scheme))) request
     else request.withHeaders(org.http4s.Headers(request.headers.headers.map { h =>
@@ -220,7 +216,13 @@ object AccountPlanes {
 final class PublishedAuth(initial: BlabberAuth) {
   private val published = new java.util.concurrent.atomic.AtomicReference[Either[Throwable, BlabberAuth]](Right(initial))
   def current: BlabberAuth = published.get.fold(throw _, identity)
+  private[auth] def available: Option[BlabberAuth] = published.get.toOption
   private[auth] def publish(result: Either[Throwable, BlabberAuth]): Unit = published.set(result)
+}
+
+private[auth] final class SharedDirectory(service: DeclarativeAccountService[BlabberAuth]) extends AccountDirectory[CheckedIO] {
+  def install(auth: BlabberAuth): CheckedIO[InstallationFailure, Unit] = AccountLayer.checked(service.install(auth))
+  def suspended(auth: BlabberAuth): CheckedIO[InstallationFailure, Int] = AccountLayer.checked(service.suspended(auth))
 }
 
 /** The account layer of the server as `Main` wires it: the published configuration (what every account decision and
@@ -230,32 +232,69 @@ final class PublishedAuth(initial: BlabberAuth) {
   * ended (`credentialEnded`) closes its sockets with 4401 (`LiveHub.endSession`), an account that changed
   * (`accountChanged`) has its sockets checked again (`LiveHub.accountChanged`). Before a hub is attached no socket
   * exists, and nothing is told. */
-final class AccountLayer private (val service: DeclarativeAccountService[BlabberAuth], published: PublishedAuth,
-    live: cats.effect.Deferred[IO, blabber.http.LiveHub], val callers: AccountCallers, val origins: AccountOrigins,
-    val accounts: PartialFunction[Request[IO], IO[Response[IO]]]) {
+final class AccountLayer private[auth] (val service: DeclarativeAccountService[BlabberAuth], published: PublishedAuth,
+    live: Deferred[IO, LiveHub], val callers: AccountCallers, val origins: AccountOrigins, plane: AccountPlane[BlabberAuth],
+    configuration: AccountConfiguration[CheckedIO], private[blabber] val installation: DeclaredInstallation[BlabberAuth]) {
+  val accounts: PartialFunction[Request[IO], IO[Response[IO]]] = AccountPlanes.routes(plane)
   def current: BlabberAuth = published.current
-  /** At start: installs the configuration; how many imperative accounts the master switch being off suspends. */
-  def install(auth: BlabberAuth): IO[Int] = service.install(auth) *> service.suspended(auth)
-  /** One reload of `next`: installed, published (a failure included), then told. */
+  def install(auth: BlabberAuth): IO[Int] = configuration.install(auth).rethrow
+  /** The shared service owns the cancellation mask around installation, publication (failure included) and notification. */
   def reload(next: IO[BlabberAuth]): IO[Either[Throwable, BlabberAuth]] = service.reloaded(next, result => IO(published.publish(result)))
-  def attach(hub: blabber.http.LiveHub): IO[Unit] = live.complete(hub).void
+  def reloads(waitForNext: IO[Unit], next: IO[BlabberAuth]): IO[Nothing] = {
+    val attempt = reload(next).map(_.left.map {
+      case fault: ConfigFault => ReloadRefusal.Invalid(fault)
+      case TransferRefused.RetiredWrite => ReloadRefusal.Retired
+      case other => ReloadRefusal.Unavailable(other.getClass.getSimpleName)
+    })
+    configuration.reloads(waitForNext.map(Right(_)), attempt).rethrow
+  }
+  def attach(hub: LiveHub): IO[Unit] = live.complete(hub).void
 }
 object AccountLayer {
-  /** `published`: the configuration the layer publishes, with the configuration of the start in it. `respond`: the
-    * service's JSON answer; `labelled`: the account-plane response with the account and credential the request log
-    * names; `log`: the lifecycle's failures, reinstatements and security events, one line each. */
-  def create(storage: AccountStorage, installation: DeclaredInstallation[BlabberAuth], published: PublishedAuth, runtime: ImperativeRuntime,
+  private[auth] def checked[A](work: IO[A]): CheckedIO[InstallationFailure, A] =
+    work.map[Either[InstallationFailure, A]](Right(_)).recover {
+      case refused: ConfigFault => Left(refused)
+      case refused: AccountFailure => Left(refused)
+      case refused: StorageFailure => Left(refused)
+      case refused: TransferRefused => Left(refused)
+    }
+
+  private[auth] def logic[F[+_, +_]: TagKK, R: Tag]: ModuleDef = new ModuleDef {
+    make[DeclaredIds[F]].from[DeclaredIds.Impl[F]]
+    make[CallerAdmission[F, R]].from[CallerAdmission.Impl[F, R]]
+    make[AccountConfiguration[F]].from[AccountConfiguration.Impl[F]]
+  }
+
+  /** All resources (store, imperative runtime and, once attached, hub) belong to the serving scope. The account
+    * graph shares one service, publication and attachment across the planes and the reload loop. */
+  def create(storage: AccountStorage, declared: DirectoryInstallation, published: PublishedAuth, runtime: ImperativeRuntime,
     indexing: IndexingPolicy, respond: (Status, Json) => Response[IO], labelled: (Response[IO], String, String) => Response[IO],
-    bodyTimeout: FiniteDuration, log: String => IO[Unit]): IO[AccountLayer] = cats.effect.Deferred[IO, blabber.http.LiveHub].map { live =>
-    val current: () => BlabberAuth = () => published.current
-    val lifecycle = AccountLifecycle.Observed(
-      credentialEnded = id => live.tryGet.flatMap(_.traverse_(_.endSession(id))),
-      accountChanged = id => live.tryGet.flatMap(_.traverse_(_.accountChanged(id))),
-      log = log)
-    val service = Accounts.service(storage, current, runtime, indexing, installation, lifecycle)
-    val plane = AccountPlanes(service, current, respond, (response, captured) => labelled(response, captured.authority.userId, captured.authority.tokenId),
-      bodyTimeout, log)
-    new AccountLayer(service, published, live, new AccountCallers(Accounts.callers(service)), new AccountOrigins(current),
-      AccountPlanes.routes(plane))
+    bodyTimeout: FiniteDuration, log: String => IO[Unit]): IO[AccountLayer] = {
+    val graph = new ModuleDef {
+      include(logic[CheckedIO, Request[IO]])
+      make[PublishedAuth].fromValue(published)
+      make[() => BlabberAuth].fromValue(() => published.current)
+      make[String => CheckedIO[Nothing, Unit]].fromValue(line => log(line).map(Right(_)))
+      make[Deferred[IO, LiveHub]].fromEffect(Deferred[IO, LiveHub])
+      make[DirectoryInstallation].fromValue(declared)
+      make[DeclaredUnit[CheckedIO]].from[StorageInstallation]
+      make[DeclaredInstallation[BlabberAuth]].from((ids: DeclaredIds[CheckedIO]) => DeclaredInstallation.Own[BlabberAuth](s => ids.install(s).rethrow))
+      make[DeclarativeAccountService[BlabberAuth]].from {
+        (current: () => BlabberAuth, live: Deferred[IO, LiveHub], installation: DeclaredInstallation[BlabberAuth]) =>
+          Accounts.service(storage, current, runtime, indexing, installation, AccountLifecycle.Observed(
+            credentialEnded = id => live.tryGet.flatMap(_.traverse_(_.endSession(id))),
+            accountChanged = id => live.tryGet.flatMap(_.traverse_(_.accountChanged(id))), log = log))
+      }
+      make[ServiceCallers[BlabberAuth, Identified]].from((service: DeclarativeAccountService[BlabberAuth]) => Accounts.callers(service))
+      make[AccountDirectory[CheckedIO]].from[SharedDirectory]
+      make[CredentialReads[CheckedIO, Request[IO]]].from[HttpCredentialReads]
+      make[AccountCallers]
+      make[AccountOrigins]
+      make[AccountPlane[BlabberAuth]].from { (service: DeclarativeAccountService[BlabberAuth], current: () => BlabberAuth) =>
+        AccountPlanes(service, current, respond, (response, captured) => labelled(response, captured.authority.userId, captured.authority.tokenId), bodyTimeout, log)
+      }
+      make[AccountLayer]
+    }
+    CatsIOInjector().produceGet[AccountLayer](graph).use(IO.pure)
   }
 }

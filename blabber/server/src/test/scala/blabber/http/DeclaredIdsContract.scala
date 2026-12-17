@@ -178,7 +178,7 @@ abstract class DeclaredIdsContract(leg: StorageLeg) extends ChatSuite {
   /** How many times the two installations race. */
   private val Rounds = 25
   check("two installations at once take effect one after the other: the later one's rule reads the record the earlier one left") { routes =>
-    def install(auth: BlabberAuth): IO[Either[Throwable, Unit]] = new blabber.auth.DeclaredIds(_ => IO.unit).installation(routes.storage.declared) match {
+    def install(auth: BlabberAuth): IO[Either[Throwable, Unit]] = routes.accounts.installation match {
       case DeclaredInstallation.Own(install) => install(auth).attempt
       case DeclaredInstallation.Reconciled => fail("a storage's installation of declared ids is its own")
     }

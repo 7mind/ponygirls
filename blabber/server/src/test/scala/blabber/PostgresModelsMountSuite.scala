@@ -2,7 +2,7 @@ package blabber
 
 import blabber.IndexStartContract.Staged
 import blabber.application.PostLimiter
-import blabber.auth.{AccountLayer, DeclaredIds, PublishedAuth, Standing}
+import blabber.auth.{AccountLayer, PublishedAuth, Standing}
 import blabber.domain.{Caller, FaultCode}
 import blabber.http.{Accounts, Connections, Http, LiveHub, LiveTiming, Reply, Routes, Session, TestClock, WebRoot}
 import blabber.retrieval.SearchIndex
@@ -145,7 +145,7 @@ final class PostgresModelsMountSuite extends ChatSuite {
     index <- laid.opened
     clock = new TestClock(at)
     accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2).evalMap { runtime =>
-      AccountLayer.create(UnitsOpen.counted(index.storage.accounts), new DeclaredIds(log).installation(index.storage.declared), published, runtime, Policy, Http.json,
+      AccountLayer.create(UnitsOpen.counted(index.storage.accounts), index.storage.declared, published, runtime, Policy, Http.json,
         Http.labelled, Http.BodyReadTimeout, log)
     }
     _ <- Resource.eval(accounts.install(Accounts.auth))
