@@ -1,7 +1,7 @@
 package blabber
 
 import blabber.IndexStartContract.Staged
-import blabber.application.PostLimiter
+import blabber.application.{ManualTime, PostLimiter}
 import blabber.auth.{AccountLayer, PublishedAuth, Standing}
 import blabber.domain.{Caller, FaultCode}
 import blabber.http.{Accounts, Connections, Http, LiveHub, LiveTiming, Reply, Routes, Session, TestClock, WebRoot}
@@ -155,12 +155,12 @@ final class PostgresModelsMountSuite extends ChatSuite {
     reads = new AtomicInteger
     kept = index.storage.models.getOrElse(fail("the PostgreSQL storage keeps the models' readings"))
     models = new ServingModels(new Observed(kept, reads, before), index.embedding.flatMap(_.measured), world.time.now, world.time.sleep, log)
-    hub <- LiveHub.resource(services.service, services.service, services.commits, Fixtures.live, LiveTiming(Routes.Heartbeat), services.time, log)
+    hub <- LiveHub.resource(services.chat, services.chat, services.commits, Fixtures.live, LiveTiming(Routes.Heartbeat), services.time, log)
     connections <- Resource.eval(Connections.create)
     readsFail <- Resource.eval(Ref.of[IO, Boolean](false))
     sessions <- Resource.eval(Ref.of[IO, Map[String, Session]](Map.empty))
     ws <- Resource.eval(WebSocketBuilder2[IO])
-    http = new Http(accounts.callers, accounts.origins, accounts.accounts, services.service, services.search, hub, connections, new WebRoot(None, accounts.origins),
+    http = new Http(accounts.callers, accounts.origins, accounts.accounts, services.chat, services.search, hub, connections, new WebRoot(None, accounts.origins),
       Some(models), Http.maxRequestBytes(limits), log)
     routes = new Routes(services, http, hub, accounts, clock, lines, connections, readsFail, sessions, ws, index.storage)
     // As `Main` runs it beside its other loops: started once the server is composed, cancelled before its pool closes.

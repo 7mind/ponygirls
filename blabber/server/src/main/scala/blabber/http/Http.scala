@@ -1,7 +1,7 @@
 package blabber.http
 
 import baboon.runtime.shared.BaboonJsonCodec
-import blabber.{api, SearchApi}
+import blabber.{api, ChatApi, SearchApi}
 import blabber.application.{ChatService, SearchService, StoreFailures}
 import blabber.storage.TransferRefused
 import blabber.domain.{Caller, Fault, FaultCode, Limits}
@@ -27,7 +27,7 @@ import scala.concurrent.duration.*
   * through [[Http.labelled]]. `page`: every other `GET` outside `/api/`, the dashboard's files. `models`: the Models
   * view of a server whose storage keeps the models' readings, answered under `/api/models/`; none where the storage
   * keeps none, and then that path is as unknown as any other. */
-final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunction[Request[IO], IO[Response[IO]]], service: ChatService,
+final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunction[Request[IO], IO[Response[IO]]], service: ChatApi,
   search: SearchApi, hub: LiveHub, connections: Connections, page: WebRoot, models: Option[blabber.ServingModels], maxRequestBytes: Int,
   log: String => IO[Unit]) {
   import Http.*
@@ -169,38 +169,38 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
     case GET -> Root / "api" / "v1" / "whoami" => "whoami" -> read(request, Admission.Identity, api.Identity.codecJson)(caller => IO.pure(Wire.identity(caller, service.limits)))
     case GET -> Root / "api" / "v1" / "live" => "live" -> live(request, ws)
     case GET -> Root / "api" / "v1" / "rooms" =>
-      "rooms" -> read(request, Admission.EitherRead, api.RoomsResult.codecJson)(caller => service.rooms(caller).map(rooms => api.RoomsResult(rooms.map(Wire.entry).toList)))
+      "rooms" -> read(request, Admission.EitherRead, api.RoomsResult.codecJson)(caller => service.rooms(caller).rethrow.map(rooms => api.RoomsResult(rooms.map(Wire.entry).toList)))
     case POST -> Root / "api" / "v1" / "attach" =>
-      "attach" -> call(request, Admission.Bearer, api.AttachRequest.codecJson, api.AttachResult.codecJson)((caller, input) => service.attach(caller.caller, Wire.attach(input)).map(Wire.attached))
+      "attach" -> call(request, Admission.Bearer, api.AttachRequest.codecJson, api.AttachResult.codecJson)((caller, input) => service.attach(caller.caller, Wire.attach(input)).rethrow.map(Wire.attached))
     case POST -> Root / "api" / "v1" / "detach" =>
-      "detach" -> call(request, Admission.Either, api.DetachRequest.codecJson, api.Ack.codecJson)((caller, input) => service.detach(caller.caller, Wire.detach(input)).as(acknowledged))
+      "detach" -> call(request, Admission.Either, api.DetachRequest.codecJson, api.Ack.codecJson)((caller, input) => service.detach(caller.caller, Wire.detach(input)).rethrow.as(acknowledged))
     case POST -> Root / "api" / "v1" / "post" =>
-      "post" -> call(request, Admission.Bearer, api.PostRequest.codecJson, api.PostResult.codecJson)((caller, input) => service.post(caller.caller, Wire.post(input)).map(Wire.posted))
+      "post" -> call(request, Admission.Bearer, api.PostRequest.codecJson, api.PostResult.codecJson)((caller, input) => service.post(caller.caller, Wire.post(input)).rethrow.map(Wire.posted))
     case POST -> Root / "api" / "v1" / "pull" =>
       "pull" -> admitted(request, Admission.Bearer).flatMap(first => body(request, api.PullRequest.codecJson, maxRequestBytes).flatMap { input =>
         val standing = callers.recheck(request, Admission.Bearer, first)
         // The loser is cancelled: a pull whose client is gone leaves no waiter behind. The credential is checked after the
         // body, in the transaction of every read (after every wake: `Caller.current`) and once more before the answer is
         // written (design 4.7).
-        standing.flatMap(current => IO.race(connections.closed(request), service.pull(current.caller, Wire.pull(input))))
+        standing.flatMap(current => IO.race(connections.closed(request), service.pull(current.caller, Wire.pull(input)).rethrow))
           .flatMap(_.fold(_ => IO.raiseError(ClientClosed), pulled => standing.map(answered(api.PullResult.codecJson, Wire.pulled(pulled), _))))
       })
     case POST -> Root / "api" / "v1" / "history" =>
-      "history" -> call(request, Admission.Either, api.HistoryRequest.codecJson, api.HistoryResult.codecJson)((caller, input) => service.history(caller.caller, Wire.history(input)).map(Wire.historyResult))
+      "history" -> call(request, Admission.Either, api.HistoryRequest.codecJson, api.HistoryResult.codecJson)((caller, input) => service.history(caller.caller, Wire.history(input)).rethrow.map(Wire.historyResult))
     case POST -> Root / "api" / "v1" / "roster" =>
-      "roster" -> call(request, Admission.Either, api.RosterRequest.codecJson, api.RosterResult.codecJson)((caller, input) => service.roster(caller.caller, input.room).map(Wire.roster))
+      "roster" -> call(request, Admission.Either, api.RosterRequest.codecJson, api.RosterResult.codecJson)((caller, input) => service.roster(caller.caller, input.room).rethrow.map(Wire.roster))
     case POST -> Root / "api" / "v1" / "join" =>
-      "join" -> call(request, Admission.Person, api.JoinRequest.codecJson, api.JoinResult.codecJson)((caller, input) => service.join(caller.caller, Wire.join(input)).map(Wire.joined))
+      "join" -> call(request, Admission.Person, api.JoinRequest.codecJson, api.JoinResult.codecJson)((caller, input) => service.join(caller.caller, Wire.join(input)).rethrow.map(Wire.joined))
     case POST -> Root / "api" / "v1" / "leave" =>
-      "leave" -> call(request, Admission.Person, api.LeaveRequest.codecJson, api.Ack.codecJson)((caller, input) => service.leave(caller.caller, input.room).as(acknowledged))
+      "leave" -> call(request, Admission.Person, api.LeaveRequest.codecJson, api.Ack.codecJson)((caller, input) => service.leave(caller.caller, input.room).rethrow.as(acknowledged))
     case POST -> Root / "api" / "v1" / "say" =>
-      "say" -> call(request, Admission.Person, api.SayRequest.codecJson, api.PostResult.codecJson)((caller, input) => service.say(caller.caller, Wire.say(input)).map(Wire.posted))
+      "say" -> call(request, Admission.Person, api.SayRequest.codecJson, api.PostResult.codecJson)((caller, input) => service.say(caller.caller, Wire.say(input)).rethrow.map(Wire.posted))
     case POST -> Root / "api" / "v1" / "read-mark" =>
       "read-mark" -> call(request, Admission.Person, api.MarkReadRequest.codecJson, api.MarkReadResult.codecJson)((caller, input) =>
-        service.markRead(caller.caller, Wire.markRead(input)).map(api.MarkReadResult(input.room, _)))
+        service.markRead(caller.caller, Wire.markRead(input)).rethrow.map(api.MarkReadResult(input.room, _)))
     case POST -> Root / "api" / "v1" / "archive" =>
       "archive" -> call(request, Admission.Person, api.ArchiveRequest.codecJson, api.ArchiveResult.codecJson)((caller, input) =>
-        service.archive(caller.caller, Wire.archive(input)).map(room => api.ArchiveResult(Wire.room(room))))
+        service.archive(caller.caller, Wire.archive(input)).rethrow.map(room => api.ArchiveResult(Wire.room(room))))
     // Both credential kinds (owner decision Q208); the scope follows the account, for a token as for a browser session.
     case POST -> Root / "api" / "v1" / "search" =>
       "search" -> callWithin(request, Admission.Either, api.SearchRequest.codecJson, api.SearchResult.codecJson, SearchRequestBytes)((caller, input) =>

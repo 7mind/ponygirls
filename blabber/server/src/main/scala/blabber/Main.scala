@@ -1,6 +1,6 @@
 package blabber
 
-import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchSettings, Sweeper, TimeSource}
+import blabber.application.{ChatSettings, PostLimiter, RoomSignals, SearchSettings, TimeSource}
 import blabber.auth.{AccountLayer, BlabberAuth, PublishedAuth, Standing}
 import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
@@ -15,7 +15,7 @@ import izumi.distage.model.definition.Lifecycle
 import izumi.distage.model.exceptions.runtime.ProvisioningException
 import fs2.io.net.Network
 import java.nio.file.Path
-import java.time.{Clock, Duration}
+import java.time.Clock
 import org.http4s.ember.server.EmberServerBuilder
 import ponygirls.auth.{ImperativeRuntime, PasswordHasher}
 import ponygirls.clickhouse.{ClickHouseStart, EngineConfig}
@@ -25,7 +25,7 @@ import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
 import ponygirls.runtime.{CatsIOInjector, ProductionLauncher, ServerCommand, StartFailure}
 import scala.concurrent.duration.*
 
-final class Services(val http: Http, val sweeper: Sweeper)
+final class Services(val http: Http, val sweeper: SweepApi)
 
 final class Main extends ServerCommand {
   import Main.*
@@ -166,9 +166,19 @@ object Main extends ProductionLauncher[Main]("blabber", Set("serve")) {
     // Requests through the storage's chat store; retention through its background one (where the store separates
     // one: the background admission of the same pool on PostgreSQL; on ClickHouse an admission of the background's
     // units that only read). The live hints learn of commits through `commits`.
-    val service = new ChatService(storage.chat, storage.background, signals,
-      new PostLimiter(config.limits.postsPerMinute, Duration.ofMillis(config.limits.duplicateWindow.toMillis), PostLimiter.Capacity),
-      time, config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect, commits, indexer, notice)
+    val chat = ChatSettings(config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect,
+      PostLimiter.Capacity, config.retention.sweepInterval)
+    val graph = new ModuleDef {
+      include(new ChatModule(ChatAdmissions(storage.chat, storage.background), signals, chat, commits, indexer, notice))
+      include(new SearchModule(storage.chat, index.queries, time, SearchSettings(config.administrators.othersDirect, CandidatePolicy.candidatesPerLeg)))
+      // The hub's failure lines go where the request log's do.
+      make[LiveHub].fromResource((service: ChatApi) => Lifecycle.makePair(
+        LiveHub.resource(service, service, commits, config.live, LiveTiming.Production, time, IO.println(_)).evalTap(accounts.attach).allocated))
+      make[Http].from((service: ChatApi, search: SearchApi, hub: LiveHub) =>
+        new Http(accounts.callers, accounts.origins, accounts.accounts, service, search, hub, connections, new WebRoot(pages, accounts.origins),
+          models, Http.maxRequestBytes(config.limits), IO.println(_)))
+      make[Services]
+    }
     // The library's worker on the storage's index (the background admission, beside retention, as Haystack starts it):
     // requests never wait behind it. It sends through the documents' client, whose admission is not the queries'.
     // Without an endpoint the index has no profile and there is no worker: nothing is embedded.
@@ -177,19 +187,7 @@ object Main extends ProductionLauncher[Main]("blabber", Set("serve")) {
     stage("accounts", accounts.install(auth)).flatMap { suspended =>
       IO.whenA(suspended > 0)(notice(s"accounts: $suspended imperative accounts suspended (auth.accounts.enabled is off)"))
     } *>
-    // The hub's failure lines go where the request log's do.
-    LiveHub.resource(service, service, commits, config.live, LiveTiming.Production, time, IO.println(_)).evalTap(accounts.attach).use { hub =>
-      val graph = new ModuleDef {
-        make[ChatService].fromValue(service)
-        include(new SearchModule(storage.chat, index.queries, time, SearchSettings(config.administrators.othersDirect, CandidatePolicy.candidatesPerLeg)))
-        make[LiveHub].fromValue(hub)
-        make[Http].from((service: ChatService, search: SearchApi, hub: LiveHub) =>
-          new Http(accounts.callers, accounts.origins, accounts.accounts, service, search, hub, connections, new WebRoot(pages, accounts.origins),
-            models, Http.maxRequestBytes(config.limits), IO.println(_)))
-        make[Sweeper].from((service: ChatService) => new Sweeper(service, time, config.retention.sweepInterval, notice))
-        make[Services]
-      }
-      stage("wiring", CatsIOInjector().produceGet[Services](graph).use { services =>
+      stage("wiring", CatsIOInjector().produceGet[Services](graph, Activation(ChatTiming -> ChatTiming.System)).use { services =>
         // Every retained message under the current policy and profile, before the first request.
         stage("projection", index.project(IndexStart.reproject(storage.background, indexer, config.retrieval.policy))) *>
           stage("bind", EmberServerBuilder.default[IO](using IO.asyncForIO, connections.network(Network[IO])).withHost(address._1).withPort(address._2)
@@ -199,11 +197,10 @@ object Main extends ProductionLauncher[Main]("blabber", Set("serve")) {
             ready *>
               // Beside what serves, the store's fault: it ends the process when the store cannot be continued from; and
               // the loop that writes the models' readings, where the server measures its embedding calls.
-              stage("serve", (services.sweeper.run, worker, accounts.reloads(time.sleep(config.authReload), reload), fault,
+              stage("serve", (services.sweeper.run.rethrow, worker, accounts.reloads(time.sleep(config.authReload), reload), fault,
                 models.flatMap(_.loop).getOrElse(IO.never), collection).parTupled.void)
           }, Some(config.listenPort))
       })
-    }
     }
   }
 }

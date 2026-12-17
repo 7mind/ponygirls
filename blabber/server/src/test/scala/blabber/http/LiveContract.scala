@@ -1,13 +1,14 @@
 package blabber.http
 
 import blabber.api
-import blabber.application.LiveReads
+import blabber.application.{ChatFailure, LiveReads}
 import blabber.domain.*
 import blabber.support.*
 import blabber.support.Fixtures.*
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import org.http4s.websocket.WebSocketFrame
+import ponygirls.runtime.CheckedIO
 import scala.concurrent.duration.*
 
 /** The live hub and its sockets on the service, without a listener: the test is the socket's writer, taking one frame
@@ -35,7 +36,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     def offered: IO[Unit] = world.commits.whenSettled
     def presence(handle: String, room: String = MainRoom): IO[Presence] = world.participant(Root, handle, room).map(_.presence)
   }
-  private def check(name: String, limits: LiveLimits = Fixtures.live, reads: (World, Ref[IO, Option[Gate]]) => LiveReads = gated)(body: Live => IO[Unit]): Unit =
+  private def check(name: String, limits: LiveLimits = Fixtures.live, reads: (World, Ref[IO, Option[Gate]]) => LiveReads[CheckedIO] = gated)(body: Live => IO[Unit]): Unit =
     test(s"$name [${adapter.label}]") {
       run(adapter.store.use { store =>
         (for {
@@ -43,15 +44,15 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
           sessions <- Resource.eval(TestSessions.create)
           lines <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
           gate <- Resource.eval(Ref.of[IO, Option[Gate]](None))
-          hub <- LiveHub.resource(reads(world, gate), world.service, world.commits, limits, LiveTiming(Routes.Heartbeat), world.time, line => lines.update(_ :+ line))
+          hub <- LiveHub.resource(reads(world, gate), world.chat, world.commits, limits, LiveTiming(Routes.Heartbeat), world.time, line => lines.update(_ :+ line))
         } yield new Live(world, hub, sessions, lines, gate)).use(body)
       })
     }
   /** The service's reads, with a gate a test can arm. */
-  private def gated(world: World, gate: Ref[IO, Option[Gate]]): LiveReads = new LiveReads {
-    def members(rooms: Set[String]): IO[Map[String, Set[String]]] = world.service.members(rooms)
-    def readableRooms(caller: Caller): IO[Map[String, Int]] =
-      gate.getAndSet(None).flatMap(_.traverse_(held => held.entered.complete(()) *> held.release.get)) *> world.service.readableRooms(caller)
+  private def gated(world: World, gate: Ref[IO, Option[Gate]]): LiveReads[CheckedIO] = new LiveReads[CheckedIO] {
+    def members(rooms: Set[String]): CheckedIO[ChatFailure, Map[String, Set[String]]] = world.chat.members(rooms)
+    def readableRooms(caller: Caller): CheckedIO[ChatFailure, Map[String, Int]] =
+      gate.getAndSet(None).flatMap(_.traverse_(held => held.entered.complete(()) *> held.release.get)) *> world.chat.readableRooms(caller)
   }
 
   private def text(frame: WebSocketFrame): String = frame match {
@@ -359,9 +360,9 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
   } yield () }
 
   check("when the members of a room cannot be read, every socket is offered its commit and each hint's authorisation decides alone",
-    reads = (world, _) => new LiveReads {
-      def members(rooms: Set[String]): IO[Map[String, Set[String]]] = IO.raiseError(new IllegalStateException("members unavailable"))
-      def readableRooms(caller: Caller): IO[Map[String, Int]] = world.service.readableRooms(caller)
+    reads = (world, _) => new LiveReads[CheckedIO] {
+      def members(rooms: Set[String]): CheckedIO[ChatFailure, Map[String, Set[String]]] = IO.raiseError(new IllegalStateException("members unavailable"))
+      def readableRooms(caller: Caller): CheckedIO[ChatFailure, Map[String, Int]] = world.chat.readableRooms(caller)
     }) { live => import live.*; for {
     _ <- world.join(AlicePerson)
     _ <- world.attach(Bob, "pi:b1", "reviewer")
@@ -377,9 +378,9 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
   } yield () }
 
   check("when what the account may read cannot be read, the socket closes with 1013 and the failure is logged without detail",
-    reads = (world, _) => new LiveReads {
-      def members(rooms: Set[String]): IO[Map[String, Set[String]]] = world.service.members(rooms)
-      def readableRooms(caller: Caller): IO[Map[String, Int]] = IO.raiseError(new IllegalStateException("password=hunter2"))
+    reads = (world, _) => new LiveReads[CheckedIO] {
+      def members(rooms: Set[String]): CheckedIO[ChatFailure, Map[String, Set[String]]] = world.chat.members(rooms)
+      def readableRooms(caller: Caller): CheckedIO[ChatFailure, Map[String, Int]] = IO.raiseError(new IllegalStateException("password=hunter2"))
     }) { live => import live.*; for {
     socket <- registered(AlicePerson).allocated.map(_._1)
     frames <- drain(socket)
@@ -457,7 +458,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     _ <- presence("alice/human").map(assertEquals(_, Presence.Away))
     // A hub of its own, ended while its socket still reports.
     otherCommits <- LiveCommits.create
-    _ <- LiveHub.resource(world.service, world.service, otherCommits, Fixtures.live, LiveTiming(Routes.Heartbeat), world.time, _ => IO.unit).use { other =>
+    _ <- LiveHub.resource(world.chat, world.chat, otherCommits, Fixtures.live, LiveTiming(Routes.Heartbeat), world.time, _ => IO.unit).use { other =>
       other.register(AlicePerson, sessions.standing(AlicePerson)).allocated.flatMap { (socket, _) => socket.get.receive(ping(Some(MainRoom))) }
     }
     _ <- presence("alice/human").map(assertEquals(_, Presence.Away))

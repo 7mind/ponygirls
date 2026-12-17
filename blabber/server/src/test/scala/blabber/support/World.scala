@@ -1,6 +1,6 @@
 package blabber.support
 
-import blabber.{ChatSearchUnits, IndexStart, QueryVectors, SearchApi}
+import blabber.{ChatAdmissions, ChatApi, ChatModule, ChatTiming, IndexStart, SearchApi, SearchModule, SweepApi}
 import blabber.application.*
 import blabber.domain.*
 import blabber.http.LiveCommits
@@ -9,13 +9,14 @@ import blabber.auth.Standing
 import blabber.storage.{BlabberStorage, ChatReads, ChatStore, ChatTransaction, MemoryBlabberStorage, MemorySearchRestart, PostgresBlabberStorage, PostgresChatStore, RoomSummary}
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
+import distage.{Activation, ModuleDef}
 import java.nio.file.Path
-import java.time.{Duration, Instant}
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicLong
 import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.{CandidatePolicy, EmbeddingClient, EmbeddingSpace, RetrievalMode, RetrievalStore}
 import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTables, RetrievalTransactions}
-import ponygirls.runtime.{CheckedIO, CheckedIOError, JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
+import ponygirls.runtime.{CatsIOInjector, CheckedIO, JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
 object Fixtures {
@@ -37,6 +38,7 @@ object Fixtures {
   val live: LiveLimits = LiveLimits(socketsPerAccount = 32, socketsPerSession = 8, frameBytes = 1024, queuedFrames = 64, queuedBytes = 65536)
   val PresenceWindow: FiniteDuration = 60.seconds
   val RetentionDays = 30
+  val SweepInterval: FiniteDuration = 5.minutes
   val MainRoom = "deploy-sync"
   /** `retrieval.maxChunkBytes` of `blabber/docs/config.example.json`. */
   val Projection: ProjectionPolicy = ProjectionPolicy(8192)
@@ -57,35 +59,37 @@ final case class Announced(room: String, head: Int)
 /** One service instance over a store, with the clock, signals, limiter, commit listener and moderation log a test
   * inspects. Every announcement also reaches `commits`, the live hints' listener, which a test of the live socket
   * hands to its hub. */
-final class World(val store: ObservedStore, val time: ManualTime, val signals: RoomSignals, val limiter: PostLimiter, val service: ChatService,
-  val search: SearchApi, val reproject: IO[Long], val commits: LiveCommits, announcements: Ref[IO, Vector[Announced]], moderation: Ref[IO, Vector[String]]) {
+final class World(val store: ObservedStore, val time: ManualTime, val signals: RoomSignals, val service: World.Calls,
+  val reproject: IO[Long], val commits: LiveCommits, announcements: Ref[IO, Vector[Announced]], val notices: Ref[IO, Vector[String]]) {
   import Fixtures.*
+  export service.{chat, limiter, search}
 
   def announced: IO[Vector[Announced]] = announcements.get
-  def moderated: IO[Vector[String]] = moderation.get
+  def moderated: IO[Vector[String]] = notices.get
+  def sweeping: IO[Nothing] = service.sweeper.run.rethrow
 
   def attach(caller: Caller, session: String, nick: String, room: String = MainRoom, about: String = "", accept: Accept = Accept.Room,
     topic: Option[String] = None, agent: Option[AgentInfo] = None): IO[Attached] =
-    service.attach(caller, Attach(room, session, agent.getOrElse(agentOf(session)), nick, about, accept, topic))
+    chat.attach(caller, Attach(room, session, agent.getOrElse(agentOf(session)), nick, about, accept, topic)).rethrow
   def post(caller: Caller, session: String, body: String, to: Vector[String] = Vector.empty, replyTo: Option[Int] = None,
     requestId: String = Fixtures.requestId(), room: String = MainRoom): IO[Posted] =
-    service.post(caller, Post(room, session, to, body, replyTo, requestId))
+    chat.post(caller, Post(room, session, to, body, replyTo, requestId)).rethrow
   def pull(caller: Caller, session: String, after: Int, limit: Int = limits.pullMaxLimit, waitMs: Int = 0, activity: Activity = Activity.Idle,
     room: String = MainRoom): IO[Pulled] =
-    service.pull(caller, Pull(room, session, after, limit, waitMs, activity))
+    chat.pull(caller, Pull(room, session, after, limit, waitMs, activity)).rethrow
   def read(caller: Caller, before: Option[Int] = None, after: Option[Int] = None, limit: Int = limits.historyMaxLimit, room: String = MainRoom,
     othersDirect: Boolean = false): IO[HistoryResult] =
-    service.history(caller, History(room, before, after, limit, othersDirect))
+    chat.history(caller, History(room, before, after, limit, othersDirect)).rethrow
   def history(caller: Caller, before: Option[Int] = None, limit: Int = limits.historyMaxLimit, room: String = MainRoom): IO[Vector[Message]] =
     read(caller, before = before, limit = limit, room = room).map(_.messages)
   /** Everything stored in the room: what an administrator reads who asks for others' direct messages too. */
   def all(room: String = MainRoom, limit: Int = limits.historyMaxLimit): IO[Vector[Message]] =
     read(Root, limit = limit, room = room, othersDirect = true).map(_.messages)
-  def join(caller: Caller, room: String = MainRoom, about: String = "", topic: Option[String] = None): IO[Joined] = service.join(caller, Join(room, about, topic))
+  def join(caller: Caller, room: String = MainRoom, about: String = "", topic: Option[String] = None): IO[Joined] = chat.join(caller, Join(room, about, topic)).rethrow
   def say(caller: Caller, body: String, to: Vector[String] = Vector.empty, replyTo: Option[Int] = None, requestId: String = Fixtures.requestId(),
     room: String = MainRoom): IO[Posted] =
-    service.say(caller, Say(room, to, body, replyTo, requestId))
-  def archive(caller: Caller, archived: Boolean, room: String = MainRoom): IO[Room] = service.archive(caller, ArchiveRoom(room, archived))
+    chat.say(caller, Say(room, to, body, replyTo, requestId)).rethrow
+  def archive(caller: Caller, archived: Boolean, room: String = MainRoom): IO[Room] = chat.archive(caller, ArchiveRoom(room, archived)).rethrow
   def entry(caller: Caller, room: String = MainRoom): IO[RoomSummary] =
     service.rooms(caller).map(_.find(_.room.id == room).getOrElse(throw new AssertionError("no room entry " + room)))
   def detachSession(caller: Caller, session: String, room: String = MainRoom): IO[Unit] = service.detach(caller, Detach(room, Some(session), None))
@@ -98,6 +102,21 @@ final class World(val store: ObservedStore, val time: ManualTime, val signals: R
     service.roster(caller, room).map(_.participants.find(_.participant.handle.text == handle).getOrElse(throw new AssertionError("no participant " + handle)))
 }
 object World {
+  /** The existing contracts expect a raised refusal, like http4s. `chat` also exposes the typed result directly. */
+  final class Calls(val chat: ChatApi, val search: SearchApi, val sweeper: SweepApi, val limiter: PostLimiter) {
+    def detach(caller: Caller, command: Detach): IO[Unit] = chat.detach(caller, command).rethrow
+    def leave(caller: Caller, room: String): IO[Unit] = chat.leave(caller, room).rethrow
+    def markRead(caller: Caller, command: MarkRead): IO[Int] = chat.markRead(caller, command).rethrow
+    def roster(caller: Caller, room: String): IO[Roster] = chat.roster(caller, room).rethrow
+    def rooms(caller: Caller): IO[Vector[RoomSummary]] = chat.rooms(caller).rethrow
+    def shows(caller: Caller, room: String): IO[Unit] = chat.shows(caller, room).rethrow
+    def withdrawn(caller: Caller, room: String): IO[Unit] = chat.withdrawn(caller, room).rethrow
+    def members(rooms: Set[String]): IO[Map[String, Set[String]]] = chat.members(rooms).rethrow
+    def readableRooms(caller: Caller): IO[Map[String, Int]] = chat.readableRooms(caller).rethrow
+    def sweepRooms: IO[Swept] = chat.sweepRooms.rethrow
+    def sweep: IO[blabber.storage.Expired] = chat.sweep.rethrow
+  }
+
   /** Requests and retention through the same store. */
   def create(store: ChatStore, limits: Limits): IO[World] = create(store, store, limits)
   /** Retention through `background`, which the world does not observe. */
@@ -121,20 +140,24 @@ object World {
     time <- ManualTime.create(start)
     signals <- RoomSignals.create
     announcements <- Ref.of[IO, Vector[Announced]](Vector.empty)
-    moderation <- Ref.of[IO, Vector[String]](Vector.empty)
+    notices <- Ref.of[IO, Vector[String]](Vector.empty)
     commits <- LiveCommits.create
-    limiter = new PostLimiter(limits.postsPerMinute, Duration.ofMillis(limits.duplicateWindow.toMillis), limiterCapacity)
-    listener = new CommitListener {
-      def committed(room: String, head: Int): IO[Unit] = announcements.update(_ :+ Announced(room, head)) *> commits.committed(room, head)
+    listener = new CommitListener[CheckedIO] {
+      def committed(room: String, head: Int): CheckedIO[Nothing, Unit] = announcements.update(_ :+ Announced(room, head)) *> commits.committed(room, head)
     }
     indexer = new MessageIndexer(setup.projection, parts)
     backgroundStore = if (background eq store) observed else background
-    service = new ChatService(observed, backgroundStore, signals, limiter, time, limits, Fixtures.PresenceWindow,
-      Fixtures.RetentionDays, othersDirectAllowed, listener, indexer, line => moderation.update(_ :+ line))
-    search = new SearchService.Impl[CheckedIO](new ChatSearchUnits(observed), new QueryVectors(setup.queries), time.now.map(Right(_)),
-      SearchSettings(othersDirectAllowed, setup.candidatesPerLeg))(using new CheckedIOError)
+    settings = ChatSettings(limits, Fixtures.PresenceWindow, Fixtures.RetentionDays, othersDirectAllowed, limiterCapacity, Fixtures.SweepInterval)
+    graph = new ModuleDef {
+      make[ManualTime].fromValue(time)
+      include(new ChatModule(ChatAdmissions(observed, backgroundStore), signals, settings, listener, indexer, line => notices.update(_ :+ line)))
+      include(new SearchModule(observed, setup.queries, time, SearchSettings(othersDirectAllowed, setup.candidatesPerLeg)))
+      make[Calls]
+    }
+    // The fixture owns all resources (including the store) outside this graph of pure constructors.
+    service <- CatsIOInjector().produceGet[Calls](graph, Activation(ChatTiming -> ChatTiming.Manual)).use(IO.pure)
     reproject = IO.defer(IndexStart.reproject(backgroundStore, indexer, setup.projection))
-  } yield new World(observed, time, signals, limiter, service, search, reproject, commits, announcements, moderation)
+  } yield new World(observed, time, signals, service, reproject, commits, announcements, notices)
 }
 
 /** How a world searches: the client of the embedding endpoint (none: lexical search only, as a server without an

@@ -134,7 +134,7 @@ abstract class StoreFailureHttpContract(world: FailingRoutes) extends ChatSuite 
         chat <- Resource.eval(World.create(store, Fixtures.limits))
         sessions <- Resource.eval(TestSessions.create)
         lines <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
-        hub <- LiveHub.resource(chat.service, chat.service, chat.commits, Fixtures.live, LiveTiming(Routes.Heartbeat), chat.time, line => lines.update(_ :+ line))
+        hub <- LiveHub.resource(chat.chat, chat.chat, chat.commits, Fixtures.live, LiveTiming(Routes.Heartbeat), chat.time, line => lines.update(_ :+ line))
         _ <- Resource.eval(chat.join(AlicePerson))
         _ <- Resource.eval(chat.commits.whenSettled)
         socket <- hub.register(AlicePerson, sessions.standing(AlicePerson)).evalMap(_.fold(IO.raiseError[LiveSocket](new AssertionError("the socket was refused")))(IO.pure))

@@ -16,8 +16,9 @@ import scala.collection.mutable
   * known: a post that was certainly not stored is refunded; a post whose commit failed stays counted, and the retry
   * of that request (the same request id) is the same count, not a duplicate; the entries of a participant that left
   * are dropped once its detach is known to be committed. */
-final class PostLimiter(postsPerMinute: Int, duplicateWindow: Duration, capacity: Int) {
+final class PostLimiter(settings: PostLimiter.Settings) {
   import PostLimiter.*
+  import settings.*
   require(postsPerMinute > 0 && !duplicateWindow.isNegative && !duplicateWindow.isZero && capacity > 0, "invalid post limits")
 
   /** How long a counted post matters to either limit. */
@@ -73,6 +74,8 @@ final class PostLimiter(postsPerMinute: Int, duplicateWindow: Duration, capacity
   def participants: Int = synchronized(posts.size)
 }
 object PostLimiter {
+  final case class Settings(postsPerMinute: Int, duplicateWindow: Duration, capacity: Int)
+
   /** The window of `postsPerMinute`. */
   val RateWindow: Duration = Duration.ofMinutes(1)
   /** The production bound of the map: participants with a post inside their windows, over all rooms. */
