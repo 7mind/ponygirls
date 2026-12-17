@@ -7,7 +7,7 @@ import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoo
 import blabber.retrieval.{MessageIndexer, PartBounds}
 import blabber.storage.TransferRefused
 import blabber.storage.clickhouse.StoreCollection
-import cats.effect.{ExitCode, IO, IOApp}
+import cats.effect.{ExitCode, IO, IOApp, Resource}
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host, Port}
 import distage.*
@@ -50,17 +50,13 @@ object Main extends IOApp {
         if (command == "migrate-store") StoreCommands.migrate(config, new Standing(() => auth))
         else (if (command == "migrate") IO.pure(None) else stage("web-root", WebRoot.load(config.webRoot))).flatMap { pages =>
         if (command == "check-config") IO.unit
-        else {
-          // What every caller is judged against, from the start on: the storage's chat units judge under it, and the
-          // account layer publishes every reload into it.
-          val published = new PublishedAuth(auth)
-          val standing = new Standing(() => published.current)
-          (awaited(config, standing, address.nonEmpty) *> opened(config, standing, address.nonEmpty, adjustEngine).use { store =>
-            // The layout needs no identity of the embedding endpoint and is the whole of `migrate`; `serve` then opens
-            // the index of the store it laid out.
+        else withLayout(config, auth, address.nonEmpty, adjustEngine) { (published, store, laid) =>
+          address.fold(IO.unit) { listen =>
             val collection = store.collection.fold(IO.never[Nothing])(_.run(delay, notice, line => IO(System.err.println(line))))
-            indexStart(config, store).layout.flatMap(laid => address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, laid, store.fault, collection, _)))
-          }).adaptError { case error: ProvisioningException => unprovisioned(error) }
+            val reload = IO.blocking(BlabberAuth.load(Config.load(Path.of(path)).auth))
+            val ready = IO(unobserved.settle(None)) *> IO.println(s"$Service: ready")
+            GracefulShutdown.resource.use(stop => serve(config, reload, auth, published, pages, laid.opened, store.fault, collection, listen, ready).race(stop).void)
+          }
         }
         }
       }.as(ExitCode.Success)
@@ -118,7 +114,7 @@ object Main extends IOApp {
   private val unobserved = new StartFailure.Unobserved(error => System.err.println(StartFailure.line(Service, "background", StartFailure.classify(error, known), None)))
   override protected def reportFailure(error: Throwable): IO[Unit] = IO(unobserved.report(error))
 
-  private def listener(config: Config): (Host, Port) =
+  private[blabber] def listener(config: Config): (Host, Port) =
     (Host.fromString(config.listenHost).getOrElse(throw ConfigFault("invalid configuration: listenHost")), Port.fromInt(config.listenPort).getOrElse(throw ConfigFault("invalid configuration: listenPort")))
 
   private val time = TimeSource.system
@@ -129,21 +125,32 @@ object Main extends IOApp {
     * only place where the server builds one. */
   private def indexStart(config: Config, store: Opened): IndexStart =
     new IndexStart(store.opening, config.retrieval, ManifestTiming.Production, time.now, notice, staged(_))
-  private def serve(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], laid: IndexStart#LaidOut,
-    fault: IO[Nothing], collection: IO[Nothing], address: (Host, Port)): IO[Unit] =
-    GracefulShutdown.resource.use(stop => (laid.opened, ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2)).tupled
-      .use((index, runtime) => serveOwned(config, file, auth, published, pages, index, fault, collection, runtime, address)).race(stop).void)
-  /** Every `authReloadMs` the configuration file is read again and its accounts installed and published (design 4.3); a
+  /** The layout needs no embedding identity and is the whole of `migrate`. The serving account layer publishes
+    * reloads into the same snapshot that the storage's chat units judge against from the start. */
+  private[blabber] def withLayout(config: Config, auth: BlabberAuth, serving: Boolean, adjustEngine: EngineConfig => EngineConfig = identity)(
+    use: (PublishedAuth, Opened, IndexStart#LaidOut) => IO[Unit]): IO[Unit] = {
+    val published = new PublishedAuth(auth)
+    val standing = new Standing(() => published.current)
+    (awaited(config, standing, serving) *> opened(config, standing, serving, adjustEngine).use { store =>
+      indexStart(config, store).layout.flatMap(laid => use(published, store, laid))
+    }).adaptError { case error: ProvisioningException => unprovisioned(error) }
+  }
+  /** The host owns shutdown and readiness reporting; this scope owns the index, runtime, listener and workers. */
+  private[blabber] def serve(config: Config, reload: IO[BlabberAuth], auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot],
+    opened: Resource[IO, Indexed], fault: IO[Nothing], collection: IO[Nothing], address: (Host, Port), ready: IO[Unit]): IO[Unit] =
+    (opened, ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2)).tupled
+      .use((index, runtime) => serveOwned(config, reload, auth, published, pages, index, fault, collection, runtime, address, ready))
+  /** Every `authReloadMs` the accounts are loaded again, installed and published (design 4.3); a
     * refused reload is published as the failure, so every account decision fails closed until it is repaired. One line
     * when the outcome changes, never a value. Members outside `auth` take effect at the next start. */
-  private def reloads(config: Config, file: Path, accounts: AccountLayer, time: TimeSource, notice: String => IO[Unit]): IO[Nothing] = {
+  private def reloads(config: Config, reload: IO[BlabberAuth], accounts: AccountLayer, time: TimeSource, notice: String => IO[Unit]): IO[Nothing] = {
     def describe(error: Throwable): String = error match {
       case fault: ConfigFault => fault.message
       case TransferRefused.RetiredWrite => TransferRefused.RetiredWrite.text
       case other => other.getClass.getSimpleName
     }
     def loop(refused: Option[String]): IO[Nothing] = time.sleep(config.authReload) *>
-      accounts.reload(IO.blocking(BlabberAuth.load(Config.load(file).auth))).flatMap { result =>
+      accounts.reload(reload).flatMap { result =>
         val now = result.left.toOption.map(describe)
         IO.whenA(now != refused)(now.fold(notice("accounts: configuration reload applied"))(text => notice(s"accounts: configuration reload refused: $text"))) *>
           loop(now)
@@ -158,8 +165,8 @@ object Main extends IOApp {
   private[blabber] val ModelsViewAbsent = "models view: not on this store"
   /** `index`: the open index of the start, whose binding of the embedding service (`index.embedding`) lives as long
     * as the server does. `fault`: what ends the process when the store cannot be continued from. */
-  private def serveOwned(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], index: Indexed,
-    fault: IO[Nothing], collection: IO[Nothing], runtime: ImperativeRuntime, address: (Host, Port)): IO[Unit] =
+  private def serveOwned(config: Config, reload: IO[BlabberAuth], auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], index: Indexed,
+    fault: IO[Nothing], collection: IO[Nothing], runtime: ImperativeRuntime, address: (Host, Port), ready: IO[Unit]): IO[Unit] =
     (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
     val storage = index.storage
     // The Models view of the dashboard, where the storage keeps the models' readings (`BlabberStorage.models`): its
@@ -201,10 +208,10 @@ object Main extends IOApp {
           .withShutdownTimeout(2.seconds).withMaxConnections(config.maxConnections).withMaxHeaderSize(16384)
             // The listener refuses a frame whose declared length exceeds this before it reads the frame's payload.
             .withMaxWebSocketMessageSize(config.live.frameBytes).withHttpWebSocketApp(services.http.app).build.use { _ =>
-            IO(unobserved.settle(None)) *> IO.println(s"$Service: ready") *>
+            ready *>
               // Beside what serves, the store's fault: it ends the process when the store cannot be continued from; and
               // the loop that writes the models' readings, where the server measures its embedding calls.
-              stage("serve", (services.sweeper.run, worker, reloads(config, file, accounts, time, notice), fault,
+              stage("serve", (services.sweeper.run, worker, reloads(config, reload, accounts, time, notice), fault,
                 models.flatMap(_.loop).getOrElse(IO.never), collection).parTupled.void)
           }, Some(config.listenPort))
       })

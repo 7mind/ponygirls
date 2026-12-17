@@ -276,7 +276,10 @@ object Config:
 
   def load(path: Path): Config =
     val source = ponygirls.runtime.BoundedSecretFile.read(path.toAbsolutePath,1048576)
-    val c = CurrentWire.parse(source).hcursor
+    decode(CurrentWire.parse(source))
+
+  private[manure] def decode(source: Json): Config =
+    val c = source.hcursor
     val known = Set("listen_address","port","data_dir","api_origin","content_mode","content_suffix","loopback_dev","allow_insecure_http","allowed_api_origins","trusted_proxies","users","storage","files","database","clickhouse","mongodb","native_mode","posix_library","dashboard_dir","unlock_shell_dir","viewer_dir","storage_quota_bytes","chunk_bytes","max_file_bytes","max_artifact_bytes","max_files_per_artifact","max_request_body_bytes","max_list_limit","max_connections","request_timeout_s","max_sessions_per_user","max_sessions_global","max_grants_per_artifact","rate_map_max_entries","rate_limit_per_min","unlock_rate_per_min","login_rate_per_min_per_ip","sweep_interval_s","incomplete_session_ttl_s","grant_ttl_s","one_time_grant_ttl_s","embedding","migration_receipt_dir","migration_manifest_max_bytes","migration_manifest_max_entries","root_authority","root_binding","accounts","indexing")
     Require(c.keys.exists(_.forall(known)), "bad-envelope")
     val files = PayloadFiles.choice(default(c,"files",PayloadFiles.word(defaultFiles))).getOrElse(throw DomainError("bad-envelope"))

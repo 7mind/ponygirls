@@ -109,8 +109,18 @@ final class IndexStart(opening: StoreOpening, retrieval: RetrievalConfig, timing
     /** The open index of a serving process, as [[IndexStart]] says. */
     def opened: Resource[IO, Indexed] = retrieval.embedding match {
       case None => Resource.pure(new Indexed(unprofiled, None, retrieval, notice))
-      case Some(configured) => for {
-        service <- IndexStart.service(configured, timing, event => notice(event.line), clock).adaptError(unusable).adaptError(identity)
+      case Some(configured) => open(configured, IndexStart.service(configured, timing, event => notice(event.line), clock))
+    }
+
+    /** A host may supply the declared provider in process. Never substitute it for a reported identity. */
+    private[blabber] def openedDeclared(provider: Resource[IO, EmbeddingService]): Resource[IO, Indexed] = retrieval.embedding match {
+      case Some(configured: EmbeddingConfig.Declared) => open(configured, provider)
+      case _ => Resource.eval(IO.raiseError(ConfigFault("retrieval.embedding: a declared identity is required")))
+    }
+
+    private def open(configured: EmbeddingConfig, provider: Resource[IO, EmbeddingService]): Resource[IO, Indexed] =
+      for {
+        service <- provider.adaptError(unusable).adaptError(identity)
         (saved, adoption) <- Resource.eval(decided(configured, service).adaptError(identity))
         (built, adopted) <- Resource.eval(profiled(saved, adoption, service))
         index <- Resource.eval(IO.fromOption(built.index)(new IllegalStateException("start invariant: a storage with an embedding profile has no index for the worker")))
@@ -119,7 +129,6 @@ final class IndexStart(opening: StoreOpening, retrieval: RetrievalConfig, timing
         clients <- Resource.eval(SearchIndex.clients(binding, retrieval.maxConcurrent, retrieval.maxQueued, recording.fold(EmbeddingTelemetry.noop)(_.recorder.embedding))
           .adaptError(unusable).adaptError(identity))
       } yield new Indexed(built, Some(new IndexEmbedding(binding, adoption, clients, index, recording.map(new MeasuredEmbedding(binding, adopted, _)))), retrieval, notice)
-    }
   }
 
   /** Steps 1 to 4: the adoption the record holds, and what the start makes of it and of the service's answer. */

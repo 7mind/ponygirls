@@ -129,9 +129,9 @@ object Main extends IOApp:
     * brought up without a profile, and the manifest's ledger is neither read nor written. `lines` is given what the
     * start writes beside its failure, and afterwards each transition of the embedding service's binding. */
   private[manure] def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,RuntimeServices] =
-    buildResources(config,recover,provider,watch,lines,identity)
-  private def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],watch: SearchEmbedding.Watch,
-    lines: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig): Resource[IO,RuntimeServices] = for
+    buildResources(config,recover,provider,embedding(config,watch,lines),lines,identity)
+  private def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],
+    embeddings: => Resource[IO,Option[EmbeddingService]],lines: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig): Resource[IO,RuntimeServices] = for
     storeFiles <- Resource.eval(Option.when(config.files == PayloadFiles.InStore)(
       stage("config",IO(config.validate()) *> StoreModules.storeFiles(config,activation(config)))).sequence)
     selected = activation(config)
@@ -142,7 +142,7 @@ object Main extends IOApp:
     _ <- Resource.eval(stage("database-wait",process.await))
     // The process's one pool (restart-robustness spec §5); `migrate` opens the compatible pool on use (one connection).
     storage <- process.connect.adaptError(staged("database"))
-    models <- if recover then embedding(config,watch,lines).adaptError(staged("embedding")) else Resource.pure[IO,Option[EmbeddingService]](None)
+    models <- if recover then embeddings.adaptError(staged("embedding")) else Resource.pure[IO,Option[EmbeddingService]](None)
     gate <- Resource.eval(Semaphore[IO](1L))
     credentials <- CredentialGate.resource
     graph <- Resource.make(IO.pure(CatsIOInjector().produceGet[RuntimeServices](new ModuleDef {
@@ -269,8 +269,24 @@ object Main extends IOApp:
     runServer(path,ready,IO.sleep(StoreCollection.Interval),standardError,identity)
   private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit],collectionDelay: IO[Unit],
     collectionLog: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig): IO[Unit] = stage("config",servingConfig(path)).flatMap { (config,address) =>
+    serve(config,address,embedding(config,SearchEmbedding.Watch.production,standardError),
+      (origin,port) => IO(unobserved.settle(None)) *> ready(origin,port),collectionDelay,collectionLog,clickHouseLimits)
+  }
+  /** In-process serving takes its own declared embedding provider and readiness signal, not the command's
+    * process-wide failure reporter. Never open a persistent store or a payload root with this provider. */
+  private[manure] def serveMemory(config: Config,embeddings: => Resource[IO,EmbeddingService],ready: IO[Unit]): IO[Unit] =
+    stage("config",IO {
+      Require(config.store == StoreConfig.Memory && config.files == PayloadFiles.InStore &&
+        config.loopbackDev && config.listenAddress == "127.0.0.1" && config.apiOrigin.host == config.listenAddress &&
+        config.apiOrigin.port == config.port && config.embedding.exists(_.identity.isInstanceOf[EmbeddingIdentity.Declared]),"bad-envelope")
+      listener(config)
+    }).flatMap { address =>
+      serve(config,address,embeddings.map(Some(_)),(_,_) => ready,IO.sleep(StoreCollection.Interval),standardError,identity)
+    }
+  private def serve(config: Config,address: (Host,Port),embeddings: => Resource[IO,Option[EmbeddingService]],
+    ready: (String,Int) => IO[Unit],collectionDelay: IO[Unit],collectionLog: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig): IO[Unit] =
     stage("assets",requireAssetDirectories(config)) *>
-      buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),SearchEmbedding.Watch.production,standardError,clickHouseLimits).use { services =>
+      buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),embeddings,standardError,clickHouseLimits).use { services =>
     val sweeper = (IO.sleep(config.sweepInterval) *> services.artifacts.sweep().void.handleErrorWith(_ => IO.unit)).foreverM
     val indexer = services.worker.run
     // The loop that writes the models' readings: none for a lexical-only server. It is cancelled with the two above,
@@ -292,9 +308,8 @@ object Main extends IOApp:
           val uri = java.net.URI.create(config.apiOrigin.value)
           config.apiOrigin.scheme + "://" + uri.getHost + ":" + port
         else config.apiOrigin.value
-        IO(services.http.setBoundPort(port)) *>
-          IO(unobserved.settle(None)) *> ready(effective,port) *>
+        IO(services.http.setBoundPort(port)) *> ready(effective,port) *>
           stage("serve",(sweeper,indexer,models,collection).parTupled.race(services.storeFault.signal).void)
       },Some(config.port))
     }
-  }}
+  }
