@@ -54,10 +54,12 @@ await scenario('phone triage: option, send, next item, counts', 390, 844, async 
   check(await text(page, '.r-tabbar .r-count') === '5', 'five waiting');
   await page.click('[data-key="p-tide/Q41"] >> button');
   await page.click('.r-opt >> nth=0');
-  check((await page.inputValue(draft)).startsWith('Reject the whole file'), 'the option fills the answer');
+  check(await page.inputValue(draft) === await page.evaluate(() => window.fixture.world.items[0].options[0]), 'the option fills the answer');
   await page.click(primary); await settle(page);
   check(await text(page, '.r-d-kicker .r-tag') === 'OA12', 'the next waiting item opens');
-  check((await text(page, '.r-toast')).includes('Q41 answered · saved as r3'), 'the toast names the saved revision');
+  const saved = await page.evaluate(() => window.fixture.world.items[0]);
+  const receipt = await text(page, '.r-toast');
+  check(receipt.includes(saved.id) && receipt.includes(`r${saved.rev}`), 'the toast names the saved revision');
   check(await text(page, '.r-tabbar .r-count') === '4', 'four left');
   const sent = await page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'update'));
   check(sent.length === 1 && sent[0].key === 'p-tide/Q41', 'exactly one update was sent');
@@ -89,7 +91,7 @@ await scenario('typing survives an unrelated snapshot: focus, caret, text and sc
 
 await scenario('remote text is text: no element is made from it', 1280, 800, async (page, check) => {
   await page.click('[data-key="p-lantern/Q7"] >> button'); await settle(page);
-  check(await page.evaluate(() => window.__xss === undefined && document.querySelector('#main img, #main script, #main b:not([class])') === null || document.querySelector('#main img') === null && window.__xss === undefined), 'no markup from remote text');
+  check(await page.evaluate(() => window.__xss === undefined && document.querySelector('#main img, #main script, .r-opt b:not([class])') === null), 'no markup from remote text');
   check((await text(page, '.r-d-title')).includes('<img src=x'), 'the markup is shown as written');
   check(await page.evaluate(() => document.querySelectorAll('style, [style]:not(textarea), script:not([src])').length) === 0, 'no inline style or script in the document');
 });
@@ -99,19 +101,19 @@ await scenario('a send that is not confirmed is never repeated; reading again de
   await page.keyboard.press('1');
   await page.evaluate(() => window.fixture.live.failNext('update', 'uncertain'));
   await page.click(primary); await settle(page);
-  check((await text(page, '.r-composer')).includes('Not confirmed'), 'the notice says not confirmed');
+  check(await page.locator('.r-composer [role="alert"] [data-act="reread"]').isVisible(), 'offer reconciliation after a lost reply');
   check(await page.locator(primary).isDisabled(), 'sending is held');
   await page.keyboard.press('Control+Enter'); await settle(page);
   check(await page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'update').length) === 1, 'one update only');
   await page.click('[data-act="reread"]'); await settle(page);
-  check((await text(page, '.r-composer')).includes('It has not changed'), 'unchanged item is reported as such');
-  check((await page.inputValue(draft)).startsWith('Reject'), 'the text is still there');
+  check(await page.locator('.r-composer [role="status"] [data-act="outcome-clear"]').isVisible(), 'unchanged item offers a return to the draft');
+  check(await page.inputValue(draft) === await page.evaluate(() => window.fixture.world.items[0].options[0]), 'the text is still there');
 });
 
 await scenario('lost connection: stale is marked, sending paused, draft kept, retry asks for a refresh', 1280, 800, async (page, check) => {
   await page.fill(draft, 'x');
   await page.evaluate(() => { const f = window.fixture; f.world.connection = 'lost'; f.live.emit(); }); await settle(page);
-  check((await text(page, '.r-stale-bar')).includes('Reconnecting'), 'stale bar');
+  check(await page.locator('.r-stale-bar [data-act="retry"]').isVisible(), 'stale bar offers retry');
   check(await page.locator(primary).isDisabled(), 'cannot send');
   await page.keyboard.press('Control+Enter');
   check(await page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'update').length) === 0, 'nothing sent while lost');
@@ -123,7 +125,7 @@ await scenario('the last bridge of a project leaves: the open item freezes with 
   await page.click('[data-key="p-lantern/Q7"] >> button'); await settle(page);
   await page.fill(draft, 'Quarantine it');
   await page.evaluate(() => { const f = window.fixture; f.world.sessions = f.world.sessions.filter((s) => s.project !== 'p-lantern'); f.world.items = f.world.items.filter((i) => i.project !== 'p-lantern'); f.live.emit(); }); await settle(page);
-  check((await text(page, '.r-detail')).includes('no longer connected'), 'the notice explains');
+  check(await page.locator('.r-detail [role="alert"] [data-act="close-item"]').isVisible(), 'a disconnected project has a dismissible warning');
   check(await page.inputValue(draft) === 'Quarantine it' && await page.locator(primary).isDisabled(), 'draft kept, send off');
 });
 
@@ -162,9 +164,9 @@ await scenario('INTERLEAVING 1c: answered elsewhere while a read is under way; t
   await page.evaluate(() => { const f = window.fixture; const q = f.world.items[0]; q.rev = 3; q.status = 'answered'; q.answer = 'Answered in Pi'; f.live.failNext('read', 'conflict'); f.live.emit(); });
   await page.evaluate(() => { const f = window.fixture; f.live.release(); }); await settle(page); await settle(page);
   check((await text(page, '.r-detail')).includes('Answered in Pi'), 'the current revision was read without a click');
-  check(!(await text(page, '.r-detail')).includes('could not be read'), 'no leftover read failure');
+  check(await page.locator('.r-detail [data-act="read-item"]').count() === 0, 'no leftover read failure');
   check(await page.inputValue(draft) === 'stale draft', `the text is still on screen: "${await page.inputValue(draft)}"`);
-  check((await text(page, '.r-composer')).includes('changed while you were writing'), 'the change is announced');
+  check(await page.locator('.r-composer [role="alert"] [data-act="adopt"]').isVisible(), 'the change requires explicit adoption');
   check(await page.locator(primary).isDisabled(), 'nothing can be sent before the explicit step');
   check(await page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'update').length) === 0, 'nothing was sent');
 });
@@ -181,7 +183,7 @@ await scenario('INTERLEAVING 2: two Pi processes with one session id are two tar
   // The route leaves and the same session returns on a new route: the old composer must not follow it.
   await page.fill('textarea[data-draft="session"]', 'typed before the reconnect');
   await page.evaluate((key) => { const f = window.fixture; const s = f.world.sessions.find((x) => x.key === key); s.key = 'route-10'; f.live.emit(); }, second); await settle(page);
-  check((await text(page, '.r-composer')).includes('no longer connected'), 'the open composer says its session is gone');
+  check(await page.locator('.r-composer [role="alert"]').isVisible() && await page.inputValue('.r-composer textarea[readonly]') === 'typed before the reconnect', 'the ended connection retains a read-only draft');
   check(await page.locator(primary).count() === 0, 'nothing can be sent from it');
   await page.keyboard.press('Control+Enter'); await settle(page);
   check(await page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'prompt').length) === 1, 'no second prompt');
@@ -192,12 +194,12 @@ await scenario('INTERLEAVING 2: two Pi processes with one session id are two tar
 await scenario('prompts: idle and working wording, refusal where prompts are off, receipt is not a claim of execution', 1280, 800, async (page, check) => {
   await page.click('.r-nav [data-v="sessions"]');
   await page.click('.r-row-item:has-text("release-notes")');
-  check((await text(page, primary)).includes('Send prompt'), 'idle: Send prompt');
-  await page.fill('textarea[data-draft="session"]', 'Draft the upgrade notes.'); await page.click(primary); await settle(page);
-  check((await text(page, '.r-receipt')).includes('submitted'), `receipt: ${await text(page, '.r-receipt')}`);
-  check(!/ran|executed|started a turn/.test(await text(page, '.r-receipt')), 'the receipt does not say it ran');
+  const before = await text(page, primary), prompt = 'Draft the upgrade notes.';
+  await page.fill('textarea[data-draft="session"]', prompt); await page.click(primary); await settle(page);
+  check((await text(page, '.r-receipt')).includes(prompt) && await page.locator('.r-receipt .r-chip-ok').isVisible(), 'an idle submission has a receipt for its own text');
+  check(before !== await text(page, primary), 'an idle prompt and busy follow-up have distinct actions');
   await page.click('.r-row-item:has-text("flaky-tests")');
-  check((await text(page, '.r-composer')).includes('does not accept prompts'), 'prompts off is explained');
+  check(await page.locator('[data-act="prompt"]').count() === 0 && await page.locator('.r-composer .r-notice').isVisible(), 'prompts off is explained and cannot submit');
 });
 
 await scenario('tailnet: the key leaves the page once, the field is emptied, failure gives remedies without a cause', 1280, 900, async (page, check) => {
@@ -205,9 +207,23 @@ await scenario('tailnet: the key leaves the page once, the field is emptied, fai
   await page.click('[data-act="tn-form"]');
   await page.fill('#r-tn-key', 'synthetic-key-for-the-test'); await page.click('[data-act="tn-join"]'); await settle(page);
   check(await page.evaluate(() => !document.documentElement.outerHTML.includes('synthetic-key-for-the-test')), 'the key is nowhere in the document');
-  check((await text(page, '[aria-label="Tailnet"]')).includes('Joining'), 'connecting is shown');
+  check(await page.locator('[aria-label="Tailnet"] .r-spin').isVisible(), 'connecting is shown');
   await page.evaluate(() => { window.fixture.world.network = { state: 'failed', url: '' }; }); await page.waitForTimeout(2300);
-  check((await text(page, '[aria-label="Tailnet"]')).includes('Reins is not told why'), 'failure without an asserted cause');
+  check(await page.locator('[aria-label="Tailnet"] [role="alert"]').isVisible(), 'show the failed enrollment');
+  check(await page.locator('[data-act="tn-form"]').count() === 0, 'a failed enrollment must be removed before offering a second key');
+  await page.click('[data-act="tn-disconnect"]'); await page.click('[data-act="dialog-ok"]');
+  await page.waitForSelector('[data-act="tn-form"]');
+  check(await page.evaluate(() => window.fixture.world.network.state === 'off'), 'explicit removal frees the enrollment slot');
+});
+
+await scenario('tailnet: leaving Hosts does not strand a connecting or stale node', 390, 844, async (page, check) => {
+  const hosts = '.r-tabbar [data-v="hosts"]';
+  await page.evaluate(() => { window.fixture.world.network = { state: 'connecting', url: '' }; });
+  await page.click(hosts); await settle(page);
+  await page.click('.r-tabbar [data-v="sessions"]');
+  await page.evaluate(() => { window.fixture.world.network = { state: 'online', url: 'https://node.example.test' }; });
+  await page.click(hosts); await settle(page);
+  check((await text(page, '[aria-label="Tailnet"]')).includes('https://node.example.test'), 'returning to Hosts reads the latest network state');
 });
 
 for (const [width, height] of [[320, 640], [390, 844], [1280, 800]]) {

@@ -282,7 +282,7 @@ export class App {
     if (element instanceof HTMLButtonElement && element.disabled) return;
     const value = element.dataset['v'] ?? '', key = element.dataset['key'] ?? '';
     switch (element.dataset['act']) {
-      case 'nav': this.view = value as View; this.menu = false; if (this.env.phone() && this.view !== 'hosts') this.show[this.view] = 'list'; if (this.view === 'hosts' && this.network.status === null) this.askNetwork('status'); break;
+      case 'nav': this.view = value as View; this.menu = false; if (this.env.phone() && this.view !== 'hosts') this.show[this.view] = 'list'; if (this.view === 'hosts') this.askNetwork('status'); break;
       case 'menu': this.menu = !this.menu; break;
       case 'theme': document.dispatchEvent(new CustomEvent('ui:theme-choice', { detail: document.documentElement.dataset['theme'] === 'dark' ? 'light' : 'dark' })); this.menu = false; break;
       case 'retry': this.live.refresh(); break;
@@ -743,12 +743,12 @@ export class App {
       body = [h('p.muted', null, 'Reins can join your own tailnet, so that you and your hosts reach it without the public web. The tailnet only carries the connection: signing in there is the same as here.'),
         h('div', null, h('button.btn.btn-primary', { 'data-act': 'tn-form', 'data-v': '1', type: 'button' }, icon('plus'), 'Add your tailnet'))];
     } else if (state === 'connecting') {
-      body = h('div.notice.notice-info', null, spinner(), h('div.notice-body', null, h('span.notice-title', null, 'Joining your tailnet…'), h('span', null, 'This can take up to a minute.')));
+      body = h('div.notice.notice-info', null, spinner(), h('div.notice-body', null, h('span.notice-title', null, 'Joining your tailnet…'), h('span', null, 'Setup can take up to two minutes.')));
     } else if (state === 'failed') {
       body = h('div.notice.notice-danger', { role: 'alert' }, icon('alert'), h('div.notice-body', null, h('span.notice-title', null, 'The tailnet connection failed'),
-        h('span', null, 'Reins is not told why. A one-time key is spent by an attempt, so start again with a new one. What usually helps:'),
+        h('span', null, 'Remove the failed enrollment before adding a new key. The previous key may already have been used. Check the following:'),
         h('ul.small', null, ['Create a fresh key: one-time, not expired, not used before.', 'Turn on HTTPS certificates and MagicDNS in the tailnet; signing in needs HTTPS.', 'If the tailnet approves devices by hand, approve the new Reins node.', 'Check that the node was not removed or disabled in the admin console.'].map((line) => h('li', null, `· ${line}`))),
-        h('div.notice-actions', null, h('button.btn.btn-sm', { 'data-act': 'tn-form', 'data-v': '1', type: 'button' }, 'Try again with a new key'), h('button.btn.btn-ghost.btn-sm', { 'data-act': 'tn-disconnect', type: 'button' }, 'Remove'))));
+        h('div.notice-actions', null, h('button.btn.btn-sm', { 'data-act': 'tn-disconnect', disabled: net.busy, type: 'button' }, 'Remove failed enrollment…'))));
     } else {
       const url = net.status?.url ?? '';
       body = [h('dl.facts', null,
@@ -770,7 +770,7 @@ export class App {
       h('section.path', { 'aria-label': 'Access path' },
         h('div.path-node', null, h('h3', null, icon('user'), 'This browser'), h('p', null, `Signed in as ${this.user.login || this.user.displayName}.`), h('p.mono', null, this.env.origin.replace(/^https?:\/\//, ''))),
         h('div.path-link', { 'data-live': String(live) }, h('span', null, live ? 'live' : 'retrying')),
-        h('div.path-node', null, h('h3', null, icon('reins'), 'Reins server'), h('p', null, 'Relays what is live.'), h('p', null, 'Keeps accounts and access tokens only.')),
+        h('div.path-node', null, h('h3', null, icon('reins'), 'Reins server'), h('p', null, 'Relays what is live.'), h('p', null, 'Stores account and tailnet settings, not session history.')),
         h('div.path-link', { 'data-live': String(live && sessions.length > 0) }, h('span', null, sessions.length > 0 ? 'live' : 'none')),
         h('div.path-node', null, h('h3', null, icon('sessions'), 'Pi'), h('p', null, `${sessions.length} ${sessions.length === 1 ? 'session' : 'sessions'} on ${rows.length} ${rows.length === 1 ? 'host' : 'hosts'}.`), h('p', null, `${shared} project ${shared === 1 ? 'inbox' : 'inboxes'} shared.`))),
       h('section.card', { 'aria-label': 'Pi hosts' },
