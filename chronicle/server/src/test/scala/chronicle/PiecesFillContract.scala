@@ -369,14 +369,17 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       val hooks=new PiecesFillFixture.Hooks
       hooks.committed=() => if(ready.getCount!=0L && history(f,filled).lastOption.exists(_.state==State.Sealed)) {
         ready.countDown()
-        assert(proceed.await(10,TimeUnit.SECONDS))
+        val released=proceed.await(10,TimeUnit.SECONDS)
+        assert(released)
       }
       try f.withFill(hooks) {
         val first=pool.submit(new Callable[Outcome] { def call(): Outcome = f.fill(filled.session,Limit) })
-        assert(ready.await(10,TimeUnit.SECONDS))
+        val sealedCheckpoint=ready.await(10,TimeUnit.SECONDS)
+        assert(sealedCheckpoint)
         assertEquals(f.fill(filled.session,Limit),Installed)
         proceed.countDown()
-        assert(Set[Outcome](AlreadyInstalled,Stale)(first.get(10,TimeUnit.SECONDS)))
+        val result=first.get(10,TimeUnit.SECONDS)
+        assert(Set[Outcome](AlreadyInstalled,Stale)(result))
         val attempts=history(f,filled)
         assertEquals(attempts.size,1)
         assertEquals(attempts.last.receipt,head(f,filled.session).map(h => Receipt.Installed(h.pin)))
