@@ -1,0 +1,4 @@
+{
+  "sbt_runs": [{"args": ["update", "stageServer"]}],
+  "fetch_artifacts": [{"coord": "org.scala-sbt:sbt:2.1.1"}]
+}
