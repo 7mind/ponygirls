@@ -537,7 +537,7 @@ Provision an empty UTF-8 PostgreSQL 18 database and an unprivileged database own
 
 Switching backends selects another inbox; it does **not** copy, merge or delete decisions. Stop Pi and close remote views before switching. Item numbers can coincide; review the item in the selected store before acting. Delivery receipts distinguish PostgreSQL databases from one another and from SQLite. Reins does not acquire inbox credentials and cannot read a project without a live, enabled bridge. Use the same backend in all Pi processes that should share a given inbox. For backups use PostgreSQL tools on PostgreSQL, not the SQLite instructions below.
 
-The synchronous store API uses a dedicated PostgreSQL worker connection per open store. A wait for the worker is bounded; a slow or unreachable database can pause Pi. An unavailable or malformed configuration is an error, never a request to switch to SQLite. After a lost commit response, check the current item before trying again; writes are not replayed.
+The synchronous store API uses a dedicated PostgreSQL worker connection per open store. A slow or unreachable database can pause Pi for up to four seconds per operation. An unavailable or malformed configuration is an error, never a request to switch to SQLite. After correcting a connection failure, run `/reload` to reconnect; the inbox will not start a new handshake on every poll. After a lost commit response, check the current item before trying again; writes are not replayed.
 
 The canonical Git common directory defines a project: checkout subdirectories,
 symlinks, and linked worktrees share its two sequences, Q1, Q2, … for questions

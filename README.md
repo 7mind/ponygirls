@@ -149,6 +149,10 @@ Start with the [server README](chronicle/README.md) and
 are separate Home Manager opt-ins; neither deployment nor real-history uploads
 happen during builds/tests.
 
+### Remote Pi: Reins
+
+`nix build .#reins` builds a static GraalVM `reins-server` with the web client embedded and the userspace `reins-tsnet` gateway (x86-64 Linux). `scripts/verify reins` exercises both packaged binaries, the Pi bridge and module configurations. See [getting started](reins/README.md) and [declarative setup](reins/modules.md). Reins has its own sbt build and dependency lock.
+
 ### Unified Scala services
 
 Chronicle, Haystack and Manure are independent Scala/distage/cats-effect/http4s
@@ -162,7 +166,7 @@ The common sbt build and pinned dependency lock live at repository root:
 nix develop .#backend --command bash scripts/backend-sbt.sh 'chronicleServer/compile' 'haystackServer/compile' 'manureServer/compile'
 # Inner loop: the shared modules' suites on an owned PostgreSQL cluster, and the account web UI:
 nix develop .#chronicle --command shared/scripts/test.sh
-# Full verification of all three services and the cross-service checks (`scripts/verify <service>` for one):
+# All services and cross-service checks (`scripts/verify <service>` for one):
 scripts/verify all
 ```
 

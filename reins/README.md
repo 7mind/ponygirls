@@ -4,14 +4,14 @@ Answer a project's inbox or send a prompt to one connected Pi session. Reins run
 
 ## Try it locally
 
-From the `ponygirls` checkout:
+From the `ponygirls` checkout on x86-64 Linux, build the static server and gateway and start a local demo. The browser assets are embedded. Neither Java nor Node is needed to run the server.
 
 ```sh
-nix develop .#reins
-cd reins
-./scripts/build.sh
-java -cp 'target/server/lib/*' reins.Launcher -u repo:dummy :reins-server
+nix build .#reins
+./result/bin/reins-server -u repo:dummy :reins-server
 ```
+
+For declarative setup, see [Pi pairing, Home Manager and NixOS services](modules.md).
 
 Open http://127.0.0.1:8723 and sign in as `demo` with password `reins-demo-only`. This mode uses in-memory accounts and simulates tailnet enrollment. **Use only a disposable Pi home and project.** The sockets are real; anyone on the host can use this known login. Do not proxy the demo or enter a real Tailscale key.
 
@@ -21,20 +21,20 @@ Open http://127.0.0.1:8723 and sign in as `demo` with password `reins-demo-only`
 2. Set `PI_REINS_URL` to the canonical HTTPS origin (the demo uses the loopback URL above). Set `PI_REINS_TOKEN_FILE` to the token file's absolute path. Start Pi with the Reins extension loaded.
 3. In `/pony` → Reins → settings, enable **Share project inbox**, **Accept prompts**, or both. Both start off. Either shares session metadata. A prompt has the authority of the local Pi session; use a server trusted to exercise that authority.
 
-The local inbox remains authoritative. No transcript is uploaded. No action is replayed after reconnect. If delivery is uncertain, check Pi or reload the item before deciding whether to send again.
+Pi’s own inbox remains authoritative. SQLite is the default; [PostgreSQL for Pi](../nix/pkg/pi-extensions/ponygirls-inbox/README.md#persistence-and-isolation) is a separate option from the server’s account database. Choosing it does not migrate existing SQLite data or enable offline access. No transcript is uploaded. No action is replayed after reconnect. If delivery is uncertain, check Pi or reload the item before deciding whether to send again.
 
 See [protocol and trust boundaries](PROTOCOL.md), [accounts](accounts.md) and [the tsnet gateway](tsnet/README.md).
 
 ## Run the shared service
 
-Use one running instance, a dedicated OS user and a fresh PostgreSQL database. The relay has no shared session bus: do not load-balance the two sides over independent JVMs. Build as above. Install `target/server/lib/` and `target/reins-tsnet` together. Alternatively `nix build .#reins-tsnet` at the checkout root produces the gateway alone.
+Use one running instance, a dedicated OS user and a fresh PostgreSQL database. The relay has no shared session bus: do not load-balance the two sides over independent processes. Build as above. `nix build .#reins-tsnet` produces the gateway alone.
 
-1. Start the server with `java -cp 'target/server/lib/*' reins.Launcher -c /etc/reins/server.conf :reins-server`. The `auth` section of [accounts.md](accounts.md) is a starting point for the file. `listen.port` defaults to 8723, `gateway.socket` to `/run/reins/control.sock`. Omitting `-u repo:dummy` selects PostgreSQL and the real control socket. Missing production credentials do not select a demo.
+1. Start the server with `./result/bin/reins-server -c /etc/reins/server.conf :reins-server`. The `auth` section of [accounts.md](accounts.md) is a starting point for the file. `listen.port` defaults to 8723, `gateway.socket` to `/run/reins/control.sock`. Omitting `-u repo:dummy` selects PostgreSQL and the real control socket. Missing production credentials do not select a demo.
 2. Terminate direct HTTPS at a trusted reverse proxy on the same host. Forward the site and API to `http://127.0.0.1:8723`. Preserve WebSocket upgrades and subprotocols, allow idle intervals longer than the 12-second heartbeat, disable caching, and follow the Host, Origin and forwarding rules in [accounts.md](accounts.md#transport). Restrict local access to the listener. Keep request bodies, passwords and cookies out of logs.
 3. Run the gateway under the same UID. Create the private parent directories first, with mode 0700. Use the same `auth.allowedOrigin` as at the direct edge:
 
 ```sh
-target/reins-tsnet --socket /run/reins/control.sock --state-dir /var/lib/reins/nodes \
+./result/bin/reins-tsnet --socket /run/reins/control.sock --state-dir /var/lib/reins/nodes \
   --target http://127.0.0.1:8723 --origin https://reins.example.org
 ```
 
@@ -44,6 +44,20 @@ Treat the gateway state directory as credentials. Disconnecting forgets local no
 
 ## Development
 
-`./scripts/test.sh` builds the components, runs the Go, Scala, TypeScript and cross-language suites, and uses temporary PostgreSQL and demo instances. No Tailscale account is needed. The Scala build is separate because the role launcher and testkit require different dependencies from the root service build. It still uses the shared accounts, Baboon runtime and lossless JSON sources.
+`scripts/verify reins` at repository root checks the packaged bridge, module evaluations and deployed native binaries. It uses disposable PostgreSQL, Chromium, a scripted Pi model and simulated Tailscale nodes. It does not activate a system service or join a tailnet.
+
+See [packaging and lock refresh](packaging.md) for the offline build. For local development with the pinned JDK, from repository root:
+
+```sh
+nix develop .#reins
+cd reins
+./scripts/build.sh
+# JVM and static image have the same flags and configuration.
+java -cp 'target/server/lib/*' reins.Launcher :help
+./scripts/native.sh "$PWD/target/server/lib" "$PWD/target/reins-server"
+./target/reins-server :help
+```
+
+`./scripts/test.sh` in `reins/` builds the components, runs the Go, Scala, TypeScript and cross-language suites, and uses temporary PostgreSQL and demo instances. No Tailscale account is needed. The Scala build is separate because the role launcher and testkit require different dependencies from the root service build. It still uses the shared accounts, Baboon runtime and lossless JSON sources.
 
 Regenerate both clients' and the server's codecs with `./scripts/generate.sh`. The lock protects the original wire signatures. Change the model first, not its generated output.
