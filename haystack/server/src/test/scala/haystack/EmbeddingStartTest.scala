@@ -7,7 +7,7 @@ import haystack.auth.{AccountService, Auth}
 import haystack.domain.Fault
 import haystack.http.{Http, LiveHub, Wire}
 import haystack.retrieval.HaystackRetrieval
-import haystack.storage.{ClickHouseStorageAdapter, ContractSuite, HaystackStorage, ImportSource, ImportState, PostgresStorageAdapter, StorageAdapter, StoreUnderTest, TransferRefusal, TransferRefused}
+import haystack.storage.{ClickHouseStorageAdapter, ContractSuite, HaystackStorage, ImportSource, ImportState, MemoryStorageAdapter, PostgresStorageAdapter, StorageAdapter, StoreUnderTest, TransferRefusal, TransferRefused}
 import haystack.storage.TestSupport.*
 import io.circe.Json
 import java.nio.file.{Files, Path}
@@ -678,6 +678,8 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     } yield ()
   }
 }
+
+final class MemoryEmbeddingStartTest extends EmbeddingStartContract(MemoryStorageAdapter)
 
 /** On PostgreSQL: a database of its own for each case, on the owned cluster. */
 final class PostgresEmbeddingStartTest extends EmbeddingStartContract(PostgresStorageAdapter)

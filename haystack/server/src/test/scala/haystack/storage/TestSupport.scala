@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import ponygirls.auth.{AccountCredential, AccountIssued, AccountLogin, AccountReads, AccountStorage, AccountStore, AccountUser, Derived, DerivationsOutsideUnits, IndexingPolicy, UnitsOpen}
 import ponygirls.auth.clickhouse.AccountKinds
 import ponygirls.clickhouse.{ClickHouseEngine, Engines, FaultProxy, OwnedServer, SnapshotQuery, SnapshotTable, TestDatabase, UnitLimits, Wire, WireAnswer, WireLost, WireRequest}
-import ponygirls.retrieval.{AdoptedManifest, CandidatePolicy, EmbeddingManifest, ManifestLedger, ManifestSource, MemoryRetrieval, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
+import ponygirls.retrieval.{AdoptedManifest, CandidatePolicy, EmbeddingManifest, ManifestLedger, ManifestSource, MemoryManifestLedger, MemoryRetrieval, MemoryRetrievalInspection, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval}
 import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresRetrieval, RetrievalTransactions}
 import ponygirls.runtime.{CredentialFile, JdbcConfig, JdbcDatabase, JdbcLimits}
@@ -226,7 +226,12 @@ object MemoryStorageAdapter extends StorageAdapter {
         })
       }
     }
-    override def target(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MemoryStorage = new MemoryStorage(state, policy, profile, indexing)
+    override def target(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MemoryStorage = serving(policy, profile, indexing)
+    override def serving(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MemoryStorage = new MemoryStorage(state, policy, profile, indexing)
+    private val ledger = new MemoryManifestLedger(HaystackStorage.IndexNamespace, state.manifests)
+    override def adoptions: IO[List[AdoptedManifest]] = IO.blocking(ledger.unit(_.history(ManifestLedger.MaxHistory)))
+    override def adopt(manifest: EmbeddingManifest, source: ManifestSource, at: Instant): IO[Unit] = IO.blocking(ledger.unit(_.adopt(manifest, source, at))).void
+    override def jobs: IO[Vector[String]] = IO.blocking(MemoryRetrievalInspection.read(state.index, HaystackStorage.IndexNamespace).jobs.map(_.toString))
     /** Counted by the in-memory rows themselves, those of a unit that threw included. */
     def imperativeUserWrites: IO[Long] = IO(UnitsOpen.imperativeUserWrites(state.accounts))
   }

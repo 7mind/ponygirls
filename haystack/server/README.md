@@ -354,14 +354,14 @@ database, a connection or SQL. `haystack.storage.HaystackStorage` is the storage
 | `index`, `background` | `ponygirls.retrieval.RetrievalStore` (`shared/model-http`) | the account-controlled index of namespace `haystack`, for queries and for the indexing worker (capacity of its own where the backend has one) |
 | `migrate`, `initializeProjection` | | start-up: the store's layout and its activity project; then every current item projected under the corpus policy and profile, and publications without owners attributed |
 
-Beside it, for a serving start, `haystack.storage.IndexManifests`, which the PostgreSQL and the ClickHouse storage
-give: the embedding manifests the store's index was built with, the shared ledger of the namespace `haystack`
+All four stores provide `haystack.storage.IndexManifests` at startup: the embedding manifests the store's index
+was built with, the shared ledger of the namespace `haystack`
 (`ponygirls.retrieval.ManifestLedger`). `saved` reads the last adoption; `openIndex(record)` is
 `initializeProjection` in two parts, the first of which ends with the unit of work that opens the index and gives
 `record` the ledger inside that unit, so that what a start records is durable with the opening of its index or not at
 all ("The embedding identity"; `haystack.EmbeddingStart`). Its suites are `EmbeddingStartContract`, the start and the
-server over it against a controlled embedding service on both stores, and `EmbeddingMain`, the same through `Main` in
-a child JVM.
+server over it against a controlled embedding service on all four stores, and `EmbeddingMain`, the same through `Main`
+in a child JVM on the persistent stores. The memory leg reopens the same state within one process; a new process starts empty.
 
 Beside it, for the Models view of a serving process, `haystack.storage.ModelMeasurements`, which the PostgreSQL
 storage gives and the ClickHouse storage does not ("The Models view"): the stored readings of the models for the
