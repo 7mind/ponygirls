@@ -1087,6 +1087,8 @@
           chronicle-native-streams = import ./nix/tests/chronicle-native-streams.nix { inherit pkgs; };
           # Chronicle's POSIX provider in a static image linked as Chronicle's is (nix/pkg/chronicle/posix-link.nix) and on the JVM.
           chronicle-posix-link = import ./nix/tests/chronicle-posix-link.nix { inherit pkgs; squishLib = inputs.squish.lib; };
+          # The packaged executable natively under the private-root wrapper (Q674): directory serving on both stores, the transfers to MongoDB.
+          chronicle-posix-native = import ./nix/tests/chronicle-posix-native.nix { inherit pkgs; squishLib = inputs.squish.lib; chroniclePackage = self.packages.${system}.chronicle; };
           chronicle-account-e2e = pkgs.callPackage ./nix/tests/chronicle-account-e2e.nix {
             chroniclePackage = self.packages.${system}.chronicle;
             fixtureTools = self.packages.${system}.service-test-fixture-tools;
@@ -1221,7 +1223,7 @@
             packages = self.packages.${system};
             chronicle = {
               inherit (checks) chronicle chronicle-backend-full chronicle-browser chronicle-account-e2e chronicle-models-e2e chronicle-web chronicle-collector chronicle-protocol
-                chronicle-eval chronicle-modules chronicle-models chronicle-hm-server shared-jvm chronicle-native-streams chronicle-posix-link
+                chronicle-eval chronicle-modules chronicle-models chronicle-hm-server shared-jvm chronicle-native-streams chronicle-posix-link chronicle-posix-native
                 # The shared Models view, which all four dashboards mount (shared/models-web).
                 models-web-browser
                 # Chronicle's ClickHouse storage, which no configuration selects yet, and the engine it is built on
@@ -1308,6 +1310,9 @@
               # linkNew under fs.protected_hardlinks=1, as an unprivileged user of an owned VM.
               posix-jni-extensions-vm = import ./nix/tests/posix-jni-extensions-vm.nix { inherit pkgs; };
               backend-coassembly = pkgs.callPackage ./nix/tests/backend-coassembly.nix { squishLib = inputs.squish.lib; };
+              # The native transfers to ClickHouse: the same runner under the same wrapper as chronicle-posix-native (Q674, Q680).
+              chronicle-clickhouse-native-transfer = import ./nix/tests/chronicle-posix-native.nix {
+                inherit pkgs; squishLib = inputs.squish.lib; chroniclePackage = packages.chronicle; part = "clickhouse-transfer"; };
               # Each native Chronicle store's VM check, from its own release leaf; absent while the leaf gives none:
               # `nix build .#onDemand.chronicle-mongodb-vm`, `.#onDemand.chronicle-clickhouse-vm`.
               ${if chronicleVm "mongodb" == null then null else "chronicle-mongodb-vm"} = chronicleVm "mongodb";

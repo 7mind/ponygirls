@@ -1,0 +1,23 @@
+package chronicle.storage.mongodb
+
+import chronicle.{NativeAcceptanceDirectory, NativeAcceptanceProcess}
+import java.nio.file.Path
+import scala.concurrent.duration.*
+
+/** A directory placement on MongoDB served by the shipped entrance on a fresh database: written, released, served again
+  * by another process, read back and written through it, and a purged upload's file unlinked by the serving's own
+  * schedule ([[NativeAcceptanceDirectory]]). The packaged executable in the native check (chronicle-posix-native, the
+  * owner's decision Q674), a child JVM of `chronicle.Main` in chronicle-mongodb-jvm. The directory must pass the
+  * production ancestry checks from `/`: in the Nix build sandbox both run under the private-root wrapper. */
+final class MongoDirectoryServingTest extends NativeAcceptanceProcess.Owning {
+  // PROVISIONAL (ruling E, 16 December): replaced by the coordinator at the merge from the measured time.
+  override val munitTimeout: Duration = 20.minutes
+
+  test("a directory placement on MongoDB is served, released and served again by another process; a purged upload's file goes by the serving's schedule") {
+    MongoFixture { fixture => MongoSelectedFixture.directory { dir =>
+      val root = MongoSelectedFixture.disk(dir, "data")
+      val file = MongoSelectedFixture.file(dir.resolve("store.json"), fixture, MongoSelectedFixture.config(), Some(root))
+      NativeAcceptanceDirectory.scenario("MongoDB", entrance, Path.of(file), root, bound)
+    }}
+  }
+}

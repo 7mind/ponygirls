@@ -6,6 +6,7 @@ import chronicle.*
 import chronicle.api.*
 import chronicle.storage.transfer.{RootReceipt, SourceStanding, TransferCommandTestInputs}
 import chronicle.storage.transfer.TransferPairSupport as Pair
+import chronicle.NativeAcceptanceProcess.Entrance
 import io.circe.Json
 import java.io.{OutputStream, PrintStream}
 import java.net.URI
@@ -16,13 +17,16 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 /** The whole released transfer to MongoDB through `Main.run` with the shipped registry, Store and Files, then the
   * successor served through `Main.run` (Files by its dedicated member `inheritedFiles`), released and served again: the
   * bytes PostgreSQL held are read, new ones written and read on both handles. Its scratch directory and directory
   * placement must pass the production ancestry checks from `/`: in the Nix build sandbox the transfer lane therefore
-  * runs under the private-root wrapper (`nix/tests/trusted-root.nix`; the owner's decision Q666). */
-final class PostgresToMongoReleaseTest extends munit.FunSuite {
+  * runs under the private-root wrapper (`nix/tests/trusted-root.nix`; the owner's decision Q666). In the native check
+  * (chronicle-posix-native, the owner's decision Q674) the command and both servings are processes of the packaged executable
+  * ([[NativeAcceptanceProcess]]); in the transfer lane they are `Main.run` in this JVM. */
+final class PostgresToMongoReleaseTest extends NativeAcceptanceProcess.Owning {
   // The slower case (Files) completed in 146.6 s on 15 December 2026 and in 144.0 s on 16 December (host loads 12 to
   // 20); the Store case in 55.0 s. Three times the largest, rounded up to 15 s (Q626). Set by the coordinator.
   override val munitTimeout: Duration = 450.seconds
@@ -56,10 +60,20 @@ final class PostgresToMongoReleaseTest extends munit.FunSuite {
   }
   private def migrate(config: Json, dir: Path, id: UUID): (Int, String, List[String]) = {
     val path = Files.writeString(dir.resolve("transfer.json"), config.noSpaces)
-    IdentityCases.command("migrate-store", path.toString, "run", id.toString)
+    entrance match {
+      case native: Entrance.Native => NativeAcceptanceProcess.command(native, bound, "migrate-store", path.toString, "run", id.toString)
+      case Entrance.Jvm => IdentityCases.command("migrate-store", path.toString, "run", id.toString)
+    }
   }
+  /** What the run left in its scratch directory: its lock, and nothing else. */
+  private def scratchLeft(scratch: Path): Unit =
+    assertEquals(scala.util.Using.resource(Files.list(scratch))(_.iterator().asScala.map(_.getFileName.toString).toSet), Set("lock"), "the scratch directory after the run")
 
-  private def served[A](path: String)(use: => A): A = {
+  private def served[A](path: String, c: Config)(use: => A): A = entrance match {
+    case native: Entrance.Native => NativeAcceptanceProcess.served(native, path, c.staticTokens.map(t => Files.readString(Path.of(t.tokenFile))), bound)(_ => use)
+    case Entrance.Jvm => inProcess(path)(use)
+  }
+  private def inProcess[A](path: String)(use: => A): A = {
     val listening = new CompletableFuture[Unit]()
     val original = System.out
     System.setOut(new PrintStream(new OutputStream {
@@ -109,14 +123,14 @@ final class PostgresToMongoReleaseTest extends munit.FunSuite {
   }
   /** Serve, release, serve again: `old` reads the same before and after; a write on each handle reads back, the first on the second. */
   private def twice(path: String, c: Config)(old: Client => Unit): Unit = {
-    val written = served(path) { scala.util.Using.resource(new Client(c)) { client =>
+    val written = served(path, c) { scala.util.Using.resource(new Client(c)) { client =>
       old(client)
       val offered = Fixtures.snapshot()
       val receipt = client.ingest(offered)
       assertEquals(client.raw("a", receipt.sessionId, receipt.revision), Right(offered.files.head.content))
       offered -> receipt
     }}
-    served(path) { scala.util.Using.resource(new Client(c)) { client =>
+    served(path, c) { scala.util.Using.resource(new Client(c)) { client =>
       old(client)
       assertEquals(client.raw("a", written._2.sessionId, written._2.revision), Right(written._1.files.head.content))
       assertEquals(client.raw("c", written._2.sessionId, written._2.revision), Left(404))
@@ -141,6 +155,7 @@ final class PostgresToMongoReleaseTest extends munit.FunSuite {
         val transfer = TransferCommandTestInputs.put(TransferCommandTestInputs.put(TransferCommandTestInputs.settings(c, archive, scratch), "staticTokens", tokens(c)),
           "mongodb", Json.obj("url" -> Json.fromString(mongo.db.endpoint.uri), "database" -> Json.fromString(mongo.db.endpoint.database)))
         completed(migrate(transfer, dir, UUID.randomUUID()))
+        scratchLeft(scratch)
         // The source's own standing, on a connection opened after the command: the command's line is not the witness.
         val standing = scala.util.Using.resource(new Database(c, db.profiles))(d => run(new PostgresTransferFence(d, binding).standing))
         assert(standing.isInstanceOf[SourceStanding.Retired], s"the source stands as ${standing.getClass.getSimpleName}")
@@ -157,6 +172,9 @@ final class PostgresToMongoReleaseTest extends munit.FunSuite {
         val scratch = Files.createDirectory(dir.resolve("scratch"), privateMode)
         val transfer = w.json.hcursor.downField("transfer").focus.get.mapObject(_.add("scratchDirectory", Json.fromString(scratch.toString)))
         completed(migrate(TransferCommandTestInputs.put(TransferCommandTestInputs.put(w.json, "transfer", transfer), "staticTokens", tokens(w.cfg)), dir, w.id.value))
+        scratchLeft(scratch)
+        // The hand-off stamp in the directory, beside the objects PostgreSQL wrote there.
+        assertEquals(PostgresToMongoFilesTransferRehearsal.stampsOf(PostgresToMongoFilesTransferRehearsal.listing(w.root.path)).size, 1, "hand-off stamps")
         // The source's own standing and its hand-off receipt, on a connection opened after the command (the bindings are the world's: its configuration
         // carries the token; the world's own `authority` is built from a file without it): the command's line is not the witness.
         scala.util.Using.resource(new Database(w.cfg, w.db.profiles))(d => run(new PostgresTransferFence(d, w.inputs.binding).rootStanding)) match {

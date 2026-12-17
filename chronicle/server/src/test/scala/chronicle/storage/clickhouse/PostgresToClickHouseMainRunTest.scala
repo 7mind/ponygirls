@@ -1,8 +1,9 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Fixtures as Product, IdentityCases, Main, Wire}
+import chronicle.{Fixtures as Product, IdentityCases, Main, NativeAcceptanceProcess, Wire}
+import chronicle.NativeAcceptanceProcess.Entrance
 import chronicle.api.{ClientEnvelope, IngestReceipt, IngestRequest, LoginRequest, Operation, RawManifest, Result, Scope, ServerEnvelope}
-import chronicle.storage.transfer.{SourceStanding, TransferCommandTestInputs}
+import chronicle.storage.transfer.{RootReceipt, SourceStanding, TargetStanding, TransferCommandTestInputs}
 import io.circe.Json
 import java.io.{BufferedReader, InputStreamReader}
 import java.net.URI
@@ -25,8 +26,10 @@ import scala.util.{Try, Using}
   * would all have to), ingests a session with it and reads it back; the second serving, after the release, reads that
   * session again, refreshes the first serving's session, ingests another session and reads it back. The build sandbox's
   * own root fails the production checks: the transfer lane therefore runs under the private-root wrapper
-  * (`nix/tests/trusted-root.nix`; the owner's decision Q666). */
-final class PostgresToClickHouseMainRunTest extends munit.FunSuite {
+  * (`nix/tests/trusted-root.nix`; the owner's decision Q666). In the on-demand check chronicle-clickhouse-native-transfer
+  * (the owner's decisions Q674 and Q680) the command and every serving are processes of the packaged executable
+  * ([[NativeAcceptanceProcess]]); in the transfer lane the command is `Main.run` in this JVM and a serving a child JVM. */
+final class PostgresToClickHouseMainRunTest extends NativeAcceptanceProcess.Owning {
   // The slower case (Files) completed in 696.2 s on 15 December 2026 and in 663.6 s on 16 December (host loads 12 to
   // 20); the Store case in 307.6 s. Three times the largest, rounded up to 15 s (Q626). Set by the coordinator.
   override val munitTimeout: Duration = 2100.seconds
@@ -44,10 +47,16 @@ final class PostgresToClickHouseMainRunTest extends munit.FunSuite {
   private def migrated(json: Json, dir: Path, id: chronicle.storage.transfer.FreezeId): Unit = {
     val path = Files.writeString(dir.resolve("main-run.json"), json.noSpaces).toString
     val began = System.nanoTime()
-    val (exit, out, lines) = IdentityCases.command(TransferCommandTestInputs.invocation(path, "run", id)*)
+    val (exit, out, lines) = entrance match {
+      case native: Entrance.Native => NativeAcceptanceProcess.command(native, limit, TransferCommandTestInputs.invocation(path, "run", id)*)
+      case Entrance.Jvm => IdentityCases.command(TransferCommandTestInputs.invocation(path, "run", id)*)
+    }
     println(f"main run: migrate-store run exit $exit in ${(System.nanoTime() - began) / 1e9}%.1f s (load $load%.2f): $out ${lines.mkString(" | ")}")
     assertEquals(exit, 0, lines.mkString("\n"))
     assert(out.contains("source=retired target=complete"), out)
+    // What the run left in its scratch directory: its lock, and nothing else.
+    val scratch = Path.of(json.hcursor.downField("transfer").downField("scratchDirectory").as[String].toOption.get)
+    assertEquals(Using.resource(Files.list(scratch))(_.iterator().asScala.map(_.getFileName.toString).toSet), Set("lock"), "the scratch directory after the run")
   }
 
   private val classpath: String = classOf[Main.type].getClassLoader match {
@@ -55,10 +64,11 @@ final class PostgresToClickHouseMainRunTest extends munit.FunSuite {
     case _ => System.getProperty("java.class.path")
   }
   private val Listening = """chronicle listening address=\S*:(\d+)""".r.unanchored
+  private type Served = NativeAcceptanceProcess.Listener
   /** A child process that serves. It is always ended: when it does not listen within `bound`, when it ends before it
     * listens, and on `close` (asked to end, then ended by force when it has not ended within `bound`). Its output is read
     * on a thread of its own from the start; the last lines are kept for the clue of a failed assertion. */
-  private final class Served(command: Seq[String], secrets: Seq[String], bound: FiniteDuration) extends AutoCloseable {
+  private final class ChildJvm(command: Seq[String], secrets: Seq[String], bound: FiniteDuration) extends Served {
     private val hidden = new java.util.concurrent.CopyOnWriteArrayList[String](secrets.asJava)
     /** A credential that the output must never show. */
     def hide(secret: String): Unit = { hidden.add(secret); () }
@@ -99,6 +109,11 @@ final class PostgresToClickHouseMainRunTest extends munit.FunSuite {
   }
   private def serve(path: String): Seq[String] =
     Seq(Path.of(System.getProperty("java.home"), "bin", "java").toString, "-cp", classpath, "chronicle.Main", "serve", path)
+  /** `use` while `serve PATH` listens, through the case's entrance; the serving is then released. */
+  private def serving[A](path: String, secrets: Seq[String])(use: Served => A): A = entrance match {
+    case native: Entrance.Native => NativeAcceptanceProcess.served(native, path, secrets, limit)(use)
+    case Entrance.Jvm => Using.resource(new ChildJvm(serve(path), secrets, limit))(use)
+  }
 
   private val client = HttpClient.newHttpClient()
   private final case class Answer(status: Int, body: Array[Byte], cookie: String) { def text: String = new String(body, UTF_8) }
@@ -192,7 +207,7 @@ final class PostgresToClickHouseMainRunTest extends munit.FunSuite {
     val file = server.mapObject(_.add("listenPort", Json.fromInt(port)).add("allowedOrigin", Json.fromString(s"http://127.0.0.1:$port")).remove("transfer").remove("files").remove("data_dir"))
     val path = Files.writeString(dir.resolve("server.json"), file.noSpaces).toString
     val offered = Product.snapshot()
-    val (cookie, secret, receipt) = Using.resource(new Served(serve(path), Seq(Password), limit)) { first =>
+    val (cookie, secret, receipt) = serving(path, Seq(Password)) { first =>
       val cookie = login(first, user)
       readCarried(first, cookie, carried)
       val secret = mint(first, cookie)
@@ -200,7 +215,7 @@ final class PostgresToClickHouseMainRunTest extends munit.FunSuite {
       readBack(first, cookie, receipt, offered, "the first serving's write")
       (cookie, secret, receipt)
     }
-    Using.resource(new Served(serve(path), Seq(Password, secret), limit)) { second =>
+    serving(path, Seq(Password, secret)) { second =>
       ok(second, post(second, "/api/session/refresh", None, "Cookie" -> cookie))
       readCarried(second, cookie, carried)
       readBack(second, cookie, receipt, offered, "the first serving's write, read through the second")
@@ -227,6 +242,7 @@ final class PostgresToClickHouseMainRunTest extends munit.FunSuite {
       scratched { scratch =>
         migrated(withScratch(w.json, scratch), w.dir, w.id)
         assert(w.sourceNow().isInstanceOf[SourceStanding.Retired])
+        w.decision()
         servedTwice(w.json.mapObject(_.add("storage", Json.fromString("clickhouse")).add("search", search)), w.dir, w.cfg.users.find(_.id == h.owner).get.login,
           h.imported.map(i => Carried(i.session, i.revision, i.files.map(_.content).toVector)))
       }
@@ -239,6 +255,9 @@ final class PostgresToClickHouseMainRunTest extends munit.FunSuite {
       scratched { scratch =>
         migrated(withScratch(w.json, scratch), w.dir, w.id)
         assert(w.sourceNow().isInstanceOf[SourceStanding.Retired])
+        // The source's hand-off receipt and the target's completion, on handles opened after the command.
+        assert(w.rootNow() match { case (SourceStanding.Retired(_), Some(RootReceipt.Handoff(_))) => true; case _ => false }, w.rootNow())
+        assert(w.targetNow().isInstanceOf[TargetStanding.Complete], w.targetNow())
         val p = w.pin
         val pin = Json.obj("version" -> Json.fromInt(p.version), "archive" -> Json.fromString(p.archive.toString), "nonce" -> Json.fromString(p.nonce.toString),
           "device" -> Json.fromLong(p.device), "inode" -> Json.fromLong(p.inode))
