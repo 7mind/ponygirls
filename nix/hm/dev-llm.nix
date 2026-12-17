@@ -44,5 +44,6 @@
     ./chronicle.nix
     # Blabber connection defaults for Pi's extension: explicitly opt-in.
     ./blabber.nix
+    ./reins.nix
   ];
 }
