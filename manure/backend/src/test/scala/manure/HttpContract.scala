@@ -40,7 +40,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val auth = new Auth(config.users,config.accounts)
     val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(metadata,auth)
-    new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
+    new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,hasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
   /** The adapter over accounts and artifacts that count the metadata transactions they start (on PostgreSQL each one
     * pooled database transaction); `afterCommit` follows the commit of the n-th of them. */
@@ -1508,7 +1508,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val artifacts = new Artifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults)
     val search = new Search(faults.search(f.backend.stores(config).search),f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(metadata,auth)
-    (faults,new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
+    (faults,new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))
   }
   test("a unit that the store fails is answered 503 unavailable with Retry-After 5 at every route, whatever the class: the credential's unit and the operation's, of a command, a query and a file, the unit in which the file is opened included; nothing of a refused unit is stored") { leg.resource.use { f => failingApp(f).flatMap { (faults,h) =>

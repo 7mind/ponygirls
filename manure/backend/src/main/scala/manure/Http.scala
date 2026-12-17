@@ -12,6 +12,7 @@ import java.util.UUID
 import scala.concurrent.duration.*
 import ponygirls.auth.{AccountCredential,AccountEvent,AccountFailure,AccountJson,AccountReply,AccountRequest,ClientAddress,ClientBucket,CookieEffect,ImperativeAccountApi,IndexingAccountEndpoint,LoginAttempt,PersistentCookie}
 import ponygirls.auth.http4s.AccountReplies
+import ponygirls.runtime.CheckedIO
 
 final class Throttle(capacity: Int, clock: DomainClock):
   private val entries = scala.collection.mutable.Map.empty[String,(Double,Int)]
@@ -28,7 +29,7 @@ final class Throttle(capacity: Int, clock: DomainClock):
 /** Domain HTTP adapter. Raw bytes are NEVER put in generated JSON or read as an
   * entire file. Security context is resolved before route/body/domain effects.
   */
-final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, auth: Auth, clock: DomainClock, search: Search, accounts: Accounts, plane: AccountPlane, models: ServingModels):
+final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[CheckedIO], auth: Auth, clock: DomainClock, search: Search, accounts: Accounts, plane: AccountPlane, models: ServingModels):
   @volatile private var boundPort = config.port
   def setBoundPort(value: Int): Unit = boundPort = value
   private val throttle = new Throttle(config.rateMapMaxEntries,clock)
@@ -399,7 +400,7 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       case _: wire.Command.Login => IO(Require(originHeader(req).contains(ctx.origin.value), "forbidden")) *> IO.raiseError(DomainError("bad-envelope"))
       case _: wire.Command.Logout =>
         IO(mutation(req,ctx,c)) *> logout(c).as(wire.Result.Ok())
-      case wire.Command.ListArtifacts(q) => catalogue.list(required(c),q).map { (items,next) => wire.Result.Catalogue(wire.CataloguePage(items.map(summary(ctx,_)).toList,next)) }
+      case wire.Command.ListArtifacts(q) => catalogue.list(required(c),q).rethrow.map { (items,next) => wire.Result.Catalogue(wire.CataloguePage(items.map(summary(ctx,_)).toList,next)) }
       case wire.Command.InitUpload(name,kind,visibility,expiry,files,tags,hostname,projectPath) =>
         IO(mutation(req,ctx,c)) *> artifacts.init(required(c),InitUpload(name,CurrentWire.kind(kind),CurrentWire.visibility(visibility),CurrentWire.manifest(files),expiry.map(_.toLong),tags.toVector,hostname,projectPath))
           .map(a => wire.Result.UploadInitialized(a.artifact.id,config.limits.chunkBytes,url(ctx,a.artifact.id),a.externalPassword))

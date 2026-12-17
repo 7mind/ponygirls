@@ -80,8 +80,8 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
   protected def work(s: Started,expected: Boolean): IO[Unit] = s.worker.once().map(assertEquals(_,expected))
 
   private def catalogue(s: Started,config: Config,reader: Identity): IO[Vector[Artifact]] =
-    new Catalogue(s.artifacts,config.limits,SystemDomainClock).list(reader,
-      wire.CatalogueQuery(keyword,false,None,Some(wire.ArtifactState.Ready),wire.CatalogueSort.Name,wire.SortDirection.Asc,20,None,Nil,None,None)).map(_._1)
+    BackendFixture.catalogue(s.artifacts,config.limits,SystemDomainClock).list(reader,
+      wire.CatalogueQuery(keyword,false,None,Some(wire.ArtifactState.Ready),wire.CatalogueSort.Name,wire.SortDirection.Asc,20,None,Nil,None,None)).rethrow.map(_._1)
 
   test("producer opt-out hides retained and new search content without changing upload, catalogue or links") { fixture { (config,start,producer,reader,submitted) =>
     for

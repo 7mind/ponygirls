@@ -380,9 +380,8 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
         }
         _ <- JdbcDatabase.resource(config.database).use(_.transaction(c => Jdbc.exec(c,"UPDATE manure.artifacts SET name_match=NULL")))
         _ <- Main.resources(config).use { services =>
-          val catalogue = new Catalogue(services.artifacts,config.limits,SystemDomainClock)
           val query = manure.api.CatalogueQuery("straße\u0000",true,None,None,manure.api.CatalogueSort.Name,manure.api.SortDirection.Asc,2,None,Nil,None,None)
-          catalogue.list(identity,query).flatMap { (rows,cursor) => IO {
+          services.catalogue.list(identity,query).rethrow.flatMap { (rows,cursor) => IO {
             assertEquals(rows.map(_.id),Vector(id));assertEquals(cursor,None)
           }}
         }

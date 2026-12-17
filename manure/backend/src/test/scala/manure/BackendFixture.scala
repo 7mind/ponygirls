@@ -7,10 +7,10 @@ import java.nio.file.{Files,Path}
 import java.sql.{Connection,DriverManager}
 import scala.util.Using
 import scala.jdk.CollectionConverters.*
-import manure.plugins.{RuntimeTransactions,UnleasedTransactions}
+import manure.plugins.{ArtifactCatalogueRows,ManurePlugin,RuntimeTransactions,UnleasedTransactions}
 import manure.storage.*
 import manure.storage.memory.{MemoryChoices,MemoryMetadata,MemoryRootBinding,MemoryRootMigration,MemoryRootState,MemoryStore}
-import ponygirls.runtime.{JdbcDatabase,JdbcConfig}
+import ponygirls.runtime.{CheckedIO,CheckedIOError,JdbcDatabase,JdbcConfig}
 import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTransport,IndexProbe,ManifestLedger,ManifestSource,ModelReadingsStore,RetrievalProfile}
 import scala.concurrent.duration.FiniteDuration
 import io.circe.Json
@@ -67,6 +67,7 @@ trait ArtifactsFixture:
   def faults: TestFaults
   def metadata: Metadata
   def artifacts: Artifacts
+  def catalogue: Catalogue[CheckedIO]
   def payloads: Payloads
   def search: SearchStore
 
@@ -75,7 +76,8 @@ trait ArtifactsFixture:
 final case class BackendFixture(config: Config,rootPath: Path,root: ConfinedDirectory,lease: RootLease,
   auth: Auth,identity: Identity,other: Identity,clock: TestClock,faults: TestFaults,metadata: Metadata,
   artifacts: Artifacts,payloads: Payloads,token: String,database: Option[JdbcTransactions],postgres: Option[PostgresSearch],
-  search: SearchStore,backend: StoreBackend) extends ArtifactsFixture
+  search: SearchStore,backend: StoreBackend) extends ArtifactsFixture:
+  lazy val catalogue: Catalogue[CheckedIO] = BackendFixture.catalogue(artifacts,config.limits,clock)
 /** The storage ports a start uses, as one deployment builds them: what a case that fails a unit of a start wraps. */
 final case class StartStores(metadata: Metadata,search: SearchStore,binding: RootBindingStore)
 /** A started service as the suites use it, on either backend. `embedding` is its embedding service and the binding
@@ -135,6 +137,10 @@ trait DeploymentStore:
   def imported(record: ImportedDestination): IO[Unit]
 
 object BackendFixture:
+  /** For the fixtures that assemble services by hand over an observed or faulting Artifacts. */
+  private[manure] def catalogue(artifacts: Artifacts,limits: Limits,clock: DomainClock): Catalogue[CheckedIO] =
+    new Catalogue.Impl[CheckedIO](new ArtifactCatalogueRows(artifacts),limits,ManurePlugin.catalogueTime(clock))(using new CheckedIOError)
+
   /** The kinds of the root lease and of the gate that the in-memory fixtures give their services: a suite's, for its
     * whole run ([[SharedKinds]]). PostgreSQL's fixtures take the kinds its wiring picks, whatever is set here. */
   private[manure] val kinds = new java.util.concurrent.atomic.AtomicReference(ProcessKinds.exclusive)

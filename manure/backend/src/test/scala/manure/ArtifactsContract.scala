@@ -148,7 +148,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- IO(assertEquals(visible.id,a.artifact.id))
     status <- f.artifacts.status(f.other,a.artifact.id)
     _ <- IO(assertEquals(status.state,UploadState.Uploading))
-    page <- new Catalogue(f.artifacts,f.config.limits,f.clock).list(f.other,manure.api.CatalogueQuery("",false,None,None,manure.api.CatalogueSort.CreatedAt,manure.api.SortDirection.Desc,20,None,Nil,None,None))
+    page <- f.catalogue.list(f.other,manure.api.CatalogueQuery("",false,None,None,manure.api.CatalogueSort.CreatedAt,manure.api.SortDirection.Desc,20,None,Nil,None,None)).rethrow
     _ <- IO(assert(page._1.exists(_.id == a.artifact.id)))
     _ <- fails("session-not-owned",f.artifacts.patch(f.other,a.artifact.id,ArtifactPatch(Some("forbidden"),None,TtlPatch.Unchanged)))
     updated <- f.artifacts.patch(f.identity,a.artifact.id,ArtifactPatch(Some("owner patch"),None,TtlPatch.Unchanged))
@@ -175,7 +175,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- IO { f.clock.now += 10 }
     _ <- f.artifacts.info(f.other,id)
     _ <- f.artifacts.status(f.other,id)
-    _ <- new Catalogue(f.artifacts,f.config.limits,f.clock).list(f.other,manure.api.CatalogueQuery("",true,None,None,manure.api.CatalogueSort.Name,manure.api.SortDirection.Asc,20,None,Nil,None,None))
+    _ <- f.catalogue.list(f.other,manure.api.CatalogueQuery("",true,None,None,manure.api.CatalogueSort.Name,manure.api.SortDirection.Asc,20,None,Nil,None,None)).rethrow
     _ <- f.artifacts.rotate(f.other,id)
     untouched <- f.metadata.transaction(_.artifact(id).get.lastActivityAt)
     _ <- IO(assertEquals(untouched,original))

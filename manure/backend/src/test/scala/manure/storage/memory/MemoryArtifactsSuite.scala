@@ -9,7 +9,7 @@ import java.nio.file.Files
 import manure.*
 import manure.plugins.{ManurePlugin,StoreModules}
 import manure.storage.RootLease
-import ponygirls.runtime.CatsIOInjector
+import ponygirls.runtime.{CatsIOInjector,CheckedIO}
 import ponygirls.storage.{Files as PayloadFiles,Store}
 import scala.util.Using
 
@@ -19,7 +19,7 @@ private object MemoryArtifactsFixture:
   private final class Tokens(val owner: String,val other: String)
   private final class Fixture(val config: Config,val lease: RootLease,val auth: Auth,tokens: Tokens,
     val clock: TestClock,val faults: TestFaults,val metadata: Metadata,val artifacts: Artifacts,
-    val payloads: Payloads,val search: SearchStore,binding: RootBindingStore,accounts: Accounts) extends ArtifactsFixture:
+    val catalogue: Catalogue[CheckedIO],val payloads: Payloads,val search: SearchStore,binding: RootBindingStore,accounts: Accounts) extends ArtifactsFixture:
     val identity = auth.authenticate(tokens.owner).get
     val other = auth.authenticate(tokens.other).get
     def initialize(): IO[Int] = binding.migrate() *> search.opening(None) *> binding.initialize(_ => ()) *>
@@ -55,6 +55,8 @@ private object MemoryArtifactsFixture:
     f <- CatsIOInjector().produceGet[Fixture](graph,selected).toCats[IO]
     _ <- Resource.eval(f.initialize())
   yield f
+
+final class MemoryStoreCatalogueSuite extends PortableCatalogueContract[ArtifactsFixture](MemoryArtifactsFixture.resource(None),_ => None)
 
 final class MemoryArtifactsSuite extends PortableArtifactsContract[ArtifactsFixture](
   MemoryArtifactsFixture.resource(None),Some(choices => MemoryArtifactsFixture.resource(Some(choices)))):

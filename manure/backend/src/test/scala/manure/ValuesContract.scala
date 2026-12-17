@@ -342,8 +342,8 @@ abstract class ValuesContract(leg: StoreLeg) extends FunSuite:
     val nowhere = wire.SearchFilter(None,None,None,Nil,None,None)
     def searched(text: String): IO[List[String]] =
       search.query(f.other,wire.SearchQuery(text,wire.SearchMode.Lexical,nowhere,10,None),f.config.apiOrigin).map(_.hits.map(_.artifact.artifactId))
-    def listed(text: String): IO[Vector[String]] = new Catalogue(f.artifacts,f.config.limits,f.clock)
-      .list(f.other,wire.CatalogueQuery(text,true,None,None,wire.CatalogueSort.CreatedAt,wire.SortDirection.Desc,10,None,Nil,None,None)).map(_._1.map(_.id))
+    def listed(text: String): IO[Vector[String]] = f.catalogue
+      .list(f.other,wire.CatalogueQuery(text,true,None,None,wire.CatalogueSort.CreatedAt,wire.SortDirection.Desc,10,None,Nil,None,None)).rethrow.map(_._1.map(_.id))
     def version(id: String): IO[List[String]] =
       search.query(f.other,wire.SearchQuery("namedneedle",wire.SearchMode.Lexical,nowhere,10,None),f.config.apiOrigin).map(_.hits.filter(_.artifact.artifactId == id).map(_.sourceVersion))
     for
