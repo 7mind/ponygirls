@@ -21,11 +21,14 @@ usage='expected member or clickhouse-transfer, then the absolute path of the pac
 part=$1 executable=$2
 case "$part" in member|clickhouse-transfer) ;; *) refuse "$usage" ;; esac
 [[ $executable == /* ]] || refuse 'the executable is not named by an absolute path'
+# Before any directory is made or any server started: a path that is no executable file ends the run here.
+[[ -f $executable && -x $executable ]] || refuse "the executable is not an executable regular file: $executable"
 for name in CHRONICLE_ACCEPTANCE_ENTRANCE CHRONICLE_ACCEPTANCE_EXECUTABLE; do
   if [[ -v $name ]]; then refuse "caller set $name"; fi
 done
 : "${POSTGRES_HOME:?run inside nix develop .#chronicle}" "${CHRONICLE_POSIX_LIBRARY:?set CHRONICLE_POSIX_LIBRARY for the fixture JVMs}"
-# The native-required mode of the classes: the executable is checked by each class before any fixture of it, not here.
+# The native-required mode of the classes: each class resolves the executable again before any fixture of its own and
+# reads every child's identity from the live process.
 export CHRONICLE_ACCEPTANCE_ENTRANCE=native CHRONICLE_ACCEPTANCE_EXECUTABLE=$executable
 export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 xml=chronicle/target/test-reports
