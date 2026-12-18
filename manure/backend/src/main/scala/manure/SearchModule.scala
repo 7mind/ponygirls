@@ -3,7 +3,6 @@ package manure
 import cats.effect.IO
 import cats.syntax.all.*
 import distage.{ModuleDef,TagKK}
-import izumi.functional.bio.{Applicative2,Error2}
 import java.time.Instant
 import manure.{api => wire}
 import ponygirls.auth.AccountFailure
@@ -16,7 +15,6 @@ import ponygirls.storage.StorageFailure
   * pool or worker is opened for a query. */
 private[manure] object SearchModule extends ModuleDef:
   include(logic[CheckedIO])
-  make[Applicative2[CheckedIO]].using[Error2[CheckedIO]]
   make[SearchAccess].from[LiveSearchAccess]
   make[SearchHits].using[SearchProjection]
   make[SearchUnits[CheckedIO]].from[StoreSearchUnits]

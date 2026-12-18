@@ -1,13 +1,11 @@
 package ponygirls.auth
 
-import cats.Id
 import cats.effect.IO
 import cats.syntax.all.*
-import distage.{Injector, Module, ModuleDef, Tag, TagKK}
-import izumi.functional.bio.Error2
+import distage.{ModuleDef, Tag, TagKK}
 import java.time.{Clock, Duration}
 import java.util.concurrent.atomic.AtomicReference
-import ponygirls.runtime.{CheckedIO, CheckedIOError}
+import ponygirls.runtime.{CheckedIO, CheckedModule}
 
 /** A service supplies its already selected AccountStorage (including any service-owned effects and retained
   * identities) and owns the gate and clock. A declared service reuses the very same credential program that its
@@ -32,14 +30,8 @@ object AccountModule {
     make[Option[AccountObserver[CheckedIO]]].from(AccountIO.observer)
   }
 
-  // Existing synchronous constructors are also composition roots. Only resource-free bindings belong here;
-  // the service retains its lifetime over the store and the credential gate. No effects are run by the injector.
-  private def construct[A: Tag](module: Module): A = Injector[Id]().produceGet[A](module ++ new ModuleDef {
-    make[Error2[CheckedIO]].from[CheckedIOError]
-  }).use(identity)
-
   private[auth] def dispatch(limiter: AttemptLimiter, gate: CredentialGate, derivations: PasswordDerivations): CredentialProgram[CheckedIO] =
-    construct[CredentialProgram[CheckedIO]](checkedCredentials ++ new ModuleDef {
+    CheckedModule.wire[CredentialProgram[CheckedIO]](checkedCredentials ++ new ModuleDef {
       make[AttemptLimiter].fromValue(limiter)
       make[CredentialGate].fromValue(gate)
       make[PasswordDerivations].fromValue(derivations)
@@ -48,7 +40,7 @@ object AccountModule {
   private[auth] def declared[S <: AccountSnapshot[S]: Tag](storage: AccountStorage, current: () => S, runtime: ImperativeRuntime,
       indexing: IndexingService, indexingPolicy: IndexingPolicy, passwords: BearerSecretPasswords, installation: DeclaredInstallation[S],
       lifecycle: AccountLifecycle): AccountPolicy[CheckedIO, S] =
-    construct[AccountPolicy[CheckedIO, S]](checkedPolicy[S] ++ new ModuleDef {
+    CheckedModule.wire[AccountPolicy[CheckedIO, S]](checkedPolicy[S] ++ new ModuleDef {
       make[AccountStorage].fromValue(storage)
       make[() => S].fromValue(current)
       make[CredentialProgram[CheckedIO]].fromValue(runtime.api.program)

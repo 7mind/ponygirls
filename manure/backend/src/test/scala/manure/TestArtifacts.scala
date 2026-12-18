@@ -2,10 +2,9 @@ package manure
 
 import cats.effect.IO
 import cats.effect.std.Semaphore
-import distage.{Injector,ModuleDef}
-import izumi.functional.bio.Error2
+import distage.ModuleDef
 import manure.storage.RootLease
-import ponygirls.runtime.{CheckedIO,CheckedIOError}
+import ponygirls.runtime.CheckedModule
 
 /** Fixtures supply already-open ports, sometimes with a fault or a probe around one. Only the
   * resource-free bindings of the production artifact module are constructed here. */
@@ -18,7 +17,6 @@ private[manure] object TestArtifacts:
     gate: Gate,faults: Faults,later: LaterParts): Artifacts =
     val graph = new ModuleDef {
       include(ArtifactModule)
-      make[Error2[CheckedIO]].from[CheckedIOError]
       make[Metadata].fromValue(metadata)
       make[Payloads].fromValue(payloads)
       make[Limits].fromValue(limits)
@@ -29,4 +27,4 @@ private[manure] object TestArtifacts:
       make[Faults].fromValue(faults)
       make[LaterParts].fromValue(later)
     }
-    Injector().produceGet[Artifacts](graph).use(identity)
+    CheckedModule.wire[Artifacts](graph)

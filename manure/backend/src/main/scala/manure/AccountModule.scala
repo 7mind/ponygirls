@@ -3,7 +3,6 @@ package manure
 import cats.effect.IO
 import cats.syntax.all.*
 import distage.{Id,ModuleDef,TagKK}
-import izumi.functional.bio.{Error2,Monad2}
 import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountReply,AccountRequest,AccountSession,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,ImperativeAccountApi,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,IndexingAccountTransactions,IndexingPolicy,IndexingPreferences,LoginAttempt,PasswordDerivations,PasswordHasher,SignedIn}
 import ponygirls.runtime.CheckedIO
 import ponygirls.storage.StorageFailure
@@ -12,7 +11,6 @@ private[manure] final case class LoginWindow(perMinute: Int)
 
 private[manure] object AccountModule extends ModuleDef:
   def logic[F[+_,+_]: TagKK]: ModuleDef = new ModuleDef {
-    make[Monad2[F]].using[Error2[F]]
     make[AccountService[F]].from[AccountServiceImpl[F]]
     make[AccountEndpoints[F]].from[AccountEndpointsImpl[F]]
   }
@@ -26,6 +24,7 @@ private[manure] object AccountModule extends ModuleDef:
   make[PasswordDerivations].from((hasher: PasswordHasher) => new PasswordDerivations(hasher))
   make[java.time.Clock].from[AccountClock]
   make[AttemptLimiter].from((limit: LoginWindow,clock: java.time.Clock) => new AttemptLimiter(AttemptLimiter.Capacity,limit.perMinute,clock))
+  include(ponygirls.auth.AccountModule.checkedCredentials)
   make[ImperativeAccountApi]
   make[AccountDispatcher[CheckedIO]].from[SharedAccountDispatcher]
   make[Accounts]

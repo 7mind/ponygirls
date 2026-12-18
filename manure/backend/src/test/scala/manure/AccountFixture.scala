@@ -1,19 +1,16 @@
 package manure
 
-import distage.{Injector,Module,ModuleDef,Tag}
-import izumi.functional.bio.Error2
-import izumi.fundamentals.platform.functional.{Identity as Id}
+import distage.{Module,ModuleDef,Tag}
 import ponygirls.auth.{CredentialGate,PasswordHasher}
-import ponygirls.runtime.{CheckedIO,CheckedIOError}
+import ponygirls.runtime.{CheckedIO,CheckedModule}
 
 /** The fixture already owns the store and gate, so the production account module has only pure bindings to build. */
 private[manure] object AccountFixture:
   private def inputs(metadata: Metadata,auth: Auth): ModuleDef = new ModuleDef {
-    make[Error2[CheckedIO]].from[CheckedIOError]
     make[Metadata].fromValue(metadata)
     make[Auth].fromValue(auth)
   }
-  private def build[A: Tag](inputs: Module): A = Injector[Id]().produceGet[A](AccountModule.overriddenBy(inputs)).use(identity)
+  private def build[A: Tag](inputs: Module): A = CheckedModule.wire[A](AccountModule.overriddenBy(inputs))
 
   def accounts(metadata: Metadata,auth: Auth): Accounts = accounts(metadata,auth,LaterParts.classified)
   def accounts(metadata: Metadata,auth: Auth,later: LaterParts): Accounts = build[Accounts](inputs(metadata,auth) ++ new ModuleDef {

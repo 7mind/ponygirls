@@ -1,21 +1,16 @@
 package manure
 
 import cats.effect.IO
-import distage.{Injector,ModuleDef,Tag}
-import izumi.functional.bio.Error2
+import distage.{ModuleDef,Tag}
 import java.time.Instant
 import manure.storage.RootLease
 import ponygirls.retrieval.{EmbeddingClient,EmbeddingService,RetrievalStore}
-import ponygirls.runtime.{CheckedIO,CheckedIOError}
+import ponygirls.runtime.{CheckedIO,CheckedModule}
 
 /** The fixture already owns the store, lease and model resources. Provision just the pure constructors of the
   * production module, including the same CheckedIO adapters, over those values or the case's faulting views. */
 private[manure] object SearchFixture:
-  private def get[A: Tag](inputs: ModuleDef): A = Injector().produceGet[A](new ModuleDef {
-    include(SearchModule)
-    include(inputs)
-    make[Error2[CheckedIO]].from[CheckedIOError]
-  }).use(value => value)
+  private def get[A: Tag](inputs: ModuleDef): A = CheckedModule.wire[A](SearchModule ++ inputs)
 
   private def reading(store: SearchStore,root: RootLease,config: Config,auth: Auth,clock: DomainClock,projection: SearchProjection,client: Option[EmbeddingClient]): ModuleDef =
     new ModuleDef {

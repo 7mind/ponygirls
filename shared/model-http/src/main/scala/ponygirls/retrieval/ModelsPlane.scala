@@ -5,7 +5,7 @@ import cats.syntax.all.*
 import distage.{ModuleDef, TagKK}
 import io.circe.Json
 import izumi.functional.bio.{Error2, F}
-import ponygirls.runtime.CheckedIO
+import ponygirls.runtime.{CheckedIO, CheckedModule}
 import org.http4s.{Header,Method,Request,Response,Status}
 import org.typelevel.ci.CIString
 import java.time.Instant
@@ -136,7 +136,7 @@ final class ModelsPlane(store: ModelReadingsStore,binding: Option[ModelsBinding]
   import ModelsPlane.*
   RetrievalChecks(binding.forall(bound => bound.adoption.wellFormed && bound.adoption.manifestId==bound.manifest.id),"config","the adoption of a binding of the models' plane is no key of a ledger's adoption of the bound manifest")
 
-  private val answers = ModelModule.wire[Answers[CheckedIO]](new ModuleDef {
+  private val answers = CheckedModule.wire[Answers[CheckedIO]](new ModuleDef {
     include(logic[CheckedIO])
     make[ModelReadingsStore].fromValue(store)
     make[Readings[CheckedIO]].from[HistoryReads]

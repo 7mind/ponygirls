@@ -3,20 +3,15 @@ package chronicle
 import cats.effect.IO
 import cats.syntax.all.*
 import chronicle.plugins.{ArchiveModule,BrowserModule}
-import distage.{Injector,Module,ModuleDef,Tag}
-import izumi.functional.bio.Error2
-import ponygirls.runtime.{CheckedIO,CheckedIOError}
+import distage.ModuleDef
+import ponygirls.runtime.{CheckedIO,CheckedIOError,CheckedModule}
 
 /** Fixtures with already-open ports (including instrumented JDBC connections and registry leases). The two
   * production modules below only wire values: resources belong to the enclosing fixture, not this graph. */
 private[chronicle] object TestApplication {
-  private def wired[A: Tag](module: Module): A = Injector().produceGet[A](module ++ new ModuleDef {
-    make[Error2[CheckedIO]].from[CheckedIOError]
-  }).use(identity)
-
   def apply(archive: SessionReads,raw: RawStore,search: SearchIndex,embedder: Embedder,auth: Auth,epochs: AccessEpochs,
       collectors: CollectorProgress[CheckedIO],index: ArchiveIndex,activity: ActivityIndex,hints: ExpressionHintIndex,usage: ModelUsageView): Application =
-    wired[Application](ArchiveModule ++ new ModuleDef {
+    CheckedModule.wire[Application](ArchiveModule ++ new ModuleDef {
       make[SessionReads].fromValue(archive)
       make[RawStore].fromValue(raw)
       make[SearchIndex].fromValue(search)
@@ -30,7 +25,7 @@ private[chronicle] object TestApplication {
       make[ModelUsageView].fromValue(usage)
     })
 
-  def browser(app: Application,runs: McpTestRuns,wire: McpTestWire): BrowserRpc = wired[BrowserRpc](BrowserModule ++ new ModuleDef {
+  def browser(app: Application,runs: McpTestRuns,wire: McpTestWire): BrowserRpc = CheckedModule.wire[BrowserRpc](BrowserModule ++ new ModuleDef {
     make[ArchiveApplication[CheckedIO]].fromValue(app.service)
     make[McpTestRuns].fromValue(runs)
     make[McpTestWire].fromValue(wire)

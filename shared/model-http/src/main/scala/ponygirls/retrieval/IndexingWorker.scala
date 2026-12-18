@@ -3,7 +3,7 @@ package ponygirls.retrieval
 import cats.effect.{Deferred,IO,Outcome}
 import cats.syntax.all.*
 import distage.ModuleDef
-import ponygirls.runtime.CheckedIO
+import ponygirls.runtime.{CheckedIO, CheckedModule}
 import ponygirls.storage.StorageFailure
 import java.time.Instant
 import scala.concurrent.duration.*
@@ -59,7 +59,7 @@ final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batch
   def this(store: RetrievalStore,embedder: EmbeddingClient,batchSize: Int,leaseSeconds: Int,pollInterval: FiniteDuration,clock: IO[Instant],events: IndexingEvent => IO[Unit]) =
     this(store,embedder,batchSize,leaseSeconds,pollInterval,clock,events,IndexingWorker.Repeats.production)
   private val settings = Indexing.Settings(batchSize, leaseSeconds, pollInterval, repeats)
-  private val worker = ModelModule.wire[Indexing[CheckedIO]](new ModuleDef {
+  private val worker = CheckedModule.wire[Indexing[CheckedIO]](new ModuleDef {
     include(Indexing.logic[CheckedIO])
     make[Indexing.Settings].fromValue(settings)
     make[RetrievalStore].fromValue(store)

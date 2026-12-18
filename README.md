@@ -173,6 +173,10 @@ nix develop .#chronicle --command shared/scripts/test.sh
 scripts/verify all
 ```
 
+Use `testOnly` with a class selector for either runner. Case filters are runner-specific:
+`modelHttp/testOnly ponygirls.retrieval.DummyDeclaredEmbeddingTest -- -z revision` for distage-testkit
+(ScalaTest), `serviceRuntime/testOnly ponygirls.runtime.CheckedIOSuite -- --tests *cancellation*` for munit.
+The server launchers and the boundary with Cats libraries are described in [service-runtime](shared/service-runtime/README.md).
 What each level proves, and the on-demand checks, are in the "Validation" section of
 [`AGENTS.md`](AGENTS.md).
 

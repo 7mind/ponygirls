@@ -5,7 +5,6 @@ import cats.syntax.all.*
 import distage.*
 import izumi.distage.model.Injector as EffectInjector
 import izumi.distage.modules.DefaultModule
-import izumi.functional.bio.Error2
 import izumi.functional.quasi.{QuasiApplicative,QuasiAsync,QuasiFunctor,QuasiIO,QuasiPrimitives}
 
 object CatsIOInjector {
@@ -20,7 +19,7 @@ object CatsIOInjector {
       make[QuasiPrimitives[IO]].fromValue(io)
       make[QuasiIO[IO]].fromValue(io)
       make[QuasiAsync[IO]].fromValue(new Scala213CatsAsync)
-      make[Error2[CheckedIO]].from[CheckedIOError]
+      include(CheckedModule)
     }
     given DefaultModule[IO] = new DefaultModule[IO](libraryModule.module.overriddenBy(support))
     Injector[IO]()

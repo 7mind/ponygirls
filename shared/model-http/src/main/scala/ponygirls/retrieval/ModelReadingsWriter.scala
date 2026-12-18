@@ -3,7 +3,7 @@ package ponygirls.retrieval
 import cats.effect.{IO,Ref}
 import cats.syntax.all.*
 import distage.ModuleDef
-import ponygirls.runtime.CheckedIO
+import ponygirls.runtime.{CheckedIO, CheckedModule}
 import java.security.SecureRandom
 import java.time.Instant
 import java.util.Base64
@@ -90,7 +90,7 @@ object IndexProbe {
 final class ModelReadingsWriter(recorder: ModelRecorder,store: ModelReadingsStore,writer: String,adoption: Option[AdoptionKey],probe: IndexProbe,
   clock: IO[Instant],sleep: FiniteDuration => IO[Unit],report: String => IO[Unit]) {
   private val settings = ReadingsLoop.Settings(writer, adoption)
-  private val loop = ModelModule.wire[ReadingsLoop[CheckedIO]](new ModuleDef {
+  private val loop = CheckedModule.wire[ReadingsLoop[CheckedIO]](new ModuleDef {
     include(ReadingsLoop.logic[CheckedIO])
     make[ReadingsLoop.Settings].fromValue(settings)
     make[ModelRecorder].fromValue(recorder)
