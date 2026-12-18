@@ -18,6 +18,38 @@ class TransferContractTest extends TransferContractSuite {
   precisionCases()
   memoryExtentBudgets()
 
+  test("loss certification requires a matching keyed decision, and distinguishes lost replies from contradictory replies") {
+    import chronicle.TransferProgram.certified
+    import LostTargetCancellation.{Closed, Decision}
+    val h = header(Placement.Store)
+    val destination = TargetId(id(91), "native", Backend.MongoDB)
+    val request = FreezeRequest(FreezeId(h.freeze), destination, h.placement)
+    val frozen = Frozen(request, h)
+    val won = Decision(frozen, None, None, h.placement, id(92))
+    val saved = Some(Closed.Lost(won))
+    val lost = Left(TransferFailure(Refusal.SourceBusy))
+    assertEquals(certified(frozen, lost, saved), Right(won))
+    assertEquals(certified(frozen, lost, None), lost)
+    val other = frozen.copy(request = request.copy(successor = destination.copy(instance = id(93))))
+    assertEquals(certified(other, lost, saved), lost)
+    assertEquals(certified(frozen, Right(won.copy(transition = id(94))), saved), Left(TransferFailure(Refusal.SourceChanged)))
+  }
+
+  test("invalid transfer arguments fail before admission and a failing diagnostic sink remains a failed effect") {
+    import chronicle.{TransferCommand, TransferCommandBindings}
+    val args = List("migrate-store", "unused", "cancel", "not-a-uuid")
+    val failure = new IllegalStateException("diagnostic sink unavailable")
+    def run(err: String => IO[Unit]) = TransferCommand.execute(args, TransferCommandBindings.Release(None, None),
+      IO.raiseError(new AssertionError("unexpected stop check")), _ => IO.raiseError(new AssertionError("unexpected result")), err)
+    (for {
+      code <- run(_ => IO.unit)
+      failed <- run(_ => IO.raiseError(failure)).attempt
+    } yield {
+      assertEquals(code.code, 2)
+      assertEquals(failed, Left(failure))
+    }).unsafeToFuture()
+  }
+
   private lazy val golden = parse(Files.readString(Path.of("server/src/test/fixtures/transfer-v1.json"))).fold(throw _, identity)
   private def get[A: Decoder](field: String)(j: Json): A = j.hcursor.get[A](field).fold(throw _, identity)
   private val semanticA = parse("""{"z":[-0,null],"a":1.20e2}""").fold(throw _, identity)

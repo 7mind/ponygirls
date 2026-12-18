@@ -587,6 +587,36 @@ private[chronicle] abstract class StoreTransferRunnerContract extends munit.FunS
   private def breakScan(base: ExportView): ExportView = new View(base) {
     override def page(k: Kind, after: Option[Cursor]): IO[Page] = if (k == Kind.Job) interrupted else super.page(k, after)
   }
+  exercise("a refused export aborts both the source callback and the enclosing root lease", seed(files)) { s =>
+    for {
+      failures <- cats.effect.Ref.of[IO, Vector[Refusal]](Vector.empty)
+      record = (e: Throwable) => e match {
+        case failure: TransferFailure => failures.update(_ :+ failure.code)
+        case _ => IO.unit
+      }
+      source = new SourcePort(s.source) {
+        override def exporting[A](b: Bounds)(work: ExportView => IO[A]): IO[A] = super.exporting(b) { view =>
+          work(new View(view) {
+            override def witness: ExportWitness = view.witness match {
+              case ExportWitness.Source(f) => ExportWitness.Source(f.copy(header = f.header.copy(archive = UUID.randomUUID())))
+              case other => other
+            }
+          }).onError { case e => record(e) }
+        }
+      }
+      roots = new StoreRootTransfer {
+        def exclusively[A](r: FreezeRequest)(work: RootTransferView => IO[A]): IO[A] =
+          s.p.roots.exclusively(r)(v => work(v).onError { case e => record(e) })
+      }
+      runner <- s.runner(onSource = source, onRoots = roots)
+      _ <- rejects(runner.run, Refusal.SourceChanged)
+      _ <- failures.get.map(seen => assertEquals(seen, Vector(Refusal.SourceChanged, Refusal.SourceChanged)))
+      _ <- frozen(s)
+      _ <- s.standing.map(t => assert(t.isInstanceOf[TargetStanding.Empty]))
+      _ <- s.run.flatMap(completed(s, _))
+    } yield ()
+  }
+
   exercise("a partial source scan is discarded before reservation") { s =>
     for {
       r <- s.runner(onSource = new SourcePort(s.source) {
