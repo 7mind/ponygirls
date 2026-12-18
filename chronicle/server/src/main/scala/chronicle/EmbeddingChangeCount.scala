@@ -1,10 +1,8 @@
 package chronicle
 
 import cats.effect.IO
-import cats.syntax.all.*
 import java.sql.Connection
 import java.util.UUID
-import ponygirls.retrieval.Adoption
 import scala.util.control.NonFatal
 
 /** The count before a change of the embedding space
@@ -48,7 +46,8 @@ import scala.util.control.NonFatal
   * `reading` gives a unit its reader of the published chain and of the values of a decision's job from the one that
   * asks the database at each call: [[EmbeddingChangeCount.once]] for the command, which reads each once a unit. One
   * snapshot makes that exact: what was read once is what a read at each window returns. */
-final class EmbeddingChangeCount(db: Database,config: Config,resolution: EmbeddingResolution,candidates: List[String],reading: PublishedDecisions.Reader => PublishedDecisions.Reader) {
+final class EmbeddingChangeCount(db: Database,config: Config,resolution: EmbeddingResolution,candidates: List[String],reading: PublishedDecisions.Reader => PublishedDecisions.Reader)
+    extends EmbeddingChangeReportModule.Units {
   import EmbeddingChangeCount.*
   private val resolved: IndexProfile = db.profiles.preferred
   private val fetch=MessageFetch(config.maxIndexingBudgetBytes,admitted)
@@ -95,7 +94,7 @@ final class EmbeddingChangeCount(db: Database,config: Config,resolution: Embeddi
     * selected. A source that arrives after it is not counted. Before anything of the archive is read it refuses,
     * `migration-required`, a database whose ledger of migrations has no row 33: the count runs no migration and
     * takes no start lock, and reads the ledger as it is. */
-  private def listed(observe: Moment => Unit): Listed = unit { c =>
+  private[chronicle] def listed(observe: Moment => Unit): Listed = unit { c =>
     // The newest migration that the count's statements need: the retargeting's heads read the claim order's columns.
     val migrated=Sql.one(c,"SELECT to_regclass('ch_schema_migrations') IS NOT NULL")(_.getBoolean(1)).contains(true) &&
       Sql.one(c,"SELECT EXISTS(SELECT 1 FROM ch_schema_migrations WHERE version=33)")(_.getBoolean(1)).contains(true)
@@ -213,7 +212,7 @@ final class EmbeddingChangeCount(db: Database,config: Config,resolution: Embeddi
     *  - Any other failure of the store (it cannot be reached, a lost connection, a fault), and any other exception,
     *    is raised: it ends the count. The unit's own check is among them: a unit that is not read-only at REPEATABLE
     *    READ is no session's fault. */
-  private def session(destination: Destination,id: UUID,observe: Moment => Unit): Outcome =
+  private[chronicle] def session(destination: Destination,id: UUID,observe: Moment => Unit): Outcome =
     try unit { c =>
       observe(Moment.Begun(id,c))
       try classed(c,destination,id,observe) catch { case failed: DomainError => Outcome.Faulty(failed.code) }
@@ -221,44 +220,17 @@ final class EmbeddingChangeCount(db: Database,config: Config,resolution: Embeddi
       case failed: StorageFailure if failed.failureClass==StorageFailureClass.DeadlineExceeded => Outcome.NotWalked(Missed.Timeout)
       case failed: StorageFailure if failed.failureClass==StorageFailureClass.LockTimeout => Outcome.NotWalked(Missed.Lock)
     }
-  /** One step of the count: a blocking section, which a stop does not interrupt, and after it a boundary at which a
-    * stop that arrived meanwhile takes effect, before anything of the next step is done or printed. The boundary is
-    * `IO.cede`. The runtime's loop ends a canceled fiber before its next node (cats-effect 3.7.1, `IOFiber.runLoop`:
-    * `if (shouldFinalize())`), and what makes another thread's request visible to the loop is its read barrier,
-    * which it makes when a fiber resumes ("insert a read barrier after every async boundary", `IOFiber.run`) and
-    * otherwise only every `cancelationCheckThreshold` nodes: after a blocking section alone the request is seen in
-    * practice, and after the boundary by the runtime's own rule. */
-  private def step[A](work: => A): IO[A] = IO.blocking(work) <* IO.cede
   /** The count: the list, then each listed session in the list's order, each in a unit of its own; `print` is given
     * each line of [[EmbeddingChangeCount.Lines]] when what it says is complete, and `observe` each moment of the
-    * walk ([[EmbeddingChangeCount.Moment]]). A stop takes effect when the step in hand has ended ([[step]]): the
+    * walk ([[EmbeddingChangeCount.Moment]]). A stop takes effect when the step in hand has ended ([[EmbeddingChangeReportModule.step]]): the
     * list's unit, the lines that follow the list, a session's unit, an owner's line, the totals with the lines that
     * follow them, and the last line are a step each, and nothing is done or printed after the step in which the
     * stop arrived. The last line is a step of its own, so that a count that was stopped while its totals were being
     * written writes none. A failure of the list's unit, and what [[session]] raises, end the count where they
     * happen: no line follows, the last one included. Answers whether the count is complete: every listed session
     * was walked. An answer of an incomplete count, and no answer, decide nothing. */
-  def run(observe: Moment => Unit,print: String => Unit): IO[Boolean] = IO.monotonic.flatMap { began =>
-    step(listed(observe)).flatMap { list =>
-      val identity=resolution.decision match {
-        case _: Adoption.Kept => "kept"
-        case _: Adoption.Adopted => "adopted"
-        case _: Adoption.Unverified => "unverified"
-      }
-      val counted=step {
-        Lines.head(list,resolved.profile,identity,candidates.size).foreach(print)
-        observe(Moment.Listed)
-      } *> list.owners.traverse { owner =>
-        owner.sessions.traverse(id => step { observe(Moment.Before(id)); val outcome=session(list.destination,id,observe); observe(Moment.Classed(id,outcome)); outcome })
-          .flatTap(outcomes => step(print(Lines.owner(owner,outcomes))))
-          .map(owner -> _)
-      }
-      counted.flatMap { owners =>
-        val complete=owners.forall(_._2.forall(outcome => !outcome.isInstanceOf[Outcome.NotWalked]))
-        IO.monotonic.flatMap(ended => step(Lines.tail(owners,candidates.size).foreach(print)) *> step(print(Lines.last(owners,(ended-began).toSeconds))).as(complete))
-      }
-    }
-  }
+  def run(observe: Moment => Unit,print: String => Unit): IO[Boolean] =
+    EmbeddingChangeReportModule.run(this,resolved.profile,resolution.decision,candidates.size,EmbeddingChangeReportModule.Callbacks(observe,print))
 }
 object EmbeddingChangeCount {
   /** The reader of a unit that reads the chain of a generation once, and once the values of each job that a decision
