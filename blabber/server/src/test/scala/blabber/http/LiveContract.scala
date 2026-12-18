@@ -1,7 +1,7 @@
 package blabber.http
 
 import blabber.api
-import blabber.application.{ChatFailure, LiveReads}
+import blabber.application.{ChatFailure, LiveReads, StoreFailures}
 import blabber.domain.*
 import blabber.support.*
 import blabber.support.Fixtures.*
@@ -9,6 +9,7 @@ import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import org.http4s.websocket.WebSocketFrame
 import ponygirls.runtime.CheckedIO
+import ponygirls.storage.StorageFailureClass
 import scala.concurrent.duration.*
 
 /** The live hub and its sockets on the service, without a listener: the test is the socket's writer, taking one frame
@@ -508,6 +509,39 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     }
     _ <- presence("alice/human").map(assertEquals(_, Presence.Away))
   } yield () }
+
+  private def shutdownFailure(name: String, failure: Throwable, attempts: Int, logged: Boolean): Unit =
+    test(s"hub shutdown withdraws the remaining reports after $name [${adapter.label}]") {
+      run(adapter.around(new FailingChatStore(_)).use { (store, failures) =>
+        val reports = List(AlicePerson -> MainRoom, AlicePerson -> "other", BobPerson -> MainRoom)
+        for {
+          world <- World.create(store, Fixtures.limits)
+          sessions <- TestSessions.create
+          lines <- Ref.of[IO, Vector[String]](Vector.empty)
+          _ <- reports.traverse_((caller, room) => world.join(caller, room))
+          presence = reports.traverse((caller, room) => world.participant(Root, s"${caller.accountId}/human", room).map(_.presence))
+          closeTabs <- LiveHub.resource(world.chat, world.chat, world.commits, Fixtures.live, LiveTiming(Routes.Heartbeat), world.time,
+            line => lines.update(_ :+ line)).use { hub =>
+            // End the hub before the tabs. Each report has two tabs, so a duplicate withdrawal would mask the first failure.
+            val tabs = (reports ++ reports).traverse_ { (caller, room) =>
+              hub.register(caller, sessions.standing(caller)).evalMap(_.getOrElse(fail("the socket was refused")).receive(ping(Some(room))))
+            }
+            tabs.evalTap { _ =>
+              world.commits.whenSettled *> presence.map(before => assert(before.forall(_ == Presence.Online))) *>
+                failures.failNext(StoreEntry.Transaction, failure, FailurePoint.Refused, attempts)
+            }.allocated.map(_._2)
+          }
+          _ <- (presence, lines.get).tupled.map { (after, messages) =>
+            assertEquals(after.count(_ == Presence.Online), 1)
+            assertEquals(after.count(_ == Presence.Away), reports.size - 1)
+            assertEquals(messages, Option.when(logged)(s"blabber live failure step=withdraw error=${failure.getClass.getSimpleName}").toVector)
+          }.guarantee(closeTabs)
+        } yield ()
+      })
+    }
+
+  shutdownFailure("an exhausted writer conflict", FailingChatStore.failure(StorageFailureClass.ConflictWithWriter), StoreFailures.Repeats + 1, logged = false)
+  shutdownFailure("an unclassified failure", new IllegalStateException("synthetic detail not for logs"), 1, logged = true)
 
   check("the person's last tab goes away: a direct message to the person then answers Away, and the roster and the room list's online count agree") { live =>
     import live.*
