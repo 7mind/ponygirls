@@ -1,4 +1,5 @@
 package chronicle
+import cats.effect.{IO,Resource}
 import chronicle.api.*
 extension (archive: SessionArchive) {
   def publish(claim: Claim,chunks: List[IndexedChunk]): Boolean = archive.publishProblems(claim,TestPublications.from(claim,chunks))
@@ -108,13 +109,17 @@ object Fixtures {
   }
   // PBKDF2 at the production iteration count costs ~150 ms: once per JVM, not once per config().
   private lazy val syntheticPasswordHash = Password.hash("synthetic".toCharArray)
+  private val configPrefix="chronicle-test-"
+  private def fixtureJdbcUrl: String = PostgresAdapter.named().getOrElse("jdbc:postgresql://127.0.0.1:55438/postgres")
   /** The fixtures' configuration. Its JDBC URL is the one that the runner names for this JVM, refused unless the
     * runner's marker names it (PostgresAdapter.named: the fixtures' safety interlock, asked here because every
     * database that a suite opens is named by a configuration made here); outside a runner, a fixed URL for the
     * suites that open no database. */
-  def config(): Config = {
-    val jdbcUrl = PostgresAdapter.named().getOrElse("jdbc:postgresql://127.0.0.1:55438/postgres")
-    val dir = Files.createTempDirectory("chronicle-test-")
+  def config(): Config = configIn(fixtureJdbcUrl,Files.createTempDirectory(configPrefix))
+  /** Acquire the directory before provisioning, so a failed write also releases the files already created. */
+  def scopedConfig: Resource[IO,Config] = fs2.io.file.Files[IO].tempDirectory(None,configPrefix,None)
+    .evalMap(directory => IO.blocking(configIn(fixtureJdbcUrl,directory.toNioPath)))
+  private def configIn(jdbcUrl: String,dir: Path): Config = {
     val credential = dir.resolve("secret"); Files.writeString(credential,"")
     val databaseCredential = dir.resolve("database-password"); Files.writeString(databaseCredential,databasePassword+"\n")
     val hash = dir.resolve("password"); Files.writeString(hash,syntheticPasswordHash)

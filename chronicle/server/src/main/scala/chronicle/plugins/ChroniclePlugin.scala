@@ -13,7 +13,7 @@ object ChroniclePlugin extends PluginDef {
   make[SemanticLegBudget].fromValue(SemanticLegBudget.production)
   make[LexicalRanking].fromValue(LexicalRanking.production)
   make[cats.effect.kernel.Clock[IO]].fromValue(cats.effect.Clock[IO])
-  make[ModelTelemetryClock].from[JavaModelTelemetryClock]
+  include(ModelTelemetryTiming.production)
   make[ModelTelemetry].fromEffect { (clock: ModelTelemetryClock) => ModelTelemetry.make(clock) }
   make[ModelAdmission].fromEffect { (config: Config) => ModelAdmission.make(config.indexing) }
   make[IndexingSettings].from { (config: Config) =>

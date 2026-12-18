@@ -5,6 +5,7 @@ import cats.effect.kernel.Clock
 import cats.syntax.all.*
 import distage.{ModuleDef,TagKK}
 import io.circe.Json
+import izumi.distage.model.definition.Axis
 import izumi.functional.bio.Monad2
 import java.time.{Clock as JavaClock,Instant}
 import ponygirls.runtime.{CheckedIO,CheckedModule}
@@ -31,6 +32,21 @@ object ModelTelemetryClock {
 }
 final class JavaModelTelemetryClock(wallClock: JavaClock,monotonicClock: Clock[IO]) extends ModelTelemetryClock {
   def read: IO[ModelTelemetryTime] = monotonicClock.monotonic.flatMap(time => IO(ModelTelemetryTime(time.toNanos,wallClock.instant())))
+}
+
+/** Independent of model/provider selection. The serving plugin includes only the running clock so existing
+  * roots need no time activation. A controlled scene adds the manual binding and selects one of the two. */
+private[chronicle] object ModelTelemetryTiming extends Axis {
+  case object Java extends AxisChoiceDef
+  case object Manual extends AxisChoiceDef
+
+  def production: ModuleDef = new ModuleDef {
+    make[ModelTelemetryClock].tagged(Java).from[JavaModelTelemetryClock]
+  }
+  def controlled(anchor: Instant): ModuleDef = new ModuleDef {
+    make[ModelTelemetryClock.Manual].tagged(Manual).fromEffect(() => ModelTelemetryClock.manual(anchor))
+    make[ModelTelemetryClock].tagged(Manual).using[ModelTelemetryClock.Manual]
+  }
 }
 
 final case class ProviderUsage private (input: Option[Long],output: Option[Long],reasoningSubset: Option[Long],invalid: Boolean)
