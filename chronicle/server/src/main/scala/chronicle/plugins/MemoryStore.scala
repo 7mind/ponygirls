@@ -10,8 +10,9 @@ import ponygirls.storage.Store
 private[chronicle] object MemoryStore extends ModuleDef {
   tag(Store.Memory)
   make[StoreProcess].fromValue(new StoreProcess(Resource.pure(() => None),None))
-  make[MemoryStorage].from { (config: Config,catalog: IndexProfileCatalog,clock: Clock,uploads: UploadPolicy,raws: RawStream.Policy,jobs: JobBudget) =>
-    new MemoryStorage(config,catalog,clock,uploads,raws.epochWindowBytes,jobs)
+  make[PasswordHashes].tagged(PasswordInput.InMemory).from[PasswordHashes.Dummy]
+  make[MemoryStorage].from { (config: Config,catalog: IndexProfileCatalog,clock: Clock,uploads: UploadPolicy,raws: RawStream.Policy,jobs: JobBudget,passwords: PasswordHashes) =>
+    new MemoryStorage(config,catalog,clock,uploads,raws.epochWindowBytes,jobs,passwords)
   }
   make[ArchiveLifecycle].from((store: MemoryStorage) => store.lifecycle)
   make[SessionArchive].from((store: MemoryStorage) => store.archive: SessionArchive)

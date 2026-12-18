@@ -88,16 +88,17 @@ private object ChronicleSessions {
   * A sign-in is none of this: it is logic of its own (the admission, the lockout, the derivation that nothing reaches
   * past its gate) and stays `Auth`'s, over the same units. Every refusal's code and text is `Auth`'s of before the
   * accounts had a port. */
-final class Credentials(units: AccountUnits,config: Config,clock: java.time.Clock) {
+final class Credentials private[chronicle] (units: AccountUnits,config: Config,clock: java.time.Clock,passwords: PasswordHashes) {
+  def this(units: AccountUnits,config: Config,clock: java.time.Clock) = this(units,config,clock,PasswordHashes.Files)
   import Credentials.allScopes
-  /** Present exactly while the master switch is on. */
-  val accounts: Option[ImperativeAccess] = ImperativeAccess.load(config)
-  /** The declared users as this process has them, with the password hashes of their hash files: read once, with the
+  /** The declared users as this process has them, with their configured password hashes: read once, with the
     * imperative settings while the master switch is on and at the first use otherwise, and static until restart like
     * the rest of the configuration. Every unit of this process judges a session by it: a declared user's session is
     * live here only while this declaration of the user is the one last installed (the fingerprint the start wrote),
     * so a process whose declaration is older than the last start refuses that user's sessions until it stops. */
-  lazy val declared: DeclaredDirectory = accounts.fold(DeclaredUsers.directory(DeclaredUsers.load(config)))(_.declared)
+  lazy val declared: DeclaredDirectory = DeclaredUsers.directoryOf(DeclaredUsers.load(config,passwords))
+  /** Present exactly while the master switch is on. */
+  val accounts: Option[ImperativeAccess] = ImperativeAccess.load(config,declared)
   /** The merged directory of a unit: the declared users and, while the master switch is on, the active imperative
     * accounts. One read. */
   private[chronicle] def directory(unit: AccountReading): Vector[AccountUser] = unit.accounts.directory(accounts.map(_.settings),declared)

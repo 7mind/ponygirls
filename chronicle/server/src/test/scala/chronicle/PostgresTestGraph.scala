@@ -13,7 +13,7 @@ final class PostgresTestServices(services: RuntimeServices,val database: Databas
 }
 
 object PostgresTestGraph {
-  val activation: Activation = Store.activation(Store.Postgres) ++ SearchDoor.activation(SearchDoor.LegacyIndex)
+  val activation: Activation = Store.activation(Store.Postgres) ++ SearchDoor.activation(SearchDoor.LegacyIndex) ++ PasswordInput.activation(PasswordInput.Files)
   val module: Module = StoreModules.production ++ new ModuleDef { make[PostgresTestServices] }
   def produce[A: Tag](graph: Module): Lifecycle[IO,A] = ChronicleInjector().produceGet[A](graph,activation)
 }

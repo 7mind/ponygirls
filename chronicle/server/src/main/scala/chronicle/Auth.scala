@@ -25,8 +25,9 @@ object ImperativeAccess {
         java.time.Duration.ofSeconds(accounts.enrollment.ttlSeconds.toLong),issuer,accounts.reservedUsernames.toSet,TotpVault.load(Path.of(keyFile),AccountsConfig.service))
     } catch { case AccountFailure(_) => throw DomainError("config","invalid accounts settings or key file") }
   /** Reads the key file and the password-hash files. */
-  def load(config: Config): Option[ImperativeAccess] =
-    config.accounts.filter(_.enabled).map(accounts => new ImperativeAccess(settings(config,accounts),DeclaredUsers.directory(DeclaredUsers.load(config))))
+  def load(config: Config): Option[ImperativeAccess] = load(config,DeclaredUsers.directoryOf(DeclaredUsers.declared(config)))
+  private[chronicle] def load(config: Config,declared: => DeclaredDirectory): Option[ImperativeAccess] =
+    config.accounts.filter(_.enabled).map(accounts => new ImperativeAccess(settings(config,accounts),declared))
 }
 /** Imperative accounts (when enabled) and indexing administration share the credential admission; every password sign-in,
   * in both modes and on both routes, takes a slot of `limiter`'s per-client window and verifies in `gate` (fix 1). The
@@ -45,21 +46,18 @@ object AccountPlane {
   } yield new AccountPlane(access,directory,new AttemptLimiter(AttemptLimiter.Capacity,AttemptLimiter.RequestsPerAddress,clock),gate)
 }
 object DeclaredUsers {
-  /** The configured users with the password hashes of their hash files. */
-  def load(config: Config): List[(UserConfig,String)] = config.users.map { user =>
-    val credential = Config.credential(user.passwordHashFile)
+  /** Resolve and validate in declaration order, including disabled users. A refusal aborts the caller's unit. */
+  private[chronicle] def load(config: Config,passwords: PasswordHashes): List[DeclaredUser] = config.users.map { user =>
+    val credential = passwords.read(user.passwordHashFile).fold(throw _,_.encoded)
     Check(ponygirls.auth.Password.validHash(credential),"config","invalid password hash")
-    user -> credential
+    DeclaredUser(user.id,user.login,user.enabled,user.admin,credential)
   }
   /** The configured users as a start is declared them (ArchiveDeclaration.users). */
-  def declared(config: Config): List[DeclaredUser] = load(config).map { case (user,credential) => DeclaredUser(user.id,user.login,user.enabled,user.admin,credential) }
-  /** [[directory]] of declared users. */
+  def declared(config: Config): List[DeclaredUser] = load(config,PasswordHashes.Files)
+  /** The shared account directory of declared users. */
   def directoryOf(declared: List[DeclaredUser]): DeclaredDirectory = DeclaredDirectory(
     declared.map(user => AccountUser(user.id,"human",user.login,Some(user.login),Some(user.credential),user.enabled,AccountOrigin.Declarative)).toVector,
     declared.collect { case user if user.admin => user.id }.toSet)
-  def directory(configured: List[(UserConfig,String)]): DeclaredDirectory = DeclaredDirectory(
-    configured.map { case (user,credential) => AccountUser(user.id,"human",user.login,Some(user.login),Some(credential),user.enabled,AccountOrigin.Declarative) }.toVector,
-    configured.collect { case (user,_) if user.admin => user.id }.toSet)
 }
 
 /** Chronicle on the shared account library (ponygirls.auth), whose tables hold Chronicle's browser sessions since
@@ -121,15 +119,15 @@ final case class Receipted(result: Result,replayed: Boolean,actor: Option[UUID])
   *
   * `jobs`: the budget of job operations by tokens (JobOperations). `clock`: the clock of Chronicle's wiring, which the
   * imperative core's second-factor and lock checks and the account plane's sign-in window read. */
-final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgres: Option[PostgresAccountUnits], config: Config, val jobs: JobBudget, val clock: java.time.Clock) {
-  private def this(postgres: PostgresAccountUnits,config: Config,jobs: JobBudget,clock: java.time.Clock) = this(postgres,new PostgresOwnerMutations(postgres),Some(postgres),config,jobs,clock)
+final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgres: Option[PostgresAccountUnits], config: Config, val jobs: JobBudget, val clock: java.time.Clock, passwords: PasswordHashes) {
+  private def this(postgres: PostgresAccountUnits,config: Config,jobs: JobBudget,clock: java.time.Clock) = this(postgres,new PostgresOwnerMutations(postgres),Some(postgres),config,jobs,clock,PasswordHashes.Files)
   /** On PostgreSQL: the account units of `db` (PostgresAccountUnits) and the owner's mutations over them
     * (PostgresOwnerMutations). */
   def this(db: Database, config: Config, jobs: JobBudget, clock: java.time.Clock) = this(new PostgresAccountUnits(db),config,jobs,clock)
   def this(db: Database,config: Config) = this(db,config,new JobBudget(JobLimits.production,java.time.Clock.systemUTC()),java.time.Clock.systemUTC())
   /** The credentials, over the account units alone: the resolutions, the re-check, the renewal, the sign-outs, the
     * token list, the account view and the imperative core. */
-  private val credentials = new Credentials(units,config,clock)
+  private val credentials = new Credentials(units,config,clock,passwords)
   /** The account unit of the transaction a caller runs on `c` (PostgresAccountUnits.joined): for the PostgreSQL code
     * that judges a credential inside a transaction of its own. */
   private def joined(c: Connection): AccountUnit = postgres.getOrElse(Auth.postgresOnly("a credential judged on a connection")).joined(c)
@@ -435,7 +433,10 @@ object Auth {
     * contract suites): its sign-ins, everything that is [[Credentials]]', and the owner's mutations. `mutations` are
     * over `units`: a unit of the one is a unit of the other. What is PostgreSQL's own until it has its port is refused
     * by such an `Auth` ([[postgresOnly]]): a credential judged on a connection. */
-  private[chronicle] def over(units: AccountUnits,mutations: OwnerMutations,config: Config,jobs: JobBudget,clock: java.time.Clock): Auth = new Auth(units,mutations,None,config,jobs,clock)
+  private[chronicle] def over(units: AccountUnits,mutations: OwnerMutations,config: Config,jobs: JobBudget,clock: java.time.Clock): Auth =
+    over(units,mutations,config,jobs,clock,PasswordHashes.Files)
+  private[chronicle] def over(units: AccountUnits,mutations: OwnerMutations,config: Config,jobs: JobBudget,clock: java.time.Clock,passwords: PasswordHashes): Auth =
+    new Auth(units,mutations,None,config,jobs,clock,passwords)
   /** The refusal of an `Auth` that was built over ports alone, for what only PostgreSQL has: a fault of the wiring,
     * never a reply. */
   private def postgresOnly(what: String): Nothing =

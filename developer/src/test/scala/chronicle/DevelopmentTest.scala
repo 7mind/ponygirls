@@ -4,8 +4,10 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import distage.ModuleDef
-import java.nio.file.Files
+import java.nio.file.{Files, Path}
 import java.util.UUID
+import org.http4s.{Method, Request, Status, Uri}
+import org.http4s.server.websocket.WebSocketBuilder2
 import ponygirls.auth.Secrets
 import ponygirls.dev.LocalSettings
 import scala.concurrent.duration.*
@@ -17,17 +19,42 @@ final class DevelopmentTest extends munit.FunSuite {
   private val owner = "developer"
 
   // Use the launcher's graph, but run a worker iteration synchronously instead of polling a live server.
-  private def exercise(run: DevelopmentIndex => IO[Unit]): Unit = {
+  private def exercise(run: DevelopmentIndex => IO[Unit]): Unit = exerciseIn(identity)((_, index) => run(index))
+
+  private def exerciseIn(location: Path => Path)(run: (LocalSettings, DevelopmentIndex) => IO[Unit]): Unit = {
     val archive = for {
       home <- Resource.make(IO.blocking(Files.createTempDirectory("chronicle-dev-")))(dir => IO.blocking(Files.delete(dir)))
-      settings = new LocalSettings(8448, home, Secrets.generate())
+      settings = new LocalSettings(8448, location(home), Secrets.generate())
       graph <- new Development().graph(settings, _ => ())
       (_, module, activation) = graph
       root = module ++ new ModuleDef { make[DevelopmentIndex] }
       index <- ChronicleInjector().produceGet[DevelopmentIndex](root, activation).toCats[IO]
       _ <- Resource.eval(Main.start(index.services.lifecycle, index.services.declaration, _ => (), StoreUnits.Repeats.production))
-    } yield index
-    archive.use(run).timeout(30.seconds).unsafeRunSync()
+    } yield (settings, index)
+    archive.use(run.tupled).timeout(30.seconds).unsafeRunSync()
+  }
+
+  test("the developer can sign in only with the supplied password without a credential directory") {
+    exerciseIn(_.resolve("absent")) { (settings, index) =>
+      val http = index.services.http
+      http.accountPlane.use { plane => WebSocketBuilder2[IO].flatMap { ws =>
+        val routes = http.routes(ws, plane).orNotFound
+        def login(password: String): IO[Status] = {
+          val body = Wire.encode(LoginRequest.codecJson, LoginRequest(owner, password)).noSpaces
+          routes.run(Request[IO](Method.POST, Uri.unsafeFromString(settings.origin + "/api/login"))
+            .withEntity(body).putHeaders("Origin" -> settings.origin, "Content-Type" -> "application/json")).map(_.status)
+        }
+        for {
+          wrong <- login("not-the-password")
+          correct <- login(settings.secret)
+          absent <- IO.blocking(Files.notExists(settings.home))
+        } yield {
+          assertEquals(wrong, Status.Unauthorized)
+          assertEquals(correct, Status.Ok)
+          assert(absent)
+        }
+      }}
+    }
   }
 
   private def snapshot(text: String): IngestRequest = {
