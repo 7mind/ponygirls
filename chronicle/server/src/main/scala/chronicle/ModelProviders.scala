@@ -22,6 +22,7 @@ private[chronicle] object ModelProviders extends ModuleDef {
     make[McpTestModel].from[DummyMcpModel]
     make[EmbeddingClient].fromResource { (active: Activation, service: EmbeddingService, bound: EmbeddingIdentity, config: Config) =>
       Check(Activation(World -> World.Mock, Store -> Store.Memory).subsetOf(active), "config", "simulated models require explicit memory storage and mock providers")
+      Check(bound.manifest.id == EmbeddingSpaceDescriptor.from(config.embedding).id, "internal", "the simulated embedder is not bound to its configured space")
       Lifecycle.makePair(service.bind(bound.manifest, verified = true)
         .evalMap(_.client(config.indexing.embeddingRequests, 0, EmbeddingTelemetry.noop)).allocated)
     }

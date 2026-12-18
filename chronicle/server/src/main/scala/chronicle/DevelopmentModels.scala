@@ -2,7 +2,8 @@ package chronicle
 
 import cats.effect.{IO, Resource}
 import io.circe.Json
-import ponygirls.retrieval.{EmbeddingClient, RetrievalError}
+import java.nio.charset.StandardCharsets.UTF_8
+import ponygirls.retrieval.{DummyEmbeddingSettings, EmbeddingClient, EmbeddingCodec, RetrievalError}
 
 /** Local calls still share Chronicle's per-purpose admission and per-owner usage accounting. A dummy never reports
   * provider tokens. Any wait for a permit precedes the worker's dispatch authorization. */
@@ -36,17 +37,34 @@ private[chronicle] final class DummyAnnotator(calls: DummyCalls) extends Problem
   def tailRequestFits(window: Window, covered: Int, previous: Option[Carry]): Boolean = true
 }
 
-private[chronicle] final class DummyEmbedder(calls: DummyCalls, client: EmbeddingClient) extends Embedder {
+private[chronicle] final class DummyEmbedder(calls: DummyCalls, client: EmbeddingClient, settings: DummyEmbeddingSettings) extends Embedder {
+  private val space = settings.space
+
+  // The client's own validation happens inside the call, after Chronicle would already have charged it.
+  private def validate(inputs: List[String]): Unit = {
+    val limits = settings.limits
+    val maxInputBytes = limits.maxInputBytes.min(OpenAIEmbedder.maxInputBytes)
+    Check(inputs.nonEmpty && inputs.size <= limits.maxBatch.min(OpenAIEmbedder.maxBatch), "invalid", "embedding batch bound")
+    Check(inputs.forall(input => UTF_8.newEncoder().canEncode(input) && input.getBytes(UTF_8).length <= maxInputBytes),
+      "invalid", "embedding input bound including prefix")
+    val payload = EmbeddingCodec.payload(space.model, inputs, space.dimensions, space.sendDimensions)
+    Check(payload.noSpaces.getBytes(UTF_8).length <= limits.maxRequestBytes, "invalid", "embedding request byte bound")
+  }
+
   def documents(owner: String, text: List[String]): IO[List[List[Double]]] = documentsGuarded(owner, text, IO.unit)
   def query(owner: String, text: String): IO[List[Double]] = queryGuarded(owner, text, IO.unit)
 
-  override private[chronicle] def documentsGuarded(owner: String, text: List[String], beforeDispatch: IO[Unit]): IO[List[List[Double]]] =
+  override private[chronicle] def documentsGuarded(owner: String, text: List[String], beforeDispatch: IO[Unit]): IO[List[List[Double]]] = IO.defer {
+    validate(text.map(space.documentPrefix + _))
     calls(owner, ModelWorkload.IndexEmbedding)(client.documents(text, beforeDispatch).adaptError(translated))
+  }
 
   // The client's query method has no dispatch callback. It has no queue either: Chronicle already holds one of
   // exactly as many embedding permits as the client has running slots, shared across queries and documents.
-  override private[chronicle] def queryGuarded(owner: String, text: String, beforeDispatch: IO[Unit]): IO[List[Double]] =
+  override private[chronicle] def queryGuarded(owner: String, text: String, beforeDispatch: IO[Unit]): IO[List[Double]] = IO.defer {
+    validate(List(space.queryPrefix + text))
     calls(owner, ModelWorkload.QueryEmbedding)(beforeDispatch *> IO.defer(client.query(text)).adaptError(translated))
+  }
 
   private val translated: PartialFunction[Throwable, Throwable] = {
     case error: RetrievalError => DomainError(error.code, error.detail)
@@ -57,10 +75,11 @@ private[chronicle] final class DummyEmbedder(calls: DummyCalls, client: Embeddin
 private[chronicle] final class DummyMcpModel(config: ModelConfig, calls: DummyCalls) extends McpTestModel {
   val metadata: McpRunModel = McpToolModelCodec.metadata(config)
   def request(messages: Vector[Json], tools: List[McpRunToolDefinition]): Json = McpToolModelCodec.request(config, messages, tools)
-  def complete(owner: String, request: Json, tools: List[McpRunToolDefinition], used: Set[String]): IO[McpModelReply] =
+  def complete(owner: String, request: Json, tools: List[McpRunToolDefinition], used: Set[String]): IO[McpModelReply] = IO.defer {
+    McpRunJson.check(request, McpRunLimits.maximumRequestBytes, "mcp-context-limit")
     calls(owner, ModelWorkload.McpTest)(IO {
-      McpRunJson.check(request, McpRunLimits.maximumRequestBytes, "mcp-context-limit")
       val text = s"Local model: ${tools.count(_.readOnly)} read-only tools available. No tools were called."
       McpModelReply(Json.obj("role" -> Json.fromString("assistant"), "content" -> Json.fromString(text)), Nil, Some(text))
     })
+  }
 }

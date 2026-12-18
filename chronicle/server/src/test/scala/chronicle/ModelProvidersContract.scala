@@ -53,7 +53,7 @@ abstract class ModelProvidersContract extends BackendSpec {
     })
   }
 
-  private def check(name: String)(run: ModelClients => IO[Unit]): Unit = name in {
+  protected def check(name: String)(run: ModelClients => IO[Unit]): Unit = name in {
     (models: ModelClients, fixture: CatsFixture) => fixture.run(run(models).timeout(30.seconds))
   }
 
@@ -61,6 +61,47 @@ abstract class ModelProvidersContract extends BackendSpec {
     case Left(error: DomainError) => assertEquals(error.code, code)
     case Left(error) => throw error
     case Right(_) => fail(s"expected $code")
+  }
+
+  "acquisition rejects a configuration revision different from the bound embedding identity" in {
+    (scene: ModelInputs, models: ModelClients, active: Activation, fixture: CatsFixture) => fixture.run(IO.defer {
+      val revision = UUID.randomUUID().toString
+      val changed = models.settings.copy(embedding = models.settings.embedding.copy(revision = revision))
+      val graph = scene.module.overriddenBy(new ModuleDef { make[Config].fromValue(changed) })
+      ChronicleInjector().produceGet[Embedder](graph, active).use(_ => IO.unit).attempt.map {
+        case Left(error: ProvisioningException) =>
+          assert(error.getSuppressed.exists { case DomainError("internal", _) => true; case _ => false })
+          assert(!error.getMessage.contains(revision))
+        case Left(error) => throw error
+        case Right(_) => fail("a stale binding was accepted under a new revision")
+      }
+    }.timeout(30.seconds))
+  }
+
+  protected def unsent(models: ModelClients)(requests: IO[Unit] => List[(String, IO[Unit])]): IO[Unit] = for {
+    attempts <- Ref.of[IO, Int](0)
+    deny = attempts.update(_ + 1) *> IO.raiseError[Unit](DomainError("forbidden", "expired grant"))
+    cases = requests(deny)
+    results <- cases.traverse(_._2.attempt)
+    grants <- attempts.get
+    usage <- models.telemetry.snapshot(owner)
+  } yield {
+    val codes = results.map {
+      case Left(error: DomainError) => error.code
+      case Left(error) => throw error
+      case Right(_) => fail("invalid input reached the model")
+    }
+    val recorded = usage.samples.filter(s => s.inFlight != 0 || s.finishedCalls != 0).map(s => (s.purpose, s.inFlight, s.finishedCalls, s.failedCalls))
+    assertEquals((codes, grants, recorded), (cases.map(_._1), 0, Nil))
+  }
+
+  check("invalid embedding and MCP inputs consume neither dispatch grants nor model calls") { models =>
+    val oversized = Json.fromString("x" * McpRunLimits.maximumRequestBytes)
+    unsent(models) { deny => List(
+      "invalid" -> IO.defer(models.embedder.documentsGuarded(owner, Nil, deny)).void,
+      "invalid" -> IO.defer(models.embedder.queryGuarded(owner, "x" * 32769, deny)).void,
+      "mcp-context-limit" -> models.mcp.complete(owner, oversized, tools, Set.empty).void
+    ) }
   }
 
   check("a multi-fragment Unicode window yields complete source and a vector per piece in the declared space") { models =>
@@ -143,10 +184,10 @@ abstract class ModelProvidersContract extends BackendSpec {
 
 final class DummyModelProvidersTest extends ModelProvidersContract {
   private val marker = UUID.randomUUID().toString
+  private val settings = DummyEmbeddingSettings(8, EmbeddingRequestLimits(5.seconds, 4, 4096, 32768))
   protected def world = World.Mock
   protected def inputs: ModuleDef = new ModuleDef {
     make[ModelInputs].from { () =>
-      val settings = DummyEmbeddingSettings(8, EmbeddingRequestLimits(5.seconds, 4, 4096, 32768))
       val endpoint = template.embedding
       val unused = s"/not-read/$marker"
       val embedding = EmbeddingAccess(endpoint.endpoint, unused, endpoint.timeoutSeconds, endpoint.maxResponseBytes).identified(settings.space)
@@ -154,6 +195,41 @@ final class DummyModelProvidersTest extends ModelProvidersContract {
       val local = graph(config, Client.fromHttpApp(HttpApp.notFound[IO]))
       new ModelInputs(local ++ new ModuleDef { make[DummyEmbeddingSettings].fromValue(settings) })
     }
+  }
+
+  check("stricter local batch, UTF-8 and encoded request bounds apply before authorization or accounting") { models =>
+    val limits = settings.limits
+    val tooMany = List.fill(limits.maxBatch + 1)("x")
+    val escaped = List.fill(limits.maxBatch)("\u0000" * limits.maxInputBytes)
+    unsent(models) { deny => List(
+      "invalid" -> models.embedder.documentsGuarded(owner, tooMany, deny).void,
+      "invalid" -> models.embedder.queryGuarded(owner, "é" * (limits.maxInputBytes / 2 + 1), deny).void,
+      "invalid" -> models.embedder.queryGuarded(owner, "\ud800", deny).void,
+      "invalid" -> models.embedder.documentsGuarded(owner, escaped, deny).void
+    ) }
+  }
+
+  "the Chronicle input and batch limits still apply with a more permissive simulation" in {
+    (scene: ModelInputs, active: Activation, fixture: CatsFixture) => fixture.run(IO.defer {
+      val width = OpenAIEmbedder.maxInputBytes
+      val count = OpenAIEmbedder.maxBatch
+      val wider = settings.copy(limits = settings.limits.copy(maxInputBytes = width * 2, maxBatch = count + 1, maxRequestBytes = OpenAIEmbedder.maxRequestBytes))
+      val graph = scene.module.overriddenBy(new ModuleDef { make[DummyEmbeddingSettings].fromValue(wider) })
+      ChronicleInjector().produceGet[ModelClients](graph, active).use { models =>
+        val boundary = "é" * (width / 2)
+        for {
+          _ <- unsent(models) { deny => List(
+            "invalid" -> models.embedder.queryGuarded(owner, boundary + "x", deny).void,
+            "invalid" -> models.embedder.documentsGuarded(owner, List.fill(count + 1)("x"), deny).void
+          ) }
+          query <- models.embedder.query(owner, boundary)
+          batch <- models.embedder.documents(owner, List.fill(count)("x"))
+        } yield {
+          Vectors.validate(query, wider.dimensions)
+          assertEquals(batch.size, count)
+        }
+      }
+    }.timeout(30.seconds))
   }
 
   "construction requires explicit memory and mock choices for simulation and the inputs of the selected provider" in {
