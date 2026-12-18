@@ -111,6 +111,22 @@ object UnitsOpen {
   def outsideIO[A](what: String, derivations: Int)(operation: IO[A])(using runtime: cats.effect.unsafe.IORuntime): IO[A] =
     IO.blocking(outside(what, derivations)(operation.unsafeRunSync()))
 
+  /** Both suite runners keep the observer installed until the whole operation has finished. */
+  def guarded[A](operation: => A): A = {
+    val inside = new ConcurrentLinkedQueue[String]
+    val result = UnitsOpen.observing { () =>
+      if (UnitsOpen.here) {
+        // The frames between the derivation and the store: who derived, and in whose unit.
+        val frames = Thread.currentThread.getStackTrace.toVector.drop(1).filterNot(frame => frame.getClassName.startsWith("java.") || frame.getClassName.startsWith("javax."))
+        inside.add(frames.take(12).mkString("\n    at ", "\n    at ", ""))
+      }
+      ()
+    }(scala.util.Try(operation))
+    if (!inside.isEmpty)
+      throw new AssertionError(s"${inside.size} password derivation(s) inside the work of a unit of work of the account storage (owner decision Q266), the first:${inside.peek}")
+    result.get
+  }
+
   /** The writes of imperative user rows an in-memory account storage has made so far, for a leg of the account plane's
     * contract that a service runs on its own composition of that storage (`AccountPlaneContract.withStorage`). */
   def imperativeUserWrites(storage: MemoryAccountStorage): Long = storage.imperativeUserWrites
@@ -122,20 +138,9 @@ object UnitsOpen {
   * this in run one at a time in their JVM, as the service modules run them. A case that passes made every one of its
   * derivations, on whatever store and wrapper its fixture counts, outside the units' work. */
 trait DerivationsOutsideUnits extends munit.FunSuite {
-  private def guarded(body: () => Future[Any]): Future[Any] = {
-    val inside = new ConcurrentLinkedQueue[String]
-    val result = UnitsOpen.observing { () =>
-      if (UnitsOpen.here) {
-        // The frames between the derivation and the store: who derived, and in whose unit.
-        val frames = Thread.currentThread.getStackTrace.toVector.drop(1).filterNot(frame => frame.getClassName.startsWith("java.") || frame.getClassName.startsWith("javax."))
-        inside.add(frames.take(12).mkString("\n    at ", "\n    at ", ""))
-      }
-      ()
-    }(scala.util.Try(scala.concurrent.Await.result(body(), scala.concurrent.duration.Duration.Inf)))
-    if (!inside.isEmpty)
-      Future.failed(new AssertionError(s"${inside.size} password derivation(s) inside the work of a unit of work of the account storage (owner decision Q266), the first:${inside.peek}"))
-    else Future.fromTry(result)
-  }
+  private def guarded(body: () => Future[Any]): Future[Any] = Future.fromTry(scala.util.Try {
+    UnitsOpen.guarded(scala.concurrent.Await.result(body(), scala.concurrent.duration.Duration.Inf))
+  })
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
     new TestTransform("password derivations outside units of work", test => test.withBody(() => guarded(test.body)))
 }

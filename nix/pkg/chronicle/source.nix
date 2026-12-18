@@ -41,13 +41,14 @@ let
   manureSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/FastPasswordHasher.scala" ] ++ accountGuardTestFixtures;
   # The guard alone, which Blabber's suites run every case under (sbt test->test dependency): the guard and the probe of
   # PBKDF2 it rests on.
-  accountGuardTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/UnitsOpen.scala"
+  accountGuardTestFixtures = testkit ++ [ "shared/service-auth/src/test/scala/ponygirls/auth/UnitsOpen.scala"
     "shared/service-auth/src/test/scala/ponygirls/auth/Pbkdf2Probe.scala" ];
   # The account module's test sources, which Haystack's suites take whole (sbt test->test dependency): the guard of
   # the password derivations (no derivation while a unit of work of the account storage is open), the account
   # plane's contract, which they run on each of Haystack's stores, and the corpus of account rows that the suites of
   # the migration carry (AccountTransferSupport).
-  serviceAuthTests = [ "shared/service-auth/src/test" ];
+  testkit = [ "shared/service-testkit/src/main" ];
+  serviceAuthTests = testkit ++ [ "shared/service-auth/src/test" ];
   # Web assets the JVM HTTP suites serve from MANURE_SOURCE_ROOT.
   manureServedAssets = [ "manure/web/dashboard/index.html" "manure/web/dashboard/favicon.svg" "manure/web/dashboard/current"
     "manure/web/unlock" "manure/web/viewer/index.html" "manure/web/viewer/styles.css" ];
@@ -55,7 +56,7 @@ let
   runtime = common ++ shared ++ [ "chronicle/generated/scala" "chronicle/server/src/main" "chronicle/migrations" ] ++ posixJniJava;
   webEntries = [ "package.json" "web" "generated/typescript" "tests/archive-expression-cases.json" "tests/recorded-yolo-profile-cases.json" "tests/archive-search-word-place.json" "tests/archive-row-tags.json" "tests/archive-one-item-terms.json" ];
   # The scripts the fast gate and chronicle-backend-full run; not the inner-loop dispatcher chronicle/scripts/test.sh.
-  tests = [ "chronicle/server/src/test" "chronicle/tests" "chronicle/models" "chronicle/config.example.json"
+  tests = testkit ++ [ "chronicle/server/src/test" "chronicle/tests" "chronicle/models" "chronicle/config.example.json"
     "shared/retrieval-postgres/src/test/scala/ponygirls/retrieval/postgres/ManifestAnnFixture.scala"
     "chronicle/scripts/test-postgres.sh" "chronicle/scripts/test-fast.sh" "chronicle/scripts/fast-suites.txt" "chronicle/scripts/sbt.sh"
     # LegacyFreeCheckTest runs the retained post-deployment check, EpochDownScriptTest the S1 down-script, UploadBoundaryTest the S2 one,
@@ -76,20 +77,20 @@ let
     "chronicle/scripts/down-036-search-words.sql"
     "chronicle/scripts/embedding-part-counts.sql" "chronicle/scripts/clear-unserved-vectors.sql"
     "chronicle/scripts/embedding-profile-ids.py" ];
-  sharedModuleTests = [ "shared/lossless-json/src/test"
+  sharedModuleTests = testkit ++ [ "shared/lossless-json/src/test"
     "shared/service-runtime/src/test" "shared/service-auth/src/test" "shared/model-http/src/test"
     "shared/retrieval-core/src/test" "shared/retrieval-postgres/src/test" ];
   # The engine's suites need a ClickHouse server: they run in a check of their own, not in shared-jvm.
   clickhouseRuntimeTests = [ "shared/clickhouse-runtime/src/test" ];
   # The account storage on ClickHouse: its suites run in a check of their own, on a ClickHouse server.
-  serviceAuthClickhouseTests = [ "shared/service-auth-clickhouse/src/test" ];
+  serviceAuthClickhouseTests = testkit ++ [ "shared/service-auth-clickhouse/src/test" ];
   # The retrieval index on ClickHouse: its suites run in a check of their own, on an owned ClickHouse server.
-  retrievalClickhouseTests = [ "shared/retrieval-clickhouse/src/test" ];
+  retrievalClickhouseTests = testkit ++ [ "shared/retrieval-clickhouse/src/test" ];
   # The MongoDB runtime's suites need a MongoDB server: they run in a check of their own, not in shared-jvm.
   mongodbRuntimeTests = [ "shared/mongodb-runtime/src/test" ];
   # The retrieval index on MongoDB: its suites run in a check of their own, on an owned MongoDB server.
-  retrievalMongodbTests = [ "shared/retrieval-mongodb/src/test" ];
-  serviceAuthMongodbTests = [ "shared/service-auth-mongodb/src/test" ];
+  retrievalMongodbTests = testkit ++ [ "shared/retrieval-mongodb/src/test" ];
+  serviceAuthMongodbTests = testkit ++ [ "shared/service-auth-mongodb/src/test" ];
   sharedTests = [ "shared/baboon-runtime/src/test" ] ++ sharedModuleTests ++ clickhouseRuntimeTests ++ serviceAuthClickhouseTests
     ++ retrievalClickhouseTests ++ mongodbRuntimeTests ++ retrievalMongodbTests ++ serviceAuthMongodbTests;
   ontologyRuntime = [ "ontology/generated/scala" "ontology/generated/wire"
