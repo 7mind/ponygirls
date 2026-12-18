@@ -8,16 +8,27 @@
 # Undetected-browser mode (patchright) is not installed; the server's default
 # browser path uses Playwright. alphashape is declared upstream and unused.
 {
-  lib,
-  stdenv,
+  pkgs,
   src,
-  python3,
-  redis,
-  openssl,
-  playwright-driver,
-  writeShellScriptBin,
 }:
 let
+  # Backport nixpkgs#591699 only when the pinned recipe still expects Git LFS
+  # pointers; GitHub now expands those objects in the same tag's archive.
+  staleHypothesisHash = "sha256-cTwSfuEDzUJIZgBCrnq3kHpi1IFBJpHl9uoMq+5pUxI=";
+  crawlerPkgs =
+    if pkgs.python3.pkgs.hypothesis.src.outputHash == staleHypothesisHash then
+      pkgs.extend (_: prev: {
+        pythonPackagesExtensions = prev.pythonPackagesExtensions ++ [
+          (_: prevPython: {
+            hypothesis = prevPython.hypothesis.overrideAttrs (old: {
+              src = old.src.overrideAttrs { outputHash = "sha256-5WtGDBRpOZsi4PUW1ZGGruDklKYYET12ka5L8TbcjzQ="; };
+            });
+          })
+        ];
+      })
+    else
+      pkgs;
+  inherit (crawlerPkgs) lib stdenv python3 redis openssl playwright-driver writeShellScriptBin;
   versionFile = builtins.readFile "${src}/crawl4ai/__version__.py";
   versionLine = lib.findFirst (line: lib.hasPrefix "__version__ = " line) (
     throw "crawl4ai: __version__ assignment missing in ${src}/crawl4ai/__version__.py"
