@@ -26,8 +26,7 @@ object ChroniclePlugin extends PluginDef {
   make[ponygirls.retrieval.ModelRecorder].from { () => new ponygirls.retrieval.ModelRecorder(ponygirls.retrieval.MonotonicNanos.system) }
   make[ModelMarks].from { (recorder: ponygirls.retrieval.ModelRecorder) => ModelMarks.of(recorder) }
   make[ModelHttp]
-  make[ProblemPassageAnnotator].from[OpenAIProblemPassageAnnotator]
-  make[Embedder].from[OpenAIEmbedder]
+  include(ModelProviders)
   make[Worker.FailureBackoff].fromValue(Worker.FailureBackoff.production)
   make[Worker.Leases].fromValue(Worker.Leases.production)
   include(IndexingModule)
@@ -43,7 +42,6 @@ object ChroniclePlugin extends PluginDef {
   make[Mcp]
   make[McpRunTools].from[LiveMcpRunTools]
   make[ModelConfig].from { (config: Config) => config.annotation }
-  make[McpTestModel].from[OpenAIMcpTestModel]
   make[McpRunClock].from[SystemMcpRunClock]
   make[Http.SocketLiveness].fromValue(Http.SocketLiveness.production)
   make[Http.WebRoot].from { () => Http.WebRoot(sys.env.get("CHRONICLE_WEB_ROOT")) }
