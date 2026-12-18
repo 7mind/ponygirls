@@ -1,6 +1,6 @@
 # Four local APIs, one JVM
 
-On Linux run `nix run .#ponygirls-dev` from the repository root. No database, web build, model endpoint or existing account is needed. Wait for one `Developer API ready` line per service. Each gives the loopback origin and the path of a private file containing that service’s fresh credential.
+On Linux run `nix run .#ponygirls-dev` from the repository root. No database, web build, model endpoint or existing account is needed. Wait for one `Developer API ready` line per service. Each gives the loopback origin and the path of a private file containing that service’s fresh credential. This is the only file in its private directory. The server verifies credentials against in-memory hashes.
 
 | Role | Default port | Credential |
 |---|---:|---|

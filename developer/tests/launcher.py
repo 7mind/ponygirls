@@ -146,6 +146,8 @@ def main(program):
             require(process.poll() is None, f"startup failed; ready: {sorted(files)}")
             require(time.monotonic() < deadline, f"startup stalled; ready: {sorted(files)}")
             time.sleep(0.1)
+        require(all(set(path.parent.iterdir()) == {path} for path in files.values()),
+                "a service wrote more than the credential handoff")
         secrets = {name: path.read_text().strip() for name, path in files.items()}
         require(len(set(secrets.values())) == len(ports), "a credential was shared")
         exercise(ports, secrets)
