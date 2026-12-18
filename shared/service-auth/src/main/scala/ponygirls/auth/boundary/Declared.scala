@@ -1,11 +1,15 @@
 package ponygirls.auth.boundary
 
 import cats.syntax.all.*
-import java.nio.charset.StandardCharsets
+import distage.ModuleDef
+import distage.StandardAxis.World
+import java.nio.ByteBuffer
+import java.nio.charset.{CharacterCodingException, StandardCharsets}
 import java.nio.file.{Files, Path}
 import java.security.MessageDigest
 import ponygirls.auth.{AccountOrigin, AccountToken, AccountUser, DeclaredDirectory, ImperativeSettings, Password, Secrets, TotpVault}
 import ponygirls.runtime.BoundedSecretFile
+import scala.collection.concurrent.TrieMap
 import scala.util.control.NonFatal
 
 /** A runtime credential file of exactly `length` ASCII bytes matching `pattern`, with at most one terminal LF. */
@@ -26,22 +30,54 @@ object ExactCredentialFile {
   }
 }
 
-/** Reads the SHA-256 digest (64 lower-case hex ASCII, at most one terminal LF) of a configured API token from its
-  * runtime file. */
+/** Reads the SHA-256 digest (64 lower-case hex ASCII, at most one terminal LF) of a configured API token.
+  * Synchronous because a grant can be checked inside a storage transaction. */
 sealed trait DigestReader {
   def read(path: String): Either[ConfigRefusal, String]
 }
 object DigestReader {
   private val Length = 64
+  private val MaxBytes = Length + 1
   private val Pattern = "[0-9a-f]{64}"
+
+  private def parse(text: String): Either[ConfigRefusal, String] = {
+    val digest = text.stripSuffix("\n")
+    Either.cond(digest.matches(Pattern), digest, ConfigRefusal.MalformedCredentialFile)
+  }
+
   /** `BoundedSecretFile`: a regular file after resolving symbolic links (a relative path against the working
     * directory), valid UTF-8, read to the exact length plus one LF; anything else is unreadable. */
   object Bounded extends DigestReader {
     def read(path: String): Either[ConfigRefusal, String] = {
-      val text = try Right(BoundedSecretFile.read(Path.of(path).toAbsolutePath, Length + 1).stripSuffix("\n"))
+      val text = try Right(BoundedSecretFile.read(Path.of(path).toAbsolutePath, MaxBytes))
         catch { case NonFatal(_) => Left(ConfigRefusal.UnreadableCredentialFile) }
-      text.filterOrElse(_.matches(Pattern), ConfigRefusal.MalformedCredentialFile)
+      text.flatMap(parse)
     }
+  }
+
+  private def decode(bytes: Array[Byte]): Either[ConfigRefusal, String] =
+    if (bytes.length > MaxBytes) Left(ConfigRefusal.UnreadableCredentialFile)
+    else try parse(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString)
+    catch { case _: CharacterCodingException => Left(ConfigRefusal.UnreadableCredentialFile) }
+
+  /** An explicit initial digest, never the bearer. Neither the input nor the reader renders its contents. */
+  final class Synthetic(val path: String, digest: String) {
+    private[DigestReader] val initial = decode(digest.getBytes(StandardCharsets.UTF_8))
+  }
+
+  private final case class Reference(path: String)
+  final class Dummy(input: Synthetic) extends DigestReader {
+    private val entries = TrieMap(Reference(input.path) -> input.initial)
+    def read(path: String): Either[ConfigRefusal, String] =
+      entries.getOrElse(Reference(path), Left(ConfigRefusal.UnreadableCredentialFile))
+    private[boundary] def replace(path: String, bytes: Array[Byte]): Unit = entries.update(Reference(path), decode(bytes))
+    private[boundary] def remove(path: String): Unit = { entries.remove(Reference(path)); () }
+  }
+
+  def module: ModuleDef = new ModuleDef {
+    make[DigestReader].tagged(World.Real).fromValue(Bounded)
+    make[Dummy].tagged(World.Mock)
+    make[DigestReader].tagged(World.Mock).using[Dummy]
   }
 }
 

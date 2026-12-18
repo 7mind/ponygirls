@@ -84,8 +84,10 @@ private[haystack] object Refused {
 }
 
 object Tokens {
-  def hash(token: String): String = {
+  private[haystack] def validate(token: String): Unit =
     if (!Secrets.canonical(token)) throw Fault("unauthorized", "invalid credentials")
+  def hash(token: String): String = {
+    validate(token)
     Secrets.digest(token)
   }
   def readToken(path: String): String = {
@@ -114,13 +116,15 @@ object Auth {
   private def accounts(a: AccountsConfig): boundary.ImperativeAccountsConfig =
     boundary.ImperativeAccountsConfig(a.enabled, a.keyFile, a.signup.enabled, a.signup.requireApproval, a.signup.maxUsers,
       a.enrollment.enabled, a.enrollment.ttlSeconds, a.issuer, a.reservedUsernames)
-  def load(config: AuthConfig): Auth = {
+  def load(config: AuthConfig): Auth = withDigests(config, DigestReader.Bounded)
+
+  private[haystack] def withDigests(config: AuthConfig, digests: DigestReader): Auth = {
     QualifiedId.encodeComponent(config.activityProjectId)
     val users = config.users.map(declaredUser)
     // The origin checks run between the user-id checks and the remaining user checks, as before the move.
     Refused.configured(DeclaredUsers.identities(users))
     Refused.configured(config.originPolicy.checked)
-    val declared = Refused.configured(DeclaredUsers.load(users, DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Bounded))
+    val declared = Refused.configured(DeclaredUsers.load(users, DeclaredIdRules.Haystack, DigestRead.Snapshot, digests))
     val imperative = Refused.configured(ImperativeConfig.settings(ServiceName, config.accounts.map(accounts), declared.directory, KeyFilePolicy.LiteralStorePrefix))
     new Auth(config, declared.users, declared.directory, imperative, declared.tokens)
   }

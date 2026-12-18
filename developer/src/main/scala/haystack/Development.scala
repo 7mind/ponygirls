@@ -3,17 +3,16 @@ package haystack
 import cats.effect.IO
 import haystack.auth.{AuthConfig, TokenConfig, Tokens, UserConfig}
 import haystack.retrieval.ProjectionPolicy
-import java.nio.file.{Files, StandardOpenOption}
 import ponygirls.auth.IndexingPolicy
 import ponygirls.dev.{LocalServer, LocalSettings}
 import ponygirls.retrieval.EmbeddingTransport
 
 /** API-only Haystack. The launcher owns the private directory and supplies the declared in-process model. */
 final class Development extends LocalServer {
-  override def serve(settings: LocalSettings, ready: IO[Unit]): IO[Unit] = IO.blocking {
-    val digest = settings.home.resolve("haystack.sha256")
-    Files.writeString(digest, Tokens.hash(settings.secret), StandardOpenOption.CREATE_NEW)
-    val developer = UserConfig("developer", "human", "Developer", Vector(TokenConfig("api", digest.toString)))
+  override def serve(settings: LocalSettings, ready: IO[Unit]): IO[Unit] = IO.defer {
+    Tokens.validate(settings.secret)
+    val path = settings.home.resolve("haystack.sha256").toString
+    val developer = UserConfig("developer", "human", "Developer", Vector(TokenConfig("api", path)))
     val auth = AuthConfig("agent-activity", Vector(developer), cookieSecure = true,
       allowedHosts = Vector(settings.host), allowedOrigins = Vector(settings.origin))
 
@@ -25,7 +24,8 @@ final class Development extends LocalServer {
       .endpoint(settings.embedding.space)
     val policy = ProjectionPolicy("developer", includeMetadata = true, approvedFieldPrefixes = Vector.empty, maxChunkBytes = 4096)
     val retrieval = RetrievalConfig(policy, Some(EmbeddingConfig.Declared(endpoint)), maxConcurrent = 2, maxQueued = 16, batchSize = limits.maxBatch)
-    Config(settings.host, settings.port, webRoot = None, authReloadMs = 1000, auth = auth, store = StoreConfig.Memory,
+    val config = Config(settings.host, settings.port, webRoot = None, authReloadMs = 1000, auth = auth, store = StoreConfig.Memory,
       postgresql = None, clickhouse = None, mongodb = None, retrieval = retrieval, indexingPolicy = IndexingPolicy.defaults)
-  }.flatMap(config => Main.serveInMemory(config, settings.embeddings, ready))
+    settings.digests(path).use(digests => Main.serveInMemory(config, settings.embeddings, digests, ready))
+  }
 }

@@ -12,7 +12,7 @@ final case class AuthConfig(users: Vector[DeclaredUserConfig], reinstatedIds: Ve
 
 /** One loaded configuration of the accounts: what every account decision and every caller is judged against while it is
   * the published one. The declared users come from the shared loader with Blabber's id rule (`DeclaredIdRules.Blabber`),
-  * digests read once per load from regular files only (`DigestRead.Snapshot`, `DigestReader.Bounded`); `imperative` is
+  * digests read once per load (`DigestRead.Snapshot`), from regular files in production; `imperative` is
   * present exactly while `auth.accounts.enabled` is on. */
 final class BlabberAuth private (val config: AuthConfig, val users: Vector[AccountUser], val declared: DeclaredDirectory,
     val imperative: Option[ImperativeSettings], val configured: ConfiguredTokens, val originPolicy: OriginPolicy) extends AccountSnapshot[BlabberAuth] {
@@ -53,7 +53,9 @@ object BlabberAuth {
   }
   private def configured[A](result: Either[ConfigRefusal, A]): A = result.fold(refused, identity)
 
-  def load(config: AuthConfig): BlabberAuth = {
+  def load(config: AuthConfig): BlabberAuth = withDigests(config, DigestReader.Bounded)
+
+  private[blabber] def withDigests(config: AuthConfig, digests: DigestReader): BlabberAuth = {
     configured(DeclaredUsers.identities(config.users))
     config.users.foreach { user =>
       if (user.displayName.isEmpty || !Syntax.plainText(user.displayName, MaxDisplayNameChars)) fail("auth.users.displayName", "1 to 64 characters without control characters")
@@ -62,7 +64,7 @@ object BlabberAuth {
       fail("auth.reinstatedIds", "unique account ids")
     val policy = configured(OriginPolicy.load(config.allowedHosts, config.allowedOrigins, config.insecureHttpOrigins, config.cookieSecure))
     // The shared directory refuses an administrator that is not a person with a login.
-    val declared = try configured(DeclaredUsers.load(config.users, DeclaredIdRules.Blabber, DigestRead.Snapshot, DigestReader.Bounded))
+    val declared = try configured(DeclaredUsers.load(config.users, DeclaredIdRules.Blabber, DigestRead.Snapshot, digests))
       catch { case _: AccountFailure => fail("auth.users.admin", "an administrator is a person of type human with a login") }
     val imperative = try configured(ImperativeConfig.settings(ServiceName, Some(config.accounts), declared.directory, KeyFilePolicy.NormalizedPath))
       catch { case _: AccountFailure => fail("auth.accounts", "invalid imperative account settings or key file") }
