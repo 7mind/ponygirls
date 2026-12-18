@@ -1,12 +1,13 @@
 package manure
 
-import cats.effect.{IO,Resource}
+import cats.effect.{IO,Ref,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
+import distage.{Activation,ModuleDef}
+import distage.StandardAxis.World
 import io.circe.Json
 import java.nio.file.{Files,LinkOption,Path}
-import manure.storage.ConfinedDirectory
-import ponygirls.runtime.{JdbcDatabase,JdbcFailure}
+import ponygirls.runtime.{CatsIOInjector,JdbcDatabase,JdbcFailure}
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
@@ -22,12 +23,14 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
   protected val originalPod="11111111-1111-4111-8111-111111111111"
   private val payload=Exact.utf8("portable\u0000資料 payload")
   protected def provider(handle: String,pod: String): RootAuthorityProvider = new RootAuthorityProvider:
-    def resource(path: Path): Resource[IO,RootVolumeAuthority] = Resource.pure(new RootVolumeAuthority:
-      def observe(root: ConfinedDirectory): RootVolumeWitness =
-        root.physicalIdentity
-        RootVolumeWitness(RootVolume("storage.example.test",handle),pod,
-          "22222222-2222-4222-8222-222222222222","33333333-3333-4333-8333-333333333333",path.getParent)
-    )
+    def resource(path: Path): Resource[IO,RootVolumeAuthority] =
+      val witness=RootVolumeWitness(RootVolume("storage.example.test",handle),pod,
+        "22222222-2222-4222-8222-222222222222","33333333-3333-4333-8333-333333333333",path.getParent)
+      val graph=new ModuleDef {
+        include(DevelopmentRootAuthority)
+        make[DevelopmentRootAuthority.Mount].fromValue(DevelopmentRootAuthority.Mount(path,witness))
+      }
+      CatsIOInjector().produceGet[RootVolumeAuthority](graph,Activation(World -> World.Mock)).toCats[IO]
   /** One deployment on the suite's store, with its configuration and its owner's token. */
   protected def run(body: (Deployment,Config,String) => IO[Unit]): Unit =
     leg.deployment.use(deployment => body(deployment,deployment.config,deployment.ownerToken)).unsafeRunSync()
@@ -360,6 +363,86 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
         _ <- fails("migration-plan-stale",applyQuiet(deployment,config,plan,provider(originalVolume,"44444444-4444-4444-8444-444444444444")))
         after <- deployment.store.observe
         _ <- IO {assertEquals(after,before);assert(!Files.exists(config.dataDir.resolve(RootMarker.Name.toString)))}
+      yield ()
+    }
+  }
+
+  test("approval precedes the claim and a checked refusal releases the store as errored, not successful") {
+    run { (deployment,config,token) =>
+      val authority=provider(originalVolume,originalPod)
+      for
+        _ <- initialize(deployment,config,token)
+        plan <- prepare(deployment,config,authority,"owned approval fixture")
+        exits <- Ref.of[IO,Vector[Resource.ExitCase]](Vector.empty)
+        store=deployment.store.migration(config).onFinalizeCase(exit => exits.update(_ :+ exit))
+        _ <- RootDirectories.resource(config,true).use { _ =>
+          fails("migration-plan-invalid",RootIdentityMigration.applyPlan(config,store,authority,plan,plan.sha256.drop(1),RootMigrationCheckpoints.quiet))
+        }
+        result <- RootIdentityModule.migration(config,store,provider("other-volume",originalPod)).toCats[IO].use { service =>
+          service.applyPlan(plan,plan.sha256,RootMigrationCheckpoints.quiet)
+        }
+        releases <- exits.get
+        _ <- IO {
+          val refused=result.left.toOption.getOrElse(fail("stale plan was accepted"))
+          assertEquals(refused,DomainError("migration-plan-stale"))
+          assertEquals(releases,Vector(Resource.ExitCase.Errored(refused)))
+        }
+        _ <- applyQuiet(deployment,config,plan,authority)
+      yield ()
+    }
+  }
+
+  test("a failed or cancelled observation remains outside the refusal channel and releases both claims") {
+    run { (deployment,config,token) =>
+      val authority=provider(originalVolume,originalPod)
+      val fault=new IllegalStateException("owned observation fault")
+      def interrupted(action: IO[Unit]): RootAuthorityProvider = new RootAuthorityProvider:
+        def resource(path: Path): Resource[IO,RootVolumeAuthority] = authority.resource(path).evalTap(_ => action)
+      for
+        _ <- initialize(deployment,config,token)
+        before <- deployment.store.observe
+        plan <- prepare(deployment,config,authority,"owned cancellation fixture")
+        exits <- Ref.of[IO,Vector[Resource.ExitCase]](Vector.empty)
+        store=deployment.store.migration(config).onFinalizeCase(exit => exits.update(_ :+ exit))
+        failed <- RootIdentityModule.migration(config,store,interrupted(IO.raiseError(fault))).toCats[IO].use { service =>
+          service.applyPlan(plan,plan.sha256,RootMigrationCheckpoints.quiet)
+        }.attempt
+        cancelled <- RootIdentityMigration.applyPlan(config,store,interrupted(IO.canceled),plan,plan.sha256,RootMigrationCheckpoints.quiet).start.flatMap(_.join)
+        releases <- exits.get
+        after <- deployment.store.observe
+        _ <- IO {
+          assertEquals(failed.left.toOption,Some(fault))
+          assert(cancelled.isCanceled)
+          assertEquals(releases,Vector(Resource.ExitCase.Errored(fault),Resource.ExitCase.Canceled))
+          assertEquals(after,before)
+          assert(!Files.exists(config.dataDir.resolve(RootMarker.Name.toString)))
+        }
+        _ <- applyQuiet(deployment,config,plan,authority)
+      yield ()
+    }
+  }
+
+  test("a marker changed after publication cannot commit the binding; restoring it resumes the same intent") {
+    run { (deployment,config,token) =>
+      val authority=provider(originalVolume,originalPod)
+      val marker=config.dataDir.resolve(RootMarker.Name.toString)
+      val replace=new RootMigrationCheckpoints:
+        def reached(point: RootMigrationPoint): Unit = if point == RootMigrationPoint.MarkerPublished then
+          val bytes=Files.readAllBytes(marker)
+          Files.write(marker,bytes.updated(0,(bytes.head ^ 1).toByte))
+      for
+        _ <- initialize(deployment,config,token)
+        plan <- prepare(deployment,config,authority,"owned publication race")
+        _ <- fails("migration-pending",applyPlan(deployment,config,authority,plan,plan.sha256,replace))
+        pending <- deployment.store.observe
+        _ <- IO {
+          assertEquals(pending.binding,Some(plan.legacy))
+          assertEquals(pending.migration,Some(StoredRootMigration(plan,StoredRootMigration.Pending)))
+        }
+        _ <- IO.blocking(Files.write(marker,plan.marker.toArray))
+        resumed <- applyQuiet(deployment,config,plan,authority)
+        after <- deployment.store.observe
+        _ <- IO { assert(!resumed.replayed);assertEquals(after.binding,Some(plan.portable)) }
       yield ()
     }
   }
