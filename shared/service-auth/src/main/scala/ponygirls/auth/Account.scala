@@ -6,7 +6,7 @@ import java.security.{MessageDigest, SecureRandom}
 import java.util.Base64
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
-import ponygirls.runtime.BoundedSecretFile
+import ponygirls.auth.boundary.DigestReader
 
 final case class AccountFailure(code: String) extends RuntimeException(code)
 
@@ -102,12 +102,9 @@ object Password {
   def verify(chars: Array[Char], encoded: String): Boolean = decode(encoded).exists { parsed =>
     MessageDigest.isEqual(derive(chars, parsed.salt, parsed.rounds), parsed.hash)
   }
-  def validHash(value: String): Boolean = value.length <= 256 && decode(value).nonEmpty
-  def readHash(path: Path): String = {
-    val value = try BoundedSecretFile.read(path, 257).stripSuffix("\n")
-      catch { case scala.util.control.NonFatal(_) => throw AccountFailure("config") }
-    if (!validHash(value)) throw AccountFailure("config")
-    value
-  }
+  private val MaxHashLength = 256
+  private[auth] val HashFileMaxBytes = MaxHashLength + 1
+  def validHash(value: String): Boolean = value.length <= MaxHashLength && decode(value).nonEmpty
+  def readHash(path: Path): String = DigestReader.Bounded.passwordHash(path).fold(throw _, identity)
   private[auth] val dummyHash = "pbkdf2-sha256$600000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 }

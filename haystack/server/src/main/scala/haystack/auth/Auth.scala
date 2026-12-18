@@ -125,7 +125,7 @@ object Auth {
     Refused.configured(DeclaredUsers.identities(users))
     Refused.configured(config.originPolicy.checked)
     val declared = Refused.configured(DeclaredUsers.load(users, DeclaredIdRules.Haystack, DigestRead.Snapshot, digests))
-    val imperative = Refused.configured(ImperativeConfig.settings(ServiceName, config.accounts.map(accounts), declared.directory, KeyFilePolicy.LiteralStorePrefix))
+    val imperative = Refused.configured(ImperativeConfig.settings(ServiceName, config.accounts.map(accounts), declared.directory, KeyFilePolicy.LiteralStorePrefix, digests))
     new Auth(config, declared.users, declared.directory, imperative, declared.tokens)
   }
 }
