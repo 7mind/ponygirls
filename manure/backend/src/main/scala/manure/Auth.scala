@@ -3,7 +3,6 @@ package manure
 import java.nio.file.Path
 import ponygirls.runtime.BoundedSecretFile
 import java.security.{MessageDigest, SecureRandom}
-import cats.effect.IO
 import izumi.functional.bio.{Error2,F,Monad2}
 import ponygirls.storage.StorageFailure
 import ponygirls.auth.boundary.{ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
@@ -111,7 +110,7 @@ final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig]) ex
     * fingerprints are those of the files as they are now ([[AuthReads.reconciled]]) and raises [[DirectoryChanged]]
     * when they are not, before anything is judged by them. The view of a unit that may write brings them there and
     * answers yes, so there this is the reconciliation above. A caller that runs a unit that only reads runs the same
-    * work again as a unit that may write when it meets the refusal ([[Reconciled]]). */
+    * work again as a unit that may write when it meets the refusal ([[DirectoryRetry]]). */
   def current(tx: AuthReads): Vector[AccountUser] =
     val snapshot = accountUsers
     if !tx.reconciled(snapshot) then throw new DirectoryChanged
@@ -142,16 +141,19 @@ object Auth:
 
 /** A unit of work that only reads found that the stored fingerprints of the declared directory are not those of the
   * files as they are now ([[Auth.current]]): nothing was judged by them, and nothing was written. It is no answer to
-  * a caller: the unit's work is run again as a unit that may write, which reconciles first ([[Reconciled]]). */
+  * a caller: the unit's work is run again as a unit that may write, which reconciles first ([[DirectoryRetry]]). */
 final class DirectoryChanged extends RuntimeException("declared-directory-changed",null,false,false)
 
 /** How a caller runs work that judges a credential and writes nothing: as a unit of work that only reads, and, when
   * that unit finds the declared directory changed ([[DirectoryChanged]]), once more as a unit that may write, where
   * the directory is reconciled first and the question is never answered no. `work` runs once in each unit; the first
   * one wrote nothing, and a credential is judged before anything else is acquired, so nothing is left of it. */
-private[manure] object Reconciled:
-  def read[A](metadata: Metadata)(work: MetadataReads => A): IO[A] =
-    metadata.read(work).recoverWith { case _: DirectoryChanged => metadata.transaction(work) }
+private[manure] object DirectoryRetry:
+  def read[F[+_,+_]: Error2,E,A](attempt: F[DirectoryChanged | E,A])(write: => F[E,A])(using scala.reflect.TypeTest[DirectoryChanged | E,E]): F[E,A] =
+    attempt.catchAll {
+      case _: DirectoryChanged => write
+      case refused: E => F.fail(refused)
+    }
 
 /** What a unit of work reads of Manure's accounts: the view of a unit that only reads, and the reading half of
   * [[AuthTxn]]. It has one implementation, [[StoreAuthReads]], over the account library's reads of the unit. */
@@ -265,13 +267,6 @@ private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit
 
 private[manure] type AccountProblem = DomainError | AccountFailure | StorageFailure
 
-private[manure] object DirectoryRetry:
-  def read[F[+_,+_]: Error2,A](attempt: F[DirectoryChanged | AccountProblem,A])(write: => F[AccountProblem,A]): F[AccountProblem,A] =
-    attempt.catchAll {
-      case _: DirectoryChanged => write
-      case refused: AccountProblem => F.fail(refused)
-    }
-
 /** Only a failure the store recognises can become a warning after a committed revocation. */
 private[manure] final class FailedGrantPart[F[+_,+_]](val report: String => F[Nothing,Unit])
 
@@ -312,7 +307,7 @@ private[manure] final class AccountServiceImpl[F[+_,+_]: Error2](metadata: Accou
   def initialize(): F[AccountProblem,Unit] = metadata.transaction { tx => tx.accounts.initialize(); auth.install(tx.accounts) }
   /** A unit of work that judges a credential and writes nothing: one that only reads, and again as one that may
     * write when it finds the declared directory changed ([[DirectoryRetry]]). */
-  private def reading[A](work: MetadataReads => A): F[AccountProblem,A] = DirectoryRetry.read(metadata.read(work))(metadata.transaction(work))
+  private def reading[A](work: MetadataReads => A): F[AccountProblem,A] = DirectoryRetry.read[F,AccountProblem,A](metadata.read(work))(metadata.transaction(work))
   def bearer(secret: String): F[AccountProblem,Option[Identity]] = reading(tx => auth.bearer(tx.accounts,secret))
   def browser(secret: String): F[AccountProblem,Option[Identity]] = reading(tx => auth.browser(tx.accounts,secret))
   /** The live browser session of the merged directory that `secret` names. */

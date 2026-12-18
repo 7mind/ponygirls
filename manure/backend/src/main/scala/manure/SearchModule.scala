@@ -18,6 +18,7 @@ private[manure] object SearchModule extends ModuleDef:
   include(logic[CheckedIO])
   make[Applicative2[CheckedIO]].using[Error2[CheckedIO]]
   make[SearchAccess].from[LiveSearchAccess]
+  make[SearchHits].using[SearchProjection]
   make[SearchUnits[CheckedIO]].from[StoreSearchUnits]
   make[SearchVectors[CheckedIO]].from[ClientVectors]
   make[SearchLedger[CheckedIO]].from[StoreSearchLedger]

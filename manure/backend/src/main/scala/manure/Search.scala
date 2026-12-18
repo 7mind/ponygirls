@@ -143,7 +143,7 @@ object SearchProjection:
   * The rules are the same on every store: the store's adapter runs `put`, `remove` and `backfill` on its own
   * [[SearchTxn]], inside the unit of work that holds the artifact.
   */
-final class SearchProjection(config: Config):
+final class SearchProjection(config: Config) extends SearchHits:
   val policy = "manure-metadata-paths-v2"
   private def attribute(key: String,value: String): ProjectionAttribute = ProjectionAttribute(AttributeKey.parse(key),AttributeValue(value))
   def tagKey(tag: String): String = "tag-" + SecretCodec.sha256(Exact.utf8(tag))

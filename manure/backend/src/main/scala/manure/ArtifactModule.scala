@@ -46,7 +46,8 @@ private final class MetadataUnits(metadata: Metadata,failures: CheckedArtifactFa
   def uploadReceiptCapacity: Option[Long] = metadata.uploadReceiptCapacity
   def transaction[A](work: MetadataTxn => A): CheckedIO[ArtifactFailure,A] = failures.checked(metadata.transaction(work))
   def read[A](work: MetadataReads => A): CheckedIO[ArtifactFailure,A] = failures.checked(metadata.read(work))
-  def reconciled[A](work: MetadataReads => A): CheckedIO[ArtifactFailure,A] = failures.checked(Reconciled.read(metadata)(work))
+  def authorizedRead[A](work: MetadataReads => A): CheckedIO[DirectoryChanged | ArtifactFailure,A] =
+    read(work).recover { case changed: DirectoryChanged => Left(changed) }
   lazy val background: ArtifactUnits[CheckedIO] = new MetadataUnits(metadata.background,failures)
 
 private final class LeasedWork(root: RootLease,failures: CheckedArtifactFailures) extends ArtifactLease[CheckedIO]:

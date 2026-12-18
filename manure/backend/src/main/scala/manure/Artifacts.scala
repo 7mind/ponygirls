@@ -63,8 +63,9 @@ private[manure] object ArtifactService:
       try Right(check) catch case refused: DomainError => Left(refused)
     }
     /** A unit of work that judges a credential and writes nothing: one that only reads, and again as one that may
-      * write when it finds the declared directory changed ([[Reconciled]]). */
-    private def read[A](work: MetadataReads => A): F[ArtifactFailure,A] = metadata.reconciled(work)
+      * write when it finds the declared directory changed ([[DirectoryRetry]]). */
+    private def read[A](work: MetadataReads => A): F[ArtifactFailure,A] =
+      DirectoryRetry.read[F,ArtifactFailure,A](metadata.authorizedRead(work))(metadata.transaction(work))
     private def get(tx: MetadataReads, id: String): Artifact =
       Require(id.matches("[0-9a-f]{32}"), "not-found")
       tx.artifact(id).getOrElse(throw DomainError("not-found"))

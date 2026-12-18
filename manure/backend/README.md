@@ -1067,8 +1067,8 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
   `opening(opening)`, which says what the unit of `RootBindingStore.initialize` opens the index under and writes
   nothing itself: that unit, after its `work`, records the start's decision (`Adoption.record` of
   `shared/model-http`) and opens the index, once; the index is not used before.
-- `SearchEmbedding(service, settings)` (`Search.scala`) is the embedding service of the server and what its start
-  makes of it: `decide(store)` reads the ledger, asks the service, decides (`Adoption.decide`) and tells the store
+- `SearchEmbedding` (`Search.scala`) holds the embedding service of the server. At start `decide()` calls
+  `SearchAdoption[F]`, which reads the ledger, asks the service, decides (`Adoption.decide`) and tells the store
   the opening; `bind(opening)` binds the service to the manifest for the life of the server, and makes its one
   client with the recorder of the server's measurements. `client` is the one client of queries and of the worker,
   the binding's; `binding` is where a status view reads the manifest in use, its source and its state; `measured`
@@ -1082,8 +1082,11 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
   before that, a fault.
 - `SearchProjection(config)` holds the rules, the same on every store: the chunks, attributes, audience, owners and
   version an artifact has in the index (`put`, `remove`), start-up's step for one artifact (`backfill`) and the
-  snapshot a hit is delivered with (`pinned`), each over a `SearchTxn`. `Search(store: SearchStore, …)` and
-  `SearchWorker(index: RetrievalStore, …)` know the ports only.
+  snapshot a hit is delivered with (`pinned`), each over a `SearchTxn`.
+- `SearchService[F]` (`SearchService.scala`) runs the two units of a query and obtains the vector between them;
+  `SearchClaims[F]` runs the shared indexing worker only with a configured client. `SearchModule.scala` wires
+  these and `SearchAdoption[F]` over the selected store and embedding service. `Search` and `SearchWorker` are
+  the Cats-facing adapters of the routes and the background supervisor.
 - `RootBindingStore` (`RootBindingStore.scala`): the store as start-up binds it to the payload root, in three units of
   work that nothing makes one. `observe()` returns what the store says about its root (the record of an offline
   import, the binding, whether an artifact exists, the receipt of a root-identity migration); it changes nothing and

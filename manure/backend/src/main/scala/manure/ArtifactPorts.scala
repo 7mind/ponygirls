@@ -29,7 +29,7 @@ private[manure] trait ArtifactUnits[F[+_,+_]]:
   def uploadReceiptCapacity: Option[Long]
   def transaction[A](work: MetadataTxn => A): F[ArtifactFailure,A]
   def read[A](work: MetadataReads => A): F[ArtifactFailure,A]
-  def reconciled[A](work: MetadataReads => A): F[ArtifactFailure,A]
+  def authorizedRead[A](work: MetadataReads => A): F[DirectoryChanged | ArtifactFailure,A]
   def background: ArtifactUnits[F]
 
 /** Scheduling for byte operations *between* units. Inside a unit the store already holds the

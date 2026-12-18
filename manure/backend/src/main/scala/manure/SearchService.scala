@@ -27,6 +27,11 @@ trait SearchVectors[F[+_,+_]]:
   def configured: Boolean
   def vector(mode: RetrievalMode,text: String): F[RetrievalError,Option[List[Double]]]
 
+trait SearchHits:
+  def tagKey(tag: String): String
+  def policy: String
+  def pinned(tx: SearchReads,id: String,version: String): wire.Artifact
+
 trait SearchService[F[+_,+_]]:
   def modes: List[wire.SearchMode]
   def query(identity: Identity,q: wire.SearchQuery,origin: ApiOrigin): F[SearchFailure,wire.SearchPage]
@@ -35,13 +40,11 @@ object SearchService:
   private final case class Prepared(mode: RetrievalMode,filters: Vector[AttributeFilter])
 
   final class Impl[F[+_,+_]: Error2](units: SearchUnits[F],root: RootLease,config: Config,access: SearchAccess,
-    clock: DomainClock,projection: SearchProjection,vectors: SearchVectors[F]) extends SearchService[F]:
+    clock: DomainClock,projection: SearchHits,vectors: SearchVectors[F]) extends SearchService[F]:
     def modes: List[wire.SearchMode] = if vectors.configured then List(wire.SearchMode.Lexical,wire.SearchMode.Semantic,wire.SearchMode.Hybrid) else List(wire.SearchMode.Lexical)
 
-    private def reconciled[A](work: SearchReads => A): F[SearchFailure,A] = units.read(work).catchAll {
-      case _: DirectoryChanged => units.reconcile(work)
-      case refused: SearchFailure => F.fail(refused)
-    }
+    private def reconciled[A](work: SearchReads => A): F[SearchFailure,A] =
+      DirectoryRetry.read[F,SearchFailure,A](units.read(work))(units.reconcile(work))
 
     private def filter(key: String,value: String): AttributeFilter = AttributeFilter.Equal(AttributeKey.parse(key),AttributeValue(value))
     private def prepare(q: wire.SearchQuery): F[DomainError | RetrievalError,Prepared] = F.fromEither {
