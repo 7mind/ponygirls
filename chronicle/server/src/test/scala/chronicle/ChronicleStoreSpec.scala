@@ -8,7 +8,7 @@ import izumi.distage.testkit.model.TestConfig
 import java.util.concurrent.TimeoutException
 import org.junit.AssumptionViolatedException
 import ponygirls.storage.Store
-import ponygirls.testkit.BackendSpec
+import ponygirls.testkit.{BackendSpec,CatsFixture}
 import scala.concurrent.duration.*
 import zio.{Task,ZIO}
 
@@ -22,12 +22,20 @@ abstract class ChronicleStoreSpec(choice: Store.AxisChoiceDef) extends BackendSp
   protected final val defaultBound=30.seconds
 
   // Keep the entire blocking scope inside the deadline, including the adapter's invariant checks and close.
-  protected final def scoped(bound: Duration)(run: => Unit): Task[Unit] = ZIO.attemptBlocking {
+  protected final def scoped(bound: Duration)(run: => Unit): Task[Unit] = within(bound)(checked(run))
+
+  protected final def configured(bound: Duration,fixture: CatsFixture)(run: Config => Unit): Task[Unit] =
+    within(bound)(fixture.managed(Fixtures.scopedConfig).use(config => checked(run(config))))
+
+  private def within(bound: Duration)(work: Task[Unit]): Task[Unit] =
+    work.timeoutFail(new TimeoutException(s"case exceeded $bound"))(zio.Duration.fromNanos(bound.toNanos))
+
+  private def checked(run: => Unit): Task[Unit] = ZIO.attemptBlocking {
     try run catch {
       // PostgresAdapter.required distinguishes an absent optional runner from an unowned or required database.
       case skipped: AssumptionViolatedException => cancel(skipped.getMessage,skipped)
     }
-  }.timeoutFail(new TimeoutException(s"case exceeded $bound"))(zio.Duration.fromNanos(bound.toNanos))
+  }
 }
 
 abstract class StoreAdapterSpec(choice: Store.AxisChoiceDef) extends ChronicleStoreSpec(choice) {
@@ -47,8 +55,8 @@ abstract class StoreAdapterSpec(choice: Store.AxisChoiceDef) extends ChronicleSt
   }
 
   protected final def onStore(name: String)(body: IORuntime ?=> ContractStore => Unit): Unit = name in {
-    (adapter: StoreAdapter,runtime: IORuntime) => scoped(adapter.caseBound(defaultBound)) {
-      adapter.store(Fixtures.config())(body(using runtime))
+    (adapter: StoreAdapter,runtime: IORuntime,fixture: CatsFixture) => configured(adapter.caseBound(defaultBound),fixture) { config =>
+      adapter.store(config)(body(using runtime))
     }
   }
 }

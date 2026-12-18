@@ -28,7 +28,7 @@ private[chronicle] final class ModelClients(val annotator: ProblemPassageAnnotat
 abstract class ModelProvidersContract extends BackendSpec {
   protected def world: World.AxisChoiceDef
   protected def inputs: ModuleDef
-  protected lazy val template: Config = Fixtures.config().copy(indexing = IndexingCapacity(1, 1, 2))
+  protected final val timing: Activation = Activation(ModelTelemetryTiming -> ModelTelemetryTiming.Manual)
   protected val owner = "a"
   protected val text = "🌐" * 600 + " cobalt"
   protected val window = ProblemPassages.Source(List(Message("u", None, "user", text, None, 0))).next(ProblemPassages.SourceCursor.start).get
@@ -36,17 +36,18 @@ abstract class ModelProvidersContract extends BackendSpec {
   protected val messages = Vector(Json.obj("role" -> Json.fromString("user"), "content" -> Json.fromString("synthetic question")))
 
   protected def graph(settings: Config, client: Client[IO]): Module =
-    Main.servingGraph(ChroniclePlugin, settings, client, ModelFixtures.declared(settings)).overriddenBy(new ModuleDef {
+    Main.servingGraph(ChroniclePlugin, settings, client, ModelFixtures.declared(settings)) ++ new ModuleDef {
+      include(ModelTelemetryTiming.controlled(Instant.EPOCH))
       make[ModelClients]
-      make[ModelTelemetryClock].fromValue(new ModelTelemetryClock {
-        def read: IO[ModelTelemetryTime] = IO.pure(ModelTelemetryTime(0L, Instant.EPOCH))
-      })
-    })
+    }
 
   override protected def config: TestConfig = {
     val base = super.config
-    val selected = base.activation ++ Store.activation(Store.Memory) ++ Activation(World -> world)
+    val selected = base.activation ++ Store.activation(Store.Memory) ++ Activation(World -> world) ++ timing
     base.copy(activation = selected, moduleOverrides = base.moduleOverrides ++ inputs ++ new ModuleDef {
+      make[Config].fromResource { (fixture: CatsFixture) =>
+        fixture.managed(Fixtures.scopedConfig.map(_.copy(indexing = IndexingCapacity(1, 1, 2))))
+      }
       make[ModelClients].fromResource { (scene: ModelInputs, fixture: CatsFixture) =>
         fixture.managed(ChronicleInjector().produceGet[ModelClients](scene.module, selected).toCats[IO])
       }
@@ -187,7 +188,7 @@ final class DummyModelProvidersTest extends ModelProvidersContract {
   private val settings = DummyEmbeddingSettings(8, EmbeddingRequestLimits(5.seconds, 4, 4096, 32768))
   protected def world = World.Mock
   protected def inputs: ModuleDef = new ModuleDef {
-    make[ModelInputs].from { () =>
+    make[ModelInputs].from { (template: Config) =>
       val endpoint = template.embedding
       val unused = s"/not-read/$marker"
       val embedding = EmbeddingAccess(endpoint.endpoint, unused, endpoint.timeoutSeconds, endpoint.maxResponseBytes).identified(settings.space)
@@ -233,7 +234,7 @@ final class DummyModelProvidersTest extends ModelProvidersContract {
   }
 
   "construction requires explicit memory and mock choices for simulation and the inputs of the selected provider" in {
-    (scene: ModelInputs, fixture: CatsFixture) => fixture.run(IO.defer {
+    (scene: ModelInputs, template: Config, fixture: CatsFixture) => fixture.run(IO.defer {
       val injector = ChronicleInjector()
       val memory = Store.activation(Store.Memory)
       val mock = Activation(World -> World.Mock)
@@ -245,7 +246,7 @@ final class DummyModelProvidersTest extends ModelProvidersContract {
       })
       List(DIKey[ProblemPassageAnnotator], DIKey[Embedder], DIKey[McpTestModel]).traverse_ { key =>
         def construct(graph: Module, choice: Activation): IO[Unit] =
-          IO.defer(injector.produce(PlannerInput(graph, Roots(key), choice)).use(_ => IO.unit))
+          IO.defer(injector.produce(PlannerInput(graph, Roots(key), choice ++ timing)).use(_ => IO.unit))
         def rejected(graph: Module, choice: Activation, kind: Class[? <: DIException]): IO[Unit] =
           construct(graph, choice).attempt.map {
             case Left(error) =>
@@ -281,7 +282,7 @@ final class HttpModelProvidersTest extends ModelProvidersContract {
         server
       })
     }
-    make[ModelInputs].fromResource { (server: ProviderStub, fixture: CatsFixture) =>
+    make[ModelInputs].fromResource { (server: ProviderStub, template: Config, fixture: CatsFixture) =>
       val settings = server.configure(template.copy(embedding = template.embedding.copy(documentPrefix = "", queryPrefix = "")))
       fixture.managed(ModelHttp.client(settings).map(client => new ModelInputs(graph(settings, client))))
     }

@@ -17,7 +17,7 @@ import EmbeddingChangeReportModule.{Archive,Callbacks,ManualClock,Target}
 abstract class EmbeddingChangeReportContract(choice: Store.AxisChoiceDef) extends ChronicleStoreSpec(choice) {
   protected val owners=List("a","b","c")
   protected val sources=List("c","a","a")
-  protected def archive(run: (Config,List[UUID],Module) => Unit): Unit
+  protected def archive(config: Config)(run: (Config,List[UUID],Module) => Unit): Unit
 
   protected def report(cfg: Config,graph: Module): CheckedIO[EmbeddingChangeReport.Failure,Boolean] =
     ChronicleInjector().produceGet[EmbeddingChangeReport[CheckedIO]](graph,Store.activation(choice))
@@ -25,8 +25,8 @@ abstract class EmbeddingChangeReportContract(choice: Store.AxisChoiceDef) extend
 
   private type Run = Callbacks => CheckedIO[EmbeddingChangeReport.Failure,Boolean]
   private def check(name: String)(body: (List[UUID],Run) => IO[Unit]): Unit = name in {
-    (runtime: IORuntime) => scoped(defaultBound) {
-      archive { (cfg,ids,inputs) =>
+    (runtime: IORuntime,fixture: CatsFixture) => configured(defaultBound,fixture) { config =>
+      archive(config) { (cfg,ids,inputs) =>
         def run(callbacks: Callbacks): CheckedIO[EmbeddingChangeReport.Failure,Boolean] = {
           val graph=EmbeddingChangeReportModule ++ inputs ++ new ModuleDef { make[Callbacks].fromValue(callbacks) }
           report(cfg,graph)
@@ -74,8 +74,7 @@ abstract class EmbeddingChangeReportContract(choice: Store.AxisChoiceDef) extend
 final class EmbeddingChangeReportDummyTest extends EmbeddingChangeReportContract(Store.Memory) {
   private def destination=Destination("next","next-space","test","[]",false)
   private val unselected=Unselected(0,0,0,0,0,0)
-  protected def archive(run: (Config,List[UUID],Module) => Unit): Unit = {
-    val cfg=Fixtures.config()
+  protected def archive(cfg: Config)(run: (Config,List[UUID],Module) => Unit): Unit = {
     val ids=sources.map(_ => UUID.randomUUID())
     val selected=owners.map { owner =>
       owner -> Target(cfg.profile,true,sources.zip(ids).collect { case (`owner`,id) => id -> Outcome.Verified }.toMap)
@@ -84,8 +83,7 @@ final class EmbeddingChangeReportDummyTest extends EmbeddingChangeReportContract
   }
 
   "the duration includes the owner lines but not totals, even on an incomplete count" in {
-    (fixture: CatsFixture) => fixture.run(IO.defer {
-      val cfg=Fixtures.config()
+    (fixture: CatsFixture) => fixture.run(Fixtures.scopedConfig.use { cfg =>
       val id=UUID.randomUUID()
       val missed=Outcome.NotWalked(Missed.Lock)
       val held=Target(cfg.profile,true,Map(id -> missed))
@@ -112,7 +110,7 @@ final class EmbeddingChangeReportDummyTest extends EmbeddingChangeReportContract
 }
 
 final class EmbeddingChangeReportPostgresTest extends EmbeddingChangeReportContract(Store.Postgres) {
-  protected def archive(run: (Config,List[UUID],Module) => Unit): Unit = PostgresAdapter.database(Fixtures.config()) { store =>
+  protected def archive(config: Config)(run: (Config,List[UUID],Module) => Unit): Unit = PostgresAdapter.database(config) { store =>
     val ids=sources.zipWithIndex.map((owner,i) => publishedBy(store,owner,one(s"source-$i")))
     val resolution=EmbeddingResolution.declared(store.config,store.db.transaction(EmbeddingLedger.saved))
     val count=new EmbeddingChangeCount(store.db,store.config,resolution,Nil,EmbeddingChangeCount.once)
