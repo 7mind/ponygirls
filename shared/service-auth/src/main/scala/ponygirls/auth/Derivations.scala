@@ -2,6 +2,7 @@ package ponygirls.auth
 
 import cats.effect.IO
 import izumi.functional.bio.Error2
+import izumi.functional.bio.impl.BioEither
 import ponygirls.runtime.{CheckedIO, CheckedIOError}
 import scala.util.control.NoStackTrace
 
@@ -161,7 +162,6 @@ object Derived {
   * `derivingWithin`: each derivation is then made inside it, and no unit of work is. */
 final class PasswordDerivations private[auth] (hasher: PasswordHasher, declared: PasswordHasher) extends PasswordWork[CheckedIO] {
   def this(hasher: PasswordHasher) = this(hasher, PasswordHasher.Pbkdf2)
-  import PasswordDerivations.{Maximum, Unavailable}
 
   private def chars[A](text: String)(use: Array[Char] => A): A = {
     val array = text.toCharArray
@@ -171,8 +171,7 @@ final class PasswordDerivations private[auth] (hasher: PasswordHasher, declared:
   private def presented(password: String, refused: Boolean): String = if (refused) Secrets.generate() else password
   /** `derived` with the derivation `required` names, made now, on the calling thread. */
   private def next(derived: Derived, required: DerivationRequired): Derived =
-    if (derived.made >= Maximum) throw AccountFailure(Unavailable)
-    else required.derivation match {
+    required.derivation match {
       case asked @ Derivation.SignIn(password, encoded, refused) => derived.checked(asked, chars(presented(password, refused))(declared.verify(_, encoded)))
       case asked @ Derivation.Check(password, encoded, refused) => derived.checked(asked, chars(presented(password, refused))(hasher.verify(_, encoded)))
       case Derivation.Hash(password) => derived.hashedAs(password, chars(password)(hasher.hash))
@@ -192,14 +191,15 @@ final class PasswordDerivations private[auth] (hasher: PasswordHasher, declared:
     given Error2[CheckedIO] = new CheckedIOError
     runWithin(work => bound(work.rethrow).map(Right(_)))(derived => AccountIO.password(unit(derived))).rethrow
   }
-  /** One operation whose units of work block the calling thread, on which the derivations are then made too. */
-  def blocking[A](unit: Derived => A): A = {
-    @annotation.tailrec def attempt(derived: Derived): A = (try Right(unit(derived)) catch { case required: DerivationRequired => Left(required) }) match {
-      case Right(result) => result
-      case Left(required) => attempt(next(derived, required))
-    }
-    attempt(Derived.none)
+  private val synchronous = new PasswordWork[Either] {
+    protected def make(derived: Derived, required: DerivationRequired): Either[AccountFailure, Derived] =
+      try Right(next(derived, required)) catch { case refused: AccountFailure => Left(refused) }
   }
+
+  /** Use the same bounded program inside a single blocking region. The caller must see a unit's original failure. */
+  def blocking[A](unit: Derived => A): A = synchronous.run { derived =>
+    try Right(unit(derived)) catch { case abort: AccountAbort => Left(abort) }
+  }(using BioEither).fold(throw _, identity)
 }
 object PasswordDerivations {
   /** The derivations one operation is given at most. A password change needs two (the proof of the current password,
