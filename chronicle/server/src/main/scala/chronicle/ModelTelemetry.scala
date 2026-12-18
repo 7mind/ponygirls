@@ -3,8 +3,11 @@ package chronicle
 import cats.effect.{IO,Ref}
 import cats.effect.kernel.Clock
 import cats.syntax.all.*
+import distage.{ModuleDef,TagKK}
 import io.circe.Json
+import izumi.functional.bio.Monad2
 import java.time.{Clock as JavaClock,Instant}
+import ponygirls.runtime.{CheckedIO,CheckedModule}
 
 // These purposes identify local callers, not provider models or physical GPU work.
 enum ModelWorkload(val hasOutput: Boolean) {
@@ -18,6 +21,14 @@ enum ModelCallOutcome { case Complete,Failed,Cancelled }
 
 final case class ModelTelemetryTime(monotonicNanos: Long,wallClock: Instant)
 trait ModelTelemetryClock { def read: IO[ModelTelemetryTime] }
+object ModelTelemetryClock {
+  final class Manual(anchor: Instant,time: Ref[IO,ModelTelemetryTime]) extends ModelTelemetryClock {
+    def read: IO[ModelTelemetryTime] = time.get
+    def set(millis: Long): IO[Unit] = setTime(ModelTelemetryTime(java.time.Duration.ofMillis(millis).toNanos,anchor.plusMillis(millis)))
+    def setTime(value: ModelTelemetryTime): IO[Unit] = time.set(value)
+  }
+  def manual(anchor: Instant): IO[Manual] = Ref.of[IO,ModelTelemetryTime](ModelTelemetryTime(0L,anchor)).map(new Manual(anchor,_))
+}
 final class JavaModelTelemetryClock(wallClock: JavaClock,monotonicClock: Clock[IO]) extends ModelTelemetryClock {
   def read: IO[ModelTelemetryTime] = monotonicClock.monotonic.flatMap(time => IO(ModelTelemetryTime(time.toNanos,wallClock.instant())))
 }
@@ -148,11 +159,47 @@ object ModelTelemetry {
 
   private val emptySlice = Slice(Map.empty,Latest(None,None,None))
 
+  private trait Accounting[F[+_,+_]] {
+    def begin(context: ModelCallContext): F[DomainError,ModelCallTicket]
+    def finish(ticket: ModelCallTicket,outcome: ModelCallOutcome,usage: ProviderUsage): F[DomainError,Unit]
+    def snapshot(ownerId: String): F[DomainError,ModelUsageSnapshot]
+  }
+  private trait Ticks[F[+_,+_]] { def read: F[Nothing,ModelTelemetryTime] }
+  private trait Registry[F[+_,+_]] {
+    def protect[A](change: => F[DomainError,A]): F[DomainError,A]
+    def modify[A](change: State => (State,A)): F[DomainError,A]
+  }
+  private def logic[F[+_,+_]: TagKK]: ModuleDef = new ModuleDef {
+    this.make[Accounting[F]].from[InMemory[F]]
+  }
+
   // Slices are created by `begin`; owner legitimacy is established by the callers that build contexts.
   def make(clock: ModelTelemetryClock): IO[ModelTelemetry] = for {
     started <- clock.read
     state <- Ref.of[IO,State](State(0L,Map.empty,Map.empty,0L))
-  } yield new InMemory(clock,started,state,new Identity)
+  } yield CheckedModule.wire[ModelTelemetry](new ModuleDef {
+    include(logic[CheckedIO])
+    this.make[ModelTelemetryTime].fromValue(started)
+    this.make[ModelTelemetryClock].fromValue(clock)
+    this.make[Ticks[CheckedIO]].from[CatsTicks]
+    this.make[Ref[IO,State]].fromValue(state)
+    this.make[Registry[CheckedIO]].from[CatsRegistry]
+    this.make[ModelTelemetry].from[CatsTelemetry]
+  })
+
+  private final class CatsTicks(source: ModelTelemetryClock) extends Ticks[CheckedIO] {
+    def read: CheckedIO[Nothing,ModelTelemetryTime] = source.read.map(Right(_))
+  }
+  private final class CatsRegistry(state: Ref[IO,State]) extends Registry[CheckedIO] {
+    def protect[A](change: => CheckedIO[DomainError,A]): CheckedIO[DomainError,A] = IO.uncancelable(_ => change)
+    // As with a transaction, classify an invariant refusal only after the atomic callback has aborted.
+    def modify[A](change: State => (State,A)): CheckedIO[DomainError,A] = state.modify(change).attemptNarrow[DomainError]
+  }
+  private final class CatsTelemetry(accounting: Accounting[CheckedIO]) extends ModelTelemetry {
+    def begin(context: ModelCallContext): IO[ModelCallTicket] = accounting.begin(context).rethrow
+    def finish(ticket: ModelCallTicket,outcome: ModelCallOutcome,usage: ProviderUsage): IO[Unit] = accounting.finish(ticket,outcome,usage).rethrow
+    def snapshot(ownerId: String): IO[ModelUsageSnapshot] = accounting.snapshot(ownerId).rethrow
+  }
 
   private def plus(left: Long,right: Long): Long = try Math.addExact(left,right) catch {
     case _: ArithmeticException => throw DomainError(invariantCode,"telemetry counter overflow")
@@ -166,12 +213,13 @@ object ModelTelemetry {
     state.copy(elapsedMillis=end,slices=state.slices.map { case (context,slice) => context->slice.copy(buckets=slice.buckets.filter { case (at,_) => at>=start }) })
   }
 
-  private final class InMemory(clock: ModelTelemetryClock,started: ModelTelemetryTime,state: Ref[IO,State],identity: Identity) extends ModelTelemetry {
+  private final class InMemory[F[+_,+_]: Monad2](clock: Ticks[F],started: ModelTelemetryTime,state: Registry[F]) extends Accounting[F] {
+    private val identity=new Identity
     private def elapsed(time: ModelTelemetryTime): Long = try {
       Math.subtractExact(time.monotonicNanos,started.monotonicNanos).max(0L)/nanosPerMilli
     } catch { case _: ArithmeticException => throw DomainError(invariantCode,"telemetry monotonic interval overflow") }
 
-    def begin(context: ModelCallContext): IO[ModelCallTicket] = IO.uncancelable { _ => clock.read.flatMap { time =>
+    def begin(context: ModelCallContext): F[DomainError,ModelCallTicket] = state.protect { clock.read.flatMap { time =>
       state.modify { previous =>
         val current=recent(previous,elapsed(time))
         val sequence=plus(current.nextTicket,1L)
@@ -180,8 +228,8 @@ object ModelTelemetry {
       }
     }}
 
-    def finish(ticket: ModelCallTicket,outcome: ModelCallOutcome,usage: ProviderUsage): IO[Unit] = IO.uncancelable { _ => clock.read.flatMap { time =>
-      state.update { previous =>
+    def finish(ticket: ModelCallTicket,outcome: ModelCallOutcome,usage: ProviderUsage): F[DomainError,Unit] = state.protect { clock.read.flatMap { time =>
+      state.modify { previous =>
         val local=ticket match {
           case value: Ticket if value.identity eq identity => value
           case _ => throw DomainError(invariantCode,"foreign telemetry ticket")
@@ -197,11 +245,11 @@ object ModelTelemetry {
         val buckets=if(at<windowStart(current.elapsedMillis)) slice.buckets else slice.buckets.updated(at,slice.buckets.getOrElse(at,Totals.empty).add(Totals.sample(outcome,usage)))
         total(buckets.values)
         val updated=slice.copy(buckets=buckets,latest=slice.latest.observe(usage,observed))
-        current.copy(active=current.active-local.sequence,slices=current.slices.updated(active.context,updated))
+        (current.copy(active=current.active-local.sequence,slices=current.slices.updated(active.context,updated)),())
       }
     }}
 
-    def snapshot(ownerId: String): IO[ModelUsageSnapshot] = clock.read.flatMap { time =>
+    def snapshot(ownerId: String): F[DomainError,ModelUsageSnapshot] = clock.read.flatMap { time =>
       state.modify { previous =>
         val current=recent(previous,elapsed(time))
         val end=current.elapsedMillis

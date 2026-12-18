@@ -1,12 +1,38 @@
 package chronicle
 
 import cats.effect.IO
+import cats.syntax.all.*
 import chronicle.api.*
+import distage.{ModuleDef,TagKK}
+import izumi.functional.bio.{Error2,F}
+import ponygirls.runtime.{CheckedIO,CheckedModule}
 
 final class ModelUsageView(telemetry: ModelTelemetry,settings: IndexingSettings) {
-  def read(identity: Identity): IO[ModelUsageResult] = IO.defer {
-    identity.requireScope(Scope.Read)
-    telemetry.snapshot(identity.user.id).map { snapshot =>
+  import ModelUsageView.*
+  private val usage=CheckedModule.wire[Usage[CheckedIO]](new ModuleDef {
+    include(logic[CheckedIO])
+    make[IndexingSettings].fromValue(settings)
+    make[Snapshots[CheckedIO]].fromValue(owner => IO.defer(telemetry.snapshot(owner)).attemptNarrow[DomainError])
+  })
+  def read(identity: Identity): IO[ModelUsageResult] = usage.read(identity).rethrow
+}
+object ModelUsageView {
+  private trait Snapshots[F[+_,+_]] { def snapshot(ownerId: String): F[DomainError,ModelUsageSnapshot] }
+  private trait Usage[F[+_,+_]] { def read(identity: Identity): F[DomainError,ModelUsageResult] }
+  private def logic[F[+_,+_]: TagKK]: ModuleDef = new ModuleDef {
+    make[Usage[F]].from[Impl[F]]
+  }
+  private final class Impl[F[+_,+_]: Error2](telemetry: Snapshots[F],settings: IndexingSettings) extends Usage[F] {
+    private def checked[A](value: => A): F[DomainError,A] = F.fromEither {
+      try Right(value) catch { case refused: DomainError => Left(refused) }
+    }
+    def read(identity: Identity): F[DomainError,ModelUsageResult] = for {
+      _ <- checked(identity.requireScope(Scope.Read))
+      snapshot <- telemetry.snapshot(identity.user.id)
+      result <- checked(project(snapshot))
+    } yield result
+
+    private def project(snapshot: ModelUsageSnapshot): ModelUsageResult = {
       val purposes=ModelWorkload.values.toList
       Check(snapshot.samples.map(_.purpose)==purposes,"model-telemetry-invariant","usage purposes are incomplete or unordered")
       Check(snapshot.coveredMillis>=0L && snapshot.coveredMillis<=ModelTelemetry.bucketMillis*ModelTelemetry.bucketCount,"model-telemetry-invariant","invalid usage window")

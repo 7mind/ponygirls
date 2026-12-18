@@ -1,9 +1,10 @@
 package chronicle
 
-import cats.effect.{Deferred,IO,Ref}
+import cats.effect.{Deferred,IO}
 import cats.effect.kernel.Outcome
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
+import chronicle.ModelTelemetryClock.Manual as ManualClock
 import io.circe.Json
 import java.time.{Clock as JavaClock,Instant,ZoneOffset}
 import scala.concurrent.duration.*
@@ -11,12 +12,7 @@ import scala.concurrent.duration.*
 class ModelTelemetryTest extends munit.FunSuite {
   private val anchor=Instant.parse("2026-01-01T00:00:00Z")
   private val alice=ModelCallContext("alice",ModelWorkload.IndexAnnotation)
-  private final class ManualClock(time: Ref[IO,ModelTelemetryTime]) extends ModelTelemetryClock {
-    def read: IO[ModelTelemetryTime] = time.get
-    def set(millis: Long): IO[Unit] = time.set(ModelTelemetryTime(Math.multiplyExact(millis,1000000L),anchor.plusMillis(millis)))
-    def setTime(value: ModelTelemetryTime): IO[Unit] = time.set(value)
-  }
-  private def clock(): IO[ManualClock] = Ref.of[IO,ModelTelemetryTime](ModelTelemetryTime(0L,anchor)).map(new ManualClock(_))
+  private def clock(): IO[ManualClock] = ModelTelemetryClock.manual(anchor)
   private def fixture(): IO[(ManualClock,ModelTelemetry)] = for {
     manual <- clock()
     telemetry <- ModelTelemetry.make(manual)
