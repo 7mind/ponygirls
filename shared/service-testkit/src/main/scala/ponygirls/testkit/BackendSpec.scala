@@ -32,11 +32,11 @@ final class CatsFixture(runtime: IORuntime) {
 
 abstract class BackendSpec extends Spec2[zio.IO] with AssertIO2[zio.IO] with SelectedSuite {
   // Keep the contracts' actual-first argument order, clues and source positions.
-  protected final def assertEquals[A, B](actual: A, expected: B)(using CanEqual[A, B], Position): Unit = {
+  final def assertEquals[A, B](actual: A, expected: B)(using CanEqual[A, B], Position): Unit = {
     assertResult(expected)(actual)
     ()
   }
-  protected final def assertEquals[A, B](actual: A, expected: B, clue: => Any)(using CanEqual[A, B], Position): Unit = {
+  final def assertEquals[A, B](actual: A, expected: B, clue: => Any)(using CanEqual[A, B], Position): Unit = {
     withClue(clue)(assertResult(expected)(actual))
     ()
   }

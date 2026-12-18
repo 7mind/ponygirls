@@ -16,20 +16,18 @@ import scala.concurrent.duration.*
   * retention names in parts ([[RowByRowExpiryStore]]). Neither store of today raises one of the classes by itself.
   * Each case's test store is where the adapter puts it ([[StoreAdapter.around]]): on the leg of a store that writes a
   * pull's acknowledgement later it is under that store, which the service's units then reach first. */
-abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
-  /** The bound of a case is the leg's (owner decision Q297). */
-  override protected def bound: scala.concurrent.duration.FiniteDuration = adapter.bound
+abstract class StoreFailureContract(leg: ChatLeg) extends ChatSpec(leg) {
   private final class Failing(val world: World, val store: FailingChatStore)
-  private def check(name: String, limits: Limits = Fixtures.limits)(body: Failing => IO[Unit]): Unit = test(s"$name [${adapter.label}]") {
-    run(adapter.around(new FailingChatStore(_)).use { (store, failing) =>
+  private def check(name: String, limits: Limits = Fixtures.limits)(body: Failing => IO[Unit]): Unit = onStore(name) { adapter =>
+    adapter.around(new FailingChatStore(_)).use { (store, failing) =>
       World.create(store, limits).flatMap(world => body(new Failing(world, failing)))
-    })
+    }
   }
   /** A case over a store that deletes what retention names one row a call, in place of the store that fails: the
     * world on the store the adapter gives the case (where the adapter's own store is one around another, the test
     * store goes under it, so that the leg's store stays the one the service's units reach), and that test store. */
-  private def inParts(name: String)(body: (World, RowByRowExpiryStore) => IO[Unit]): Unit = test(s"$name [${adapter.label}]") {
-    run(adapter.around(new RowByRowExpiryStore(_)).use { (store, partial) => World.create(store, Fixtures.limits).flatMap(body(_, partial)) })
+  private def inParts(name: String)(body: (World, RowByRowExpiryStore) => IO[Unit]): Unit = onStore(name) { adapter =>
+    adapter.around(new RowByRowExpiryStore(_)).use { (store, partial) => World.create(store, Fixtures.limits).flatMap(body(_, partial)) }
   }
   private val conflict = FailingChatStore.failure(StorageFailureClass.ConflictWithWriter)
   private val unknown = FailingChatStore.failure(StorageFailureClass.OutcomeUnknown)
@@ -291,7 +289,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
   }
 }
 
-final class MemoryStoreFailureSuite extends StoreFailureContract(MemoryAdapter)
-final class PostgresStoreFailureSuite extends StoreFailureContract(PostgresAdapter)
-final class BatchingStoreFailureSuite extends StoreFailureContract(BatchingAdapter)
-final class ClickHouseStoreFailureSuite extends StoreFailureContract(ClickHouseAdapter)
+final class MemoryStoreFailureSuite extends StoreFailureContract(ChatLeg.Memory)
+final class PostgresStoreFailureSuite extends StoreFailureContract(ChatLeg.Postgres)
+final class BatchingStoreFailureSuite extends StoreFailureContract(ChatLeg.Batching)
+final class ClickHouseStoreFailureSuite extends StoreFailureContract(ChatLeg.ClickHouse)

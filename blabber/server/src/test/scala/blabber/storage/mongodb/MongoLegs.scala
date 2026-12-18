@@ -1,6 +1,6 @@
 package blabber.storage.mongodb
 
-import blabber.application.{ChatContract, StoreFailureContract}
+import blabber.application.{ChatContract, ChatLeg, StoreFailureContract}
 import blabber.auth.Standing
 import blabber.domain.LiveLimits
 import blabber.http.*
@@ -63,10 +63,10 @@ private object MongoFailingRoutes extends FailingRoutes {
   }
 }
 
-final class MongoChatSuite extends ChatContract(MongoAdapter)
+final class MongoChatSuite extends ChatContract(ChatLeg.Mongo)
 final class MongoChatStoreSuite extends ChatStoreContract(MongoAdapter)
 final class MongoChatPullSuite extends ChatPullContract(MongoAdapter)
-final class MongoStoreFailureSuite extends StoreFailureContract(MongoAdapter)
+final class MongoStoreFailureSuite extends StoreFailureContract(ChatLeg.Mongo)
 final class MongoStoreFailureHttpSuite extends StoreFailureHttpContract(MongoFailingRoutes)
 final class MongoHttpSuite extends HttpContract(identity, MongoLeg)
 final class MongoAccountsSuite extends AccountsContract(MongoAccountsWorld)
