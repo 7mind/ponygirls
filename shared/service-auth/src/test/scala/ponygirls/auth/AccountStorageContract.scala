@@ -6,7 +6,8 @@ import cats.syntax.all.*
 import java.nio.file.Files
 import java.sql.{Connection, DriverManager}
 import java.time.Clock
-import ponygirls.auth.boundary.{ConfiguredTokens, DigestReader}
+import java.util.concurrent.atomic.AtomicReference
+import ponygirls.auth.boundary.{ConfiguredTokens, DigestReader, Presented}
 import ponygirls.auth.http4s.PlaneSnapshot
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -305,6 +306,77 @@ abstract class AccountStorageContract extends munit.FunSuite {
       storage.transaction(_.logout(users, session.secret)).unsafeRunSync()
       assertEquals(storage.read(_.browser(users, session.secret)).unsafeRunSync(), None)
       assertEquals(told.ended, Vector.fill(4)(s"sessionEnded:alice:${session.credential.tokenId}"))
+    }
+  }
+
+  test("a refusal after deleting a session reaches the typed caller after rollback, becomes a dispatcher reply but a defect does not; only the committed replacement is announced") {
+    val conflict = AccountFailure("conflict")
+    val defect = new IllegalStateException("synthetic failed side effect")
+    val veto = new AtomicReference[Option[RuntimeException]](Some(conflict))
+    val effects = new AccountEffects {
+      def installing(): Unit = ()
+      def sessionEnded(owner: String, sessionId: String): Unit = veto.get.foreach(throw _)
+    }
+    withEffects(AccountRules.standard, effects) { (storage, checked) =>
+      val settings = AccountTransferSupport.unwritten(AccountTransferSupport.vault(keys)).settings
+      val current = snapshot(declared, Some(settings))
+      val notifications = new AtomicReference(Vector.empty[String])
+      val watch = AccountLifecycle.Observed(id => IO(notifications.updateAndGet(_ :+ id)).void, _ => IO.unit, _ => IO.unit)
+      ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2).use { runtime =>
+        val policy = new DeclarativeAccountService(storage, () => current, runtime, IndexingService.Haystack, IndexingPolicy.defaults,
+          BearerSecretPasswords.Accepted, checked, watch).policy
+        val body = io.circe.Json.obj("login" -> io.circe.Json.fromString("alice"), "password" -> io.circe.Json.fromString(SyntheticPassword))
+        val client = "192.0.2.17"
+        for {
+          _ <- policy.install(current).rethrow
+          prior <- storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None).session)
+          captured <- policy.resolve(_ => Presented(prior.secret, true, true)).rethrow
+          refused <- policy.logout(captured, None)
+          _ = assert(refused.left.exists(_ eq conflict))
+          replacing = policy.admitting(client)(policy.imperativeLogin(_, current, settings, body, Some(prior.secret), client))(_.cookie != CookieEffect.Keep)
+          rejected <- replacing
+          _ = assertEquals(rejected.map(_.map(_.status)), Right(Right(409)))
+          _ <- IO(veto.set(Some(defect)))
+          failed <- replacing.attempt
+          _ = assert(failed.left.exists(_ eq defect))
+          stillLive <- policy.live(captured).rethrow
+          _ = assert(stillLive && notifications.get.isEmpty)
+          _ <- IO(veto.set(None))
+          accepted <- replacing
+          _ = assert(accepted.exists(_.exists(_.cookie != CookieEffect.Keep)))
+          stale <- policy.live(captured).rethrow
+          _ = assert(!stale && notifications.get == Vector(captured.authority.tokenId))
+        } yield ()
+      }.unsafeRunSync()
+    }
+  }
+
+  test("a failed reload source publishes the original failure without changing the last installed directory; a failed callback and log cannot suppress the next change") {
+    withStorage { storage =>
+      val before = snapshot(declared, None)
+      val after = snapshot(DeclaredDirectory(users.map(_.copy(displayName = "Alice II")) :+ users.head.copy(id = "bob", login = Some("bob")), Set.empty), None)
+      val current = new AtomicReference[Either[Throwable, PlaneSnapshot]](Right(before))
+      val failure = new IllegalStateException("synthetic rejected reload")
+      val delivered = new AtomicReference(Vector.empty[String])
+      val watch = AccountLifecycle.Observed(_ => IO.unit, id => if (id == "alice") throw failure else IO(delivered.updateAndGet(_ :+ id)).void,
+        _ => IO.raiseError(failure))
+      ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2).use { runtime =>
+        val service = new DeclarativeAccountService(storage, () => current.get.fold(throw _, identity), runtime, IndexingService.Haystack,
+          IndexingPolicy.defaults, BearerSecretPasswords.Accepted, DeclaredInstallation.Reconciled, watch)
+        def reload(next: IO[PlaneSnapshot]) = service.reloaded(next, value => IO(current.set(value)))
+        for {
+          _ <- service.install(before)
+          session <- storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None).session)
+          identify = service.policy.identify(_ => Presented(session.secret, true, true))
+          rejected <- reload(IO.raiseError(failure))
+          closed <- identify.attempt
+          _ = assert(rejected.left.exists(_ eq failure) && closed.left.exists(_ eq failure) && delivered.get.isEmpty)
+          published <- reload(IO.pure(after))
+          recovered <- identify.rethrow
+          _ = assert(published.contains(after) && recovered.displayName == "Alice II")
+          _ = assertEquals(delivered.get, Vector("bob"))
+        } yield ()
+      }.unsafeRunSync()
     }
   }
 
