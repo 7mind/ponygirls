@@ -210,7 +210,8 @@ object Main extends ProductionLauncher[Main]("chronicle",Set("serve","serve-stan
         }
     }.use(run => stage(operation.name,run))
   private[chronicle] def servingActivation(file: ConfigFile): Activation =
-    Store.activation(file.storage) ++ SearchDoor.activation(file.search) ++ Activation(StandardAxis.World -> StandardAxis.World.Real)
+    Store.activation(file.storage) ++ SearchDoor.activation(file.search) ++
+      Activation(StandardAxis.World -> StandardAxis.World.Real) ++ PasswordInput.activation(PasswordInput.Files)
 
   /** `serve` and `serve-standby` from the configuration's read on: the stages `database-wait` and `identity`
     * ([[identified]]), the HTTP client and the object graph over the resolved configuration and the bound identity

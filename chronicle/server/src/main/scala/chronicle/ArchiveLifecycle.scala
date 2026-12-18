@@ -32,14 +32,11 @@ object ArchiveDeclaration {
   /** What `config` declares, with `profiles` for the profiles it executes: the users with the password hashes of
     * their hash files, the master switch of the imperative accounts, and the static tokens with the hashes of their
     * token files (the configuration validated first). */
-  def of(config: Config,profiles: IndexProfileCatalog): ArchiveDeclaration = {
-    val catalog=profiles
-    new ArchiveDeclaration {
-      def profiles: IndexProfileCatalog = catalog
-      def users: List[DeclaredUser] = DeclaredUsers.declared(config)
-      def accountsEnabled: Boolean = config.accountsEnabled
-      def tokens: List[ConfiguredToken] = StaticTokens.configured(config)
-    }
+  def of(config: Config,profiles: IndexProfileCatalog): ArchiveDeclaration = new Configured(config,profiles,PasswordHashes.Files)
+  private[chronicle] final class Configured(config: Config,val profiles: IndexProfileCatalog,passwords: PasswordHashes) extends ArchiveDeclaration {
+    def users: List[DeclaredUser] = DeclaredUsers.load(config,passwords)
+    def accountsEnabled: Boolean = config.accountsEnabled
+    def tokens: List[ConfiguredToken] = StaticTokens.configured(config)
   }
 }
 /** What `reseedClaimOrder` did: the unfinished jobs it wrote, and how many of them it filed as bulk work. */

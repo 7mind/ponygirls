@@ -7,9 +7,15 @@ import java.time.Clock
   * the request archive and the worker archive are two handles to the same state. Start `lifecycle` before serving.
   * Nothing survives a restart. */
 final class MemoryStorage private[chronicle] (state: MemoryArchive,config: Config,
-    val catalog: IndexProfileCatalog,clock: Clock,uploadPolicy: UploadPolicy,rawWindowBytes: Int,jobs: JobBudget) {
+    val catalog: IndexProfileCatalog,clock: Clock,uploadPolicy: UploadPolicy,rawWindowBytes: Int,jobs: JobBudget,passwords: PasswordHashes) {
+  private[chronicle] def this(state: MemoryArchive,config: Config,catalog: IndexProfileCatalog,clock: Clock,uploadPolicy: UploadPolicy,rawWindowBytes: Int,jobs: JobBudget) =
+    this(state,config,catalog,clock,uploadPolicy,rawWindowBytes,jobs,PasswordHashes.Files)
+
+  private[chronicle] def this(config: Config,catalog: IndexProfileCatalog,clock: Clock,uploadPolicy: UploadPolicy,rawWindowBytes: Int,jobs: JobBudget,passwords: PasswordHashes) =
+    this(new MemoryArchive(config,catalog,clock,MemoryVectorForm.Text),config,catalog,clock,uploadPolicy,rawWindowBytes,jobs,passwords)
+
   def this(config: Config,catalog: IndexProfileCatalog,clock: Clock,uploadPolicy: UploadPolicy,rawWindowBytes: Int,jobs: JobBudget) =
-    this(new MemoryArchive(config,catalog,clock,MemoryVectorForm.Text),config,catalog,clock,uploadPolicy,rawWindowBytes,jobs)
+    this(config,catalog,clock,uploadPolicy,rawWindowBytes,jobs,PasswordHashes.Files)
 
   private[chronicle] def this(config: Config,catalog: IndexProfileCatalog,clock: Clock,uploadPolicy: UploadPolicy,rawWindowBytes: Int,jobs: JobBudget,placement: MemoryFilePlacement.Selection) =
     this(new MemoryArchive(config,catalog,clock,MemoryVectorForm.Text,placement),config,catalog,clock,uploadPolicy,rawWindowBytes,jobs)
@@ -42,7 +48,7 @@ final class MemoryStorage private[chronicle] (state: MemoryArchive,config: Confi
 
   private[chronicle] def rawsWithWindow(windowBytes: Int): RawStore = state.raws(windowBytes)
   private[chronicle] def uploadsFor(settings: Config,policy: UploadPolicy): UploadStore = state.uploads(settings,policy)
-  private[chronicle] def authFor(declared: Config,budget: JobBudget): Auth = Auth.over(accounts,mutations,declared,budget,clock)
+  private[chronicle] def authFor(declared: Config,budget: JobBudget): Auth = Auth.over(accounts,mutations,declared,budget,clock,passwords)
   private[chronicle] def authorize(withAuth: Auth,readingEpochs: AccessEpochs): RunAuthorization =
     new MemoryRunAuthorization(state,withAuth,readingEpochs)
   private[chronicle] def activityFor(profiles: IndexProfileCatalog,view: ActivityClaimOrderView,observed: Clock): ActivityIndex =

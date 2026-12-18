@@ -8,7 +8,7 @@ import cats.effect.IO
 object ChroniclePlugin extends PluginDef {
   make[logstage.IzLogger].fromValue(logstage.IzLogger())
   make[IndexProfileCatalog].from { (config: Config) => IndexProfileCatalog.current(config) }
-  make[ArchiveDeclaration].from { (config: Config,catalog: IndexProfileCatalog) => ArchiveDeclaration.of(config,catalog) }
+  include(PasswordModule)
   make[JobBudget].from { (clock: java.time.Clock) => new JobBudget(JobLimits.production,clock) }
   make[SemanticLegBudget].fromValue(SemanticLegBudget.production)
   make[LexicalRanking].fromValue(LexicalRanking.production)
