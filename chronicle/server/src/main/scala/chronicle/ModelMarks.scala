@@ -2,8 +2,12 @@ package chronicle
 
 import cats.effect.IO
 import cats.effect.kernel.Outcome
+import cats.syntax.all.*
+import distage.ModuleDef
 import java.util.concurrent.atomic.AtomicReference
-import ponygirls.retrieval.{AnnotationCall,AnnotationCallEnd,AnnotationPurpose,EmbeddingCallEnd,EmbeddingPurpose,EmbeddingTelemetry,FailureName,ModelRecorder,RetrievalError,TokenUsage}
+import ponygirls.retrieval.{AnnotationCall,AnnotationCallEnd,AnnotationPurpose,EmbeddingCallEnd,EmbeddingPurpose,EmbeddingTelemetry,FailureName,ModelRecorder,RetrievalError}
+import ponygirls.runtime.{CheckedIO,CheckedModule}
+import ModelMarking.{Call,End,Lost,Recorder,Result,Sink}
 
 /** What the request of one model call tells of it while it runs ([[ModelHttp]]): `queued` when the request is admitted
   * and waits for its running slot, `started` when it holds the slot, `left` when it gives the slot back, before the
@@ -54,79 +58,58 @@ trait ModelCall {
   * ([[ModelMarks.of]]). */
 final class ModelMarks(embeddings: EmbeddingTelemetry,annotations: AnnotationPurpose => IO[AnnotationCall]) {
   import ModelMarks.*
+  private val policy=CheckedModule.wire[ModelMarking[CheckedIO]](new ModuleDef {
+    include(ModelMarking.logic[CheckedIO])
+    make[EmbeddingTelemetry].fromValue(embeddings)
+    make[AnnotationPurpose => IO[AnnotationCall]].fromValue(annotations)
+    make[Recorder[CheckedIO]].from[CatsRecorder]
+  })
   /** `request` as one call of the embedding model for `purpose`: `texts` inputs of `bytes` bytes together, as UTF-8
     * with their prefix. Its tokens are the prompt's, where the answer reported them. */
   def embedding[A](purpose: EmbeddingPurpose,texts: Int,bytes: Long)(request: ModelCall => IO[A]): IO[A] =
-    marked(embeddings.call(purpose).map(marks => new Marks {
-      def queued: IO[Unit] = marks.queued
-      def started: IO[Unit] = marks.started
-      def left: IO[Unit] = marks.left
-      def ended(end: End,usage: Option[ProviderUsage]): IO[Unit] = marks.ended(end match {
-        case End.Completed => EmbeddingCallEnd.Completed(texts,bytes,usage.flatMap(_.input))
-        case End.Cancelled => EmbeddingCallEnd.Cancelled
-        case End.Failed(name) => EmbeddingCallEnd.Failed(coded(name))
-      })
-    }))(request)
+    marked(policy.embedding(purpose,texts,bytes))(request)
   /** `request` as one call of the annotation model for `purpose`. Its tokens are the prompt's and the completion's
     * together where the answer reported both, and none where it reported one of the two or neither. */
   def annotation[A](purpose: AnnotationPurpose)(request: ModelCall => IO[A]): IO[A] =
-    marked(annotations(purpose).map(marks => new Marks {
-      def queued: IO[Unit] = marks.queued
-      def started: IO[Unit] = marks.started
-      def left: IO[Unit] = marks.left
-      def ended(end: End,usage: Option[ProviderUsage]): IO[Unit] = marks.ended(end match {
-        case End.Completed => AnnotationCallEnd.Completed(for { reported <- usage; input <- reported.input; output <- reported.output } yield TokenUsage(input,output))
-        case End.Cancelled => AnnotationCallEnd.Cancelled
-        case End.Failed(name) => AnnotationCallEnd.Failed(coded(name))
-      })
-    }))(request)
+    marked(policy.annotation(purpose))(request)
   /** `request` between the marks that `opened` gives: the end is told when `request` is over, whichever way. */
-  private def marked[A](opened: => IO[Marks])(request: ModelCall => IO[A]): IO[A] = IO.defer(opened).handleError(_ => unmarked).flatMap { marks =>
+  private def marked[A](opened: => CheckedIO[Nothing,Call[CheckedIO]])(request: ModelCall => IO[A]): IO[A] = IO.defer(opened).rethrow.flatMap { marks =>
     val reported=new AtomicReference(Option.empty[ProviderUsage])
     val refusedAs=new AtomicReference(Option.empty[FailureName])
     val call=new ModelCall {
-      def queued: IO[Unit] = guarded(marks.queued)
-      def started: IO[Unit] = guarded(marks.started)
-      def left: IO[Unit] = guarded(marks.left)
+      def queued: IO[Unit] = marks.queued.rethrow
+      def started: IO[Unit] = marks.started.rethrow
+      def left: IO[Unit] = marks.left.rethrow
       def answered(usage: ProviderUsage): IO[Unit] = IO { reported.set(Some(usage)) }
       def refused(refusal: Throwable): IO[Unit] = IO { refusedAs.set(Some(name(refusal))) }
     }
     IO.defer(request(call)).guaranteeCase { outcome =>
       val end=outcome match {
-        case Outcome.Succeeded(_) => refusedAs.get.fold(End.Completed)(End.Failed(_))
+        case Outcome.Succeeded(_) => End.Completed
         case Outcome.Errored(error) => End.Failed(name(error))
         case Outcome.Canceled() => End.Cancelled
       }
-      guarded(marks.ended(end,reported.get))
+      marks.ended(Result(end,refusedAs.get,reported.get)).rethrow
     }
   }
 }
 object ModelMarks {
   /** The marks of `recorder`, which a process's writer loop drains. */
   def of(recorder: ModelRecorder): ModelMarks = new ModelMarks(recorder.embedding,recorder.annotation)
-  /** How a call ended, whatever its role. */
-  private enum End {
-    case Completed
-    case Cancelled
-    case Failed(name: FailureName)
+  /** Only the recorder's operations are advisory, including failures constructing a mark. Never capture the request. */
+  private final class CatsRecorder(embeddings: EmbeddingTelemetry,annotations: AnnotationPurpose => IO[AnnotationCall]) extends Recorder[CheckedIO] {
+    private def mark[A](action: => IO[A]): CheckedIO[Lost.type,A] = IO.defer(action).attempt.map(_.left.map(_ => Lost))
+    private def sink[A](queue: => IO[Unit],start: => IO[Unit],leave: => IO[Unit])(finish: A => IO[Unit]): Sink[CheckedIO,A] = new Sink[CheckedIO,A] {
+      def queued: CheckedIO[Lost.type,Unit] = mark(queue)
+      def started: CheckedIO[Lost.type,Unit] = mark(start)
+      def left: CheckedIO[Lost.type,Unit] = mark(leave)
+      def ended(end: => A): CheckedIO[Lost.type,Unit] = mark(finish(end))
+    }
+    def embedding(purpose: EmbeddingPurpose): CheckedIO[Lost.type,Sink[CheckedIO,EmbeddingCallEnd]] =
+      mark(embeddings.call(purpose).map(call => sink(call.queued,call.started,call.left)(call.ended)))
+    def annotation(purpose: AnnotationPurpose): CheckedIO[Lost.type,Sink[CheckedIO,AnnotationCallEnd]] =
+      mark(annotations(purpose).map(call => sink(call.queued,call.started,call.left)(call.ended)))
   }
-  /** The marks of one call of either role: its three marks of the slot, and its end with what the answer reported.
-    * Each is asked for where it is told, so that one that throws loses itself alone. */
-  private trait Marks {
-    def queued: IO[Unit]
-    def started: IO[Unit]
-    def left: IO[Unit]
-    def ended(end: End,usage: Option[ProviderUsage]): IO[Unit]
-  }
-  /** The marks of a call that a recorder gave none for. */
-  private val unmarked: Marks = new Marks {
-    def queued: IO[Unit] = IO.unit
-    def started: IO[Unit] = IO.unit
-    def left: IO[Unit] = IO.unit
-    def ended(end: End,usage: Option[ProviderUsage]): IO[Unit] = IO.unit
-  }
-  /** A mark that throws, or fails, is lost. */
-  private def guarded(mark: => IO[Unit]): IO[Unit] = IO.defer(mark).handleError(_ => ())
   /** What separates a code of Chronicle's that refines another code from the code it refines (`model-output/truncated`). */
   private val Refinement = '/'
   /** The name a failed call is counted under, one of the eleven: of a failure with a code (a [[DomainError]], which
@@ -143,6 +126,4 @@ object ModelMarks {
       case _ => FailureName.Other
     }
   }
-  /** A name as the shared recorder takes it: the code of one of the ten, and none for `other`. */
-  private def coded(name: FailureName): Option[String] = Option.when(name!=FailureName.Other)(name.code)
 }
