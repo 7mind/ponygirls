@@ -5,6 +5,7 @@ import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host,Port}
 import distage.*
+import distage.StandardAxis.World
 import manure.plugins.{ManurePlugin,RuntimeServices,StorageWiring,StoreModules}
 import manure.storage.clickhouse.StoreCollection
 import manure.storage.{ConfinedDirectory,RootLease,RootLocked,TransferFailure}
@@ -131,10 +132,10 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
     * brought up without a profile, and the manifest's ledger is neither read nor written. `lines` is given what the
     * start writes beside its failure, and afterwards each transition of the embedding service's binding. */
   private[manure] def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,RuntimeServices] =
-    buildResources(config,recover,provider,embedding(config,watch,lines),lines,identity,DigestReader.Bounded)
+    buildResources(config,recover,provider,embedding(config,watch,lines),lines,identity,None)
   private def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],
     embeddings: => Resource[IO,Option[EmbeddingService]],lines: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig,
-    digests: DigestReader): Resource[IO,RuntimeServices] = for
+    localDigests: Option[DigestReader]): Resource[IO,RuntimeServices] = for
     storeFiles <- Resource.eval(Option.when(config.files == PayloadFiles.InStore)(
       stage("config",IO(config.validate()) *> StoreModules.storeFiles(config,activation(config)))).sequence)
     selected = activation(config)
@@ -148,8 +149,10 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
     models <- if recover then embeddings.adaptError(staged("embedding")) else Resource.pure[IO,Option[EmbeddingService]](None)
     gate <- Resource.eval(Semaphore[IO](1L))
     credentials <- CredentialGate.resource
+    world = if localDigests.isDefined then World.Mock else World.Real
     graph <- Resource.make(IO.pure(CatsIOInjector().produceGet[RuntimeServices](new ModuleDef {
-      include(ManurePlugin.overriddenBy[Module](new ModuleDef { make[DigestReader].fromValue(digests) }))
+      include(ManurePlugin)
+      localDigests.foreach(reader => make[DigestReader].tagged(World.Mock).fromValue(reader))
       include(storage)
       make[Config].fromValue(StoreModules.withPayloadLimits(config))
       files.foreach(value => make[ConfinedDirectory].fromValue(value.payload))
@@ -160,7 +163,7 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
       make[Option[EmbeddingService]].fromValue(models)
       make[Semaphore[IO]].fromValue(gate)
       make[CredentialGate].fromValue(credentials)
-    },selected)))(_ => IO.unit)
+    },selected ++ Activation(World -> world))))(_ => IO.unit)
     // distage Lifecycle remains scoped inside the outer resource ownership graph.
     services <- Resource.make(stage("wiring",graph.acquire))(graph.release).evalMap(inner => stage("wiring",graph.extract(inner).fold(identity,IO.pure)))
     opening <- Resource.eval(startupWithLease(config,recover,provider,files,lease,services.binding,services.accounts,services.artifacts,services.searchStore,services.embedding,lines))
@@ -222,7 +225,7 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
     runServer(path,ready,IO.sleep(StoreCollection.Interval),standardError,identity)
   private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit],collectionDelay: IO[Unit],
     collectionLog: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig): IO[Unit] = stage("config",servingConfig(path)).flatMap { (config,address) =>
-    serve(config,address,embedding(config,SearchEmbedding.Watch.production,standardError),ready,collectionDelay,collectionLog,clickHouseLimits,DigestReader.Bounded)
+    serve(config,address,embedding(config,SearchEmbedding.Watch.production,standardError),ready,collectionDelay,collectionLog,clickHouseLimits,None)
   }
   /** In-process serving takes its own declared embedding provider and readiness signal, not the command's
     * process-wide failure reporter. Never open a persistent store or a payload root with this provider. */
@@ -234,13 +237,13 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
         config.apiOrigin.port == config.port && config.embedding.exists(_.identity.isInstanceOf[EmbeddingIdentity.Declared]),"bad-envelope")
       listener(config)
     }).flatMap { address =>
-      serve(config,address,embeddings.map(Some(_)),(_,_) => ready,IO.sleep(StoreCollection.Interval),standardError,identity,digests)
+      serve(config,address,embeddings.map(Some(_)),(_,_) => ready,IO.sleep(StoreCollection.Interval),standardError,identity,Some(digests))
     }
   private def serve(config: Config,address: (Host,Port),embeddings: => Resource[IO,Option[EmbeddingService]],
     ready: (String,Int) => IO[Unit],collectionDelay: IO[Unit],collectionLog: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig,
-    digests: DigestReader): IO[Unit] =
+    localDigests: Option[DigestReader]): IO[Unit] =
     stage("assets",requireAssetDirectories(config)) *>
-      buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),embeddings,standardError,clickHouseLimits,digests).use { services =>
+      buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),embeddings,standardError,clickHouseLimits,localDigests).use { services =>
     val sweeper = (IO.sleep(config.sweepInterval) *> services.artifacts.sweep().void.handleErrorWith(_ => IO.unit)).foreverM
     val indexer = services.worker.run
     // The loop that writes the models' readings: none for a lexical-only server. It is cancelled with the two above,
