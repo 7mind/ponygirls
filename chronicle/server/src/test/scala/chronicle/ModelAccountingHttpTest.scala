@@ -188,9 +188,14 @@ abstract class ModelAccountingContract extends munit.FunSuite {
     (for {
       sent <- Ref.of[IO,Int](0)
       grants <- Ref.of[IO,Int](0)
+      slots <- Ref.of[IO,Int](0)
       app: HttpApp[IO]=cats.data.Kleisli(_ => sent.update(_+1).as(Response[IO](Status.Ok).withEntity("{}")))
       store <- telemetry(config)
-      admission <- ModelAdmission.make(config.indexing)
+      permits <- ModelAdmission.make(config.indexing)
+      admission = new ModelAdmission {
+        export permits.{annotationSession,largeJob,largeJobOwned}
+        def request(purpose: ModelWorkload): Resource[IO,Unit] = permits.request(purpose).evalTap(_ => slots.update(_+1))
+      }
       _ <- connection(app,config).use { (client,url) =>
         val http=new ModelHttp(client,store,admission,ModelFixtures.marks)
         def submit(file: String,holdAt: Int) = Ref.of[IO,Int](0).flatMap { checks =>
@@ -202,14 +207,17 @@ abstract class ModelAccountingContract extends munit.FunSuite {
         }
         for {
           early <- submit(missing,1)
+          first <- slots.get
           unavailable <- submit(missing,2)
           late <- submit(credential,2)
           accepted <- submit(credential,3)
           snapshot <- store.snapshot(context.ownerId)
           granted <- grants.get
           requests <- sent.get
+          acquired <- slots.get
         } yield {
           assert(early.left.exists(_.isInstanceOf[EmbeddingHeld]))
+          assertEquals((first,acquired),(0,3))
           assert(unavailable.left.exists { case DomainError("config",_) => true; case _ => false })
           assert(late.left.exists(_.isInstanceOf[EmbeddingHeld]))
           assertEquals(accepted,Right(Json.obj()))
