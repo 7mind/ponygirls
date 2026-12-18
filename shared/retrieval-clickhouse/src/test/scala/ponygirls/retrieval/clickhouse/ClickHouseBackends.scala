@@ -1,7 +1,7 @@
 package ponygirls.retrieval.clickhouse
 
-import cats.effect.IO
-import cats.effect.unsafe.implicits.global
+import cats.effect.{IO, Resource}
+import cats.effect.unsafe.IORuntime
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, OwnedServer, ReadView, Row, StagedTable, StagedValue, TestDatabase, WriteView}
 import java.time.Instant
@@ -32,7 +32,9 @@ private[clickhouse] object TestPreferences {
 /** ClickHouse through `ClickHouseRetrieval`: one engine over a database of the owned server, a unit of the engine for
   * each unit of work. Every index of the backend shares the database's `control` table, as the namespaces of a service
   * do. */
-private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engine: ClickHouseEngine) extends Backend {
+private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engine: ClickHouseEngine, runtime: IORuntime) extends Backend {
+  def this(db: TestDatabase, engine: ClickHouseEngine) = this(db, engine, IORuntime.global)
+  private given IORuntime = runtime
   def manifestCapabilities: ManifestCapabilities = ClickHouseBackend.capabilities
   override def manifestFixture(profile: RetrievalProfile, window: Int, initial: ManifestCallerRows): ManifestFixture =
     new ClickHouseManifestFixture(db, engine, profile, window, initial)
@@ -45,6 +47,7 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   private var opened = Set.empty[String]
   /** The namespaces that indexes were opened over since the last call. */
   def namespaces(): Set[String] = synchronized { val seen = opened; opened = Set.empty; seen }
+  def checkQueues(): Unit = namespaces().foreach(queue)
   /** The adapter itself, with its tables in the database. */
   def adapter(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, policy: Option[IndexingPolicy]): ClickHouseRetrieval = {
     val index = new ClickHouseRetrieval(namespace, profile, candidatesPerLeg, policy.map(TestPreferences.rows))
@@ -130,6 +133,10 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   * was put under, and the row. */
 private[clickhouse] final case class QueueRow(source: String, profile: String, at: Long, due: DueRow)
 private[clickhouse] object ClickHouseBackend {
+  def owned(runtime: IORuntime): Resource[IO, ClickHouseBackend] =
+    Resource.fromAutoCloseable(IO.blocking(new TestDatabase(OwnedServer.required))).flatMap { db =>
+      ClickHouseEngine.resource(Engines.config(db, Engines.Units)).map(engine => new ClickHouseBackend(db, engine, runtime))
+    }
   val capabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions = true, carriedRanges = true,
     e13 = true, raisedPieceLimit = true, collectionBacklog = true)
   private val Page = 10000
@@ -157,15 +164,14 @@ private[clickhouse] object ClickHouseBackend {
 /** The cases of a contract suite on ClickHouse: one database of the owned server and one engine for the suite, a
   * namespace of its own for each fixture. Without the owned server's environment every case fails. */
 private[clickhouse] trait OnClickHouse extends BackendSuite {
+  import cats.effect.unsafe.implicits.global
   override protected def admissionReadback: Boolean = true
   override protected def manifestCapabilities: ManifestCapabilities = ClickHouseBackend.capabilities
   private var opened = Option.empty[(ClickHouseBackend, IO[Unit])]
   /** The suite's backend, opened by its first case. */
   protected def clickhouse: ClickHouseBackend = synchronized {
     opened.getOrElse {
-      val db = new TestDatabase(OwnedServer.required)
-      val (engine, release) = ClickHouseEngine.resource(Engines.config(db, Engines.Units)).allocated.unsafeRunSync()
-      val started = (new ClickHouseBackend(db, engine), release)
+      val started = ClickHouseBackend.owned(global).allocated.unsafeRunSync()
       opened = Some(started)
       started
     }._1
@@ -175,13 +181,11 @@ private[clickhouse] trait OnClickHouse extends BackendSuite {
     * ([[ClickHouseBackend.queue]]). A case fails here when a call left a job without its row of the queue, or a row
     * of the queue without its job. */
   override def afterEach(context: AfterEach): Unit = {
-    try synchronized(opened).foreach((backend, _) => backend.namespaces().foreach(backend.queue))
+    try synchronized(opened).foreach((backend, _) => backend.checkQueues())
     finally super.afterEach(context)
   }
   override def afterAll(): Unit = {
-    synchronized(opened).foreach { (backend, release) =>
-      try release.unsafeRunSync() finally backend.db.close()
-    }
+    synchronized(opened).foreach { (_, release) => release.unsafeRunSync() }
     super.afterAll()
   }
 }

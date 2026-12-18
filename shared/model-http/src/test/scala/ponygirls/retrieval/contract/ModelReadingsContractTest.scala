@@ -1,7 +1,11 @@
 package ponygirls.retrieval.contract
 
 import cats.effect.IO
-import cats.effect.unsafe.implicits.global
+import cats.effect.unsafe.IORuntime
+import distage.{Activation,ModuleDef}
+import distage.StandardAxis.Repo
+import izumi.distage.testkit.model.TestConfig
+import ponygirls.testkit.{BackendSpec,CatsFixture}
 import cats.syntax.all.*
 import ponygirls.retrieval.*
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
@@ -60,7 +64,7 @@ private[retrieval] final class CountedReadings(inner: ModelReadingsStore) extend
   private def counted[V,A](unit: (V => A) => IO[A])(work: V => A): IO[A] = IO.defer {
     val calls=new AtomicInteger
     unit { view => calls.incrementAndGet(); work(view) }.attempt.flatMap { outcome =>
-      IO(munit.Assertions.assert(calls.get==1 || (calls.get==0 && outcome.isLeft),s"a unit of work ran its work ${calls.get} times")) *> IO.fromEither(outcome)
+      IO(org.scalatest.Assertions.assert(calls.get==1 || (calls.get==0 && outcome.isLeft),s"a unit of work ran its work ${calls.get} times")) *> IO.fromEither(outcome)
     }
   }
   def unit[A](work: ModelReadings => A): IO[A] = counted[ModelReadings,A](inner.unit)(work)
@@ -68,7 +72,7 @@ private[retrieval] final class CountedReadings(inner: ModelReadingsStore) extend
   def failureCode(error: Throwable): Option[String] = inner.failureCode(error)
 }
 /** One namespace of a backend for one case, through the production seam. */
-private[retrieval] final class ReadingsFixture(val backend: ReadingsBackend) {
+private[retrieval] final class ReadingsFixture(val backend: ReadingsBackend)(using IORuntime) {
   val namespace="controlled-"+UUID.randomUUID().toString
   /** Another store object over the same rows of the namespace; every unit of work of it counts the calls of its work. */
   def open(): ModelReadingsStore = new CountedReadings(backend.store(namespace))
@@ -98,7 +102,7 @@ private[retrieval] object ReadingsFixtures {
   val texts=Series.call(ModelPair.Documents,CallMeasure.Texts).get
   val inFlight=Series.call(ModelPair.Documents,CallMeasure.InFlightMax).get
   val waited=Series.call(ModelPair.Documents,CallMeasure.Wait).get
-  val pending=Series.IndexPending
+  val indexPending=Series.IndexPending
   val recorded=Series.RecorderMinute
   def count(n: Long): Reading = Reading.of(completed,n)
   /** A histogram of one observation of `micros` in the place `place`, and no other. */
@@ -115,25 +119,69 @@ private[retrieval] object ReadingsFixtures {
   def state(embedded: Long): IndexState = IndexState(embedded+7,embedded,5L,2L)
 }
 
+/** A new set of rows per open on memory; the owned database on the other legs. */
+private[retrieval] final case class ReadingsSource(open: () => ReadingsBackend)
+
+private[retrieval] abstract class ReadingsSpec[A] extends BackendSpec {
+  protected def repo: Repo.AxisChoiceDef
+  protected def caseBound: FiniteDuration
+  protected def open(backend: ReadingsBackend,runtime: IORuntime): A
+  override protected def config: TestConfig = {
+    val base=super.config
+    base.copy(activation=base.activation ++ Activation(Repo -> repo),moduleOverrides=base.moduleOverrides ++ new ModuleDef {
+      make[ReadingsSource].tagged(Repo.Dummy).fromValue(ReadingsSource(() => new MemoryReadingsBackend))
+    })
+  }
+  protected final def stored(name: String)(body: IORuntime ?=> (() => A) => Unit): Unit = name in {
+    (source: ReadingsSource,runtime: IORuntime,cats: CatsFixture) =>
+      cats.run(IO.interruptible(body(using runtime)(() => open(source.open(),runtime))).timeout(caseBound))
+  }
+}
+
 /** The stored readings of the models, stated against the port ([[ModelReadings]] in the units of work of a
   * [[ModelReadingsStore]]) and run on every implementation by a class in the module of that store's adapter. */
-abstract class ModelReadingsContractTest extends munit.FunSuite {
+abstract class ModelReadingsContractTest extends ReadingsSpec[ReadingsFixture] {
   import ControlledFixtures.refusal
   import ReadingsFixtures.*
   import Aggregate.{Count,Covered,Level,Peak,Spread}
-  /** The backend of a case; rows of its own at each call where the implementation has them to give. */
-  protected def backend(): ReadingsBackend
-  protected def fixture(): ReadingsFixture = new ReadingsFixture(backend())
+  protected def caseBound: FiniteDuration = 30.seconds
+  protected def open(backend: ReadingsBackend,runtime: IORuntime): ReadingsFixture = new ReadingsFixture(backend)(using runtime)
   private def refused[A](run: => A): String = refusal(intercept[RetrievalError](run))
   private val Max=ModelReadings.MaxValue
 
-  test("MR: a reading that is not of its series' kind or outside its bounds, a writer or a minute outside its form, no reading and a series given twice are invalid, and nothing is stored") {
+  "Writer: a refused adoption write rolls back its minute; stopping flushes both the waiting minute and the partial one, but only the first has a probe" in {
+    (source: ReadingsSource,runtime: IORuntime,cats: CatsFixture) => cats.run((for {
+      f <- IO.blocking(open(source.open(),runtime))
+      sampled=state(13)
+      probe=new IndexProbe { def state: IO[Option[IndexState]] = IO.pure(Some(sampled)) }
+      at=Instant.ofEpochSecond(minute*ModelReadings.SecondsAMinute+30)
+      _ <- WriterLoop.running(at,Some(modelA),probe,f.store,None)(_ => IO.unit) { loop => for {
+        _ <- loop.asleep
+        _ <- IO(loop.store.refusing.set(Map("recordIndex" -> StorageFailure(StorageFailureClass.ConflictWithWriter,None))))
+        _ <- loop.call *> loop.minute
+        _ <- f.store.read(ReadDeadline)(r => (r.read(minute,minute+1,1),r.lastIndex(List(modelA)))).map(assertEquals(_,(Nil,Nil)))
+        _ <- IO(loop.store.refusing.set(Map.empty))
+        _ <- loop.call *> loop.call *> loop.move(20.seconds,20.seconds)
+      } yield () }
+      reopened <- IO.blocking(f.open())
+      saved <- reopened.read(ReadDeadline)(r => (r.read(minute,minute+2,1),r.lastIndex(List(modelA))))
+    } yield {
+      val (points,adoptions)=saved
+      val calls=Series.call(ModelPair.Queries,CallMeasure.Completed).get
+      assertEquals(points.filter(_.series eq calls),List(point(minute,calls,Count(1)),point(minute+1,calls,Count(2))))
+      assertEquals(points.filter(_.series eq recorded),List(point(minute,recorded,Covered(1,30)),point(minute+1,recorded,Covered(1,20))))
+      assertEquals(points.filter(_.series eq indexPending),List(point(minute,indexPending,Level(sampled.pending,sampled.pending))))
+      assertEquals(adoptions,List(AdoptionReading(modelA,minute,sampled)))
+    }).timeout(caseBound))
+  }
+
+  stored("MR: a reading that is not of its series' kind or outside its bounds, a writer or a minute outside its form, no reading and a series given twice are invalid, and nothing is stored") { fixture =>
     val f=fixture()
     val malformed=List(
       "a counter with a total" -> Reading(completed,1L,1L,Vector.empty),
       "a counter with counts" -> Reading(completed,1L,0L,Vector(1L)),
       "a gauge with counts" -> Reading(inFlight,1L,0L,Vector(1L)),
-      "a store's gauge with a total" -> Reading(pending,1L,1L,Vector.empty),
+      "a store's gauge with a total" -> Reading(indexPending,1L,1L,Vector.empty),
       "the presence with a total" -> Reading(recorded,60L,1L,Vector.empty),
       "a number below zero" -> Reading(completed,-1L,0L,Vector.empty),
       "a number beyond the greatest" -> Reading(completed,Max+1,0L,Vector.empty),
@@ -156,7 +204,7 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     assertEquals(f.minutes(ModelReadings.FirstMinute,ModelReadings.FirstMinute+1),List(point(ModelReadings.FirstMinute,completed,Count(Max))))
     assertEquals(f.minutes(ModelReadings.LastMinute,ModelReadings.LastMinute+1),List(point(ModelReadings.LastMinute,waited,Spread(Max,Max,Vector.fill(DurationBounds.counts-1)(0L):+Max))))
   }
-  test("MR: a row that the port did not write fails the read that meets it and the settling of its hour, and is neither left out nor read as zero; a read of a range without it succeeds") {
+  stored("MR: a row that the port did not write fails the read that meets it and the settling of its hour, and is neither left out nor read as zero; a read of a range without it succeeds") { fixture =>
     val planted=PlantedRow.values.toList.filter { row =>
       val f=fixture()
       f.record(first,minute,count(1))
@@ -174,7 +222,7 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     }
     assert(planted.size>=3,s"the backend held only $planted")
   }
-  test("MR: a minute written twice by one writer is a conflict: the first readings stand and nothing is added, whatever the second holds") {
+  stored("MR: a minute written twice by one writer is a conflict: the first readings stand and nothing is added, whatever the second holds") { fixture =>
     val f=fixture()
     f.record(first,minute,count(3),spread(4,2000L))
     assertEquals(refused(f.record(first,minute,count(3),spread(4,2000L))),"conflict")
@@ -185,17 +233,17 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     f.record(second,minute,count(1))
     assertEquals(f.minutes(minute,minute+2).collect { case Point(start,series,Count(n)) if series eq completed => start->n },List(minute->4L,minute+1->1L))
   }
-  test("MR: two writers of one minute are both stored: counters and histograms add, a process's gauge adds, the store's gauge is one writer's, the first by its id, and the presence counts the minute once with its longest cover") {
+  stored("MR: two writers of one minute are both stored: counters and histograms add, a process's gauge adds, the store's gauge is one writer's, the first by its id, and the presence counts the minute once with its longest cover") { fixture =>
     val f=fixture()
     // Recorded in the reverse order of the writers' ids: the order of the ids decides, not that of the writes.
-    f.record(third,minute,count(1),Reading.of(inFlight,2),Reading.of(pending,300),Reading.of(recorded,60),spread(2,1500L))
-    f.record(second,minute,count(10),Reading.of(inFlight,5),Reading.of(pending,200),Reading.of(recorded,180),spread(5,3000L))
+    f.record(third,minute,count(1),Reading.of(inFlight,2),Reading.of(indexPending,300),Reading.of(recorded,60),spread(2,1500L))
+    f.record(second,minute,count(10),Reading.of(inFlight,5),Reading.of(indexPending,200),Reading.of(recorded,180),spread(5,3000L))
     f.record(first,minute,count(100),Reading.of(inFlight,1),Reading.of(recorded,45),Reading(waited,2L,4000L,Vector(1L,0L,1L)))
     assertEquals(f.minutes(minute,minute+1),List(
       point(minute,completed,Count(111)),point(minute,inFlight,Peak(8)),point(minute,waited,Spread(4,8500L,Vector(1,0,2,0,0,1))),
-      point(minute,pending,Level(200,200)),point(minute,recorded,Covered(1,180))))
+      point(minute,indexPending,Level(200,200)),point(minute,recorded,Covered(1,180))))
   }
-  test("MR: units of work that record at the same time, of two writers and of one, store every minute once: a unit succeeds, or is a conflict, or fails by the store because another writer committed first") {
+  stored("MR: units of work that record at the same time, of two writers and of one, store every minute once: a unit succeeds, or is a conflict, or fails by the store because another writer committed first") { fixture =>
     val f=fixture()
     val Units=8
     val writers=List(first,second)
@@ -209,7 +257,7 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     writers.foreach(writer => try f.record(writer,minute,count(1)) catch { case RetrievalError("conflict",_,_) => () })
     assertEquals(f.minutes(minute,minute+1),List(point(minute,completed,Count(2))))
   }
-  test("MR: a gap is a gap: minutes without a row have no point of any series, the presence among them, and the points around them are as they were") {
+  stored("MR: a gap is a gap: minutes without a row have no point of any series, the presence among them, and the points around them are as they were") { fixture =>
     val f=fixture()
     f.record(first,minute,count(1),Reading.of(recorded,60))
     f.record(first,minute+4,count(2),Reading.of(recorded,60))
@@ -220,20 +268,20 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     assertEquals(f.minutes(minute+1,minute+4),List(point(minute+2,recorded,Covered(1,60))))
     assertEquals(f.read(_.read(minute,minute+6,6)),List(point(minute,completed,Count(3)),point(minute,recorded,Covered(3,180))))
   }
-  test("MR: minutes recorded in falling order are read in rising order, and points of several minutes bring them together: sums, the greatest minute of a process's gauge, the last and the greatest of the store's") {
+  stored("MR: minutes recorded in falling order are read in rising order, and points of several minutes bring them together: sums, the greatest minute of a process's gauge, the last and the greatest of the store's") { fixture =>
     val f=fixture()
     List(5,4,3,2,1,0).foreach { n =>
-      f.record(first,minute+n,count(n+1),Reading.of(inFlight,List(3,9,1,4,2,7)(n)),Reading.of(pending,List(50,40,90,10,20,30)(n)),Reading.of(recorded,60),spread(n,1000L*(n+1)))
+      f.record(first,minute+n,count(n+1),Reading.of(inFlight,List(3,9,1,4,2,7)(n)),Reading.of(indexPending,List(50,40,90,10,20,30)(n)),Reading.of(recorded,60),spread(n,1000L*(n+1)))
     }
     assertEquals(f.minutes(minute,minute+6).collect { case Point(start,series,Count(n)) if series eq completed => start->n },(0 to 5).toList.map(n => (minute+n)->(n+1).toLong))
     assertEquals(f.read(_.read(minute,minute+6,3)),List(
       point(minute,completed,Count(6)),point(minute,inFlight,Peak(9)),point(minute,waited,Spread(3,6000L,Vector(1,1,1))),
-      point(minute,pending,Level(90,90)),point(minute,recorded,Covered(3,180)),
+      point(minute,indexPending,Level(90,90)),point(minute,recorded,Covered(3,180)),
       point(minute+3,completed,Count(15)),point(minute+3,inFlight,Peak(7)),point(minute+3,waited,Spread(3,15000L,Vector(0,0,0,1,1,1))),
-      point(minute+3,pending,Level(30,30)),point(minute+3,recorded,Covered(3,180))))
-    assertEquals(f.read(_.read(minute,minute+6,6)).collect { case Point(_,series,level: Level) if series eq pending => level },List(Level(30,90)))
+      point(minute+3,indexPending,Level(30,30)),point(minute+3,recorded,Covered(3,180))))
+    assertEquals(f.read(_.read(minute,minute+6,6)).collect { case Point(_,series,level: Level) if series eq indexPending => level },List(Level(30,90)))
   }
-  test("MR: a range is from its first minute to before its last, in whole steps and at most MaxPoints points; anything else is invalid") {
+  stored("MR: a range is from its first minute to before its last, in whole steps and at most MaxPoints points; anything else is invalid") { fixture =>
     val f=fixture()
     f.record(first,minute,count(1))
     f.record(first,minute+1,count(2))
@@ -254,7 +302,7 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
       assertEquals(refused(f.read(_.readHours(from,until,step))),"invalid",s"$from $until $step")
     }
   }
-  test("MR: a unit of work that throws after a record leaves nothing; namespaces do not see each other; another store object over the same rows reads what the first wrote; a unit that only reads sees what units wrote") {
+  stored("MR: a unit of work that throws after a record leaves nothing; namespaces do not see each other; another store object over the same rows reads what the first wrote; a unit that only reads sees what units wrote") { fixture =>
     val f=fixture()
     intercept[IllegalStateException](f.unit { readings => readings.record(first,minute,List(count(1))); readings.settle(hour); throw new IllegalStateException("controlled failure") })
     assertEquals((f.minutes(minute,minute+1),f.hours(hour,hour+1)),(Nil,Nil))
@@ -269,18 +317,18 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     // A unit reads what it wrote.
     assertEquals(f.unit { readings => readings.record(second,minute,List(count(2))); readings.read(minute,minute+1,1) },List(point(minute,completed,Count(3))))
   }
-  test("MR: settling an hour makes its rows from the stored minutes of every writer: exactly what a read of its sixty minutes as one point answers") {
+  stored("MR: settling an hour makes its rows from the stored minutes of every writer: exactly what a read of its sixty minutes as one point answers") { fixture =>
     val f=fixture()
     f.record(first,minute-1,count(1000),Reading.of(recorded,60))
-    f.record(third,minute,count(1),Reading.of(inFlight,2),Reading.of(pending,300),Reading.of(recorded,60),spread(2,1500L))
-    f.record(second,minute,count(10),Reading.of(inFlight,5),Reading.of(pending,200),Reading.of(recorded,90))
-    f.record(first,minute+30,count(100),Reading.of(inFlight,6),Reading.of(pending,150),Reading.of(recorded,60),spread(5,3000L))
-    f.record(first,minute+59,count(1000),Reading.of(pending,170),Reading.of(recorded,60))
+    f.record(third,minute,count(1),Reading.of(inFlight,2),Reading.of(indexPending,300),Reading.of(recorded,60),spread(2,1500L))
+    f.record(second,minute,count(10),Reading.of(inFlight,5),Reading.of(indexPending,200),Reading.of(recorded,90))
+    f.record(first,minute+30,count(100),Reading.of(inFlight,6),Reading.of(indexPending,150),Reading.of(recorded,60),spread(5,3000L))
+    f.record(first,minute+59,count(1000),Reading.of(indexPending,170),Reading.of(recorded,60))
     f.record(first,minute+60,count(5000),Reading.of(recorded,60))
     val asOnePoint=f.read(_.read(minute,minute+ModelReadings.MinutesAnHour,ModelReadings.MinutesAnHour))
     assertEquals(asOnePoint,List(
       point(minute,completed,Count(1111)),point(minute,inFlight,Peak(7)),point(minute,waited,Spread(2,4500L,Vector(0,0,1,0,0,1))),
-      point(minute,pending,Level(170,200)),point(minute,recorded,Covered(3,210))))
+      point(minute,indexPending,Level(170,200)),point(minute,recorded,Covered(3,210))))
     assertEquals(f.hours(hour,hour+1),Nil)
     f.unit(_.settle(hour))
     assertEquals(f.hours(hour,hour+1),asOnePoint.map(p => point(hour,p.series,p.held)))
@@ -288,7 +336,7 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     assertEquals(f.hours(hour-1,hour+2),asOnePoint.map(p => point(hour,p.series,p.held)))
     assertEquals(f.minutes(minute-1,minute+61).map(_.start).distinct,List(minute-1,minute,minute+30,minute+59,minute+60))
   }
-  test("MR: the first settling of an hour stands: a second one changes nothing, and a minute recorded after it is read as a minute and is not in the hour; an hour without a stored minute gets no row and is settled later; an hour outside its bounds is invalid") {
+  stored("MR: the first settling of an hour stands: a second one changes nothing, and a minute recorded after it is read as a minute and is not in the hour; an hour without a stored minute gets no row and is settled later; an hour outside its bounds is invalid") { fixture =>
     val f=fixture()
     f.unit(_.settle(hour))
     assertEquals(f.hours(hour,hour+1),Nil)
@@ -304,24 +352,24 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     List(ModelReadings.FirstHour-1,ModelReadings.LastHour+1).foreach(at => assertEquals(refused(f.unit(_.settle(at))),"invalid",at.toString))
     f.unit { readings => readings.settle(ModelReadings.FirstHour); readings.settle(ModelReadings.LastHour) }
   }
-  test("MR: a read of hours brings their rows together: counters and histograms add, a process's gauge is its greatest hour, the store's gauge the last of its latest hour and the greatest of all, the presence adds; an hour that was not settled gives nothing") {
+  stored("MR: a read of hours brings their rows together: counters and histograms add, a process's gauge is its greatest hour, the store's gauge the last of its latest hour and the greatest of all, the presence adds; an hour that was not settled gives nothing") { fixture =>
     val f=fixture()
     def at(n: Int): Long = (hour+n)*ModelReadings.MinutesAnHour
-    f.record(first,at(0),count(1),Reading.of(inFlight,4),Reading.of(pending,90),Reading.of(recorded,60),spread(1,1100L))
-    f.record(first,at(0)+1,count(2),Reading.of(pending,20),Reading.of(recorded,60))
-    f.record(first,at(1),count(10),Reading.of(inFlight,9),Reading.of(pending,50),Reading.of(recorded,60),spread(3,1900L))
+    f.record(first,at(0),count(1),Reading.of(inFlight,4),Reading.of(indexPending,90),Reading.of(recorded,60),spread(1,1100L))
+    f.record(first,at(0)+1,count(2),Reading.of(indexPending,20),Reading.of(recorded,60))
+    f.record(first,at(1),count(10),Reading.of(inFlight,9),Reading.of(indexPending,50),Reading.of(recorded,60),spread(3,1900L))
     f.record(first,at(2),count(100),Reading.of(recorded,60))
-    f.record(first,at(3),count(1000),Reading.of(inFlight,2),Reading.of(pending,70),Reading.of(recorded,60))
-    f.record(first,at(4),count(5000),Reading.of(pending,999),Reading.of(recorded,60))
+    f.record(first,at(3),count(1000),Reading.of(inFlight,2),Reading.of(indexPending,70),Reading.of(recorded,60))
+    f.record(first,at(4),count(5000),Reading.of(indexPending,999),Reading.of(recorded,60))
     f.unit { readings => List(0,1,2,3).foreach(n => readings.settle(hour+n)) }
     assertEquals(f.read(_.readHours(hour,hour+6,3)),List(
       point(hour,completed,Count(113)),point(hour,inFlight,Peak(9)),point(hour,waited,Spread(2,3000L,Vector(0,1,0,1))),
-      point(hour,pending,Level(50,90)),point(hour,recorded,Covered(4,240)),
-      point(hour+3,completed,Count(1000)),point(hour+3,inFlight,Peak(2)),point(hour+3,pending,Level(70,70)),point(hour+3,recorded,Covered(1,60))))
+      point(hour,indexPending,Level(50,90)),point(hour,recorded,Covered(4,240)),
+      point(hour+3,completed,Count(1000)),point(hour+3,inFlight,Peak(2)),point(hour+3,indexPending,Level(70,70)),point(hour+3,recorded,Covered(1,60))))
     assertEquals(f.hours(hour+4,hour+6),Nil)
-    assertEquals(f.read(_.readHours(hour,hour+4,4)).collect { case Point(_,series,level: Level) if series eq pending => level },List(Level(70,90)))
+    assertEquals(f.read(_.readHours(hour,hour+4,4)).collect { case Point(_,series,level: Level) if series eq indexPending => level },List(Level(70,90)))
   }
-  test("MR: an expiry of minutes forgets exactly the minutes before its bound, in the parts the store takes, and touches neither the hours nor another namespace; a second one changes nothing") {
+  stored("MR: an expiry of minutes forgets exactly the minutes before its bound, in the parts the store takes, and touches neither the hours nor another namespace; a second one changes nothing") { fixture =>
     val f=fixture(); val other=f.beside()
     val Old=10
     (0 until Old).foreach(n => f.record(first,minute+n,count(1)))
@@ -356,7 +404,7 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     assertEquals(later.hours(hour,hour+1),List(point(hour,completed,Count(2))))
     List(ModelReadings.FirstMinute-1,ModelReadings.LastMinute+2).foreach(at => assertEquals(refused(f.unit(_.expireMinutes(at))),"invalid",at.toString))
   }
-  test("MR: an expiry of hours forgets exactly the hours before its bound, in the parts the store takes, and touches neither the minutes nor another namespace; a second one changes nothing") {
+  stored("MR: an expiry of hours forgets exactly the hours before its bound, in the parts the store takes, and touches neither the minutes nor another namespace; a second one changes nothing") { fixture =>
     val f=fixture(); val other=f.beside()
     val Old=10
     def at(n: Int): Long = (hour+n)*ModelReadings.MinutesAnHour
@@ -382,7 +430,7 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     assertEquals(other.hours(hour,hour+1),List(point(hour,completed,Count(1))))
     List(ModelReadings.FirstHour-1,ModelReadings.LastHour+2).foreach(at => assertEquals(refused(f.unit(_.expireHours(at))),"invalid",at.toString))
   }
-  test("MR: the reading of the index kept under an adoption is that of the latest minute, in whatever order the readings were written; one of the same minute changes nothing; a unit that throws leaves none") {
+  stored("MR: the reading of the index kept under an adoption is that of the latest minute, in whatever order the readings were written; one of the same minute changes nothing; a unit that throws leaves none") { fixture =>
     val f=fixture()
     assertEquals(f.lastIndex(modelA),Nil)
     intercept[IllegalStateException](f.unit { readings => readings.recordIndex(modelA,minute,state(1)); throw new IllegalStateException("controlled failure") })
@@ -402,7 +450,7 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     f.recordIndex(modelB,ModelReadings.LastMinute,IndexState(0,0,0,0))
     assertEquals(f.lastIndex(modelB),List(AdoptionReading(modelB,ModelReadings.LastMinute,IndexState(0,0,0,0))))
   }
-  test("MR: an adoption's reading is its own: another adoption's and another namespace's are not read, a manifest adopted anew is another adoption, and an adoption nothing was written under has none; a read answers in the order it was asked") {
+  stored("MR: an adoption's reading is its own: another adoption's and another namespace's are not read, a manifest adopted anew is another adoption, and an adoption nothing was written under has none; a read answers in the order it was asked") { fixture =>
     val f=fixture(); val other=f.beside()
     f.recordIndex(modelA,minute,state(10))
     f.recordIndex(modelAAgain,minute+3,state(30))
@@ -418,7 +466,7 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     assertEquals(f.unit { readings => readings.recordIndex(modelB,minute+1,state(20)); readings.lastIndex(List(modelB)) },List(AdoptionReading(modelB,minute+1,state(20))))
     assertEquals(f.open().read(ReadDeadline)(_.lastIndex(List(modelB))).unsafeRunSync(),List(AdoptionReading(modelB,minute+1,state(20))))
   }
-  test("MR: a key that no ledger gives, a minute or a state outside its bounds, a key asked twice and more keys than a read takes are invalid, and nothing is stored") {
+  stored("MR: a key that no ledger gives, a minute or a state outside its bounds, a key asked twice and more keys than a read takes are invalid, and nothing is stored") { fixture =>
     val f=fixture()
     val keys=List(
       "an id of 63 digits" -> AdoptionKey("a"*63,adoptedAt),"an id of 65 digits" -> AdoptionKey("a"*65,adoptedAt),"an id with a capital" -> AdoptionKey("A"*64,adoptedAt),
@@ -442,14 +490,14 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     }
     assertEquals(f.lastIndex(modelA,modelB),Nil)
   }
-  test("MR: neither an expiry nor a settling touches the adoptions' readings, and a reading of the index under an adoption is no minute and no hour") {
+  stored("MR: neither an expiry nor a settling touches the adoptions' readings, and a reading of the index under an adoption is no minute and no hour") { fixture =>
     val f=fixture()
-    f.unit { readings => readings.record(first,minute,List(count(1),Reading.of(pending,5))); readings.recordIndex(modelA,minute,state(10)) }
+    f.unit { readings => readings.record(first,minute,List(count(1),Reading.of(indexPending,5))); readings.recordIndex(modelA,minute,state(10)) }
     f.recordIndex(modelB,minute+1,state(20))
     val kept=List(AdoptionReading(modelA,minute,state(10)),AdoptionReading(modelB,minute+1,state(20)))
-    assertEquals(f.minutes(minute,minute+2),List(point(minute,completed,Count(1)),point(minute,pending,Level(5,5))))
+    assertEquals(f.minutes(minute,minute+2),List(point(minute,completed,Count(1)),point(minute,indexPending,Level(5,5))))
     f.unit(_.settle(hour))
-    assertEquals(f.hours(hour,hour+1),List(point(hour,completed,Count(1)),point(hour,pending,Level(5,5))))
+    assertEquals(f.hours(hour,hour+1),List(point(hour,completed,Count(1)),point(hour,indexPending,Level(5,5))))
     assertEquals(f.lastIndex(modelA,modelB),kept)
     // Everything a store may forget is forgotten: the minutes and the hours to their last.
     while(f.unit(_.expireMinutes(ModelReadings.LastMinute+1))) ()
@@ -457,7 +505,7 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
     assertEquals((f.minutes(minute,minute+2),f.hours(hour,hour+1)),(Nil,Nil))
     assertEquals(f.lastIndex(modelA,modelB),kept)
   }
-  test("MR: a reading of the index under an adoption that the port did not write fails the read that meets it; a read of other adoptions succeeds, and a later reading replaces it") {
+  stored("MR: a reading of the index under an adoption that the port did not write fails the read that meets it; a read of other adoptions succeeds, and a later reading replaces it") { fixture =>
     val f=fixture()
     f.recordIndex(modelA,minute,state(10))
     f.backend.plantIndex(f.namespace,modelB,minute)
@@ -469,6 +517,6 @@ abstract class ModelReadingsContractTest extends munit.FunSuite {
   }
 }
 /** The contract on the in-memory readings. */
-class MemoryModelReadingsContractTest extends ModelReadingsContractTest {
-  protected def backend(): ReadingsBackend = new MemoryReadingsBackend
+final class MemoryModelReadingsContractTest extends ModelReadingsContractTest {
+  protected def repo = Repo.Dummy
 }
