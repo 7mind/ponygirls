@@ -323,7 +323,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
       artifacts=TestArtifacts(stores.metadata,f.payloads,config.limits,f.clock,auth,f.lease,gate,f.faults)
       search=SearchFixture.query(stores.search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
       // The service is started again with the wide manager configured.
-      _ <- new Accounts(stores.metadata,auth).initialize()
+      _ <- AccountFixture.accounts(stores.metadata,auth).initialize()
       own <- artifacts.init(identity,named("wideneedle own")).flatMap(a => artifacts.finish(identity,a.artifact.id))
       others <- artifacts.init(f.identity,named("wideneedle others")).flatMap(a => artifacts.finish(f.identity,a.artifact.id))
       byWide <- (found(search,identity,wide),found(search,identity,f.identity.userId)).tupled
@@ -389,7 +389,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
   test("a password change during embedding invalidates the session at delivery; the rejected reconciliation commits nothing") { run { f =>
     val configured=modelled(f.config)
     val stores=f.backend.stores(configured)
-    val accounts=new Accounts(stores.metadata,f.auth)
+    val accounts=AccountFixture.accounts(stores.metadata,f.auth)
     val file=f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
     val rotating=new EmbeddingClient:
       def documents(values: List[String]): IO[List[List[Double]]] = embedding.documents(values)

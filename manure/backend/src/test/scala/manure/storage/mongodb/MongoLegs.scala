@@ -53,7 +53,7 @@ object MongoLeg extends StoreLeg:
     faults = new TestFaults
     payloads = new FilesystemPayloads(root,config.limits)
     artifacts = TestArtifacts(stores.metadata,new GatedPayloads(payloads,gate),config.limits,now,auth,lease,gate,faults,laterParts)
-    _ <- Resource.eval(new Accounts(stores.metadata,auth,laterParts).initialize() *> artifacts.initialize())
+    _ <- Resource.eval(AccountFixture.accounts(stores.metadata,auth,laterParts).initialize() *> artifacts.initialize())
   yield BackendFixture(config,config.dataDir,root,lease,auth,auth.authenticate(token).get,auth.authenticate(other).get,now,faults,
     stores.metadata,artifacts,payloads,token,None,None,stores.search,backend)
 
@@ -97,7 +97,7 @@ object MongoLeg extends StoreLeg:
       ports = around(StartStores(storage.metadata,storage.search,storage.binding))
       auth = new Auth(config.users,config.accounts)
       artifacts = TestArtifacts(ports.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,gate,NoFaults,laterParts)
-      accounts = new Accounts(ports.metadata,auth,laterParts)
+      accounts = AccountFixture.accounts(ports.metadata,auth,laterParts)
       embedding = SearchFixture.embedding(models,config.embedding,ports.search)
       search = SearchFixture.query(ports.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
       decision <- Resource.eval(Main.startup(config,recover,authority,files,ports.binding,accounts,artifacts,ports.search,embedding,lines))

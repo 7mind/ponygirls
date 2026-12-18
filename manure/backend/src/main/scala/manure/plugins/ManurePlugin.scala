@@ -69,10 +69,8 @@ object ManurePlugin extends PluginDef:
   make[Payloads].from[FilesystemPayloads].tagged(Files.Filesystem)
   make[LaterParts].fromValue(StorageWiring.laterParts(line => System.err.println(line)))
   include(ArtifactModule)
-  make[Accounts]
-  make[AccountPlane].from { (metadata: Metadata,auth: Auth,accounts: Accounts,gate: ponygirls.auth.CredentialGate,hasher: PasswordHasher,clock: DomainClock,config: Config) =>
-    new AccountPlane(metadata,auth,accounts,gate,hasher,clock,config.loginRatePerMinutePerIp)
-  }
+  include(AccountModule)
+  make[LoginWindow].from((config: Config) => LoginWindow(config.loginRatePerMinutePerIp))
   private[manure] def catalogueTime(clock: DomainClock): CheckedIO[Nothing,Double] = IO(Right(clock.now))
   private def catalogue[F[+_,+_]: TagKK]: ModuleDef = new ModuleDef {
     make[Catalogue[F]].from[Catalogue.Impl[F]]

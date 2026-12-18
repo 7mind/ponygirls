@@ -37,7 +37,7 @@ object ClickHouseLeg extends StoreLeg:
     payloads = new FilesystemPayloads(files.payload,config.limits)
     artifacts = TestArtifacts(stores.metadata,new GatedPayloads(payloads,gate),config.limits,clock,auth,files.lease,gate,faults,wired)
     _ <- Resource.eval(storage.binding.migrate() *> storage.binding.initialize(_ => ()) *>
-      new Accounts(stores.metadata,auth,wired).initialize() *> artifacts.initialize())
+      AccountFixture.accounts(stores.metadata,auth,wired).initialize() *> artifacts.initialize())
   yield BackendFixture(config,config.dataDir,files.payload,files.lease,auth,auth.authenticate(deployment.ownerToken).get,
     auth.authenticate(deployment.otherToken).get,clock,faults,stores.metadata,artifacts,payloads,deployment.ownerToken,None,None,stores.search,backend)
   def deployment: Resource[IO,Deployment] = owned.map(_._1)
@@ -80,7 +80,7 @@ final class ClickHouseDeployment(val database: TestDatabase,val own: ClickHouseE
     auth = new Auth(config.users,config.accounts)
     artifacts = TestArtifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,
       auth,files.lease,gate,NoFaults,ClickHouseLeg.wired)
-    accounts = new Accounts(stores.metadata,auth,ClickHouseLeg.wired)
+    accounts = AccountFixture.accounts(stores.metadata,auth,ClickHouseLeg.wired)
     models <- (if recover then config.embedding else None) match
       case None => Resource.pure[IO,Option[EmbeddingService]](None)
       case Some(settings) => SearchEmbedding.service(settings,watch,event => lines("manure " + event.line)).map(Some(_))
