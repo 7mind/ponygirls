@@ -284,6 +284,7 @@ final class PostgresAccountSuite extends AccountContract(Repo.Prod) {
   postgresCase("PostgreSQL: under the standard rules and without managed tokens the store's install sends the statements of installDeclared with reconcile, for a directory that is installed and for one that changes it") { fixture =>
     recorded(fixture) { (c, traced, statements) =>
       ImperativeAccountSql.initialize(c)
+      exec(c, "TRUNCATE ponygirls_imperative_users,ponygirls_imperative_enrollments")
       val derived = DerivedBefore.signIn("synthetic-account-password", users.flatMap(_.passwordHash).head)
       val session = new Accounts(new PostgresAccounts(c)).login(users, "bob", "synthetic-account-password", derived)
       AccountSql.issue(c, users, session.credential, "Synthetic client")
