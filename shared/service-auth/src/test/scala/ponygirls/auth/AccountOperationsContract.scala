@@ -1,6 +1,7 @@
 package ponygirls.auth
 
 import java.time.{Clock, Instant, ZoneId, ZoneOffset}
+import ponygirls.testkit.BackendSpec
 import scala.collection.mutable
 
 /** The operations and the hook that the account library gained for a service that keeps its own credential boundary
@@ -9,16 +10,13 @@ import scala.collection.mutable
   * of one unit of work, and run on every store the contract runs on. What needs units side by side is in the stores'
   * race suites; what needs a unit that ends (an effect that throws) and the stores' own views is in
   * [[AccountStorageContract]]. */
-trait AccountOperationsContract extends munit.FunSuite {
-  protected def withRepository(body: AccountRepository => Unit): Unit
-  protected def users: Vector[AccountUser]
+trait AccountOperationsContract extends BackendSpec { self: AccountContract =>
 
   private val Secret = "synthetic-account-password"
   private lazy val hash: String = users.flatMap(_.passwordHash).head
   /** The check of the password, made before any case's unit of work (owner decision Q266). */
   private lazy val verified: Derived = DerivedBefore.signIn(Secret, hash)
-  override def beforeAll(): Unit = {
-    super.beforeAll()
+  protected final def prepareOperations(): Unit = {
     verified
     ()
   }
@@ -60,7 +58,7 @@ trait AccountOperationsContract extends munit.FunSuite {
   private def managed(id: String, owner: String, digest: String): ManagedToken = ManagedToken(id, owner, digest, s"Managed $id", Vector("api"))
   private val sweeping = AccountRules.standard.copy(installation = AccountInstallation.Sweeping)
 
-  test("8, the managed part of an installation: it adds a listed token, writes a changed one again with its creation time kept, makes a revoked one active, removes one the list no longer has and keeps a name as given; issued tokens stay, a list that is installed is not written and no owner is held for it") {
+  rowsCase("8, the managed part of an installation: it adds a listed token, writes a changed one again with its creation time kept, makes a revoked one active, removes one the list no longer has and keeps a name as given; issued tokens stay, a list that is installed is not written and no owner is held for it") { withRepository =>
     withRepository { repository =>
       val clock = new Moving(At)
       val unit = new Recorded(repository, AccountRules.standard, clock)
@@ -109,7 +107,7 @@ trait AccountOperationsContract extends munit.FunSuite {
     }
   }
 
-  test("8, the managed part refuses, before it writes anything and before the service is told: a listed id under another owner, managed or issued; a listed id of an issued token; a listed digest that a row of another id holds, issued or managed (a moved and a swapped secret); the list's own duplicates; a listed token that no row can hold") {
+  rowsCase("8, the managed part refuses, before it writes anything and before the service is told: a listed id under another owner, managed or issued; a listed id of an issued token; a listed digest that a row of another id holds, issued or managed (a moved and a swapped secret); the list's own duplicates; a listed token that no row can hold") { withRepository =>
     withRepository { repository =>
       val unit = recorded(repository)
       import unit.accounts
@@ -147,7 +145,7 @@ trait AccountOperationsContract extends munit.FunSuite {
     }
   }
 
-  test("8, the limit over both kinds at an installation: an owner whose issued tokens that are not revoked and listed tokens together exceed 100 refuses it, before any write; a revoked issued token does not count") {
+  rowsCase("8, the limit over both kinds at an installation: an owner whose issued tokens that are not revoked and listed tokens together exceed 100 refuses it, before any write; a revoked issued token does not count") { withRepository =>
     withRepository { repository =>
       val unit = recorded(repository)
       import unit.accounts
@@ -167,7 +165,7 @@ trait AccountOperationsContract extends munit.FunSuite {
     }
   }
 
-  test("9, pin: it answers whether the credential is live and takes the credential's own exclusion and no other; endSession ends a session by its credential under that exclusion alone, and tells the service") {
+  rowsCase("9, pin: it answers whether the credential is live and takes the credential's own exclusion and no other; endSession ends a session by its credential under that exclusion alone, and tells the service") { withRepository =>
     withRepository { repository =>
       val unit = recorded(repository)
       import unit.accounts
@@ -207,7 +205,7 @@ trait AccountOperationsContract extends munit.FunSuite {
     }
   }
 
-  test("10, live and grant: live judges a credential by its kind; grant answers a bearer's credential with its token's scopes and whether configuration manages it, by the secret and by the credential, from the one row bearer reads") {
+  rowsCase("10, live and grant: live judges a credential by its kind; grant answers a bearer's credential with its token's scopes and whether configuration manages it, by the secret and by the credential, from the one row bearer reads") { withRepository =>
     withRepository { repository =>
       val rules = AccountRules.standard.copy(scopes = _.forall(Set("read", "raw")))
       val unit = recorded(repository, rules)
@@ -241,7 +239,7 @@ trait AccountOperationsContract extends munit.FunSuite {
     }
   }
 
-  test("11, the sweeping installation: it ends the sessions past their end, those whose password identity is not their owner's, those of an owner outside the merged directory and, while the imperative accounts are off, those of every imperative account; it keeps the session of an active imperative account while they are on and a declared user's live session; one owner set") {
+  rowsCase("11, the sweeping installation: it ends the sessions past their end, those whose password identity is not their owner's, those of an owner outside the merged directory and, while the imperative accounts are off, those of every imperative account; it keeps the session of an active imperative account while they are on and a declared user's live session; one owner set") { withRepository =>
     withRepository { repository =>
       val unit = recorded(repository, sweeping)
       import unit.accounts
@@ -290,7 +288,7 @@ trait AccountOperationsContract extends munit.FunSuite {
     }
   }
 
-  test("12, the effects of an installation: installing is told once, after the owners' exclusion and before the first write, also by an installation that changes nothing, and not by one that is refused; sessionEnded once for each session the installation removes") {
+  rowsCase("12, the effects of an installation: installing is told once, after the owners' exclusion and before the first write, also by an installation that changes nothing, and not by one that is refused; sessionEnded once for each session the installation removes") { withRepository =>
     withRepository { repository =>
       val unit = recorded(repository)
       import unit.accounts
@@ -313,7 +311,7 @@ trait AccountOperationsContract extends munit.FunSuite {
     }
   }
 
-  test("12, sessionEnded is told once for each session a unit removes, whichever operation removes it: a sign-out by the secret and by the credential, a sign-in that replaces the presented session, a revocation; and by no operation that removes none") {
+  rowsCase("12, sessionEnded is told once for each session a unit removes, whichever operation removes it: a sign-out by the secret and by the credential, a sign-in that replaces the presented session, a revocation; and by no operation that removes none") { withRepository =>
     withRepository { repository =>
       val unit = recorded(repository)
       import unit.accounts
@@ -363,7 +361,7 @@ trait AccountOperationsContract extends munit.FunSuite {
     }
   }
 
-  test("12, sessionEnded is told only for a session the unit removed: the removal answers whether it removed a row, and when a session the unit has read is gone at its removal a sign-out by the secret, a sign-in that replaces it, a revocation, an installation and the sweep answer as they do and tell nothing of it") {
+  rowsCase("12, sessionEnded is told only for a session the unit removed: the removal answers whether it removed a row, and when a session the unit has read is gone at its removal a sign-out by the secret, a sign-in that replaces it, a revocation, an installation and the sweep answer as they do and tell nothing of it") { withRepository =>
     withRepository { repository =>
       // The rows' own answer: a row removed, the second time none, and none for a digest that never was stored.
       val plain = signIn(repository, "alice").credential
@@ -414,7 +412,7 @@ trait AccountOperationsContract extends munit.FunSuite {
   // ---- for a service whose own account port runs the units and reconciles the declared directory in each (Manure's
   // `AuthTxn`, slice G3+) ----
 
-  test("G3+, reconciled: it answers, by the one read a reconciliation begins with and without a lock or a write, whether the stored fingerprints are those of the directory: not after a user was removed or disabled or a hash replaced, and again once that directory was reconciled; what reconcile refuses of a directory it refuses") {
+  rowsCase("G3+, reconciled: it answers, by the one read a reconciliation begins with and without a lock or a write, whether the stored fingerprints are those of the directory: not after a user was removed or disabled or a hash replaced, and again once that directory was reconciled; what reconcile refuses of a directory it refuses") { withRepository =>
     withRepository { repository =>
       val unit = recorded(repository)
       import unit.accounts
@@ -442,7 +440,7 @@ trait AccountOperationsContract extends munit.FunSuite {
     }
   }
 
-  test("G3+, live by owner, id and digest, for a caller that does not hold the credential's kind: the session under the digest is read first and the token only when no live session is stored so; another owner or id under the digest, a revoked token and an owner who is not current are not live") {
+  rowsCase("G3+, live by owner, id and digest, for a caller that does not hold the credential's kind: the session under the digest is read first and the token only when no live session is stored so; another owner or id under the digest, a revoked token and an owner who is not current are not live") { withRepository =>
     withRepository { repository =>
       val unit = recorded(repository)
       import unit.accounts

@@ -1,6 +1,7 @@
 package ponygirls.auth
 
 import java.time.{Clock, Instant, ZoneOffset}
+import ponygirls.testkit.BackendSpec
 import scala.util.Try
 
 /** The rows and the rules that the account library gained for a service that keeps typed tokens, managed tokens and
@@ -8,9 +9,7 @@ import scala.util.Try
   * as cases of [[AccountContract]]: stated once, over the rows of one unit of work, and run on every store the contract
   * runs on. Each rule is exercised under the standard rules, which are what the library did before a service could
   * state another, and under another value. */
-trait AccountRulesContract extends munit.FunSuite {
-  protected def withRepository(body: AccountRepository => Unit): Unit
-  protected def users: Vector[AccountUser]
+trait AccountRulesContract extends BackendSpec { self: AccountContract =>
 
   private val Secret = "synthetic-account-password"
   /** The hash of the contract's users, and another one, as a declaration that differs has it: both derived, and the
@@ -18,8 +17,7 @@ trait AccountRulesContract extends munit.FunSuite {
   private lazy val hash: String = users.flatMap(_.passwordHash).head
   private lazy val otherHash: String = Password.hash("changed-synthetic-declaration".toCharArray)
   private lazy val verified: Derived = DerivedBefore.signIn(Secret, hash)
-  override def beforeAll(): Unit = {
-    super.beforeAll()
+  protected final def prepareRules(): Unit = {
     verified
     otherHash
     ()
@@ -49,7 +47,7 @@ trait AccountRulesContract extends munit.FunSuite {
   }
   private val Uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
-  test("rows: a session is kept with its end, a token with its scopes in their order and whether configuration manages it, by every read and through a change of the row; the store refuses U+0000 in a scope") {
+  rowsCase("rows: a session is kept with its end, a token with its scopes in their order and whether configuration manages it, by every read and through a change of the row; the store refuses U+0000 in a scope") { withRepository =>
     val (digest, other, third) = (Secrets.digest("synthetic-row"), Secrets.digest("synthetic-other-row"), Secrets.digest("synthetic-third-row"))
     val ending = StoredSession("session-ending", "alice", digest, Secrets.digest(hash), Some(Instant.parse("2031-02-03T04:05:06.789012Z")))
     val endless = StoredSession("session-endless", "alice", other, Secrets.digest(hash), None)
@@ -83,7 +81,7 @@ trait AccountRulesContract extends munit.FunSuite {
     ).foreach((refusal, write) => withRepository(repository => fault(refusal)(write(repository))))
   }
 
-  test("scopes: under the standard rules a token carries api and no other list; under a service's rule the list it is given is answered, listed and stored in its order; a list the rule refuses, or that is no list of scopes, is invalid before any lock and any write") {
+  rowsCase("scopes: under the standard rules a token carries api and no other list; under a service's rule the list it is given is answered, listed and stored in its order; a list the rule refuses, or that is no list of scopes, is invalid before any lock and any write") { withRepository =>
     withRepository { repository =>
       val standard = new Accounts(repository)
       val session = signIn(standard, "alice")
@@ -121,7 +119,7 @@ trait AccountRulesContract extends munit.FunSuite {
     }
   }
 
-  test("token ids: the standard rule makes issued- and a random UUID, the other a random UUID in its canonical text; either rule lists, authenticates and revokes a token of either form") {
+  rowsCase("token ids: the standard rule makes issued- and a random UUID, the other a random UUID in its canonical text; either rule lists, authenticates and revokes a token of either form") { withRepository =>
     withRepository { repository =>
       val standard = new Accounts(repository)
       val session = signIn(standard, "alice")
@@ -145,7 +143,7 @@ trait AccountRulesContract extends munit.FunSuite {
     }
   }
 
-  test("the owner's state and its tokens, Gated: an installation and the core's revocation leave the tokens of an owner that is not eligible, a bearer is refused exactly while its owner is not, and the same secret authenticates again; the fingerprint is not asked for a token and still binds a session") {
+  rowsCase("the owner's state and its tokens, Gated: an installation and the core's revocation leave the tokens of an owner that is not eligible, a bearer is refused exactly while its owner is not, and the same secret authenticates again; the fingerprint is not asked for a token and still binds a session") { withRepository =>
     val removed = users.filterNot(_.id == "alice")
     val disabled = users.map(user => if (user.id == "alice") user.copy(enabled = false) else user)
     withRepository { repository =>
@@ -191,7 +189,7 @@ trait AccountRulesContract extends munit.FunSuite {
     }
   }
 
-  test("the owner's state and its tokens, Revoked: the installation revokes the issued tokens of an owner that is not eligible and they stay revoked under every rule; the core's revocation revokes an owner's issued tokens under the owner's exclusion") {
+  rowsCase("the owner's state and its tokens, Revoked: the installation revokes the issued tokens of an owner that is not eligible and they stay revoked under every rule; the core's revocation revokes an owner's issued tokens under the owner's exclusion") { withRepository =>
     withRepository { repository =>
       val standard = new Accounts(repository)
       val issued = standard.issue(users, signIn(standard, "alice").credential, "Revoked with its owner")
@@ -207,7 +205,7 @@ trait AccountRulesContract extends munit.FunSuite {
     }
   }
 
-  test("a session's end: a session is live only before its end, by the store's clock and by no other, at every use; one without an end never asks the store's clock; no operation gives a session an end") {
+  rowsCase("a session's end: a session is live only before its end, by the store's clock and by no other, at every use; one without an end never asks the store's clock; no operation gives a session an end") { withRepository =>
     withRepository { repository =>
       val now = repository.now
       val (ahead, aheadSession) = storedSession(repository, "ahead", Some(now.plusSeconds(3600)))
@@ -245,7 +243,7 @@ trait AccountRulesContract extends munit.FunSuite {
     }
   }
 
-  test("a token that configuration manages: listed as configured with its scopes and its creation time, authenticated as an issued one is, not revoked by its owner (forbidden), by an installation or by the core") {
+  rowsCase("a token that configuration manages: listed as configured with its scopes and its creation time, authenticated as an issued one is, not revoked by its owner (forbidden), by an installation or by the core") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val (session, bob) = (signIn(accounts, "alice"), signIn(accounts, "bob"))
@@ -278,7 +276,7 @@ trait AccountRulesContract extends munit.FunSuite {
     }
   }
 
-  test("the limit over both kinds: an owner holds at most 100 tokens that are not revoked, issued and managed together; a revoked row and another owner's do not count") {
+  rowsCase("the limit over both kinds: an owner holds at most 100 tokens that are not revoked, issued and managed together; a revoked row and another owner's do not count") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val session = signIn(accounts, "alice")
@@ -296,7 +294,7 @@ trait AccountRulesContract extends munit.FunSuite {
     }
   }
 
-  test("the revoked tokens kept: of an owner's revoked issued tokens the 100 newest stay, by creation time and then id; none is removed before one more is revoked, and a revoked token that configuration manages is neither counted nor removed") {
+  rowsCase("the revoked tokens kept: of an owner's revoked issued tokens the 100 newest stay, by creation time and then id; none is removed before one more is revoked, and a revoked token that configuration manages is neither counted nor removed") { withRepository =>
     withRepository { repository =>
       def revokedRow(owner: String, number: Int): StoredToken =
         StoredToken(f"issued-$owner-$number%03d", owner, Secrets.digest(s"synthetic revoked $owner $number"), s"Revoked $number", At.plusSeconds(number.toLong), true, AccountScopes.Api, false)
@@ -318,7 +316,7 @@ trait AccountRulesContract extends munit.FunSuite {
     }
   }
 
-  test("the admitted form of a bearer's secret: under the standard rule a value outside the canonical form is not looked up; under a service's form it is, and authenticates exactly when a row holds its digest; the canonical form is admitted whatever the service's form says") {
+  rowsCase("the admitted form of a bearer's secret: under the standard rule a value outside the canonical form is not looked up; under a service's form it is, and authenticates exactly when a row holds its digest; the canonical form is admitted whatever the service's form says") { withRepository =>
     withRepository { repository =>
       // A configured secret of another form: longer than the library's, with characters outside base64url.
       val configured = "synthetic.configured+secret/of=another-form_0123456789abcdefghij"

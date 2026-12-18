@@ -1,10 +1,31 @@
 package ponygirls.auth
 
-import java.nio.file.Files
+import distage.{Activation, DIKey, Lifecycle, ModuleDef}
+import distage.StandardAxis.Repo
+import izumi.distage.model.definition.Axis
+import izumi.distage.testkit.model.TestConfig
+import java.nio.file.{Files, Path}
 import java.time.{Clock, Duration, Instant, ZoneId, ZoneOffset}
 import java.time.temporal.ChronoUnit
 import scala.collection.mutable
-import scala.util.Try
+import scala.util.{Try, Using}
+import zio.{Task, ZIO}
+
+private[auth] final class AccountKeys(val directory: Path) {
+  private def vault(name: String): TotpVault = {
+    val file = directory.resolve(name)
+    Files.writeString(file, Secrets.generate())
+    TotpVault.load(file, "contract")
+  }
+  lazy val primaryVault = vault("key")
+  lazy val otherVault = vault("other-key")
+}
+private[auth] object AccountKeys {
+  def temporary(prefix: String): Lifecycle[Task, AccountKeys] =
+    Lifecycle.make[Task, AccountKeys](ZIO.attemptBlocking(new AccountKeys(Files.createTempDirectory(prefix)))) { keys =>
+      ZIO.attemptBlocking(Using.resource(Files.walk(keys.directory))(_.sorted(java.util.Comparator.reverseOrder()).forEach(Files.delete(_))))
+    }
+}
 
 /** One transaction per call: committed when `work` returns, rolled back when it throws. */
 private[auth] trait ImperativeBackend {
@@ -19,20 +40,52 @@ private[auth] trait LibraryParts {
   def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock): ImperativeAccounts
 }
 
-/** The behaviour of imperative accounts, specified once against the user store and the service ports.
-  * Sessions and tokens are the shared `Accounts` over the backend's account store, so liveness is the real rule.
-  */
-abstract class ImperativeAccountContract extends munit.FunSuite {
-  import AccountOutcome.{Completed, Rejected}
-  import AccountRejection.*
+private[auth] object LibraryParts {
+  def over(store: => AccountStore): LibraryParts = new LibraryParts {
+    def sessions(directory: () => Vector[AccountUser]): AccountSessions = store.sessions(directory)
+    def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock): ImperativeAccounts =
+      store.imperativeOver(settings, declared, sessions, history, derived, clock)
+  }
+}
 
+private[auth] object SessionSource extends Axis {
+  case object Accounts extends AxisChoiceDef
+  case object Library extends AxisChoiceDef
+}
+
+private[auth] trait ImperativeFixture {
   /** Starts from empty stores. */
-  protected def withBackend(body: ImperativeBackend => Unit): Unit
+  def withBackend(body: ImperativeBackend => Unit): Unit
   /** How the contract's sessions reach the session store. None: over the shared `Accounts`, and the core is built
     * over the contract's sessions directly. A store's public parts: the contract's sessions pass every call on to the
     * library's own sessions as the store gives them to a service, and the core is the store's over a caller's
     * sessions; every case then holds with the same answers (design 7.3, case 13). */
-  protected def library: Option[LibraryParts] = None
+  def library: Option[LibraryParts] = None
+}
+
+/** The behaviour of imperative accounts, specified once against the user store and the service ports.
+  * Sessions and tokens are the shared `Accounts` over the backend's account store, so liveness is the real rule.
+  */
+abstract class ImperativeAccountContract(repo: Repo.AxisChoiceDef, sessions: SessionSource.AxisChoiceDef) extends AccountSpec(repo) {
+  import AccountOutcome.{Completed, Rejected}
+  import AccountRejection.*
+
+  protected def production: ModuleDef = new ModuleDef {
+    tag(Repo.Prod)
+    make[PostgresImperativeConnection].fromResource(() => PostgresImperativeConnection.managed)
+    make[ImperativeFixture].tagged(SessionSource.Accounts).from[PostgresImperativeFixture]
+    make[ImperativeFixture].tagged(SessionSource.Library).from[PostgresLibraryFixture]
+  }
+  protected final def fixtures: ModuleDef = new ModuleDef {
+    make[AccountKeys].fromResource(() => AccountKeys.temporary("imperative-contract-"))
+    make[ImperativeFixture].tagged(Repo.Dummy, SessionSource.Accounts).from[MemoryImperativeFixture]
+    make[ImperativeFixture].tagged(Repo.Dummy, SessionSource.Library).from[MemoryLibraryFixture]
+    include(production)
+  }
+  override protected def config: TestConfig = {
+    val base = super.config
+    base.copy(activation = base.activation ++ Activation(SessionSource -> sessions), memoizationRoots = base.memoizationRoots + DIKey[AccountKeys])
+  }
 
   private val password = "synthetic account password"
   private val newPassword = "synthetic replacement password"
@@ -40,18 +93,6 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
   private val secretText = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
   private val otherSecretText = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
   private val start = Instant.parse("2026-01-01T00:00:00Z")
-  private val keyDirectory = Files.createTempDirectory("imperative-contract-")
-  private def vault(name: String): TotpVault = {
-    val file = keyDirectory.resolve(name)
-    Files.writeString(file, Secrets.generate())
-    TotpVault.load(file, "contract")
-  }
-  private lazy val primaryVault = vault("key")
-  private lazy val otherVault = vault("other-key")
-  override def afterAll(): Unit = {
-    Files.list(keyDirectory).forEach(Files.delete(_))
-    Files.delete(keyDirectory)
-  }
 
   private final class MovableClock(var now: Instant) extends Clock {
     def getZone: ZoneId = ZoneOffset.UTC
@@ -122,13 +163,13 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     def declaredSession(id: String): AccountSession = shared.establish(core.directory, id, None).session
   }
 
-  private final class World(backend: ImperativeBackend) {
+  private final class World(backend: ImperativeBackend, library: Option[LibraryParts], val keys: AccountKeys) {
     val clock = new MovableClock(start)
     /** The test hasher, outside every transaction of the backend (owner decision Q266). */
     private val derivations = new PasswordDerivations(FastPasswordHasher)
     private val declaredHash = FastPasswordHasher.hash(password.toCharArray)
     var settings: Option[ImperativeSettings] =
-      Some(ImperativeSettings("contract", true, false, true, 100, Duration.ofHours(24), "Contract", Set("payroll"), primaryVault))
+      Some(ImperativeSettings("contract", true, false, true, 100, Duration.ofHours(24), "Contract", Set("payroll"), keys.primaryVault))
     var declared: DeclaredDirectory = DeclaredDirectory(Vector(
       AccountUser("root", "human", "Root", Some("root"), Some(declaredHash), true, AccountOrigin.Declarative),
       AccountUser("Ops", "human", "Operations", Some("Dora"), Some(declaredHash), true, AccountOrigin.Declarative),
@@ -188,7 +229,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     val root: AccountCredential = scope(_.declaredSession("root")).credential
   }
 
-  private def withWorld(body: World => Unit): Unit = withBackend(backend => body(new World(backend)))
+  private def withWorld(fixture: ImperativeFixture, keys: AccountKeys)(body: World => Unit): Task[Unit] =
+    withinCase(fixture.withBackend(backend => body(new World(backend, fixture.library, keys))))
   private def rejected(reason: AccountRejection): AccountOutcome[Nothing] = Rejected(reason, None)
   private def completed[A](outcome: AccountOutcome[A]): A = outcome match {
     case Completed(value) => value
@@ -197,8 +239,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
   private def counters(row: StoredImperativeUser): (Int, Int, Int) =
     (row.passwordFailures.failures, row.totpFailures.failures, row.recoveryFailures.failures)
 
-  test("1 signup without approval creates the account, its activation and a session in one transaction") {
-    withWorld { world =>
+  "1 signup without approval creates the account, its activation and a session in one transaction" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       val alice = world.member("alice", false)
       val row = world.row("alice")
       assertEquals((row.status, row.createdVia, row.createdBy, row.totpLastStep, row.admin, row.createdAt),
@@ -215,8 +257,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("2 signup with approval is pending: no session, no login, no recovery, yet it holds the name and a cap slot") {
-    withWorld { world =>
+  "2 signup with approval is pending: no session, no login, no recovery, yet it holds the name and a cap slot" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       world.configure(_.copy(requireApproval = true, maxUsers = 1))
       assertEquals(world.signup("alice", false), Completed(SignupResult.Pending))
       assertEquals(world.row("alice").status, AccountStatus.Pending)
@@ -238,8 +280,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("3 approval activates after re-checking the namespace; rejection deletes the application and frees the name") {
-    withWorld { world =>
+  "3 approval activates after re-checking the namespace; rejection deletes the application and frees the name" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       world.configure(_.copy(requireApproval = true))
       Vector("alice", "bob", "carol").foreach(name => assertEquals(world.signup(name, false), Completed(SignupResult.Pending)))
       assertEquals(completed(world(_.listUsers(world.root))).find(_.id == "carol"), Some(ListedAccount("carol", Some("carol"), "carol", "human",
@@ -262,8 +304,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("4 reserved, declared, existing, retained and invited names and a full cap are refused and persist nothing") {
-    withWorld { world =>
+  "4 reserved, declared, existing, retained and invited names and a full cap are refused and persist nothing" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       world.member("alice", false)
       world.retained += "ghost"
       val invitation = completed(world(_.issueInvitation(world.root, "invited")))
@@ -282,8 +324,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("5 a failed TOTP proof persists nothing") {
-    withWorld { world =>
+  "5 a failed TOTP proof persists nothing" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       val unproven = NewCredentials(password, secretText, world.code(otherSecretText), false)
       assertEquals(world(_.signup("alice", world.email("alice"), unproven, None)), rejected(TotpMismatch))
       assertEquals(world.stored("alice"), None)
@@ -294,8 +336,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("6 login with a password replacing the presented session, with mandatory TOTP in two stateless steps, never with a replayed step") {
-    withWorld { world =>
+  "6 login with a password replacing the presented session, with mandatory TOTP in two stateless steps, never with a replayed step" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       world.member("alice", false)
       world.member("bob", true)
       assertEquals(world(_.login("root", password, None, None)), LoginDecision.NotImperative)
@@ -318,8 +360,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("7 a rejected password attempt is counted in the committed transaction, backs off and clears on success; during the lock a sign-in without a code is unauthorized and counts nothing") {
-    withWorld { world =>
+  "7 a rejected password attempt is counted in the committed transaction, backs off and clears on success; during the lock a sign-in without a code is unauthorized and counts nothing" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       world.member("alice", false)
       // Design D27: were the rejection thrown, the transaction and the count it made would be rolled back.
       val first = Try(world.login("alice", wrongPassword, None))
@@ -342,8 +384,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("8 recovery replaces the password, deletes sessions, keeps tokens, consumes the step and clears the counters") {
-    withWorld { world =>
+  "8 recovery replaces the password, deletes sessions, keeps tokens, consumes the step and clears the counters" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       val first = world.member("alice", false)
       val second = completed(world.login("alice", password, None))
       val token = world.scope(_.token(first.session))
@@ -368,8 +410,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("9 the counters are independent: recovery failures never lock login, a locked recovery is unauthorized and spends nothing, and TOTP counters lapse instead of clearing") {
-    withWorld { world =>
+  "9 the counters are independent: recovery failures never lock login, a locked recovery is unauthorized and spends nothing, and TOTP counters lapse instead of clearing" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       world.member("bob", true)
       world.tick()
       (1 to 4).foreach(_ => assertEquals(world.recover("bob", world.code(otherSecretText), newPassword), rejected(Unauthorized)))
@@ -393,8 +435,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("10 enrollment: issue, inspect, redeem once; re-issue replaces; revoke; an expired row does not hold the name") {
-    withWorld { world =>
+  "10 enrollment: issue, inspect, redeem once; re-issue replaces; revoke; an expired row does not hold the name" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       val erin = completed(world(_.issueInvitation(world.root, "erin")))
       val expires = world.now.plus(Duration.ofHours(24))
       assertEquals(completed(world(_.inspectEnrollment(erin.code))), EnrollmentInfo("erin", EnrollmentKind.Invite, expires))
@@ -433,8 +475,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("11 a reset replaces the credentials, keeps tokens, e-mail and admin flag, and is refused for self, pending and disabled targets") {
-    withWorld { world =>
+  "11 a reset replaces the credentials, keeps tokens, e-mail and admin flag, and is refused for self, pending and disabled targets" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       val alice = world.member("alice", false)
       world.member("bob", false)
       val token = world.scope(_.token(alice.session))
@@ -467,8 +509,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("12 admin rules: imperative targets only, never self, admins only, and the actor's password for flag changes and resets") {
-    withWorld { world =>
+  "12 admin rules: imperative targets only, never self, admins only, and the actor's password for flag changes and resets" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       val alice = world.member("alice", false).session.credential
       world.member("bob", false)
       val ops = world.scope(_.declaredSession("Ops")).credential
@@ -505,8 +547,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("13 disabling deletes sessions, revokes tokens and the pending reset and keeps the name; enabling restores login") {
-    withWorld { world =>
+  "13 disabling deletes sessions, revokes tokens and the pending reset and keeps the name; enabling restores login" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       val alice = world.member("alice", false)
       val token = world.scope(_.token(alice.session))
       val reset = completed(world(_.issueReset(world.root, "alice", password)))
@@ -529,8 +571,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("14 self-service: e-mail and password; mandatory TOTP deletes the other sessions and binds the secret to the old authenticator") {
-    withWorld { world =>
+  "14 self-service: e-mail and password; mandatory TOTP deletes the other sessions and binds the secret to the old authenticator" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       val first = world.member("alice", false)
       val session = first.session.credential
       assertEquals(world(_.changeEmail(world.root, world.email("root"))), rejected(Forbidden))
@@ -577,8 +619,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("15 a declared name colliding with an active or disabled account fails the directory closed, also with the master off") {
-    withWorld { world =>
+  "15 a declared name colliding with an active or disabled account fails the directory closed, also with the master off" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       world.member("alice", false)
       world.member("bob", false)
       world.configure(_.copy(requireApproval = true))
@@ -598,8 +640,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("16 the master switch suspends without revoking, and creation flags alone leave existing accounts untouched") {
-    withWorld { world =>
+  "16 the master switch suspends without revoking, and creation flags alone leave existing accounts untouched" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       val alice = world.member("alice", false)
       val token = world.scope(_.token(alice.session))
       val invitation = completed(world(_.issueInvitation(world.root, "bob")))
@@ -637,11 +679,11 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("17 an undecryptable secret makes TOTP operations unavailable, leaves password login alone, and a reset re-keys") {
-    withWorld { world =>
+  "17 an undecryptable secret makes TOTP operations unavailable, leaves password login alone, and a reset re-keys" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       val alice = world.member("alice", false)
       world.member("bob", true)
-      world.configure(_.copy(vault = otherVault))
+      world.configure(_.copy(vault = world.keys.otherVault))
       world.tick()
       assert(world.live(completed(world.login("alice", password, None))))
       assertEquals(world.login("bob", password, Some(world.code(secretText))), rejected(Unavailable))
@@ -676,8 +718,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
   private def written(row: StoredImperativeUser): (FailureCounter, FailureCounter, FailureCounter, Long) =
     (row.passwordFailures, row.totpFailures, row.recoveryFailures, row.totpLastStep)
 
-  test("18 while the password lock holds, a wrong password with a valid code counts one code failure and leaves the code unspent; both wrong count nothing") {
-    withWorld { world =>
+  "18 while the password lock holds, a wrong password with a valid code counts one code failure and leaves the code unspent; both wrong count nothing" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       Vector("alice", "bob", "carol").foreach(name => world.member(name, true))
       world.tick()
       lockPassword(world, "alice")
@@ -703,9 +745,9 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("19 while the password lock holds, the right password with an accepted code signs in, clears the counter and spends the step, " +
-    "whatever totpRequired says; a pending account is pending-approval") {
-    withWorld { world =>
+  ("19 while the password lock holds, the right password with an accepted code signs in, clears the counter and spends the step, " +
+    "whatever totpRequired says; a pending account is pending-approval") in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       world.member("alice", true)
       world.member("dave", false)
       world.configure(_.copy(requireApproval = true))
@@ -729,9 +771,9 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("20 while the password lock holds, five attempts with exactly one right factor lock the code counter; then the right password with a valid " +
-    "code is unauthorized and counts nothing until the code lock ends, and so it is for an account whose secret cannot be opened") {
-    withWorld { world =>
+  ("20 while the password lock holds, five attempts with exactly one right factor lock the code counter; then the right password with a valid " +
+    "code is unauthorized and counts nothing until the code lock ends, and so it is for an account whose secret cannot be opened") in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       world.member("alice", true)
       world.member("bob", true)
       world.tick()
@@ -766,7 +808,7 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
 
       lockPassword(world, "bob")
       val sealedBy = world.settings
-      world.configure(_.copy(vault = otherVault))
+      world.configure(_.copy(vault = world.keys.otherVault))
       val before = written(world.row("bob"))
       assertOutcome(world.login("bob", password, Some(world.code(secretText))), rejected(Unauthorized), "an unopenable secret, the right password")
       assertOutcome(world.login("bob", wrongPassword, Some(world.code(secretText))), rejected(Unauthorized), "an unopenable secret, a wrong password")
@@ -776,9 +818,9 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("21 while the password lock holds, the right password with a code whose step is already spent, still inside the window, is unauthorized, " +
-    "opens no session and counts one code failure") {
-    withWorld { world =>
+  ("21 while the password lock holds, the right password with a code whose step is already spent, still inside the window, is unauthorized, " +
+    "opens no session and counts one code failure") in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+    withWorld(fixture, keys) { world =>
       world.member("alice", true)
       world.tick()
       val code = world.code(secretText)
@@ -792,8 +834,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("22 the user store: creation is insert-only, a change needs its one row, rows are listed in order, and what the tables refuse is a fault") {
-    withBackend { backend =>
+  "22 the user store: creation is insert-only, a change needs its one row, rows are listed in order, and what the tables refuse is a fault" in { (fixture: ImperativeFixture) =>
+    withinCase { fixture.withBackend { backend =>
       def stored(id: String, at: Instant): StoredImperativeUser = StoredImperativeUser(id, AccountStatus.Active, s"$id@example.test",
         FastPasswordHasher.hash("synthetic password".toCharArray), SealedTotp("key", new Array[Byte](12), new Array[Byte](36)), 0L, false, false,
         FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear, at, CreatedVia.Signup, None, None, None, at, at)
@@ -839,6 +881,6 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       fault("U+0000 in a digest to look up")(_.enrollmentByDigest("\u0000" + first.digest.drop(1)))
       fault("U+0000 in the id of an enrollment to delete")(_.deleteEnrollment("enrollment-\u0000"))
       assertEquals(backend.transaction((users, _) => users.enrollments), Vector(first, same, later))
-    }
+    }}
   }
 }

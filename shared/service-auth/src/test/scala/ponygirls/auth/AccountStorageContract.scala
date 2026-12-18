@@ -1,35 +1,57 @@
 package ponygirls.auth
 
 import cats.effect.IO
-import cats.effect.unsafe.implicits.global
+import cats.effect.unsafe.IORuntime
 import cats.syntax.all.*
-import java.nio.file.Files
+import distage.{DIKey, ModuleDef}
+import distage.StandardAxis.Repo
+import izumi.distage.testkit.model.TestConfig
+import java.nio.file.Path
 import java.sql.{Connection, DriverManager}
 import java.time.Clock
 import ponygirls.auth.boundary.{ConfiguredTokens, DigestReader}
 import ponygirls.auth.http4s.PlaneSnapshot
+import scala.compiletime.testing.typeCheckErrors
 import scala.concurrent.duration.*
 import scala.util.Using
+import zio.ZIO
 
-/** What [[AccountStorage]] guarantees of its units of work whatever keeps the rows: stated once and run on the in-memory
-  * storage and on the shared PostgreSQL tables. */
-abstract class AccountStorageContract extends munit.FunSuite {
+private[auth] trait StorageFixture {
   /** A storage over empty stores, whose units of work run side by side where the store lets them. */
-  protected def withStorage(body: AccountStorage => Unit): Unit
+  def withStorage(body: AccountStorage => Unit): Unit
   /** A storage over empty stores under the rules a service states, and the installation of a declared directory as
     * the store installs it with a rule of the service's own (one that admits everything here): the storage's `checked`
     * installation. */
-  protected def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit
+  def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit
   /** A storage over empty stores under a service's rules that tells `effects` what its units change beside the
     * account rows, and the storage's `checked` installation (with a rule of the service's that admits everything). */
-  protected def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit
+  def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit
+}
 
-  private val keys = Files.createTempDirectory("account-storage-rules-")
-  override def afterAll(): Unit = {
-    Using.resource(Files.walk(keys))(_.sorted(java.util.Comparator.reverseOrder()).forEach(Files.delete(_)))
-    super.afterAll()
+/** What [[AccountStorage]] guarantees of its units of work whatever keeps the rows: stated once and run on the in-memory
+  * storage and on the shared PostgreSQL tables. */
+abstract class AccountStorageContract(repo: Repo.AxisChoiceDef) extends AccountSpec(repo) {
+  protected def production: ModuleDef = new ModuleDef {
+    tag(Repo.Prod)
+    make[PostgresStorageFixture]
+    make[StorageFixture].using[PostgresStorageFixture]
   }
-  private def refused(code: String)(unit: IO[Any]): Unit = assertEquals(intercept[AccountFailure](unit.unsafeRunSync()).code, code)
+  protected final def fixtures: ModuleDef = new ModuleDef {
+    make[AccountKeys].fromResource(() => AccountKeys.temporary("account-storage-rules-"))
+    make[Derived].fromEffect(() => ZIO.attemptBlocking(verified))
+    make[MemoryStorageFixture].tagged(Repo.Dummy)
+    make[StorageFixture].using[MemoryStorageFixture].tagged(Repo.Dummy)
+    include(production)
+  }
+  override protected def config: TestConfig = {
+    val base = super.config
+    val suite = Set(DIKey[AccountKeys], DIKey[Derived], DIKey[IORuntime])
+    base.copy(memoizationRoots = base.memoizationRoots ++ suite, forcedRoots = base.forcedRoots ++ suite)
+  }
+  private def storageCase(name: String)(body: (StorageFixture, Path) => IORuntime ?=> Unit): Unit = name in {
+    (fixture: StorageFixture, keys: AccountKeys, runtime: IORuntime) => withinCase(body(fixture, keys.directory)(using runtime))
+  }
+  private def refused(code: String)(unit: IO[Any])(using IORuntime): Unit = assertEquals(intercept[AccountFailure](unit.unsafeRunSync()).code, code)
   /** The rules of a service that differ from the standard ones in every value about its tokens; its installations
     * are the standard ones, and those that sweep have their own cases. */
   private val serviceRules = AccountRules(scopes = _.forall(Set("read", "raw")), tokenIds = TokenIds.Uuid, ownerTokens = OwnerTokens.Gated,
@@ -40,42 +62,39 @@ abstract class AccountStorageContract extends munit.FunSuite {
   protected lazy val declared = DeclaredDirectory(users, Set.empty)
   /** The check of the password, made before the unit of work that signs in. */
   protected lazy val verified: Derived = DerivedBefore.signIn(SyntheticPassword, users.flatMap(_.passwordHash)*)
-  override def beforeAll(): Unit = {
-    super.beforeAll()
-    verified
-    ()
-  }
 
-  test("the view of a unit of work that only reads has none of the calls that write or exclude: the compiler refuses them") {
+  private inline def diagnostics(inline source: String): String = typeCheckErrors(source).map(_.message).mkString("\n")
+
+  "the view of a unit of work that only reads has none of the calls that write or exclude: the compiler refuses them" in { withinCase {
     val refused = List(
-      compileErrors("(??? : AccountReads).installDeclared(???, ???)"),
-      compileErrors("(??? : AccountReads).loginReplacing(???, ???, ???, ???, ???)"),
-      compileErrors("(??? : AccountReads).logout(???, ???)"),
-      compileErrors("(??? : AccountReads).issue(???, ???, ???)"),
-      compileErrors("(??? : AccountReads).revoke(???, ???, ???)"),
-      compileErrors("(??? : AccountReads).imperative(???, ???, ???, ???, ???, ???)"),
-      compileErrors("(??? : AccountReads).indexing(???, ???)"))
+      diagnostics("(??? : AccountReads).installDeclared(???, ???)"),
+      diagnostics("(??? : AccountReads).loginReplacing(???, ???, ???, ???, ???)"),
+      diagnostics("(??? : AccountReads).logout(???, ???)"),
+      diagnostics("(??? : AccountReads).issue(???, ???, ???)"),
+      diagnostics("(??? : AccountReads).revoke(???, ???, ???)"),
+      diagnostics("(??? : AccountReads).imperative(???, ???, ???, ???, ???, ???)"),
+      diagnostics("(??? : AccountReads).indexing(???, ???)"))
     refused.foreach(error => assert(error.contains("is not a member of ponygirls.auth.AccountReads"), error))
     // The same calls on the view of a transaction, and the reads on both views, are the port.
-    assertEquals(compileErrors("(??? : AccountStore).logout(???, ???); (??? : AccountStore).tokens(???); (??? : AccountReads).tokens(???)"), "")
-  }
+    assertEquals(diagnostics("(??? : AccountStore).logout(???, ???); (??? : AccountStore).tokens(???); (??? : AccountReads).tokens(???)"), "")
+  }}
 
-  test("no call of a unit of work takes a password hasher: where the derivations made before the unit are expected the compiler refuses one, and nothing outside the module makes them") {
+  "no call of a unit of work takes a password hasher: where the derivations made before the unit are expected the compiler refuses one, and nothing outside the module makes them" in { withinCase {
     val refused = List(
-      compileErrors("(??? : AccountStore).loginReplacing(???, ???, ???, (??? : PasswordHasher), ???)"),
-      compileErrors("(??? : AccountStore).imperative(???, ???, ???, (??? : PasswordHasher), ???, ???)"),
-      compileErrors("(??? : ImperativeTransactions).run((??? : PasswordHasher))((core: ImperativeAccounts) => ())"),
-      compileErrors("(??? : IndexingAccountTransactions).run((??? : PasswordHasher))((core: ImperativeAccounts, preferences: IndexingPreferences) => ())"))
+      diagnostics("(??? : AccountStore).loginReplacing(???, ???, ???, (??? : PasswordHasher), ???)"),
+      diagnostics("(??? : AccountStore).imperative(???, ???, ???, (??? : PasswordHasher), ???, ???)"),
+      diagnostics("(??? : ImperativeTransactions).run((??? : PasswordHasher))((core: ImperativeAccounts) => ())"),
+      diagnostics("(??? : IndexingAccountTransactions).run((??? : PasswordHasher))((core: ImperativeAccounts, preferences: IndexingPreferences) => ())"))
     refused.foreach(error => assert(error.contains("Required: ponygirls.auth.Derived"), error))
     // A password alone, as the port took it before, is refused too.
-    assert(compileErrors("(??? : AccountStore).loginReplacing(???, ???, ???, None)").nonEmpty)
-    assert(compileErrors("new Derived(Map.empty, Map.empty, _ => false, () => ())").contains("cannot be accessed"), "the results of derivations can be made up")
+    assert(diagnostics("(??? : AccountStore).loginReplacing(???, ???, ???, None)").nonEmpty)
+    assert(diagnostics("new Derived(Map.empty, Map.empty, _ => false, () => ())").contains("cannot be accessed"), "the results of derivations can be made up")
     // The derivations made before a unit of work, and none, are what the calls take.
-    assertEquals(compileErrors("(??? : AccountStore).loginReplacing(???, ???, ???, Derived.none, ???); (??? : ImperativeTransactions).run(Derived.none)(_ => ())"), "")
-  }
+    assertEquals(diagnostics("(??? : AccountStore).loginReplacing(???, ???, ???, Derived.none, ???); (??? : ImperativeTransactions).run(Derived.none)(_ => ())"), "")
+  }}
 
-  test("a unit of work that only reads sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing") {
-    withStorage { storage =>
+  storageCase("a unit of work that only reads sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing") { (fixture, _) =>
+    fixture.withStorage { storage =>
       val session = storage.transaction { store =>
         store.installDeclared(declared, users)
         store.loginReplacing(users, "alice", SyntheticPassword, verified, None).session
@@ -104,8 +123,8 @@ abstract class AccountStorageContract extends munit.FunSuite {
     }
   }
 
-  test("a storage built without rules runs under the standard ones in every unit: a token carries api and an id of the standard form, and a list of scopes that is not api is invalid and writes nothing; a view of the port that states no rule admits api alone") {
-    withStorage { storage =>
+  storageCase("a storage built without rules runs under the standard ones in every unit: a token carries api and an id of the standard form, and a list of scopes that is not api is invalid and writes nothing; a view of the port that states no rule admits api alone") { (fixture, _) =>
+    fixture.withStorage { storage =>
       val session = storage.transaction { store =>
         store.installDeclared(declared, users)
         store.loginReplacing(users, "alice", SyntheticPassword, verified, None).session
@@ -128,8 +147,8 @@ abstract class AccountStorageContract extends munit.FunSuite {
     }
   }
 
-  test("a storage built under a service's rules applies them in every unit and in its installation: the scopes it admits in their order, its form of ids, the tokens of an owner that is not eligible kept and gated") {
-    withRules(serviceRules) { (storage, install) =>
+  storageCase("a storage built under a service's rules applies them in every unit and in its installation: the scopes it admits in their order, its form of ids, the tokens of an owner that is not eligible kept and gated") { (fixture, _) =>
+    fixture.withRules(serviceRules) { (storage, install) =>
       install(declared, users)
       def signIn(): AccountSession = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None)).unsafeRunSync().session
       val session = signIn()
@@ -153,7 +172,7 @@ abstract class AccountStorageContract extends munit.FunSuite {
     }
   }
 
-  test("an administrator disables an imperative account and enables it again, through the storage's own sessions for the core: under the standard rules its issued token is revoked for good, under Gated it is kept, refused while the account is disabled and authenticates again") {
+  storageCase("an administrator disables an imperative account and enables it again, through the storage's own sessions for the core: under the standard rules its issued token is revoked for good, under Gated it is kept, refused while the account is disabled and authenticates again") { (fixture, keys) =>
     import AccountTransferSupport.{MovableClock, Ports, Start}
     val administered = DeclaredDirectory(users, Set("alice"))
     val SecondFactor = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
@@ -183,9 +202,9 @@ abstract class AccountStorageContract extends munit.FunSuite {
       core(_.setEnabled(admin.credential, "ivan", true))
       (disabled._1, disabled._2, bearer(issued.secret))
     }
-    withStorage(storage => assertEquals(scenario(storage, (directory, declaredUsers) => storage.transaction(_.installDeclared(directory, declaredUsers)).unsafeRunSync()),
+    fixture.withStorage(storage => assertEquals(scenario(storage, (directory, declaredUsers) => storage.transaction(_.installDeclared(directory, declaredUsers)).unsafeRunSync()),
       (Vector(true), None, None)))
-    withRules(AccountRules.standard.copy(ownerTokens = OwnerTokens.Gated))((storage, install) => assertEquals(scenario(storage, install), (Vector(false), None, Some("ivan"))))
+    fixture.withRules(AccountRules.standard.copy(ownerTokens = OwnerTokens.Gated))((storage, install) => assertEquals(scenario(storage, install), (Vector(false), None, Some("ivan"))))
   }
 
   // ---- the operations and the hook of a service that keeps its own credential boundary (design `20261201-1843`,
@@ -228,9 +247,9 @@ abstract class AccountStorageContract extends munit.FunSuite {
   }
   private val SecondFactor = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 
-  test("the views of every store state the operations of a service's own boundary: an installation with managed tokens, lockOwners, pin and endSession on the store, live and grant on the reads; a view that states nothing of one refuses it") {
+  storageCase("the views of every store state the operations of a service's own boundary: an installation with managed tokens, lockOwners, pin and endSession on the store, live and grant on the reads; a view that states nothing of one refuses it") { (fixture, _) =>
     val told = new Told
-    withEffects(serviceRules, told) { (storage, _) =>
+    fixture.withEffects(serviceRules, told) { (storage, _) =>
       val secret = "configured.synthetic-managed-secret"
       val managed = ManagedToken("11111111-2222-4333-8444-555555555555", "alice", Secrets.digest(secret), "Managed by configuration", Vector("read", "raw"))
       storage.transaction(_.install(imperativeAccountsOn = false, declared, users, Some(Vector(managed)))).unsafeRunSync()
@@ -275,9 +294,9 @@ abstract class AccountStorageContract extends munit.FunSuite {
     }
   }
 
-  test("an effect is told inside the unit of work and takes effect with it or not at all: one that throws ends the unit, and nothing of the unit exists, the account rows included") {
+  storageCase("an effect is told inside the unit of work and takes effect with it or not at all: one that throws ends the unit, and nothing of the unit exists, the account rows included") { (fixture, _) =>
     val told = new Told
-    withEffects(AccountRules.standard, told) { (storage, checked) =>
+    fixture.withEffects(AccountRules.standard, told) { (storage, checked) =>
       val secret = Secrets.generate()
       val managed = Some(Vector(ManagedToken("cfg-a", "alice", Secrets.digest(secret), "Managed", AccountScopes.Api)))
       def unauthorized(): Unit = refused("unauthorized")(storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None)))
@@ -308,10 +327,10 @@ abstract class AccountStorageContract extends munit.FunSuite {
     }
   }
 
-  test("the sweeping installation through the store, which is given whether the imperative accounts are on, by install and by the storage's checked installation: on, the session of an active imperative account stays; off, it ends and the service is told; an installation that is not given it is refused") {
+  storageCase("the sweeping installation through the store, which is given whether the imperative accounts are on, by install and by the storage's checked installation: on, the session of an active imperative account stays; off, it ends and the service is told; an installation that is not given it is refused") { (fixture, keys) =>
     import AccountTransferSupport.{MovableClock, Ports, Start}
     val told = new Told
-    withEffects(AccountRules.standard.copy(installation = AccountInstallation.Sweeping), told) { (storage, checked) =>
+    fixture.withEffects(AccountRules.standard.copy(installation = AccountInstallation.Sweeping), told) { (storage, checked) =>
       val settings = AccountTransferSupport.unwritten(AccountTransferSupport.vault(keys)).settings
       val clock = new MovableClock(Start)
       def member(name: String): AccountSession = {
@@ -342,7 +361,7 @@ abstract class AccountStorageContract extends munit.FunSuite {
     }
   }
 
-  test("a service puts sessions of its own in front of the library's and runs the imperative core over them: every call of the core reaches the library's through the service's, with the answers of the storage's own core, and the sessions the core has removed are told to the service") {
+  storageCase("a service puts sessions of its own in front of the library's and runs the imperative core over them: every call of the core reaches the library's through the service's, with the answers of the storage's own core, and the sessions the core has removed are told to the service") { (fixture, keys) =>
     import AccountTransferSupport.{MovableClock, Ports, Start}
     val administered = DeclaredDirectory(users, Set("alice"))
     /** What the scenario answers, with the core `core` runs each operation by: the member's session before and after
@@ -373,7 +392,7 @@ abstract class AccountStorageContract extends munit.FunSuite {
     val told = new Told
     val asked = new java.util.concurrent.ConcurrentLinkedQueue[String]
     var fronted = Vector.empty[Boolean]
-    withEffects(AccountRules.standard, told) { (storage, _) =>
+    fixture.withEffects(AccountRules.standard, told) { (storage, _) =>
       val (answers, member) = scenario(storage, settings, (clock, work) => Ports.over(storage, settings, administered, clock, new Front(_, asked))(work))
       fronted = answers
       assertEquals(answers, Vector(true, false, false))
@@ -382,12 +401,12 @@ abstract class AccountStorageContract extends munit.FunSuite {
       assert(Vector("lockOwners", "establish:ivan", "activated:ivan", "live", "revokeSessions:ivan", "revokeTokens:ivan", "updated:ivan:false", "updated:ivan:true").forall(calls.contains), calls)
     }
     // The storage's own core, over the library's sessions alone: the same answers.
-    withStorage(storage => assertEquals(scenario(storage, settings, (clock, work) => Ports.imperative(storage, settings, administered, clock)(work))._1, fronted))
+    fixture.withStorage(storage => assertEquals(scenario(storage, settings, (clock, work) => Ports.imperative(storage, settings, administered, clock)(work))._1, fronted))
   }
 
-  test("the views of every store state what a service's own account port needs that reconciles in each unit of work and keeps the rows under owner keys of its own: reconcile and reconciled, live by owner, id and digest, the library's sessions under the service's mapping; a view that states nothing of one refuses it") {
+  storageCase("the views of every store state what a service's own account port needs that reconciles in each unit of work and keeps the rows under owner keys of its own: reconcile and reconciled, live by owner, id and digest, the library's sessions under the service's mapping; a view that states nothing of one refuses it") { (fixture, keys) =>
     val told = new Told
-    withEffects(AccountRules.standard, told) { (storage, _) =>
+    fixture.withEffects(AccountRules.standard, told) { (storage, _) =>
       // The service's id is none a row can hold (longer than 128 characters); its owner key is.
       def key(id: String): String = Secrets.digest("synthetic-owner-key:" + id)
       val wide = "alice-" + "w" * 200
@@ -453,10 +472,10 @@ abstract class AccountStorageContract extends munit.FunSuite {
     }
   }
 
-  test("installDeclared with the users given by name asks for them once, after the directory's exclusion and the shared check, where the reconciliation judges them: a declaration that an imperative account collides with is config and they are not asked for; without a collision their failure is the unit's and nothing is written; given, they are installed as installDeclared(declared, users) installs them; a view that states nothing of it refuses it") {
+  storageCase("installDeclared with the users given by name asks for them once, after the directory's exclusion and the shared check, where the reconciliation judges them: a declaration that an imperative account collides with is config and they are not asked for; without a collision their failure is the unit's and nothing is written; given, they are installed as installDeclared(declared, users) installs them; a view that states nothing of it refuses it") { (fixture, keys) =>
     import AccountTransferSupport.{MovableClock, Ports, Start}
     final class Unmappable extends RuntimeException("synthetic failure of a service's mapping of its users")
-    withStorage { storage =>
+    fixture.withStorage { storage =>
       val settings = AccountTransferSupport.unwritten(AccountTransferSupport.vault(keys)).settings
       val clock = new MovableClock(Start)
       var asked = 0
@@ -491,9 +510,9 @@ abstract class AccountStorageContract extends munit.FunSuite {
     }
   }
 
-  test("sessionEnded is told by the unit that removed the session and by no unit after it: after a sign-out by the credential, a sign-out by the secret finds no session, and a sign-in that presents it, a revocation, an installation and its sweep remove nothing of it and tell nothing; each session is told once, by the unit that removed it") {
+  storageCase("sessionEnded is told by the unit that removed the session and by no unit after it: after a sign-out by the credential, a sign-out by the secret finds no session, and a sign-in that presents it, a revocation, an installation and its sweep remove nothing of it and tell nothing; each session is told once, by the unit that removed it") { (fixture, _) =>
     val told = new Told
-    withEffects(AccountRules.standard.copy(installation = AccountInstallation.Sweeping), told) { (storage, _) =>
+    fixture.withEffects(AccountRules.standard.copy(installation = AccountInstallation.Sweeping), told) { (storage, _) =>
       storage.transaction(_.install(imperativeAccountsOn = false, declared, users, None)).unsafeRunSync()
       def signIn(previous: Option[String]): AccountLogin = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, previous)).unsafeRunSync()
       val (ended, kept) = (signIn(None).session, signIn(None).session)
@@ -515,15 +534,25 @@ abstract class AccountStorageContract extends munit.FunSuite {
   }
 }
 
-final class MemoryAccountStorageSuite extends AccountStorageContract {
-  protected def withStorage(body: AccountStorage => Unit): Unit = body(new MemoryAccountStorage(Clock.systemUTC()))
-  protected def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit = {
+private[auth] final class MemoryStorageFixture(using IORuntime) extends StorageFixture {
+  def monitored(monitor: MemoryMonitor): MemoryAccountStorage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, monitor)
+  def withStorage(body: AccountStorage => Unit): Unit = body(new MemoryAccountStorage(Clock.systemUTC()))
+  def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit = {
     val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, MemoryMonitor.alone(), rules)
     body(storage, CheckedInstallation(storage.checked[PlaneSnapshot](_ => ())))
   }
-  protected def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit = {
+  def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit = {
     val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, MemoryMonitor.alone(), rules, effects)
     body(storage, storage.checked[PlaneSnapshot](_ => ()))
+  }
+}
+
+final class MemoryAccountStorageSuite extends AccountStorageContract(Repo.Dummy) {
+  private def monitored(name: String)(body: (Counting, MemoryAccountStorage) => IORuntime ?=> Unit): Unit = name in {
+    (fixture: MemoryStorageFixture, runtime: IORuntime) => withinCase {
+      val monitor = new Counting
+      body(monitor, fixture.monitored(monitor))(using runtime)
+    }
   }
 
   /** A composition's lock that counts the units it ran and those whose work threw. */
@@ -537,9 +566,7 @@ final class MemoryAccountStorageSuite extends AccountStorageContract {
     def held: Boolean = Thread.holdsLock(this)
   }
 
-  test("a storage that a composition gives its lock runs each unit of work, and each read of a preference, as one unit of that lock; what the work throws passes through it") {
-    val monitor = new Counting
-    val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, monitor)
+  monitored("a storage that a composition gives its lock runs each unit of work, and each read of a preference, as one unit of that lock; what the work throws passes through it") { (monitor, storage) =>
     storage.transaction(_.installDeclared(declared, users)).unsafeRunSync()
     assertEquals((monitor.entered.get, monitor.thrown.get), (1, 0))
     assertEquals(storage.read(_.directory(None, declared).map(_.id)).unsafeRunSync(), Vector("alice"))
@@ -558,9 +585,7 @@ final class MemoryAccountStorageSuite extends AccountStorageContract {
     def configured: boundary.ConfiguredTokens = fail("an installation reads no configured token")
     def unchangedIn(current: Installing): Boolean = current eq this
   }
-  test("checked installs with the service's rule in one unit of the composition's lock: the rule runs once, with what is being installed, before the reconciliation; a rule that refuses leaves the directory as it was, and its failure passes through the lock") {
-    val monitor = new Counting
-    val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, monitor)
+  monitored("checked installs with the service's rule in one unit of the composition's lock: the rule runs once, with what is being installed, before the reconciliation; a rule that refuses leaves the directory as it was, and its failure passes through the lock") { (monitor, storage) =>
     val bob = AccountUser("bob", "human", "Bob", Some("bob"), users.head.passwordHash, true, AccountOrigin.Declarative)
     val refused = new IllegalStateException("refused by the service's rule")
     /** Alice's session, once she has one. */
@@ -590,9 +615,7 @@ final class MemoryAccountStorageSuite extends AccountStorageContract {
     assertEquals(seen.get, Vector((Vector("alice"), true, None), (Vector("bob"), true, Some(true)), (Vector("bob"), true, Some(true))))
   }
 
-  test("the account rows for a caller that holds the lock: what a unit of work that only reads answers, without a unit of the storage; a caller that does not hold it is refused") {
-    val monitor = new Counting
-    val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, monitor)
+  monitored("the account rows for a caller that holds the lock: what a unit of work that only reads answers, without a unit of the storage; a caller that does not hold it is refused") { (monitor, storage) =>
     val session = storage.transaction { store =>
       store.installDeclared(declared, users)
       store.loginReplacing(users, "alice", SyntheticPassword, verified, None).session
@@ -617,7 +640,7 @@ final class MemoryAccountStorageSuite extends AccountStorageContract {
 }
 /** The installation of a declared directory by a storage's `checked` entry, with a rule that admits everything. */
 object CheckedInstallation {
-  def apply(installation: DeclaredInstallation[PlaneSnapshot]): (DeclaredDirectory, Vector[AccountUser]) => Unit = (declared, users) => installation match {
+  def apply(installation: DeclaredInstallation[PlaneSnapshot])(using IORuntime): (DeclaredDirectory, Vector[AccountUser]) => Unit = (declared, users) => installation match {
     case DeclaredInstallation.Own(install) => install(PlaneSnapshot(users, declared, None, ConfiguredTokens.perCheck(Vector.empty, DigestReader.Bounded))).unsafeRunSync()
     case DeclaredInstallation.Reconciled => throw new AssertionError("no installation of the storage's own")
   }
@@ -625,15 +648,17 @@ object CheckedInstallation {
 
 /** The shared PostgreSQL tables through `SharedAccountStorage`, a connection of its own for each unit of work, so that
   * units run side by side as a service's pool lets them; the tables are emptied before and after each case. */
-final class PostgresAccountStorageSuite extends AccountStorageContract {
-  private def connect(): Connection = {
+private[auth] final class PostgresStorageFixture(using IORuntime) extends StorageFixture {
+  import org.scalatest.Assertions.fail
+
+  def connect(): Connection = {
     val jdbc = sys.env.getOrElse("ACCOUNT_TEST_JDBC",
       fail("PostgreSQL required: run shared/service-auth/scripts/test-postgres.sh or nix/tests/shared-jvm.sh, which own the database and set ACCOUNT_TEST_JDBC"))
     val connection = DriverManager.getConnection(jdbc, "account_test", "synthetic-test-password")
     connection.setAutoCommit(false)
     connection
   }
-  private def committed[A](work: Connection => A): A = Using.resource(connect()) { c =>
+  def committed[A](work: Connection => A): A = Using.resource(connect()) { c =>
     try {
       val result = work(c)
       c.commit()
@@ -645,7 +670,7 @@ final class PostgresAccountStorageSuite extends AccountStorageContract {
       ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens,ponygirls_indexing_preferences"""))
     ()
   }
-  protected def withStorage(body: AccountStorage => Unit): Unit = {
+  def withStorage(body: AccountStorage => Unit): Unit = {
     committed { c => AccountSql.initialize(c); ImperativeAccountSql.initialize(c); IndexingPreferenceSql.initialize(c) }
     empty()
     val transactions = new ConnectionTransactions {
@@ -654,7 +679,7 @@ final class PostgresAccountStorageSuite extends AccountStorageContract {
     }
     try body(new SharedAccountStorage(transactions, (_, fingerprints) => fingerprints)) finally empty()
   }
-  protected def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit = {
+  def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit = {
     committed { c => AccountSql.initialize(c); ImperativeAccountSql.initialize(c); IndexingPreferenceSql.initialize(c) }
     empty()
     val transactions = new ConnectionTransactions {
@@ -664,7 +689,7 @@ final class PostgresAccountStorageSuite extends AccountStorageContract {
     val storage = new SharedAccountStorage(transactions, (_, fingerprints) => fingerprints, rules)
     try body(storage, CheckedInstallation(storage.checked[PlaneSnapshot]((_, _) => ()))) finally empty()
   }
-  protected def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit = {
+  def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit = {
     committed { c => AccountSql.initialize(c); ImperativeAccountSql.initialize(c); IndexingPreferenceSql.initialize(c) }
     empty()
     val transactions = new ConnectionTransactions {
@@ -674,9 +699,16 @@ final class PostgresAccountStorageSuite extends AccountStorageContract {
     val storage = new SharedAccountStorage(transactions, (_, fingerprints) => fingerprints, rules, _ => effects)
     try body(storage, storage.checked[PlaneSnapshot]((_, _) => ())) finally empty()
   }
+}
 
-  test("the reads on a connection are those of a unit of work that only reads, in the transaction of the connection's owner: they read what it wrote before it commits, and another connection reads none of it") {
-    withStorage {
+final class PostgresAccountStorageSuite extends AccountStorageContract(Repo.Prod) {
+  private def postgresCase(name: String)(body: PostgresStorageFixture => IORuntime ?=> Unit): Unit = name in {
+    (fixture: PostgresStorageFixture, runtime: IORuntime) => withinCase(body(fixture)(using runtime))
+  }
+
+  postgresCase("the reads on a connection are those of a unit of work that only reads, in the transaction of the connection's owner: they read what it wrote before it commits, and another connection reads none of it") { fixture =>
+    import fixture.{committed, connect}
+    fixture.withStorage {
       case shared: SharedAccountStorage =>
         def all(view: AccountReads, secret: String) = (view.browser(users, secret), view.bearer(users, secret), view.tokens("alice"),
           view.directory(None, declared).map(_.id), view.administrator(None, declared, "alice"), view.activeImperativeUsers())
@@ -698,8 +730,9 @@ final class PostgresAccountStorageSuite extends AccountStorageContract {
     }
   }
 
-  test("the store on a connection is the view of a unit of work in the transaction of the connection's owner: what it writes is read on that connection before the commit and by no other, is gone when the owner rolls back and kept when the owner commits") {
-    withStorage { shared =>
+  postgresCase("the store on a connection is the view of a unit of work in the transaction of the connection's owner: what it writes is read on that connection before the commit and by no other, is gone when the owner rolls back and kept when the owner commits") { fixture =>
+    import fixture.connect
+    fixture.withStorage { shared =>
       def store(c: Connection): AccountStore = SharedAccountStorage.store(c, fingerprints => fingerprints, AccountRules.standard, AccountEffects.none)
       Using.resource(connect()) { owner =>
         // The owner's transaction installs and signs in through the store, and does not commit.
