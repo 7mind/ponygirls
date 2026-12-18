@@ -80,6 +80,9 @@ trait McpTestModel {
     * checked its caller ([[McpToolModelCodec.fresh]]), and `used` is here for a model that counts its calls, which
     * counts the call of such a reply as a failed one ([[OpenAIMcpTestModel]]). */
   def complete(owner: String,request: Json,tools: List[McpRunToolDefinition],used: Set[String]): IO[McpModelReply]
+  /** Models that wait for admission or credentials must run this check after those waits, just before dispatch. */
+  private[chronicle] def completeGuarded(owner: String,request: Json,tools: List[McpRunToolDefinition],used: Set[String],beforeDispatch: IO[Unit]): IO[McpModelReply] =
+    beforeDispatch *> IO.defer(complete(owner,request,tools,used))
 }
 
 object McpToolModelCodec {
@@ -170,10 +173,12 @@ object McpToolModelCodec {
 final class OpenAIMcpTestModel(http: ModelHttp,config: ModelConfig) extends McpTestModel {
   val metadata: McpRunModel = McpToolModelCodec.metadata(config)
   def request(messages: Vector[Json],tools: List[McpRunToolDefinition]): Json = McpToolModelCodec.request(config,messages,tools)
-  def complete(owner: String,request: Json,tools: List[McpRunToolDefinition],used: Set[String]): IO[McpModelReply] = IO.defer {
+  def complete(owner: String,request: Json,tools: List[McpRunToolDefinition],used: Set[String]): IO[McpModelReply] =
+    completeGuarded(owner,request,tools,used,IO.unit)
+  override private[chronicle] def completeGuarded(owner: String,request: Json,tools: List[McpRunToolDefinition],used: Set[String],beforeDispatch: IO[Unit]): IO[McpModelReply] = IO.defer {
     McpRunJson.check(request,McpRunLimits.maximumRequestBytes,"mcp-context-limit")
     http.marks.annotation(AnnotationPurpose.McpTest)(call =>
-      http.post(call,ModelCallContext(owner,ModelWorkload.McpTest),config.endpoint,config.credentialFile,config.timeoutSeconds,config.maxResponseBytes.min(McpRunLimits.maximumProviderBytes),request)
+      http.postDecoded(call,ModelCallContext(owner,ModelWorkload.McpTest),config.endpoint,config.credentialFile,config.timeoutSeconds,config.maxResponseBytes.min(McpRunLimits.maximumProviderBytes),request,beforeDispatch)(identity)
         .map(McpToolModelCodec.reply(_,tools)).flatTap(reply => IO(McpToolModelCodec.fresh(reply,used)).handleErrorWith(call.refused)))
   }
 }

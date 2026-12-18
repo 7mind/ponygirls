@@ -24,7 +24,7 @@ private[chronicle] object McpRunService {
   trait Model[F[+_,+_]] {
     def metadata: McpRunModel
     def request(messages: Vector[Json],tools: List[McpRunToolDefinition]): Either[DomainError,Json]
-    def complete(owner: String,request: Json,tools: List[McpRunToolDefinition],used: Set[String]): F[Failure,McpModelReply]
+    def complete(owner: String,request: Json,tools: List[McpRunToolDefinition],used: Set[String],beforeDispatch: F[Failure,Unit]): F[Failure,McpModelReply]
   }
   trait Tools[F[+_,+_]] {
     def definitions: List[McpRunToolDefinition]
@@ -172,7 +172,7 @@ private[chronicle] object McpRunService {
       _ <- guard(key,generation)
       entry <- current(key,generation)
       request <- F.fromEither(model.request(entry.context,definitions))
-      reply <- model.complete(entry.binding.owner,request,definitions,callIds)
+      reply <- model.complete(entry.binding.owner,request,definitions,callIds,guard(key,generation).void)
       _ <- guard(key,generation)
       _ <- F.fromEither(checked(McpToolModelCodec.fresh(reply,callIds)))
       _ <- F.ifThenFail(callCount+reply.calls.size>McpRunLimits.maximumToolCalls)(DomainError("mcp-call-limit","tool call limit exceeded"))

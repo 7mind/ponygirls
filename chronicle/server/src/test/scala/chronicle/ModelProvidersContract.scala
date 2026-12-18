@@ -101,7 +101,8 @@ abstract class ModelProvidersContract extends BackendSpec {
     unsent(models) { deny => List(
       "invalid" -> IO.defer(models.embedder.documentsGuarded(owner, Nil, deny)).void,
       "invalid" -> IO.defer(models.embedder.queryGuarded(owner, "x" * 32769, deny)).void,
-      "mcp-context-limit" -> models.mcp.complete(owner, oversized, tools, Set.empty).void
+      "mcp-context-limit" -> models.mcp.complete(owner, oversized, tools, Set.empty).void,
+      "mcp-context-limit" -> models.mcp.completeGuarded(owner, oversized, tools, Set.empty, deny).void
     ) }
   }
 
@@ -161,6 +162,25 @@ abstract class ModelProvidersContract extends BackendSpec {
       val cancelled = after.samples.find(_.purpose == ModelWorkload.IndexEmbedding).get
       assertEquals((cancelled.inFlight, cancelled.cancelledCalls, cancelled.failedCalls), (0, 1L, 0L))
       assertEquals(after.samples.find(_.purpose == ModelWorkload.QueryEmbedding).get.finishedCalls, 1L)
+    }
+  }
+
+  check("MCP checks authority in flight, preserves refusal and releases admission on refusal or cancellation") { models =>
+    val model = models.mcp
+    val request = model.request(messages, tools)
+    val denied = DomainError("authorization-changed", "expired grant")
+    def guarded(grant: IO[Unit]) = model.completeGuarded(owner, request, tools, Set.empty, grant)
+    def sample = models.telemetry.snapshot(owner).map(_.samples.find(_.purpose == ModelWorkload.McpTest).get)
+    for {
+      refused <- guarded(IO.raiseError(denied)).attempt
+      entered <- Deferred[IO, Unit]
+      during <- guarded(entered.complete(()).void *> IO.never).background.use(_ => entered.get *> sample)
+      _ <- guarded(IO.unit)
+      after <- sample
+    } yield {
+      assert(refused.left.exists(_ eq denied))
+      assertEquals((during.failedCalls, during.inFlight), (1L, 1))
+      assertEquals((after.finishedCalls, after.failedCalls, after.cancelledCalls, after.inFlight), (3L, 1L, 1L, 0))
     }
   }
 
