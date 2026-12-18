@@ -76,7 +76,7 @@ private[retrieval] object WriterLoop {
     def read[A](deadline: FiniteDuration)(work: ModelHistory => A): IO[A] = inner.read(deadline)(work)
     def failureCode(error: Throwable): Option[String] = inner.failureCode(error)
   }
-  /** What a case lets a read of the in-memory store last: the store has nothing to bound by it. */
+  /** Deadline for a read of the store; the in-memory implementation has no statement to bound. */
   private val Read: FiniteDuration = 1.second
 
   /** A loop that runs, and what moves it. */
@@ -134,20 +134,31 @@ private[retrieval] object WriterLoop {
   } yield result
 }
 
-private[retrieval] final class WriterStores {
+private[retrieval] trait WriterStores {
+  def open(namespace: String,expiryPart: Int): ModelReadingsStore
+}
+private[retrieval] final class MemoryWriterStores extends WriterStores {
   def open(namespace: String,expiryPart: Int): ModelReadingsStore =
     ModelReadingsStore.memory(new MemoryModelReadings(namespace,new MemoryModelReadings.Rows,expiryPart))
 }
 
-final class ModelReadingsWriterTest extends BackendSpec {
+final class ModelReadingsWriterTest extends ModelReadingsWriterContract {
+  protected def repo = Repo.Dummy
+  protected def isolatedMinutesPerCall(part: Int): Int = part
+}
+
+abstract class ModelReadingsWriterContract extends BackendSpec {
   import ModelReadingsWriter.*
   import WriterLoop.*
   import Aggregate.{Count,Covered,Level}
   private val caseBound=60.seconds
+  protected def repo: Repo.AxisChoiceDef
+  /** Memory expires stored keys; a time range of the same width reaches only one isolated minute on PostgreSQL. */
+  protected def isolatedMinutesPerCall(part: Int): Int
   override protected def config: TestConfig = {
     val base=super.config
-    base.copy(activation=base.activation ++ Activation(Repo -> Repo.Dummy),moduleOverrides=base.moduleOverrides ++ new ModuleDef {
-      make[WriterStores].tagged(Repo.Dummy)
+    base.copy(activation=base.activation ++ Activation(Repo -> repo),moduleOverrides=base.moduleOverrides ++ new ModuleDef {
+      make[WriterStores].tagged(Repo.Dummy).from[MemoryWriterStores]
     })
   }
   private def writerCase(name: String)(body: WriterStores ?=> IO[Unit]): Unit = name in {
@@ -172,7 +183,7 @@ final class ModelReadingsWriterTest extends BackendSpec {
     Point(minute,Series.ended(ModelRole.Embedding),Aggregate.Peak(calls)))
   private def present(minute: Long,seconds: Long): Point = Point(minute,Series.RecorderMinute,Covered(1,seconds))
 
-  /** Runs `body` beside a loop that began at `at` over a memory store that `prepared` filled; the loop is cancelled
+  /** Runs `body` beside a loop that began at `at` over a store that `prepared` filled; the loop is cancelled
     * at the end, over a store that works. */
   private def looping[A](at: String,probe: IndexProbe,expiryPart: Int,report: Option[String => IO[Unit]])(prepared: ModelReadingsStore => IO[Unit])(body: Loop => IO[A])(using WriterStores): IO[A] =
     loopingUnder(at,Some(adoption),probe,expiryPart,report)(prepared)(body)
@@ -516,7 +527,12 @@ final class ModelReadingsWriterTest extends BackendSpec {
     val oldHours=(1 to 5).toList.map(hourAt("2026-11-05T00:00:00Z")-_)
     val (keptMinute,keptHour)=(minuteAt("2026-12-03T00:00:00Z"),hourAt("2026-11-05T00:00:00Z"))
     def one: List[Reading] = List(Reading.of(queries(CallMeasure.Completed),1))
-    looping("2026-12-05T10:20:30Z",IndexProbe.none,3,None) { store =>
+    val part=3
+    val isolated=oldHours.size+1
+    val firstPassDenseMinutes=(ExpiryStepsAPass-isolated/isolatedMinutesPerCall(part))*part
+    val remaining=oldMinutes.drop(firstPassDenseMinutes)
+    val laterCalls=(remaining.size+part-1)/part
+    looping("2026-12-05T10:20:30Z",IndexProbe.none,part,None) { store =>
       store.unit { readings =>
         (oldMinutes:+keptMinute).foreach(readings.record(other,_,one))
         (oldHours:+keptHour).foreach { hour => readings.record(other,hour*60,one); readings.settle(hour) }
@@ -532,15 +548,15 @@ final class ModelReadingsWriterTest extends BackendSpec {
           assertEquals(expiries,ExpiryStepsAPass)
           assert(loop.store.units.filter(_.exists(_.startsWith("expire"))).forall(_==Vector(s"expireMinutes $keptMinute",s"expireHours $keptHour")))
         }
-        // 106 old minutes, the six of the old hours among them: sixty are forgotten, and every old hour.
-        _ <- everyMinute.map(left => assertEquals(left,oldMinutes.drop(60-6):+keptMinute))
+        // The six isolated minutes precede the dense run; the retained hour outlives its source minute.
+        _ <- everyMinute.map(left => assertEquals(left,remaining:+keptMinute))
         _ <- everyHour.map(assertEquals(_,List(keptHour)))
         _ <- loop.minute
-        // Forty-six were left: fifteen calls of three and one of one, which says that nothing is left.
-        _ <- IO(assertEquals(expiries,ExpiryStepsAPass+16))
+        // The last partial batch answers that nothing remains; subsequent passes make no more calls.
+        _ <- IO(assertEquals(expiries,ExpiryStepsAPass+laterCalls))
         _ <- everyMinute.map(assertEquals(_,List(keptMinute)))
         _ <- loop.minute *> loop.minute
-        _ <- IO(assertEquals(expiries,ExpiryStepsAPass+16))
+        _ <- IO(assertEquals(expiries,ExpiryStepsAPass+laterCalls))
         // The loop sleeps to 10:24:00; when it wakes the clock says 00:01:00 of the next day. Its pass is the first of
         // that day: the bounds are a day later, and the minute that was the first kept is forgotten.
         _ <- loop.rouse(13.hours+38.minutes,1.minute) *> loop.asleep
