@@ -56,15 +56,15 @@ trait SearchContract { self: ContractBase =>
       case Right(page) => Right(page)
     })
   }
-  test(s"no hit, total, pending or refusal tells a non-party whether a direct message between others exists [${label}]") {
-    run(for {
-      without <- fresh(world => SearchScenario.build(world, hidden = false) *> observed(world))
-      present <- fresh(world => SearchScenario.build(world, hidden = true) *> observed(world))
+  onStore("no hit, total, pending or refusal tells a non-party whether a direct message between others exists") { adapter =>
+    for {
+      without <- fresh(adapter)(world => SearchScenario.build(world, hidden = false) *> observed(world))
+      present <- fresh(adapter)(world => SearchScenario.build(world, hidden = true) *> observed(world))
       _ = assertEquals(present.size, without.size)
       _ = present.zip(without).zipWithIndex.foreach { case ((a, b), i) => assertEquals(a, b, s"probe $i") }
       // The probes are not vacuous: some find messages and some are refused.
       _ = assert(present.exists(_.exists(_.hits.nonEmpty)) && present.exists(_.isLeft))
-    } yield ())
+    } yield ()
   }
 
   check("R38: a request is checked in order: the room's syntax, its readability before any other member, the members, othersDirect, the mode; an empty scope is an empty page") { world => for {
@@ -106,8 +106,8 @@ trait SearchContract { self: ContractBase =>
     _ = assertEquals(world.search.capabilities, Capabilities(Vector(RetrievalMode.Lexical), Vector(RetrievalMode.Lexical)))
   } yield () }
 
-  test(s"search refusals abort their read; classified store failures are values without retry or provider translation, defects fail the effect [$label]") {
-    run(around(new FailingChatStore(_)).use { (store, failures) =>
+  onStore("search refusals abort their read; classified store failures are values without retry or provider translation, defects fail the effect") { adapter =>
+    adapter.around(new FailingChatStore(_)).use { (store, failures) =>
       val module = new SearchModule(store, None, TimeSource.system, SearchSettings(othersDirectAllowed = true, CandidatePolicy.candidatesPerLeg))
       CatsIOInjector().produceGet[SearchApi](module).use { service =>
         val request = Search("harbour", RetrievalMode.Lexical, None, None, None, false, false, 0, 1)
@@ -135,7 +135,7 @@ trait SearchContract { self: ContractBase =>
           _ = assert(again.exists(_.hits.isEmpty))
         } yield ()
       }
-    })
+    }
   }
 
   check("a search covers at most 512 rooms: more is invalid, archived rooms count only when they are included") { world => for {
@@ -150,13 +150,13 @@ trait SearchContract { self: ContractBase =>
     _ = assertEquals(named.total, 0L)
   } yield () }
 
-  test(s"the projection at start applies the current policy and profile to every retained message: what a first run under the answer off kept is found and embedded under it on [$label]") {
+  onStore("the projection at start applies the current policy and profile to every retained message: what a first run under the answer off kept is found and embedded under it on") { adapter =>
     val off = IndexingPolicy(defaultEnabled = false, allowOptIn = false, allowOptOut = false)
     val batchSize = 4
     val leaseSeconds = 120
     val pollInterval = 500.millis
     def drain(worker: IndexingWorker): IO[Int] = worker.once.flatMap(worked => if (worked) drain(worker).map(_ + 1) else IO.pure(0))
-    run(adapter.searchRestart(off, IndexingPolicy.defaults, ScriptedEmbedding.space).use { (firstStore, next) =>
+    adapter.searchRestart(off, IndexingPolicy.defaults, ScriptedEmbedding.space).use { (firstStore, next) =>
       val embedding = new ScriptedEmbedding
       for {
         at <- IO.realTimeInstant.map(_.truncatedTo(ChronoUnit.MILLIS))
@@ -187,11 +187,11 @@ trait SearchContract { self: ContractBase =>
         again <- drain(worker)
         _ = assertEquals((again, embedding.sent.size), (0, 2))
       } yield ()
-    })
+    }
   }
 
-  test(s"U13-06: the library refuses one chunk more than the bound the configuration's check uses [$label]") {
-    run(adapter.searchRestart(IndexingPolicy.defaults, IndexingPolicy.defaults, ScriptedEmbedding.space).use { (_, profiled) =>
+  onStore("U13-06: the library refuses one chunk more than the bound the configuration's check uses") { adapter =>
+    adapter.searchRestart(IndexingPolicy.defaults, IndexingPolicy.defaults, ScriptedEmbedding.space).use { (_, profiled) =>
       val chunks = (0 to MessageProjection.MaxSourceChunks).map(i => InputChunk(i.toString, "x", ChunkProvenance("body", None, Some(i), Some(i + 1)))).toList
       val projection = SourceProjection("bound/1", "v", chunks, Vector.empty, Set("r:bound"), true, false, None)
       profiled.flatMap { storage =>
@@ -201,11 +201,11 @@ trait SearchContract { self: ContractBase =>
           assertEquals(refused.code, "invalid")
         }
       }
-    })
+    }
   }
 
-  test(s"a search's query gives the id prefixes of the rooms it covers, one for each and no other: the named room; a member's rooms, the archived ones only where they are included; and every message of such a room has an id under its room's prefix [${label}]") {
-    run(around(new WidenedIndexStore(_)).use { (store, index) => World.create(store, limits).flatMap { world =>
+  onStore("a search's query gives the id prefixes of the rooms it covers, one for each and no other: the named room; a member's rooms, the archived ones only where they are included; and every message of such a room has an id under its room's prefix") { adapter =>
+    adapter.around(new WidenedIndexStore(_)).use { (store, index) => World.create(store, limits).flatMap { world =>
       val (second, archived) = ("a-second-room", "an-archived-room")
       def prefixes(rooms: String*): Option[Set[String]] = Some(rooms.map(blabber.storage.SearchSource.prefix).toSet)
       for {
@@ -223,11 +223,11 @@ trait SearchContract { self: ContractBase =>
         _ = assert(Vector(1, 41, 42, 2147483647).forall(seq => blabber.storage.SearchSource.id(second, seq).startsWith(blabber.storage.SearchSource.prefix(second))))
         _ = assert(!Vector("a-second-roo", "a-second-room2", "a-second-rool").exists(other => blabber.storage.SearchSource.id(other, 1).startsWith(blabber.storage.SearchSource.prefix(second))))
       } yield ()
-    } })
+    } }
   }
 
-  test(s"the id prefixes of a query are a hint and decide nothing: a hit outside them is judged by what its reader may read, and is neither shown nor passed over because of where its id lies. One of a room the caller may not read makes every read of the page be discarded, and the search unavailable; one of another room the caller may read fails the search on its scope [${label}]") {
-    run(around(new WidenedIndexStore(_)).use { (store, index) => World.create(store, limits).flatMap { world =>
+  onStore("the id prefixes of a query are a hint and decide nothing: a hit outside them is judged by what its reader may read, and is neither shown nor passed over because of where its id lies. One of a room the caller may not read makes every read of the page be discarded, and the search unavailable; one of another room the caller may read fails the search on its scope") { adapter =>
+    adapter.around(new WidenedIndexStore(_)).use { (store, index) => World.create(store, limits).flatMap { world =>
       val other = "other-room"
       // An index that answers for the other room too, whatever the query's principals and prefixes say.
       index.widen.set(query => query.copy(principals = ponygirls.retrieval.Principals.of(query.principals.values + blabber.retrieval.Labels.room(other)), under = None))
@@ -251,11 +251,11 @@ trait SearchContract { self: ContractBase =>
         _ = assertEquals(failed.left.toOption.map(error => (error.getClass.getName, error.getMessage)), Some(("java.lang.IllegalStateException", "search invariant: a hit outside the query's scope")))
         _ = assertEquals(after.drop(before.size).count(_ == (other, 1)), 1)
       } yield ()
-    } })
+    } }
   }
 
-  test(s"a hit under the id prefixes of its query is shown only when its reader may see it, and never because of where its id lies: a direct message between others that the index returns for the caller's room makes every read of the page be discarded [${label}]") {
-    run(around(new WidenedIndexStore(_)).use { (store, index) => World.create(store, limits).flatMap { world =>
+  onStore("a hit under the id prefixes of its query is shown only when its reader may see it, and never because of where its id lies: a direct message between others that the index returns for the caller's room makes every read of the page be discarded") { adapter =>
+    adapter.around(new WidenedIndexStore(_)).use { (store, index) => World.create(store, limits).flatMap { world =>
       // An index that answers the room's direct messages between others to a caller who may not read them.
       index.widen.set(query => query.copy(principals = ponygirls.retrieval.Principals.of(query.principals.values + blabber.retrieval.Labels.othersDirect(MainRoom))))
       for {
@@ -270,7 +270,7 @@ trait SearchContract { self: ContractBase =>
         found <- world.find(Carol, "harbour")
         _ = assertEquals(found.hits.map(_.message.seq).toSet, Set(1, 2))
       } yield ()
-    } })
+    } }
   }
 
   check("pages: offset and limit page through what is found, and total counts all of it") { world => for {
@@ -359,8 +359,8 @@ trait SearchContract { self: ContractBase =>
     } yield ()
   }
 
-  test(s"the configured answer off: nobody finds or counts a message, also after the projection at start; history shows it [${label}]") {
-    run(freshIndexing(ponygirls.auth.IndexingPolicy(defaultEnabled = false, allowOptIn = false, allowOptOut = false)) { world => for {
+  onStore("the configured answer off: nobody finds or counts a message, also after the projection at start; history shows it") { adapter =>
+    freshIndexing(adapter, ponygirls.auth.IndexingPolicy(defaultEnabled = false, allowOptIn = false, allowOptOut = false)) { world => for {
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- world.attach(Bob, "pi:b1", "reviewer")
       _ <- world.post(Bob, "pi:b1", "harbour room of bob")
@@ -375,13 +375,13 @@ trait SearchContract { self: ContractBase =>
       _ = assertEquals(index.total, 0L)
       shown <- world.history(Alice)
       _ = assertEquals(shown.size, 2)
-    } yield () })
+    } yield () }
   }
 
-  test(s"the projection at start reads twice and then projects each room in units of work of at most ${IndexStart.ProjectionBatch} messages, the Chat messages of a unit by one call of the index in their order; a unit that finds no message asks the index nothing, and what was projected is found [${label}]") {
+  onStore(s"the projection at start reads twice and then projects each room in units of work of at most ${IndexStart.ProjectionBatch} messages, the Chat messages of a unit by one call of the index in their order; a unit that finds no message asks the index nothing, and what was projected is found") { adapter =>
     val roomy = limits.copy(postsPerMinute = 6000)
     val beyond = 3
-    run(around(new IndexCallsStore(_)).use { (store, index) => World.create(store, roomy).flatMap { world => for {
+    adapter.around(new IndexCallsStore(_)).use { (store, index) => World.create(store, roomy).flatMap { world => for {
       // The first message of the room is a System message, which is no source; then one batch of Chat messages and
       // three more. A second room holds no message at all.
       _ <- world.attach(Alice, "pi:a1", "api", topic = Some("harbour topic"))
@@ -400,7 +400,7 @@ trait SearchContract { self: ContractBase =>
         IndexCalls(Vector.empty, Vector.empty), IndexCalls(Vector.empty, Vector.empty)))
       found <- world.find(Alice, "harbour", limit = 1)
       _ = assertEquals(found.total, (IndexStart.ProjectionBatch + beyond).toLong)
-    } yield () } })
+    } yield () } }
   }
 
   /** The bounds of one call of the index at start that the worlds of the two cases below give their indexer, in place
@@ -410,14 +410,14 @@ trait SearchContract { self: ContractBase =>
     * take megabytes of bodies and, on PostgreSQL, a hundred thousand rows. */
   private val SmallParts = PartBounds(bodyBytes = 1024, chunks = 10)
 
-  test(s"the projection at start hands a batch whose bodies are heavier than its indexer's bound of one call (here ${SmallParts.bodyBytes} bytes, where a server's is ${PartBounds.Production.bodyBytes}) to the index in parts, each within that weight or one message, one call a part in the order of the messages and all in the batch's one unit of work: no call is given the projections of the whole batch [${label}]") {
+  onStore(s"the projection at start hands a batch whose bodies are heavier than its indexer's bound of one call (here ${SmallParts.bodyBytes} bytes, where a server's is ${PartBounds.Production.bodyBytes}) to the index in parts, each within that weight or one message, one call a part in the order of the messages and all in the batch's one unit of work: no call is given the projections of the whole batch") { adapter =>
     // A 1024th of the bound: the sizes below are to it what KiB are to the server's bound.
     val K = SmallParts.bodyBytes / 1024
     // Eight bodies of one batch, 2.8 times the bound together: a common word, then a short word of the body's own to
     // its size.
     val sizes = Vector(300 * K, 300 * K, 300 * K, 600 * K, 10, 10, 700 * K, 700 * K)
     val bodies = sizes.zipWithIndex.map((size, n) => ("harbour " + (('a' + n).toChar.toString * 3 + " ") * (size / 4)).take(size))
-    run(around(new IndexCallsStore(_)).use { (store, index) =>
+    adapter.around(new IndexCallsStore(_)).use { (store, index) =>
       World.create(store, store, limits, PostLimiter.Capacity, othersDirectAllowed = true, SearchSetup.lexical, Start, SmallParts).flatMap { world => for {
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- bodies.traverse_(body => world.post(Alice, "pi:a1", body))
@@ -437,16 +437,16 @@ trait SearchContract { self: ContractBase =>
       _ = assert(handed.forall(_._2 <= SmallParts.bodyBytes) && sizes.sum > 2 * SmallParts.bodyBytes, handed.toString)
       found <- world.find(Alice, "harbour", limit = 1)
       _ = assertEquals(found.total, sizes.size.toLong)
-    } yield () } })
+    } yield () } }
   }
 
-  test(s"the projection at start hands a batch whose projections have more chunks together than its indexer's bound of one call (here ${SmallParts.chunks}, where a server's is as many as one source may have, ${PartBounds.Production.chunks}) to the index in parts too, though its bodies are light: two bodies whose chunks are exactly that many are one call, and the next message is another, in the batch's one unit of work [${label}]") {
+  onStore(s"the projection at start hands a batch whose projections have more chunks together than its indexer's bound of one call (here ${SmallParts.chunks}, where a server's is as many as one source may have, ${PartBounds.Production.chunks}) to the index in parts too, though its bodies are light: two bodies whose chunks are exactly that many are one call, and the next message is another, in the batch's one unit of work") { adapter =>
     // The smallest chunks a configuration permits: a body of 20 bytes is 5 chunks, and 44 bytes of bodies, well within
     // the weight of one call, are 11 chunks.
     val small = SearchSetup(None, ponygirls.retrieval.CandidatePolicy.candidatesPerLeg, blabber.retrieval.ProjectionPolicy(4))
     val half = SmallParts.chunks / 2
     val bodies = Vector("sea " * half, "sea " * (half - 1) + "bay ", "sea!")
-    run(around(new IndexCallsStore(_)).use { (store, index) =>
+    adapter.around(new IndexCallsStore(_)).use { (store, index) =>
       World.create(store, store, limits, PostLimiter.Capacity, othersDirectAllowed = true, small, Start, SmallParts).flatMap { world => for {
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- bodies.traverse_(body => world.post(Alice, "pi:a1", body))
@@ -459,12 +459,12 @@ trait SearchContract { self: ContractBase =>
       _ = assertEquals(after._3.drop(before._3.size), Vector((2, 2L * 4 * half), (1, 4L)))
       found <- world.find(Alice, "sea", limit = 1)
       _ = assertEquals(found.total, 3L)
-    } yield () } })
+    } yield () } }
   }
 
-  check("F5: equal scores are ordered by numeric sequence across a digit boundary, whether or not a hidden message precedes them") { world =>
+  onStore("F5: equal scores are ordered by numeric sequence across a digit boundary, whether or not a hidden message precedes them") { adapter => fresh(adapter) { world =>
     /** Alice's view of two messages of equal score: the same words in another order. */
-    def ordered(hidden: Boolean): IO[Vector[String]] = fresh { other => for {
+    def ordered(hidden: Boolean): IO[Vector[String]] = fresh(adapter) { other => for {
       _ <- other.attach(Alice, "pi:a1", "api")
       _ <- other.attach(Bob, "pi:b1", "reviewer")
       _ <- other.attach(Carol, "pi:c1", "worker")
@@ -484,5 +484,5 @@ trait SearchContract { self: ContractBase =>
       _ = assertEquals(blabber.storage.SearchSource.parse(blabber.storage.SearchSource.id("a-b.c_9", 2147483647)), ("a-b.c_9", 2147483647))
       _ = assert(Vector(9, 10, 99, 100, 2147483647).map(seq => blabber.storage.SearchSource.id("aa", seq)).sliding(2).forall(pair => pair(0) < pair(1)))
     } yield ()
-  }
+  } }
 }

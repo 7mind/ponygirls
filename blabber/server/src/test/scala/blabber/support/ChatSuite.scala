@@ -2,6 +2,7 @@ package blabber.support
 
 import blabber.domain.{Fault, FaultCode, FaultReason}
 import cats.effect.IO
+import cats.effect.unsafe.IORuntime
 import scala.concurrent.duration.*
 
 /** The base of the server's suites. Every case of them runs under the guard of owner decision Q266
@@ -25,19 +26,24 @@ abstract class ChatSuite extends munit.FunSuite with ponygirls.auth.DerivationsO
   private def within: FiniteDuration = running.fold(bound)(boundOf)
   /** munit reads this inside a test's body, each time the body is called (`BaseFunSuite.waitForCompletion`, munit
     * 1.3.6), so behind the transform below it is the running case's own. */
-  override def munitTimeout: Duration = within + 30.seconds
+  override def munitTimeout: Duration = ChatSuite.outerBound(within)
   /** Every test of the suite names itself while its body runs. The transform is the last, so it is the outermost:
     * the name is set before anything of the body, munit's own reading of [[munitTimeout]] included. */
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
     new TestTransform("the bound of the running case", test => test.withBody { () => running = Some(test.name); try test.body() finally running = None })
+
+  def run[A](program: IO[A]): A = ChatSuite.run(program, within)
+  private val checks = new ChatChecks((actual, expected, clue) => assertEquals(actual, expected, clue), message => fail(message))
+  export checks.{eventually, expectFault, expectRefusal}
+}
+
+private[blabber] final class ChatChecks(
+  assertEquals: ((FaultCode, Option[FaultReason]), (FaultCode, Option[FaultReason]), String) => Unit,
+  fail: String => Nothing
+) {
   /** How long [[eventually]] polls before it reports that the state was never reached. */
   private val EventuallyBound = 30.seconds
 
-  /** A test body blocks its thread, which munit's own timeout cannot interrupt: a program that never ends fails here. */
-  def run[A](program: IO[A]): A = {
-    val limit = within
-    program.timeoutTo(limit, IO.raiseError(new AssertionError(s"the test did not end within $limit"))).unsafeRunSync()
-  }
   /** A refusal with `code` and without a reason (ruling R27: a reason only where the contract lists one). */
   def expectFault[A](program: IO[A], code: FaultCode): IO[Fault] = refusal(program, code, None)
   /** A refusal with `code` and `reason`. */
@@ -57,4 +63,9 @@ object ChatSuite {
   /** The bound of a case on the in-memory store, behind the store that writes later and on PostgreSQL, and of every
     * suite that runs on one store or on none. */
   val Bound: FiniteDuration = 60.seconds
+  private[blabber] def outerBound(limit: FiniteDuration): FiniteDuration = limit + 30.seconds
+
+  /** A test body blocks its thread, which munit's own timeout cannot interrupt: a program that never ends fails here. */
+  private[blabber] def run[A](program: IO[A], limit: FiniteDuration)(using IORuntime): A =
+    program.timeoutTo(limit, IO.raiseError(new AssertionError(s"the test did not end within $limit"))).unsafeRunSync()
 }
