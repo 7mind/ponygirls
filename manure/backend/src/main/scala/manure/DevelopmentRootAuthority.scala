@@ -12,7 +12,8 @@ private[manure] object DevelopmentRootAuthority extends ModuleDef:
   private final class Dummy(mount: Mount) extends RootVolumeAuthority:
     def observe(root: ConfinedDirectory): RootVolumeWitness =
       Require(mount.dataRoot.startsWith(mount.witness.mountPath),"authority-mismatch")
-      root.physicalIdentity
+      try root.physicalIdentity
+      catch case scala.util.control.NonFatal(_) => throw DomainError("authority-unavailable")
       mount.witness
 
   make[RootVolumeAuthority].tagged(World.Mock).from[Dummy]
