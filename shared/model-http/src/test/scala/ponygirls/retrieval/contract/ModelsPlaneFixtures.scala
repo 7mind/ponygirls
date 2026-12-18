@@ -1,7 +1,7 @@
 package ponygirls.retrieval.contract
 
 import cats.effect.IO
-import cats.effect.unsafe.implicits.global
+import cats.effect.unsafe.IORuntime
 import io.circe.{Json,Printer}
 import org.http4s.{Header,Method,Request,Response,Status,Uri}
 import org.typelevel.ci.CIString
@@ -25,7 +25,9 @@ private[retrieval] final class MovedClock extends MonotonicNanos {
 }
 /** One service for one case of the plane: a namespace of a backend's readings, a ledger the case fills, a clock the
   * case sets, and what the plane told and asked. */
-private[retrieval] final class PlaneFixture(val backend: ReadingsBackend) {
+private[retrieval] final class PlaneFixture(val backend: ReadingsBackend,private[contract] val runtime: IORuntime) {
+  def this(backend: ReadingsBackend) = this(backend,IORuntime.global)
+  private given IORuntime = runtime
   val namespace="controlled-"+UUID.randomUUID().toString
   private val inner: ModelReadingsStore = backend.store(namespace)
   val now=new AtomicReference[Instant](PlaneFixtures.Now)
@@ -86,6 +88,7 @@ private[retrieval] final class PlaneFixture(val backend: ReadingsBackend) {
 /** A process that records for a fixture's service: its calls go through a [[ModelRecorder]], and a minute is what
   * the recorder held when the minute is written, with the presence and, where given, the index's state. */
 private[retrieval] final class Recording(fixture: PlaneFixture,writer: String) {
+  private given IORuntime = fixture.runtime
   private val clock=new MovedClock
   val recorder=new ModelRecorder(clock)
   /** A call of the embedding model that waited and ran for the given times. */
