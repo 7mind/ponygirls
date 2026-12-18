@@ -74,8 +74,12 @@ object DigestReader {
     private[boundary] def remove(path: String): Unit = { entries.remove(Reference(path)); () }
   }
 
-  def module: ModuleDef = new ModuleDef {
+  // Production commands have no synthetic input. Keep the entire mock branch outside their plans.
+  def production: ModuleDef = new ModuleDef {
     make[DigestReader].tagged(World.Real).fromValue(Bounded)
+  }
+  def module: ModuleDef = new ModuleDef {
+    include(production)
     make[Dummy].tagged(World.Mock)
     make[DigestReader].tagged(World.Mock).using[Dummy]
   }

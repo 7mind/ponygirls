@@ -292,5 +292,5 @@ object SearchEmbedding:
     * bindings ask it every `watch.interval` and tell `events` each transition of their state. `config` for a block
     * the service refuses (a manifest URL of another origin than the operation's): nothing is bound then. */
   def service(settings: EmbeddingSettings,watch: Watch,events: ManifestEvent => IO[Unit]): Resource[IO,EmbeddingService] = settings.identity match
-    case EmbeddingIdentity.Declared(space) => HttpEmbeddingService.declared(settings.transport.endpoint(space))
+    case EmbeddingIdentity.Declared(space) => DeclaredEmbeddings.production(settings.transport.endpoint(space))
     case EmbeddingIdentity.Reported(manifestUrl) => HttpEmbeddingService.reported(settings.transport,manifestUrl,watch.interval,watch.deadline,events,clock)

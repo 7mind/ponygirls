@@ -8,6 +8,7 @@ import haystack.storage.{HaystackStorage,StoreExport,PieceBounds,Retirement,Stor
 import haystack.storage.clickhouse.ClickHouseStorage
 import haystack.storage.postgres.PostgresStorage
 import haystack.storage.mongodb.{MongoOrigin,MongoReadiness,MongoStorage}
+import ponygirls.auth.boundary.DigestReader
 import ponygirls.mongodb.{MongoLimits,MongoStore}
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseStart,ClickHouseWait,ClickHouseWaitFailure,EngineConfig}
 import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcPoolSizing,RuntimeFailure,StartFailure}
@@ -23,8 +24,8 @@ private[haystack] object StoreCommands {
 
   /** A declaration with one target section needs no selector, for compatibility with existing transfer files.
     * With both sections, `storage` must select the target explicitly. */
-  def bothStores(path:String):(Config,PostgresqlConfig,Target)={
-    val config=Config.load(Path.of(path));Auth.load(config.auth)
+  def bothStores(path:String,digests:DigestReader):(Config,PostgresqlConfig,Target)={
+    val config=Config.load(Path.of(path));Auth.withDigests(config.auth,digests)
     val source=config.postgresql.getOrElse(Config.fail())
     def clickhouse(section:ClickHouseConfig):Target={
       val uri=section.endpoint.uri
