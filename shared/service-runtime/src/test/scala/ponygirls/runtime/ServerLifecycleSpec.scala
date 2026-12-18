@@ -6,7 +6,7 @@ import distage.plugins.PluginConfig
 import izumi.distage.roles.launcher.AppShutdownInitiator
 import izumi.distage.testkit.model.TestConfig
 import izumi.fundamentals.platform.cli.model.EntrypointArgs
-import java.util.concurrent.CancellationException
+import java.util.concurrent.{CancellationException, TimeoutException}
 import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.testkit.BackendSpec
 import scala.concurrent.Promise
@@ -22,7 +22,7 @@ final class ControlledCommand extends ServerCommand with AppShutdownInitiator {
   def releaseAwaitLatch(): Unit = { stopped.trySuccess(()); () }
   def reportFailure(error: Throwable): Unit = throw error
   def execute(args: List[String]): IO[ExitCode] = (args match {
-    case List("held") => (IO(started.success(())) *> IO.never[ExitCode]).onCancel(IO(cancellations.incrementAndGet()).void).timeout(10.seconds)
+    case List("held") => (IO(started.success(())) *> IO.never[ExitCode]).timeout(10.seconds).onCancel(IO(cancellations.incrementAndGet()).void)
     case List("error") => IO.raiseError(new CancellationException)
     case List(status) => IO(ExitCode(status.toInt))
     case _ => IO.raiseError(new AssertionError("one argument required"))
@@ -39,11 +39,14 @@ final class ServerLifecycleSpec extends BackendSpec {
     }
   )
 
+  private def await(signal: Promise[Unit]): zio.Task[Unit] =
+    ZIO.fromFuture(_ => signal.future).timeoutFail(new TimeoutException("command signal was not delivered"))(zio.Duration.fromSeconds(10))
+
   "the process hook" should {
     "wait for cleanup without converting signal cancellation into a startup failure" in { (process: CatsProcess, command: ControlledCommand) =>
       for {
         running <- process.execute(List("held")).fork
-        _ <- ZIO.fromFuture(_ => command.started.future)
+        _ <- await(command.started)
         _ <- ZIO.attemptBlocking(process.shutdown())
         _ <- assertIO(command.cancellations.get() == 1 && command.releases.get() == 1)
         _ <- running.join
@@ -56,13 +59,13 @@ final class ServerLifecycleSpec extends BackendSpec {
 
   "the serving role" should {
     "cancel the command and await its finalizers on early release" in { (role: Serving[zio.IO], command: ControlledCommand) =>
-      role.start(EntrypointArgs.empty.copy(freeArgs = Vector("held"))).use(_ => ZIO.fromFuture(_ => command.started.future)) *>
+      role.start(EntrypointArgs.empty.copy(freeArgs = Vector("held"))).use(_ => await(command.started)) *>
         assertIO(command.cancellations.get() == 1 && command.releases.get() == 1)
     }
     "wake the host on a failed command without losing the exit code" in { (role: Serving[zio.IO], command: ControlledCommand) =>
       val status = 42
       for {
-        result <- role.start(EntrypointArgs.empty.copy(freeArgs = Vector(status.toString))).use(_ => ZIO.fromFuture(_ => command.stopped.future)).exit
+        result <- role.start(EntrypointArgs.empty.copy(freeArgs = Vector(status.toString))).use(_ => await(command.stopped)).exit
         _ <- assertIO(result.causeOption.exists(_.squash match {
           case reported: CatsProcess.Reported => reported.status.code == status
           case _ => false
