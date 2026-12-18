@@ -1,7 +1,7 @@
 package chronicle
 
 import cats.effect.IO
-import cats.syntax.all.*
+import izumi.functional.bio.{Error2,F}
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
@@ -44,6 +44,15 @@ private[chronicle] object HeldSearchVerify {
 
   private[chronicle] final class InconsistentJournal extends RuntimeException(null,null,false,false)
   private final class NonAdvancing extends RuntimeException(null,null,false,false)
+  type Issue = Failure | HeldPiecesWork.Invalid | InconsistentJournal
+  final case class Bounds(rows: Int,deadline: ReadDeadline)
+  trait Steps[F[+_,+_]] {
+    def read[A](step: Step)(work: Reading => A): F[Issue,A]
+    def beforeSecondLook: F[Nothing,Unit]
+  }
+  trait Walk[F[+_,+_]] {
+    def run(report: Finding => F[Nothing,Unit]): F[Nothing,Boolean]
+  }
 
   trait Lane {
     def read[A](step: Step)(work: Reading => A): A
@@ -67,10 +76,14 @@ private[chronicle] object HeldSearchVerify {
   private val descriptionHeader=ManifestDescription(Vector.empty,Set.empty,true,false,None)
   private val pairOrder=ProjectionAttribute.ordering
   private def uuid(raw: String): Option[UUID] = scala.util.Try(UUID.fromString(raw)).toOption.filter(_.toString==raw)
-  private def failure(e: Throwable): Failure = e match {
-    case r: RetrievalError => Failure.Port(r.code,r.reason)
-    case d: DomainError => Failure.Domain(d.code)
-    case _ => StorageFailure.classOf(e).fold(Failure.Unknown)(Failure.Store.apply)
+  // Only a failed joined read is audit evidence. A failed pause or report must escape the command.
+  def observed[A](action: => A): Either[Issue,A] = try Right(action) catch {
+    case e: InconsistentJournal => Left(e)
+    case _: NonAdvancing => Left(Failure.NonAdvancingSeek)
+    case e: HeldPiecesWork.Invalid => Left(e)
+    case r: RetrievalError => Left(Failure.Port(r.code,r.reason))
+    case d: DomainError => Left(Failure.Domain(d.code))
+    case NonFatal(e) => Left(StorageFailure.classOf(e).fold(Failure.Unknown)(Failure.Store.apply))
   }
 
   private final case class Point(row: Option[SearchFill.Source],life: Incarnation,head: Option[ManifestHead],
@@ -95,30 +108,11 @@ private[chronicle] object HeldSearchVerify {
     }
   }
   private val EmptyInventory=Inventory(0L,Wire.hash("chronicle-held-verifier-inventory-v1"))
-}
+  private final case class Audit(clean: Boolean,wanted: Inventory,checked: Inventory)
 
-/** A dark maintenance walk. Joined reads never hold a transaction across page boundaries or report payloads. */
-private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,beforeSecondLook: IO[Unit],rows: Int = 128,
-    deadline: ReadDeadline = ReadDeadline.StoreDefault) {
-  import HeldSearchVerify.*
   import HeldPiecesWork.{Subject,Invalid}
   import PiecesPreparationJournal.{Attempt,Key,Origin,Receipt as OrdinaryReceipt,State}
   import Result.*
-
-  require(rows>0 && rows<=Rows)
-
-  private def read[A](step: Step,address: Address)(work: Reading => A): IO[Either[Finding,A]] =
-    IO.blocking(lane.read(step)(work)).map(Right(_)).recover {
-      case _: InconsistentJournal => Left(Finding(address,InconsistentReceipt))
-      case _: NonAdvancing => Left(Finding(address,Unproved(step,Failure.NonAdvancingSeek)))
-      case e: Invalid => Left(Finding(address,Legacy(e.reason)))
-      case e: DomainError if e.code=="stale-publication" => Left(Finding(address,Moved))
-      case e: RetrievalError if step==Step.Content && e.reason.contains(UnavailableReason.Incomplete) =>
-        Left(Finding(address,IndexIncomplete))
-      case e: RetrievalError if step==Step.Content && (e.code=="stale-claim" || e.code=="conflict") =>
-        Left(Finding(address,IndexHeader))
-      case NonFatal(e) => Left(Finding(address,Unproved(step,failure(e))))
-    }
 
   private def withPoint[A](at: Reading,id: UUID,seen: Option[SearchFill.Source] = None)(work: (Point,Option[HeldPiecesWork.View]) => A): A = {
     val source=id.toString; val row=at.source(id)
@@ -210,60 +204,7 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
     }
   }
 
-  private def forward(seen: SearchFill.Source): IO[Either[Finding,Look]] = read(Step.Header,Address.Publication(seen.id.toString,None,None)) { at =>
-    withPoint(at,seen.id,Some(seen))((point,_) => Look(point,classify(at.index,point)))
-  }
-
-  private def inverse(after: Option[String]): IO[(Option[String],Either[Finding,Option[Inverse]])] = IO.defer {
-    var known=Option.empty[String]
-    read(Step.ManifestSeek,Address.Manifest(after)) { at =>
-      at.index.manifestRecords(after,1).headOption.map { record =>
-        if(after.exists(k => java.util.Arrays.compareUnsigned(k.getBytes(UTF_8),record.source.getBytes(UTF_8))>=0))
-          throw new NonAdvancing
-        known=Some(record.source)
-        val look=uuid(record.source).fold(Look(Point(None,record.incarnation,Some(record.head),Subject.Absent,None,None,None,None,None),Orphan)) { id =>
-          withPoint(at,id)((point,_) => Look(point,classify(at.index,point)))
-        }
-        Inverse(record,look)
-      }
-    }.map(answer => (known,answer.left.map(f => known.fold(f)(k => f.copy(address=Address.Publication(k,None,None))))))
-  }
-
   private def address(source: String,p: Point,slot: Option[Int] = None): Address = Address.Publication(source,slot,p.count)
-
-  /** A re-opened unit must still name both lifetimes and the whole checkpoint, not just the generation. */
-  private def page[A](step: Step,in: Inverse,slot: Option[Int])(work: (RetrievalReads,HeldPiecesWork.View,HeldPiecesWork.Subject.Ready) => A): IO[Either[Finding,A]] =
-    pageAt(step,in,slot)((_,index,legacy,ready) => work(index,legacy,ready))
-  private def pageAt[A](step: Step,in: Inverse,slot: Option[Int])(work: (Reading,RetrievalReads,HeldPiecesWork.View,HeldPiecesWork.Subject.Ready) => A): IO[Either[Finding,A]] = {
-    val source=in.record.source; val expected=in.look.point
-    read(step,address(source,expected,slot)) { at =>
-      withPoint(at,UUID.fromString(source)) { (live,legacy) =>
-        if(live!=expected) PublicationPieces.stale()
-        work(at,at.index,legacy.get,live.ready.get)
-      }
-    }
-  }
-
-  /** The stored ranges of the exact token, a bounded page a read to an empty page, must start at slot 0, each where the
-    * previous ended, and the last must end at N. Every reopened read rebinds the head and token through pageAt. */
-  private def partition(in: Inverse): IO[Option[Finding]] = {
-    val n=in.look.point.ready.get.binding.count.toLong; val token=in.record.head.pin.id
-    def fault(result: Result) = Some(Finding(address(in.record.source,in.look.point),result))
-    def walk(after: Option[StoredRange],end: Long): IO[Option[Finding]] =
-      pageAt(Step.Ranges,in,None)((at,_,_,_) => at.ranges(token,after,rows)).flatMap {
-        case Left(problem) => IO.pure(Some(problem))
-        case Right(None) => IO.pure(None)
-        case Right(Some(found)) if found.isEmpty => IO.pure(if(end==n) None else fault(RangeGap))
-        case Right(Some(found)) =>
-          val (next,bad)=found.foldLeft((end,Option.empty[Result])) { case ((at,seen),r) =>
-            val bound=if(r.first<0) Some(RangeSurplus) else if(r.first<at) Some(RangeOverlap) else if(at>=n) Some(RangeSurplus) else if(r.first>at) Some(RangeGap)
-              else if(r.first.toLong+r.count>n) Some(RangeSurplus) else None
-            (r.first.toLong+r.count,seen.orElse(bound))
-          }
-          bad.fold(IO.defer(walk(found.lastOption,next)))(result => IO.pure(fault(result)))
-      }
-    walk(None,0L)
-  }
 
   private def header(in: Inverse): Result = {
     val r=in.record; val p=in.look.point
@@ -277,29 +218,97 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
     else in.look.result
   }
 
-  private def verifyHeld(in: Inverse): IO[Option[Finding]] = {
-    val r=in.record; val p=in.look.point; val restore=p.restore.get; val b=p.ready.get.binding
-    def finding(result: Result,slot: Option[Int] = None)=Some(Finding(address(r.source,p,slot),result))
-    def intervals(after: Long): IO[Option[Finding]] = page(Step.Intervals,in,None)((_,legacy,s) => legacy.intervals(s.binding,after,rows)).flatMap {
-      case Left(problem) => IO.pure(Some(problem))
-      case Right(Some(next)) if next==after => IO.pure(finding(Legacy(HeldPiecesProof.Reason.Coverage)))
-      case Right(Some(next)) => IO.defer(intervals(next))
-      case Right(None) => partition(in).flatMap(_.fold(content(StageProgress.Empty,StageProgress.Empty))(found => IO.pure(Some(found))))
-    }
-    def content(wanted: StageProgress,actual: StageProgress): IO[Option[Finding]] = {
-      val first=wanted.next
-      page(Step.Content,in,Some(first)) { (index,legacy,s) =>
-        val pieces=legacy.pieces(s.binding,first,rows)
-        if(pieces.size>rows || pieces.size>b.count-first || pieces.isEmpty && first!=b.count) throw new Invalid(HeldPiecesProof.Reason.Coverage)
-        // This is an export proof, not the import borrow. Attribution, original form, rule and count come
-        // from the live publication above, joined to the exact already-installed life, head and attempt.
-        val held=HeldPublication(namespace,r.source,p.life,r.head.pin,Set(s.binding.source.owner),Some(s.binding.source.owner),
-          s.binding.rule,ManifestMode.Vectors(SearchUnits.profile(s.binding.profile),s.binding.form),s.binding.count,r.digest)
-        val v=index.publishedVectors(r.source,r.head.pin,first,pieces.size,deadline)(new HeldProof {
-          def verify(access: HeldAccess): Boolean = access==HeldAccess.Export(held)
+  /** A dark maintenance walk. Joined reads never hold a transaction across page boundaries or report payloads. */
+  final class Impl[F[+_,+_]: Error2](steps: Steps[F],bounds: Bounds) extends Walk[F] {
+    import bounds.{rows,deadline}
+
+    private def read[A](step: Step,address: Address)(work: Reading => A): F[Finding,A] =
+      steps.read(step)(work).leftMap { issue =>
+        Finding(address,issue match {
+          case _: InconsistentJournal => InconsistentReceipt
+          case e: Invalid => Legacy(e.reason)
+          case Failure.Domain("stale-publication") => Moved
+          case Failure.Port(_,Some(UnavailableReason.Incomplete)) if step==Step.Content => IndexIncomplete
+          case Failure.Port("stale-claim" | "conflict",_) if step==Step.Content => IndexHeader
+          case failure: Failure => Unproved(step,failure)
         })
-        if(v.held!=held) Left((IndexHeader,first))
-        else {
+      }
+
+    private def forward(seen: SearchFill.Source): F[Finding,Look] = read(Step.Header,Address.Publication(seen.id.toString,None,None)) { at =>
+      withPoint(at,seen.id,Some(seen))((point,_) => Look(point,classify(at.index,point)))
+    }
+
+    private def inverse(after: Option[String]): F[Nothing,(Option[String],Either[Finding,Option[Inverse]])] = F.unit.flatMap { _ =>
+      // A failure after the seek still belongs to that record, and the walk can advance past it.
+      var known=Option.empty[String]
+      read(Step.ManifestSeek,Address.Manifest(after)) { at =>
+        at.index.manifestRecords(after,1).headOption.map { record =>
+          if(after.exists(k => java.util.Arrays.compareUnsigned(k.getBytes(UTF_8),record.source.getBytes(UTF_8))>=0))
+            throw new NonAdvancing
+          known=Some(record.source)
+          val look=uuid(record.source).fold(Look(Point(None,record.incarnation,Some(record.head),Subject.Absent,None,None,None,None,None),Orphan)) { id =>
+            withPoint(at,id)((point,_) => Look(point,classify(at.index,point)))
+          }
+          Inverse(record,look)
+        }
+      }.attempt.map(answer => (known,answer.left.map(f => known.fold(f)(k => f.copy(address=Address.Publication(k,None,None))))))
+    }
+
+    /** A re-opened unit must still name both lifetimes and the whole checkpoint, not just the generation. */
+    private def page[A](step: Step,in: Inverse,slot: Option[Int])(work: (RetrievalReads,HeldPiecesWork.View,HeldPiecesWork.Subject.Ready) => A): F[Finding,A] =
+      pageAt(step,in,slot)((_,index,legacy,ready) => work(index,legacy,ready))
+    private def pageAt[A](step: Step,in: Inverse,slot: Option[Int])(work: (Reading,RetrievalReads,HeldPiecesWork.View,HeldPiecesWork.Subject.Ready) => A): F[Finding,A] = {
+      val source=in.record.source; val expected=in.look.point
+      read(step,address(source,expected,slot)) { at =>
+        withPoint(at,UUID.fromString(source)) { (live,legacy) =>
+          if(live!=expected) PublicationPieces.stale()
+          work(at,at.index,legacy.get,live.ready.get)
+        }
+      }
+    }
+
+    /** The stored ranges of the exact token, a bounded page a read to an empty page, must start at slot 0, each where the
+      * previous ended, and the last must end at N. Every reopened read rebinds the head and token through pageAt. */
+    private def partition(in: Inverse): F[Finding,Unit] = {
+      val n=in.look.point.ready.get.binding.count.toLong; val token=in.record.head.pin.id
+      def fault(result: Result): F[Finding,Unit] = F.fail(Finding(address(in.record.source,in.look.point),result))
+      def walk(after: Option[StoredRange],end: Long): F[Finding,Unit] =
+        pageAt(Step.Ranges,in,None)((at,_,_,_) => at.ranges(token,after,rows)).flatMap {
+          case None => F.unit
+          case Some(found) if found.isEmpty => if(end==n) F.unit else fault(RangeGap)
+          case Some(found) =>
+            val (next,bad)=found.foldLeft((end,Option.empty[Result])) { case ((at,seen),r) =>
+              val bound=if(r.first<0) Some(RangeSurplus) else if(r.first<at) Some(RangeOverlap) else if(at>=n) Some(RangeSurplus) else if(r.first>at) Some(RangeGap)
+                else if(r.first.toLong+r.count>n) Some(RangeSurplus) else None
+              (r.first.toLong+r.count,seen.orElse(bound))
+            }
+            bad.fold(walk(found.lastOption,next))(fault)
+        }
+      walk(None,0L)
+    }
+
+    private def verifyHeld(in: Inverse): F[Finding,Unit] = {
+      val r=in.record; val p=in.look.point; val restore=p.restore.get; val b=p.ready.get.binding
+      def finding(result: Result,slot: Option[Int] = None): F[Finding,Unit] = F.fail(Finding(address(r.source,p,slot),result))
+      def intervals(after: Long): F[Finding,Unit] = page(Step.Intervals,in,None)((_,legacy,s) => legacy.intervals(s.binding,after,rows)).flatMap {
+        case Some(next) if next==after => finding(Legacy(HeldPiecesProof.Reason.Coverage))
+        case Some(next) => intervals(next)
+        case None => partition(in) *> content(StageProgress.Empty,StageProgress.Empty)
+      }
+      def content(wanted: StageProgress,actual: StageProgress): F[Finding,Unit] = {
+        val first=wanted.next
+        page(Step.Content,in,Some(first)) { (index,legacy,s) =>
+          val pieces=legacy.pieces(s.binding,first,rows)
+          if(pieces.size>rows || pieces.size>b.count-first || pieces.isEmpty && first!=b.count) throw new Invalid(HeldPiecesProof.Reason.Coverage)
+          // This is an export proof, not the import borrow. Attribution, original form, rule and count come
+          // from the live publication above, joined to the exact already-installed life, head and attempt.
+          val held=HeldPublication(namespace,r.source,p.life,r.head.pin,Set(s.binding.source.owner),Some(s.binding.source.owner),
+            s.binding.rule,ManifestMode.Vectors(SearchUnits.profile(s.binding.profile),s.binding.form),s.binding.count,r.digest)
+          val v=index.publishedVectors(r.source,r.head.pin,first,pieces.size,deadline)(new HeldProof {
+            def verify(access: HeldAccess): Boolean = access==HeldAccess.Export(held)
+          })
+          if(v.held!=held) Left((IndexHeader,first))
+          else {
             val returned=if(pieces.isEmpty) Vector.empty else index.manifestPieces(r.source,r.head.pin,first,pieces.size)
             if(v.pieces.size!=pieces.size || returned.size!=pieces.size) Left((IndexContent,first))
             else {
@@ -313,15 +322,12 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
               bad.map(i => (IndexContent,first+i)).toLeft((pieces.foldLeft(wanted)(HeldProgress.append),
                 returned.foldLeft(actual)((digest,piece) => StageProgress.combine(digest,piece.digest))))
             }
-        }
-      }.flatMap {
-        case Left(problem) => IO.pure(Some(problem))
-        case Right(Left((result,slot))) => IO.pure(finding(result,Some(slot)))
-        case Right(Right((w,a))) if w.next<b.count => IO.defer(content(w,a))
-        case Right(Right((w,a))) if w!=a || w!=restore.appended => IO.pure(finding(IndexContent))
-        case Right(Right((w,_))) => attributes(in,None,0,HeldPiecesWork.EmptyPairs).map {
-          case Left(problem) => Some(problem)
-          case Right(pairs) =>
+          }
+        }.flatMap {
+          case Left((result,slot)) => finding(result,Some(slot))
+          case Right((w,a)) if w.next<b.count => content(w,a)
+          case Right((w,a)) if w!=a || w!=restore.appended => finding(IndexContent)
+          case Right((w,_)) => attributes(in,None,0,HeldPiecesWork.EmptyPairs).flatMap { pairs =>
             val seal=restore.seal
             // Recover the mapping from live immutable identity and freshly folded content, substituting
             // only the historical pre-install policy/head fence. Current policy does not certify bytes.
@@ -332,93 +338,100 @@ private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,befo
             if(pairs!=restore.pairs || seal.pairs!=pairs) finding(IndexAttributes)
             else if(independentlySealed!=seal || restore.effective!=seal.request.copy(target=seal.request.target.copy(replaces=restore.effective.target.replaces)))
               finding(InconsistentReceipt)
-            else None
+            else F.unit
+          }
         }
       }
+      intervals(0L)
     }
-    intervals(0L)
-  }
 
-  /** The installed side is one head's whole description (the existing maintenance API); the source
-    * side seeks bounded tag pages. Compare actual pairs in order, not a stored description digest. */
-  private def attributes(in: Inverse,after: Option[ProjectionAttribute],offset: Int,fold: HeldPiecesProof.Pairs): IO[Either[Finding,HeldPiecesProof.Pairs]] = {
-    val tagKey=SessionProjection.Keys.publishedTag.key
-    page(Step.Attributes,in,None) { (_,legacy,s) =>
-      val tags=after match {
-        case Some(p) if p.key.value>tagKey.value => Vector.empty
-        case _ => legacy.afterTag(s.binding,after.filter(_.key==tagKey).map(_.value.value),rows)
-      }
-      (s.fixed.filter(p => after.forall(pairOrder.lt(_,p)))++tags).distinct.sorted(using pairOrder).take(rows)
-    }.flatMap {
-      case Left(problem) => IO.pure(Left(problem))
-      case Right(pairs) =>
+    /** The installed side is one head's whole description (the existing maintenance API); the source
+      * side seeks bounded tag pages. Compare actual pairs in order, not a stored description digest. */
+    private def attributes(in: Inverse,after: Option[ProjectionAttribute],offset: Int,fold: HeldPiecesProof.Pairs): F[Finding,HeldPiecesProof.Pairs] = {
+      val tagKey=SessionProjection.Keys.publishedTag.key
+      page(Step.Attributes,in,None) { (_,legacy,s) =>
+        val tags=after match {
+          case Some(p) if p.key.value>tagKey.value => Vector.empty
+          case _ => legacy.afterTag(s.binding,after.filter(_.key==tagKey).map(_.value.value),rows)
+        }
+        (s.fixed.filter(p => after.forall(pairOrder.lt(_,p)))++tags).distinct.sorted(using pairOrder).take(rows)
+      }.flatMap { pairs =>
         val attrs=in.record.description.attributes; val end=offset+pairs.size
         if(attrs.slice(offset,end)!=pairs || pairs.isEmpty && offset!=attrs.size)
-          IO.pure(Left(Finding(address(in.record.source,in.look.point),IndexAttributes)))
-        else if(pairs.isEmpty) IO.pure(Right(fold))
-        else IO.defer(attributes(in,pairs.lastOption,end,pairs.foldLeft(fold)(HeldPiecesWork.pairFold)))
-    }
-  }
-
-  def run(report: Finding => Unit): IO[Boolean] = IO.defer {
-    var clean=true
-    var wanted=EmptyInventory; var checked=EmptyInventory
-    def emit(finding: Finding): IO[Unit] = IO {
-      finding.result match { case HeldResolvedPrefix | OrdinaryInstalled | NoPublication => (); case _ => clean=false }
-      report(finding)
-    }
-    def source(seen: SearchFill.Source): IO[Unit] = forward(seen).flatMap {
-      case Left(finding) => emit(finding)
-      case Right(look) => look.result match {
-        // The inverse walk reports success only after testing the actual installed record.
-        case HeldResolvedPrefix | OrdinaryInstalled => IO { wanted=wanted.append(look) }
-        case NoPublication => IO.unit
-        case _ => beforeSecondLook *> forward(seen).flatMap {
-          case Left(problem) => emit(problem)
-          case Right(second) => emit(Finding(address(seen.id.toString,look.point),if(second==look) look.result else Moved))
-        }
+          F.fail(Finding(address(in.record.source,in.look.point),IndexAttributes))
+        else if(pairs.isEmpty) F.pure(fold)
+        else attributes(in,pairs.lastOption,end,pairs.foldLeft(fold)(HeldPiecesWork.pairFold))
       }
     }
-    def sources(after: Option[UUID]): IO[Unit] = read(Step.SourceSeek,Address.Sources(after))(_.sources(after)).flatMap {
-      case Left(problem) => emit(problem)
-      case Right(rows) => rows.traverse_(source) *> rows.lastOption.fold(IO.unit)(row => IO.defer(sources(Some(row.id))))
-    }
-    def scan(in: Inverse): IO[Option[Finding]] = {
+
+    private def scan(in: Inverse): F[Finding,Unit] = {
       val where=address(in.record.source,in.look.point)
       in.look.result match {
         case HeldResolvedPrefix | OrdinaryInstalled => header(in) match {
           case HeldResolvedPrefix => verifyHeld(in)
-          case OrdinaryInstalled => partition(in).flatMap(_.fold(attributes(in,None,0,HeldPiecesWork.EmptyPairs).map(_.left.toOption))(found => IO.pure(Some(found))))
-          case bad => IO.pure(Some(Finding(where,bad)))
+          case OrdinaryInstalled => partition(in) *> attributes(in,None,0,HeldPiecesWork.EmptyPairs).void
+          case bad => F.fail(Finding(where,bad))
         }
-        case NoPublication => IO.pure(Some(Finding(where,Unexpected)))
-        case bad => IO.pure(Some(Finding(where,bad)))
+        case NoPublication => F.fail(Finding(where,Unexpected))
+        case bad => F.fail(Finding(where,bad))
       }
     }
-    def records(after: Option[String]): IO[Unit] = inverse(after).flatMap {
-      case (key,Left(problem)) => emit(problem) *> key.fold(IO.unit)(k => IO.defer(records(Some(k))))
-      case (_,Right(None)) => IO.unit
-      case (_,Right(Some(in))) =>
-        val where=address(in.record.source,in.look.point)
-        val check=scan(in).flatMap {
-          case Some(problem @ Finding(_,Unproved(_,_))) => emit(problem).as(true)
-          case Some(problem @ Finding(_,Moved)) => emit(problem).as(true)
-          case first => beforeSecondLook *> inverse(after).flatMap {
-            case (key,Left(problem)) => emit(problem).as(key.nonEmpty)
-            case (_,Right(Some(next))) if in==next => scan(next).flatMap {
-              case None if first.isEmpty => IO { checked=checked.append(next.look) } *> emit(Finding(where,in.look.result))
-              case Some(problem @ Finding(_,Unproved(_,_))) => emit(problem)
-              case Some(stable) if first.contains(stable) => emit(stable)
-              case other => emit(Finding(other.fold(where)(_.address),Moved))
-            }.as(true)
-            case (_,Right(_)) => emit(Finding(where,Moved)).as(true)
+
+    def run(report: Finding => F[Nothing,Unit]): F[Nothing,Boolean] = {
+      def emit(audit: Audit,finding: Finding): F[Nothing,Audit] = report(finding).as(finding.result match {
+        case HeldResolvedPrefix | OrdinaryInstalled | NoPublication => audit
+        case _ => audit.copy(clean=false)
+      })
+      def source(audit: Audit,seen: SearchFill.Source): F[Nothing,Audit] = forward(seen).attempt.flatMap {
+        case Left(finding) => emit(audit,finding)
+        case Right(look) => look.result match {
+          // The inverse walk reports success only after testing the actual installed record.
+          case HeldResolvedPrefix | OrdinaryInstalled => F.pure(audit.copy(wanted=audit.wanted.append(look)))
+          case NoPublication => F.pure(audit)
+          case _ => steps.beforeSecondLook *> forward(seen).attempt.flatMap {
+            case Left(problem) => emit(audit,problem)
+            case Right(second) => emit(audit,Finding(address(seen.id.toString,look.point),if(second==look) look.result else Moved))
           }
         }
-        check.flatMap(advance => if(advance) IO.defer(records(Some(in.record.source))) else IO.unit)
+      }
+      def sources(after: Option[UUID],audit: Audit): F[Nothing,Audit] = read(Step.SourceSeek,Address.Sources(after))(_.sources(after)).attempt.flatMap {
+        case Left(problem) => emit(audit,problem)
+        case Right(page) => F.foldLeft(page)(audit)(source).flatMap(next => page.lastOption.fold(F.pure(next))(row => sources(Some(row.id),next)))
+      }
+      def records(after: Option[String],audit: Audit): F[Nothing,Audit] = inverse(after).flatMap {
+        case (key,Left(problem)) => emit(audit,problem).flatMap(next => key.fold(F.pure(next))(k => records(Some(k),next)))
+        case (_,Right(None)) => F.pure(audit)
+        case (_,Right(Some(in))) =>
+          val where=address(in.record.source,in.look.point)
+          val check=scan(in).attempt.flatMap {
+            case Left(problem @ Finding(_,Unproved(_,_))) => emit(audit,problem).map(_ -> true)
+            case Left(problem @ Finding(_,Moved)) => emit(audit,problem).map(_ -> true)
+            case first => steps.beforeSecondLook *> inverse(after).flatMap {
+              case (key,Left(problem)) => emit(audit,problem).map(_ -> key.nonEmpty)
+              case (_,Right(Some(next))) if in==next => scan(next).attempt.flatMap {
+                case Right(_) if first.isRight => emit(audit.copy(checked=audit.checked.append(next.look)),Finding(where,in.look.result))
+                case Left(problem @ Finding(_,Unproved(_,_))) => emit(audit,problem)
+                case Left(stable) if first.left.toOption.contains(stable) => emit(audit,stable)
+                case other => emit(audit,Finding(other.fold(_.address,_ => where),Moved))
+              }.map(_ -> true)
+              case (_,Right(_)) => emit(audit,Finding(where,Moved)).map(_ -> true)
+            }
+          }
+          check.flatMap((next,advance) => if(advance) records(Some(in.record.source),next) else F.pure(next))
+      }
+      sources(None,Audit(true,EmptyInventory,EmptyInventory)).flatMap(records(None,_)).flatMap { audit =>
+        if(audit.clean && audit.wanted!=audit.checked)
+          emit(audit,Finding(Address.Inventories(audit.wanted.count,audit.checked.count),Moved)).map(_.clean)
+        else F.pure(audit.clean)
+      }
     }
-    sources(None) *> records(None) *> IO.defer {
-      if(clean && wanted!=checked) emit(Finding(Address.Inventories(wanted.count,checked.count),Moved))
-      else IO.unit
-    } *> IO(clean)
   }
+}
+
+private[chronicle] final class HeldSearchVerify(lane: HeldSearchVerify.Lane,beforeSecondLook: IO[Unit],rows: Int = 128,
+    deadline: ReadDeadline = ReadDeadline.StoreDefault) {
+  import HeldSearchVerify.*
+  require(rows>0 && rows<=Rows)
+  def run(report: Finding => Unit): IO[Boolean] =
+    SearchWalkModule.heldVerify(lane,beforeSecondLook,Bounds(rows,deadline),report)
 }

@@ -115,6 +115,24 @@ abstract class SearchVerifyContract(backend: PiecesPreparationContract.Backend) 
     onlySession(verify(f,false),HeadMissing,id)
   }}
 
+  test("cancellation between looks finishes only the interrupted report; rerunning starts a fresh count") { fixture { f =>
+    val (id,_)=ingest(f)
+    withHeads(f)(drop(_,id))
+    val lines=ListBuffer.empty[String]
+    var cancel=true
+    val verifier=new SearchVerify(lane(f),IO.defer(if(cancel) IO.canceled else IO.unit))
+    val check=SearchVerify.reporting(line => { lines+=line; () })(verifier.run(false,_))
+    val interrupted=check.start.flatMap(_.join).unsafeRunSync()
+    assert(interrupted.isCanceled)
+    assertEquals(lines.size,1)
+    assert(lines.head.split(" ").contains("completed=false"))
+    assertEquals(Report(false,lines.toList).counts("examined"),0L)
+    cancel=false
+    lines.clear()
+    onlySession(Report(check.unsafeRunSync(),lines.toList),HeadMissing,id)
+    assert(lines.last.split(" ").contains("completed=true"))
+  }}
+
   test("head-outdated: an installed head names an older revision") { fixture { f =>
     val (id,original)=ingest(f)
     assertEquals(f.archive.ingest(Owner,request(2,Some(original.source),1)).sessionId,id)

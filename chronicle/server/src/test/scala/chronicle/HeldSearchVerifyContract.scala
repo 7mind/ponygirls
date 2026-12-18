@@ -106,6 +106,31 @@ private[chronicle] abstract class HeldSearchVerifyContract(backend: PiecesPrepar
     }
   }
 
+  test("a failed read after a manifest key is known reports that key and continues the inverse walk") {
+    backend.use(config,SpaceForm.Piece) { f =>
+      val ids=List.fill(2) {
+        val id=f.archive.ingest(Owner,request(1,None,0)).sessionId
+        val c=claim(f,config)
+        assert(f.archive.publishProblems(c,rows(c,2,components)))
+        id.toString
+      }.sorted
+      val reason=StorageFailureClass.DeadlineExceeded
+      var failed=false
+      val observed=run(f.archive,selected=real => new Lane {
+        def read[A](step: Step)(work: HeldSearchVerify.Reading => A): A = {
+          val result=real.read(step)(work)
+          if(step==Step.ManifestSeek && !failed) {
+            failed=true
+            throw StorageFailure(reason,None,new RuntimeException("after read"))
+          }
+          result
+        }
+      })
+      assertEquals(observed,(false,List(Finding(Address.Publication(ids.head,None,None),Unproved(Step.ManifestSeek,Failure.Store(reason))),
+        Finding(Address.Publication(ids.last,None,Some(1)),OrdinaryInstalled))))
+    }
+  }
+
   test("a stable Chronicle omission, a missing publication and an orphan are separate facts") {
     backend.use(config,SpaceForm.Piece) { f =>
       def publish(n: Int): UUID = {
