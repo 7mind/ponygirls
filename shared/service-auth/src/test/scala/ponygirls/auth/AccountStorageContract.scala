@@ -328,7 +328,7 @@ abstract class AccountStorageContract(repo: Repo.AxisChoiceDef) extends AccountS
     }
   }
 
-  test("a refusal after deleting a session reaches the typed caller after rollback, becomes a dispatcher reply but a defect does not; only the committed replacement is announced") {
+  storageCase("a refusal after deleting a session reaches the typed caller after rollback, becomes a dispatcher reply but a defect does not; only the committed replacement is announced") { (fixture, keys) =>
     val conflict = AccountFailure("conflict")
     val defect = new IllegalStateException("synthetic failed side effect")
     val veto = new AtomicReference[Option[RuntimeException]](Some(conflict))
@@ -336,7 +336,7 @@ abstract class AccountStorageContract(repo: Repo.AxisChoiceDef) extends AccountS
       def installing(): Unit = ()
       def sessionEnded(owner: String, sessionId: String): Unit = veto.get.foreach(throw _)
     }
-    withEffects(AccountRules.standard, effects) { (storage, checked) =>
+    fixture.withEffects(AccountRules.standard, effects) { (storage, checked) =>
       val settings = AccountTransferSupport.unwritten(AccountTransferSupport.vault(keys)).settings
       val current = snapshot(declared, Some(settings))
       val notifications = new AtomicReference(Vector.empty[String])
@@ -370,8 +370,8 @@ abstract class AccountStorageContract(repo: Repo.AxisChoiceDef) extends AccountS
     }
   }
 
-  test("a failed reload source publishes the original failure without changing the last installed directory; a failed callback and log cannot suppress the next change") {
-    withStorage { storage =>
+  storageCase("a failed reload source publishes the original failure without changing the last installed directory; a failed callback and log cannot suppress the next change") { (fixture, _) =>
+    fixture.withStorage { storage =>
       val before = snapshot(declared, None)
       val after = snapshot(DeclaredDirectory(users.map(_.copy(displayName = "Alice II")) :+ users.head.copy(id = "bob", login = Some("bob")), Set.empty), None)
       val current = new AtomicReference[Either[Throwable, PlaneSnapshot]](Right(before))
