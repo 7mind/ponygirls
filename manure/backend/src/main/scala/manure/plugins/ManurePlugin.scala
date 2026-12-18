@@ -79,5 +79,5 @@ object ManurePlugin extends PluginDef:
   make[CheckedIO[Nothing,Double]].from((clock: DomainClock) => catalogueTime(clock))
   make[CatalogueRows[CheckedIO]].from[ArtifactCatalogueRows]
   include(catalogue[CheckedIO])
-  make[Http]
+  include(HttpModule)
   make[RuntimeServices]

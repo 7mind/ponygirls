@@ -38,7 +38,7 @@ private[manure] object SearchModule extends ModuleDef:
   }
 
 /** Cats-facing edges of the HTTP routes and the background supervisor. */
-final class Search(service: SearchService[CheckedIO]):
+final class Search(private[manure] val service: SearchService[CheckedIO]):
   def modes: List[wire.SearchMode] = service.modes
   def query(identity: Identity,q: wire.SearchQuery,origin: ApiOrigin): IO[wire.SearchPage] = service.query(identity,q,origin).rethrow
 

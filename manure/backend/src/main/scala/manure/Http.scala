@@ -10,29 +10,17 @@ import java.net.{URI, URLDecoder, URLEncoder}
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import scala.concurrent.duration.*
-import ponygirls.auth.{AccountCredential,AccountEvent,AccountFailure,AccountJson,AccountReply,AccountRequest,ClientAddress,ClientBucket,CookieEffect,ImperativeAccountApi,IndexingAccountEndpoint,LoginAttempt,PersistentCookie}
+import ponygirls.auth.{AccountEvent,AccountFailure,AccountJson,AccountReply,AccountScopes,ClientAddress,ImperativeAccountApi,IndexingAccountEndpoint,PersistentCookie}
 import ponygirls.auth.http4s.AccountReplies
 import ponygirls.runtime.CheckedIO
-
-final class Throttle(capacity: Int, clock: DomainClock):
-  private val entries = scala.collection.mutable.Map.empty[String,(Double,Int)]
-  def allow(key: String,limit: Int): Boolean = synchronized {
-    val now = clock.now
-    entries.filterInPlace((_,value) => now-value._1 < 60)
-    entries.get(key) match
-      case Some((start,count)) if count < limit => entries.update(key,(start,count+1)); true
-      case Some(_) => false
-      case None if entries.size < capacity => entries.update(key,(now,1)); true
-      case None => false
-  }
 
 /** Domain HTTP adapter. Raw bytes are NEVER put in generated JSON or read as an
   * entire file. Security context is resolved before route/body/domain effects.
   */
-final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[CheckedIO], auth: Auth, clock: DomainClock, search: Search, accounts: Accounts, plane: AccountPlane, models: ServingModels):
+final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: ServingModels,access: RequestAccess[CheckedIO],
+  management: ManagementRequests[CheckedIO],accounts: AccountRequests[CheckedIO],contents: ContentRequests[CheckedIO]):
   @volatile private var boundPort = config.port
   def setBoundPort(value: Int): Unit = boundPort = value
-  private val throttle = new Throttle(config.rateMapMaxEntries,clock)
   /** The files that answers hold open ([[HeldContent]]). An answer whose body nobody began to read keeps its file for
     * the request's time, counted from the open, and no longer. */
   private val held = new HeldContent(IO.sleep(config.requestTimeout))
@@ -43,10 +31,18 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[Chec
     * services (`Main.buildResources`); it may be run more than once, and beside itself: every call returns when
     * everything is closed. */
   def end: IO[Unit] = held.end
-  /** Edits of one artifact's values from its content pages, per client (§5.8) and minute. A reader of a public
-    * artifact needs no credential, so this and the limits of the values and of their history are what bound such
-    * writes. A manager's edits count against the manager's mutations instead. */
-  private val contentEditsPerMinute = 60
+  /** Retain the original refusal at the HTTP boundary; defects and cancellation stay on the request fiber. */
+  private def run[A](work: CheckedIO[RequestFailure,A]): IO[A] = work.flatMap {
+    case Right(value) => IO.pure(value)
+    case Left(error: ArtifactFailure.Store) => IO.raiseError(error.original)
+    case Left(ArtifactFailure.File(error)) => IO.raiseError(error)
+    case Left(ArtifactFailure.Admission(error)) => IO.raiseError(error)
+    case Left(error: SearchFailure) => IO.raiseError(error)
+  }
+  private def input[A](work: IO[A]): CheckedIO[DomainError,A] =
+    work.map[Either[DomainError,A]](Right(_)).recover { case refused: DomainError => Left(refused) }
+  private def accountInput[A](work: IO[A]): CheckedIO[DomainError | AccountFailure,A] =
+    input(work).recover[Either[DomainError | AccountFailure,A]] { case refused: AccountFailure => Left(refused) }
   private case class Context(origin: ApiOrigin,contentId: Option[String],mount: String):
     def content: Boolean = contentId.nonEmpty
     def insecure: Boolean = origin.insecure
@@ -92,33 +88,21 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[Chec
     if !config.loopbackDev && !origin.insecure then
       Require(config.trustedProxies.exists(_.contains(peer(req))) && header(req,"X-Forwarded-Proto").contains("https"), "tls-required")
     ctx
-  private case class Credentials(identity: Option[Identity],kind: String,raw: Option[String])
-  /** The one secret a request presents, with its kind (`bearer`, `cookie` or none), before any lookup. */
-  private def presentedSecret(req: Request[IO],ctx: Context): (Option[String],String) =
-    val authorization = header(req,"Authorization")
-    val cookie = Cookies.credential(header(req,"Cookie"),Cookies.sessionName(config.loopbackDev,ctx.insecure))
-    Require(!(authorization.nonEmpty && cookie.nonEmpty), "ambiguous-credentials")
-    val bearer = authorization.map { value =>
-      Require(value.startsWith("Bearer "), "unauthorized"); value.substring(7)
-    }
-    (bearer.orElse(cookie),if bearer.nonEmpty then "bearer" else if cookie.nonEmpty then "cookie" else "")
-  private def credentials(req: Request[IO],ctx: Context,publicAssets: Boolean): IO[Credentials] = IO(presentedSecret(req,ctx)).flatMap { (secret,kind) =>
-    secret match
-      case None => IO.pure(Credentials(None,kind,None))
-      case Some(_) if kind == "cookie" && publicAssets => IO.pure(Credentials(None,"",None))
-      case Some(value) =>
-        val principal = if kind == "bearer" then accounts.bearer(value) else accounts.browser(value)
-        principal.map { identity =>
-          Require(identity.nonEmpty, "unauthorized")
-          Credentials(identity,kind,secret)
-        }
-  }
-  private def required(c: Credentials): Identity = c.identity.getOrElse(throw DomainError("unauthorized"))
-  private def mutation(req: Request[IO],ctx: Context,c: Credentials): Unit =
-    val offered = originHeader(req)
-    Require(if c.kind == "cookie" then offered.contains(ctx.origin.value) else offered.forall(_ == ctx.origin.value), "forbidden")
-    val i = required(c)
-    Require(throttle.allow("mutation:" + i.userId,config.rateLimitPerMinute), "rate-limited")
+  private class Head(req: Request[IO],ctx: Context) extends RequestHead[CheckedIO]:
+    def origin: ApiOrigin = ctx.origin
+    def offered: CheckedIO[DomainError,Option[String]] = input(IO(originHeader(req)))
+    def client: String = clientAddress(req)
+    protected def cookie: Option[String] = Cookies.credential(header(req,"Cookie"),Cookies.sessionName(config.loopbackDev,ctx.insecure))
+    /** The one secret a request presents, with its kind (`bearer`, `cookie` or none), before any lookup. */
+    def credential: CheckedIO[DomainError,Option[RequestSecret]] = input(IO {
+      val authorization = header(req,"Authorization")
+      val session = cookie
+      Require(!(authorization.nonEmpty && session.nonEmpty), "ambiguous-credentials")
+      authorization.map { value =>
+        Require(value.startsWith("Bearer "), "unauthorized")
+        new RequestSecret(value.substring(7),cookie = false)
+      }.orElse(session.map(new RequestSecret(_,cookie = true)))
+    })
   private def sessionCookie(ctx: Context,value: String,clear: Boolean): String =
     Cookies.sessionName(config.loopbackDev,ctx.insecure) + "=" + (if clear then "" else value) +
       "; Path=/; HttpOnly; SameSite=Strict" + (if !config.loopbackDev && !ctx.insecure then "; Secure" else "") +
@@ -195,8 +179,6 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[Chec
   private def accountJson(req: Request[IO]): IO[io.circe.Json] =
     IO(Require(header(req,"Content-Type").exists(_.split(";",2)(0).trim == "application/json"), "bad-envelope")) *>
       body(req,math.min(AccountJson.maxBodyBytes,config.limits.maxRequestBodyBytes)).map(AccountJson.parseUtf8)
-  private def emptyAccountBody(req: Request[IO]): IO[Unit] = accountJson(req).flatMap(value =>
-    IO(Require(value.asObject.exists(_.isEmpty), "bad-envelope")))
   /** Empty exactly when the request carried no body bytes. */
   private def optionalAccountJson(req: Request[IO]): IO[Option[io.circe.Json]] =
     body(req,math.min(AccountJson.maxBodyBytes,config.limits.maxRequestBodyBytes)).flatMap { bytes =>
@@ -212,103 +194,60 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[Chec
     val forwarded = req.headers.headers.filter(_.name == CIString("X-Forwarded-For")).map(_.value).toVector
     ClientAddress.resolve(peer(req),forwarded,p => com.comcast.ip4s.IpAddress.fromString(p).nonEmpty && config.trustedProxies.exists(_.contains(p)))
   private val accountPrefix = "/api/account/v1"
-  private def accountRequest(req: Request[IO],body: Option[io.circe.Json],session: Option[AccountCredential],secret: Option[String]): AccountRequest =
-    AccountRequest(req.method.name,req.uri.path.renderString.stripPrefix(accountPrefix),body,accountActors(req),session,secret,clientAddress(req))
+  private final class AccountHead(req: Request[IO],ctx: Context) extends Head(req,ctx) with AccountInput[CheckedIO]:
+    def method: String = req.method.name
+    def path: String = req.uri.path.renderString.stripPrefix(accountPrefix)
+    def actors: Vector[String] = accountActors(req)
+    def cookieOnly: CheckedIO[DomainError,Option[String]] = input(IO {
+      Require(header(req,"Authorization").isEmpty, "ambiguous-credentials")
+      cookie
+    })
+    def body: CheckedIO[DomainError | AccountFailure,io.circe.Json] = accountInput(accountJson(req))
+    def optionalBody: CheckedIO[DomainError | AccountFailure,Option[io.circe.Json]] = accountInput(optionalAccountJson(req))
+    def tokenId: CheckedIO[DomainError,String] = input(IO {
+      val encodedId = path.stripPrefix("/tokens/").stripSuffix("/revoke")
+      val (id,trailing) = decoded("/" + encodedId)
+      Require(!trailing && !id.contains('/'), "bad-envelope")
+      id
+    })
   /** A security event after commit, one JSON line, with the allowlisted fields only. */
   private def audit(event: AccountEvent): IO[Unit] =
     IO.println("MANURE_ACCOUNT_EVENT " + io.circe.Json.fromFields(event.fields.map((k,v) => k -> io.circe.Json.fromString(v))).noSpaces)
   /** Manure keeps nothing open for a session, so a replaced session ends nothing here. */
   private def accountReply(ctx: Context,reply: AccountReply): IO[Response[IO]] =
     AccountReplies.write(reply,(status,body) => json(body,status.code),audit,secret => raw("Set-Cookie",sessionCookie(ctx,secret,false)),IO.unit)
-  /** A sign-in's response, and whether it established a session, which gives its window slot back. */
-  private final case class SignInOutcome(response: Response[IO],signedIn: Boolean)
-  /** One admitted sign-in attempt: the body, then the credential gate, the verification, the replacement of the previous
-    * session and the response. A failure is raised and keeps the attempt's slot. */
-  private def signInAttempt(req: Request[IO],ctx: Context,previous: Option[String])(attempt: LoginAttempt): IO[SignInOutcome] = auth.imperative match
-    case Some(settings) => accountJson(req).flatMap(value => plane.login(attempt,settings,accountRequest(req,Some(value),None,previous))).flatMap { reply =>
-      val signedIn = reply.cookie match
-        case CookieEffect.Set(_) => true
-        case CookieEffect.Keep => false
-      accountReply(ctx,reply).map(SignInOutcome(_,signedIn))
-    }
-    case None => accountJson(req).flatMap(value => IO(AccountJson.decodeLogin(value))).flatMap { (login,password) =>
-      plane.declaredLogin(attempt,login,password,previous).map {
-        case Some((user,session)) =>
-          SignInOutcome(json(io.circe.Json.obj("user" -> AccountJson.user(user))).putHeaders(raw("Set-Cookie",sessionCookie(ctx,session.secret,false))),true)
-        case None => SignInOutcome(accountFailure(DomainError("unavailable")).putHeaders(retryAfter(ImperativeAccountApi.UnavailableRetryAfterSeconds)),false)
-      }
-    }
-  /** The five endpoints that exist with the master switch off. */
-  private def declarativeAccountPath(method: Method,path: String): Boolean =
-    method == Method.GET && path == accountPrefix || method == Method.POST && (path == accountPrefix + "/logout" ||
-      path == accountPrefix + "/tokens" || path.startsWith(accountPrefix + "/tokens/") && path.endsWith("/revoke"))
-  /** The independent indexing routes and the imperative routes share the same cookie-only boundary. */
-  private def accountOperation(req: Request[IO],ctx: Context)(dispatch: AccountRequest => IO[AccountReply]): IO[Response[IO]] =
-    IO {
-      Require(header(req,"Authorization").isEmpty, "ambiguous-credentials")
-      Cookies.credential(header(req,"Cookie"),Cookies.sessionName(config.loopbackDev,ctx.insecure))
-    }.flatMap { secret => for
-      body <- optionalAccountJson(req)
-      session <- secret.flatTraverse(accounts.session)
-      reply <- dispatch(accountRequest(req,body,session,secret))
-      response <- accountReply(ctx,reply)
-    yield response }
+  private def signInReply(ctx: Context,result: SignInResult): CheckedIO[Nothing,Response[IO]] =
+    val answer = result match
+      case SignInResult.Dispatched(reply) => accountReply(ctx,reply)
+      case SignInResult.Declared(signed) => IO.pure(json(io.circe.Json.obj("user" -> AccountJson.user(signed.user)))
+        .putHeaders(raw("Set-Cookie",sessionCookie(ctx,signed.session.secret,false))))
+      case SignInResult.Busy => IO.pure(accountFailure(DomainError("unavailable")).putHeaders(retryAfter(ImperativeAccountApi.UnavailableRetryAfterSeconds)))
+    answer.map(Right(_))
   private def account(req: Request[IO],ctx: Context): IO[Response[IO]] = IO {
     Require(!ctx.content, "not-found")
     Require(!req.uri.renderString.contains("?"), "bad-envelope")
     val offered = originHeader(req)
     Require(if req.method == Method.GET then offered.forall(_ == ctx.origin.value) else offered.contains(ctx.origin.value), "forbidden")
   } *> {
-    val path = req.uri.path.renderString
+    val r = new AccountHead(req,ctx)
+    def ok = json(io.circe.Json.obj("ok" -> io.circe.Json.True))
+    def renewed(response: Response[IO],secret: RequestSecret) = response.putHeaders(raw("Set-Cookie",sessionCookie(ctx,secret.value,false)))
     if signInRoute(req) then
-      IO {
-        Require(header(req,"Authorization").isEmpty, "ambiguous-credentials")
-        Cookies.credential(header(req,"Cookie"),Cookies.sessionName(config.loopbackDev,ctx.insecure))
-      }.flatMap { previous =>
-        // The window comes before the body, the database and any derivation: a refused attempt costs nothing more.
-        plane.signIn(clientAddress(req))(signInAttempt(req,ctx,previous))(_.signedIn).map {
-          case Left(wait) => accountFailure(DomainError("rate-limited")).putHeaders(retryAfter(ImperativeAccountApi.retryAfterSeconds(wait)))
-          case Right(outcome) => outcome.response
-        }
+      accounts.login(r)(signInReply(ctx,_)).rethrow.map {
+        case Left(wait) => accountFailure(DomainError("rate-limited")).putHeaders(retryAfter(ImperativeAccountApi.retryAfterSeconds(wait)))
+        case Right(response) => response
       }
-    else if IndexingAccountEndpoint.route(req.method.name,path.stripPrefix(accountPrefix)).nonEmpty then
-      accountOperation(req,ctx)(plane.handleIndexing(config.indexingPolicy,_))
-    else if auth.imperative.nonEmpty && !declarativeAccountPath(req.method,path) then accountOperation(req,ctx)(plane.handle)
-    else if req.method == Method.GET && path == accountPrefix then IO(presentedSecret(req,ctx)).flatMap {
-      // The read authenticates the session in its own transaction. The mutations below resolve it first, to key their
-      // throttle before the body.
-      case (Some(secret),"cookie") => accounts.read(secret).map { (user,tokens) =>
-        json(AccountJson.account(user,tokens,Vector("api"))).putHeaders(raw("Set-Cookie",sessionCookie(ctx,secret,false)))
-      }
-      case _ => credentials(req,ctx,false) *> IO.raiseError(DomainError("unauthorized"))
+    else if IndexingAccountEndpoint.route(r.method,r.path).nonEmpty then accounts.indexing(r).rethrow.flatMap(accountReply(ctx,_))
+    else if req.method == Method.GET && r.path.isEmpty then accounts.read(r).rethrow.map { (view,secret) =>
+      renewed(json(AccountJson.account(view.user,view.tokens,AccountScopes.Api)),secret)
     }
-    else credentials(req,ctx,false).flatMap { c =>
-      IO {
-        Require(c.kind == "cookie", "unauthorized")
-        required(c)
-        c.raw.getOrElse(throw DomainError("unauthorized"))
-      }.flatMap { secret =>
-        val result = if req.method == Method.POST && path == "/api/account/v1/logout" then
-          IO(mutation(req,ctx,c)) *> emptyAccountBody(req) *> accounts.logoutAccount(secret,accountActors(req)).as(
-            json(io.circe.Json.obj("ok" -> io.circe.Json.True)).putHeaders(raw("Set-Cookie",sessionCookie(ctx,"",true))))
-        else if req.method == Method.POST && path == "/api/account/v1/tokens" then
-          IO(mutation(req,ctx,c)) *> accountJson(req).flatMap(value => IO(AccountJson.decodeIssue(value))).flatMap { (name,scopes) =>
-            IO(Require(scopes == Vector("api"), "forbidden")) *> accounts.issue(secret,name,accountActors(req)).map(value => json(AccountJson.issued(value)))
-          }
-        else if req.method == Method.POST && path.startsWith("/api/account/v1/tokens/") && path.endsWith("/revoke") then
-          val encodedId = path.stripPrefix("/api/account/v1/tokens/").stripSuffix("/revoke")
-          IO(mutation(req,ctx,c)) *> emptyAccountBody(req) *> IO {
-            val (id,trailing) = decoded("/" + encodedId)
-            Require(!trailing && !id.contains('/'), "bad-envelope")
-            id
-          }.flatMap(id => accounts.revoke(secret,id,accountActors(req))).as(json(io.circe.Json.obj("ok" -> io.circe.Json.True)))
-        else IO.raiseError(DomainError("not-found"))
-        result.map { response =>
-          if response.headers.headers.exists(_.name == CIString("Set-Cookie")) then response
-          else response.putHeaders(raw("Set-Cookie",sessionCookie(ctx,secret,false)))
-        }
-      }
-    }
+    else if req.method == Method.POST && r.path == "/logout" then
+      accounts.logout(r).rethrow.as(ok.putHeaders(raw("Set-Cookie",sessionCookie(ctx,"",true))))
+    else if req.method == Method.POST && r.path == "/tokens" then
+      accounts.issue(r).rethrow.map((value,secret) => renewed(json(AccountJson.issued(value)),secret))
+    else if req.method == Method.POST && r.path.startsWith("/tokens/") && r.path.endsWith("/revoke") then
+      accounts.revoke(r).rethrow.map(renewed(ok,_))
+    else accounts.other(r).rethrow.flatMap(accountReply(ctx,_))
   }
   /** The answer to a refusal of the models' plane, in Manure's own codes, as the failure every management path
     * answers ([[failure]], under the nil request id: such a request has none): a path or a method the plane does not
@@ -339,18 +278,8 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[Chec
     * `unauthorized`, whatever was read and also where the read failed. What the view asked for is delivered with the
     * session's cookie renewed; a refusal of the plane (it answers one, it does not fail) is delivered as it is. */
   private def modelsRequest(req: Request[IO],ctx: Context): IO[Response[IO]] =
-    IO(Require(originHeader(req).forall(_ == ctx.origin.value), "forbidden")) *> credentials(req,ctx,false).flatMap { c =>
-      IO {
-        Require(c.kind == "cookie", "unauthorized")
-        (required(c),c.raw.getOrElse(throw DomainError("unauthorized")))
-      }.flatMap { (identity,secret) =>
-        modelsPlane.routes(req).flatMap { answer =>
-          accounts.browser(secret).map { current =>
-            Require(current.contains(identity), "unauthorized")
-            if answer.status.isSuccess then answer.putHeaders(raw("Set-Cookie",sessionCookie(ctx,secret,false))) else answer
-          }
-        }
-      }
+    access.models(new Head(req,ctx))(modelsPlane.routes(req).map(Right(_))).rethrow.map { (answer,secret) =>
+      if answer.status.isSuccess then answer.putHeaders(raw("Set-Cookie",sessionCookie(ctx,secret.value,false))) else answer
     }
   private def decoded(rawPath: String): (String,Boolean) =
     Require(rawPath.startsWith("/"), "invalid-path")
@@ -379,115 +308,55 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[Chec
     val values = req.uri.query.multiParams.getOrElse(key,Seq.empty)
     Require(values.size <= 1, "bad-envelope"); values.headOption
   private def url(ctx: Context,id: String): String = config.contentUrl(id,ctx.origin)
-  private def summary(ctx: Context,a: Artifact): wire.Artifact = CurrentWire.artifact(a,url(ctx,a.id))
-  private def dispatch(req: Request[IO],ctx: Context,c: Credentials,e: wire.ClientEnvelope): IO[Response[IO]] =
-    c.identity.traverse_ { expected =>
-      val secret = c.raw.getOrElse(throw DomainError("unauthorized"))
-      val current = c.kind match
-        case "cookie" => accounts.browser(secret)
-        case "bearer" => accounts.bearer(secret)
-        case _ => IO.raiseError(DomainError("unauthorized"))
-      current.flatMap(principal => IO(Require(principal.contains(expected), "unauthorized")))
-    }.flatMap(_ => command(req,ctx,c,e))
-  private def command(req: Request[IO],ctx: Context,c: Credentials,e: wire.ClientEnvelope): IO[Response[IO]] =
-    val result: IO[wire.Result] = e.command match
-      case _: wire.Command.Version => IO.pure(wire.Result.Version(wire.VersionInfo(CurrentWire.version,List(CurrentWire.version))))
-      case _: wire.Command.GetCapabilities =>
-        IO.pure(wire.Result.CapabilityInfo(wire.Capabilities(if config.contentMode == "path" then wire.ContentMode.Path else wire.ContentMode.Subdomain,
-          search.modes,true,config.limits.chunkBytes,config.limits.maxListLimit,config.limits.maxRequestBodyBytes,
-          config.limits.maxFileBytes,config.limits.maxArtifactBytes,config.limits.maxFilesPerArtifact,31536000,CataloguePolicy.Id)))
-      case _: wire.Command.Whoami => IO(wire.Result.Identity(CurrentWire.principal(required(c))))
-      case _: wire.Command.Login => IO(Require(originHeader(req).contains(ctx.origin.value), "forbidden")) *> IO.raiseError(DomainError("bad-envelope"))
-      case _: wire.Command.Logout =>
-        IO(mutation(req,ctx,c)) *> logout(c).as(wire.Result.Ok())
-      case wire.Command.ListArtifacts(q) => catalogue.list(required(c),q).rethrow.map { (items,next) => wire.Result.Catalogue(wire.CataloguePage(items.map(summary(ctx,_)).toList,next)) }
-      case wire.Command.InitUpload(name,kind,visibility,expiry,files,tags,hostname,projectPath) =>
-        IO(mutation(req,ctx,c)) *> artifacts.init(required(c),InitUpload(name,CurrentWire.kind(kind),CurrentWire.visibility(visibility),CurrentWire.manifest(files),expiry.map(_.toLong),tags.toVector,hostname,projectPath))
-          .map(a => wire.Result.UploadInitialized(a.artifact.id,config.limits.chunkBytes,url(ctx,a.artifact.id),a.externalPassword))
-      case wire.Command.GetArtifact(id) => artifacts.info(required(c),id).map(a => wire.Result.ArtifactInfo(summary(ctx,a)))
-      case wire.Command.GetManifest(id) =>
-        val visible = c.identity match
-          case Some(identity) => artifacts.info(identity,id)
-          case None => artifacts.contentInfo(id,None,None,None)
-        visible.map(a => wire.Result.ArtifactManifest(CurrentWire.manifest(a)))
-      case wire.Command.GetUploadStatus(id) => artifacts.status(required(c),id).map { p =>
-        wire.Result.UploadProgress(wire.UploadStatus(id,CurrentWire.state(p.state),config.limits.chunkBytes,p.files.map(f =>
-          wire.FileProgress(f.path,f.size,f.receivedBytes,f.ranges.map((s,e) => wire.ByteRange(s,e)).toList)).toList))
-      }
-      case wire.Command.PatchArtifact(id,patch) =>
-        val expiry = patch.expiry match
-          case _: wire.ExpiryChange.Keep => TtlPatch.Unchanged
-          case _: wire.ExpiryChange.Clear => TtlPatch.Never
-          case wire.ExpiryChange.Set(seconds) => TtlPatch.After(seconds.toLong)
-        IO(mutation(req,ctx,c)) *> artifacts.patch(required(c),id,ArtifactPatch(patch.name,patch.visibility.map(CurrentWire.visibility),expiry))
-          .map(a => wire.Result.ArtifactPatched(summary(ctx,a.artifact),a.externalPassword))
-      case wire.Command.DeleteArtifact(id) => IO(mutation(req,ctx,c)) *> artifacts.delete(required(c),id).as(wire.Result.Ok())
-      case wire.Command.GetExternalPassword(id) => IO(mutation(req,ctx,c)) *> artifacts.externalPassword(required(c),id).map(wire.Result.ExternalPasswordRetrieved.apply)
-      case wire.Command.RotateExternalPassword(id) => IO(mutation(req,ctx,c)) *> artifacts.rotate(required(c),id).map(wire.Result.PasswordRotated.apply)
-      case wire.Command.FinishUpload(id) => IO(mutation(req,ctx,c)) *> artifacts.finish(required(c),id).map(a => wire.Result.UploadFinished(id,CurrentWire.state(a.state),url(ctx,id)))
-      case wire.Command.CreateGrant(id) => IO(mutation(req,ctx,c)) *> artifacts.createGrant(required(c),id).map(g => wire.Result.GrantCreated(g,config.limits.oneTimeGrantTtl.toInt))
-      case wire.Command.Search(q) => search.query(required(c),q,ctx.origin).map(wire.Result.SearchResults.apply)
-      case wire.Command.GetValues(id) => artifacts.values(required(c),id).map(v => wire.Result.ValuesInfo(CurrentWire.values(v)))
-      case wire.Command.PutValues(id,change) => IO(mutation(req,ctx,c)) *> artifacts.putValues(required(c),id,CurrentWire.change(change)).map(v => wire.Result.ValuesInfo(CurrentWire.values(v)))
-      case wire.Command.SetEditable(id,editable) => IO(mutation(req,ctx,c)) *> artifacts.setEditable(required(c),id,editable).map(v => wire.Result.ValuesInfo(CurrentWire.values(v)))
-      case wire.Command.ListEdits(id,before,limit) => artifacts.edits(required(c),id,before,limit).map { (page,next) =>
-        wire.Result.EditHistory(wire.EditPage(page.map(CurrentWire.edit).toList,next))
-      }
-    result.map { result =>
+  private def dispatch(r: Head,ctx: Context,caller: Option[RequestCaller],e: wire.ClientEnvelope): IO[Response[IO]] =
+    run(management.dispatch(r,caller,e.command)).map { result =>
       val response = envelope(e.requestId,result)
       if e.command.isInstanceOf[wire.Command.Logout] then response.putHeaders(raw("Set-Cookie",sessionCookie(ctx,"",true))) else response
     }
-  private def logout(c: Credentials): IO[Unit] =
-    if c.kind == "cookie" then accounts.logout(c.raw.getOrElse(throw DomainError("unauthorized")))
-    else artifacts.logout(required(c))
   // Shared design system (shared/ui-web), copied into the dashboard directory as ui/ at packaging time;
   // the content shell (unlock_shell_dir) carries its own ui/ copy for the content-origin pages.
   private val dashboardUiAssets = Set("ui/tokens.css","ui/components.css","ui/theme-init.js","ui/icons.js","ui/fonts/InterVariable.woff2")
   private def dashboardAsset(req: Request[IO]): Boolean =
     val path = req.uri.path.renderString
     req.method == Method.GET && (path == "/" || Set("/favicon.svg","/app.js","/styles.css","/current-protocol.js","/current-schema.js","/quick-upload.js","/sha256.js","/common.js","/detail.js","/upload.js","/upload.css","/overlays.js","/account.js","/account-client.js","/account.css","/models.js","/models-client.js","/models.css")(path) || dashboardUiAssets(path.drop(1)) || path.startsWith("/current/"))
-  private def api(req: Request[IO],ctx: Context): IO[Response[IO]] = credentials(req,ctx,dashboardAsset(req)).flatMap { c =>
-    apiRequest(req,ctx,c).map { response =>
-      if c.kind == "cookie" && response.status != Status.Unauthorized && !response.headers.headers.exists(_.name == CIString("Set-Cookie")) then
-        response.putHeaders(raw("Set-Cookie",sessionCookie(ctx,c.raw.getOrElse(throw DomainError("unauthorized")),false)))
-      else response
+  private def api(req: Request[IO],ctx: Context): IO[Response[IO]] =
+    val r = new Head(req,ctx)
+    access.caller(r,dashboardAsset(req)).rethrow.flatMap { caller =>
+      apiRequest(req,ctx,r,caller).map { response => caller match
+        case Some(c) if c.secret.cookie && response.status != Status.Unauthorized && !response.headers.headers.exists(_.name == CIString("Set-Cookie")) =>
+          response.putHeaders(raw("Set-Cookie",sessionCookie(ctx,c.secret.value,false)))
+        case _ => response
+      }
     }
-  }
-  private def apiRequest(req: Request[IO],ctx: Context,c: Credentials): IO[Response[IO]] =
+  private def apiRequest(req: Request[IO],ctx: Context,r: Head,caller: Option[RequestCaller]): IO[Response[IO]] =
     val path = req.uri.path.renderString
     if req.method == Method.POST && path == "/api/current" then
       readJson(req).flatMap { value =>
         val id = CurrentWire.requestId(value)
-        IO(CurrentWire.command(value)).flatMap(dispatch(req,ctx,c,_)).handleError(e => failure(id,e))
+        IO(CurrentWire.command(value)).flatMap(dispatch(r,ctx,caller,_)).handleError(e => failure(id,e))
       }
     else if req.method == Method.POST && path == "/api/current/login" then
-      IO(Require(originHeader(req).contains(ctx.origin.value), "forbidden")) *> IO.raiseError(DomainError("bad-envelope"))
+      management.legacyLogin(r).rethrow
     else if req.method == Method.POST && path == "/api/current/logout" then
-      IO(mutation(req,ctx,c)) *> form(req) *> logout(c).as(
+      run(management.formLogout(r,caller,input(form(req).void))).as(
         Response[IO](Status.SeeOther).putHeaders(raw("Location","/"),raw("Set-Cookie",sessionCookie(ctx,"",true))))
     else if req.method == Method.PUT && path.matches("/api/current/artifacts/[0-9a-f]{32}/chunks") then
       val id = path.split("/")(4)
-      IO(mutation(req,ctx,c)) *> IO {
+      val chunk = IO {
         val path = query(req,"path").getOrElse(throw DomainError("bad-envelope"))
         val offset = query(req,"offset").getOrElse(throw DomainError("invalid-range"))
         Require(offset.matches("[0-9]+"), "invalid-range")
         val n = try offset.toLong catch case _: NumberFormatException => throw DomainError("invalid-range")
         val hash = header(req,"X-Chunk-SHA256").getOrElse(throw DomainError("invalid-range"))
         (path,n,hash)
-      }.flatMap { (file,offset,hash) => body(req,config.limits.chunkBytes).flatMap { bytes =>
-        artifacts.putChunk(required(c),id,file,offset,bytes,hash).map { received =>
-          json(CurrentWire.encode(wire.ChunkReceipt.codecJson,wire.ChunkReceipt(file,offset,bytes.length,received)))
-        }
-      }}
+      }.flatMap { (file,offset,hash) => body(req,config.limits.chunkBytes).map(UploadChunk(file,offset,_,hash)) }
+      run(management.chunk(r,caller,id,input(chunk))).map(receipt => json(CurrentWire.encode(wire.ChunkReceipt.codecJson,receipt)))
     else if req.method == Method.GET && path.matches("/api/current/artifacts/[0-9a-f]{32}/files/.+/content") then
       val id = path.split("/")(4)
       val encoded = path.substring(("/api/current/artifacts/" + id + "/files/").length).stripSuffix("/content")
       val (file,_) = decoded("/" + encoded)
-      c.identity match
-        case Some(identity) => artifacts.downloadable(identity,id).flatMap(serveFile(req,ctx,_,file,true,c.identity))
-        case None => serveFile(req,ctx,id,file,true,None)
+      run(management.download(caller,id)).flatMap(serveFile(req,ctx,_,file,true,caller.map(_.identity)))
     else if dashboardAsset(req) then
-      c.identity.foreach(auth.human)
       asset(config.dashboardDir,if path == "/" then "index.html" else path.drop(1),ctx,true)
     else IO.raiseError(DomainError("not-found"))
   private def asset(directory: Option[Path],name: String,ctx: Context,dashboard: Boolean): IO[Response[IO]] = IO.blocking {
@@ -550,9 +419,6 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[Chec
     "attachment; filename=\"" + fallback + "\"; filename*=UTF-8''" + encoded(base)
   /** The password header a content request presents for a file; a management request has none. */
   private def filePassword(req: Request[IO],ctx: Context): Option[String] = if ctx.content then header(req,"X-Manure-Password") else None
-  private def serveFile(req: Request[IO],ctx: Context,id: String,path: String,attachment: Boolean,identity: Option[Identity]): IO[Response[IO]] =
-    val grant = if ctx.content then presented(req,ctx,id) else None
-    artifacts.contentInfo(id,grant,filePassword(req,ctx),identity).flatMap(serveFile(req,ctx,_,path,attachment,identity))
   /** Serves a file of an artifact the caller has just authorised with what this request presents for a file: its
     * grant, its password header and `identity`. Opening the file authorises again.
     *
@@ -848,59 +714,34 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[Chec
         "<h1>password required</h1><form method=\"post\" action=\"" + ctx.mount + "/__manure/unlock\">" +
         "<label>External password<input type=\"password\" name=\"password\" autocomplete=\"off\" required></label><button type=\"submit\">unlock</button></form></body></html>"
       IO.pure(Response[IO](status).withEntity(html).putHeaders(raw("Content-Type","text/html; charset=utf-8"),raw("Referrer-Policy","strict-origin")))
-  private def contentCommand(req: Request[IO],ctx: Context,id: String,command: wire.ContentCommand,requestId: UUID): IO[Response[IO]] = command match
-    case wire.ContentCommand.Unlock(password) =>
-      IO {
-        Require(originHeader(req).contains(ctx.contentOrigin), "forbidden")
-        Require(throttle.allow("unlock:" + id + ":" + ClientBucket.of(clientAddress(req)),config.unlockRatePerMinute), "rate-limited")
-      } *> artifacts.unlock(id,password).map { (value,expiry) =>
-        envelope(requestId,wire.Result.Ok()).putHeaders(raw("Set-Cookie",contentCookie(ctx,id,value,expiry,false)))
-      }
-    case wire.ContentCommand.RedeemGrant(value) =>
-      IO(Require(originHeader(req).contains(ctx.origin.value), "forbidden")) *> artifacts.redeem(id,value).map { (value,expiry) =>
-        envelope(requestId,wire.Result.Ok()).putHeaders(raw("Set-Cookie",contentCookie(ctx,id,value,expiry,false)))
-      }
-    case _: wire.ContentCommand.Logout =>
-      IO(Require(originHeader(req).contains(ctx.contentOrigin), "forbidden")) *>
-        presented(req,ctx,id).traverse_(artifacts.logoutContent).as(envelope(requestId,wire.Result.Ok())
-          .putHeaders(raw("Set-Cookie",contentCookie(ctx,id,"",0,true))))
-    case _: wire.ContentCommand.GetManifest =>
-      artifacts.contentInfo(id,presented(req,ctx,id),header(req,"X-Manure-Password"),None)
-        .map(a => envelope(requestId,wire.Result.ArtifactManifest(CurrentWire.manifest(a))))
-    case _: wire.ContentCommand.GetValues =>
-      artifacts.contentValues(id,presented(req,ctx,id),header(req,"X-Manure-Password"))
-        .map(v => envelope(requestId,wire.Result.ValuesInfo(CurrentWire.values(v))))
-    case wire.ContentCommand.PutValues(change) =>
-      IO {
-        Require(originHeader(req).contains(ctx.contentOrigin), "forbidden")
-        Require(throttle.allow("edit:" + id + ":" + ClientBucket.of(clientAddress(req)),contentEditsPerMinute), "rate-limited")
-      } *> artifacts.putContentValues(id,presented(req,ctx,id),header(req,"X-Manure-Password"),CurrentWire.change(change))
-        .map(v => envelope(requestId,wire.Result.ValuesInfo(CurrentWire.values(v))))
-  /** What the request's first authorisation found, where a document navigation made it before [[content]] is
-    * entered ([[contentNavigation]]). A fallback, the unlock page's policy or the exchange of a session for a grant,
-    * is chosen by this result and by nothing that a later unit of the request finds (owner decisions Q379, Q383). */
-  private enum First:
-    /** No navigation asked: `content`'s own authorisation is the request's first unit. */
-    case Here
-    /** Authorised with this request's grant alone: the artifact. */
-    case Authorised(a: Artifact)
-    /** Refused `password-required`: at a path that is not under `/__manure/` the unlock page's policy is the
-      * answer, by this refusal and without another authorisation. The viewer's path authorises once more, with the
-      * password a request may offer: a later unit, whose refusal is the route's failure answer. */
-    case Locked(refusal: DomainError)
-    /** Refused, and nothing led on from it: every authorisation `content` makes is a later unit of the request, and
-      * its refusal is the route's failure answer. */
-    case Refused
-  /** `first`: what a document navigation's authorisation found before this is entered, if one was made. */
-  private def content(req: Request[IO],ctx: Context,id: String,first: First): IO[Response[IO]] =
+  private final class ContentHead(req: Request[IO],ctx: Context,val id: String) extends Head(req,ctx) with ContentInput[CheckedIO]:
     val path = req.uri.path.renderString.stripPrefix(ctx.mount)
+    def contentOrigin: String = ctx.contentOrigin
+    def grant: CheckedIO[DomainError,Option[String]] = input(IO(presented(req,ctx,id)))
+    def password: CheckedIO[DomainError,Option[String]] = input(IO(filePassword(req,ctx)))
+    def continuation: CheckedIO[DomainError,String] = input(IO {
+      val viewerPrefix = if path.startsWith("/__manure/view/") then "/__manure/view" else ""
+      val localPath = path.stripPrefix(viewerPrefix)
+      val (file,trailing) = decoded(if localPath.isEmpty then "/" else localPath)
+      ctx.mount + viewerPrefix + "/" + encoded(file) + (if file.nonEmpty && trailing then "/" else "")
+    })
+  private def contentCommand(r: ContentHead,ctx: Context,command: wire.ContentCommand,requestId: UUID): IO[Response[IO]] =
+    run(contents.command(r,command)).map {
+      case ContentAnswer.Result(result) => envelope(requestId,result)
+      case ContentAnswer.SetGrant(grant) => envelope(requestId,wire.Result.Ok())
+        .putHeaders(raw("Set-Cookie",contentCookie(ctx,r.id,grant.value,grant.expiry,false)))
+      case ContentAnswer.ClearGrant => envelope(requestId,wire.Result.Ok()).putHeaders(raw("Set-Cookie",contentCookie(ctx,r.id,"",0,true)))
+    }
+  /** `first`: what a document navigation's authorisation found before this is entered, if one was made. */
+  private def content(req: Request[IO],ctx: Context,r: ContentHead,first: First): IO[Response[IO]] =
+    val path = r.path
     if req.method == Method.GET && ctx.mount.nonEmpty && path.isEmpty then
       IO.pure(Response[IO](Status.SeeOther).putHeaders(raw("Location",ctx.mount + "/")))
     else if path.startsWith("/api/") then IO.raiseError(DomainError("not-found"))
     else if req.method == Method.POST && path == "/__manure/current" then
       readJson(req).flatMap { value =>
         val rid = CurrentWire.requestId(value)
-        IO(CurrentWire.content(value)).flatMap(e => contentCommand(req,ctx,id,e.command,e.requestId)).handleError(e => failure(rid,e))
+        IO(CurrentWire.content(value)).flatMap(e => contentCommand(r,ctx,e.command,e.requestId)).handleError(e => failure(rid,e))
       }
     else if req.method == Method.POST && Set("/__manure/unlock","/__manure/grant","/__manure/logout")(path) then
       form(req).flatMap { fields =>
@@ -908,7 +749,7 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[Chec
           case "/__manure/unlock" => wire.ContentCommand.Unlock(fields.getOrElse("password",""))
           case "/__manure/grant" => wire.ContentCommand.RedeemGrant(fields.getOrElse("grant",""))
           case _ => wire.ContentCommand.Logout()
-        contentCommand(req,ctx,id,command,new UUID(0L,0L)).map { response =>
+        contentCommand(r,ctx,command,new UUID(0L,0L)).map { response =>
           response.withStatus(Status.SeeOther).withBodyStream(Stream.empty)
             .putHeaders(raw("Content-Length","0"),raw("Location",ctx.mount + "/"))
         }.handleErrorWith {
@@ -924,76 +765,42 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[Chec
       val name = path.stripPrefix("/__manure/shell/")
       IO(Require(contentShell(name), "not-found")) *> asset(config.unlockShellDir,name,ctx,false)
     else if req.method == Method.GET && path.startsWith("/__manure/viewer/") then
-      artifacts.contentInfo(id,presented(req,ctx,id),header(req,"X-Manure-Password"),None).flatMap { _ =>
+      run(contents.authorise(r)).flatMap { _ =>
         val name = path.stripPrefix("/__manure/viewer/")
         Require(viewerAssets(name), "not-found")
         viewerBytes(name).map(bytes => Response[IO](Status.Ok).withEntity(bytes).putHeaders(raw("Content-Type",mime(name))))
       }
     else if req.method == Method.GET && path == "/__manure/" + editableScript then
-      artifacts.contentInfo(id,presented(req,ctx,id),header(req,"X-Manure-Password"),None) *>
+      run(contents.authorise(r)) *>
         viewerBytes(editableScript).map(bytes => Response[IO](Status.Ok).withEntity(bytes).putHeaders(raw("Content-Type",mime(editableScript))))
     else if req.method == Method.GET && path.startsWith("/__manure/raw/") then
       val (file,trailing) = decoded("/" + path.stripPrefix("/__manure/raw/"))
       Require(!trailing, "not-found")
-      serveFile(req,ctx,id,file,false,None)
+      run(contents.authorise(r)).flatMap(serveFile(req,ctx,_,file,false,None))
     else if req.method == Method.GET && path.startsWith("/__manure/view/") then
       val (file,trailing) = decoded("/" + path.stripPrefix("/__manure/view/"))
-      val password = filePassword(req,ctx)
-      // The navigation's authorisation is this one unless the request also offers a password.
-      (first match
-        case First.Authorised(a) if password.isEmpty => IO.pure(a)
-        case _ => artifacts.contentInfo(id,presented(req,ctx,id),password,None)
-      ).flatMap { a =>
+      run(contents.viewer(r,first)).flatMap { a =>
         Require(!trailing && a.manifest.exists(e => !e.directory && e.path == file) && viewerKind(file).nonEmpty, "not-found")
         if header(req,"Range").nonEmpty || config.viewerDir.isEmpty then serveFile(req,ctx,a,file,false,None)
         else viewerShell(ctx,a,file)
       }
     else if req.method == Method.GET && path.startsWith("/__manure/files/") && path.endsWith("/content") then
       val (file,_) = decoded("/" + path.stripPrefix("/__manure/files/").stripSuffix("/content"))
-      serveFile(req,ctx,id,file,true,None)
+      run(contents.authorise(r)).flatMap(serveFile(req,ctx,_,file,true,None))
     else if req.method == Method.GET && path == "/__manure/password" then
-      artifacts.externalInfo(id).flatMap(_ => unlockPage(ctx))
+      run(contents.passwordPage(r.id)).flatMap(_ => unlockPage(ctx))
     else if req.method == Method.GET && !path.startsWith("/__manure/") then
       val (file,trailing) = decoded(if path.isEmpty then "/" else path)
-      // The unlock page's policy belongs to the request's first authorisation and to nothing after it (owner
-      // decisions Q379 and Q383): to the one made here when no navigation made one, and to a navigation's refusal,
-      // which is answered without asking again. What any later unit of the request refuses, an authorisation made
-      // here after a navigation's was refused and led nowhere, a second authorisation with a password or the open
-      // of the file, is the route's failure answer as it is, `401` with the refusal's code: no page, and no `404`
-      // in its place.
-      (first match
-        case First.Authorised(a) => IO.pure(Right(a))
-        case First.Locked(refusal) => IO.pure(Left(refusal))
-        case First.Here | First.Refused => artifacts.contentInfo(id,presented(req,ctx,id),None,None).attempt
-      ).flatMap {
-        case Right(a) =>
-          val isDirectory = a.kind == ArtifactKind.Directory && (file.isEmpty ||
-            a.manifest.exists(e => e.path.startsWith(file + "/") || e.directory && e.path == file))
-          if isDirectory && file.nonEmpty && !trailing then
-            IO.pure(Response[IO](Status.SeeOther).putHeaders(raw("Location",ctx.mount + "/" + encoded(file) + "/")))
-          else
-            val prefix = if file.isEmpty then "" else file + "/"
-            val index = Vector("index.html","index.htm").map(prefix + _).find(p => a.manifest.exists(e => !e.directory && e.path == p))
-            if isDirectory && index.isEmpty then directoryPage(ctx,a,file)
-            else
-              val target = if isDirectory then index.get
-                else if file.isEmpty && a.kind == ArtifactKind.File then a.manifest.find(!_.directory).map(_.path).getOrElse("")
-                else if trailing then file + "/index.html" else file
-              val negotiates = file.isEmpty && a.kind == ArtifactKind.File && viewerKind(target).nonEmpty && config.viewerDir.nonEmpty
-              val response = if negotiates && header(req,"Range").isEmpty && acceptsViewer(req) then
-                viewerShell(ctx,a,target)
-              // `a` was authorised by the grant alone: a file request that offers a password is authorised with it.
-              else if filePassword(req,ctx).isEmpty then serveFile(req,ctx,a,target,false,None)
-              else serveFile(req,ctx,id,target,false,None)
-              response.map(r => if negotiates then r.putHeaders(raw("Vary","Accept")) else r)
-        case Left(d: DomainError) if d.code == "password-required" && first != First.Refused =>
-          // Only the external entry point is a password page. Preserve the
-          // locked-path contract: trusted shell siblings or 404 JSON, never
-          // turn an unknown file or revoked file grant into a 200 HTML body.
-          if file.isEmpty then unlockPage(ctx)
-          else if !trailing && Set("styles.css","unlock.js","index.html")(file) then asset(config.unlockShellDir,file,ctx,false)
-          else IO.raiseError(DomainError("not-found"))
-        case Left(error) => IO.raiseError(error)
+      run(contents.entry(r,first,file,trailing)).flatMap {
+        case ContentEntry.Unlock => unlockPage(ctx)
+        case ContentEntry.UnlockAsset => asset(config.unlockShellDir,file,ctx,false)
+        case ContentEntry.Redirect => IO.pure(Response[IO](Status.SeeOther).putHeaders(raw("Location",ctx.mount + "/" + encoded(file) + "/")))
+        case ContentEntry.Directory(a) => directoryPage(ctx,a,file)
+        case ContentEntry.File(a,target) =>
+          val negotiates = file.isEmpty && a.kind == ArtifactKind.File && viewerKind(target).nonEmpty && config.viewerDir.nonEmpty
+          val response = if negotiates && header(req,"Range").isEmpty && acceptsViewer(req) then viewerShell(ctx,a,target)
+            else run(contents.file(r,a)).flatMap(serveFile(req,ctx,_,target,false,None))
+          response.map(answer => if negotiates then answer.putHeaders(raw("Vary","Accept")) else answer)
       }
     else IO.raiseError(DomainError("not-found"))
   /** Path hosting shares the management host by explicit low-security opt-in.
@@ -1003,66 +810,32 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue[Chec
     * Subdomain content deliberately cannot see the host-only session cookie.
     */
   private def contentNavigation(req: Request[IO],ctx: Context,id: String): IO[Response[IO]] =
-    val path = req.uri.path.renderString.stripPrefix(ctx.mount)
+    val r = new ContentHead(req,ctx,id)
     val document = req.method == Method.GET && header(req,"Sec-Fetch-Mode").contains("navigate") &&
       header(req,"Sec-Fetch-Dest").contains("document")
-    val target = !path.startsWith("/api/") && (!path.startsWith("/__manure/") || path.startsWith("/__manure/view/"))
-    if config.contentMode != "path" || !document || !target then content(req,ctx,id,First.Here)
-    else
-      // The fallbacks belong to the request's first unit and to nothing after it (owner decisions Q379 and Q383):
-      // what a refusal leads on to, the unlock page's policy or the exchange of the session for a grant, is decided
-      // by this first authorisation alone. What any later unit of the request refuses, a second authorisation with
-      // a password or the open of the file, is the route's failure answer as it is: it asks for no credential,
-      // writes no grant and takes no further unit.
-      artifacts.contentInfo(id,presented(req,ctx,id),None,None).attempt.flatMap {
-        case Right(a) => content(req,ctx,id,First.Authorised(a))
-        // External navigation belongs to the existing unlock-page/path policy,
-        // not to the internal management-session exchange. The policy answers by this refusal: at a path that
-        // is not under `/__manure/` the content is not asked for its own authorisation again.
-        case Left(d: DomainError) if d.code == "password-required" => content(req,ctx,id,First.Locked(d))
-        case Left(d: DomainError) if d.code == "grant-required" =>
-          IO {
-            // Validate before either the inert continuation or grant effects.
-            Require(originHeader(req).forall(_ == ctx.origin.value), "forbidden")
-            val viewerPrefix = if path.startsWith("/__manure/view/") then "/__manure/view" else ""
-            val localPath = path.stripPrefix(viewerPrefix)
-            val (file,trailing) = decoded(if localPath.isEmpty then "/" else localPath)
-            val location = ctx.mount + viewerPrefix + "/" + encoded(file) + (if file.nonEmpty && trailing then "/" else "")
-            location
-          }.flatMap { location => credentials(req,ctx,false).flatMap { c =>
-            if c.kind.isEmpty then
-              // Strict cookies are withheld on cross-site links. An inert local
-              // document establishes the site before one browser-initiated retry.
-              // The marker is not authority; no cookie still means no grant.
-              val continued = req.uri.query.multiParams.contains("manure-continue")
-              val next = location + "?manure-continue=1"
-              val refresh = if continued then "" else "<meta http-equiv=\"refresh\" content=\"0;url=" + htmlAttribute(next) + "\">"
-              val message = if continued then "Sign in to open this internal artifact." else "Continuing to internal artifact…"
-              val link = if continued then "/#/artifact/" + id else next
-              IO.pure(Response[IO](if continued then Status.Unauthorized else Status.Ok).withEntity(
-                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Manure · Internal artifact</title>" + faviconLink(ctx) + refresh +
-                  "</head><body><main><p>" + message + "</p><a href=\"" + htmlAttribute(link) + "\">" +
-                  (if continued then "Sign in on dashboard" else "Continue") + "</a></main></body></html>")
-                .putHeaders(raw("Content-Type","text/html; charset=utf-8"),raw("Referrer-Policy","no-referrer"),
-                  raw("Content-Security-Policy","default-src 'none'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")))
-            // No session to exchange: the request is the content's, whose authorisations are later units now.
-            else if c.kind != "cookie" then content(req,ctx,id,First.Refused)
-            else
-              IO {
-                val identity = required(c)
-                auth.human(identity)
-                Require(throttle.allow("navigation:" + identity.userId,config.rateLimitPerMinute), "rate-limited")
-                identity
-              }.flatMap { identity =>
-                artifacts.createGrant(identity,id).flatMap(artifacts.redeem(id,_)).map { (value,expiry) =>
-                  val response = Response[IO](Status.SeeOther).putHeaders(raw("Location",location),raw("Content-Length","0"),
-                    raw("Set-Cookie",contentCookie(ctx,id,value,expiry,false)))
-                  response.withHeaders(Headers(response.headers.headers :+ raw("Set-Cookie",sessionCookie(ctx,c.raw.getOrElse(throw DomainError("unauthorized")),false))))
-                }
-              }
-          }}
-        case Left(error) => IO.raiseError(error)
-      }
+    val target = !r.path.startsWith("/api/") && (!r.path.startsWith("/__manure/") || r.path.startsWith("/__manure/view/"))
+    run(contents.navigate(r,document && target)).flatMap {
+      case Navigation.Serve(first) => content(req,ctx,r,first)
+      case Navigation.Continue(location) =>
+        // Strict cookies are withheld on cross-site links. An inert local
+        // document establishes the site before one browser-initiated retry.
+        // The marker is not authority; no cookie still means no grant.
+        val continued = req.uri.query.multiParams.contains("manure-continue")
+        val next = location + "?manure-continue=1"
+        val refresh = if continued then "" else "<meta http-equiv=\"refresh\" content=\"0;url=" + htmlAttribute(next) + "\">"
+        val message = if continued then "Sign in to open this internal artifact." else "Continuing to internal artifact…"
+        val link = if continued then "/#/artifact/" + id else next
+        IO.pure(Response[IO](if continued then Status.Unauthorized else Status.Ok).withEntity(
+          "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Manure · Internal artifact</title>" + faviconLink(ctx) + refresh +
+            "</head><body><main><p>" + message + "</p><a href=\"" + htmlAttribute(link) + "\">" +
+            (if continued then "Sign in on dashboard" else "Continue") + "</a></main></body></html>")
+          .putHeaders(raw("Content-Type","text/html; charset=utf-8"),raw("Referrer-Policy","no-referrer"),
+            raw("Content-Security-Policy","default-src 'none'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")))
+      case Navigation.Redirect(location,grant,session) =>
+        val response = Response[IO](Status.SeeOther).putHeaders(raw("Location",location),raw("Content-Length","0"),
+          raw("Set-Cookie",contentCookie(ctx,id,grant.value,grant.expiry,false)))
+        IO.pure(response.withHeaders(Headers(response.headers.headers :+ raw("Set-Cookie",sessionCookie(ctx,session.value,false)))))
+    }
   val app: HttpApp[IO] = org.http4s.HttpApp[IO] { req =>
     IO(context(req)).attempt.flatMap {
       case Left(error) => IO.pure(secure(if accountPath(req) then planeAnswer(accountFailure(error)) else failure(new UUID(0L,0L),error),false))

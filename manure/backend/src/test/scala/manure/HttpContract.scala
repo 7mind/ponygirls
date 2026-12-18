@@ -40,8 +40,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val auth = new Auth(config.users,config.accounts)
     val search = SearchFixture.query(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = AccountFixture.accounts(metadata,auth)
-    new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      AccountFixture.plane(metadata,auth,accounts,gate,hasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
+    AccountFixture.http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
+      metadata,gate,hasher,BackendFixture.unmeasured)
   /** The adapter over accounts and artifacts that count the metadata transactions they start (on PostgreSQL each one
       * pooled database transaction); `afterCommit` follows the commit of the n-th of them. */
   private final class Counted(val http: Http,transactions: AtomicInteger):
@@ -59,9 +59,10 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       def read[A](body: MetadataReads => A): IO[A] = transaction(body)
     new Counted(adapter(f,metadata,TestArtifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c,FastPasswordHasher),transactions)
   }
+  private val commandRequestId = UUID.fromString("01234567-89ab-4def-8123-456789abcdef")
   private def command(c: wire.Command,token: Option[String],origin: Option[String] = None): Request[IO] =
     request(Method.POST,"/api/current",token,origin).withEntity(CurrentWire.encode(wire.ClientEnvelope.codecJson,
-      wire.ClientEnvelope(UUID.fromString("01234567-89ab-4def-8123-456789abcdef"),"1.0.0",c)).noSpaces)
+      wire.ClientEnvelope(commandRequestId,"1.0.0",c)).noSpaces)
       .putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
   private def browserLogin(h: Http): IO[org.http4s.Response[IO]] = h.app.run(
     request(Method.POST,"/api/account/v1/login",None,Some("http://127.0.0.1:47329"))
@@ -125,6 +126,65 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         assertEquals(response.status.code,401)
         assertEquals(body.result.asInstanceOf[wire.Result.Error].failure.code,wire.ErrorCode.Unauthorized)
         assert(!response.headers.headers.exists(_.name == CIString("Set-Cookie")))
+      }
+    yield ()
+  }}
+  test("a revoked bearer cannot dispatch even a public command after its body is read") { run { (f,h) =>
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
+    val actor = Vector(AccountJson.actor(f.identity.userId))
+    for
+      cookie <- browserCookie(h)
+      session = cookie.split("=",2)(1)
+      issued <- accounts.issue(session,"short-lived",actor)
+      original = command(wire.Command.Version(),Some(issued.secret))
+      before <- h.app.run(original)
+      revoke = accounts.revoke(session,issued.token.id,actor)
+      after <- h.app.run(original.withBodyStream(fs2.Stream.eval(revoke).drain ++ original.body))
+      answer <- after.as[String].map(text => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)))
+      _ <- IO {
+        assertEquals((before.status.code,after.status.code),(200,401))
+        assertEquals(answer.requestId,commandRequestId)
+        assert(!after.headers.headers.exists(_.name == CIString("Set-Cookie")))
+      }
+    yield ()
+  }}
+  test("a session ended just after admission receives neither a Models answer nor the plane's own refusal") { run { (f,h) =>
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
+    val root = ponygirls.retrieval.ModelsPlane.Root
+    def check(path: String,status: Int): IO[Unit] = for
+      cookie <- browserCookie(h)
+      asked = request(Method.GET,path).putHeaders(Header.Raw(CIString("Cookie"),cookie))
+      live <- h.app.run(asked)
+      revoking <- counted(f,n => if n == 1 then accounts.logout(cookie.split("=",2)(1)) else IO.unit)
+      (revoked,_,units) <- revoking.run(asked)
+      _ <- IO {
+        assertEquals(live.status.code,status)
+        assertEquals(live.headers.headers.exists(_.name == CIString("Set-Cookie")),status == 200)
+        assertEquals((revoked.status.code,units),(401,2))
+        assert(!revoked.headers.headers.exists(_.name == CIString("Set-Cookie")))
+      }
+    yield ()
+    check(root,200) *> check(root + "/missing",404)
+  }}
+  test("chunk admission spends the same user window as an account mutation before either request reads its body") { run { (f,_) =>
+    val h = app(f,_.copy(rateLimitPerMinute=1))
+    val origin = "http://127.0.0.1:47329"
+    val id = "a"*32
+    for
+      cookie <- browserCookie(h)
+      pulled <- Deferred[IO,Unit]
+      body = fs2.Stream.eval(pulled.complete(()).void).drain
+      chunk = request(Method.PUT,s"/api/current/artifacts/$id/chunks",Some(f.token)).withBodyStream(body)
+      denied <- h.app.run(chunk.putHeaders(Header.Raw(CIString("Origin"),"https://other.invalid")))
+      missingPath <- h.app.run(chunk)
+      logout = request(Method.POST,"/api/account/v1/logout",None,Some(origin)).withBodyStream(body).putHeaders(
+        Header.Raw(CIString("Cookie"),cookie),Header.Raw(CIString("Content-Type"),"application/json"))
+      limited <- h.app.run(logout)
+      read <- h.app.run(request(Method.GET,"/api/account/v1").putHeaders(Header.Raw(CIString("Cookie"),cookie)))
+      consumed <- pulled.tryGet
+      _ <- IO {
+        assertEquals((denied.status.code,missingPath.status.code,limited.status.code,read.status.code),(403,400,429,200))
+        assertEquals(consumed,None)
       }
     yield ()
   }}
@@ -490,6 +550,16 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     traversal <- h.app.run(request(Method.GET,"/current/../../manure/db.js"))
     _ <- IO(assertEquals(traversal.status.code,404))
   yield () }}
+  test("refusal precedence for requests with no credentials and a foreign origin") { run { (_,h) =>
+    val origin = Some("https://other.invalid")
+    val id = "a"*32
+    for
+      denied <- h.app.run(command(wire.Command.DeleteArtifact(id),None,origin))
+      form <- h.app.run(request(Method.POST,"/api/current/logout",None,origin))
+      chunk <- h.app.run(request(Method.PUT,s"/api/current/artifacts/$id/chunks",None,origin))
+      _ <- IO(assertEquals((denied.status.code,form.status.code,chunk.status.code),(401,401,403)))
+    yield ()
+  }}
   test("generated management mutations require exact Origin for cookie but absent allowed bearer") { run { (f,h) =>
     val init = wire.Command.InitUpload("empty",wire.ArtifactKind.Directory,wire.Visibility.Internal,None,Nil,Nil,None,None)
     for
@@ -1508,8 +1578,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val artifacts = TestArtifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults)
     val search = SearchFixture.query(faults.search(f.backend.stores(config).search),f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = AccountFixture.accounts(metadata,auth)
-    (faults,new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      AccountFixture.plane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))
+    (faults,AccountFixture.http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
+      metadata,gate,FastPasswordHasher,BackendFixture.unmeasured))
   }
   test("a unit that the store fails is answered 503 unavailable with Retry-After 5 at every route, whatever the class: the credential's unit and the operation's, of a command, a query and a file, the unit in which the file is opened included; nothing of a refused unit is stored") { leg.resource.use { f => failingApp(f).flatMap { (faults,h) =>
     /** The status, the failure's code and the Retry-After of `r` when the unit `skip` units on of `port` fails. */
