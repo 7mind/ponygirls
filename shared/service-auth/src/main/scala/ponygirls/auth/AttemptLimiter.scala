@@ -4,7 +4,7 @@ import cats.effect.{IO, Ref, Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import distage.ModuleDef
-import ponygirls.runtime.CheckedIO
+import ponygirls.runtime.{CheckedIO, CheckedModule}
 import java.net.{Inet4Address, InetAddress}
 import java.time.{Clock, Duration, Instant}
 import java.util.concurrent.atomic.AtomicBoolean
@@ -43,7 +43,7 @@ final class AttemptLimiter(capacity: Int, loginAttempts: Int, clock: Clock) {
   private val globalSignups = new FixedWindows(SignupsGlobal, GlobalSignupWindow, 1)
   private val proofs = new FixedWindows(ProofFailuresPerActor, ProofWindow, capacity)
 
-  private val window = AuthPolicyGraph.checked[SignInWindow[CheckedIO]](new ModuleDef {
+  private val window = CheckedModule.wire[SignInWindow[CheckedIO]](new ModuleDef {
     include(SignInWindow.logic[CheckedIO])
     make[String => Either[Duration, () => Unit]].fromValue(slot)
     make[SignInSlots[CheckedIO]].from[Slots]

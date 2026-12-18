@@ -9,11 +9,11 @@ import org.http4s.{Header, MediaType, Method, Request, Response, Status}
 import org.http4s.dsl.io.*
 import org.typelevel.ci.CIString
 import org.typelevel.vault.Key
-import ponygirls.auth.{AccountEvent, AccountFailure, AccountIssued, AccountJson, AccountReply, AccountSnapshot, AccountView, AuthPolicyGraph, Captured,
+import ponygirls.auth.{AccountEvent, AccountFailure, AccountIssued, AccountJson, AccountReply, AccountSnapshot, AccountView, Captured,
   DeclarativeAccountService, ImperativeAccountApi, ImperativeSettings, IndexingAccountEndpoint, LoginAttempt, SignedIn}
 import ponygirls.auth.boundary.{BoundaryRefused, CredentialAccept, CredentialSelection, OriginPolicy, Presented, PresentedHeaders, Refusal,
   SecureAttribute, SessionCookie, SessionCookies}
-import ponygirls.runtime.CheckedIO
+import ponygirls.runtime.{CheckedIO, CheckedModule}
 import scala.concurrent.duration.FiniteDuration
 
 /** A service's choices for its account plane. `current` is the configuration supplier of its transport decisions
@@ -138,7 +138,7 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
     def handled(dispatch: => CheckedIO[AccessFailure, Response[IO]]): CheckedIO[Nothing, Response[IO]] = AccountPlane.this.handled(dispatch).map(Right(_))
   }
 
-  private val flow = AuthPolicyGraph.checked[AccountFlow[CheckedIO, Response[IO]]](new ModuleDef {
+  private val flow = CheckedModule.wire[AccountFlow[CheckedIO, Response[IO]]](new ModuleDef {
     include(AccountFlow.logic[CheckedIO, Response[IO]])
     make[PlaneAccounts[CheckedIO]].fromValue(Accounts)
     make[PlaneResponses[CheckedIO, Response[IO]]].fromValue(Responses)

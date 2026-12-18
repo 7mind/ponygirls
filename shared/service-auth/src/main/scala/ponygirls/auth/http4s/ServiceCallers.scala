@@ -4,9 +4,9 @@ import cats.effect.IO
 import distage.ModuleDef
 import org.http4s.{Header, Request, Response}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountSnapshot, AuthPolicyGraph, CallerReads, Captured, DeclarativeAccountService}
+import ponygirls.auth.{AccountSnapshot, CallerReads, Captured, DeclarativeAccountService}
 import ponygirls.auth.boundary.{CredentialAccept, OriginPolicy, Presented, PresentedHeaders, SecureAttribute, SessionCookie, SessionCookies}
-import ponygirls.runtime.CheckedIO
+import ponygirls.runtime.{CheckedIO, CheckedModule}
 
 private[http4s] object CheckedAccess {
   def apply[A](work: => IO[A]): CheckedIO[AccessFailure, A] = IO.defer(work).map(Right(_)).recover { case refused: AccessFailure => Left(refused) }
@@ -45,7 +45,7 @@ final case class ServiceCallerSettings[S, C](origins: S => OriginPolicy, cookies
   * service maps each to its own failure. */
 final class ServiceCallers[S <: AccountSnapshot[S], C](service: DeclarativeAccountService[S], settings: ServiceCallerSettings[S, C]) {
   import ServiceCallers.*
-  private val policy = AuthPolicyGraph.checked[CallerPolicy[CheckedIO]](new ModuleDef {
+  private val policy = CheckedModule.wire[CallerPolicy[CheckedIO]](new ModuleDef {
     include(CallerPolicy.logic[CheckedIO])
     make[RequestAmbiguity].fromValue(settings.ambiguity)
     make[SessionCookies].fromValue(settings.cookies)

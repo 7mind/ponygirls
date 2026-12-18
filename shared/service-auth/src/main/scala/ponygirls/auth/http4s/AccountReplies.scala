@@ -1,17 +1,16 @@
 package ponygirls.auth.http4s
 
 import cats.effect.IO
-import distage.ModuleDef
 import io.circe.Json
 import izumi.functional.bio.Applicative2
 import org.http4s.{Header, Response, Status}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountEvent, AccountReply, AuthPolicyGraph, ImperativeAccountApi}
-import ponygirls.runtime.CheckedIO
+import ponygirls.auth.{AccountEvent, AccountReply, ImperativeAccountApi}
+import ponygirls.runtime.{CheckedIO, CheckedIOError}
 
 /** The reply writer of the account protocol's dispatched requests, also for a service that keeps its own account boundary. */
 object AccountReplies {
-  private given Applicative2[CheckedIO] = AuthPolicyGraph.checked[Applicative2[CheckedIO]](new ModuleDef {})
+  private given Applicative2[CheckedIO] = new CheckedIOError
   private[http4s] def render(reply: AccountReply, respond: (Status, Json) => Response[IO]): Response[IO] =
     respond(Status.fromInt(reply.status).fold(throw _, identity), reply.body)
       .putHeaders(reply.retryAfterSeconds.toList.map(seconds => Header.Raw(CIString("Retry-After"), seconds.toString))*)
