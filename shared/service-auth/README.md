@@ -94,7 +94,8 @@ writing units run one at a time, every other write of the service, for every att
 
   The proofs of a signed-in caller (`Derived.verified`) ask no dummy and are answered for exactly their material.
 - **The loop.** `PasswordDerivations(hasher)` runs an operation: `deriving(derived => unit)` (effects) or
-  `blocking(derived => unit)`. When a unit ends `DerivationRequired`, the derivation it named is made with no unit open
+  `blocking(derived => unit)`. Both use `PasswordWork` with the same bound: `CheckedIO` on a request fiber,
+  `Either` in an existing blocking region. When a unit ends `DerivationRequired`, the derivation it named is made with no unit open
   and the unit runs again, as a new one, with the result added. The dispatcher (`ImperativeAccountApi`) and the
   declared sign-in of `DeclarativeAccountService` run it; a service with its own declared sign-in or its own calls of
   the core runs it itself (Manure's `Accounts.signIn`, Chronicle's `legacyLogin` and `accountLogin`).
@@ -553,10 +554,15 @@ generic 503. Refusals and failures never carry a presented secret.
 | `OriginPolicy.load` or `deferred`, `secureCookie`, `validateTransport`, `csrf`, `accountTransport` | allowed host names, allowed origins, opted-in plain-HTTP origins, `cookieSecure` (build the policy once per configuration value) |
 | `SessionCookie.serialize`, `select` | cookie name, `SecureAttribute` (`Last` or `BeforeMaxAge`), `CookieValue` (`Trimmed` or `Exact`) |
 | `CredentialSelection.resolve` | `SessionCookies` (secure and plain names, value reading), `CredentialAccept` per route, `mutate` |
-| `DeclaredUsers.load` | parsed users (`DeclaredUserConfig`), `DeclaredIdRules` (`Haystack`, `Manure`, `Blabber`), `DigestRead` (`Snapshot` or `PerCheck`), `DigestReader` (`Bounded`: a regular file after resolving symbolic links, read to at most 64 bytes and one LF; since fix 2 the only reader) |
+| `DeclaredUsers.load` | parsed users (`DeclaredUserConfig`), `DeclaredIdRules` (`Haystack`, `Manure`, `Blabber`), `DigestRead` (`Snapshot` or `PerCheck`), `DigestReader` (a bounded file source in production, an explicitly supplied memory source in simulations) |
 | `ConfiguredTokens` | — (lookup by secret; liveness of a persisted grant by user id, token id and digest; listing with `source: "configured"` and scope `api`; `configures`: whether a secret is any configured token's, enabled owner or not) |
 | `ConfiguredTokens.perCheck` | the users and a `DigestReader`, for a service that validates its users and reads their files at its own start-up. Construction reads no file; `authenticate` of a canonical secret and `live` read the enabled users' digest files, each once; `configures` of a canonical secret reads every declared user's; `authenticate` and `configures` of a non-canonical value, `listed` and `sameFor` read none |
-| `ImperativeConfig.settings` | service name, parsed `accounts` settings, the declared directory, `KeyFilePolicy` (`LiteralStorePrefix` or `NormalizedPath`) |
+| `ImperativeConfig.settings` | service name, parsed `accounts` settings, the declared directory, `KeyFilePolicy` (`LiteralStorePrefix` or `NormalizedPath`), credential reader |
+
+`DigestReader` supplies token digests, password hashes and vault keys. Only token digest paths can be relative.
+Haystack and Blabber read snapshots on startup and reload. Manure rechecks digests and password hashes on
+access but acquires its vault at startup. `World.Real` reads bounded files; `World.Mock` requires synthetic
+inputs. Selecting an in-memory data store does not select synthetic credentials.
 
 `OriginPolicy` is the origin model of Haystack: host names admitted on any port,
 an Origin of the request's own security class, a cookie write proven by an allowed
