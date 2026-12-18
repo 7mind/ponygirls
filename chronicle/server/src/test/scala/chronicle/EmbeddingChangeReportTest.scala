@@ -8,6 +8,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import ponygirls.runtime.CheckedIO
 import ponygirls.storage.Store
 import ponygirls.testkit.CatsFixture
+import scala.collection.immutable.SeqMap
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import EmbeddingChangeCount.{Destination,Lines,Missed,Moment,Outcome,Owner,Unselected}
@@ -64,6 +65,38 @@ abstract class EmbeddingChangeReportContract(choice: Store.AxisChoiceDef) extend
     }
   }
 
+  check("a listed observer's refusal stays typed, but its defect fails the effect; neither starts a session") { (_,run) =>
+    val refusal=StorageFailure(StorageFailureClass.DeadlineExceeded,None,new IllegalStateException("listed"))
+    val defect=new IllegalStateException("listed")
+    val begun=new ConcurrentLinkedQueue[UUID]()
+    def header(cause: RuntimeException) = Callbacks({
+      case Moment.Listed => throw cause
+      case Moment.Before(id) => begun.add(id); ()
+      case _ => ()
+    },_ => ())
+    for {
+      refused <- run(header(refusal)).attempt
+      failed <- run(header(defect)).attempt
+    } yield {
+      assert(refused.exists(_.left.exists(_ eq refusal)),s"expected a typed refusal, got $refused")
+      assert(failed.left.exists(_ eq defect))
+      assert(begun.isEmpty)
+    }
+  }
+
+  check("a refusal printing an owner ends the report on that line with its original identity") { (_,run) =>
+    val refusal=DomainError("invalid","report output")
+    val printed=new ConcurrentLinkedQueue[String]()
+    val callbacks=Callbacks(_ => (),line => {
+      printed.add(line)
+      if(fields(line).get("owner").contains(owners.head)) throw refusal
+    })
+    run(callbacks).attempt.map { result =>
+      assert(result.exists(_.left.exists(_ eq refusal)),s"expected a typed refusal, got $result")
+      assertEquals(fields(printed.asScala.last).get("owner"),Some(owners.head))
+    }
+  }
+
   check("a defect in the observer after a unit fails the underlying effect with its original cause") { (_,run) =>
     val defect=new IllegalStateException("observer")
     val callbacks=Callbacks({ case Moment.Classed(_,_) => throw defect; case _ => () },_ => ())
@@ -76,10 +109,27 @@ final class EmbeddingChangeReportDummyTest extends EmbeddingChangeReportContract
   private val unselected=Unselected(0,0,0,0,0,0)
   protected def archive(cfg: Config)(run: (Config,List[UUID],Module) => Unit): Unit = {
     val ids=sources.map(_ => UUID.randomUUID())
-    val selected=owners.map { owner =>
+    val selected=SeqMap.from(owners.map { owner =>
       owner -> Target(cfg.profile,true,sources.zip(ids).collect { case (`owner`,id) => id -> Outcome.Verified }.toMap)
-    }.toMap
+    })
     run(cfg,ids,new ModuleDef { make[Archive].fromValue(Archive(destination,selected,unselected)) })
+  }
+
+  "an ordered archive supplies the owner order without imposing the dummy's own collation" in {
+    (fixture: CatsFixture) => fixture.run(Fixtures.scopedConfig.use { cfg =>
+      val order=List("z","a")
+      val selected=SeqMap.from(order.map(owner => owner -> Target(cfg.profile,true,Map.empty)))
+      val printed=new ConcurrentLinkedQueue[String]()
+      val callbacks=Callbacks(_ => (),line => fields(line).get("owner").foreach(printed.add))
+      val graph=EmbeddingChangeReportModule ++ new ModuleDef {
+        make[Archive].fromValue(Archive(destination,selected,unselected))
+        make[Callbacks].fromValue(callbacks)
+      }
+      report(cfg,graph).map { result =>
+        assertEquals(result,Right(true))
+        assertEquals(printed.asScala.toList,order)
+      }
+    }.timeout(defaultBound))
   }
 
   "the duration includes the owner lines but not totals, even on an incomplete count" in {
@@ -98,7 +148,7 @@ final class EmbeddingChangeReportDummyTest extends EmbeddingChangeReportContract
       })
       val graph=EmbeddingChangeReportModule.overriddenBy(new ModuleDef {
         make[ManualClock].fromValue(clock)
-        make[Archive].fromValue(Archive(destination,Map("a" -> held),unselected))
+        make[Archive].fromValue(Archive(destination,SeqMap("a" -> held),unselected))
         make[Callbacks].fromValue(callbacks)
       })
       report(cfg,graph).map { result =>
