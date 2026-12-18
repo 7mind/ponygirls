@@ -5,11 +5,12 @@ import haystack.application.ServiceContract
 import haystack.auth.{AccountHttpContract, AccountPlaneLegContract, HttpAuthenticationCountContract, HttpAuthorityLifetimeContract, LoginAttemptsHttpContract, QueryRequestHttpContract, StaticAssetsHttpContract}
 import haystack.http.{FindHttpContract, RetrievalSurfaceContract, StoreFailureHttpContract}
 import haystack.storage.*
+import ponygirls.storage.Store
 
 final class MongoRepositoryContractTest extends RepositoryContract(MongoAdapter)
 final class MongoSearchRepositoryTest extends SearchRepositoryContractTest(MongoAdapter)
 final class MongoReviewedQueryTest extends ReviewedQueryContract(MongoAdapter)
-final class MongoServiceContractTest extends ServiceContract(MongoAdapter)
+final class MongoServiceContractTest extends ServiceContract(Store.Mongo)
 final class MongoStorageContractTest extends StorageContract(MongoStorageAdapter)
 final class MongoPointerDomainTest extends PointerDomainContract(MongoStorageAdapter)
 final class MongoIndexingPreferencesTest extends IndexingPreferencesContract(MongoStorageAdapter)
@@ -17,7 +18,7 @@ final class MongoFindTest extends FindContract(MongoStorageAdapter)
 final class MongoFindHttpTest extends FindHttpContract(MongoStorageAdapter)
 final class MongoRetrievalCorpusTest extends RetrievalCorpusContract(MongoStorageAdapter)
 final class MongoRetrievalSurfaceTest extends RetrievalSurfaceContract(MongoStorageAdapter)
-final class MongoEmbeddingStartTest extends EmbeddingStartContract(MongoStorageAdapter)
+final class MongoEmbeddingStartTest extends EmbeddingStartContract(Store.Mongo)
 final class MongoAccountHttpTest extends AccountHttpContract(MongoStorageAdapter)
 final class MongoAccountPlaneLegTest extends AccountPlaneLegContract(MongoStorageAdapter)
 final class MongoHttpAuthenticationCountTest extends HttpAuthenticationCountContract(MongoStorageAdapter)

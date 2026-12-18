@@ -1,6 +1,7 @@
 package haystack.application
 
 import cats.effect.{IO, Ref}
+import cats.effect.unsafe.IORuntime
 import cats.syntax.all.*
 import distage.ModuleDef
 import haystack.{ItemApi, ItemModule}
@@ -10,7 +11,7 @@ import haystack.query.{SearchInput, SearchSort}
 import haystack.storage.*
 import haystack.storage.TestSupport.*
 import java.time.Instant
-import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import ponygirls.storage.{StorageFailure, StorageFailureClass, Store}
 
 final case class ServiceFixture(service: ItemApi, repo: ItemRepository, clock: Ref[IO, Instant], changed: Ref[IO, Vector[(String, Long)]]) {
   def put(key: String = "p:a", document: String = doc(), expected: Long = 0L, id: String = requestId(), principal: Principal = Alice): IO[CommitSuccess] =
@@ -20,29 +21,40 @@ final case class ServiceFixture(service: ItemApi, repo: ItemRepository, clock: R
 /** One application-level characterization, composed over both real and memory
   * repositories. Same assertions, no mock-specific expectations or fake PG leg.
   */
-abstract class ServiceContract(adapter: RepositoryAdapter) extends ContractSuite {
-  private def fixture(repo: ItemRepository, observed: ItemRepository)(body: ServiceFixture => IO[Unit]): IO[Unit] = for {
+abstract class ServiceContract(choice: Store.AxisChoiceDef) extends ComponentSpec(choice, ContractTimeout) with FaultChecks {
+  protected def faultEquals[A](actual: A, expected: A): Unit = assertEquals(actual, expected)
+  protected def unexpectedFault(message: String): Nothing = fail(message)
+
+  private type Notifications = Ref[IO, Vector[(String, Long)]] => ItemChanges[CheckedIO]
+  private val recording: Notifications = changes => ItemModule.notifications((key, revision) => changes.update(_ :+ (key -> revision)))
+
+  private def fixture(repo: ItemRepository, observed: ItemRepository, notifications: Notifications)(body: ServiceFixture => IO[Unit]): IO[Unit] = for {
     clock <- Ref.of[IO, Instant](Now)
     changes <- Ref.of[IO, Vector[(String, Long)]](Vector.empty)
     graph = new ModuleDef {
       include(ItemModule)
       make[ItemRepository].fromValue(observed)
       make[CheckedIO[Nothing, Instant]].fromValue(clock.get.map(Right(_)))
-      make[ItemChanges[CheckedIO]].fromValue(ItemModule.notifications((key, revision) => changes.update(_ :+ (key -> revision))))
+      make[ItemChanges[CheckedIO]].fromValue(notifications(changes))
     }
     _ <- CatsIOInjector().produceGet[ItemApi](graph).use(service => body(ServiceFixture(service, repo, clock, changes)))
   } yield ()
 
-  def check(name: String)(body: ServiceFixture => IO[Unit]): Unit = test(name + " [" + adapter.label + "]") {
-    run(adapter.resource.use(repo => fixture(repo, repo)(body)))
+  def check(name: String)(body: ServiceFixture => IO[Unit]): Unit = check(name, recording)(body)
+  private def check(name: String, notifications: Notifications)(body: ServiceFixture => IO[Unit]): Unit = caseName(name) in {
+    (adapter: RepositoryAdapter, runtime: IORuntime) => guarded(runtime) {
+      adapter.resource.use(repo => fixture(repo, repo, notifications)(body))
+    }
   }
   /** As `check`, with the service over a repository that fails where the case says; the fixture's repository is the
     * one beneath it. */
-  def failing(name: String)(body: (ServiceFixture, StoreFailures) => IO[Unit]): Unit = test(name + " [" + adapter.label + "]") {
-    run(adapter.resource.use { repo =>
-      val failures = new StoreFailures
-      fixture(repo, new FailingItems(repo, failures))(body(_, failures))
-    })
+  def failing(name: String)(body: (ServiceFixture, StoreFailures) => IO[Unit]): Unit = caseName(name) in {
+    (adapter: RepositoryAdapter, runtime: IORuntime) => guarded(runtime) {
+      adapter.resource.use { repo =>
+        val failures = new StoreFailures
+        fixture(repo, new FailingItems(repo, failures), recording)(body(_, failures))
+      }
+    }
   }
   failing("a failure of the store is raised as the store raised it, whatever its class, and notifies nobody: after one that left nothing the same request commits and notifies once; after an unknown outcome that took effect it is a replay, which never notifies") { (f, failures) =>
     val unknown = StorageFailure(StorageFailureClass.OutcomeUnknown, None)
@@ -228,15 +240,18 @@ abstract class ServiceContract(adapter: RepositoryAdapter) extends ContractSuite
     _ <- f.put(expected = 1L)
     noTags <- f.service.values("tags").rethrow; _ = assertEquals(noTags, Vector.empty)
   } yield () }
-  check("notification failure cannot undo acknowledged commit or trigger duplicate replay") { f => for {
-    service <- IO(TestItems(f.repo, (_, _) => IO.raiseError(new IllegalStateException("synthetic notification outage")), f.clock.get))
-    id <- IO(requestId())
-    first <- service.put("p:a", doc(), 0L, id, Alice).rethrow; _ = assertEquals(first.revision, 1L)
-    replay <- service.put("p:a", doc(), 0L, id, Alice).rethrow; _ = assert(replay.replayed)
-    got <- service.get("p:a", None).rethrow; _ = assertEquals(got.revision, 1L)
-    history <- service.history("p:a").rethrow; _ = assertEquals(history.size, 1)
-  } yield () }
+  check("notification failure cannot undo acknowledged commit or trigger duplicate replay",
+    _ => ItemModule.notifications((_, _) => IO.raiseError(new IllegalStateException("synthetic notification outage")))) { f =>
+    val service = f.service
+    for {
+      id <- IO(requestId())
+      first <- service.put("p:a", doc(), 0L, id, Alice).rethrow; _ = assertEquals(first.revision, 1L)
+      replay <- service.put("p:a", doc(), 0L, id, Alice).rethrow; _ = assert(replay.replayed)
+      got <- service.get("p:a", None).rethrow; _ = assertEquals(got.revision, 1L)
+      history <- service.history("p:a").rethrow; _ = assertEquals(history.size, 1)
+    } yield ()
+  }
 }
-class MemoryServiceContractTest extends ServiceContract(MemoryAdapter)
-class PostgresServiceContractTest extends ServiceContract(PostgresAdapter)
-class ClickHouseServiceContractTest extends ServiceContract(ClickHouseAdapter)
+final class MemoryServiceContractTest extends ServiceContract(Store.Memory)
+final class PostgresServiceContractTest extends ServiceContract(Store.Postgres)
+final class ClickHouseServiceContractTest extends ServiceContract(Store.ClickHouse)
