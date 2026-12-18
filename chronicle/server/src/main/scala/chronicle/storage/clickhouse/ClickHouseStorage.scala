@@ -1,6 +1,7 @@
 package chronicle.storage.clickhouse
 
-import cats.effect.IO
+import cats.effect.{IO, Resource}
+import cats.effect.std.Dispatcher
 import cats.effect.unsafe.IORuntime
 import chronicle.{MessageContextPolicy, MessageSearchCursors, SessionMessageSearchPolicy, TextFold}
 import chronicle.api.{MessageContextResult, MessageSearchHit, SessionMessageSearchResult, Span}
@@ -304,7 +305,7 @@ private[clickhouse] trait StorageUnits {
   *
   * '''Failures of the store''' are classified by [[Failures]].
   *
-  * The ports are synchronous, as PostgreSQL's are: an operation runs its units to their end on `runtime` and blocks
+  * The ports are synchronous, as PostgreSQL's are: an operation runs its units to their end through `submit` and blocks
   * the calling thread meanwhile, which is a blocking thread of its caller (`Main` runs a start so).
   *
   * @param config the limits of a request (`SnapshotValidation`) and the default of an owner's indexing
@@ -312,13 +313,13 @@ private[clickhouse] trait StorageUnits {
   * @param limits what the storage has to know of `engine` and of the ports' bounds: `StorageLimits.of` the configuration
   *               that `engine` was opened with. There is no default: limits of another engine than this one let the
   *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
-final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, private[clickhouse] val limits: StorageLimits,
+final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, submit: ClickHouseStorage.Submit, private[clickhouse] val limits: StorageLimits,
   seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: Option[() => Unit],
   upkeepSettings: => ClickHousePiecesUpkeep.Settings) extends ArchiveLifecycle with AccessEpochs with SessionArchive with SessionReads with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
   with PublicationPorts with SearchPorts {
   def this(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
     seam: UnitSeam = UnitSeam.none, files: Option[ClickHouseFilePlacement.Selection] = None) =
-    this(engine, config, catalog, runtime, limits, seam, files, None, ClickHousePiecesUpkeep.Settings.production)
+    this(engine, config, catalog, ClickHouseStorage.on(runtime), limits, seam, files, None, ClickHousePiecesUpkeep.Settings.production)
 
   private[clickhouse] lazy val searchUnits: Option[ClickHouseSearchUnits] = afterHeadWrite.map(_ => new ClickHouseSearchUnits(this, catalog.preferred))
   private lazy val embeddingStanding = new ClickHouseEmbeddingStanding(this, catalog.preferred)
@@ -345,7 +346,7 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
   }
   private[clickhouse] def nameHead(view: WriteView, owner: String, revision: StoredRevision, last: Option[String]): Unit =
     searchUnits.zip(afterHeadWrite).foreach { (units, installed) => ClickHouseHeadWrite.install(units, view, owner, revision, last)(installed) }
-  private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
+  private def run[A](unit: IO[A]): A = try submit(unit) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
   /** A unit of this storage that only reads. */
   private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(view => work(LiveSources.reading(view))))
   /** Acknowledged, committed proof of a serving layout on this handle; the boolean says whether a transfer
@@ -391,12 +392,12 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
     val name = ClickHouseUploads.PartUnit
     val commit = seam.unit(name, work)
     // The reservation used the ordinary guarded unit and committed on this handle before the byte put.
-    val answer = try Right(engine.writeHolding { raw =>
+    val answer = try Right(submit(engine.writeHolding { raw =>
       try {
         if (serving.get().isEmpty) ClickHouseTransferRows.check(false, chronicle.storage.transfer.Refusal.NotReady)
         commit(LiveSources.writing(raw))
       } catch { case scala.util.control.NonFatal(error) => throw new ClickHouseFilePlacement.Unsubmitted(error) }
-    }.unsafeRunSync()(using runtime)) catch {
+    })) catch {
       case error: ClickHouseFilePlacement.Unsubmitted => Left(error.error)
       case scala.util.control.NonFatal(error) if ClickHouseFilePlacement.refused(error) => Left(error)
       case scala.util.control.NonFatal(error) => throw Failures.ofStore(error)
@@ -502,9 +503,9 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
     val name = ClickHouseFilePlacement.PublishUnit
     val commit = seam.unit(name, work)
     // Only the engine's own answer is judged here: a hook after the commit (`left`) cannot unsettle or settle an ID.
-    val answer = try engine.writeHolding { raw =>
+    val answer = try submit(engine.writeHolding { raw =>
       try commit(LiveSources.writing(raw)) catch { case scala.util.control.NonFatal(error) => throw new ClickHouseFilePlacement.Unsubmitted(error) }
-    }.unsafeRunSync()(using runtime) catch {
+    }) catch {
       case error: ClickHouseFilePlacement.Unsubmitted => throw error
       case scala.util.control.NonFatal(error) if ClickHouseFilePlacement.refused(error) => throw new ClickHouseFilePlacement.Unsubmitted(error)
       case scala.util.control.NonFatal(error) => throw Failures.ofStore(error)
@@ -933,6 +934,17 @@ final class ClickHouseStorage private (engine: ClickHouseEngine, config: Config,
 }
 
 object ClickHouseStorage {
+  private[clickhouse] type Submit = [A] => IO[A] => A
+  private def on(runtime: IORuntime): Submit = [A] => (work: IO[A]) => work.unsafeRunSync()(using runtime)
+
+  /** The dispatcher borrows the command's runtime. Drain outstanding units before closing the engine. */
+  private[clickhouse] def dispatcher: Resource[IO, Submit] = Dispatcher.parallel[IO](await = true).map { bridge =>
+    [A] => (work: IO[A]) => bridge.unsafeRunSync(work)
+  }
+  private[clickhouse] def serving(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, submit: Submit,
+    limits: StorageLimits, files: Option[ClickHouseFilePlacement.Selection]): ClickHouseStorage =
+    new ClickHouseStorage(engine, config, catalog, submit, limits, UnitSeam.none, files, Some(() => ()), ClickHousePiecesUpkeep.Settings.production)
+
   /** Dark construction only. The caller must bind the real Manifest layout before ingest. */
   private[clickhouse] def withHeadWrites(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
     seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: () => Unit): ClickHouseStorage =
@@ -941,7 +953,7 @@ object ClickHouseStorage {
   private[clickhouse] def withHeadWrites(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
     seam: UnitSeam, files: Option[ClickHouseFilePlacement.Selection], afterHeadWrite: () => Unit,
     upkeep: => ClickHousePiecesUpkeep.Settings): ClickHouseStorage =
-    new ClickHouseStorage(engine, config, catalog, runtime, limits, seam, files, Some(afterHeadWrite), upkeep)
+    new ClickHouseStorage(engine, config, catalog, on(runtime), limits, seam, files, Some(afterHeadWrite), upkeep)
 
   /** One slot horizon, or ten production epoch-maintenance intervals. Mutations can rewrite large parts, so do not
     * start a collection on each logical cleanup tick. */
