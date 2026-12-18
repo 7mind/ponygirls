@@ -1,7 +1,7 @@
 package ponygirls.retrieval.contract
 
 import cats.effect.IO
-import cats.effect.unsafe.implicits.global
+import cats.effect.unsafe.IORuntime
 import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingPreference}
 import ponygirls.retrieval.*
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
@@ -195,7 +195,9 @@ private[retrieval] enum Claiming {
   case ByCall
 }
 /** An index through the production seam, with the calls the cases repeat. */
-private[retrieval] final class IndexUnderTest(val store: RetrievalStore) {
+private[retrieval] final class IndexUnderTest(val store: RetrievalStore,runtime: IORuntime) {
+  def this(store: RetrievalStore) = this(store,IORuntime.global)
+  private given IORuntime = runtime
   def namespace: String = store.namespace
   def unit[A](work: RetrievalUnit => A): A = store.unit(work).unsafeRunSync()
   def read[A](work: RetrievalReads => A): A = store.read(work).unsafeRunSync()
@@ -336,10 +338,10 @@ private[retrieval] final class FailingStore(inner: RetrievalStore,afterPublicati
   }
 }
 /** One namespace of a backend for one case. `index`: as a service without account control opens it. */
-private[retrieval] final class IndexFixture(val backend: Backend,val profile: Option[RetrievalProfile],val candidatesPerLeg: Int) {
+private[retrieval] final class IndexFixture(val backend: Backend,val profile: Option[RetrievalProfile],val candidatesPerLeg: Int,runtime: IORuntime) {
   val namespace="controlled-"+UUID.randomUUID().toString
   /** Another index over the same rows of the namespace: another profile, another window, or account control. */
-  def open(profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): IndexUnderTest = new IndexUnderTest(backend.index(namespace,profile,candidatesPerLeg,policy))
+  def open(profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): IndexUnderTest = new IndexUnderTest(backend.index(namespace,profile,candidatesPerLeg,policy),runtime)
   val index: IndexUnderTest = open(profile,candidatesPerLeg,None)
   def endLeases(): Unit = backend.endLeases(namespace)
   /** The probe of the namespace's index under `profile` and `policy` ([[Backend.probe]]). */
@@ -347,7 +349,7 @@ private[retrieval] final class IndexFixture(val backend: Backend,val profile: Op
   /** What the backend holds of the namespace ([[Backend.held]]). */
   def held: AnyRef = backend.held(namespace)
   /** Another namespace of the same backend. */
-  def beside(profile: Option[RetrievalProfile]): IndexFixture = new IndexFixture(backend,profile,candidatesPerLeg)
+  def beside(profile: Option[RetrievalProfile]): IndexFixture = new IndexFixture(backend,profile,candidatesPerLeg,runtime)
 }
 /** A suite of cases written against the port and run by one class for each store: `Memory...`, `Postgres...` (`shared/retrieval-postgres`), `ClickHouse...` (`shared/retrieval-clickhouse`). */
 private[retrieval] abstract class BackendSuite extends munit.FunSuite {
@@ -357,7 +359,7 @@ private[retrieval] abstract class BackendSuite extends munit.FunSuite {
   protected def admissionReadback: Boolean = false
   // PostgreSQL and MongoDB route even the inherited E13 refusal through their joint scope.
   protected def unbuiltRestoreDoomsJoint: Boolean = false
-  protected def fixture(profile: Option[RetrievalProfile],candidatesPerLeg: Int): IndexFixture = new IndexFixture(backend(),profile,candidatesPerLeg)
+  protected def fixture(profile: Option[RetrievalProfile],candidatesPerLeg: Int): IndexFixture = new IndexFixture(backend(),profile,candidatesPerLeg,IORuntime.global)
   protected def fixture(profile: Option[RetrievalProfile]): IndexFixture = fixture(profile,CandidatePolicy.candidatesPerLeg)
   protected def fixture(): IndexFixture = fixture(Some(ControlledFixtures.profile))
   /** A case of a claim: one that claims a job in a unit of work of its own, through [[IndexUnderTest.claim]], which
@@ -365,14 +367,16 @@ private[retrieval] abstract class BackendSuite extends munit.FunSuite {
     * of the caller, as the case ran before the store had a call of its own, and under `name` and
     * [[BackendSuite.ByCall]] with the store's own call. `test` cannot register such a case: outside this
     * registration the claim has no way. */
-  protected def claimCase(name: String)(body: Claiming ?=> Any)(implicit location: munit.Location): Unit = {
-    test(name)(body(using Claiming.InUnit))
-    test(name+BackendSuite.ByCall)(body(using Claiming.ByCall))
-  }
+  protected def claimCase(name: String)(body: Claiming ?=> Any)(implicit location: munit.Location): Unit =
+    BackendSuite.claimCases(name)((label,way) => test(label)(body(using way)))
 }
 private[retrieval] object BackendSuite {
   /** What follows the name of a case of a claim where it claims by the store's own call. */
   val ByCall=" [claimed by the store's own call]"
+  def claimCases(name: String)(register: (String,Claiming) => Unit): Unit = {
+    register(name,Claiming.InUnit)
+    register(name+ByCall,Claiming.ByCall)
+  }
 }
 private[retrieval] trait OnMemory extends BackendSuite {
   override protected def admissionReadback: Boolean = true

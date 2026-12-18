@@ -2,7 +2,10 @@ package ponygirls.retrieval
 
 import cats.effect.{Deferred,IO,Ref}
 import cats.effect.std.Queue
-import cats.effect.unsafe.implicits.global
+import distage.{Activation,ModuleDef}
+import distage.StandardAxis.Repo
+import izumi.distage.testkit.model.TestConfig
+import ponygirls.testkit.{BackendSpec,CatsFixture}
 import cats.syntax.all.*
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import java.time.Instant
@@ -13,20 +16,14 @@ import scala.jdk.CollectionConverters.*
 
 /** The writer loop against a wall clock, a monotonic clock and a sleep that the case moves: no case waits for a
   * minute, and a pass is made when the case lets the loop's sleep end. */
-class ModelReadingsWriterTest extends munit.FunSuite {
+private[retrieval] object WriterLoop {
   import ModelReadingsWriter.*
-  import Aggregate.{Count,Covered,Level}
-  override val munitTimeout = 60.seconds
-  private val writer="W"*22
-  private val other="A"*22
-  /** The adoption the loops of the cases run under, and another one. */
-  private val adoption=AdoptionKey("a"*64,Instant.parse("2026-11-02T03:04:05.123456Z"))
-  private val earlier=AdoptionKey("b"*64,Instant.parse("2026-10-01T00:00:00Z"))
+  val writer="W"*22
   /** The two deadlines of the loop are of one length, and no case lets the loop sleep that long to a boundary: a
     * sleep of that length is a deadline's. */
-  private val Deadline: FiniteDuration = { assertEquals(ProbeDeadline,StopDeadline); ProbeDeadline }
+  private val Deadline: FiniteDuration = ProbeDeadline
 
-  private final class Moved extends MonotonicNanos {
+  final class Moved extends MonotonicNanos {
     private val nanos=new AtomicLong(7000000000L)
     private val broken = new AtomicBoolean(false)
     def failNext(): Unit = broken.set(true)
@@ -34,7 +31,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
     def pass(time: FiniteDuration): Unit = { nanos.addAndGet(time.toNanos); () }
   }
   /** What the store does with a unit of work that writes. */
-  private enum Fate {
+  enum Fate {
     case Works
     /** The unit fails and nothing of it exists. */
     case Fails(error: Throwable)
@@ -45,7 +42,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
   }
   /** A store over `inner` whose units the case scripts and whose calls it keeps. `refusing`: the calls of the port,
     * by their names, that throw inside their unit, which then leaves nothing. */
-  private final class Scripted(val inner: ModelReadingsStore) extends ModelReadingsStore {
+  final class Scripted(val inner: ModelReadingsStore) extends ModelReadingsStore {
     val fate=new AtomicReference[Fate](Fate.Works)
     val refusing=new AtomicReference[Map[String,Throwable]](Map.empty)
     /** The units of work that were asked for, whatever became of them. */
@@ -79,12 +76,11 @@ class ModelReadingsWriterTest extends munit.FunSuite {
     def read[A](deadline: FiniteDuration)(work: ModelHistory => A): IO[A] = inner.read(deadline)(work)
     def failureCode(error: Throwable): Option[String] = inner.failureCode(error)
   }
-  private val unknown=StorageFailure(StorageFailureClass.OutcomeUnknown,None)
   /** What a case lets a read of the in-memory store last: the store has nothing to bound by it. */
   private val Read: FiniteDuration = 1.second
 
   /** A loop that runs, and what moves it. */
-  private final class Loop(val recorder: ModelRecorder,monotonic: Moved,val store: Scripted,now: Ref[IO,Instant],
+  final class Loop(val recorder: ModelRecorder,monotonic: Moved,val store: Scripted,now: Ref[IO,Instant],
     boundaries: Queue[IO,(FiniteDuration,Deferred[IO,Unit])],val deadlines: Queue[IO,Deferred[IO,Unit]],lines: Ref[IO,Vector[String]],
     parked: Ref[IO,Option[(FiniteDuration,Deferred[IO,Unit])]],val ended: Deferred[IO,String]) {
     val clock: IO[Instant] = now.get
@@ -122,6 +118,46 @@ class ModelReadingsWriterTest extends munit.FunSuite {
     /** The minutes of `from` to `until` that have a stored reading. */
     def stored(from: Long,until: Long): IO[List[Long]] = minutes(from,until).map(_.map(_.start).distinct)
   }
+  def running[A](at: Instant,under: Option[AdoptionKey],probe: IndexProbe,inner: ModelReadingsStore,report: Option[String => IO[Unit]])(prepared: ModelReadingsStore => IO[Unit])(body: Loop => IO[A]): IO[A] = for {
+    now <- Ref.of[IO,Instant](at)
+    boundaries <- Queue.unbounded[IO,(FiniteDuration,Deferred[IO,Unit])]
+    deadlines <- Queue.unbounded[IO,Deferred[IO,Unit]]
+    lines <- Ref.of[IO,Vector[String]](Vector.empty)
+    parked <- Ref.of[IO,Option[(FiniteDuration,Deferred[IO,Unit])]](None)
+    ended <- Deferred[IO,String]
+    _ <- prepared(inner)
+    monotonic=new Moved
+    loop=new Loop(new ModelRecorder(monotonic),monotonic,new Scripted(inner),now,boundaries,deadlines,lines,parked,ended)
+    result <- new ModelReadingsWriter(loop.recorder,loop.store,writer,under,probe,loop.clock,loop.sleep,report.getOrElse(loop.report)).run
+      .guaranteeCase(outcome => ended.complete(outcome.fold("cancelled",error => s"failed with ${error.getClass.getSimpleName}",_ => "returned")).void)
+      .background.use(_ => IO.defer(body(loop)).guarantee(IO(loop.store.fate.set(Fate.Works))))
+  } yield result
+}
+
+private[retrieval] final class WriterStores {
+  def open(namespace: String,expiryPart: Int): ModelReadingsStore =
+    ModelReadingsStore.memory(new MemoryModelReadings(namespace,new MemoryModelReadings.Rows,expiryPart))
+}
+
+final class ModelReadingsWriterTest extends BackendSpec {
+  import ModelReadingsWriter.*
+  import WriterLoop.*
+  import Aggregate.{Count,Covered,Level}
+  private val caseBound=60.seconds
+  override protected def config: TestConfig = {
+    val base=super.config
+    base.copy(activation=base.activation ++ Activation(Repo -> Repo.Dummy),moduleOverrides=base.moduleOverrides ++ new ModuleDef {
+      make[WriterStores].tagged(Repo.Dummy)
+    })
+  }
+  private def writerCase(name: String)(body: WriterStores ?=> IO[Unit]): Unit = name in {
+    (stores: WriterStores,cats: CatsFixture) => cats.run(IO.defer(body(using stores)).timeout(caseBound))
+  }
+  private val other="A"*22
+  /** The adoption the loops of the cases run under, and another one. */
+  private val adoption=AdoptionKey("a"*64,Instant.parse("2026-11-02T03:04:05.123456Z"))
+  private val earlier=AdoptionKey("b"*64,Instant.parse("2026-10-01T00:00:00Z"))
+  private val unknown=StorageFailure(StorageFailureClass.OutcomeUnknown,None)
   private def minuteAt(text: String): Long = Instant.parse(text).getEpochSecond/60
   private def hourAt(text: String): Long = minuteAt(text)/60
   private def probing(answer: IO[Option[IndexState]]): IndexProbe = new IndexProbe { def state: IO[Option[IndexState]] = answer }
@@ -138,26 +174,14 @@ class ModelReadingsWriterTest extends munit.FunSuite {
 
   /** Runs `body` beside a loop that began at `at` over a memory store that `prepared` filled; the loop is cancelled
     * at the end, over a store that works. */
-  private def looping[A](at: String,probe: IndexProbe,expiryPart: Int,report: Option[String => IO[Unit]])(prepared: ModelReadingsStore => IO[Unit])(body: Loop => IO[A]): A =
+  private def looping[A](at: String,probe: IndexProbe,expiryPart: Int,report: Option[String => IO[Unit]])(prepared: ModelReadingsStore => IO[Unit])(body: Loop => IO[A])(using WriterStores): IO[A] =
     loopingUnder(at,Some(adoption),probe,expiryPart,report)(prepared)(body)
-  private def loopingUnder[A](at: String,under: Option[AdoptionKey],probe: IndexProbe,expiryPart: Int,report: Option[String => IO[Unit]])(prepared: ModelReadingsStore => IO[Unit])(body: Loop => IO[A]): A = (for {
-    now <- Ref.of[IO,Instant](Instant.parse(at))
-    boundaries <- Queue.unbounded[IO,(FiniteDuration,Deferred[IO,Unit])]
-    deadlines <- Queue.unbounded[IO,Deferred[IO,Unit]]
-    lines <- Ref.of[IO,Vector[String]](Vector.empty)
-    parked <- Ref.of[IO,Option[(FiniteDuration,Deferred[IO,Unit])]](None)
-    ended <- Deferred[IO,String]
-    inner=ModelReadingsStore.memory(new MemoryModelReadings("controlled-"+java.util.UUID.randomUUID().toString,new MemoryModelReadings.Rows,expiryPart))
-    _ <- prepared(inner)
-    monotonic=new Moved
-    loop=new Loop(new ModelRecorder(monotonic),monotonic,new Scripted(inner),now,boundaries,deadlines,lines,parked,ended)
-    running <- new ModelReadingsWriter(loop.recorder,loop.store,writer,under,probe,loop.clock,loop.sleep,report.getOrElse(loop.report)).run
-      .guaranteeCase(outcome => ended.complete(outcome.fold("cancelled",error => s"failed with ${error.getClass.getSimpleName}",_ => "returned")).void).start
-    result <- body(loop).guarantee(IO(loop.store.fate.set(Fate.Works)) *> running.cancel)
-  } yield result).unsafeRunSync()
-  private def loopAt[A](at: String)(body: Loop => IO[A]): A = looping(at,probing(IO.pure(Some(index))),1000,None)(_ => IO.unit)(body)
+  private def loopingUnder[A](at: String,under: Option[AdoptionKey],probe: IndexProbe,expiryPart: Int,report: Option[String => IO[Unit]])(prepared: ModelReadingsStore => IO[Unit])(body: Loop => IO[A])(using stores: WriterStores): IO[A] =
+    running(Instant.parse(at),under,probe,stores.open("controlled-"+java.util.UUID.randomUUID().toString,expiryPart),report)(prepared)(body)
+  private def loopAt[A](at: String)(body: Loop => IO[A])(using WriterStores): IO[A] = looping(at,probing(IO.pure(Some(index))),1000,None)(_ => IO.unit)(body)
 
-  test("Writer: the production values: a minute's interval, a backlog of ten minutes, hours settled eleven minutes after their end, deadlines of five seconds, minutes kept two days and hours thirty, twenty calls of an expiry a pass") {
+  "Writer: the production values: a minute's interval, a backlog of ten minutes, hours settled eleven minutes after their end, deadlines of five seconds, minutes kept two days and hours thirty, twenty calls of an expiry a pass" in { (cats: CatsFixture) => cats.run(IO {
+    assertEquals(ProbeDeadline,StopDeadline)
     assertEquals(Interval,1.minute)
     assertEquals(MaxBacklogMinutes,10)
     assertEquals(SettleLateness,11.minutes)
@@ -174,10 +198,10 @@ class ModelReadingsWriterTest extends munit.FunSuite {
     }
     assertEquals(minutesBound(Instant.EPOCH),ModelReadings.FirstMinute)
     assertEquals(hoursBound(Instant.EPOCH),ModelReadings.FirstHour)
-  }
-  test("Writer: a writer's id is 22 characters of base64url: the loop refuses another as config, and a drawn one is of the form and its own") {
+  }.timeout(caseBound)) }
+  writerCase("Writer: a writer's id is 22 characters of base64url: the loop refuses another as config, and a drawn one is of the form and its own") {
     val recorder=new ModelRecorder(new Moved)
-    val store=ModelReadingsStore.memory(new MemoryModelReadings("controlled",new MemoryModelReadings.Rows,1))
+    val store=summon[WriterStores].open("controlled",1)
     List("","W"*21,"W"*23,"W"*21+"=").foreach { id =>
       assertEquals(intercept[RetrievalError](new ModelReadingsWriter(recorder,store,id,None,IndexProbe.none,IO.realTimeInstant,time => IO.sleep(time),_ => IO.unit)).code,"config",id)
     }
@@ -185,11 +209,12 @@ class ModelReadingsWriterTest extends munit.FunSuite {
     List(AdoptionKey("a"*63,adoption.adoptedAt),AdoptionKey("a"*64,adoption.adoptedAt.plusNanos(1))).foreach { key =>
       assertEquals(intercept[RetrievalError](new ModelReadingsWriter(recorder,store,writer,Some(key),IndexProbe.none,IO.realTimeInstant,time => IO.sleep(time),_ => IO.unit)).code,"config",key.toString)
     }
-    val drawn=drawWriter.replicateA(64).unsafeRunSync()
-    assert(drawn.forall(ModelReadings.isWriter),drawn)
-    assertEquals(drawn.distinct.size,64)
+    drawWriter.replicateA(64).map { drawn =>
+      assert(drawn.forall(ModelReadings.isWriter),drawn)
+      assertEquals(drawn.distinct.size,64)
+    }
   }
-  test("Writer: nothing is written before the minute boundary, also when the loop is woken early; at the boundary the minute that ended is written in one unit of work with every reading of it") {
+  writerCase("Writer: nothing is written before the minute boundary, also when the loop is woken early; at the boundary the minute that ended is written in one unit of work with every reading of it") {
     loopAt("2026-12-05T10:20:30Z") { loop => for {
       asked <- loop.asleep
       _ <- IO(assertEquals(asked,30.seconds))
@@ -214,7 +239,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       _ <- loop.told.map(assertEquals(_,Vector.empty))
     } yield () }
   }
-  test("Writer: if the recorder clock fails before a drain, the next pass still writes the calls and their whole elapsed interval") {
+  writerCase("Writer: if the recorder clock fails before a drain, the next pass still writes the calls and their whole elapsed interval") {
     loopAt("2026-12-05T10:20:30Z") { loop =>
       val first = minuteAt("2026-12-05T10:20:00Z")
       for {
@@ -226,7 +251,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: a probe that fails, answers numbers outside their bounds, or gives nothing leaves the minute its other readings and no reading of the index; a failure is told by its code") {
+  writerCase("Writer: a probe that fails, answers numbers outside their bounds, or gives nothing leaves the minute its other readings and no reading of the index; a failure is told by its code") {
     val answers=new AtomicReference[IO[Option[IndexState]]](IO.raiseError(RetrievalError("unavailable","controlled text of a failure")))
     looping("2026-12-05T10:20:30Z",probing(IO.defer(answers.get)),1000,None)(_ => IO.unit) { loop =>
       val first=minuteAt("2026-12-05T10:20:00Z")
@@ -244,7 +269,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: a probe that throws where it is to give its effect leaves the minute its other readings and no reading of the index, is told, and the loop makes its next pass") {
+  writerCase("Writer: a probe that throws where it is to give its effect leaves the minute its other readings and no reading of the index, is told, and the loop makes its next pass") {
     val throwing=new IndexProbe { def state: IO[Option[IndexState]] = throw new IllegalStateException("controlled failure of a probe") }
     looping("2026-12-05T10:20:30Z",throwing,1000,None)(_ => IO.unit) { loop =>
       val first=minuteAt("2026-12-05T10:20:00Z")
@@ -256,7 +281,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: a probe that is late leaves the minute its other readings and no reading of the index, once the probe's deadline has passed and not before") {
+  writerCase("Writer: a probe that is late leaves the minute its other readings and no reading of the index, once the probe's deadline has passed and not before") {
     val gate=Deferred.unsafe[IO,Unit]
     looping("2026-12-05T10:20:30Z",probing(gate.get.as(Some(index))),1000,None)(_ => IO.unit) { loop =>
       val first=minuteAt("2026-12-05T10:20:00Z")
@@ -275,7 +300,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: while the store takes nothing, a minute waits, at most ten of them: a newer one drops the oldest, which is told, counted and a gap; when the store works again the minutes that wait are written, the oldest first") {
+  writerCase("Writer: while the store takes nothing, a minute waits, at most ten of them: a newer one drops the oldest, which is told, counted and a gap; when the store works again the minutes that wait are written, the oldest first") {
     loopAt("2026-12-05T10:20:30Z") { loop =>
       val first=minuteAt("2026-12-05T10:20:00Z")
       val Failing=12
@@ -303,7 +328,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: a minute whose unit committed while the store said that it failed is not written twice: the next pass meets a conflict and lets it go, without a line") {
+  writerCase("Writer: a minute whose unit committed while the store said that it failed is not written twice: the next pass meets a conflict and lets it go, without a line") {
     loopAt("2026-12-05T10:20:30Z") { loop =>
       val first=minuteAt("2026-12-05T10:20:00Z")
       for {
@@ -318,7 +343,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: a minute that the store refuses for good is told and let go, and the loop goes on: a conflict at its first write, and readings the port calls invalid") {
+  writerCase("Writer: a minute that the store refuses for good is told and let go, and the loop goes on: a conflict at its first write, and readings the port calls invalid") {
     loopAt("2026-12-05T10:20:30Z") { loop =>
       val first=minuteAt("2026-12-05T10:20:00Z")
       for {
@@ -335,7 +360,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: after the clock stepped back no minute at or before the last written one is written, and what the recorder held meanwhile is in the first later minute with the seconds it covers; after a step forwards the minutes passed over are a gap") {
+  writerCase("Writer: after the clock stepped back no minute at or before the last written one is written, and what the recorder held meanwhile is in the first later minute with the seconds it covers; after a step forwards the minutes passed over are a gap") {
     loopAt("2026-12-05T10:20:30Z") { loop =>
       val first=minuteAt("2026-12-05T10:20:00Z")
       for {
@@ -361,7 +386,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: a minute that has a reading of the index keeps it under the loop's adoption, in the minute's unit of work; a minute without one keeps nothing, and the reading of the last minute that had one stays") {
+  writerCase("Writer: a minute that has a reading of the index keeps it under the loop's adoption, in the minute's unit of work; a minute without one keeps nothing, and the reading of the last minute that had one stays") {
     val answers=new AtomicReference[IO[Option[IndexState]]](IO.pure(Some(index)))
     looping("2026-12-05T10:20:30Z",probing(IO.defer(answers.get)),1000,None)(_.unit(_.recordIndex(earlier,minuteAt("2026-12-01T00:00:00Z"),IndexState(9,8,1,0)))) { loop =>
       val first=minuteAt("2026-12-05T10:20:00Z")
@@ -381,7 +406,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: a loop without an adoption writes the index's readings of a minute and keeps nothing under an adoption; minutes that waited are kept under the adoption with the rest of their units, and a unit that fails keeps nothing") {
+  writerCase("Writer: a loop without an adoption writes the index's readings of a minute and keeps nothing under an adoption; minutes that waited are kept under the adoption with the rest of their units, and a unit that fails keeps nothing") {
     loopingUnder("2026-12-05T10:20:30Z",None,probing(IO.pure(Some(index))),1000,None)(_ => IO.unit) { loop =>
       val first=minuteAt("2026-12-05T10:20:00Z")
       for {
@@ -390,8 +415,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
         _ <- loop.minutes(first,first+1).map(assertEquals(_,indexed.map(_.copy(start=first)):+present(first,30)))
         _ <- loop.lastIndex(adoption).map(assertEquals(_,Nil))
       } yield ()
-    }
-    loopAt("2026-12-05T10:20:30Z") { loop =>
+    } *> loopAt("2026-12-05T10:20:30Z") { loop =>
       val first=minuteAt("2026-12-05T10:20:00Z")
       for {
         _ <- loop.asleep
@@ -409,7 +433,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: an hour is settled once eleven minutes have passed after its end and not before; a loop that starts settles the hours of the kept minutes that are due, and those alone") {
+  writerCase("Writer: an hour is settled once eleven minutes have passed after its end and not before; a loop that starts settles the hours of the kept minutes that are due, and those alone") {
     val yesterday=minuteAt("2026-12-04T15:30:00Z"); val early=minuteAt("2026-12-05T08:10:00Z"); val last=minuteAt("2026-12-05T09:59:00Z")
     val beyond=minuteAt("2026-12-02T23:30:00Z")
     def one(n: Long): List[Reading] = List(Reading.of(queries(CallMeasure.Completed),n))
@@ -437,7 +461,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: an hour is not settled while a minute of it waits in this loop, however far the clock stepped: it is settled in the pass that stored the minute, with it, or in the pass that dropped it, without it") {
+  writerCase("Writer: an hour is not settled while a minute of it waits in this loop, however far the clock stepped: it is settled in the pass that stored the minute, with it, or in the pass that dropped it, without it") {
     val (h9,m57)=(hourAt("2026-12-05T09:00:00Z"),minuteAt("2026-12-05T09:57:00Z"))
     def hour(loop: Loop): IO[List[Aggregate]] = loop.hours(h9,h9+1).map(_.collect { case Point(_,series,held) if series eq queries(CallMeasure.Completed) => held })
     /** 09:57 and 09:58 are stored; 09:59 is refused by the store at 10:00:00 and, the clock having stepped, at 10:12:00,
@@ -458,8 +482,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       // 10:13:00: the minute 09:59 is stored, and the hour is settled with its three minutes.
       _ <- loop.stored(m57,m57+3).map(assertEquals(_,List(m57,m57+1,m57+2)))
       _ <- hour(loop).map(assertEquals(_,List(Count(3))))
-    } yield () }
-    looping("2026-12-05T09:57:30Z",IndexProbe.none,1000,None)(_ => IO.unit) { loop => for {
+    } yield () } *> looping("2026-12-05T09:57:30Z",IndexProbe.none,1000,None)(_ => IO.unit) { loop => for {
       _ <- stepped(loop)
       // Two minutes wait (09:59 and 10:11). Eight more passes fill the backlog, and the hour is still not settled.
       _ <- loop.minute.replicateA_(MaxBacklogMinutes-2)
@@ -471,7 +494,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       _ <- hour(loop).map(assertEquals(_,List(Count(2))))
     } yield () }
   }
-  test("Writer: a settling that fails is told by its code and made again in the next pass, from the hour that failed") {
+  writerCase("Writer: a settling that fails is told by its code and made again in the next pass, from the hour that failed") {
     val last=minuteAt("2026-12-05T09:59:00Z")
     looping("2026-12-05T10:10:30Z",IndexProbe.none,1000,None)(_.unit(_.record(other,last,List(Reading.of(queries(CallMeasure.Completed),4))))) { loop =>
       val hour=hourAt("2026-12-05T09:00:00Z")
@@ -488,7 +511,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: a loop that starts forgets the minutes before the day two days back and the hours before the day thirty days back, exactly, at most twenty calls a pass, and goes on in later passes while the store says that more is left; then no more until the day changes") {
+  writerCase("Writer: a loop that starts forgets the minutes before the day two days back and the hours before the day thirty days back, exactly, at most twenty calls a pass, and goes on in later passes while the store says that more is left; then no more until the day changes") {
     val oldMinutes=(0 until 100).toList.map(minuteAt("2026-12-02T22:20:00Z")+_)
     val oldHours=(1 to 5).toList.map(hourAt("2026-11-05T00:00:00Z")-_)
     val (keptMinute,keptHour)=(minuteAt("2026-12-03T00:00:00Z"),hourAt("2026-11-05T00:00:00Z"))
@@ -528,14 +551,13 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       } yield ()
     }
   }
-  test("Writer: an expiry that fails is told by its code and made again in the next pass") {
+  writerCase("Writer: an expiry that fails is told by its code and made again in the next pass") {
     val old=minuteAt("2026-12-02T23:59:00Z")
     looping("2026-12-05T10:20:30Z",IndexProbe.none,1000,None)(_.unit(_.record(other,old,List(Reading.of(queries(CallMeasure.Completed),1))))) { loop => for {
       _ <- loop.asleep
       _ <- loop.stored(old,old+1).map(assertEquals(_,Nil))
       _ <- IO(assertEquals(loop.store.units.count(_.exists(_.startsWith("expire"))),1))
-    } yield () }
-    looping("2026-12-05T10:20:30Z",IndexProbe.none,1000,None)(_.unit(_.record(other,old,List(Reading.of(queries(CallMeasure.Completed),1))))) { loop => for {
+    } yield () } *> looping("2026-12-05T10:20:30Z",IndexProbe.none,1000,None)(_.unit(_.record(other,old,List(Reading.of(queries(CallMeasure.Completed),1))))) { loop => for {
       _ <- loop.asleep
       // The day changes at the pass of 00:00:00, and the store refuses the expiry there.
       _ <- IO(loop.store.refusing.set(Map("expireMinutes" -> unknown)))
@@ -547,24 +569,25 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       _ <- loop.told.map(assertEquals(_,Vector("model readings: expiry failed code=outcome-unknown")))
     } yield () }
   }
-  test("Writer: a loop that is cancelled writes the minute in progress with what the recorder holds, and what waits, without asking the probe") {
+  writerCase("Writer: a loop that is cancelled writes the minute in progress with what the recorder holds, and what waits, without asking the probe") {
     val first=minuteAt("2026-12-05T10:20:00Z")
     val asked=new AtomicLong
-    val seen=looping("2026-12-05T10:20:30Z",probing(IO(asked.incrementAndGet()).as(Some(index))),1000,None)(_ => IO.unit) { loop => for {
+    looping("2026-12-05T10:20:30Z",probing(IO(asked.incrementAndGet()).as(Some(index))),1000,None)(_ => IO.unit) { loop => for {
       _ <- loop.asleep
       _ <- IO(loop.store.fate.set(Fate.Fails(unknown)))
       _ <- loop.call *> loop.minute
       _ <- loop.call
       _ <- loop.move(20.seconds,20.seconds)
-    } yield loop }
-    // The loop was cancelled at 10:21:20, over a store that works again.
-    assertEquals(asked.get,1L)
-    assertEquals(seen.store.calls("record").takeRight(2),Vector(s"record $first",s"record ${first+1}"))
-    assertEquals(seen.minutes(first,first+2).unsafeRunSync(),called(first,1)++indexed.map(_.copy(start=first))++List(present(first,30))++called(first+1,1):+present(first+1,20))
+    } yield loop }.flatMap { seen =>
+      // The loop was cancelled at 10:21:20, over a store that works again.
+      assertEquals(asked.get,1L)
+      assertEquals(seen.store.calls("record").takeRight(2),Vector(s"record $first",s"record ${first+1}"))
+      seen.minutes(first,first+2).map(assertEquals(_,called(first,1)++indexed.map(_.copy(start=first))++List(present(first,30))++called(first+1,1):+present(first+1,20)))
+    }
   }
-  test("Writer: a loop that is cancelled while it waits for its probe loses nothing: the minute that ended is written with its calls and without a reading of the index") {
+  writerCase("Writer: a loop that is cancelled while it waits for its probe loses nothing: the minute that ended is written with its calls and without a reading of the index") {
     val first=minuteAt("2026-12-05T10:20:00Z")
-    val seen=looping("2026-12-05T10:20:30Z",probing(IO.never),1000,None)(_ => IO.unit) { loop => for {
+    looping("2026-12-05T10:20:30Z",probing(IO.never),1000,None)(_ => IO.unit) { loop => for {
       asked <- loop.asleep
       _ <- loop.call
       _ <- loop.forgetDeadlines
@@ -572,24 +595,28 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       // The loop has taken what the recorder held and waits for its probe, which does not answer: the deadline it
       // asked for is the probe's. It is cancelled there, at 10:21:00.
       _ <- loop.deadlines.take
-    } yield loop }
-    assertEquals(seen.minutes(first,first+2).unsafeRunSync(),called(first,1)++List(present(first,30),present(first+1,0)))
+    } yield loop }.flatMap { seen =>
+      seen.minutes(first,first+2).map(assertEquals(_,called(first,1)++List(present(first,30),present(first+1,0))))
+    }
   }
-  test("Writer: a loop that is cancelled with as many minutes waiting as may wait, over a store that takes writes again, writes every one of them and the minute in progress: none is dropped for it") {
+  writerCase("Writer: a loop that is cancelled with as many minutes waiting as may wait, over a store that takes writes again, writes every one of them and the minute in progress: none is dropped for it") {
     val first=minuteAt("2026-12-05T10:20:00Z")
-    val seen=loopAt("2026-12-05T10:20:30Z") { loop => for {
+    loopAt("2026-12-05T10:20:30Z") { loop => for {
       _ <- loop.asleep
       _ <- IO(loop.store.fate.set(Fate.Fails(unknown)))
       _ <- (loop.call *> loop.minute).replicateA_(MaxBacklogMinutes)
       _ <- loop.call
       _ <- loop.move(20.seconds,20.seconds)
-    } yield loop }
-    // The loop was cancelled at 10:30:20, over a store that works again: ten minutes waited, and the eleventh was in progress.
-    assertEquals(seen.stored(first,first+MaxBacklogMinutes+2).unsafeRunSync(),(0 to MaxBacklogMinutes).toList.map(first+_))
-    assertEquals(seen.minutes(first+MaxBacklogMinutes,first+MaxBacklogMinutes+1).unsafeRunSync(),called(first+MaxBacklogMinutes,1):+present(first+MaxBacklogMinutes,20))
-    assertEquals(seen.told.unsafeRunSync().filter(_.contains("dropped")),Vector.empty)
+    } yield loop }.flatMap { seen =>
+      // The loop was cancelled at 10:30:20, over a store that works again: ten minutes waited, and the eleventh was in progress.
+      for {
+        _ <- seen.stored(first,first+MaxBacklogMinutes+2).map(assertEquals(_,(0 to MaxBacklogMinutes).toList.map(first+_)))
+        _ <- seen.minutes(first+MaxBacklogMinutes,first+MaxBacklogMinutes+1).map(assertEquals(_,called(first+MaxBacklogMinutes,1):+present(first+MaxBacklogMinutes,20)))
+        _ <- seen.told.map(lines => assertEquals(lines.filter(_.contains("dropped")),Vector.empty))
+      } yield ()
+    }
   }
-  test("Writer: a loop that is cancelled over a store that does not answer gives up when the stop's deadline has passed, and not before") {
+  writerCase("Writer: a loop that is cancelled over a store that does not answer gives up when the stop's deadline has passed, and not before") {
     loopAt("2026-12-05T10:20:30Z") { loop => for {
       _ <- loop.asleep
       done <- Deferred[IO,Unit]
@@ -609,7 +636,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       _ <- done.tryGet.map(assertEquals(_,Some(())))
     } yield () }
   }
-  test("Writer: the recorder's faults are told when their number rose, and not again while it stands") {
+  writerCase("Writer: the recorder's faults are told when their number rose, and not again while it stands") {
     loopAt("2026-12-05T10:20:30Z") { loop => for {
       _ <- loop.minute
       marks <- loop.recorder.embedding.call(EmbeddingPurpose.Query)
@@ -620,7 +647,7 @@ class ModelReadingsWriterTest extends munit.FunSuite {
       _ <- loop.told.map(assertEquals(_,Vector("model recorder: faults=1","model recorder: faults=2")))
     } yield () }
   }
-  test("Writer: a log that fails stops nothing: the loop goes on writing") {
+  writerCase("Writer: a log that fails stops nothing: the loop goes on writing") {
     val first=minuteAt("2026-12-05T10:20:00Z")
     looping("2026-12-05T10:20:30Z",probing(IO.raiseError(unknown)),1000,Some(_ => IO.raiseError(new IllegalStateException("controlled log failure"))))(_ => IO.unit) { loop => for {
       _ <- loop.asleep

@@ -1,6 +1,12 @@
 package ponygirls.retrieval.mongodb
 
+import cats.effect.{IO, Resource}
+import distage.{DIKey, ModuleDef}
+import distage.StandardAxis.Repo
+import izumi.distage.testkit.model.TestConfig
+import ponygirls.mongodb.{OwnedMongo, TestDatabase}
 import ponygirls.retrieval.contract.*
+import ponygirls.testkit.CatsFixture
 
 // The contract suites of the retrieval index (`ponygirls.retrieval.contract`, the test sources of `shared/model-http`) on
 // MongoDB: every case that runs on the in-memory index, on PostgreSQL (`shared/retrieval-postgres`) and on ClickHouse
@@ -11,7 +17,22 @@ class MongoRetrievalContractTest extends RetrievalContractTest with OnMongo {
   protected def readsUnderIdPrefixes: Boolean = false
 }
 class MongoPublicationFenceTest extends PublicationFenceTest with OnMongo
-class MongoIndexingWorkerTest extends IndexingWorkerTest with OnMongo
+final class MongoIndexingWorkerTest extends IndexingWorkerTest {
+  protected def repo = Repo.Prod
+  override protected def config: TestConfig = {
+    val base = super.config
+    base.copy(memoizationRoots = base.memoizationRoots + DIKey[WorkerBackend], moduleOverrides = base.moduleOverrides ++ new ModuleDef {
+      make[WorkerBackend].tagged(Repo.Prod).fromResource { (cats: CatsFixture) =>
+        cats.managed(Resource.fromAutoCloseable(IO.blocking(new TestDatabase(OwnedMongo.required))).evalMap { db =>
+          IO.blocking {
+            val backend = new MongoBackend(db, db.store())
+            WorkerBackend(backend, backend.consistent)
+          }
+        })
+      }
+    })
+  }
+}
 class MongoPurgeTest extends PurgeTest with OnMongo {
   // Beside what a query sees: no document of the source is left. Its pages are held to be gone after every case.
   override protected def assertGone(f: IndexFixture, id: String): Unit = {

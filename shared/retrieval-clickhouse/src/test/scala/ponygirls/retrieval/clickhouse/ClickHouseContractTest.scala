@@ -1,6 +1,11 @@
 package ponygirls.retrieval.clickhouse
 
+import cats.effect.unsafe.IORuntime
+import distage.{DIKey, ModuleDef}
+import distage.StandardAxis.Repo
+import izumi.distage.testkit.model.TestConfig
 import ponygirls.retrieval.contract.*
+import ponygirls.testkit.CatsFixture
 
 // The contract suites of the retrieval index (`ponygirls.retrieval.contract`, the test sources of `shared/model-http`) on
 // ClickHouse: every case that runs on the in-memory index and on PostgreSQL (`shared/retrieval-postgres`) runs here.
@@ -10,7 +15,17 @@ class ClickHouseRetrievalContractTest extends RetrievalContractTest with ManyUni
   protected def readsUnderIdPrefixes: Boolean = true
 }
 class ClickHousePublicationFenceTest extends PublicationFenceTest with OnClickHouse
-class ClickHouseIndexingWorkerTest extends IndexingWorkerTest with OnClickHouse
+final class ClickHouseIndexingWorkerTest extends IndexingWorkerTest {
+  protected def repo = Repo.Prod
+  override protected def config: TestConfig = {
+    val base = super.config
+    base.copy(memoizationRoots = base.memoizationRoots + DIKey[WorkerBackend], moduleOverrides = base.moduleOverrides ++ new ModuleDef {
+      make[WorkerBackend].tagged(Repo.Prod).fromResource { (cats: CatsFixture, runtime: IORuntime) =>
+        cats.managed(ClickHouseBackend.owned(runtime).map(backend => WorkerBackend(backend, backend.checkQueues)))
+      }
+    })
+  }
+}
 class ClickHousePurgeTest extends PurgeTest with OnClickHouse {
   // Beside what a query sees: no live row of the index's kinds is left of the source.
   override protected def assertGone(f: IndexFixture, id: String): Unit = {

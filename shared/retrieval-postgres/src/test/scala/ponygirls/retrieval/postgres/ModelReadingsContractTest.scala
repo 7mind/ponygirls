@@ -1,7 +1,11 @@
 package ponygirls.retrieval.postgres
 
-import cats.effect.{Deferred,IO}
-import cats.effect.unsafe.implicits.global
+import cats.effect.{Deferred,IO,Resource}
+import cats.effect.unsafe.IORuntime
+import distage.{DIKey,ModuleDef}
+import distage.StandardAxis.Repo
+import izumi.distage.testkit.model.TestConfig
+import ponygirls.testkit.{BackendSpec,CatsFixture}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.*
 import java.lang.reflect.{InvocationTargetException,Method,Proxy}
@@ -55,36 +59,70 @@ private[postgres] final class OwnReadingsBackend extends PgReadingsBackend {
   val tables=PostgresModelReadings.Tables("ch_model_minutes","ch_model_hours","ch_model_adoptions")
   def tx[A](run: Connection => A): A = PostgresBackend.tx { c => Jdbc.exec(c,s"SET LOCAL search_path TO $schema"); run(c) }
   PostgresBackend.tx(c => Jdbc.exec(c,s"CREATE SCHEMA $schema"))
-  tx(c => Using.resource(c.createStatement())(_.execute(PostgresModelReadings.definition(tables))))
+  def createTables(): Unit = { tx(c => Using.resource(c.createStatement())(_.execute(PostgresModelReadings.definition(tables)))); () }
   def drop(): Unit = { PostgresBackend.tx(c => Jdbc.exec(c,s"DROP SCHEMA $schema CASCADE")); () }
 }
+private[postgres] object OwnReadingsBackend extends ModuleDef {
+  make[OwnReadingsBackend].tagged(Repo.Prod).fromResource { (cats: CatsFixture) =>
+    cats.managed(Resource.make(IO.blocking(new OwnReadingsBackend))(own => IO.blocking(own.drop()))
+      .evalTap(own => IO.blocking(own.createTables())))
+  }
+}
+private[postgres] trait OnAdapterReadings extends BackendSpec {
+  protected def repo = Repo.Prod
+  override protected def config: TestConfig = {
+    val base=super.config
+    base.copy(moduleOverrides=base.moduleOverrides ++ new ModuleDef {
+      make[PgReadingsBackend].tagged(Repo.Prod).fromValue(AdapterReadingsBackend)
+      make[ReadingsSource].tagged(Repo.Prod).from((backend: PgReadingsBackend) => ReadingsSource(() => backend))
+    })
+  }
+}
 /** The contract on tables of the caller's own, made from the offered definition, with no table of the adapter. */
-class PostgresModelReadingsOwnTablesContractTest extends ModelReadingsContractTest {
-  private lazy val own=new OwnReadingsBackend
-  protected def backend(): ReadingsBackend = own
-  override def afterAll(): Unit = try own.drop() finally super.afterAll()
-  test("MR: the tables of the offered definition are all that the units had: their schema holds the three and no other table, and the adapter's are not within their reach") {
-    assertEquals(own.tx(c => Jdbc.rows(c,"SELECT t.relname FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=? AND t.relkind='r' ORDER BY t.relname",own.schema)(_.getString(1))),
-      List("ch_model_adoptions","ch_model_hours","ch_model_minutes"))
-    assertEquals(own.tx(c => Jdbc.one(c,"SELECT to_regclass(?) IS NULL",PostgresModelReadings.AdapterTables.minutes)(_.getBoolean(1))),Some(true))
-    assert(own.tx(c => Jdbc.one(c,s"SELECT count(*) FROM ${own.tables.minutes}")(_.getLong(1))).exists(_>0L))
+final class PostgresModelReadingsOwnTablesContractTest extends ModelReadingsContractTest {
+  protected def repo = Repo.Prod
+  override protected def config: TestConfig = {
+    val base=super.config
+    base.copy(memoizationRoots=base.memoizationRoots + DIKey[OwnReadingsBackend],moduleOverrides=base.moduleOverrides ++ OwnReadingsBackend ++ new ModuleDef {
+      make[ReadingsSource].tagged(Repo.Prod).from((own: OwnReadingsBackend) => ReadingsSource(() => own))
+    })
+  }
+  "MR: the tables of the offered definition are all that the units had: their schema holds the three and no other table, and the adapter's are not within their reach" in {
+    (own: OwnReadingsBackend,runtime: IORuntime,cats: CatsFixture) => cats.run(IO.interruptible {
+      import ReadingsFixtures.*
+      // Prove the units wrote to these tables even when this is the suite's first case.
+      open(own,runtime).record(first,minute,count(1))
+      assertEquals(own.tx(c => Jdbc.rows(c,"SELECT t.relname FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=? AND t.relkind='r' ORDER BY t.relname",own.schema)(_.getString(1))),
+        List("ch_model_adoptions","ch_model_hours","ch_model_minutes"))
+      assertEquals(own.tx(c => Jdbc.one(c,"SELECT to_regclass(?) IS NULL",PostgresModelReadings.AdapterTables.minutes)(_.getBoolean(1))),Some(true))
+      assert(own.tx(c => Jdbc.one(c,s"SELECT count(*) FROM ${own.tables.minutes}")(_.getLong(1))).exists(_>0L))
+    }.timeout(caseBound))
   }
 }
 
 /** Beside the contract, what only PostgreSQL has: the tables and their rows, the adapter's migration, the statement
   * timeout of a read, transactions that wait for each other, and rows of an hour that the store did not write. */
-class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
+final class PostgresModelReadingsContractTest extends ModelReadingsContractTest with OnAdapterReadings {
   import ControlledFixtures.refusal
   import ReadingsFixtures.*
   import Aggregate.{Count,Covered,Level,Peak,Spread}
-  protected def backend(): ReadingsBackend = AdapterReadingsBackend
-  private val Adapter=PostgresModelReadings.AdapterTables
-  private def tx[A](run: Connection => A): A = PostgresBackend.tx(run)
+  override protected def config: TestConfig = {
+    val base=super.config
+    base.copy(moduleOverrides=base.moduleOverrides ++ OwnReadingsBackend)
+  }
+  private def pgCase(name: String)(body: (PgReadingsBackend,IORuntime) ?=> Unit): Unit = name in {
+    (backend: PgReadingsBackend,runtime: IORuntime,cats: CatsFixture) => cats.run(IO.interruptible(body(using backend,runtime)).timeout(caseBound))
+  }
+  private def ownCase(name: String)(body: IORuntime ?=> OwnReadingsBackend => Unit): Unit = name in {
+    (own: OwnReadingsBackend,runtime: IORuntime,cats: CatsFixture) => cats.run(IO.interruptible(body(using runtime)(own)).timeout(caseBound))
+  }
+  private def Adapter(using backend: PgReadingsBackend): PostgresModelReadings.Tables = backend.tables
+  private def tx[A](run: Connection => A)(using backend: PgReadingsBackend): A = backend.tx(run)
   private def connection(): Connection = DriverManager.getConnection(PostgresBackend.url,"postgres","")
   private def refused[A](run: => A): String = refusal(intercept[RetrievalError](run))
   /** Readings of a namespace of its own on the adapter's tables of the migrated test database, with the store's own
     * bounds of an expiry. */
-  private final class Pg {
+  private final class Pg(using PgReadingsBackend) {
     tx(PostgresRetrieval.migrate)
     val readings=new PostgresModelReadings(Adapter,"controlled-"+UUID.randomUUID().toString)
     val ns=Jdbc.key(readings.namespace)
@@ -98,12 +136,12 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
     }
   }
   /** A schema of its own, first on the search path of its transactions and dropped afterwards. */
-  private final class Scoped(schema: String) {
-    def tx[A](run: Connection => A): A = PostgresBackend.tx { c => Jdbc.exec(c,s"SET LOCAL search_path TO $schema,public"); run(c) }
+  private final class Scoped(schema: String)(using backend: PgReadingsBackend) {
+    def tx[A](run: Connection => A): A = backend.tx { c => Jdbc.exec(c,s"SET LOCAL search_path TO $schema,public"); run(c) }
     def tables: List[String] = tx(c => Jdbc.rows(c,"SELECT t.relname FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=? AND t.relkind='r' ORDER BY t.relname",schema)(_.getString(1)))
     def versions: List[Int] = tx(c => Jdbc.rows(c,"SELECT version FROM pony_retrieval_migrations ORDER BY version")(_.getInt(1)))
   }
-  private def inSchema[A](body: Scoped => A): A = {
+  private def inSchema[A](body: Scoped => A)(using PgReadingsBackend): A = {
     // The vector extension is in `public` before a schema comes first on a search path, and stays when that schema is dropped.
     tx(PostgresRetrieval.migrate)
     val schema="retrieval_readings_"+UUID.randomUUID().toString.replace("-","")
@@ -111,12 +149,12 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
     try body(new Scoped(schema)) finally tx(c => Jdbc.exec(c,s"DROP SCHEMA $schema CASCADE"))
   }
 
-  test("MR: the store's own values: an expiry forgets sixty minutes or twenty-four hours a call; a settling's lock is of a class of its own") {
+  pgCase("MR: the store's own values: an expiry forgets sixty minutes or twenty-four hours a call; a settling's lock is of a class of its own") {
     assertEquals((PostgresModelReadings.ExpiryMinutesACall,PostgresModelReadings.ExpiryHoursACall),(60,24))
     assert(PostgresModelReadings.SettleLockClass!=PostgresManifestLedger.AdoptionLockClass)
     assertEquals(Adapter,PostgresModelReadings.Tables("pony_retrieval_model_minutes","pony_retrieval_model_hours","pony_retrieval_model_adoptions"))
   }
-  test("MR: the names of the tables are three plain identifiers that differ, else config, for a store and for the definition alike; the definition for the adapter's tables is, letter for letter, the adapter's fifth migration") {
+  pgCase("MR: the names of the tables are three plain identifiers that differ, else config, for a store and for the definition alike; the definition for the adapter's tables is, letter for letter, the adapter's fifth migration") {
     def tables(minutes: String): PostgresModelReadings.Tables = PostgresModelReadings.Tables(minutes,"ch_model_hours","ch_model_adoptions")
     val refusedNames=List("","1table","Table","ch-minutes","ch.minutes","public.ch_minutes","ch minutes","ch_minutes;","\"ch_minutes\"","ch_minutes--","tabl\u00e9","t"*(PostgresManifestLedger.MaxTableBytes+1),"ch_model_hours")
     refusedNames.foreach { name =>
@@ -132,7 +170,7 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
     val own=PostgresModelReadings.Tables("ch_model_minutes","ch_model_hours","ch_model_adoptions")
     assertEquals(PostgresModelReadings.definition(own),Schema.v5.trim.replace("pony_retrieval_model_","ch_model_"))
   }
-  test("MR: a database that an earlier release initialized gets the three tables at its next start, by the migrations without an index or by an index's initialize; what it held stays, and a later start changes nothing") {
+  pgCase("MR: a database that an earlier release initialized gets the three tables at its next start, by the migrations without an index or by an index's initialize; what it held stays, and a later start changes nothing") {
     import ControlledFixtures.{profile,query,source}
     val index=new PostgresRetrieval("controlled-earlier",Some(profile))
     val readings=new PostgresModelReadings(Adapter,index.namespace)
@@ -162,7 +200,7 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
       }
     }
   }
-  test("MR: every call needs the caller's transaction: a connection in autocommit is config, and nothing is stored") {
+  pgCase("MR: every call needs the caller's transaction: a connection in autocommit is config, and nothing is stored") {
     val f=new Pg
     Using.resource(connection()) { c =>
       val readings=f.readings.on(c)
@@ -172,7 +210,7 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
     }
     assertEquals((f.minutes,f.hours),(Nil,Nil))
   }
-  test("MR: what the port refuses as invalid is refused before any statement: a store whose tables do not exist answers invalid, where a call that is valid fails by the database") {
+  pgCase("MR: what the port refuses as invalid is refused before any statement: a store whose tables do not exist answers invalid, where a call that is valid fails by the database") {
     val absent=new PostgresModelReadings(PostgresModelReadings.Tables("controlled_absent_minutes","controlled_absent_hours","controlled_absent_adoptions"),"controlled")
     def on[A](work: ModelReadings => A): A = tx(c => work(absent.on(c)))
     List[ModelReadings => Any](_.record("short",minute,List(count(1))),_.record(first,minute,Nil),_.record(first,minute,List(Reading(completed,-1L,0L,Vector.empty))),
@@ -187,26 +225,26 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
   /** SQLSTATE `undefined_table`. */
   private val UndefinedTable = "42P01"
 
-  test("MR: PostgreSQL keeps a row for each minute, writer and series, and for each settled hour and series a row whose every number has a column of its own; a reading of the index under an adoption is one row") {
+  pgCase("MR: PostgreSQL keeps a row for each minute, writer and series, and for each settled hour and series a row whose every number has a column of its own; a reading of the index under an adoption is one row") {
     val f=new Pg
     val histogram=Reading(waited,3L,7000L,Vector(1L,0L,2L))
     f.unit { readings =>
-      readings.record(second,minute,List(count(5),Reading.of(inFlight,2),Reading.of(pending,40),Reading.of(recorded,60),histogram))
-      readings.record(first,minute+1,List(count(7),Reading.of(inFlight,9),Reading.of(pending,30),Reading.of(recorded,45)))
+      readings.record(second,minute,List(count(5),Reading.of(inFlight,2),Reading.of(indexPending,40),Reading.of(recorded,60),histogram))
+      readings.record(first,minute+1,List(count(7),Reading.of(inFlight,9),Reading.of(indexPending,30),Reading.of(recorded,45)))
       readings.recordIndex(modelA,minute+1,IndexState(50,40,7,3))
       readings.settle(hour)
     }
     assertEquals(f.minutes,List(
-      (minute,second,completed.name,5L,0L,"{}"),(minute,second,inFlight.name,2L,0L,"{}"),(minute,second,waited.name,3L,7000L,"{1,0,2}"),(minute,second,pending.name,40L,0L,"{}"),(minute,second,recorded.name,60L,0L,"{}"),
-      (minute+1,first,completed.name,7L,0L,"{}"),(minute+1,first,inFlight.name,9L,0L,"{}"),(minute+1,first,pending.name,30L,0L,"{}"),(minute+1,first,recorded.name,45L,0L,"{}")).sortBy(row => (row._1,row._2,row._3)))
+      (minute,second,completed.name,5L,0L,"{}"),(minute,second,inFlight.name,2L,0L,"{}"),(minute,second,waited.name,3L,7000L,"{1,0,2}"),(minute,second,indexPending.name,40L,0L,"{}"),(minute,second,recorded.name,60L,0L,"{}"),
+      (minute+1,first,completed.name,7L,0L,"{}"),(minute+1,first,inFlight.name,9L,0L,"{}"),(minute+1,first,indexPending.name,30L,0L,"{}"),(minute+1,first,recorded.name,45L,0L,"{}")).sortBy(row => (row._1,row._2,row._3)))
     // A counter's sum, a gauge's greatest, the store's last reading beside its greatest, a histogram, the presence's seconds beside its minutes.
     assertEquals(f.hours,List(
-      (hour,completed.name,12L,0L,0,0L,"{}"),(hour,inFlight.name,0L,9L,0,0L,"{}"),(hour,waited.name,3L,0L,0,7000L,"{1,0,2}"),(hour,pending.name,30L,40L,0,0L,"{}"),(hour,recorded.name,105L,0L,2,0L,"{}")).sortBy(_._2))
+      (hour,completed.name,12L,0L,0,0L,"{}"),(hour,inFlight.name,0L,9L,0,0L,"{}"),(hour,waited.name,3L,0L,0,7000L,"{1,0,2}"),(hour,indexPending.name,30L,40L,0,0L,"{}"),(hour,recorded.name,105L,0L,2,0L,"{}")).sortBy(_._2))
     assertEquals(tx(c => Jdbc.rows(c,s"SELECT id,adopted_at,minute,sources,embedded,pending,failed FROM ${Adapter.adoptions} WHERE namespace=?",f.ns)(r =>
       (r.getString(1),r.getObject(2,classOf[OffsetDateTime]).toInstant,r.getLong(3),r.getLong(4),r.getLong(5),r.getLong(6),r.getLong(7)))),List((modelA.manifestId,modelA.adoptedAt,minute+1,50L,40L,7L,3L)))
-    assertEquals(f.unit(_.readHours(hour,hour+1,1)),List(point(hour,completed,Count(12)),point(hour,inFlight,Peak(9)),point(hour,waited,Spread(3,7000L,Vector(1,0,2))),point(hour,pending,Level(30,40)),point(hour,recorded,Covered(2,105))))
+    assertEquals(f.unit(_.readHours(hour,hour+1,1)),List(point(hour,completed,Count(12)),point(hour,inFlight,Peak(9)),point(hour,waited,Spread(3,7000L,Vector(1,0,2))),point(hour,indexPending,Level(30,40)),point(hour,recorded,Covered(2,105))))
   }
-  test("MR: a row of an hour that the store did not write fails the read that meets it: another series, a number below zero, a number in a column its kind does not use, counts that do not add up, a greatest reading below the last; a read of a range without it succeeds") {
+  pgCase("MR: a row of an hour that the store did not write fails the read that meets it: another series, a number below zero, a number in a column its kind does not use, counts that do not add up, a greatest reading below the last; a read of a range without it succeeds") {
     val planted=List[(String,(String,Long,Long,Int,Long,String))](
       "another series" -> ("embedding/documents/unknown",1L,0L,0,0L,"{}"),
       "a counter below zero" -> (completed.name,-1L,0L,0,0L,"{}"),
@@ -214,7 +252,7 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
       "a counter with minutes" -> (completed.name,1L,0L,1,0L,"{}"),
       "a counter with counts" -> (completed.name,1L,0L,0,0L,"{1}"),
       "a gauge of a process with a value" -> (inFlight.name,1L,1L,0,0L,"{}"),
-      "a gauge of the store whose greatest is below its last" -> (pending.name,5L,4L,0,0L,"{}"),
+      "a gauge of the store whose greatest is below its last" -> (indexPending.name,5L,4L,0,0L,"{}"),
       "a histogram whose counts do not add up" -> (waited.name,3L,0L,0,10L,"{1,1}"),
       "a histogram whose counts end with a zero" -> (waited.name,1L,0L,0,10L,"{1,0}"),
       "a histogram with more counts than bounds" -> (waited.name,1L,0L,0,10L,(Vector.fill(DurationBounds.counts)(0L):+1L).mkString("{",",","}")),
@@ -235,7 +273,7 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
     assertEquals(f.unit(_.readHours(hour,hour+2,1)),List(point(hour,completed,Count(Long.MaxValue)),point(hour+1,completed,Count(Long.MaxValue))))
     intercept[IllegalStateException](f.unit(_.readHours(hour,hour+2,2)))
   }
-  test("MR: with the store's own bounds an expiry of a hundred and fifty old minutes takes three calls, of sixty, sixty and thirty minutes, and one of fifty old hours three, of twenty-four, twenty-four and two; no call forgets more than its bound") {
+  pgCase("MR: with the store's own bounds an expiry of a hundred and fifty old minutes takes three calls, of sixty, sixty and thirty minutes, and one of fifty old hours three, of twenty-four, twenty-four and two; no call forgets more than its bound") {
     val f=new Pg
     val (oldMinutes,oldHours)=(150,50)
     f.unit { readings =>
@@ -249,9 +287,7 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
     assertEquals(List.fill(3)((f.unit(_.expireHours(hour+10+oldHours)),hoursLeft)),List((true,26),(true,2),(false,0)))
     assertEquals(f.unit(_.readHours(hour+10+oldHours,hour+11+oldHours,1)),List(point(hour+10+oldHours,completed,Count(1))))
   }
-  test("MR: a unit that only reads tightens its transaction's statement timeout to its deadline and never loosens it, and a unit that writes leaves it alone; a deadline below a millisecond is config") {
-    val own=new OwnReadingsBackend
-    try {
+  ownCase("MR: a unit that only reads tightens its transaction's statement timeout to its deadline and never loosens it, and a unit that writes leaves it alone; a deadline below a millisecond is config") { own =>
       val shown=new AtomicReference[String]("")
       def store(prepare: Connection => Unit): ModelReadingsStore = own.readings("controlled").units(new RetrievalTransactions {
         def transaction[A](run: Connection => A): IO[A] = IO.blocking(own.tx { c => prepare(c); val out=run(c); shown.set(Jdbc.one(c,"SHOW statement_timeout")(_.getString(1)).get); out })
@@ -262,11 +298,8 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
       assertEquals(after(store(c => { Jdbc.exec(c,"SET LOCAL statement_timeout=9000"); () }).read(1500.millis)(_.read(minute,minute+1,1))),"1500ms")
       assertEquals(after(store(_ => ()).unit(_.read(minute,minute+1,1))),"0")
       assertEquals(refused(store(_ => ()).read(999.micros)(_.read(minute,minute+1,1)).unsafeRunSync()),"config")
-    } finally own.drop()
   }
-  test("MR: a read that waits for longer than its deadline is cancelled by the database when the deadline has passed and not before, and nothing of it is answered; once nothing holds it, the same read answers") {
-    val own=new OwnReadingsBackend
-    try {
+  ownCase("MR: a read that waits for longer than its deadline is cancelled by the database when the deadline has passed and not before, and nothing of it is answered; once nothing holds it, the same read answers") { own =>
       val store=own.store("controlled")
       store.unit(_.record(first,minute,List(count(1)))).unsafeRunSync()
       val Deadline=300.millis
@@ -285,7 +318,6 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
         holder.rollback()
       }
       assertEquals(store.read(Deadline)(_.read(minute,minute+1,1)).unsafeRunSync(),List(point(minute,completed,Count(1))))
-    } finally own.drop()
   }
   /** SQLSTATE `query_canceled`: what PostgreSQL answers a statement that ran out of its statement timeout. */
   private val QueryCancelled = "57014"
@@ -294,10 +326,10 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
 
   private def pidOf(c: Connection): Int = Jdbc.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get
   /** Waits for an observed state, the second transaction blocked by a lock of the first; it retries no assertion. */
-  private def waitBlocked(holder: Int,waiter: Int): IO[Unit] =
+  private def waitBlocked(holder: Int,waiter: Int)(using PgReadingsBackend): IO[Unit] =
     IO.blocking(tx(c => Jdbc.one(c,"SELECT ?=ANY(pg_blocking_pids(?))",holder,waiter)(_.getBoolean(1)).contains(true)))
       .flatMap(blocked => if(blocked) IO.unit else IO.sleep(10.millis) *> waitBlocked(holder,waiter))
-  test("MR: of two transactions that settle one hour, the second waits for the first and writes nothing: the hour is what the first made of it, though the second saw a minute more") {
+  pgCase("MR: of two transactions that settle one hour, the second waits for the first and writes nothing: the hour is what the first made of it, though the second saw a minute more") {
     val f=new Pg
     f.unit(_.record(first,minute,List(count(1))))
     Using.resource(connection()) { holder =>
@@ -336,7 +368,7 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
       case other => other
     }).asInstanceOf[Connection]
   }
-  test("MR: a read answers one state of the store: a minute of another writer that is committed while a range is being read is in none of the answer's numbers, and a histogram's observations are its counts; the next read has it whole") {
+  pgCase("MR: a read answers one state of the store: a minute of another writer that is committed while a range is being read is in none of the answer's numbers, and a histogram's observations are its counts; the next read has it whole") {
     val f=new Pg
     f.unit(_.record(first,minute,List(spread(2,400))))
     val committed=new AtomicBoolean(false)
@@ -347,7 +379,7 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
     assertEquals(answered,List(point(minute,waited,Spread(1,400,Vector(0,0,1)))))
     assertEquals(f.unit(_.read(minute,minute+1,1)),List(point(minute,waited,Spread(2,1000,Vector(0,0,2)))))
   }
-  test("MR: a settling stores of an hour what one state of its minutes held: a minute of another writer that is committed while the hour is being settled is in none of the hour's numbers, and the hours are read afterwards") {
+  pgCase("MR: a settling stores of an hour what one state of its minutes held: a minute of another writer that is committed while the hour is being settled is in none of the hour's numbers, and the hours are read afterwards") {
     val f=new Pg
     f.unit(_.record(first,minute,List(spread(2,400))))
     val committed=new AtomicBoolean(false)
@@ -356,7 +388,7 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
     assertEquals(f.unit(_.readHours(hour,hour+1,1)),List(point(hour,waited,Spread(1,400,Vector(0,0,1)))))
     assertEquals(f.hours,List((hour,waited.name,1L,0L,0,400L,"{0,0,1}")))
   }
-  test("MR: a record whose minute another transaction of the writer stored in between is a conflict by the table's key, and leaves nothing of its own") {
+  pgCase("MR: a record whose minute another transaction of the writer stored in between is a conflict by the table's key, and leaves nothing of its own") {
     val f=new Pg
     Using.resource(connection()) { holder =>
       holder.setAutoCommit(false)
@@ -379,6 +411,4 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
 
 /** The models' answer over the PostgreSQL readings on the adapter's tables: the same answers, the example answers
   * among them, as over the in-memory readings. */
-class PostgresModelsPlaneContract extends ModelsPlaneContract {
-  protected def backend(): ReadingsBackend = AdapterReadingsBackend
-}
+final class PostgresModelsPlaneContract extends ModelsPlaneContract with OnAdapterReadings
