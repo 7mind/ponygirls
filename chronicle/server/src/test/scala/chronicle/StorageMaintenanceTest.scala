@@ -160,6 +160,55 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
       }
     } yield ()).unsafeRunSync()
   }}
+  on(worked++List(StorePart.Accounts)*)("a failed pass reports the original cause, including defects, then resumes only at the next tick") { store { s =>
+    import izumi.logstage.api.Log
+    import scala.jdk.CollectionConverters.*
+    val purged=s.archive.ingest("a",revision(source(),0,question)).sessionId
+    s.purge(purged)
+    val steps=new FailingMaintenance(s.maintenance)
+    val classified=new IllegalArgumentException("classified")
+    val common=new IllegalStateException("common")
+    val defect=new RuntimeException("unexpected")
+    steps.failures.refuse(PortOperation.DeletePurged,() => StorageFailure(StorageFailureClass.Fault,None,classified))
+    steps.failures.refuse(PortOperation.DeletePurged,() => ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.UnitTooLong,Some(common)))
+    steps.failures.refuse(PortOperation.DeletePurged,() => defect)
+    val warnings=new java.util.concurrent.ConcurrentLinkedQueue[Log.Entry]()
+    val logger=logstage.IzLogger(Log.Level.Warn,List(new izumi.logstage.api.logger.LogSink {
+      def flush(entry: Log.Entry): Unit = { warnings.add(entry); () }
+    }))
+    val origins=List(classified,common,defect)
+    Queue.unbounded[IO,Deferred[IO,Unit]].flatMap { ticks =>
+      EpochMaintenance.resource(steps,logger,EpochMaintenance.interval,_ => Deferred[IO,Unit].flatMap(tick => ticks.offer(tick) *> tick.get)).use { _ =>
+        val tick=ticks.take.timeout(60.seconds)
+        tick.flatMap(_.complete(())).replicateA_(origins.size) *> tick.flatMap { next =>
+          IO {
+            assert(s.leftBehind(purged)>0)
+            assertEquals(warnings.asScala.toList.flatMap(_.message.args.map(_.value).collect { case error: Throwable => error }),origins)
+          } *> next.complete(()) *> tick.void
+        }
+      }
+    }.unsafeRunSync()
+    assertEquals(s.leftBehind(purged),0)
+  }}
+  on(worked++List(StorePart.Accounts)*)("release cancels a running pass and waits for its step's cleanup without reporting a failure") { store { s =>
+    val purged=s.archive.ingest("a",revision(source(),0,question)).sessionId
+    s.purge(purged)
+    val steps=s.maintenance
+    val log=new WorkerLog
+    val cancelled=(for {
+      started <- Deferred[IO,Unit]
+      stopped <- Deferred[IO,Unit]
+      held = new StorageMaintenance {
+        export steps.{pruneCandidates,sweepUploads,tune,sweepStaged,retire,collectIndex}
+        def deletePurged: IO[Unit] = (started.complete(()) *> IO.never[Unit]).onCancel(stopped.complete(()).void) *> steps.deletePurged
+      }
+      _ <- EpochMaintenance.resource(held,log.logger,EpochMaintenance.interval,_ => IO.unit).use(_ => started.get.timeout(60.seconds))
+      released <- stopped.tryGet
+    } yield released).unsafeRunSync()
+    assertEquals(cancelled,Some(()))
+    assertEquals(log.lines,Nil)
+    assert(s.leftBehind(purged)>0)
+  }}
   on(worked++List(StorePart.Accounts)*)("what a purge left of a source is removed by deletePurged alone; the source stays purged and another source of its owner stays whole") { store { s =>
     val archive=s.archive
     val gone=source(); val purged=archive.ingest("a",revision(gone,0,question))

@@ -6,7 +6,7 @@ import java.sql.{Connection,SQLException}
 import java.time.OffsetDateTime
 import ponygirls.retrieval.{AdoptedManifest,Adoption,EmbeddingGuard,EmbeddingManifest,EmbeddingService,EmbeddingTransport,HttpEmbeddingService,IdentityState,ManifestEvent,ManifestSource,RetrievalError}
 import ponygirls.retrieval.postgres.PostgresManifestLedger
-import ponygirls.runtime.{DatabaseWait,JdbcFailure,JdbcLimits}
+import ponygirls.runtime.{CheckedIO,CheckedIOError,DatabaseWait,JdbcFailure,JdbcLimits}
 import scala.concurrent.duration.*
 
 /** What a start of the archive is told of the embedding identity its process is built under. `saved`: the adoption
@@ -136,13 +136,11 @@ object EmbeddingLedger {
 final class EmbeddingIdentity(val resolution: EmbeddingResolution,val guard: EmbeddingGuard,val state: IO[IdentityState],val told: String => Unit) {
   def manifest: EmbeddingManifest = resolution.manifest
   def source: ManifestSource = resolution.source
+  private[chronicle] val onHold: CheckedIO[Nothing,Boolean] = EmbeddingDecisions.held[CheckedIO](state.map(Right(_)))(using new CheckedIOError)
   /** The hold: the embedding service reports another manifest than the bound one (`IdentityState.Changed`). While it
     * lasts no embedding request is sent and the indexing lanes begin no claim ([[Embedder.onHold]]). A service that
     * cannot be asked (`Unverified`) is no hold. */
-  def held: IO[Boolean] = state.map {
-    case _: IdentityState.Changed => true
-    case _ => false
-  }
+  def held: IO[Boolean] = onHold.rethrow
 }
 object EmbeddingIdentity {
   /** How a reported identity's binding watches its service: the interval between two questions and the deadline of
@@ -168,24 +166,19 @@ object EmbeddingIdentity {
   private val failure: PartialFunction[Throwable,Throwable] = { case error: RetrievalError => DomainError(error.code,error.detail) }
   /** What `service` answers now, as `Adoption.decide` takes it: its manifest, or the code of its failure. `config`
     * (a credential that cannot be read) is no answer and no code: it fails here, as a configuration failure does. */
-  def asked(service: EmbeddingService): IO[Either[String,EmbeddingManifest]] = service.current.attempt.flatMap {
-    case Right(manifest) => IO.pure(Right(manifest))
-    case Left(RetrievalError("config",detail,_)) => IO.raiseError(DomainError("config",detail))
-    case Left(error: RetrievalError) => IO.pure(Left(error.code))
-    case Left(other) => IO.raiseError(other)
-  }
+  def asked(service: EmbeddingService): IO[Either[String,EmbeddingManifest]] =
+    EmbeddingDecisions.asked[CheckedIO](current(service))(using new CheckedIOError).rethrow
+
+  private def current(service: EmbeddingService): CheckedIO[RetrievalError,EmbeddingManifest] =
+    service.current.map[Either[RetrievalError,EmbeddingManifest]](Right(_)).recover { case error: RetrievalError => Left(error) }
   /** A reported identity, resolved: the configuration under its manifest, what the archive's start is told, and
     * whether the service reported the manifest just now. */
   final case class Resolved(config: Config,resolution: EmbeddingResolution,verified: Boolean)
   /** Resolves a reported identity before anything is built. `read` gives the saved adoption and releases any
     * store resources it used before the service is asked. With neither an adoption nor an answer, the identity
     * is unknown. This writes nothing; the archive's start records the decision. */
-  def resolve(file: ConfigFile,read: IO[Option[AdoptedManifest]],service: EmbeddingService): IO[Resolved] = for {
-    saved <- read
-    answer <- asked(service)
-    adoption <- IO(Adoption.decide(saved,answer)).adaptError(failure)
-    config <- IO(file.resolved(adoption.manifest))
-  } yield Resolved(config,EmbeddingResolution(saved,adoption,ManifestSource.Reported),adoption.verified)
+  def resolve(file: ConfigFile,read: IO[Option[AdoptedManifest]],service: EmbeddingService): IO[Resolved] =
+    EmbeddingDecisions.resolve[CheckedIO](file,StoreUnits.checked(read),current(service))(using new CheckedIOError).rethrow
   /** Binds `service` to the resolved manifest for the life of the resource (`EmbeddingService.bind`: the binding
     * watches its service and never rebinds). */
   def bound(resolved: Resolved,service: EmbeddingService,told: String => Unit): Resource[IO,EmbeddingIdentity] =

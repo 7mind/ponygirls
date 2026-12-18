@@ -1,6 +1,9 @@
 package chronicle
 
 import cats.effect.IO
+import cats.syntax.all.*
+import izumi.functional.bio.{Error2,F}
+import ponygirls.runtime.{CheckedIO,CheckedIOError}
 import scala.concurrent.duration.*
 
 /** What a caller of the storage ports does with a unit of work that its store refused because another writer committed
@@ -24,15 +27,28 @@ object StoreUnits {
   }
   /** Whether `error` is the store's refusal of a unit for another writer. */
   def refused(error: Throwable): Boolean = StorageFailure.classOf(error).contains(StorageFailureClass.ConflictWithWriter)
+  private[chronicle] type Failure = StorageFailure | ponygirls.storage.StorageFailure
+
+  /** The selected store may use either vocabulary. Defects and cancellation stay on the calling fiber. */
+  private[chronicle] def checked[A](unit: IO[A]): CheckedIO[Failure,A] = unit.map[Either[Failure,A]](Right(_)).recover {
+    case error: StorageFailure => Left(error)
+    case error: ponygirls.storage.StorageFailure => Left(error)
+  }
+
   /** `unit`, made again while the store refuses it for another writer, at most `repeats.limit` times; `repeating(n)`
     * runs before the n-th repeat. It ends with the unit's result, with the unit's first other failure, or with the
     * refusal that followed the last repeat. `unit` is the whole unit from its first read: what it read before a
     * refusal is read again. */
-  def unrefused[A](repeats: Repeats,repeating: Int => IO[Unit])(unit: IO[A]): IO[A] = {
-    def made(repeated: Int): IO[A] = unit.recoverWith {
-      case error if repeated<repeats.limit && refused(error) => repeating(repeated+1) *> IO.sleep(repeats.pause) *> made(repeated+1)
+  private[chronicle] def retry[F[+_,+_]: Error2,A](repeats: Repeats,repeating: Int => F[Nothing,Unit],sleep: FiniteDuration => F[Nothing,Unit])
+      (unit: F[Failure,A]): F[Failure,A] = {
+    def made(repeated: Int): F[Failure,A] = unit.catchAll { error =>
+      if(repeated<repeats.limit && refused(error)) repeating(repeated+1) *> sleep(repeats.pause) *> made(repeated+1)
+      else F.fail(error)
     }
     made(0)
   }
+
+  def unrefused[A](repeats: Repeats,repeating: Int => IO[Unit])(unit: IO[A]): IO[A] =
+    retry[CheckedIO,A](repeats,n => repeating(n).map(Right(_)),delay => IO.sleep(delay).map(Right(_)))(checked(unit))(using new CheckedIOError).rethrow
   def unrefused[A](repeats: Repeats)(unit: IO[A]): IO[A] = unrefused(repeats,_ => IO.unit)(unit)
 }

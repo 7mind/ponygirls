@@ -1,7 +1,9 @@
 package chronicle
 
 import cats.effect.{IO,Resource}
+import cats.syntax.all.*
 import java.time.Instant
+import ponygirls.runtime.{CheckedIO,CheckedIOError}
 import ponygirls.retrieval.{AdoptedManifest,AdoptionKey,AnnotationModel,ModelReadingsWriter,ModelRecorder,ModelsBinding,ModelsPlane,ModelsPlaneSettings}
 import scala.concurrent.duration.FiniteDuration
 
@@ -61,7 +63,8 @@ final class ServingModels(measurements: ModelMeasurements,recorder: ModelRecorde
     * profile, and the store is not asked then; otherwise what the store answers ([[ModelMeasurements.rebuilding]]).
     * The identity's state is read here a second time, after the plane read it for the same summary: a summary made
     * while the state changes can have the state of the one moment and this answer of the next. */
-  private val rebuilding: IO[Boolean] = identity.held.flatMap(held => if(held) IO.pure(false) else measurements.rebuilding)
+  private val rebuilding: IO[Boolean] =
+    EmbeddingDecisions.rebuilding[CheckedIO](identity.onHold,StoreUnits.checked(measurements.rebuilding))(using new CheckedIOError).rethrow
   /** The plane behind the routes' own admission (`settings`). The index it answers is the last reading under the
     * adoption this process is bound under: none until the loop has written one, whatever an earlier process read
     * under another adoption, which the plane answers among the earlier models. `rebuilding` is decided at each

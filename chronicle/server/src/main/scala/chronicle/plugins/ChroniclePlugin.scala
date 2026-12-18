@@ -60,7 +60,7 @@ object ChroniclePlugin extends PluginDef {
   make[RawStream.Policy].fromValue(RawStream.Policy.production)
   make[RawStream]
   make[EpochMaintenance.Schedule].fromValue(EpochMaintenance.Schedule.production)
-  make[EpochMaintenance].fromResource[EpochMaintenanceResource]
+  include(EpochMaintenanceModule)
   make[BrowserRpc]
   make[Http]
   make[RuntimeServices].addDependency[EpochMaintenance]
