@@ -1,7 +1,7 @@
 package haystack.application
 
 import haystack.domain.*
-import haystack.query.{FindInput, FindPage, InvalidCursor, InvalidQuery, SearchInput, SearchResult}
+import haystack.query.{FindInput, FindPage, InvalidCursor, InvalidQuery, Query, QueryDiagnostic, SearchInput, SearchResult, Span}
 import haystack.storage.CommitSuccess
 import izumi.functional.bio.{Error2, F}
 import java.time.Instant
@@ -36,6 +36,7 @@ object ItemChanges {
   * again under the same request id (`ItemRepository`: recorded if the write took effect, decided afresh if not). */
 trait ItemService[F[+_, +_]] extends ItemQueries[F] {
   def get(key: String, revision: Option[Long]): F[ItemFailure, StoredItem]
+  def completeAt(query: String, caret: Int): F[ItemFailure | InvalidQuery, Vector[String]]
   def history(key: String): F[ItemFailure, Vector[RevisionMeta]]
   def put(key: String, documentJson: String, expectedRevision: Long, requestId: String, principal: Principal): F[ItemFailure, CommitSuccess]
 }
@@ -55,6 +56,13 @@ object ItemService {
     } yield item
 
     def history(key: String): F[ItemFailure, Vector[RevisionMeta]] = decode(QualifiedId.decodeKey(key)).flatMap(store.history)
+
+    def completeAt(query: String, caret: Int): F[ItemFailure | InvalidQuery, Vector[String]] = for {
+      _ <- F.ifThenFail(query.length > Query.MaxChars)(new InvalidQuery(Vector(QueryDiagnostic(s"query exceeds ${Query.MaxChars} characters", Span(0, query.length)))))
+      _ <- F.ifThenFail(caret < 0 || caret > query.length ||
+        caret > 0 && caret < query.length && Character.isHighSurrogate(query.charAt(caret - 1)) && Character.isLowSurrogate(query.charAt(caret)))(Fault("bad-envelope", "invalid caret"))
+      values <- store.complete(query.take(caret).split("\\s+").lastOption.getOrElse(""))
+    } yield values
 
     def put(key: String, documentJson: String, expectedRevision: Long, requestId: String, principal: Principal): F[ItemFailure, CommitSuccess] = for {
       operation <- decode(OperationEnvelope.accept(key, documentJson, expectedRevision, requestId))

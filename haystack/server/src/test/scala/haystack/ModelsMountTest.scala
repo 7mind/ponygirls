@@ -2,7 +2,7 @@ package haystack
 
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
-import haystack.application.TestItems
+import haystack.application.{TestItems, TestQueries}
 import haystack.auth.{AccountService, Auth, RequestHeaders}
 import haystack.http.{Http, LiveHub, Wire}
 import haystack.retrieval.HaystackRetrieval
@@ -137,7 +137,7 @@ final class PostgresModelsMountTest extends ContractSuite {
       accounts.indexing(IndexingService.Haystack, indexing).setChoice(of.userId, choice)
       ()
     }
-    def search(text: String): IO[RetrievalPage] = retrieval.search(text, RetrievalMode.Semantic, Some("p"), false, 0, 20)
+    def search(text: String): IO[RetrievalPage] = TestQueries(retrieval).search(text, RetrievalMode.Semantic, Some("p"), false, 0, 20)
     private def asked(method: Method, target: String, credential: Option[Header.Raw]): IO[Response[IO]] = WebSocketBuilder2[IO].flatMap { ws =>
       http.routes(ws).orNotFound((List(Header.Raw(CIString("Host"), Host), Header.Raw(CIString("Accept"), "application/json")) ++ credential)
         .foldLeft(Request[IO](method, Uri.unsafeFromString(target)))((request, header) => request.putHeaders(header)))
@@ -181,7 +181,7 @@ final class PostgresModelsMountTest extends ContractSuite {
       world.time.clock, world.time.sleep, _ => IO.unit)
     retrieval = new HaystackRetrieval(config.policy, start.map(_.profile), storage.index, storage.background, embedding.map(_.client), config.batchSize)
     hub <- Resource.eval(LiveHub.create)
-    http = new Http(() => world.auth.get, TestItems(storage.items), hub, None, retrieval, accounts, Some(models))
+    http = TestQueries(retrieval).http(() => world.auth.get, TestItems(storage.items), hub, None, accounts, Some(models))
     signed <- Resource.eval(signIn(accounts, "alice", AlicePassword, None))
     // As `Main` runs it beside its other loops: started once the server is composed, cancelled before its store closes.
     _ <- Resource.make(models.loop.getOrElse(IO.never).start)(_.cancel)

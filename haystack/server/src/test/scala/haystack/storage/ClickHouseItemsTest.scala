@@ -3,6 +3,7 @@ package haystack.storage
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
+import haystack.application.TestQueries
 import haystack.domain.{Fault, ItemMetadata, QualifiedId}
 import haystack.query.{Search, SearchInput, SearchSort}
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
@@ -31,7 +32,7 @@ final class ClickHouseItemsTest extends ContractSuite {
   }
   /** The items whose projection a lexical query for `word` finds. */
   private def found(storage: HaystackStorage, word: String): IO[List[String]] =
-    new HaystackRetrieval(Policy, None, storage.index, storage.background, None, 4).search(word, RetrievalMode.Lexical, None, false, 0, 10).map(_.hits.map(_.id))
+    TestQueries(new HaystackRetrieval(Policy, None, storage.index, storage.background, None, 4)).search(word, RetrievalMode.Lexical, None, false, 0, 10).map(_.hits.map(_.id))
   private val ChunkTable = "retrieval_chunks_v3"
   private def chunks(db: TestDatabase): IO[Long] = IO.blocking(db.rows(s"SELECT count() AS chunks FROM $ChunkTable").head.whole("chunks"))
   private def one[A](body: (Store, Observed) => IO[A]): A = run(ClickHouseStorageAdapter.processes(1).use { case (_, stores) => body(stores.head._1, stores.head._2) })

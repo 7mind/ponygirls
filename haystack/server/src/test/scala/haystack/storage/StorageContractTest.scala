@@ -2,6 +2,7 @@ package haystack.storage
 
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
+import haystack.application.TestQueries
 import haystack.domain.*
 import haystack.query.SearchInput
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
@@ -20,14 +21,14 @@ abstract class StorageContract(adapter: StorageAdapter) extends ContractSuite {
   private val profile = Some(RetrievalProfile(EmbeddingSpace("synthetic-fixture", "v1", 3, true, "", "", "cosine"), policy.id))
   private val key = ItemKey("p", "a")
   /** A started storage of a store of its own, and the retrieval of a server over it that has no embedding client. */
-  private def check(name: String)(body: (StoreUnderTest, HaystackStorage, HaystackRetrieval) => IO[Unit]): Unit = test(name + " [" + adapter.label + "]") {
+  private def check(name: String)(body: (StoreUnderTest, HaystackStorage, TestQueries) => IO[Unit]): Unit = test(name + " [" + adapter.label + "]") {
     run(adapter.store.use { store =>
       val storage = store.open(policy, profile, IndexingPolicy.defaults)
-      storage.migrate(Activity) *> storage.initializeProjection *> body(store, storage, new HaystackRetrieval(policy, profile, storage.index, storage.background, None, 16))
+      storage.migrate(Activity) *> storage.initializeProjection *> body(store, storage, TestQueries(new HaystackRetrieval(policy, profile, storage.index, storage.background, None, 16)))
     })
   }
   /** The sources of project `p` found by the words, each with the version of its hit. */
-  private def found(retrieval: HaystackRetrieval, text: String, includeArchived: Boolean = false): IO[List[(String, String)]] =
+  private def found(retrieval: TestQueries, text: String, includeArchived: Boolean = false): IO[List[(String, String)]] =
     retrieval.search(text, RetrievalMode.Lexical, Some("p"), includeArchived, 0, 20).map(_.hits.map(hit => hit.id -> hit.version))
 
   /** What the items hold of the item under `key`: its current revision as it was acknowledged, and its history. */
@@ -128,7 +129,7 @@ abstract class StorageContract(adapter: StorageAdapter) extends ContractSuite {
     widened = ProjectionPolicy("storage-contract-internal-field", true, Vector("/internal"), 4096)
     restarted = store.open(widened, None, IndexingPolicy.defaults)
     _ <- restarted.migrate(Activity) *> restarted.initializeProjection
-    other = new HaystackRetrieval(widened, None, restarted.index, restarted.background, None, 16)
+    other = TestQueries(new HaystackRetrieval(widened, None, restarted.index, restarted.background, None, 16))
     rebuilt <- other.search("beta", RetrievalMode.Lexical, Some("p"), false, 0, 20)
     _ = assertEquals(rebuilt.hits.map(hit => hit.id -> hit.version), List("p:a" -> s"2/${widened.id}"))
     narrowed <- found(other, "alpha"); _ = assertEquals(narrowed, Nil)
@@ -189,8 +190,8 @@ abstract class StorageContract(adapter: StorageAdapter) extends ContractSuite {
     def embed(retrieval: HaystackRetrieval): IO[Unit] = retrieval.worker(event => IO.raiseError(new AssertionError(event.line))).get.once.iterateWhile(identity).void
     /** The sources found by words, each with the version of its hit; those found by vector; and how many are still to be embedded. */
     def state(retrieval: HaystackRetrieval): IO[(List[(String, String)], List[String], Long)] = for {
-      lexical <- retrieval.search("words", RetrievalMode.Lexical, Some("p"), false, 0, 20)
-      semantic <- retrieval.search("words", RetrievalMode.Semantic, Some("p"), false, 0, 20)
+      lexical <- TestQueries(retrieval).search("words", RetrievalMode.Lexical, Some("p"), false, 0, 20)
+      semantic <- TestQueries(retrieval).search("words", RetrievalMode.Semantic, Some("p"), false, 0, 20)
     } yield (lexical.hits.map(hit => hit.id -> hit.version).sorted, semantic.hits.map(_.id).sorted, semantic.pending)
     /** Every current item as it was acknowledged. */
     def current(items: ItemRepository): IO[Set[(ItemKey, Long, String, ItemMetadata)]] = items.allCurrent().map(_.map(held => (held.key, held.revision, held.documentCanonical, held.metadata)).toSet)

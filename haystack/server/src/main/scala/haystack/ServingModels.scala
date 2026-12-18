@@ -50,15 +50,12 @@ final class ServingModels(measurements:ModelMeasurements,embedding:Option[Measur
     * written one, whatever an earlier process read under another adoption. `rebuilding` is a constant false: what Haystack embeds again after a change
     * of manifest is seen in the index's counts. Haystack calls no annotation model. A lexical-only server answers
     * `embedding: null`, and its histories nothing: the plane reads a history of whatever store it is given, so it is
-    * given [[ServingModels.NothingRead]], and it asks the ledger nothing without a binding. */
+    * given [[emptyReadings]], and it asks the ledger nothing without a binding. */
   def plane(settings:ModelsPlaneSettings):ModelsPlane=
-    new ModelsPlane(embedding.fold(ServingModels.NothingRead)(_=>measurements.readings),embedding.map(measured=>ModelsBinding.of(measured.binding,measured.adoption,ServingModels.NotRebuilding)),
+    new ModelsPlane(embedding.fold(emptyReadings)(_=>measurements.readings),embedding.map(measured=>ModelsBinding.of(measured.binding,measured.adoption,IO.pure(false))),
       measurements.adoptions,None,clock,settings)
-}
-object ServingModels {
-  private val NotRebuilding:IO[Boolean]=IO.pure(false)
   /** Readings that hold nothing, for the plane of a lexical-only server: the shared in-memory readings over rows
     * that nothing ever writes (such a server has no loop, and a plane only reads). Every range a history asks of
     * them is checked as a store checks it and answers no point. */
-  private val NothingRead:ModelReadingsStore=ModelReadingsStore.memory(new MemoryModelReadings(HaystackStorage.IndexNamespace,new MemoryModelReadings.Rows,1))
+  private lazy val emptyReadings:ModelReadingsStore=ModelReadingsStore.memory(new MemoryModelReadings(HaystackStorage.IndexNamespace,new MemoryModelReadings.Rows,1))
 }

@@ -1,11 +1,9 @@
 package haystack.retrieval
 
 import cats.effect.IO
-import cats.syntax.all.*
 import haystack.domain.*
 import ponygirls.losslessjson.LosslessJson
 import ponygirls.retrieval.*
-import java.time.Instant
 import scala.concurrent.duration.*
 
 /** Operator-approved corpus. Pointer prefixes are decoded RFC6901 components,
@@ -91,22 +89,9 @@ object HaystackRetrieval {
     }
 }
 
-/** Ranked retrieval over the index of Haystack's storage, whatever keeps it: the queries of `/api/v1/retrieve` and of
-  * the MCP tool, and the worker that embeds what item writes projected. `policy` and `profile` are the corpus policy and
-  * the embedding profile the storage projects under (no profile: a lexical-only index). `index` runs the units of work
-  * of queries, which only read; `background` those of the worker, on the capacity `HaystackStorage.background` states. */
-final class HaystackRetrieval(val policy:ProjectionPolicy,val profile:Option[RetrievalProfile],index:RetrievalStore,background:RetrievalStore,val embedding:Option[EmbeddingClient],val batchSize:Int) {
-  /** Modes this server can serve: semantic/hybrid need both the query embedding client and the registered profile. */
-  val modes:List[RetrievalMode]=
-    if(embedding.nonEmpty && profile.nonEmpty) List(RetrievalMode.Lexical,RetrievalMode.Semantic,RetrievalMode.Hybrid) else List(RetrievalMode.Lexical)
-  def search(text:String,mode:RetrievalMode,project:Option[String],includeArchived:Boolean,offset:Int,limit:Int):IO[RetrievalPage]=for{
-    now<-IO.realTimeInstant
-    query=RetrievalQuery(Principals.one("authenticated"),text,mode,project.toVector.map(p=>AttributeFilter.Equal(AttributeKey.parse("project"),AttributeValue(p))),includeArchived,offset,limit,EpochSeconds.fromInstant(now))
-    vector<-QueryVector(embedding,mode,text)
-    page<-index.read(_.search(query,vector))
-    // Fresh delivery-time eligibility/ACL check, preserving immutable hit version.
-    visible<-index.read(view=>page.hits.filter(hit=>view.visible(query,hit)))
-  }yield page.copy(hits=visible)
+/** A server's already-open index and query client, shared with the indexing worker. Queries run on `index`;
+  * the worker alone runs on `background`, on the capacity `HaystackStorage.background` states. */
+final class HaystackRetrieval(val policy:ProjectionPolicy,val profile:Option[RetrievalProfile],val index:RetrievalStore,background:RetrievalStore,val embedding:Option[EmbeddingClient],val batchSize:Int) {
   /** The indexing worker over `background` (restart-robustness spec §5): what requests and the fail-closed auth reload
     * can wait for behind it is `HaystackStorage.background`'s to state. */
   def worker(events:IndexingEvent=>IO[Unit]):Option[IndexingWorker]=embedding.map(client=>new IndexingWorker(background,client,batchSize,120,500.millis,IO.realTimeInstant,events))

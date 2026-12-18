@@ -5,6 +5,7 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import haystack.auth.{AccountService, Auth, AuthFixtures}
 import haystack.query.SearchInput
+import haystack.application.TestQueries
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import haystack.storage.clickhouse.{ClickHouseStorage, StoreCollection}
 import java.net.URI
@@ -128,7 +129,7 @@ final class ProvisionedClickHouseTest extends munit.FunSuite with DerivationsOut
       val auth = Auth.load(AuthFixtures.passwordConfig(directory))
       run(engine.use { engine =>
         val storage = ClickHouseStorage(engine, policy, profile, IndexingPolicy.defaults)
-        val retrieval = new HaystackRetrieval(policy, profile, storage.index, storage.background, None, 16)
+        val retrieval = TestQueries(new HaystackRetrieval(policy, profile, storage.index, storage.background, None, 16))
         def found(word: String): IO[List[String]] = retrieval.search(word, RetrievalMode.Lexical, Some("p"), false, 0, 20).map(_.hits.map(_.id))
         for {
           _ <- storage.migrate(Activity)

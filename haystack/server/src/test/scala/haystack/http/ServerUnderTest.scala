@@ -2,7 +2,7 @@ package haystack.http
 
 import cats.effect.IO
 import haystack.ItemApi
-import haystack.application.TestItems
+import haystack.application.{TestItems, TestQueries}
 import haystack.auth.{AccountService, Auth, ImperativeRuntime}
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import haystack.storage.{HaystackStorage, StoreUnderTest, TestSupport}
@@ -16,7 +16,7 @@ final class ServerUnderTest(val storage: HaystackStorage, val accounts: AccountS
   val service: ItemApi = TestItems(storage.items)
   val http: Http = routes(service, retrieval)
   /** The routes over another application service or retrieval of the same storage (one that a case holds or delays). */
-  def routes(service: ItemApi, retrieval: HaystackRetrieval): Http = new Http(getAuth, service, hub, webRoot, retrieval, accounts, None)
+  def routes(service: ItemApi, retrieval: HaystackRetrieval): Http = TestQueries(retrieval).http(getAuth, service, hub, webRoot, accounts, None)
 }
 object ServerUnderTest {
   /** The corpus of the suites that state none: title, description and tags. */

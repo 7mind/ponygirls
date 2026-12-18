@@ -3,7 +3,7 @@ package haystack.storage
 import cats.effect.IO
 import cats.syntax.all.*
 import haystack.ItemApi
-import haystack.application.TestItems
+import haystack.application.{TestItems, TestQueries}
 import haystack.domain.*
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import io.circe.Json
@@ -46,16 +46,16 @@ class PointerProjectionTest extends ContractSuite {
   */
 abstract class PointerDomainContract(adapter:StorageAdapter) extends ContractSuite {
   import PointerFixtures.*
-  private def ready(f:(StoreUnderTest,HaystackStorage,HaystackRetrieval,ItemApi)=>IO[Unit]):Unit=
+  private def ready(f:(StoreUnderTest,HaystackStorage,TestQueries,ItemApi)=>IO[Unit]):Unit=
     run(adapter.store.use { store=>for{
       storage<-IO(store.open(policy,None,IndexingPolicy.defaults))
       _<-storage.migrate(Activity)
-      retrieval=new HaystackRetrieval(policy,None,storage.index,storage.background,None,16)
+      retrieval=TestQueries(new HaystackRetrieval(policy,None,storage.index,storage.background,None,16))
       _<-storage.initializeProjection
       service=TestItems(storage.items,(_,_)=>IO.unit,IO.pure(Now))
       _<-f(store,storage,retrieval,service)
     }yield() })
-  private def exact(storage:HaystackStorage,retrieval:HaystackRetrieval,field:String,id:String):IO[Unit]=for{
+  private def exact(storage:HaystackStorage,retrieval:TestQueries,field:String,id:String):IO[Unit]=for{
     page<-retrieval.search("pointerdomainneedle",RetrievalMode.Lexical,Some("p"),false,0,20)
     hit=page.hits.find(_.id==id)
     _=assert(hit.nonEmpty,"committed item missing from lexical retrieval")
