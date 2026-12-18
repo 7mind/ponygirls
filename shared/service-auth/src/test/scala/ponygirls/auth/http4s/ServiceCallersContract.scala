@@ -422,6 +422,18 @@ abstract class ServiceCallersContract extends munit.FunSuite {
     w.pause.set(w.service.revoke(w.captured(second, browser = true), issuedId, Vector(AccountJson.actor("alice"))))
     assertEquals(refused(w.run(Method.POST, "/api/v1/pull", Some("{}"), (write :+ bearer(issued))*)), Unauthorized)
   }}
+  test("a recheck requires the admitted authority, secret and credential kind independently") { world() { w =>
+    val route = CallerRoute(CredentialAccept.BearerOrCookie, RouteCredential.Either, mutate = false, ActorRule.NotRequired)
+    val request = Request[IO](Method.GET).withHeaders(Headers((read :+ bearer(AliceToken)).map((k, v) => Header.Raw(CIString(k), v))*))
+    val accepted = w.callers.admit(request, route).unsafeRunSync().captured
+    def recheck(previous: Captured) = w.callers.recheck(request, route, previous).attempt.unsafeRunSync()
+    assert(recheck(accepted).isRight)
+    Vector(accepted.copy(authority = accepted.authority.copy(tokenId = "other")),
+      accepted.copy(presented = accepted.presented.copy(secret = CiToken)),
+      accepted.copy(presented = accepted.presented.copy(cookie = true))).foreach { previous =>
+      assertEquals(recheck(previous).left.toOption, Some(AccountRefused(AccountRefusal.AuthorityChanged)))
+    }
+  }}
   test("the standing of a captured credential: live with the administrator flag now, empty once it ended") { world() { w =>
     val session = w.login("alice")
     val captured = w.captured(session, browser = true)

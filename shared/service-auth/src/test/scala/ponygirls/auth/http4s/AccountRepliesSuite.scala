@@ -57,6 +57,22 @@ final class AccountRepliesSuite extends munit.FunSuite {
     assertEquals(plain.headers.get(CIString("Retry-After")), None)
   }
 
+  test("audit effects run in order before replacement; a failed audit stops delivery and replacement") {
+    val first = AccountEvent(AccountEventKind.Signup, None, Some("synthetic"), None, "client-a")
+    val answer = reply(CookieEffect.Set("synthetic-cookie-value")).copy(events = Vector(first, first.copy(clientAddress = "client-b")))
+    val failure = new IllegalStateException("synthetic audit failure")
+    def deliver(failFirst: Boolean) = {
+      val calls = new java.util.concurrent.ConcurrentLinkedQueue[String]
+      val response = AccountReplies.write(answer, respond, event => IO {
+        calls.add(event.clientAddress)
+        if (failFirst && event == first) throw failure
+      }, value => Header.Raw(CIString("Set-Cookie"), value), IO(calls.add("replaced")).void).attempt.unsafeRunSync()
+      (response.left.toOption, calls.asScala.toVector)
+    }
+    assertEquals(deliver(false), (None, Vector("client-a", "client-b", "replaced")))
+    assertEquals(deliver(true), (Some(failure), Vector("client-a")))
+  }
+
   test("the account plane does not call endSession for a dispatched reply that keeps the presented cookie") {
     val passwordFile = directory.resolve("password")
     Files.writeString(passwordFile, ponygirls.auth.Password.hash(Password.toCharArray), StandardCharsets.UTF_8)

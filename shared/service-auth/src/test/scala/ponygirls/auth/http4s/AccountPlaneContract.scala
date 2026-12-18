@@ -437,6 +437,21 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     val secret = w.login("alice")
     assertEquals(w.browser(secret).authority.userId, "alice")
   }}
+  test("an imperative request checks availability before consuming its body and again before dispatch") { world() { w =>
+    val reads = new AtomicInteger
+    val request = w.request(Method.POST, "/api/account/v1/signup", None, json*).withBodyStream(
+      fs2.Stream.eval(IO { reads.incrementAndGet(); w.snapshot.set(switchedOff) }).drain ++ bytes("{}"))
+    val before = w.store.transactions.get
+    def send() = {
+      val (response, body) = w.send(request).unsafeRunSync()
+      (response.status, code(body), reads.get, w.store.transactions.get - before, w.events.size)
+    }
+    assertEquals(send(), (Status.NotFound, Some("not-found"), 0, 0, 0))
+    w.snapshot.set(selfService)
+    val (active, body) = w.send(request.withBodyStream(bytes("{}"))).unsafeRunSync()
+    assertEquals((active.status, code(body)), (Status.BadRequest, Some("invalid")))
+    assertEquals(send(), (Status.NotFound, Some("not-found"), 1, 0, 0))
+  }}
   test("indexing preferences are served with the switch off and audited only once committed; a GET body or a second Content-Type is refused") { world() { w =>
     val secret = w.login("alice")
     assertEquals(w.run(Method.GET, "/api/account/v1/indexing", None, (read :+ session(secret))*)._1.status, Status.Ok)
