@@ -45,8 +45,8 @@ private final class CatsRunModel(model: McpTestModel) extends Model[CheckedIO] {
   def metadata: McpRunModel = model.metadata
   def request(messages: Vector[Json],tools: List[McpRunToolDefinition]): Either[DomainError,Json] =
     McpRunService.checked(model.request(messages,tools))
-  def complete(owner: String,request: Json,tools: List[McpRunToolDefinition],used: Set[String]): CheckedIO[Failure,McpModelReply] =
-    McpRunModule.lift(model.complete(owner,request,tools,used))
+  def complete(owner: String,request: Json,tools: List[McpRunToolDefinition],used: Set[String],beforeDispatch: CheckedIO[Failure,Unit]): CheckedIO[Failure,McpModelReply] =
+    McpRunModule.lift(model.completeGuarded(owner,request,tools,used,beforeDispatch.flatMap(IO.fromEither)))
 }
 
 private final class CatsRunTools(tools: McpRunTools) extends Tools[CheckedIO] {
