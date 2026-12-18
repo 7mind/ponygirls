@@ -10,7 +10,7 @@ import distage.{ModuleDef, TagKK}
 import izumi.functional.bio.{Error2, F}
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
-import ponygirls.retrieval.{AdoptedManifest, Adoption, BoundEmbedding, EmbeddingClient, EmbeddingManifest, EmbeddingService, EmbeddingSpace, EmbeddingTelemetry,
+import ponygirls.retrieval.{AdoptedManifest, Adoption, BoundEmbedding, DeclaredEmbeddings, EmbeddingClient, EmbeddingManifest, EmbeddingService, EmbeddingSpace, EmbeddingTelemetry,
   HttpEmbeddingService, IndexingWorker, ManifestEvent, ManifestLedger, ManifestSource, RetrievalError, RetrievalStore}
 import ponygirls.runtime.{CatsIOInjector, CheckedIO}
 import ponygirls.storage.StorageFailure
@@ -177,7 +177,7 @@ object IndexStart {
   /** The embedding service of a configuration, of the kind the configuration names; neither stands in for the other.
     * A reported one tells `events` the transitions of its binding and reads the times of its states from `clock`. */
   def service(configured: EmbeddingConfig, timing: ManifestTiming, events: ManifestEvent => IO[Unit], clock: IO[Instant]): Resource[IO, EmbeddingService] = configured match {
-    case EmbeddingConfig.Declared(endpoint) => HttpEmbeddingService.declared(endpoint)
+    case EmbeddingConfig.Declared(endpoint) => DeclaredEmbeddings.production(endpoint)
     case EmbeddingConfig.Reported(transport, manifestUrl) => HttpEmbeddingService.reported(transport, manifestUrl, timing.watchInterval, timing.deadline, events, clock)
   }
   /** What the log is told of a start's decision. */
