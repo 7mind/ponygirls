@@ -1,6 +1,8 @@
 package chronicle
 
-import cats.effect.IO
+import cats.effect.{IO,Ref}
+import distage.ModuleDef
+import ponygirls.runtime.CheckedIO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import scala.concurrent.duration.*
@@ -73,6 +75,28 @@ abstract class RunAuthorizationContract extends munit.FunSuite {
       })
     } yield ()
   }}
+  test("BG/GoodCommunication: a superseded snapshot invalidates both an awaited read and a maintenance check, but a fresh snapshot does not") { withFixture { f =>
+    val graph=McpRunModule ++ new ModuleDef { make[RunAuthorization].fromValue(f.authorization) }
+    ChronicleInjector().produceGet[McpRunAuthorization[CheckedIO]](graph).use { service =>
+      for {
+        erased <- Ref.of[IO,Set[String]](Set.empty)
+        captured <- service.capture(f.identity).flatMap(IO.fromEither)
+        _ <- f.revokeSharing()
+        _ <- f.restoreSharing()
+        fresh <- service.capture(f.identity).flatMap(IO.fromEither)
+        accepted <- service.verify(fresh)(erased.update(_ + "fresh read").as(Right(())))
+        _ <- service.retain(fresh)(erased.update(_ + "fresh maintenance").as(Right(())))
+        denied <- service.verify(captured)(erased.update(_ + "old read").as(Right(())))
+        _ <- service.retain(captured)(erased.update(_ + "old maintenance").as(Right(())))
+        invalidated <- erased.get
+        _ <- IO {
+          assertEquals(accepted.map(_.user.id),Right(f.identity.user.id))
+          assert(denied.left.exists { case refusal: DomainError => refusal.code=="authorization-changed"; case _ => false })
+          assertEquals(invalidated,Set("old read","old maintenance"))
+        }
+      } yield ()
+    }
+  }}
   test("BG/GoodCommunication: browser and Read scopes are prerequisites") { withFixture { f =>
     val identities=List(f.identity.copy(browser=false),f.identity.copy(user=f.identity.user.copy(scopes=Nil)))
     IO.traverse(identities)(i => f.authorization.capture(i).attempt).flatMap { outcomes => IO {
@@ -92,18 +116,18 @@ abstract class RunAuthorizationContract extends munit.FunSuite {
   * on PostgreSQL, by a hook of the store: a sharing emptied whole (MemoryStore.revokeAllSharing; PostgreSQL's leg
   * truncates its table of members).
   *
-  * Three cases are this leg's alone, for what the contract's nine cannot tell on this store.
+  * Three cases are this leg's alone, for what the shared contract cannot tell on this store.
   *
-  *  - One state. The nine run on one thread: nothing can take effect between a capture's re-check and its reading of
+  *  - One state. The shared cases run on one thread: nothing can take effect between a capture's re-check and its reading of
   *    the epoch, so they pass as well for a capture that reads the epoch outside the lock of its re-check. The first
   *    case lets a sign-out of the captured session arrive exactly there.
   *  - The session, judged at a verification. Whatever ends a session through this store's ports advances the security
   *    epoch in the same unit, and so does a user's disabling; no port sets a session's end, so no session ends here
-  *    by time alone (PostgreSQL's leg plants such an end). So every stamp that the nine expect refused has a moved
+  *    by time alone (PostgreSQL's leg plants such an end). So every stamp that the shared cases expect refused has a moved
   *    epoch, and they take either refusal: they pass as well for a verification that compares the epochs and judges
   *    no session. The second case names the refusal, and verifies a stamp of the ended session that carries the
   *    epoch as it stands.
-  *  - Every membership. The nine arrange one, so their case of a sharing emptied whole passes as well when one
+  *  - Every membership. The shared cases arrange one, so their case of a sharing emptied whole passes as well when one
   *    membership goes and the others stay. The third case shares the source with two readers, and holds that a
   *    sharing which holds nothing, emptied again, supersedes no stamp. */
 final class DummyRunAuthorizationTest extends RunAuthorizationContract {

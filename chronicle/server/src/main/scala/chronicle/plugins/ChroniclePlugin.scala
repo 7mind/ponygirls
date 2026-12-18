@@ -53,7 +53,7 @@ object ChroniclePlugin extends PluginDef {
   make[VersionedWire]
   make[McpTestWire]
   make[McpRunPageEncoding].from { (wire: McpTestWire) => wire }
-  make[McpTestRuns].fromResource[McpTestRunsResource]
+  include(McpRunModule)
   make[BrowserControlAdmission].fromResource[BrowserControlResource]
   make[SnapshotAdmission].fromResource[SnapshotAdmissionResource]
   make[UploadPolicy].fromValue(UploadPolicy.production)
