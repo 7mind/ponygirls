@@ -50,6 +50,7 @@ object ManurePlugin extends PluginDef:
   make[Option[EmbeddingSettings]].from((config: Config) => config.embedding)
   make[DomainClock].fromValue(SystemDomainClock)
   make[Faults].fromValue(NoFaults)
+  make[ponygirls.auth.boundary.DigestReader].fromValue(ponygirls.auth.boundary.DigestReader.Bounded)
   make[Auth]
   make[Vector[UserConfig]].from((config: Config) => config.users)
   make[Option[AccountsConfig]].from((config: Config) => config.accounts)

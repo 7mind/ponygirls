@@ -1,22 +1,21 @@
 package manure
 
-import cats.effect.{IO,Resource}
+import cats.effect.IO
 import cats.effect.std.Semaphore
-import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
+import distage.Tag
 import io.circe.{Json,parser}
 import java.util.Base64
-import munit.FunSuite
 import manure.{api => wire}
 import ponygirls.auth.AccountFailure
 import ponygirls.runtime.RuntimeFailure
+import ponygirls.storage.{Files,Store}
 
 /** Specified-origin behavioral contract on every store, including the volatile in-store payload graph.
   * Only PostgreSQL also exposes the underlying bytea projection to the fixture.
   */
-abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: => Resource[IO,Setup],
-  database: Setup => Option[JdbcTransactions]) extends FunSuite:
-  private def run(body: Setup => IO[Unit]): Unit = resource.use(body).unsafeRunSync()
+abstract class PortableCatalogueContract[Setup <: ArtifactsFixture: Tag](store: Store.AxisChoiceDef,files: Files.AxisChoiceDef,
+  database: Setup => Option[JdbcTransactions]) extends FixtureContract[Setup](store,files):
   private def query(sort: wire.CatalogueSort = wire.CatalogueSort.Name,direction: wire.SortDirection = wire.SortDirection.Asc): wire.CatalogueQuery =
     wire.CatalogueQuery("",true,None,None,sort,direction,3,None,Nil,None,None)
   private def badEnvelope(f: Setup,identity: Identity,q: wire.CatalogueQuery): IO[Unit] =
@@ -64,12 +63,12 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
         next.fold(IO.pure(seen++page))(token => walk(f,q,Some(token),seen++page))
     }
   for sort <- wire.CatalogueSort.all; direction <- wire.SortDirection.all do
-    test(s"all metadata shared; $sort/$direction byte order, ties, NULL-last keyset traversal") { run { f => for
+    check(s"all metadata shared; $sort/$direction byte order, ties, NULL-last keyset traversal") { f => for
       values <- seed(f)
       actual <- walk(f,query(sort,direction))
       _ <- IO(assertEquals(actual,expected(values,query(sort,direction))))
-    yield () }}
-  test("normative full Unicode casefold matches independently expected historical values") { run { f =>
+    yield () }
+  check("normative full Unicode casefold matches independently expected historical values") { f =>
     val names=Vector("Straße","STRASSE","straße","Σ","σ","ς","ΟΣ","οσ","ος","ﬃ","FFI","İ\u0000X","i\u0307\u0000x","𐐀\u0000","𐐨\u0000","a%_'\\\u0000")
     val values=names.zipWithIndex.map { (name,i) => fixture(f).head.copy(id=f"${i+1}%032x",name=name,state=UploadState.Uploading) }
     val strasse=Set("Straße","STRASSE","straße")
@@ -89,8 +88,8 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
         walk(f,q).map(actual => assertEquals(actual,expected(values.filter(a => names(a.name)),q)))
       }
     yield ()
-  }}
-  test("metadata preserves bytes, literal fold search and exact all-tag/provenance filtering before LIMIT") { run { f =>
+  }
+  check("metadata preserves bytes, literal fold search and exact all-tag/provenance filtering before LIMIT") { f =>
     val matching=fixture(f).head.copy(tags=Vector("release", "Straße\u0000馬", " pinned "),hostname=Some("Host.例"),projectPath=Some("/project/𐀀"))
     val values=Vector(matching,matching.copy(id="f"*32,tags=Vector("release")),matching.copy(id="e"*32,hostname=Some("host.例")))
     for
@@ -105,14 +104,14 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
       stored <- f.metadata.transaction(_.artifact(matching.id))
       _ <- IO(assertEquals(stored,Some(matching)))
     yield ()
-  }}
-  test("metadata filter bounds reject before metadata lookup") { run { f =>
+  }
+  check("metadata filter bounds reject before metadata lookup") { f =>
     Vector(query().copy(tags=List("x","x")),query().copy(tags=List("𐀀"*129)),
       query().copy(hostname=Some("\u00a0\ufeff")),query().copy(projectPath=Some("x"*4097))).traverse_ { q =>
       badEnvelope(f,f.other,q)
     }
-  }}
-  test("expiry authorization and state/visibility filtering happen before keyset LIMIT") { run { f => for
+  }
+  check("expiry authorization and state/visibility filtering happen before keyset LIMIT") { f => for
     values <- seed(f)
     combinations = for
       visibility <- List[Option[wire.Visibility]](None) ++ wire.Visibility.all.map(Some(_))
@@ -125,8 +124,8 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
             assertEquals(actual,expected(selected,q))
           }
         }
-  yield () }}
-  test("cursor binds every effective option and enforces typed count/time/text/null positions") { run { f => for
+  yield () }
+  check("cursor binds every effective option and enforces typed count/time/text/null positions") { f => for
     _ <- seed(f)
     q=query()
     first <- f.catalogue.list(f.identity,q).rethrow
@@ -155,8 +154,8 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
         }
       }
     }
-  yield () }}
-  test("deleting a cursor boundary does not require a boundary-row lookup") { run { f => for
+  yield () }
+  check("deleting a cursor boundary does not require a boundary-row lookup") { f => for
     values <- seed(f)
     q=query()
     first <- f.catalogue.list(f.identity,q).rethrow
@@ -164,8 +163,8 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
     _ <- f.metadata.transaction(_.delete(removed.id))
     rest <- walk(f,q,first._2)
     _ <- IO(assertEquals(rest,expected(values,q).drop(q.limit)))
-  yield () }}
-  test("put/rename atomically refreshes bytea name matching without changing source bytes") { run { f => for
+  yield () }
+  check("put/rename atomically refreshes bytea name matching without changing source bytes") { f => for
     values <- seed(f)
     changed=values.head.copy(name="NEw\u0000İ𐀀")
     _ <- f.metadata.transaction(_.put(changed))
@@ -181,9 +180,9 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
       }.head
       assertEquals(stored,(Exact.utf8(changed.name).toVector,Exact.utf8(Exact.matching(changed.name)).toVector,Exact.timestamp(changed.createdAtSeconds).toVector))
     })
-  yield () }}
+  yield () }
 
-  test("integer keysets preserve adjacent counts beyond IEEE754 precision") { run { f =>
+  check("integer keysets preserve adjacent counts beyond IEEE754 precision") { f =>
     val counts=Vector(9007199254740993L,9007199254740992L,Long.MaxValue)
     val values=fixture(f).take(3).zip(counts).map((a,n) => a.copy(totalBytes=n,fileCount=n,state=UploadState.Uploading))
     for
@@ -195,8 +194,8 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
         }
       }
     yield ()
-  }}
-  test("timestamp keysets retain adjacent source binary64 values and NULL expiry tails") { run { f =>
+  }
+  check("timestamp keysets retain adjacent source binary64 values and NULL expiry tails") { f =>
     val t=f.clock.now
     val times=Vector(Math.nextUp(t),t,Math.nextUp(Math.nextUp(t)),t)
     val values=fixture(f).take(4).zip(times).zipWithIndex.map { case ((a,time),i) =>
@@ -211,16 +210,16 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
         }
       }
     yield ()
-  }}
-  test("catalogue forwarding revalidates authenticated management identity") { run { f => for
+  }
+  check("catalogue forwarding revalidates authenticated management identity") { f => for
     _ <- seed(f)
     rejected <- f.catalogue.list(f.identity.copy(tokenDigest="0"*64),query())
     _ <- IO(assertEquals(rejected,Left(DomainError("unauthorized"))))
     accepted <- walk(f,query())
     _ <- IO(assertEquals(accepted.size,12))
-  yield () }}
+  yield () }
 
-  test("each execution of a listing samples the clock, excluding the row from its exact expiry") { run { f =>
+  check("each execution of a listing samples the clock, excluding the row from its exact expiry") { f =>
     val row = fixture(f)(1)
     val listing = f.catalogue.list(f.other,query().copy(includeExpired=false)).rethrow
     for
@@ -230,9 +229,9 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
       expired <- listing
       _ <- IO { assertEquals(before._1,Vector(row)); assertEquals(expired._1,Vector.empty) }
     yield ()
-  }}
+  }
 
-  test("the configured limit precedes the read; declared refusals are values and other failures escape unchanged") { run { f =>
+  check("the configured limit precedes the read; declared refusals are values and other failures escape unchanged") { f =>
     val faults = new StoreFaults
     val limits = f.config.limits.copy(maxListLimit=2)
     for
@@ -253,9 +252,9 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
         _ <- IO(assert(result.left.exists(_ eq cause)))
       yield () }
     yield ()
-  }}
+  }
 
-  test("accepted wide owner strings do not acquire a PostgreSQL btree-width admission limit") { run { f =>
+  check("accepted wide owner strings do not acquire a PostgreSQL btree-width admission limit") { f =>
     val owner=Vector.tabulate(64)(i => SecretCodec.sha256("wide-owner-"+i)).mkString
     val values=fixture(f).take(3).zipWithIndex.map((a,i) => a.copy(createdByUser=owner+i.toString,state=UploadState.Uploading))
     val q=query(wire.CatalogueSort.CreatedByUser).copy(limit=1)
@@ -264,9 +263,9 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
       result <- walk(f,q)
       _ <- IO(assertEquals(result,expected(values,q)))
     yield ()
-  }}
+  }
 
-  test("pinned Unicode16 full fold agrees with every scalar Python oracle and fixed string vectors") {
+  withoutStore("pinned Unicode16 full fold agrees with every scalar Python oracle and fixed string vectors") {
     val vectors=Vector("Straße Σ İ" -> "strasse σ i\u0307", "ΟΣ ος ς" -> "οσ οσ σ",
       "ﬃ ﬀ ﬂ" -> "ffi ff fl", "𐐀\u0000İ" -> "𐐨\u0000i\u0307", "\u1c89" -> "\u1c8a")
     vectors.foreach((source,folded) => assertEquals(Exact.matching(source),folded))
@@ -274,7 +273,7 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
     assertEquals(UnicodeCaseFold.Version,"16.0.0")
   }
 
-  test("current casefold-equivalent queries share the same typed cursor and next page") { run { f =>
+  check("current casefold-equivalent queries share the same typed cursor and next page") { f =>
     val names=Vector("Cat-one","CAT-two","cat-three","Straße-one","STRASSE-two","straße-three",
       "Σ-one","ς-two","σ-three","ΟΣ-one","οσ-two","ος-three")
     val values=names.zipWithIndex.map((name,i) => fixture(f).head.copy(id=f"${i+1}%032x",name=name,state=UploadState.Uploading))
@@ -300,20 +299,20 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
         yield ()
       }
     yield ()
-  }}
-  test("literal queries beyond 1024 UTF16 units remain accepted and results stay bounded") { run { f => for
+  }
+  check("literal queries beyond 1024 UTF16 units remain accepted and results stay bounded") { f => for
     _ <- seed(f)
     _ <- Vector("x"*1025,"x"*4096,"𐐀"*2048,"ﬃ"*4096).traverse_ { text =>
       val q=query().copy(query=text,limit=1)
       f.catalogue.list(f.other,q).rethrow.map { (page,next) => assertEquals(page,Vector.empty); assertEquals(next,None) }
     }
-  yield () }}
-  test("unpaired UTF16 query surrogates still reject before metadata lookup") { run { f =>
+  yield () }
+  check("unpaired UTF16 query surrogates still reject before metadata lookup") { f =>
     Vector("\ud800","\udc00","x\ud800y").traverse_ { text =>
       badEnvelope(f,f.other,query().copy(query=text))
     }
-  }}
+  }
 
-abstract class CatalogueContract(leg: StoreLeg) extends PortableCatalogueContract[BackendFixture](leg.resource,_.database)
-final class MemoryCatalogueSuite extends CatalogueContract(MemoryLeg)
-final class PostgresCatalogueSuite extends CatalogueContract(PostgresLeg)
+abstract class CatalogueContract(store: Store.AxisChoiceDef) extends PortableCatalogueContract[BackendFixture](store,Files.Filesystem,_.database)
+final class MemoryCatalogueSuite extends CatalogueContract(Store.Memory)
+final class PostgresCatalogueSuite extends CatalogueContract(Store.Postgres)

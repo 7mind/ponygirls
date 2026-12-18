@@ -2,18 +2,22 @@ package manure
 
 import cats.effect.IO
 import cats.effect.std.Semaphore
-import cats.effect.unsafe.implicits.global
+import cats.effect.unsafe.IORuntime
 import cats.syntax.all.*
 import java.nio.file.Files
 import manure.storage.memory.MemoryChoices
-import munit.FunSuite
-import ponygirls.auth.{AccountFailure,AccountRequest,CredentialGate,DerivationRequired,Derived,FastPasswordHasher,LoginAttempt,Password,Secrets,Totp}
+import ponygirls.auth.{AccountFailure,AccountRequest,CredentialGate,DerivationRequired,Derived,FastPasswordHasher,LoginAttempt,Password,Secrets,Totp,UnitsOpen}
+import ponygirls.storage.{Files as PayloadFiles,Store}
+import scala.compiletime.testing.typeCheckErrors as compileErrors
 
 /** Specified-origin behavioral blackbox contract; same cases against the
   * handwritten metadata dummy and production PostgreSQL/root/FS adapter.
   */
-abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
-  private def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
+abstract class AccountsContract(store: Store.AxisChoiceDef) extends FixtureContract[BackendFixture](store,PayloadFiles.Filesystem):
+  // The synchronous observer must stay installed through the last derivation, including during fixture teardown.
+  override protected def guarded(operation: IO[Unit])(using IORuntime): IO[Unit] =
+    IO.blocking(UnitsOpen.guarded(operation.unsafeRunSync()))
+
   private def code(error: Throwable): String = error match
     case e: DomainError => e.code
     case e: AccountFailure => e.code
@@ -26,7 +30,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
     * it makes on a thread that is running a metadata transaction fails the case. The cases name it as they did. */
   private val FastPasswordHasher: ponygirls.auth.PasswordHasher = ponygirls.auth.UnitsOpen.hasher(ponygirls.auth.FastPasswordHasher)
 
-  test("a store refusal is a checked result, a defect is not; neither is retried as a directory change and the Cats edge preserves the cause") { run { f =>
+  check("a store refusal is a checked result, a defect is not; neither is retried as a directory change and the Cats edge preserves the cause") { f =>
     val faults = new StoreFaults
     val accounts = AccountFixture.accounts(faults.metadata(f.metadata),f.auth)
     val refused = StoreFaults.unknown
@@ -44,9 +48,9 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         assertEquals(units.size,3)
       }
     yield ()
-  }}
+  }
 
-  test("a checked actor refusal rolls back the directory changes made before the token issue; an authorised issue commits them") { run { f =>
+  check("a checked actor refusal rolls back the directory changes made before the token issue; an authorised issue commits them") { f =>
     val accounts = AccountFixture.accounts(f.metadata,f.auth)
     val other = f.config.users.find(_.login.exists(_ != "owner")).get
     val without = changed(f,f.config.users.filterNot(_.id == other.id)).service
@@ -64,9 +68,9 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         assertEquals(after,None)
       }
     yield ()
-  }}
+  }
 
-  test("password sessions are independent durable credentials, never bearer tokens, with no clock deadline") { run { f =>
+  check("password sessions are independent durable credentials, never bearer tokens, with no clock deadline") { f =>
     val accounts = AccountFixture.accounts(f.metadata,f.auth)
     for
       (_,first) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
@@ -89,8 +93,8 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
       _ <- IO { assertEquals(replay,None); assert(independent.nonEmpty); assertEquals(configured,Some(f.identity)) }
       _ <- rejected(restart.logout(first.secret),"unauthorized")
     yield ()
-  }}
-  test("password reauthentication replaces only a live prior session and failed login leaves it valid") { run { f =>
+  }
+  check("password reauthentication replaces only a live prior session and failed login leaves it valid") { f =>
     val accounts = AccountFixture.accounts(f.metadata,f.auth)
     for
       (_,prior) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
@@ -112,8 +116,8 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         _ <- IO { assert(valid.nonEmpty); assert(independent.nonEmpty); assertEquals(bearer,Some(f.identity)) }
       yield () }
     yield ()
-  }}
-  test("cross-owner password replacement preserves public identities and deletes only the prior session grants") { run { f =>
+  }
+  check("cross-owner password replacement preserves public identities and deletes only the prior session grants") { f =>
     val original = f.config.users.find(_.id == f.identity.userId).get
     val target = original.copy(id="replacement-owner\u0000馬",tokens=Vector.empty,login=Some("replacement-owner"))
     val auth = new Auth(f.config.users :+ target)
@@ -165,8 +169,8 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
       grant <- service.createGrant(current.get,id)
       _ <- IO(assert(SecretCodec.canonical(grant)))
     yield ()
-  }}
-  test("cookie-only issue/list/revoke preserve configured tokens, ownership, and one-time disclosure") { run { f =>
+  }
+  check("cookie-only issue/list/revoke preserve configured tokens, ownership, and one-time disclosure") { f =>
     val owner = f.config.users.find(_.id == f.identity.userId).get
     val users = f.config.users :+ owner.copy(id="second-human",tokens=Vector.empty,login=Some("second-human"))
     val accounts = changed(f,users)
@@ -197,8 +201,8 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
       configured <- accounts.bearer(f.token)
       _ <- IO { assertEquals(replay,None); assert(after._2.find(_.id == issued.token.id).get.revoked); assertEquals(configured,Some(f.identity)) }
     yield ()
-  }}
-  test("disabled/removed owners invalidate sessions and issued tokens durably across reenable") { run { f =>
+  }
+  check("disabled/removed owners invalidate sessions and issued tokens durably across reenable") { f =>
     val accounts = AccountFixture.accounts(f.metadata,f.auth)
     for
       (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
@@ -222,8 +226,8 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
       removedToken <- restored.bearer(freshToken.secret)
       _ <- IO { assertEquals(removedSession,None); assertEquals(removedToken,None) }
     yield ()
-  }}
-  test("password replacement invalidates sessions, not API tokens; malformed password files fail unavailable") { run { f =>
+  }
+  check("password replacement invalidates sessions, not API tokens; malformed password files fail unavailable") { f =>
     val accounts = AccountFixture.accounts(f.metadata,f.auth)
     val file = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
     for
@@ -242,8 +246,8 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
       _ <- IO.blocking(Files.writeString(file,"malformed\n"))
       _ <- rejected(accounts.browser(fresh.secret),"unavailable")
     yield ()
-  }}
-  test("a session or an issued token is judged against the directory presented with it: a changed password file refuses both before any reconciliation, which then ends the session and keeps the token") { run { f =>
+  }
+  check("a session or an issued token is judged against the directory presented with it: a changed password file refuses both before any reconciliation, which then ends the session and keeps the token") { f =>
     val accounts = AccountFixture.accounts(f.metadata,f.auth)
     val file = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
     /** What the store answers for the directory as the files now give it, without reconciling it: the session by its
@@ -271,8 +275,8 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         assertEquals(reconciled,(false,false,true))
       }
     yield ()
-  }}
-  test("publication intent revalidates credentials revoked after the initial finish lookup") { run { f =>
+  }
+  check("publication intent revalidates credentials revoked after the initial finish lookup") { f =>
     val accounts = AccountFixture.accounts(f.metadata,f.auth)
     for
       (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
@@ -291,8 +295,8 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
       current <- f.artifacts.info(f.identity,initialized.artifact.id)
       _ <- IO(assertEquals(current.state,UploadState.Uploading))
     yield ()
-  }}
-  test("runtime token revocation prevents grant redemption, metadata access and content reopening") { run { f =>
+  }
+  check("runtime token revocation prevents grant redemption, metadata access and content reopening") { f =>
     val accounts = AccountFixture.accounts(f.metadata,f.auth)
     for
       (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
@@ -311,9 +315,9 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
       _ <- rejected(f.artifacts.contentInfo(id,Some(content),None,None),"grant-required")
       _ <- rejected(f.artifacts.openContent(id,"index.html",Some(content),None,None).use(_ => IO.unit),"grant-required")
     yield ()
-  }}
+  }
 
-  test("imperative names exclude artifact creators and retired ids; a declaration colliding with an account fails startup") { run { f =>
+  check("imperative names exclude artifact creators and retired ids; a declaration colliding with an account fails startup") { f =>
     val key = Files.writeString(f.rootPath.resolveSibling("accounts.key"),Secrets.generate())
     val settings = AccountsConfig(true,Some(key),AccountSignupConfig(true,false,100),AccountsConfig.defaultEnrollment,"Manure (fixture)",Vector.empty)
     val users = f.config.users.filterNot(_.id == "other").map(u => if u.id == "loginonly" then u.copy(admin=true) else u)
@@ -337,9 +341,9 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         _ <- rejected(AccountFixture.accounts(f.metadata,new Auth(users :+ dave)).initialize(),"config")
       yield ()
     }
-  }}
+  }
 
-  test("a declared password is verified for a caller without a session only through Accounts.login and the dispatcher's sign-in, each consuming its admission first: no member hands out a verifier, and a second use of one admission verifies nothing") { run { f =>
+  check("a declared password is verified for a caller without a session only through Accounts.login and the dispatcher's sign-in, each consuming its admission first: no member hands out a verifier, and a second use of one admission verifies nothing") { f =>
     assert(compileErrors("(accounts: Accounts,attempt: LoginAttempt) => accounts.declarative(attempt)").nonEmpty,"Accounts hands out a declared verifier")
     assert(compileErrors("(accounts: Accounts,attempt: LoginAttempt) => accounts.login(attempt,\"owner\",\"fixture-password\",None)").isEmpty,
       "the control expression does not compile")
@@ -371,9 +375,9 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         }
       yield ()
     }
-  }}
+  }
 
-  test("a metadata transaction whose account work lacks a password derivation fails with the account storage's DerivationRequired itself and keeps none of its changes") { run { f =>
+  check("a metadata transaction whose account work lacks a password derivation fails with the account storage's DerivationRequired itself and keeps none of its changes") { f =>
     val accounts = AccountFixture.accounts(f.metadata,f.auth)
     val endedInside = new java.util.concurrent.atomic.AtomicBoolean(false)
     for
@@ -393,9 +397,9 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         assertEquals(after.map(_.userId),Some(f.identity.userId),"the session the transaction ended")
       }
     yield ()
-  }}
+  }
 
-  test("an issued token's credential is judged by its owner, its id and its digest against the directory presented with it: another owner under its digest is not live, a changed password file refuses it before any reconciliation, and the reconciliation keeps it") { run { f =>
+  check("an issued token's credential is judged by its owner, its id and its digest against the directory presented with it: another owner under its digest is not live, a changed password file refuses it before any reconciliation, and the reconciliation keeps it") { f =>
     val accounts = AccountFixture.accounts(f.metadata,f.auth)
     val file = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
     /** What the store answers for the directory as the files now give it, without reconciling it. */
@@ -417,9 +421,9 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         assertEquals((before,other,changed,reconciled),(true,false,false,true))
       }
     yield ()
-  }}
+  }
 
-  test("a declared sign-in reconciles the declared directory in the transaction that decides and not in the one that holds no derivation, which reads what names the hash and nothing else (owner decision Q304): a right and a wrong password alike") { run { f =>
+  check("a declared sign-in reconciles the declared directory in the transaction that decides and not in the one that holds no derivation, which reads what names the hash and nothing else (owner decision Q304): a right and a wrong password alike") { f =>
     /** What each metadata transaction asked of the accounts about the directory, in the order of the transactions. */
     val asked = new java.util.concurrent.ConcurrentLinkedQueue[Vector[String]]
     val metadata = new Metadata:
@@ -451,9 +455,9 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         assertEquals(unknown,twoUnits,"a login that selects nobody")
       }
     yield ()
-  }}
+  }
 
-  test("a declaration that holds both an id UTF-8 cannot encode and an id an imperative account holds fails startup config, whichever comes first: the collision is judged under the directory's exclusion, before any id is given its owner key") { run { f =>
+  check("a declaration that holds both an id UTF-8 cannot encode and an id an imperative account holds fails startup config, whichever comes first: the collision is judged under the directory's exclusion, before any id is given its owner key") { f =>
     val key = Files.writeString(f.rootPath.resolveSibling("accounts.key"),Secrets.generate())
     val settings = AccountsConfig(true,Some(key),AccountSignupConfig(true,false,100),AccountsConfig.defaultEnrollment,"Manure (fixture)",Vector.empty)
     val users = f.config.users.map(u => if u.id == "loginonly" then u.copy(admin=true) else u)
@@ -477,11 +481,11 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         _ <- accounts.initialize()
       yield ()
     }
-  }}
+  }
 
   // ---- Units of work that only read (slice S2-PM, design 2.2). ----
 
-  test("a credential whose password file changed is refused in a unit that only reads as in one that may write: the read finds the directory changed, judges and writes nothing, and the same work as a unit that may write reconciles, ends the session and keeps the token; while the directory is unchanged a credential costs one unit that only reads") { run { f =>
+  check("a credential whose password file changed is refused in a unit that only reads as in one that may write: the read finds the directory changed, judges and writes nothing, and the same work as a unit that may write reconciles, ends the session and keeps the token; while the directory is unchanged a credential costs one unit that only reads") { f =>
     val faults = new StoreFaults
     val accounts = AccountFixture.accounts(faults.metadata(f.metadata),f.auth)
     val file = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
@@ -521,11 +525,13 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
       ended <- units(accounts.browser(session.secret))
       _ <- IO { assertEquals(restored._1,two); assert(restored._2.nonEmpty); assertEquals(ended,(one,None)) }
     yield ()
-  }}
+  }
 
   // ---- The four operations in parts (slice S2-PM, design 2.5). ----
 
-  test("a sign-out, a token's revocation and a sign-in that replaces a session end the credential in their first unit of work: on a store that removes grants in parts a grant that is still stored is refused from then on, and what is left is asked for again; a store that removes everything takes no later unit") {
+  private val twoACall = MemoryChoices(dueOnly=false,part=Some(2))
+
+  withFixtures("a sign-out, a token's revocation and a sign-in that replaces a session end the credential in their first unit of work: on a store that removes grants in parts a grant that is still stored is refused from then on, and what is left is asked for again; a store that removes everything takes no later unit") { fixtures =>
     /** What the three operations leave: the sign-out interrupted after its first unit, the revocation whole, the
       * replacing sign-in interrupted after the unit that decides. */
     def scenario(f: BackendFixture) =
@@ -575,18 +581,19 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
           left(ofReplaced),answered(a.id,ofReplaced)).tupled
       yield (honoured,out.isRight,ended,revocation,revoked,again.isRight,replaced)
     val refused = Vector("grant-required")
-    val whole = leg.resource.use(scenario).unsafeRunSync()
-    assertEquals(whole,(Vector("honoured"),true,(true,(0,false),refused),(1,1),(true,(0,false)),true,(true,true,(0,false),refused)))
-    if leg.memory then
-      val parts = BackendFixture.memory(MemoryChoices(dueOnly=false,part=Some(2))).use(scenario).unsafeRunSync()
-      // Six grants a credential, two a call: the first unit ends the credential and removes two; two more units
-      // remove the rest, unless the case fails the second.
-      assertEquals(parts,(Vector("honoured"),true,(true,(4,true),refused),(3,3),(true,(0,false)),true,(true,true,(4,true),refused)))
+    fixtures.resource.use(scenario).flatMap { whole =>
+      assertEquals(whole,(Vector("honoured"),true,(true,(0,false),refused),(1,1),(true,(0,false)),true,(true,true,(0,false),refused)))
+      fixtures.chooseMemory.traverse_ { memory => memory(twoACall).use(scenario).map { parts =>
+        // Six grants a credential, two a call: the first unit ends the credential and removes two; two more units
+        // remove the rest, unless the case fails the second.
+        assertEquals(parts,(Vector("honoured"),true,(true,(4,true),refused),(3,3),(true,(0,false)),true,(true,true,(4,true),refused)))
+      }}
+    }
   }
 
   // On the in-memory legs alone: PostgreSQL removes everything in one unit and has no later part to fail.
-  if leg.memory then test("a token's revocation and a sign-out in parts: a later unit that fails, refused or behind a lost answer, leaves the credential ended and the operation answered, and is not made again in place; a grant that is left is refused, since its credential is asked; the revocation made again removes what is left, and a sign-out made again is refused") {
-    BackendFixture.memory(MemoryChoices(dueOnly=false,part=Some(2))).use { f =>
+  memoryCase("a token's revocation and a sign-out in parts: a later unit that fails, refused or behind a lost answer, leaves the credential ended and the operation answered, and is not made again in place; a grant that is left is refused, since its credential is asked; the revocation made again removes what is left, and a sign-out made again is refused",
+    twoACall) { f =>
       val faults = new StoreFaults
       val accounts = AccountFixture.accounts(faults.metadata(f.metadata),f.auth)
       /** Six grants of the artifact made by the credential: the one-time grants, used, and their content grants. */
@@ -693,11 +700,10 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
           }
         }
       yield ()
-    }.unsafeRunSync()
   }
 
-  if leg.memory then test("a later part that fails after a credential was ended: a failure of the store, of each class or of the wiring's own failure type, is discarded with one line that says the operation and the failure's code and nothing of the credential; anything else is raised, the credential ended all the same") {
-    BackendFixture.memory(MemoryChoices(dueOnly=false,part=Some(2))).use { f =>
+  memoryCase("a later part that fails after a credential was ended: a failure of the store, of each class or of the wiring's own failure type, is discarded with one line that says the operation and the failure's code and nothing of the credential; anything else is raised, the credential ended all the same",
+    twoACall) { f =>
       val faults = new StoreFaults
       val lines = new java.util.concurrent.ConcurrentLinkedQueue[String]
       // The service as the wiring gives it its word on the store's failures, with the lines kept for the case.
@@ -752,8 +758,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
           assertEquals((raised.left.toOption,ended,silent),(Option[Throwable](defect),true,Vector.empty[String]))
         }
       yield ()
-    }.unsafeRunSync()
   }
 
-final class AccountsMemorySuite extends AccountsContract(MemoryLeg)
-final class AccountsPostgresSuite extends AccountsContract(PostgresLeg)
+final class AccountsMemorySuite extends AccountsContract(Store.Memory)
+final class AccountsPostgresSuite extends AccountsContract(Store.Postgres)

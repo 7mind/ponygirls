@@ -2,18 +2,18 @@ package manure
 
 import cats.effect.{Deferred,IO,Resource}
 import cats.effect.std.Semaphore
-import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
+import distage.Tag
 import java.nio.file.Files
 import manure.{api => wire}
 import manure.storage.memory.MemoryChoices
-import munit.FunSuite
+import ponygirls.storage.{Files as PayloadFiles,Store}
 
 /** The same business rules over a fresh service on each placement. Where the metadata store offers
   * choices, those cases use the same payload placement too. Only the fixture can arrange corruption or
   * inspect payloads independently of the metadata (including trees unknown to the service). */
-abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: => Resource[IO,Setup],
-  chooseMemory: Option[MemoryChoices => Resource[IO,Setup]]) extends FunSuite:
+abstract class PortableArtifactsContract[Setup <: ArtifactsFixture: Tag](store: Store.AxisChoiceDef,files: PayloadFiles.AxisChoiceDef)
+  extends FixtureContract[Setup](store,files):
   protected def live(f: Setup,a: Artifact): Boolean
   protected def anyPayload(f: Setup,a: Artifact): Boolean
   protected def plantOrphan(f: Setup,a: Artifact): Unit
@@ -23,7 +23,6 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
   /** Interruption points inside the payload adapter's publication, between the two metadata commits. */
   protected def publishWindows: List[String]
 
-  protected def run(body: Setup => IO[Unit]): Unit = resource.use(body).unsafeRunSync()
   protected val bytes = Exact.utf8("durable 馬 payload")
   protected def request(visibility: Visibility = Visibility.Internal,data: Array[Byte] = bytes): InitUpload =
     InitUpload("name\u0000É",ArtifactKind.File,visibility,Vector(ManifestEntry("資料/file.txt",false,data.length,SecretCodec.sha256(data))),None,Vector.empty,None,None)
@@ -36,7 +35,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     case Left(error: DomainError) => assertEquals(error.code,code)
     case result => fail("expected sanitized " + code + ", got " + result.map(_ => "success"))
   }
-  test("init-only metadata persists through publication and ordinary patches without automatic provenance") { run { f =>
+  check("init-only metadata persists through publication and ordinary patches without automatic provenance") { f =>
     val input=request().copy(tags=Vector("tag\u0000馬"," Release ","𐀀"*128),hostname=Some(" Host "),projectPath=Some(" /資料/𐀀 "))
     for
       a <- f.artifacts.init(f.identity,input)
@@ -55,8 +54,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
         fails("bad-envelope",f.artifacts.init(f.identity,bad))
       }
     yield ()
-  }}
-  test("recoverable password lifecycle is shared and read-only across incomplete and expired states") { run { f => for
+  }
+  check("recoverable password lifecycle is shared and read-only across incomplete and expired states") { f => for
     a <- f.artifacts.init(f.identity,request(Visibility.External))
     copied <- f.artifacts.externalPassword(f.other,a.artifact.id)
     _ <- IO(assertEquals(copied,a.externalPassword))
@@ -71,8 +70,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     absent <- f.metadata.transaction(_.externalPassword(a.artifact.id))
     _ <- IO(assertEquals(absent,None))
     _ <- fails("not-found",f.artifacts.externalPassword(f.identity,a.artifact.id))
-  yield () }}
-  test("password retrieval preserves existing content grants; rotation still revokes them") { run { f => for
+  yield () }
+  check("password retrieval preserves existing content grants; rotation still revokes them") { f => for
     ready <- uploaded(f,Visibility.External)
     password <- f.artifacts.externalPassword(f.other,ready.id)
     grant <- f.artifacts.unlock(ready.id,password.get)
@@ -80,8 +79,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- f.artifacts.contentInfo(ready.id,Some(grant._1),None,None)
     _ <- f.artifacts.rotate(f.other,ready.id)
     _ <- fails("password-required",f.artifacts.contentInfo(ready.id,Some(grant._1),None,None))
-  yield () }}
-  test("legacy hash-only records return None until explicit rotation, never silently rotate") { run { f => for
+  yield () }
+  check("legacy hash-only records return None until explicit rotation, never silently rotate") { f => for
     a <- f.artifacts.init(f.identity,request(Visibility.External))
     _ <- f.metadata.transaction(_.putExternalPassword(a.artifact.id,None))
     legacy <- f.artifacts.externalPassword(f.other,a.artifact.id)
@@ -90,8 +89,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     password <- f.artifacts.rotate(f.other,a.artifact.id)
     copied <- f.artifacts.externalPassword(f.identity,a.artifact.id)
     _ <- IO(assertEquals(copied,Some(password)))
-  yield () }}
-  test("visibility transitions atomically store and remove separate passwords, metadata-only patch retains them") { run { f => for
+  yield () }
+  check("visibility transitions atomically store and remove separate passwords, metadata-only patch retains them") { f => for
     a <- f.artifacts.init(f.identity,request())
     _ <- fails("invalid-visibility",f.artifacts.externalPassword(f.other,a.artifact.id))
     external <- f.artifacts.patch(f.identity,a.artifact.id,ArtifactPatch(None,Some(Visibility.External),TtlPatch.Unchanged))
@@ -105,8 +104,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     again <- f.artifacts.patch(f.identity,a.artifact.id,ArtifactPatch(None,Some(Visibility.External),TtlPatch.Unchanged))
     newer <- f.artifacts.externalPassword(f.other,a.artifact.id)
     _ <- IO { assertEquals(newer,again.externalPassword);assert(newer != copied) }
-  yield () }}
-  test("recoverable password integrity failure and revoked identity fail closed without secret diagnostics") { run { f => for
+  yield () }
+  check("recoverable password integrity failure and revoked identity fail closed without secret diagnostics") { f => for
     a <- f.artifacts.init(f.identity,request(Visibility.External))
     _ <- f.metadata.transaction(_.putExternalPassword(a.artifact.id,Some(ExternalPasswordSecret("synthetic-corruption"))))
     _ <- fails("unavailable",f.artifacts.externalPassword(f.other,a.artifact.id))
@@ -115,8 +114,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- IO.blocking(Files.writeString(f.config.users.find(_.id == f.other.userId).get.tokens.head.hashFile,SecretCodec.sha256(SecretCodec.token())+"\n"))
     _ <- fails("unauthorized",f.artifacts.externalPassword(f.other,a.artifact.id))
     _ <- fails("unauthorized",f.artifacts.externalPassword(f.other,"f"*32))
-  yield () }}
-  test("recoverable password writes rollback with the metadata transaction") { run { f => for
+  yield () }
+  check("recoverable password writes rollback with the metadata transaction") { f => for
     a <- f.artifacts.init(f.identity,request(Visibility.External))
     failed <- f.metadata.transaction { tx =>
       tx.putExternalPassword(a.artifact.id,Some(ExternalPasswordSecret("synthetic-uncommitted")))
@@ -125,8 +124,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     }.attempt
     copied <- f.artifacts.externalPassword(f.other,a.artifact.id)
     _ <- IO { assert(failed.isLeft);assertEquals(copied,a.externalPassword) }
-  yield () }}
-  test("NUL/Unicode metadata, exact reservations and complete upload/publish/read/delete") { run { f => for
+  yield () }
+  check("NUL/Unicode metadata, exact reservations and complete upload/publish/read/delete") { f => for
     initialized <- f.artifacts.init(f.identity,request(Visibility.Public))
     _ <- IO { assertEquals(initialized.externalPassword,None); assertEquals(initialized.artifact.name,"name\u0000É") }
     reservation <- f.metadata.transaction(_.reservation)
@@ -141,8 +140,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- fails("not-found",f.artifacts.contentInfo(ready.id,None,None,None))
     total <- f.metadata.transaction(_.reservation)
     _ <- IO(assertEquals(total,0L))
-  yield () }}
-  test("shared incomplete reads and abort coexist with owner-only upload mutations") { run { f => for
+  yield () }
+  check("shared incomplete reads and abort coexist with owner-only upload mutations") { f => for
     a <- f.artifacts.init(f.identity,request())
     visible <- f.artifacts.info(f.other,a.artifact.id)
     _ <- IO(assertEquals(visible.id,a.artifact.id))
@@ -160,15 +159,15 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- IO(assertEquals(state,UploadState.Publishing))
     _ <- f.artifacts.delete(f.other,a.artifact.id)
     _ <- fails("not-found",f.artifacts.info(f.identity,a.artifact.id))
-  yield () }}
-  test("any manager may rotate an incomplete external password without advancing activity") { run { f => for
+  yield () }
+  check("any manager may rotate an incomplete external password without advancing activity") { f => for
     a <- f.artifacts.init(f.identity,request(Visibility.External))
     _ <- IO { f.clock.now += 5 }
     password <- f.artifacts.rotate(f.other,a.artifact.id)
     updated <- f.artifacts.info(f.other,a.artifact.id)
     _ <- IO { assert(SecretCodec.verify(password,updated.externalPasswordHash.get)); assertEquals(updated.lastActivityAt,a.artifact.lastActivityAt) }
-  yield () }}
-  test("only successful PATCH and chunk including duplicate ACK refresh idle activity; reads and rejected mutations do not") { run { f => for
+  yield () }
+  check("only successful PATCH and chunk including duplicate ACK refresh idle activity; reads and rejected mutations do not") { f => for
     initialized <- f.artifacts.init(f.identity,request(Visibility.External))
     id = initialized.artifact.id
     original = initialized.artifact.lastActivityAt
@@ -197,8 +196,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- f.artifacts.status(f.other,id)
     removed <- f.artifacts.sweep()
     _ <- IO(assertEquals(removed,1))
-  yield () }}
-  test("failed publish mark and startup recovery are not successful-publish activity; ready commit and idempotency are exact") { run { f => for
+  yield () }
+  check("failed publish mark and startup recovery are not successful-publish activity; ready commit and idempotency are exact") { f => for
     initialized <- f.artifacts.init(f.identity,request())
     id = initialized.artifact.id
     _ <- f.artifacts.putChunk(f.identity,id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
@@ -217,8 +216,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- IO { assertEquals(ready.lastActivityAt,f.clock.now);f.clock.now += 10 }
     retry <- f.artifacts.finish(f.other,second.artifact.id)
     _ <- IO(assertEquals(retry.lastActivityAt,ready.lastActivityAt))
-  yield () }}
-  test("chunk ACK follows the payload write and receipt commit; retry heals corrupt bytes") { run { f => for
+  yield () }
+  check("chunk ACK follows the payload write and receipt commit; retry heals corrupt bytes") { f => for
     a <- f.artifacts.init(f.identity,request())
     _ <- IO { f.faults.armed = Set("before_receipt_commit") }
     _ <- fails("unavailable",f.artifacts.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes)))
@@ -235,8 +234,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- f.artifacts.openContent(ready.id,"資料/file.txt",None,None,Some(f.identity)).use { (_,file) =>
       IO.blocking(assertEquals(file.read(0,1024).toVector,bytes.toVector))
     }
-  yield () }}
-  test("each interrupted publication remains unserved then reconciles ready or resumable") { run { f =>
+  yield () }
+  check("each interrupted publication remains unserved then reconciles ready or resumable") { f =>
     val windows = List("publishing_commit","after_publishing_commit") ++ publishWindows ++ List("before_ready_commit","ready_commit")
     windows.traverse_ { window => for
       a <- f.artifacts.init(f.identity,request(Visibility.Public))
@@ -252,8 +251,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       _ <- IO(assertEquals(ready.state,UploadState.Ready))
       _ <- f.artifacts.openContent(ready.id,"資料/file.txt",None,None,None).use((_,file) => IO.blocking(assertEquals(file.read(0,1024).toVector,bytes.toVector)))
     yield () }
-  }}
-  test("hash mismatch repairs receipts before reporting and never serves a partial ready tree") { run { f => for
+  }
+  check("hash mismatch repairs receipts before reporting and never serves a partial ready tree") { f => for
     a <- f.artifacts.init(f.identity,request(Visibility.Public))
     _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
     _ <- IO.blocking(corrupt(f,a.artifact,Array.fill(bytes.length)('x'.toByte)))
@@ -263,8 +262,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- fails("not-found",f.artifacts.contentInfo(a.artifact.id,None,None,None))
     _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
     _ <- f.artifacts.finish(f.identity,a.artifact.id)
-  yield () }}
-  test("directory-only, zero-byte and nested manifests preserve real empty topology") { run { f =>
+  yield () }
+  check("directory-only, zero-byte and nested manifests preserve real empty topology") { f =>
     val entries = Vector(ManifestEntry("empty/deep",true),ManifestEntry("zero",false,0,SecretCodec.sha256(Array.emptyByteArray)))
     for
       a <- f.artifacts.init(f.identity,InitUpload("dirs",ArtifactKind.Directory,Visibility.Public,entries,None,Vector.empty,None,None))
@@ -272,8 +271,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       (directory,size) <- IO.blocking(emptyTopology(f,ready))
       _ <- IO { assert(directory); assertEquals(size,0L) }
     yield ()
-  }}
-  test("external password one-time disclosure, original grant expiry/binding and rotation") { run { f => for
+  }
+  check("external password one-time disclosure, original grant expiry/binding and rotation") { f => for
     a <- f.artifacts.init(f.identity,request(Visibility.External))
     password = a.externalPassword.get
     _ <- IO(assert(!a.artifact.toString.contains(password)))
@@ -290,8 +289,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     newer <- f.artifacts.unlock(a.artifact.id,rotated)
     _ <- IO { f.clock.now = newer._2 }
     _ <- fails("password-required",f.artifacts.contentInfo(a.artifact.id,Some(newer._1),None,None))
-  yield () }}
-  test("grant capacity keeps newly issued grant even when its hash sorts below timestamp-tied predecessor") { run { f =>
+  yield () }
+  check("grant capacity keeps newly issued grant even when its hash sorts below timestamp-tied predecessor") { f =>
     val tokens = Vector(0.toByte,1.toByte).map(b => java.util.Base64.getUrlEncoder.withoutPadding().encodeToString(Array.fill[Byte](32)(b))).sortBy(SecretCodec.sha256)
     for
       a <- uploaded(f,Visibility.External)
@@ -304,8 +303,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       _ <- f.artifacts.contentInfo(a.id,Some(tokens(0)),None,None)
       _ <- fails("password-required",f.artifacts.contentInfo(a.id,Some(tokens(1)),None,None))
     yield ()
-  }}
-  test("single-use handoff and token-bound content grant revoke at logout and credential change") { run { f => for
+  }
+  check("single-use handoff and token-bound content grant revoke at logout and credential change") { f => for
     a <- uploaded(f)
     handoff <- f.artifacts.createGrant(f.identity,a.id)
     grant <- f.artifacts.redeem(a.id,handoff)
@@ -318,8 +317,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- IO.blocking(Files.writeString(f.config.users.head.tokens.head.hashFile,SecretCodec.sha256(SecretCodec.token())+"\n"))
     _ <- fails("grant-required",f.artifacts.contentInfo(a.id,Some(secondGrant._1),None,None))
     _ <- fails("unauthorized",f.artifacts.info(f.identity,a.id))
-  yield () }}
-  test("expiry uses original float64 boundary; publishing is not idle-swept") { run { f => for
+  yield () }
+  check("expiry uses original float64 boundary; publishing is not idle-swept") { f => for
     a <- f.artifacts.init(f.identity,request(Visibility.Public).copy(expiresInSeconds=Some(60)))
     expiry = a.artifact.expiresAtSeconds.get
     _ <- IO { f.clock.now = Math.nextDown(expiry) }
@@ -334,8 +333,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- f.artifacts.sweep()
     still <- f.metadata.transaction(_.artifact(b.artifact.id))
     _ <- IO(assertEquals(still.map(_.state),Some(UploadState.Publishing)))
-  yield () }}
-  test("a management download needs a live credential first, then an existing, unexpired, ready artifact") { run { f => for
+  yield () }
+  check("a management download needs a live credential first, then an existing, unexpired, ready artifact") { f => for
     a <- f.artifacts.init(f.identity,request().copy(expiresInSeconds=Some(60)))
     id = a.artifact.id
     _ <- fails("not-found",f.artifacts.downloadable(f.identity,id))
@@ -350,7 +349,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- IO.blocking(Files.writeString(f.config.users.find(_.id == f.other.userId).get.tokens.head.hashFile,SecretCodec.sha256(SecretCodec.token())+"\n"))
     _ <- fails("unauthorized",f.artifacts.downloadable(f.other,id))
     _ <- fails("unauthorized",f.artifacts.downloadable(f.other,"f"*32))
-  yield () }}
+  yield () }
 
   // ---- The store's own failures at the callers of this service (slice S2-PM, design 2.1). ----
 
@@ -359,7 +358,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     val faults = new StoreFaults
     (faults,TestArtifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults))
   }
-  test("checked chunk refusals preserve preflight and owner order, abort the receipt unit and leave defects outside the error channel") { run { f =>
+  check("checked chunk refusals preserve preflight and owner order, abort the receipt unit and leave defects outside the error channel") { f =>
     failing(f).flatMap { (faults,service) =>
       val defect = new IllegalStateException("unexpected read failure")
       val path = request().files.head.path
@@ -385,8 +384,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
         }
       yield ()
     }
-  }}
-  test("a pinned file closes on cancellation or loss of the read answer; a failed close cannot replace the original refusal") { run { f =>
+  }
+  check("a pinned file closes on cancellation or loss of the read answer; a failed close cannot replace the original refusal") { f =>
     val calls = new StoreCalls(f.metadata)
     val closed = new java.util.concurrent.atomic.AtomicInteger
     val secondary = new java.io.IOException("close failed")
@@ -422,10 +421,10 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       _ <- open
       _ <- IO(assertEquals(closed.get(),3))
     yield ()
-  }}
+  }
   private def raises[A](failure: Throwable,work: IO[A]): IO[Unit] = work.attempt.map(result => assertEquals(result.left.toOption,Some(failure)))
   private def stored(f: Setup,id: String): IO[Option[UploadState]] = f.metadata.transaction(_.artifact(id).map(_.state))
-  test("publishing repair inside a unit counts receipts only in its preflight read") { run { f => for
+  check("publishing repair inside a unit counts receipts only in its preflight read") { f => for
     gate <- Semaphore[IO](1L)
     calls = new StoreCalls(f.metadata)
     service = TestArtifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
@@ -441,14 +440,14 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       assertEquals(units,Vector(StoreCalls.Seen("read",preflight),StoreCalls.Seen("transaction",lookup)))
       assertEquals(recovered,Some(UploadState.Uploading))
     }
-  yield () }}
+  yield () }
 
   /** An upload with all its bytes, not finished. */
   private def staged(f: Setup): IO[Artifact] = for
     initialized <- f.artifacts.init(f.identity,request())
     _ <- f.artifacts.putChunk(f.identity,initialized.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
   yield initialized.artifact
-  test("a unit of a publication that the store fails leaves the state its crash window defines, whatever the class: nothing is made again in place, and the next finish completes it") { run { f => failing(f).flatMap { (faults,service) => for
+  check("a unit of a publication that the store fails leaves the state its crash window defines, whatever the class: nothing is made again in place, and the next finish completes it") { f => failing(f).flatMap { (faults,service) => for
     _ <- StoreFaults.classes.traverse_ { failure => for
       // The unit that marks the artifact as publishing is refused: nothing of it exists, and the upload is as it was.
       a <- staged(f)
@@ -481,8 +480,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     _ <- raises(StoreFaults.unknown,service.finish(f.identity,d.id))
     answered <- service.finish(f.identity,d.id)
     _ <- IO { assertEquals((recovered.state,answered.state),(UploadState.Ready,UploadState.Ready)); assert(live(f,c) && live(f,d)) }
-  yield () }}}
-  test("a deletion that the store fails leaves the artifact as it was, or deleted with its trees left to the cleaner; a pass of the sweeper ends at the deletion that failed, and the next pass makes it") { run { f => failing(f).flatMap { (faults,service) => for
+  yield () }}
+  check("a deletion that the store fails leaves the artifact as it was, or deleted with its trees left to the cleaner; a pass of the sweeper ends at the deletion that failed, and the next pass makes it") { f => failing(f).flatMap { (faults,service) => for
     _ <- StoreFaults.classes.traverse_ { failure => for
       a <- uploaded(f)
       _ <- faults.fail("metadata",failure,FaultPoint.Refused,0)
@@ -518,8 +517,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       removed <- service.sweep()
       _ <- IO(assertEquals(removed,2,failure.failureClass.code))
     yield () }
-  yield () }}}
-  test("what a client sends again after a unit of unknown outcome that did commit: a chunk is acknowledged again on its one receipt, and a second init makes a second upload beside the first") { run { f => failing(f).flatMap { (faults,service) => for
+  yield () }}
+  check("what a client sends again after a unit of unknown outcome that did commit: a chunk is acknowledged again on its one receipt, and a second init makes a second upload beside the first") { f => failing(f).flatMap { (faults,service) => for
     a <- f.artifacts.init(f.identity,request())
     sha = SecretCodec.sha256(bytes)
     _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,0)
@@ -538,11 +537,11 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     removed <- service.sweep()
     left <- f.metadata.transaction(tx => (tx.reservation,tx.sessions(None)))
     _ <- IO { assertEquals(removed,3); assertEquals(left,(0L,0L)) }
-  yield () }}}
+  yield () }}
 
   // ---- Units of work that only read, the ids alone and the ids that may be due (slice S2-PM, design 2.2). ----
 
-  test("a unit of work that only reads is given a view with no call that writes; the ids alone and the ids that may be due are pages in the order of the ids, and every upload and every expired artifact is among those that may be due") { run { f => for
+  check("a unit of work that only reads is given a view with no call that writes; the ids alone and the ids that may be due are pages in the order of the ids, and every upload and every expired artifact is among those that may be due") { f => for
     writing <- (f.metadata.read(tx => tx.isInstanceOf[MetadataTxn] || tx.accounts.isInstanceOf[AuthTxn]),
       f.search.read(tx => tx.isInstanceOf[SearchTxn] || tx.accounts.isInstanceOf[AuthTxn])).tupled
     _ <- IO(assertEquals(writing,(false,false),"a view of a unit that only reads has a call that writes"))
@@ -566,8 +565,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       assert(sorted.drop(2).toSet.subsetOf(before.toSet),"an upload is not among the ids that may be due")
       assert((sorted.drop(2).toSet + sorted(0)).subsetOf(at.toSet),"an artifact at its expiry is not among the ids that may be due")
     }
-  yield () }}
-  test("each operation that judges a credential and writes nothing is one unit of work that only reads; a publication's first lookup and the pages of recovery and of the sweeper are too; the cleaner is a unit that may write and asks for the ids alone, page by page") { run { f => Semaphore[IO](1L).flatMap { gate =>
+  yield () }
+  check("each operation that judges a credential and writes nothing is one unit of work that only reads; a publication's first lookup and the pages of recovery and of the sweeper are too; the cleaner is a unit that may write and asks for the ids alone, page by page") { f => Semaphore[IO](1L).flatMap { gate =>
     val calls = new StoreCalls(f.metadata)
     val service = TestArtifacts(calls.metadata,f.payloads,f.config.limits.copy(sweepBatch=2),f.clock,f.auth,f.lease,gate,f.faults)
     def units[A](work: IO[A]): IO[Vector[StoreCalls.Seen]] = calls.units *> work *> calls.units
@@ -607,7 +606,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
         assert(!anyPayload(f,orphan) && Vector(ready,second,upload).forall(a => live(f,a)),"the cleaner's trees")
       }
     yield ()
-  }}}
+  }}
   /** A pass of the sweeper over six artifacts after their upload's idle time has passed: one expired, an idle
     * upload, a publishing artifact without an expiry, an expired one that carries the `publishing` mark of a
     * publication that is not running, a ready one without an expiry, and an upload that receives a chunk after the
@@ -637,18 +636,20 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       deleted <- labelled.traverse((label,id) => f.metadata.read(_.artifact(id).isEmpty).map(label -> _))
     yield (deleted.toMap,labelled.map((label,id) => label -> seen.count(unit => unit.kind == "transaction" && unit.calls.contains("artifact " + id))).toMap,removed)
   }
-  test("a pass of the sweeper deletes an expired artifact, whatever its state, and an idle upload, and neither an idle publishing artifact nor an upload that received a chunk after its page was read; a store that answers only what may be due deletes the same and is asked no unit for a ready artifact that is not expired") {
+  withFixtures("a pass of the sweeper deletes an expired artifact, whatever its state, and an idle upload, and neither an idle publishing artifact nor an upload that received a chunk after its page was read; a store that answers only what may be due deletes the same and is asked no unit for a ready artifact that is not expired") { fixtures =>
     // An expired artifact is deleted whatever its state, as before the port had `due`: a publication that is running
     // holds the gate, so the mark a pass meets is of one that is not.
     val deletes = Map("expired" -> true,"idle" -> true,"publishing" -> false,"expired publishing" -> true,"ready" -> false,"fresh" -> false)
     // The leg's store answers every id: a unit for every artifact of the page, as before the port had the call.
-    val (deleted,units,removed) = resource.use(swept).unsafeRunSync()
-    assertEquals((deleted,removed),(deletes,3))
-    assertEquals(units,deletes.map((label,_) => label -> 1))
-    chooseMemory.foreach { memory =>
-      val (dueDeleted,dueUnits,dueRemoved) = memory(MemoryChoices(dueOnly=true,part=None)).use(swept).unsafeRunSync()
-      assertEquals((dueDeleted,dueRemoved),(deletes,3))
-      assertEquals(dueUnits,Map("expired" -> 1,"idle" -> 1,"publishing" -> 0,"expired publishing" -> 1,"ready" -> 0,"fresh" -> 1))
+    fixtures.resource.use(swept).flatMap { (deleted,units,removed) =>
+      assertEquals((deleted,removed),(deletes,3))
+      assertEquals(units,deletes.map((label,_) => label -> 1))
+      fixtures.chooseMemory.traverse_ { memory =>
+        memory(MemoryChoices(dueOnly=true,part=None)).use(swept).map { (dueDeleted,dueUnits,dueRemoved) =>
+          assertEquals((dueDeleted,dueRemoved),(deletes,3))
+          assertEquals(dueUnits,Map("expired" -> 1,"idle" -> 1,"publishing" -> 0,"expired publishing" -> 1,"ready" -> 0,"fresh" -> 1))
+        }
+      }
     }
   }
   /** An upload without an expiry that is idle when a pass begins and receives a chunk after the pass read its page;
@@ -679,20 +680,22 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       left <- IO.blocking(anyPayload(f,upload.artifact))
     yield (committed,stored,removed,seen.count(unit => unit.kind == "transaction" && unit.calls.contains("artifact " + id)),left)
   }
-  test("an upload that received a chunk after its page was read is judged by its unit's own clock: it is kept while it has not been idle for the idle time since that chunk, and deleted in that pass, with its trees, when it has, on a store that answers every id and on one that answers only what may be due") {
+  withFixtures("an upload that received a chunk after its page was read is judged by its unit's own clock: it is kept while it has not been idle for the idle time since that chunk, and deleted in that pass, with its trees, when it has, on a store that answers every id and on one that answers only what may be due") { fixtures =>
     // The pass read its page while the upload was idle; the chunk then made it active; the pass went on when it had
     // been without activity for the idle time itself, which is not idle yet, or for a second more, which is.
     val kept = (Option((bytes.length.toLong,0.0)),true,0,1,true)
     val deleted = (Option((bytes.length.toLong,1.0)),false,1,1,false)
     // The leg's store answers every id, as PostgreSQL does: the unit's clock decides, as before the port had `due`.
-    assertEquals(resource.use(idleAgain(past=false)).unsafeRunSync(),kept)
-    assertEquals(resource.use(idleAgain(past=true)).unsafeRunSync(),deleted)
-    chooseMemory.foreach { memory =>
-      // An upload is among the ids that may be due whatever its age: its unit is opened there too, and decides.
-      val dueOnly = MemoryChoices(dueOnly=true,part=None)
-      assertEquals(memory(dueOnly).use(idleAgain(past=false)).unsafeRunSync(),kept)
-      assertEquals(memory(dueOnly).use(idleAgain(past=true)).unsafeRunSync(),deleted)
-    }
+    for
+      _ <- fixtures.resource.use(idleAgain(past=false)).map(assertEquals(_,kept))
+      _ <- fixtures.resource.use(idleAgain(past=true)).map(assertEquals(_,deleted))
+      _ <- fixtures.chooseMemory.traverse_ { memory =>
+        // An upload is among the ids that may be due whatever its age: its unit is opened there too, and decides.
+        val dueOnly = MemoryChoices(dueOnly=true,part=None)
+        memory(dueOnly).use(idleAgain(past=false)).map(assertEquals(_,kept)) *>
+          memory(dueOnly).use(idleAgain(past=true)).map(assertEquals(_,deleted))
+      }
+    yield ()
   }
 
   // ---- The four operations in parts, and the limits check (slice S2-PM, design 2.5). ----
@@ -739,20 +742,21 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
   }
   /** `scenario` on the leg's store, which removes everything in one call, and, on the in-memory leg, on a store that
     * removes two a call. */
-  private def wholeAndParts[A](scenario: Parted => IO[A])(whole: A => Unit,parts: A => Unit): Unit = wholeAndPartsOf(twoACall)(scenario)(whole,parts)
-  private def wholeAndPartsOf[A](choices: MemoryChoices)(scenario: Parted => IO[A])(whole: A => Unit,parts: A => Unit): Unit =
-    whole(resource.use(parted(_)(scenario)).unsafeRunSync())
-    chooseMemory.foreach(memory => parts(memory(choices).use(parted(_)(scenario)).unsafeRunSync()))
+  private def wholeAndParts[A](name: String,choices: MemoryChoices = twoACall)(scenario: Parted => IO[A])(whole: A => Unit,parts: A => Unit): Unit =
+    withFixtures(name) { fixtures =>
+      fixtures.resource.use(parted(_)(scenario)).map(whole) *>
+        fixtures.chooseMemory.traverse_(memory => memory(choices).use(parted(_)(scenario)).map(parts))
+    }
   /** A case of the in-memory legs alone, on a store that removes two a call: PostgreSQL removes everything in one
     * unit and has no later part to fail. */
   private def inParts(name: String)(body: Parted => IO[Unit]): Unit =
-    chooseMemory.foreach { memory => test(name) { memory(twoACall).use(parted(_)(body)).unsafeRunSync() } }
+    memoryCase(name,twoACall)(parted(_)(body))
   /** Each later unit of an operation of three units, failed both ways: its place, how it failed, and how many of
     * the operation's six grants are stored after it. */
   private val laterUnits = Vector((1,FaultPoint.Refused,4),(1,FaultPoint.AfterCommit,2),(2,FaultPoint.Refused,2),(2,FaultPoint.AfterCommit,0))
 
-  test("a patch that changes the visibility changes it in the unit in which no grant is left to revoke: on a store that removes in parts an interrupted patch leaves the artifact as it was, with fewer grants, and the patch made again completes; a store that removes everything takes one unit") {
-    wholeAndParts { p => import p.*; for
+  wholeAndParts("a patch that changes the visibility changes it in the unit in which no grant is left to revoke: on a store that removes in parts an interrupted patch leaves the artifact as it was, with fewer grants, and the patch made again completes; a store that removes everything takes one unit") {
+    p => import p.*; for
       a <- uploaded(f)
       values <- granted(f.identity,a.id)
       change = service.patch(f.identity,a.id,ArtifactPatch(None,Some(Visibility.Public),TtlPatch.Unchanged))
@@ -763,9 +767,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     yield (first.left.toOption,between,(units,asked),after) }(
       whole => assertEquals(whole,(None,(Visibility.Public,0),(0,0),(Visibility.Public,0))),
       parts => assertEquals(parts,(Some(StoreFaults.unknown),(Visibility.Internal,4),(2,2),(Visibility.Public,0))))
-  }
-  test("a rotation stands whatever is left of the grants: on a store that removes in parts a grant that is still stored carries the earlier password and is refused, and what is left is asked for again; a store that removes everything takes one unit") {
-    wholeAndParts { p => import p.*; for
+  wholeAndParts("a rotation stands whatever is left of the grants: on a store that removes in parts a grant that is still stored carries the earlier password and is refused, and what is left is asked for again; a store that removes everything takes one unit") {
+    p => import p.*; for
       a <- uploaded(f,Visibility.External)
       old <- f.artifacts.externalPassword(f.identity,a.id).map(_.get)
       values <- (1 to 5).toVector.traverse(_ => f.artifacts.unlock(a.id,old).map(_._1))
@@ -783,9 +786,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       // Five grants: the rotation's unit removes two and the next unit is the one the case fails, so three are left.
       // The second rotation meets those and two of the new password: its own unit and two more remove them.
       parts => assertEquals(parts,(true,3,Vector(Some("password-required")),(3,3),0)))
-  }
-  test("a deletion removes the artifact in the unit in which nothing else is left of it: on a store that removes in parts a deletion interrupted between two parts leaves the artifact readable, with fewer grants, and is completed when it is made again; a store that removes everything takes one unit") {
-    wholeAndParts { p => import p.*; for
+  wholeAndParts("a deletion removes the artifact in the unit in which nothing else is left of it: on a store that removes in parts a deletion interrupted between two parts leaves the artifact readable, with fewer grants, and is completed when it is made again; a store that removes everything takes one unit") {
+    p => import p.*; for
       a <- uploaded(f)
       values <- granted(f.identity,a.id)
       first <- interrupted(service.delete(f.identity,a.id))
@@ -798,9 +800,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       whole => assertEquals(whole,(None,(Left(()),0,false),None,(0,0),(0,false))),
       // Six grants and a snapshot: two grants a unit, then the unit that finds no more than a part.
       parts => assertEquals(parts,(Some(StoreFaults.unknown),(Right(UploadState.Ready),4,true),Some(bytes.toVector),(3,3),(0,false))))
-  }
-  test("a deletion of an artifact with more snapshots than a part first hides it from every query: interrupted after that part it is served by its id and not found, found again after start-up's reprojection, and deleted when the deletion is made again") {
-    wholeAndParts { p => import p.*; for
+  wholeAndParts("a deletion of an artifact with more snapshots than a part first hides it from every query: interrupted after that part it is served by its id and not found, found again after start-up's reprojection, and deleted when the deletion is made again") {
+    p => import p.*; for
       a <- uploaded(f)
       _ <- Vector("snapshotneedle one","snapshotneedle two","snapshotneedle three").traverse_(name => f.artifacts.patch(f.identity,a.id,ArtifactPatch(Some(name),None,TtlPatch.Unchanged)))
       versions <- f.search.read(_.snapshots(a.id).size)
@@ -816,9 +817,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       whole => assertEquals(whole,(4,true,false,(None,Nil,0),None,false,(false,Nil,0))),
       // After the part that hid it and removed two snapshots: served by its id, its file's bytes too, and not found.
       parts => assertEquals(parts,(4,true,true,(Some("snapshotneedle three"),Nil,2),Some(true),true,(false,Nil,0))))
-  }
-  test("the grants' sweep and a bearer token's own logout are asked again while the store answers that more is left; a logout that fails between two parts leaves the rest as it was and is made again; a store that removes everything is asked once") {
-    wholeAndParts { p => import p.*; for
+  wholeAndParts("the grants' sweep and a bearer token's own logout are asked again while the store answers that more is left; a logout that fails between two parts leaves the rest as it was and is made again; a store that removes everything is asked once") {
+    p => import p.*; for
       a <- uploaded(f)
       values <- granted(f.identity,a.id)
       first <- interrupted(service.logout(f.identity))
@@ -834,9 +834,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     yield (first.left.toOption,between,(units,asked),after,swept,gone,kept) }(
       whole => assertEquals(whole,(None,0,(0,0),0,1,0,UploadState.Ready)),
       parts => assertEquals(parts,(Some(StoreFaults.unknown),4,(2,2),0,3,0,UploadState.Ready)))
-  }
-  test("a patch in parts, as designed: after an interrupted early part the artifact has its earlier visibility, a reader whose grant that part removed is refused grant-required, makes a grant anew and fetches, and a grant that is left is honoured; after the last unit no grant of the earlier visibility is honoured") {
-    wholeAndPartsOf(MemoryChoices(dueOnly=false,part=Some(4))) { p => import p.*; for
+  wholeAndParts("a patch in parts, as designed: after an interrupted early part the artifact has its earlier visibility, a reader whose grant that part removed is refused grant-required, makes a grant anew and fetches, and a grant that is left is honoured; after the last unit no grant of the earlier visibility is honoured",
+    MemoryChoices(dueOnly=false,part=Some(4))) { p => import p.*; for
       a <- uploaded(f)
       values <- granted(f.identity,a.id)
       content = values.drop(3)
@@ -856,7 +855,6 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       whole => assertEquals(whole,(false,Visibility.External,true,Vector("password-required"),true,Option.empty[Boolean],(Visibility.External,0,Vector("password-required")))),
       // Six grants, four a call: the first part removes a content grant at the least, and the artifact is as it was.
       parts => assertEquals(parts,(true,Visibility.Internal,true,Vector("grant-required"),true,Option(true),(Visibility.External,0,Vector("password-required")))))
-  }
   inParts("a bearer token's own logout in parts ends no credential, as designed: a later unit that fails, refused or behind a lost answer, fails the logout; the grants that are left are as they were, stored and honoured, since the token is live; the unit is not made again in place, and the logout made again removes them") { p => import p.*
     laterUnits.traverse_ { (skip,point,stored) => for
       a <- uploaded(f)
@@ -968,8 +966,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       }
     yield () }
   }
-  chooseMemory.foreach { memory => test("a later part of a rotation that fails: a failure of the store is discarded with one line that says the operation and the failure's code, and the rotation's answer is its new password; anything else is raised, the rotation standing") {
-    memory(twoACall).use { f => Gate.single.flatMap { gate =>
+  memoryCase("a later part of a rotation that fails: a failure of the store is discarded with one line that says the operation and the failure's code, and the rotation's answer is its new password; anything else is raised, the rotation standing",
+    twoACall) { f => Gate.single.flatMap { gate =>
       val faults = new StoreFaults
       val lines = new java.util.concurrent.ConcurrentLinkedQueue[String]
       val service = TestArtifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults,
@@ -995,10 +993,9 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
         (answer,current,old,said) <- rotated(defect)
         _ <- IO { assertEquals((answer.left.toOption,said),(Option[Throwable](defect),Vector.empty[String])); assert(current.exists(_ != old),"the rotation stands") }
       yield ()
-    }}.unsafeRunSync()
   }}
-  test("a pass of the grants' sweep keeps the cutoff of its first unit: grants that become due while a pass removes in parts are not that pass's, which ends, and are the next pass's; a store that removes everything reads the clock in its one unit, as before") {
-    wholeAndParts { p => import p.*; for
+  wholeAndParts("a pass of the grants' sweep keeps the cutoff of its first unit: grants that become due while a pass removes in parts are not that pass's, which ends, and are the next pass's; a store that removes everything reads the clock in its one unit, as before") {
+    p => import p.*; for
       a <- uploaded(f)
       early <- granted(f.identity,a.id)
       _ <- IO { f.clock.now += 10 }
@@ -1014,7 +1011,6 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       whole => assertEquals(whole,(1,(0,3,3),1,0)),
       // Nine due, two a call: five units; the three that became due after the first unit wait for the next pass.
       parts => assertEquals(parts,(5,(0,3,3),2,0)))
-  }
   /** Two ready artifacts on one page, the first expired and the second expiring a second later, with the clock moved
     * past the second's expiry after the page was read: which of the two the pass left stored and what it says it
     * removed, what a reader of the second is answered then (its information, its file), what the next pass
@@ -1040,14 +1036,16 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       after <- f.metadata.read(_.artifact(second.id).nonEmpty)
     yield (stored,removed,reader,next,after)
   }
-  test("an expiry that passes during a pass, after its page was read: a store that answers every id deletes the artifact in that pass, a store that answers only what may be due leaves it to the next pass, which deletes it; it is refused to every reader from its expiry on either way") {
+  withFixtures("an expiry that passes during a pass, after its page was read: a store that answers every id deletes the artifact in that pass, a store that answers only what may be due leaves it to the next pass, which deletes it; it is refused to every reader from its expiry on either way") { fixtures =>
     // The leg's store answers every id, and the artifact's unit judges by the clock as it is then: as at the base.
-    assertEquals(resource.use(crossed).unsafeRunSync(),((false,false),2,("not-found","not-found"),0,false))
-    chooseMemory.foreach { memory =>
-      assertEquals(memory(MemoryChoices(dueOnly=true,part=None)).use(crossed).unsafeRunSync(),((false,true),1,("expired","not-found"),1,false))
+    fixtures.resource.use(crossed).flatMap { result =>
+      assertEquals(result,((false,false),2,("not-found","not-found"),0,false))
+      fixtures.chooseMemory.traverse_ { memory =>
+        memory(MemoryChoices(dueOnly=true,part=None)).use(crossed).map(assertEquals(_,((false,true),1,("expired","not-found"),1,false)))
+      }
     }
   }
-  test("a finish that finds the artifact publishing and whose recovery the store fails fails with the store's failure, whatever the class, and leaves the artifact publishing; a later finish completes it and answers the conflict") { run { f => failing(f).flatMap { (faults,service) =>
+  check("a finish that finds the artifact publishing and whose recovery the store fails fails with the store's failure, whatever the class, and leaves the artifact publishing; a later finish completes it and answers the conflict") { f => failing(f).flatMap { (faults,service) =>
     StoreFaults.classes.traverse_ { cause => for
       a <- staged(f)
       // The unit that marks it ready is refused: publishing, with its tree published.
@@ -1062,7 +1060,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       done <- service.finish(f.identity,a.id)
       _ <- IO(assertEquals((left,done.state),(Option(UploadState.Publishing),UploadState.Ready),cause.getMessage))
     yield () }
-  }}}
+  }}
 
   // ---- The three answers of a finish that finds its artifact publishing (slice M-R1, owner decision Q354). ----
 
@@ -1079,7 +1077,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     def publish(a: Artifact,fault: String => Unit): Unit = next match
       case Some(error) => next = None; throw error
       case None => underlying.publish(a,fault)
-  test("a finish that finds the artifact publishing answers by what became of its recovery: the conflict when the recovery succeeded, and when it failed with a file error, a refusal that is neither the store's nor its admission's or a defect; the store's failure when the recovery failed with one, also behind a lost answer, and the admission's refusal when the admission refused the recovery's unit; the finish made again completes the artifact") { run { f => Semaphore[IO](1L).flatMap { gate =>
+  check("a finish that finds the artifact publishing answers by what became of its recovery: the conflict when the recovery succeeded, and when it failed with a file error, a refusal that is neither the store's nor its admission's or a defect; the store's failure when the recovery failed with one, also behind a lost answer, and the admission's refusal when the admission refused the recovery's unit; the finish made again completes the artifact") { f => Semaphore[IO](1L).flatMap { gate =>
     val faults = new StoreFaults
     val payloads = new FailingPublication(f.payloads)
     val service = TestArtifacts(faults.metadata(f.metadata),payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
@@ -1136,8 +1134,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
         assertEquals(done.state,UploadState.Ready)
       }
     yield ()
-  }}}
-  test("a recovering finish has the wiring's word on what a failure of the store is: it fails with a failure of the type the wiring names for its store as with one of the four classes, and answers the conflict for the same failure where no wiring named it") { run { f => Gate.single.flatMap { gate =>
+  }}
+  check("a recovering finish has the wiring's word on what a failure of the store is: it fails with a failure of the type the wiring names for its store as with one of the four classes, and answers the conflict for the same failure where no wiring named it") { f => Gate.single.flatMap { gate =>
     val faults = new StoreFaults
     val own = new ponygirls.runtime.JdbcFailure("database-unavailable",Some("08006"))
     val wired = TestArtifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults,manure.plugins.StorageWiring.laterParts(_ => ()))
@@ -1154,8 +1152,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
       done <- wired.finish(f.identity,a.id)
       _ <- IO(assertEquals((between,after,done.state),(Option(UploadState.Publishing),Option(UploadState.Publishing),UploadState.Ready)))
     yield ()
-  }}}
-  test("the limits against a store's bound on what one unit of work changes: the defaults fit the bound of the design, and a limit that lets one artifact's receipts, one artifact's grants or one manifest pass it is refused config") {
+  }}
+  withoutStore("the limits against a store's bound on what one unit of work changes: the defaults fit the bound of the design, and a limit that lets one artifact's receipts, one artifact's grants or one manifest pass it is refused config") {
     val limits = Limits()
     limits.within(UnitBound.Engine)
     assertEquals(UnitBound.Engine,UnitBound(400000L,100000,16*1024*1024))
@@ -1171,8 +1169,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
   }
 
 /** Every existing metadata leg keeps its no-follow filesystem payloads and physical observations. */
-abstract class ArtifactsContract(leg: StoreLeg) extends PortableArtifactsContract[BackendFixture](
-  leg.resource,Option.when(leg.memory)(BackendFixture.memory)):
+abstract class ArtifactsContract(store: Store.AxisChoiceDef) extends PortableArtifactsContract[BackendFixture](store,PayloadFiles.Filesystem):
   protected def publishWindows: List[String] = List("after_tree_fsync","after_rename","fsync_live_dir","fsync_data_dir")
   protected def live(f: BackendFixture,a: Artifact): Boolean = Files.isDirectory(f.rootPath.resolve("live").resolve(a.id))
   protected def anyPayload(f: BackendFixture,a: Artifact): Boolean =
@@ -1187,7 +1184,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends PortableArtifactsContrac
   protected def emptyTopology(f: BackendFixture,a: Artifact): (Boolean,Long) =
     (Files.isDirectory(f.rootPath.resolve("live/"+a.id+"/empty/deep")),Files.size(f.rootPath.resolve("live/"+a.id+"/zero")))
 
-  test("symlink payload parent/leaf cannot redirect writes, hashes, serving or deletion") { run { f => for
+  check("symlink payload parent/leaf cannot redirect writes, hashes, serving or deletion") { f => for
     a <- f.artifacts.init(f.identity,request())
     outside <- IO.blocking(Files.createTempDirectory(f.rootPath.getParent,"outside-"))
     sentinel <- IO.blocking(Files.writeString(outside.resolve("sentinel"),"untouched"))
@@ -1197,7 +1194,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends PortableArtifactsContrac
     _ <- IO { assert(result.isLeft); assertEquals(Files.readString(sentinel),"untouched"); assert(!Files.exists(outside.resolve("file.txt"))) }
     _ <- f.artifacts.delete(f.identity,a.artifact.id)
     _ <- IO(assertEquals(Files.readString(sentinel),"untouched"))
-  yield () }}
+  yield () }
 
-final class ArtifactsMemorySuite extends ArtifactsContract(MemoryLeg)
-final class ArtifactsPostgresSuite extends ArtifactsContract(PostgresLeg)
+final class ArtifactsMemorySuite extends ArtifactsContract(Store.Memory)
+final class ArtifactsPostgresSuite extends ArtifactsContract(Store.Postgres)
