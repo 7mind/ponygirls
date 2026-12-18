@@ -60,6 +60,9 @@ trait Embedder {
     beforeDispatch *> IO.defer(query(owner,text))
 }
 object ModelHttp {
+  import ModelDispatch.{Failure,Scopes}
+  import ponygirls.runtime.CheckedIO
+
   def client(config: Config): Resource[IO,Client[IO]] =
     JsonHttp.client(transportTimeout(config))
   def transportTimeout(config: Config): FiniteDuration = config.annotation.timeoutSeconds.max(config.embedding.timeoutSeconds).seconds
@@ -69,6 +72,30 @@ object ModelHttp {
   object Statuses {
     val untyped: Statuses = Statuses(false)
     def of(config: Config): Statuses = Statuses(config.indexing.providerBackoff)
+  }
+
+  private def checked[A](work: IO[A]): CheckedIO[Failure,A] = work.map[Either[Failure,A]](Right(_)).recover {
+    case error: DomainError => Left(error)
+    case error: RetrievalError => Left(error)
+  }
+
+  /** A typed refusal must still be a failed use to both resources. In particular it must neither
+    * finish the ticket as Complete nor be superseded by a failure releasing the slot. */
+  private final class CatsScopes(admission: ModelAdmission,telemetry: ModelTelemetry) extends Scopes[CheckedIO] {
+    def slot[A](purpose: ModelWorkload)(work: => CheckedIO[DomainError,A])(leave: => CheckedIO[Nothing,Unit]): CheckedIO[DomainError,A] =
+      admission.request(purpose).use(_ => work.rethrow.guarantee(leave.rethrow)).attemptNarrow[DomainError]
+
+    def ticket[A](context: ModelCallContext)(work: (ProviderUsage => CheckedIO[Nothing,Unit]) => CheckedIO[DomainError,A]): CheckedIO[DomainError,A] =
+      Ref.of[IO,ProviderUsage](ProviderUsage.unknown).flatMap { usage =>
+        Resource.makeCase(telemetry.begin(context)) { (ticket,exit) =>
+          val outcome=exit match {
+            case Resource.ExitCase.Succeeded => ModelCallOutcome.Complete
+            case Resource.ExitCase.Errored(_) => ModelCallOutcome.Failed
+            case Resource.ExitCase.Canceled => ModelCallOutcome.Cancelled
+          }
+          usage.get.flatMap(value => telemetry.finish(ticket,outcome,value))
+        }.use(_ => work(value => usage.set(value).as(Right(()))).rethrow)
+      }.attemptNarrow[DomainError]
   }
 }
 /** A non-2xx answer of a model endpoint (`model-http`, the detail JsonHttp gives it) with the status its response carried:
@@ -86,11 +113,21 @@ final class EmbeddingHeld(code: String,detail: String) extends DomainError(code,
   * the embedding identity's guard refuses when it begins ([[postGuarded]]) tells none of them. `marks`: the marks of
   * the process's model calls, which the model clients that share this object open their calls with. */
 final class ModelHttp(client: Client[IO],telemetry: ModelTelemetry,admission: ModelAdmission,statuses: ModelHttp.Statuses,val marks: ModelMarks) {
+  import ModelDispatch.{Exchange,Marks,Scopes,Send}
+  import distage.ModuleDef
+  import ponygirls.runtime.{CheckedIO,CheckedModule}
+
   def this(client: Client[IO],telemetry: ModelTelemetry,admission: ModelAdmission,marks: ModelMarks) = this(client,telemetry,admission,ModelHttp.Statuses.untyped,marks)
+  private val dispatch=CheckedModule.wire[ModelDispatch[CheckedIO]](new ModuleDef {
+    include(ModelDispatch.logic[CheckedIO])
+    make[ModelAdmission].fromValue(admission)
+    make[ModelTelemetry].fromValue(telemetry)
+    make[Scopes[CheckedIO]].from[ModelHttp.CatsScopes]
+  })
   def post(call: ModelCall,context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json): IO[Json] =
     postDecoded(call,context,endpoint,credentialFile,timeout,maxBytes,payload)(identity)
   def postDecoded[A](call: ModelCall,context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit]=IO.unit)(decode: Json => A): IO[A] =
-    admitted(call,context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch,EmbeddingGuard.none)(decode)
+    submit(call,context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch,None)(decode)
   /** `postDecoded` for the embedding request, which passes the guard of the process's embedding identity
     * (`EmbeddingGuard`) in the two places its contract names. `guard.before` is asked when the call begins, and again
     * when the call holds its admission and its credential, before `beforeDispatch`: a failure there fails the call,
@@ -100,52 +137,33 @@ final class ModelHttp(client: Client[IO],telemetry: ModelTelemetry,admission: Mo
     * DomainError of the guard's code, `model-identity`, and detail; a failure of `guard.before`, in either place, is
     * an [[EmbeddingHeld]], and a failure of `guard.answer` is none. */
   def postGuarded[A](call: ModelCall,context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit],guard: EmbeddingGuard)(decode: Json => A): IO[A] =
-    held(guard) *> admitted(call,context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch,guard)(decode)
-  /** `guard.before`, whose refusal is the hold. */
-  private def held(guard: EmbeddingGuard): IO[Unit] = guard.before.adaptError { case error: RetrievalError => new EmbeddingHeld(error.code,error.detail) }
-  private def admitted[A](call: ModelCall,context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit],guard: EmbeddingGuard)(decode: Json => A): IO[A] = IO.defer {
-    call.queued *> admission.request(context.purpose).use { _ =>
-      // Typed statuses only (`indexing.providerBackoff` on): a Ref for the response's status, set as the exchange starts.
-      // Untyped, the exchange is the one before: the client itself, and no Ref.
-      val exchange=if(statuses.typed) Ref.of[IO,Option[Int]](None).flatMap { status =>
-        exchanged(Client[IO](request => client.run(request).evalTap(response => status.set(Some(response.status.code)))),Some(status),call,context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch,guard)(decode)
-      }
-      else exchanged(client,None,call,context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch,guard)(decode)
-      // The call is in flight from here until it gives the slot back: `left` is told before the slot is free.
-      (call.started *> exchange).guarantee(call.left)
+    submit(call,context,endpoint,credentialFile,timeout,maxBytes,payload,beforeDispatch,Some(guard))(decode)
+
+  private def submit[A](call: ModelCall,context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit],guard: Option[EmbeddingGuard])(decode: Json => A): IO[A] = {
+    val seen=new Marks[CheckedIO] {
+      def queued: CheckedIO[Nothing,Unit] = call.queued.as(Right(()))
+      def started: CheckedIO[Nothing,Unit] = call.started.as(Right(()))
+      def left: CheckedIO[Nothing,Unit] = call.left.as(Right(()))
+      def answered(usage: ProviderUsage): CheckedIO[Nothing,Unit] = call.answered(usage).as(Right(()))
     }
+    val before=guard.map(bound => () => bound.before.attemptNarrow[RetrievalError])
+    val check=guard.getOrElse(EmbeddingGuard.none)
+    def exchange(via: Client[IO],status: IO[Option[Int]]): Exchange[CheckedIO,A] = {
+      val load=JsonHttp.credential(credentialFile).map[Send[CheckedIO,A]] { credential =>
+        capture => ModelHttp.checked(JsonHttp.postCheckedF(via,endpoint,credential,timeout.seconds,maxBytes,payload)(check.answer) { json =>
+          capture(json).rethrow.as(json).map(decode)
+        })
+      }
+      new Exchange[CheckedIO,A](load.attemptNarrow[RetrievalError],status.map(Right(_)))
+    }
+    // Typed statuses only (`indexing.providerBackoff` on): a Ref for the response's status, set as the exchange starts.
+    // Untyped, the exchange is the one before: the client itself, and no Ref.
+    val prepare: CheckedIO[Nothing,Exchange[CheckedIO,A]] = if(statuses.typed) Ref.of[IO,Option[Int]](None).map { status =>
+      val via=Client[IO](request => client.run(request).evalTap(response => status.set(Some(response.status.code))))
+      Right(exchange(via,status.get))
+    } else IO.pure(Right(exchange(client,IO.pure(None))))
+    dispatch.post(context,seen,before,ModelHttp.checked(beforeDispatch))(prepare).rethrow
   }
-  /** The exchange of `postDecoded` and of `postGuarded` over `via`; `status`: the typed mode's response status. With
-    * `EmbeddingGuard.none` both checks pass always, and the exchange is `JsonHttp.postF`'s. */
-  private def exchanged[A](via: Client[IO],status: Option[Ref[IO,Option[Int]]],call: ModelCall,context: ModelCallContext,endpoint: String,credentialFile: String,timeout: Int,maxBytes: Int,payload: Json,beforeDispatch: IO[Unit],guard: EmbeddingGuard)(decode: Json => A): IO[A] =
-    Ref.of[IO,ProviderUsage](ProviderUsage.unknown).flatMap { usage =>
-      Resource.makeCase(telemetry.begin(context)) { (ticket,exit) =>
-        val outcome=exit match {
-          case Resource.ExitCase.Succeeded => ModelCallOutcome.Complete
-          case Resource.ExitCase.Errored(_) => ModelCallOutcome.Failed
-          case Resource.ExitCase.Canceled => ModelCallOutcome.Cancelled
-        }
-        usage.get.flatMap(value => telemetry.finish(ticket,outcome,value))
-      }.use { _ =>
-        JsonHttp.credential(credentialFile).flatMap { credential =>
-          // Admission and credential I/O can wait. Recheck here, without keeping JDBC resources across dispatch.
-          // This is the authorization point, not a guarantee of recall once dispatch is authorized.
-          held(guard) *> beforeDispatch *> JsonHttp.postCheckedF(via,endpoint,credential,timeout.seconds,maxBytes,payload)(guard.answer) { json =>
-            val reported=ProviderUsage.parse(json,context.purpose)
-            (usage.set(reported) *> call.answered(reported)).as(json).map(decode)
-          }
-        }
-          .handleErrorWith {
-            case error: RetrievalError => (error.code,status) match {
-              case ("model-response-bound",_) => IO.raiseError(ModelRejection.from(ModelRejectionReason.ResponseByteBound))
-              case ("model-json",_) => IO.raiseError(ModelRejection.from(ModelRejectionReason.ModelJsonInvalid))
-              case ("model-http",Some(response)) => response.get.flatMap(observed => IO.raiseError(observed.fold(DomainError(error.code,error.detail))(new ModelHttpStatus(_,error.detail))))
-              case _ => IO.raiseError(DomainError(error.code,error.detail))
-            }
-            case error => IO.raiseError(error)
-          }
-      }
-    }
 }
 object ModelOutput {
   def parse(text: String): Json = io.circe.parser.parse(text).fold(_ => throw ModelRejection.from(ModelRejectionReason.ModelJsonInvalid),identity)
