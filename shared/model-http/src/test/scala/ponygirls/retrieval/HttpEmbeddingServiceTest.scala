@@ -313,10 +313,12 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
         heldQuery <- client.query("fixture").attempt
         ran <- admitted.get
         held <- calls.get
+        invalidWhileHeld <- client.documents(Nil).attempt
         sent <- server.embeddings
         questions <- server.manifests
         events <- told.reached(1)
       } yield {
+        assertEquals(failure(invalidWhileHeld).code,"model-identity")
         assertEquals(initial,IdentityState.Verified(reading(0)))
         assertEquals(failure(refused).code,"model-identity")
         assertEquals(changed,IdentityState.Changed(other,reading(1)))

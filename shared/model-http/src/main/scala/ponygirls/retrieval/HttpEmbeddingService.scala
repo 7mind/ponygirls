@@ -3,9 +3,11 @@ package ponygirls.retrieval
 import cats.effect.{IO,Ref,Resource}
 import cats.effect.std.Queue
 import cats.syntax.all.*
+import distage.ModuleDef
 import org.http4s.{Headers,Uri}
 import org.http4s.client.Client
 import org.typelevel.ci.CIString
+import ponygirls.runtime.{CheckedIO, CheckedModule}
 import java.time.Instant
 import scala.concurrent.duration.*
 
@@ -28,26 +30,6 @@ object HttpEmbeddingService {
   private def origin(uri: Uri): (String,Option[Uri.Host],Int) = {
     val scheme=uri.scheme.fold("")(_.value)
     (scheme,uri.host,uri.port.getOrElse(DefaultPorts(scheme)))
-  }
-  private def code(error: Throwable): String = error match {
-    case e: RetrievalError => e.code
-    case _ => "internal"
-  }
-  /** What a binding of `bound` in state `prior` knows once its service was asked at `now`, and what its log is told:
-    * an event for a transition, none while the answer says what the state holds already.
-    *
-    * `Verified` is the answer's time at every answer of the bound manifest. `Unverified` keeps the time of the first
-    * failure. `Changed` keeps the time at which the manifest it names was reported first: a service that goes on to
-    * report a manifest of a third id is a transition of its own. A `Changed` binding whose service then cannot be asked
-    * stays `Changed`: it holds until the service reports the bound manifest, and what was learned last is that it
-    * serves another. */
-  private def learned(bound: EmbeddingManifest,prior: IdentityState,answer: Either[Throwable,EmbeddingManifest],now: Instant): (IdentityState,Option[ManifestEvent]) = (prior,answer) match {
-    case (IdentityState.Verified(_),Right(reported)) if reported.id==bound.id => (IdentityState.Verified(now),None)
-    case (_,Right(reported)) if reported.id==bound.id => (IdentityState.Verified(now),Some(ManifestEvent.Restored(bound.id)))
-    case (IdentityState.Changed(last,since),Right(reported)) if last.id==reported.id => (IdentityState.Changed(reported,since),None)
-    case (_,Right(reported)) => (IdentityState.Changed(reported,now),Some(ManifestEvent.Changed(bound.id,reported)))
-    case (IdentityState.Verified(_),Left(error)) => (IdentityState.Unverified(now),Some(ManifestEvent.Unverified(bound.id,code(error))))
-    case (held,Left(_)) => (held,None)
   }
 
   /** What [[reported]] refuses of a configuration, without acquiring anything, for a service's check of its
@@ -82,7 +64,20 @@ object HttpEmbeddingService {
     Resource.eval(IO {
       RetrievalChecks(watchInterval>Duration.Zero && manifestDeadline>Duration.Zero,"config","invalid manifest watch interval/deadline")
       check(transport,manifestUrl)
-    }).flatMap(_ => JsonHttp.client(transport.deadline.max(manifestDeadline))).map(http => new Reported(transport,manifestUrl,watchInterval,manifestDeadline,events,clock,http))
+    }).flatMap(_ => JsonHttp.client(transport.deadline.max(manifestDeadline))).map { http =>
+      CheckedModule.wire[EmbeddingService](new ModuleDef {
+        include(ReportedIdentity.logic[CheckedIO])
+        make[EmbeddingTransport].fromValue(transport)
+        make[Watch].fromValue(Watch(manifestUrl, watchInterval, manifestDeadline))
+        make[Client[IO]].fromValue(http)
+        make[CheckedIO[Nothing, Instant]].fromValue(clock.map(Right(_)))
+        make[ManifestEvent => CheckedIO[ModelLog.Lost.type, Unit]].fromValue { event =>
+          IO.defer(events(event)).attempt.map(_.left.map(_ => ModelLog.Lost))
+        }
+        make[ReportedIdentity.Reports[CheckedIO]].from[HttpReports]
+        make[EmbeddingService].from[Reported]
+      })
+    }
 
   /** A service of a declared identity: `endpoint` reaches the embedding operation and states its space. What it serves
     * is the manifest of that space without details; only a valid manifest of its id can be bound (else
@@ -96,52 +91,60 @@ object HttpEmbeddingService {
     }
   }
 
-  private final class Reported(transport: EmbeddingTransport,manifestUrl: String,watchInterval: FiniteDuration,manifestDeadline: FiniteDuration,events: ManifestEvent => IO[Unit],clock: IO[Instant],http: Client[IO]) extends EmbeddingService {
-    def source: ManifestSource = ManifestSource.Reported
-    /** An answer that is no JSON is no valid manifest: the transport's `model-json` is `model-identity` here. */
-    def current: IO[EmbeddingManifest] = JsonHttp.credential(transport.credentialFile).flatMap { key =>
-      JsonHttp.get(http,manifestUrl,key,manifestDeadline,EmbeddingManifest.MaxBytes) { document =>
+  private final case class Watch(url: String, interval: FiniteDuration, deadline: FiniteDuration) {
+    override def toString: String = "Watch(<redacted>)"
+  }
+  private final class HttpReports(transport: EmbeddingTransport, watch: Watch, http: Client[IO]) extends ReportedIdentity.Reports[CheckedIO] {
+    type Key = String
+    def credential: CheckedIO[RetrievalError, Key] = EmbeddingIO.checked(JsonHttp.credential(transport.credentialFile))
+    def get(key: Key): CheckedIO[RetrievalError, EmbeddingManifest] =
+      EmbeddingIO.checked(JsonHttp.get(http,watch.url,key,watch.deadline,EmbeddingManifest.MaxBytes) { document =>
         val manifest=EmbeddingManifest.parse(document)
         RetrievalChecks(manifest.details.nonEmpty,"model-identity","the reported manifest has no details")
         manifest
-      }
-    }.adaptError { case RetrievalError("model-json",_,_) => RetrievalError("model-identity","the manifest is no JSON") }
+      })
+    def observe(question: CheckedIO[RetrievalError, EmbeddingManifest]): CheckedIO[ReportedIdentity.Unanswered, EmbeddingManifest] =
+      question.rethrow.attempt.map(_.left.map {
+        case error: RetrievalError => ReportedIdentity.Unanswered(error.code)
+        case _ => ReportedIdentity.Unanswered("internal")
+      })
+  }
+
+  private final class Reported(transport: EmbeddingTransport, watch: Watch, http: Client[IO], identity: ReportedIdentity[CheckedIO]) extends EmbeddingService {
+    def source: ManifestSource = ManifestSource.Reported
+    def current: IO[EmbeddingManifest] = identity.current.rethrow
     /** `model-identity` for a manifest outside its bounds ([[EmbeddingManifest.validate]]): nothing is bound and
       * nothing is watched. The endpoint its clients are made for, the manifest's space and the transport together,
       * is checked as well ([[EmbeddingEndpoint.validate]], `config`), so a binding can make its clients. A manifest
       * without details can be bound: the saved one of an identity that was declared before. */
     def bind(manifest: EmbeddingManifest,verified: Boolean): Resource[IO,BoundEmbedding] = for {
       binding <- Resource.eval(for {
-        _ <- IO { manifest.validate(); transport.endpoint(manifest.space).validate() }
-        now <- clock
-        state <- Ref.of[IO,IdentityState](if(verified) IdentityState.Verified(now) else IdentityState.Unverified(now))
+        initial <- identity.initial(manifest, verified).rethrow
+        state <- Ref.of[IO,IdentityState](initial)
         woken <- Queue.dropping[IO,Unit](PendingQuestions)
       } yield new Binding(manifest,state,woken))
-      _ <- binding.watch.background
+      _ <- identity.watch(binding).rethrow.background
     } yield binding
 
     /** `held` is written by the watch alone; `woken` holds the requests to ask before the interval has passed. */
-    private final class Binding(val manifest: EmbeddingManifest,held: Ref[IO,IdentityState],woken: Queue[IO,Unit]) extends BoundEmbedding {
+    private final class Binding(val manifest: EmbeddingManifest,held: Ref[IO,IdentityState],woken: Queue[IO,Unit])
+      extends BoundEmbedding with ReportedIdentity.Binding[CheckedIO] {
       def source: ManifestSource = ManifestSource.Reported
       def state: IO[IdentityState] = held.get
+      def read: CheckedIO[Nothing, IdentityState] = state.map(Right(_))
+      def modify(change: IdentityState => (IdentityState, Option[ManifestEvent])): CheckedIO[Nothing, Option[ManifestEvent]] =
+        held.modify(change).map(Right(_))
+      def wake: CheckedIO[Nothing, Unit] = woken.tryOffer(()).as(Right(()))
+      def await: CheckedIO[Nothing, Unit] = IO.race(IO.sleep(watch.interval), woken.take).as(Right(()))
       /** One guard for the binding's clients and for a caller that makes its request itself: the same hold, the same
         * stamp check, the same wake of the watch. */
       val guard: EmbeddingGuard = new EmbeddingGuard {
-        def before: IO[Unit] = held.get.flatMap {
-          case _: IdentityState.Changed => IO.raiseError(RetrievalError("model-identity","the embedding service reports another manifest than the bound one: embedding is held"))
-          case _ => IO.unit
-        }
-        /** Exactly one stamp, and it is the bound manifest's id; nothing of a refused answer is told. */
+        def before: IO[Unit] = identity.before(Binding.this).rethrow
         def answer(headers: Headers): IO[Unit] =
-          if(headers.headers.filter(_.name==SpaceHeader).map(_.value)==List(manifest.id)) IO.unit
-          else woken.tryOffer(()) *> IO.raiseError(RetrievalError("model-identity","the embedding answer does not carry the stamp of the bound manifest"))
+          identity.answer(Binding.this, headers.headers.filter(_.name==SpaceHeader).map(_.value)).rethrow
       }
       def client(maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry): IO[EmbeddingClient] =
         EmbeddingClient.guarded(http,transport.endpoint(manifest.space),maxConcurrent,maxQueued,telemetry,guard)
-      private def ask: IO[Unit] = current.attempt.flatMap(answer => clock.flatMap(now => held.modify(prior => learned(manifest,prior,answer,now))))
-        .flatMap(_.traverse_(event => IO.defer(events(event)).handleError(_ => ())))
-      /** Asks when the interval has passed since the last answer, and at once when an answer was refused for its stamp. */
-      def watch: IO[Nothing] = (IO.race(IO.sleep(watchInterval),woken.take) *> ask).foreverM
     }
   }
 }
