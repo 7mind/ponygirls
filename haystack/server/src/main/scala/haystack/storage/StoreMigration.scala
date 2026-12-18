@@ -1,13 +1,11 @@
 package haystack.storage
 
 import cats.effect.{IO, Resource}
-import cats.effect.implicits.*
-import cats.syntax.all.*
-import haystack.domain.{Fault, ItemKey, StoredItem}
+import haystack.domain.{ItemKey, StoredItem}
+import izumi.functional.bio.{Error2, F}
 import io.circe.Json
 import io.circe.parser.parse
 import ponygirls.auth.AccountRecord
-import ponygirls.runtime.StartFailure.stage
 
 /** Why a migration did not go on. `text` is fixed and says what the operator does next. */
 enum StoreMigrationRefusal(val code: String, val text: String) {
@@ -102,61 +100,75 @@ final case class StoreMigrationRefused(refusal: StoreMigrationRefusal) extends R
   * What it does not carry is what the ports rebuild: the retrieval index (`HaystackStorage.initializeProjection` of
   * the first server on the target). `report` gets one line for each step and piece: counts and names of kinds, never
   * a value of the store. */
-final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetirement, target: HaystackStorage & StoreImport & StoreExport, successor: String, activityProjectId: String,
-    bounds: PieceBounds, report: String => IO[Unit], after: StoreMigration.Step => IO[Unit], stopped: IO[Boolean]) {
-  import StoreMigration.*
+final class StoreMigration(private[storage] val source: HaystackStorage & StoreExport & StoreRetirement, private[storage] val target: HaystackStorage & StoreImport & StoreExport,
+    private[storage] val successor: String, private[storage] val activityProjectId: String, private[storage] val bounds: PieceBounds,
+    private[storage] val report: String => IO[Unit], private[storage] val after: StoreMigration.Step => IO[Unit], private[storage] val stopped: IO[Boolean]) {
+  def run: IO[StoreMigration.Summary] = MigrationIO.forward(this)
+}
 
-  private def refuse[A](refusal: StoreMigrationRefusal): IO[A] = IO.raiseError(StoreMigrationRefused(refusal))
-  private val proceed: IO[Unit] = stopped.flatMap(IO.raiseWhen(_)(StoreMigrationRefused(StoreMigrationRefusal.Interrupted)))
+private[storage] final class Migrate[F[+_, +_]: Error2](ports: MigrationPorts[F]) extends Migration[F] {
+  import StoreMigration.*
+  import ports.{activityProjectId, after, report, stage, successor}
+
+  private def refuse[A](refusal: StoreMigrationRefusal): F[MigrationError, A] = F.fail(StoreMigrationRefused(refusal))
+  private def proceed: F[MigrationError, Unit] = ports.stopped.flatMap(stop => F.ifThenFail(stop)(StoreMigrationRefused(StoreMigrationRefusal.Interrupted)))
 
   /** Every record of a kind, piece by piece. */
-  private def each[A](read: Option[String] => IO[ExportPiece[A]])(take: Vector[A] => IO[Unit]): IO[Unit] = {
-    def loop(after: Option[String]): IO[Unit] = proceed *> read(after).flatMap(piece => take(piece.records) *> piece.next.fold(IO.unit)(next => loop(Some(next))))
-    loop(None)
+  private def each[A, B](read: Option[String] => F[MigrationError, ExportPiece[A]], initial: B)(add: (B, A) => B): F[MigrationError, B] = {
+    def loop(position: Option[String], held: B): F[MigrationError, B] = proceed *> read(position).flatMap { piece =>
+      val next = piece.records.foldLeft(held)(add)
+      piece.next match {
+        case None => F.pure(next)
+        case some => loop(some, next)
+      }
+    }
+    loop(None, initial)
   }
-  private def digest[A](read: Option[String] => IO[ExportPiece[A]], encode: A => Array[Byte]): IO[KindDigest] =
-    IO.ref(KindDigest.empty).flatMap(sum => each(read)(records => sum.update(held => records.foldLeft(held)((digest, record) => digest.add(encode(record))))) *> sum.get)
+  private def digest[A](read: Option[String] => F[MigrationError, ExportPiece[A]], encode: A => Array[Byte]): F[MigrationError, KindDigest] =
+    each(read, KindDigest.empty)((digest, record) => digest.add(encode(record)))
   /** What an export holds, counted and digested by kind. */
-  private def content(view: ExportView): IO[Content] = for {
+  private def content(view: MigrationView[F]): F[MigrationError, Content] = for {
     revisions <- digest(view.revisions, StoreDigest.revision)
     writes <- digest(view.writes, StoreDigest.write)
     // The account rows come kind after kind; each kind has its count and digest, also one without a row.
-    accounts <- IO.ref(AccountRecord.Kinds.map(_ -> KindDigest.empty).toMap).flatMap(sums =>
-      each(view.accounts)(records => sums.update(held => records.foldLeft(held)((kinds, record) => kinds.updated(record.kind, kinds(record.kind).add(record.fingerprint))))) *> sums.get)
+    accounts <- each(view.accounts, AccountRecord.Kinds.map(_ -> KindDigest.empty).toMap) { (kinds, record) =>
+      kinds.updated(record.kind, kinds(record.kind).add(record.fingerprint))
+    }
   } yield Content(Vector(Revisions -> revisions, Writes -> writes) ++ AccountRecord.Kinds.map(kind => kind -> accounts(kind)))
 
   /** The pieces of one kind from `from` on, each a unit of the target under the next number; answers the number of
     * the last one. The last piece of a kind names the next kind as where to go on, also when it is empty. */
-  private def copy[A](kind: String, following: String, read: Option[String] => IO[ExportPiece[A]], write: (Long, Vector[A], String) => IO[Unit])(sequence: Long, from: Option[String]): IO[Long] =
+  private def copy[A](kind: String, following: String, read: Option[String] => F[MigrationError, ExportPiece[A]],
+      write: (Long, Vector[A], String) => F[MigrationError, Unit])(sequence: Long, from: Option[String]): F[MigrationError, Long] =
     proceed *> read(from).flatMap { piece =>
       val resume = piece.next.fold(Resume(following, None))(position => Resume(kind, Some(position)))
       write(sequence + 1, piece.records, resume.text) *> report(s"copy kind=$kind piece=${sequence + 1} records=${piece.records.size}") *> after(Step.Piece(sequence + 1)) *>
-        piece.next.fold(IO.pure(sequence + 1))(next => copy(kind, following, read, write)(sequence + 1, Some(next)))
+        piece.next.fold[F[MigrationError, Long]](F.pure(sequence + 1))(next => copy(kind, following, read, write)(sequence + 1, Some(next)))
     }
-  private def copyFrom(view: ExportView, progress: ImportProgress): IO[Long] = {
+  private def copyFrom(view: MigrationView[F], progress: ImportProgress): F[MigrationError, Long] = {
     val resume = Resume.of(progress.resume)
-    def revisions(sequence: Long, from: Option[String]): IO[Long] = copy(Revisions, Writes, view.revisions, target.importRevisions)(sequence, from)
-    def writes(sequence: Long, from: Option[String]): IO[Long] = copy(Writes, Accounts, view.writes, target.importWrites)(sequence, from)
-    def accounts(sequence: Long, from: Option[String]): IO[Long] = copy(Accounts, Done, view.accounts, target.importAccounts)(sequence, from)
+    def revisions(sequence: Long, from: Option[String]): F[MigrationError, Long] = copy(Revisions, Writes, view.revisions, ports.importRevisions)(sequence, from)
+    def writes(sequence: Long, from: Option[String]): F[MigrationError, Long] = copy(Writes, Accounts, view.writes, ports.importWrites)(sequence, from)
+    def accounts(sequence: Long, from: Option[String]): F[MigrationError, Long] = copy(Accounts, Done, view.accounts, ports.importAccounts)(sequence, from)
     resume.kind match {
       case Revisions => revisions(progress.sequence, resume.after).flatMap(writes(_, None)).flatMap(accounts(_, None))
       case Writes => writes(progress.sequence, resume.after).flatMap(accounts(_, None))
       case Accounts => accounts(progress.sequence, resume.after)
-      case Done => IO.pure(progress.sequence)
+      case Done => F.pure(progress.sequence)
       case _ => refuse(StoreMigrationRefusal.TargetOtherSource)
     }
   }
 
   /** What `items` answers of an item or a revision, as far as two stores answer the same: the document as its text. */
   private def answer(item: StoredItem): (ItemKey, Long, String, haystack.domain.ItemMetadata) = (item.key, item.revision, item.documentCanonical, item.metadata)
-  private def same[A](ask: ItemRepository => IO[A]): IO[A] =
-    (ask(source.items), ask(target.items)).parTupled.flatMap((first, second) => if (first == second) IO.pure(first) else refuse(StoreMigrationRefusal.AnswersDiffer))
-  private val answers: IO[Unit] = for {
+  private def same[A](ask: MigrationReads[F] => F[MigrationError, A]): F[MigrationError, A] =
+    ports.both(ask).flatMap((first, second) => if (first == second) F.pure(first) else refuse(StoreMigrationRefusal.AnswersDiffer))
+  private def answers: F[MigrationError, Unit] = for {
     current <- same(_.allCurrent().map(_.map(answer).sortBy(_._1.qualified)))
-    revisions <- current.parTraverseN(Readers) { (key, _, _, _) =>
-      proceed *> same(_.history(key)).flatMap(history => history.traverse_(meta => same(_.revision(key, meta.revision).map(_.map(answer)))).as(history.size))
+    revisions <- ports.parallel(current, Readers) { (key, _, _, _) =>
+      proceed *> same(_.history(key)).flatMap(history => F.traverse_(history)(meta => same(_.revision(key, meta.revision).map(_.map(answer))).void).as(history.size))
     }
-    _ <- ValueSets.traverse_(set => same(_.observedValues(set)))
+    _ <- F.traverse_(ValueSets)(set => same(_.observedValues(set)).void)
     _ <- report(s"verify answers items=${current.size} revisions=${revisions.sum}")
   } yield ()
 
@@ -164,20 +176,20 @@ final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetireme
     * which store the source was left, when that is not the target; that the target is complete, when it is (the
     * completed cut-over); and otherwise, the run of the earlier build having ended before its last unit, what this
     * binary can do, which is to go back. */
-  private def retiredEarlier[A]: IO[A] = source.standing.flatMap { standing =>
-    standing.retirement.filter(_.successor != successor).fold(stage("target", target.importState).flatMap {
+  private def retiredEarlier[A]: F[MigrationError, A] = ports.standing.flatMap { standing =>
+    standing.retirement.filter(_.successor != successor).fold(stage("target", ports.importState).flatMap {
       case ImportState.Complete(_) => stage("target", refuse[A](StoreMigrationRefusal.TargetComplete))
-      case _ => IO.raiseError[A](TransferRefused(TransferRefusal.SourceRetiredEarlier))
+      case _ => F.fail(TransferRefused(TransferRefusal.SourceRetiredEarlier))
     })(held => refuse[A](StoreMigrationRefusal.SourceRetired(held.successor)))
   }
 
-  def run: IO[Summary] = proceed *> stage("source", source.exporting(bounds) { view =>
+  def run: F[MigrationError, Summary] = proceed *> stage("source", ports.sourceExport { view =>
     for {
-      _ <- IO.raiseWhen(view.activityProject != activityProjectId)(StoreMigrationRefused(StoreMigrationRefusal.OtherProject))
+      _ <- F.ifThenFail(view.activityProject != activityProjectId)(StoreMigrationRefused(StoreMigrationRefusal.OtherProject))
       // A source that was left for another store is refused before the target is asked anything.
-      _ <- view.retirement.filter(_.successor != successor).fold(IO.unit)(held => refuse(StoreMigrationRefusal.SourceRetired(held.successor)))
+      _ <- view.retirement.filter(_.successor != successor).fold[F[MigrationError, Unit]](F.unit)(held => refuse(StoreMigrationRefusal.SourceRetired(held.successor)))
       // A target that takes no import is refused before the source is read through.
-      state <- stage("target", target.importState.flatTap {
+      state <- stage("target", ports.importState.tap {
         case ImportState.Complete(_) => refuse(StoreMigrationRefusal.TargetComplete)
         case ImportState.Occupied => refuse(StoreMigrationRefusal.TargetOccupied)
         case ImportState.Retired(_) => refuse(StoreMigrationRefusal.TargetRetired)
@@ -187,28 +199,28 @@ final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetireme
         case ImportState.OtherBuild(_, false) if view.retirement.isEmpty => refuse(StoreMigrationRefusal.TargetOtherBuildUnretired)
         case ImportState.OtherBuild(_, true) if view.retirement.isEmpty => refuse(StoreMigrationRefusal.TargetLaterBuildUnretired)
         case ImportState.OtherBuild(_, _) => refuse(StoreMigrationRefusal.TargetOtherBuild)
-        case _ => IO.unit
+        case _ => F.unit
       })
       carried <- content(view)
       _ <- report("source " + carried.counts)
       // Nor does a run go on from a source that was left for this store with other content than it holds now.
-      _ <- view.retirement.filter(_ != Retirement.of(successor, carried.text)).fold(IO.unit)(held => refuse(StoreMigrationRefusal.SourceRetired(held.successor)))
+      _ <- view.retirement.filter(_ != Retirement.of(successor, carried.text)).fold[F[MigrationError, Unit]](F.unit)(held => refuse(StoreMigrationRefusal.SourceRetired(held.successor)))
       from = ImportSource(view.origin, carried.text)
       progress <- stage("target", state match {
         case ImportState.Unfinished(held, progress) if held == from => report(s"target resumed after piece=${progress.sequence}").as(progress)
         case ImportState.Unfinished(_, _) => refuse(StoreMigrationRefusal.TargetOtherSource)
         // The store itself refuses the first unit if it is no longer empty.
-        case _ => target.beginImport(activityProjectId, from, Resume(Revisions, None).text) *> report("target begun") *> after(Step.Begun).as(ImportProgress(0L, Resume(Revisions, None).text))
+        case _ => ports.beginImport(from, Resume(Revisions, None).text) *> report("target begun") *> after(Step.Begun).as(ImportProgress(0L, Resume(Revisions, None).text))
       })
       pieces <- stage("copy", copyFrom(view, progress))
     } yield (carried, view.origin, pieces)
-  }.recoverWith { case TransferRefused(TransferRefusal.SourceRetiredEarlier) => retiredEarlier }).flatMap { (carried, origin, pieces) =>
+  }.catchSome { case TransferRefused(TransferRefusal.SourceRetiredEarlier) => retiredEarlier }).flatMap { (carried, origin, pieces) =>
     // What the source holds now, outside the export the copy read: anything written since is seen here.
-    val unchanged = source.exporting(bounds)(view => content(view).map(_ -> view.origin)).map(_ == (carried, origin))
-    def targetRead[A](work: IO[A]): IO[A] = work.adaptError {
-      case TransferRefused(TransferRefusal.SourceChanged) => StoreMigrationRefused(StoreMigrationRefusal.TargetChanged)
+    val unchanged = ports.sourceExport(view => content(view).map(_ -> view.origin)).map(_ == (carried, origin))
+    def targetRead[A](work: F[MigrationError, A]): F[MigrationError, A] = work.catchSome {
+      case TransferRefused(TransferRefusal.SourceChanged) => refuse(StoreMigrationRefusal.TargetChanged)
     }
-    stage("verify", target.exporting(bounds) { view =>
+    stage("verify", ports.targetExport { view =>
       val sameHead = targetRead(view.requireUnchanged)
       for {
         held <- targetRead(content(view))
@@ -216,7 +228,7 @@ final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetireme
         _ <- sameHead
         // Don't attribute mixed-state answers to corrupt data. If the target is steady, a difference is the
         // target's fault only if the source still holds what was carried.
-        _ <- answers.attempt.flatMap(result => sameHead *> IO.fromEither(result)).recoverWith {
+        _ <- ports.checkedAfter(answers, sameHead).catchSome {
           case StoreMigrationRefused(StoreMigrationRefusal.AnswersDiffer) =>
             unchanged.flatMap(same => refuse(if (same) StoreMigrationRefusal.AnswersDiffer else StoreMigrationRefusal.SourceChanged))
         }
@@ -225,10 +237,10 @@ final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetireme
         _ <- sameHead
       } yield view.completionFence
     }).flatMap { fence =>
-      val complete = target.completeVerifiedImport(pieces, fence).adaptError {
-        case TransferRefused(TransferRefusal.SourceChanged) => StoreMigrationRefused(StoreMigrationRefusal.TargetChangedAfterRetire)
+      val complete = ports.completeVerifiedImport(pieces, fence).catchSome {
+        case TransferRefused(TransferRefusal.SourceChanged) => refuse(StoreMigrationRefusal.TargetChangedAfterRetire)
       }
-      stage("retire", proceed *> source.retire(Retirement.of(successor, carried.text)) *> report("retire source") *> after(Step.Retired)) *>
+      stage("retire", proceed *> ports.retire(Retirement.of(successor, carried.text)) *> report("retire source") *> after(Step.Retired)) *>
         stage("complete", proceed *> complete *> report(s"complete pieces=$pieces")).as(Summary(carried, pieces))
     }
   }
@@ -239,10 +251,10 @@ object StoreMigration {
   val Writes = "writes"
   /** The pieces of the account rows; their content is counted by the account library's own kinds (`AccountRecord.Kinds`). */
   val Accounts = "accounts"
-  private val Done = "done"
-  private val ValueSets = Vector("type", "status", "importance", "tags")
+  private[storage] val Done = "done"
+  private[storage] val ValueSets = Vector("type", "status", "importance", "tags")
   /** How many items are asked of both stores at once when their answers are compared. */
-  private val Readers = 4
+  private[storage] val Readers = 4
 
   /** A unit of the target that has ended. */
   enum Step {
@@ -268,10 +280,10 @@ object StoreMigration {
   final case class Summary(content: Content, pieces: Long)
 
   /** Where a migration goes on after a piece: in which kind, after which position of the source's export. */
-  private final case class Resume(kind: String, after: Option[String]) {
+  private[storage] final case class Resume(kind: String, after: Option[String]) {
     def text: String = Json.obj("kind" -> Json.fromString(kind), "after" -> after.fold(Json.Null)(Json.fromString)).noSpaces
   }
-  private object Resume {
+  private[storage] object Resume {
     /** A text this code did not write names no kind, and no run goes on from it. */
     def of(text: String): Resume = parse(text).toOption.flatMap(_.asObject).flatMap(fields =>
       fields("kind").flatMap(_.asString).map(kind => Resume(kind, fields("after").flatMap(_.asString)))).getOrElse(Resume("", None))
@@ -299,14 +311,22 @@ object StoreMigration {
   *  3. `restore`. The source's retirement is removed ([[StoreRetirement.restore]]): a server starts on it again.
   * A run that dies between steps 2 and 3 leaves both stores refused; the next run finds the target left and
   * completes. `report` gets one line for each step; `after` runs when a step has ended, with which one. */
-final class StoreReturn(source: StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, report: String => IO[Unit], after: StoreReturn.Step => IO[Unit],
-    wrongTarget: String => StoreMigrationRefusal) {
+final class StoreReturn private[haystack] (private[storage] val source: StoreRetirement, private[storage] val target: Resource[IO, Either[String, Option[StoreImport]]],
+    private[storage] val successor: String, private[storage] val report: String => IO[Unit], private[storage] val after: StoreReturn.Step => IO[Unit],
+    private[storage] val wrongTarget: String => StoreMigrationRefusal, private[storage] val withoutTarget: Boolean) {
+  def this(source: StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, report: String => IO[Unit], after: StoreReturn.Step => IO[Unit],
+      wrongTarget: String => StoreMigrationRefusal) = this(source, target.map(Right(_)), successor, report, after, wrongTarget, withoutTarget = true)
   def this(source: StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, report: String => IO[Unit], after: StoreReturn.Step => IO[Unit]) =
     this(source, target, successor, report, after, StoreMigrationRefusal.RetiredForAnother.apply)
-  private def refuse[A](refusal: StoreMigrationRefusal): IO[A] = IO.raiseError(StoreMigrationRefused(refusal))
+  def run: IO[Unit] = MigrationIO.back(this)
+}
 
-  def run: IO[Unit] = for {
-    found <- stage("source", source.standing.flatMap {
+private[storage] final class Revert[F[+_, +_]: Error2](ports: ReturnPorts[F]) extends Reversion[F] {
+  import ports.{after, report, stage, successor, wrongTarget}
+  private def refuse[A](refusal: StoreMigrationRefusal): F[MigrationError, A] = F.fail(StoreMigrationRefused(refusal))
+
+  def run: F[MigrationError, Unit] = for {
+    found <- stage("source", ports.standing.flatMap {
       case StoreStanding(_, None) => refuse[(String, Retirement)](StoreMigrationRefusal.SourceNotRetired)
       case StoreStanding(_, Some(held)) if held.successor != successor => refuse[(String, Retirement)](wrongTarget(held.successor))
       case StoreStanding(origin, Some(held)) => report("source retired").as(origin -> held)
@@ -314,18 +334,23 @@ final class StoreReturn(source: StoreRetirement, target: Resource[IO, Option[Sto
     (origin, retirement) = found
     // The import of this source that the source was retired for: its origin, and the content that was carried.
     mine = (from: ImportSource) => from.origin == origin && Retirement.of(successor, from.content) == retirement
-    _ <- stage("target", target.use(_.fold(report(StoreReturn.NotRetired))(store => store.importState.flatMap {
-      case ImportState.Retired(from) if mine(from) => report("target retired already")
-      case ImportState.Complete(from) if mine(from) => store.retireImport(from) *> report("target retired")
-      case ImportState.Unfinished(from, _) if mine(from) => store.retireImport(from) *> report("target retired")
-      // An earlier build's unfinished import is left as this build's own; a later build's layout is not touched.
-      case ImportState.OtherBuild(from, false) if mine(from) => store.retireImport(from) *> report("target retired")
-      case ImportState.OtherBuild(_, true) => refuse[Unit](StoreMigrationRefusal.TargetLaterBuild)
-      case ImportState.Empty => report("target empty")
-      case _ => refuse[Unit](StoreMigrationRefusal.TargetNotOfSource)
-    })))
+    _ <- stage("target", ports.target {
+      case Left(code) => report("target not reached code=" + code) *>
+        (if (ports.withoutTarget) report(StoreReturn.NotRetired) else refuse(StoreMigrationRefusal.TargetUnreachable))
+      case Right(None) => report(StoreReturn.NotRetired)
+      case Right(Some(store)) => store.importState.flatMap {
+        case ImportState.Retired(from) if mine(from) => report("target retired already")
+        case ImportState.Complete(from) if mine(from) => store.retireImport(from) *> report("target retired")
+        case ImportState.Unfinished(from, _) if mine(from) => store.retireImport(from) *> report("target retired")
+        // An earlier build's unfinished import is left as this build's own; a later build's layout is not touched.
+        case ImportState.OtherBuild(from, false) if mine(from) => store.retireImport(from) *> report("target retired")
+        case ImportState.OtherBuild(_, true) => refuse[Unit](StoreMigrationRefusal.TargetLaterBuild)
+        case ImportState.Empty => report("target empty")
+        case _ => refuse[Unit](StoreMigrationRefusal.TargetNotOfSource)
+      }
+    })
     _ <- after(StoreReturn.Step.TargetRetired)
-    _ <- stage("restore", source.restore(retirement) *> report(StoreReturn.Restored))
+    _ <- stage("restore", ports.restore(retirement) *> report(StoreReturn.Restored))
   } yield ()
 }
 object StoreReturn {

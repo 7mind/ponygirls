@@ -1,64 +1,50 @@
 package blabber.storage
 
 import cats.effect.IO
-import cats.syntax.all.*
+import distage.{ModuleDef, TagKK}
+import ponygirls.runtime.{CatsIOInjector, CheckedIO}
 
-/** Copy one PostgreSQL snapshot; verify target reads at one head; fence the source before completing at that head. */
-final class StoreMigration(source: StoreExport & StoreRetirement, target: StoreExport & StoreImport, successor: String,
-    bounds: TransferBounds, report: String => IO[Unit], after: StoreMigration.Step => IO[Unit], stopped: IO[Boolean]) {
-  import StoreMigration.*
-  import TransferRefused.*
-  private val proceed = stopped.flatMap(IO.raiseWhen(_)(Interrupted))
-  private def copy(view: ExportView, from: ImportProgress): IO[Long] = from.kind match {
-    case None => IO.pure(from.sequence)
-    case Some(kind) => proceed *> view.page(kind, from.after).flatMap { piece =>
-      val next = TransferRows.advance(from, piece)
-      target.take(from, piece) *> report(s"copy kind=${kind.label} piece=${next.sequence} records=${piece.records.size}") *>
-        after(Step.Piece(next.sequence)) *> copy(view, next)
+/** The already-open ports and signal handlers of a single migrate-store invocation. */
+final class StoreMigration(private val source: StoreExport & StoreRetirement, private val target: StoreExport & StoreImport, successor: String,
+    private val bounds: TransferBounds, private val report: String => IO[Unit], private val after: StoreMigration.Step => IO[Unit], private val stopped: IO[Boolean]) {
+  def run: IO[Unit] = {
+    val graph = new ModuleDef {
+      include(StoreMigration.logic[CheckedIO])
+      make[StoreMigration].fromValue(StoreMigration.this)
+      make[TransferSession[CheckedIO]].from[StoreMigration.Session]
     }
+    CatsIOInjector().produceGet[Transfer[CheckedIO]](graph).use(_.run(successor).flatMap(IO.fromEither))
   }
-  private def digest(view: ExportView): IO[TransferDigest.Content] = {
-    def pages(kind: TransferKind, from: Option[String], held: TransferDigest.Content): IO[TransferDigest.Content] =
-      proceed *> view.page(kind, from).flatMap { piece =>
-        val next = held.add(piece.records)
-        piece.next.fold(IO.pure(next))(position => pages(kind, Some(position), next))
-      }
-    TransferKind.values.toVector.foldLeftM(TransferDigest.empty(view.nextParticipant))((held, kind) => pages(kind, None, held))
-  }
-
-  def run: IO[Unit] = (proceed *> source.exporting(bounds) { view =>
-    val standing = view.source.getOrElse(throw SourceLayout)
-    IO.raiseWhen(standing.retirement.exists(_.successor != successor))(OtherTarget) *> target.importState.flatMap {
-      case ImportState.Present(marker) if marker.complete =>
-        IO.raiseUnless(standing.retirement.contains(Retirement(successor, marker.source)) && marker.source.origin == standing.origin)(OtherSource) *>
-          report("already complete").as(None)
-      case ImportState.Occupied => IO.raiseError(TargetOccupied)
-      case state => digest(view).flatMap { carried =>
-        val from = ImportSource(standing.origin, carried.id)
-        val retirement = Retirement(successor, from)
-        val start = state match {
-          case ImportState.Present(marker) if marker.source == from => IO.pure(marker.progress)
-          case ImportState.Empty => proceed *> target.begin(from, view.nextParticipant) *> report("target begun") *> after(Step.Begun).as(TransferRows.Initial)
-          case _ => IO.raiseError(OtherSource)
-        }
-        IO.raiseWhen(standing.retirement.exists(_ != retirement))(OtherTarget) *> report("source " + carried.counts) *>
-          start.flatMap(copy(view, _)).map(sequence => Some((carried, retirement, sequence)))
-      }
-    }
-  }).flatMap(_.traverse_ { (carried, retirement, sequence) =>
-    target.exporting(bounds) { view =>
-      digest(view).flatMap(held => IO.raiseUnless(held == carried)(Verify)) *>
-        IO.fromOption(view.head)(TargetChanged)
-    }.flatMap { head =>
-      report("verified " + carried.counts) *> after(Step.Verified) *>
-        proceed *> source.retire(retirement, bounds) *> report("source retired") *> after(Step.Retired) *>
-        proceed *> target.complete(sequence, head) *> report(s"complete pieces=$sequence") *> after(Step.Completed)
-    }
-  })
 }
 object StoreMigration {
   enum Step {
     case Begun, Verified, Retired, Completed
     case Piece(sequence: Long)
+  }
+
+  private def logic[F[+_, +_]: TagKK]: ModuleDef = new ModuleDef {
+    make[Transfer[F]].from[Transfer.Impl[F]]
+  }
+
+  private final class Session(args: StoreMigration) extends TransferSession[CheckedIO] {
+    private def lift[A](action: IO[A]): CheckedIO[TransferRefused, A] =
+      action.map[Either[TransferRefused, A]](Right(_)).recover { case refused: TransferRefused => Left(refused) }
+
+    private def snapshot[A](store: StoreExport, work: Snapshot[CheckedIO] => CheckedIO[TransferRefused, A]): CheckedIO[TransferRefused, A] =
+      lift(store.exporting(args.bounds) { view =>
+        val read = Snapshot[CheckedIO](view.source, view.head, view.nextParticipant, (kind, after) => lift(view.page(kind, after)))
+        // The export must observe a failed callback, not a successfully returned Left.
+        work(read).flatMap(IO.fromEither)
+      })
+    def source[A](work: Snapshot[CheckedIO] => CheckedIO[TransferRefused, A]) = snapshot(args.source, work)
+    def target[A](work: Snapshot[CheckedIO] => CheckedIO[TransferRefused, A]) = snapshot(args.target, work)
+    def importState = lift(args.target.importState)
+    def begin(from: ImportSource, nextParticipant: Long) = lift(args.target.begin(from, nextParticipant))
+    def take(from: ImportProgress, piece: ExportPiece) = lift(args.target.take(from, piece))
+    def retire(retirement: Retirement) = lift(args.source.retire(retirement, args.bounds))
+    def complete(sequence: Long, head: Long) = lift(args.target.complete(sequence, head))
+    def report(line: String): CheckedIO[Nothing, Unit] = args.report(line).map(Right(_))
+    def after(step: Step): CheckedIO[Nothing, Unit] = args.after(step).map(Right(_))
+    def stopped: CheckedIO[Nothing, Boolean] = args.stopped.map(Right(_))
   }
 }

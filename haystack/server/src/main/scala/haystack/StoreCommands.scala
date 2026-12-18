@@ -4,7 +4,7 @@ import cats.effect.{IO,Resource}
 import cats.syntax.all.*
 import haystack.auth.Auth
 import haystack.domain.Fault
-import haystack.storage.{HaystackStorage,StoreExport,PieceBounds,Retirement,StoreImport,StoreMigration,StoreMigrationRefusal,StoreMigrationRefused,StoreReturn}
+import haystack.storage.{HaystackStorage,StoreExport,PieceBounds,Retirement,StoreImport,StoreMigration,StoreMigrationRefusal,StoreReturn}
 import haystack.storage.clickhouse.ClickHouseStorage
 import haystack.storage.postgres.PostgresStorage
 import haystack.storage.mongodb.{MongoOrigin,MongoReadiness,MongoStorage}
@@ -68,14 +68,13 @@ private[haystack] object StoreCommands {
   /** The target is reached only once the source is known to have been retired for it. */
   def revertStore(config:Config,source:PostgresqlConfig,target:Target,withoutTarget:Boolean):IO[Unit]={
     def say(line:String):IO[Unit]=IO(System.err.println("haystack revert-store "+line))
-    val reached:Resource[IO,Option[StoreImport]]=Resource.eval(target.await.attempt).flatMap {
-      case Right(_)=>target.opened.map(store=>Some(store))
+    val reached:Resource[IO,Either[String,Option[StoreImport]]]=Resource.eval(target.await.attempt).flatMap {
+      case Right(_)=>target.opened.map(store=>Right(Some(store)))
       case Left(away@(_:ClickHouseWaitFailure| _:RuntimeFailure))=>
-        Resource.eval(say("target not reached code="+StartFailure.classify(away,ClickHouseStart.known.orElse(MongoReadiness.known)).code) *>
-          IO.raiseUnless(withoutTarget)(StoreMigrationRefused(StoreMigrationRefusal.TargetUnreachable))).as(None)
+        Resource.pure(Left(StartFailure.classify(away,ClickHouseStart.known.orElse(MongoReadiness.known)).code))
       case Left(other)=>Resource.eval(IO.raiseError(other))
     }
     stage("database-wait",sourceReady(source)) *>
-      postgres(config,source).use(from=>new StoreReturn(from,reached,target.name,say,_=>IO.unit,target.wrongTarget).run)
+      postgres(config,source).use(from=>new StoreReturn(from,reached,target.name,say,_=>IO.unit,target.wrongTarget,withoutTarget).run)
   }
 }

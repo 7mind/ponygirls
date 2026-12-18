@@ -1,7 +1,7 @@
 package manure.storage
 
 import cats.effect.IO
-import cats.syntax.all.*
+import izumi.functional.bio.{Error2,F}
 import io.circe.Json
 import io.circe.syntax.*
 import java.security.MessageDigest
@@ -69,105 +69,117 @@ private[manure] trait PayloadStoreImport extends StoreImport:
 private[manure] object PayloadTransfer:
   val PageBytes = 1024 * 1024
   val EntryPage = 32
-  def source(view: ExportView): PayloadSourceView = view match
-    case payload: PayloadSourceView => payload
-    case _ => throw TransferFailure.Invalid
+  def directories(entries: Vector[ManifestEntry]): Set[String] = entries.iterator.flatMap { e =>
+    e.path.indices.iterator.filter(i => e.path.charAt(i) == '/').map(i => e.path.substring(0,i))
+  }.toSet
 
-  def artifacts[A](view: ExportView,after: Option[String],initial: A)(take: (A,Artifact) => IO[A]): IO[A] =
-    def loop(cursor: Option[String],held: A): IO[A] = view.page(TransferKind.Artifacts,cursor).flatMap { page =>
-      page.rows.foldLeftM(held) { (value,row) => row match
+private[storage] final class TraversePayloads[F[+_, +_]: Error2](session: StoredSession[F]) extends PayloadTraversal[F]:
+  import PayloadTransfer.*
+
+  def admit(read: PayloadReader[F]): F[MigrationError,String] = for
+    admission <- artifacts(read,None,(Map.empty[PayloadLimit,Long],true)) { case ((counts,compatible),a) =>
+      for
+        found <- read.admission(a)
+        extra <- read.extraLimits(a,found.valueCount)
+        next = (found.limits ++ extra).foldLeft(counts)((totals,limit) => totals.updated(limit,totals.getOrElse(limit,0L)+1L))
+      yield (next,compatible && found.compatibleGrid)
+    }
+    (violations,compatible) = admission
+    global <- read.storeAdmission
+    _ <- F.ifThenFail(violations.nonEmpty || global.nonEmpty)(PayloadLimit.refusal(violations.toVector ++ global))
+    _ <- F.ifThenFail(!compatible)(TransferFailure.PayloadChunks)
+    metadata <- read.admissionDigest
+    id <- digest(read,metadata,TransferFailure.PayloadState)
+    _ <- read.validateReceipts
+  yield id
+
+  private def artifacts[A](view: MigrationPages[F],after: Option[String],initial: A)
+    (take: (A,Artifact) => F[MigrationError,A]): F[MigrationError,A] =
+    def loop(cursor: Option[String],held: A): F[MigrationError,A] = view.page(TransferKind.Artifacts,cursor).flatMap { page =>
+      F.foldLeft(page.rows)(held) { (value,row) => row match
         case TransferRow.ArtifactRow(artifact) => take(value,artifact)
-        case _ => IO.raiseError(TransferFailure.Invalid)
-      }.flatMap(next => page.next.fold(IO.pure(next))(id => loop(Some(id),next)))
+        case _ => F.fail(TransferFailure.Invalid)
+      }.flatMap(next => page.next.fold[F[MigrationError,A]](F.pure(next))(id => loop(Some(id),next)))
     }
     loop(after,initial)
 
-  private def entries[A](tree: PayloadTree,after: Option[PayloadNode],initial: A)(take: (A,PayloadNode) => IO[A]): IO[A] =
-    def loop(cursor: Option[PayloadNode],held: A): IO[A] = tree.entries(cursor).flatMap { page =>
-      page.foldLeftM(held)(take).flatMap { next =>
-        if page.size < EntryPage then IO.pure(next) else loop(Some(page.last),next)
+  private def entries[A](tree: TransferTree[F],after: Option[PayloadNode],initial: A)
+    (take: (A,PayloadNode) => F[MigrationError,A]): F[MigrationError,A] =
+    def loop(cursor: Option[PayloadNode],held: A): F[MigrationError,A] = tree.entries(cursor).flatMap { page =>
+      F.foldLeft(page)(held)(take).flatMap { next =>
+        if page.size < EntryPage then F.pure(next) else loop(Some(page.last),next)
       }
     }
     loop(after,initial)
 
-  private def blocks[A](tree: PayloadTree,node: PayloadNode,start: Long,initial: A)
-    (take: (A,Long,Array[Byte]) => IO[A]): IO[A] =
+  private def blocks[A](tree: TransferTree[F],node: PayloadNode,start: Long,initial: A)
+    (take: (A,Long,Array[Byte]) => F[MigrationError,A]): F[MigrationError,A] =
     val size = node.size.getOrElse(0L)
-    def loop(offset: Long,held: A): IO[A] =
-      if offset == size then IO.pure(held)
-      else if offset < 0 || offset > size then IO.raiseError(TransferFailure.Invalid)
+    def loop(offset: Long,held: A): F[MigrationError,A] =
+      if offset == size then F.pure(held)
+      else if offset < 0 || offset > size then F.fail(TransferFailure.Invalid)
       else
         val length = (size-offset).min(PageBytes.toLong).toInt
         tree.read(node,offset,length).flatMap { bytes =>
-          if bytes.length != length then IO.raiseError(TransferFailure.Differs)
+          if bytes.length != length then F.fail(TransferFailure.Differs)
           else take(held,offset,bytes).flatMap(next => loop(offset + length,next))
         }
     loop(start,initial)
 
-  def copy(view: PayloadSourceView,to: PayloadStoreImport,mark: ImportMarker,at: TransferStep => IO[Unit]): IO[Unit] =
-    def put(change: PayloadChange,held: PayloadProgress,next: PayloadProgress): IO[PayloadProgress] =
-      to.takePayload(mark,held,next,change) *> at(TransferStep.PayloadPage).as(next)
-    def file(tree: PayloadTree,node: PayloadNode,held: PayloadProgress): IO[PayloadProgress] =
+  def copy(view: PayloadReader[F],mark: ImportMarker): F[MigrationError,Unit] =
+    def put(change: PayloadChange,held: PayloadProgress,next: PayloadProgress): F[MigrationError,PayloadProgress] =
+      session.takePayload(mark,held,next,change) *> session.checkpoint(TransferStep.PayloadPage).as(next)
+    def file(tree: TransferTree[F],node: PayloadNode,held: PayloadProgress): F[MigrationError,PayloadProgress] =
       blocks(tree,node,held.offset,held) { (progress,offset,bytes) =>
         put(PayloadChange.Block(progress.artifact.get,node.path,offset,bytes),progress,progress.copy(offset=offset+bytes.length))
       }
-    def tree(a: Artifact,start: PayloadProgress,resume: Boolean): IO[PayloadProgress] = view.tree(a).flatMap { read =>
-      val held = if resume then IO.pure(start) else put(PayloadChange.Tree(a),start,PayloadProgress(Some(a.id),None,0L,false))
+    def tree(a: Artifact,start: PayloadProgress,resume: Boolean): F[MigrationError,PayloadProgress] = view.tree(a).flatMap { read =>
+      val held = if resume then F.pure(start) else put(PayloadChange.Tree(a),start,PayloadProgress(Some(a.id),None,0L,false))
       held.flatMap { progress =>
-        val prior = progress.path.traverse(read.entry)
+        val prior = progress.path.fold[F[MigrationError,Option[PayloadNode]]](F.pure(None))(path => read.entry(path).map(Some(_)))
         prior.flatMap { previous =>
-          previous.fold(IO.pure(progress))(file(read,_,progress)).flatMap(entries(read,previous,_) { (held,node) =>
+          previous.fold[F[MigrationError,PayloadProgress]](F.pure(progress))(file(read,_,progress)).flatMap(entries(read,previous,_) { (held,node) =>
             put(PayloadChange.Entry(a.id,node),held,held.copy(path=Some(node.path),offset=0L)).flatMap(file(read,node,_))
           })
         }
       }
     }
-    to.payloadProgress(mark).flatMap { progress =>
-      IO.unlessA(progress.finished) {
-        val active = progress.artifact.fold(IO.pure(progress))(id => view.artifact(id).flatMap(tree(_,progress,true)))
+    session.payloadProgress(mark).flatMap { progress =>
+      F.unless(progress.finished) {
+        val active = progress.artifact.fold[F[MigrationError,PayloadProgress]](F.pure(progress))(id => view.artifact(id).flatMap(tree(_,progress,true)))
         active.flatMap(held => artifacts(view,held.artifact,held)((last,a) => tree(a,last,false)))
           .flatMap(last => put(PayloadChange.End,last,PayloadProgress.done)).void
       }
     }
 
-  def directories(entries: Vector[ManifestEntry]): Set[String] = entries.iterator.flatMap { e =>
-    e.path.indices.iterator.filter(i => e.path.charAt(i) == '/').map(i => e.path.substring(0,i))
-  }.toSet
-
   private val Modulus = BigInt(1) << 256
   /** A tree fingerprint combines the hashes of independent topology records, since the two stores' bounded
     * inventories have different orderings. Each file record includes the SHA-256 of its full logical bytes. */
-  def digest(view: ExportView,metadata: TransferDigest.Content,refusal: => TransferFailure): IO[String] = view match
-    case read: PayloadExportView =>
-      IO.defer {
-        val hash = MessageDigest.getInstance("SHA-256")
-        def add(fields: Json*): Unit =
-          hash.update(Exact.utf8(Json.arr(fields*).noSpaces)); hash.update('\n'.toByte)
-        add("manure-store-payload-v1".asJson,TransferDigest.id(metadata).asJson)
-        artifacts(view,None,()) { (_,a) =>
-          val manifest = scala.collection.immutable.TreeMap.from(a.manifest.map(e => e.path -> e))
-          read.tree(a).flatMap { tree => entries(tree,None,(0,0L,BigInt(0))) { case ((seen,count,sum),node) =>
-            val listed = manifest.get(node.path)
-            val parent = node.path + "/"
-            val valid = listed match
-              case None => node.directory && manifest.rangeFrom(parent).headOption.exists(_._1.startsWith(parent))
-              case Some(e) => node.directory == e.directory && (if e.directory then node.size.isEmpty
-                else if a.state == UploadState.Ready || e.size == 0 then node.size.contains(e.size)
-                else node.size.forall(n => n >= 0 && n <= e.size))
-            if !valid then IO.raiseError(refusal)
-            else
-              val fileHash = MessageDigest.getInstance("SHA-256")
-              blocks(tree,node,0L,()) { (_,_,bytes) => IO(fileHash.update(bytes)) }.flatMap { _ => IO {
-                val sha = Option.when(node.size.isDefined)(SecretCodec.hex(fileHash.digest()))
-                if a.state == UploadState.Ready && !node.directory && sha != listed.map(_.sha256) then throw refusal
-                val record = Json.arr(node.path.asJson,node.directory.asJson,node.size.asJson,sha.asJson).noSpaces
-                val fingerprint = MessageDigest.getInstance("SHA-256").digest(Exact.utf8(record))
-                (seen + (if listed.isDefined then 1 else 0),Math.incrementExact(count),(sum + BigInt(1,fingerprint)).mod(Modulus))
-              }}
-          }.flatMap { (seen,count,sum) => IO {
-            if seen != manifest.size || count != manifest.size + directories(a.manifest).count(!manifest.contains(_)) then throw refusal
+  def digest(view: TransferTrees[F],metadata: TransferDigest.Content,refusal: => TransferFailure): F[MigrationError,String] =
+    session.sha256.flatMap { hash =>
+      def add(fields: Json*): F[Nothing,Unit] = hash.append(Exact.utf8(Json.arr(fields*).noSpaces + "\n"))
+      add("manure-store-payload-v1".asJson,TransferDigest.id(metadata).asJson) *> artifacts(view,None,()) { (_,a) =>
+        val manifest = scala.collection.immutable.TreeMap.from(a.manifest.map(e => e.path -> e))
+        view.tree(a).flatMap { tree => entries(tree,None,(0,0L,BigInt(0))) { case ((seen,count,sum),node) =>
+          val listed = manifest.get(node.path)
+          val parent = node.path + "/"
+          val valid = listed match
+            case None => node.directory && manifest.rangeFrom(parent).headOption.exists(_._1.startsWith(parent))
+            case Some(e) => node.directory == e.directory && (if e.directory then node.size.isEmpty
+              else if a.state == UploadState.Ready || e.size == 0 then node.size.contains(e.size)
+              else node.size.forall(n => n >= 0 && n <= e.size))
+          if !valid then F.fail(refusal)
+          else for
+            fileHash <- session.sha256
+            _ <- blocks(tree,node,0L,())((_,_,bytes) => fileHash.append(bytes))
+            sha <- if node.size.isDefined then fileHash.finish.map(Some(_)) else F.pure(None)
+            _ <- F.ifThenFail(a.state == UploadState.Ready && !node.directory && sha != listed.map(_.sha256))(refusal)
+            record = Json.arr(node.path.asJson,node.directory.asJson,node.size.asJson,sha.asJson).noSpaces
+            fingerprint = MessageDigest.getInstance("SHA-256").digest(Exact.utf8(record))
+          yield (seen + (if listed.isDefined then 1 else 0),Math.incrementExact(count),(sum + BigInt(1,fingerprint)).mod(Modulus))
+        }.flatMap { (seen,count,sum) =>
+          F.ifThenFail(seen != manifest.size || count != manifest.size + directories(a.manifest).count(!manifest.contains(_)))(refusal) *>
             add(a.id.asJson,(a.state == UploadState.Ready).asJson,count.asJson,String.format("%064x",sum.bigInteger).asJson)
-          }} }
-        }.as(hash).map(h => SecretCodec.hex(h.digest()))
-      }
-    case _ => IO.raiseError(TransferFailure.Invalid)
+        }}
+      } *> hash.finish
+    }

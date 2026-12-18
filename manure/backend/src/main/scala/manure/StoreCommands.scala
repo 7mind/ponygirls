@@ -13,22 +13,25 @@ import ponygirls.storage.Files
 import scala.jdk.CollectionConverters.*
 
 private[manure] object StoreCommands:
-  def migrate(config: Config,selected: Activation): IO[Unit] = IO.defer {
-    val stored = config.files == Files.InStore
-    if stored then config.validate()
-    if !Config.hasPostgres(config) then throw TransferFailure.Configuration
-    Require(config.rootBinding != RootBindingMode.UnsafeOff,"root-binding-policy")
-    // Only the endpoint topology and database name identify the target; never retain or print credentials.
-    val address = config.store match
+  // Only the endpoint topology and database name identify the target; never retain or print credentials.
+  private def destination(config: Config): Either[TransferFailure | DomainError,String] =
+    if !Config.hasPostgres(config) then Left(TransferFailure.Configuration)
+    else if config.rootBinding == RootBindingMode.UnsafeOff then Left(DomainError("root-binding-policy"))
+    else config.store match
       case StoreConfig.ClickHouse(endpoint,_) =>
         val uri = endpoint.uri
-        s"${uri.getScheme}://${uri.getHost}:${uri.getPort}/${endpoint.database}"
+        Right(s"${uri.getScheme}://${uri.getHost}:${uri.getPort}/${endpoint.database}")
       case StoreConfig.Mongo(endpoint,_) =>
         val uri = new ConnectionString(endpoint.uri)
         val scheme = if uri.isSrvProtocol then "mongodb+srv" else "mongodb"
         val replica = Option(uri.getRequiredReplicaSetName).getOrElse("")
-        s"$scheme://${uri.getHosts.asScala.sorted.mkString(",")}/${endpoint.database}?replicaSet=$replica"
-      case _ => throw TransferFailure.Configuration
+        Right(s"$scheme://${uri.getHosts.asScala.sorted.mkString(",")}/${endpoint.database}?replicaSet=$replica")
+      case _ => Left(TransferFailure.Configuration)
+
+  def migrate(config: Config,selected: Activation): IO[Unit] = IO {
+    if config.files == Files.InStore then config.validate()
+    destination(config)
+  }.flatMap(IO.fromEither).flatMap { address =>
     val wait = IO.interruptibleMany(DatabaseWait.await(config.database,config.databaseStartWait,_ => ()))
     val source = JdbcDatabase.resource(config.database).map(db => new PostgresTransfer(db,config))
     def run(lease: RootLease)(migrate: (PostgresTransfer,StoreImport) => IO[Unit]): IO[Unit] = for
@@ -36,7 +39,7 @@ private[manure] object StoreCommands:
       _ <- stage("database-wait",wait *> process.await)
       _ <- (source,StoreModules.transfer(config,selected,lease)).tupled.use(migrate.tupled)
     yield ()
-    if stored then
+    if config.files == Files.InStore then
       // A store transfer can resume only with the same placement and serving admission policy.
       val target = SecretCodec.sha256(Exact.utf8(s"store-v1\n$address\n${config.limits}"))
       Resource.make(IO(RootLease.processLocal()))(RootDirectories.close).use { lease =>

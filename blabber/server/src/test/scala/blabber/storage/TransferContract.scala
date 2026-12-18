@@ -74,6 +74,68 @@ private[blabber] object TransferPostgres {
 object TransferContract {
   final case class Target(transfer: StoreImport & StoreExport, storage: BlabberStorage, bumpHead: IO[Unit], checkpoint: IO[String])
 }
+/** Exercise the cut-over protocol from a durable cursor, without opening any database. */
+final class TransferCutoverSuite extends munit.FunSuite {
+  import StoreMigration.Step
+
+  private def check(changed: Boolean, stop: Boolean): IO[Unit] = {
+    val nextId = 42L
+    val identity = ImportSource("origin", TransferDigest.empty(nextId).id)
+    val progress = ImportProgress(65L, Some(TransferKind.Manifest), None)
+    val pending = ImportMarker(identity, progress, complete = false)
+    val snapshotHead = 97L
+    val retirement = Retirement("destination", identity)
+    def snapshot(standing: Option[SourceStanding], next: Long): ExportView = new ExportView {
+      def source = standing
+      def nextParticipant = next
+      def head = Option.when(standing.isEmpty)(snapshotHead)
+      def page(kind: TransferKind, after: Option[String]) = IO.pure(ExportPiece(Vector.empty, None))
+    }
+    for {
+      retired <- IO.ref(Option.empty[Retirement])
+      marker <- IO.ref(pending)
+      stopped <- IO.ref(false)
+      source = new StoreExport with StoreRetirement {
+        def exporting[A](bounds: TransferBounds)(work: ExportView => IO[A]) = retired.get.flatMap(held => work(snapshot(Some(SourceStanding(identity.origin, held)), nextId)))
+        def retire(value: Retirement, bounds: TransferBounds) = retired.set(Some(value))
+      }
+      target = new StoreImport with StoreExport {
+        def exporting[A](bounds: TransferBounds)(work: ExportView => IO[A]) = work(snapshot(None, if (changed) nextId + 1 else nextId))
+        def importState = marker.get.map(ImportState.Present(_))
+        def begin(from: ImportSource, nextParticipant: Long) = IO.raiseError(TransferRefused.TargetOccupied)
+        def take(from: ImportProgress, piece: ExportPiece) = marker.update { held =>
+          assertEquals(from, held.progress)
+          held.copy(progress = TransferRows.advance(from, piece))
+        }
+        def complete(sequence: Long, verifiedHead: Long) = retired.get.flatMap { held =>
+          assertEquals(held, Some(retirement))
+          assertEquals(verifiedHead, snapshotHead)
+          marker.update { value =>
+            assertEquals(sequence, value.progress.sequence)
+            assertEquals(value.progress.kind, None)
+            value.copy(complete = true)
+          }
+        }
+      }
+      result <- new StoreMigration(source, target, retirement.successor, TransferBounds.Production, _ => IO.unit,
+        step => IO.whenA(stop && step == Step.Retired)(stopped.set(true)), stopped.get).run.attempt
+      after <- marker.get
+      fence <- retired.get
+      _ = assertEquals(after.progress.sequence, progress.sequence + 1)
+      _ = assertEquals(after.complete, !changed && !stop)
+      _ = assertEquals(fence, Option.unless(changed)(retirement))
+      _ = assertEquals(result, if (changed) Left(TransferRefused.Verify) else if (stop) Left(TransferRefused.Interrupted) else Right(()))
+    } yield ()
+  }
+
+  test("a resumed transfer fences only a matching snapshot, then completes at the verified head") {
+    (check(changed = true, stop = false) *> check(changed = false, stop = false)).unsafeToFuture()
+  }
+  test("a stop after retirement leaves the verified target pending") {
+    check(changed = false, stop = true).unsafeToFuture()
+  }
+}
+
 abstract class TransferContract extends munit.FunSuite {
   import Fixtures.*
   import StoreMigration.Step
