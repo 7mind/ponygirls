@@ -1,25 +1,25 @@
 package manure
 
 import cats.effect.{IO,Ref,Resource}
-import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host,Port}
 import io.circe.Json
 import java.nio.file.Files
 import manure.{api => wire}
-import munit.FunSuite
 import org.http4s.{HttpApp,Response,Status}
 import org.http4s.ember.server.EmberServerBuilder
 import ponygirls.auth.{IndexingChoice,IndexingPolicy}
 import ponygirls.retrieval.EmbeddingEndpoint
 import ponygirls.runtime.JdbcDatabase
+import ponygirls.storage.{Files as PayloadFiles,Store}
 import scala.concurrent.duration.*
 
 /** Specified-origin, Good Communication: the started service on either store (on PostgreSQL the live service graph
   * and an owned database, in memory the same services over one `MemoryStore`), with a loopback scripted embedding
   * provider (behavior, not relevance quality).
   */
-abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
+abstract class IndexingPreferenceSearchContract(protected val store: Store.AxisChoiceDef) extends ManureSpec:
+  protected def files: PayloadFiles.AxisChoiceDef = PayloadFiles.Filesystem
   protected val keyword = "prefneedle"
   private val filePath = "file.txt"
   private val payload = Exact.utf8("payload is never embedded\n")
@@ -43,15 +43,15 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
 
   /** The deployment's configuration with the scripted model and opt-in and opt-out allowed, its start, the two
     * managers and what the provider was sent. */
-  protected def fixture(body: (Config,Config => Resource[IO,Started],Identity,Identity,Ref[IO,Vector[String]]) => IO[Unit]): Unit =
-    (leg.deployment,provider).tupled.use { case (deployment,(url,submitted)) => for
+  protected def fixture(name: String)(body: (Config,Config => Resource[IO,Started],Identity,Identity,Ref[IO,Vector[String]]) => IO[Unit]): Unit =
+    withInput[StoreLeg](name) { leg => (leg.deployment,provider).tupled.use { case (deployment,(url,submitted)) => for
       credential <- IO.blocking(Files.writeString(deployment.config.dataDir.getParent.resolve("embedding-credential"),""))
       endpoint = EmbeddingEndpoint(url,"controlled-indexing","immutable-v1",3,false,"doc:","query:","cosine",credential.toString,
         5.seconds,4096,16,1024,4096)
       config = deployment.config.copy(embedding=Some(BackendFixture.declared(endpoint,1,0,16,30,1.second)),indexingPolicy=IndexingPolicy(true,true,true))
       auth = new Auth(config.users)
       _ <- body(config,deployment.start,auth.authenticate(deployment.ownerToken).get,auth.authenticate(deployment.otherToken).get,submitted)
-    yield () }.unsafeRunSync()
+    yield () }}
 
   protected def upload(s: Started,owner: Identity,suffix: String,withFile: Boolean = false): IO[Artifact] =
     val hash = SecretCodec.sha256(payload)
@@ -83,7 +83,7 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
     BackendFixture.catalogue(s.artifacts,config.limits,SystemDomainClock).list(reader,
       wire.CatalogueQuery(keyword,false,None,Some(wire.ArtifactState.Ready),wire.CatalogueSort.Name,wire.SortDirection.Asc,20,None,Nil,None,None)).rethrow.map(_._1)
 
-  test("a rejected or lexical query never reaches the provider; authorization precedes validation") { fixture { (config,start,_,reader,submitted) =>
+  fixture("a rejected or lexical query never reaches the provider; authorization precedes validation") { (config,start,_,reader,submitted) =>
     val malformed = wire.SearchQuery(keyword,wire.SearchMode.Hybrid,wire.SearchFilter(None,None,None,Nil,None,None),0,None)
     val unknown = reader.copy(tokenDigest=SecretCodec.sha256(SecretCodec.token()))
     start(config).use { s => for
@@ -100,9 +100,9 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
         assertEquals(sent,Vector("query:" + keyword))
       }
     yield () }
-  }}
+  }
 
-  test("producer opt-out hides retained and new search content without changing upload, catalogue or links") { fixture { (config,start,producer,reader,submitted) =>
+  fixture("producer opt-out hides retained and new search content without changing upload, catalogue or links") { (config,start,producer,reader,submitted) =>
     for
       saved <- start(config).use { s => for
         _ <- IO(assertEquals(producer.userId,"owner\u0000馬"))
@@ -153,11 +153,11 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
         _ <- documents(submitted).map(assertEquals(_,initialDocs ++ Vector(latest.name,filePath)))
       yield () }
     yield ()
-  }}
+  }
 
-final class IndexingPreferenceSearchMemorySuite extends IndexingPreferenceSearchContract(MemoryLeg)
-final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSearchContract(PostgresLeg):
-  test("the PostgreSQL root start resumes the v5 index before opening the search profile") { fixture { (config,start,_,_,submitted) =>
+final class IndexingPreferenceSearchMemorySuite extends IndexingPreferenceSearchContract(Store.Memory)
+final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSearchContract(Store.Postgres):
+  fixture("the PostgreSQL root start resumes the v5 index before opening the search profile") { (config,start,_,_,submitted) =>
     JdbcDatabase.resource(config.database).use { db =>
       val profile = BackendFixture.profile(config).get
       val index = PostgresSearch.retrieval(config.indexingPolicy,Some(profile))
@@ -169,9 +169,9 @@ final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSear
         _ = assertEquals(sent,Vector.empty[String])
       yield ()
     }
-  }}
+  }
 
-  test("a throwing binding callback on a v5 database commits no index preparation") { fixture { (config,_,_,_,_) =>
+  fixture("a throwing binding callback on a v5 database commits no index preparation") { (config,_,_,_,_) =>
     import ponygirls.retrieval.postgres.ManureLegacyCutoverCorpus
     JdbcDatabase.resource(config.database).use { db =>
       val search = new PostgresSearch(PostgresSearch.ledger,config.indexingPolicy,new SearchProjection(config))
@@ -201,10 +201,10 @@ final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSear
         _ = assertEquals(state.binding,None)
       yield ()
     }
-  }}
+  }
 
   // PostgreSQL only: the rows of a deployment from before attribution existed are written with SQL (legacy data).
-  test("startup restores exact creator attribution to a historical semantic publication without replacing it") { fixture { (config,start,producer,reader,_) =>
+  fixture("startup restores exact creator attribution to a historical semantic publication without replacing it") { (config,start,producer,reader,_) =>
     val disabled = config.copy(indexingPolicy=config.indexingPolicy.copy(defaultEnabled=false))
     for
       saved <- start(config).use { s => for
@@ -234,4 +234,4 @@ final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSear
         }
       yield () }
     yield ()
-  }}
+  }

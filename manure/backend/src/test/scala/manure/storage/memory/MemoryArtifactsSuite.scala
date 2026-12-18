@@ -15,7 +15,10 @@ import scala.util.Using
 
 /** Volatile metadata and payloads from the serving graph. Only config and the real Auth reader's
   * credentials use temporary files; there is no payload directory, native bridge or database. */
-private object MemoryArtifactsFixture:
+private[manure] object MemoryArtifactsFixture extends StoreFixtures[ArtifactsFixture]:
+  def resource: Resource[IO,ArtifactsFixture] = resource(None)
+  def chooseMemory: Option[MemoryChoices => Resource[IO,ArtifactsFixture]] = Some(choices => resource(Some(choices)))
+
   private final class Tokens(val owner: String,val other: String)
   private final class Fixture(val config: Config,val lease: RootLease,val auth: Auth,tokens: Tokens,
     val clock: TestClock,val faults: TestFaults,val metadata: Metadata,val artifacts: Artifacts,
@@ -25,7 +28,7 @@ private object MemoryArtifactsFixture:
     def initialize(): IO[Int] = binding.migrate() *> search.opening(None) *> binding.initialize(_ => ()) *>
       accounts.initialize() *> artifacts.initialize()
 
-  def resource(choices: Option[MemoryChoices]): Resource[IO,ArtifactsFixture] = for
+  private def resource(choices: Option[MemoryChoices]): Resource[IO,ArtifactsFixture] = for
     work <- BackendFixture.temporary
     tokens <- Resource.eval(IO(new Tokens(SecretCodec.token(),SecretCodec.token())))
     config <- Resource.eval(IO.blocking {
@@ -56,10 +59,9 @@ private object MemoryArtifactsFixture:
     _ <- Resource.eval(f.initialize())
   yield f
 
-final class MemoryStoreCatalogueSuite extends PortableCatalogueContract[ArtifactsFixture](MemoryArtifactsFixture.resource(None),_ => None)
+final class MemoryStoreCatalogueSuite extends PortableCatalogueContract[ArtifactsFixture](Store.Memory,PayloadFiles.InStore,_ => None)
 
-final class MemoryArtifactsSuite extends PortableArtifactsContract[ArtifactsFixture](
-  MemoryArtifactsFixture.resource(None),Some(choices => MemoryArtifactsFixture.resource(Some(choices)))):
+final class MemoryArtifactsSuite extends PortableArtifactsContract[ArtifactsFixture](Store.Memory,PayloadFiles.InStore):
   // The in-process promotion is atomic: no filesystem interruption points inside it.
   protected def publishWindows: List[String] = Nil
   protected def live(f: ArtifactsFixture,a: Artifact): Boolean = f.payloads.structureComplete(a,true)

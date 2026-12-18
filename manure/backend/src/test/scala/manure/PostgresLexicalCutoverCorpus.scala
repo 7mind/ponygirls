@@ -106,7 +106,7 @@ object ManureLegacyCutoverCorpus {
   }
 
 
-  final class Rehearsal(db: JdbcDatabase, index: PostgresRetrieval, profile: RetrievalProfile, suite: munit.FunSuite) {
+  final class Rehearsal(db: JdbcDatabase, index: PostgresRetrieval, profile: RetrievalProfile, suite: ponygirls.testkit.BackendSpec) {
     import suite.*
     private val tx = new RetrievalTransactions {
       def transaction[A](run: Connection => A): IO[A] = db.transaction(run)

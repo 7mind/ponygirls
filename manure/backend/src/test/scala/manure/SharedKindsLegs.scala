@@ -1,7 +1,11 @@
 package manure
 
 import cats.effect.IO
+import distage.{DIKey,Lifecycle,ModuleDef}
+import izumi.distage.testkit.model.TestConfig
 import manure.storage.RootLeaseKind
+import ponygirls.storage.Store
+import zio.{Task,ZIO}
 
 /** The kinds of the process's two exclusions, the root lease's and the gate's, as a wiring picks them with its store
   * (design of Manure on the ClickHouse engine, 2.2). `exclusive` is what PostgreSQL's wiring picks and what the
@@ -36,16 +40,35 @@ trait SharedKinds extends munit.FunSuite:
     assertEquals(BackendFixture.resource(false).use(f => IO(f.lease.kind)).unsafeRunSync(),RootLeaseKind.Shared)
   }
 
+/** Testkit does not run ScalaTest's suite hooks. Force the switch before any case and keep it for the suite. */
+private[manure] trait SharedKindsSpec extends ManureSpec:
+  override protected def config: TestConfig =
+    val base = super.config
+    base.copy(memoizationRoots = base.memoizationRoots + DIKey[ProcessKinds],
+      forcedRoots = base.forcedRoots + DIKey[ProcessKinds],
+      moduleOverrides = base.moduleOverrides ++ new ModuleDef {
+        make[ProcessKinds].fromResource(() => Lifecycle.make[Task,ProcessKinds](ZIO.attempt {
+          if !BackendFixture.kinds.compareAndSet(ProcessKinds.exclusive,ProcessKinds.shared) then
+            throw new AssertionError("another suite's kinds are in force")
+          ProcessKinds.shared
+        })(_ => ZIO.attempt(BackendFixture.kinds.set(ProcessKinds.exclusive))))
+      })
+
+  withInput[StoreLeg]("this leg's fixtures take the shared kinds: the service's units run under a lease of the shared kind") { leg =>
+    assert(BackendFixture.kinds.get eq ProcessKinds.shared)
+    leg.resource.use(f => IO(f.lease.kind)).map(kind => assertEquals(kind,RootLeaseKind.Shared))
+  }
+
 final class AccountHttpMemorySharedSuite extends AccountHttpContract(MemoryLeg) with SharedKinds
-final class AccountsMemorySharedSuite extends AccountsContract(MemoryLeg) with SharedKinds
-final class ArtifactsMemorySharedSuite extends ArtifactsContract(MemoryLeg) with SharedKinds
-final class MemorySharedCatalogueSuite extends CatalogueContract(MemoryLeg) with SharedKinds
+final class AccountsMemorySharedSuite extends AccountsContract(Store.Memory) with SharedKindsSpec
+final class ArtifactsMemorySharedSuite extends ArtifactsContract(Store.Memory) with SharedKindsSpec
+final class MemorySharedCatalogueSuite extends CatalogueContract(Store.Memory) with SharedKindsSpec
 final class HttpMemorySharedSuite extends HttpContract(MemoryLeg) with SharedKinds
-final class IndexingPreferenceSearchMemorySharedSuite extends IndexingPreferenceSearchContract(MemoryLeg) with SharedKinds
+final class IndexingPreferenceSearchMemorySharedSuite extends IndexingPreferenceSearchContract(Store.Memory) with SharedKindsSpec
 final class RootBindingMemorySharedSuite extends RootBindingContract(MemoryLeg) with SharedKinds
 final class RootBindingPolicyMemorySharedSuite extends RootBindingPolicyContract(MemoryLeg) with SharedKinds
 final class RootMigrationMemorySharedSuite extends RootMigrationContract(MemoryLeg) with SharedKinds
 final class RuntimeMemorySharedSuite extends RuntimeContract(MemoryLeg) with SharedKinds
-final class SearchMemorySharedSuite extends SearchContract(MemoryLeg) with SharedKinds
-final class ValuesMemorySharedSuite extends ValuesContract(MemoryLeg) with SharedKinds
+final class SearchMemorySharedSuite extends SearchContract(Store.Memory) with SharedKindsSpec
+final class ValuesMemorySharedSuite extends ValuesContract(Store.Memory) with SharedKindsSpec
 final class ValuesHttpMemorySharedSuite extends ValuesHttpContract(MemoryLeg) with SharedKinds
