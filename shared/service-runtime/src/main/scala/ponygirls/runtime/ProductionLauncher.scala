@@ -53,7 +53,8 @@ private[runtime] object ProcessPlugin extends PluginDef {
     makeRole[Serving[F]]
   }
   include(roles[zio.IO])
-  make[CommandProcess[zio.IO]].fromResource[CatsProcess.Managed]
+  make[CatsProcess].fromResource[CatsProcess.Managed]
+  make[CommandProcess[zio.IO]].using[CatsProcess]
 }
 
 /** Translate only the process lifetime. Paths, options, the JSON configuration and command refusal
@@ -87,9 +88,18 @@ abstract class ProductionLauncher[C <: ServerCommand: Tag: ClassConstructor](ser
     override def releaseAwaitLatch(): Unit = { stopped.trySuccess(()); () }
   }
 
+  // ZIO installs its own hook before the command graph exists. The JVM can refuse registration
+  // during signal shutdown. Removing a never-registered hook probes that state without changing it.
+  private def shutdownInProgress: Boolean = try {
+    Runtime.getRuntime.removeShutdownHook(new Thread())
+    false
+  } catch { case _: IllegalStateException => true }
+
   override protected def earlyFailureHandler(args: RoleAppMain.ArgV): AppFailureHandler = new AppFailureHandler {
     def onError(error: Throwable): Unit = error match {
       case reported: CatsProcess.Reported => System.exit(reported.status.code)
+      case failure: zio.FiberFailure if failure.getCause.isInstanceOf[IllegalStateException] && shutdownInProgress => ()
+      case _: IllegalStateException if shutdownInProgress => ()
       case failure =>
         System.err.println(StartFailure.line(service, "wiring", StartFailure.classify(failure, PartialFunction.empty), None))
         System.exit(ExitCode.Error.code)
