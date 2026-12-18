@@ -153,7 +153,7 @@ private[clickhouse] object Rehearsed {
   val receivedAt: Instant = Instant.parse("2026-03-01T04:05:06.128101Z")
 
   def indexing(auth: Auth, cfg: Config, method: String, path: String, body: Option[Json], cookie: String, actor: Option[String]): String = {
-    val reply = AccountPlane.resource(auth.accounts, auth.declared, auth.clock).use { plane =>
+    val reply = AccountPlane.resource(auth).use { plane =>
       plane.api.handleIndexing(cfg.indexingPolicy, plane.declared, auth.indexing(plane),
         ponygirls.auth.AccountRequest(method, path, body, actor.map(ponygirls.auth.AccountJson.actor).toVector, auth.accountSession(cookie), Some(cookie), "192.0.2.251"))
     }.unsafeRunSync()

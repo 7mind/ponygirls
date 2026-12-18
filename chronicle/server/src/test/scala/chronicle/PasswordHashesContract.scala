@@ -90,7 +90,7 @@ abstract class PasswordHashesContract extends BackendSpec {
 
   "each enabled user needs its own password and a caller must stay live under its actor" in {
     (f: PasswordFixture, lifecycle: ArchiveLifecycle, declaration: ArchiveDeclaration, auth: Auth, runs: RunAuthorization, cats: CatsFixture) =>
-      cats.run(IO.blocking(lifecycle.start(declaration, _ => ())) *> AccountPlane.resource(auth.accounts, auth.declared, auth.clock).use { plane =>
+      cats.run(IO.blocking(lifecycle.start(declaration, _ => ())) *> AccountPlane.resource(auth).use { plane =>
         def login(user: UserConfig, password: String): IO[Identity] =
           plane.limiter.signIn("192.0.2.1")(attempt => plane.gate.run(IO.blocking(auth.accountLogin(attempt, user.login, password)._2)))(_.isDefined)
             .flatMap(answer => IO.blocking(auth.browser(answer.toOption.flatten.getOrElse(fail("sign-in not admitted")))))

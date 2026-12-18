@@ -414,7 +414,7 @@ final class PostgresToMongoRehearsedAuthorityTest extends ServerSuite {
   }
 
   private def indexing(x: Doors, method: String, path: String, session: String, actor: String, body: Option[Json]): (Int, String) = {
-    val reply = run(AccountPlane.resource(x.auth.accounts, x.auth.declared, x.auth.clock).use { plane =>
+    val reply = run(AccountPlane.resource(x.auth).use { plane =>
       plane.api.handleIndexing(x.config.indexingPolicy, plane.declared, x.auth.indexing(plane),
         AccountRequest(method, path, body, Vector(AccountJson.actor(actor)), x.auth.accountSession(session), Some(session), "192.0.2.251"))
     })

@@ -288,7 +288,7 @@ private[clickhouse] object ApprovedWorld {
 
   /** One request of the indexing routes of the account plane, as the contract suites make it. */
   def indexing(auth: Auth, cfg: Config, method: String, path: String, body: Option[Json], session: String, actor: String): AccountReply =
-    AccountPlane.resource(auth.accounts, auth.declared, auth.clock).use { plane =>
+    AccountPlane.resource(auth).use { plane =>
       plane.api.handleIndexing(cfg.indexingPolicy, plane.declared, auth.indexing(plane),
         AccountRequest(method, path, body, Vector(AccountJson.actor(actor)), auth.accountSession(session), Some(session), client))
     }.unsafeRunSync()

@@ -59,14 +59,14 @@ object AccountFixtures {
     private val access=auth.accounts.getOrElse(throw DomainError("test","the account dispatcher needs the imperative accounts switched on"))
     /** One request of the dispatcher: `session` is the presented cookie, resolved as the route resolves it; `actor` the
       * account the request's `X-Account-Actor` names. */
-    def request(method: String,path: String,body: Option[Json],session: Option[String],actor: Option[String]): AccountReply = AccountPlane.resource(auth.accounts,auth.declared,auth.clock).use { plane =>
+    def request(method: String,path: String,body: Option[Json],session: Option[String],actor: Option[String]): AccountReply = AccountPlane.resource(auth).use { plane =>
       plane.api.handle(Some(access.settings),access.declared,auth.imperative(access),
         AccountRequest(method,path,body,actor.map(AccountJson.actor).toVector,session.flatMap(auth.accountSession),session,client))
     }.unsafeRunSync()
     /** The reply to a sign-in by the dispatcher's `POST /login`, as the account route makes it while the imperative
       * accounts are on (Auth.dispatchedLogin): a configured login is handed back to the configured sign-in, any other
       * is the imperative core's. `presented`: the session the request presents. */
-    def signInReply(login: String,password: String,presented: Option[String] = None): AccountReply = AccountPlane.resource(auth.accounts,auth.declared,auth.clock).use { plane =>
+    def signInReply(login: String,password: String,presented: Option[String] = None): AccountReply = AccountPlane.resource(auth).use { plane =>
       plane.limiter.signIn(client)(attempt => auth.dispatchedLogin(plane.api,attempt,access,
         AccountRequest("POST","/login",Some(Json.obj("login"->Json.fromString(login),"password"->Json.fromString(password))),Vector.empty,None,presented,client)))(_ => true)
     }.unsafeRunSync().fold(_ => throw DomainError("test","a sign-in window of its own refused its first attempt"),identity)

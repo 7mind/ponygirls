@@ -245,7 +245,7 @@ private[mongodb] object CensusHistories extends munit.Assertions {
     ()
   }
   private def indexingRoute(auth: Auth, c: Config, method: String, path: String, session: String, actor: String, body: Option[Json]): Int =
-    AccountPlane.resource(auth.accounts, auth.declared, auth.clock).use { plane =>
+    AccountPlane.resource(auth).use { plane =>
       plane.api.handleIndexing(c.indexingPolicy, plane.declared, auth.indexing(plane),
         AccountRequest(method, path, body, Vector(AccountJson.actor(actor)), auth.accountSession(session), Some(session), "192.0.2.251"))
     }.unsafeRunSync().status

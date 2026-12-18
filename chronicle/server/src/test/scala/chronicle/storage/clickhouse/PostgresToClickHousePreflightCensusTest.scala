@@ -206,7 +206,7 @@ private[clickhouse] object CensusHistories extends munit.Assertions {
   def published(a: PostgresArchive, session: UUID, revision: Int): Unit =
     assert(a.session(owner, session).indexedRevision.contains(revision), s"the session is not published at revision $revision")
   def indexingDoor(auth: Auth, cfg: Config, cookie: String, actor: String, choice: String): Unit = {
-    val reply = run(AccountPlane.resource(auth.accounts, auth.declared, auth.clock).use { plane =>
+    val reply = run(AccountPlane.resource(auth).use { plane =>
       plane.api.handleIndexing(cfg.indexingPolicy, plane.declared, auth.indexing(plane),
         AccountRequest("POST", "/indexing", Some(Json.obj("choice" -> Json.fromString(choice))), Vector(AccountJson.actor(actor)), auth.accountSession(cookie), Some(cookie), client))
     })
