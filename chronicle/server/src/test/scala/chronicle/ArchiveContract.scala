@@ -3,9 +3,10 @@ import chronicle.api.*
 import java.util.UUID
 import ponygirls.storage.Store
 
-abstract class ArchiveContract(choice: Store.AxisChoiceDef) extends StoreAdapterSpec(choice) {
+/** MongoDB and ClickHouse need a joined Archive door for this case only. */
+abstract class ArchiveMutationContract(choice: Store.AxisChoiceDef) extends StoreAdapterSpec(choice) {
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
-  private def on(needed: StorePart*)(name: String)(body: cats.effect.unsafe.IORuntime ?=> (SessionArchive,Config,ContractStore) => Unit): Unit =
+  protected final def on(needed: StorePart*)(name: String)(body: cats.effect.unsafe.IORuntime ?=> (SessionArchive,Config,ContractStore) => Unit): Unit =
     if(supports(needed*)) onStore(name)(store => body(store.archive,store.config,store))
   on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.Archive)("only browser mutations repeat a writer conflict; rollback leaves the head visible and the token charge spent") { (a,c,s) =>
     import cats.effect.IO
@@ -56,6 +57,9 @@ abstract class ArchiveContract(choice: Store.AxisChoiceDef) extends StoreAdapter
       _ <- IO.blocking(assertEquals((after,s.receipts("a"),auth.receipt(owner,purge.requestId)),(Nil,1,result)))
     } yield ()).unsafeRunSync()
   }
+}
+
+abstract class ArchiveContract(choice: Store.AxisChoiceDef) extends ArchiveMutationContract(choice) {
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("B-Atomic/GoodCommunication regression: display NUL projection preserves raw fidelity and binds the original request") { (a,c,s) =>
     val original=Fixtures.snapshot(); val value="\u0000start\u0000middle\u0000\t\nend\u0000😀"
     val raw=io.circe.Json.obj("id"->io.circe.Json.fromString("u"),"text"->io.circe.Json.fromString(value)).noSpaces+"\n"
