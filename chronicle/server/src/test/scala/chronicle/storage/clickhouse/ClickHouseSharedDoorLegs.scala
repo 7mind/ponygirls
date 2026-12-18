@@ -4,6 +4,10 @@ import chronicle.*
 import java.lang.management.ManagementFactory
 import scala.concurrent.duration.{Duration, DurationInt}
 
+final class ArchiveMutationClickHouseTest extends ArchiveMutationContract(ponygirls.storage.Store.ClickHouse) {
+  override protected def clickHouseAdapter: StoreAdapter = ClickHouseManifestSearchFixture
+}
+
 private object ClickHouseSharedDoorAdapter extends StoreAdapter {
   override val parts: Set[StorePart] = ClickHouseAdapter.parts + StorePart.Archive
   override def lastPhase: Boolean = ClickHouseAdapter.lastPhase

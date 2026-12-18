@@ -41,10 +41,11 @@ abstract class ChronicleStoreSpec(choice: Store.AxisChoiceDef) extends BackendSp
 abstract class StoreAdapterSpec(choice: Store.AxisChoiceDef) extends ChronicleStoreSpec(choice) {
   protected def postgresAdapter: StoreAdapter = PostgresAdapter
   protected def mongoAdapter: StoreAdapter = MongoAdapter
+  protected def clickHouseAdapter: StoreAdapter = ClickHouseAdapter
 
   // Registration needs the same capability metadata as the adapter selected later by the test graph.
   private lazy val adapters=Map[Store.AxisChoiceDef,StoreAdapter](
-    Store.Memory -> MemoryAdapter,Store.Postgres -> postgresAdapter,Store.Mongo -> mongoAdapter,Store.ClickHouse -> ClickHouseAdapter)
+    Store.Memory -> MemoryAdapter,Store.Postgres -> postgresAdapter,Store.Mongo -> mongoAdapter,Store.ClickHouse -> clickHouseAdapter)
   protected final def supports(needed: StorePart*): Boolean = adapters(choice).has(needed*)
 
   override protected def config: TestConfig = {

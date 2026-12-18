@@ -11,6 +11,10 @@ import ponygirls.auth.IndexingService
 import ponygirls.auth.mongodb.MongoAccounts
 import ponygirls.mongodb.{Doc, MongoStore, Query}
 
+final class ArchiveMutationMongoTest extends ArchiveMutationContract(ponygirls.storage.Store.Mongo) {
+  override protected def mongoAdapter: StoreAdapter = ManifestArchiveMongoDoorAdapter
+}
+
 final class SearchMaintenanceMongoTest extends SearchMaintenanceContract(ManifestArchiveMongoDoorAdapter.maintenance)
   with MongoSharedDoorMeasurements
 
