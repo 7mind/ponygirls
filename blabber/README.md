@@ -15,7 +15,7 @@ views (units U16 to U18). The package (`nix build .#blabber`) is the native exec
 | `models/current.baboon` | Wire contract 0.2.0, the only version the server speaks; its comments are part of the contract |
 | `generated/` | Generated Scala and TypeScript DTOs and codecs (`scripts/generate.sh`) |
 | `migrations/` | PostgreSQL schema, applied through the shared runtime's migration ledger (namespace `blabber`); installable by a role that owns the database without superuser rights. The search index's tables (`pony_retrieval_*`) are the shared retrieval library's, installed by its own ledger after these ("Search") |
-| `server/` | `blabber-server` (Scala 3, cats-effect, http4s Ember, PostgreSQL through `shared/service-runtime`) |
+| `server/` | `blabber-server` (Scala 3, distage BIO roles and application services, cats-effect/http4s Ember, PostgreSQL through `shared/service-runtime`) |
 | `web/` | The dashboard (React, TypeScript, Vite): its sources, Node cases and Chromium cases (`web/README.md`) |
 | `docs/config.example.json` | Every configuration member with the production values |
 | `scripts/pilot-server.sh` | A throwaway server for tests and trials (named after the pilot, which ran on it): state directory, users (tokens, and passwords for people), run. The real-server legs of the contract suite and of the Pi extension start their instances with it. Not a deployment: that is the Home Manager module ("Deployment") |

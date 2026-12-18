@@ -3,7 +3,13 @@
 `CatsIOInjector` supplies `Error2[CheckedIO]` for components written against Izumi BIO. The interpreter represents
 `CheckedIO[E, A]` as `IO[Either[E, A]]` on the calling fiber. Adapters lift only the failures their callers handle;
 unexpected exceptions and cancellation stay in the underlying `IO`. At a cats-effect boundary, use `.rethrow` for
-declared errors that the boundary already handles as exceptions.
+declared errors that the boundary already handles as exceptions. In particular, keep a store callback synchronous
+and lift refusals **after** the transaction ends. Returning `Left` inside the callback could commit a failed write.
+
+`CheckedModule.wire` constructs components over resources the caller already owns. It closes the graph before
+returning the value, so use it only for pure constructors, never for a client, gate or worker with a finalizer.
+Acquire those through `CatsIOInjector` and keep the resulting `Lifecycle` open for the entire use. Construct the
+service graph once, not for individual requests or retry attempts.
 
 Current API (all configuration fields required; no constructor defaults):
 
@@ -251,7 +257,9 @@ launcher reads no ambient HOCON. Framework banners and exception dumps must not 
 Each process graph owns one `ServerCommand`, its background failure reporter and a Cats runtime for the
 http4s, filesystem and storage resources. Interruption waits for the command's finalizers before closing that
 runtime. A completed command supplies its own exit code, including a failure after the listener started.
-`Main.run` is the in-process entrance to the same command, not another process or signal owner.
+`Main.run` is the in-process entrance to the same command, not another process or signal owner. Selecting a
+memory store in a production configuration does not enable simulated models or credentials. The separate
+[developer launcher](../../developer/README.md) supplies those inputs on explicitly selected loopback graphs.
 
 For direct execution on the pinned JDK 25, use `java --sun-misc-unsafe-memory-access=allow -jar SERVER.jar …`.
 Without that option, the JDK prints a four-line deprecation notice on stderr when distage first uses Scala's

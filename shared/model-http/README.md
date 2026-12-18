@@ -33,6 +33,11 @@ Its own declared space uses hashed word counts, with a nonzero vector even for t
 indexing and query workflow tests, not relevance measurements or a simulation of reported-identity changes.
 The two clients share admission, cancellation, telemetry and input bounds. No failed real request switches to the dummy.
 
+The reported-manifest contract is separate. `ReportedIdentityContract` drives the same watch and stamp checks
+with an in-memory publication or an HTTP endpoint on loopback. A changed identity stays on hold across an
+outage; only a report of the bound manifest releases it. Production `HttpEmbeddingService.reported` selects
+the HTTP reader even when its caller uses memory storage.
+
 ## Index store, worker and query vector
 
 Backend-neutral code over the index port of `shared/retrieval-core`; nothing here names a database.

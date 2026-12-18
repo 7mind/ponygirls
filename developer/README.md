@@ -22,7 +22,7 @@ printf 'Authorization: Bearer %s\n' "$(<"$credential")" |
   curl --fail --header @- http://127.0.0.1:48328/api/v1/whoami
 ```
 
-Use only synthetic data. The real API handlers use separate memory stores. Manure’s in-memory file, artifact and total limits are 64 MiB each. Embeddings use hashed word counts; Chronicle’s annotation and MCP test model return deterministic synthetic answers. This tests workflows, not model quality. Dashboards are not included. Production executables remain separate.
+Use only synthetic data. The real API handlers use separate memory stores. Manure’s in-memory file, artifact and total limits are 64 MiB each. Embeddings use hashed word counts. Chronicle applies its 16 KiB per-input ceiling before dispatch, even if the simulator permits more. Its annotation and MCP test model return deterministic synthetic answers. This tests workflows, not model quality. Dashboards are not included. Production executables remain separate.
 
 Ctrl+C stops all selected services and removes the private directories. Failure of any listener stops the group. A forced kill can leave temporary files; the next run creates new identities and empty stores.
 
