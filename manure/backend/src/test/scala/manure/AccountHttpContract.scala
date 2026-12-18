@@ -56,8 +56,8 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     val auth = new Auth(config.users,config.accounts)
     val search = SearchFixture.query(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = AccountFixture.accounts(metadata,auth)
-    new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      AccountFixture.plane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
+    AccountFixture.http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
+      metadata,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),BackendFixture.unmeasured)
   protected def app(f: BackendFixture,adjust: Config => Config = c => c): Http = http(f,f.metadata,f.artifacts,adjust)
   /** The adapter over a metadata store that counts the transactions it starts. */
   private def counted(f: BackendFixture,adjust: Config => Config = c => c): IO[(Http,AtomicInteger)] = countedGated(f,adjust,gate)
@@ -854,9 +854,9 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     val auth = new Auth(config.users,config.accounts)
     val artifacts = TestArtifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults,later)
     val accounts = AccountFixture.accounts(metadata,auth,later)
-    (faults,new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,
+    (faults,AccountFixture.http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,
       SearchFixture.query(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None),accounts,
-      AccountFixture.plane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))
+      metadata,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),BackendFixture.unmeasured))
   }
   /** The plane's one `Retry-After`: the account protocol's. */
   private val ComeBack = List(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)
