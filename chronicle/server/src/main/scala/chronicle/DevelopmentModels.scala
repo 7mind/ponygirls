@@ -75,9 +75,11 @@ private[chronicle] final class DummyEmbedder(calls: DummyCalls, client: Embeddin
 private[chronicle] final class DummyMcpModel(config: ModelConfig, calls: DummyCalls) extends McpTestModel {
   val metadata: McpRunModel = McpToolModelCodec.metadata(config)
   def request(messages: Vector[Json], tools: List[McpRunToolDefinition]): Json = McpToolModelCodec.request(config, messages, tools)
-  def complete(owner: String, request: Json, tools: List[McpRunToolDefinition], used: Set[String]): IO[McpModelReply] = IO.defer {
+  def complete(owner: String, request: Json, tools: List[McpRunToolDefinition], used: Set[String]): IO[McpModelReply] =
+    completeGuarded(owner, request, tools, used, IO.unit)
+  override private[chronicle] def completeGuarded(owner: String, request: Json, tools: List[McpRunToolDefinition], used: Set[String], beforeDispatch: IO[Unit]): IO[McpModelReply] = IO.defer {
     McpRunJson.check(request, McpRunLimits.maximumRequestBytes, "mcp-context-limit")
-    calls(owner, ModelWorkload.McpTest)(IO {
+    calls(owner, ModelWorkload.McpTest)(beforeDispatch *> IO {
       val text = s"Local model: ${tools.count(_.readOnly)} read-only tools available. No tools were called."
       McpModelReply(Json.obj("role" -> Json.fromString("assistant"), "content" -> Json.fromString(text)), Nil, Some(text))
     })

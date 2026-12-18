@@ -1,6 +1,7 @@
 package chronicle
 
 import cats.effect.{IO,Deferred,Ref,Resource}
+import cats.effect.std.Queue
 import cats.syntax.all.*
 import chronicle.plugins.ChroniclePlugin
 import distage.{Activation,ModuleDef}
@@ -9,7 +10,12 @@ import izumi.distage.testkit.model.TestConfig
 import ponygirls.testkit.{BackendSpec,CatsFixture}
 import io.circe.Json
 import java.util.UUID
+import org.http4s.{HttpApp,Response,Status}
+import org.http4s.client.Client
+import ponygirls.retrieval.{AnnotationCall,AnnotationCallEnd,ModelRecorder}
 import scala.concurrent.duration.*
+
+private final class QueuedMcpRun(val runner: McpTestRuns,val admission: ModelAdmission)
 
 /** Each script owns its gates, clock and credentials. Use the same runner lifecycle as the application. */
 private final class ScriptedMcpRuns(encoding: McpRunPageEncoding) {
@@ -638,6 +644,75 @@ final class McpTestRunsTest extends BackendSpec {
         } yield ()
       }}
     } yield ()
+  }
+
+  "BG regression: a queued follow-up may send its tool result only while the run is still authorized" in { (fixture: CatsFixture) =>
+    fixture.run(Fixtures.scopedConfig.use { base =>
+      val settings=base.copy(indexing=IndexingCapacity(1,1,2))
+      List(false,true).traverse_ { revoke =>
+        val source=UUID.randomUUID().toString
+        for {
+          auth <- authorization; time <- clock
+          reading <- Deferred[IO,Unit]; release <- Deferred[IO,Unit]
+          checking <- Deferred[IO,Unit]; checked <- Deferred[IO,Unit]
+          arrivals <- Queue.unbounded[IO,Unit]
+          sent <- Ref.of[IO,Vector[Boolean]](Vector.empty)
+          tools=new McpRunTools {
+            val definitions=List(McpRunToolDefinition("get_messages","synthetic read",schema,true))
+            def invoke(access: McpRunAccess,name: String,arguments: Json,admission: ReadAdmission): IO[Json] =
+              reading.complete(()) *> release.get *> access.fresh *> IO {
+                admission.consume(McpRunJson.bytes(source).toLong)
+                Json.obj("text"->Json.fromString(source))
+              }
+          }
+          app: HttpApp[IO]=cats.data.Kleisli(_.as[String].flatMap { body =>
+            sent.modify(prior => (prior :+ body.contains(source)) -> prior.isEmpty).map { first =>
+              val reply=if(first) toolReply(List(("call","get_messages",Json.obj())),None) else finalReply("done")
+              Response[IO](Status.Ok).withEntity(reply.noSpaces)
+            }
+          })
+          graph=Main.servingGraph(ChroniclePlugin,settings,Client.fromHttpApp(app),ModelFixtures.declared(settings))
+          script=new ModuleDef {
+            make[QueuedMcpRun]
+            make[McpRunTools].fromValue(tools)
+            make[RunAuthorization].fromValue(auth)
+            make[McpRunClock].fromValue(time)
+            make[ModelMarks].from { (recorder: ModelRecorder) => new ModelMarks(recorder.embedding,purpose => recorder.annotation(purpose).map { call =>
+              new AnnotationCall {
+                def queued: IO[Unit] = call.queued *> arrivals.offer(())
+                def started: IO[Unit] = call.started
+                def left: IO[Unit] = call.left
+                def ended(end: AnnotationCallEnd): IO[Unit] = call.ended(end)
+              }
+            }) }
+          }
+          _ <- ChronicleInjector().produceGet[QueuedMcpRun](graph.overriddenBy(script),Activation(World -> World.Real)).toCats[IO].use { run =>
+            val runner=run.runner
+            runner.connection(UUID.randomUUID()).use { connection => for {
+              catalog <- runner.catalog(identity); id <- IO(UUID.randomUUID())
+              _ <- runner.start(identity,connection,catalog.instanceId,id,"synthetic request")
+              _ <- arrivals.take *> reading.get
+              _ <- run.admission.request(ModelWorkload.IndexAnnotation).use { _ =>
+                release.complete(()) *> arrivals.take *> IO.whenA(revoke)(auth.revision(2L) *> auth.nextVerifyWait(checking,checked))
+              }
+              // Restore the fixture for observation only after the worker has sampled the revoked authority.
+              _ <- IO.whenA(revoke)(checking.get *> auth.revision(1L) *> checked.complete(()).void)
+              ended <- settled(runner,identity,catalog.instanceId,id)
+              requests <- sent.get
+              _ <- IO {
+                if(revoke) {
+                  assertEquals((ended.state,ended.failure.map(_.code),ended.events),(McpRunState.AuthorizationLost,Some("authorization-changed"),Nil))
+                  assertEquals(requests,Vector(false))
+                } else {
+                  assertEquals(ended.state,McpRunState.Complete)
+                  assertEquals(requests,Vector(false,true))
+                }
+              }
+            } yield () }
+          }
+        } yield ()
+      }
+    }.timeout(caseBound))
   }
 
   scenario("BG: nested tool await rechecks authority; security failures abort instead of entering model context") { runtime =>

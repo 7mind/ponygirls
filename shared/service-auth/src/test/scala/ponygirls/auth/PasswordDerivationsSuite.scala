@@ -124,6 +124,9 @@ final class PasswordDerivationsSuite extends munit.FunSuite {
     val recording = new Recording
     var units = 0
     assertEquals(recording.derivations.deriving(_ => IO { units += 1; "done" }).unsafeRunSync(), "done")
+    val refused = AccountFailure("unavailable")
+    assert(intercept[AccountFailure](recording.derivations.blocking(_ => throw refused)) eq refused)
+    assert(recording.derivations.deriving(_ => IO.raiseError[Unit](refused)).attempt.unsafeRunSync().left.exists(_ eq refused))
     val failure = new IllegalStateException("synthetic")
     assert(intercept[IllegalStateException](recording.derivations.blocking(_ => throw failure)) eq failure)
     assert(recording.derivations.deriving(_ => IO.raiseError[Unit](failure)).attempt.unsafeRunSync().left.exists(_ eq failure))

@@ -1,7 +1,6 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
-import cats.effect.unsafe.IORuntime
 import cats.syntax.all.*
 import chronicle.{Config, EmbeddingResolution, IndexProfileCatalog, TransferCommandBindings, TransferCommandConfig}
 import chronicle.storage.files.{BoundedBlocks, ByteFailure, CandidatePage, Cursor, EraseClaim, ImmutableBytes, ObjectId, Prepared, ReservedObjectBytes,
@@ -135,7 +134,8 @@ private[chronicle] object ClickHouseImportedFilesStart {
         wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes)))
         reader = new Reader(engine, wire, settings)
         selection <- Resource.fromAutoCloseable(IO.blocking(sealedSelection(held, selected)))
-        ready <- Resource.eval(lend(reader, config, seen, selection))
+        submit <- ClickHouseStorage.dispatcher
+        ready <- Resource.eval(lend(reader, config, seen, selection, submit))
       } yield ready
     }.adaptError { case NonFatal(error) => answer(error) }
 
@@ -289,13 +289,12 @@ private[chronicle] object ClickHouseImportedFilesStart {
   /** On the engine that will serve, INSIDE the lease: the completion again, before any writable port exists; then the one
     * handle (its placement activates the root row, which is ready and writes nothing), and the first serving binding. */
   private def lend(reader: Reader, config: Config, seen: ClickHouseImportedStoreEvidence.FilesFacts,
-      selection: ClickHouseFilePlacement.Selection): IO[ClickHouseDeclaredBootstrap.Ready] =
+      selection: ClickHouseFilePlacement.Selection, submit: ClickHouseStorage.Submit): IO[ClickHouseDeclaredBootstrap.Ready] =
     reader.facts.flatMap { again =>
       if (again != seen) IO.raiseError(ClickHouseImportedStoreStart.Refused(Why.Moved, "the completed import changed before its acquisition"))
       else IO.blocking {
         val catalog = IndexProfileCatalog.current(config)
-        val native = ClickHouseStorage.withHeadWrites(reader.engine, config, catalog, IORuntime.global, StorageLimits.of(reader.settings), UnitSeam.none,
-          Some(selection), () => ())
+        val native = ClickHouseStorage.serving(reader.engine, config, catalog, submit, StorageLimits.of(reader.settings), Some(selection))
         selection.activate(native)
         val ready = new ClickHouseDeclaredBootstrap.Ready(native, config, catalog, Nil,
           reader.engine.faulted *> IO.raiseError[Nothing](ClickHouseFailure(ClickHouseFailure.Kind.Fault)))
