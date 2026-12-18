@@ -611,6 +611,30 @@ abstract class StoreRetirementContract(from: StorageAdapter, to: StorageAdapter)
     } yield () }
   }
 
+  test("revert probes only the matching target, and an unavailable target requires explicit authorization [" + label + "]") {
+    pair { (_, source, _, _) => IO.ref(0).flatMap { probes =>
+      val unreachable = cats.effect.Resource.eval(probes.update(_ + 1).as(Left("unavailable")))
+      def revert(to: String, allowed: Boolean) = new StoreReturn(source, unreachable, to, _ => IO.unit, _ => IO.unit,
+        StoreMigrationRefusal.RetiredForAnother.apply, allowed).run.attempt
+      val held = Retirement.of(Successor, "test content")
+      for {
+        _ <- source.retire(held)
+        wrong <- revert(Elsewhere, true)
+        _ = assertEquals(wrong.left.toOption.map(ponygirls.runtime.StartFailure.unstage),
+          Some(("source", None, StoreMigrationRefused(StoreMigrationRefusal.RetiredForAnother(Successor)))))
+        _ <- probes.get.map(assertEquals(_, 0))
+        refused <- revert(Successor, false)
+        _ = assertEquals(refused.left.toOption.map(ponygirls.runtime.StartFailure.unstage),
+          Some(("target", None, StoreMigrationRefused(StoreMigrationRefusal.TargetUnreachable))))
+        _ <- retirement(source).map(assertEquals(_, Some(held)))
+        allowed <- revert(Successor, true)
+        _ = assertEquals(allowed, Right(()))
+        _ <- retirement(source).map(assertEquals(_, None))
+        _ <- probes.get.map(assertEquals(_, 2))
+      } yield ()
+    }}
+  }
+
   test("going back from a target that is not the source's migration, or without the target: a target that holds another source's import, or what a server wrote, is refused, and the source stays retired; one that holds nothing has nothing to leave; without the target the run says that it is not retired, takes the source back, and the target starts as before [" + label + "]") {
     pair { (first, source, second, target) => for {
       _ <- migration(source, target, bounds, lines).run
