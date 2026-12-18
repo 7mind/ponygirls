@@ -118,6 +118,135 @@ private[manure] object TransferPostgresFixture:
       !c.get[String]("passwordFile").contains(password) || !Path.of(password).toRealPath().startsWith(root) then refuse
     section
 
+/** Protocol probes for the two cut-overs. Only the cursors are mutable; the snapshots are supplied by each case. */
+final class TransferCutoverMemorySuite extends munit.FunSuite:
+  private val origin = "1" * 64
+  private val destination = "e" * 64
+  private val verified = TransferFence(37L,Some("snapshot"),Some(18L))
+  private case object Interrupted extends RuntimeException
+  private final case class Progress(retired: Option[ImportSource],mark: Option[ImportMarker],payload: PayloadProgress)
+  private val empty = Progress(None,None,PayloadProgress.initial)
+
+  private final class Probe(progress: cats.effect.Ref[IO,Progress],before: ExportView,after: ExportView,
+    confirm: IO[Unit],write: PayloadChange => IO[Unit]):
+    val source: StoreRetirement = new StoreRetirement:
+      def exporting[A](work: ExportView => IO[A]) = work(before)
+      def freeze(prepare: (String,Option[ImportSource],ExportView,Artifact => UploadBudget) => IO[ImportSource]) =
+        progress.get.flatMap(p => prepare(origin,p.retired,before,_ => UploadBudget(0L,0L,true,0L)))
+          .flatTap(source => progress.update(_.copy(retired=Some(source))))
+
+    val target: PayloadStoreImport = new PayloadStoreImport:
+      def state = progress.get.map(_.mark.fold[ImportState](ImportState.Empty)(ImportState.Present(_)))
+      def validateArtifact(artifact: Artifact,receipts: Long) = ()
+      def begin(source: ImportSource) = progress.update { p =>
+        assertEquals(p.mark,None)
+        p.copy(mark=Some(ImportMarker(source,ImportMarker.initial,false)))
+      }
+      def confirmReservation(source: ImportSource) = progress.get.flatMap { p =>
+        assertEquals(p.mark.map(_.source),Some(source))
+        confirm
+      }
+      def take(mark: ImportMarker,page: TransferPage) = progress.update { p =>
+        assertEquals(p.retired,Some(mark.source))
+        assertEquals(p.mark,Some(mark))
+        p.copy(mark=Some(mark.copy(progress=mark.progress.next(page))))
+      }
+      def exporting[A](work: ExportView => IO[A]) = work(after)
+      def complete(mark: ImportMarker,fence: TransferFence) = progress.update { p =>
+        assertEquals(fence,verified)
+        assertEquals(p.mark,Some(mark))
+        assert(mark.progress.finished)
+        p.copy(mark=Some(mark.copy(complete=true)))
+      }
+      val payloadLimits = Limits()
+      def preparePayloads(mark: ImportMarker) = progress.get.map(p => assertEquals(p.retired,Some(mark.source)))
+      def payloadProgress(mark: ImportMarker) = progress.get.map(_.payload)
+      def takePayload(mark: ImportMarker,held: PayloadProgress,next: PayloadProgress,change: PayloadChange) =
+        progress.get.flatMap { p =>
+          assertEquals(p.mark,Some(mark))
+          assertEquals(p.payload,held)
+          write(change) *> progress.update(_.copy(payload=next))
+        }
+
+  test("a rejected reservation aborts freeze; after root handover only the reserved target can finish") {
+    MemoryLeg.deployment.use { deployment => RootDirectories.resource(deployment.config,true).use { files =>
+      val root = TransferRow.Root(RootBinding.physical(files.payload),None,None)
+      def snapshot(head: Option[TransferFence]): ExportView = new ExportView:
+        val fence = head
+        def page(kind: TransferKind,after: Option[String]) = IO.pure(TransferPage(Vector(root).filter(_.kind == kind),None))
+      val refusal = TransferFailure.Changed
+      for
+        progress <- IO.ref(empty)
+        reject <- IO.ref(true)
+        probe = new Probe(progress,snapshot(None),snapshot(Some(verified)),reject.get.flatMap(IO.raiseWhen(_)(refusal)),_ => IO(fail("unexpected payload")))
+        checked = StoreCommands.verifyRoot(deployment.config,files,None)
+        migrate = (at: TransferStep => IO[Unit]) => new StoreMigration(probe.source,probe.target,files,destination,checked,at).run
+        failed <- migrate(_ => IO.unit).attempt
+        _ = assertEquals(failed,Left(refusal))
+        reserved <- progress.get
+        _ = assert(reserved.mark.nonEmpty && reserved.retired.isEmpty)
+        _ <- IO.blocking(assertEquals(TransferRoot.read(files.payload),None))
+        _ <- reject.set(false)
+        interrupted <- migrate(step => IO.raiseWhen(step == TransferStep.TransferredRoot)(Interrupted)).attempt
+        _ = assertEquals(interrupted,Left(Interrupted))
+        pending <- progress.get
+        _ = assertEquals(pending.retired,reserved.mark.map(_.source))
+        _ = assert(pending.mark.exists(m => m.progress.finished && !m.complete))
+        _ <- IO.blocking(assertEquals(TransferRoot.read(files.payload),pending.retired.map(_.owner)))
+        wrong <- new StoreMigration(probe.source,probe.target,files,"a" * 64,checked,_ => IO.unit).run.attempt
+        _ = assertEquals(wrong.left.toOption.collect { case failure: TransferFailure => failure.code },Some(TransferFailure.Occupied.code))
+        _ <- progress.get.map(assertEquals(_,pending))
+        _ <- migrate(_ => IO.unit)
+        done <- progress.get
+        _ = assertEquals(done.mark,pending.mark.map(_.copy(complete=true)))
+      yield ()
+    }}.unsafeToFuture()
+  }
+
+  test("resume from a committed payload block and refuse completion until the read-back bytes match") {
+    val pageBytes = PayloadTransfer.PageBytes
+    val bytes = Array.tabulate[Byte](pageBytes + 33)(_.toByte)
+    val copied = new Array[Byte](bytes.length)
+    val file = ManifestEntry("example",false,bytes.length,SecretCodec.sha256(bytes))
+    val sample = Artifact("b" * 32,"sample",ArtifactKind.File,Visibility.Internal,"owner","token","2026-01-01T00:00:00Z",0,
+      None,None,UploadState.Ready,bytes.length,1,0,None,0,Manifest.encode(Vector(file)),Vector.empty,None,None)
+    val node = PayloadNode(file.path,false,Some(bytes.length.toLong),"entry")
+    def snapshot(content: Array[Byte],head: Option[TransferFence]): PayloadSourceView = new PayloadSourceView:
+      val fence = head
+      def page(kind: TransferKind,after: Option[String]) =
+        val rows = if kind == TransferKind.Artifacts && after.isEmpty then Vector(TransferRow.ArtifactRow(sample)) else Vector.empty
+        IO.pure(TransferPage(rows,None))
+      def artifact(id: String) = IO.pure(sample)
+      def admission(a: Artifact,limits: Limits,receiptCapacity: Long) = IO.pure(PayloadAdmission(Set.empty,true,0))
+      def metadataShape(a: Artifact) = IO.pure(PayloadMetadataShape(0,false,false))
+      def storeAdmission(limits: Limits) = IO.pure(Vector.empty)
+      def validateReceipts = IO.unit
+      def tree(a: Artifact) = IO.pure(new PayloadTree {
+        def entries(after: Option[PayloadNode]) = IO.pure(if after.isEmpty then Vector(node) else Vector.empty)
+        def entry(path: String) = IO.pure(node)
+        def read(n: PayloadNode,offset: Long,length: Int) = IO(content.slice(offset.toInt,offset.toInt + length))
+      })
+    (for
+      progress <- IO.ref(empty)
+      writes <- IO.ref(Vector.empty[Long])
+      probe = new Probe(progress,snapshot(bytes,None),snapshot(copied,Some(verified)),IO.unit,{
+        case PayloadChange.Block(_,_,offset,data) => IO(Array.copy(data,0,copied,offset.toInt,data.length)) *> writes.update(_ :+ offset)
+        case _ => IO.unit
+      })
+      migrate = (at: TransferStep => IO[Unit]) => new StorePayloadMigration(probe.source,probe.target,destination,at).run
+      lost <- migrate(step => progress.get.flatMap(p => IO.raiseWhen(step == TransferStep.PayloadPage && p.payload.offset == pageBytes)(Interrupted))).attempt
+      _ = assertEquals(lost,Left(Interrupted))
+      corrupt <- migrate(step => IO.whenA(step == TransferStep.PayloadsCopied)(IO(copied(0) = (copied(0) + 1).toByte))).attempt
+      _ = assertEquals(corrupt.left.toOption.collect { case failure: TransferFailure => failure.code },Some(TransferFailure.Differs.code))
+      pending <- progress.get
+      _ = assert(pending.payload.finished && pending.mark.exists(!_.complete))
+      _ <- IO(copied(0) = bytes(0))
+      _ <- migrate(_ => IO.unit)
+      _ <- writes.get.map(assertEquals(_,Vector(0L,pageBytes.toLong)))
+      _ <- progress.get.map(p => assert(p.mark.exists(_.complete)))
+    yield ()).unsafeToFuture()
+  }
+
 private[manure] abstract class StoreTransferContract extends munit.FunSuite:
   protected case object Interrupted extends RuntimeException("interrupted at checkpoint")
   private val targetId = "1" * 64
