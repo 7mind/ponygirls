@@ -2,14 +2,14 @@ package chronicle
 
 import cats.effect.{IO, Resource}
 import chronicle.plugins.StoreModules
-import distage.{Activation, Lifecycle, Module, ModuleDef}
+import distage.{Activation, Module, ModuleDef}
 import distage.StandardAxis.World
 import io.circe.Json
 import java.nio.file.{Files, Path}
 import org.http4s.client.Client
 import ponygirls.auth.Secrets
 import ponygirls.dev.{LocalServer, LocalSettings}
-import ponygirls.retrieval.{EmbeddingClient, EmbeddingTelemetry}
+import ponygirls.retrieval.DummyEmbeddingSettings
 import ponygirls.runtime.JdbcLimits
 import ponygirls.storage.Store
 import scala.concurrent.duration.*
@@ -34,14 +34,7 @@ final class Development extends LocalServer {
     val offline = Client[IO](_ => Resource.eval(IO.raiseError(DomainError("internal", "no model transport in development"))))
     val module = Main.servingGraph(StoreModules.production, config, offline, identity).overriddenBy(new ModuleDef {
       make[Http.WebRoot].fromValue(Http.WebRoot(None))
-      make[EmbeddingClient].tagged(World.Mock).fromResource { (bound: EmbeddingIdentity) =>
-        Lifecycle.makePair(settings.embeddings.flatMap(_.bind(bound.manifest, verified = true))
-          .evalMap(_.client(config.indexing.embeddingRequests, 0, EmbeddingTelemetry.noop)).allocated)
-      }
-      make[DummyCalls].tagged(World.Mock)
-      make[ProblemPassageAnnotator].tagged(World.Mock).from[DummyAnnotator]
-      make[Embedder].tagged(World.Mock).from[DummyEmbedder]
-      make[McpTestModel].tagged(World.Mock).from[DummyMcpModel]
+      make[DummyEmbeddingSettings].tagged(World.Mock).fromValue(settings.embedding)
     })
     val activation = Store.activation(Store.Memory) ++ SearchDoor.activation(config.search) ++ Activation(World -> World.Mock)
     (config, module, activation)
