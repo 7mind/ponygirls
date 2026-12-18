@@ -34,15 +34,13 @@ let
   posixJniImage = [ "shared/posix-jni/native-image" "scripts/posix-jni-image.sh" ];
   manure = [ "manure/server/src" ] ++ posixJniJava ++ posixJniImage;
   manureScripts = [ "scripts/manure-native-image.sh" "scripts/manure-probe-classpath.sh" ];
-  # What Manure's suites take of the account module's test sources (sbt test->test dependency): the test-only password
-  # hasher, which they give their account plane on both stores, and the guard of the password derivations with the
-  # probe of PBKDF2 it rests on, which its two account suites run every case under. The shared in-memory account stores
-  # are main sources and come with `shared`.
-  manureSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/FastPasswordHasher.scala" ] ++ accountGuardTestFixtures;
-  # The guard alone, which Blabber's suites run every case under (sbt test->test dependency): the guard and the probe of
-  # PBKDF2 it rests on.
-  accountGuardTestFixtures = testkit ++ [ "shared/service-auth/src/test/scala/ponygirls/auth/UnitsOpen.scala"
-    "shared/service-auth/src/test/scala/ponygirls/auth/Pbkdf2Probe.scala" ];
+  # Manure and Blabber share the PBKDF2 transaction guard and the file/memory credential fixture (test->test).
+  # Manure also supplies its own account plane with the test hasher; Blabber runs the snapshot contract.
+  accountTestFixtures = testkit ++ [ "shared/service-auth/src/test/scala/ponygirls/auth/UnitsOpen.scala"
+    "shared/service-auth/src/test/scala/ponygirls/auth/Pbkdf2Probe.scala"
+    "shared/service-auth/src/test/scala/ponygirls/auth/boundary/DigestReaderContract.scala" ];
+  manureSharedTestFixtures = accountTestFixtures ++ [ "shared/service-auth/src/test/scala/ponygirls/auth/FastPasswordHasher.scala" ];
+  blabberSharedTestFixtures = accountTestFixtures ++ [ "shared/service-auth/src/test/scala/ponygirls/auth/boundary/CredentialSnapshotContract.scala" ];
   # The account module's test sources, which Haystack's suites take whole (sbt test->test dependency): the guard of
   # the password derivations (no derivation while a unit of work of the account storage is open), the account
   # plane's contract, which they run on each of Haystack's stores, and the corpus of account rows that the suites of
@@ -150,14 +148,14 @@ in {
   # ConfigSuite reads the example configuration; the runner takes its database from the owned fixture only. The server's
   # test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures (sbt
   # test->test): they compile here and run in blabber-clickhouse-jvm.
-  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ accountGuardTestFixtures ++ [ "blabber/generated/scala"
+  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ blabberSharedTestFixtures ++ [ "blabber/generated/scala"
     "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json" "blabber/scripts/test-postgres.sh"
     "scripts/junit-gate.py" ]);
   # The suites of Blabber's ClickHouse storage: the same test sources, their runner and the fixture it starts.
-  blabberClickhouseJvmTests = backendSource "blabber-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ accountGuardTestFixtures ++ [
+  blabberClickhouseJvmTests = backendSource "blabber-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ blabberSharedTestFixtures ++ [
     "blabber/generated/scala" "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json"
     "blabber/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
-  blabberMongodbJvmTests = backendSource "blabber-mongodb-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ accountGuardTestFixtures ++ [
+  blabberMongodbJvmTests = backendSource "blabber-mongodb-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ blabberSharedTestFixtures ++ [
     "blabber/generated/scala" "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json"
     "blabber/scripts/test-mongodb.sh" "nix/tests/with-owned-mongodb.py" "scripts/junit-gate.py" ]);
   # The native executable: the server's main sources, its generated contract code and the migrations it embeds.
