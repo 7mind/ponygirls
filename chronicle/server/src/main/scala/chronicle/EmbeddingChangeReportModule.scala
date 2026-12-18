@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicLong
 import ponygirls.retrieval.Adoption
 import ponygirls.runtime.CheckedIO
 import ponygirls.storage.Store
+import scala.collection.immutable.SeqMap
 import scala.concurrent.duration.*
 import EmbeddingChangeCount.{Destination,Listed,Moment,Outcome,Owner,Unselected}
 import EmbeddingChangeReport.{Decisions,Failure,Observations}
@@ -19,13 +20,14 @@ private[chronicle] object EmbeddingChangeReportModule extends ModuleDef {
   }
   final case class Callbacks(observe: Moment => Unit,print: String => Unit)
 
-  /** A fixed archive at the unit boundary. Only a database unit emits moments carrying a connection. */
+  /** The fixed archive supplies the database's owner order, including its collation. Only a database unit
+    * emits moments carrying a connection. */
   final case class Target(earlier: String,indexing: Boolean,sessions: Map[UUID,Outcome])
-  final case class Archive(destination: Destination,selected: Map[String,Target],unselected: Unselected)
+  final case class Archive(destination: Destination,selected: SeqMap[String,Target],unselected: Unselected)
   private final class Dummy(archive: Archive) extends Units {
     private val outcomes=archive.selected.valuesIterator.flatMap(_.sessions).toMap
     def listed(observe: Moment => Unit): Listed = {
-      val owners=archive.selected.toList.sortBy(_._1)(using TextOrder.codePoints).map { (id,target) =>
+      val owners=archive.selected.toList.map { (id,target) =>
         Owner(id,target.earlier,target.indexing,target.sessions.keys.toList.sortBy(_.toString))
       }
       Listed(archive.destination,owners,archive.unselected)
@@ -43,13 +45,12 @@ private[chronicle] object EmbeddingChangeReportModule extends ModuleDef {
     * which it makes when a fiber resumes ("insert a read barrier after every async boundary", `IOFiber.run`) and
     * otherwise only every `cancelationCheckThreshold` nodes: after a blocking section alone the request is seen in
     * practice, and after the boundary by the runtime's own rule. */
-  private def step[A](work: => A): IO[A] = IO.blocking(work) <* IO.cede
+  private def step[A](work: => A): CheckedIO[Failure,A] =
+    (IO.blocking(work) <* IO.cede).map[Either[Failure,A]](Right(_)).recover { case failed: Failure => Left(failed) }
 
   private final class DecisionSteps(units: Units,callbacks: Callbacks) extends Decisions[CheckedIO] {
-    private def checked[A](work: => A): CheckedIO[Failure,A] =
-      step(work).map[Either[Failure,A]](Right(_)).recover { case failed: Failure => Left(failed) }
-    def listed: CheckedIO[Failure,Listed] = checked(units.listed(callbacks.observe))
-    def session(destination: Destination,id: UUID): CheckedIO[Failure,Outcome] = checked {
+    def listed: CheckedIO[Failure,Listed] = step(units.listed(callbacks.observe))
+    def session(destination: Destination,id: UUID): CheckedIO[Failure,Outcome] = step {
       callbacks.observe(Moment.Before(id))
       val outcome=units.session(destination,id,callbacks.observe)
       callbacks.observe(Moment.Classed(id,outcome))
@@ -58,11 +59,11 @@ private[chronicle] object EmbeddingChangeReportModule extends ModuleDef {
   }
 
   private abstract class Output(callbacks: Callbacks) extends Observations[CheckedIO] {
-    def header(lines: => List[String]): CheckedIO[Nothing,Unit] = step {
+    def header(lines: => List[String]): CheckedIO[Failure,Unit] = step {
       lines.foreach(callbacks.print)
       callbacks.observe(Moment.Listed)
-    }.map(Right(_))
-    def write(lines: => List[String]): CheckedIO[Nothing,Unit] = step(lines.foreach(callbacks.print)).map(Right(_))
+    }
+    def write(lines: => List[String]): CheckedIO[Failure,Unit] = step(lines.foreach(callbacks.print))
   }
   private final class LiveOutput(callbacks: Callbacks) extends Output(callbacks) {
     def monotonic: CheckedIO[Nothing,FiniteDuration] = IO.monotonic.map(Right(_))

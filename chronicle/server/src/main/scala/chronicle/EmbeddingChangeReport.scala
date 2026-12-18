@@ -20,8 +20,8 @@ private[chronicle] object EmbeddingChangeReport {
   }
   trait Observations[F[+_,+_]] {
     def monotonic: F[Nothing,FiniteDuration]
-    def header(lines: => List[String]): F[Nothing,Unit]
-    def write(lines: => List[String]): F[Nothing,Unit]
+    def header(lines: => List[String]): F[Failure,Unit]
+    def write(lines: => List[String]): F[Failure,Unit]
   }
 
   final class Impl[F[+_,+_]: Monad2](decisions: Decisions[F],out: Observations[F]) extends EmbeddingChangeReport[F] {
