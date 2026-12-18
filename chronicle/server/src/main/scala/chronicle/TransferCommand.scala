@@ -1,16 +1,21 @@
 package chronicle
 
 import cats.effect.{ExitCode, IO, Ref, Resource}
+import cats.syntax.all.*
 import chronicle.TransferCommandBindings.{Release, Seams}
-import chronicle.TransferCommandConfig.{Invalid, Mode}
+import chronicle.TransferCommandConfig.{Invalid, Mode, Placements, Spec}
+import chronicle.TransferProgram.{Declaration, Failure, Line, Prefix, Progress, Reply, Status}
 import chronicle.storage.clickhouse.ClickHouseRelease
 import chronicle.storage.files.DiskImmutableBytes
 import chronicle.storage.mongodb.MongoRelease
-import chronicle.storage.transfer.*
-import chronicle.storage.transfer.LostTargetCancellation.{Confirmation, Outcome, TargetUnobserved}
+import chronicle.storage.transfer.{Migration, MigrationIO, Refusal, SourceStanding, TransferFailure}
+import chronicle.storage.transfer.LostTargetCancellation.{Confirmation, DeclaredLost, Outcome, TargetUnobserved}
 import chronicle.storage.transfer.Manifest.Bounds
-import chronicle.storage.transfer.StoreMigration.{Notice, Result}
+import chronicle.storage.transfer.StoreMigration.Result
+import distage.ModuleDef
+import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
+import ponygirls.runtime.CheckedIO
 import scala.util.control.NonFatal
 
 /** `chronicle-server migrate-store CONFIG.json {run|resume|cancel} UUID` and `... CONFIG.json cancel UUID
@@ -32,11 +37,8 @@ import scala.util.control.NonFatal
   * call decides from PostgreSQL alone and never opens, inspects or probes the target; it restores PostgreSQL and says
   * nothing about the target, which is not disabled. */
 private[chronicle] object TransferCommand {
-  private val Prefix = "chronicle migrate-store"
-  private val Usage = "usage: chronicle-server migrate-store CONFIG.json {run|resume|cancel} UUID | " +
-    s"migrate-store CONFIG.json cancel UUID ${TransferCommandConfig.LostFlag} CONFIRMATION"
   /** What the declaration establishes, in the one place the lines and the tests take it from. */
-  private[chronicle] val DeclaredLine = "cancelled source=active target=declared-lost disable=not-performed"
+  private[chronicle] val DeclaredLine = TransferProgram.DeclaredLine
 
   /** The four slots, each its store's leaf's own: a release registers a store's opener for one placement in that store's
     * leaf, together with that placement's rehearsal, and nowhere else; there is no option, file or environment variable
@@ -64,154 +66,101 @@ private[chronicle] object TransferCommand {
   }
 
   private[chronicle] def execute(args: List[String], release: Release, stop: IO[Boolean], out: String => IO[Unit],
-    err: String => IO[Unit], checkScratch: java.nio.file.Path => java.nio.file.Path = TransferCommandBindings.checkedScratch): IO[ExitCode] =
+    err: String => IO[Unit], checkScratch: Path => Path = TransferCommandBindings.checkedScratch): IO[ExitCode] =
     executeWith(args, release, stop, out, err, checkScratch, DiskImmutableBytes.location)
 
   /** The same command with the opening of a file-placed source's directory given explicitly (production passes
     * `DiskImmutableBytes.location`; only a test passes another). A Store request never uses it. */
   private[chronicle] def executeWith(args: List[String], release: Release, stop: IO[Boolean], out: String => IO[Unit],
-    err: String => IO[Unit], checkScratch: java.nio.file.Path => java.nio.file.Path,
-    locate: java.nio.file.Path => DiskImmutableBytes.Location): IO[ExitCode] =
+    err: String => IO[Unit], checkScratch: Path => Path, locate: Path => DiskImmutableBytes.Location): IO[ExitCode] =
     executeAround(args, release, stop, out, err, checkScratch, locate, TransferCommandBindings.productionSeams)
 
   /** The same command with its three seams given explicitly: a resource held around the whole run (its release is the
     * "close" that must not undo a certified result), the opening of the source's database and the root interlock's
     * entrance. Production passes `productionSeams`; only a test passes others. */
   private[chronicle] def executeAround(args: List[String], release: Release, stop: IO[Boolean], out: String => IO[Unit],
-    err: String => IO[Unit], checkScratch: java.nio.file.Path => java.nio.file.Path,
-    locate: java.nio.file.Path => DiskImmutableBytes.Location, seams: Seams): IO[ExitCode] =
-    TransferCommandConfig.load(args).attempt.flatMap {
-      case Left(Invalid(member)) => invalid(member, err)
-      case Left(NonFatal(_)) => invalid("CONFIG.json", err)
-      case Left(fatal) => IO.raiseError(fatal)
-      case Right(spec) =>
-        val entrance = spec.placements match {
-          case TransferCommandConfig.Placements.Store => None
-          case _: TransferCommandConfig.Placements.Files => Some(locate)
-        }
-        spec.invocation.lost match {
-          case Some(confirmation) => declaring(spec, confirmation, release, checkScratch, entrance, seams, out, err)
-          case None => ordinary(spec, release, stop, out, err, checkScratch, entrance, seams)
-        }
+    err: String => IO[Unit], checkScratch: Path => Path, locate: Path => DiskImmutableBytes.Location, seams: Seams): IO[ExitCode] = IO.defer {
+    val graph = new ModuleDef {
+      include(TransferProgram.module[CheckedIO])
+      make[Inputs].fromValue(Inputs(release, stop, out, err, checkScratch, locate, seams))
+      make[Ref[IO, Progress]].fromEffect(Ref.of[IO, Progress](Progress(None, None)))
+      make[TransferProgram.Console[CheckedIO]].from[Console]
+      make[TransferProgram.Resources[CheckedIO]].from[Scopes]
     }
+    ChronicleInjector().produceGet[TransferProgram[CheckedIO]](graph).use(_.run(args).map(_.fold(identity, exit)))
+  }
 
-  private def ordinary(spec: TransferCommandConfig.Spec, release: Release, stop: IO[Boolean], out: String => IO[Unit],
-    err: String => IO[Unit], checkScratch: java.nio.file.Path => java.nio.file.Path,
-    entrance: Option[java.nio.file.Path => DiskImmutableBytes.Location], seams: Seams): IO[ExitCode] = {
-    val mode = spec.invocation.mode
-    val id = spec.invocation.id.value.toString
-    val head = s"$Prefix mode=${name(mode)} id=$id"
+  private final case class Inputs(release: Release, stop: IO[Boolean], out: String => IO[Unit], err: String => IO[Unit],
+    checkScratch: Path => Path, locate: Path => DiskImmutableBytes.Location, seams: Seams)
+
+  private final class Console(inputs: Inputs, state: Ref[IO, Progress]) extends TransferProgram.Console[CheckedIO] {
+    def stopped = inputs.stop.map(Right(_))
+    def phase(value: String) = state.modify(p => p.copy(phase = Some(value)) -> p.phase).map(Right(_))
+    def counts(records: Long, bytes: Long) = state.update(_.copy(counts = Some((records, bytes)))).map(Right(_))
+    def progress = state.get.map(Right(_))
+    def err(line: String) = inputs.err(line).map(Right(_))
+    def print(reply: Reply) = emit(reply, inputs.out, inputs.err).map(Right(_))
+  }
+
+  private final class Scopes(inputs: Inputs) extends TransferProgram.Resources[CheckedIO] {
+    import inputs.*
+    private def entrance(spec: Spec): Option[Path => DiskImmutableBytes.Location] = spec.placements match {
+      case Placements.Store => None
+      case _: Placements.Files => Some(locate)
+    }
+    def load(args: List[String]): CheckedIO[Invalid, Spec] = TransferCommandConfig.load(args).adaptError {
+      case e: Invalid => e
+      case NonFatal(_) => Invalid("CONFIG.json")
+    }.attemptNarrow[Invalid]
+
+    def ordinary(spec: Spec)(use: Migration.Endpoints[CheckedIO] => CheckedIO[TransferFailure, Result]) =
+      holding(seams.closing.flatMap(_ => TransferCommandBindings.execution(spec, release, Bounds.Production, checkScratch,
+        entrance(spec), seams.database))) { x =>
+        MigrationIO.result(use(MigrationIO.endpoints(x.source, x.target, x.roots, x.archive, x.request, x.bounds)))
+      }
+    def declaring(spec: Spec)(use: Declaration[CheckedIO] => CheckedIO[Failure, Outcome]) =
+      holding(seams.closing.flatMap(_ => TransferCommandBindings.declaring(spec, release, checkScratch, entrance(spec), seams)))(use)
+    def reread(spec: Spec): CheckedIO[Failure, SourceStanding] = checked(TransferCommandBindings.reread(spec, release, seams.database))
+  }
+
+  /** Record the outcome before resources close. A subsequent close failure must not undo an established result. */
+  private def holding[A, B](scope: Resource[IO, A])(use: A => CheckedIO[Failure, B]): CheckedIO[Failure, B] = checked {
     for {
-      phase <- Ref.of[IO, Option[String]](None)
-      counts <- Ref.of[IO, Option[(Long, Long)]](None)
-      held <- Ref.of[IO, Option[Either[Throwable, Result]]](None)
-      report = (notice: Notice) => notice match {
-        case Notice.At(step) =>
-          val text = step.toString
-          phase.getAndSet(Some(text)).flatMap(previous => if (previous.contains(text)) IO.unit else err(s"$head phase=$text"))
-        case Notice.Sealed(records, bytes) => counts.set(Some((records, bytes))) *> err(s"$head sealed records=$records bytes=$bytes")
-        case Notice.CutoverComplete | Notice.SourceActiveTargetDisabled => IO.unit
-      }
-      // The terminal result is kept before the resources close: a failure to close a connection afterwards must
-      // not turn an established outcome into a refusal.
-      running = seams.closing.flatMap(_ => TransferCommandBindings.execution(spec, release, Bounds.Production, checkScratch, entrance, seams.database))
-      closed <- running.use { x =>
-        val migration = new StoreMigration(x.source, x.target, x.roots, x.archive, x.request, x.bounds, stop, report)
-        (if (mode == Mode.Cancel) migration.cancel else migration.run).attempt.flatMap(r => held.set(Some(r)))
-      }.attempt
-      raw <- held.get.map(_.getOrElse(Left(closed.left.toOption.getOrElse(TransferFailure(Refusal.Interrupted)))))
-      // Only the opener's own acquisition or first observation is tagged (see `TransferCommandBindings.tagged`).
-      unobserved = raw.left.toOption.collect { case tag: TargetUnobserved => tag.frozen }
-      outcome = raw.left.map { case tag: TargetUnobserved => tag.failure; case other => other }
-      last <- phase.get
-      sealedCounts <- counts.get
-      code <- conclude(mode, spec.invocation.id.value, outcome, last, sealedCounts, out, err)
-      _ <- unobserved match {
-        // A stop that arrived while the opener was still trying is a stop: nothing is offered.
-        case Some(frozen) if mode == Mode.Cancel => stop.flatMap { stopped =>
-          if (stopped) IO.unit
-          else TransferCommandBindings.offer(spec, release, frozen, seams.database).flatMap {
-            case Some(confirmation) => err(s"$head retry ordinary cancel first; declaring loss does not disable the target; confirm-target-lost=${confirmation.hex}")
-            case None => IO.unit
-          }
-        }
-        case _ => IO.unit
-      }
-    } yield code
+      held <- Ref.of[IO, Option[Either[Throwable, B]]](None)
+      closed <- scope.use(a => IO.defer(use(a)).flatMap(IO.fromEither).attempt.flatMap(r => held.set(Some(r)))).attempt
+      saved <- held.get
+      result <- IO.fromEither(saved.getOrElse(Left(closed.left.toOption.getOrElse(TransferFailure(Refusal.Interrupted)))))
+    } yield result
   }
 
-  /** The flagged call: PostgreSQL alone decides, and nothing else is opened. As in the ordinary command, the outcome is
-    * kept before the resources close. */
-  private def declaring(spec: TransferCommandConfig.Spec, confirmation: Confirmation, release: Release,
-    checkScratch: java.nio.file.Path => java.nio.file.Path, entrance: Option[java.nio.file.Path => DiskImmutableBytes.Location],
-    seams: Seams, out: String => IO[Unit], err: String => IO[Unit]): IO[ExitCode] = for {
-    held <- Ref.of[IO, Option[Either[Throwable, Outcome]]](None)
-    closed <- seams.closing.flatMap(_ => TransferCommandBindings.declaring(spec, confirmation, release, checkScratch, entrance, seams)).use { decide =>
-      decide.attempt.flatMap(r => held.set(Some(r)))
-    }.attempt
-    outcome <- held.get.map(_.getOrElse(Left(closed.left.toOption.getOrElse(TransferFailure(Refusal.Interrupted)))))
-    code <- concludeLost(spec.invocation.id.value, confirmation, outcome, out, err)
-  } yield code
+  private[chronicle] def checked[A](op: => IO[A]): CheckedIO[Failure, A] = IO.defer(op).redeemWith({
+    case e: Invalid => IO.pure(Left(e))
+    case e: TransferFailure => IO.pure(Left(e))
+    case e: DeclaredLost => IO.pure(Left(e))
+    case e: TargetUnobserved => IO.pure(Left(e))
+    case NonFatal(_) => IO.pure(Left(TransferFailure(Refusal.Interrupted)))
+    case fatal => IO.raiseError(fatal)
+  }, value => IO.pure(Right(value)))
 
-  private def name(mode: Mode): String = mode match {
-    case Mode.Run => "run"
-    case Mode.Resume => "resume"
-    case Mode.Cancel => "cancel"
+  private def emit(reply: Reply, out: String => IO[Unit], err: String => IO[Unit]): IO[Unit] = reply.lines.traverse_ {
+    case Line.Out(text) => out(text)
+    case Line.Err(text) => err(text)
+  }
+  private def exit(status: Status): ExitCode = status match {
+    case Status.Success => ExitCode.Success
+    case Status.Error => ExitCode.Error
+    case Status.Usage => ExitCode(2)
   }
 
-  private def invalid(member: String, err: String => IO[Unit]): IO[ExitCode] =
-    err(s"$Prefix invalid member=$member") *> err(Usage).as(ExitCode(2))
-
-  /** The one place where the declaration's outcome becomes lines and an exit status. */
   private[chronicle] def concludeLost(freeze: java.util.UUID, confirmation: Confirmation, outcome: Either[Throwable, Outcome],
-    out: String => IO[Unit], err: String => IO[Unit]): IO[ExitCode] = {
-    val head = s"$Prefix mode=cancel id=$freeze"
-    outcome match {
-      case Right(Outcome.Declared(_)) => out(s"$head $DeclaredLine").as(ExitCode.Success)
-      case Right(Outcome.DeclaredAfterUnknown(_)) =>
-        err(s"$head interrupted status=unknown") *> out(s"$head $DeclaredLine").as(ExitCode.Success)
-      case Right(Outcome.CleanupIncomplete(_, failure)) =>
-        err(s"$head cleanup-pending decision=$DeclaredLine code=${failure.code} retry=cancel $freeze ${TransferCommandConfig.LostFlag} ${confirmation.hex}").as(ExitCode.Error)
-      case Left(Invalid(member)) => invalid(member, err)
-      case Left(TransferFailure(Refusal.Interrupted, _, _)) => err(s"$head interrupted status=unknown").as(ExitCode.Error)
-      case Left(TransferFailure(code, _, _)) => err(s"$head refused code=$code").as(ExitCode.Error)
-      case Left(NonFatal(_)) => err(s"$head interrupted status=unknown").as(ExitCode.Error)
-      case Left(fatal) => IO.raiseError(fatal)
-    }
+    out: String => IO[Unit], err: String => IO[Unit]): IO[ExitCode] = checked(IO.fromEither(outcome)).flatMap { typed =>
+    val reply = TransferProgram.concludeLost(freeze, confirmation, typed)
+    emit(reply, out, err).as(exit(reply.status))
   }
 
-  /** The one place where a result becomes lines and an exit status. */
   private[chronicle] def conclude(mode: Mode, freeze: java.util.UUID, outcome: Either[Throwable, Result], phase: Option[String],
-    counts: Option[(Long, Long)], out: String => IO[Unit], err: String => IO[Unit]): IO[ExitCode] = {
-    val head = s"$Prefix mode=${name(mode)} id=$freeze"
-    val at = phase.fold("")(p => s" phase=$p")
-    val sized = counts.fold("")((records, bytes) => s" records=$records bytes=$bytes")
-    def refused(code: Refusal, detail: String = ""): IO[ExitCode] = err(s"$head refused code=$code$detail$at").as(ExitCode.Error)
-    outcome match {
-      case Right(Result.Finished(c)) if mode != Mode.Cancel =>
-        out(s"$head completed source=retired target=complete$sized root=${c.retirement.reservation.root.hex}").as(ExitCode.Success)
-      case Right(Result.Cancelled(_)) if mode == Mode.Cancel => out(s"$head cancelled source=active target=disabled").as(ExitCode.Success)
-      // The other side's decision was already durable when this request was made: it is told, never relabelled.
-      case Right(Result.Finished(c)) =>
-        out(s"$head completed source=retired target=complete root=${c.retirement.reservation.root.hex}") *> refused(Refusal.WrongRetirement)
-      case Right(Result.Cancelled(_)) =>
-        out(s"$head cancelled source=active target=disabled") *> refused(Refusal.Disabled)
-      case Right(Result.CleanupIncomplete(decision, failure)) =>
-        val (decided, retry) = decision match {
-          case TransferTerminal.Completed(_) => ("completed source=retired target=complete", "resume")
-          case TransferTerminal.Cancelled(_) => ("cancelled source=active target=disabled", "cancel")
-        }
-        err(s"$head cleanup-pending decision=$decided code=${failure.code} retry=$retry").as(ExitCode.Error)
-      case Left(Invalid(member)) => invalid(member, err)
-      // An ordinary cancel found the durable declaration before it opened anything: told, then refused.
-      case Left(LostTargetCancellation.DeclaredLost(_)) =>
-        out(s"$head $DeclaredLine") *> err(s"$head refused code=${LostTargetCancellation.DeclaredLostCode}").as(ExitCode.Error)
-      // The unit in progress may or may not have committed: the status is unknown, and so it is said.
-      case Left(TransferFailure(Refusal.Interrupted, _, _)) => err(s"$head interrupted status=unknown$at").as(ExitCode.Error)
-      case Left(TransferFailure(code, kind, range)) =>
-        refused(code, s"${kind.fold("")(k => s" kind=$k")}${range.fold("")(r => s" range=$r")}")
-      case Left(NonFatal(_)) => err(s"$head interrupted status=unknown$at").as(ExitCode.Error)
-      case Left(fatal) => IO.raiseError(fatal)
-    }
+    counts: Option[(Long, Long)], out: String => IO[Unit], err: String => IO[Unit]): IO[ExitCode] = checked(IO.fromEither(outcome)).flatMap { typed =>
+    val reply = TransferProgram.conclude(mode, freeze, typed, Progress(phase, counts))
+    emit(reply, out, err).as(exit(reply.status))
   }
 }
