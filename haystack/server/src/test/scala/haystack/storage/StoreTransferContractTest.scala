@@ -627,6 +627,11 @@ abstract class StoreRetirementContract(from: StorageAdapter, to: StorageAdapter)
         _ = assertEquals(refused.left.toOption.map(ponygirls.runtime.StartFailure.unstage),
           Some(("target", None, StoreMigrationRefused(StoreMigrationRefusal.TargetUnreachable))))
         _ <- retirement(source).map(assertEquals(_, Some(held)))
+        missing <- new StoreReturn(source, cats.effect.Resource.pure(Right(None)), Successor, _ => IO.unit, _ => IO.unit,
+          StoreMigrationRefusal.RetiredForAnother.apply, withoutTarget = false).run.attempt
+        _ = assertEquals(missing.left.toOption.map(ponygirls.runtime.StartFailure.unstage),
+          Some(("target", None, StoreMigrationRefused(StoreMigrationRefusal.TargetUnreachable))))
+        _ <- retirement(source).map(assertEquals(_, Some(held)))
         allowed <- revert(Successor, true)
         _ = assertEquals(allowed, Right(()))
         _ <- retirement(source).map(assertEquals(_, None))

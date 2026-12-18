@@ -325,6 +325,9 @@ private[storage] final class Revert[F[+_, +_]: Error2](ports: ReturnPorts[F]) ex
   import ports.{after, report, stage, successor, wrongTarget}
   private def refuse[A](refusal: StoreMigrationRefusal): F[MigrationError, A] = F.fail(StoreMigrationRefused(refusal))
 
+  private def absent: F[MigrationError, Unit] =
+    if (ports.withoutTarget) report(StoreReturn.NotRetired) else refuse(StoreMigrationRefusal.TargetUnreachable)
+
   def run: F[MigrationError, Unit] = for {
     found <- stage("source", ports.standing.flatMap {
       case StoreStanding(_, None) => refuse[(String, Retirement)](StoreMigrationRefusal.SourceNotRetired)
@@ -335,9 +338,8 @@ private[storage] final class Revert[F[+_, +_]: Error2](ports: ReturnPorts[F]) ex
     // The import of this source that the source was retired for: its origin, and the content that was carried.
     mine = (from: ImportSource) => from.origin == origin && Retirement.of(successor, from.content) == retirement
     _ <- stage("target", ports.target {
-      case Left(code) => report("target not reached code=" + code) *>
-        (if (ports.withoutTarget) report(StoreReturn.NotRetired) else refuse(StoreMigrationRefusal.TargetUnreachable))
-      case Right(None) => report(StoreReturn.NotRetired)
+      case Left(code) => report("target not reached code=" + code) *> absent
+      case Right(None) => absent
       case Right(Some(store)) => store.importState.flatMap {
         case ImportState.Retired(from) if mine(from) => report("target retired already")
         case ImportState.Complete(from) if mine(from) => store.retireImport(from) *> report("target retired")
