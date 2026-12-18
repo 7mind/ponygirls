@@ -2,7 +2,9 @@ package ponygirls.auth
 
 import cats.effect.IO
 import io.circe.Json
+import izumi.functional.bio.{Error2, F}
 import java.time.Duration
+import ponygirls.runtime.CheckedIO
 
 /** A request to the account plane, already through the service boundary (exact Host/Origin, no query string,
   * no bearer credential, body parsed by `AccountJson.parseUtf8`). `path` is relative to `/api/account/v1`
@@ -144,6 +146,22 @@ object AccountEndpoint {
 /** `id` is the validated path parameter: a username or an enrollment id. */
 final case class AccountRoute(endpoint: AccountEndpoint, id: Option[String])
 
+/** Cats boundary for services with their own transaction owner. The shared service uses `program.api` directly. */
+final class ImperativeAccountApi private[auth] (private[auth] val program: CredentialProgram[CheckedIO]) {
+  def this(limiter: AttemptLimiter, gate: CredentialGate, derivations: PasswordDerivations) = this(AccountModule.dispatch(limiter, gate, derivations))
+
+  def handle(settings: Option[ImperativeSettings], declared: DeclaredDirectory, transactions: ImperativeTransactions,
+      request: AccountRequest): IO[AccountReply] = program.api.handle(settings, declared, AccountIO.imperative(transactions), request).rethrow
+  def handleIndexing(policy: IndexingPolicy, declared: DeclaredDirectory, transactions: IndexingAccountTransactions,
+      request: AccountRequest): IO[AccountReply] = program.api.handleIndexing(policy, declared, AccountIO.indexing(transactions), request).rethrow
+  def login(attempt: LoginAttempt, settings: ImperativeSettings, declared: DeclaredDirectory, transactions: ImperativeTransactions,
+      declarative: DeclarativeLogin, request: AccountRequest): IO[AccountReply] =
+    program.api.login(attempt, settings, declared, AccountIO.imperative(transactions),
+      (name, password, previous) => AccountIO.checked(IO.defer(declarative.login(name, password, previous))), request).rethrow
+  def admitLogin(clientAddress: String)(signIn: LoginAttempt => IO[AccountReply]): IO[AccountReply] =
+    program.api.admitLogin(clientAddress)(attempt => AccountIO.checked(signIn(attempt))).rethrow
+}
+
 /** Transport-neutral dispatcher of the account endpoints added for imperative accounts (design §5.1 with the
   * amendments of §12) and of the imperative part of `POST /login`. It owns, per request: routing and
   * availability, the strict codec, the actor binding, the per-address and admin-proof windows, the credential
@@ -162,7 +180,7 @@ final case class AccountRoute(endpoint: AccountEndpoint, id: Option[String])
   * signed-in callers, which brackets the derivation alone: no unit of work is open or waited for while the operation
   * holds a place or waits for one, and a full gate answers `503 unavailable` with nothing written.
   */
-final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate, derivations: PasswordDerivations) {
+private[auth] final class ImperativeDispatcher[F[+_, +_]: Error2](limits: CredentialLimits[F], derivations: PasswordWork[F]) extends ImperativeDispatch[F] {
   import AccountEndpoint as E
   import AccountOutcome.{Completed, Rejected}
   import ImperativeAccountApi.*
@@ -172,15 +190,15 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate, 
   /** Imperative-account endpoints only. With the master switch off every request here is `404 not-found`
     * and nothing is read or counted; the independent indexing routes use `handleIndexing`.
     */
-  def handle(settings: Option[ImperativeSettings], declared: DeclaredDirectory, transactions: ImperativeTransactions,
-    request: AccountRequest): IO[AccountReply] = settings.flatMap(active => route(request.method, request.path).filter(found => available(found.endpoint, active)).map(active -> _)) match {
-    case None => IO.pure(failure(NotFoundCode, None, Vector.empty))
+  def handle(settings: Option[ImperativeSettings], declared: DeclaredDirectory, transactions: ImperativeUnit[F],
+    request: AccountRequest): F[AccountProblem, AccountReply] = settings.flatMap(active => route(request.method, request.path).filter(found => available(found.endpoint, active)).map(active -> _)) match {
+    case None => F.pure(failure(NotFoundCode, None, Vector.empty))
     case Some((active, found)) => guarded(dispatch(active, declared, transactions, request, found))
   }
 
   /** Indexing preference routes are independent of imperative signup and share its session, proof and audit rules. */
-  def handleIndexing(policy: IndexingPolicy, declared: DeclaredDirectory, transactions: IndexingAccountTransactions,
-    request: AccountRequest): IO[AccountReply] = guarded {
+  def handleIndexing(policy: IndexingPolicy, declared: DeclaredDirectory, transactions: IndexingUnit[F],
+    request: AccountRequest): F[AccountProblem, AccountReply] = guarded {
     import IndexingAccountEndpoint.*
     IndexingAccountEndpoint.route(request.method, request.path) match {
       case Some(Profile) => authenticated(request, mutation = false) { session =>
@@ -215,7 +233,7 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate, 
             })
         }
       }
-      case None => IO.pure(failure(NotFoundCode, None, Vector.empty))
+      case None => F.pure(failure(NotFoundCode, None, Vector.empty))
     }
   }
   private def indexingEvent(request: AccountRequest, changed: Boolean, kind: AccountEventKind,
@@ -227,31 +245,31 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate, 
     * (`totp` ignored); any other login is decided by the imperative core. Both run in the credential gate; `attempt`
     * is used first, once for both.
     */
-  def login(attempt: LoginAttempt, settings: ImperativeSettings, declared: DeclaredDirectory, transactions: ImperativeTransactions,
-    declarative: DeclarativeLogin, request: AccountRequest): IO[AccountReply] = IO(attempt.use()) *> guarded {
+  def login(attempt: LoginAttempt, settings: ImperativeSettings, declared: DeclaredDirectory, transactions: ImperativeUnit[F],
+    declarative: DeclaredSignIn[F], request: AccountRequest): F[AccountProblem, AccountReply] = limits.use(attempt) *> guarded {
     val fields = body(request.body, Set("login", "password"), Set("totp"))
     val name = fields.text("login", LoginMaximumLength)
     val password = fields.text("password", PasswordMaximumLength)
     val totp = fields.optionalText("totp", Totp.Digits)
-    def fallback: IO[AccountOutcome[SignedIn]] = declarative.login(name, password, request.sessionSecret).map(Completed(_))
+    def fallback: F[AccountProblem, AccountOutcome[SignedIn]] = declarative(name, password, request.sessionSecret).map(Completed(_))
     gated {
       val decided = if (declared.hasLogin(name)) fallback else unit(transactions)(_.login(name, password, totp, request.sessionSecret)).flatMap {
         case LoginDecision.NotImperative => fallback
-        case LoginDecision.Imperative(outcome) => IO.pure(outcome)
+        case LoginDecision.Imperative(outcome) => F.pure(outcome)
       }
       decided.map(reply(request, _, None, username(name), None)(signedIn => established(signedIn, Vector.empty)))
     }
   }
   /** The per-client sign-in window around `signIn`, for a service that consults it where its sign-in has read the body:
     * the slot is given back when the reply sets a session; a full window is the dispatcher's `429` with `Retry-After`. */
-  def admitLogin(clientAddress: String)(signIn: LoginAttempt => IO[AccountReply]): IO[AccountReply] =
-    limiter.signIn(clientAddress)(signIn)(_.cookie match {
+  def admitLogin(clientAddress: String)(signIn: LoginAttempt => F[AccountProblem, AccountReply]): F[AccountProblem, AccountReply] =
+    limits.signIn(clientAddress)(signIn)(_.cookie match {
       case CookieEffect.Set(_) => true
       case CookieEffect.Keep => false
     }).map(_.fold(rateLimited, identity))
 
-  private def dispatch(active: ImperativeSettings, declared: DeclaredDirectory, transactions: ImperativeTransactions,
-    request: AccountRequest, found: AccountRoute): IO[AccountReply] = {
+  private def dispatch(active: ImperativeSettings, declared: DeclaredDirectory, transactions: ImperativeUnit[F],
+    request: AccountRequest, found: AccountRoute): F[AccountProblem, AccountReply] = {
     val previous = request.sessionSecret
     def event(kind: AccountEventKind, actor: Option[String], target: Option[String], outcome: Option[String]): AccountEvent =
       AccountEvent(kind, actor, target, outcome, request.clientAddress)
@@ -259,13 +277,13 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate, 
     found.endpoint match {
       case E.Policy =>
         noBody(request.body)
-        IO.pure(ok(ImperativeAccountJson.policy(active)))
+        F.pure(ok(ImperativeAccountJson.policy(active)))
       case E.Signup =>
         val fields = body(request.body, Set("username", "email", "password", "totpSecret", "totpCode", "requireTotp"), Set.empty)
         val (name, email, offered) = (fields.text("username", MaximumTextLength), fields.text("email", EmailMaximumLength), credentials(fields))
         admitted(request, CredentialEndpoint.Signup) {
-          holding(limiter.reserveSignup(request.clientAddress)) { hold =>
-            gate.run(unit(transactions)(core => hold.keepWhen(core.signup(name, email, offered, previous)) { case Completed(_) => true; case _ => false })).map {
+          limits.signup(request.clientAddress) { hold =>
+            limits.run(unit(transactions)(core => hold.keepWhen(core.signup(name, email, offered, previous)) { case Completed(_) => true; case _ => false })).map {
               case Some(Completed(SignupResult.Pending)) =>
                 AccountReply(Accepted, ImperativeAccountJson.signupPending, CookieEffect.Keep, None,
                   Vector(event(AccountEventKind.Signup, None, Some(name), Some(AccountStatus.Pending.text))))
@@ -275,7 +293,7 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate, 
               case Some(refused: Rejected) => rejection(request, refused, None, None, None)
               case None => unavailable
             }
-          }
+          }.map(_.fold(rateLimited, identity))
         }
       case E.InspectEnrollment =>
         val code = body(request.body, Set("code"), Set.empty).text("code", MaximumTextLength)
@@ -380,43 +398,46 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate, 
   /** One operation of the core for a caller without a session: `work` in units of work of `transactions`, with the
     * derivations it asks for made between them (`PasswordDerivations.deriving`). Where it derives, the credential gate
     * brackets the whole of it (`gated`). */
-  private def unit[A](transactions: ImperativeTransactions)(work: ImperativeAccounts => A): IO[A] =
-    derivations.deriving(derived => transactions.run(derived)(work))
+  private def unit[A](transactions: ImperativeUnit[F])(work: ImperativeAccounts => A): F[AccountProblem, A] =
+    derivations.run(derived => transactions.run(derived)(work))
   /** One operation of the core for a caller with a session: as `unit`, with each derivation made in the gate of
     * signed-in callers (`CredentialGate.signedIn`, `PasswordDerivations.derivingWithin`). The gate is asked between two
     * units of work and gives its place back before the next begins; a derivation it turns away fails the operation
     * `AccountFailure("unavailable")`, which `guarded` answers `503` with `Retry-After`. The account whose share of the
     * gate the derivation takes is the session's owner (owner decision Q299): the caller who derives, also where the
     * operation is an administrator's on another account. */
-  private def signedInUnit[A](transactions: ImperativeTransactions, session: AccountCredential)(work: ImperativeAccounts => A): IO[A] =
-    derivations.derivingWithin(gate.signedIn(session.userId)(_))(derived => transactions.run(derived)(work))
-  private def signedInUnit[A](transactions: IndexingAccountTransactions, session: AccountCredential)(work: (ImperativeAccounts, IndexingPreferences) => A): IO[A] =
-    derivations.derivingWithin(gate.signedIn(session.userId)(_))(derived => transactions.run(derived)(work))
+  private def signedInUnit[C, A](transactions: PasswordUnit[F, C], session: AccountCredential)(work: C => A): F[AccountProblem, A] =
+    derivations.runWithin(limits.signedIn(session.userId)(_))(derived => transactions.run(derived)(work))
 
-  /** Maps the failures raised outside the core's returned outcomes: codec, actor binding, aborted transactions. */
-  private def guarded(work: => IO[AccountReply]): IO[AccountReply] = IO.defer(work).recover { case AccountFailure(code) => failure(code, None, Vector.empty) }
+  /** The synchronous request codec and actor binding precede the first unit. Only their declared refusals and
+    * AccountFailure from an aborted unit become replies; other failures propagate to the service's own boundary. */
+  private def guarded(work: => F[AccountProblem, AccountReply]): F[AccountProblem, AccountReply] =
+    F.fromEither(try Right(work) catch { case refused: AccountFailure => Left(refused) }).flatMap(identity).catchAll {
+      case AccountFailure(code) => F.pure(failure(code, None, Vector.empty))
+      case other => F.fail(other)
+    }
 
-  private def admitted(request: AccountRequest, endpoint: CredentialEndpoint)(next: => IO[AccountReply]): IO[AccountReply] =
-    IO(limiter.request(request.clientAddress, endpoint)).flatMap(_.fold(next)(wait => IO.pure(rateLimited(wait))))
-  private def gated(work: IO[AccountReply]): IO[AccountReply] = gate.run(work).map(_.getOrElse(unavailable))
+  private def admitted(request: AccountRequest, endpoint: CredentialEndpoint)(next: => F[AccountProblem, AccountReply]): F[AccountProblem, AccountReply] =
+    limits.request(request.clientAddress, endpoint).flatMap(_.fold(next)(wait => F.pure(rateLimited(wait))))
+  private def gated(work: F[AccountProblem, AccountReply]): F[AccountProblem, AccountReply] = limits.run(work).map(_.getOrElse(unavailable))
 
   /** A browser session is required; a mutation also requires exactly one `X-Account-Actor` naming its owner. */
-  private def authenticated(request: AccountRequest, mutation: Boolean)(work: AccountCredential => IO[AccountReply]): IO[AccountReply] =
+  private def authenticated(request: AccountRequest, mutation: Boolean)(work: AccountCredential => F[AccountProblem, AccountReply]): F[AccountProblem, AccountReply] =
     request.session match {
-      case None => IO.pure(failure(UnauthorizedCode, None, Vector.empty))
+      case None => F.pure(failure(UnauthorizedCode, None, Vector.empty))
       case Some(session) =>
         if (mutation) AccountJson.requireActor(request.actor, session.userId)
         work(session)
     }
-  private def selfService(request: AccountRequest, session: AccountCredential, run: IO[AccountOutcome[Unit]], kind: AccountEventKind,
-    outcome: Option[String]): IO[AccountReply] = {
+  private def selfService(request: AccountRequest, session: AccountCredential, run: F[AccountProblem, AccountOutcome[Unit]], kind: AccountEventKind,
+    outcome: Option[String]): F[AccountProblem, AccountReply] = {
     val self = Some(session.userId)
     run.map(reply(request, _, self, self, self)(_ =>
       AccountReply(Ok, ImperativeAccountJson.ok, CookieEffect.Keep, None, Vector(AccountEvent(kind, self, self, outcome, request.clientAddress)))))
   }
   /** Admin actions with an empty request body and an `{ok:true}` answer. */
-  private def administered(request: AccountRequest, transactions: ImperativeTransactions)(
-    work: (ImperativeAccounts, AccountCredential) => AccountOutcome[Unit], kind: AccountEventKind, target: Option[String]): IO[AccountReply] =
+  private def administered(request: AccountRequest, transactions: ImperativeUnit[F])(
+    work: (ImperativeAccounts, AccountCredential) => AccountOutcome[Unit], kind: AccountEventKind, target: Option[String]): F[AccountProblem, AccountReply] =
     authenticated(request, mutation = true) { session =>
       body(request.body, Set.empty, Set.empty)
       signedInUnit(transactions, session)(work(_, session)).map(administration(request, session, kind, target))
@@ -431,25 +452,12 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate, 
     * of the in-memory window before the password is checked and keep it only when the proof failed (design
     * §4.6.3); an imperative actor's proofs count on its row.
     */
-  private def proven(declared: DeclaredDirectory, session: AccountCredential)(work: Hold => IO[AccountReply]): IO[AccountReply] =
-    if (declared.contains(session.userId)) holding(limiter.reserveProof(session.userId))(work) else work(new Hold(None))
+  private def proven(declared: DeclaredDirectory, session: AccountCredential)(work: AttemptHold => F[AccountProblem, AccountReply]): F[AccountProblem, AccountReply] =
+    if (declared.contains(session.userId)) limits.proof(session.userId)(work).map(_.fold(rateLimited, identity)) else work(new AttemptHold(() => ()))
   private def proofFailed(outcome: AccountOutcome[?]): Boolean = outcome match {
     case Rejected(AccountRejection.ProofRejected, _) => true
     case _ => false
   }
-
-  /** Runs `work` with a reserved slot that is refunded unless `work` decided, inside its transaction, to keep
-    * it. The refund also happens when `work` fails, is refused by the gate or is cancelled, waiting or not.
-    */
-  private def holding(reserve: => Either[Duration, AttemptReservation])(work: Hold => IO[AccountReply]): IO[AccountReply] =
-    IO.uncancelable { poll =>
-      IO(reserve).flatMap {
-        case Left(wait) => IO.pure(rateLimited(wait))
-        case Right(reservation) =>
-          val hold = new Hold(Some(reservation -> limiter))
-          poll(work(hold)).guarantee(IO(hold.settle()))
-      }
-    }
 
   /** `owner` is the account whose counters the operation checks (for `account.locked`), `target` the account
     * a rejected fresh proof was meant for (for `account.proof.rejected`).
@@ -473,25 +481,14 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate, 
 
 }
 object ImperativeAccountApi {
-  /** One reserved limiter slot. `keepWhen` runs inside the transaction, so a slot is kept as soon as the attempt
-    * counts, even if the reply is never delivered; `settle` refunds a slot that was not kept, exactly once.
-    */
-  private final class Hold(slot: Option[(AttemptReservation, AttemptLimiter)]) {
-    private val decided = new java.util.concurrent.atomic.AtomicBoolean(false)
-    def keepWhen[A](outcome: AccountOutcome[A])(counts: AccountOutcome[A] => Boolean): AccountOutcome[A] = {
-      if (counts(outcome)) decided.set(true)
-      outcome
-    }
-    def settle(): Unit = if (decided.compareAndSet(false, true)) slot.foreach((reservation, limiter) => limiter.refund(reservation))
-  }
-  private val Ok = 200
-  private val Accepted = 202
-  private val NotFoundCode = "not-found"
-  private val UnauthorizedCode = "unauthorized"
+  private[auth] val Ok = 200
+  private[auth] val Accepted = 202
+  private[auth] val NotFoundCode = "not-found"
+  private[auth] val UnauthorizedCode = "unauthorized"
   private val UnavailableCode = "unavailable"
   private val RateLimitedCode = "rate-limited"
-  private val RequiredOn = "on"
-  private val RequiredOff = "off"
+  private[auth] val RequiredOn = "on"
+  private[auth] val RequiredOff = "off"
   /** `Retry-After` of a `503`, whose cause (saturation, a fault) gives no better estimate. */
   val UnavailableRetryAfterSeconds = 5L
   private val PathSeparator = "/"
@@ -507,11 +504,11 @@ object ImperativeAccountApi {
     RateLimitedCode -> 429,
     UnavailableCode -> 503)
 
-  private def ok(body: Json): AccountReply = AccountReply(Ok, body, CookieEffect.Keep, None, Vector.empty)
+  private[auth] def ok(body: Json): AccountReply = AccountReply(Ok, body, CookieEffect.Keep, None, Vector.empty)
   /** `Retry-After` of a wait: whole seconds, rounded up, at least one. */
   def retryAfterSeconds(wait: Duration): Long = math.max(1L, wait.getSeconds + (if (wait.getNano > 0) 1L else 0L))
   /** Sanitized `{error:{code,message}}`; 429 and 503 carry `Retry-After`. */
-  private def failure(code: String, wait: Option[Duration], events: Vector[AccountEvent]): AccountReply = {
+  private[auth] def failure(code: String, wait: Option[Duration], events: Vector[AccountEvent]): AccountReply = {
     val safe = if (Statuses.contains(code)) code else UnavailableCode
     val retryAfter = safe match {
       case RateLimitedCode => Some(wait.fold(UnavailableRetryAfterSeconds)(retryAfterSeconds))
@@ -520,10 +517,10 @@ object ImperativeAccountApi {
     }
     AccountReply(Statuses(safe), AccountJson.failure(safe), CookieEffect.Keep, retryAfter, events)
   }
-  private def rateLimited(wait: Duration): AccountReply = failure(RateLimitedCode, Some(wait), Vector.empty)
-  private val unavailable: AccountReply = failure(UnavailableCode, None, Vector.empty)
+  private[auth] def rateLimited(wait: Duration): AccountReply = failure(RateLimitedCode, Some(wait), Vector.empty)
+  private[auth] val unavailable: AccountReply = failure(UnavailableCode, None, Vector.empty)
   /** A submitted name, kept for an event only when it is a well-formed username. */
-  private def username(value: String): Option[String] = Some(ImperativePolicy.fold(value)).filter(ImperativePolicy.validUsername)
+  private[auth] def username(value: String): Option[String] = Some(ImperativePolicy.fold(value)).filter(ImperativePolicy.validUsername)
 
   private val Placeholders = Set(AccountEndpoint.Username, AccountEndpoint.Enrollment)
 

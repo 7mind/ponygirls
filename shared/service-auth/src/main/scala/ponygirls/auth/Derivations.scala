@@ -1,6 +1,8 @@
 package ponygirls.auth
 
 import cats.effect.IO
+import izumi.functional.bio.Error2
+import ponygirls.runtime.{CheckedIO, CheckedIOError}
 import scala.util.control.NoStackTrace
 
 /** One password derivation that an account operation needs: what is derived, and from what. A verification names the
@@ -157,7 +159,7 @@ object Derived {
   * the call: the units of the operation and its derivations are then inside the bracket together. A caller that
   * bounds the derivations alone (the gate's `signedIn`, for callers with a session) passes the bound to
   * `derivingWithin`: each derivation is then made inside it, and no unit of work is. */
-final class PasswordDerivations private[auth] (hasher: PasswordHasher, declared: PasswordHasher) {
+final class PasswordDerivations private[auth] (hasher: PasswordHasher, declared: PasswordHasher) extends PasswordWork[CheckedIO] {
   def this(hasher: PasswordHasher) = this(hasher, PasswordHasher.Pbkdf2)
   import PasswordDerivations.{Maximum, Unavailable}
 
@@ -176,7 +178,10 @@ final class PasswordDerivations private[auth] (hasher: PasswordHasher, declared:
       case Derivation.Hash(password) => derived.hashedAs(password, chars(password)(hasher.hash))
     }
 
-  /** One operation whose units of work are effects: see the class. The derivations run on the blocking pool. */
+  protected def make(derived: Derived, required: DerivationRequired): CheckedIO[AccountFailure, Derived] =
+    IO.blocking(next(derived, required)).map[Either[AccountFailure, Derived]](Right(_)).recover { case refused: AccountFailure => Left(refused) }
+
+  /** The Cats entrypoints for services that run units of their own use the same bounded BIO loop. */
   def deriving[A](unit: Derived => IO[A]): IO[A] = derivingWithin(_.map(Some(_)))(unit)
   /** [[deriving]] with each derivation made inside `bound`, which brackets that derivation and nothing else: the unit
     * that asked for it has ended, and the next begins when `bound` has returned. A derivation that `bound` turns away
@@ -184,12 +189,8 @@ final class PasswordDerivations private[auth] (hasher: PasswordHasher, declared:
     * [[PasswordDerivations.Maximum]] does: nothing of it was written, and the caller may send it again. An operation
     * that used up its derivations asks `bound` for no place. */
   def derivingWithin[A](bound: IO[Derived] => IO[Option[Derived]])(unit: Derived => IO[A]): IO[A] = {
-    def attempt(derived: Derived): IO[A] = IO.defer(unit(derived)).recoverWith {
-      case required: DerivationRequired =>
-        val made = if (derived.made >= Maximum) IO.raiseError[Option[Derived]](AccountFailure(Unavailable)) else bound(IO.blocking(next(derived, required)))
-        made.flatMap(_.fold(IO.raiseError[A](AccountFailure(Unavailable)))(attempt))
-    }
-    attempt(Derived.none)
+    given Error2[CheckedIO] = new CheckedIOError
+    runWithin(work => bound(work.rethrow).map(Right(_)))(derived => AccountIO.password(unit(derived))).rethrow
   }
   /** One operation whose units of work block the calling thread, on which the derivations are then made too. */
   def blocking[A](unit: Derived => A): A = {
@@ -206,5 +207,5 @@ object PasswordDerivations {
     * a sign-in: each replacement of the hash it is judged against; no lock that starts or ends, and no change of
     * whether the service refuses its password). */
   val Maximum = 4
-  private val Unavailable = "unavailable"
+  private[auth] val Unavailable = "unavailable"
 }

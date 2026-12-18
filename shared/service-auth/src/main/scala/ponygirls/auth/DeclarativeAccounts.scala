@@ -1,13 +1,14 @@
 package ponygirls.auth
 
 import cats.effect.{IO, Resource}
-import cats.syntax.all.*
+import distage.{Lifecycle, ModuleDef, Tag}
 import io.circe.Json
+import izumi.functional.bio.{Error2, F}
 import java.sql.Connection
 import java.time.{Clock, Duration}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.auth.boundary.{ConfiguredTokens, Presented}
-import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
+import ponygirls.runtime.{CatsIOInjector, CheckedIO, JdbcDatabase, JdbcFailure}
 import scala.util.Using
 
 /** Long-lived parts of the accounts: the in-memory windows (the per-client sign-in window among them) and the
@@ -24,11 +25,17 @@ object ImperativeRuntime {
   private[auth] def resource(clock: Clock, hasher: PasswordHasher, gate: Resource[IO, CredentialGate]): Resource[IO, ImperativeRuntime] =
     resource(clock, new PasswordDerivations(hasher), gate)
   /** With the derivations given, for tests that observe them. */
-  private[auth] def resource(clock: Clock, derivations: PasswordDerivations, gate: Resource[IO, CredentialGate]): Resource[IO, ImperativeRuntime] =
-    gate.map { gate =>
-      val limiter = new AttemptLimiter(AttemptLimiter.Capacity, AttemptLimiter.RequestsPerAddress, clock)
-      new ImperativeRuntime(new ImperativeAccountApi(limiter, gate, derivations), limiter, gate, clock, derivations)
+  private[auth] def resource(clock: Clock, derivations: PasswordDerivations, gate: Resource[IO, CredentialGate]): Resource[IO, ImperativeRuntime] = {
+    val graph = AccountModule.checkedCredentials ++ new ModuleDef {
+      make[Clock].fromValue(clock)
+      make[AttemptLimiter].from((now: Clock) => new AttemptLimiter(AttemptLimiter.Capacity, AttemptLimiter.RequestsPerAddress, now))
+      make[PasswordDerivations].fromValue(derivations)
+      make[CredentialGate].fromResource(Lifecycle.makePair(gate.allocated))
+      make[ImperativeAccountApi]
+      make[ImperativeRuntime]
     }
+    CatsIOInjector().produceGet[ImperativeRuntime](graph).toCats[IO]
+  }
 }
 
 /** The configuration one account decision uses. A service reads it from its own supplier, which a reload replaces. */
@@ -477,6 +484,38 @@ private[auth] final class ConnectionAccountStore private (c: Connection, history
   def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = IndexingPreferenceSql.store(c, service, policy)
 }
 
+/** Cats boundary for the existing http4s and service callers. Build the policy once at service startup; the
+  * service's credential runtime and transaction owner outlive it. */
+final class DeclarativeAccountService[S <: AccountSnapshot[S]: Tag](storage: AccountStorage, current: () => S, runtime: ImperativeRuntime,
+    indexing: IndexingService, indexingPolicy: IndexingPolicy, passwords: BearerSecretPasswords, installation: DeclaredInstallation[S],
+    lifecycle: AccountLifecycle) {
+  val policy: AccountPolicy[CheckedIO, S] = AccountModule.declared(storage, current, runtime, indexing, indexingPolicy, passwords, installation, lifecycle)
+  def install(s: S): IO[Unit] = policy.install(s).rethrow
+  def reloaded(next: IO[S], publish: Either[Throwable, S] => IO[Unit]): IO[Either[Throwable, S]] =
+    policy.reloaded(AccountIO.reload(next, publish)).map(_.left.map(_.cause))
+  def suspended(s: S): IO[Int] = policy.suspended(s).rethrow
+  def resolve(select: S => Presented): IO[Captured] = policy.resolve(select).rethrow
+  def live(captured: Captured): IO[Boolean] = policy.live(captured).rethrow
+  def identify(select: S => Presented): IO[Identified] = policy.identify(select).rethrow
+  def standing(captured: Captured): IO[Option[Identified]] = policy.standing(captured).rethrow
+  def admitting[A](clientAddress: String)(attempt: LoginAttempt => IO[A])(established: A => Boolean): IO[Either[Duration, A]] =
+    policy.admitting(clientAddress)(a => AccountIO.checked(attempt(a)))(established).rethrow
+  def login(attempt: LoginAttempt, login: String, password: String, previous: Option[String]): IO[Option[SignedIn]] =
+    policy.login(attempt, login, password, previous).rethrow
+  def imperativeLogin(attempt: LoginAttempt, s: S, settings: ImperativeSettings, body: Json, presented: Option[String], clientAddress: String): IO[AccountReply] =
+    policy.imperativeLogin(attempt, s, settings, body, presented, clientAddress).rethrow
+  def imperativeRequest(s: S, settings: ImperativeSettings, method: String, path: String, body: Option[Json], actor: Vector[String],
+      presented: Option[String], clientAddress: String): IO[AccountReply] =
+    policy.imperativeRequest(s, settings, method, path, body, actor, presented, clientAddress).rethrow
+  def indexingRequest(s: S, method: String, path: String, body: Option[Json], actor: Vector[String], presented: Option[String], clientAddress: String): IO[AccountReply] =
+    policy.indexingRequest(s, method, path, body, actor, presented, clientAddress).rethrow
+  def logout(captured: Captured, actor: Option[Vector[String]]): IO[Unit] = policy.logout(captured, actor).rethrow
+  def account(captured: Captured): IO[AccountView] = policy.account(captured).rethrow
+  def issue(captured: Captured, name: String, requested: Vector[String], actor: Vector[String]): IO[AccountIssued] =
+    policy.issue(captured, name, requested, actor).rethrow
+  def revoke(captured: Captured, id: String, actor: Vector[String]): IO[Unit] = policy.revoke(captured, id, actor).rethrow
+}
+
 /** The declared users' accounts over the shared tables: credential resolution (configured tokens first, then issued
   * tokens; browser sessions), password login, the five account endpoints' operations and the imperative and indexing
   * dispatch. Every account decision reads the configuration once through `current` (in the transaction where the
@@ -503,12 +542,11 @@ private[auth] final class ConnectionAccountStore private (c: Connection, history
   * therefore more than one transaction: each one that lacks a derivation ends without writing, and the one that
   * lacks none decides and commits. The configuration is read in each of them, so the last reads it last.
   */
-final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountStorage, current: () => S, runtime: ImperativeRuntime,
-    indexing: IndexingService, indexingPolicy: IndexingPolicy, passwords: BearerSecretPasswords, installation: DeclaredInstallation[S],
-    lifecycle: AccountLifecycle) {
-  import DeclarativeAccountService.*
-  /** The configuration last installed; a reload's announcements compare against it. */
-  private val installed = new AtomicReference[Option[S]](None)
+private[auth] final class DeclarativeAccountPolicy[F[+_, +_]: Error2, S <: AccountSnapshot[S]](storage: AccountWork[F],
+    snapshots: AccountDirectory[F, S], runtime: CredentialProgram[F], clock: Clock, indexing: IndexingService,
+    indexingPolicy: IndexingPolicy, passwords: BearerSecretPasswords, observer: Option[AccountObserver[F]]) extends AccountPolicy[F, S] {
+  import DeclarativeAccountPolicy.*
+  import snapshots.current
   private def refuse(refusal: AccountRefusal): Nothing = throw AccountRefused(refusal)
   private def directory(store: AccountReads, s: S): Vector[AccountUser] = store.directory(s.imperative, s.declared)
 
@@ -516,93 +554,79 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
 
   /** Each notification on its own: a callback that fails is reported to `log` (kind and id, no secret) and changes
     * nothing else; a failing report changes nothing either. */
-  private def tell(credentials: Vector[String], accounts: Vector[String]): IO[Unit] = lifecycle match {
-    case AccountLifecycle.Unobserved => IO.unit
-    case AccountLifecycle.Observed(credentialEnded, accountChanged, log) =>
-      def one(kind: String, id: String, callback: String => IO[Unit]): IO[Unit] = IO.defer(callback(id)).handleErrorWith(failure =>
-        IO.defer(log(s"account lifecycle: $kind $id not delivered (${failure.getClass.getName})")).handleError(_ => ()))
-      credentials.distinct.traverse_(one(CredentialEnded, _, credentialEnded)) *> accounts.distinct.traverse_(one(AccountChanged, _, accountChanged))
+  private def tell(watch: AccountObserver[F], credentials: Vector[String], accounts: Vector[String]): F[Nothing, Unit] = {
+    def one(kind: String, id: String, callback: String => F[NotificationFailure, Unit]): F[Nothing, Unit] =
+      callback(id).catchAll(failure => watch.log(s"account lifecycle: $kind $id not delivered (${failure.kind})").catchAll(_ => F.unit))
+    F.traverse_(credentials.distinct)(one(CredentialEnded, _, watch.credentialEnded)) *>
+      F.traverse_(accounts.distinct)(one(AccountChanged, _, watch.accountChanged))
   }
-  /** `work` in one transaction with a record of what it ends and changes. Observed, the record is told once the commit
-    * succeeded: the whole runs uncancelably, and a failure the storage reports as after the commit (releasing the
-    * connection) is raised after the record was told. */
-  private def committed[A](work: (AccountStore, LifecycleRecord) => A): IO[A] = lifecycle match {
-    case AccountLifecycle.Unobserved => storage.transaction(store => work(store, new LifecycleRecord))
-    case AccountLifecycle.Observed(_, _, _) => IO.uncancelable { _ =>
-      val record = new LifecycleRecord
-      storage.transaction(store => work(store, record)).attempt.flatMap {
-        case Right(result) => tell(record.credentials, record.accounts).as(result)
-        case Left(failure) if storage.afterCommit(failure) => tell(record.credentials, record.accounts) *> IO.raiseError(failure)
-        case Left(failure) => IO.raiseError(failure)
-      }
-    }
-  }
+  private val afterCommit: Option[LifecycleRecord => F[Nothing, Unit]] = observer.map(watch => record => tell(watch, record.credentials, record.accounts))
 
   /** Startup and every reload (design §4.8.5): under the directory lock, a declared id or login equal to an
     * active or disabled imperative account fails closed before the declared directory is reconciled; an `Own`
     * installation adds the service's rule in the same transaction. */
-  def install(s: S): IO[Unit] = (installation match {
-    case DeclaredInstallation.Reconciled => storage.transaction(store => store.installDeclared(s.declared, s.users))
-    case DeclaredInstallation.Own(own) => own(s)
-  }) *> IO(installed.set(Some(s)))
+  def install(s: S): F[AccountProblem, Unit] = (snapshots.ownInstallation match {
+    case None => storage.write((store, _) => store.installDeclared(s.declared, s.users), None)
+    case Some(own) => own(s)
+  }) *> snapshots.remember(s)
   /** One reload: the next configuration is installed and its result `publish`ed (a failure included: every request then
     * fails closed until the configuration is repaired); then, observed, the accounts it changed against the configuration
     * installed before are told. Installing, publishing and telling cannot be cancelled; a notification that fails does
     * not change the result. */
-  def reloaded(next: IO[S], publish: Either[Throwable, S] => IO[Unit]): IO[Either[Throwable, S]] = lifecycle match {
-    case AccountLifecycle.Unobserved => next.flatTap(install).attempt.flatTap(publish)
-    case AccountLifecycle.Observed(_, _, _) => next.attempt.flatMap {
-      case Left(failure) => publish(Left(failure)).as(Left(failure))
-      case Right(s) => IO.uncancelable { _ =>
-        IO(installed.get).flatMap(before => install(s).attempt.flatMap {
-          case Left(failure) => publish(Left(failure)).as(Left(failure))
-          case Right(_) => publish(Right(s)) *> before.traverse_(announce(_, s)).as(Right(s))
-        })
+  def reloaded(reload: AccountReload[F, S]): F[ReloadFailure, S] = {
+    def publish(result: Either[ReloadFailure, S]): F[ReloadFailure, S] = reload.publish(result) *> F.fromEither(result)
+    def installing(s: S): F[ReloadFailure, S] = reload.installing(install(s)).as(s)
+    observer match {
+      case None => reload.load.flatMap(installing).attempt.flatMap(publish)
+      case Some(watch) => reload.load.attempt.flatMap {
+        case Left(failure) => publish(Left(failure))
+        case Right(s) => reload.uncancelable {
+          snapshots.installed.flatMap { before =>
+            installing(s).attempt.flatMap(publish).flatMap(installed => F.traverse_(before.toList)(announce(watch, _, installed)).as(installed))
+          }
+        }
       }
     }
   }
   /** The declared accounts whose entry, administrator flag or configured tokens differ, and, when the master switch went
     * off or on, the imperative accounts it suspends or restores (one more read, only when observed). */
-  private def announce(before: S, after: S): IO[Unit] = lifecycle match {
-    case AccountLifecycle.Unobserved => IO.unit
-    case AccountLifecycle.Observed(_, _, log) =>
-      val declared = (before.users ++ after.users).map(_.id).distinct.filter(id =>
-        before.users.find(_.id == id) != after.users.find(_.id == id) || before.declared.admins(id) != after.declared.admins(id) ||
-          !after.configured.sameFor(before.configured, id))
-      val switched = (before.imperative, after.imperative) match {
-        case (Some(_), None) => Some(before)
-        case (None, Some(_)) => Some(after)
-        case _ => None
-      }
-      val imperative = switched.fold(IO.pure(Vector.empty[String])) { on =>
-        storage.read(store => store.directory(on.imperative, on.declared).filter(_.origin == AccountOrigin.Imperative).map(_.id))
-          .handleErrorWith(failure => IO.defer(log(s"account lifecycle: imperative accounts not read (${failure.getClass.getName})"))
-            .handleError(_ => ()).as(Vector.empty))
-      }
-      imperative.flatMap(ids => tell(Vector.empty, declared ++ ids))
+  private def announce(watch: AccountObserver[F], before: S, after: S): F[Nothing, Unit] = {
+    val declared = (before.users ++ after.users).map(_.id).distinct.filter(id =>
+      before.users.find(_.id == id) != after.users.find(_.id == id) || before.declared.admins(id) != after.declared.admins(id) ||
+        !after.configured.sameFor(before.configured, id))
+    val switched = (before.imperative, after.imperative) match {
+      case (Some(_), None) => Some(before)
+      case (None, Some(_)) => Some(after)
+      case _ => None
+    }
+    val imperative = switched.fold(F.pure(Vector.empty[String])) { on =>
+      storage.advisoryRead(store => store.directory(on.imperative, on.declared).filter(_.origin == AccountOrigin.Imperative).map(_.id))
+        .catchAll(failure => watch.log(s"account lifecycle: imperative accounts not read (${failure.kind})").catchAll(_ => F.unit).as(Vector.empty))
+    }
+    imperative.flatMap(ids => tell(watch, Vector.empty, declared ++ ids))
   }
   /** Active imperative accounts that the master switch being off suspends. */
-  def suspended(s: S): IO[Int] = if (s.imperative.nonEmpty) IO.pure(0) else storage.read(_.activeImperativeUsers())
+  def suspended(s: S): F[AccountProblem, Int] = if (s.imperative.nonEmpty) F.pure(0) else storage.read(_.activeImperativeUsers())
 
   // ---- credentials ----
 
   private def authority(c: AccountCredential): Authority = Authority(c.userId, c.userType, c.tokenId)
   private def user(users: Vector[AccountUser], id: String): AccountUser = users.find(u => u.id == id && u.enabled).getOrElse(refuse(AccountRefusal.InvalidCredentials))
-  private def authenticate(s: S, secret: String, cookie: Boolean): IO[Option[Authority]] = {
-    if (cookie) storage.read(store => store.browser(directory(store, s), secret).map(authority))
-    else s.configured.authenticate(secret) match {
-      case Some(token) => IO.pure(Some(Authority(token.userId, token.userType, token.tokenId)))
-      case None => storage.read(store => store.bearer(directory(store, s), secret).map(authority))
+  private def authenticate(select: S => Presented): F[AccountProblem, Option[Captured]] = snapshots.inspect { s =>
+    val presented = select(s)
+    val configured = if (presented.cookie) None else s.configured.authenticate(presented.secret)
+    (s, presented, configured)
+  }.flatMap {
+    case (_, presented, Some(token)) => F.pure(Some(Captured(Authority(token.userId, token.userType, token.tokenId), presented)))
+    case (s, presented, None) => storage.read { store =>
+      val users = directory(store, s)
+      val credential = if (presented.cookie) store.browser(users, presented.secret) else store.bearer(users, presented.secret)
+      credential.map(c => Captured(authority(c), presented))
     }
   }
   /** `select` chooses the presented credential under the configuration this decision reads. */
-  def resolve(select: S => Presented): IO[Captured] = IO.defer {
-    val s = current(); val selected = select(s)
-    authenticate(s, selected.secret, selected.cookie).map(value => Captured(value.getOrElse(refuse(AccountRefusal.InvalidCredentials)), selected))
-  }
-  def live(captured: Captured): IO[Boolean] = IO.defer {
-    authenticate(current(), captured.presented.secret, captured.presented.cookie).map(_.contains(captured.authority))
-  }
+  def resolve(select: S => Presented): F[AccountProblem, Captured] = authenticate(select).fromOption(AccountRefused(AccountRefusal.InvalidCredentials))
+  def live(captured: Captured): F[AccountProblem, Boolean] = authenticate(_ => captured.presented).map(_.exists(_.authority == captured.authority))
   private def configuredIdentity(s: S, presented: Presented): Option[Identified] =
     if (presented.cookie) None
     else s.configured.authenticate(presented.secret).map(token => Identified(Captured(Authority(token.userId, token.userType, token.tokenId), presented),
@@ -612,10 +636,9 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     * under one configuration: the current one for a configured token, decided without waiting; for a lookup, the one
     * read inside the callback of its unit of work, so that a reload published while it waited for a connection decides
     * all of it. */
-  private def identified(selection: S => Presented): IO[Option[Identified]] = IO.defer {
-    val s = current()
-    configuredIdentity(s, selection(s)) match {
-      case found @ Some(_) => IO.pure(found)
+  private def identified(selection: S => Presented): F[AccountProblem, Option[Identified]] =
+    snapshots.inspect(s => configuredIdentity(s, selection(s))).flatMap {
+      case found @ Some(_) => F.pure(found)
       case None => storage.read { store =>
         val now = current()
         val presented = selection(now)
@@ -627,13 +650,12 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
         }
       }
     }
-  }
   /** `resolve` for a service's own routes: the credential `select` chooses, with its display name and administrator
     * flag. */
-  def identify(select: S => Presented): IO[Identified] = identified(select).map(_.getOrElse(refuse(AccountRefusal.InvalidCredentials)))
+  def identify(select: S => Presented): F[AccountProblem, Identified] = identified(select).fromOption(AccountRefused(AccountRefusal.InvalidCredentials))
   /** The captured credential under the current configuration: empty once it no longer authenticates the same authority,
     * otherwise with the display name and administrator flag read now. */
-  def standing(captured: Captured): IO[Option[Identified]] =
+  def standing(captured: Captured): F[AccountProblem, Option[Identified]] =
     identified(_ => captured.presented).map(_.filter(_.captured.authority == captured.authority))
   /** Whether `passwords` keeps `password` from being a password: with `Refused`, the secret of any configured token
     * (enabled owner or not, shared digest or not) or of a live issued token. Every canonical candidate is looked up,
@@ -658,24 +680,23 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     * (`Derivation.SignIn`), so that it fails on the path and with the failure of a wrong password, before any session
     * work. A sign-in whose password ceased or came to be a bearer secret between the two (a token revoked, a reload)
     * is `unauthorized` in the second, without a second derivation (`Derived`, rule 2). */
-  private def signIn(login: String, password: String, previous: Option[String]): IO[SignedIn] = runtime.derivations.deriving { derived =>
-    committed { (store, record) =>
+  private def signIn(login: String, password: String, previous: Option[String]): F[AccountProblem, SignedIn] = runtime.derivations.run { derived =>
+    storage.password({ (store, record) =>
       val s = current()
       val users = directory(store, s)
       val refused = bearerSecret(store, s, users, password)
       val result = store.loginReplacing(users, login, password, derived.refusing(_ => refused), previous)
       result.replaced.foreach(replaced => record.ended(replaced.tokenId))
       SignedIn(user(users, result.session.credential.userId), result.session)
-    }
+    }, afterCommit)
   }
-  private val declarativeLogin: DeclarativeLogin = (login, password, previous) => signIn(login, password, previous)
   /** One sign-in attempt of `clientAddress` in the per-client sign-in window (`AttemptLimiter.signIn`). */
-  def admitting[A](clientAddress: String)(attempt: LoginAttempt => IO[A])(established: A => Boolean): IO[Either[Duration, A]] =
-    runtime.limiter.signIn(clientAddress)(attempt)(established)
+  def admitting[E, A](clientAddress: String)(attempt: LoginAttempt => F[E, A])(established: A => Boolean): F[E, Either[Duration, A]] =
+    runtime.limits.signIn(clientAddress)(attempt)(established)
   /** The declared password login while imperative accounts are off, in the credential gate; `attempt` is used first. Empty
     * when the gate is full and nothing was verified; a refusal is raised. */
-  def login(attempt: LoginAttempt, login: String, password: String, previous: Option[String]): IO[Option[SignedIn]] =
-    IO(attempt.use()) *> runtime.gate.run(signIn(login, password, previous))
+  def login(attempt: LoginAttempt, login: String, password: String, previous: Option[String]): F[AccountProblem, Option[SignedIn]] =
+    runtime.limits.use(attempt) *> runtime.limits.run(signIn(login, password, previous))
   /** One database transaction per unit of an imperative operation; it commits whatever the operation returns, so
     * rejections keep their failure counters (design D27), and rolls back when the operation lacks a derivation
     * (`DerivationRequired`). The configuration is read inside the transaction, never taken from
@@ -683,8 +704,8 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     * decides it — suspension, creation flags and admin flags take effect, and a failed reload fails it closed. With
     * `Refused`, an operation that completed with a bearer secret as its new password is `weak-password` and rolls back;
     * one refused for another reason keeps that reason (its checks that do not depend on the password come first). */
-  private val transactions: ImperativeTransactions = new ImperativeTransactions {
-    def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] = committed { (store, record) =>
+  private val transactions: ImperativeUnit[F] = new ImperativeUnit[F] {
+    def run[A](derived: Derived)(work: ImperativeAccounts => A): F[AccountAbort, A] = storage.password({ (store, record) =>
       val s = current()
       val bearerPassword = new AtomicBoolean(false)
       val result = work(accountCore(store, s, () => directory(store, s), record, derived, bearerPassword))
@@ -692,11 +713,11 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
         case _: AccountOutcome.Completed[?] if bearerPassword.get => throw AccountFailure(WeakPassword)
         case _ => result
       }
-    }
+    }, afterCommit)
   }
   private def accountCore(store: AccountStore, s: S, liveDirectory: () => Vector[AccountUser], record: LifecycleRecord, derived: Derived,
       bearerPassword: AtomicBoolean): ImperativeAccounts =
-    store.imperative(s.imperative, s.declared, liveDirectory, refusing(store, s, liveDirectory, derived, bearerPassword), runtime.clock, record)
+    store.imperative(s.imperative, s.declared, liveDirectory, refusing(store, s, liveDirectory, derived, bearerPassword), clock, record)
   /** The derivations the core may use. With bearer secrets refused, a bearer secret is one the core asks about as
     * refused: it verifies as a wrong password does (`Derivation.Check`), and one offered as a new password is marked
     * in `bearerPassword` (and hashed like any other). Whether a password is a bearer secret is read in the transaction,
@@ -706,44 +727,44 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
       case BearerSecretPasswords.Accepted => derived
       case BearerSecretPasswords.Refused => derived.refusing(password => bearerSecret(store, s, liveDirectory(), password), () => bearerPassword.set(true))
     }
-  /** `POST /login` while the master switch is on: declared logins take `declarativeLogin`, every other login
+  /** `POST /login` while the master switch is on: declared logins take `signIn`, every other login
     * the imperative decision; the reply is decided after commit. `s` is the snapshot taken after the body
     * was read; it routes the request, and each transaction rereads the configuration. With `Refused`, the sign-in is
     * decided without the presented cookie, so that a wrong or refused password does no session work; once a sign-in
     * succeeded, the presented session, if still live, ends in a transaction of its own. */
-  def imperativeLogin(attempt: LoginAttempt, s: S, settings: ImperativeSettings, body: Json, presented: Option[String], clientAddress: String): IO[AccountReply] = {
+  def imperativeLogin(attempt: LoginAttempt, s: S, settings: ImperativeSettings, body: Json, presented: Option[String], clientAddress: String): F[AccountProblem, AccountReply] = {
     def request(previous: Option[String]) =
       AccountRequest(AccountEndpoint.Post, LoginPath, Some(body), Vector.empty, None, previous, clientAddress)
     passwords match {
-      case BearerSecretPasswords.Accepted => runtime.api.login(attempt, settings, s.declared, transactions, declarativeLogin, request(presented))
-      case BearerSecretPasswords.Refused => runtime.api.login(attempt, settings, s.declared, transactions, declarativeLogin, request(None)).flatTap { reply =>
+      case BearerSecretPasswords.Accepted => runtime.api.login(attempt, settings, s.declared, transactions, signIn, request(presented))
+      case BearerSecretPasswords.Refused => runtime.api.login(attempt, settings, s.declared, transactions, signIn, request(None)).tap { reply =>
         reply.cookie match {
           case CookieEffect.Set(_) => replacing(presented)
-          case CookieEffect.Keep => IO.unit
+          case CookieEffect.Keep => F.unit
         }
       }
     }
   }
   /** The presented session, when it is still live, ends: the one this transaction deletes. */
-  private def replacing(presented: Option[String]): IO[Unit] = presented.filter(Secrets.canonical).traverse_ { secret =>
-    committed { (store, record) =>
+  private def replacing(presented: Option[String]): F[AccountProblem, Unit] = F.traverse_(presented.filter(Secrets.canonical).toList) { secret =>
+    storage.write({ (store, record) =>
       val users = directory(store, current())
       store.browser(users, secret).foreach { previous =>
         store.logout(users, secret)
         record.ended(previous.tokenId)
       }
-    }
+    }, afterCommit)
   }
   /** Every account path other than the five existing endpoints. The presented cookie is resolved under the
     * merged directory; the dispatcher revalidates it under its owner's lock before any effect. */
   def imperativeRequest(s: S, settings: ImperativeSettings, method: String, path: String, body: Option[Json], actor: Vector[String],
-      presented: Option[String], clientAddress: String): IO[AccountReply] =
+      presented: Option[String], clientAddress: String): F[AccountProblem, AccountReply] =
     presentedSession(s, presented).flatMap(found =>
       runtime.api.handle(Some(settings), s.declared, transactions, AccountRequest(method, path, body, actor, found, presented, clientAddress)))
   def indexingRequest(s: S, method: String, path: String, body: Option[Json], actor: Vector[String], presented: Option[String],
-      clientAddress: String): IO[AccountReply] = {
-    val transactions = new IndexingAccountTransactions {
-      def run[A](derived: Derived)(work: (ImperativeAccounts, IndexingPreferences) => A): IO[A] = storage.transaction { store =>
+      clientAddress: String): F[AccountProblem, AccountReply] = {
+    val transactions = new IndexingUnit[F] {
+      def run[A](derived: Derived)(work: ((ImperativeAccounts, IndexingPreferences)) => A): F[AccountAbort, A] = storage.password({ (store, record) =>
         // Called with the account owner locks held, after any wait for a proof slot or those locks. A
         // role-only reload need not change a session fingerprint, so check the admitted snapshot too.
         def liveDirectory(): Vector[AccountUser] = {
@@ -751,31 +772,29 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
           if (!s.unchangedIn(now)) throw AccountFailure("conflict")
           directory(store, now)
         }
-        work(accountCore(store, s, () => liveDirectory(), new LifecycleRecord, derived, new AtomicBoolean(false)), store.indexing(indexing, indexingPolicy))
-      }
+        work((accountCore(store, s, () => liveDirectory(), record, derived, new AtomicBoolean(false)), store.indexing(indexing, indexingPolicy)))
+      }, None)
     }
     presentedSession(s, presented).flatMap(found =>
       runtime.api.handleIndexing(indexingPolicy, s.declared, transactions, AccountRequest(method, path, body, actor, found, presented, clientAddress)))
   }
   /** The presented cookie's session under the merged directory. */
-  private def presentedSession(s: S, presented: Option[String]): IO[Option[AccountCredential]] = presented.filter(Secrets.canonical) match {
-    case None => IO.pure(None)
+  private def presentedSession(s: S, presented: Option[String]): F[AccountProblem, Option[AccountCredential]] = presented.filter(Secrets.canonical) match {
+    case None => F.pure(None)
     case Some(secret) => storage.read(store => store.browser(directory(store, s), secret))
   }
   /** `actor` is the `X-Account-Actor` values of the request; `None` for a logout without the account protocol. The
     * configuration is the one read before the unit: a sign-out that was admitted ends its session also when the
     * master switch suspended the account meanwhile, and is answered so. */
-  def logout(captured: Captured, actor: Option[Vector[String]]): IO[Unit] = IO.defer {
-    val s = current()
-    committed { (store, record) =>
+  def logout(captured: Captured, actor: Option[Vector[String]]): F[AccountProblem, Unit] = snapshots.inspect(identity).flatMap { s =>
+    storage.write({ (store, record) =>
       val session = browser(store, s, captured)
       actor.foreach(AccountJson.requireActor(_, session.userId))
       store.logout(directory(store, s), captured.presented.secret)
       record.ended(session.tokenId)
-    }
+    }, afterCommit)
   }
-  def account(captured: Captured): IO[AccountView] = IO.defer {
-    val s = current()
+  def account(captured: Captured): F[AccountProblem, AccountView] = snapshots.inspect(identity).flatMap { s =>
     storage.read { store =>
       val session = browser(store, s, captured)
       AccountView(user(directory(store, s), session.userId), s.configured.listed(session.userId) ++ store.tokens(session.userId))
@@ -800,7 +819,7 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     * suspended by then is `InvalidCredentials` there, and the unit ends without a row: read before the unit, the
     * earlier configuration let the token be committed for a request that the route, which renews the session under
     * the current one, then refused. The switch is judged again when the row was written (`judgedAgain`). */
-  def issue(captured: Captured, name: String, requested: Vector[String], actor: Vector[String]): IO[AccountIssued] = storage.transaction { store =>
+  def issue(captured: Captured, name: String, requested: Vector[String], actor: Vector[String]): F[AccountProblem, AccountIssued] = storage.write({ (store, _) =>
     val s = current()
     // Before the scopes: after the request body this is the only lookup of the session, and one that ended is refused as such.
     val session = browser(store, s, captured)
@@ -810,10 +829,10 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     val issued = store.issue(users, session, name)
     judgedAgain(users, session.userId)
     issued
-  }
+  }, None)
   /** The configuration is read in the transaction, as for `issue` and for the same reason: a revocation that is refused
     * revokes nothing and tells the lifecycle nothing. The switch is judged again when the revocation was written. */
-  def revoke(captured: Captured, id: String, actor: Vector[String]): IO[Unit] = committed { (store, record) =>
+  def revoke(captured: Captured, id: String, actor: Vector[String]): F[AccountProblem, Unit] = storage.write({ (store, record) =>
     val s = current()
     val session = browser(store, s, captured)
     AccountJson.requireActor(actor, session.userId)
@@ -822,9 +841,9 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     store.revoke(users, session, id)
     judgedAgain(users, session.userId)
     record.ended(id)
-  }
+  }, afterCommit)
 }
-object DeclarativeAccountService {
+private object DeclarativeAccountPolicy {
   /** `POST /login` relative to `/api/account/v1`. */
   private val LoginPath = "/login"
   /** The account protocol's failure for an unacceptable new password. */
