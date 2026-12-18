@@ -3,11 +3,12 @@ package ponygirls.retrieval
 import cats.effect.{IO,Ref,Resource}
 import cats.effect.std.Queue
 import cats.syntax.all.*
-import distage.ModuleDef
+import distage.{Activation, ModuleDef}
+import distage.StandardAxis.World
 import org.http4s.{Headers,Uri}
 import org.http4s.client.Client
 import org.typelevel.ci.CIString
-import ponygirls.runtime.{CheckedIO, CheckedModule}
+import ponygirls.runtime.{CatsIOInjector, CheckedIO}
 import java.time.Instant
 import scala.concurrent.duration.*
 
@@ -64,19 +65,13 @@ object HttpEmbeddingService {
     Resource.eval(IO {
       RetrievalChecks(watchInterval>Duration.Zero && manifestDeadline>Duration.Zero,"config","invalid manifest watch interval/deadline")
       check(transport,manifestUrl)
-    }).flatMap(_ => JsonHttp.client(transport.deadline.max(manifestDeadline))).map { http =>
-      CheckedModule.wire[EmbeddingService](new ModuleDef {
-        include(ReportedIdentity.logic[CheckedIO])
-        make[EmbeddingTransport].fromValue(transport)
+    }).flatMap(_ => JsonHttp.client(transport.deadline.max(manifestDeadline))).flatMap { http =>
+      val inputs = new ModuleDef {
         make[Watch].fromValue(Watch(manifestUrl, watchInterval, manifestDeadline))
         make[Client[IO]].fromValue(http)
-        make[CheckedIO[Nothing, Instant]].fromValue(clock.map(Right(_)))
-        make[ManifestEvent => CheckedIO[ModelLog.Lost.type, Unit]].fromValue { event =>
-          IO.defer(events(event)).attempt.map(_.left.map(_ => ModelLog.Lost))
-        }
-        make[ReportedIdentity.Reports[CheckedIO]].from[HttpReports]
         make[EmbeddingService].from[Reported]
-      })
+      }
+      CatsIOInjector().produceGet[EmbeddingService](reporting(transport, events, clock) ++ inputs, Activation(World -> World.Real)).toCats[IO]
     }
 
   /** A service of a declared identity: `endpoint` reaches the embedding operation and states its space. What it serves
@@ -91,22 +86,46 @@ object HttpEmbeddingService {
     }
   }
 
-  private final case class Watch(url: String, interval: FiniteDuration, deadline: FiniteDuration) {
+  private[retrieval] def reporting(transport: EmbeddingTransport, events: ManifestEvent => IO[Unit], clock: IO[Instant]): ModuleDef = new ModuleDef {
+    include(ReportedIdentity.logic[CheckedIO])
+    make[EmbeddingTransport].fromValue(transport)
+    make[CheckedIO[Nothing, Instant]].fromValue(clock.map(Right(_)))
+    make[ManifestEvent => CheckedIO[ModelLog.Lost.type, Unit]].fromValue { event =>
+      IO.defer(events(event)).attempt.map(_.left.map(_ => ModelLog.Lost))
+    }
+    make[ReportedIdentity.Reports[CheckedIO]].tagged(World.Real).from[HttpReports]
+    make[ReportedIdentity.Reports[CheckedIO]].tagged(World.Mock).from[MemoryReports]
+  }
+
+  private[retrieval] final case class Watch(url: String, interval: FiniteDuration, deadline: FiniteDuration) {
     override def toString: String = "Watch(<redacted>)"
   }
-  private final class HttpReports(transport: EmbeddingTransport, watch: Watch, http: Client[IO]) extends ReportedIdentity.Reports[CheckedIO] {
+  private trait CheckedReports extends ReportedIdentity.Reports[CheckedIO] {
+    protected final def withDetails(manifest: EmbeddingManifest): EmbeddingManifest = {
+      RetrievalChecks(manifest.details.nonEmpty,"model-identity","the reported manifest has no details")
+      manifest
+    }
+    final def observe(question: CheckedIO[RetrievalError, EmbeddingManifest]): CheckedIO[ReportedIdentity.Unanswered, EmbeddingManifest] =
+      question.rethrow.attempt.map(_.left.map {
+        case error: RetrievalError => ReportedIdentity.Unanswered(error.code)
+        case _ => ReportedIdentity.Unanswered("internal")
+      })
+  }
+  /** A mutable publication supplied only in the mock world. No report means the service is unreachable. */
+  private final class MemoryReports(publication: Ref[IO, Option[EmbeddingManifest]]) extends CheckedReports {
+    type Key = Unit
+    def credential: CheckedIO[Nothing, Unit] = IO.pure(Right(()))
+    def get(key: Unit): CheckedIO[RetrievalError, EmbeddingManifest] = publication.get.flatMap {
+      case None => IO.pure(Left(RetrievalError("model-transport", "model transport failed")))
+      case Some(manifest) => EmbeddingIO.checked(IO { manifest.validate(); withDetails(manifest) })
+    }
+  }
+  private final class HttpReports(transport: EmbeddingTransport, watch: Watch, http: Client[IO]) extends CheckedReports {
     type Key = String
     def credential: CheckedIO[RetrievalError, Key] = EmbeddingIO.checked(JsonHttp.credential(transport.credentialFile))
     def get(key: Key): CheckedIO[RetrievalError, EmbeddingManifest] =
       EmbeddingIO.checked(JsonHttp.get(http,watch.url,key,watch.deadline,EmbeddingManifest.MaxBytes) { document =>
-        val manifest=EmbeddingManifest.parse(document)
-        RetrievalChecks(manifest.details.nonEmpty,"model-identity","the reported manifest has no details")
-        manifest
-      })
-    def observe(question: CheckedIO[RetrievalError, EmbeddingManifest]): CheckedIO[ReportedIdentity.Unanswered, EmbeddingManifest] =
-      question.rethrow.attempt.map(_.left.map {
-        case error: RetrievalError => ReportedIdentity.Unanswered(error.code)
-        case _ => ReportedIdentity.Unanswered("internal")
+        withDetails(EmbeddingManifest.parse(document))
       })
   }
 
