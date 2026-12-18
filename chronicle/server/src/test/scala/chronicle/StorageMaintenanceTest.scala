@@ -587,7 +587,24 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assertStored(s,"after the pass that removed the staged generation",ofSession.tail*)
   }}
 }
-final class StorageMaintenanceDummyTest extends StorageMaintenanceContract(MemoryAdapter)
+final class StorageMaintenanceDummyTest extends StorageMaintenanceContract(MemoryAdapter) {
+  test("the tick choice routes waits to the supplied callback only when selected, and serving still accepts a transport override") {
+    import chronicle.plugins.StoreModules
+    import distage.{Activation,ModuleDef}
+    val called=new java.util.concurrent.atomic.AtomicBoolean(false)
+    val manual=EpochMaintenance.Schedule(7.seconds,_ => IO(called.set(true)))
+    val choices=EpochTicks.withManual(manual)
+    val overridden=StoreModules.production.overriddenBy(new ModuleDef { make[EpochMaintenance.Schedule].fromValue(manual) })
+    val injector=ChronicleInjector()
+    def probe(schedule: EpochMaintenance.Schedule): IO[Boolean] = schedule.sleep(Duration.Zero) *> IO(called.getAndSet(false))
+    val selected=(for {
+      real <- injector.produceGet[EpochMaintenance.Schedule](choices,Activation(EpochTicks -> EpochTicks.Real)).use(probe)
+      driven <- injector.produceGet[EpochMaintenance.Schedule](choices,Activation(EpochTicks -> EpochTicks.Manual)).use(probe)
+      supplied <- injector.produceGet[EpochMaintenance.Schedule](overridden).use(probe)
+    } yield (real,driven,supplied)).unsafeRunSync()
+    assertEquals(selected,(false,true,true))
+  }
+}
 final class StorageMaintenancePostgresTest extends StorageMaintenanceContract(PostgresAdapter)
 final class StorageMaintenanceClickHouseTest extends StorageMaintenanceContract(chronicle.storage.clickhouse.ClickHouseAdapter)
 /** The same on stores whose configured embedding space is of the form `text`

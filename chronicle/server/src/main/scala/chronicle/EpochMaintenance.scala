@@ -2,7 +2,7 @@ package chronicle
 
 import cats.effect.{IO,Resource}
 import cats.effect.std.Supervisor
-import distage.{Lifecycle,ModuleDef,TagKK}
+import distage.{Activation,Axis,Lifecycle,ModuleDef,TagKK}
 import chronicle.plugins.BackgroundLog
 import logstage.{IzLogger,LogIO2}
 import ponygirls.runtime.CheckedIO
@@ -26,15 +26,29 @@ object EpochMaintenance {
   /** Runs a pass after every `interval` (waited by `sleep`) until released. */
   def resource(maintenance: StorageMaintenance,logger: IzLogger,interval: FiniteDuration,sleep: FiniteDuration => IO[Unit]): Resource[IO,EpochMaintenance] =
     ChronicleInjector().produceGet[EpochMaintenance](EpochMaintenanceModule ++ BackgroundLog ++ new ModuleDef {
+      include(EpochTicks.withManual(Schedule(interval,sleep)))
       make[StorageMaintenance].fromValue(maintenance)
       make[IzLogger].fromValue(logger)
-      make[Schedule].fromValue(Schedule(interval,sleep))
-    }).toCats[IO]
+    },Activation(EpochTicks -> EpochTicks.Manual)).toCats[IO]
 
   private[chronicle] def running(loop: MaintenanceLoop[CheckedIO]): Resource[IO,EpochMaintenance] = for {
     supervisor <- Supervisor[IO](await=false)
     _ <- Resource.make(supervisor.supervise(loop.run.void))(_.cancel)
   } yield new EpochMaintenance(loop.interval)
+}
+
+/** Serving has only the real wait. A caller that drives the loop turn by turn supplies the other choice. */
+private[chronicle] object EpochTicks extends Axis {
+  case object Real extends AxisChoiceDef
+  case object Manual extends AxisChoiceDef
+
+  val production: ModuleDef = new ModuleDef {
+    make[EpochMaintenance.Schedule].tagged(Real).fromValue(EpochMaintenance.Schedule.production)
+  }
+  def withManual(schedule: EpochMaintenance.Schedule): ModuleDef = new ModuleDef {
+    include(production)
+    make[EpochMaintenance.Schedule].tagged(Manual).fromValue(schedule)
+  }
 }
 
 private[chronicle] object EpochMaintenanceModule extends ModuleDef {
