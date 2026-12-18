@@ -1,11 +1,11 @@
 package manure
 
 import java.nio.file.Path
-import ponygirls.runtime.BoundedSecretFile
+import ponygirls.runtime.{BoundedSecretFile,RuntimeFailure}
 import java.security.{MessageDigest, SecureRandom}
 import izumi.functional.bio.{Error2,F,Monad2}
 import ponygirls.storage.StorageFailure
-import ponygirls.auth.boundary.{ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
+import ponygirls.auth.boundary.{ConfigRefusal,ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
 import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReads,AccountReply,AccountRequest,AccountSession,AccountStore,AccountToken,AccountUser,DeclaredDirectory,Derived,IdentityHistory,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccounts,ImperativeSettings,LoginAttempt,Password,Secrets,TotpVault}
 
 object SecretCodec:
@@ -19,12 +19,14 @@ object SecretCodec:
   def canonical(value: String): Boolean = Secrets.canonical(value)
   def equal(a: String, b: String): Boolean = MessageDigest.isEqual(Exact.utf8(a), Exact.utf8(b))
   def verify(candidate: String, digest: String): Boolean = equal(sha256(candidate), digest)
-  def readHash(path: Path): String =
-    // Trusted operator credential references may be managed symlinks, never
-    // payload paths. Reject special leaves before opening and bound the actual
-    // read. Keep the old codec EXACT: one optional LF, never trim/CRLF/casefold.
-    val text = BoundedSecretFile.read(path.toAbsolutePath,65).stripSuffix("\n")
-    Require(text.matches("[0-9a-f]{64}"), "bad-envelope"); text
+  def readHash(path: Path): String = readHash(path,DigestReader.Bounded)
+  private[manure] def readHash(path: Path,digests: DigestReader): String =
+    // The shared codec permits one terminal LF. Preserve the two startup diagnostics.
+    digests.read(path.toString) match
+      case Right(digest) => digest
+      case Left(ConfigRefusal.UnreadableCredentialFile) => throw RuntimeFailure("credential-file")
+      case Left(ConfigRefusal.MalformedCredentialFile) => throw DomainError("bad-envelope")
+      case Left(other) => throw new IllegalStateException(other.toString)
   def readToken(path: Path): String =
     val text = BoundedSecretFile.read(path.toAbsolutePath,44).stripSuffix("\n")
     Require(canonical(text), "bad-envelope"); text
@@ -66,7 +68,8 @@ private[manure] trait AccountDirectory:
   * Runtime file revocation/rotation therefore cannot leave cached grants live.
   * Plain tokens never enter object identity, logs, exception messages or storage.
   */
-final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig]) extends AccountDirectory:
+final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig],digests: DigestReader) extends AccountDirectory:
+  def this(users: Vector[UserConfig],accounts: Option[AccountsConfig]) = this(users,accounts,DigestReader.Bounded)
   /** Declarative users only, imperative accounts switched off. */
   def this(users: Vector[UserConfig]) = this(users,None)
   UserConfig.validate(users)
@@ -79,11 +82,11 @@ final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig]) ex
   }
   private val admins = users.filter(_.admin).map(_.id).toSet
   // Startup validation includes duplicate digest ambiguity.
-  private val initial = users.flatMap(u => u.tokens.map(t => SecretCodec.readHash(t.hashFile)))
+  private val initial = users.flatMap(u => u.tokens.map(t => SecretCodec.readHash(t.hashFile,digests)))
   Require(initial.distinct.size == initial.size, "bad-envelope")
   /** Removed, unreadable or malformed digest files fail closed for their token alone; a digest that several tokens share
     * after start-up matches none of them. */
-  val configured: ConfiguredTokens = ConfiguredTokens.perCheck(UserConfigs.declared(users),DigestReader.Bounded)
+  val configured: ConfiguredTokens = ConfiguredTokens.perCheck(UserConfigs.declared(users),digests)
   def authenticate(token: String): Option[Identity] =
     configured.authenticate(token).map(t => Identity(t.userId,t.userType,t.tokenId,SecretCodec.sha256(token)))
   def accountUsers: Vector[AccountUser] = users.map { u =>
