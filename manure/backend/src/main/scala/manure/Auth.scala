@@ -6,7 +6,7 @@ import java.security.{MessageDigest, SecureRandom}
 import izumi.functional.bio.{Error2,F,Monad2}
 import ponygirls.storage.StorageFailure
 import ponygirls.auth.boundary.{ConfigRefusal,ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
-import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReads,AccountReply,AccountRequest,AccountSession,AccountStore,AccountToken,AccountUser,DeclaredDirectory,Derived,IdentityHistory,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccounts,ImperativeSettings,LoginAttempt,Password,Secrets,TotpVault}
+import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReads,AccountReply,AccountRequest,AccountSession,AccountStore,AccountToken,AccountUser,DeclaredDirectory,Derived,IdentityHistory,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccounts,ImperativeSettings,LoginAttempt,Secrets}
 
 object SecretCodec:
   private val random = new SecureRandom()
@@ -73,12 +73,12 @@ final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig],dig
   /** Declarative users only, imperative accounts switched off. */
   def this(users: Vector[UserConfig]) = this(users,None)
   UserConfig.validate(users)
-  users.foreach(_.passwordHashFile.foreach(Password.readHash))
+  users.foreach(_.passwordHashFile.foreach(path => digests.passwordHash(path).fold(throw _,_ => ())))
   /** Present exactly while the master switch is on; acquisition reads the key file, like the hash files above. */
   val imperative: Option[ImperativeSettings] = accounts.filter(_.enabled).map { a =>
     val key = a.keyFile.getOrElse(throw DomainError("bad-envelope"))
     ImperativeSettings(Auth.Service,a.signup.enabled,a.signup.requireApproval,a.enrollment.enabled,a.signup.maxUsers,
-      java.time.Duration.ofSeconds(a.enrollment.ttlSeconds),a.issuer,a.reservedUsernames.toSet,TotpVault.load(key,Auth.Service))
+      java.time.Duration.ofSeconds(a.enrollment.ttlSeconds),a.issuer,a.reservedUsernames.toSet,digests.vault(key,Auth.Service).fold(throw _,v => v))
   }
   private val admins = users.filter(_.admin).map(_.id).toSet
   // Startup validation includes duplicate digest ambiguity.
@@ -91,8 +91,7 @@ final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig],dig
     configured.authenticate(token).map(t => Identity(t.userId,t.userType,t.tokenId,SecretCodec.sha256(token)))
   def accountUsers: Vector[AccountUser] = users.map { u =>
     val hash = u.passwordHashFile.map { path =>
-      try Password.readHash(path)
-      catch case _: Exception => throw DomainError("unavailable")
+      digests.passwordHash(path).getOrElse(throw DomainError("unavailable"))
     }
     AccountUser(u.id,u.userType,u.displayName,u.login,hash,u.enabled,AccountOrigin.Declarative)
   }

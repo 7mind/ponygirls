@@ -7,7 +7,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.{CharacterCodingException, StandardCharsets}
 import java.nio.file.{Files, Path}
 import java.security.MessageDigest
-import ponygirls.auth.{AccountOrigin, AccountToken, AccountUser, DeclaredDirectory, ImperativeSettings, Password, Secrets, TotpVault}
+import ponygirls.auth.{AccountFailure, AccountOrigin, AccountToken, AccountUser, DeclaredDirectory, ImperativeSettings, Password, Secrets, TotpVault}
 import ponygirls.runtime.BoundedSecretFile
 import scala.collection.concurrent.TrieMap
 import scala.util.control.NonFatal
@@ -30,10 +30,15 @@ object ExactCredentialFile {
   }
 }
 
-/** Reads the SHA-256 digest (64 lower-case hex ASCII, at most one terminal LF) of a configured API token.
-  * Synchronous because a grant can be checked inside a storage transaction. */
+/** One source for configured credentials. Synchronous because a grant can be checked inside a storage transaction. */
 sealed trait DigestReader {
+  /** SHA-256 digest (64 lower-case hex ASCII, at most one terminal LF). Only digest paths may be relative. */
   def read(path: String): Either[ConfigRefusal, String]
+  protected def text(path: Path, limit: Int): Option[String]
+  final def passwordHash(path: Path): Either[AccountFailure, String] =
+    text(path, Password.HashFileMaxBytes).map(_.stripSuffix("\n")).filter(Password.validHash).toRight(AccountFailure("config"))
+  final def vault(path: Path, service: String): Either[AccountFailure, TotpVault] =
+    text(path, TotpVault.KeyFileMaxBytes).toRight(AccountFailure("config")).flatMap(TotpVault.parse(_, service))
 }
 object DigestReader {
   private val Length = 64
@@ -49,28 +54,47 @@ object DigestReader {
     * directory), valid UTF-8, read to the exact length plus one LF; anything else is unreadable. */
   object Bounded extends DigestReader {
     def read(path: String): Either[ConfigRefusal, String] = {
-      val text = try Right(BoundedSecretFile.read(Path.of(path).toAbsolutePath, MaxBytes))
-        catch { case NonFatal(_) => Left(ConfigRefusal.UnreadableCredentialFile) }
-      text.flatMap(parse)
+      val file = try Some(Path.of(path).toAbsolutePath) catch { case NonFatal(_) => None }
+      file.flatMap(text(_, MaxBytes)).toRight(ConfigRefusal.UnreadableCredentialFile).flatMap(parse)
+    }
+    protected def text(path: Path, limit: Int): Option[String] =
+      try Some(BoundedSecretFile.read(path, limit)) catch { case NonFatal(_) => None }
+  }
+
+  private def decode(bytes: Array[Byte], limit: Int): Option[String] =
+    if (bytes.length > limit) None
+    else try Some(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString)
+    catch { case _: CharacterCodingException => None }
+
+  private final case class Reference(path: String)
+  // A digest-only seed cannot supply a password or vault key, even if its digest is malformed.
+  private final class Entry(val digest: Either[ConfigRefusal, String], val accountBytes: Option[Array[Byte]])
+  private def digestOf(bytes: Array[Byte]): Either[ConfigRefusal, String] =
+    decode(bytes, MaxBytes).toRight(ConfigRefusal.UnreadableCredentialFile).flatMap(parse)
+  private def entry(bytes: Array[Byte]): Entry = {
+    val limit = math.max(Password.HashFileMaxBytes, TotpVault.KeyFileMaxBytes)
+    new Entry(digestOf(bytes), Some(bytes.take(limit + 1)))
+  }
+
+  /** An explicit initial digest, never the bearer. Extra synthetic account inputs are opt-in, not configuration.
+    * Neither the input nor the reader renders its contents. */
+  final class Synthetic private (val path: String, private[DigestReader] val initial: Map[Reference, Entry]) {
+    def this(path: String, digest: String) = this(path, Map(Reference(path) ->
+      new Entry(digestOf(digest.getBytes(StandardCharsets.UTF_8)), None)))
+    def withCredential(file: Path, value: String): Synthetic = {
+      val ref = Reference(file.toString)
+      require(file.isAbsolute && !initial.contains(ref), "expected a distinct absolute credential path")
+      new Synthetic(path, initial.updated(ref, entry(value.getBytes(StandardCharsets.UTF_8))))
     }
   }
 
-  private def decode(bytes: Array[Byte]): Either[ConfigRefusal, String] =
-    if (bytes.length > MaxBytes) Left(ConfigRefusal.UnreadableCredentialFile)
-    else try parse(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString)
-    catch { case _: CharacterCodingException => Left(ConfigRefusal.UnreadableCredentialFile) }
-
-  /** An explicit initial digest, never the bearer. Neither the input nor the reader renders its contents. */
-  final class Synthetic(val path: String, digest: String) {
-    private[DigestReader] val initial = decode(digest.getBytes(StandardCharsets.UTF_8))
-  }
-
-  private final case class Reference(path: String)
   final class Dummy(input: Synthetic) extends DigestReader {
-    private val entries = TrieMap(Reference(input.path) -> input.initial)
+    private val entries = TrieMap.from(input.initial)
     def read(path: String): Either[ConfigRefusal, String] =
-      entries.getOrElse(Reference(path), Left(ConfigRefusal.UnreadableCredentialFile))
-    private[boundary] def replace(path: String, bytes: Array[Byte]): Unit = entries.update(Reference(path), decode(bytes))
+      entries.get(Reference(path)).fold(Left(ConfigRefusal.UnreadableCredentialFile))(_.digest)
+    protected def text(path: Path, limit: Int): Option[String] =
+      if (!path.isAbsolute) None else entries.get(Reference(path.toString)).flatMap(_.accountBytes).flatMap(decode(_, limit))
+    private[boundary] def replace(path: String, bytes: Array[Byte]): Unit = entries.update(Reference(path), entry(bytes))
     private[boundary] def remove(path: String): Unit = { entries.remove(Reference(path)); () }
   }
 
@@ -244,7 +268,8 @@ object DeclaredUsers {
         _ <- check(user.login.isDefined == user.passwordHashFile.isDefined && !(user.login.isDefined && user.userType != PasswordUserType), ConfigRefusal.InvalidPasswordCredentials)
         _ <- user.login.traverse_(login => check(rules.login(login), ConfigRefusal.InvalidLogin))
         passwordHash <- user.passwordHashFile.traverse { path =>
-          try Right(Password.readHash(Path.of(path))) catch { case _: Exception => Left(ConfigRefusal.InvalidPasswordFile) }
+          try reader.passwordHash(Path.of(path)).leftMap(_ => ConfigRefusal.InvalidPasswordFile)
+          catch { case _: Exception => Left(ConfigRefusal.InvalidPasswordFile) }
         }
       } yield AccountUser(user.id, user.userType, user.displayName, user.login, passwordHash, user.enabled, AccountOrigin.Declarative)
     }
@@ -299,6 +324,10 @@ object ImperativeConfig {
     */
   def settings(service: String, accounts: Option[ImperativeAccountsConfig], declared: DeclaredDirectory,
       keyFiles: KeyFilePolicy): Either[ConfigRefusal, Option[ImperativeSettings]] =
+    settings(service, accounts, declared, keyFiles, DigestReader.Bounded)
+
+  def settings(service: String, accounts: Option[ImperativeAccountsConfig], declared: DeclaredDirectory,
+      keyFiles: KeyFilePolicy, reader: DigestReader): Either[ConfigRefusal, Option[ImperativeSettings]] =
     accounts match {
       case None => Right(None)
       case Some(a) if !a.enabled => Either.cond(!a.signupEnabled && !a.enrollmentEnabled, None, ConfigRefusal.AccountsFlagsWithoutSwitch)
@@ -307,6 +336,6 @@ object ImperativeConfig {
         issuer <- a.issuer.toRight(ConfigRefusal.AccountsIssuer)
         _ <- Either.cond(declared.users.exists(user => user.enabled && declared.admins(user.id)), (), ConfigRefusal.AccountsAdmin)
       } yield Some(ImperativeSettings(service, a.signupEnabled, a.requireApproval, a.enrollmentEnabled, a.maxUsers,
-        java.time.Duration.ofSeconds(a.enrollmentTtlSeconds), issuer, a.reservedUsernames.toSet, TotpVault.load(Path.of(keyFile), service)))
+        java.time.Duration.ofSeconds(a.enrollmentTtlSeconds), issuer, a.reservedUsernames.toSet, reader.vault(Path.of(keyFile), service).fold(throw _, identity)))
     }
 }

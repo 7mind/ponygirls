@@ -6,7 +6,7 @@ import java.security.{MessageDigest, SecureRandom}
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.spec.{GCMParameterSpec, SecretKeySpec}
-import ponygirls.runtime.BoundedSecretFile
+import ponygirls.auth.boundary.DigestReader
 
 /** Row-shaped encrypted TOTP secret: `keyId`, 12-byte `nonce`, and ciphertext with the 16-byte GCM tag. */
 final case class SealedTotp(keyId: String, nonce: Array[Byte], data: Array[Byte])
@@ -45,16 +45,19 @@ object TotpVault {
   private val TagBytes = 16
   private val KeyBytes = 32
   private val KeyIdChars = 16
-  private val KeyFileMaxBytes = 256
+  private[auth] val KeyFileMaxBytes = 256
 
   /** `keyFile` holds the key as canonical unpadded base64url (43 characters) and one optional terminal LF or CRLF. */
-  def load(keyFile: Path, service: String): TotpVault = {
-    val text = try BoundedSecretFile.read(keyFile, KeyFileMaxBytes).replaceFirst("\\r?\\n\\z", "")
-      catch { case scala.util.control.NonFatal(_) => throw AccountFailure("config") }
-    if (!Secrets.canonical(text)) throw AccountFailure("config")
-    val bytes = Base64.getUrlDecoder.decode(text)
-    assert(bytes.length == KeyBytes)
-    val keyId = MessageDigest.getInstance("SHA-256").digest(bytes).map(b => f"${b & 255}%02x").mkString.take(KeyIdChars)
-    new TotpVault(new SecretKeySpec(bytes, "AES"), keyId, service)
+  def load(keyFile: Path, service: String): TotpVault = DigestReader.Bounded.vault(keyFile, service).fold(throw _, identity)
+
+  private[auth] def parse(input: String, service: String): Either[AccountFailure, TotpVault] = {
+    val text = input.replaceFirst("\\r?\\n\\z", "")
+    if (!Secrets.canonical(text)) Left(AccountFailure("config"))
+    else {
+      val bytes = Base64.getUrlDecoder.decode(text)
+      assert(bytes.length == KeyBytes)
+      val keyId = MessageDigest.getInstance("SHA-256").digest(bytes).map(b => f"${b & 255}%02x").mkString.take(KeyIdChars)
+      Right(new TotpVault(new SecretKeySpec(bytes, "AES"), keyId, service))
+    }
   }
 }

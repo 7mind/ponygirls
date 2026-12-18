@@ -66,7 +66,7 @@ object BlabberAuth {
     // The shared directory refuses an administrator that is not a person with a login.
     val declared = try configured(DeclaredUsers.load(config.users, DeclaredIdRules.Blabber, DigestRead.Snapshot, digests))
       catch { case _: AccountFailure => fail("auth.users.admin", "an administrator is a person of type human with a login") }
-    val imperative = try configured(ImperativeConfig.settings(ServiceName, Some(config.accounts), declared.directory, KeyFilePolicy.NormalizedPath))
+    val imperative = try configured(ImperativeConfig.settings(ServiceName, Some(config.accounts), declared.directory, KeyFilePolicy.NormalizedPath, digests))
       catch { case _: AccountFailure => fail("auth.accounts", "invalid imperative account settings or key file") }
     new BlabberAuth(config, declared.users, declared.directory, imperative, declared.tokens, policy)
   }
