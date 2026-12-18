@@ -2,6 +2,7 @@ package haystack.storage
 
 import cats.effect.IO
 import cats.syntax.all.*
+import haystack.application.TestQueries
 import haystack.domain.{Principal, QualifiedId}
 import haystack.query.SearchInput
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
@@ -36,7 +37,7 @@ private[storage] trait IndexingPreferenceCases extends ContractSuite {
     retrieval.worker(event => IO.raiseError(new AssertionError(event.line))).get.once
 
   protected def page(retrieval: HaystackRetrieval, mode: RetrievalMode, ids: List[String], pending: Long): IO[RetrievalPage] =
-    retrieval.search("witness", mode, Some("p"), false, 0, 10).map { result =>
+    TestQueries(retrieval).search("witness", mode, Some("p"), false, 0, 10).map { result =>
       assertEquals((result.hits.map(_.id), result.total, result.pending), (ids, ids.size.toLong, pending))
       result
     }

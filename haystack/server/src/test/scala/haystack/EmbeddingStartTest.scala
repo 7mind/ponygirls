@@ -2,7 +2,7 @@ package haystack
 
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
-import haystack.application.TestItems
+import haystack.application.{TestItems, TestQueries}
 import haystack.auth.{AccountService, Auth}
 import haystack.domain.Fault
 import haystack.http.{Http, LiveHub, Wire}
@@ -106,7 +106,8 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     def once: IO[Boolean] = retrieval.worker(event => failed.update(_ :+ event)).getOrElse(fail("the server has no worker")).once
     /** The worker until no job is due: how many jobs it had. */
     def drained: IO[Int] = once.flatMap(worked => if (worked) drained.map(_ + 1) else IO.pure(0))
-    def search(text: String, mode: RetrievalMode): IO[RetrievalPage] = retrieval.search(text, mode, Some("p"), false, 0, 20)
+    val queries = TestQueries(retrieval)
+    def search(text: String, mode: RetrievalMode): IO[RetrievalPage] = queries.search(text, mode, Some("p"), false, 0, 20)
     def commit(key: String, title: String): IO[Unit] = storage.items.commit(op(key, document = doc(title)), Alice, Now).void
     /** Whether any job is queued, due or not: asked last in a case, since a claim that finds one takes it. */
     def queued: IO[Boolean] = storage.background.claim(30, EndOfTime).map(_.nonEmpty)
@@ -220,7 +221,7 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
     auth <- IO.blocking(Auth.load(authConfig(world.dir)))
     hub <- LiveHub.create
     accounts = new AccountService(ponygirls.auth.UnitsOpen.counted(server.storage.accounts), () => auth, imperative)
-  } yield new Surface(new Http(() => auth, TestItems(server.storage.items), hub, None, server.retrieval, accounts, None))
+  } yield new Surface(server.queries.http(() => auth, TestItems(server.storage.items), hub, None, accounts, None))
 
   check("a first start with a reported identity adopts the manifest its service reports: the adoption is recorded with its source and the start's time, the index is opened under the manifest's profile, everything the store holds is embedded and found by a semantic query; the service is asked for its manifest once and bound verified") { world =>
     val config = reported(world)
@@ -471,6 +472,23 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
       unread <- start(config); _ = assertEquals(unread, List(ManifestEvent.Unverified(First.id, "model-identity").line))
       credential <- refusal(start(unreadable)); _ = assertEquals(credential, ("RetrievalError", "config"))
       adoptions <- world.store.adoptions; _ = assertEquals(adoptions, List(AdoptedManifest(First, ManifestSource.Reported, T1)))
+    } yield ()
+  }
+
+  check("a refusal reading the saved adoption stops before the provider; it is not an unavailable provider answer") { world =>
+    val config = reported(world)
+    val initial = world.store.serving(config.policy, Main.stated(config), indexing)
+    val failed = RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
+    for {
+      _ <- IO(world.service.serve(First))
+      _ <- initial.migrate(Activity)
+      result <- EmbeddingStart(config, initial.saved *> IO.raiseError(failed), Unwatched, IO.pure(T1),
+        line => world.said.update(_ :+ line), HttpEmbeddingService.declared).use_.attempt
+      lines <- world.said.get
+      _ = assertEquals((result, world.service.manifestQuestions, lines), (Left(failed), 0, Nil))
+      _ <- serving(world, config, Unwatched, T2).use_
+      ledger <- world.store.adoptions
+      _ = assertEquals((world.service.manifestQuestions, ledger), (1, List(AdoptedManifest(First, ManifestSource.Reported, T2))))
     } yield ()
   }
 

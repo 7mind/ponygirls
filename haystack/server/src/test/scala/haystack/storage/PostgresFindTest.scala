@@ -3,6 +3,7 @@ package haystack.storage
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import haystack.query.*
+import haystack.application.TestQueries
 import haystack.retrieval.HaystackRetrieval
 import haystack.storage.postgres.{Migrations, PostgresFind, PostgresItemRepository, Sql}
 import java.lang.reflect.{InvocationTargetException, Method, Proxy}
@@ -158,7 +159,7 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
   // names their table (the index's rule gate names it in each statement of the index, the reads after a page
   // too): beside its path the control sends what the first sending sends beside its one ranked page, statement for
   // statement, each taken once. For a find that is nothing; for a retrieve it is the read of each hit after the page.
-  // The retrieve's control is therefore the index's part of `HaystackRetrieval.search`, asked of the adaptive index
+  // The retrieve's control is therefore the index's part of `RetrievalService.search`, asked of the adaptive index
   // in one unit of work: its query, then that read for each hit of the storage's page.
   check("X3: a find and a retrieve by meaning through the storage read the index's chunks by one ranked page each: no count chooses a scan, and no setting and no statement is of the vector index") {
     val indexing = IndexingPolicy.defaults
@@ -188,7 +189,7 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
       def refusal(result: Either[Throwable, ?]): Option[(String, Throwable)] = result.left.toOption.collect { case error: RetrievalError => (error.code, error.getCause) }
       for {
         storage <- loaded(store, tagged)
-        retrieval = new HaystackRetrieval(policy, profile, storage.index, storage.background, Some(asking), 4)
+        retrieval = TestQueries(new HaystackRetrieval(policy, profile, storage.index, storage.background, Some(asking), 4))
         found <- finds.traverse(asked => sent(storage.items.find(asked)))
         retrieved <- modes.traverse(mode => sent(retrieval.search("deploy", mode, None, false, 0, 10)))
         now <- IO.realTimeInstant

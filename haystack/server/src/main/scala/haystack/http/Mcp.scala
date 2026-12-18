@@ -3,14 +3,13 @@ package haystack.http
 import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.{Fault,Principal}
-import haystack.ItemApi
+import haystack.{ItemApi,RetrievalApi}
 import haystack.query.{SearchInput,InvalidQuery,InvalidCursor}
-import haystack.retrieval.HaystackRetrieval
 import io.circe.{Json,HCursor}
-import ponygirls.retrieval.{RetrievalError,RetrievalMode,RetrievalPage,UnavailableReason}
+import ponygirls.retrieval.{RetrievalError,RetrievalMode}
 
 /** External JSON-RPC MCP stays MCP, not a generated application envelope. */
-final class Mcp(service:ItemApi,retrieval:HaystackRetrieval) {
+final class Mcp(service:ItemApi,retrieval:RetrievalApi) {
   private def obj(fields:(String,Json)*):Json=Json.obj(fields*)
   private def str(s:String):Json=Json.fromString(s)
   private def bool(v:Boolean):Json=Json.fromBoolean(v)
@@ -100,17 +99,9 @@ final class Mcp(service:ItemApi,retrieval:HaystackRetrieval) {
         val offset=optionalNumber("offset").getOrElse(0L)
         if(offset<0||offset>Int.MaxValue) throw Fault("bad-envelope","invalid offset")
         val project=optionalText("project");val includeArchived=optionalFlag("include_archived").getOrElse(false)
-        def page(mode:RetrievalMode):IO[(RetrievalMode,RetrievalPage)]=retrieval.search(query,mode,project,includeArchived,offset.toInt,limit.toInt).map(mode->_)
-        // Default rule: hybrid when offered, otherwise (or when its query embedding is unavailable) lexical with the reason.
-        val served:IO[((RetrievalMode,RetrievalPage),Option[UnavailableReason])]=requested match {
-          case Some(mode)=>page(mode).map(_->None)
-          case None if retrieval.modes.contains(RetrievalMode.Hybrid)=>page(RetrievalMode.Hybrid).map(_->None).recoverWith {
-            case RetrievalError(_,_,Some(reason))=>page(RetrievalMode.Lexical).map(_->Some(reason))
-          }
-          case None=>page(RetrievalMode.Lexical).map(_->Some(UnavailableReason.NotConfigured))
-        }
-        served.map { case ((mode,found),fallback)=>
-          val result=Wire.retrieved(retrieval,mode,found);val notice=fallback.map(reason=>Mcp.lexicalNotice(reason.text))
+        retrieval.search(query,requested,project,includeArchived,offset.toInt,limit.toInt).rethrow.map { served=>
+          val mode=served.mode;val found=served.page
+          val result=Wire.retrieved(retrieval.settings,mode,found);val notice=served.fallback.map(reason=>Mcp.lexicalNotice(reason.text))
           val lines=List(s"mode: ${Mcp.name(mode)}"+(if(requested.isEmpty)" (default)" else ""))++notice.map("notice: "+_)++
             Option.when(found.pending>0)(Mcp.pendingNote(found.pending))++List(s"${result.countScope}: ${result.total}; ${result.sources.size} shown from offset $offset")++
             result.sources.map(s=>s"${s.key} r${s.revision} ${s.field} ${s.pointer} score ${s.score} ${s.text.replaceAll("\\s+"," ").take(Mcp.SnippetChars)}")

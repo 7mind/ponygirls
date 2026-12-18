@@ -3,6 +3,7 @@ package haystack.storage
 import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.*
+import haystack.application.TestQueries
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import haystack.storage.postgres.{Migrations, PostgresItemRepository, PostgresStorage, Sql}
 import ponygirls.auth.IndexingPolicy
@@ -45,13 +46,14 @@ class ProjectionTransactionTest extends ContractSuite {
     _ = assert(!bodies.exists(_.contains("not-for-retrieval"))); _ = assert(!bodies.exists(_.contains("9007199254740993")))
     replay <- repo.commit(operation, Alice, Later); _ = assertEquals(replay, first.copy(replayed = true))
     after <- snapshot(db); _ = assertEquals(after, before)
-    page <- retrieval.search("searchable", RetrievalMode.Lexical, Some("p"), false, 0, 20)
+    queries = TestQueries(retrieval)
+    page <- queries.search("searchable", RetrievalMode.Lexical, Some("p"), false, 0, 20)
     _ = assertEquals(page.hits.map(_.id), List("p:a")); _ = assertEquals(page.hits.head.version, s"1/${retrieval.policy.id}")
     archived <- IO(op(revision = 1L, document = operation.documentCanonical.replace("\"actual\"", "\"archived\"")))
     _ <- repo.commit(archived, Bot, Later)
-    hidden <- retrieval.search("searchable", RetrievalMode.Lexical, Some("p"), false, 0, 20)
+    hidden <- queries.search("searchable", RetrievalMode.Lexical, Some("p"), false, 0, 20)
     _ = assertEquals(hidden.hits, Nil)
-    explicit <- retrieval.search("searchable", RetrievalMode.Lexical, Some("p"), true, 0, 20)
+    explicit <- queries.search("searchable", RetrievalMode.Lexical, Some("p"), true, 0, 20)
     _ = assertEquals(explicit.hits.map(_.id), List("p:a")); _ = assertEquals(explicit.hits.head.version, s"2/${retrieval.policy.id}")
     jobs <- db.transaction(c => Sql.rows(c, "SELECT state FROM pony_retrieval_jobs ORDER BY epoch")(_.getString(1)))
     _ = assertEquals(jobs, Vector("Superseded", "Queued"))

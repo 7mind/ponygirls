@@ -4,6 +4,7 @@ import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.*
 import haystack.query.*
+import haystack.application.TestQueries
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
 import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresSearch,PostgresStorage,Sql}
 import ponygirls.retrieval.postgres.PostgresRetrieval
@@ -57,7 +58,7 @@ class PostgresQueryResourceTest extends ContractSuite {
     _<-Migrations.initialize(db,Activity)
     policy=ProjectionPolicy("bounded-backfill-test",true,Vector("/public"),4096)
     storage=new PostgresStorage(db,policy,new PostgresRetrieval("haystack",None),None)
-    retrieval=new HaystackRetrieval(policy,None,storage.index,storage.background,None,4)
+    retrieval=TestQueries(new HaystackRetrieval(policy,None,storage.index,storage.background,None,4))
     legacy=new PostgresItemRepository(db)
     _<-legacy.commit(op("p:one",document=doc("old","{\"public\":\"old content\"}")),Alice,Now)
     _<-legacy.commit(op("p:one",1,doc("new","{\"public\":\"current content\"}")),Bot,Later)

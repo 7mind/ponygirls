@@ -3,7 +3,7 @@ package haystack.http
 import cats.effect.{Deferred,IO,Resource}
 import cats.syntax.all.*
 import haystack.{api,domain}
-import haystack.application.TestItems
+import haystack.application.{TestItems,TestQueries}
 import haystack.auth.{AccountService,Auth,RequestHeaders}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
 import haystack.storage.{ContractSuite,ItemRepository,MemoryStorageAdapter,StorageAdapter,TestSupport}
@@ -78,7 +78,7 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
     // Two storages over the one store: the server with an embedding profile, which writes, and the lexical-only one.
     profiled=store.open(policy,profile,IndexingPolicy.defaults)
     unprofiled=store.open(policy,None,IndexingPolicy.defaults)
-    servers<-Resource.eval(for {
+    (auth,hub,accounts,configured,failing,lexical,embeddings,service)<-Resource.eval(for {
       _<-profiled.migrate(TestSupport.Activity)
       auth=Auth.load(config(dir))
       hub<-LiveHub.create
@@ -94,10 +94,12 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
       _<-configured.worker(_=>IO.unit).get.once.iterateWhile(identity)
       // Committed and queued after the worker ran: never published.
       _<-commit(unpublished,published.length+1)
-      service=TestItems(repository)
-      http=(retrieval:HaystackRetrieval)=>new Http(()=>auth,service,hub,None,retrieval,accounts,None)
-    } yield Servers(http(lexical),http(configured),http(failing),embeddings))
-  } yield servers
+    } yield (auth,hub,accounts,configured,failing,lexical,embeddings,TestItems(repository)))
+    http=(binding:HaystackRetrieval)=>TestQueries.serving(binding,()=>auth,service,hub,accounts)
+    lexicalHttp<-http(lexical)
+    configuredHttp<-http(configured)
+    failingHttp<-http(failing)
+  } yield Servers(lexicalHttp,configuredHttp,failingHttp,embeddings)
   private val surface=new Fixture[Servers]("three find servers over one store") {
     private var allocated=Option.empty[(Servers,IO[Unit])]
     def apply():Servers=allocated.fold(fail("servers were not started"))(_._1)
@@ -190,6 +192,23 @@ abstract class FindHttpContract(adapter:StorageAdapter) extends ContractSuite {
       assertEquals(unavailable(find(surface().configured,s"mode:hybrid ($twoTexts)")),EmbeddingFailed)
     } finally surface().embeddings.failing.set(Set.empty)
     assertEquals(answered(found(find(surface().configured,twoTexts))),(Some(api.RetrievalMode.Hybrid),true,None,Some(100)))
+  }
+  check("a failed first embedding stops the batch and the resumed lexical page asks for no embeddings after recovery") {
+    val query="deploy OR staging OR rollback"
+    val embeddings=surface().embeddings
+    embeddings.failing.set(Set("deploy"))
+    val first=try {
+      embeddings.asked.clear()
+      val result=found(find(surface().configured,query,limit=2))
+      assertEquals(embeddings.asked.asScala.toList,List("deploy"))
+      result
+    } finally embeddings.failing.set(Set.empty)
+    assert(first.cursor.nonEmpty)
+    val resumed=found(find(surface().configured,query,limit=2,cursor=first.cursor))
+    assertEquals(embeddings.asked.asScala.toList,List("deploy"))
+    val lexical=found(find(surface().configured,"mode:lexical ("+query+")"))
+    assertEquals(scored(first)++scored(resumed),scored(lexical))
+    assertEquals(answered(resumed),answered(first))
   }
   check("W2: a directive is served in its mode or refused with the fixed message, never answered in another mode and never with the provider's text") {
     val semantic=found(find(surface().configured,"mode:semantic deploy"))

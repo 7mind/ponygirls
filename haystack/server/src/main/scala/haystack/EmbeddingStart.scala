@@ -2,7 +2,12 @@ package haystack
 
 import cats.effect.{IO,Resource}
 import cats.syntax.all.*
-import ponygirls.retrieval.{AdoptedManifest,Adoption,BoundEmbedding,EmbeddingClient,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTelemetry,HttpEmbeddingService,ManifestEvent,ManifestLedger,RetrievalError,RetrievalProfile}
+import distage.{ModuleDef,TagKK}
+import haystack.application.{AdoptionFailure,ManifestAdoption,ManifestDecision,ManifestNotices,ReportedManifest,SavedManifest}
+import haystack.domain.Fault
+import ponygirls.retrieval.{AdoptedManifest,Adoption,BoundEmbedding,EmbeddingClient,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTelemetry,HttpEmbeddingService,ManifestLedger,RetrievalError,RetrievalProfile}
+import ponygirls.runtime.{CatsIOInjector,CheckedIO}
+import ponygirls.storage.StorageFailure
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.FiniteDuration
@@ -17,7 +22,8 @@ final class ServingEmbedding(val binding:BoundEmbedding,val client:EmbeddingClie
 /** What a start decided of the embedding identity of a server whose configuration has the block
   * `retrieval.embedding`, before its index is opened ([[EmbeddingStart.apply]]): `adoption` is the decision, made on
   * the adoption the store had saved, and the index is opened under `profile`. Nothing is written or said yet. */
-final class EmbeddingStart private(service:EmbeddingService,saved:Option[AdoptedManifest],val adoption:Adoption,at:Instant,retrieval:RetrievalConfig,say:String=>IO[Unit]) {
+final class EmbeddingStart private(service:EmbeddingService,decision:ManifestDecision,retrieval:RetrievalConfig,start:ManifestAdoption[CheckedIO]) {
+  val adoption:Adoption=decision.adoption
   def manifest:EmbeddingManifest=adoption.manifest
   /** The profile of the index: the space of the manifest under the corpus policy. */
   val profile:RetrievalProfile=RetrievalProfile(manifest.space,retrieval.policy.id)
@@ -30,7 +36,7 @@ final class EmbeddingStart private(service:EmbeddingService,saved:Option[Adopted
     * source and the time the start read its clock at; a kept and an unverified manifest write nothing. The adoption
     * the ledger then holds as its last is read in the same unit, for [[adopted]]. */
   val record:ManifestLedger=>Unit=ledger=>{
-    Adoption.record(ledger,saved,adoption,service.source,at)
+    Adoption.record(ledger,decision.saved,adoption,service.source,decision.at)
     recorded.set(ledger.current)
   }
   /** The adoption of `manifest` the server runs under, as the ledger gave it in the unit that recorded the decision:
@@ -40,17 +46,7 @@ final class EmbeddingStart private(service:EmbeddingService,saved:Option[Adopted
   def adopted:AdoptedManifest=recorded.get.getOrElse(throw new IllegalStateException("haystack invariant: the start's adoption is asked before the unit that records it"))
   /** Tells the decision, once the unit that recorded it has ended: the line of its event, and after an adoption that
     * replaced another manifest [[EmbeddingStart.EmbeddedAgain]]. */
-  def opened:IO[Unit]={
-    val event=adoption match {
-      case Adoption.Kept(manifest)=>ManifestEvent.Kept(manifest.id)
-      case Adoption.Adopted(manifest,replaced)=>ManifestEvent.Adopted(replaced.map(_.id),manifest)
-      case Adoption.Unverified(manifest,code)=>ManifestEvent.Unverified(manifest.id,code)
-    }
-    say(event.line) *> (adoption match {
-      case Adoption.Adopted(_,Some(_))=>say(EmbeddingStart.EmbeddedAgain)
-      case _=>IO.unit
-    })
-  }
+  def opened:IO[Unit]=start.opened(adoption).rethrow
   /** The service bound to the manifest, verified unless the service could not be asked, and the client of the
     * binding. After the index was opened under `profile` and the projection at start has run. What the binding then
     * does while the server runs is `BoundEmbedding`'s: a reported identity is watched, an answer of another manifest
@@ -70,10 +66,27 @@ object EmbeddingStart {
   /** The line a start adds to the shared line of an adoption that replaced another manifest: the two manifests are of
     * different embedding spaces, so the projection at start gives every source the index holds a job under the new
     * profile. The start does not learn how many: the projection answers no count. */
-  val EmbeddedAgain="embedding manifest replaced: what the index holds under the earlier embedding space is embedded again"
-  /** The code of a configuration that cannot be used: the one failure of `EmbeddingService.current` that is not the
-    * service's answer but the start's own. */
-  private val ConfigCode="config"
+  val EmbeddedAgain=ManifestAdoption.EmbeddedAgain
+
+  def logic[F[+_,+_]:TagKK]:ModuleDef=new ModuleDef {
+    make[ManifestAdoption[F]].from[ManifestAdoption.Impl[F]]
+  }
+  /** This graph precedes the HTTP graph: the latter cannot open its index until the start has decided the profile. */
+  private def module(saved:IO[Option[AdoptedManifest]],service:EmbeddingService,clock:IO[Instant],say:String=>IO[Unit]):ModuleDef=new ModuleDef {
+    include(logic[CheckedIO])
+    make[CheckedIO[Nothing,Instant]].fromValue(clock.map(Right(_)))
+    private val last:SavedManifest[CheckedIO]=()=>saved.map[Either[AdoptionFailure,Option[AdoptedManifest]]](Right(_)).recover {
+      case refused:RetrievalError=>Left(refused)
+      case failed:StorageFailure=>Left(failed)
+      case fault:Fault=>Left(fault)
+    }
+    private val reported:ReportedManifest[CheckedIO]=()=>IO.defer(service.current).map[Either[RetrievalError,EmbeddingManifest]](Right(_)).recover {
+      case refused:RetrievalError=>Left(refused)
+    }
+    make[SavedManifest[CheckedIO]].fromValue(last)
+    make[ReportedManifest[CheckedIO]].fromValue(reported)
+    make[ManifestNotices[CheckedIO]].fromValue(line=>say(line).map(Right(_)))
+  }
 
   /** The embedding service the block describes, of its kind. `say` is told every transition of a binding of a
     * reported identity, by the line of its event; `clock` gives the times of a binding's states. Constructing it asks
@@ -112,18 +125,9 @@ object EmbeddingStart {
     * service for the lifetime of the server; a reported identity always uses its own HTTP transport and watch. */
   def apply(retrieval:RetrievalConfig,saved:IO[Option[AdoptedManifest]],timing:Timing,clock:IO[Instant],say:String=>IO[Unit],
     declared:EmbeddingEndpoint=>Resource[IO,EmbeddingService]):Resource[IO,Option[EmbeddingStart]]=
-    retrieval.embedding.traverse(block=>service(block,timing,clock,say,declared).evalMap { service=>for {
-      last<-saved
-      answer<-service.current.attempt.flatMap[Either[String,EmbeddingManifest]] {
-        case Right(manifest)=>IO.pure(Right(manifest))
-        case Left(refused:RetrievalError) if refused.code!=ConfigCode=>IO.pure(Left(refused.code))
-        case Left(other)=>IO.raiseError(other)
+    retrieval.embedding.traverse(block=>service(block,timing,clock,say,declared).flatMap { service=>
+      CatsIOInjector().produceGet[ManifestAdoption[CheckedIO]](module(saved,service,clock,say)).toCats[IO].evalMap { start=>
+        start.decide(retrieval,block).rethrow.map(decision=>new EmbeddingStart(service,decision,retrieval,start))
       }
-      adoption<-IO(Adoption.decide(last,answer))
-      _<-IO(retrieval.fits(adoption.manifest.space,block match {
-        case EmbeddingConfig.Declared(endpoint)=>endpoint.maxInputBytes
-        case EmbeddingConfig.Reported(transport,_)=>transport.maxInputBytes
-      }))
-      at<-clock
-    } yield new EmbeddingStart(service,last,adoption,at,retrieval,say) })
+    })
 }

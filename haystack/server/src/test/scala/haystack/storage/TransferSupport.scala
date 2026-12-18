@@ -2,6 +2,7 @@ package haystack.storage
 
 import cats.effect.IO
 import cats.syntax.all.*
+import haystack.application.TestQueries
 import haystack.domain.*
 import haystack.query.{Search, SearchInput, SearchSort, SearchSummary}
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
@@ -129,7 +130,7 @@ object TransferSupport {
 
   /** The sources of the corpus a lexical query of the index finds on a started storage, by id. */
   def retrieved(storage: HaystackStorage, text: String): IO[Vector[String]] =
-    new HaystackRetrieval(policy, profile, storage.index, storage.background, None, 16).search(text, RetrievalMode.Lexical, None, true, 0, 50).map(_.hits.map(_.id).toVector.sorted)
+    TestQueries(new HaystackRetrieval(policy, profile, storage.index, storage.background, None, 16)).search(text, RetrievalMode.Lexical, None, true, 0, 50).map(_.hits.map(_.id).toVector.sorted)
 
   /** The name the cases' migrations give their target, in the form a retirement holds. */
   val Successor = "memory://127.0.0.1:1/target_of_the_case"

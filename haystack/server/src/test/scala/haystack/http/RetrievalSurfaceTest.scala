@@ -3,7 +3,7 @@ package haystack.http
 import cats.effect.{IO,Resource}
 import cats.syntax.all.*
 import haystack.api
-import haystack.application.TestItems
+import haystack.application.{TestItems,TestQueries}
 import haystack.auth.{AccountService,Auth}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
 import haystack.storage.{ContractSuite,ItemRepository,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
@@ -50,7 +50,7 @@ abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends Contract
     // Two storages over the one store: the server with an embedding profile, which writes, and the lexical-only one.
     profiled=store.open(policy,profile,IndexingPolicy.defaults)
     unprofiled=store.open(policy,None,IndexingPolicy.defaults)
-    servers<-Resource.eval(for {
+    (auth,hub,accounts,configured,failing,lexical,service)<-Resource.eval(for {
       _<-profiled.migrate(TestSupport.Activity)
       auth=Auth.load(config(dir))
       hub<-LiveHub.create
@@ -63,10 +63,12 @@ abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends Contract
       // Committed and queued, never published: no worker runs in this suite.
       _<-repository.commit(TestSupport.op("p:a",document=TestSupport.doc("harbour notes")),TestSupport.Bot,TestSupport.Now)
       _<-(1 to LongItems).toList.traverse_(i=>repository.commit(TestSupport.op(f"$LongProject:i$i%02d",document=TestSupport.doc(LongTitle)),TestSupport.Bot,TestSupport.Now))
-      service=TestItems(repository)
-      http=(retrieval:HaystackRetrieval)=>new Http(()=>auth,service,hub,None,retrieval,accounts,None)
-    } yield Servers(http(lexical),http(configured),http(failing)))
-  } yield servers
+    } yield (auth,hub,accounts,configured,failing,lexical,TestItems(repository)))
+    http=(binding:HaystackRetrieval)=>TestQueries.serving(binding,()=>auth,service,hub,accounts)
+    lexicalHttp<-http(lexical)
+    configuredHttp<-http(configured)
+    failingHttp<-http(failing)
+  } yield Servers(lexicalHttp,configuredHttp,failingHttp)
   private val surface=new Fixture[Servers]("three retrieval servers over one store") {
     private var allocated=Option.empty[(Servers,IO[Unit])]
     def apply():Servers=allocated.fold(fail("servers were not started"))(_._1)
@@ -160,6 +162,14 @@ abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends Contract
     assertEquals(retrieveTool(surface().lexical,"mode"->Json.fromString("lexical")).field("notice"),Json.Null)
   }
 
+  check("MCP: a defaulted fallback keeps the project, offset and limit of the failed hybrid request") {
+    val project="project"->Json.fromString(LongProject)
+    val all=retrieveTool(surface().configured,project,"mode"->Json.fromString("lexical"),"limit"->Json.fromInt(LongItems))
+    val page=retrieveTool(surface().failing,project,"offset"->Json.fromInt(7),"limit"->Json.fromInt(3))
+    assertEquals(all.keys.length,LongItems)
+    assertEquals((page.keys,page.field("total")),(all.keys.slice(7,10),all.field("total")))
+  }
+
   check("MCP: retrieve keeps every hit line when its text exceeds 8000 characters") {
     val page=retrieveTool(surface().lexical,"project"->Json.fromString(LongProject),"mode"->Json.fromString("lexical"),"limit"->Json.fromInt(50))
     val hits=page.text.linesIterator.filter(_.startsWith(LongProject+":")).toList
@@ -185,7 +195,7 @@ abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends Contract
         repo=storage.items
         _<-storage.initializeProjection
         accounts=new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts),()=>auth,imperative)
-      } yield (new Http(()=>auth,TestItems(repo),hub,None,retrieval,accounts,None),repo)
+      } yield (TestQueries(retrieval).http(()=>auth,TestItems(repo),hub,None,accounts,None),repo)
       def browseKeys(http:Http,query:String):List[String]={
         val search=api.SearchRequest(query,Some("p"),10,None,api.SearchSort("key","asc"))
         val (status,browse)=call(http,Method.POST,"/api/v1/search",Some(Wire.encode(api.SearchRequest.codecJson,search)))

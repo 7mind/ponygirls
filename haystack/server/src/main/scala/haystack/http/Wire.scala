@@ -3,7 +3,7 @@ package haystack.http
 import baboon.runtime.shared.{BaboonCodecContext,BaboonJsonCodec}
 import haystack.domain.*
 import haystack.api
-import haystack.retrieval.HaystackRetrieval
+import haystack.application.RetrievalSettings
 import io.circe.Json
 import ponygirls.losslessjson.LosslessJson
 import ponygirls.retrieval.{RetrievalMode,RetrievalPage}
@@ -32,7 +32,7 @@ object Wire {
     case RetrievalMode.Semantic=>api.RetrievalMode.Semantic
     case RetrievalMode.Hybrid=>api.RetrievalMode.Hybrid
   }
-  def capabilities(retrieval:HaystackRetrieval):api.RetrievalCapabilities=api.RetrievalCapabilities(retrieval.modes.map(apiMode))
+  def capabilities(retrieval:RetrievalSettings):api.RetrievalCapabilities=api.RetrievalCapabilities(retrieval.modes.map(apiMode))
   private def evidence(value:haystack.query.Evidence):api.FindEvidence={
     val kind=value.kind match {
       case haystack.query.EvidenceKind.Words=>api.FindEvidenceKind.Words
@@ -45,7 +45,7 @@ object Wire {
     answer.page.rows.map(row=>api.FindRecord(summary(row.summary),row.score.map(haystack.query.Score.text),row.description.map(start=>api.FindDescription(start.text,start.cut)),row.evidence.map(evidence).toList)).toList,
     answer.cursor,answer.mode.map(apiMode),answer.defaulted,answer.fallbackReason.map(_.text),answer.relevanceOrdered,answer.page.total,answer.nearestPerText,answer.page.pending)
   /** Shared by `/api/v1/retrieve` and the MCP tool: a semantic/hybrid hit must carry the active profile, space and policy. */
-  def retrieved(retrieval:HaystackRetrieval,mode:RetrievalMode,page:RetrievalPage):api.RetrieveResult={
+  def retrieved(retrieval:RetrievalSettings,mode:RetrievalMode,page:RetrievalPage):api.RetrieveResult={
     val sources=page.hits.map { hit=>
       val revision=hit.version.takeWhile(_!='/').toInt
       val publishedPolicy=hit.version.dropWhile(_!='/').drop(1)

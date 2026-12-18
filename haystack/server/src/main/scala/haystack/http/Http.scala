@@ -6,9 +6,10 @@ import fs2.{Chunk,Stream}
 import haystack.{api,domain}
 import haystack.domain.Fault
 import haystack.auth.*
-import haystack.ItemApi
+import haystack.{ItemApi,RetrievalApi,SharedSessions}
 import haystack.application.FindService
-import haystack.query.{SearchInput,SearchSort,Search,Query,InvalidQuery,QueryDiagnostic,Span}
+import haystack.query.{SearchInput,SearchSort,Search}
+import ponygirls.runtime.CheckedIO
 import org.http4s.*
 import org.http4s.dsl.io.*
 import org.http4s.server.websocket.WebSocketBuilder2
@@ -25,9 +26,9 @@ import java.nio.file.{Files,Path}
 
 /** Transport owns credentials and bounded decoding only. All mutation and
   * search semantics live in the application/repository shared with MCP. */
-final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Path],retrieval:haystack.retrieval.HaystackRetrieval,accounts:AccountService,models:Option[haystack.ServingModels]) {
+final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Path],retrieval:RetrievalApi,accounts:AccountService,models:Option[haystack.ServingModels],
+  finder:FindService[CheckedIO],access:RequestAccess[CheckedIO],tools:Mcp) {
   private val limiter=new RateLimiter
-  private val finder=new FindService(input=>service.find(input).rethrow,retrieval.modes,retrieval.embedding,haystack.query.FindBounds.Production,IO.realTimeInstant)
   /** The principal a route authenticated for the response it returns. The access log labels its row with it and looks
     * the caller up itself only for a response without one. */
   private val authenticatedPrincipal:Key[domain.Principal]=Key.newKey[SyncIO,domain.Principal].unsafeRunSync()
@@ -109,7 +110,9 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
     * answered by `failed`, as it would have been without the check, with the label of its log row and without a
     * renewal of the session; and a result goes on to `succeeded`, with the identity of this check. */
   private def afterWait[A](r:Request[IO],captured:Authenticated,mutate:Boolean,mcp:Boolean)(waited:IO[A])(failed:Throwable=>Response[IO])(succeeded:(A,Authenticated)=>IO[Response[IO]]):IO[Response[IO]]=
-    waited.attempt.flatMap(outcome=>revalidate(r,captured,mutate,mcp).flatMap(current=>outcome.fold(error=>IO.pure(labelled(failed(error),current)),succeeded(_,current))))
+    access.afterWait(waited.attempt.map(Right(_)))(SharedSessions.checked(revalidate(r,captured,mutate,mcp))).rethrow.flatMap { (outcome,current)=>
+      outcome.fold(error=>IO.pure(labelled(failed(error),current)),succeeded(_,current))
+    }
   /** A body, then a handler that waits (a read, a write): two waits, each followed by its check ([[afterWait]]). The
     * handler is given the body only after the check that follows the reading; its result is rendered, or its failure
     * answered, only after the check that follows the handler. A caller revoked meanwhile is unauthorized, whatever
@@ -221,8 +224,7 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
     * and it reads no body. */
   private val modelsRoute:PartialFunction[Request[IO],IO[Response[IO]]]=modelsPlane.fold(PartialFunction.empty[Request[IO],IO[Response[IO]]]) { plane=>
     { case r if plane.routes.isDefinedAt(r)=>handled(admitted(r,mutate=false).flatMap { resolved=>
-      if(!resolved.cookie) IO.raiseError(Fault("unauthorized","browser session required"))
-      else afterWait(r,resolved,mutate=false,mcp=false)(IO.defer(plane.routes(r)))(failure)((answer,current)=>
+      access.browser(resolved).rethrow *> afterWait(r,resolved,mutate=false,mcp=false)(IO.defer(plane.routes(r)))(failure)((answer,current)=>
         IO(if(answer.status.isSuccess) delivered(answer,current) else labelled(answer,current)))
     }) }
   }
@@ -239,8 +241,8 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
     // A failure of the legacy logout is answered without a check of the identity after it: its transaction refuses
     // by its own checks (a browser session of the captured authority), and a check after such a refusal could replace
     // it with its own failure.
-    case r @ POST -> Root / "api" / "v1" / "logout" =>handled {IO(version(r)) *> accounts.resolve(headers(r),mutate=true).flatMap { a=>
-      accounts.logoutLegacy(a) *> hub.endSession(a.token).as(ok(api.Ack.codecJson,api.Ack(true)).putHeaders(Header.Raw(CIString("Set-Cookie"),Sessions.serialize(None,a.secureCookie))))
+    case r @ POST -> Root / "api" / "v1" / "logout" =>handled {IO(version(r)) *> access.logout(headers(r)).rethrow.flatMap { a=>
+      hub.endSession(a.token).as(ok(api.Ack.codecJson,api.Ack(true)).putHeaders(Header.Raw(CIString("Set-Cookie"),Sessions.serialize(None,a.secureCookie))))
     }}
     case r @ GET -> Root / "api" / "v1" / "whoami" =>handled {authedPure(r) { a=>ok(api.Identity.codecJson,Wire.identity(a.principal,getAuth().config.activityProjectId)) }}
     case r @ POST -> Root / "api" / "v1" / "get" =>handled {authed(r) { (_,raw)=>
@@ -257,7 +259,7 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
     }}
     case r @ POST -> Root / "api" / "v1" / "find" =>handled {authed(r) { (_,raw)=>
       val input=Wire.decode(api.FindRequest.codecJson,raw)
-      finder.answer(input.query,input.limit,input.cursor,SearchSort(input.sort.field,input.sort.direction),input.preferRelevance,input.evidence).map(answer=>ok(api.FindResult.codecJson,Wire.found(answer)))
+      finder.answer(input.query,input.limit,input.cursor,SearchSort(input.sort.field,input.sort.direction),input.preferRelevance,input.evidence).rethrow.map(answer=>ok(api.FindResult.codecJson,Wire.found(answer)))
     }}
     case r @ POST -> Root / "api" / "v1" / "find-analyze" =>handled {authedBodyPure(r) { raw=>
       val input=Wire.decode(api.QueryRequest.codecJson,raw); val diagnostics=FindService.analyze(input.query)
@@ -267,9 +269,9 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
     case r @ POST -> Root / "api" / "v1" / "retrieve" =>handled {authedResult(r,mutate=false) { (_,raw)=>
       val input=Wire.decode(api.RetrieveRequest.codecJson,raw)
       val mode=Wire.retrievalMode(input.mode)
-      retrieval.search(input.query,mode,input.project,input.includeArchived,input.offset,input.limit).map(mode->_)
-    } { (mode,page)=>ok(api.RetrieveResult.codecJson,Wire.retrieved(retrieval,mode,page)) }}
-    case r @ GET -> Root / "api" / "v1" / "capabilities" =>handled {authedPure(r) { _=>ok(api.RetrievalCapabilities.codecJson,Wire.capabilities(retrieval)) }}
+      retrieval.search(input.query,Some(mode),input.project,input.includeArchived,input.offset,input.limit).rethrow
+    } { answer=>ok(api.RetrieveResult.codecJson,Wire.retrieved(retrieval.settings,answer.mode,answer.page)) }}
+    case r @ GET -> Root / "api" / "v1" / "capabilities" =>handled {authedPure(r) { _=>ok(api.RetrievalCapabilities.codecJson,Wire.capabilities(retrieval.settings)) }}
     case r @ POST -> Root / "api" / "v1" / "history" =>handled {authed(r) { (_,raw)=>
       val input=Wire.decode(api.HistoryRequest.codecJson,raw)
       service.history(input.key).rethrow.map(revisions=>ok(api.HistoryResult.codecJson,api.HistoryResult(revisions.map(v=>api.RevisionInfo(v.revision.toInt,v.modifiedAt.toString,v.modifiedBy,v.tokenId)).toList)))
@@ -280,11 +282,7 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
     }}
     case r @ POST -> Root / "api" / "v1" / "complete" =>handled {authed(r) { (_,raw)=>
       val input=Wire.decode(api.QueryRequest.codecJson,raw)
-      if(input.query.length>Query.MaxChars) throw new InvalidQuery(Vector(QueryDiagnostic(s"query exceeds ${Query.MaxChars} characters",Span(0,input.query.length))))
-      if(input.caret<0 || input.caret>input.query.length ||
-          input.caret>0 && input.caret<input.query.length && Character.isHighSurrogate(input.query.charAt(input.caret-1)) && Character.isLowSurrogate(input.query.charAt(input.caret)))
-        throw Fault("bad-envelope","invalid caret")
-      service.complete(input.query.take(input.caret).split("\\s+").lastOption.getOrElse("")).rethrow.map(values=>ok(api.CompletionResult.codecJson,api.CompletionResult(values.toList)))
+      service.completeAt(input.query,input.caret).rethrow.map(values=>ok(api.CompletionResult.codecJson,api.CompletionResult(values.toList)))
     }}
     case r @ POST -> Root / "api" / "v1" / "values" =>handled {authed(r) { (_,raw)=>service.values(Wire.decode(api.ValuesRequest.codecJson,raw).field).rethrow.map(values=>ok(api.ValuesResult.codecJson,api.ValuesResult(values.toList))) }}
     case r @ GET -> Root / "api" / "v1" / "live" =>handled {socket(r,ws)}
@@ -295,7 +293,7 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
         if(!accept.contains("application/json") || !accept.contains("text/event-stream")) throw Fault("bad-envelope","unsupported accept")
         if(all(r,"MCP-Protocol-Version").exists(_!="2025-11-25")) throw Fault("bad-envelope","unsupported MCP version")
         body(r,Http.RefusedBody.Dropped).flatMap(reading=>afterWait(r,a,mutate=false,mcp=true)(reading)(mcpFailure)((raw,_)=>
-          afterWait(r,a,mutate=false,mcp=true)(new Mcp(service,retrieval).handle(a.principal,raw))(mcpFailure)((result,current)=>
+          afterWait(r,a,mutate=false,mcp=true)(tools.handle(a.principal,raw))(mcpFailure)((result,current)=>
             IO.pure(labelled(result.fold(json(Status.Accepted,Json.Null))(json(Status.Ok,_)),current)))))
       }
     }.handleError(mcpFailure)
@@ -354,19 +352,13 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
     upgradeRejection(r) match {
       case Some(response)=>IO.pure(response)
       case None=>
-        accounts.resolve(h).attempt.flatMap { resolution=>
-        val resolved=resolution match {
-          case Right(value)=>Option.when(value.cookie)(value)
-          case Left(f:Fault) if Set("unauthorized","ambiguous-credentials").contains(f.code)=>None
-          case Left(f:AccountFailure) if f.code=="unauthorized"=>None
-          case Left(error)=>throw error
-        }
+        access.liveCaller(h).rethrow.flatMap { resolution=>
         // This service owns nonce validation. The default builder filters Pong
         // frames, which would otherwise close healthy peers after two heartbeats.
         val upgrade=ws.withFilterPingPongs(false).withHeaders(Headers(Header.Raw(CIString("Cache-Control"),"no-store"),Header.Raw(CIString("Referrer-Policy"),"no-referrer")))
           .withOnNonWebSocketRequest(IO.pure(failure(Fault("bad-envelope","websocket upgrade required")).withStatus(Status.UpgradeRequired)))
           .withOnHandshakeFailure(IO.pure(failure(Fault("bad-envelope","invalid websocket handshake")).putHeaders(Header.Raw(CIString("Sec-WebSocket-Version"),"13"))))
-        (resolved match {
+        (resolution.session match {
           case None=>upgrade.build(Stream.emit(WebSocketFrame.Close(4401,"Sign in required").fold(throw _,identity)),_.drain).map(_.putHeaders(Header.Raw(CIString("Cache-Control"),"no-store"),Header.Raw(CIString("Referrer-Policy"),"no-referrer")))
           case Some(a)=>
             Deferred[IO,Option[WebSocketFrame=>IO[Unit]]].flatMap { receiver=>
@@ -388,7 +380,7 @@ final class Http(getAuth:()=>Auth,service:ItemApi,hub:LiveHub,webRoot:Option[Pat
               upgrade.withOnClose(receiver.complete(None).void).build(outgoing,_.evalMap(frame=>receiver.get.flatMap(_.fold(IO.unit)(_(frame)))))
                 .map(_.putHeaders(Header.Raw(CIString("Cache-Control"),"no-store"),Header.Raw(CIString("Referrer-Policy"),"no-referrer")))
             }
-        }).map(response=>resolution.fold(_=>response,value=>response.withAttribute(authenticatedPrincipal,value.principal)))
+        }).map(response=>resolution.authenticated.fold(response)(value=>response.withAttribute(authenticatedPrincipal,value.principal)))
     }
     }
   }

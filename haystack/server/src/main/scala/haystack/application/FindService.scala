@@ -1,11 +1,10 @@
 package haystack.application
 
-import cats.effect.IO
-import cats.syntax.all.*
 import haystack.domain.Fault
 import haystack.query.*
-import ponygirls.retrieval.{EmbeddingClient, QueryVector, RetrievalError, RetrievalMode, UnavailableReason}
+import izumi.functional.bio.{Error2, F}
 import java.time.Instant
+import ponygirls.retrieval.{RetrievalError, RetrievalMode, UnavailableReason}
 
 /** One answer of the unified search. `mode`: none for a query without search text. `defaulted`: the server chose the
   * mode. `fallbackReason`: why a defaulted answer is lexical. `nearestPerText`: how many records a nearest set holds,
@@ -13,9 +12,7 @@ import java.time.Instant
 final case class FindAnswer(page: FindPage, mode: Option[RetrievalMode], defaulted: Boolean, fallbackReason: Option[UnavailableReason], relevanceOrdered: Boolean,
   nearestPerText: Option[Int], cursor: Option[String])
 
-/** The unified search of the dashboard over a store's `find`: it reads the query, decides the mode, embeds the search
-  * texts and continues cursors. `find`: one page of a store. `modes`: what the server offers. `embedding`: the client
-  * of the query vectors, where one is configured. `bounds`: of a nearest set. `clock`: the instant of an answer.
+/** The unified search of the dashboard over the items' `find`.
   *
   * The decisions are made in this order, and the first refusal is the answer: the limit and the sort (`bad-envelope`);
   * the query (`invalid-query`); the cursor (`invalid-cursor`). Then the mode, for a query with search text: the
@@ -24,50 +21,65 @@ final case class FindAnswer(page: FindPage, mode: Option[RetrievalMode], default
   * the server offers it (`unavailable`, never another mode). Then one query vector for each distinct embedding text,
   * one call after the other in the order of the search texts: a failure makes only a defaulted hybrid answer of a
   * first page lexical, with its reason. Then the store. */
-final class FindService(find: FindInput => IO[FindPage], modes: List[RetrievalMode], embedding: Option[EmbeddingClient], bounds: FindBounds, clock: IO[Instant]) {
-  /** The mode that answers and, for a defaulted lexical answer, why. */
-  private final case class Resolved(mode: RetrievalMode, reason: Option[UnavailableReason])
-  private def vectors(plan: FindPlan): IO[Map[Int, List[Double]]] =
-    plan.texts.map(_.embeddingText).distinct.traverse { text =>
-      QueryVector(embedding, RetrievalMode.Semantic, text).flatMap(vector => IO.fromOption(vector)(new IllegalStateException("no vector for a semantic query")).map(text -> _))
-    }.map(byText => plan.texts.map(text => text.number -> byText.toMap.apply(text.embeddingText)).toMap)
-
-  def answer(query: String, limit: Int, cursor: Option[String], sort: SearchSort, preferRelevance: Boolean, evidence: Boolean): IO[FindAnswer] = IO.defer {
-    if (limit < 1 || limit > FindService.MaxLimit) throw Fault("bad-envelope", s"limit must be 1 to ${FindService.MaxLimit}")
-    Search.validateSort(sort)
-    val parsed = Parser.parseUnified(query)
-    val plan = FindPlan.of(query, parsed)
-    val directive = parsed.directive.map(_.mode)
-    val scope = CursorScope(query, limit, sort, preferRelevance, plan.texts.nonEmpty, directive)
-    val resumed = cursor.map(FindCursor.decode(_, scope))
-    val asked: Option[Resolved] = Option.when(plan.texts.nonEmpty) {
-      directive.map(Resolved(_, None))
-        .orElse(resumed.map((answered, _) => Resolved(answered.mode.getOrElse(throw new IllegalStateException("a cursor of a text query without a mode")), answered.reason)))
-        .getOrElse(if (modes.contains(RetrievalMode.Hybrid)) Resolved(RetrievalMode.Hybrid, None) else Resolved(RetrievalMode.Lexical, Some(UnavailableReason.NotConfigured)))
-    }
-    val nearest = asked.exists(_.mode != RetrievalMode.Lexical)
-    if (nearest) FindPlan.requireSemanticBounds(plan)
-    val named = directive.nonEmpty || resumed.nonEmpty
-    if (named && asked.exists(resolved => !modes.contains(resolved.mode))) throw RetrievalError.unavailable(UnavailableReason.NotConfigured)
-    val embedded: IO[(Option[Resolved], Map[Int, List[Double]])] =
-      if (!nearest) IO.pure(asked -> Map.empty)
-      else vectors(plan).map(asked -> _).recoverWith {
-        case RetrievalError(_, _, Some(reason)) if !named => IO.pure(Some(Resolved(RetrievalMode.Lexical, Some(reason))) -> Map.empty[Int, List[Double]])
-      }
-    for {
-      (resolved, queryVectors) <- embedded
-      now <- clock
-      mode = resolved.map(_.mode)
-      reason = resolved.flatMap(_.reason)
-      page <- find(FindInput(plan, mode, queryVectors, scope.order, resumed.map(_._2), limit, evidence, now, bounds))
-    } yield FindAnswer(page, mode, plan.texts.nonEmpty && directive.isEmpty, reason, scope.order == FindOrder.Relevance,
-      Option.when(mode.exists(_ != RetrievalMode.Lexical))(bounds.nearestPerText),
-      Option.when(page.more)(FindCursor.encode(scope, Answered(mode, reason), page.rows.last.position(scope.order))))
-  }
+trait FindService[F[+_, +_]] {
+  def answer(query: String, limit: Int, cursor: Option[String], sort: SearchSort, preferRelevance: Boolean, evidence: Boolean): F[QueryFailure, FindAnswer]
 }
 object FindService {
   val MaxLimit: Int = FindInput.MaxLimit
   /** The diagnostics of a query of the unified language; none for a valid one. The bounds of a semantic or hybrid
     * query are not among them: they depend on the mode that answers. */
   def analyze(query: String): Vector[QueryDiagnostic] = try { Parser.parseUnified(query); Vector.empty } catch { case e: InvalidQuery => e.diagnostics }
+
+  final class Impl[F[+_, +_]: Error2](items: ItemService[F], settings: RetrievalSettings, embedding: QueryVectors[F], bounds: FindBounds, clock: F[Nothing, Instant])
+    extends FindService[F] {
+    private type Vectors = Map[Int, List[Double]]
+    private def vectors(plan: FindPlan): F[UnavailableReason, Vectors] =
+      F.traverse(plan.texts.map(_.embeddingText).distinct) { text =>
+        embedding.vector(RetrievalMode.Semantic, text).map(vector => text -> vector.getOrElse(throw new IllegalStateException("no vector for a semantic query")))
+      }.map { pairs =>
+        val byText = pairs.toMap
+        plan.texts.map(text => text.number -> byText(text.embeddingText)).toMap
+      }
+
+    /** The synchronous language and cursor codecs signal their refusals by throwing. */
+    private def decode[A](step: => A): F[Fault | InvalidQuery | InvalidCursor, A] = F.fromEither {
+      try Right(step) catch {
+        case fault: Fault => Left(fault)
+        case invalid: InvalidQuery => Left(invalid)
+        case invalid: InvalidCursor => Left(invalid)
+      }
+    }
+    private def requested(scope: CursorScope, resumed: Option[Answered]): Answered =
+      if (!scope.texts) Answered(None, None)
+      else if (scope.directive.nonEmpty) Answered(scope.directive, None)
+      else resumed.getOrElse {
+        if (settings.modes.contains(RetrievalMode.Hybrid)) Answered(Some(RetrievalMode.Hybrid), None)
+        else Answered(Some(RetrievalMode.Lexical), Some(UnavailableReason.NotConfigured))
+      }
+
+    private def embed(plan: FindPlan, asked: Answered, named: Boolean): F[RetrievalError, (Answered, Vectors)] =
+      if (!asked.mode.exists(_ != RetrievalMode.Lexical)) F.pure(asked -> Map.empty)
+      else vectors(plan).map(asked -> _).catchAll { reason =>
+        if (named) F.fail(RetrievalError.unavailable(reason))
+        else F.pure(Answered(Some(RetrievalMode.Lexical), Some(reason)) -> Map.empty[Int, List[Double]])
+      }
+
+    def answer(query: String, limit: Int, cursor: Option[String], sort: SearchSort, preferRelevance: Boolean, evidence: Boolean): F[QueryFailure, FindAnswer] = for {
+      _ <- F.ifThenFail(limit < 1 || limit > MaxLimit)(Fault("bad-envelope", s"limit must be 1 to $MaxLimit"))
+      _ <- decode(Search.validateSort(sort))
+      parsed <- decode(Parser.parseUnified(query))
+      plan = FindPlan.of(query, parsed)
+      scope = CursorScope(query, limit, sort, preferRelevance, plan.texts.nonEmpty, parsed.directive.map(_.mode))
+      resumed <- decode(cursor.map(FindCursor.decode(_, scope)))
+      asked = requested(scope, resumed.map(_._1))
+      named = scope.directive.nonEmpty || resumed.nonEmpty
+      _ <- F.when(asked.mode.exists(_ != RetrievalMode.Lexical))(decode(FindPlan.requireSemanticBounds(plan)))
+      _ <- F.ifThenFail(named && asked.mode.exists(mode => !settings.modes.contains(mode)))(RetrievalError.unavailable(UnavailableReason.NotConfigured))
+      (resolved, queryVectors) <- embed(plan, asked, named)
+      now <- clock
+      page <- items.find(FindInput(plan, resolved.mode, queryVectors, scope.order, resumed.map(_._2), limit, evidence, now, bounds))
+    } yield FindAnswer(page, resolved.mode, scope.texts && scope.directive.isEmpty, resolved.reason, scope.order == FindOrder.Relevance,
+      Option.when(resolved.mode.exists(_ != RetrievalMode.Lexical))(bounds.nearestPerText),
+      Option.when(page.more)(FindCursor.encode(scope, resolved, page.rows.last.position(scope.order))))
+  }
 }

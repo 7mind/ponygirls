@@ -172,7 +172,7 @@ object Main extends ProductionLauncher[Main]("haystack",Set("serve")) {
           make[ItemChanges[CheckedIO]].from((live:LiveHub)=>ItemModule.notifications((key,revision)=>live.changed(key,revision,accounts)))
           make[HaystackRetrieval].fromValue(retrieval)
           make[Option[BoundEmbedding]].fromValue(bound.map(_.binding))
-          make[Http].from((service:ItemApi,live:LiveHub)=>new Http(getAuth,service,live,config.webRoot,retrieval,accounts,models))
+          include(new HttpModule(getAuth,config.webRoot,accounts,models))
           make[Services]
         }
         stage("wiring",CatsIOInjector().produceGet[Services](graph).use { services=>

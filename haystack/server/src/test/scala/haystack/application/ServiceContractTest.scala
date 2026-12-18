@@ -89,6 +89,21 @@ abstract class ServiceContract(adapter: RepositoryAdapter) extends ContractSuite
       _ = assertEquals(notified, Vector("p:a" -> first.revision))
     } yield ()
   }
+  failing("a bad caret is refused before the store; valid completion uses the token only up to the caret") { (f, failures) =>
+    val fault = StorageFailure(StorageFailureClass.UnitTooLong, None)
+    val query = "😀 type:fignored"
+    val caret = query.indexOf("ignored")
+    for {
+      _ <- f.put()
+      _ <- failures.failNext(StorageOperation.ItemRead, fault, FailurePoint.Refused)
+      invalid <- f.service.completeAt(query, 1)
+      _ = assert(invalid.left.exists { case e: Fault => e.code == "bad-envelope"; case _ => false })
+      refused <- f.service.completeAt(query, caret)
+      _ = assertEquals(refused.left.toOption, Some(fault))
+      suggestions <- f.service.completeAt(query, caret).rethrow
+      _ = assert(suggestions.contains("type:fact"))
+    } yield ()
+  }
   check("exact big integers/decimals/prototype keys and all JSON roots survive service") { f =>
     Vector("9007199254740993", "0.123456789012345678901", "null", "true", "[null,1.00e2]", "{\"__proto__\":9007199254740993,\"constructor\":{\"prototype\":-0}}").zipWithIndex.traverse_ { case (fields, i) => for {
       raw <- IO(doc(fields = fields)); _ <- f.put(key = s"p:kind-$i", document = raw)
