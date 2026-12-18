@@ -10,6 +10,16 @@ final case class TestGrouping(databases: Seq[String], seed: Long) {
 }
 
 object TestGroups {
+  // sbt's JUnit writer emits a canceled ScalaTest case as a pass. Inspect the runner's counts while
+  // the distinction still exists. Keep the original result and logging for failures and errors.
+  def requireComplete(output: Tests.Output): Tests.Output = {
+    val skipped = output.events.iterator.collect {
+      case (suite, counts) if counts.skippedCount + counts.ignoredCount + counts.canceledCount + counts.pendingCount > 0 => suite
+    }.toList
+    if (skipped.nonEmpty) sys.error("Skipped, ignored, canceled or pending tests in: " + skipped.sorted.mkString(", "))
+    output
+  }
+
   // distage-testkit scans the classpath once and freezes a JVM-wide registry. A fresh registry for
   // each selected ScalaTest suite plus a class guard in that suite keeps testOnly and the DB lanes exact.
   private val OwnerPrefix = "test-fixture:"

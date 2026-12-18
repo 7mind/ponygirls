@@ -159,9 +159,10 @@ lazy val serviceTestkit = project.in(file("shared/service-testkit")).settings(
   scalacOptions += "-Yretain-trees",
   libraryDependencies ++= catsBoundary ++ Seq(bioTestkit, backendZio)
 )
-def isolateTestkit(extra: Configuration*): Seq[Setting[?]] = (Test +: extra).map { lane =>
-  lane / testGrouping ~= TestGroups.isolateTestkit
-}
+def isolateTestkit(extra: Configuration*): Seq[Setting[?]] = (Test +: extra).flatMap { lane => Seq(
+  lane / testGrouping ~= TestGroups.isolateTestkit,
+  lane / executeTests ~= TestGroups.requireComplete
+)}
 lazy val serviceRuntime = project.in(file("shared/service-runtime")).dependsOn(serviceTestkit % "test->compile").settings(serviceSettings).settings(
   name := "service-runtime",
   libraryDependencies ++= Seq(("io.7mind.izumi" %% "distage-framework" % "1.2.25").exclude("io.circe" %% "circe-core"), backendZio)
@@ -302,6 +303,7 @@ lazy val developer = project.in(file("developer")).dependsOn(haystackServer, man
   assembly / assemblyJarName := "ponygirls-dev.jar",
   // Izumi scans every suite in a test jar before sbt has finished selecting suites. Each selected suite
   // owns one registry; the testkit suites also restrict discovery to their own class.
+  Test / executeTests ~= TestGroups.requireComplete,
   Test / testGrouping := Def.uncached {
     val fork = (Test / forkOptions).value
     (Test / definedTests).value.map(t => Tests.Group(t.name, Seq(t), Tests.SubProcess(fork)))
