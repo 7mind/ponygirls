@@ -4,6 +4,8 @@ import java.util.UUID
 import java.sql.Connection
 import java.nio.file.Path
 import cats.effect.{IO,Resource}
+import distage.ModuleDef
+import ponygirls.runtime.CheckedIO
 import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountFailure,AccountOutcome,AccountRejection,AccountReply,AccountRequest,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,FailurePath,IndexingAccountTransactions,ImperativeAccountApi,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordDerivations,PasswordHasher,SignedIn,TotpVault}
 import ponygirls.auth.{AccountEffects,AccountInstallation,AccountRules,AccountSql,AccountSqlOperations,BearerForm,OwnerTokens,TokenIds}
 
@@ -33,17 +35,18 @@ object ImperativeAccess {
   * in both modes and on both routes, takes a slot of `limiter`'s per-client window and verifies in `gate` (fix 1). The
   * dispatcher makes the password derivations of its operations between their transactions (`Auth.derivations`), those of
   * signed-in callers in the second bound of the same `gate` (owner decision Q280), which this wiring gets with it. */
-final class AccountPlane private (val access: Option[ImperativeAccess],val declared: DeclaredDirectory,val limiter: AttemptLimiter,val gate: CredentialGate) {
-  val api = new ImperativeAccountApi(limiter,gate,Auth.derivations)
-}
+final class AccountPlane private (val access: Option[ImperativeAccess],val declared: DeclaredDirectory,val limiter: AttemptLimiter,val gate: CredentialGate,
+    val api: ImperativeAccountApi,private[chronicle] val browser: BrowserAccess[CheckedIO])
 object AccountPlane {
-  /** `declared`: the declared users as the process's `Auth` has them (`Auth.declared`), read here when `Auth` has not
-    * read them yet, so that the plane and `Auth` judge by one declaration. `clock`: the clock of Chronicle's wiring,
-    * which the window reads. */
-  def resource(access: Option[ImperativeAccess],declared: => DeclaredDirectory,clock: java.time.Clock): Resource[IO,AccountPlane] = for {
-    directory <- Resource.eval(IO.blocking(declared))
-    gate <- CredentialGate.resource
-  } yield new AccountPlane(access,directory,new AttemptLimiter(AttemptLimiter.Capacity,AttemptLimiter.RequestsPerAddress,clock),gate)
+  /** Read the process's declaration here when `Auth` has not read it yet, so both judge by one declaration. */
+  def resource(auth: Auth): Resource[IO,AccountPlane] = Resource.eval(IO.blocking(auth.declared)).flatMap { directory =>
+    val graph=BrowserAccessModule ++ new ModuleDef {
+      make[Auth].fromValue(auth)
+      make[DeclaredDirectory].fromValue(directory)
+      make[AccountPlane]
+    }
+    ChronicleInjector().produceGet[AccountPlane](graph).toCats[IO]
+  }
 }
 object DeclaredUsers {
   /** Resolve and validate in declaration order, including disabled users. A refusal aborts the caller's unit. */

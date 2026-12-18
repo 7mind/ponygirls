@@ -97,7 +97,7 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     val config=Fixtures.config().copy(indexingPolicy=IndexingPolicy(defaultEnabled=false,allowOptIn=true,allowOptOut=true))
     adapter.store(config) { s =>
       val auth=s.auth(config)
-      AccountPlane.resource(auth.accounts,auth.declared,auth.clock).use { plane =>
+      AccountPlane.resource(auth).use { plane =>
         cats.effect.IO {
           def preferences[A](work: IndexingPreferences => A): A = auth.indexing(plane).run(Derived.none)((_,prefs) => work(prefs)).unsafeRunSync()
           def eligibility = { val owner=s.queue.owners("a"); (owner.allowed,owner.indexingEpoch) }
