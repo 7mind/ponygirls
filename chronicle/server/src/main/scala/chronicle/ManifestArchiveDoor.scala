@@ -1,17 +1,11 @@
 package chronicle
 
-import cats.effect.IO
-import cats.syntax.all.*
 import chronicle.api.{ArchiveQuery,ArchiveResult,ArchiveSearchResult}
 import ManifestArchiveInterfaces.Joined
 
 private[chronicle] object ManifestArchiveDoor {
   /** Plan before calling the provider, then run with supplied vectors inside the caller's read access. */
-  final class Prepared[A] private[ManifestArchiveDoor](reader: String,val embeddings: List[String],run: List[ArchiveVector] => A) {
-    def embed(query: (String,String) => IO[List[Double]]): IO[List[ArchiveVector]] =
-      embeddings.traverse(text => IO.defer(query(reader,text)).map(ArchiveVector(text,_)))
-        .handleErrorWith(_ => IO.raiseError(DomainError("unavailable","query embedding unavailable")))
-
+  final class Prepared[A] private[ManifestArchiveDoor](val reader: String,val embeddings: List[String],run: List[ArchiveVector] => A) extends ArchivePage[A] {
     def execute(currentReader: String,vectors: List[ArchiveVector]): A = {
       Check(currentReader==reader,"unauthorized","archive reader changed after planning")
       run(vectors)

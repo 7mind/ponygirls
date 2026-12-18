@@ -137,9 +137,9 @@ private[clickhouse] object Rehearsal {
       search.search(reader, q, scope, if (q.mode == SearchMode.Lexical) None else Some(Model.vector(q.query)), ReadBudget.unrestricted)
     def facets(reader: String, f: SearchFilter, scope: SessionScope = SessionScope.none): FacetsResult = search.facets(reader, f, scope, ReadBudget.unrestricted)
     def tags(reader: String, q: TagSearchQuery): List[Facet] = search.tags(reader, q, ReadBudget.unrestricted)
-    def table(reader: String, q: ArchiveQuery): ArchiveResult = { val plan = archive.planBrowse(reader, q); plan.execute(reader, plan.embed(queryVector).unsafeRunSync()) }
+    def table(reader: String, q: ArchiveQuery): ArchiveResult = { val plan = archive.planBrowse(reader, q); plan.execute(reader, TestApplication.embed(plan, queryVector).unsafeRunSync()) }
     def cards(reader: String, q: ArchiveQuery): ArchiveSearchResult = {
-      val plan = archive.planSearch(reader, q, ReadBudget.unrestricted); plan.execute(reader, plan.embed(queryVector).unsafeRunSync())
+      val plan = archive.planSearch(reader, q, ReadBudget.unrestricted); plan.execute(reader, TestApplication.embed(plan, queryVector).unsafeRunSync())
     }
     def producer(reader: String, id: String): List[ProducerSession] = archive.producerSessions(reader, id, ReadBudget.unrestricted)
   }

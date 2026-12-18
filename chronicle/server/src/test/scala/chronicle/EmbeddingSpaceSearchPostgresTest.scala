@@ -38,7 +38,7 @@ abstract class EmbeddingSpaceSearchPostgresCases(adapter: StoreAdapter) extends 
       def query(owner: String,text: String): IO[List[Double]] = embedding
       def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("a search embeds no document"))
     }
-    new Application(store.postgres,store.postgres,store.search,embedder,new Auth(store.db,store.config),store.epochs,TestCollectorProgress(store.collectors,Clock.systemUTC()),store.archiveIndex,
+    TestApplication(store.postgres,store.postgres,store.search,embedder,new Auth(store.db,store.config),store.epochs,TestCollectorProgress(store.collectors,Clock.systemUTC()),store.archiveIndex,
       new PostgresActivity(store.db,Clock.systemUTC()),new PostgresExpressionHintIndex(store.db,store.postgres,Clock.systemUTC()),ModelFixtures.usage(store.config))
   }
   /** The MCP tool `search_sessions` as a client of `reader` calls it. */
@@ -136,7 +136,7 @@ abstract class EmbeddingSpaceSearchPostgresCases(adapter: StoreAdapter) extends 
       runs <- McpTestRuns.resource(tools,model,new PostgresRunAuthorization(db,auth),new SystemMcpRunClock(Clock.systemUTC(),cats.effect.Clock[IO]),wire,IO(UUID.randomUUID()))
       controls <- BrowserControlAdmission.resource
       snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
-      http=new Http(config,auth,app,store.postgres,new Mcp(app,record),logstage.IzLogger(),Http.WebRoot(None),protocol,new BrowserRpc(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,
+      http=new Http(config,auth,app,store.postgres,new Mcp(app,record),logstage.IzLogger(),Http.WebRoot(None),protocol,TestApplication.browser(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,
         new PostgresUploads(db,config,UploadPolicy.production),new RawStream(store.postgres,auth,logstage.IzLogger(),RawStream.Policy.production),record,ModelFixtures.noModels)
       plane <- http.accountPlane
       server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,plane).orNotFound).build
@@ -199,7 +199,7 @@ abstract class EmbeddingSpaceSearchPostgresCases(adapter: StoreAdapter) extends 
     s.share("b","a")
     val changed=postgres(s.under(space(s.config,"space-2")))
     publish(changed,claim(changed,"a"),near)
-    val reader=ReadAccess.current(Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic"))
+    val reader=TestApplication.current(Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic"))
     for(mode <- List("semantic","hybrid")) {
       val requests=new AtomicInteger(0)
       val app=application(changed,IO { requests.incrementAndGet(); near })
@@ -222,7 +222,7 @@ abstract class EmbeddingSpaceSearchPostgresCases(adapter: StoreAdapter) extends 
     s.share("b","a")
     val changed=postgres(s.under(space(s.config,"space-2")))
     publish(changed,claim(changed,"a"),near)
-    val reader=ReadAccess.current(Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic"))
+    val reader=TestApplication.current(Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic"))
     val search=Operation.Search(asking(SearchMode.Hybrid))
     val archive=Operation.ArchiveSearch(ArchiveQuery(s"mode:semantic $word",ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true))
     def answer(embedding: IO[List[Double]],asked: Operation): (String,String) = { val failed=intercept[DomainError](application(changed,embedding).read(reader,asked).unsafeRunSync()); (failed.code,failed.detail) }

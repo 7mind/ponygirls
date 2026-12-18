@@ -323,7 +323,7 @@ abstract class ArchiveSearchCases(form: SpaceForm) extends munit.FunSuite {
       def documents(owner: String,texts: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("no source embedding"))
     }
     val auth=new Auth(f.db,f.config)
-    val app=new Application(f.archive,f.archive,new PostgresSearch(f.db,f.archive,f.config),embedder,auth,new PostgresEpochs(f.db),TestCollectorProgress(new PostgresCollectorProgressStore(f.db),Clock.systemUTC()),f.index,new PostgresActivity(f.db,Clock.systemUTC()),new PostgresExpressionHintIndex(f.db,f.archive,Clock.systemUTC()),ModelFixtures.usage(f.config))
+    val app=TestApplication(f.archive,f.archive,new PostgresSearch(f.db,f.archive,f.config),embedder,auth,new PostgresEpochs(f.db),TestCollectorProgress(new PostgresCollectorProgressStore(f.db),Clock.systemUTC()),f.index,new PostgresActivity(f.db,Clock.systemUTC()),new PostgresExpressionHintIndex(f.db,f.archive,Clock.systemUTC()),ModelFixtures.usage(f.config))
     publish(f,"a",snapshot(List("needle")))
     val identity=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     def call(q: ArchiveQuery): Result = app.operation(identity,ClientEnvelope(UUID.randomUUID(),Operation.ArchiveSearch(q))).unsafeRunSync()
@@ -333,7 +333,7 @@ abstract class ArchiveSearchCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(intercept[DomainError](call(query("mode:lexical OR needle"))).code,"invalid")
     assert(!new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])).tools.asArray.get.exists(_.hcursor.get[String]("name").exists(_.contains("archive"))))
     var fresh=0
-    val access=ReadAccess(IO { fresh+=1; Check(fresh<3,"unauthorized","synthetic revocation before delivery"); identity },ReadBudget.unrestricted)
+    val access=ArchiveIO.access(IO { fresh+=1; Check(fresh<3,"unauthorized","synthetic revocation before delivery"); identity },ReadBudget.unrestricted)
     assertEquals(intercept[DomainError](app.read(access,Operation.ArchiveSearch(query("mode:lexical needle"))).unsafeRunSync()).code,"unauthorized")
   }}
 }

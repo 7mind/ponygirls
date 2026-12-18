@@ -22,7 +22,7 @@ final class ManifestArchiveDoorTest extends munit.FunSuite {
   private def refusal(code: String)(read: => Any): Unit = assertEquals(intercept[DomainError](read).code,code)
   private def ids(page: ArchiveResult): List[UUID] = page.rows.map(_.head.id)
   private def read[A](plan: ManifestArchiveDoor.Prepared[A])(provider: (String,String) => IO[List[Double]]): A =
-    plan.embed(provider).flatMap(v => IO.blocking(plan.execute(reader,v))).unsafeRunSync()
+    TestApplication.embed(plan,provider).flatMap(v => IO.blocking(plan.execute(reader,v))).unsafeRunSync()
   private def door(joined: Joined): ManifestArchiveDoor =
     new ManifestArchiveDoor(joined,(_,_,_) => fail("Archive search consulted producer lookup"))
   private def budget(consumeBytes: Long => Unit): ReadBudget = ReadBudget.admitted(new ReadAdmission {

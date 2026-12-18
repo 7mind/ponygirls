@@ -141,7 +141,7 @@ abstract class StoreFailureHttpContract(fixture: StoreFailureHttpFixture) extend
       Auth.over(store.accounts,failing,config,auth.jobs,auth.clock)
     }
     val collectors=TestCollectorProgress(new FailingCollectors(store.collectors,failures),Clock.systemUTC())
-    val app=new Application(store.reads,store.raw,store.search,embedder,auth,store.epochs,collectors,store.archiveIndex,store.activity,store.hints,ModelFixtures.usage(config))
+    val app=TestApplication(store.reads,store.raw,store.search,embedder,auth,store.epochs,collectors,store.archiveIndex,store.activity,store.hints,ModelFixtures.usage(config))
     val protocol=new VersionedWire; val wire=new McpTestWire(protocol)
     (for {
       tools <- Resource.eval(McpTestFixtures.ordinaryTools)
@@ -149,7 +149,7 @@ abstract class StoreFailureHttpContract(fixture: StoreFailureHttpFixture) extend
       runs <- McpTestRuns.resource(tools,model,store.runs,new SystemMcpRunClock(Clock.systemUTC(),cats.effect.Clock[IO]),wire,IO(UUID.randomUUID()))
       controls <- BrowserControlAdmission.resource
       snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
-      http = new Http(config,httpAuth,app,new FailingArchive(store.archive,failures),new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])),log.logger,Http.WebRoot(None),protocol,new BrowserRpc(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,
+      http = new Http(config,httpAuth,app,new FailingArchive(store.archive,failures),new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])),log.logger,Http.WebRoot(None),protocol,TestApplication.browser(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,
         new FailingUploads(store.uploads(),failures),new RawStream(store.raw,auth,logstage.IzLogger(),RawStream.Policy.production),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]),ModelFixtures.noModels)
       plane <- http.accountPlane
       ws <- Resource.eval(WebSocketBuilder2[IO])

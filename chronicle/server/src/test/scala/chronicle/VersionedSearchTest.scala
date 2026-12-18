@@ -43,7 +43,7 @@ abstract class VersionedSearchCases(form: SpaceForm) extends munit.FunSuite {
     ArchiveProjection.backfill(db)
     val archive=new PostgresArchive(db,config); val auth=new Auth(db,config)
     val embedder=new Embedder { def query(owner: String,text: String)=IO.pure(List(1.0,0.0,0.0)); def documents(owner: String,text: List[String])=IO.pure(text.map(_ => List(1.0,0.0,0.0))) }
-    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,auth,new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),java.time.Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,java.time.Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,java.time.Clock.systemUTC()),ModelFixtures.usage(config))
+    val app=TestApplication(archive,archive,new PostgresSearch(db,archive,config),embedder,auth,new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),java.time.Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,java.time.Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,java.time.Clock.systemUTC()),ModelFixtures.usage(config))
     val protocol=new VersionedWire
     val wire=new McpTestWire(protocol)
     (for {
@@ -52,7 +52,7 @@ abstract class VersionedSearchCases(form: SpaceForm) extends munit.FunSuite {
       runs <- McpTestRuns.resource(tools,model,new PostgresRunAuthorization(db,auth),new SystemMcpRunClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO]),wire,IO(UUID.randomUUID()))
       controls <- BrowserControlAdmission.resource
       snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
-    } yield new Http(config,auth,app,archive,new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])),logstage.IzLogger(),Http.WebRoot(None),protocol,new BrowserRpc(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,new PostgresUploads(db,config,UploadPolicy.production),new RawStream(archive,auth,logstage.IzLogger(),RawStream.Policy.production),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]),ModelFixtures.noModels)).use { http =>
+    } yield new Http(config,auth,app,archive,new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])),logstage.IzLogger(),Http.WebRoot(None),protocol,TestApplication.browser(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,new PostgresUploads(db,config,UploadPolicy.production),new RawStream(archive,auth,logstage.IzLogger(),RawStream.Policy.production),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]),ModelFixtures.noModels)).use { http =>
     http.accountPlane.use { plane =>
       EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,plane).orNotFound).build.use { server => IO.blocking {
         val (_,secret)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))

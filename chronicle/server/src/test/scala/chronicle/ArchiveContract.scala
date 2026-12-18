@@ -8,6 +8,56 @@ abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
   def withArchive(f: (SessionArchive,Config,ContractStore) => Unit): Unit = adapter.store(Fixtures.config())(store => f(store.archive,store.config,store))
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts,StorePart.Archive)("only browser mutations repeat a writer conflict; rollback leaves the head visible and the token charge spent") { withArchive { (a,c,s) =>
+    import cats.effect.IO
+    import cats.effect.unsafe.implicits.global
+    val actual=s.mutations
+    val abort=new java.util.concurrent.atomic.AtomicReference[Option[Throwable]](None)
+    val mutations=new OwnerMutations {
+      export actual.{mutate as _, *}
+      def mutate[A](owner: String)(work: OwnerUnit => A): A = actual.mutate(owner) { unit =>
+        val result=work(unit)
+        // After the operation and its receipt, still inside the store's real rollback boundary.
+        abort.getAndSet(None).foreach(error => throw error)
+        result
+      }
+    }
+    val clock=s.auth(c).clock
+    val auth=Auth.over(s.accounts,mutations,c,new JobBudget(JobLimits.production.copy(retryJob=1),clock),clock)
+    val app=TestApplication(s.reader,s.raws(RawStream.Policy.production.epochWindowBytes),s.search,new PublicationFixtures.Vectors,auth,s.epochs,
+      TestCollectorProgress(s.collectors,clock),s.archiveIndex,s.activity(ActivityClaimOrderView.of(c),clock),(_,_) => fail("unexpected hint lookup"),ModelFixtures.usage(c))
+    val (_,owner)=AccountFixtures.session(auth,"a")
+    val token=auth.issueAccountToken(owner,"operator",Vector(Scope.Read.toString,JobOperations.scope),Vector(ponygirls.auth.AccountJson.actor("a")),true)
+    val operator=auth.bearer(token.secret)
+    val saved=a.ingest("a",Fixtures.snapshot())
+    val retry=ClientEnvelope(UUID.randomUUID(),Operation.RetryJob(saved.jobId))
+    val purge=ClientEnvelope(UUID.randomUUID(),Operation.Purge(saved.sessionId))
+    val query=Operation.Archive(ArchiveQuery("mode:lexical",ArchiveSort.Title,SortDirection.Asc,None,10,false))
+    def visible: IO[List[UUID]] = app.operation(owner,ClientEnvelope(UUID.randomUUID(),query)).map {
+      case Result.Archive(page) => page.rows.map(_.head.id)
+      case other => fail(s"expected archive page, got $other")
+    }
+    val before=s.queueRow(saved.jobId)
+    val conflict=RaisedAs.Common.failure(StorageFailureClass.ConflictWithWriter)
+    val unknown=RaisedAs.Classified.failure(StorageFailureClass.OutcomeUnknown)
+    (for {
+      _ <- IO(abort.set(Some(conflict)))
+      tokenFailure <- app.service.operation(operator,retry)
+      _ = assert(tokenFailure.left.exists(_ eq conflict))
+      _ <- IO.blocking(assertEquals((s.queueRow(saved.jobId),s.receipts("a")),(before,0)))
+      spent <- app.job(operator,retry).attempt
+      _ = assert(spent.left.exists(_.isInstanceOf[JobLimitReached]))
+      _ <- IO(abort.set(Some(unknown)))
+      failed <- app.operation(owner,purge).attempt
+      _ = assert(failed.left.exists(_ eq unknown))
+      retained <- visible
+      _ <- IO.blocking(assertEquals((retained,s.receipts("a")),(List(saved.sessionId),0)))
+      _ <- IO(abort.set(Some(conflict)))
+      result <- app.operation(owner,purge)
+      after <- visible
+      _ <- IO.blocking(assertEquals((after,s.receipts("a"),auth.receipt(owner,purge.requestId)),(Nil,1,result)))
+    } yield ()).unsafeRunSync()
+  }}
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("B-Atomic/GoodCommunication regression: display NUL projection preserves raw fidelity and binds the original request") { withArchive { (a,c,s) =>
     val original=Fixtures.snapshot(); val value="\u0000start\u0000middle\u0000\t\nend\u0000😀"
     val raw=io.circe.Json.obj("id"->io.circe.Json.fromString("u"),"text"->io.circe.Json.fromString(value)).noSpaces+"\n"

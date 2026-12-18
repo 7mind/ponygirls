@@ -354,20 +354,14 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     Resource.make(IO(jobs.admit()))(admitted => IO.whenA(admitted)(IO(jobs.release()))).use { admitted =>
       if(!admitted) IO.pure(retryAfter(failure(DomainError("unavailable","job operations busy")),JobLimits.busyRetryAfterSeconds))
       else boundedBody(r,math.min(config.maxBodyBytes,Http.jobBodyBytes)).flatMap { raw =>
-        IO { val e=Wire.decode(ClientEnvelope.codecJson,Wire.parse(raw)); i.requireOperator(e.operation); e }.flatMap { e =>
-          val operation=JobOperations.admitted(e.operation)
-          val result=operation match {
-            case Some(read @ (JobOperation.ActivityJobs | JobOperation.PreviewRetryFailed)) => IO.blocking(jobs.charge(i.user.id,read)) *> app.operation(i,e)
-            // Made once, also when the store refuses it for another writer (`written` says why): its charge is taken inside it.
-            case Some(mutation @ (JobOperation.RetryJob | JobOperation.ApplyRetryFailed)) => IO.blocking(auth.operateJob(i,e)).flatTap(receipted => IO(jobLog(mutation,i,e,receipted))).map(_.result)
-            case None => IO.raiseError(DomainError("forbidden","browser session required"))
-          }
-          result.map { value =>
-            val answer=json(Status.Ok,Wire.encode(ServerEnvelope.codecJson,ServerEnvelope(e.requestId,value)))
+        IO(Wire.decode(ClientEnvelope.codecJson,Wire.parse(raw))).flatMap { e =>
+          app.job(i,e).map { job =>
+            job.receipt.foreach(jobLog(job.operation,i,e,_))
+            val answer=json(Status.Ok,Wire.encode(ServerEnvelope.codecJson,ServerEnvelope(e.requestId,job.result)))
             // The preview counts its jobs (eligibleCurrentFailed), not the windows they still have to annotate: a Failed job
             // keeps its last run's window count only (none when it failed before counting), and which windows reuse accepted
             // work is known only once their content is windowed again.
-            if(operation.contains(JobOperation.PreviewRetryFailed)) answer.putHeaders(Header.Raw(CIString(Http.windowsToAnnotateHeader),Http.unknownWindows)) else answer
+            if(job.operation==JobOperation.PreviewRetryFailed) answer.putHeaders(Header.Raw(CIString(Http.windowsToAnnotateHeader),Http.unknownWindows)) else answer
           }
         }
       }.recover { case JobLimitReached(remaining) => retryAfter(failure(DomainError("rate-limited","job operation limit reached")),Http.retryAfterSeconds(remaining)) }

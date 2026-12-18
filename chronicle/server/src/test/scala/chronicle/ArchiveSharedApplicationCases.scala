@@ -10,11 +10,12 @@ import java.util.UUID
 import org.http4s.HttpApp
 import org.http4s.client.Client
 import ponygirls.retrieval.EmbeddingManifest
+import ponygirls.runtime.CheckedIO
 import ponygirls.storage.Store
 import scala.collection.mutable.ListBuffer
 
-private[chronicle] final class ArchiveSharedApplicationGraph(val app: Application,val archive: SessionArchive & SessionReads,
-    val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val auth: Auth)
+private[chronicle] final class ArchiveSharedApplicationGraph(val app: Application,val service: ArchiveApplication[CheckedIO],val archive: SessionArchive,
+    val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val auth: Auth,val rpc: BrowserRpc,val protocol: VersionedWire)
 
 private[chronicle] abstract class ArchiveSharedApplicationCases extends munit.FunSuite {
   protected def fixture(run: (Config,Option[Database]) => Unit): Unit
@@ -23,17 +24,20 @@ private[chronicle] abstract class ArchiveSharedApplicationCases extends munit.Fu
 
   private final class Provider extends Embedder {
     val requests=ListBuffer.empty[String]
-    var failed=false
+    var rejection=Option.empty[Throwable]
     def documents(owner: String,texts: List[String]): IO[List[List[Double]]]=IO(fail("Archive queried the document provider"))
     def query(owner: String,text: String): IO[List[Double]]=IO {
       assertEquals(owner,reader)
       requests+=text
-      if(failed) throw DomainError("model-http","fixture provider refused")
+      rejection.foreach(error => throw error)
       vector
     }
     def calls(expected: List[String]): Unit = { assertEquals(requests.toList,expected); requests.clear() }
   }
-  private def boot(config: Config,db: Option[Database],selection: Option[Json])(run: (ArchiveSharedApplicationGraph,Provider,Boolean) => Unit): Unit = {
+  private def boot(config: Config,db: Option[Database],selection: Option[Json])(run: (ArchiveSharedApplicationGraph,Provider,Boolean) => Unit): Unit =
+    bootIO(config,db,selection)((g,provider,shared) => IO.blocking(run(g,provider,shared)))
+
+  private def bootIO(config: Config,db: Option[Database],selection: Option[Json])(run: (ArchiveSharedApplicationGraph,Provider,Boolean) => IO[Unit]): Unit = {
     val original=IdentityCases.json(config,IdentityCases.declared(config))
     val storage=if(db.isEmpty) original.mapObject(_.add("storage",Json.fromString("memory"))) else original
     val file=ConfigFile.parse(selection.fold(storage)(SearchSelectionCases.selected(storage,_)))
@@ -49,20 +53,17 @@ private[chronicle] abstract class ArchiveSharedApplicationCases extends munit.Fu
       if(!shared) make[SearchDoor.SharedIndex].tagged(SearchDoor.Shared).from(() => fail("legacy requested the joined reader's settings"): SearchDoor.SharedIndex)
     }
     val graph=StoreModules.production ++ new ModuleDef {
-      // SessionReads and SessionArchive are the same archive on both production bindings.
-      make[ArchiveSharedApplicationGraph].from { (app: Application,archive: SessionArchive,lifecycle: ArchiveLifecycle,declaration: ArchiveDeclaration,auth: Auth) =>
-        new ArchiveSharedApplicationGraph(app,archive.asInstanceOf[SessionArchive & SessionReads],lifecycle,declaration,auth)
-      }
+      make[ArchiveSharedApplicationGraph]
     }
     val module=Main.servingGraph(graph,settings,Client.fromHttpApp[IO](HttpApp.notFound[IO]),ModelFixtures.declared(settings)).overriddenBy(overrides)
     ChronicleInjector().produceGet[ArchiveSharedApplicationGraph](module,Main.servingActivation(file)).use { g => IO.blocking {
       if(file.storage==Store.Memory) g.lifecycle.start(g.declaration,_ => ())
       run(g,provider,shared)
-    }}.unsafeRunSync()
+    }.flatten }.unsafeRunSync()
   }
 
   private final case class Corpus(published: UUID,second: UUID,raw: UUID,pin: ContentView,secondPin: ContentView,chunk: UUID)
-  private def seed(config: Config,archive: SessionArchive & SessionReads): Corpus = {
+  private def seed(config: Config,archive: SessionArchive): Corpus = {
     def source(title: String,text: String): IngestRequest = {
       val made=ManifestSearchAdapter.namedPieces(Fixtures.snapshot(),List(text))
       made.copy(metadata=made.metadata.copy(title=title,tags=Nil))
@@ -93,6 +94,130 @@ private[chronicle] abstract class ArchiveSharedApplicationCases extends munit.Fu
     call(g,i,Operation.ArchiveSearch(query)).asInstanceOf[Result.ArchiveSearch].result
   private def ids(page: ArchiveResult): List[UUID] = page.rows.map(_.head.id)
   private def refuse(code: String)(run: => Any): Unit = assertEquals(intercept[DomainError](run).code,code)
+
+  private def code[A](result: Either[ArchiveCommandFailure,A]): Option[String] = result.left.toOption.collect { case refused: DomainError => refused.code }
+
+  test("a context read rechecks the credential before the pinned security epoch, including after the snapshot") { fixture { (config,db) =>
+    bootIO(config,db,None) { (g,_,_) =>
+      val (_,owner)=AccountFixtures.session(g.auth,reader)
+      val (_,other)=AccountFixtures.session(g.auth,reader)
+      val request=Fixtures.snapshot()
+      val id=g.archive.ingest(reader,request).sessionId
+      val op=Operation.ReadMessageContext(id,ContentView(1,None),Span(request.messages.head.id,0,1),0,4)
+      var first=true
+      for {
+        swapped <- g.app.contextReadAccess(owner,IO.pure(other))
+        ending <- g.app.contextReadAccess(owner,IO.blocking {
+          if(first) first=false else g.auth.logout(other)
+          g.auth.currentBrowser(owner)
+        })
+        changed <- g.service.read(ending,op)
+        _ = assertEquals(code(changed),Some("authorization-changed"))
+        replaced <- g.service.read(swapped,op)
+        _ = assertEquals(code(replaced),Some("unauthorized"))
+        fresh <- g.app.operation(owner,ClientEnvelope(UUID.randomUUID(),op))
+      } yield fresh match {
+        case Result.MessageContext(context) => assertEquals(context.excerpts.head.text,request.messages.head.text.take(5))
+        case other => fail(s"expected a fresh context, got $other")
+      }
+    }
+  }}
+
+  test("a named read returns the resolved id, but an authority failure after rendering withholds the result unchanged") { fixture { (config,db) =>
+    bootIO(config,db,Some(SearchSelectionCases.shared)) { (g,_,_) =>
+      val (_,owner)=AccountFixtures.session(g.auth,reader)
+      val request=Fixtures.snapshot()
+      val id=g.archive.ingest(reader,request).sessionId
+      val read=ArchiveTool.NamedRead(request.source.producerSessionId,Operation.GetMessages(_,0,1,None))
+      def present(result: Result,named: Option[String]): (List[String],Option[String]) = result match {
+        case Result.Messages(page) => (page.messages.map(_.text),named)
+        case other => fail(s"expected the named session's messages, got $other")
+      }
+      val failed=StorageFailure(StorageFailureClass.Closed,None,new IllegalStateException("fixture closed"))
+      var rendered=false
+      val access=ArchiveIO.access(IO { if(rendered) throw failed; owner },ReadBudget.unrestricted)
+      for {
+        visible <- g.app.tool(TestApplication.current(owner),read)(present)
+        _ = assertEquals(visible,(request.messages.map(_.text),Some(id.toString)))
+        answer <- g.service.tool(access,read) { (result,named) => rendered=true; present(result,named) }
+      } yield assert(answer.left.exists(_ eq failed))
+    }
+  }}
+
+  test("ordinary Search preserves provider failures except the identity guard; Archive refuses the whole page") { fixture { (config,db) =>
+    bootIO(config,db,Some(SearchSelectionCases.shared)) { (g,provider,_) =>
+      val (_,owner)=AccountFixtures.session(g.auth,reader)
+      val search=Operation.Search(SearchQuery("copper",SearchMode.Hybrid,SearchFilter(None,None,None,None,Nil),10,0))
+      val ask=g.service.read(TestApplication.current(owner),search)
+      val refused=new ModelHttpStatus(429,"fixture status")
+      val defect=new IllegalStateException("fixture provider failed")
+      def reject(error: Throwable): IO[Unit] = IO { provider.rejection=Some(error) }
+      for {
+        _ <- reject(new EmbeddingHeld("model-identity","fixture hold"))
+        held <- ask
+        _ = assertEquals(code(held),Some("embedding-held"))
+        cards <- g.service.operation(owner,ClientEnvelope(UUID.randomUUID(),Operation.ArchiveSearch(q("copper"))))
+        _ = assertEquals(code(cards),Some("unavailable"))
+        _ <- reject(DomainError("model-identity","fixture refused stamp"))
+        unstamped <- ask
+        _ = assertEquals(code(unstamped),Some("unavailable"))
+        _ <- reject(refused)
+        status <- ask
+        _ = assert(status.left.exists(_ eq refused))
+        raised <- g.app.operation(owner,ClientEnvelope(UUID.randomUUID(),search)).attempt
+        _ = assert(raised.left.exists(_ eq refused))
+        _ <- reject(defect)
+        unclassified <- ask.attempt
+        _ = assert(unclassified.left.exists(_ eq defect))
+        table <- g.service.operation(owner,ClientEnvelope(UUID.randomUUID(),Operation.Archive(q("copper"))))
+      } yield assertEquals(code(table),Some("unavailable"))
+    }
+  }}
+
+  test("a token's rejected selection is receipted; replay after budget exhaustion keeps its actor and costs no fresh charge") { fixture { (config,db) =>
+    bootIO(config,db,None) { (g,_,_) =>
+      val (_,owner)=AccountFixtures.session(g.auth,reader)
+      val issued=g.auth.issueAccountToken(owner,"operator",Vector(Scope.Read.toString,JobOperations.scope),Vector(ponygirls.auth.AccountJson.actor(reader)),true)
+      val token=g.auth.bearer(issued.secret)
+      val apply=ClientEnvelope(UUID.randomUUID(),Operation.ApplyRetryFailed(config.profile,"0"*64,true))
+      for {
+        first <- g.app.job(token,apply)
+        _ = assertEquals(first.receipt,Some(Receipted(first.result,false,Some(UUID.fromString(issued.token.id)))))
+        _ = assert(first.result match { case Result.Error(failure) => failure.code=="conflict"; case _ => false })
+        _ <- IO((1 until g.auth.jobs.limits.applyRetryFailed).foreach(_ => g.auth.jobs.charge(reader,JobOperation.ApplyRetryFailed)))
+        replay <- g.app.job(token,apply)
+        _ = assertEquals(replay,first.copy(receipt=first.receipt.map(_.copy(replayed=true))))
+        fresh <- g.service.job(token,apply.copy(requestId=UUID.randomUUID()))
+        _ = assert(fresh.left.exists(_.isInstanceOf[JobLimitReached]))
+        denied <- g.service.job(token,apply.copy(operation=Operation.CreateGroup("forbidden")))
+      } yield assertEquals(code(denied),Some("forbidden"))
+    }
+  }}
+
+  test("only the committed logout can be delivered after revocation; an unsupported version cannot log out") { fixture { (config,db) =>
+    bootIO(config,db,None) { (g,_,_) =>
+      val (secret,owner)=AccountFixtures.session(g.auth,reader)
+      val logout=ClientEnvelope(UUID.randomUUID(),Operation.Logout())
+      val version=Wire.versions.current
+      val fresh=IO.blocking(g.auth.browser(secret))
+      g.rpc.connection(UUID.randomUUID()).use { connection => for {
+        unsupported <- g.rpc.execute(owner,logout,"unsupported",connection).attempt
+        _ = assert(unsupported.left.exists { case DomainError("version-mismatch",_) => true; case _ => false })
+        live <- fresh
+        queued <- g.rpc.execute(live,ClientEnvelope(UUID.randomUUID(),Operation.Whoami()),version,connection)
+        handle <- g.rpc.execute(live,ClientEnvelope(UUID.randomUUID(),Operation.McpTestTools()),version,connection)
+        catalog <- g.rpc.materialize(handle,fresh,version,g.protocol)
+        _ = assert(Wire.decode(ServerEnvelope.codecJson,catalog).result.isInstanceOf[Result.McpTestTools])
+        committed <- g.rpc.execute(live,logout,version,connection)
+        withheld <- g.rpc.materialize(queued,fresh,version,g.protocol).attempt
+        _ = assert(withheld.left.exists { case DomainError("unauthorized",_) => true; case _ => false })
+        expired <- g.rpc.materialize(handle,fresh,version,g.protocol).attempt
+        _ = assert(expired.left.exists { case DomainError("unauthorized",_) => true; case _ => false })
+        sent <- g.rpc.materialize(committed,fresh,version,g.protocol)
+        _ = assertEquals(Wire.decode(ServerEnvelope.codecJson,sent).requestId,logout.requestId)
+      } yield () }
+    }
+  }}
 
   test("boot selects both Archive surfaces, preserving legacy and distinguishing shared lexical pins and preflight") { fixture { (config,db) =>
     var kept=Option.empty[Corpus]
@@ -131,7 +256,7 @@ private[chronicle] abstract class ArchiveSharedApplicationCases extends munit.Fu
         table(g,identity,q("project:project")); cards(g,identity,q("project:project"))
         provider.calls(Nil)
 
-        provider.failed=true
+        provider.rejection=Some(DomainError("model-http","fixture provider refused"))
         val column=q("copper AND zinc").copy(sort=ArchiveSort.MessageCount)
         val invalid=column.copy(cursor=Some(ArchivePaging.cursor(column,reader,Some("not-a-number"),published,pin.revision)))
         for (request <- List(Operation.Archive(invalid),Operation.ArchiveSearch(invalid))) {
@@ -144,26 +269,26 @@ private[chronicle] abstract class ArchiveSharedApplicationCases extends munit.Fu
           val bad=ranked.copy(cursor=Some(ArchivePaging.relevanceCursor(ranked,reader,ManifestArchiveRules.clauseRanking,score,None,published)))
           refuse("invalid")(cards(g,identity,bad)); provider.calls(Nil)
           refuse("unavailable")(cards(g,identity,ranked)); provider.calls(List("copper zinc"))
-          provider.failed=false
+          provider.rejection=None
           assertEquals(table(g,identity,ranked).total,2L); provider.calls(List("copper","zinc"))
           assertEquals(cards(g,identity,ranked).page.total,2L); provider.calls(List("copper zinc"))
 
           var reads=0
           val other=identity.copy(user=identity.user.copy(id="b"))
-          val access=ReadAccess(IO { reads+=1; if(reads==1) identity else other },ReadBudget.unrestricted)
+          val access=ArchiveIO.access(IO { reads+=1; if(reads==1) identity else other },ReadBudget.unrestricted)
           refuse("unauthorized")(g.app.read(access,Operation.ArchiveSearch(ranked)).unsafeRunSync())
           provider.calls(List("copper zinc"))
 
-          def readLexical(access: ReadAccess): Result =
+          def readLexical(access: ReadAccess[CheckedIO]): Result =
             g.app.read(access,Operation.ArchiveSearch(q("mode:lexical runs"))).unsafeRunSync()
           var charged=0L
           val measure=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charged+=bytes })
-          assertEquals(readLexical(ReadAccess(IO.pure(identity),measure)),Result.ArchiveSearch(stemmed): Result)
+          assertEquals(readLexical(ArchiveIO.access(IO.pure(identity),measure)),Result.ArchiveSearch(stemmed): Result)
           assert(charged>0)
           val short=ReadBudget.admitted(ReadAdmission.limited(charged-1).unsafeRunSync())
-          refuse("read-budget")(readLexical(ReadAccess(IO.pure(identity),short)))
+          refuse("read-budget")(readLexical(ArchiveIO.access(IO.pure(identity),short)))
           reads=0
-          val ending=ReadAccess(IO {
+          val ending=ArchiveIO.access(IO {
             reads+=1
             if(reads==3) throw DomainError("unauthorized","fixture credential was revoked")
             identity

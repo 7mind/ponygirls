@@ -93,7 +93,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
     })(db => IO.blocking(db.close()))
     auth=new Auth(db,config)
     archive=new PostgresArchive(db,config)
-    app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,auth,new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),java.time.Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,java.time.Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,java.time.Clock.systemUTC()),ModelFixtures.usage(config))
+    app=TestApplication(archive,archive,new PostgresSearch(db,archive,config),embedder,auth,new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),java.time.Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,java.time.Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,java.time.Clock.systemUTC()),ModelFixtures.usage(config))
     protocol=new VersionedWire
     wire=new McpTestWire(protocol)
     runs <- McpTestRuns.resource(tools,model,wrap(new PostgresRunAuthorization(db,auth)),new SystemMcpRunClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO]),wire,IO(UUID.randomUUID()))
@@ -102,7 +102,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
   private def server(fixture: Fixture): Resource[IO,String] = for {
     controls <- BrowserControlAdmission.resource
     snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
-    rpc=new BrowserRpc(fixture.app,fixture.runs,fixture.wire)
+    rpc=TestApplication.browser(fixture.app,fixture.runs,fixture.wire)
     http=new Http(fixture.config,fixture.auth,fixture.app,fixture.archive,new Mcp(fixture.app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])),logstage.IzLogger(),Http.WebRoot(None),fixture.protocol,rpc,controls,TestLiveness,snapshots,new PostgresUploads(fixture.db,fixture.config,UploadPolicy.production),new RawStream(fixture.archive,fixture.auth,logstage.IzLogger(),RawStream.Policy.production),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]),ModelFixtures.noModels)
     plane <- http.accountPlane
     server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,plane).orNotFound).build
@@ -170,7 +170,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
       tools <- McpTestFixtures.ordinaryTools
       model <- McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("unused")))
       _ <- fixture(immediateEmbedder,model,tools,identity).use { f =>
-        val rpc=new BrowserRpc(f.app,f.runs,f.wire)
+        val rpc=TestApplication.browser(f.app,f.runs,f.wire)
         rpc.connection(UUID.randomUUID()).use { connection =>
           List("logout","disabled","reassigned").traverse_ { mode => for {
             _ <- IO.blocking(f.db.initialize())
@@ -206,7 +206,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
       tools <- McpTestFixtures.ordinaryTools
       model <- McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("synthetic reply")))
       _ <- fixture(immediateEmbedder,model,tools,identity).use { f =>
-        val rpc=new BrowserRpc(f.app,f.runs,f.wire)
+        val rpc=TestApplication.browser(f.app,f.runs,f.wire)
         val version=Wire.negotiate(List(Wire.versions.current))
         rpc.connection(UUID.randomUUID()).use { connection => for {
           owner <- IO.blocking(f.auth.browser(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2))
