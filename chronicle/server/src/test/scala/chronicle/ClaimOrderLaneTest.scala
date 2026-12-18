@@ -64,7 +64,7 @@ abstract class ClaimOrderLaneContract(adapter: StoreAdapter) extends munit.FunSu
         def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(_ => List(1.0,0.0,0.0)))
         def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker queried embedding"))
       }
-      val worker=new Worker(observed,new ProblemPassageFixtures.Dummy,embedder,config,IndexProfileCatalog.current(config),admission,log.logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots)
+      val worker=WorkerFixture(observed,new ProblemPassageFixtures.Dummy,embedder,config,IndexProfileCatalog.current(config),admission,log.logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots)
       assert(worker.onceInLane(lane0).unsafeRunSync())
       assert(worker.onceInLane(ClaimLane.of(2,1,1)).unsafeRunSync())
       assert(!worker.onceInLane(bulkLane).unsafeRunSync())

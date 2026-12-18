@@ -54,7 +54,7 @@ final class AnnotationContinuationPoolTest extends munit.FunSuite {
   }
   private val backoff=Worker.FailureBackoff(50.millis)
   private def worker(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,log: WorkerLog=new WorkerLog,leases: Worker.Leases=Worker.Leases.production): Worker =
-    new Worker(archive,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),log.logger,backoff,ModelFixtures.snapshots,leases)
+    WorkerFixture(archive,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),log.logger,backoff,ModelFixtures.snapshots,leases)
   // munit evaluates an assertion's condition holding the suite's monitor, and the worker's threads assert too: every
   // condition below is computed before it is asserted.
   private def once(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,log: WorkerLog=new WorkerLog): Unit = {

@@ -67,7 +67,7 @@ final class OversizeGuardTest extends munit.FunSuite {
   private def worker(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,embedder: Embedder): Worker =
     worker(archive,config,annotator,embedder,ModelAdmission.make(config.indexing).unsafeRunSync())
   private def worker(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,embedder: Embedder,admission: ModelAdmission): Worker =
-    new Worker(archive,annotator,embedder,config,IndexProfileCatalog.current(config),admission,logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots)
+    WorkerFixture(archive,annotator,embedder,config,IndexProfileCatalog.current(config),admission,logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots)
   /** Runs `run` while the test holds the large-job permit (munit assertions stay on the test thread). */
   private def permitTaken[A](admission: ModelAdmission)(run: IO[A]): A =
     admission.largeJob.use(taken => IO.raiseUnless(taken)(new AssertionError("the large-job permit is taken")) *> run).unsafeRunSync()
@@ -164,7 +164,7 @@ final class OversizeGuardTest extends munit.FunSuite {
       val observed=new ForwardingArchive(archive) {
         override def publishProblems(c: Claim,p: ProblemRows): Boolean = { val result=super.publishProblems(c,p); published.complete(result).unsafeRunSync(); result }
       }
-      val lane=new Worker(observed,new ProblemPassageFixtures.Dummy,new Embedded(3),config,IndexProfileCatalog.current(config),admission,log.logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots)
+      val lane=WorkerFixture(observed,new ProblemPassageFixtures.Dummy,new Embedded(3),config,IndexProfileCatalog.current(config),admission,log.logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots)
       assert(permitTaken(admission)(lane.run.start.flatMap(fiber => published.get.timeout(30.seconds).guarantee(fiber.cancel))))
       assertEquals((job(db,receipt.jobId).state,archive.session("a",receipt.sessionId).indexedRevision),("Complete",Some(1)))
       assertEquals(log.lines.filter(_.startsWith("retired configuration key ignored")),List("retired configuration key ignored key=maxSmallJobBudgetBytes value=2200000: a job's heap is one window, bounded by maxIndexingBudgetBytes"))

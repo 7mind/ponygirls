@@ -54,7 +54,7 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
   }
   private val backoff=Worker.FailureBackoff(50.millis)
   protected def worker(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,log: WorkerLog=new WorkerLog,embedding: Embedder=embedder): Worker =
-    new Worker(ClaimOrderFixtures.traced(claimOrder,claimTrace,archive),annotator,embedding,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),log.logger,backoff,ModelFixtures.snapshots)
+    WorkerFixture(ClaimOrderFixtures.traced(claimOrder,claimTrace,archive),annotator,embedding,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),log.logger,backoff,ModelFixtures.snapshots)
   protected def once(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,log: WorkerLog=new WorkerLog): Unit =
     assert(iteration(worker(archive,config,annotator,log)).unsafeRunSync(),"a job was claimed")
   /** A transient storage failure as a port of any store raises it: the worker decides on its class. */
@@ -1082,16 +1082,17 @@ class AnnotationContinuationTest extends AnnotationContinuationContract(Postgres
   }}
   test("SWITCH off: the warnings of the whole-window path's other failures are the pool tip's, origin included: five rejections, a corrupt or undecodable accepted embedding part, a rejection count above the limit") { database { (config,f,db,archive) =>
     val off=ModelFixtures.continuations(config,false)
-    def raised(annotator: ProblemPassageAnnotator,embedding: Embedder,id: UUID): List[String] = {
+    def raised(annotator: ProblemPassageAnnotator,embedding: Embedder,id: UUID): (List[String],Throwable) = {
       val log=new WorkerLog
-      assertEquals(iteration(worker(archive,off,annotator,log,embedding)).attempt.unsafeRunSync().left.map { case error: DomainError => error.code; case error => error.toString },Left("internal"))
+      val result=iteration(worker(archive,off,annotator,log,embedding)).attempt.unsafeRunSync()
+      assertEquals(result.left.map { case error: DomainError => error.code; case error => error.toString },Left("internal"))
       expire(db,id); db.transaction(c => Sql.exec(c,"UPDATE ch_jobs SET state='Failed' WHERE id=?",id))
-      warnings(log)
+      (warnings(log),result.swap.toOption.get)
     }
     val five=archive.ingest("a",source(texts(64))); val exhausted=new WorkerLog
     once(archive,off,new Provider((_,_,_) => IO.pure(upTo(10,false))),exhausted)
-    // Admission moved out of the whole-window callback; the same rejection branch is one closure shallower.
-    val origin="chronicle.Worker$Windows.annotate$$anonfun$2$$anonfun$2:N"
+    // The rejection branch now constructs this terminal failure in the BIO worker's named method.
+    val origin="chronicle.IndexingWorker$Windows.exhausted:N"
     assertEquals(warnings(exhausted),List(
       s"window failed jobId=J fence=F windowOrdinal=0 totalWindows=1 stage=annotation annotationAttempt=5 annotationRejectionLimit=5 code=annotation-attempts-exhausted exceptionClass=chronicle.Worker$$AnnotationExhausted origin=$origin reason=annotation-partition-incomplete httpStatus=unavailable structure={}",
       s"job failed jobId=J code=annotation-attempts-exhausted exceptionClass=chronicle.Worker$$AnnotationExhausted sqlState=unavailable origin=$origin reason=annotation-partition-incomplete httpStatus=unavailable"))
@@ -1105,11 +1106,13 @@ class AnnotationContinuationTest extends AnnotationContinuationContract(Postgres
       }
     }
     val wrong=Json.arr(Json.arr(Json.fromDouble(1.0).get,Json.fromDouble(2.0).get,Json.fromDouble(3.0).get))
-    List(("chronicle.IndexCheckpoints$.verified",IndexCheckpoints.hash(Json.arr())),("chronicle.Worker.decoded$1$$anonfun$2",IndexCheckpoints.hash(wrong))).foreach { (origin,hash) =>
+    List(("chronicle.IndexCheckpoints$.verified",IndexCheckpoints.hash(Json.arr())),("chronicle.IndexingWorker$Windows.invalidCheckpoint",IndexCheckpoints.hash(wrong))).foreach { (origin,hash) =>
       val parts=archive.ingest("a",source((0 until 40).map(i => s"source-$i"))); failedOnce=false
       assert(iteration(worker(archive,off,new Provider((_,window,previous) => IO.pure(whole(window,previous))),embedding=failing)).unsafeRunSync() && failedOnce)
       db.transaction(c => Sql.exec(c,"UPDATE ch_index_checkpoints SET value=?,output_hash=? WHERE job_id=? AND stage='Embedding' AND part=1",wrong.noSpaces,hash,parts.jobId))
-      assertEquals(raised(new Provider((_,window,previous) => IO.pure(whole(window,previous))),failing,parts.jobId),List(internalAt(0,1,"embedding",origin)))
+      val (logged,error)=raised(new Provider((_,window,previous) => IO.pure(whole(window,previous))),failing,parts.jobId)
+      val frame=error.getStackTrace.find(f => s"${f.getClassName}.${f.getMethodName}"==origin).getOrElse(fail(s"missing $origin in $error"))
+      assertEquals(logged,List(internalAt(0,1,"embedding",s"${frame.getClassName}.${frame.getMethodName}")))
     }
     // Five rejections recorded while the answer is asked: the count after its rejection is above the limit.
     val count=archive.ingest("a",source(texts(64)))
@@ -1117,7 +1120,7 @@ class AnnotationContinuationTest extends AnnotationContinuationContract(Postgres
       Sql.exec(c,"""INSERT INTO ch_annotation_attempts(job_id,run_id,retry_epoch,window_ordinal,attempt,input_hash,fence,rejection_reason)
         SELECT a.job_id,a.run_id,a.retry_epoch,a.window_ordinal,a.attempt+k,a.input_hash,a.fence,'annotation-partition-incomplete' FROM ch_annotation_attempts a CROSS JOIN generate_series(1,5) k WHERE a.job_id=?""",count.jobId); ()
     }).as(upTo(10,false)))
-    assertEquals(raised(adding,embedder,count.jobId),List(internalAt(0,1,"annotation","chronicle.AnnotationAttempts$.reject")))
+    assertEquals(raised(adding,embedder,count.jobId)._1,List(internalAt(0,1,"annotation","chronicle.AnnotationAttempts$.reject")))
   }}
   test("SWITCH (i) on then off: kept parts written with continuations on are never loaded with them off; the whole window is asked, its kept answer counts among the five; the acceptance deletes the partial and the marker and leaves its row unmarked") { database { (config,f,db,archive) =>
     val receipt=kept(f,archive,config,"a",List(upTo(10,false)))

@@ -95,7 +95,7 @@ final class PoolWiringTest extends munit.FunSuite {
               IO(annotating.incrementAndGet()) *> (IO.blocking(lanes.claim(background.knownProfiles,ClaimScope.Owner("c"),300,LargeJobs.Skipped)) *> IO(renewed)).iterateUntil(identity) *>
                 IO.raiseError(PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57P01"))))
           }
-          val worker=new Worker(lanes,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),
+          val worker=WorkerFixture(lanes,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),
             logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots,Worker.Leases(2.seconds,100.millis,Duration.Zero,5.seconds,Worker.Leases.production.minimumTry))
           assertEquals(List.fill(4)(worker.once).parSequence.timeout(60.seconds).unsafeRunSync(),List.fill(4)(true))
           assertEquals((failures.asScala.toList,annotating.get),(Nil,4))
@@ -163,7 +163,7 @@ final class PoolWiringTest extends munit.FunSuite {
               IO(annotating.incrementAndGet()) *> (IO.blocking(lanes.claim(background.knownProfiles,ClaimScope.Owner("c"),300,LargeJobs.Skipped)) *> IO(renewed)).iterateUntil(identity) *>
                 IO.raiseError(PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57P01"))))
           }
-          val worker=new Worker(lanes,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),
+          val worker=WorkerFixture(lanes,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),
             logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots,Worker.Leases(2.seconds,100.millis,Duration.Zero,5.seconds,Worker.Leases.production.minimumTry))
           assertEquals(List.fill(4)(worker.once).parSequence.timeout(60.seconds).unsafeRunSync(),List.fill(4)(true))
           assertEquals((failures.asScala.toList,annotating.get),(Nil,4))

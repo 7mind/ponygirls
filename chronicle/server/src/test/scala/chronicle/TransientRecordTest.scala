@@ -41,7 +41,7 @@ abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunS
   /** The interval of a record's tries, and a lane's pause after a record, where a case gives no other. */
   private val backoff=Worker.FailureBackoff(50.millis)
   private def lane(archive: SessionArchive,config: Config,logger: logstage.IzLogger,leases: Worker.Leases,annotator: ProblemPassageAnnotator=new Annotator,pause: Worker.FailureBackoff=backoff): Worker =
-    new Worker(archive,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),logger,pause,ModelFixtures.snapshots,leases)
+    WorkerFixture(archive,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),logger,pause,ModelFixtures.snapshots,leases)
   protected def withStore(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   /** The lease of a worker with the production leases, the store's as well as the one it tracks. */
   private val lease=Worker.Leases.production.lease

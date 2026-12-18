@@ -454,7 +454,7 @@ final class ClickHousePiecesSwitchTest extends munit.FunSuite with ClickHouseCon
       clock.under = Some(ReclaimShort.duration)
       val gate = new UnitGate
       val storage = ClickHouseStorage.withHeadWrites(engine, config, catalog, global, fixture.limits, gate, None, () => ())
-      def worker(archive: SessionArchive): Worker = new Worker(archive, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors,
+      def worker(archive: SessionArchive): Worker = WorkerFixture(archive, new PublicationFixtures.Scripted, new PublicationFixtures.Vectors,
         config, catalog, ModelAdmission.make(config.indexing).unsafeRunSync(), new WorkerLog().logger,
         ModelFixtures.failureBackoff, ModelFixtures.snapshots)
       val failureQueued = new CountDownLatch(1)
