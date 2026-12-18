@@ -9,18 +9,19 @@ import java.util.concurrent.atomic.AtomicBoolean
 private[blabber] final class TransferTarget(val successor: String, val transfer: StoreExport & StoreImport)
 
 private[blabber] object StoreCommands {
-  def migrate(config: Config, standing: Standing): IO[Unit] = Main.stage("config", IO {
-    val source = config.postgresql.getOrElse(throw ConfigFault("migrate-store requires the PostgreSQL database section"))
-    val target = config.store match {
-      case selected @ (_: StoreConfig.ClickHouse | _: StoreConfig.Mongodb) => selected
+  private def endpoints(config: Config): Either[ConfigFault, (Config, Config)] = for {
+    source <- config.postgresql.toRight(ConfigFault("migrate-store requires the PostgreSQL database section"))
+    target <- config.store match {
+      case selected @ (_: StoreConfig.ClickHouse | _: StoreConfig.Mongodb) => Right(selected)
       case _ => (config.clickhouse, config.mongodb) match {
-        case (Some(section), None) => StoreConfig.ClickHouse(section)
-        case (None, Some(section)) => StoreConfig.Mongodb(section)
-        case _ => throw ConfigFault("migrate-store requires one ClickHouse or MongoDB target; with both sections select it using storage")
+        case (Some(section), None) => Right(StoreConfig.ClickHouse(section))
+        case (None, Some(section)) => Right(StoreConfig.Mongodb(section))
+        case _ => Left(ConfigFault("migrate-store requires one ClickHouse or MongoDB target; with both sections select it using storage"))
       }
     }
-    config.copy(store = StoreConfig.Postgresql(source)) -> config.copy(store = target)
-  }).flatMap { (source, target) =>
+  } yield config.copy(store = StoreConfig.Postgresql(source)) -> config.copy(store = target)
+
+  def migrate(config: Config, standing: Standing): IO[Unit] = Main.stage("config", IO(endpoints(config)).flatMap(IO.fromEither)).flatMap { (source, target) =>
     Main.awaited(source, standing, serving = false) *> Main.awaited(target, standing, serving = false) *>
       Main.openedPort[PostgresTransfer](source, standing, serving = false).use { from =>
         Main.openedPort[TransferTarget](target, standing, serving = false).use { to =>
