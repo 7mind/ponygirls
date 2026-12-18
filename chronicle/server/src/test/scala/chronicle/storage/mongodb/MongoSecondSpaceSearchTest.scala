@@ -86,7 +86,7 @@ final class MongoSecondSpaceSearchTest extends munit.FunSuite {
       def documents(owner: String, text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("search embedded a document"))
     }
     val order = ActivityClaimOrderView.of(s.config)
-    val app = new Application(archive, s.raws(4096), s.search, embedder, s.auth(s.config), s.epochs,
+    val app = TestApplication(archive, s.raws(4096), s.search, embedder, s.auth(s.config), s.epochs,
       TestCollectorProgress(archive.collectors, clock), noArchive, archive.activity(order, clock), archive.hints(order, clock), ModelFixtures.usage(s.config))
     new Mcp(app, new OperationRecord(logstage.IzLogger(), Clock[IO]),
       SearchDoor.SharedIndex(ManifestSearchAdapter.contractDeadline, SearchDoor.Scan.Exact))

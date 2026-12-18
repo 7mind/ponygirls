@@ -366,7 +366,7 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
     val raw = unused.raws(RawStream.Policy.production.epochWindowBytes)
     val activity = new ClickHouseActivity(writer, unused.catalog, ActivityClaimOrderView.of(config), now)
     val hints = new CorpusExpressionHintIndex(new ClickHouseExpressionHints(writer, activity, now))
-    val app = new Application(writer, raw, writer, embeddings, auth, writer, TestCollectorProgress(unused.collectors, now),
+    val app = TestApplication(writer, raw, writer, embeddings, auth, writer, TestCollectorProgress(unused.collectors, now),
       unused.archiveIndex, activity, hints, ModelFixtures.usage(config))
     val protocol = new VersionedWire
     val wire = new McpTestWire(protocol)
@@ -381,7 +381,7 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
       runs <- McpTestRuns.resource(tools, model, writer.authorization(auth), new SystemMcpRunClock(now, cats.effect.Clock[IO]), wire, IO(UUID.randomUUID()))
       controls <- BrowserControlAdmission.resource
       snapshots <- SnapshotAdmission.resource(quiet, SnapshotAdmission.ingestWait)
-      http = new Http(config, auth, app, writer, new Mcp(app, record), quiet, Http.WebRoot(None), protocol, new BrowserRpc(app, runs, wire), controls,
+      http = new Http(config, auth, app, writer, new Mcp(app, record), quiet, Http.WebRoot(None), protocol, TestApplication.browser(app, runs, wire), controls,
         Http.SocketLiveness.production, snapshots, unused.uploads(config, UploadPolicy.production), new RawStream(raw, auth, quiet, RawStream.Policy.production), record,
         ModelFixtures.noModels)
       plane <- http.accountPlane

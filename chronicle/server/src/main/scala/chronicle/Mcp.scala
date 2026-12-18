@@ -4,6 +4,8 @@ import cats.effect.IO
 import cats.syntax.all.*
 import io.circe.Json
 import java.util.UUID
+import ponygirls.runtime.CheckedIO
+import ArchiveTool.*
 
 final class Mcp(app: Application,record: OperationRecord,search: SearchDoor.Settings) {
   def this(app: Application,record: OperationRecord) = this(app,record,SearchDoor.LegacyIndex)
@@ -88,26 +90,7 @@ final class Mcp(app: Application,record: OperationRecord,search: SearchDoor.Sett
     "ingest_status"->List(smallerPage),
     "whoami"->Nil)
   Check(textAlternatives.keySet==definitions.map(_.name).toSet,"mcp-catalog","every tool names its text-limit alternatives")
-  /** A tool call as it is read: its result and, for a session named otherwise than by `sessionId`, that session's id. */
-  private sealed trait ReadCall { def read(access: ReadAccess): IO[(Result,Option[String])] }
-  private final case class OperationRead(operation: Operation) extends ReadCall {
-    def read(access: ReadAccess): IO[(Result,Option[String])] = app.read(access,operation).map(_ -> None)
-  }
-  private final case class TagRead(query: TagSearchQuery) extends ReadCall {
-    def read(access: ReadAccess): IO[(Result,Option[String])] = app.searchTags(access,query).map(_ -> None)
-  }
-  private final case class ScopedSearchRead(query: SearchQuery,scope: SessionScope) extends ReadCall {
-    def read(access: ReadAccess): IO[(Result,Option[String])] = app.search(access,query,scope).map(_ -> None)
-  }
-  private final case class ScopedFacetsRead(filter: SearchFilter,scope: SessionScope) extends ReadCall {
-    def read(access: ReadAccess): IO[(Result,Option[String])] = app.facets(access,filter,scope).map(_ -> None)
-  }
-  /** A read of the session a producer's session id names: the name is resolved, then the session read by its id. */
-  private final case class NamedRead(producerSessionId: String,operation: UUID => Operation) extends ReadCall {
-    def read(access: ReadAccess): IO[(Result,Option[String])] =
-      app.sessionNamed(access,producerSessionId).flatMap(id => app.read(access,operation(id)).map(_ -> Some(id.toString)))
-  }
-  private final case class PresentedRead(call: ReadCall,format: McpResponseFormat,sessionId: Option[String],instead: McpTextAlternatives)
+  private final case class PresentedRead(call: ArchiveTool,format: McpResponseFormat,sessionId: Option[String],instead: McpTextAlternatives)
   private def parse(name: String,arguments: Json): PresentedRead = {
     val format=McpPresentation.format(arguments)
     val domain=arguments.mapObject(_.remove("responseFormat"))
@@ -121,9 +104,9 @@ final class Mcp(app: Application,record: OperationRecord,search: SearchDoor.Sett
     }
     content
   }
-  private def read(access: ReadAccess,selected: PresentedRead): IO[Json] =
-    selected.call.read(access).flatTap(_ => access.fresh.void).map((result,named) => toolResult(result,selected,named)).flatTap(_ => access.fresh.void)
-  def invoke(access: ReadAccess,name: String,arguments: Json): IO[Json] = IO.defer {
+  private def read(access: ReadAccess[CheckedIO],selected: PresentedRead): IO[Json] =
+    app.tool(access,selected.call)((result,named) => toolResult(result,selected,named))
+  def invoke(access: ReadAccess[CheckedIO],name: String,arguments: Json): IO[Json] = IO.defer {
     Check(definitions.find(_.name==name).exists(_.readOnly),"invalid","tool is not an available read-only tool")
     val selected=scala.util.Try(parse(name,arguments)).fold(_ => throw DomainError("invalid","invalid tool name or arguments"),identity)
     read(access,selected)
@@ -132,7 +115,7 @@ final class Mcp(app: Application,record: OperationRecord,search: SearchDoor.Sett
   private def success(id: Json,result: Json): Json = Json.obj("jsonrpc"->s("2.0"),"id"->id,"result"->result)
   def handle(i: Identity,j: Json): IO[Option[Json]] =
     handle(i,j,IO.raiseError(DomainError("invalid","context read requires fresh authority")))
-  def handle(i: Identity,j: Json,contextAccess: IO[ReadAccess]): IO[Option[Json]] = IO.defer {
+  def handle(i: Identity,j: Json,contextAccess: IO[ReadAccess[CheckedIO]]): IO[Option[Json]] = IO.defer {
     val cursor = j.hcursor; val id = cursor.downField("id").focus
     val method = cursor.get[String]("method").toOption
     if(!j.isObject || cursor.get[String]("jsonrpc").toOption!=Some("2.0") || method.isEmpty || id.exists(x => !(x.isString || x.isNumber || x.isNull))) IO.pure(Some(rpcError(id.getOrElse(Json.Null),-32600,"Invalid Request")))
@@ -158,10 +141,7 @@ final class Mcp(app: Application,record: OperationRecord,search: SearchDoor.Sett
                 record(OperationRecord.Transport.Mcp,tool.name,i.user.id,Mcp.outcome)(IO.raiseError[Json](DomainError("invalid","invalid tool arguments"))).attempt
               }.as(Some(rpcError(rid,-32602,"Invalid tool name or arguments")))
             case Right(selected) =>
-              val access=selected.call match {
-                case OperationRead(_: Operation.ReadMessageContext) => contextAccess
-                case _ => IO.pure(ReadAccess.current(i))
-              }
+              val access=app.toolAccess(i,selected.call,contextAccess)
               record(OperationRecord.Transport.Mcp,selected.instead.tool,i.user.id,Mcp.outcome)(access.flatMap(read(_,selected))).attempt.map { result =>
                 val content=scala.util.Try(result match {
                   case Right(value) => value
@@ -177,7 +157,7 @@ final class Mcp(app: Application,record: OperationRecord,search: SearchDoor.Sett
       }
     }
   }
-  private def toReadCall(name: String,args: Json): ReadCall = {
+  private def toReadCall(name: String,args: Json): ArchiveTool = {
     Check(args.isObject,"invalid","arguments object required")
     val c = args.hcursor
     def text(key: String): String = c.get[String](key).fold(_ => throw DomainError("invalid","missing string"),identity)
@@ -195,7 +175,7 @@ final class Mcp(app: Application,record: OperationRecord,search: SearchDoor.Sett
       SessionScopePolicy.validate(value); value
     }
     /** A read of one session, named by exactly one of `sessionId` and `producerSessionId`. */
-    def session(operation: UUID => Operation): ReadCall = (optional("sessionId"),optional("producerSessionId")) match {
+    def session(operation: UUID => Operation): ArchiveTool = (optional("sessionId"),optional("producerSessionId")) match {
       case (Some(_),None) => OperationRead(operation(id))
       case (None,Some(producer)) => SessionScopePolicy.validateProducerId(producer); NamedRead(producer,operation)
       case _ => throw DomainError("invalid","exactly one of sessionId and producerSessionId names the session")

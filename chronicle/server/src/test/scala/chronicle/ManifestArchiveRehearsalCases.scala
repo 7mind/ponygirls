@@ -27,7 +27,7 @@ private[chronicle] abstract class ManifestArchiveRehearsalCases extends Manifest
     val archive = new ManifestArchiveDoor(joined,producer)
     (surface,reader,q,budget,lookup) => refused {
       def execute[A](plan: ManifestArchiveDoor.Prepared[A]): A = {
-        val vectors = plan.embed((_,text) => IO.fromOption(lookup(text))(DomainError("unavailable","fixture vector absent"))).unsafeRunSync()
+        val vectors = TestApplication.embed(plan,(_,text) => IO.fromOption(lookup(text))(DomainError("unavailable","fixture vector absent"))).unsafeRunSync()
         plan.execute(reader,vectors)
       }
       surface match {

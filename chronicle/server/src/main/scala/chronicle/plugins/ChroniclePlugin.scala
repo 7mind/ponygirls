@@ -33,7 +33,7 @@ object ChroniclePlugin extends PluginDef {
   include(IndexingModule)
   make[java.time.Clock].fromValue(java.time.Clock.systemUTC())
   include(CollectorProgressModule)
-  make[Application]
+  include(ArchiveModule)
   make[OperationRecord]
   make[SearchDoor.Settings].from((config: Config) => config.search)
   make[SearchDoor.SharedIndex].tagged(SearchDoor.Shared).from { (settings: SearchDoor.Settings) => settings match {
@@ -58,7 +58,7 @@ object ChroniclePlugin extends PluginDef {
   make[RawStream]
   make[EpochMaintenance.Schedule].fromValue(EpochMaintenance.Schedule.production)
   make[EpochMaintenance].fromResource[EpochMaintenanceResource]
-  make[BrowserRpc]
+  include(BrowserModule)
   make[Http]
   make[RuntimeServices].addDependency[EpochMaintenance]
 }

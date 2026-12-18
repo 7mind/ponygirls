@@ -108,14 +108,14 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
   }
   test("specified: a term is embedded once, with its text; terms that a written operator joins once each; mode:lexical never") { database { s =>
     val embedder=new CountingEmbedder; val db=s.db; val archive=s.postgres; val config=s.config
-    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
+    val app=TestApplication(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
     stored(s,"lenses and subagents")
     val reader=Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic")
     // The list as the browser's operation, the search as the source read it is (its dispatch needs a browser session).
     def asked(expression: String,search: Boolean): List[String] = {
       embedder.queries=Nil
       val q=query(expression,relevance=true,limit=10)
-      if(search) app.read(ReadAccess.current(reader),Operation.ArchiveSearch(q)).unsafeRunSync() else app.operation(reader,ClientEnvelope(UUID.randomUUID(),Operation.Archive(q))).unsafeRunSync()
+      if(search) app.read(TestApplication.current(reader),Operation.ArchiveSearch(q)).unsafeRunSync() else app.operation(reader,ClientEnvelope(UUID.randomUUID(),Operation.Archive(q))).unsafeRunSync()
       embedder.queries
     }
     for(operation <- List(false,true)) {
@@ -136,7 +136,7 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     def positioned(ranking: ArchiveRanking): ArchiveQuery = q.copy(cursor=Some(ArchivePaging.relevanceCursor(q,"a",ranking,"0.01639344262295081967",None,UUID.randomUUID())))
     embedder.queries=Nil
     val refusals=List(
-      intercept[DomainError](app.read(ReadAccess.current(reader),Operation.ArchiveSearch(positioned(PostgresArchiveIndex.ranking))).unsafeRunSync()),
+      intercept[DomainError](app.read(TestApplication.current(reader),Operation.ArchiveSearch(positioned(PostgresArchiveIndex.ranking))).unsafeRunSync()),
       intercept[DomainError](app.operation(reader,ClientEnvelope(UUID.randomUUID(),Operation.Archive(positioned(s.archiveIndex.searchRanking)))).unsafeRunSync()))
     assertEquals((refusals.map(_.code),embedder.queries),(List.fill(2)("invalid"),Nil))
   }}
@@ -149,14 +149,14 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
   }
   test("ruling 6 of unit D of the one retrieval (6.2, OR.R40): a search whose every clause is dropped asks for no embedding: `alpha AND NOT alpha` is answered through the application with no row and a total of zero and sends the embedding service no request, and with an embedding service that fails the answer is the same and not `unavailable`; the list of the same expression embeds its term, and the search of `alpha` is refused `unavailable` by that service") { database { s =>
     val db=s.db; val archive=s.postgres; val config=s.config
-    def application(embedder: Embedder): Application = new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
+    def application(embedder: Embedder): Application = TestApplication(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
     stored(s,"alpha and beta")
     val reader=Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic")
     val q=query("alpha AND NOT alpha",relevance=true,limit=10)
     assertEquals(ArchiveClauses.route(q,ArchiveExpression.parse(q.expression)),ClauseRoute.Clauses(Nil))
     val empty=Result.ArchiveSearch(ArchiveSearchResult(ArchiveResult(Nil,0L,None,ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg),true),Nil))
     def searched(app: Application,asked: ArchiveQuery): Either[(String,String),Result] =
-      try Right(app.read(ReadAccess.current(reader),Operation.ArchiveSearch(asked)).unsafeRunSync()) catch { case refused: DomainError => Left((refused.code,refused.detail)) }
+      try Right(app.read(TestApplication.current(reader),Operation.ArchiveSearch(asked)).unsafeRunSync()) catch { case refused: DomainError => Left((refused.code,refused.detail)) }
     val counting=new CountingEmbedder; val failing=new FailingEmbedder
     assertEquals((searched(application(counting),q),counting.queries,searched(application(failing),q),failing.queries),(Right(empty),Nil,Right(empty),Nil))
     // The controls: the list of the same expression is not answered by clauses and embeds its term; a search with a

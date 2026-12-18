@@ -96,7 +96,7 @@ abstract class ArchiveSentenceSearchCases(form: SpaceForm) extends munit.FunSuit
   test("regression: the owner's sentence, as the web's Search sends it, over a page of the tag lists of production's largest rows and median first passages is answered: one embedding request, ten rows of 32 tags with the place of the term, within the source and the result budgets; in mode:semantic and mode:lexical too") { database { s =>
     val embedder=new CountingEmbedder; val db=s.db; val archive=s.postgres; val config=s.config
     val auth=new Auth(db,config)
-    val app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,auth,new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
+    val app=TestApplication(archive,archive,new PostgresSearch(db,archive,config),embedder,auth,new PostgresEpochs(db),TestCollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
     val stored=productionTags.map(session(s,_)).map(session => session.id -> session).toMap
     assertEquals(stored.values.map(_.tags.size).toSet,Set(carried))
     val browser=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
@@ -113,7 +113,7 @@ abstract class ArchiveSentenceSearchCases(form: SpaceForm) extends munit.FunSuit
       val requests=embedder.queries
       val result=reply match { case Result.ArchiveSearch(value) => value; case other => fail(s"the search for «$expression» is answered $other") }
       val charges=List.newBuilder[Long]
-      val recorded=answered(s"the read of «$expression» under a recording budget")(app.read(ReadAccess(IO.pure(browser),ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charges+=bytes })),operation).unsafeRunSync())
+      val recorded=answered(s"the read of «$expression» under a recording budget")(app.read(ArchiveIO.access(IO.pure(browser),ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charges+=bytes })),operation).unsafeRunSync())
       assertEquals(recorded,reply,"the same read under a recording budget")
       Asked(result,requests,JsonUtf8Size(Wire.encode(Result.codecJson,reply)),charges.result())
     }
