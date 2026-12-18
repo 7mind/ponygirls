@@ -22,12 +22,13 @@ import ponygirls.clickhouse.{ClickHouseStart, EngineConfig}
 import ponygirls.mongodb.MongoFailure
 import ponygirls.retrieval.{CandidatePolicy, RetrievalError}
 import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
+import ponygirls.auth.boundary.DigestReader
 import ponygirls.runtime.{CatsIOInjector, ProductionLauncher, ServerCommand, StartFailure}
 import scala.concurrent.duration.*
 
 final class Services(val http: Http, val sweeper: SweepApi)
 
-final class Main extends ServerCommand {
+final class Main(digests: DigestReader) extends ServerCommand {
   import Main.*
   private val unobserved = new StartFailure.Unobserved(error => System.err.println(StartFailure.line(Service, "background", StartFailure.classify(error, known), None)))
   def reportFailure(error: Throwable): Unit = unobserved.report(error)
@@ -45,7 +46,7 @@ final class Main extends ServerCommand {
         }).adaptError { case error: ProvisioningException => unprovisioned(error) }
       }.as(ExitCode.Success)
     case List(command, path) if Commands.contains(command) =>
-      stage("config", IO.blocking { val config = Config.load(Path.of(path)); (config, BlabberAuth.load(config.auth), Option.when(command == "serve")(listener(config))) }).flatMap { (config, auth, address) =>
+      stage("config", IO.blocking { val config = Config.load(Path.of(path)); (config, BlabberAuth.withDigests(config.auth, digests), Option.when(command == "serve")(listener(config))) }).flatMap { (config, auth, address) =>
         // The page's files are read once, here: check-config refuses what serve would refuse; migrate serves no page.
         if (command == "migrate-store") StoreCommands.migrate(config, new Standing(() => auth))
         else (if (command == "migrate") IO.pure(None) else stage("web-root", WebRoot.load(config.webRoot))).flatMap { pages =>
@@ -53,7 +54,7 @@ final class Main extends ServerCommand {
         else withLayout(config, auth, address.nonEmpty, adjustEngine) { (published, store, laid) =>
           address.fold(IO.unit) { listen =>
             val collection = store.collection.fold(IO.never[Nothing])(_.run(delay, notice, line => IO(System.err.println(line))))
-            val reload = IO.blocking(BlabberAuth.load(Config.load(Path.of(path)).auth))
+            val reload = IO.blocking(BlabberAuth.withDigests(Config.load(Path.of(path)).auth, digests))
             val ready = IO(unobserved.settle(None)) *> IO.println(s"$Service: ready")
             GracefulShutdown.resource.use(stop => serve(config, reload, auth, published, pages, laid.opened, store.fault, collection, listen, ready).race(stop).void)
           }
@@ -65,6 +66,7 @@ final class Main extends ServerCommand {
 }
 
 object Main extends ProductionLauncher[Main]("blabber", Set("serve")) {
+  override protected def commandBindings: distage.Module = DigestReader.production
   private[blabber] val Service = "blabber"
   private val Commands = Set("serve", "migrate", "migrate-store", "check-config")
 

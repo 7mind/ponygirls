@@ -1,10 +1,11 @@
 package ponygirls.retrieval
 
-import cats.effect.IO
+import cats.effect.{IO, Resource}
 import cats.syntax.all.*
-import distage.{Lifecycle, ModuleDef}
+import distage.{Activation, Lifecycle, ModuleDef}
 import distage.StandardAxis.World
 import java.util.Locale
+import ponygirls.runtime.CatsIOInjector
 
 /** A synthetic space cannot acquire the identity of the production endpoint it stands in for. */
 final case class DummyEmbeddingSettings(dimensions: Int, limits: EmbeddingRequestLimits) {
@@ -12,6 +13,11 @@ final case class DummyEmbeddingSettings(dimensions: Int, limits: EmbeddingReques
 }
 
 object DeclaredEmbeddings extends ModuleDef {
+  def production(endpoint: EmbeddingEndpoint): Resource[IO, EmbeddingService] = {
+    val graph = this ++ new ModuleDef { make[EmbeddingEndpoint].fromValue(endpoint) }
+    CatsIOInjector().produceGet[EmbeddingService](graph, Activation(World -> World.Real)).toCats[IO]
+  }
+
   make[EmbeddingService].tagged(World.Real).fromResource { (endpoint: EmbeddingEndpoint) =>
     // Lifecycle.fromCats releases via a Scala 3 Cats List instance absent from the pinned Scala 2.13 ABI.
     Lifecycle.makePair(HttpEmbeddingService.declared(endpoint).allocated)

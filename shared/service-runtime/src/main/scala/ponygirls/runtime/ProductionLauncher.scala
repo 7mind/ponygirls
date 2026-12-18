@@ -1,7 +1,8 @@
 package ponygirls.runtime
 
 import cats.effect.{ExitCode, IO}
-import distage.{ClassConstructor, Lifecycle, Module, ModuleDef, Tag, TagKK}
+import distage.{Activation, ClassConstructor, Lifecycle, Module, ModuleDef, Tag, TagKK}
+import distage.StandardAxis.World
 import distage.config.AppConfig
 import distage.plugins.PluginConfig
 import izumi.distage.plugins.PluginDef
@@ -61,7 +62,10 @@ private[runtime] object ProcessPlugin extends PluginDef {
   * diagnostics belong to the executable, not to the distage CLI or its HOCON/environment overrides. */
 abstract class ProductionLauncher[C <: ServerCommand: Tag: ClassConstructor](service: String, serving: Set[String])
   extends RoleAppMain.LauncherBIO[zio.IO] {
+  protected def commandBindings: Module = Module.empty
+  private val production = Activation(World -> World.Real)
   private object Commands extends PluginDef {
+    include(commandBindings)
     make[C]
     make[ServerCommand].using[C]
   }
@@ -69,7 +73,7 @@ abstract class ProductionLauncher[C <: ServerCommand: Tag: ClassConstructor](ser
   final override protected def pluginConfig: PluginConfig = PluginConfig.const(List(Commands, ProcessPlugin))
 
   /** In-process callers already own the runtime and signal handling. */
-  protected final def withCommand[A](use: C => IO[A]): IO[A] = IO.defer(CatsIOInjector().produceGet[C](Commands).use(use))
+  protected final def withCommand[A](use: C => IO[A]): IO[A] = IO.defer(CatsIOInjector().produceGet[C](Commands, production).use(use))
   final def run(args: List[String]): IO[ExitCode] = withCommand(_.execute(args))
 
   override protected def roleAppBootOverrides(argv: RoleAppMain.ArgV): Module = super.roleAppBootOverrides(argv) ++ new ModuleDef {
@@ -77,6 +81,7 @@ abstract class ProductionLauncher[C <: ServerCommand: Tag: ClassConstructor](ser
     val params = EntrypointArgs.empty.copy(freeArgs = argv.args.toVector)
     make[RoleAppArgs].fromValue(RoleAppArgs(EntrypointArgs.empty, Vector(RoleArgs(role, params))))
     make[AppConfig].fromValue(AppConfig.empty)
+    make[Activation].named("roleapp").fromValue(production)
     // Boot banners, graph diagnostics and raw arguments cannot go to the server's protocol streams.
     make[IzLogger].named("early").fromValue(IzLogger.NullLogger)
     make[LogRouter].fromValue(LogRouter.nullRouter)
