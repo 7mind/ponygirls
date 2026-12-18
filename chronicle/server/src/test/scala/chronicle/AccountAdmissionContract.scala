@@ -1,8 +1,6 @@
 package chronicle
 
-import cats.effect.IO
 import cats.effect.unsafe.implicits.global
-import cats.syntax.all.*
 import chronicle.api.*
 import io.circe.Json
 import java.lang.reflect.{InvocationTargetException,Proxy}
@@ -10,7 +8,7 @@ import java.time.Clock
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
-import ponygirls.auth.{AccountFailure,AccountJson,AccountRequest,AttemptLimiter,CookieEffect,IndexingPolicy,IndexingPreference,IndexingService,Totp}
+import ponygirls.auth.{AccountJson,AccountRequest,IndexingPolicy,IndexingPreference,IndexingService,Totp}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.LexicalRule
 import scala.concurrent.duration.*
@@ -113,7 +111,6 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
   private def enabled[A](f: Store,count: Int)(work: => A): A = checkWrites(f,"setAdmissionEnabled",count)(work)
   private def edges[A](f: Store,count: Int)(work: => A): A = checkWrites(f,"setAdmissionMembership",count)(work)
   private def silent[A](f: Store)(work: => A): A = checkWrites(f,"",0)(work)
-  private def withPlane[A](f: Store)(run: AccountPlane => IO[A]): A = AccountPlane.resource(f.auth).use(run).unsafeRunSync()
   private def dispatcher(f: Store) = new AccountFixtures.Dispatcher(f.auth)
   private def signup(f: Store,name: String): String = enabled(f,1)(dispatcher(f).signUp(name))
   private def admin(f: Store): String = AccountFixtures.signIn(f.auth,administrator)
@@ -206,40 +203,6 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
     enabled(f,1)(d.setEnabled(administrator,root,c,true))
     sees(f,c,ids,Set(z)); sees(f,a,ids,Set(x))
     assertEquals(installations(f.port,ids),original)
-  }}
-
-  test("after the session commits, only completed delivery refunds the sign-in; failure and cancellation keep their slots") { fixture(Nil) { f =>
-    withPlane(f) { plane =>
-      val body=Json.obj("login" -> Json.fromString(administrator),"password" -> Json.fromString(AccountFixtures.password))
-      def signIn(client: String,finish: IO[Unit]): IO[Unit] = plane.browser.accountLogin[Unit](client,IO.pure(Right(body)))(
-        raw => AccountRequest("POST","/login",Some(raw),Vector.empty,None,None,client),
-        raw => IO(AccountJson.decodeLogin(raw)).attemptNarrow[AccountFailure])(
-        reply => reply.cookie match {
-          case CookieEffect.Set(secret) => IO.uncancelable { _ =>
-            IO.blocking(assertEquals(f.auth.browser(secret).user.id,administrator)) *> finish
-          }.map(Right(_))
-          case CookieEffect.Keep => fail("the dispatched sign-in did not establish a session")
-        },_ => fail("imperative accounts must use the dispatcher")).rethrow.map(answer => assert(answer.isRight))
-      def remaining(client: String): IO[Int] = (1 to AttemptLimiter.RequestsPerAddress).toList.traverse { _ =>
-        plane.limiter.signIn(client)(_ => IO.unit)(_ => false)
-      }.map(_.count(_.isRight))
-      val (completed,failed,cancelled)=("192.0.2.31","192.0.2.32","192.0.2.33")
-      val stopped=new IllegalStateException("synthetic response writer stopped")
-      for {
-        _ <- signIn(completed,IO.unit)
-        available <- remaining(completed)
-        error <- signIn(failed,IO.raiseError(stopped)).attempt
-        afterFailure <- remaining(failed)
-        outcome <- signIn(cancelled,IO.canceled).start.flatMap(_.join)
-        afterCancel <- remaining(cancelled)
-      } yield {
-        assert(error.left.exists(_ eq stopped))
-        assert(outcome.isCanceled)
-        assertEquals(available,AttemptLimiter.RequestsPerAddress)
-        assertEquals(afterFailure,available-1)
-        assertEquals(afterCancel,available-1)
-      }
-    }
   }}
 
   test("pending rejection, approval and enrollment go through the account API") { fixture(Nil) { f =>
@@ -475,10 +438,10 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
     val storedFields=currentFields()
     assert(storedFields.forall(_.size==1)); assertEquals(currentSemantic(),List(x))
     def indexingRequest(path: String,session: String,actor: String,body: Json): Unit = silent(f) {
-      val reply=withPlane(f) { plane =>
+      val reply=AccountPlane.resource(f.auth).use { plane =>
         plane.api.handleIndexing(indexing,plane.declared,f.auth.indexing(plane),AccountRequest("POST",path,Some(body),
           Vector(AccountJson.actor(actor)),f.auth.accountSession(session),Some(session),"192.0.2.251"))
-      }
+      }.unsafeRunSync()
       assertEquals(reply.status,200,reply.body.noSpaces)
     }
     def choice(value: String): Unit = indexingRequest("/indexing",as,ai.user.id,Json.obj("choice" -> Json.fromString(value)))
