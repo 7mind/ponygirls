@@ -9,6 +9,7 @@ import org.http4s.client.Client
 import org.http4s.ember.server.EmberServerBuilder
 import com.comcast.ip4s.*
 import io.circe.Json
+import ponygirls.retrieval.{EmbeddingGuard,RetrievalError}
 import scala.concurrent.duration.*
 
 abstract class ModelAccountingContract extends munit.FunSuite {
@@ -178,9 +179,85 @@ abstract class ModelAccountingContract extends munit.FunSuite {
       } yield ()
     }.unsafeRunSync()
   }
+  test("BG/GoodCommunication: a hold precedes admission, a missing credential precedes the second hold, and both precede the grant") {
+    val config=configured
+    val context=ModelCallContext("a",ModelWorkload.QueryEmbedding)
+    val credential=config.embedding.credentialFile
+    val missing=credential+".missing"
+    val held=RetrievalError("model-identity","synthetic hold")
+    (for {
+      sent <- Ref.of[IO,Int](0)
+      grants <- Ref.of[IO,Int](0)
+      app: HttpApp[IO]=cats.data.Kleisli(_ => sent.update(_+1).as(Response[IO](Status.Ok).withEntity("{}")))
+      store <- telemetry(config)
+      admission <- ModelAdmission.make(config.indexing)
+      _ <- connection(app,config).use { (client,url) =>
+        val http=new ModelHttp(client,store,admission,ModelFixtures.marks)
+        def submit(file: String,holdAt: Int) = Ref.of[IO,Int](0).flatMap { checks =>
+          val guard=new EmbeddingGuard {
+            def before: IO[Unit] = checks.updateAndGet(_+1).flatMap(n => IO.raiseWhen(n==holdAt)(held))
+            def answer(headers: Headers): IO[Unit] = IO.unit
+          }
+          http.postGuarded(ModelFixtures.unmarked,context,url,file,1,65536,Json.obj(),grants.update(_+1),guard)(identity).attempt
+        }
+        for {
+          early <- submit(missing,1)
+          unavailable <- submit(missing,2)
+          late <- submit(credential,2)
+          accepted <- submit(credential,3)
+          snapshot <- store.snapshot(context.ownerId)
+          granted <- grants.get
+          requests <- sent.get
+        } yield {
+          assert(early.left.exists(_.isInstanceOf[EmbeddingHeld]))
+          assert(unavailable.left.exists { case DomainError("config",_) => true; case _ => false })
+          assert(late.left.exists(_.isInstanceOf[EmbeddingHeld]))
+          assertEquals(accepted,Right(Json.obj()))
+          assertEquals((granted,requests),(1,1))
+          val sample=row(snapshot,context.purpose)
+          assertEquals((sample.finishedCalls,sample.failedCalls,sample.inFlight),(3L,2L,0))
+        }
+      }
+    } yield ()).unsafeRunSync()
+  }
+  test("BG/GoodCommunication: only this exchange's status can type a refusal; decoder failure keeps its identity and reported usage") {
+    val config=configured
+    val context=ModelCallContext("a",ModelWorkload.IndexAnnotation)
+    val denied=RetrievalError("model-http","synthetic grant failure mentioning HTTP 429")
+    val rejected=ModelRejection.from(ModelRejectionReason.TokenLimit)
+    (for {
+      sent <- Ref.of[IO,Int](0)
+      app: HttpApp[IO]=cats.data.Kleisli(_ => sent.getAndUpdate(_+1).map { n =>
+        Response[IO](if(n==0) Status.ServiceUnavailable else Status.Ok).withEntity(Json.obj("usage"->usage).noSpaces)
+      })
+      store <- telemetry(config)
+      admission <- ModelAdmission.make(config.indexing)
+      _ <- connection(app,config).use { (client,url) =>
+        val http=new ModelHttp(client,store,admission,ModelHttp.Statuses(typed=true),ModelFixtures.marks)
+        def submit(grant: IO[Unit]) = http.postDecoded(ModelFixtures.unmarked,context,url,config.annotation.credentialFile,1,65536,Json.obj(),grant)(_ => throw rejected).attempt
+        for {
+          response <- submit(IO.unit)
+          refused <- submit(IO.raiseError(denied))
+          decoded <- submit(IO.unit)
+          requests <- sent.get
+          snapshot <- store.snapshot(context.ownerId)
+        } yield {
+          assertEquals(response.left.toOption.flatMap(ProviderBackoff.status),Some(Status.ServiceUnavailable.code))
+          assert(refused.left.exists(error => error.getClass==classOf[DomainError] && error==DomainError(denied.code,denied.detail)))
+          assert(decoded.left.exists(_ eq rejected))
+          assertEquals(requests,2)
+          val sample=row(snapshot,context.purpose)
+          assertEquals((sample.finishedCalls,sample.failedCalls,sample.inFlight),(3L,3L,0))
+          assertEquals((sample.input.knownTokens,sample.input.unknownCalls),(11L,2L))
+        }
+      }
+    } yield ()).unsafeRunSync()
+  }
   test("BG/GoodCommunication: transport errors, invalid JSON and body bounds finish as unknown failures") {
     val config=configured
-    List((Status.TooManyRequests,"{}",65536),(Status.Ok,"not-json",65536),(Status.Ok,"x"*100,10)).foreach { (status,body,bound) =>
+    List((Status.TooManyRequests,"{}",65536,None),
+      (Status.Ok,"not-json",65536,Some(ModelRejectionReason.ModelJsonInvalid)),
+      (Status.Ok,"x"*100,10,Some(ModelRejectionReason.ResponseByteBound))).foreach { (status,body,bound,rejection) =>
       val app: HttpApp[IO]=cats.data.Kleisli(_ => IO.pure(Response[IO](status).withEntity(body)))
       (for {
         store <- telemetry(config)
@@ -189,6 +266,11 @@ abstract class ModelAccountingContract extends munit.FunSuite {
           new ModelHttp(client,store,admission,ModelFixtures.marks).post(ModelFixtures.unmarked,ModelCallContext("a",ModelWorkload.McpTest),url,config.annotation.credentialFile,1,bound,Json.obj()).attempt.flatMap { result =>
             store.snapshot("a").map { snapshot =>
               assert(result.isLeft); val value=row(snapshot,ModelWorkload.McpTest)
+              assertEquals(result.left.toOption.flatMap(ModelRejection.classify).map(_.reason),rejection)
+              if(rejection.isEmpty) assert(result.left.exists {
+                case http: DomainError => http.getClass==classOf[DomainError] && http.code=="model-http"
+                case _ => false
+              })
               assertEquals(value.inFlight,0); assertEquals(value.finishedCalls,1L); assertEquals(value.failedCalls,1L); assertEquals(value.input.unknownCalls,1L)
             }
           }
