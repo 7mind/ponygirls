@@ -21,7 +21,7 @@ abstract class ValuesHttpContract(leg: StoreLeg) extends FunSuite:
   private def app(f: BackendFixture,adjust: Config => Config = c => c): Http =
     val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse(api),port=47329))
     val auth = new Auth(config.users,config.accounts)
-    val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
+    val search = SearchFixture.query(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(f.metadata,auth)
     new Http(config,f.artifacts,BackendFixture.catalogue(f.artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(f.metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)

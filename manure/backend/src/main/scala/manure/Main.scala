@@ -241,7 +241,7 @@ object Main extends IOApp:
         (unit: RootBindingUnit) => Require(unit.stored.isEmpty,"migration-required")
       }
     _ <- stage("schema",IO.blocking(lease.validate()) *> store.migrate() *> search.prepareIndex())
-    opening <- stage("embedding",embedding.decide(search))
+    opening <- stage("embedding",embedding.decide())
     _ <- store.initialize(check)
     _ <- opening.toList.flatMap(decided => SearchEmbedding.lines(decided.decision)).traverse_(line => lines("manure " + line))
     _ <- stage("auth",if recover then accounts.initialize() else IO.unit)

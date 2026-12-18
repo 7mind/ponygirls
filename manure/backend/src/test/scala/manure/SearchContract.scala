@@ -43,7 +43,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
       val projection=new SearchProjection(f.config)
       // Published while "other" is not yet configured; it must still find the artifacts after live authentication.
       val publishedBeforeOther=f.backend.stores(configured.copy(users=configured.users.filter(_.id==f.identity.userId)))
-      val search=new Search(stores.search,f.lease,f.config,f.auth,f.clock,projection,Some(embedding))
+      val search=SearchFixture.query(stores.search,f.lease,f.config,f.auth,f.clock,projection,Some(embedding))
       val input=InitUpload("needle",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,(Vector("needle tag\u0000馬","release") ++ Vector.tabulate(MetadataRules.MaxTags-2)(i => "tag-"+i)),Some("host\u0000例"),Some("/project/𐀀"))
       for
         a <- f.artifacts.init(f.identity,input)
@@ -88,7 +88,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
               assert(bounded.hits.map(_.artifact.artifactId).toSet.subsetOf(Set(ready.id,excluded.id)))
             }
             expandedConfig=f.config.copy(limits=f.config.limits.copy(maxListLimit=201))
-            expanded=new Search(stores.search,f.lease,expandedConfig,f.auth,f.clock,projection,Some(embedding))
+            expanded=SearchFixture.query(stores.search,f.lease,expandedConfig,f.auth,f.clock,projection,Some(embedding))
             larger <- expanded.query(f.other,query.copy(limit=201),f.config.apiOrigin)
             _ <- IO(assertEquals(larger.hits.map(_.artifact.artifactId).toSet,Set(ready.id,excluded.id)))
           yield ()
@@ -108,7 +108,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
       val failing=new EmbeddingClient:
         def documents(values: List[String]): IO[List[List[Double]]] = IO.raiseError(new RuntimeException("provider detail"))
         def query(value: String): IO[List[Double]] = IO.raiseError(new RuntimeException("provider detail"))
-      def search(client: Option[EmbeddingClient]): Search = new Search(stores.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),client)
+      def search(client: Option[EmbeddingClient]): Search = SearchFixture.query(stores.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),client)
       def query(mode: wire.SearchMode): wire.SearchQuery = wire.SearchQuery("needle",mode,unfiltered,10,None)
       def failure(result: Either[Throwable,wire.SearchPage]): Option[(String,Option[UnavailableReason])] =
         result.left.toOption.collect { case error: DomainError => (error.code,error.reason) }
@@ -138,7 +138,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
   test("all 32 supported tags can be combined with every other exact search filter") { run { f =>
       val tags=Vector.tabulate(MetadataRules.MaxTags)(i => "tag-" + i)
       val input=InitUpload("needle",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,tags,Some("host"),Some("/project"))
-      val search=new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
+      val search=SearchFixture.query(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
       for
         initialized <- f.artifacts.init(f.identity,input)
         ready <- f.artifacts.finish(f.identity,initialized.artifact.id)
@@ -149,7 +149,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
   }}
 
   test("an artifact and its projection take effect together: it is found once ready, under its last committed content, and not after its deletion; a transaction that fails changes neither") { run { f =>
-    val search=new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
+    val search=SearchFixture.query(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
     /** The artifacts a lexical query finds, each with the name its hit shows. */
     def found(text: String): IO[List[(String,String)]] =
       search.query(f.other,wire.SearchQuery(text,wire.SearchMode.Lexical,unfiltered,10,None),f.config.apiOrigin).map(_.hits.map(hit => (hit.artifact.artifactId,hit.artifact.name)))
@@ -178,7 +178,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
   }}
 
   test("an artifact is found until its expiry; at that instant itself it is no longer found") { run { f =>
-    val search=new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
+    val search=SearchFixture.query(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
     val found=search.query(f.other,wire.SearchQuery("expiryneedle",wire.SearchMode.Lexical,unfiltered,10,None),f.config.apiOrigin).map(_.hits.map(_.artifact.artifactId))
     for
       initialized <- f.artifacts.init(f.identity,named("expiryneedle").copy(expiresInSeconds=Some(60)))
@@ -196,7 +196,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
     val configured=modelled(f.config)
     val stores=f.backend.stores(configured)
     val projection=new SearchProjection(f.config)
-    val search=new Search(stores.search,f.lease,f.config,f.auth,f.clock,projection,Some(embedding))
+    val search=SearchFixture.query(stores.search,f.lease,f.config,f.auth,f.clock,projection,Some(embedding))
     /** What a query in `mode` finds: for each hit its artifact, the name it shows and its version; and the pending count. */
     def found(mode: wire.SearchMode): IO[(List[(String,String,String)],Long)] =
       search.query(f.other,wire.SearchQuery("versionneedle",mode,unfiltered,10,None),f.config.apiOrigin)
@@ -232,8 +232,8 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
   test("start-up's reprojection changes no result and may be repeated; under a newly configured model it queues every artifact for the worker") { run { f =>
     val configured=modelled(f.config)
     val stores=f.backend.stores(configured)
-    val before=new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
-    val after=new Search(stores.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),Some(embedding))
+    val before=SearchFixture.query(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
+    val after=SearchFixture.query(stores.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),Some(embedding))
     def page(search: Search,mode: wire.SearchMode): IO[wire.SearchPage] =
       search.query(f.other,wire.SearchQuery("startneedle",mode,unfiltered,10,None),f.config.apiOrigin)
     def ids(page: wire.SearchPage): Set[String] = page.hits.map(_.artifact.artifactId).toSet
@@ -265,7 +265,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
 
   test("start-up brings a snapshot kept in an earlier form to the current one, and a hit of that version is delivered in the current form before and after") { run { f =>
     val projection=new SearchProjection(f.config)
-    val search=new Search(f.search,f.lease,f.config,f.auth,f.clock,projection,None)
+    val search=SearchFixture.query(f.search,f.lease,f.config,f.auth,f.clock,projection,None)
     val delivered=search.query(f.other,wire.SearchQuery("formneedle",wire.SearchMode.Lexical,unfiltered,10,None),f.config.apiOrigin).map(_.hits.map(_.artifact))
     def decoded(metadata: String): wire.Artifact = CurrentWire.decode(wire.Artifact.codecJson,CurrentWire.parse(metadata))
     for
@@ -321,7 +321,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
       stores=f.backend.stores(config)
       gate <- Semaphore[IO](1L)
       artifacts=TestArtifacts(stores.metadata,f.payloads,config.limits,f.clock,auth,f.lease,gate,f.faults)
-      search=new Search(stores.search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
+      search=SearchFixture.query(stores.search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
       // The service is started again with the wide manager configured.
       _ <- new Accounts(stores.metadata,auth).initialize()
       own <- artifacts.init(identity,named("wideneedle own")).flatMap(a => artifacts.finish(identity,a.artifact.id))
@@ -344,7 +344,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
 
   test("both units of a query only read; a query that meets a changed declared directory runs that unit again as one that may write, and finds what it found") { run { f =>
     val faults=new StoreFaults
-    val search=new Search(faults.search(f.search),f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
+    val search=SearchFixture.query(faults.search(f.search),f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
     val file=f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
     /** The artifacts a lexical query finds, and the kinds of the units it took. */
     def query: IO[(List[String],Vector[String])] = faults.units *>
@@ -365,13 +365,63 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
     yield ()
   }}
 
+  test("the checked query distinguishes a store refusal, a closed retrieval reason and an unexpected fault") { run { f =>
+    val faults = new StoreFaults
+    val service = SearchFixture.service(f,faults.search(f.search))
+    val query = service.query(f.other,wire.SearchQuery("faultneedle",wire.SearchMode.Lexical,unfiltered,10,None),f.config.apiOrigin)
+    val retrieval = RetrievalError("private-code","private detail",Some(UnavailableReason.CapacityExceeded))
+    val defect = new IllegalStateException("unexpected fault")
+    for
+      _ <- faults.fail("search",StoreFaults.unknown,FaultPoint.Refused,0)
+      refused <- query
+      _ <- faults.fail("search",retrieval,FaultPoint.Refused,1)
+      unavailable <- query
+      _ <- faults.fail("search",defect,FaultPoint.Refused,1)
+      failed <- query.attempt
+      _ <- IO {
+        assertEquals(refused,Left(StoreFaults.unknown))
+        assertEquals(unavailable,Left(DomainError("search-unavailable",retrieval.reason)))
+        assertEquals(failed.left.toOption,Some(defect))
+      }
+    yield ()
+  }}
+
+  test("a password change during embedding invalidates the session at delivery; the rejected reconciliation commits nothing") { run { f =>
+    val configured=modelled(f.config)
+    val stores=f.backend.stores(configured)
+    val accounts=new Accounts(stores.metadata,f.auth)
+    val file=f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
+    val rotating=new EmbeddingClient:
+      def documents(values: List[String]): IO[List[List[Double]]] = embedding.documents(values)
+      def query(value: String): IO[List[Double]] = IO.blocking {
+        java.nio.file.Files.writeString(file,ponygirls.auth.Password.hash("rotated-password".toCharArray)+"\n")
+      } *> embedding.query(value)
+    val search=SearchFixture.query(stores.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),Some(rotating))
+    val query=wire.SearchQuery("rotationneedle",wire.SearchMode.Semantic,unfiltered,10,None)
+    def reconciled: IO[Boolean] = stores.search.read(_.accounts.reconciled(f.auth.accountUsers))
+    for
+      _ <- f.backend.bootstrap(configured)
+      (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+      reader <- accounts.browser(session.secret).map(_.get)
+      before <- reconciled
+      refused <- search.query(reader,query,f.config.apiOrigin).attempt
+      after <- reconciled
+      _ <- search.query(f.identity,query.copy(mode=wire.SearchMode.Lexical),f.config.apiOrigin)
+      committed <- reconciled
+      _ <- IO {
+        assertEquals(refused.left.toOption.collect { case error: DomainError => error.code },Some("unauthorized"))
+        assertEquals((before,after,committed),(true,false,true))
+      }
+    yield ()
+  }}
+
   // ---- The store's own failures at the indexing worker (slice S2-PM, design 2.1). ----
 
   test("the indexing worker over a store that fails its units: a unit of a claimed job refused for another writer is made again at once and the job is published; any other class ends the attempt and leaves the job to a later one; a refused claim costs the job nothing") { run { f =>
     val configured=modelled(f.config)
     val stores=f.backend.stores(configured)
     val faults=new StoreFaults
-    val search=new Search(stores.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),Some(embedding))
+    val search=SearchFixture.query(stores.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),Some(embedding))
     /** The artifacts a semantic query finds, and how many wait for the worker. */
     def found: IO[(Int,Long)] = search.query(f.other,wire.SearchQuery("faultneedle",wire.SearchMode.Semantic,unfiltered,10,None),f.config.apiOrigin)
       .map(page => (page.hits.size,page.pending))
@@ -381,7 +431,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
       now <- IO.realTimeInstant
       // This case injects unit failures, not elapsed back-off: the earlier failed jobs must remain pending when
       // the worker tries the next source, regardless of how long the intervening database operations took.
-      worker = new SearchWorker(faults.search(stores.search).indexing,Some(embedding),configured.embedding,IO.pure(now))
+      worker = SearchFixture.worker(faults.search(stores.search).indexing,Some(embedding),configured.embedding,IO.pure(now))
       gate <- Semaphore[IO](1L)
       artifacts=TestArtifacts(stores.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
       ready=(name: String) => artifacts.init(f.identity,named(name)).flatMap(initialized => artifacts.finish(f.identity,initialized.artifact.id))

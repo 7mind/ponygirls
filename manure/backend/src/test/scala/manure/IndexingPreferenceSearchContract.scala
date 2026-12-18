@@ -83,6 +83,25 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
     BackendFixture.catalogue(s.artifacts,config.limits,SystemDomainClock).list(reader,
       wire.CatalogueQuery(keyword,false,None,Some(wire.ArtifactState.Ready),wire.CatalogueSort.Name,wire.SortDirection.Asc,20,None,Nil,None,None)).rethrow.map(_._1)
 
+  test("a rejected or lexical query never reaches the provider; authorization precedes validation") { fixture { (config,start,_,reader,submitted) =>
+    val malformed = wire.SearchQuery(keyword,wire.SearchMode.Hybrid,wire.SearchFilter(None,None,None,Nil,None,None),0,None)
+    val unknown = reader.copy(tokenDigest=SecretCodec.sha256(SecretCodec.token()))
+    start(config).use { s => for
+      unauthorized <- s.search.query(unknown,malformed,config.apiOrigin).attempt
+      invalid <- s.search.query(reader,malformed,config.apiOrigin).attempt
+      _ <- search(s,config,reader,wire.SearchMode.Lexical)
+      withheld <- submitted.get
+      _ <- search(s,config,reader,wire.SearchMode.Semantic)
+      sent <- submitted.get
+      _ <- IO {
+        assertEquals(unauthorized.left.toOption.collect { case error: DomainError => error.code },Some("unauthorized"))
+        assertEquals(invalid.left.toOption.collect { case error: DomainError => error.code },Some("bad-envelope"))
+        assertEquals(withheld,Vector.empty[String])
+        assertEquals(sent,Vector("query:" + keyword))
+      }
+    yield () }
+  }}
+
   test("producer opt-out hides retained and new search content without changing upload, catalogue or links") { fixture { (config,start,producer,reader,submitted) =>
     for
       saved <- start(config).use { s => for

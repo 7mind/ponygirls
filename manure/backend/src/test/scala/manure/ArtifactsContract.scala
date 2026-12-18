@@ -735,7 +735,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     val faults = new StoreFaults
     val metadata = faults.metadata(calls.metadata)
     body(new Parted(f,faults,calls,TestArtifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults),
-      new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)))
+      SearchFixture.query(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)))
   }
   /** `scenario` on the leg's store, which removes everything in one call, and, on the in-memory leg, on a store that
     * removes two a call. */

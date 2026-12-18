@@ -198,7 +198,9 @@ object BackendFixture:
       val adoptions: AdoptionHistory = new AdoptionHistory:
         def last(limit: Int): IO[List[AdoptedManifest]] = IO(unread)
       def probe(clock: IO[java.time.Instant]): IndexProbe = unread
-    new ServingModels(measurements,new SearchEmbedding(None,None),IO.realTimeInstant,duration => IO.sleep(duration),_ => IO.unit)
+    val lexical = new MeasurementSource:
+      def measured: Option[MeasuredEmbedding] = None
+    new ServingModels(measurements,lexical,IO.realTimeInstant,duration => IO.sleep(duration),_ => IO.unit)
   /** PBKDF2 at the production iteration count costs about 0.2 s of CPU; every fixture verifies the same fixture password. */
   private lazy val fixturePasswordHash: String = ponygirls.auth.Password.hash("fixture-password".toCharArray)
   private[manure] def users(path: Path,token: String,otherToken: String): Json =
@@ -334,11 +336,11 @@ object BackendFixture:
       artifacts = TestArtifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,Gate.single(gate),NoFaults,wired)
       accounts = new Accounts(stores.metadata,auth,wired)
       models <- embeddingService(config,SearchEmbedding.Watch.production,lines)
-      embedding = new SearchEmbedding(models,config.embedding)
-      search = new Search(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
+      embedding = SearchFixture.embedding(models,config.embedding,stores.search)
+      search = SearchFixture.query(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
       decision <- Resource.eval(Main.startup(config,true,None,files,stores.binding,accounts,artifacts,stores.search,embedding,lines))
       _ <- embedding.bind(decision).adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
-    yield Started(artifacts,search,new SearchWorker(stores.search.indexing,embedding.client,config.embedding),stores.metadata,accounts,embedding)
+    yield Started(artifacts,search,SearchFixture.worker(stores.search.indexing,embedding.client,config.embedding),stores.metadata,accounts,embedding)
     def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = Main.buildResources(config,false,authority,SearchEmbedding.Watch.production,standardError).use(_ => IO.unit)
     def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] =
       JdbcDatabase.resource(config.database).map(database => new PostgresRootBinding(database,new RuntimeTransactions(database,files.lease),postgresSearch(config)))
@@ -413,7 +415,6 @@ object BackendFixture:
     root = files.payload
     lease = files.lease
     models <- if recover then embeddingService(config,watch,lines) else Resource.pure[IO,Option[EmbeddingService]](None)
-    embedding = new SearchEmbedding(models,config.embedding)
     gate <- Resource.eval(process.gate)
     _ <- store.client
     memory = new MemoryMetadata(store,lease,config)
@@ -422,7 +423,8 @@ object BackendFixture:
     auth = new Auth(config.users,config.accounts)
     artifacts = TestArtifacts(metadata,new FilesystemPayloads(root,config.limits),config.limits,SystemDomainClock,auth,lease,gate,NoFaults,wired)
     accounts = new Accounts(metadata,auth,wired)
-    search = new Search(stores.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
+    embedding = SearchFixture.embedding(models,config.embedding,stores.search)
+    search = SearchFixture.query(stores.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
     decision <- Resource.eval(Main.startup(config,recover,authority,files,stores.binding,accounts,artifacts,stores.search,embedding,lines))
     _ <- embedding.bind(decision).adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
-  yield Started(artifacts,search,new SearchWorker(stores.search.indexing,embedding.client,config.embedding),metadata,accounts,embedding)
+  yield Started(artifacts,search,SearchFixture.worker(stores.search.indexing,embedding.client,config.embedding),metadata,accounts,embedding)
