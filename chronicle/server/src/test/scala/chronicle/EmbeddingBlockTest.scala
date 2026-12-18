@@ -187,6 +187,35 @@ final class EmbeddingBlockTest extends munit.FunSuite {
     assertEquals(acquired(EmbeddingBlock.Reported(access,"manifest")).left.map { case DomainError(code,_) => code },Left("config"))
     assertEquals(acquired(EmbeddingBlock.Reported(access.copy(credentialFile=""),"http://127.0.0.1:1/manifest")).left.map { case DomainError(code,_) => code },Left("config"))
   }
+  test("reported identity consults the service after release; only a provider failure may retain a saved adoption unverified") {
+    import ponygirls.retrieval.{AdoptedManifest,Adoption,BoundEmbedding,RetrievalError}
+    val file=ConfigFile.parse(json(config,reported(config,manifestUrl)))
+    val saved=AdoptedManifest(IdentityCases.manifest(config),ManifestSource.Reported,java.time.Instant.EPOCH)
+    val released=new java.util.concurrent.atomic.AtomicBoolean(false)
+    val read=cats.effect.Resource.make(IO(released.set(false)))(_ => IO(released.set(true))).use(_ => IO.pure(Some(saved)))
+    def service(failure: Throwable): EmbeddingService = new EmbeddingService {
+      def source: ManifestSource = ManifestSource.Reported
+      def current: IO[EmbeddingManifest] = {
+        assert(released.get())
+        IO.raiseError(failure)
+      }
+      def bind(manifest: EmbeddingManifest,verified: Boolean): cats.effect.Resource[IO,BoundEmbedding] = fail("resolution must not bind")
+    }
+    val unavailable=RetrievalError("model-timeout","outage")
+    val misconfigured=RetrievalError("config","credential unavailable")
+    val defect=new IllegalStateException("provider defect")
+    val (resolved,answer,refused,failed)=(for {
+      resolved <- EmbeddingIdentity.resolve(file,read,service(unavailable))
+      answer <- EmbeddingIdentity.asked(service(unavailable))
+      refused <- EmbeddingIdentity.resolve(file,read,service(misconfigured)).attempt
+      failed <- EmbeddingIdentity.resolve(file,read,service(defect)).attempt
+    } yield (resolved,answer,refused,failed)).unsafeRunSync()
+    assertEquals((resolved.verified,resolved.resolution.decision),(false,Adoption.Unverified(saved.manifest,unavailable.code)))
+    assertEquals(resolved.config,config)
+    assertEquals(answer,Left(unavailable.code))
+    assertEquals(refused,Left(DomainError(misconfigured.code,misconfigured.detail)))
+    assert(failed.left.exists(_ eq defect))
+  }
   test("migration 037 creates the shared ledger's table under Chronicle's name: its statement is the ledger's definition but for IF NOT EXISTS") {
     // The resource a start applies.
     val statements=scala.util.Using.resource(scala.io.Source.fromInputStream(getClass.getResourceAsStream("/037_embedding_manifests.sql")))(_.getLines().filterNot(_.startsWith("--")).toList)

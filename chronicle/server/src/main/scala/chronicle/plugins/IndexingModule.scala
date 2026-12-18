@@ -6,10 +6,8 @@ import cats.syntax.all.*
 import chronicle.*
 import chronicle.IndexingService.{Cause,Failure,StagedFailure,WorkerFault}
 import distage.{ModuleDef,TagKK}
-import izumi.functional.bio.SyncSafe2
 import java.time.Instant
 import java.util.UUID
-import logstage.{IzLogger,LogIO2}
 import ponygirls.runtime.CheckedIO
 import scala.concurrent.duration.{Deadline,FiniteDuration}
 
@@ -23,15 +21,11 @@ private[chronicle] object IndexingModule extends ModuleDef {
   make[IndexingService.Models[CheckedIO]].from[GuardedModels]
   make[IndexingService.Admission[CheckedIO]].from[ModelPermits]
   make[IndexingService.Runtime[CheckedIO]].from[WorkerRuntime]
-  make[LogIO2[CheckedIO]].from((logger: IzLogger,runtime: IndexingService.Runtime[CheckedIO]) => log(logger,runtime))
   make[Worker]
 
   private def logic[F[+_,+_]: TagKK]: ModuleDef = new ModuleDef {
     make[IndexingService[F]].from[IndexingWorker[F]]
   }
-
-  private def log(logger: IzLogger,sync: SyncSafe2[CheckedIO]): LogIO2[CheckedIO] =
-    LogIO2.fromLogger[CheckedIO](logger)(using sync)
 }
 
 /** Errors cross in both directions. In particular a failed dispatch guard must *fail* its model

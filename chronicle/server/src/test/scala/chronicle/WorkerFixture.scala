@@ -1,6 +1,6 @@
 package chronicle
 
-import chronicle.plugins.IndexingModule
+import chronicle.plugins.{BackgroundLog,IndexingModule}
 import distage.ModuleDef
 import ponygirls.runtime.CheckedModule
 
@@ -11,7 +11,7 @@ private[chronicle] object WorkerFixture {
     admission: ModelAdmission,logger: logstage.IzLogger,failureBackoff: Worker.FailureBackoff,snapshots: SnapshotAdmission,
     leases: Worker.Leases=Worker.Leases.production,coolDown: Worker.CoolDown=Worker.CoolDown.production,
     repeats: StoreUnits.Repeats=StoreUnits.Repeats.production): Worker = {
-    val graph=IndexingModule.overriddenBy(new ModuleDef {
+    val graph=(IndexingModule ++ BackgroundLog).overriddenBy(new ModuleDef {
       make[WorkerArchive].fromValue(WorkerArchive(archive))
       make[ProblemPassageAnnotator].fromValue(annotator)
       make[Embedder].fromValue(embedder)

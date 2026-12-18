@@ -7,6 +7,7 @@ import cats.effect.IO
 
 object ChroniclePlugin extends PluginDef {
   make[logstage.IzLogger].fromValue(logstage.IzLogger())
+  include(BackgroundLog)
   make[IndexProfileCatalog].from { (config: Config) => IndexProfileCatalog.current(config) }
   include(PasswordModule)
   make[JobBudget].from { (clock: java.time.Clock) => new JobBudget(JobLimits.production,clock) }
@@ -55,7 +56,7 @@ object ChroniclePlugin extends PluginDef {
   make[RawStream.Policy].fromValue(RawStream.Policy.production)
   make[RawStream]
   make[EpochMaintenance.Schedule].fromValue(EpochMaintenance.Schedule.production)
-  make[EpochMaintenance].fromResource[EpochMaintenanceResource]
+  include(EpochMaintenanceModule)
   include(BrowserModule)
   make[Http]
   make[RuntimeServices].addDependency[EpochMaintenance]

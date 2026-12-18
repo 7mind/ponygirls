@@ -62,7 +62,8 @@ abstract class PiecesCollectionContract(backend: PiecesCollectionContract.Backen
     assertEquals(lookup(h,"project"),if(head) Set(id.toString) else Set.empty[String])
   }
   private def physical(f: Store,pieces: Int,heads: Int): Unit = f.storedRows.foreach(actual => assertEquals(actual,(pieces,heads)))
-  private def logSince(f: Store,before: Int): Option[Pass] = f.lines.drop(before) match {
+  private def logSince(f: Store,before: Int): Option[Pass] = summary(f.lines.drop(before))
+  private def summary(lines: List[String]): Option[Pass] = lines match {
     case Nil => None
     case List(line) if line.startsWith("index collection: ") =>
       def read(field: String,ns: Namespace): Count = field match {
@@ -275,6 +276,31 @@ abstract class PiecesCollectionContract(backend: PiecesCollectionContract.Backen
     assert(!head.behind && head.steps==after._2-before._2+1)
     assertEquals(drain(f),(parts,0))
     physical(f,0,0)
+  }}
+
+  test("both failed namespaces preserve the first error and ordered suppressions, and still report the other backlog") { backend.use(settings,budget) { f =>
+    val (id,_)=install(f,2)
+    f.purge(id)
+    val queued=f.backlog(Namespace.Heads)
+    assert(queued.items>0)
+    for(duplicate <- List(false,true)) {
+      val log=new WorkerLog
+      val first=new IllegalStateException("collector defect")
+      val second=StorageFailure(StorageFailureClass.Unavailable,None,new RuntimeException("heads unavailable"))
+      val probe=if(duplicate) first else ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.ConflictWithWriter,None)
+      val collector=new PiecesCollection(budget,f.collectionClock,{
+        case Namespace.Pieces => throw first
+        case Namespace.Heads => IO.raiseError(second)
+      },{
+        case Namespace.Pieces => IO.raiseError(probe)
+        case Namespace.Heads => IO.blocking(f.backlog(Namespace.Heads))
+      })
+      val failure=intercept[IllegalStateException](collector.run(log.logger).unsafeRunSync())
+      assert(failure eq first)
+      assertEquals(failure.getSuppressed.toList,if(duplicate) List(second) else List(second,probe))
+      val reported=summary(log.lines).get
+      assertEquals((reported.pieces.items,reported.heads.items),(None,Some(queued.items)))
+    }
   }}
 
   test("a busy pieces step leaves its checkpoint and backlog, without skipping heads or failing") { backend.use(settings,budget) { f =>
