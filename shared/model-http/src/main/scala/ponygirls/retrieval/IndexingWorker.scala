@@ -2,7 +2,9 @@ package ponygirls.retrieval
 
 import cats.effect.{Deferred,IO,Outcome}
 import cats.syntax.all.*
-import ponygirls.storage.{StorageFailure,StorageFailureClass}
+import distage.ModuleDef
+import ponygirls.runtime.CheckedIO
+import ponygirls.storage.StorageFailure
 import java.time.Instant
 import scala.concurrent.duration.*
 
@@ -56,79 +58,69 @@ final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batch
   /** The worker with the production pacing of its repeats ([[IndexingWorker.Repeats.production]]). */
   def this(store: RetrievalStore,embedder: EmbeddingClient,batchSize: Int,leaseSeconds: Int,pollInterval: FiniteDuration,clock: IO[Instant],events: IndexingEvent => IO[Unit]) =
     this(store,embedder,batchSize,leaseSeconds,pollInterval,clock,events,IndexingWorker.Repeats.production)
-  RetrievalChecks(batchSize>=1 && batchSize<=1024 && leaseSeconds>=3 && leaseSeconds<=86400 && pollInterval>Duration.Zero && repeats.pause>Duration.Zero && repeats.limit>=1,"config","invalid retrieval worker limits")
-  /** A retrieval error's own code, the store's code for a failure of the store, otherwise `internal`. */
-  private def code(error: Throwable): String = error match {
-    case e: RetrievalError => e.code
-    case other => store.failureCode(other).getOrElse("internal")
-  }
-  /** A unit of work of the claimed job, made again while the store refuses it because another writer committed first:
-    * nothing of a refused unit exists, so the attempt goes on. Before each repeat the worker waits `repeats.pause`, and
-    * it makes the unit again at most `repeats.limit` times: the refusal after the last repeat is the unit's failure. It
-    * ends with the unit's result or with its first other failure; a claim that is no longer current fails the unit
-    * `stale-claim`, so the repeats end with the lease at the latest. Each repeat reaches `events`. */
-  private def unrefused[A](claim: WorkClaim,unit: IO[A]): IO[A] = {
-    def made(repeated: Int): IO[A] = unit.recoverWith {
-      case refused if repeated<repeats.limit && StorageFailure.classOf(refused).contains(StorageFailureClass.ConflictWithWriter) =>
-        events(IndexingEvent.UnitRepeated(store.namespace,claim.sourceId,claim.attempt,StorageFailureClass.ConflictWithWriter.code)) *>
-          IO.sleep(repeats.pause) *> made(repeated+1)
-    }
-    made(0)
-  }
-  private def process(claim: WorkClaim): IO[Unit] = {
-    def again[A](unit: IO[A]): IO[A] = unrefused(claim,unit)
-    val batches=claim.chunks.zipWithIndex.grouped(batchSize).toList
-    val prepare=batches.traverse_ { batch =>
-      val first=batch.head._2
-      again(store.read(_.accepted(claim,first,batch.size))).flatMap {
-        case Some(_) => IO.unit
-        case None =>
-          val text=batch.map(_._1.text)
-          val response=if(store.controlsIndexing) embedder.documents(text,IO.defer(again(store.read(_.requireCurrent(claim)))))
-            else embedder.documents(text)
-          response.flatMap { vectors =>
-            IO(RetrievalChecks(vectors.size==batch.size,"model-output","embedding count mismatch")) *>
-              again(store.unit(_.accept(claim,first,vectors)))
-          }
-      }
-    }
-    Deferred[IO,Unit].flatMap { publishing =>
-      val work=prepare *> publishing.complete(()) *> again(store.unit(_.publish(claim))).void
-      val renew=store.unit(_.renew(claim,leaseSeconds)).recoverWith {
-        // A commit ends the claim before its receipt arrives. During publication the fenced write
-        // decides the outcome, including a real refusal or a lost receipt. The race cancels this wait.
-        case lost: RetrievalError if lost.code=="stale-claim" =>
-          publishing.tryGet.flatMap(started => if(started.isDefined) IO.never else IO.raiseError(lost))
-      }
-      val heartbeat=(IO.sleep((leaseSeconds/3).seconds) *> again(renew)).foreverM
-      IO.race(work,heartbeat).void
-    }.guaranteeCase {
-      case Outcome.Succeeded(_) => IO.unit
-      case outcome =>
-        val failure=outcome match {
-          case Outcome.Errored(error) => code(error)
-          case _ => "cancelled"
-        }
-        clock.flatMap(now => again(store.unit(_.fail(claim,now)))).attempt.flatMap { requeued =>
-          events(IndexingEvent.AttemptFailed(store.namespace,claim.sourceId,claim.attempt,requeued.toOption.flatten,failure))
-        }
-    }
-  }
+  private val settings = Indexing.Settings(batchSize, leaseSeconds, pollInterval, repeats)
+  private val worker = ModelModule.wire[Indexing[CheckedIO]](new ModuleDef {
+    include(Indexing.logic[CheckedIO])
+    make[Indexing.Settings].fromValue(settings)
+    make[RetrievalStore].fromValue(store)
+    make[EmbeddingClient].fromValue(embedder)
+    make[CheckedIO[Nothing, Instant]].fromValue(clock.map(Right(_)))
+    make[IndexingEvent => CheckedIO[Nothing, Unit]].fromValue(event => events(event).map(Right(_)))
+    make[Indexing.Store[CheckedIO]].from[IndexingWorker.Units]
+    make[Indexing.Documents[CheckedIO]].from[IndexingWorker.Provider]
+    make[Indexing.Poller[CheckedIO]].from[IndexingWorker.Fibers]
+  })
   /** One poll, and the job it found: the store's own claim ([[RetrievalStore.claim]]), then the units of the job.
     * False when nothing was due. */
-  def once: IO[Boolean] = clock.flatMap(now => store.claim(leaseSeconds,now))
-    .handleErrorWith(error => events(IndexingEvent.ClaimFailed(store.namespace,code(error))) *> IO.raiseError(error))
-    .flatMap {
-      case None => IO.pure(false)
-      case Some(claim) => process(claim).as(true)
-    }
+  def once: IO[Boolean] = worker.once.rethrow
   /** Claims the next job right after a success; sleeps `pollInterval` only when idle or after a failure. */
-  def run: IO[Nothing] = once.attempt.flatMap {
-    case Right(true) => IO.cede
-    case _ => IO.sleep(pollInterval)
-  }.foreverM
+  def run: IO[Nothing] = worker.run.rethrow
 }
 object IndexingWorker {
+  import Indexing.{Exit, Failure}
+
+  /** Keep unclassified failures in the runtime. In particular only the store's explicit
+    * `StorageFailure` is evidence that a unit may be repeated. */
+  private def checked[A](action: IO[A]): CheckedIO[Failure, A] = action.map[Either[Failure, A]](Right(_)).recover {
+    case refused: RetrievalError => Left(refused)
+    case failed: StorageFailure => Left(failed)
+  }
+  private final class Units(store: RetrievalStore) extends Indexing.Store[CheckedIO] {
+    export store.{namespace, controlsIndexing}
+    def claim(leaseSeconds: Int, now: Instant): CheckedIO[Failure, Option[WorkClaim]] = checked(store.claim(leaseSeconds, now))
+    def unit[A](work: RetrievalUnit => A): CheckedIO[Failure, A] = checked(store.unit(work))
+    def read[A](work: RetrievalReads => A): CheckedIO[Failure, A] = checked(store.read(work))
+  }
+  private final class Provider(client: EmbeddingClient) extends Indexing.Documents[CheckedIO] {
+    def documents(text: List[String], admit: Option[() => CheckedIO[Failure, Unit]]): CheckedIO[Failure, List[List[Double]]] =
+      checked(admit.fold(client.documents(text))(grant => client.documents(text, IO.defer(grant().rethrow))))
+  }
+  private final class Fibers(store: RetrievalStore) extends Indexing.Poller[CheckedIO] {
+    private def code(error: Throwable): String = error match {
+      case e: RetrievalError => e.code
+      case other => store.failureCode(other).getOrElse("internal")
+    }
+    def sleep(time: FiniteDuration): CheckedIO[Nothing, Unit] = IO.sleep(time).map(Right(_))
+    def cede: CheckedIO[Nothing, Unit] = IO.cede.map(Right(_))
+    def never: CheckedIO[Nothing, Nothing] = IO.never
+    def onError[A](action: CheckedIO[Failure, A])(report: String => CheckedIO[Nothing, Unit]): CheckedIO[Failure, A] =
+      checked(action.rethrow.handleErrorWith(error => report(code(error)).rethrow *> IO.raiseError(error)))
+    def result[A](action: CheckedIO[Failure, A]): CheckedIO[Nothing, Option[A]] = action.rethrow.attempt.map(value => Right(value.toOption))
+    def race(work: CheckedIO[Nothing, Unit] => CheckedIO[Failure, Unit], heartbeat: CheckedIO[Nothing, Boolean] => CheckedIO[Failure, Nothing])(
+      release: Exit => CheckedIO[Nothing, Unit]): CheckedIO[Failure, Unit] = checked {
+      Deferred[IO, Unit].flatMap { signal =>
+        val begin = signal.complete(()).as(Right(()))
+        val started = signal.tryGet.map(value => Right(value.isDefined))
+        // Race failures as failures, not successful Lefts, so guaranteeCase sees the real exit.
+        IO.race(work(begin).rethrow, heartbeat(started).rethrow).void
+      }.guaranteeCase {
+        case Outcome.Succeeded(_) => IO.unit
+        case Outcome.Errored(error) => release(Exit.Failed(code(error))).rethrow
+        case Outcome.Canceled() => release(Exit.Cancelled).rethrow
+      }
+    }
+  }
+
   /** How the worker makes a unit of work again that the store refused because another writer committed first: it waits
     * `pause` before each repeat and makes one unit again at most `limit` times. */
   final case class Repeats(pause: FiniteDuration,limit: Int)

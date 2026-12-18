@@ -115,6 +115,19 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     assertEquals(f.get(broken,Summary).status,Status.InternalServerError)
     assert(!f.lines.get.exists(_.contains(marked)))
   }
+  test("MP: a failed rebuilding read short-circuits the summary, and the same plane asks again on the next request") {
+    val f = fixture()
+    val first = new java.util.concurrent.atomic.AtomicBoolean(true)
+    val rebuilding = IO(first.getAndSet(false)).flatMap {
+      case true => IO.raiseError(StorageFailure(StorageFailureClass.OutcomeUnknown, None))
+      case false => IO.pure(true)
+    }
+    val plane = f.plane(Some(ModelsBinding(narrow33, Reported, narrowAdoption, IO.pure(verified), rebuilding)), None)
+    assertEquals(f.get(plane, Summary).status, Status.ServiceUnavailable)
+    assert(f.asked.get.isEmpty && f.reads.get.isEmpty && f.lines.get.isEmpty)
+    assertEquals(member(f.ok(plane, Summary), "embedding", "rebuilding"), Json.True)
+    assertEquals((f.asked.get.size, f.reads.get.size), (1, 1))
+  }
   test("MP: a stored row that the port did not write fails the answer that reads it as internal, with the line of a stored row; an answer that does not read it is given") {
     val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     f.process(writer).minute(minute-1,Some(IndexState(10,9,1,0)))

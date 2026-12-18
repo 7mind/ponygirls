@@ -1,7 +1,11 @@
 package ponygirls.retrieval
 
 import cats.effect.IO
+import cats.syntax.all.*
+import distage.{ModuleDef, TagKK}
 import io.circe.Json
+import izumi.functional.bio.{Error2, F}
+import ponygirls.runtime.CheckedIO
 import org.http4s.{Header,Method,Request,Response,Status}
 import org.typelevel.ci.CIString
 import java.time.Instant
@@ -132,102 +136,153 @@ final class ModelsPlane(store: ModelReadingsStore,binding: Option[ModelsBinding]
   import ModelsPlane.*
   RetrievalChecks(binding.forall(bound => bound.adoption.wellFormed && bound.adoption.manifestId==bound.manifest.id),"config","the adoption of a binding of the models' plane is no key of a ledger's adoption of the bound manifest")
 
-  /** Every request under `/api/models/`. */
+  private val answers = ModelModule.wire[Answers[CheckedIO]](new ModuleDef {
+    include(logic[CheckedIO])
+    make[ModelReadingsStore].fromValue(store)
+    make[Readings[CheckedIO]].from[HistoryReads]
+    make[CheckedIO[Problem, Instant]].fromValue(checked(store, clock))
+    make[Int => CheckedIO[Problem, List[AdoptedManifest]]].fromValue(limit => checked(store, history.last(limit)))
+    make[Option[Binding[CheckedIO]]].fromValue(binding.map { bound =>
+      Binding[CheckedIO](bound.manifest, bound.source, bound.adoption, checked(store, bound.state), checked(store, bound.rebuilding))
+    })
+    make[Option[AnnotationModel]].fromValue(annotation)
+    make[ModelLog[CheckedIO]].fromValue(ModelLog.callback(settings.report))
+  })
+
+  /** The mounting service owns authorization. Its refusal is never converted to an error of the plane. */
   val routes: PartialFunction[Request[IO],IO[Response[IO]]] = {
     case request if request.uri.path.renderString.startsWith(Space) => answered(request).map(noStore)
   }
   private def answered(request: Request[IO]): IO[Response[IO]] = settings.authorized(request) *> IO.defer {
-    val path=request.uri.path.renderString
-    val resource: Option[Instant => IO[Json]] =
-      if(request.method!=Method.GET) None
-      else if(path==Root) Some(summary)
-      else HistoryRange.values.find(range => path==HistoryRoot+range.code).map(range => now => past(range,now))
-    resource match {
-      case None => IO.pure(settings.refused(NotFound))
-      case Some(_) if request.uri.query.nonEmpty => IO.pure(settings.refused(Invalid))
-      case Some(answer) => clock.flatMap(answer).map(settings.respond(Status.Ok,_)).handleErrorWith(failed)
-    }
+    answers.answer(request.method == Method.GET, request.uri.path.renderString, request.uri.query.nonEmpty)
+      .map(_.map(settings.respond(Status.Ok, _)))
+      .handleError(error => Left(problem(store, error))) // a defect while computing or rendering an answer
+      .flatMap {
+        case Right(response) => IO.pure(response)
+        case Left(failure) => answers.refused(failure)(settings.refused).rethrow
+      }
   }
-  /** A failure of the store is `unavailable`; any other is `internal`, with a fixed line for the service's log. */
-  private def failed(error: Throwable): IO[Response[IO]] =
-    if(store.failureCode(error).nonEmpty) IO.pure(settings.refused(Unavailable))
-    else IO.defer(settings.report(error match {
-      case fault: IllegalStateException if Option(fault.getMessage).exists(_.startsWith(Invariant)) => StoredRowLine
-      case _ => FailedLine
-    })).handleError(_ => ()).as(settings.refused(Internal))
   /** The plane's caching rule; a responder that already writes exactly it keeps its headers as they are. */
   private def noStore(response: Response[IO]): Response[IO] =
     if(response.headers.headers.filter(_.name==CacheControl).map(_.value)==List(NoStore)) response
     else response.removeHeader(CacheControl).putHeaders(Header.Raw(CacheControl,NoStore))
-
-  private def summary(now: Instant): IO[Json] = binding match {
-    case None => IO.pure(answer(now,Json.Null,Json.Null))
-    case Some(bound) => for {
-      state <- bound.state
-      rebuilding <- bound.rebuilding
-      adoptions <- history.last(AdoptionsRead)
-      shown=adoptions.drop(1).take(MaxEarlier)
-      minute=Math.floorDiv(now.getEpochSecond,SecondsAMinute)
-      counted <- store.read(ReadDeadline)(_.lastIndex((bound.adoption::shown.map(AdoptionKey.of)).distinct))
-    } yield {
-      val under=counted.map(reading => reading.adoption -> reading).toMap
-      // An earlier adoption was replaced by the one before it in the ledger's order, the newest first.
-      val earlier=shown.zip(adoptions).map { (entry,next) =>
-        Json.obj(List("manifest" -> manifest(entry.manifest),"source" -> source(entry.source),"from" -> time(entry.adoptedAt),"until" -> time(next.adoptedAt))++
-          under.get(AdoptionKey.of(entry)).toList.flatMap(reading => List("embedded" -> Json.fromLong(reading.index.embedded),"at" -> time(minuteStart(reading.minute))))*)
-      }
-      val embedding=Json.obj(List("manifest" -> manifest(bound.manifest),"source" -> source(bound.source),"identity" -> identity(state))++
-        Option.when(rebuilding)("rebuilding" -> Json.True)++
-        List("adopted" -> adoptions.headOption.fold(Json.Null)(adopted => Json.obj("id" -> Json.fromString(adopted.manifest.id),"source" -> source(adopted.source),"at" -> time(adopted.adoptedAt))),
-          "earlier" -> Json.arr(earlier*))++
-        Option.when(adoptions.size>MaxEarlier+1)("earlierTruncated" -> Json.True)*)
-      answer(now,embedding,under.get(bound.adoption).filter(reading => reading.minute>minute-IndexWindowMinutes && reading.minute<=minute).fold(Json.Null) { reading =>
-        val index=reading.index
-        Json.obj("minute" -> time(minuteStart(reading.minute)),"sources" -> Json.fromLong(index.sources),"embedded" -> Json.fromLong(index.embedded),"pending" -> Json.fromLong(index.pending),"failed" -> Json.fromLong(index.failed))
-      })
-    }
-  }
-  private def answer(now: Instant,embedding: Json,index: Json): Json = Json.obj(List("version" -> Json.fromInt(Version),"at" -> time(now),"embedding" -> embedding)++
-    annotation.map(model => "annotation" -> Json.obj("model" -> Json.fromString(model.model),"revision" -> Json.fromString(model.revision),"policy" -> Json.fromString(model.policy)))++
-    List("index" -> index)*)
-
-  private def past(range: HistoryRange,now: Instant): IO[Json] = {
-    val step=range.stepSeconds.toLong
-    val until=(Math.floorDiv(now.getEpochSecond,step)+1)*step
-    val from=until-range.points*step
-    // What is read are rows of a minute or of an hour; a point is `stride` of them.
-    val row=if(range.hours) SecondsAnHour else SecondsAMinute
-    val stride=(step/row).toInt
-    for {
-      adoptions <- if(binding.isEmpty) IO.pure(Nil) else history.last(AdoptionsRead)
-      read <- store.read(ReadDeadline) { stored =>
-        def rows(first: Long,last: Long,by: Int): List[Point] = if(range.hours) stored.readHours(first,last,by) else stored.read(first,last,by)
-        val points=rows(from/row,until/row,stride)
-        (points,busiest(points,stride,rows))
-      }
-    } yield {
-      val (points,busy)=read
-      val grid=new Grid(points,Vector.tabulate(range.points)(point => from/row+point.toLong*stride))
-      val pairs=ModelPair.values.toList.filter(pair => seriesOf(pair).exists(grid.present))
-      val entries=ModelRole.values.toList.flatMap { role =>
-        val of=pairs.filter(_.role==role)
-        of.map(pair => Entry(role,pair.purpose,List(pair),Series.call(pair,CallMeasure.EndedMax),Series.call(pair,CallMeasure.InFlightMax)))++
-          Option.when(of.size>1)(Entry(role,AllPurposes,of,Some(Series.ended(role)),None))
-      }
-      def level(series: Series)(of: Aggregate.Level => Long): Json = Json.arr(grid.all.map(at => grid.at(at,series).collect { case held: Aggregate.Level => of(held) }.fold(Json.Null)(Json.fromLong))*)
-      // An adoption that has an older one behind it in what the ledger answered replaced it: the oldest answered has
-      // none there, and is the ledger's first or one whose predecessor was not asked for.
-      val marks=adoptions.dropRight(1).reverse.filter(adopted => adopted.adoptedAt.getEpochSecond>=from && adopted.adoptedAt.getEpochSecond<until)
-      Json.obj("version" -> Json.fromInt(Version),"range" -> Json.fromString(range.code),"from" -> time(Instant.ofEpochSecond(from)),"until" -> time(Instant.ofEpochSecond(until)),
-        "stepSeconds" -> Json.fromInt(range.stepSeconds),"covered" -> Json.arr(grid.all.map(at => Json.fromInt(grid.covered(at)))*),
-        "calls" -> Json.arr(entries.map(entry => calls(entry,grid,busy,row))*),
-        "index" -> Json.obj("sources" -> level(Series.IndexSources)(_.last),"embedded" -> level(Series.IndexEmbedded)(_.last),"pending" -> level(Series.IndexPending)(_.last),
-          "pendingMax" -> level(Series.IndexPending)(_.greatest),"failed" -> level(Series.IndexFailed)(_.last)),
-        "marks" -> Json.arr(marks.map(adopted => Json.obj("at" -> time(adopted.adoptedAt),"id" -> Json.fromString(adopted.manifest.id)))*))
-    }
-  }
 }
 object ModelsPlane {
+  private[retrieval] enum Problem { case Missing, Query, Store, StoredRow, Internal }
+  private[retrieval] final case class Binding[F[+_, +_]](manifest: EmbeddingManifest, source: ManifestSource, adoption: AdoptionKey,
+    state: F[Problem, IdentityState], rebuilding: F[Problem, Boolean])
+  private[retrieval] trait Readings[F[+_, +_]] {
+    def read[A](deadline: FiniteDuration)(work: ModelHistory => A): F[Problem, A]
+  }
+  private[retrieval] trait Answers[F[+_, +_]] {
+    def answer(get: Boolean, path: String, hasQuery: Boolean): F[Problem, Json]
+    def refused[A](failure: Problem)(respond: String => A): F[Nothing, A]
+  }
+  private def problem(store: ModelReadingsStore, error: Throwable): Problem =
+    if (store.failureCode(error).nonEmpty) Problem.Store
+    else error match {
+      case fault: IllegalStateException if Option(fault.getMessage).exists(_.startsWith(Invariant)) => Problem.StoredRow
+      case _ => Problem.Internal
+    }
+  private def checked[A](store: ModelReadingsStore, action: IO[A]): CheckedIO[Problem, A] =
+    action.attempt.map(_.left.map(error => problem(store, error)))
+  private final class HistoryReads(store: ModelReadingsStore) extends Readings[CheckedIO] {
+    def read[A](deadline: FiniteDuration)(work: ModelHistory => A): CheckedIO[Problem, A] = checked(store, store.read(deadline)(work))
+  }
+  private[retrieval] def logic[F[+_, +_]: TagKK]: ModuleDef = new ModuleDef {
+    make[Answers[F]].from[Impl[F]]
+  }
+
+  private final class Impl[F[+_, +_]: Error2](store: Readings[F], binding: Option[Binding[F]], history: Int => F[Problem, List[AdoptedManifest]],
+    annotation: Option[AnnotationModel], clock: F[Problem, Instant], log: ModelLog[F]) extends Answers[F] {
+    def answer(get: Boolean, path: String, hasQuery: Boolean): F[Problem, Json] = {
+      val resource: Option[Instant => F[Problem, Json]] =
+        if (!get) None
+        else if (path == Root) Some(summary)
+        else HistoryRange.values.find(range => path == HistoryRoot + range.code).map(range => now => past(range, now))
+      resource match {
+        case None => F.fail(Problem.Missing)
+        case Some(_) if hasQuery => F.fail(Problem.Query)
+        case Some(read) => clock.flatMap(read)
+      }
+    }
+    def refused[A](failure: Problem)(respond: String => A): F[Nothing, A] = failure match {
+      case Problem.Missing => F.pure(respond(NotFound))
+      case Problem.Query => F.pure(respond(Invalid))
+      case Problem.Store => F.pure(respond(Unavailable))
+      case Problem.StoredRow | Problem.Internal =>
+        val line = if (failure == Problem.StoredRow) StoredRowLine else FailedLine
+        log.report(line).catchAll(_ => F.unit).as(respond(Internal))
+    }
+
+    private def summary(now: Instant): F[Problem, Json] = binding match {
+      case None => F.pure(current(now,Json.Null,Json.Null))
+      case Some(bound) => for {
+        state <- bound.state
+        rebuilding <- bound.rebuilding
+        adoptions <- history(AdoptionsRead)
+        shown=adoptions.drop(1).take(MaxEarlier)
+        minute=Math.floorDiv(now.getEpochSecond,SecondsAMinute)
+        counted <- store.read(ReadDeadline)(_.lastIndex((bound.adoption::shown.map(AdoptionKey.of)).distinct))
+      } yield {
+        val under=counted.map(reading => reading.adoption -> reading).toMap
+        // An earlier adoption was replaced by the one before it in the ledger's order, the newest first.
+        val earlier=shown.zip(adoptions).map { (entry,next) =>
+          Json.obj(List("manifest" -> manifest(entry.manifest),"source" -> source(entry.source),"from" -> time(entry.adoptedAt),"until" -> time(next.adoptedAt))++
+            under.get(AdoptionKey.of(entry)).toList.flatMap(reading => List("embedded" -> Json.fromLong(reading.index.embedded),"at" -> time(minuteStart(reading.minute))))*)
+        }
+        val embedding=Json.obj(List("manifest" -> manifest(bound.manifest),"source" -> source(bound.source),"identity" -> identity(state))++
+          Option.when(rebuilding)("rebuilding" -> Json.True)++
+          List("adopted" -> adoptions.headOption.fold(Json.Null)(adopted => Json.obj("id" -> Json.fromString(adopted.manifest.id),"source" -> source(adopted.source),"at" -> time(adopted.adoptedAt))),
+            "earlier" -> Json.arr(earlier*))++
+          Option.when(adoptions.size>MaxEarlier+1)("earlierTruncated" -> Json.True)*)
+        current(now,embedding,under.get(bound.adoption).filter(reading => reading.minute>minute-IndexWindowMinutes && reading.minute<=minute).fold(Json.Null) { reading =>
+          val index=reading.index
+          Json.obj("minute" -> time(minuteStart(reading.minute)),"sources" -> Json.fromLong(index.sources),"embedded" -> Json.fromLong(index.embedded),"pending" -> Json.fromLong(index.pending),"failed" -> Json.fromLong(index.failed))
+        })
+      }
+    }
+    private def current(now: Instant,embedding: Json,index: Json): Json = Json.obj(List("version" -> Json.fromInt(Version),"at" -> time(now),"embedding" -> embedding)++
+      annotation.map(model => "annotation" -> Json.obj("model" -> Json.fromString(model.model),"revision" -> Json.fromString(model.revision),"policy" -> Json.fromString(model.policy)))++
+      List("index" -> index)*)
+
+    private def past(range: HistoryRange,now: Instant): F[Problem, Json] = {
+      val step=range.stepSeconds.toLong
+      val until=(Math.floorDiv(now.getEpochSecond,step)+1)*step
+      val from=until-range.points*step
+      // What is read are rows of a minute or of an hour; a point is `stride` of them.
+      val row=if(range.hours) SecondsAnHour else SecondsAMinute
+      val stride=(step/row).toInt
+      for {
+        adoptions <- if(binding.isEmpty) F.pure(Nil) else history(AdoptionsRead)
+        read <- store.read(ReadDeadline) { stored =>
+          def rows(first: Long,last: Long,by: Int): List[Point] = if(range.hours) stored.readHours(first,last,by) else stored.read(first,last,by)
+          val points=rows(from/row,until/row,stride)
+          (points,busiest(points,stride,rows))
+        }
+      } yield {
+        val (points,busy)=read
+        val grid=new Grid(points,Vector.tabulate(range.points)(point => from/row+point.toLong*stride))
+        val pairs=ModelPair.values.toList.filter(pair => seriesOf(pair).exists(grid.present))
+        val entries=ModelRole.values.toList.flatMap { role =>
+          val of=pairs.filter(_.role==role)
+          of.map(pair => Entry(role,pair.purpose,List(pair),Series.call(pair,CallMeasure.EndedMax),Series.call(pair,CallMeasure.InFlightMax)))++
+            Option.when(of.size>1)(Entry(role,AllPurposes,of,Some(Series.ended(role)),None))
+        }
+        def level(series: Series)(of: Aggregate.Level => Long): Json = Json.arr(grid.all.map(at => grid.at(at,series).collect { case held: Aggregate.Level => of(held) }.fold(Json.Null)(Json.fromLong))*)
+        // An adoption that has an older one behind it in what the ledger answered replaced it: the oldest answered has
+        // none there, and is the ledger's first or one whose predecessor was not asked for.
+        val marks=adoptions.dropRight(1).reverse.filter(adopted => adopted.adoptedAt.getEpochSecond>=from && adopted.adoptedAt.getEpochSecond<until)
+        Json.obj("version" -> Json.fromInt(Version),"range" -> Json.fromString(range.code),"from" -> time(Instant.ofEpochSecond(from)),"until" -> time(Instant.ofEpochSecond(until)),
+          "stepSeconds" -> Json.fromInt(range.stepSeconds),"covered" -> Json.arr(grid.all.map(at => Json.fromInt(grid.covered(at)))*),
+          "calls" -> Json.arr(entries.map(entry => calls(entry,grid,busy,row))*),
+          "index" -> Json.obj("sources" -> level(Series.IndexSources)(_.last),"embedded" -> level(Series.IndexEmbedded)(_.last),"pending" -> level(Series.IndexPending)(_.last),
+            "pendingMax" -> level(Series.IndexPending)(_.greatest),"failed" -> level(Series.IndexFailed)(_.last)),
+          "marks" -> Json.arr(marks.map(adopted => Json.obj("at" -> time(adopted.adoptedAt),"id" -> Json.fromString(adopted.manifest.id)))*))
+      }
+    }
+  }
+
   val Root = "/api/models/v1"
   private val Space = "/api/models/"
   private val HistoryRoot = Root+"/history/"

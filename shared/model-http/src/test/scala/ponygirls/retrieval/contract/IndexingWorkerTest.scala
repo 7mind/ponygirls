@@ -53,6 +53,33 @@ abstract class IndexingWorkerTest extends BackendSuite {
     assertEquals(worker.once.unsafeRunSync(),false)
     assertEquals(f.index.search(query(RetrievalMode.Semantic)).total,1L)
   }
+  test("a short answer and a provider defect each return the job without publishing; only once exposes the defect") {
+    val f = fixture(); val clock = new ManualClock(start); val events = new ConcurrentLinkedQueue[IndexingEvent]()
+    val defect = new IllegalStateException("private provider detail")
+    val calls = new AtomicInteger()
+    val provider = new EmbeddingClient {
+      def documents(text: List[String]): IO[List[List[Double]]] = IO(calls.incrementAndGet()).flatMap {
+        case 1 => IO.pure(Nil)
+        case 2 => IO.raiseError(defect)
+        case _ => IO.pure(text.map(_ => vector))
+      }
+      def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("not a query"))
+    }
+    f.index.put(source("one", "alpha", Set("reader")))
+    val worker = new IndexingWorker(f.index.store, provider, 1, 30, 100.millis, clock.now, recorded(events))
+    val second = start.plusNanos(RetrievalUnit.retryDelay(1).toNanos)
+    val third = second.plusNanos(RetrievalUnit.retryDelay(2).toNanos)
+    assertEquals(worker.once.attempt.unsafeRunSync().left.map(refusal), Left("model-output"))
+    clock.advance(RetrievalUnit.retryDelay(1))
+    assertEquals(worker.once.attempt.unsafeRunSync(), Left(defect))
+    assertEquals(events.asScala.toList, List(
+      IndexingEvent.AttemptFailed(f.namespace, "one", 1, Some(second), "model-output"),
+      IndexingEvent.AttemptFailed(f.namespace, "one", 2, Some(third), "internal")))
+    assertEquals(f.index.search(query(RetrievalMode.Semantic)).hits, Nil)
+    clock.advance(RetrievalUnit.retryDelay(2))
+    assert(worker.once.unsafeRunSync())
+    assertEquals(f.index.search(query(RetrievalMode.Semantic)).hits.map(_.id), List("one"))
+  }
   test("Blackbox-GoodCommunication: cancellation requeues work without losing accepted batches") {
     val f=fixture(); val active=new AtomicInteger(); val calls=new AtomicInteger()
     val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
