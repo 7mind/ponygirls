@@ -626,10 +626,6 @@
       "sha256": "0xqx3ys8ir6yn73gndk0ivrx4vphfji6rchxcbp65337cmcjjgv5"
     },
     {
-      "url": "https://repo.maven.apache.org/maven2/dev/zio/izumi-reflect-thirdparty-boopickle-shaded_3/3.0.5/izumi-reflect-thirdparty-boopickle-shaded_3-3.0.5.jar",
-      "sha256": "00fvbsa86d6h14f5gr38pb9vnjg0x3b92gfj76iflg10p8plhmzg"
-    },
-    {
       "url": "https://repo.maven.apache.org/maven2/dev/zio/izumi-reflect-thirdparty-boopickle-shaded_3/3.0.5/izumi-reflect-thirdparty-boopickle-shaded_3-3.0.5.pom",
       "sha256": "1q2wgib0mqw346s3gi1pryq5mbrd6vbx11fqy6m62xs4hi3bw9rc"
     },
@@ -640,10 +636,6 @@
     {
       "url": "https://repo.maven.apache.org/maven2/dev/zio/izumi-reflect_3/3.0.11/izumi-reflect_3-3.0.11.pom",
       "sha256": "08b7h4idrgz790djbnpzwlvy6m0q7vq7jsdwvf8i1lj4j0y8rf14"
-    },
-    {
-      "url": "https://repo.maven.apache.org/maven2/dev/zio/izumi-reflect_3/3.0.5/izumi-reflect_3-3.0.5.jar",
-      "sha256": "1dcl9h3df6fc4s5xzx9i71z6q42dykig95xn16dkq4909prf8fls"
     },
     {
       "url": "https://repo.maven.apache.org/maven2/dev/zio/izumi-reflect_3/3.0.5/izumi-reflect_3-3.0.5.pom",
@@ -664,14 +656,6 @@
     {
       "url": "https://repo.maven.apache.org/maven2/dev/zio/zio-interop-tracer_3/23.1.0.5/zio-interop-tracer_3-23.1.0.5.pom",
       "sha256": "1fsfvzhjzw4qlsvn4rddyv0q2wh9knb0q9nh9w2x1phj79iywmlg"
-    },
-    {
-      "url": "https://repo.maven.apache.org/maven2/dev/zio/zio-stacktracer_3/2.1.14/zio-stacktracer_3-2.1.14.jar",
-      "sha256": "0k2bzw2n5zmj37fh98qgzwmphddfd3yypxgswfi6fvkfz8jqfgv4"
-    },
-    {
-      "url": "https://repo.maven.apache.org/maven2/dev/zio/zio-stacktracer_3/2.1.14/zio-stacktracer_3-2.1.14.pom",
-      "sha256": "0p19b38m29p3cfls2gig73yijbspfjpnmbw0kmm96ychfxnz3drf"
     },
     {
       "url": "https://repo.maven.apache.org/maven2/dev/zio/zio-stacktracer_3/2.1.28/zio-stacktracer_3-2.1.28.jar",
@@ -1874,10 +1858,6 @@
       "sha256": "1hgx9ma0b3922v5mza9xpcfjrqpya8h5gbbng5l2xgvzhslnv6wm"
     },
     {
-      "url": "https://repo.maven.apache.org/maven2/org/scala-lang/modules/scala-collection-compat_3/2.13.0/scala-collection-compat_3-2.13.0.jar",
-      "sha256": "0ijgs5p73lfjhwx3ldsjwsg1hkvhn6ffc765fv471ij1pwc6kz9y"
-    },
-    {
       "url": "https://repo.maven.apache.org/maven2/org/scala-lang/modules/scala-collection-compat_3/2.13.0/scala-collection-compat_3-2.13.0.pom",
       "sha256": "10wc9v8ai0lsk0a8rsfssv9lzrw1g2m43awh6xsi2cjbkvf5fh0x"
     },
@@ -2688,6 +2668,10 @@
     {
       "url": "https://repo.maven.apache.org/maven2/org/typelevel/cats-kernel_2.13/2.13.0/cats-kernel_2.13-2.13.0.pom",
       "sha256": "1kp66wd6r25rs0gm9d27if9jmxd1gmm6vgbqiys8kvwx0slw2jv3"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/typelevel/cats-mtl_2.13/1.6.0/cats-mtl_2.13-1.6.0.jar",
+      "sha256": "0hxlv97vgvjh161lqs2hr5i15rs6khx5wa508nd82igy05yn7c73"
     },
     {
       "url": "https://repo.maven.apache.org/maven2/org/typelevel/cats-mtl_2.13/1.6.0/cats-mtl_2.13-1.6.0.pom",
