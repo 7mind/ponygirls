@@ -1,8 +1,9 @@
 package ponygirls.retrieval
 
-import cats.effect.{IO,Outcome,Ref,Resource}
+import cats.effect.{IO,Outcome,Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
+import distage.ModuleDef
 import io.circe.Json
 import org.http4s.{Header,Headers,Method,Request,Status,Uri}
 import org.http4s.client.Client
@@ -10,7 +11,7 @@ import org.http4s.ember.client.EmberClientBuilder
 import org.typelevel.ci.CIString
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Path
-import ponygirls.runtime.BoundedSecretFile
+import ponygirls.runtime.{BoundedSecretFile, CheckedIO, CheckedModule}
 import scala.concurrent.duration.*
 
 final case class EmbeddingRequestLimits(deadline: FiniteDuration,maxBatch: Int,maxInputBytes: Int,maxRequestBytes: Int) {
@@ -189,6 +190,9 @@ trait EmbeddingClient {
   def query(text: String): IO[List[Double]]
 }
 object EmbeddingClient {
+  import EmbeddingIO.checked
+  import EmbeddingRequests.{Accounting, Capacity, Marks, Provider, Result, Transport}
+
   /** Queue + running slots bounded, cancellation releases both. Deadline includes admission. */
   def resource(config: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry): Resource[IO,EmbeddingClient] =
     JsonHttp.client(config.deadline).evalMap(client => make(client,config,maxConcurrent,maxQueued,telemetry))
@@ -199,13 +203,21 @@ object EmbeddingClient {
     * `admit`: a failure fails the call there; `admit` does not run and nothing is sent. `answer` is the check of the
     * answer's headers ([[JsonHttp.postChecked]]): a failure fails the call, and no vector of the answer is given. */
   private[retrieval] def guarded(client: Client[IO],config: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry,guard: EmbeddingGuard): IO[EmbeddingClient] =
-    IO(config.validate()) *> bounded(config.space,config.limits,maxConcurrent,maxQueued,telemetry,guard) { (batch,admit) =>
-      JsonHttp.credential(config.credentialFile).flatMap { key =>
-        guard.before *> admit *> JsonHttp.postChecked(client,config.operationUrl,key,config.deadline,config.maxResponseBytes,batch.payload)(guard.answer) { json =>
-          batch.completed(EmbeddingCodec.decode(json,batch.inputs.size,config.dimensions),EmbeddingCodec.inputTokens(json))
-        }
-      }
-    }
+    IO(config.validate()) *> build(config.space,config.limits,maxConcurrent,maxQueued,telemetry,guard)(new ModuleDef {
+      include(EmbeddingRequests.guarded[CheckedIO])
+      this.make[Client[IO]].fromValue(client)
+      this.make[EmbeddingEndpoint].fromValue(config)
+      this.make[Transport[CheckedIO]].from[Http]
+    })
+
+  private final class Http(client: Client[IO], config: EmbeddingEndpoint, guard: EmbeddingGuard) extends Transport[CheckedIO] {
+    type Key = String
+    def credential: CheckedIO[RetrievalError, Key] = checked(JsonHttp.credential(config.credentialFile))
+    def post(key: Key, batch: Batch): CheckedIO[RetrievalError, Result] =
+      checked(JsonHttp.postChecked(client,config.operationUrl,key,config.deadline,config.maxResponseBytes,batch.payload)(guard.answer) { json =>
+        batch.completed(EmbeddingCodec.decode(json,batch.inputs.size,config.dimensions),EmbeddingCodec.inputTokens(json))
+      })
+  }
 
   private[retrieval] final class Batch(val inputs: List[String],val payload: Json,bytes: Long) {
     def completed(vectors: List[List[Double]],tokens: Option[Long]): (List[List[Double]],EmbeddingCallEnd) =
@@ -213,46 +225,72 @@ object EmbeddingClient {
   }
 
   private[retrieval] def bounded(space: EmbeddingSpace,limits: EmbeddingRequestLimits,maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry,guard: EmbeddingGuard)(
-    send: (Batch,IO[Unit]) => IO[(List[List[Double]],EmbeddingCallEnd)]): IO[EmbeddingClient] = for {
+    send: (Batch,IO[Unit]) => IO[(List[List[Double]],EmbeddingCallEnd)]): IO[EmbeddingClient] =
+    build(space,limits,maxConcurrent,maxQueued,telemetry,guard)(new ModuleDef {
+      this.make[Provider[CheckedIO]].fromValue((batch, admit) => checked(send(batch, admit.rethrow)))
+    })
+
+  private final case class Gates(running: Semaphore[IO], admitted: Semaphore[IO])
+  private def build(space: EmbeddingSpace, limits: EmbeddingRequestLimits, maxConcurrent: Int, maxQueued: Int,
+    telemetry: EmbeddingTelemetry, guard: EmbeddingGuard)(provider: ModuleDef): IO[EmbeddingClient] = for {
     _ <- IO(RetrievalChecks(maxConcurrent>0 && maxQueued>=0,"config","invalid model admission limits"))
     running <- Semaphore[IO](maxConcurrent.toLong)
     admitted <- Semaphore[IO](maxConcurrent.toLong+maxQueued.toLong)
-  } yield new EmbeddingClient {
+  } yield CheckedModule.wire[EmbeddingClient](provider ++ new ModuleDef {
+    include(EmbeddingRequests.logic[CheckedIO])
+    this.make[EmbeddingSpace].fromValue(space)
+    this.make[EmbeddingRequestLimits].fromValue(limits)
+    this.make[EmbeddingTelemetry].fromValue(telemetry)
+    this.make[EmbeddingGuard].fromValue(guard)
+    this.make[CheckedIO[RetrievalError, Unit]].from((bound: EmbeddingGuard) => checked(IO.defer(bound.before)))
+    this.make[Gates].fromValue(Gates(running, admitted))
+    this.make[Capacity[CheckedIO]].from[Permits]
+    this.make[Accounting[CheckedIO]].from[Observations]
+    this.make[EmbeddingClient].from[Api]
+  })
+
+  private final class Permits(gates: Gates) extends Capacity[CheckedIO] {
+    def within[A](deadline: FiniteDuration, expired: => RetrievalError)(work: CheckedIO[RetrievalError, A]): CheckedIO[RetrievalError, A] =
+      checked(work.rethrow.timeoutTo(deadline, IO.raiseError(expired)))
+    def admitted[A](full: => RetrievalError)(work: => CheckedIO[RetrievalError, A]): CheckedIO[RetrievalError, A] = {
+      val reserve = gates.admitted.tryAcquire.flatMap(ok => if (ok) IO.unit else IO.raiseError(full))
+      checked(Resource.make(reserve)(_ => gates.admitted.release).use(_ => work.rethrow))
+    }
+    def running[A](work: => CheckedIO[RetrievalError, A]): CheckedIO[RetrievalError, A] = gates.running.permit.use(_ => work)
+  }
+
+  private final class Observations(telemetry: EmbeddingTelemetry) extends Accounting[CheckedIO] {
     /** A mark of the telemetry, which cannot fail the call it is made in. */
     private def told(mark: => IO[Unit]): IO[Unit] = IO.defer(mark).handleError(_ => ())
     /** The marks of a call; those that do nothing where the telemetry gave none. */
     private def marks(purpose: EmbeddingPurpose): IO[EmbeddingCall] = IO.defer(telemetry.call(purpose)).handleError(_ => EmbeddingTelemetry.unmarked)
     /** How a call ended, as its caller is told: the deadline of the whole call is a failure of its code. */
-    private def end(outcome: Outcome[IO,Throwable,(List[List[Double]],EmbeddingCallEnd)]): IO[EmbeddingCallEnd] = outcome match {
+    private def end(outcome: Outcome[IO,Throwable,Result]): IO[EmbeddingCallEnd] = outcome match {
       case Outcome.Succeeded(result) => result.map(_._2)
       case Outcome.Errored(error: RetrievalError) => IO.pure(EmbeddingCallEnd.Failed(Some(error.code)))
       case Outcome.Errored(_) => IO.pure(EmbeddingCallEnd.Failed(None))
       case Outcome.Canceled() => IO.pure(EmbeddingCallEnd.Cancelled)
     }
-    /** The whole call runs between the marks of [[EmbeddingCall]], its first question to the guard included: whatever
-      * ends it, and wherever, `ended` is told once, with what the caller is told. `left` is told inside the scope of
-      * the running slot, so it precedes the slot's release on every path: an answer, a failure, a cancellation, the
-      * deadline. */
-    private def call(purpose: EmbeddingPurpose,text: List[String],admit: IO[Unit]): IO[List[List[Double]]] = marks(purpose).bracketCase { seen => guard.before *> IO.defer {
-      val prefix=if(purpose==EmbeddingPurpose.Query) space.queryPrefix else space.documentPrefix
-      val inputs=text.map(prefix+_)
-      RetrievalChecks(inputs.nonEmpty && inputs.size<=limits.maxBatch,"invalid","embedding batch bound")
-      // The bound check encodes every input: the bytes of the request's inputs are what it measured, added.
-      val bytes=inputs.foldLeft(0L) { (sum,input) =>
-        RetrievalChecks(UTF_8.newEncoder().canEncode(input),"invalid","embedding input bound including prefix")
-        val length=input.getBytes(UTF_8).length
-        RetrievalChecks(length<=limits.maxInputBytes,"invalid","embedding input bound including prefix")
-        sum+length
-      }
-      val payload=EmbeddingCodec.payload(space.model,inputs,space.dimensions,space.sendDimensions)
-      RetrievalChecks(payload.noSpaces.getBytes(UTF_8).length<=limits.maxRequestBytes,"invalid","embedding request byte bound")
-      val admission=Resource.make(admitted.tryAcquire.flatMap(ok => if(ok) IO.unit else IO.raiseError(RetrievalError("model-busy","model admission queue full"))))(_ => admitted.release)
-      admission.use { _ => told(seen.queued) *> running.permit.use { _ =>
-        (told(seen.started) *> send(new Batch(inputs,payload,bytes),admit)).guarantee(told(seen.left))
-      } }.timeoutTo(limits.deadline,IO.raiseError(RetrievalError("model-timeout","model deadline exceeded")))
-    } } { (seen,outcome) => end(outcome).flatMap(ended => told(seen.ended(ended))) }.map(_._1)
-    def documents(text: List[String]): IO[List[List[Double]]] = documents(text,IO.unit)
-    override def documents(text: List[String],admit: IO[Unit]): IO[List[List[Double]]] = call(EmbeddingPurpose.Document,text,admit)
-    def query(text: String): IO[List[Double]] = call(EmbeddingPurpose.Query,List(text),IO.unit).map(_.head)
+    def observed(purpose: EmbeddingPurpose)(work: Marks[CheckedIO] => CheckedIO[RetrievalError, Result]): CheckedIO[RetrievalError, List[List[Double]]] =
+      checked(marks(purpose).bracketCase { seen =>
+        work(new Marks[CheckedIO] {
+          def queued: CheckedIO[Nothing, Unit] = told(seen.queued).as(Right(()))
+          def started: CheckedIO[Nothing, Unit] = told(seen.started).as(Right(()))
+          def left: CheckedIO[Nothing, Unit] = told(seen.left).as(Right(()))
+        }).rethrow
+      } { (seen, outcome) => end(outcome).flatMap(ended => told(seen.ended(ended))) }.map(_._1))
   }
+
+  private final class Api(requests: EmbeddingRequests[CheckedIO]) extends EmbeddingClient {
+    def documents(text: List[String]): IO[List[List[Double]]] = documents(text,IO.unit)
+    override def documents(text: List[String],admit: IO[Unit]): IO[List[List[Double]]] =
+      requests.call(EmbeddingPurpose.Document, text, checked(admit)).rethrow
+    def query(text: String): IO[List[Double]] = requests.call(EmbeddingPurpose.Query, List(text), IO.pure(Right(()))).rethrow.map(_.head)
+  }
+}
+
+private[retrieval] object EmbeddingIO {
+  /** A caller's unclassified failure stays in the runtime. In particular a grant can fail with a storage error. */
+  def checked[A](work: IO[A]): CheckedIO[RetrievalError, A] =
+    work.map[Either[RetrievalError, A]](Right(_)).recover { case refused: RetrievalError => Left(refused) }
 }

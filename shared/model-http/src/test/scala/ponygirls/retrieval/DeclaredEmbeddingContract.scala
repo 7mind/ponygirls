@@ -123,6 +123,39 @@ abstract class DeclaredEmbeddingContract extends BackendSpec {
     after <- calls.get
   } yield { assert((before, result.size, after) == (0, 2, 1)); () } }
 
+  binding("a queued batch takes its grant at its turn and reports the original refusal, not a completion") { provider =>
+    provider.current.flatMap(m => provider.bind(m, verified = true).use { bound => for {
+      entered <- Deferred[IO, Unit]
+      release <- Deferred[IO, Unit]
+      waiting <- Deferred[IO, Unit]
+      grant <- Ref.of[IO, Either[RetrievalError, Unit]](Right(()))
+      revoked = RetrievalError("stale-claim", "withdrawn while waiting")
+      queuedCount <- Ref.of[IO, Int](0)
+      ends <- Ref.of[IO, List[EmbeddingCallEnd]](Nil)
+      telemetry = new EmbeddingTelemetry {
+        def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = IO.pure(new EmbeddingCall {
+          def queued: IO[Unit] = queuedCount.updateAndGet(_ + 1).flatMap(n => IO.whenA(n == 2)(waiting.complete(()).void))
+          def started: IO[Unit] = IO.unit
+          def left: IO[Unit] = IO.unit
+          def ended(end: EmbeddingCallEnd): IO[Unit] = ends.update(end :: _)
+        })
+      }
+      client <- bound.client(1, 1, telemetry)
+      refused <- client.documents(List("a", "馬"), entered.complete(()) *> release.get).background.use { first =>
+        entered.get *> client.documents(List("b"), grant.get.flatMap(IO.fromEither)).attempt.background.use { second =>
+          waiting.get *> grant.set(Left(revoked)) *> release.complete(()) *> first.flatMap(_.embedNever) *> second.flatMap(_.embedNever)
+        }
+      }
+      reported <- ends.get
+      _ <- IO {
+        assert(refused.left.exists(_ eq revoked))
+        assertEquals(reported.size, 2)
+        assert(reported.contains(EmbeddingCallEnd.Completed(2, 4L, None)))
+        assert(reported.contains(EmbeddingCallEnd.Failed(Some(revoked.code))))
+      }
+    } yield () })
+  }
+
   check("a held document owns the only slot; cancellation and an admission refusal each return it") { client => for {
     entered <- Deferred[IO, Unit]
     _ <- client.documents(List("a"), entered.complete(()).void *> IO.never).background.use { _ =>
