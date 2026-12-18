@@ -4,6 +4,7 @@ import distage.{Activation, ModuleDef}
 import izumi.distage.model.definition.Axis
 import java.nio.file.Path
 import ponygirls.runtime.RuntimeFailure
+import ponygirls.storage.Store
 
 /** Synchronous: the archive resolves each reference inside its atomic installation, not at graph acquisition. */
 private[chronicle] sealed trait PasswordHashes {
@@ -16,7 +17,10 @@ private[chronicle] object PasswordHashes {
   }
   final class Supplied(val byReference: Map[Path, Hash])
 
-  final class Dummy(supplied: Supplied, config: Config) extends PasswordHashes {
+  final class Dummy(supplied: Supplied, config: Config, activation: Activation) extends PasswordHashes {
+    // A lone tagged binding can be selected even when its axis was omitted.
+    Check((Store.activation(Store.Memory) ++ PasswordInput.activation(PasswordInput.InMemory)).subsetOf(activation),
+      "config", "in-memory passwords require explicit memory storage and password selection")
     Check(config.nativeStore.isEmpty && config.listenHost == "127.0.0.1" && !config.allowInsecureHttp &&
       config.allowedOrigin == s"http://127.0.0.1:${config.listenPort}", "config", "in-memory passwords require loopback development")
 

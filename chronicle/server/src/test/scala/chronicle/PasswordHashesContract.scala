@@ -3,7 +3,7 @@ package chronicle
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import chronicle.plugins.StoreModules
-import distage.ModuleDef
+import distage.{Activation, Module, ModuleDef, Tag}
 import io.circe.Json
 import izumi.distage.model.exceptions.runtime.ProvisioningException
 import izumi.distage.testkit.model.TestConfig
@@ -116,6 +116,32 @@ abstract class PasswordHashesContract extends BackendSpec {
 final class DummyPasswordHashesTest extends PasswordHashesContract {
   protected def input = PasswordInput.InMemory
   protected def fixture = Resource.eval(IO.blocking(new PasswordFixture(Path.of("/unmaterialized"))))
+
+  private def requiresBoth[A: Tag](name: String, graph: Module, partial: Activation): Unit = name in {
+    (f: PasswordFixture, cats: CatsFixture) => cats.run {
+      val module = graph ++ new ModuleDef {
+        make[Config].fromValue(f.config)
+        make[PasswordHashes.Supplied].fromValue(f.supplied)
+      }
+      def acquire(selected: Activation) = ChronicleInjector().produceGet[A](module, selected).use(_ => IO.unit)
+      for {
+        _ <- acquire(Store.activation(Store.Memory) ++ PasswordInput.activation(input))
+        refused <- acquire(partial).attempt
+      } yield refused match {
+        case Right(_) => fail("the dummy was provisioned with one axis unset")
+        case Left(failure: ProvisioningException) =>
+          assert(failure.getSuppressed.exists { case DomainError("config", _) => true; case _ => false })
+          ()
+        case Left(other) => throw other
+      }
+    }
+  }
+
+  requiresBoth[ArchiveDeclaration]("in-memory passwords cannot implicitly select memory storage",
+    StoreModules.production, PasswordInput.activation(input))
+  // With the memory module alone there is no competing file binding to make an omitted choice ambiguous.
+  requiresBoth[PasswordHashes]("memory storage cannot implicitly select in-memory passwords",
+    plugins.MemoryStore, Store.activation(Store.Memory))
 
   "the in-memory password source requires the memory store and loopback listener" in { (f: PasswordFixture, cats: CatsFixture) => cats.run {
     def acquire(store: Store.AxisChoiceDef, settings: Config, choice: PasswordInput.AxisChoiceDef) = {
