@@ -256,6 +256,35 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     _ = assertEquals(rest, Vector.empty)
   } yield () }
 
+  check("a credential refused on the second check discards the read and restarts the take, including its control-frame priority") { live =>
+    import live.*
+    for {
+      _ <- world.join(AlicePerson)
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      _ <- offered
+      refuseNext <- Ref.of[IO, Boolean](false)
+      standing = refuseNext.getAndSet(false).flatMap(refuse => if (refuse) IO.pure(None) else sessions.standing(AlicePerson))
+      _ <- hub.register(AlicePerson, standing).use { opened =>
+        val alice = opened.getOrElse(fail("the socket was refused"))
+        for {
+          _ <- world.post(Bob, "pi:b1", "a hint waiting behind a pong")
+          _ <- offered
+          held <- (Deferred[IO, Unit], Deferred[IO, Unit]).mapN(new Gate(_, _))
+          _ <- gate.set(Some(held))
+          taking <- alice.take.start
+          _ <- held.entered.get
+          _ <- alice.receive(ping(None))
+          _ <- refuseNext.set(true)
+          _ <- held.release.complete(())
+          first <- taking.joinWithNever
+          _ = assertEquals(first, Some(LiveSocket.textFrame(api.LiveFrame("pong", Some("n"), Some(1.0), Some(Start.toEpochMilli.toDouble), None, None))))
+          rest <- drain(alice)
+          _ = assertEquals(texts(rest), Vector(room(MainRoom, 1)))
+        } yield ()
+      }
+    } yield ()
+  }
+
   check("a room created where an administrator is no member changes the administrator's list") { live => import live.*; for {
     root <- socket(Root).allocated.map(_._1)
     _ <- world.attach(Bob, "pi:b1", "reviewer", room = "fresh")
@@ -430,6 +459,22 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     _ = assertEquals(moved, (Presence.Away, Presence.Online))
   } yield () }
 
+  check("a tab switching rooms withdraws only its account's last report for the old room") { live => import live.*; for {
+    _ <- world.join(AlicePerson)
+    _ <- world.join(AlicePerson, room = "other")
+    _ <- world.join(BobPerson)
+    _ <- (socket(AlicePerson), socket(AlicePerson.copy(credentialId = "session-a2")), socket(BobPerson)).tupled.use { (first, second, bob) => for {
+      _ <- first.receive(ping(Some(MainRoom)))
+      _ <- second.receive(ping(Some("other")))
+      _ <- bob.receive(ping(Some(MainRoom)))
+      _ <- presence("alice/human").map(assertEquals(_, Presence.Online))
+      _ <- first.receive(ping(Some("other")))
+      _ <- second.receive(ping(None))
+      kept <- (presence("alice/human"), presence("alice/human", "other"), presence("bob/human")).tupled
+      _ = assertEquals(kept, (Presence.Away, Presence.Online, Presence.Online))
+    } yield () }
+  } yield () }
+
   check("another tab's report keeps the person Online; the person is Away when the last report ends") { live => import live.*; for {
     _ <- world.join(AlicePerson)
     tabs <- (socket(AlicePerson), socket(AlicePerson.copy(credentialId = "session-a2"))).tupled.allocated
@@ -542,6 +587,20 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     first <- taking.joinWithNever
     _ = assertEquals(closed(first.toVector), Vector(LiveHub.SignedOut))
   } yield () }
+
+  check("an unavailable credential check is an outage, both before the room read and in its transaction") { live =>
+    import live.*
+    val outage = Fault(FaultCode.Unavailable, "unavailable synthetic directory", None, None)
+    val caller = AlicePerson.copy(check = (_, _) => throw outage)
+    (hub.register(BobPerson, IO.raiseError(outage)), registered(caller)).tupled.use { (before, during) => for {
+      first <- drain(before.getOrElse(fail("the socket was refused")))
+      second <- drain(during)
+      _ = assertEquals((closed(first), closed(second)), (Vector(LiveHub.TryLater), Vector(LiveHub.TryLater)))
+      logged <- lines.get
+      _ = assertEquals(logged.size, 2)
+      _ = assert(!logged.exists(_.contains(outage.message)))
+    } yield () }
+  }
 
   check("an ended session's close wins over a close for another reason that is not yet written") { live => import live.*; for {
     _ <- world.join(AlicePerson)

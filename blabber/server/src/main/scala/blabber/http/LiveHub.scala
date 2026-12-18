@@ -1,17 +1,19 @@
 package blabber.http
 
 import blabber.api
-import blabber.application.{ChatFailure, CommitListener, LiveReads, PersonPresence, StoreFailures, TimeSource}
+import blabber.application.{ChatFailure, ChatNotices, CommitListener, LiveReads, PersonPresence, StoreFailures, TimeSource}
+import blabber.domain.{Caller, LiveLimits, Syntax}
+import blabber.http.LiveAccess.{Audience, Denied, Report, SessionEnded, Unavailable, Visibility}
 import cats.effect.std.Mutex
-import blabber.domain.{Caller, Fault, FaultCode, LiveLimits, Syntax}
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
+import distage.ModuleDef
 import fs2.Stream
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import org.http4s.websocket.WebSocketFrame
 import ponygirls.losslessjson.LosslessJson
-import ponygirls.runtime.CheckedIO
+import ponygirls.runtime.{CheckedIO, CheckedModule}
 import scala.concurrent.duration.*
 import scodec.bits.ByteVector
 
@@ -57,8 +59,7 @@ object LiveCommits {
   * as shown by a visible tab (ruling R31): a person is reported in a room while one of the account's sockets reports it.
   * Correctness never depends on the hub: a client that misses a frame catches up with `history` and `rooms`. */
 final class LiveHub private (
-  reads: LiveReads[CheckedIO],
-  presence: PersonPresence[CheckedIO],
+  access: LiveAccess[CheckedIO],
   commits: LiveCommits,
   limits: LiveLimits,
   timing: LiveTiming,
@@ -66,7 +67,7 @@ final class LiveHub private (
   log: String => IO[Unit],
   sockets: Ref[IO, Map[Long, LiveSocket]],
   ids: Ref[IO, Long],
-  reports: Ref[IO, Map[Long, LiveHub.Report]],
+  reports: Ref[IO, Map[Long, Report]],
   reporting: Mutex[IO]
 ) {
   import LiveHub.*
@@ -77,7 +78,7 @@ final class LiveHub private (
     * or by the server (with any close code: signed out, heartbeat missed, an invalid, unsupported or too large frame,
     * try again later), its session ended, its request cancelled; the hub's own end withdraws what is left. */
   def register(caller: Caller, standing: IO[Option[Standing]]): Resource[IO, Option[LiveSocket]] = Resource.make(
-    ids.getAndUpdate(_ + 1).flatMap(id => LiveSocket.create(id, caller, reads, standing, report, limits, timing, time, log)).flatMap { socket =>
+    ids.getAndUpdate(_ + 1).flatMap(id => LiveSocket.create(id, caller, access, standing, report, limits, timing, time, log)).flatMap { socket =>
       sockets.modify { open =>
         val account = open.values.filter(_.caller.accountId == caller.accountId)
         if (account.size >= limits.socketsPerAccount || account.count(_.caller.credentialId == caller.credentialId) >= limits.socketsPerSession) (open, None)
@@ -95,10 +96,6 @@ final class LiveHub private (
   private def each(selected: Caller => Boolean)(action: LiveSocket => IO[Unit]): IO[Unit] =
     sockets.get.flatMap(_.values.filter(socket => selected(socket.caller)).toVector.traverse_(action))
   private def failed(what: String)(error: Throwable): IO[Unit] = log(s"blabber live failure step=$what error=${StoreFailures.name(error)}")
-  /** A write of a person's report. One that the store still refuses for another writer after the service made it
-    * again is dropped: that is no fault and ends no socket. The next ping makes a report again; a withdrawal that was
-    * dropped leaves the report to age out with the presence window. */
-  private def written(write: CheckedIO[ChatFailure, Unit]): IO[Unit] = write.rethrow.recoverWith { case refused if StoreFailures.refusedForWriter(refused) => IO.unit }
 
   /** The room `socket` reports as shown by a visible tab now (none: it reports none). A room it stops reporting is
     * withdrawn when no other socket of the account reports it; one at a time, so that a withdrawal and another tab's
@@ -108,30 +105,31 @@ final class LiveHub private (
       val next = room.fold(current - socket.id)(shown => current.updated(socket.id, Report(socket.caller, shown)))
       (next, (current.get(socket.id).map(_.room), next))
     }.flatMap { (previous, next) =>
-      val ended = previous.filterNot(room.contains).filterNot(old => next.values.exists(r => r.caller.accountId == socket.caller.accountId && r.room == old))
-      ended.traverse_(old => written(presence.withdrawn(socket.caller, old))) *> room.traverse_(shown => written(presence.shows(socket.caller, shown)))
+      access.report(socket.caller, previous, room, next.values).rethrow
     }
   }
   /** At the hub's end: every report still standing is withdrawn. */
   private def withdrawAll: IO[Unit] = reporting.lock.surround(reports.getAndSet(Map.empty).flatMap { left =>
-    left.values.toVector.distinctBy(r => (r.caller.accountId, r.room)).traverse_(r => written(presence.withdrawn(r.caller, r.room)).handleErrorWith(failed("withdraw")))
+    access.withdrawAll(left.values).rethrow
   })
 
   /** Offers each batch of commits. Without a socket nothing is read. When the members cannot be read, every socket is
     * offered the batch: the authorisation of each hint decides alone, as it always does. */
   private def dispatch: IO[Unit] = commits.take.flatMap { batch =>
     sockets.get.flatMap { open =>
-      IO.whenA(open.nonEmpty)(reads.members(batch.keySet).rethrow.attempt.flatMap {
-        case Right(members) => sockets.get.flatMap(_.values.toVector.traverse_(_.offer(batch, Some(members))))
-        case Left(error) =>
-          log(s"blabber live dispatch failure error=${StoreFailures.name(error)}") *> sockets.get.flatMap(_.values.toVector.traverse_(_.offer(batch, None)))
+      IO.whenA(open.nonEmpty)(access.audience(batch.keySet).rethrow.flatMap { audience =>
+        sockets.get.flatMap(_.values.toVector.traverse_(_.offer(batch, audience)))
       })
     }
   }
 }
 
 object LiveHub {
-  private final case class Report(caller: Caller, room: String)
+  private final class Background extends LiveAccess.Background[CheckedIO] {
+    def observe[A](work: CheckedIO[ChatFailure, A]): CheckedIO[Unavailable, A] =
+      work.map(_.left.map(error => Unavailable(StoreFailures.name(error))))
+        .handleError(error => Left(Unavailable(StoreFailures.name(error))))
+  }
 
   /** Close codes (design 7.2). */
   val SignedOut = 4401
@@ -152,7 +150,13 @@ object LiveHub {
     ids <- Resource.eval(Ref.of[IO, Long](0L))
     reports <- Resource.eval(Ref.of[IO, Map[Long, Report]](Map.empty))
     reporting <- Resource.eval(Mutex[IO])
-    hub <- Resource.make(IO(new LiveHub(reads, presence, commits, limits, timing, time, log, sockets, ids, reports, reporting)))(_.withdrawAll)
+    access = CheckedModule.wire[LiveAccess[CheckedIO]](LiveAccess.module[CheckedIO] ++ new ModuleDef {
+      make[LiveReads[CheckedIO]].fromValue(reads)
+      make[PersonPresence[CheckedIO]].fromValue(presence)
+      make[LiveAccess.Background[CheckedIO]].from[Background]
+      make[ChatNotices[CheckedIO]].fromValue(line => log(line).as(Right(())))
+    })
+    hub <- Resource.make(IO(new LiveHub(access, commits, limits, timing, time, log, sockets, ids, reports, reporting)))(_.withdrawAll)
     // A failed batch is logged and dropped: the clients catch up by their cursors.
     _ <- hub.dispatch.handleErrorWith(error => log(s"blabber live dispatch failure error=${StoreFailures.name(error)}")).foreverM.background
   } yield hub
@@ -169,8 +173,8 @@ object LiveHub {
 final class LiveSocket private (
   val id: Long,
   val caller: Caller,
-  reads: LiveReads[CheckedIO],
-  standing: IO[Option[Standing]],
+  access: LiveAccess[CheckedIO],
+  standing: CheckedIO[Unavailable, Option[Standing]],
   report: (LiveSocket, Option[String]) => IO[Unit],
   limits: LiveLimits,
   timing: LiveTiming,
@@ -187,13 +191,11 @@ final class LiveSocket private (
   private def ending(s: State): Boolean = s.closing.nonEmpty || s.closed
 
   /** The rooms of `batch` this socket may be concerned with become pending: a room of whose members its account is one
-    * (every room when `members` is unknown), every room when it acted as an administrator, and a room it could read. */
-  private[http] def offer(batch: Map[String, Int], members: Option[Map[String, Set[String]]]): IO[Unit] = update { s =>
+    * (every room when the membership is unknown), every room when it acted as an administrator, and a room it could read. */
+  private[http] def offer(batch: Map[String, Int], audience: Audience): IO[Unit] = update { s =>
     if (ending(s)) s
     else {
-      val concerned = batch.filter { (room, _) =>
-        members.forall(_.get(room).exists(_.contains(caller.accountId))) || s.administrator || s.known.exists(_.contains(room))
-      }
+      val concerned = batch.filter { (room, _) => audience.includes(caller.accountId, room, s.administrator, s.known) }
       s.copy(pending = concerned.foldLeft(s.pending) { case (pending, (room, head)) => pending.updatedWith(room)(seen => Some(seen.fold(head)(_.max(head)))) })
     }
   }
@@ -235,43 +237,26 @@ final class LiveSocket private (
   }.flatMap {
     case Taken.Idle => IO.pure(None)
     case Taken.Frame(frame) => IO.pure(Some(frame))
-    case Taken.Checked(frame) => standing.flatMap {
-      case Some(_) => IO.pure(Some(frame))
-      case None => close(SignedOut) *> take
-    }.handleErrorWith(error => failed("send", error) *> take)
-    case Taken.Authorise => authorise.handleErrorWith(error => failed("send", error) *> take)
+    case Taken.Checked(frame) => permitted("send", access.current(standing), take)(_ => IO.pure(Some(frame)))
+    case Taken.Authorise => permitted("send", access.authorise(caller, standing), take)(_.fold(take)(authorised))
   }
 
   /** One authorised `rooms` or room, or nothing when the read only learned what the account may read. */
-  private def authorise: IO[Option[WebSocketFrame]] = standing.flatMap {
-    case None => close(SignedOut) *> take
-    // The read judges the session again in its own transaction: a session that ended since the check is signed out.
-    case Some(checked) => reads.readableRooms(caller.copy(accountAdministrator = checked.administrator)).rethrow.attempt.flatMap {
-      case Left(fault: Fault) if fault.code == FaultCode.Unauthorized => close(SignedOut) *> take
-      case Left(error) => IO.raiseError(error)
-      case Right(readable) =>
-        standing.flatMap { after =>
-          // A standing that changed during the read makes the read useless: nothing of it is sent, and the take starts again.
-          if (!after.contains(checked)) take
-          else state.modify { s =>
-            if (ending(s)) (s, None)
-            else {
-              val rejected = s.pending.keySet -- readable.keySet
-              val listChanged = s.known.exists(known => known != readable.keySet || s.administrator != checked.administrator)
-              val read = s.copy(known = Some(readable.keySet), administrator = checked.administrator, pending = s.pending -- rejected)
-              if (s.changed || s.roomsDue || rejected.nonEmpty || listChanged)
-                (read.copy(changed = false, roomsDue = false, writing = Some(RoomsFrame)), Some(Some(RoomsFrame)))
-              else read.pending.keys.minOption match {
-                case Some(room) =>
-                  val frame = roomFrame(room, readable(room))
-                  (read.copy(pending = read.pending - room, writing = Some(frame)), Some(Some(frame)))
-                case None => (read, Some(None))
-              }
-            }
-          }.flatMap(_.fold(take)(IO.pure))
-        }
+  private def authorised(visibility: Visibility): IO[Option[WebSocketFrame]] = state.modify { s =>
+    if (ending(s)) (s, None)
+    else {
+      val (pending, refresh) = visibility.reconcile(s.pending, s.known, s.administrator)
+      val read = s.copy(known = Some(visibility.heads.keySet), administrator = visibility.administrator, pending = pending)
+      if (s.changed || s.roomsDue || refresh)
+        (read.copy(changed = false, roomsDue = false, writing = Some(RoomsFrame)), Some(Some(RoomsFrame)))
+      else read.pending.keys.minOption match {
+        case Some(room) =>
+          val frame = roomFrame(room, visibility.heads(room))
+          (read.copy(pending = read.pending - room, writing = Some(frame)), Some(Some(frame)))
+        case None => (read, Some(None))
+      }
     }
-  }
+  }.flatMap(_.fold(take)(IO.pure))
 
   /** Waits until [[take]] has a frame. */
   def next: IO[WebSocketFrame] = Deferred[IO, Unit].flatMap { wake =>
@@ -282,8 +267,14 @@ final class LiveSocket private (
 
   /** An outage (of the store or of the account system; any failure of the store itself that reaches the socket,
     * whatever its class): the socket closes with [[TryLater]], and its client connects again and catches up. */
-  private def failed(what: String, error: Throwable): IO[Unit] =
-    log(s"blabber live failure step=$what error=${StoreFailures.name(error)}") *> close(TryLater)
+  private def permitted[A, B](what: String, check: CheckedIO[Denied, A], stopped: => IO[B])(work: A => IO[B]): IO[B] = {
+    def failed(name: String): IO[B] = log(s"blabber live failure step=$what error=$name") *> close(TryLater) *> stopped
+    check.handleError(error => Left(Unavailable(StoreFailures.name(error)))).flatMap {
+      case Left(SessionEnded) => close(SignedOut) *> stopped
+      case Left(Unavailable(name)) => failed(name)
+      case Right(value) => IO.defer(work(value)).handleErrorWith(error => failed(StoreFailures.name(error)))
+    }
+  }
 
   /** A frame from the browser, as it arrived (the listener joins no fragments). Its session is checked first; then only
     * an unfragmented text frame of at most `frameBytes` holding a valid ping is accepted. A fragment closes the socket
@@ -315,7 +306,7 @@ final class LiveSocket private (
 
   /** `work` when the session still authenticates; otherwise the socket closes with [[SignedOut]]. */
   private def checked(what: String)(work: => IO[Unit]): IO[Unit] =
-    standing.flatMap(_.fold(close(SignedOut))(_ => work)).handleErrorWith(failed(what, _))
+    permitted(what, access.current(standing), IO.unit)(_ => work)
 }
 
 object LiveSocket {
@@ -375,8 +366,10 @@ object LiveSocket {
   private def roomFrame(room: String, head: Int): WebSocketFrame = textFrame(api.LiveFrame(Room, None, None, None, Some(room), Some(head)))
   private val RoomsFrame: WebSocketFrame = textFrame(api.LiveFrame(Rooms, None, None, None, None, None))
 
-  private[http] def create(id: Long, caller: Caller, reads: LiveReads[CheckedIO], standing: IO[Option[Standing]], report: (LiveSocket, Option[String]) => IO[Unit],
-    limits: LiveLimits, timing: LiveTiming, time: TimeSource, log: String => IO[Unit]): IO[LiveSocket] =
+  private[http] def create(id: Long, caller: Caller, access: LiveAccess[CheckedIO], standing: IO[Option[Standing]], report: (LiveSocket, Option[String]) => IO[Unit],
+    limits: LiveLimits, timing: LiveTiming, time: TimeSource, log: String => IO[Unit]): IO[LiveSocket] = {
+    val recheck = standing.attempt.map(_.left.map(error => Unavailable(StoreFailures.name(error))))
     Ref.of[IO, State](State(Vector.empty, None, Map.empty, changed = false, roomsDue = false, None, caller.administrator, None, None, closed = false, None))
-      .map(new LiveSocket(id, caller, reads, standing, report, limits, timing, time, log, _))
+      .map(new LiveSocket(id, caller, access, recheck, report, limits, timing, time, log, _))
+  }
 }
