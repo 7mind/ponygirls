@@ -325,8 +325,12 @@ cd haystack/cli
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm run typecheck
 npm test
-# Explicitly provision an owned disposable PG cluster + built Scala artifact:
-npm run test:real
+# The real test imports the server fixture, which also needs the Haystack workspace.
+cd ../..
+nix develop .#backend --command bash -ec 'cd haystack; npm ci --offline --ignore-scripts --no-audit --no-fund'
+HAYSTACK_SERVER_COMMAND="$(nix build --no-link --print-out-paths .#haystack.nativeArtifact)/libexec/haystack-server" \
+  nix develop .#backend --command "$(nix build --no-link --print-out-paths .#service-test-fixture-tools)/bin/with-service-postgres" \
+  bash -ec 'cd haystack/cli; npm run test:real'
 ```
 
 `npm test` runs specified behavioral blackbox process tests against a controlled
