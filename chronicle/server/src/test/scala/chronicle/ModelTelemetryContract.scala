@@ -4,7 +4,8 @@ import cats.effect.{IO,Resource}
 import cats.syntax.all.*
 import chronicle.api.{ModelPurpose,Scope,UserInfo}
 import chronicle.plugins.ChroniclePlugin
-import distage.{Module,ModuleDef}
+import distage.{Activation,ModuleDef}
+import distage.StandardAxis.World
 import io.circe.Json
 import izumi.distage.testkit.model.TestConfig
 import java.time.Instant
@@ -13,25 +14,27 @@ import org.http4s.client.Client
 import ponygirls.retrieval.{AnnotationCall,AnnotationCallEnd,AnnotationPurpose,CallMeasure,FailureName,ModelPair,ModelRecorder,Series}
 import ponygirls.testkit.{BackendSpec,CatsFixture}
 
-private final class ModelAccountingGraph(val http: ModelHttp,val usage: ModelUsageView,val recorder: ModelRecorder,val config: Config)
+private final class ModelAccountingGraph(val http: ModelHttp,val usage: ModelUsageView,val recorder: ModelRecorder,val config: Config,val clock: ModelTelemetryClock)
 
-abstract class ModelTelemetryContract extends BackendSpec {
-  protected def withClock(production: Module): Module
+abstract class ModelTelemetryContract(timing: ModelTelemetryTiming.AxisChoiceDef) extends BackendSpec {
+  protected final val anchor=Instant.parse("2026-03-05T12:34:56.123Z")
   private val input=17L
   private val output=9L
-  private val owner=Identity(UserInfo("owner","synthetic",List(Scope.Read)),false,"synthetic")
+  protected final val owner=Identity(UserInfo("owner","synthetic",List(Scope.Read)),false,"synthetic")
   private val callContext=ModelCallContext(owner.user.id,ModelWorkload.McpTest)
   private val refusal=DomainError("model-output/tool","untrusted detail")
 
-  private def graph: Resource[IO,ModelAccountingGraph] = Resource.eval(IO.blocking(Fixtures.config())).flatMap { settings =>
+  private def graph: Resource[IO,ModelAccountingGraph] = Fixtures.scopedConfig.flatMap { settings =>
     val answer=Json.obj("usage" -> Json.obj("prompt_tokens" -> Json.fromLong(input),"completion_tokens" -> Json.fromLong(output)))
     val client=Client.fromHttpApp[IO](cats.data.Kleisli(_ => IO.pure(Response[IO](Status.Ok).withEntity(answer.noSpaces))))
-    val selected=withClock(ChroniclePlugin).overriddenBy(new ModuleDef {
+    val selected=new ModuleDef {
+      include(ChroniclePlugin)
+      include(ModelTelemetryTiming.controlled(anchor))
       make[Config].fromValue(settings)
       make[Client[IO]].fromValue(client)
       make[ModelAccountingGraph]
-    })
-    ChronicleInjector().produceGet[ModelAccountingGraph](selected).toCats[IO]
+    }
+    ChronicleInjector().produceGet[ModelAccountingGraph](selected,Activation(ModelTelemetryTiming -> timing)).toCats[IO]
   }
   override protected def config: TestConfig = {
     val base=super.config
@@ -113,11 +116,31 @@ abstract class ModelTelemetryContract extends BackendSpec {
   }
 }
 
-final class ManualModelTelemetrySpec extends ModelTelemetryContract {
-  protected def withClock(production: Module): Module = production.overriddenBy(new ModuleDef {
-    make[ModelTelemetryClock].fromEffect(() => ModelTelemetryClock.manual(Instant.EPOCH))
-  })
+final class ManualModelTelemetrySpec extends ModelTelemetryContract(ModelTelemetryTiming.Manual) {
+  "manual time anchors the owner's window to the controlled scene" in {
+    (graph: ModelAccountingGraph,fixture: CatsFixture) => fixture.run {
+      for {
+        start <- graph.clock.read
+        window <- graph.usage.read(owner)
+      } yield {
+        assertEquals(start.wallClock,anchor)
+        assertEquals(window.processStartedAt,anchor.toString)
+        assertEquals(window.observedAt,window.processStartedAt)
+      }
+    }
+  }
 }
-final class JavaModelTelemetrySpec extends ModelTelemetryContract {
-  protected def withClock(production: Module): Module = production
+final class JavaModelTelemetrySpec extends ModelTelemetryContract(ModelTelemetryTiming.Java) {
+  "the Java choice and the serving plugin without a time activation track the running clock, even with mock providers" in {
+    (graph: ModelAccountingGraph,fixture: CatsFixture) => fixture.run {
+      def running(clock: ModelTelemetryClock): IO[Unit] = for {
+        before <- IO.monotonic
+        sample <- clock.read
+        after <- IO.monotonic
+      } yield assert(sample.monotonicNanos>=before.toNanos && sample.monotonicNanos<=after.toNanos)
+      val injector=ChronicleInjector()
+      running(graph.clock) *> injector.produceGet[ModelTelemetryClock](ChroniclePlugin).use(running) *>
+        injector.produceGet[ModelTelemetryClock](ChroniclePlugin,Activation(World -> World.Mock)).use(running)
+    }
+  }
 }
