@@ -2,7 +2,8 @@ package chronicle
 
 import chronicle.api.*
 import cats.effect.{Deferred,IO,OutcomeIO}
-import cats.effect.unsafe.implicits.global
+import cats.effect.unsafe.IORuntime
+import ponygirls.storage.Store
 import io.circe.Json
 import izumi.logstage.api.Log
 import java.util.UUID
@@ -58,24 +59,22 @@ class ForwardingArchive(delegate: SessionArchive) extends SessionArchive {
   * back-off, its attempt not charged) are on both stores too: TransientRecordContract (the worker's record and its
   * tries), ProviderHoldContract (the provider back-off's), AnnotationContinuationContract (a failure beside a kept
   * answer), over the records and holds that JobHoldsContract states at the archive's port. */
-abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends munit.FunSuite {
-  override val munitTimeout=adapter.caseBound(super.munitTimeout)
-  def withFixture(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
+abstract class ContextWorkerRecoveryContract(choice: Store.AxisChoiceDef) extends StoreAdapterSpec(choice) {
   protected def request(values: List[(String,String)]): IngestRequest = {
     val original=Fixtures.snapshot(); val messages=values.zipWithIndex.map { case ((role,text),i) => Message(s"m$i",None,role,text,None,i) }
     val content=messages.map(message => Json.obj("id"->Json.fromString(message.id),"text"->Json.fromString(message.text)).noSpaces+"\n").mkString
     val raw=if(content.isEmpty) "{}\n" else content
     original.copy(messages=messages,files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
   }
-  private def worker(f: ContractStore,model: ProblemPassageAnnotator,embedding: Embedder): Worker = worker(f.opened(),f.config,model,embedding)
-  protected def worker(archive: SessionArchive,config: Config,model: ProblemPassageAnnotator,embedding: Embedder): Worker = worker(archive,config,model,embedding,ModelFixtures.failureBackoff)
-  private def worker(archive: SessionArchive,config: Config,model: ProblemPassageAnnotator,embedding: Embedder,backoff: Worker.FailureBackoff): Worker =
+  private def worker(f: ContractStore,model: ProblemPassageAnnotator,embedding: Embedder)(using IORuntime): Worker = worker(f.opened(),f.config,model,embedding)
+  protected def worker(archive: SessionArchive,config: Config,model: ProblemPassageAnnotator,embedding: Embedder)(using IORuntime): Worker = worker(archive,config,model,embedding,ModelFixtures.failureBackoff)
+  private def worker(archive: SessionArchive,config: Config,model: ProblemPassageAnnotator,embedding: Embedder,backoff: Worker.FailureBackoff)(using IORuntime): Worker =
     worker(archive,config,model,embedding,backoff,logstage.IzLogger())
-  private def worker(archive: SessionArchive,config: Config,model: ProblemPassageAnnotator,embedding: Embedder,backoff: Worker.FailureBackoff,logger: logstage.IzLogger): Worker =
+  private def worker(archive: SessionArchive,config: Config,model: ProblemPassageAnnotator,embedding: Embedder,backoff: Worker.FailureBackoff,logger: logstage.IzLogger)(using IORuntime): Worker =
     new Worker(archive,model,embedding,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),logger,backoff,ModelFixtures.snapshots)
   protected def one(window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): ProblemPassages.Decision =
     ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0,0),window.terminal,previous.nonEmpty,"synthetic goal",Nil)))
-  test("BG/GoodCommunication: a worker lane stays idle for the failure back-off after the failed job is recorded, and not shorter") { withFixture { f =>
+  onStore("BG/GoodCommunication: a worker lane stays idle for the failure back-off after the failed job is recorded, and not shorter") { f =>
     val backoff=Worker.FailureBackoff(300.millis)
     @volatile var recordedAt=0L
     val recording=new ForwardingArchive(f.opened()) {
@@ -93,9 +92,9 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     val idle=(System.nanoTime()-recordedAt).nanos
     assertEquals(f.failureStage(receipt.jobId),Some(IndexingStage.Annotation))
     assert(idle>=backoff.delay,s"worker lane resumed $idle after the failure was recorded")
-  }}
+  }
   List(IndexingStage.Annotation,IndexingStage.Embedding).foreach { failureStage =>
-    test(s"BG/GoodCommunication: durable current-policy prefix survives later $failureStage failure and a fresh worker/archive connection") { withFixture { f =>
+    onStore(s"BG/GoodCommunication: durable current-policy prefix survives later $failureStage failure and a fresh worker/archive connection") { f =>
       val archive=f.opened()
       val values=(0 until 160).map(i => "user"->s"${if(i<64) 'a' else if(i<128) 'b' else 'c'}$i").toList
       val receipt=archive.ingest("a",request(values)); val annotations=ListBuffer.empty[Char]; val embedded=ListBuffer.empty[String]; var failed=false
@@ -125,10 +124,10 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
       assertEquals(embedded.count(_=="b64"),if(failureStage==IndexingStage.Embedding) 2 else 1)
       assertEquals(f.failureStage(receipt.jobId),None)
       assertEquals(f.evidence(receipt.jobId),WorkerEvidence(2,if(failureStage==IndexingStage.Annotation) 4 else 3,0))
-    }}
+    }
   }
   List(16->4,4->16).foreach { (stored,current) =>
-    test(s"BG/GoodCommunication regression: embedding parts accepted under batch size $stored are discarded and the window is embedded again under $current") { withFixture { f =>
+    onStore(s"BG/GoodCommunication regression: embedding parts accepted under batch size $stored are discarded and the window is embedded again under $current") { f =>
       val texts=(0 until 40).map(i => s"source-$i").toList; val failedText="source-32"
       def configured(batchSize: Int): Config = f.config.copy(indexing=f.config.indexing.copy(embeddingBatchSize=batchSize))
       val published=ListBuffer.empty[ProblemsPublication]
@@ -167,11 +166,11 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
       assert(worker(archive,configured(current),model,embedding).once.unsafeRunSync())
       assertEquals(published.size,2)
       assertEquals(published(0).chunks.map(c => (c.chunk.text,c.vector)),published(1).chunks.map(c => (c.chunk.text,c.vector)),"the clean run under the current batch size publishes the same vectors")
-    }}
+    }
   }
   // A claim the store fails, whatever the class of its failure: every class with which a store ends a claim's statement.
   List(StorageFailureClass.DeadlineExceeded,StorageFailureClass.Unavailable,StorageFailureClass.Overloaded,StorageFailureClass.LockTimeout,StorageFailureClass.Fault).foreach { failureClass =>
-  test(s"BG/GoodCommunication regression: a failed claim is logged and the lane claims again after the failure back-off instead of ending the worker (the store's failure: $failureClass)") { withFixture { f =>
+  onStore(s"BG/GoodCommunication regression: a failed claim is logged and the lane claims again after the failure back-off instead of ending the worker (the store's failure: $failureClass)") { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=1)); val log=new WorkerLog
     val receipt=f.opened().ingest("a",request(List("user"->"synthetic task")))
     val names=f.failing(StoreFault(StoreOperation.Claim,failureClass,FaultEffect.Refused,1))
@@ -200,8 +199,8 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assert(claims>=2); assertEquals(f.opened().session("a",receipt.sessionId).indexedRevision,Some(1))
     val failures=log.lines.filter(_.startsWith("job claim failed")); assertEquals(failures.size,1)
     assert(failures.head.matches(s"job claim failed code=worker-fault ${names.pattern} origin=\\S+"),failures.head)
-  }}}
-  test("BG/GoodCommunication regression: a job failure that cannot be recorded is logged and the lane keeps indexing instead of ending the worker") { withFixture { f =>
+  }}
+  onStore("BG/GoodCommunication regression: a job failure that cannot be recorded is logged and the lane keeps indexing instead of ending the worker") { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=1)); val log=new WorkerLog
     val failing=f.opened().ingest("a",request(List("user"->"synthetic failing task")))
     val healthy=f.opened().ingest("b",request(List("user"->"synthetic task")))
@@ -233,8 +232,8 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assertEquals(f.failureStage(failing.jobId),None,"nothing was recorded for the failed job: it keeps its lease until it expires")
     val unrecorded=log.lines.filter(_.startsWith("job failure not recorded")); assertEquals(unrecorded.size,1)
     assert(unrecorded.head.matches(s"job failure not recorded jobId=${failing.jobId} failureCode=model-timeout code=worker-fault ${names.pattern} origin=\\S+"),unrecorded.head)
-  }}
-  test("BG/GoodCommunication regression: a model-telemetry invariant still ends the worker run instead of being contained") { withFixture { f =>
+  }
+  onStore("BG/GoodCommunication regression: a model-telemetry invariant still ends the worker run instead of being contained") { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=1))
     val receipt=f.opened().ingest("a",request(List("user"->"synthetic task")))
     val model=new ScriptedAnnotator {
@@ -247,8 +246,8 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     val ended=worker(f.opened(),config,model,embedding).run.attempt.timeout(10.seconds).unsafeRunSync()
     assertEquals(ended.left.map { case error: DomainError => error.code; case error => error.toString },Left("model-telemetry-invariant"))
     assertEquals(f.failureStage(receipt.jobId),None,"nothing is recorded for the job")
-  }}
-  test("BG/GoodCommunication regression: a fatal domain error raised while recording a job failure still ends the worker run") { withFixture { f =>
+  }
+  onStore("BG/GoodCommunication regression: a fatal domain error raised while recording a job failure still ends the worker run") { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=1))
     f.opened().ingest("a",request(List("user"->"synthetic task")))
     val archive=new ForwardingArchive(f.opened()) {
@@ -263,8 +262,8 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     }
     val ended=worker(archive,config,model,embedding).run.attempt.timeout(10.seconds).unsafeRunSync()
     assertEquals(ended.left.map { case error: DomainError => error.code; case error => error.toString },Left("internal"))
-  }}
-  test("BG/GoodCommunication: partial embedding batches commit individually and only the failed batch is recomputed") { withFixture { f =>
+  }
+  onStore("BG/GoodCommunication: partial embedding batches commit individually and only the failed batch is recomputed") { f =>
     val archive=f.opened(); val receipt=archive.ingest("a",request((0 until 40).map(i => "assistant"->s"source-$i").toList))
     var annotations=0; var failed=false; val embedded=ListBuffer.empty[String]
     val model=new ScriptedAnnotator {
@@ -283,10 +282,10 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assert(worker(f,model,embedding).once.unsafeRunSync())
     assertEquals(archive.session("a",receipt.sessionId).indexedRevision,Some(1)); assertEquals(annotations,1)
     assertEquals(embedded.count(_=="source-0"),1); assertEquals(embedded.count(_==failedText),2)
-  }}
+  }
   // Each window's first answer stops short: at a fragment boundary with annotation continuations off (rejected as before
   // ANNOT2), inside its first fragment with them on (a boundary stop would be kept).
-  List(false,true).foreach { continuations => test(s"BG/GoodCommunication regression: independent invalid windows do not spend a session-wide five-failure budget (annotationContinuations=$continuations)") { withFixture { f =>
+  List(false,true).foreach { continuations => onStore(s"BG/GoodCommunication regression: independent invalid windows do not spend a session-wide five-failure budget (annotationContinuations=$continuations)") { f =>
     val archive=f.opened(); val windows=7; val config=ModelFixtures.continuations(f.config,continuations)
     val stop=if(continuations) ProblemPassages.Point(0,1) else ProblemPassages.Point(1,0)
     val receipt=archive.ingest("a",request((0 until windows*ProblemPassages.maximumWindowFragments).map(i => "user"->s"synthetic source $i").toList))
@@ -310,8 +309,8 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assertEquals(f.evidence(receipt.jobId),WorkerEvidence(1,windows*2,windows))
     assertEquals(embedded.toList.distinct.size,windows*ProblemPassages.maximumWindowFragments)
     assertEquals(embedded.size,embedded.distinct.size,"accepted prefix embeddings must not be repeated")
-  }}}
-  test("BG/GoodCommunication regression: annotation attempts are bounded across fresh workers, not multiplied by job claims") { withFixture { f =>
+  }}
+  onStore("BG/GoodCommunication regression: annotation attempts are bounded across fresh workers, not multiplied by job claims") { f =>
     val archive=f.opened(); val receipt=archive.ingest("a",request(List("user"->"synthetic task"))); var calls=0
     val model=new ScriptedAnnotator {
       def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO { calls+=1; throw DomainError("model-output/truncated","synthetic truncation") }
@@ -327,8 +326,8 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assertEquals(calls,5,"reclaiming the job must not multiply the per-window provider-call bound")
     assertEquals(archive.session("a",receipt.sessionId).indexedRevision,None)
     assertEquals(f.failureStage(receipt.jobId),Some(IndexingStage.Annotation))
-  }}
-  test("BG/GoodCommunication regression: supersession during invalid output prevents another authorization or provider call") { withFixture { f =>
+  }
+  onStore("BG/GoodCommunication regression: supersession during invalid output prevents another authorization or provider call") { f =>
     val archive=f.opened(); val original=request(List("user"->"synthetic task")); val receipt=archive.ingest("a",original); var calls=0
     val model=new ScriptedAnnotator {
       def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO {
@@ -343,8 +342,8 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assert(worker(f,model,embedding).once.unsafeRunSync()); assertEquals(calls,1)
     assertEquals(archive.session("a",receipt.sessionId).indexedRevision,None)
     assertEquals(f.failureStage(receipt.jobId),None)
-  }}
-  test("BG/GoodCommunication regression: corrupt accepted annotation fails internally instead of entering a provider retry loop") { withFixture { f =>
+  }
+  onStore("BG/GoodCommunication regression: corrupt accepted annotation fails internally instead of entering a provider retry loop") { f =>
     val archive=f.opened(); archive.ingest("a",request(List("user"->"synthetic task")))
     val claim=archive.claim(archive.knownProfiles,ClaimScope.Owner("a"),300).get
     val window=ProblemPassages.Source(claim.messages.decoded).next(ProblemPassages.SourceCursor.start).get
@@ -362,9 +361,9 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assertEquals(intercept[DomainError](worker(f,model,embedding).once.unsafeRunSync()).code,"internal")
     assertEquals(calls,0)
     assertEquals(f.evidence(claim.jobId),WorkerEvidence(2,0,0))
-  }}
+  }
   List(false,true).foreach { reservationFailure =>
-    test(s"BG/GoodCommunication regression: an unknown ${if(reservationFailure) "reservation" else "rejection"} commit outcome releases the claim instead of locally replaying") { withFixture { f =>
+    onStore(s"BG/GoodCommunication regression: an unknown ${if(reservationFailure) "reservation" else "rejection"} commit outcome releases the claim instead of locally replaying") { f =>
       val archive=f.opened(); val receipt=archive.ingest("a",request(List("user"->"synthetic task"))); var calls=0; val log=new WorkerLog
       // The store's first reservation (rejection) takes effect and is reported failed, in a class that is not transient.
       val names=f.failing(StoreFault(if(reservationFailure) StoreOperation.ReserveAnnotation else StoreOperation.RejectAnnotation,StorageFailureClass.Fault,FaultEffect.Lost,1))
@@ -388,9 +387,9 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
       assert(worker(f,model,embedding).once.unsafeRunSync())
       assertEquals(archive.session("a",receipt.sessionId).indexedRevision,Some(1))
       assertEquals(f.evidence(receipt.jobId),WorkerEvidence(2,2,if(reservationFailure) 0 else 1))
-    }}
+    }
   }
-  test("a storage failure in an attempt that is not transient, a lock wait that ran out, is recorded as any failure: the attempt stays charged and the next claim completes") { withFixture { f =>
+  onStore("a storage failure in an attempt that is not transient, a lock wait that ran out, is recorded as any failure: the attempt stays charged and the next claim completes") { f =>
     val archive=f.opened(); val receipt=archive.ingest("a",request(List("user"->"synthetic task"))); var calls=0; val log=new WorkerLog
     val names=f.failing(StoreFault(StoreOperation.ReserveAnnotation,StorageFailureClass.LockTimeout,FaultEffect.Refused,1))
     val model=new ScriptedAnnotator {
@@ -409,8 +408,8 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assert(worker(f,model,embedding).once.unsafeRunSync())
     assertEquals(archive.session("a",receipt.sessionId).indexedRevision,Some(1)); assertEquals(calls,1)
     assertEquals(f.evidence(receipt.jobId),WorkerEvidence(2,1,0))
-  }}
-  test("BG/GoodCommunication specified: Historian role and normalized summary reach the unchanged annotation and embedding pipeline") { withFixture { f =>
+  }
+  onStore("BG/GoodCommunication specified: Historian role and normalized summary reach the unchanged annotation and embedding pipeline") { f =>
     val archive=f.opened(); val original=HistorianFixtures.snapshot(); val receipt=archive.ingest("a",original)
     var annotations=0; val embedded=ListBuffer.empty[String]
     val model=new ScriptedAnnotator {
@@ -427,8 +426,8 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assert(worker(f,model,embedding).once.unsafeRunSync()); assertEquals(annotations,1)
     assertEquals(embedded.mkString,original.messages.head.text)
     assertEquals(archive.session("a",receipt.sessionId).indexedRevision,Some(1))
-  }}
-  test("BG/GoodCommunication: long bootstrap and context-only source publish truthfully without any embedding call") { withFixture { f =>
+  }
+  onStore("BG/GoodCommunication: long bootstrap and context-only source publish truthfully without any embedding call") { f =>
     val archive=f.opened(); val receipt=archive.ingest("a",request(List.fill(130)("system"->"synthetic runtime context")))
     var annotations=0
     val model=new ScriptedAnnotator {
@@ -443,8 +442,8 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     }
     assert(worker(f,model,embedding).once.unsafeRunSync()); assertEquals(annotations,3)
     val info=archive.session("a",receipt.sessionId); assertEquals(info.indexedRevision,Some(1)); assert(info.view.generationId.nonEmpty)
-  }}
-  test("BG/GoodCommunication: five exact truncations remain local attempts and the persisted failure stage is annotation") { withFixture { f =>
+  }
+  onStore("BG/GoodCommunication: five exact truncations remain local attempts and the persisted failure stage is annotation") { f =>
     val archive=f.opened(); val receipt=archive.ingest("a",request(List("developer"->"genuine task"))); var calls=0
     val model=new ScriptedAnnotator {
       def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO { calls+=1; throw DomainError("model-output/truncated","synthetic truncation") }
@@ -455,10 +454,10 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     }
     assert(worker(f,model,embedding).once.unsafeRunSync()); assertEquals(calls,5)
     assertEquals(archive.session("a",receipt.sessionId).indexedRevision,None); assertEquals(f.failureStage(receipt.jobId),Some(IndexingStage.Annotation))
-  }}
+  }
 }
-final class DummyContextWorkerRecoveryTest extends ContextWorkerRecoveryContract(MemoryAdapter) {
-  test("BG/GoodCommunication regression: one large job runs at a time; another large job stays queued while lanes take small ones") { withFixture { f =>
+final class DummyContextWorkerRecoveryTest extends ContextWorkerRecoveryContract(Store.Memory) {
+  onStore("BG/GoodCommunication regression: one large job runs at a time; another large job stays queued while lanes take small ones") { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=2))
     def large(owner: String): IngestRequest = request((0 to LargeJobs.windows*ProblemPassages.maximumWindowFragments).map(i => "user"->s"$owner message $i").toList)
     val first=f.opened().ingest("a",large("a")); val second=f.opened().ingest("b",large("b"))
@@ -496,8 +495,8 @@ final class DummyContextWorkerRecoveryTest extends ContextWorkerRecoveryContract
       _ <- fiber.cancel
     } yield ()).unsafeRunSync()
     assertEquals(f.opened().session("a",first.sessionId).indexedRevision,Some(1)); assertEquals(f.opened().session("b",second.sessionId).indexedRevision,Some(1))
-  }}
-  test("large lanes under claimOrder source-id: with indexing.largeLanes 2 two large jobs stand in their first windows at once; the third is deferred without an attempt and passed by while they stand; released, all three are published") { withFixture { f =>
+  }
+  onStore("large lanes under claimOrder source-id: with indexing.largeLanes 2 two large jobs stand in their first windows at once; the third is deferred without an attempt and passed by while they stand; released, all three are published") { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=3,largeLanes=2))
     def large(owner: String): IngestRequest = request((0 to LargeJobs.windows*ProblemPassages.maximumWindowFragments).map(i => "user"->s"$owner message $i").toList)
     val owners=List("a","b","c")
@@ -551,10 +550,15 @@ final class DummyContextWorkerRecoveryTest extends ContextWorkerRecoveryContract
       _ <- fiber.cancel
     } yield ()).unsafeRunSync()
     owners.foreach(owner => assertEquals(f.opened().session(owner,receipts(owner).sessionId).indexedRevision,Some(1),owner))
-  }}
+  }
 }
-final class PostgresContextWorkerRecoveryTest extends ContextWorkerRecoveryContract(PostgresAdapter) {
-  test("BG/GoodCommunication regression: a corrupt accepted embedding part stays an internal fault that ends the worker run and is never discarded with its window") { CurrentIndexDatabase.withDatabase { (config,db,archive) =>
+final class PostgresContextWorkerRecoveryTest extends ContextWorkerRecoveryContract(Store.Postgres) {
+  private def onDatabase(name: String)(body: IORuntime ?=> (Config,Database,PostgresArchive) => Unit): Unit = name in {
+    (adapter: StoreAdapter,runtime: IORuntime) => scoped(adapter.caseBound(defaultBound)) {
+      CurrentIndexDatabase.withDatabase(body(using runtime))
+    }
+  }
+  onDatabase("BG/GoodCommunication regression: a corrupt accepted embedding part stays an internal fault that ends the worker run and is never discarded with its window") { (config,db,archive) =>
     val texts=(0 until 40).map(i => s"source-$i").toList; var failed=false; var calls=0
     val model=new ScriptedAnnotator {
       def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO(one(window,previous))
@@ -577,5 +581,5 @@ final class PostgresContextWorkerRecoveryTest extends ContextWorkerRecoveryContr
     assertEquals(ended.left.map { case error: DomainError => error.code; case error => error.toString },Left("internal"))
     assertEquals(parts,32/config.indexing.embeddingBatchSize,"the corrupt part and its window are kept for inspection"); assertEquals(calls,0)
     assertEquals(db.transaction(c => Sql.one(c,"SELECT state FROM ch_jobs WHERE id=?",receipt.jobId)(_.getString(1))),Some("Running"),"the job keeps its lease until it expires")
-  }}
+  }
 }

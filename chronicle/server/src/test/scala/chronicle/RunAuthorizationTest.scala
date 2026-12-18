@@ -1,7 +1,10 @@
 package chronicle
 
 import cats.effect.IO
-import cats.effect.unsafe.implicits.global
+import cats.effect.unsafe.IORuntime
+import distage.ModuleDef
+import izumi.distage.testkit.model.TestConfig
+import ponygirls.storage.Store
 import cats.syntax.all.*
 import scala.concurrent.duration.*
 import chronicle.api.*
@@ -19,10 +22,27 @@ trait RunAuthorizationFixture {
   def updateSource(): IO[Unit]
 }
 
-abstract class RunAuthorizationContract extends munit.FunSuite {
-  def withFixture(f: RunAuthorizationFixture => IO[Unit]): Unit
+private[chronicle] trait RunAuthorizationCases {
+  def run(f: RunAuthorizationFixture => IO[Unit]): Unit
+}
 
-  test("BG/GoodCommunication: captured authority is rechecked without retaining an original browser secret") { withFixture { f =>
+abstract class RunAuthorizationContract(choice: Store.AxisChoiceDef) extends ChronicleStoreSpec(choice) {
+  override protected def config: TestConfig = {
+    val base=super.config
+    base.copy(moduleOverrides=base.moduleOverrides ++ new ModuleDef {
+      make[MemoryAuthorizationCases].tagged(Store.Memory)
+      make[PostgresAuthorizationCases].tagged(Store.Postgres)
+      make[RunAuthorizationCases].tagged(Store.Memory).from((cases: MemoryAuthorizationCases) => cases)
+      make[RunAuthorizationCases].tagged(Store.Postgres).from((cases: PostgresAuthorizationCases) => cases)
+      make[RunAuthorizationCases].tagged(Store.Mongo).from[storage.mongodb.MongoAuthorizationCases]
+      make[RunAuthorizationCases].tagged(Store.ClickHouse).from[storage.clickhouse.ClickHouseAuthorizationCases]
+    })
+  }
+  private def authorizationCase(name: String)(body: RunAuthorizationFixture => IO[Unit]): Unit = name in {
+    (cases: RunAuthorizationCases) => scoped(defaultBound)(cases.run(body))
+  }
+
+  authorizationCase("BG/GoodCommunication: captured authority is rechecked without retaining an original browser secret") { f =>
     for {
       stamp <- f.authorization.capture(f.identity)
       current <- f.authorization.verify(stamp)
@@ -31,15 +51,15 @@ abstract class RunAuthorizationContract extends munit.FunSuite {
         assert(!stamp.toString.contains(f.identity.credentialHash))
       }
     } yield ()
-  }}
-  test("BG/GoodCommunication: new source data does not revoke immutable prior views") { withFixture { f =>
+  }
+  authorizationCase("BG/GoodCommunication: new source data does not revoke immutable prior views") { f =>
     for {
       stamp <- f.authorization.capture(f.identity)
       _ <- f.updateSource()
       current <- f.authorization.verify(stamp)
       _ <- IO(assertEquals(current.user.id,f.identity.user.id))
     } yield ()
-  }}
+  }
   List[(String,RunAuthorizationFixture => IO[Unit])](
     "session revocation" -> (_.revokeSession()),
     "sharing revocation" -> (_.revokeSharing()),
@@ -47,7 +67,7 @@ abstract class RunAuthorizationContract extends munit.FunSuite {
     "disabled reader" -> (_.disableReader()),
     "source purge" -> (_.purgeSource())
   ).foreach { case (label,change) =>
-    test(s"BG/GoodCommunication: $label invalidates previously captured run authority") { withFixture { f =>
+    authorizationCase(s"BG/GoodCommunication: $label invalidates previously captured run authority") { f =>
       for {
         stamp <- f.authorization.capture(f.identity)
         _ <- change(f)
@@ -57,9 +77,9 @@ abstract class RunAuthorizationContract extends munit.FunSuite {
           case other => fail(s"expected authority invalidation, obtained ${other.map(_ => "accepted").left.map(_.getClass.getName)}")
         })
       } yield ()
-    }}
+    }
   }
-  test("BG/GoodCommunication: restoring sharing cannot revive a superseded authority stamp") { withFixture { f =>
+  authorizationCase("BG/GoodCommunication: restoring sharing cannot revive a superseded authority stamp") { f =>
     for {
       stamp <- f.authorization.capture(f.identity)
       _ <- f.revokeSharing()
@@ -72,8 +92,8 @@ abstract class RunAuthorizationContract extends munit.FunSuite {
         case _ => fail("obsolete authority revived after sharing returned to its prior state")
       })
     } yield ()
-  }}
-  test("BG/GoodCommunication: browser and Read scopes are prerequisites") { withFixture { f =>
+  }
+  authorizationCase("BG/GoodCommunication: browser and Read scopes are prerequisites") { f =>
     val identities=List(f.identity.copy(browser=false),f.identity.copy(user=f.identity.user.copy(scopes=Nil)))
     IO.traverse(identities)(i => f.authorization.capture(i).attempt).flatMap { outcomes => IO {
       outcomes.foreach {
@@ -81,7 +101,13 @@ abstract class RunAuthorizationContract extends munit.FunSuite {
         case _ => fail("unauthorized capture accepted")
       }
     }}
-  }}
+  }
+}
+
+private object MemoryAuthorizationCases {
+  /** What this leg arranges for a case: the contract's fixture and, for the cases of this leg alone, what the fixture
+    * is over: the store, the `Auth` of the process, and the source of `a` that `b` reads. */
+  final case class Arranged(fixture: RunAuthorizationFixture,store: MemoryStore,auth: Auth,source: UUID)
 }
 
 /** The in-memory leg: the contract's cases on the in-memory store (MemoryStore) with its own run authority
@@ -106,12 +132,10 @@ abstract class RunAuthorizationContract extends munit.FunSuite {
   *  - Every membership. The nine arrange one, so their case of a sharing emptied whole passes as well when one
   *    membership goes and the others stay. The third case shares the source with two readers, and holds that a
   *    sharing which holds nothing, emptied again, supersedes no stamp. */
-final class DummyRunAuthorizationTest extends RunAuthorizationContract {
-  def withFixture(f: RunAuthorizationFixture => IO[Unit]): Unit = arranged(leg => f(leg.fixture))
-  /** What this leg arranges for a case: the contract's fixture and, for the cases of this leg alone, what the fixture
-    * is over: the store, the `Auth` of the process, and the source of `a` that `b` reads. */
-  private final case class Arranged(fixture: RunAuthorizationFixture,store: MemoryStore,auth: Auth,source: UUID)
-  private def arranged(f: Arranged => IO[Unit]): Unit = {
+private final class MemoryAuthorizationCases(runtime: IORuntime) extends RunAuthorizationCases with org.scalatest.Assertions {
+  import MemoryAuthorizationCases.Arranged
+  def run(f: RunAuthorizationFixture => IO[Unit]): Unit = arranged(leg => f(leg.fixture))
+  def arranged(f: Arranged => IO[Unit]): Unit = {
     val store=new MemoryStore(Fixtures.config())
     val auth=store.auth(store.config)
     val archive=store.archive
@@ -120,7 +144,7 @@ final class DummyRunAuthorizationTest extends RunAuthorizationContract {
     assert(archive.publish(archive.claim(archive.knownProfiles,ClaimScope.Owner("a"),300).get,Nil))
     store.share("a","b")
     val reader=auth.browser(Fixtures.signIn(auth,LoginRequest("b","synthetic"))._2)
-    assertEquals(archive.session("b",source.sessionId).ownerId,"a")
+    assertResult("a")(archive.session("b",source.sessionId).ownerId)
     val authority=store.authorization(auth)
     val fixture=new RunAuthorizationFixture {
       def authorization: RunAuthorization = authority
@@ -140,11 +164,17 @@ final class DummyRunAuthorizationTest extends RunAuthorizationContract {
         archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=original.metadata.copy(title="new synthetic head"))); ()
       }
     }
-    f(Arranged(fixture,store,auth,source.sessionId)).unsafeRunSync()
+    f(Arranged(fixture,store,auth,source.sessionId)).unsafeRunSync()(using runtime)
+  }
+}
+
+final class DummyRunAuthorizationTest extends RunAuthorizationContract(Store.Memory) {
+  private def arranged(name: String)(body: MemoryAuthorizationCases.Arranged => IO[Unit]): Unit = name in {
+    (cases: MemoryAuthorizationCases) => scoped(defaultBound)(cases.arranged(body))
   }
   private def outcome(verified: Either[Throwable,Identity]): String = verified match { case Right(identity) => s"accepted ${identity.user.id}"; case Left(refusal: DomainError) => refusal.code; case Left(other) => other.getClass.getName }
 
-  test("in memory a capture answers its identity and the epoch of one state: a sign-out of the session that arrives when the capture has judged the session and has not yet read the epoch waits for the capture, which answers the epoch of the state it judged the session in; then the sign-out takes effect and the stamp is refused unauthorized") { arranged { leg =>
+  arranged("in memory a capture answers its identity and the epoch of one state: a sign-out of the session that arrives when the capture has judged the session and has not yet read the epoch waits for the capture, which answers the epoch of the state it judged the session in; then the sign-out takes effect and the stamp is refused unauthorized") { leg =>
     import leg.{auth,store}
     val reader=leg.fixture.identity
     val arrived=new java.util.concurrent.atomic.AtomicReference(Option.empty[scala.util.Try[Arrival[Unit]]])
@@ -174,8 +204,8 @@ final class DummyRunAuthorizationTest extends RunAuthorizationContract {
         assertEquals(outcome(refused),"unauthorized")
       }
     } yield ()
-  }}
-  test("in memory a stamp whose session has ended is refused unauthorized whatever its epoch: the stamp captured before the sign-out, whose epoch the sign-out moved, and a stamp of that session with the epoch as it stands; a stamp of another session captured before that sign-out is refused authorization-changed, and a fresh one is accepted") { arranged { leg =>
+  }
+  arranged("in memory a stamp whose session has ended is refused unauthorized whatever its epoch: the stamp captured before the sign-out, whose epoch the sign-out moved, and a stamp of that session with the epoch as it stands; a stamp of another session captured before that sign-out is refused authorization-changed, and a fresh one is accepted") { leg =>
     import leg.{auth,fixture as f,store}
     val another=auth.browser(Fixtures.signIn(auth,LoginRequest("c","synthetic"))._2)
     for {
@@ -195,8 +225,8 @@ final class DummyRunAuthorizationTest extends RunAuthorizationContract {
         assertEquals((fresh.revision,outcome(superseded),outcome(accepted)),(standing,"authorization-changed","accepted c"))
       }
     } yield ()
-  }}
-  test("in memory a sharing emptied whole ends the read of every reader and supersedes each reader's stamp; emptied again, when it holds nothing, it supersedes no stamp") { arranged { leg =>
+  }
+  arranged("in memory a sharing emptied whole ends the read of every reader and supersedes each reader's stamp; emptied again, when it holds nothing, it supersedes no stamp") { leg =>
     import leg.{auth,fixture as f,source,store}
     // The fixture shares the source of `a` with `b`; here with `c` as well.
     store.share("a","c")
@@ -217,12 +247,12 @@ final class DummyRunAuthorizationTest extends RunAuthorizationContract {
         assertEquals(outcome(kept),"accepted b","a stamp captured before a sharing that holds nothing is emptied")
       }
     } yield ()
-  }}
+  }
 }
 
-final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
-  def withFixture(f: RunAuthorizationFixture => IO[Unit]): Unit = withDatabaseFixture((fixture,_) => f(fixture))
-  private def withDatabaseFixture(f: (RunAuthorizationFixture,Database) => IO[Unit]): Unit = PostgresAdapter.database(Fixtures.config()) { store =>
+private final class PostgresAuthorizationCases(runtime: IORuntime) extends RunAuthorizationCases with org.scalatest.Assertions {
+  def run(f: RunAuthorizationFixture => IO[Unit]): Unit = withDatabaseFixture((fixture,_) => f(fixture))
+  def withDatabaseFixture(f: (RunAuthorizationFixture,Database) => IO[Unit]): Unit = PostgresAdapter.database(Fixtures.config()) { store =>
     val config=store.config; val db=store.db
     val auth=new Auth(db,config)
     val archive=store.postgres
@@ -232,7 +262,7 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
     store.share("a","b")
     val reader=auth.browser(Fixtures.signIn(auth,LoginRequest("b","synthetic"))._2)
     val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
-    assertEquals(archive.session("b",source.sessionId).ownerId,"a")
+    assertResult("a")(archive.session("b",source.sessionId).ownerId)
     val authority=new PostgresRunAuthorization(db,auth)
     val fixture=new RunAuthorizationFixture {
       def authorization: RunAuthorization = authority
@@ -252,18 +282,24 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
         archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=original.metadata.copy(title="new synthetic head"))); ()
       }
     }
-    f(fixture,db).unsafeRunSync()
+    f(fixture,db).unsafeRunSync()(using runtime)
+  }
+}
+
+final class PostgresRunAuthorizationTest extends RunAuthorizationContract(Store.Postgres) {
+  private def withDatabaseFixture(name: String)(body: (RunAuthorizationFixture,Database) => IO[Unit]): Unit = name in {
+    (cases: PostgresAuthorizationCases) => scoped(defaultBound)(cases.withDatabaseFixture(body))
   }
 
-  test("GoodCommunication: ordinary database startup registers the authorization epoch migration") { withDatabaseFixture { (_,db) =>
+  withDatabaseFixture("GoodCommunication: ordinary database startup registers the authorization epoch migration") { (_,db) =>
     IO.blocking(db.transaction { c =>
       assert(SecurityEpoch.current(c)>=0L)
       List(9,14).foreach(version => assertEquals(Sql.one(c,"SELECT version FROM ch_schema_migrations WHERE version=?",version)(_.getInt(1)),Some(version)))
     })
-  }}
+  }
 
   List("hash change","owner change","expiry reduction","expired revival").foreach { change =>
-    test(s"BG GoodCommunication specified: $change on an unrelated session invalidates captured authority") { withDatabaseFixture { (f,db) =>
+    withDatabaseFixture(s"BG GoodCommunication specified: $change on an unrelated session invalidates captured authority") { (f,db) =>
       val hash=Wire.hash(Wire.secret())
       for {
         _ <- IO.blocking(db.transaction { c =>
@@ -285,7 +321,7 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
         fresh <- f.authorization.capture(f.identity)
         _ <- f.authorization.verify(fresh)
       } yield ()
-    }}
+    }
   }
 
   // Pinned before the credential store's move (slice C1; row 9 of section 3 of its design). The deletion of a session, and of
@@ -296,7 +332,7 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
   // ponygirls_account_sessions WHERE digest=?`). A configured user's sign-in inserts a row, a renewal locks and reads one,
   // and a mint and a revocation write the tokens' table (`ponygirls_account_tokens` since the tokens moved), which has no
   // trigger.
-  test("a session's deletion alone advances the security epoch: the sign-out of an unrelated session by one, which invalidates captured authority; a statement by one for each row it deletes, inside its transaction; a sign-in, a renewal, a mint, a revocation and a token list by nothing") { withDatabaseFixture { (f,db) =>
+  withDatabaseFixture("a session's deletion alone advances the security epoch: the sign-out of an unrelated session by one, which invalidates captured authority; a statement by one for each row it deletes, inside its transaction; a sign-in, a renewal, a mint, a revocation and a token list by nothing") { (f,db) =>
     val auth=new Auth(db,Fixtures.config())
     def epoch(): Long = db.transaction(SecurityEpoch.current)
     def outcome(verified: Either[Throwable,Identity]): String = verified match { case Right(identity) => s"accepted ${identity.user.id}"; case Left(refusal: DomainError) => refusal.code; case Left(other) => other.getClass.getName }
@@ -337,9 +373,9 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
         assertEquals(rows,(2,2L,0,0L),"rows deleted and the epoch's advance, for a statement that deletes two sessions and for one that deletes none")
       }
     } yield ()
-  }}
+  }
 
-  test("GoodCommunication: natural session expiry is checked even when the security epoch is unchanged") { withDatabaseFixture { (f,db) =>
+  withDatabaseFixture("GoodCommunication: natural session expiry is checked even when the security epoch is unchanged") { (f,db) =>
     for {
       _ <- IO.blocking(db.transaction(c => Sql.exec(c,"UPDATE ponygirls_account_sessions SET expires_at=now()+interval '500 milliseconds' WHERE digest=?",f.identity.credentialHash)))
       stamp <- f.authorization.capture(f.identity)
@@ -354,9 +390,9 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
         }
       }
     } yield ()
-  }}
+  }
 
-  test("GoodCommunication: reassigning a stored session hash cannot change a run's principal") { withDatabaseFixture { (f,db) =>
+  withDatabaseFixture("GoodCommunication: reassigning a stored session hash cannot change a run's principal") { (f,db) =>
     for {
       _ <- IO.blocking(db.transaction(c => Sql.exec(c,"UPDATE ponygirls_account_sessions SET owner=? WHERE digest=?","c",f.identity.credentialHash)))
       result <- f.authorization.capture(f.identity).attempt
@@ -365,5 +401,5 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
         case _ => fail("session principal changed during authority refresh")
       })
     } yield ()
-  }}
+  }
 }

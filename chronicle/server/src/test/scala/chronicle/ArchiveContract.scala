@@ -1,14 +1,13 @@
 package chronicle
 import chronicle.api.*
 import java.util.UUID
+import ponygirls.storage.Store
 
-abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
-  override val munitTimeout=adapter.caseBound(super.munitTimeout)
-  /** A case's archive and configuration, and its store for what the archive's port does not read. */
-  def withArchive(f: (SessionArchive,Config,ContractStore) => Unit): Unit = adapter.store(Fixtures.config())(store => f(store.archive,store.config,store))
+abstract class ArchiveContract(choice: Store.AxisChoiceDef) extends StoreAdapterSpec(choice) {
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
-  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("B-Atomic/GoodCommunication regression: display NUL projection preserves raw fidelity and binds the original request") { withArchive { (a,c,s) =>
+  private def on(needed: StorePart*)(name: String)(body: (SessionArchive,Config,ContractStore) => Unit): Unit =
+    if(supports(needed*)) onStore(name)(store => body(store.archive,store.config,store))
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("B-Atomic/GoodCommunication regression: display NUL projection preserves raw fidelity and binds the original request") { (a,c,s) =>
     val original=Fixtures.snapshot(); val value="\u0000start\u0000middle\u0000\t\nend\u0000😀"
     val raw=io.circe.Json.obj("id"->io.circe.Json.fromString("u"),"text"->io.circe.Json.fromString(value)).noSpaces+"\n"
     val metadata=original.metadata.copy(title=value,project=Some(value),gitRemote=Some(value),gitBranch=Some(value),gitCommit=Some(value),producer=value,model=Some(value),tags=List(value))
@@ -23,8 +22,8 @@ abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
     val claim=a.claim(Set(c.profile),ClaimScope.AllOwners,300).get
     assertEquals((claim.snapshot,claim.messages.decoded),(stored.copy(messages=Nil,files=Nil),stored.messages)); assert(a.publish(claim,Nil))
     assertEquals(a.session("a",receipt.sessionId).metadata,stored.metadata)
-  }}
-  on(StorePart.Content)("B-Atomic/GoodCommunication regression: scalar and repeated display NULs terminate fragment derivation") { withArchive { (a,c,s) =>
+  }
+  on(StorePart.Content)("B-Atomic/GoodCommunication regression: scalar and repeated display NULs terminate fragment derivation") { (a,c,s) =>
     List("\u0000","\u0000\u0000","\u0000start","end\u0000","mid\u0000dle").foreach { text =>
       val original=Fixtures.snapshot()
       val raw=io.circe.Json.obj("id"->io.circe.Json.fromString("u"),"text"->io.circe.Json.fromString(text)).noSpaces+"\n"
@@ -35,8 +34,8 @@ abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
       assertEquals(fragments.last.spans.last.end,stored.messages.head.text.length)
       assertEquals(stored.files,request.files)
     }
-  }}
-  on(StorePart.Content)("B-Atomic/GoodCommunication regression: metadata tags obey the length bound after display projection") { withArchive { (a,c,s) =>
+  }
+  on(StorePart.Content)("B-Atomic/GoodCommunication regression: metadata tags obey the length bound after display projection") { (a,c,s) =>
     val original=Fixtures.snapshot()
     List(123,127).foreach { count =>
       val overflow=original.copy(metadata=original.metadata.copy(tags=List("a"*count+"\u0000")))
@@ -50,8 +49,8 @@ abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
       assertEquals(stored.metadata.tags.head.length,128)
       assertEquals(stored.files,request.files)
     }
-  }}
-  on(StorePart.Content)("B-Atomic/GoodCommunication regression: unsupported structured NUL and non-scalar Unicode are domain errors") { withArchive { (a,c,s) =>
+  }
+  on(StorePart.Content)("B-Atomic/GoodCommunication regression: unsupported structured NUL and non-scalar Unicode are domain errors") { (a,c,s) =>
     val r=Fixtures.snapshot()
     val invalid: List[IngestRequest => IngestRequest]=List(
       r => r.copy(source=r.source.copy(collectorNamespace="bad\u0000")),
@@ -74,8 +73,8 @@ abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
       r => r.copy(source=r.source.copy(collectorNamespace="bad"+0xdc00.toChar))
     )
     invalid.foreach(change => assertEquals(intercept[DomainError](a.ingest("a",change(r))).code,"invalid"))
-  }}
-  on(StorePart.Content,StorePart.Jobs)("an ingest refuses a start that the time rule of search does not place as `invalid` and stores nothing of the request; a start at the ends of the rule's domain is stored as it is written, and the end of a session is not bound by the rule") { withArchive { (a,c,s) =>
+  }
+  on(StorePart.Content,StorePart.Jobs)("an ingest refuses a start that the time rule of search does not place as `invalid` and stores nothing of the request; a start at the ends of the rule's domain is stored as it is written, and the end of a session is not bound by the rule") { (a,c,s) =>
     def started(text: String,request: IngestRequest=Fixtures.snapshot()): IngestRequest = request.copy(metadata=request.metadata.copy(startedAt=Some(text)))
     // The year 0000 and a year with a sign; an offset of 16 hours or more; a second 60 with a fraction of a microsecond or more.
     val outside=List("0000-01-01T00:00:00Z","0000-12-31T24:00:00Z","+10000-01-01T00:00:00Z","+09999-12-31T00:00:00Z","-0001-01-01T00:00:00Z","+1000000000-12-31T23:59:59.999999999Z",
@@ -91,14 +90,14 @@ abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
     inside.foreach(text => assertEquals(s.headSnapshot("a",a.ingest("a",started(text)).sessionId).metadata.startedAt,Some(text)))
     val ended=Fixtures.snapshot(); val end=Some("0000-01-01T00:00:00+17:00")
     assertEquals(s.headSnapshot("a",a.ingest("a",ended.copy(metadata=ended.metadata.copy(endedAt=end))).sessionId).metadata.endedAt,end)
-  }}
-  on(StorePart.Content)("B-Atomic/GoodCommunication: supported non-NUL controls in opaque IDs paths and display text remain unchanged") { withArchive { (a,c,s) =>
+  }
+  on(StorePart.Content)("B-Atomic/GoodCommunication: supported non-NUL controls in opaque IDs paths and display text remain unchanged") { (a,c,s) =>
     val original=Fixtures.snapshot(); val value="tab\tline\ncarriage\r"
     val r=original.copy(source=original.source.copy(collectorNamespace=value,discoveryRootId=value,producerSessionId=value,subagentId=Some(value)),files=original.files.map(_.copy(path=value)),metadata=original.metadata.copy(title=value,workdir=Some(value)),messages=original.messages.map(_.copy(id=value,parentId=None,role=value,text=value,timestamp=Some(value))))
     val receipt=a.ingest("a",r)
     assertEquals(s.headSnapshot("a",receipt.sessionId),r)
-  }}
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("BG/GoodCommunication specified: Historian revisions reuse source identity, durable receipts, CAS and generic indexing jobs") { withArchive { (a,c,s) =>
+  }
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("BG/GoodCommunication specified: Historian revisions reuse source identity, durable receipts, CAS and generic indexing jobs") { (a,c,s) =>
     val original=HistorianFixtures.snapshot(); val first=a.ingest("a",original)
     assertEquals(a.ingest("a",original),first)
     assertEquals(s.headSnapshot("a",first.sessionId),original)
@@ -119,8 +118,8 @@ abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(a.session("a",first.sessionId).indexedRevision,Some(2))
     assertEquals(a.session("a",first.sessionId).source,original.source)
     assertEquals(intercept[DomainError](s.headSnapshot("b",first.sessionId)).code,"not-found")
-  }}
-  on(StorePart.Content)("B-Atomic/GoodCommunication: durable replay binding CAS and raw retention") { withArchive { (a,c,s) =>
+  }
+  on(StorePart.Content)("B-Atomic/GoodCommunication: durable replay binding CAS and raw retention") { (a,c,s) =>
     val r=Fixtures.snapshot(); val out=a.ingest("a",r)
     assertEquals(a.ingest("a",r),out)
     assertEquals(s.headSnapshot("a",out.sessionId),r)
@@ -128,8 +127,8 @@ abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(intercept[DomainError](a.ingest("a",r.copy(requestId=UUID.randomUUID()))).code,"conflict")
     assertEquals(a.ingest("a",r.copy(requestId=UUID.randomUUID(),expectedRevision=1)).revision,2)
     assertEquals(intercept[DomainError](s.headSnapshot("b",out.sessionId)).code,"not-found")
-  }}
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("B-Atomic/GoodCommunication: discovery binds published source while head remains explicitly readable") { withArchive { (a,c,s) =>
+  }
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("B-Atomic/GoodCommunication: discovery binds published source while head remains explicitly readable") { (a,c,s) =>
     val r=Fixtures.snapshot(); val out=a.ingest("a",r)
     assert(a.publish(a.claim(Set(c.profile),ClaimScope.AllOwners,300).get,Nil))
     a.ingest("a",r.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=r.metadata.copy(title="new-head")))
@@ -137,17 +136,19 @@ abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(selected.view.revision,1); assert(selected.view.generationId.isDefined)
     assertEquals(selected.revision,2); assertEquals(selected.metadata.title,r.metadata.title)
     assertEquals(s.headSnapshot("a",out.sessionId).metadata.title,"new-head")
-  }}
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("B-Atomic/GoodCommunication: a worker whose lease expired cannot publish over newer archive head") { withArchive { (a,c,s) =>
+  }
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("B-Atomic/GoodCommunication: a worker whose lease expired cannot publish over newer archive head") { (a,c,s) =>
     val r=Fixtures.snapshot(); val out=a.ingest("a",r); val claim=a.claim(Set(c.profile),ClaimScope.AllOwners,0).get
     a.ingest("a",r.copy(requestId=UUID.randomUUID(),expectedRevision=1))
     assert(!a.publish(claim,Nil)); assertEquals(a.session("a",out.sessionId).indexedRevision,None)
     val fresh=a.claim(Set(c.profile),ClaimScope.AllOwners,300).get; assert(a.publish(fresh,Nil)); assertEquals(a.session("a",out.sessionId).indexedRevision,Some(2))
     assert(!a.publish(fresh,Nil))
-  }}
+  }
 }
-final class ArchiveDummyTest extends ArchiveContract(MemoryAdapter)
-final class ArchivePostgresTest extends ArchiveContract(PostgresAdapter)
+final class ArchiveDummyTest extends ArchiveContract(Store.Memory)
+final class ArchivePostgresTest extends ArchiveContract(Store.Postgres)
 /** The same cases on a space of the form `text` (SV.R26: the purge's legs), on PostgreSQL. */
-final class ArchivePostgresPieceTest extends ArchiveContract(new PostgresFormAdapter(SpaceForm.Piece))
-final class ArchiveClickHouseTest extends ArchiveContract(chronicle.storage.clickhouse.ClickHouseAdapter)
+final class ArchivePostgresPieceTest extends ArchiveContract(Store.Postgres) {
+  override protected def postgresAdapter: StoreAdapter = new PostgresFormAdapter(SpaceForm.Piece)
+}
+final class ArchiveClickHouseTest extends ArchiveContract(Store.ClickHouse)

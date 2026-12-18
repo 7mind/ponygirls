@@ -4,4 +4,4 @@ import chronicle.*
 
 final class PassagePersistenceClickHouseTest extends PassagePersistenceContract(ClickHouseAdapter)
 final class PassageWorkerClickHouseTest extends PassageWorkerContract(ClickHouseAdapter)
-final class ContextWorkerRecoveryClickHouseTest extends ContextWorkerRecoveryContract(ClickHouseAdapter)
+final class ContextWorkerRecoveryClickHouseTest extends ContextWorkerRecoveryContract(ponygirls.storage.Store.ClickHouse)
