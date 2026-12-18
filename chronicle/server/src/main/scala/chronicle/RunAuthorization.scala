@@ -1,9 +1,12 @@
 package chronicle
 
 import cats.effect.IO
+import izumi.functional.bio.{Error2,F}
 import java.sql.Connection
 
 final case class RunAuthority(identity: Identity,revision: Long) {
+  private[chronicle] def verified(current: RunAuthority): Either[DomainError,Identity] =
+    Either.cond(current.revision==revision,current.identity,DomainError("authorization-changed","access changed; run data is no longer available"))
   override def toString: String = "RunAuthority(redacted)"
 }
 
@@ -55,6 +58,39 @@ trait RunAuthorization {
   def verify(authority: RunAuthority): IO[Identity]
 }
 
+/** Run policy above the store's atomic session/epoch snapshots. A failed verification always invalidates
+  * the run, including an unavailable snapshot; only a caller awaiting the result receives that failure. */
+private[chronicle] trait McpRunAuthorization[F[+_,+_]] {
+  import McpRunService.Failure
+  def capture(identity: Identity): F[Failure,RunAuthority]
+  def verify(authority: RunAuthority)(lost: => F[Nothing,Unit]): F[Failure,Identity]
+  def retain(authority: RunAuthority)(lost: => F[Nothing,Unit]): F[Nothing,Unit]
+}
+
+private[chronicle] object McpRunAuthorization {
+  import McpRunService.{Failure,Faults,checked}
+
+  trait Snapshots[F[+_,+_]] {
+    def capture(identity: Identity): F[Failure,RunAuthority]
+    def verify(authority: RunAuthority): F[Failure,Identity]
+  }
+
+  def revoked(error: DomainError): Boolean = Set("unauthorized","forbidden","security-state","authorization-changed").contains(error.code)
+
+  final class Impl[F[+_,+_]: Error2](snapshots: Snapshots[F],faults: Faults[F]) extends McpRunAuthorization[F] {
+    def capture(identity: Identity): F[Failure,RunAuthority] = F.fromEither(checked {
+      identity.requireBrowser()
+      identity.requireScope(chronicle.api.Scope.Read)
+    }) *> snapshots.capture(identity)
+
+    def verify(authority: RunAuthority)(lost: => F[Nothing,Unit]): F[Failure,Identity] =
+      faults.onDefect(snapshots.verify(authority))(lost).catchAll(error => lost *> F.fail(error))
+
+    def retain(authority: RunAuthority)(lost: => F[Nothing,Unit]): F[Nothing,Unit] =
+      faults.recoverDefect(snapshots.verify(authority).void)(lost).catchAll(_ => lost)
+  }
+}
+
 object SecurityEpoch {
   def current(c: Connection): Long =
     Sql.one(c,"SELECT revision FROM ch_security_epoch WHERE singleton")(_.getLong(1))
@@ -72,8 +108,5 @@ final class PostgresRunAuthorization(db: Database,auth: Auth) extends RunAuthori
     }
   }
 
-  def verify(authority: RunAuthority): IO[Identity] = capture(authority.identity).map { current =>
-    Check(current.revision==authority.revision,"authorization-changed","access changed; run data is no longer available")
-    current.identity
-  }
+  def verify(authority: RunAuthority): IO[Identity] = capture(authority.identity).flatMap(current => IO.fromEither(authority.verified(current)))
 }

@@ -3,6 +3,7 @@ package chronicle
 import cats.effect.{IO,Deferred,Ref,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
+import distage.ModuleDef
 import io.circe.Json
 import java.util.UUID
 import scala.concurrent.duration.*
@@ -11,8 +12,16 @@ class McpTestRunsTest extends munit.FunSuite {
   import McpTestFixtures.*
   override val munitTimeout = 120.seconds
 
-  private def runtime(tools: McpRunTools,model: McpTestModel,auth: RunAuthorization,clock: McpRunClock): Resource[IO,McpTestRuns] =
-    McpTestRuns.resource(tools,model,auth,clock,encoding,IO(UUID.randomUUID()))
+  private def runtime(tools: McpRunTools,model: McpTestModel,auth: RunAuthorization,clock: McpRunClock): Resource[IO,McpTestRuns] = {
+    val graph=new ModuleDef { include(plugins.ChroniclePlugin) }.overriddenBy(new ModuleDef {
+      make[McpRunTools].fromValue(tools)
+      make[McpTestModel].fromValue(model)
+      make[RunAuthorization].fromValue(auth)
+      make[McpRunClock].fromValue(clock)
+      make[McpRunPageEncoding].fromValue(encoding)
+    })
+    ChronicleInjector().produceGet[McpTestRuns](graph).toCats[IO]
+  }
   private def code(result: Either[Throwable,?]): String = result.left.toOption match {
     case Some(error: DomainError) => error.code
     case Some(error) => throw error
@@ -36,6 +45,44 @@ class McpTestRunsTest extends munit.FunSuite {
       }
       requests <- llm.requests.get
       _ <- IO(assertEquals(requests.size,0))
+    } yield ()).unsafeRunSync()
+  }
+
+  test("BG: an invalid catalog refuses standalone acquisition before allocating an instance ID") {
+    (for {
+      auth <- authorization; time <- clock
+      llm <- model(_ => IO.pure(finalReply("not callable")))
+      allocated <- Ref.of[IO,Boolean](false)
+      calls <- Ref.of[IO,Vector[(String,Json)]](Vector.empty)
+      empty=new BehavioralTools(Nil,calls,(_,_,_,_) => IO.never)
+      result <- McpTestRuns.resource(empty,llm,auth,time,encoding,allocated.set(true) *> IO(UUID.randomUUID())).use(_ => IO.unit).attempt
+      started <- allocated.get
+      _ <- IO {
+        assertEquals(code(result),"mcp-catalog")
+        assert(!started)
+      }
+    } yield ()).unsafeRunSync()
+  }
+
+  test("BG: a malformed text tool result is refused before it enters the model context or trace") {
+    (for {
+      auth <- authorization; time <- clock
+      tools <- McpTestFixtures.tools((access,_,_,_) => access.fresh.as(Json.obj("text"->Json.fromString("not an envelope"))))
+      args=Json.obj("responseFormat"->Json.fromString("text"))
+      llm <- model(_ => IO.pure(toolReply(List(("call","search",args)),None)))
+      _ <- runtime(tools,llm,auth,time).use { runner => runner.connection(UUID.randomUUID()).use { connection =>
+        for {
+          catalog <- runner.catalog(identity); id <- IO(UUID.randomUUID())
+          _ <- runner.start(identity,connection,catalog.instanceId,id,"text")
+          failed <- settled(runner,identity,catalog.instanceId,id)
+          requests <- llm.requests.get
+          _ <- IO {
+            assertEquals(failed.failure.map(_.code),Some("mcp-result-limit"))
+            assertEquals(requests.size,1)
+            assert(failed.events.nonEmpty && failed.events.forall(_.item.isInstanceOf[McpRunItem.ToolCall]))
+          }
+        } yield ()
+      }}
     } yield ()).unsafeRunSync()
   }
 
@@ -190,6 +237,34 @@ class McpTestRunsTest extends munit.FunSuite {
           }
           _ <- release.complete(())
           _ <- settled(runner,identity,catalog.instanceId,id)
+        } yield ()
+      }}
+    } yield ()).unsafeRunSync()
+  }
+
+  test("BG: cancellation interrupts the initial authority check before admission and does not reserve the run ID") {
+    (for {
+      auth <- authorization; time <- clock; tools <- ordinaryTools
+      entered <- Deferred[IO,Unit]; interrupted <- Deferred[IO,Unit]
+      llm <- model(_ => IO.pure(finalReply("accepted")))
+      _ <- runtime(tools,llm,auth,time).use { runner => runner.connection(UUID.randomUUID()).use { connection =>
+        for {
+          catalog <- runner.catalog(identity); id <- IO(UUID.randomUUID())
+          _ <- auth.captureWait((entered.complete(()).void *> IO.never[Unit]).onCancel(interrupted.complete(()).void))
+          starting <- runner.start(identity,connection,catalog.instanceId,id,"interrupted").start
+          _ <- entered.get; _ <- starting.cancel.timeout(1.second)
+          stopped <- interrupted.tryGet
+          _ <- auth.captureWait(IO.unit)
+          unknown <- runner.read(identity,catalog.instanceId,id,0L,1).attempt
+          _ <- runner.start(identity,connection,catalog.instanceId,id,"different prompt")
+          completed <- settled(runner,identity,catalog.instanceId,id)
+          requests <- llm.requests.get
+          _ <- IO {
+            assertEquals(stopped,Some(()))
+            assertEquals(code(unknown),"mcp-run-uncertain")
+            assertEquals(completed.state,McpRunState.Complete)
+            assertEquals(requests.size,1)
+          }
         } yield ()
       }}
     } yield ()).unsafeRunSync()
@@ -420,6 +495,83 @@ class McpTestRunsTest extends munit.FunSuite {
         }}
       } yield ()).unsafeRunSync()
     }
+  }
+
+  test("BG: a failed caller lookup preserves the trace unless the credential was revoked; a failed snapshot verification always erases it") {
+    val defect=new IllegalStateException("synthetic verification defect")
+    List[Throwable](defect,StorageFailure(StorageFailureClass.Unavailable,None,defect)).foreach { failure =>
+      (for {
+        auth <- authorization; time <- clock; tools <- ordinaryTools
+        verification <- Ref.of[IO,IO[Unit]](IO.unit)
+        checked=new RunAuthorization {
+          def capture(identity: Identity): IO[RunAuthority] = auth.capture(identity)
+          def verify(authority: RunAuthority): IO[Identity] = verification.get.flatten *> auth.verify(authority)
+        }
+        llm <- model(_ => IO.pure(finalReply("private trace")))
+        _ <- runtime(tools,llm,checked,time).use { runner => runner.connection(UUID.randomUUID()).use { connection =>
+          for {
+            catalog <- runner.catalog(identity); id <- IO(UUID.randomUUID()); another <- IO(UUID.randomUUID())
+            _ <- runner.start(identity,connection,catalog.instanceId,id,"first")
+            before <- settled(runner,identity,catalog.instanceId,id)
+            _ <- auth.captureWait(IO.raiseError(failure))
+            captureFailed <- runner.read(identity,catalog.instanceId,id,0L,1).attempt
+            _ <- auth.captureWait(IO.unit)
+            preserved <- runner.read(identity,catalog.instanceId,id,0L,1)
+            _ <- runner.start(identity,connection,catalog.instanceId,another,"second")
+            _ <- settled(runner,identity,catalog.instanceId,another)
+            _ <- verification.set(IO.raiseError(failure))
+            verifyFailed <- runner.read(identity,catalog.instanceId,id,0L,1).attempt
+            _ <- verification.set(IO.unit)
+            denied <- runner.read(identity,catalog.instanceId,id,0L,1)
+            _ <- verification.set(IO.raiseError(failure)); _ <- runner.maintain; _ <- verification.set(IO.unit)
+            swept <- runner.read(identity,catalog.instanceId,another,0L,1)
+            _ <- IO {
+              assert(captureFailed.left.exists(_ eq failure))
+              assert(verifyFailed.left.exists(_ eq failure))
+              assert(before.events.nonEmpty)
+              assertEquals(preserved.events,before.events)
+              List(denied,swept).foreach { result =>
+                assertEquals(result.state,McpRunState.AuthorizationLost)
+                assertEquals(result.events,Nil)
+              }
+            }
+          } yield ()
+        }}
+      } yield ()).unsafeRunSync()
+    }
+  }
+
+  test("BG: revocation erases all records for that credential only, after validating page bounds") {
+    (for {
+      auth <- authorization; time <- clock; tools <- ordinaryTools
+      llm <- model(_ => IO.pure(finalReply("retained")))
+      _ <- runtime(tools,llm,auth,time).use { runner => runner.connection(UUID.randomUUID()).use { connection =>
+        for {
+          catalog <- runner.catalog(identity)
+          records <- List(identity,identity,otherCookie).traverse { caller => for {
+            id <- IO(UUID.randomUUID())
+            _ <- runner.start(caller,connection,catalog.instanceId,id,"private")
+            _ <- settled(runner,caller,catalog.instanceId,id)
+          } yield caller -> id }
+          _ <- auth.enabled(false)
+          invalid <- runner.read(identity,catalog.instanceId,records.head._2,-1L,1).attempt
+          _ <- auth.enabled(true)
+          intact <- runner.read(identity,catalog.instanceId,records.head._2,0L,1)
+          _ <- auth.enabled(false)
+          revoked <- runner.cancel(identity,catalog.instanceId,records.head._2).attempt
+          _ <- auth.enabled(true)
+          results <- records.traverse { case (caller,id) => runner.read(caller,catalog.instanceId,id,0L,1) }
+          _ <- IO {
+            assertEquals(code(invalid),"invalid")
+            assert(intact.events.nonEmpty)
+            assertEquals(code(revoked),"unauthorized")
+            assert(results.init.forall(r => r.state==McpRunState.AuthorizationLost && r.events.isEmpty))
+            assertEquals(results.last.state,McpRunState.Complete)
+            assert(results.last.events.nonEmpty)
+          }
+        } yield ()
+      }}
+    } yield ()).unsafeRunSync()
   }
 
   test("BG: stale authorization verification cannot return private trace after cancellation") {
