@@ -1,92 +1,186 @@
 package chronicle
 
 import cats.effect.IO
-import cats.syntax.all.*
+import izumi.functional.bio.{Error2,F}
 import java.util.UUID
 import ponygirls.retrieval.*
 import scala.concurrent.duration.*
 
 /** Each callback holds one joined reading unit. Only bounded pages, pins, and tallies escape it. */
 private[chronicle] final class SearchVerify(lane: SearchVerify.Lane,beforeSecondLook: IO[Unit]) {
-  import SearchVerify.*
+  def run(pieces: Boolean,report: SearchVerify.Reporting): IO[Boolean] =
+    SearchWalkModule.verify(lane,beforeSecondLook,pieces,report)
+}
+
+private[chronicle] object SearchVerify {
   import Kind.*
   import PiecesFill.Expected
 
-  def run(pieces: Boolean,report: Reporting): IO[Boolean] = {
-    def sources(after: Option[UUID]): IO[Unit] = read { at =>
-      at.sources(after).map(row => row.id -> inspect(at,row))
-    }.flatMap { rows =>
-      val unsettled=rows.collect { case (id,seen) if seen.findings.nonEmpty => id }
-      val again=if(unsettled.isEmpty) IO.pure(Map.empty[UUID,List[Finding]]) else beforeSecondLook *> read { at =>
-        unsettled.iterator.map(id => id -> at.source(id).toList.flatMap(inspect(at,_).findings)).toMap
-      }
-      again.flatMap(second => IO {
-        rows.foreach { (id,first) =>
-          report.summary(first.summary)
-          report.confirm(first.findings,second.getOrElse(id,Nil))
-          report.examined()
-        }
-      }) *> rows.lastOption.fold(IO.unit)(row => IO.defer(sources(Some(row._1))))
-    }
-
-    def records(namespace: Namespace,after: Option[String]): IO[Unit] = read { at =>
-      at.index(namespace).manifestRecords(after,RecordPage).map(record => inspectRecord(at,namespace,record,pieces))
-    }.flatMap { rows =>
-      val suspects=rows.flatMap(row => row.finding.map(row.source -> _))
-      reconfirm(after,suspects,TextOrder.codePoints,report) { (at,seek,keys) =>
-        val page=at.index(namespace).manifestRecords(seek,RecordPage)
-        val next=Option.when(page.size==RecordPage)(page.last.source)
-        val findings=page.iterator.filter(r => keys(r.source)).flatMap(r => inspectRecord(at,namespace,r,false).finding.map(r.source -> _)).toMap
-        (next,findings)
-      } *> rows.traverse_(row => row.content.traverse_(verifyContent(_,report))) *>
-        rows.lastOption.fold(IO.unit)(row => IO.defer(records(namespace,Some(row.source))))
-    }
-
-    def facts[A](namespace: Namespace,after: Option[A],authority: (Reading,Option[A]) => Vector[A],
-      held: (RetrievalReads,Option[A],Int) => AdmissionPage[A],order: Ordering[A],identity: A => (String,String)): IO[Unit] = {
-      def page(at: Reading,seek: Option[A]): (Option[A],List[(A,Finding)]) = {
-        val wanted=authority(at,seek)
-        val stored=held(at.index(namespace),seek,AdmissionRows)
-        // Merge only the common covered interval. The index may cut its page short on its byte bound.
-        val boundary=List(Option.when(wanted.size==AdmissionRows)(wanted.last),stored.next).flatten.minOption(using order)
-        def covered(a: A): Boolean = boundary.forall(order.lteq(a,_))
-        val diff=AccountAdmission.difference(wanted.iterator.filter(covered).toSet,stored.rows.iterator.filter(covered).toSet)
-        def findings(kind: Kind,values: Set[A]): List[(A,Finding)] = values.toList.sorted(using order).map { fact =>
-          val (account,field)=identity(fact)
-          fact -> Finding(kind,s"namespace=${namespace.label} account=${quoted(account)} $field")
-        }
-        (boundary,findings(AdmissionMissing,diff.missing)++findings(AdmissionExtra,diff.extra))
-      }
-      read(page(_,after)).flatMap { (next,first) =>
-        reconfirm(after,first,order,report) { (at,seek,keys) =>
-          val (boundary,findings)=page(at,seek)
-          (boundary,findings.iterator.filter((key,_) => keys(key)).toMap)
-        } *> next.fold(IO.unit)(seek => IO.defer(facts(namespace,Some(seek),authority,held,order,identity)))
-      }
-    }
-
-    IO.blocking(lane.preflight()) *> sources(None) *> Namespace.values.toList.traverse_ { ns =>
-      records(ns,None) *>
-        facts[String](ns,None,_.enabled(_,AdmissionRows),_.admissionAccounts(_,_),lane.accountOrder,a => (a,"fact=enabled")) *>
-        facts[AdmissionEdge](ns,None,_.memberships(_,AdmissionRows),_.admissionMemberships(_,_),lane.edgeOrder,
-          edge => (edge.account,s"fact=membership group=${quoted(edge.group)}"))
-    } *> IO(report.clean)
+  type Failure = WalkFailure | PublicationPieces.NotDense
+  trait Steps[F[+_,+_]] {
+    def preflight: F[WalkFailure,Unit]
+    def read[A](work: Reading => A): F[Failure,A]
+    def accountOrder: Ordering[String]
+    def edgeOrder: Ordering[AdmissionEdge]
+    def beforeSecondLook: F[Nothing,Unit]
+    def report[A](record: Reporting => A): F[Nothing,A]
   }
+  trait Walk[F[+_,+_]] {
+    def run(pieces: Boolean): F[Failure,Boolean]
+  }
+  final class Impl[F[+_,+_]: Error2](steps: Steps[F]) extends Walk[F] {
+    import steps.{beforeSecondLook,read,report}
 
-  private def read[A](work: Reading => A): IO[A] = IO.blocking(lane.read(work))
+    def run(pieces: Boolean): F[Failure,Boolean] = {
+      def sources(after: Option[UUID]): F[Failure,Unit] = read { at =>
+        at.sources(after).map(row => row.id -> inspect(at,row))
+      }.flatMap { rows =>
+        val unsettled=rows.collect { case (id,seen) if seen.findings.nonEmpty => id }
+        val again=if(unsettled.isEmpty) F.pure(Map.empty[UUID,List[Finding]]) else beforeSecondLook *> read { at =>
+          unsettled.iterator.map(id => id -> at.source(id).toList.flatMap(inspect(at,_).findings)).toMap
+        }
+        again.flatMap(second => report { out =>
+          rows.foreach { (id,first) =>
+            out.summary(first.summary)
+            out.confirm(first.findings,second.getOrElse(id,Nil))
+            out.examined()
+          }
+        }) *> rows.lastOption.fold(F.unit)(row => sources(Some(row._1)))
+      }
 
-  /** A key beyond the fresh page's shared boundary has not been checked. Follow the seek until every
-    * original suspect is covered, without counting new findings or retaining intervening pages. */
-  private def reconfirm[K](after: Option[K],suspects: List[(K,Finding)],order: Ordering[K],report: Reporting)
-    (page: (Reading,Option[K],Set[K]) => (Option[K],Map[K,Finding])): IO[Unit] = {
-    def seek(cursor: Option[K],pending: List[(K,Finding)]): IO[Unit] = read { at =>
-      page(at,cursor,pending.iterator.map(_._1).toSet)
-    }.flatMap { (boundary,found) =>
-      val (covered,rest)=pending.partition((key,_) => boundary.forall(order.lteq(key,_)))
-      IO(covered.foreach((key,first) => report.confirm(List(first),found.get(key).toList))) *>
-        (if(rest.isEmpty) IO.unit else IO.defer(seek(boundary,rest)))
+      def records(namespace: Namespace,after: Option[String]): F[Failure,Unit] = read { at =>
+        at.index(namespace).manifestRecords(after,RecordPage).map(record => inspectRecord(at,namespace,record,pieces))
+      }.flatMap { rows =>
+        val suspects=rows.flatMap(row => row.finding.map(row.source -> _))
+        reconfirm(after,suspects,TextOrder.codePoints) { (at,seek,keys) =>
+          val page=at.index(namespace).manifestRecords(seek,RecordPage)
+          val next=Option.when(page.size==RecordPage)(page.last.source)
+          val findings=page.iterator.filter(r => keys(r.source)).flatMap(r => inspectRecord(at,namespace,r,false).finding.map(r.source -> _)).toMap
+          (next,findings)
+        } *> F.traverse_(rows)(row => row.content.fold(F.unit)(verifyContent)) *>
+          rows.lastOption.fold(F.unit)(row => records(namespace,Some(row.source)))
+      }
+
+      def facts[A](namespace: Namespace,after: Option[A],authority: (Reading,Option[A]) => Vector[A],
+        held: (RetrievalReads,Option[A],Int) => AdmissionPage[A],order: Ordering[A],identity: A => (String,String)): F[Failure,Unit] = {
+        def page(at: Reading,seek: Option[A]): (Option[A],List[(A,Finding)]) = {
+          val wanted=authority(at,seek)
+          val stored=held(at.index(namespace),seek,AdmissionRows)
+          // Merge only the common covered interval. The index may cut its page short on its byte bound.
+          val boundary=List(Option.when(wanted.size==AdmissionRows)(wanted.last),stored.next).flatten.minOption(using order)
+          def covered(a: A): Boolean = boundary.forall(order.lteq(a,_))
+          val diff=AccountAdmission.difference(wanted.iterator.filter(covered).toSet,stored.rows.iterator.filter(covered).toSet)
+          def findings(kind: Kind,values: Set[A]): List[(A,Finding)] = values.toList.sorted(using order).map { fact =>
+            val (account,field)=identity(fact)
+            fact -> Finding(kind,s"namespace=${namespace.label} account=${quoted(account)} $field")
+          }
+          (boundary,findings(AdmissionMissing,diff.missing)++findings(AdmissionExtra,diff.extra))
+        }
+        read(page(_,after)).flatMap { (next,first) =>
+          reconfirm(after,first,order) { (at,seek,keys) =>
+            val (boundary,findings)=page(at,seek)
+            (boundary,findings.iterator.filter((key,_) => keys(key)).toMap)
+          } *> next.fold(F.unit)(seek => facts(namespace,Some(seek),authority,held,order,identity))
+        }
+      }
+
+      steps.preflight *> sources(None) *> F.traverse_(Namespace.values.toList) { ns =>
+        records(ns,None) *>
+          facts[String](ns,None,_.enabled(_,AdmissionRows),_.admissionAccounts(_,_),steps.accountOrder,a => (a,"fact=enabled")) *>
+          facts[AdmissionEdge](ns,None,_.memberships(_,AdmissionRows),_.admissionMemberships(_,_),steps.edgeOrder,
+            edge => (edge.account,s"fact=membership group=${quoted(edge.group)}"))
+      } *> report(_.clean)
     }
-    if(suspects.isEmpty) IO.unit else beforeSecondLook *> seek(after,suspects)
+
+    /** A key beyond the fresh page's shared boundary has not been checked. Follow the seek until every
+      * original suspect is covered, without counting new findings or retaining intervening pages. */
+    private def reconfirm[K](after: Option[K],suspects: List[(K,Finding)],order: Ordering[K])
+      (page: (Reading,Option[K],Set[K]) => (Option[K],Map[K,Finding])): F[Failure,Unit] = {
+      def seek(cursor: Option[K],pending: List[(K,Finding)]): F[Failure,Unit] = read { at =>
+        page(at,cursor,pending.iterator.map(_._1).toSet)
+      }.flatMap { (boundary,found) =>
+        val (covered,rest)=pending.partition((key,_) => boundary.forall(order.lteq(key,_)))
+        report(out => covered.foreach((key,first) => out.confirm(List(first),found.get(key).toList))) *>
+          (if(rest.isEmpty) F.unit else seek(boundary,rest))
+      }
+      if(suspects.isEmpty) F.unit else beforeSecondLook *> seek(after,suspects)
+    }
+
+    private def verifyContent(content: Content): F[Failure,Unit] = {
+      import CheckedContent.*
+      val source=content.target.session.toString
+      def current(index: RetrievalReads): Boolean = index.manifestHead(source).exists(_.pin==content.pin)
+      def scanPlan(plan: PublicationPieces.Plan): F[Failure,CheckedContent] = {
+        val sharedCount=plan.count.min(content.count)
+        def narrow(first: Int,count: Int): F[Failure,CheckedContent] = {
+          if(count==1) F.pure(Different(first))
+          else {
+            val split=count/2
+            page(first,split).flatMap {
+              case Equal => page(first+split,count-split)
+              case failed => F.pure(failed)
+            }
+          }
+        }
+        def page(first: Int,count: Int): F[Failure,CheckedContent] = read { at =>
+          val index=at.index(Namespace.Pieces)
+          if(!current(index)) Moved
+          else {
+            at.publication.recheck(plan)
+            if(count==0) {
+              if(plan.count==content.count) Equal else Different(first)
+            } else {
+              val observed=index.manifestPieces(source,content.pin,first,count)
+              val wanted=at.publication.pieces(plan,first,count,PublicationPieces.Selection.Whole)
+              val slots=Iterator.range(first,first+count)
+              slots.find { slot =>
+                val n=slot-first
+                !wanted.lift(n).exists { piece =>
+                  val vector=Option.unless(piece.vector==PublicationPieces.VectorBits.Absent)(piece.vector.widened.map(_.toDouble).toList)
+                  val digest=StageProgress.pieceDigest(SessionProjection.pieceChunk(piece.value.chunk),vector)
+                  piece.slot==slot && observed.lift(n).contains(ManifestPiece(slot,piece.id.toString,digest,vector.nonEmpty))
+                }
+              }.fold[CheckedContent](Equal)(Different(_))
+            }
+          }
+        }.catchAll {
+          case e: DomainError if e.code=="stale-publication" => F.pure(Moved)
+          // A whole page can be refused without giving the damaged slot (or its byte size).
+          case _: PublicationPieces.NotDense if count>0 => narrow(first,count)
+          case e: RetrievalError if count>0 && (e.reason.contains(UnavailableReason.Incomplete) ||
+              (count>1 && e.reason.contains(UnavailableReason.CapacityExceeded))) => narrow(first,count)
+          case e => F.fail(e)
+        }
+        def pages(first: Int): F[Failure,CheckedContent] = {
+          val count=(sharedCount-first).min(PiecePage)
+          if(count==0 && first>0 && sharedCount==content.count && sharedCount==plan.count) F.pure(Equal)
+          else page(first,count).flatMap {
+            case Equal if count>0 => pages(first+count)
+            case result => F.pure(result)
+          }
+        }
+        pages(0)
+      }
+      // A flat archive plan infers its count from the last slot. The pointer and pin can stay the same
+      // when a missing slot is restored, so each look must seek that count again.
+      def scan: F[Failure,CheckedContent] = read { at =>
+        Option.when(current(at.index(Namespace.Pieces)))(at.publication.plan(content.target))
+      }.flatMap {
+        case Some(plan) => scanPlan(plan)
+        case None => F.pure(Moved)
+      }.catchAll {
+        case e: DomainError if e.code=="stale-publication" => F.pure(Moved)
+        case e => F.fail(e)
+      }
+      scan.flatMap {
+        case CheckedContent.Equal => F.unit
+        case CheckedContent.Moved => report(_.moved())
+        case CheckedContent.Different(_) => beforeSecondLook *> scan.flatMap {
+          case CheckedContent.Different(slot) => report(_.add(Finding(PiecesContent,s"session=$source slot=$slot")))
+          case _ => report(_.moved())
+        }
+      }
+    }
   }
 
   private def inspect(at: Reading,row: SearchFill.Source): SessionLook = {
@@ -173,82 +267,6 @@ private[chronicle] final class SearchVerify(lane: SearchVerify.Lane,beforeSecond
     }
   }
 
-  private def verifyContent(content: Content,report: Reporting): IO[Unit] = {
-    import CheckedContent.*
-    val source=content.target.session.toString
-    def current(index: RetrievalReads): Boolean = index.manifestHead(source).exists(_.pin==content.pin)
-    def scanPlan(plan: PublicationPieces.Plan): IO[CheckedContent] = {
-      val sharedCount=plan.count.min(content.count)
-      def narrow(first: Int,count: Int): IO[CheckedContent] = {
-        if(count==1) IO.pure(Different(first))
-        else {
-          val split=count/2
-          page(first,split).flatMap {
-            case Equal => page(first+split,count-split)
-            case failed => IO.pure(failed)
-          }
-        }
-      }
-      def page(first: Int,count: Int): IO[CheckedContent] = read { at =>
-        val index=at.index(Namespace.Pieces)
-        if(!current(index)) Moved
-        else {
-          at.publication.recheck(plan)
-          if(count==0) {
-            if(plan.count==content.count) Equal else Different(first)
-          } else {
-            val observed=index.manifestPieces(source,content.pin,first,count)
-            val wanted=at.publication.pieces(plan,first,count,PublicationPieces.Selection.Whole)
-            val slots=Iterator.range(first,first+count)
-            slots.find { slot =>
-              val n=slot-first
-              !wanted.lift(n).exists { piece =>
-                val vector=Option.unless(piece.vector==PublicationPieces.VectorBits.Absent)(piece.vector.widened.map(_.toDouble).toList)
-                val digest=StageProgress.pieceDigest(SessionProjection.pieceChunk(piece.value.chunk),vector)
-                piece.slot==slot && observed.lift(n).contains(ManifestPiece(slot,piece.id.toString,digest,vector.nonEmpty))
-              }
-            }.fold[CheckedContent](Equal)(Different(_))
-          }
-        }
-      }.handleErrorWith {
-        case e: DomainError if e.code=="stale-publication" => IO.pure(Moved)
-        // A whole page can be refused without giving the damaged slot (or its byte size).
-        case _: PublicationPieces.NotDense if count>0 => narrow(first,count)
-        case e: RetrievalError if count>0 && (e.reason.contains(UnavailableReason.Incomplete) ||
-            (count>1 && e.reason.contains(UnavailableReason.CapacityExceeded))) => narrow(first,count)
-      }
-      def pages(first: Int): IO[CheckedContent] = {
-        val count=(sharedCount-first).min(PiecePage)
-        if(count==0 && first>0 && sharedCount==content.count && sharedCount==plan.count) IO.pure(Equal)
-        else page(first,count).flatMap {
-          case Equal if count>0 => IO.defer(pages(first+count))
-          case result => IO.pure(result)
-        }
-      }
-      pages(0)
-    }
-    // A flat archive plan infers its count from the last slot. The pointer and pin can stay the same
-    // when a missing slot is restored, so each look must seek that count again.
-    def scan: IO[CheckedContent] = read { at =>
-      Option.when(current(at.index(Namespace.Pieces)))(at.publication.plan(content.target))
-    }.flatMap {
-      case Some(plan) => scanPlan(plan)
-      case None => IO.pure(Moved)
-    }.handleErrorWith {
-      case e: DomainError if e.code=="stale-publication" => IO.pure(Moved)
-    }
-    scan.flatMap {
-      case CheckedContent.Equal => IO.unit
-      case CheckedContent.Moved => IO(report.moved())
-      case CheckedContent.Different(_) => beforeSecondLook *> scan.flatMap {
-        case CheckedContent.Different(slot) => IO(report.add(Finding(PiecesContent,s"session=$source slot=$slot")))
-        case _ => IO(report.moved())
-      }
-    }
-  }
-}
-
-private[chronicle] object SearchVerify {
   val SecondLookPause=100.millis
   val PrintedPerClass=20
   val PiecePage=256

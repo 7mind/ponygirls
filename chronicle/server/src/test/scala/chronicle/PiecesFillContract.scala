@@ -282,10 +282,44 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
     }
   }
 
+  private def walkLane(f: PublicationFixture,verify: SearchVerify.Lane): SearchFillWalk.Lane = {
+    import SearchFillWalk.{HeadOutcome,PieceDecision}
+    new SearchFillWalk.Lane {
+      def preflight(): Unit = verify.preflight()
+      def heads(after: Option[UUID],limit: Int): List[(SearchFill.Source,Boolean)] = verify.read { at =>
+        at.sources(after).take(limit.min(1)).map(row => row -> at.headDiffers(row))
+      }
+      def repairHead(row: SearchFill.Source): HeadOutcome = throw DomainError("test","unexpected head repair")
+      def headBusy(error: Throwable): Boolean = false
+      def unsafeLineages(): Long = 0L // The fixture uses only dense, newly published roots.
+      private def decision(at: SearchVerify.Reading,row: SearchFill.Source): PieceDecision =
+        SearchFill.pieceDecision(row,at.index(SearchVerify.Namespace.Pieces))
+      def pieces(after: Option[UUID],limit: Int): List[(UUID,PieceDecision)] = verify.read { at =>
+        at.sources(after).take(limit.min(1)).map(row => row.id -> decision(at,row))
+      }
+      def piece(id: UUID): PieceDecision = verify.read(at => at.source(id).fold(PieceDecision.Absent)(decision(at,_)))
+      def installPieces(id: UUID): Outcome = f.fill(id,Limit)
+    }
+  }
+
+  test("walk cancellation during pacing reports the committed installation and leaves later sources untouched") {
+    fixture { f =>
+      val ids=List.fill(2)(legacy(f,config,1,OrdinaryVector)._1.session).sortBy(_.toString)
+      val lines=scala.collection.mutable.ListBuffer.empty[String]
+      val walk=SearchFillWalk.run(walkLane(f,f.verifyLane(f.archive,config)),0,Duration.Zero,1.millis,line => { lines+=line; () },_ => IO.unit,
+        _ => IO.unit,_ => IO.canceled)
+      val interrupted=walk.start.flatMap(_.join).unsafeRunSync()
+      assert(interrupted.isCanceled)
+      assertEquals(lines.size,1)
+      assert(lines.head.split(" ").contains("pieces-installed=1"))
+      assert(head(f,ids.head).nonEmpty)
+      assertEquals(head(f,ids.last),None)
+    }
+  }
+
   for(failing <- List(false,true)) test(if(failing) "walk reports a pending stale publication on failure" else
     "walk advances across pages, revisits a stale publication once, and paces only installs") {
     fixture { f =>
-      import SearchFillWalk.{HeadOutcome,PieceDecision}
       import scala.collection.mutable.ListBuffer
       val publications=List.fill(3)(legacy(f,config,1,OrdinaryVector)).map((k,c) => k.session -> (k,c)).toMap
       val verify=f.verifyLane(f.archive,config)
@@ -306,22 +340,7 @@ abstract class PiecesFillContract(backend: PiecesPreparationContract.Backend) ex
       val fault=StorageFailure(StorageFailureClass.Fault,None,DomainError("test","walk piece failure"))
       var events=0
       if(failing) hooks.beforeIndex=Some(_ => if(visits.last==ordered(1)) { events+=1; throw fault })
-      val lane=new SearchFillWalk.Lane {
-        def preflight(): Unit = verify.preflight()
-        def heads(after: Option[UUID],limit: Int): List[(SearchFill.Source,Boolean)] = verify.read { at =>
-          at.sources(after).take(limit.min(1)).map(row => row -> at.headDiffers(row))
-        }
-        def repairHead(row: SearchFill.Source): HeadOutcome = throw DomainError("test","unexpected head repair")
-        def headBusy(error: Throwable): Boolean = false
-        def unsafeLineages(): Long = 0L // The fixture uses only dense, newly published roots.
-        private def decision(at: SearchVerify.Reading,row: SearchFill.Source): PieceDecision =
-          SearchFill.pieceDecision(row,at.index(SearchVerify.Namespace.Pieces))
-        def pieces(after: Option[UUID],limit: Int): List[(UUID,PieceDecision)] = verify.read { at =>
-          at.sources(after).take(limit.min(1)).map(row => row.id -> decision(at,row))
-        }
-        def piece(id: UUID): PieceDecision = verify.read(at => at.source(id).fold(PieceDecision.Absent)(decision(at,_)))
-        def installPieces(id: UUID): Outcome = f.fill(id,Limit)
-      }
+      val lane=walkLane(f,verify)
       def run(): Boolean = SearchFillWalk.run(lane,0,Duration.Zero,1.millis,line => { lines+=line; () },_ => IO.unit,
         id => IO { visits+=id; () },_ => IO { paced+=1 }).unsafeRunSync()
       def counters(): Map[String,Long] = lines.last.split(" ").iterator.drop(1).map { field =>

@@ -1,7 +1,7 @@
 package chronicle
 
-import cats.effect.{IO,Ref}
-import cats.syntax.all.*
+import cats.effect.IO
+import izumi.functional.bio.{Error2,F}
 import java.util.UUID
 import scala.concurrent.duration.*
 
@@ -30,67 +30,89 @@ private[chronicle] object SearchFillWalk {
   private val ProgressEvery = 1000
 
   def run(lane: Lane,retries: Int,retryPause: FiniteDuration,pace: FiniteDuration,print: String => Unit,
-    beforeWrite: UUID => IO[Unit],beforePieces: UUID => IO[Unit],pauseAfterPieces: FiniteDuration => IO[Unit]): IO[Boolean] = for {
-    heads <- Ref.of[IO,Report](Report())
-    pieces <- Ref.of[IO,PiecesReport](PiecesReport(Map.empty))
-    complete <- {
-      def report(prefix: String): IO[Unit] = (heads.get,pieces.get).mapN((h,p) => s"$prefix ${h.counts} ${p.counts}").flatMap(line => IO(print(line)))
-      def recordedHead(row: SearchFill.Source,outcome: Option[HeadOutcome]): IO[Unit] = heads.updateAndGet(_.add(outcome)).flatMap { totals =>
-        IO.whenA(outcome.contains(HeadOutcome.Unrepresentable))(IO(print(s"search-fill unrepresentable session=${row.id}"))) *>
-          IO.whenA(totals.examined%ProgressEvery==0)(report("search-fill progress"))
-      }
-      def recordedPieces(id: UUID,outcome: PieceResult,revisiting: Boolean): IO[Unit] =
-        pieces.updateAndGet(report => if(revisiting) report.replaceStale(outcome) else report.add(outcome)).flatMap { totals =>
-          val diagnostic=outcome match {
-            case PieceResult.Entrance(PiecesFill.Outcome.NotIndexed(reason)) => IO(print(s"search-fill pieces-not-indexed reason=$reason session=$id"))
-            case PieceResult.Entrance(PiecesFill.Outcome.Held(PiecesFill.Hold.StoredForm)) => IO(print(s"search-fill pieces-held reason=StoredForm session=$id"))
-            case _ => IO.unit
-          }
-          diagnostic *> IO.whenA(!revisiting && totals.examined%ProgressEvery==0)(report("search-fill progress"))
-        }
-      def reconcile(row: SearchFill.Source,left: Int): IO[Option[HeadOutcome]] = beforeWrite(row.id) *>
-        IO.blocking(lane.repairHead(row)).map[Option[HeadOutcome]](Some(_)).handleErrorWith {
-          case error if lane.headBusy(error) =>
-            if(left==0) IO.pure(None) else IO.sleep(retryPause) *> IO.defer(reconcile(row,left-1))
-          case error => IO.raiseError(error)
-        }
-      def page(after: Option[UUID]): IO[Unit] = IO.blocking(lane.heads(after,PageSize)).flatMap { rows =>
-        rows.traverse_ { (row,needsWrite) =>
-          (if(needsWrite) reconcile(row,retries) else IO.pure(Some(HeadOutcome.Current))).flatMap(recordedHead(row,_))
-        } *> rows.lastOption.fold(IO.unit)(last => IO.defer(page(Some(last._1.id))))
-      }
-      def checkLineages: IO[Unit] = IO.blocking(lane.unsafeLineages()).flatMap { count =>
-        IO.whenA(count!=0)(IO(print(s"search-fill pieces-unsafe-lineages=$count")) *>
-          IO.raiseError(DomainError("invalid-published-lineage","future piece intervals in published lineages")))
-      }
-      (IO.blocking(lane.preflight()) *> page(None) *> checkLineages *> walkPieces(lane,retries,retryPause,pace,recordedPieces,beforePieces,pauseAfterPieces) *>
-        (heads.get,pieces.get).mapN((h,p) => h.complete && p.complete)).guarantee(report("search-fill"))
-    }
-  } yield complete
+    beforeWrite: UUID => IO[Unit],beforePieces: UUID => IO[Unit],pauseAfterPieces: FiniteDuration => IO[Unit]): IO[Boolean] =
+    SearchWalkModule.fill(lane,retries,retryPause,pace,print,beforeWrite,beforePieces,pauseAfterPieces)
 
-  private def walkPieces(lane: Lane,retries: Int,retryPause: FiniteDuration,pace: FiniteDuration,
-    record: (UUID,PieceResult,Boolean) => IO[Unit],beforePieces: UUID => IO[Unit],pauseAfterPieces: FiniteDuration => IO[Unit]): IO[Unit] = {
-    def attempt(id: UUID,left: Int): IO[PieceResult] = beforePieces(id) *> IO.interruptible(lane.installPieces(id))
-      .map(PieceResult.Entrance.apply).handleErrorWith {
-        case error if piecesBusy(error) =>
-          if(left==0) IO.pure(PieceResult.Deferred) else IO.sleep(retryPause) *> IO.defer(attempt(id,left-1))
-        case error => IO.raiseError(error)
+  case object HeadBusy
+  trait Steps[F[+_,+_]] {
+    def preflight: F[WalkFailure,Unit]
+    def heads(after: Option[UUID],limit: Int): F[WalkFailure,List[(SearchFill.Source,Boolean)]]
+    def repairHead(source: SearchFill.Source): F[WalkFailure | HeadBusy.type,HeadOutcome]
+    def unsafeLineages: F[WalkFailure,Long]
+    def pieces(after: Option[UUID],limit: Int): F[WalkFailure,List[(UUID,PieceDecision)]]
+    def piece(id: UUID): F[WalkFailure,PieceDecision]
+    def installPieces(id: UUID): F[WalkFailure,PiecesFill.Outcome]
+  }
+  final case class Hooks[F[+_,+_]](print: String => F[Nothing,Unit],beforeWrite: UUID => F[Nothing,Unit],
+    beforePieces: UUID => F[Nothing,Unit],backoff: F[Nothing,Unit],pauseAfterPieces: FiniteDuration => F[Nothing,Unit])
+  final case class Totals(heads: Report,pieces: PiecesReport)
+  trait Progress[F[+_,+_]] {
+    def get: F[Nothing,Totals]
+    def update(change: Totals => Totals): F[Nothing,Totals]
+  }
+  trait Walk[F[+_,+_]] {
+    def run(retries: Int,pace: FiniteDuration): F[WalkFailure,Boolean]
+    def finish: F[Nothing,Unit]
+  }
+  final class Impl[F[+_,+_]: Error2](lane: Steps[F],progress: Progress[F],hooks: Hooks[F]) extends Walk[F] {
+    private def report(prefix: String): F[Nothing,Unit] = progress.get.flatMap(t => hooks.print(s"$prefix ${t.heads.counts} ${t.pieces.counts}"))
+    def finish: F[Nothing,Unit] = report("search-fill")
+
+    def run(retries: Int,pace: FiniteDuration): F[WalkFailure,Boolean] = {
+      def recordedHead(row: SearchFill.Source,outcome: Option[HeadOutcome]): F[Nothing,Unit] =
+        progress.update(t => t.copy(heads=t.heads.add(outcome))).flatMap { totals =>
+          F.when(outcome.contains(HeadOutcome.Unrepresentable))(hooks.print(s"search-fill unrepresentable session=${row.id}")) *>
+            F.when(totals.heads.examined%ProgressEvery==0)(report("search-fill progress"))
+        }
+      def reconcile(row: SearchFill.Source,left: Int): F[WalkFailure,Option[HeadOutcome]] = hooks.beforeWrite(row.id) *>
+        lane.repairHead(row).map(Option(_)).catchAll {
+          case HeadBusy => if(left==0) F.pure(None) else hooks.backoff *> reconcile(row,left-1)
+          case failed: WalkFailure => F.fail(failed)
+        }
+      def page(after: Option[UUID]): F[WalkFailure,Unit] = lane.heads(after,PageSize).flatMap { rows =>
+        F.traverse_(rows) { (row,needsWrite) =>
+          (if(needsWrite) reconcile(row,retries) else F.pure(Some(HeadOutcome.Current))).flatMap(recordedHead(row,_))
+        } *> rows.lastOption.fold(F.unit)(last => page(Some(last._1.id)))
       }
-    def result(id: UUID,decision: PieceDecision): IO[PieceResult] = decision match {
-      case PieceDecision.Current => IO.pure(PieceResult.Current)
-      case PieceDecision.Absent => IO.pure(PieceResult.Entrance(PiecesFill.Outcome.Absent))
-      case PieceDecision.Fill => attempt(id,retries)
+      def checkLineages: F[WalkFailure,Unit] = lane.unsafeLineages.flatMap { count =>
+        F.when(count!=0)(hooks.print(s"search-fill pieces-unsafe-lineages=$count") *>
+          F.fail(DomainError("invalid-published-lineage","future piece intervals in published lineages")))
+      }
+      lane.preflight *> page(None) *> checkLineages *> walkPieces(retries,pace) *>
+        progress.get.map(t => t.heads.complete && t.pieces.complete)
     }
-    def settle(id: UUID,outcome: PieceResult,revisiting: Boolean): IO[Unit] = record(id,outcome,revisiting) *>
-      IO.whenA(pace>Duration.Zero && outcome==PieceResult.Entrance(PiecesFill.Outcome.Installed))(pauseAfterPieces(pace))
-    def page(after: Option[UUID],stale: List[UUID]): IO[List[UUID]] = IO.blocking(lane.pieces(after,PageSize)).flatMap { rows =>
-      rows.foldLeftM(stale) { case (pending,(id,decision)) => result(id,decision).flatMap { outcome =>
-        settle(id,outcome,revisiting=false).as(if(outcome==StalePieces) id::pending else pending)
-      }}.flatMap(pending => rows.lastOption.fold(IO.pure(pending))(last => IO.defer(page(Some(last._1),pending))))
+
+    private def walkPieces(retries: Int,pace: FiniteDuration): F[WalkFailure,Unit] = {
+      def attempt(id: UUID,left: Int): F[WalkFailure,PieceResult] = hooks.beforePieces(id) *>
+        lane.installPieces(id).map(v => PieceResult.Entrance(v): PieceResult).catchAll {
+          case error if piecesBusy(error) =>
+            if(left==0) F.pure(PieceResult.Deferred) else hooks.backoff *> attempt(id,left-1)
+          case error => F.fail(error)
+        }
+      def result(id: UUID,decision: PieceDecision): F[WalkFailure,PieceResult] = decision match {
+        case PieceDecision.Current => F.pure(PieceResult.Current)
+        case PieceDecision.Absent => F.pure(PieceResult.Entrance(PiecesFill.Outcome.Absent))
+        case PieceDecision.Fill => attempt(id,retries)
+      }
+      def settle(id: UUID,outcome: PieceResult,revisiting: Boolean): F[Nothing,Unit] =
+        progress.update(t => t.copy(pieces=if(revisiting) t.pieces.replaceStale(outcome) else t.pieces.add(outcome))).flatMap { totals =>
+          val diagnostic=outcome match {
+            case PieceResult.Entrance(PiecesFill.Outcome.NotIndexed(reason)) => hooks.print(s"search-fill pieces-not-indexed reason=$reason session=$id")
+            case PieceResult.Entrance(PiecesFill.Outcome.Held(PiecesFill.Hold.StoredForm)) => hooks.print(s"search-fill pieces-held reason=StoredForm session=$id")
+            case _ => F.unit
+          }
+          diagnostic *> F.when(!revisiting && totals.pieces.examined%ProgressEvery==0)(report("search-fill progress")) *>
+            F.when(pace>Duration.Zero && outcome==PieceResult.Entrance(PiecesFill.Outcome.Installed))(hooks.pauseAfterPieces(pace))
+        }
+      def page(after: Option[UUID],stale: List[UUID]): F[WalkFailure,List[UUID]] = lane.pieces(after,PageSize).flatMap { rows =>
+        F.foldLeft(rows)(stale) { case (pending,(id,decision)) => result(id,decision).flatMap { outcome =>
+          settle(id,outcome,revisiting=false).as(if(outcome==StalePieces) id::pending else pending)
+        }}.flatMap(pending => rows.lastOption.fold(F.pure(pending))(last => page(Some(last._1),pending)))
+      }
+      page(None,Nil).flatMap(stale => F.traverse_(stale.reverse) { id =>
+        lane.piece(id).flatMap(result(id,_)).flatMap(outcome => settle(id,outcome,revisiting=true))
+      })
     }
-    page(None,Nil).flatMap(_.reverse.traverse_ { id =>
-      IO.blocking(lane.piece(id)).flatMap(result(id,_)).flatMap(outcome => settle(id,outcome,revisiting=true))
-    })
   }
 
   // A rollback or observation failure can be attached before or after a storage boundary wraps the refusal.
@@ -103,12 +125,12 @@ private[chronicle] object SearchFillWalk {
     case StorageFailureClass.ConflictWithWriter | StorageFailureClass.LockTimeout => cleanRefusal(error)
     case _ => false
   }
-  private enum PieceResult {
+  enum PieceResult {
     case Current, Deferred
     case Entrance(outcome: PiecesFill.Outcome)
   }
   private val StalePieces = PieceResult.Entrance(PiecesFill.Outcome.Stale)
-  private final case class PiecesReport(totals: Map[PieceResult,Long]) {
+  final case class PiecesReport(totals: Map[PieceResult,Long]) {
     import PieceResult.*
     import PiecesFill.Outcome as O
     private def count(result: PieceResult): Long = totals.getOrElse(result,0L)
@@ -129,7 +151,7 @@ private[chronicle] object SearchFillWalk {
     }
   }
 
-  private final case class Report(installed: Long=0,replaced: Long=0,current: Long=0,detached: Long=0,unrepresentable: Long=0,deferred: Long=0) {
+  final case class Report(installed: Long=0,replaced: Long=0,current: Long=0,detached: Long=0,unrepresentable: Long=0,deferred: Long=0) {
     def examined: Long = installed+replaced+current+detached+unrepresentable+deferred
     def complete: Boolean = unrepresentable==0 && deferred==0
     def counts: String = s"examined=$examined installed=$installed replaced=$replaced current=$current detached=$detached unrepresentable=$unrepresentable deferred=$deferred"

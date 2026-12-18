@@ -274,6 +274,19 @@ private[chronicle] abstract class HeldFillWalkContract(backend: PiecesPreparatio
       assertEquals(attempts,3)
     }
   }
+  test("a busy error in the report is not a storage refusal and stops before the next source") {
+    fixture { f =>
+      val ids=List(publish(f,1)._1,publish(f,1)._1).sortBy(_.toString)
+      val l=lane(f.archive)
+      val failure=StorageFailure(StorageFailureClass.ConflictWithWriter,None,new RuntimeException("report"))
+      val seen=ListBuffer.empty[(UUID,Result)]
+      val walk=HeldFillWalk.run(l,2,128,1) { (id,result) => seen+=id->result; throw failure }
+      val observed=intercept[StorageFailure](walk.unsafeRunSync())
+      assert(observed eq failure)
+      assertEquals(seen.toList,List(ids.head->Result.Installed))
+      assertEquals(scan(l),Map(ids.head->Result.OrdinaryCurrent,ids.last->Result.Installed))
+    }
+  }
   test("a stale target-creation unit with failed rollback escapes without a revisit") {
     fixture { f =>
       val (id,_)=publish(f,2); val real=lane(f.startTransitionProfile(next)._1)

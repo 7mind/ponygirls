@@ -1,7 +1,7 @@
 package chronicle
 
 import cats.effect.IO
-import cats.syntax.all.*
+import izumi.functional.bio.{Error2,F}
 import java.util.UUID
 import ponygirls.retrieval.*
 import HeldPiecesWork.Subject
@@ -34,12 +34,12 @@ private[chronicle] object HeldFillWalk {
     def detach(row: SearchFill.Source,point: PiecesSwitch.IndexPoint): Unit
   }
   final case class Seen(row: Option[SearchFill.Source],point: PiecesSwitch.IndexPoint,proof: Option[HeldPiecesWork.Row],restore: Option[HeldRestoreJournal.Row])
-  private enum Action {
+  enum Action {
     case End(result: Result)
     case Reconcile(key: Key)
     case Prepare, Tombstone
   }
-  private final case class Decision(seen: Seen,cleanup: Boolean,action: Action)
+  final case class Decision(seen: Seen,cleanup: Boolean,action: Action)
   private def check(ok: Boolean): Unit = if(!ok) throw DomainError("held-walk-conflict","inconsistent held work")
 
   private def bound(a: Attempt,b: HeldPiecesProof.Binding): Boolean = {
@@ -71,7 +71,7 @@ private[chronicle] object HeldFillWalk {
     b.source.session==id && r.cursor.session==id && b.fence.incarnation.live && b.fence.expected.isEmpty &&
       seal==HeldPiecesWork.seal(b,evidence) && r.effective==seal.request.copy(target=seal.request.target.copy(replaces=r.effective.target.replaces))
   }
-  private def decision(l: Lane,id: UUID): Decision = l.reading.read(HeldSearchVerify.Step.Header) { at =>
+  def decision(l: Lane,id: UUID): Decision = l.reading.read(HeldSearchVerify.Step.Header) { at =>
     val row=at.source(id); val g=row.filterNot(_.tombstone).flatMap(_.published)
     val pt=PiecesSwitch.point(at.index,id.toString)
     at.borrow(id) { (source,journal) =>
@@ -180,56 +180,72 @@ private[chronicle] object HeldFillWalk {
     }
   }
 
-  private def settle(l: Lane,key: Key): Result = l.reconciliation.settle(key) match {
-    case HeldOmissionReconcile.Outcome.Settled(_,why,_,_) => Result.OrdinaryOmission(why)
-    case HeldOmissionReconcile.Outcome.StalePublication => Result.Unreadable(key)
-    case HeldOmissionReconcile.Outcome.ConflictingPoint => Result.ConflictingPoint
+  type Failure = WalkFailure | HeldPiecesWork.Invalid | HeldSearchVerify.InconsistentJournal
+  final case class Opening[F[+_,+_]](outcome: HeldRestorePreparation.Outcome,
+    advance: (HeldRestorePreparation.Cursor,Int) => F[Failure,HeldRestorePreparation.Outcome])
+  trait Steps[F[+_,+_]] {
+    def seek(after: Option[UUID],limit: Int): F[WalkFailure,List[UUID]]
+    def observe(id: UUID): F[Failure,Decision]
+    def detach(row: SearchFill.Source,point: PiecesSwitch.IndexPoint): F[Failure,Unit]
+    def cleanup(id: UUID,seen: Seen): F[Failure,Unit]
+    def settle(key: Key): F[Failure,HeldOmissionReconcile.Outcome]
+    def open(id: UUID): F[Failure,Opening[F]]
+    def install(prepared: HeldRestorePreparation.Outcome.Prepared): F[Failure,Unit]
+    def ordinary(id: UUID): F[Failure,PiecesFill.Outcome]
+    def omission(id: UUID,g: UUID,why: HeldPiecesProof.Reason): F[Failure,(HeldPiecesProof.Outcome,Boolean)]
   }
-  private def confirm(l: Lane,id: UUID,expected: Result,result: Result): Result = decision(l,id).action match {
-    case Action.End(`expected`) => result
-    case Action.End(Result.ConflictingPoint) => Result.ConflictingPoint
-    case _ => Result.Moved
-  }
-  private def turn(l: Lane,id: UUID,steps: Int): Result = {
-    val d=decision(l,id)
-    d.action match {
-      case Action.End(r: Result.UnfencedWork) => return r
-      case Action.End(r: Result.UnprovedAdmission) => return r
-      case Action.End(Result.ConflictingPoint) => return Result.ConflictingPoint
-      case _ => ()
+  private val AdvanceRows=128
+  private def turn[F[+_,+_]: Error2](steps: Steps[F],id: UUID,advances: Int): F[Failure,Result] = {
+    import HeldRestorePreparation.Outcome as O
+    def settle(key: Key): F[Failure,Result] = steps.settle(key).map {
+      case HeldOmissionReconcile.Outcome.Settled(_,why,_,_) => Result.OrdinaryOmission(why)
+      case HeldOmissionReconcile.Outcome.StalePublication => Result.Unreadable(key)
+      case HeldOmissionReconcile.Outcome.ConflictingPoint => Result.ConflictingPoint
     }
-    if(d.action==Action.Tombstone) { l.detach(d.seen.row.get,d.seen.point); return Result.Detached }
-    if(d.cleanup) l.cleanup(id,d.seen)
-    d.action match {
-      case Action.End(result) => result
-      case Action.Reconcile(k) => settle(l,k)
-      case Action.Tombstone => throw new IllegalStateException
-      case Action.Prepare =>
-        val writer=new HeldRestoreWriter(l.switch.preparation)
-        import HeldRestorePreparation.Outcome as O
-        var out=writer.open(id); var left=steps
-        while(out.isInstanceOf[O.More] && left>0) {out=writer.advance(out.asInstanceOf[O.More].cursor,128); left-=1}
-        out match {
-          case p: O.Prepared => new HeldRestoreSwitch(l.switch).install(p); confirm(l,id,Result.RestoredCurrent,Result.Installed)
-          case O.Reconcile(k) => settle(l,k)
-          case O.SameSpace => l.ordinary(id) match {
-            case PiecesFill.Outcome.Installed => confirm(l,id,Result.OrdinaryCurrent,Result.Installed)
-            case PiecesFill.Outcome.AlreadyInstalled => confirm(l,id,Result.OrdinaryCurrent,Result.OrdinaryCurrent)
-            case PiecesFill.Outcome.NotIndexed(_) => d.seen.row.flatMap(_.published).fold(Result.Moved)(g => settle(l,Key(id,g)))
-            case PiecesFill.Outcome.Held(why) => Result.OrdinaryHold(why)
-            case _ => Result.Moved
-          }
-          case O.Omitted(_,g,why) => recordOmission(l,id,g,why)
-          case O.Absent | O.Stale => Result.Moved
-          case O.Occupied => Result.ConflictingPoint
-          case O.Rejected(at,why) => Result.Rejected(at,why)
-          case _: O.More => Result.MoreWork
+    def confirm(expected: Result,result: Result): F[Failure,Result] = steps.observe(id).map(_.action match {
+      case Action.End(`expected`) => result
+      case Action.End(Result.ConflictingPoint) => Result.ConflictingPoint
+      case _ => Result.Moved
+    })
+    def prepare(seen: Seen): F[Failure,Result] = steps.open(id).flatMap { opened =>
+      def advance(out: O,left: Int): F[Failure,Result] = out match {
+        case O.More(cursor) if left>0 => opened.advance(cursor,AdvanceRows).flatMap(advance(_,left-1))
+        case _: O.More => F.pure(Result.MoreWork)
+        case p: O.Prepared => steps.install(p) *> confirm(Result.RestoredCurrent,Result.Installed)
+        case O.Reconcile(k) => settle(k)
+        case O.SameSpace => steps.ordinary(id).flatMap {
+          case PiecesFill.Outcome.Installed => confirm(Result.OrdinaryCurrent,Result.Installed)
+          case PiecesFill.Outcome.AlreadyInstalled => confirm(Result.OrdinaryCurrent,Result.OrdinaryCurrent)
+          case PiecesFill.Outcome.NotIndexed(_) => seen.row.flatMap(_.published).fold(F.pure(Result.Moved))(g => settle(Key(id,g)))
+          case PiecesFill.Outcome.Held(why) => F.pure(Result.OrdinaryHold(why))
+          case _ => F.pure(Result.Moved)
         }
+        case O.Omitted(_,g,why) => steps.omission(id,g,why).map {
+          case (HeldPiecesProof.Outcome.Omitted(`id`,`g`,`why`),unproved) => if(unproved) Result.UnprovedAdmission(id,why) else Result.HeldOmission(why)
+          case _ => Result.Moved
+        }
+        case O.Absent | O.Stale => F.pure(Result.Moved)
+        case O.Occupied => F.pure(Result.ConflictingPoint)
+        case O.Rejected(at,why) => F.pure(Result.Rejected(at,why))
+      }
+      advance(opened.outcome,advances)
+    }
+    steps.observe(id).flatMap { d =>
+      def cleanup: F[Failure,Unit] = F.when(d.cleanup)(steps.cleanup(id,d.seen))
+      d.action match {
+        case Action.End(r: Result.UnfencedWork) => F.pure(r)
+        case Action.End(r: Result.UnprovedAdmission) => F.pure(r)
+        case Action.End(Result.ConflictingPoint) => F.pure(Result.ConflictingPoint)
+        case Action.Tombstone => steps.detach(d.seen.row.get,d.seen.point).as(Result.Detached)
+        case Action.End(result) => cleanup.as(result)
+        case Action.Reconcile(k) => cleanup *> settle(k)
+        case Action.Prepare => cleanup *> prepare(d.seen)
+      }
     }
   }
   // open can refuse a bad header before it enters the proof producer. Persist the exact
   // omission under the ordinary preparation admission, never an old reason at a moved point.
-  private def recordOmission(l: Lane,id: UUID,g: UUID,why: HeldPiecesProof.Reason): Result = {
+  def recordOmission(l: Lane,id: UUID,g: UUID,why: HeldPiecesProof.Reason): (HeldPiecesProof.Outcome,Boolean) = {
     var admissionUnproved=false
     val p=new HeldPiecesProducer(new HeldPiecesWork.Store {
       def unit[A](session: UUID,writing: Boolean)(work: HeldPiecesWork.View => A): A = l.switch.preparation.unit(session,writing) { s =>
@@ -254,10 +270,7 @@ private[chronicle] object HeldFillWalk {
         work(s.source)
       }
     })
-    p.open(id) match {
-      case HeldPiecesProof.Outcome.Omitted(`id`,`g`,`why`) => if(admissionUnproved) Result.UnprovedAdmission(id,why) else Result.HeldOmission(why)
-      case _ => Result.Moved
-    }
+    (p.open(id),admissionUnproved)
   }
   final case class Limits(sources: Int,advances: Int,revisits: Int) {
     require(sources>0 && sources<=128 && advances>0 && revisits>=0)
@@ -265,32 +278,42 @@ private[chronicle] object HeldFillWalk {
   /** Materialized exclusive continuation only. Incomplete source turns are delivered to report;
     * a new pass (including one after process loss) discovers those subjects from the journals. */
   final case class Page(after: Option[UUID],complete: Boolean)
-  def page(l: Lane,after: Option[UUID],limits: Limits)(report: (UUID,Result) => Unit): IO[Page] = {
-    def one(id: UUID,left: Int): IO[Result] = IO.interruptible(turn(l,id,limits.advances)).recover {
-      case e: HeldPiecesWork.Invalid if e.reason==HeldPiecesProof.Reason.Posting && e.getSuppressed.isEmpty => Result.UnprovedAdmission(id,e.reason)
-      case _: HeldSearchVerify.InconsistentJournal => Result.ConflictingPoint
-      case e: DomainError if e.getSuppressed.isEmpty && Set("projection","held-walk-conflict","conflict")(e.code) => Result.ConflictingPoint
-      case e: RetrievalError if Set("conflict","stale-claim")(e.code) && e.getSuppressed.isEmpty => Result.ConflictingPoint
-      case e: DomainError if e.code=="stale-publication" && e.getSuppressed.isEmpty => Result.Moved
-      case e if SearchFillWalk.piecesBusy(e) => Result.Busy
-    }.flatMap { r => if(left>0 && (r==Result.Moved || r==Result.Busy || r==Result.MoreWork || r.isInstanceOf[Result.Unreadable])) IO.defer(one(id,left-1)) else IO.pure(r) }
-    IO.blocking(l.seek(after,limits.sources)).flatMap { ids =>
+  def page(l: Lane,after: Option[UUID],limits: Limits)(report: (UUID,Result) => Unit): IO[Page] =
+    SearchWalkModule.heldPage(l,after,limits,report)
+  def run(l: Lane,pageSize: Int,steps: Int,revisits: Int)(report: (UUID,Result) => Unit): IO[Boolean] =
+    SearchWalkModule.heldFill(l,Limits(pageSize,steps,revisits),report)
+
+  def next[F[+_,+_]: Error2](steps: Steps[F],after: Option[UUID],limits: Limits)(report: (UUID,Result) => F[Nothing,Unit]): F[Failure,Page] = {
+    def one(id: UUID,left: Int): F[Failure,Result] = turn(steps,id,limits.advances).catchAll {
+      case e: HeldPiecesWork.Invalid if e.reason==HeldPiecesProof.Reason.Posting && e.getSuppressed.isEmpty => F.pure(Result.UnprovedAdmission(id,e.reason))
+      case _: HeldSearchVerify.InconsistentJournal => F.pure(Result.ConflictingPoint)
+      case e: DomainError if e.getSuppressed.isEmpty && Set("projection","held-walk-conflict","conflict")(e.code) => F.pure(Result.ConflictingPoint)
+      case e: RetrievalError if Set("conflict","stale-claim")(e.code) && e.getSuppressed.isEmpty => F.pure(Result.ConflictingPoint)
+      case e: DomainError if e.code=="stale-publication" && e.getSuppressed.isEmpty => F.pure(Result.Moved)
+      case e if SearchFillWalk.piecesBusy(e) => F.pure(Result.Busy)
+      case e => F.fail(e)
+    }.flatMap { r => if(left>0 && (r==Result.Moved || r==Result.Busy || r==Result.MoreWork || r.isInstanceOf[Result.Unreadable])) one(id,left-1) else F.pure(r) }
+    steps.seek(after,limits.sources).flatMap { ids =>
       val keys=after.toList++ids
-      if(ids.size>limits.sources || keys.zip(keys.drop(1)).exists((x,y) => x.toString>=y.toString)) IO.raiseError(DomainError("non-advancing-seek","held fill directory did not advance"))
-      else ids.foldLeftM(true) { (done,id) => one(id,limits.revisits).flatMap { r => IO {
-        report(id,r); done && (r match {
+      if(ids.size>limits.sources || keys.zip(keys.drop(1)).exists((x,y) => x.toString>=y.toString)) F.fail(DomainError("non-advancing-seek","held fill directory did not advance"))
+      else F.foldLeft(ids)(true) { (done,id) => one(id,limits.revisits).flatMap { r =>
+        report(id,r).as(done && (r match {
           case Result.Busy | Result.Moved | Result.MoreWork | Result.ConflictingPoint | _: Result.UnprovedAdmission | _: Result.Rejected | _: Result.Unreadable | _: Result.UnfencedWork => false
           case _ => true
-        })
-      }}}.map(ok => Page(Option.when(ids.size==limits.sources)(ids.last),ok))
+        }))
+      }}.map(ok => Page(Option.when(ids.size==limits.sources)(ids.last),ok))
     }
   }
-  def run(l: Lane,pageSize: Int,steps: Int,revisits: Int)(report: (UUID,Result) => Unit): IO[Boolean] = {
-    val limits=Limits(pageSize,steps,revisits)
-    def loop(after: Option[UUID],complete: Boolean): IO[Boolean] = page(l,after,limits)(report).flatMap { p =>
-      val ok=complete && p.complete
-      p.after.fold(IO.pure(ok))(k => IO.defer(loop(Some(k),ok)))
+  trait Walk[F[+_,+_]] {
+    def run(limits: Limits,report: (UUID,Result) => F[Nothing,Unit]): F[Failure,Boolean]
+  }
+  final class Impl[F[+_,+_]: Error2](steps: Steps[F]) extends Walk[F] {
+    def run(limits: Limits,report: (UUID,Result) => F[Nothing,Unit]): F[Failure,Boolean] = {
+      def loop(after: Option[UUID],complete: Boolean): F[Failure,Boolean] = next(steps,after,limits)(report).flatMap { p =>
+        val ok=complete && p.complete
+        p.after.fold(F.pure(ok))(k => loop(Some(k),ok))
+      }
+      loop(None,true)
     }
-    loop(None,true)
   }
 }
