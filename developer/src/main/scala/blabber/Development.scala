@@ -4,8 +4,6 @@ import blabber.auth.{AuthConfig, BlabberAuth}
 import blabber.domain.{Limits, LiveLimits}
 import blabber.retrieval.ProjectionPolicy
 import cats.effect.IO
-import java.nio.file.{Files, LinkOption, StandardOpenOption}
-import java.nio.file.attribute.PosixFilePermissions
 import ponygirls.auth.{IndexingPolicy, Secrets}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
 import ponygirls.dev.{LocalServer, LocalSettings}
@@ -14,23 +12,27 @@ import scala.concurrent.duration.*
 
 /** A private, memory-only instance of the Blabber API. The launcher owns the directory and shutdown. */
 final class Development extends LocalServer {
-  override def serve(settings: LocalSettings, ready: IO[Unit]): IO[Unit] = IO.blocking(configuration(settings)).flatMap { config =>
-    val reload = IO.blocking(BlabberAuth.load(config.auth))
-    reload.flatMap { auth =>
-      Main.withLayout(config, auth, serving = true) { (published, store, laid) =>
-        Main.serve(config, reload, auth, published, pages = None, opened = laid.openedDeclared(settings.embeddings),
-          fault = store.fault, collection = IO.never, address = Main.listener(config), ready = ready)
+  override def serve(settings: LocalSettings, ready: IO[Unit]): IO[Unit] = IO.defer {
+    val path = settings.home.resolve("blabber.sha256").toString
+    val config = configuration(settings, path)
+    require(config.store == StoreConfig.Memory && config.listenHost == "127.0.0.1" &&
+      config.auth.users.forall(u => u.login.isEmpty && u.passwordHashFile.isEmpty) &&
+      !config.auth.accounts.enabled && config.auth.accounts.keyFile.isEmpty, "invalid developer configuration")
+    settings.digests(path).use { digests =>
+      val reload = IO(BlabberAuth.withDigests(config.auth, digests))
+      reload.flatMap { auth =>
+        Main.withLayout(config, auth, serving = true) { (published, store, laid) =>
+          Main.serve(config, reload, auth, published, pages = None, opened = laid.openedDeclared(settings.embeddings),
+            fault = store.fault, collection = IO.never, address = Main.listener(config), ready = ready)
+        }
       }
     }
   }
 
-  private def configuration(settings: LocalSettings): Config = {
+  private def configuration(settings: LocalSettings, path: String): Config = {
     require(settings.port > 0 && settings.port <= 65535, "invalid Blabber port")
     require(Secrets.canonical(settings.secret), "invalid Blabber bearer")
-    val ownerOnly = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
-    val digest = Files.createFile(settings.home.resolve("blabber.sha256"), ownerOnly)
-    Files.writeString(digest, Secrets.digest(settings.secret), StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
-    val user = DeclaredUserConfig("developer", "agent", "Developer", Vector(DeclaredTokenConfig("default", digest.toString)),
+    val user = DeclaredUserConfig("developer", "agent", "Developer", Vector(DeclaredTokenConfig("default", path)),
       login = None, passwordHashFile = None, enabled = true, admin = false)
     val accounts = ImperativeAccountsConfig(enabled = false, keyFile = None, signupEnabled = false, requireApproval = true,
       maxUsers = 1, enrollmentEnabled = false, enrollmentTtlSeconds = 86400, issuer = None, reservedUsernames = Vector.empty)

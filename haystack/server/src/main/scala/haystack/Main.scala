@@ -10,6 +10,7 @@ import ponygirls.retrieval.{BoundEmbedding,EmbeddingEndpoint,EmbeddingService,Em
 import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
 import haystack.auth.{Auth,AuthConfig,AccountService,ImperativeRuntime}
 import ponygirls.auth.{AccountFailure,PasswordHasher}
+import ponygirls.auth.boundary.DigestReader
 import haystack.storage.{ItemRepository,StoreMigrationRefused,TransferRefused}
 import haystack.storage.postgres.MigrationRefused
 import haystack.storage.clickhouse.StoreCollection
@@ -110,18 +111,20 @@ object Main extends ProductionLauncher[Main]("haystack",Set("serve")) {
     }
   private def serve(config:Config,file:Path,store:Opened,address:(Host,Port),delay:IO[Unit],unobserved:StartFailure.Unobserved):IO[Unit]=GracefulShutdown.resource.use { stop=>
     val ready=IO(unobserved.settle(None)) *> IO.println("haystack: ready")
-    serveOwned(config,()=>Config.load(file).auth,store,address,delay,HttpEmbeddingService.declared,ready).race(stop).void
+    serveOwned(config,()=>Config.load(file).auth,Auth.load,store,address,delay,HttpEmbeddingService.declared,ready).race(stop).void
   }
-  /** The enclosing process owns signals and cancellation. A supplied declared service is confined to a fresh
-    * in-memory store on loopback. Auth reloads reread the configured digests, not an external configuration. */
-  private[haystack] def serveInMemory(config:Config,declared:Resource[IO,EmbeddingService],ready:IO[Unit]):IO[Unit]=
+  /** The enclosing process owns signals and cancellation. A supplied declared service and digest reader are
+    * confined to a fresh in-memory store on loopback. Auth reloads take snapshots from the same reader. */
+  private[haystack] def serveInMemory(config:Config,declared:Resource[IO,EmbeddingService],digests:DigestReader,ready:IO[Unit]):IO[Unit]=
     stage("config",IO {
       (config.store,config.retrieval.embedding) match {
-        case (StoreConfig.Memory,Some(EmbeddingConfig.Declared(_))) if config.listenHost=="127.0.0.1" && config.listenPort>0=>listener(config)
+        case (StoreConfig.Memory,Some(EmbeddingConfig.Declared(_))) if config.listenHost=="127.0.0.1" && config.listenPort>0 &&
+          config.auth.users.forall(u=>u.login.isEmpty && u.passwordHashFile.isEmpty) &&
+          config.auth.accounts.forall(a=> !a.enabled && a.keyFile.isEmpty)=>listener(config)
         case _=>Config.fail()
       }
     }).flatMap { address=>
-      withStore(config,true,identity)(store=>serveOwned(config,()=>config.auth,store,address,IO.never,_=>declared,ready))
+      withStore(config,true,identity)(store=>serveOwned(config,()=>config.auth,Auth.withDigests(_,digests),store,address,IO.never,_=>declared,ready))
     }
   /** What the storage that serves records in the unit of work that opens its index: the start's decision on its
     * embedding manifest, nothing for a lexical-only server. That unit is the stage `projection`'s; what the record
@@ -130,7 +133,7 @@ object Main extends ProductionLauncher[Main]("haystack",Set("serve")) {
   private def recording(start:Option[EmbeddingStart]):ManifestLedger=>Unit=start.fold[ManifestLedger=>Unit](_=>()) { decided=>ledger=>
     try decided.record(ledger) catch { case refused:RetrievalError=>throw StageFailure("embedding",None,refused) }
   }
-  private def serveOwned(config:Config,readAuth:()=>AuthConfig,store:Opened,address:(Host,Port),delay:IO[Unit],
+  private def serveOwned(config:Config,readAuth:()=>AuthConfig,loadAuth:AuthConfig=>Auth,store:Opened,address:(Host,Port),delay:IO[Unit],
     declared:EmbeddingEndpoint=>Resource[IO,EmbeddingService],ready:IO[Unit]):IO[Unit]={
     // Before the index is opened: the manifest it is built with is kept, adopted or bound unverified (stage `embedding`).
     val start=EmbeddingStart(config.retrieval,store.storage(stated(config.retrieval)).saved,EmbeddingStart.Timing.production,IO.realTimeInstant,line=>IO.println("haystack: "+line),declared).adaptError(staged("embedding"))
@@ -141,7 +144,7 @@ object Main extends ProductionLauncher[Main]("haystack",Set("serve")) {
       val measurements=store.measurements(profile)
       val say=(line:String)=>IO.println("haystack: "+line)
       for{
-      initial<-stage("config",IO.blocking(Auth.load(config.auth)))
+      initial<-stage("config",IO.blocking(loadAuth(config.auth)))
       reference=new AtomicReference[Either[Throwable,Auth]](Right(initial))
       getAuth=()=>reference.get().fold(throw _,identity)
       accounts=new AccountService(storage.accounts,getAuth,imperative,config.indexingPolicy)
@@ -154,7 +157,7 @@ object Main extends ProductionLauncher[Main]("haystack",Set("serve")) {
       _<-stage("projection",projection)
       // Every reload is fail-closed; invalid/unreadable replacement config
       // revokes access until repaired, rather than retaining stale authority.
-      reload=(IO.sleep(config.authReloadMs.millis) *> accounts.reloaded(IO.blocking { val next=readAuth();if(next.activityProjectId!=config.auth.activityProjectId)throw haystack.domain.Fault("config","activity namespace mismatch");Auth.load(next) }).flatMap(value=>IO(reference.set(value)))).foreverM
+      reload=(IO.sleep(config.authReloadMs.millis) *> accounts.reloaded(IO.blocking { val next=readAuth();if(next.activityProjectId!=config.auth.activityProjectId)throw haystack.domain.Fault("config","activity namespace mismatch");loadAuth(next) }).flatMap(value=>IO(reference.set(value)))).foreverM
       _<-IO.whenA(measurements.isEmpty)(say(ModelsViewAbsent))
       // A server whose embedding calls are measured (the block, on a store that keeps the readings) draws its recorder
       // and its writer id before its client exists; any other server's client is told nothing.
