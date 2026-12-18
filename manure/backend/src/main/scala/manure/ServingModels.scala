@@ -43,6 +43,10 @@ object ModelsRecording:
 final class MeasuredEmbedding(val binding: BoundEmbedding,adopted: AdoptedManifest,val recording: ModelsRecording):
   val adoption: AdoptionKey = AdoptionKey.of(adopted)
 
+/** The view needs only the live measurements, not authority to start or bind an embedding service. */
+trait MeasurementSource:
+  def measured: Option[MeasuredEmbedding]
+
 /** The Models view of a serving process: the loop that writes the models' readings and the plane that answers
   * `/api/models/v1`, composed here for the process and for the suite that holds the composition. `embedding` is the
   * embedding service of the server; what the view is composed from is what its start bound
@@ -59,8 +63,8 @@ final class MeasuredEmbedding(val binding: BoundEmbedding,adopted: AdoptedManife
   * Whose figures these are: the whole server's. Nothing here takes an account, a request's text, an address or a
   * credential, and none is in a series, a stored value, a line of the loop or an answer.
   */
-final class ServingModels(measurements: Option[ModelMeasurements],embedding: SearchEmbedding,clock: IO[Instant],sleep: FiniteDuration => IO[Unit],say: String => IO[Unit]):
-  def this(measurements: ModelMeasurements,embedding: SearchEmbedding,clock: IO[Instant],sleep: FiniteDuration => IO[Unit],say: String => IO[Unit]) =
+final class ServingModels(measurements: Option[ModelMeasurements],embedding: MeasurementSource,clock: IO[Instant],sleep: FiniteDuration => IO[Unit],say: String => IO[Unit]):
+  def this(measurements: ModelMeasurements,embedding: MeasurementSource,clock: IO[Instant],sleep: FiniteDuration => IO[Unit],say: String => IO[Unit]) =
     this(Some(measurements),embedding,clock,sleep,say)
   def available: Boolean = measurements.nonEmpty
   /** The loop a serving process starts once, beside its other loops, and cancels with them while its store is open

@@ -54,10 +54,10 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
   private def gatedHttp(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config,gate: CredentialGate): Http =
     val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329))
     val auth = new Auth(config.users,config.accounts)
-    val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
-    val accounts = new Accounts(metadata,auth)
+    val search = SearchFixture.query(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
+    val accounts = AccountFixture.accounts(metadata,auth)
     new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      new AccountPlane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
+      AccountFixture.plane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured)
   protected def app(f: BackendFixture,adjust: Config => Config = c => c): Http = http(f,f.metadata,f.artifacts,adjust)
   /** The adapter over a metadata store that counts the transactions it starts. */
   private def counted(f: BackendFixture,adjust: Config => Config = c => c): IO[(Http,AtomicInteger)] = countedGated(f,adjust,gate)
@@ -66,14 +66,14 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     val metadata = new Metadata:
       def transaction[A](body: MetadataTxn => A): IO[A] = IO(transactions.incrementAndGet()) *> f.metadata.transaction(body)
       def read[A](body: MetadataReads => A): IO[A] = transaction(body)
-    (gatedHttp(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),adjust,gate),transactions)
+    (gatedHttp(f,metadata,TestArtifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),adjust,gate),transactions)
   }
   /** The adapter over a metadata store that runs `ended` whenever one of its transactions has ended, kept or not. */
   private def observed(f: BackendFixture,adjust: Config => Config = c => c)(ended: IO[Unit]): IO[Http] = Semaphore[IO](1L).map { exclusion =>
     val metadata = new Metadata:
       def transaction[A](body: MetadataTxn => A): IO[A] = f.metadata.transaction(body).guarantee(ended)
       def read[A](body: MetadataReads => A): IO[A] = transaction(body)
-    http(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),adjust)
+    http(f,metadata,TestArtifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),adjust)
   }
   /** `r` as received on a connection from `peer`, with one `X-Forwarded-For` field per element of `forwarded`, in order. */
   protected def from(peer: String,forwarded: Vector[String])(r: Request[IO]): Request[IO] =
@@ -147,7 +147,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       def read[A](body: MetadataReads => A): IO[A] = transaction(body)
   protected def entryGated(f: BackendFixture): IO[(EntryGate,Http)] = Semaphore[IO](1L).map { exclusion =>
     val gate = new EntryGate(f)
-    (gate,http(f,gate.metadata,new Artifacts(gate.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c))
+    (gate,http(f,gate.metadata,TestArtifacts(gate.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c))
   }
   /** `r` running while `body` runs; when `body` ends, also by failure, the lock gate is released and then the request is
     * cancelled, so that nothing is left waiting. */
@@ -568,7 +568,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
 
   test("account-plane sign-out and a replacing sign-in end the session's content grants with the session: no metadata transaction ends with one gone and the other left") { run { f =>
     def granted(cookie: String): IO[(String,String,String)] = for
-      identity <- new Accounts(f.metadata,f.auth).browser(cookie.stripPrefix("manure-dev=")).map(_.get)
+      identity <- AccountFixture.accounts(f.metadata,f.auth).browser(cookie.stripPrefix("manure-dev=")).map(_.get)
       initialized <- f.artifacts.init(identity,InitUpload("grants",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
       id = initialized.artifact.id
       _ <- f.artifacts.finish(identity,id)
@@ -796,7 +796,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
   test("a unit that the store fails is answered 503 unavailable at the account plane, whatever the class: the sign-in route with the protocol's Retry-After and no cookie, also when the session was made behind a lost answer; a sign-out that was refused leaves the session live") { run { f => Semaphore[IO](1L).flatMap { exclusion =>
     val faults = new StoreFaults
     val metadata = faults.metadata(f.metadata)
-    val h = http(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c)
+    val h = http(f,metadata,TestArtifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c)
     val retry = List(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)
     /** The status, the body, the Retry-After and the cookies of `r` when the unit `skip` units on fails. */
     def answered(skip: Int,cause: Throwable,point: FaultPoint,r: Request[IO]): IO[(Int,String,List[String],List[String])] =
@@ -852,11 +852,11 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     val metadata = faults.metadata(f.metadata)
     val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329))
     val auth = new Auth(config.users,config.accounts)
-    val artifacts = new Artifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults,later)
-    val accounts = new Accounts(metadata,auth,later)
+    val artifacts = TestArtifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults,later)
+    val accounts = AccountFixture.accounts(metadata,auth,later)
     (faults,new Http(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,
-      new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None),accounts,
-      new AccountPlane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))
+      SearchFixture.query(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None),accounts,
+      AccountFixture.plane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp),BackendFixture.unmeasured))
   }
   /** The plane's one `Retry-After`: the account protocol's. */
   private val ComeBack = List(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)
@@ -949,7 +949,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
           def transaction[A](body: MetadataTxn => A): IO[A] = IO.never
           def read[A](body: MetadataReads => A): IO[A] = IO.never
         exclusion <- Semaphore[IO](1L)
-        slow = http(f,never,new Artifacts(never,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => imperative(f)(c).copy(requestTimeout=200.millis))
+        slow = http(f,never,TestArtifacts(never,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => imperative(f)(c).copy(requestTimeout=200.millis))
         _ <- Vector("the account read" -> read,"a sign-out" -> out,"the indexing read" -> indexing,"the profile" -> profile).traverse_ { (place,asked) =>
           answer(slow,asked).map((status,body,response) =>
             assertEquals((status,body,headerValues(response,"Retry-After"),setCookies(response)),unavailable,s"$place: the request's time"))
@@ -1072,7 +1072,7 @@ final class AccountHttpPostgresSuite extends AccountHttpContract(PostgresLeg):
   test("account-plane sign-out and a replacing sign-in delete the session's content grants in the transaction that ends the session") { recorded { (f,recorder) =>
     val h = app(f)
     def granted(cookie: String): IO[(String,String,String)] = for
-      identity <- new Accounts(f.metadata,f.auth).browser(cookie.stripPrefix("manure-dev=")).map(_.get)
+      identity <- AccountFixture.accounts(f.metadata,f.auth).browser(cookie.stripPrefix("manure-dev=")).map(_.get)
       initialized <- f.artifacts.init(identity,InitUpload("grants",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
       id = initialized.artifact.id
       _ <- f.artifacts.finish(identity,id)

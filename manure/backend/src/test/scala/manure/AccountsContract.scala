@@ -21,13 +21,53 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
   private def rejected[A](work: IO[A],expected: String): IO[Unit] = work.attempt.map { result =>
     assertEquals(result.left.map(code),Left(expected))
   }
-  private def changed(f: BackendFixture,users: Vector[UserConfig]): Accounts = new Accounts(f.metadata,new Auth(users))
+  private def changed(f: BackendFixture,users: Vector[UserConfig]): Accounts = AccountFixture.accounts(f.metadata,new Auth(users))
   /** The test hasher the cases give their account planes, as the guard sees it (`UnitsOpen.hasher`): a hash or a check
     * it makes on a thread that is running a metadata transaction fails the case. The cases name it as they did. */
   private val FastPasswordHasher: ponygirls.auth.PasswordHasher = ponygirls.auth.UnitsOpen.hasher(ponygirls.auth.FastPasswordHasher)
 
+  test("a store refusal is a checked result, a defect is not; neither is retried as a directory change and the Cats edge preserves the cause") { run { f =>
+    val faults = new StoreFaults
+    val accounts = AccountFixture.accounts(faults.metadata(f.metadata),f.auth)
+    val refused = StoreFaults.unknown
+    val defect = new IllegalStateException("unclassified failure of the fixture")
+    def failNext(cause: Throwable): IO[Unit] = faults.fail("metadata",cause,FaultPoint.Refused,0)
+    for
+      checked <- failNext(refused) *> accounts.service.bearer(f.token)
+      raised <- failNext(refused) *> accounts.bearer(f.token).attempt
+      unhandled <- failNext(defect) *> accounts.service.bearer(f.token).attempt
+      units <- faults.units
+      _ <- IO {
+        assert(checked.left.exists(_ eq refused))
+        assert(raised.left.exists(_ eq refused))
+        assert(unhandled.left.exists(_ eq defect))
+        assertEquals(units.size,3)
+      }
+    yield ()
+  }}
+
+  test("a checked actor refusal rolls back the directory changes made before the token issue; an authorised issue commits them") { run { f =>
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
+    val other = f.config.users.find(_.login.exists(_ != "owner")).get
+    val without = changed(f,f.config.users.filterNot(_.id == other.id)).service
+    for
+      (_,owner) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+      (_,removed) <- SignInAdmission.run(accounts.login(_,other.login.get,"fixture-password",None))
+      refused <- without.issue(owner.secret,"refused",Vector(ponygirls.auth.AccountJson.actor(other.id)))
+      before <- accounts.browser(removed.secret)
+      issued <- without.issue(owner.secret,"authorised",Vector(ponygirls.auth.AccountJson.actor(owner.credential.userId)))
+      after <- accounts.browser(removed.secret)
+      _ <- IO {
+        assertEquals(refused.left.toOption.map(code),Some("conflict"))
+        assertEquals(before.map(_.userId),Some(other.id))
+        assert(issued.isRight)
+        assertEquals(after,None)
+      }
+    yield ()
+  }}
+
   test("password sessions are independent durable credentials, never bearer tokens, with no clock deadline") { run { f =>
-    val accounts = new Accounts(f.metadata,f.auth)
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
     for
       (_,first) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       (_,second) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
@@ -51,7 +91,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
     yield ()
   }}
   test("password reauthentication replaces only a live prior session and failed login leaves it valid") { run { f =>
-    val accounts = new Accounts(f.metadata,f.auth)
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
     for
       (_,prior) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       _ <- rejected(SignInAdmission.run(accounts.login(_,"owner","wrong-password",Some(prior.secret))),"unauthorized")
@@ -77,11 +117,11 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
     val original = f.config.users.find(_.id == f.identity.userId).get
     val target = original.copy(id="replacement-owner\u0000馬",tokens=Vector.empty,login=Some("replacement-owner"))
     val auth = new Auth(f.config.users :+ target)
-    val accounts = new Accounts(f.metadata,auth)
+    val accounts = AccountFixture.accounts(f.metadata,auth)
     for
       _ <- accounts.initialize()
       gate <- Semaphore[IO](1L)
-      service = new Artifacts(f.metadata,f.payloads,f.config.limits,f.clock,auth,f.lease,gate,f.faults)
+      service = TestArtifacts(f.metadata,f.payloads,f.config.limits,f.clock,auth,f.lease,gate,f.faults)
       (_,prior) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       priorIdentity <- accounts.browser(prior.secret).map(_.get)
       initialized <- service.init(priorIdentity,InitUpload("replacement grants",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
@@ -159,7 +199,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
     yield ()
   }}
   test("disabled/removed owners invalidate sessions and issued tokens durably across reenable") { run { f =>
-    val accounts = new Accounts(f.metadata,f.auth)
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
     for
       (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       issued <- accounts.issue(session.secret,"revoked-by-disable",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
@@ -184,7 +224,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
     yield ()
   }}
   test("password replacement invalidates sessions, not API tokens; malformed password files fail unavailable") { run { f =>
-    val accounts = new Accounts(f.metadata,f.auth)
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
     val file = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
     for
       (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
@@ -204,7 +244,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
     yield ()
   }}
   test("a session or an issued token is judged against the directory presented with it: a changed password file refuses both before any reconciliation, which then ends the session and keeps the token") { run { f =>
-    val accounts = new Accounts(f.metadata,f.auth)
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
     val file = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
     /** What the store answers for the directory as the files now give it, without reconciling it: the session by its
       * secret, the session by its credential, the token by its secret. */
@@ -233,7 +273,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
     yield ()
   }}
   test("publication intent revalidates credentials revoked after the initial finish lookup") { run { f =>
-    val accounts = new Accounts(f.metadata,f.auth)
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
     for
       (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       issued <- accounts.issue(session.secret,"publication",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
@@ -246,14 +286,14 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         }
         def read[A](body: MetadataReads => A): IO[A] = transaction(body)
       gate <- Semaphore[IO](1L)
-      service = new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+      service = TestArtifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
       _ <- rejected(service.finish(principal,initialized.artifact.id),"unauthorized")
       current <- f.artifacts.info(f.identity,initialized.artifact.id)
       _ <- IO(assertEquals(current.state,UploadState.Uploading))
     yield ()
   }}
   test("runtime token revocation prevents grant redemption, metadata access and content reopening") { run { f =>
-    val accounts = new Accounts(f.metadata,f.auth)
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
     for
       (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       issued <- accounts.issue(session.secret,"content-authority",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
@@ -278,14 +318,14 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
     val settings = AccountsConfig(true,Some(key),AccountSignupConfig(true,false,100),AccountsConfig.defaultEnrollment,"Manure (fixture)",Vector.empty)
     val users = f.config.users.filterNot(_.id == "other").map(u => if u.id == "loginonly" then u.copy(admin=true) else u)
     val auth = new Auth(users,Some(settings))
-    val accounts = new Accounts(f.metadata,auth)
+    val accounts = AccountFixture.accounts(f.metadata,auth)
     val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
     val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
     def signup(plane: AccountPlane,name: String): IO[Int] = plane.handle(AccountRequest("POST","/signup",Some(io.circe.parser.parse(
       s"""{"username":"$name","email":"$name@example.test","password":"synthetic account password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""").toOption.get),
       Vector.empty,None,None,"192.0.2.1")).map(_.status)
     CredentialGate.resource.use { gate =>
-      val plane = new AccountPlane(f.metadata,auth,accounts,gate,FastPasswordHasher,f.clock,f.config.loginRatePerMinutePerIp)
+      val plane = AccountFixture.plane(f.metadata,auth,accounts,gate,FastPasswordHasher,f.clock,f.config.loginRatePerMinutePerIp)
       for
         initialized <- f.artifacts.init(f.identity,InitUpload("creator",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
         _ <- f.metadata.transaction(_.put(initialized.artifact.copy(id=SecretCodec.artifactId(),createdByUser="carol")))
@@ -293,8 +333,8 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         statuses <- Vector("carol","other","dave").traverse(signup(plane,_))
         _ <- IO(assertEquals(statuses,Vector(409,409,200)))
         dave = UserConfig("dave","human",Vector.empty,"",login=Some("dave-login"),passwordHashFile=users.head.passwordHashFile)
-        _ <- rejected(new Accounts(f.metadata,new Auth(users :+ dave,Some(settings))).initialize(),"config")
-        _ <- rejected(new Accounts(f.metadata,new Auth(users :+ dave)).initialize(),"config")
+        _ <- rejected(AccountFixture.accounts(f.metadata,new Auth(users :+ dave,Some(settings))).initialize(),"config")
+        _ <- rejected(AccountFixture.accounts(f.metadata,new Auth(users :+ dave)).initialize(),"config")
       yield ()
     }
   }}
@@ -310,7 +350,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
     val key = Files.writeString(f.rootPath.resolveSibling("accounts.key"),Secrets.generate())
     val settings = AccountsConfig(true,Some(key),AccountSignupConfig(true,false,100),AccountsConfig.defaultEnrollment,"Manure (fixture)",Vector.empty)
     val auth = new Auth(f.config.users,Some(settings))
-    val accounts = new Accounts(metadata,auth)
+    val accounts = AccountFixture.accounts(metadata,auth)
     val request = AccountRequest("POST","/login",io.circe.parser.parse("""{"login":"owner","password":"fixture-password"}""").toOption,
       Vector.empty,None,None,"192.0.2.1")
     /** The transactions of the second use of one admission, and its outcome. */
@@ -318,7 +358,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
       entry(attempt) *> IO(transactions.get).flatMap(before => entry(attempt).attempt.map(second => (transactions.get - before,second)))
     }
     CredentialGate.resource.use { gate =>
-      val plane = new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,f.config.loginRatePerMinutePerIp)
+      val plane = AccountFixture.plane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,f.config.loginRatePerMinutePerIp)
       for
         _ <- accounts.initialize()
         declared <- twice(accounts.login(_,"owner","fixture-password",None))
@@ -334,7 +374,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
   }}
 
   test("a metadata transaction whose account work lacks a password derivation fails with the account storage's DerivationRequired itself and keeps none of its changes") { run { f =>
-    val accounts = new Accounts(f.metadata,f.auth)
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
     val endedInside = new java.util.concurrent.atomic.AtomicBoolean(false)
     for
       (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
@@ -356,7 +396,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
   }}
 
   test("an issued token's credential is judged by its owner, its id and its digest against the directory presented with it: another owner under its digest is not live, a changed password file refuses it before any reconciliation, and the reconciliation keeps it") { run { f =>
-    val accounts = new Accounts(f.metadata,f.auth)
+    val accounts = AccountFixture.accounts(f.metadata,f.auth)
     val file = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
     /** What the store answers for the directory as the files now give it, without reconciling it. */
     def judged(owner: String,id: String,secret: String): IO[Boolean] =
@@ -398,7 +438,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
         try body(view) finally asked.add(calls.result())
       }
       def read[A](body: MetadataReads => A): IO[A] = transaction(body)
-    val accounts = new Accounts(metadata,f.auth)
+    val accounts = AccountFixture.accounts(metadata,f.auth)
     def units[A](signIn: IO[A]): IO[Vector[Vector[String]]] = IO(asked.clear()) *> signIn.attempt *> IO(asked.toArray(Array.empty[Vector[String]]).toVector)
     for
       right <- units(SignInAdmission.run(accounts.login(_,"owner","fixture-password",None)))
@@ -418,22 +458,22 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
     val settings = AccountsConfig(true,Some(key),AccountSignupConfig(true,false,100),AccountsConfig.defaultEnrollment,"Manure (fixture)",Vector.empty)
     val users = f.config.users.map(u => if u.id == "loginonly" then u.copy(admin=true) else u)
     val auth = new Auth(users,Some(settings))
-    val accounts = new Accounts(f.metadata,auth)
+    val accounts = AccountFixture.accounts(f.metadata,auth)
     val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
     val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
     // An unpaired surrogate has no UTF-8 encoding, so the id has no owner key.
     val unencodable = UserConfig("unencodable-\ud800","human",Vector.empty,"",login=Some("unencodable-login"),passwordHashFile=users.head.passwordHashFile)
     val dave = UserConfig("dave","human",Vector.empty,"",login=Some("dave-login"),passwordHashFile=users.head.passwordHashFile)
     CredentialGate.resource.use { gate =>
-      val plane = new AccountPlane(f.metadata,auth,accounts,gate,FastPasswordHasher,f.clock,f.config.loginRatePerMinutePerIp)
+      val plane = AccountFixture.plane(f.metadata,auth,accounts,gate,FastPasswordHasher,f.clock,f.config.loginRatePerMinutePerIp)
       for
         _ <- accounts.initialize()
         signedUp <- plane.handle(AccountRequest("POST","/signup",Some(io.circe.parser.parse(
           s"""{"username":"dave","email":"dave@example.test","password":"synthetic account password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""").toOption.get),
           Vector.empty,None,None,"192.0.2.1")).map(_.status)
         _ <- IO(assertEquals(signedUp,200))
-        _ <- rejected(new Accounts(f.metadata,new Auth(users :+ unencodable :+ dave,Some(settings))).initialize(),"config")
-        _ <- rejected(new Accounts(f.metadata,new Auth(users :+ dave :+ unencodable,Some(settings))).initialize(),"config")
+        _ <- rejected(AccountFixture.accounts(f.metadata,new Auth(users :+ unencodable :+ dave,Some(settings))).initialize(),"config")
+        _ <- rejected(AccountFixture.accounts(f.metadata,new Auth(users :+ dave :+ unencodable,Some(settings))).initialize(),"config")
         _ <- accounts.initialize()
       yield ()
     }
@@ -443,7 +483,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
 
   test("a credential whose password file changed is refused in a unit that only reads as in one that may write: the read finds the directory changed, judges and writes nothing, and the same work as a unit that may write reconciles, ends the session and keeps the token; while the directory is unchanged a credential costs one unit that only reads") { run { f =>
     val faults = new StoreFaults
-    val accounts = new Accounts(faults.metadata(f.metadata),f.auth)
+    val accounts = AccountFixture.accounts(faults.metadata(f.metadata),f.auth)
     val file = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
     /** The kinds of the units `work` takes, and its answer. */
     def units[A](work: IO[A]): IO[(Vector[String],A)] = faults.units *> work.flatMap(answer => faults.units.map(_ -> answer))
@@ -491,7 +531,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
     def scenario(f: BackendFixture) =
       val calls = new StoreCalls(f.metadata)
       val faults = new StoreFaults
-      val accounts = new Accounts(faults.metadata(calls.metadata),f.auth)
+      val accounts = AccountFixture.accounts(faults.metadata(calls.metadata),f.auth)
       /** Six grants of the artifact made by the credential: three one-time grants, used, and their content grants. */
       def granted(identity: Identity,id: String): IO[(Vector[String],Vector[String])] = (1 to 3).toVector.traverse { _ =>
         f.artifacts.createGrant(identity,id).flatMap(once => f.artifacts.redeem(id,once).map(content => (once,content._1)))
@@ -548,7 +588,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
   if leg.memory then test("a token's revocation and a sign-out in parts: a later unit that fails, refused or behind a lost answer, leaves the credential ended and the operation answered, and is not made again in place; a grant that is left is refused, since its credential is asked; the revocation made again removes what is left, and a sign-out made again is refused") {
     BackendFixture.memory(MemoryChoices(dueOnly=false,part=Some(2))).use { f =>
       val faults = new StoreFaults
-      val accounts = new Accounts(faults.metadata(f.metadata),f.auth)
+      val accounts = AccountFixture.accounts(faults.metadata(f.metadata),f.auth)
       /** Six grants of the artifact made by the credential: the one-time grants, used, and their content grants. */
       def granted(identity: Identity,id: String): IO[(Vector[String],Vector[String])] = (1 to 3).toVector.traverse { _ =>
         f.artifacts.createGrant(identity,id).flatMap(once => f.artifacts.redeem(id,once).map(content => (once,content._1)))
@@ -661,7 +701,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
       val faults = new StoreFaults
       val lines = new java.util.concurrent.ConcurrentLinkedQueue[String]
       // The service as the wiring gives it its word on the store's failures, with the lines kept for the case.
-      val accounts = new Accounts(faults.metadata(f.metadata),f.auth,manure.plugins.StorageWiring.laterParts(line => { lines.add(line); () }))
+      val accounts = AccountFixture.accounts(faults.metadata(f.metadata),f.auth,manure.plugins.StorageWiring.laterParts(line => { lines.add(line); () }))
       val written: IO[Vector[String]] = IO { val out = lines.toArray(Array.empty[String]).toVector; lines.clear(); out }
       def granted(identity: Identity,id: String): IO[Unit] = (1 to 3).toVector.traverse_(_ => f.artifacts.createGrant(identity,id).flatMap(f.artifacts.redeem(id,_)))
       val signIn = SignInAdmission.run(accounts.login(_,"owner","fixture-password",None)).map(_._2)

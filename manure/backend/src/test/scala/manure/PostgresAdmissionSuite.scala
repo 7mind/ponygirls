@@ -110,7 +110,7 @@ final class PostgresAdmissionSuite extends FunSuite:
     val trace=new SweepTrace(f,page)
     runtimeConnection(f).use { observer => runtimeConnection(f).use { reader => for
       gate <- Semaphore[IO](1L)
-      service = new Artifacts(trace.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+      service = TestArtifacts(trace.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
       a <- service.init(f.identity,request(4))
       old=a.artifact.lastActivityAt
       _ <- IO { f.clock.now=old+f.config.limits.incompleteSessionTtl+1;f.faults.observe=w => if w=="before_receipt_commit" then receiptWindow.hold() }
@@ -164,7 +164,7 @@ final class PostgresAdmissionSuite extends FunSuite:
     val trace=new SweepTrace(f,page)
     runtimeConnection(f).use { observer => for
       gate <- Semaphore[IO](1L)
-      service = new Artifacts(trace.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+      service = TestArtifacts(trace.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
       a <- service.init(f.identity,request(4))
       _ <- service.putChunk(f.identity,a.artifact.id,"file",0,Array.fill[Byte](4)(0),SecretCodec.sha256(Array.fill[Byte](4)(0)))
       old=f.clock.now
@@ -214,7 +214,7 @@ final class PostgresAdmissionSuite extends FunSuite:
   }
   private def sessionCase(perUser: Int,global: Int,expected: Int): Unit = run { f => for
     gate <- Semaphore[IO](1L)
-    service = new Artifacts(f.metadata,f.payloads,f.config.limits.copy(maxSessionsPerUser=perUser,maxSessionsGlobal=global),f.clock,f.auth,f.lease,gate,NoFaults)
+    service = TestArtifacts(f.metadata,f.payloads,f.config.limits.copy(maxSessionsPerUser=perUser,maxSessionsGlobal=global),f.clock,f.auth,f.lease,gate,NoFaults)
     identities=Vector.fill(8)(f.identity)++Vector.fill(8)(f.other)
     results <- identities.parTraverse(identity => service.init(identity,request(1)).attempt)
     _ <- IO(successes(results,expected,"session-limit"))

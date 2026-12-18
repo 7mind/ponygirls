@@ -198,7 +198,9 @@ object BackendFixture:
       val adoptions: AdoptionHistory = new AdoptionHistory:
         def last(limit: Int): IO[List[AdoptedManifest]] = IO(unread)
       def probe(clock: IO[java.time.Instant]): IndexProbe = unread
-    new ServingModels(measurements,new SearchEmbedding(None,None),IO.realTimeInstant,duration => IO.sleep(duration),_ => IO.unit)
+    val lexical = new MeasurementSource:
+      def measured: Option[MeasuredEmbedding] = None
+    new ServingModels(measurements,lexical,IO.realTimeInstant,duration => IO.sleep(duration),_ => IO.unit)
   /** PBKDF2 at the production iteration count costs about 0.2 s of CPU; every fixture verifies the same fixture password. */
   private lazy val fixturePasswordHash: String = ponygirls.auth.Password.hash("fixture-password".toCharArray)
   private[manure] def users(path: Path,token: String,otherToken: String): Json =
@@ -267,8 +269,8 @@ object BackendFixture:
     faults = new TestFaults
     payloads = new FilesystemPayloads(root,cfg.limits)
     // The fixture's own service fails a call of the payloads made outside the gate's side for it ([[GatedPayloads]]).
-    service = new Artifacts(repo,new GatedPayloads(payloads,gate),cfg.limits,clock,auth,lease,gate,faults,wired)
-    _ <- Resource.eval(new Accounts(repo,auth,wired).initialize() *> service.initialize())
+    service = TestArtifacts(repo,new GatedPayloads(payloads,gate),cfg.limits,clock,auth,lease,gate,faults,wired)
+    _ <- Resource.eval(AccountFixture.accounts(repo,auth,wired).initialize() *> service.initialize())
   yield BackendFixture(cfg,cfg.dataDir,root,lease,auth,auth.authenticate(token).get,auth.authenticate(otherToken).get,clock,faults,repo,service,payloads,token,transactions,index,stores.search,backend)
   /** The search side of the store as the graph builds it for `config`: its index is not opened. */
   private def unopenedSearch(config: Config): PostgresSearch = new PostgresSearch(PostgresSearch.ledger,config.indexingPolicy,new SearchProjection(config))
@@ -331,14 +333,14 @@ object BackendFixture:
         new PostgresRootBinding(database,transactions,index)))
       gate <- Resource.eval(Semaphore[IO](1L))
       auth = new Auth(config.users,config.accounts)
-      artifacts = new Artifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,Gate.single(gate),NoFaults,wired)
-      accounts = new Accounts(stores.metadata,auth,wired)
+      artifacts = TestArtifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,Gate.single(gate),NoFaults,wired)
+      accounts = AccountFixture.accounts(stores.metadata,auth,wired)
       models <- embeddingService(config,SearchEmbedding.Watch.production,lines)
-      embedding = new SearchEmbedding(models,config.embedding)
-      search = new Search(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
+      embedding = SearchFixture.embedding(models,config.embedding,stores.search)
+      search = SearchFixture.query(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
       decision <- Resource.eval(Main.startup(config,true,None,files,stores.binding,accounts,artifacts,stores.search,embedding,lines))
       _ <- embedding.bind(decision).adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
-    yield Started(artifacts,search,new SearchWorker(stores.search.indexing,embedding.client,config.embedding),stores.metadata,accounts,embedding)
+    yield Started(artifacts,search,SearchFixture.worker(stores.search.indexing,embedding.client,config.embedding),stores.metadata,accounts,embedding)
     def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = Main.buildResources(config,false,authority,SearchEmbedding.Watch.production,standardError).use(_ => IO.unit)
     def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] =
       JdbcDatabase.resource(config.database).map(database => new PostgresRootBinding(database,new RuntimeTransactions(database,files.lease),postgresSearch(config)))
@@ -413,16 +415,16 @@ object BackendFixture:
     root = files.payload
     lease = files.lease
     models <- if recover then embeddingService(config,watch,lines) else Resource.pure[IO,Option[EmbeddingService]](None)
-    embedding = new SearchEmbedding(models,config.embedding)
     gate <- Resource.eval(process.gate)
     _ <- store.client
     memory = new MemoryMetadata(store,lease,config)
     stores = around(StartStores(memory,memory.search,new MemoryRootBinding(store,lease,memory)))
     metadata = stores.metadata
     auth = new Auth(config.users,config.accounts)
-    artifacts = new Artifacts(metadata,new FilesystemPayloads(root,config.limits),config.limits,SystemDomainClock,auth,lease,gate,NoFaults,wired)
-    accounts = new Accounts(metadata,auth,wired)
-    search = new Search(stores.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
+    artifacts = TestArtifacts(metadata,new FilesystemPayloads(root,config.limits),config.limits,SystemDomainClock,auth,lease,gate,NoFaults,wired)
+    accounts = AccountFixture.accounts(metadata,auth,wired)
+    embedding = SearchFixture.embedding(models,config.embedding,stores.search)
+    search = SearchFixture.query(stores.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
     decision <- Resource.eval(Main.startup(config,recover,authority,files,stores.binding,accounts,artifacts,stores.search,embedding,lines))
     _ <- embedding.bind(decision).adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
-  yield Started(artifacts,search,new SearchWorker(stores.search.indexing,embedding.client,config.embedding),metadata,accounts,embedding)
+  yield Started(artifacts,search,SearchFixture.worker(stores.search.indexing,embedding.client,config.embedding),metadata,accounts,embedding)

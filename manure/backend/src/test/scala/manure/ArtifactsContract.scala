@@ -357,14 +357,78 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
   /** The fixture's service over a store that fails the units a case names ([[StoreFaults]]), with a gate of its own. */
   private def failing(f: Setup): IO[(StoreFaults,Artifacts)] = Semaphore[IO](1L).map { gate =>
     val faults = new StoreFaults
-    (faults,new Artifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults))
+    (faults,TestArtifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults))
   }
+  test("checked chunk refusals preserve preflight and owner order, abort the receipt unit and leave defects outside the error channel") { run { f =>
+    failing(f).flatMap { (faults,service) =>
+      val defect = new IllegalStateException("unexpected read failure")
+      val path = request().files.head.path
+      val digest = SecretCodec.sha256(bytes)
+      for
+        made <- f.artifacts.init(f.identity,request())
+        id = made.artifact.id
+        invalid <- service.checked.putChunk(f.other,id,"../outside",0,bytes,digest)
+        forbidden <- service.checked.putChunk(f.other,id,path,0,bytes,digest)
+        _ <- IO { f.faults.armed = Set("before_receipt_commit") }
+        aborted <- service.checked.putChunk(f.identity,id,path,0,bytes,digest)
+        before <- f.artifacts.status(f.identity,id)
+        retried <- service.checked.putChunk(f.identity,id,path,0,bytes,digest)
+        _ <- faults.fail("metadata",defect,FaultPoint.Refused,0)
+        failed <- service.checked.info(f.identity,id).attempt
+        _ <- IO {
+          assertEquals(invalid.left.toOption,Some(DomainError("invalid-path")))
+          assertEquals(forbidden.left.toOption,Some(DomainError("session-not-owned")))
+          assertEquals(aborted.left.toOption,Some(DomainError("unavailable")))
+          assertEquals(before.files.head.receivedBytes,0L)
+          assertEquals(retried.toOption,Some(bytes.length.toLong))
+          assertEquals(failed.left.toOption,Some(defect))
+        }
+      yield ()
+    }
+  }}
+  test("a pinned file closes on cancellation or loss of the read answer; a failed close cannot replace the original refusal") { run { f =>
+    val calls = new StoreCalls(f.metadata)
+    val closed = new java.util.concurrent.atomic.AtomicInteger
+    val secondary = new java.io.IOException("close failed")
+    val primary = ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.OutcomeUnknown,None)
+    val payloads = f.payloads
+    val files = new Payloads:
+      export payloads.{open as _,*}
+      def open(a: Artifact,path: String): OpenedPayload =
+        val file = payloads.open(a,path)
+        new OpenedPayload:
+          export file.{size,read}
+          def close(): Unit =
+            file.close()
+            if closed.incrementAndGet() == 1 then throw secondary
+    for
+      a <- uploaded(f,Visibility.Public)
+      gate <- Semaphore[IO](1L)
+      service = TestArtifacts(calls.metadata,files,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+      open = service.openContent(a.id,a.manifest.head.path,None,None,None).use(_ => IO.unit)
+      _ <- calls.afterNextRead(IO.raiseError(primary))
+      lost <- open.attempt
+      _ <- IO {
+        assert(lost.left.exists(_ eq primary))
+        assertEquals(primary.getSuppressed.toList,List[Throwable](secondary))
+        assertEquals(closed.get(),1)
+      }
+      entered <- Deferred[IO,Unit]
+      _ <- calls.afterNextRead(entered.complete(()) *> IO.never)
+      _ <- Resource.make(open.start)(_.cancel).use { request =>
+        IO.race(entered.get,request.join).map(result => assert(result.isLeft,"acquisition ended before cancellation"))
+      }
+      _ <- IO(assertEquals(closed.get(),2))
+      _ <- open
+      _ <- IO(assertEquals(closed.get(),3))
+    yield ()
+  }}
   private def raises[A](failure: Throwable,work: IO[A]): IO[Unit] = work.attempt.map(result => assertEquals(result.left.toOption,Some(failure)))
   private def stored(f: Setup,id: String): IO[Option[UploadState]] = f.metadata.transaction(_.artifact(id).map(_.state))
   test("publishing repair inside a unit counts receipts only in its preflight read") { run { f => for
     gate <- Semaphore[IO](1L)
     calls = new StoreCalls(f.metadata)
-    service = new Artifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+    service = TestArtifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
     made <- f.artifacts.init(f.identity,request())
     a = made.artifact
     _ <- f.metadata.transaction(_.put(a.copy(state=UploadState.Publishing)))
@@ -505,7 +569,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
   yield () }}
   test("each operation that judges a credential and writes nothing is one unit of work that only reads; a publication's first lookup and the pages of recovery and of the sweeper are too; the cleaner is a unit that may write and asks for the ids alone, page by page") { run { f => Semaphore[IO](1L).flatMap { gate =>
     val calls = new StoreCalls(f.metadata)
-    val service = new Artifacts(calls.metadata,f.payloads,f.config.limits.copy(sweepBatch=2),f.clock,f.auth,f.lease,gate,f.faults)
+    val service = TestArtifacts(calls.metadata,f.payloads,f.config.limits.copy(sweepBatch=2),f.clock,f.auth,f.lease,gate,f.faults)
     def units[A](work: IO[A]): IO[Vector[StoreCalls.Seen]] = calls.units *> work *> calls.units
     val listing = CataloguePolicy.prepare(wire.CatalogueQuery("",false,None,None,wire.CatalogueSort.Name,wire.SortDirection.Asc,20,None,Nil,None,None),f.config.limits,f.clock.now)
     for
@@ -551,7 +615,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     * the pass says it removed. */
   private def swept(f: Setup): IO[(Map[String,Boolean],Map[String,Int],Int)] = Semaphore[IO](1L).flatMap { gate =>
     val calls = new StoreCalls(f.metadata)
-    val service = new Artifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+    val service = TestArtifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
     val sha = SecretCodec.sha256(bytes)
     for
       expiring <- f.artifacts.init(f.identity,request().copy(expiresInSeconds=Some(60)))
@@ -594,7 +658,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     * units of work it opened for the upload, and whether anything of it is left under the root after the pass. */
   private def idleAgain(past: Boolean)(f: Setup): IO[(Option[(Long,Double)],Boolean,Int,Int,Boolean)] = Semaphore[IO](1L).flatMap { gate =>
     val calls = new StoreCalls(f.metadata)
-    val service = new Artifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+    val service = TestArtifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
     val idle = f.config.limits.incompleteSessionTtl
     for
       upload <- f.artifacts.init(f.identity,request())
@@ -670,8 +734,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     val calls = new StoreCalls(f.metadata)
     val faults = new StoreFaults
     val metadata = faults.metadata(calls.metadata)
-    body(new Parted(f,faults,calls,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults),
-      new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)))
+    body(new Parted(f,faults,calls,TestArtifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults),
+      SearchFixture.query(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)))
   }
   /** `scenario` on the leg's store, which removes everything in one call, and, on the in-memory leg, on a store that
     * removes two a call. */
@@ -908,7 +972,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     memory(twoACall).use { f => Gate.single.flatMap { gate =>
       val faults = new StoreFaults
       val lines = new java.util.concurrent.ConcurrentLinkedQueue[String]
-      val service = new Artifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults,
+      val service = TestArtifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults,
         manure.plugins.StorageWiring.laterParts(line => { lines.add(line); () }))
       val written: IO[Vector[String]] = IO { val out = lines.toArray(Array.empty[String]).toVector; lines.clear(); out }
       /** A rotation of an external artifact with five grants whose second unit fails with `cause`: its answer, the
@@ -957,7 +1021,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
     * removes, and whether the second is stored after it. */
   private def crossed(f: Setup): IO[((Boolean,Boolean),Int,(String,String),Int,Boolean)] = Semaphore[IO](1L).flatMap { gate =>
     val calls = new StoreCalls(f.metadata)
-    val service = new Artifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+    val service = TestArtifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
     def ready(seconds: Int): IO[Artifact] = for
       initialized <- f.artifacts.init(f.identity,request().copy(expiresInSeconds=Some(seconds)))
       _ <- f.artifacts.putChunk(f.identity,initialized.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
@@ -1018,7 +1082,7 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
   test("a finish that finds the artifact publishing answers by what became of its recovery: the conflict when the recovery succeeded, and when it failed with a file error, a refusal that is neither the store's nor its admission's or a defect; the store's failure when the recovery failed with one, also behind a lost answer, and the admission's refusal when the admission refused the recovery's unit; the finish made again completes the artifact") { run { f => Semaphore[IO](1L).flatMap { gate =>
     val faults = new StoreFaults
     val payloads = new FailingPublication(f.payloads)
-    val service = new Artifacts(faults.metadata(f.metadata),payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+    val service = TestArtifacts(faults.metadata(f.metadata),payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
     /** The recovering finish, and the state it left: the recovery publishes the staged tree and then marks it ready. */
     def recovering(a: Artifact): IO[(Either[Throwable,Artifact],Option[UploadState],Boolean)] = for
       answer <- service.finish(f.identity,a.id).attempt
@@ -1076,8 +1140,8 @@ abstract class PortableArtifactsContract[Setup <: ArtifactsFixture](resource: =>
   test("a recovering finish has the wiring's word on what a failure of the store is: it fails with a failure of the type the wiring names for its store as with one of the four classes, and answers the conflict for the same failure where no wiring named it") { run { f => Gate.single.flatMap { gate =>
     val faults = new StoreFaults
     val own = new ponygirls.runtime.JdbcFailure("database-unavailable",Some("08006"))
-    val wired = new Artifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults,manure.plugins.StorageWiring.laterParts(_ => ()))
-    val unwired = new Artifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults,LaterParts.classified)
+    val wired = TestArtifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults,manure.plugins.StorageWiring.laterParts(_ => ()))
+    val unwired = TestArtifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults,LaterParts.classified)
     for
       a <- leftPublishing(f)
       _ <- faults.fail("metadata",own,FaultPoint.Refused,1)

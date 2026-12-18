@@ -35,9 +35,9 @@ object ClickHouseLeg extends StoreLeg:
     clock = new TestClock(1700000000.125)
     faults = new TestFaults
     payloads = new FilesystemPayloads(files.payload,config.limits)
-    artifacts = new Artifacts(stores.metadata,new GatedPayloads(payloads,gate),config.limits,clock,auth,files.lease,gate,faults,wired)
+    artifacts = TestArtifacts(stores.metadata,new GatedPayloads(payloads,gate),config.limits,clock,auth,files.lease,gate,faults,wired)
     _ <- Resource.eval(storage.binding.migrate() *> storage.binding.initialize(_ => ()) *>
-      new Accounts(stores.metadata,auth,wired).initialize() *> artifacts.initialize())
+      AccountFixture.accounts(stores.metadata,auth,wired).initialize() *> artifacts.initialize())
   yield BackendFixture(config,config.dataDir,files.payload,files.lease,auth,auth.authenticate(deployment.ownerToken).get,
     auth.authenticate(deployment.otherToken).get,clock,faults,stores.metadata,artifacts,payloads,deployment.ownerToken,None,None,stores.search,backend)
   def deployment: Resource[IO,Deployment] = owned.map(_._1)
@@ -78,18 +78,18 @@ final class ClickHouseDeployment(val database: TestDatabase,val own: ClickHouseE
     stores = around(StartStores(storage.metadata,storage.search,storage.binding))
     gate <- Resource.eval(process.gate)
     auth = new Auth(config.users,config.accounts)
-    artifacts = new Artifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,
+    artifacts = TestArtifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,
       auth,files.lease,gate,NoFaults,ClickHouseLeg.wired)
-    accounts = new Accounts(stores.metadata,auth,ClickHouseLeg.wired)
+    accounts = AccountFixture.accounts(stores.metadata,auth,ClickHouseLeg.wired)
     models <- (if recover then config.embedding else None) match
       case None => Resource.pure[IO,Option[EmbeddingService]](None)
       case Some(settings) => SearchEmbedding.service(settings,watch,event => lines("manure " + event.line)).map(Some(_))
         .adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
-    embedding = new SearchEmbedding(models,config.embedding)
-    search = new Search(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
+    embedding = SearchFixture.embedding(models,config.embedding,stores.search)
+    search = SearchFixture.query(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
     decision <- Resource.eval(Main.startup(config,recover,authority,files,stores.binding,accounts,artifacts,stores.search,embedding,lines))
     _ <- embedding.bind(decision).adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
-  yield Started(artifacts,search,new SearchWorker(stores.search.indexing,embedding.client,config.embedding),stores.metadata,accounts,embedding)
+  yield Started(artifacts,search,SearchFixture.worker(stores.search.indexing,embedding.client,config.embedding),stores.metadata,accounts,embedding)
   def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] =
     serve(config,true,authority,identity,stderr,SearchEmbedding.Watch.production)
   def watching(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Started] =

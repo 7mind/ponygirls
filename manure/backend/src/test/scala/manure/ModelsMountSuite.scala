@@ -178,10 +178,10 @@ final class ModelsMountPostgresSuite extends FunSuite:
     served = config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329)
     auth = new Auth(served.users,served.accounts)
     metadata = counted(services.metadata,lookups)
-    accounts = new Accounts(metadata,auth)
+    accounts = AccountFixture.accounts(metadata,auth)
     gate <- CredentialGate.resource
     http = new Http(served,services.artifacts,services.catalogue,auth,SystemDomainClock,services.search,accounts,
-      new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,SystemDomainClock,served.loginRatePerMinutePerIp),models)
+      AccountFixture.plane(metadata,auth,accounts,gate,FastPasswordHasher,SystemDomainClock,served.loginRatePerMinutePerIp),models)
     signedIn <- Resource.eval(http.app.run(Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/login")).withEntity("""{"login":"owner","password":"fixture-password"}""")
       .putHeaders(Header.Raw(CIString("Host"),Authority),Header.Raw(CIString("Origin"),Origin),Header.Raw(CIString("Content-Type"),"application/json"))))
     session = signedIn.headers.headers.find(_.name == CIString("Set-Cookie")).map(_.value.takeWhile(_ != ';')).getOrElse(fail("the sign-in set no cookie: " + signedIn.status))

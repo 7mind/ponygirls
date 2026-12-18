@@ -31,7 +31,7 @@ abstract class ValuesContract(leg: StoreLeg) extends FunSuite:
   }
   /** The service over the fixture's store with other limits. */
   private def limited(f: BackendFixture,limits: Limits): IO[Artifacts] =
-    Semaphore[IO](1L).map(gate => new Artifacts(f.metadata,f.payloads,limits,f.clock,f.auth,f.lease,gate,f.faults))
+    Semaphore[IO](1L).map(gate => TestArtifacts(f.metadata,f.payloads,limits,f.clock,f.auth,f.lease,gate,f.faults))
   /** Everything the store holds of the artifact's values. */
   private def stored(f: BackendFixture,id: String): IO[(Option[Editing],Vector[ValueEntry],Vector[Edit])] =
     f.metadata.read(tx => (tx.editing(id),tx.values(id),tx.edits(id,None,10000)))
@@ -338,7 +338,7 @@ abstract class ValuesContract(leg: StoreLeg) extends FunSuite:
   }}
 
   test("what is entered is found by no search and no catalogue query, and leaves the search version of its artifact as it was") { run { f =>
-    val search = new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
+    val search = SearchFixture.query(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
     val nowhere = wire.SearchFilter(None,None,None,Nil,None,None)
     def searched(text: String): IO[List[String]] =
       search.query(f.other,wire.SearchQuery(text,wire.SearchMode.Lexical,nowhere,10,None),f.config.apiOrigin).map(_.hits.map(_.artifact.artifactId))

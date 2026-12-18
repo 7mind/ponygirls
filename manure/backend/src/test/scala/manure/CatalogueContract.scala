@@ -237,7 +237,7 @@ abstract class PortableCatalogueContract[Setup <: ArtifactsFixture](resource: =>
     val limits = f.config.limits.copy(maxListLimit=2)
     for
       gate <- Semaphore[IO](1L)
-      artifacts = new Artifacts(faults.metadata(f.metadata),f.payloads,limits,f.clock,f.auth,f.lease,gate,f.faults)
+      artifacts = TestArtifacts(faults.metadata(f.metadata),f.payloads,limits,f.clock,f.auth,f.lease,gate,f.faults)
       catalogue = BackendFixture.catalogue(artifacts,limits,f.clock)
       listing = catalogue.list(f.other,query().copy(limit=2))
       _ <- Vector[CatalogueFailure](AccountFailure("unauthorized"),StoreFaults.unknown).traverse_ { refused => for
