@@ -20,18 +20,19 @@ private[manure] object RootIdentityModule extends ModuleDef:
   make[RootMigrationFiles[CheckedIO]].from[MigrationFiles]
   make[RootMigrationClaims[CheckedIO]].from[Claims]
 
+  def ownership(config: Config,provider: Option[RootAuthorityProvider]): ModuleDef = new ModuleDef {
+    include(RootIdentityModule)
+    make[Config].fromValue(config)
+    provider match
+      case Some(value) =>
+        make[RootAuthorityProvider].fromValue(value)
+        make[Option[RootVolumes[CheckedIO]]].from((volumes: RootVolumes[CheckedIO]) => Option(volumes))
+      case None => make[Option[RootVolumes[CheckedIO]]].fromValue(None)
+  }
+
   def verify(config: Config,files: RootDirectories,state: RootOwnershipState,
     provider: Option[RootAuthorityProvider]): IO[AcceptedRootOwnership] = IO.defer {
-    val graph = new ModuleDef {
-      include(RootIdentityModule)
-      make[Config].fromValue(config)
-      provider match
-        case Some(value) =>
-          make[RootAuthorityProvider].fromValue(value)
-          make[Option[RootVolumes[CheckedIO]]].from((volumes: RootVolumes[CheckedIO]) => Option(volumes))
-        case None => make[Option[RootVolumes[CheckedIO]]].fromValue(None)
-    }
-    CatsIOInjector().produceGet[RootOwnership[CheckedIO]](graph).use(_.verify(files,state).flatMap(IO.fromEither))
+    CatsIOInjector().produceGet[RootOwnership[CheckedIO]](ownership(config,provider)).use(_.verify(files,state).flatMap(IO.fromEither))
   }
 
   def migration(config: Config,store: Resource[IO,RootMigrationStore],provider: RootAuthorityProvider): Lifecycle[IO,RootIdentityMigration[CheckedIO]] =

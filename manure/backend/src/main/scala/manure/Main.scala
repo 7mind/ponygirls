@@ -7,17 +7,17 @@ import com.comcast.ip4s.{Host,Port}
 import distage.*
 import manure.plugins.{ManurePlugin,RuntimeServices,StorageWiring,StoreModules}
 import manure.storage.clickhouse.StoreCollection
-import manure.storage.{ConfinedDirectory,RelativeName,RootLease,RootLocked,TransferFailure,TransferRoot}
+import manure.storage.{ConfinedDirectory,RootLease,RootLocked,TransferFailure}
 import ponygirls.auth.CredentialGate
 import ponygirls.clickhouse.EngineConfig
-import ponygirls.runtime.{CatsIOInjector,ProductionLauncher,ServerCommand,StartFailure}
-import ponygirls.runtime.StartFailure.{StageFailure,stage,staged,unstage}
+import ponygirls.runtime.{CatsIOInjector,CheckedIO,ProductionLauncher,ServerCommand,StartFailure}
+import ponygirls.runtime.StartFailure.{stage,staged,unstage}
 import ponygirls.retrieval.{EmbeddingService,RetrievalError}
 import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
 import ponygirls.storage.{Files as PayloadFiles,Store}
 import org.http4s.ember.server.EmberServerBuilder
 import scala.concurrent.duration.*
-import java.nio.file.{Files,Path,NoSuchFileException}
+import java.nio.file.{Files,Path}
 import io.circe.Json
 
 final class Main extends ServerCommand:
@@ -105,10 +105,6 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
   private def safeFailure(error: Throwable,errorLog: String => IO[Unit],unobserved: StartFailure.Unobserved): IO[ExitCode] =
     val (cause,line) = failureLine(error)
     (IO(unobserved.settle(Some(cause))) *> errorLog(line)).as(ExitCode.Error)
-  /** The first database use: its JDBC, credential and admission failures are the database stage's, while its domain
-    * refusals stay raw (Main.resources callers match them). */
-  private val firstUse: PartialFunction[Throwable,Throwable] =
-    case error if !error.isInstanceOf[DomainError] && !error.isInstanceOf[StageFailure] => StageFailure("database",None,error)
   /** Where a start writes its lines, and a server the lines of its embedding identity: the process's standard error,
     * as the indexing events. */
   private val standardError: String => IO[Unit] = line => IO(System.err.println(line))
@@ -176,7 +172,7 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
   yield services
   /** Start-up over the stores of a wired service, from its first use of the store to the last step before it serves,
     * in the order `buildResources` documents: the read-only observation, the check of payload placement and ownership,
-    * the schema, offline index maintenance, the decision about the manifest of the embedding service ([[SearchEmbedding.decide]]),
+    * the schema, offline index maintenance, the decision about the manifest of the embedding service ([[SearchAdoption.decide]]),
     * the unit of the binding, which after the ownership check records that decision and opens the index under
     * it, recovery, the projection. Every start goes through it, whichever store the wiring picked. Its answer is what
     * the index was opened under, with the decision about the manifest and its adoption as the unit of the binding
@@ -186,74 +182,24 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
   private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
     store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,embedding: SearchEmbedding): IO[Option[IndexOpening]] =
     startup(config,recover,provider,files,store,accounts,artifacts,search,embedding,standardError)
-  /** The line of a start whose recovery passed artifacts by because the store ended their unit of work as too long:
-    * how many were left as they are, and the code ([[Artifacts.reconcile]]). */
-  private[manure] def passedByLine(left: Int): String =
-    s"manure warning stage=reconcile left=$left code=${ponygirls.storage.StorageFailureClass.UnitTooLong.code}"
   /** That start-up, with the lines it writes beside its failure given to `lines`: the process's standard error. */
   private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
     store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,embedding: SearchEmbedding,lines: String => IO[Unit]): IO[Option[IndexOpening]] =
     startupWithLease(config,recover,provider,Some(files),files.lease,store,accounts,artifacts,search,embedding,lines)
 
-  /** Filesystem verification is read-only on the store and precedes schema and recovery. The returned check is run
-    * again in the initialization unit, immediately before adopting or comparing a binding. */
-  private def checkFilesystem(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
-    observation: RootOwnershipState): IO[RootBindingUnit => Unit] =
-    val directory = files.payload
-    val control = files.control
-    RootOwnership.verify(config,files,observation,provider).flatMap { ownership => IO.blocking {
-      ownership.revalidate(directory)
-      observation.destination match
-        case Some(record) if recover || record.source.nonEmpty =>
-          ImportReceipt.validate(config,directory,control.getOrElse(throw DomainError("migration-required")),record,observation.binding.isEmpty,recover,ownership.imported)
-        case _ => ()
-      if recover then
-        observation.destination match
-          // A matching existing binding already establishes this root's domain
-          // ownership. Empty metadata can follow a committed last-row delete
-          // whose filesystem cleanup was interrupted; normal orphan recovery is
-          // then required. Without persistent ownership enforcement an existing
-          // row cannot authorize that cleanup, even if it was once legitimate.
-          case None if observation.emptyArtifacts && (observation.binding.isEmpty || ownership.binding.isEmpty) =>
-            val unexpected=Vector("staging","live").exists { name =>
-              try directory.tree(RelativeName.parse(name),config.limits.cleanupEntries,68).nonEmpty
-              catch case _: NoSuchFileException => false
-            }
-            Require(!unexpected,"migration-required")
-          case _ => ()
-      (unit: RootBindingUnit) => if recover then
-        // Both physical claims remain held; validate again before the first insert.
-        ownership.revalidate(directory)
-        control.foreach(_.physicalIdentity)
-        ownership.binding.foreach { binding =>
-          val bytes=binding.bytes
-          if observation.binding.isEmpty then unit.adopt(binding)
-          Require(unit.stored.exists(java.util.Arrays.equals(_,bytes)), "migration-required")
-        }
-    }}
-
   private def startupWithLease(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: Option[RootDirectories],
     lease: RootLease,store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,
-    embedding: SearchEmbedding,lines: String => IO[Unit]): IO[Option[IndexOpening]] = for
-    observation <- store.observe().adaptError(firstUse)
-    check <- files match
-      case Some(value) => IO.blocking(TransferRoot.requireOwner(value.payload,observation.transferOwner)) *>
-        checkFilesystem(config,recover,provider,value,observation)
-      case None => IO {
-        Require(provider.isEmpty,"root-binding-policy")
-        // A filesystem binding or import cannot become store-backed merely by changing the setting.
-        Require(observation.binding.isEmpty && observation.destination.isEmpty && observation.migration.isEmpty && observation.transferOwner.isEmpty,"migration-required")
-        (unit: RootBindingUnit) => Require(unit.stored.isEmpty,"migration-required")
-      }
-    _ <- stage("schema",IO.blocking(lease.validate()) *> store.migrate() *> search.prepareIndex())
-    opening <- stage("embedding",embedding.decide())
-    _ <- store.initialize(check)
-    _ <- opening.toList.flatMap(decided => SearchEmbedding.lines(decided.decision)).traverse_(line => lines("manure " + line))
-    _ <- stage("auth",if recover then accounts.initialize() else IO.unit)
-    passedBy <- stage("reconcile",if recover then artifacts.initialize() else IO.pure(0))
-    _ <- if passedBy > 0 then lines(passedByLine(passedBy)) else IO.unit
-    _ <- stage("projection",if recover then search.reproject() else IO.unit)
-  yield opening
+    embedding: SearchEmbedding,lines: String => IO[Unit]): IO[Option[IndexOpening]] =
+    StartupModule.run(recover,files,new ModuleDef {
+      include(RootIdentityModule.ownership(config,provider))
+      make[RootLease].fromValue(lease)
+      make[RootBindingStore].fromValue(store)
+      make[SearchStore].fromValue(search)
+      make[SearchAdoption[CheckedIO]].fromValue(embedding.adoption)
+      make[AccountService[CheckedIO]].fromValue(accounts.service)
+      make[ArtifactService[CheckedIO]].fromValue(artifacts.checked)
+      make[String => IO[Unit]].fromValue(lines)
+    })
   /** A configured asset directory that does not exist would answer every request that needs it with a JSON not-found, so `serve`
     * refuses to start. `check-config` stays free of filesystem access and does not look. */
   private def requireAssetDirectories(config: Config): IO[Unit] = IO.blocking {

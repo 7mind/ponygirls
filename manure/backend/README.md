@@ -1067,8 +1067,8 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
   `opening(opening)`, which says what the unit of `RootBindingStore.initialize` opens the index under and writes
   nothing itself: that unit, after its `work`, records the start's decision (`Adoption.record` of
   `shared/model-http`) and opens the index, once; the index is not used before.
-- `SearchEmbedding` (`Search.scala`) holds the embedding service of the server. At start `decide()` calls
-  `SearchAdoption[F]`, which reads the ledger, asks the service, decides (`Adoption.decide`) and tells the store
+- `SearchEmbedding` (`Search.scala`) holds the embedding service of the server. `Startup[F]` calls
+  `SearchAdoption[F].decide()`, which reads the ledger, asks the service, decides (`Adoption.decide`) and tells the store
   the opening; `bind(opening)` binds the service to the manifest for the life of the server, and makes its one
   client with the recorder of the server's measurements. `client` is the one client of queries and of the worker,
   the binding's; `binding` is where a status view reads the manifest in use, its source and its state; `measured`

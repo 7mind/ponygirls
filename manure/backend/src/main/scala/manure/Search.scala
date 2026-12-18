@@ -1,7 +1,6 @@
 package manure
 
 import cats.effect.{IO,Resource}
-import cats.syntax.all.*
 import ponygirls.retrieval.*
 import ponygirls.runtime.CheckedIO
 import scala.concurrent.duration.FiniteDuration
@@ -204,16 +203,32 @@ final class SearchProjection(config: Config) extends SearchHits:
   * either the server is lexical only: a configuration without the block, and a command that asks nothing of an
   * embedding service (`migrate`).
   *
-  * A start calls [[decide]] after the schema is brought up and [[bind]] when everything else of it is done. Between
+  * A start calls [[SearchAdoption.decide]] after the schema is brought up and [[bind]] when everything else of it is done. Between
   * the two the start's unit of the payload root records the decision and opens the index, and everything stored is
   * projected again, which is what queues the work when the profile changed. [[client]] is handed on before that (the
   * services are wired before the start runs): a call of it before the start bound the service is a fault
   * (`IllegalStateException`).
   *
+  * A start's decision about the manifest is told to the store as what its index is opened under
+  * ([[SearchStore.opening]]). Nothing is written here: the decision is made durable, and the index opened, by the
+  * start's unit of the payload root ([[RootBindingStore.initialize]]), after that unit made sure that the store is
+  * this root's, so that a start which is refused there or before leaves the ledger as it was.
+  *
+  * With a service: the adoption made last is read ([[SearchStore.adopted]]); the service is asked what it serves
+  * with no unit of work open, bounded by its own deadline (a declared one answers without a call);
+  * [[ponygirls.retrieval.Adoption.decide]] makes of the two a manifest that is kept, adopted or, when the service
+  * could not be asked, the saved one unverified. Every failure of the question is given to that decision as its
+  * code, an answer that is no valid manifest among them; `config` (a configuration that cannot be used, such as a
+  * credential that cannot be read) fails the start itself. With nothing saved and no answer the start fails
+  * `model-identity-unknown`. The opening carries the adoption that was read, the service's source and the time of
+  * [[SearchEmbedding.clock]]: the unit that records it refuses `conflict` when another start adopted meanwhile.
+  *
+  * Without a service nothing is asked or read: the index is opened without a profile, and the answer is None.
+  *
   * No embedding call of a server passes another client than the one [[bind]] makes, and that client is given the
   * recorder of the server's measurements: what the recorder is told is every call ([[measured]]).
   */
-final class SearchEmbedding(configured: Option[ConfiguredModel],adoption: SearchAdoption[CheckedIO]) extends MeasurementSource:
+final class SearchEmbedding(configured: Option[ConfiguredModel],private[manure] val adoption: SearchAdoption[CheckedIO]) extends MeasurementSource:
   private val bound = new java.util.concurrent.atomic.AtomicReference(Option.empty[(MeasuredEmbedding,EmbeddingClient)])
   /** What the start bound; asked before that, a fault. */
   private def started: (MeasuredEmbedding,EmbeddingClient) =
@@ -239,23 +254,7 @@ final class SearchEmbedding(configured: Option[ConfiguredModel],adoption: Search
     * give no vector of another manifest than the bound one, and fail `model-identity` while the service reports
     * another. */
   val client: Option[EmbeddingClient] = configured.map(_ => Serving)
-  /** A start's decision about the manifest, told to the store as what its index is opened under
-    * ([[SearchStore.opening]]). Nothing is written here: the decision is made durable, and the index opened, by the
-    * start's unit of the payload root ([[RootBindingStore.initialize]]), after that unit made sure that the store is
-    * this root's, so that a start which is refused there or before leaves the ledger as it was.
-    *
-    * With a service: the adoption made last is read ([[SearchStore.adopted]]); the service is asked what it serves
-    * with no unit of work open, bounded by its own deadline (a declared one answers without a call);
-    * [[ponygirls.retrieval.Adoption.decide]] makes of the two a manifest that is kept, adopted or, when the service
-    * could not be asked, the saved one unverified. Every failure of the question is given to that decision as its
-    * code, an answer that is no valid manifest among them; `config` (a configuration that cannot be used, such as a
-    * credential that cannot be read) fails the start itself. With nothing saved and no answer the start fails
-    * `model-identity-unknown`. The opening carries the adoption that was read, the service's source and the time of
-    * [[SearchEmbedding.clock]]: the unit that records it refuses `conflict` when another start adopted meanwhile.
-    *
-    * Without a service nothing is asked or read: the index is opened without a profile, and the answer is None. */
-  def decide(): IO[Option[IndexOpening]] = adoption.decide().rethrow
-  /** Binds the service to the manifest of `opening`'s decision ([[decide]]'s answer, once the start's unit recorded
+  /** Binds the service to the manifest of `opening`'s decision ([[SearchAdoption.decide]]'s answer, once the start's unit recorded
     * it) for the life of the resource: [[binding]], [[measured]] and the calls of [[client]] are of this binding from
     * here on. The server's recorder and writer id are drawn here, before the one client exists, and the client is
     * made with the recorder: it is told the marks of every call, a call the binding holds among them

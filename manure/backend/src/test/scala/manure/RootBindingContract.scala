@@ -4,6 +4,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Path
+import ponygirls.runtime.StartFailure
 
 /** What [[RootBindingStore]] and [[RootMigrationStore]] state, on either store: the ports as a start and the
   * root-identity commands build them over a deployment's store, a real payload root and its lease. A failure of the
@@ -118,6 +119,36 @@ abstract class RootBindingContract(leg: StoreLeg) extends munit.FunSuite:
       untouched <- deployment.store.pristine
       _ <- IO { assertEquals(after,empty); assert(untouched) }
     yield () }
+  }
+
+  if leg.offers(LegOffer.Start) then test("a start keeps the original cause and the innermost stage; only schema wraps a binding refusal") {
+    leg.deployment.use { deployment =>
+      val faults = new StoreFaults
+      def failed(port: String,cause: Throwable): IO[Throwable] =
+        faults.fail(port,cause,FaultPoint.Refused,0) *>
+          deployment.store.startOver(deployment.config,s => s.copy(binding=faults.binding(s.binding)),_ => IO.unit)
+            .use(_ => IO.unit).attempt.map(_.left.getOrElse(fail("expected a refused start")))
+      val refusal = DomainError("owned-refusal")
+      val defect = new java.io.IOException("private driver detail")
+      val inner = StartFailure.StageFailure("inner",None,defect)
+      for
+        raw <- failed("observe",refusal)
+        staged <- failed("observe",inner)
+        database <- failed("observe",defect)
+        schema <- failed("migrate",refusal)
+        untouched <- deployment.store.pristine
+        binding <- failed("initialize",refusal)
+      yield
+        assert(raw eq refusal)
+        assert(staged eq inner)
+        assertEquals(StartFailure.unstage(database)._1,"database")
+        assert(Main.failureLine(database)._1 eq defect)
+        assert(!Main.failureLine(database)._2.contains(defect.getMessage))
+        assertEquals(StartFailure.unstage(schema)._1,"schema")
+        assert(Main.failureLine(schema)._1 eq refusal)
+        assert(untouched)
+        assert(binding eq refusal)
+    }.unsafeRunSync()
   }
 
   if leg.offers(LegOffer.Backend) then test("start-up refuses, as migration-required, a binding another start stored between its observation and its adoption, and never overwrites it") {
