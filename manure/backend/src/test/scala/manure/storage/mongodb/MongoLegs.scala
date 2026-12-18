@@ -11,6 +11,7 @@ import ponygirls.mongodb.{Doc,MongoLimits,MongoStore,OwnedMongo,ServerSuite,Stor
 import ponygirls.retrieval.{AdoptedManifest,Adoption,EmbeddingManifest,EmbeddingService,ManifestLedger,ManifestSource}
 import ponygirls.retrieval.mongodb.{MongoManifestLedger,MongoRetrieval}
 import ponygirls.runtime.StartFailure.staged
+import ponygirls.storage.Store
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
@@ -156,15 +157,15 @@ object MongoLeg extends StoreLeg:
       }
     }
 
-final class ArtifactsMongoSuite extends ArtifactsContract(MongoLeg)
-final class CatalogueMongoSuite extends CatalogueContract(MongoLeg)
-final class ValuesMongoSuite extends ValuesContract(MongoLeg)
+final class ArtifactsMongoSuite extends ArtifactsContract(Store.Mongo)
+final class CatalogueMongoSuite extends CatalogueContract(Store.Mongo)
+final class ValuesMongoSuite extends ValuesContract(Store.Mongo)
 final class ValuesHttpMongoSuite extends ValuesHttpContract(MongoLeg)
-final class AccountsMongoSuite extends AccountsContract(MongoLeg)
+final class AccountsMongoSuite extends AccountsContract(Store.Mongo)
 final class AccountHttpMongoSuite extends AccountHttpContract(MongoLeg)
 final class HttpMongoSuite extends HttpContract(MongoLeg)
-final class SearchMongoSuite extends SearchContract(MongoLeg)
-final class IndexingPreferenceSearchMongoSuite extends IndexingPreferenceSearchContract(MongoLeg)
+final class SearchMongoSuite extends SearchContract(Store.Mongo)
+final class IndexingPreferenceSearchMongoSuite extends IndexingPreferenceSearchContract(Store.Mongo)
 final class EmbeddingIdentityMongoSuite extends EmbeddingIdentityContract(MongoLeg):
   protected def jobs(sc: Scene): IO[Option[Vector[(String,String,Long,String)]]] = sc.deployment.store match
     case store: MongoLeg.MongoDeployment => store.jobs.map(Some(_))

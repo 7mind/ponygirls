@@ -4,6 +4,7 @@ import cats.effect.IO
 import manure.*
 import ponygirls.clickhouse.{ClickHouseEngine,KeyRange}
 import ponygirls.retrieval.clickhouse.ClickHouseManifestLedger
+import ponygirls.storage.Store
 
 /** The fixture has already migrated and accepted an unbound root. Its configuration variants share that fence,
   * but, like the other fixtures, choose the declared profile without contacting an embedding service. */
@@ -20,9 +21,9 @@ private[manure] final class ClickHouseFixtureBackend(engine: ClickHouseEngine,st
   def binding(config: Config): RootBindingStore = storage.binding
 
 final class AccountHttpClickHouseSuite extends AccountHttpContract(ClickHouseLeg)
-final class AccountsClickHouseSuite extends AccountsContract(ClickHouseLeg)
-final class ArtifactsClickHouseSuite extends ArtifactsContract(ClickHouseLeg)
-final class CatalogueClickHouseSuite extends CatalogueContract(ClickHouseLeg)
+final class AccountsClickHouseSuite extends AccountsContract(Store.ClickHouse)
+final class ArtifactsClickHouseSuite extends ArtifactsContract(Store.ClickHouse)
+final class CatalogueClickHouseSuite extends CatalogueContract(Store.ClickHouse)
 final class EmbeddingIdentityClickHouseSuite extends EmbeddingIdentityContract(ClickHouseLeg):
   protected def jobs(sc: Scene): IO[Option[Vector[(String,String,Long,String)]]] = sc.deployment.store match
     case store: ClickHouseDeployment => store.own.read { view =>
@@ -33,13 +34,13 @@ final class EmbeddingIdentityClickHouseSuite extends EmbeddingIdentityContract(C
     }
     case _ => IO.raiseError(new IllegalStateException("expected a ClickHouse deployment"))
 final class HttpClickHouseSuite extends HttpContract(ClickHouseLeg)
-final class IndexingPreferenceSearchClickHouseSuite extends IndexingPreferenceSearchContract(ClickHouseLeg)
+final class IndexingPreferenceSearchClickHouseSuite extends IndexingPreferenceSearchContract(Store.ClickHouse)
 final class RootBindingClickHouseSuite extends RootBindingContract(ClickHouseLeg)
 final class RootBindingPolicyClickHouseSuite extends RootBindingPolicyContract(ClickHouseLeg)
 final class RootMigrationClickHouseSuite extends RootMigrationContract(ClickHouseLeg)
 final class RuntimeClickHouseSuite extends RuntimeContract(ClickHouseLeg)
-final class SearchClickHouseSuite extends SearchContract(ClickHouseLeg)
-final class ValuesClickHouseSuite extends ValuesContract(ClickHouseLeg)
+final class SearchClickHouseSuite extends SearchContract(Store.ClickHouse)
+final class ValuesClickHouseSuite extends ValuesContract(Store.ClickHouse)
 final class ValuesHttpClickHouseSuite extends ValuesHttpContract(ClickHouseLeg)
 
 final class UploadRestartClickHouseSuite extends UploadRestartContract(ClickHouseLeg)

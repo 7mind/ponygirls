@@ -2,11 +2,10 @@ package manure
 
 import cats.effect.IO
 import cats.effect.std.Semaphore
-import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import manure.{api => wire}
-import munit.FunSuite
 import ponygirls.retrieval.*
+import ponygirls.storage.{Files,Store}
 import scala.concurrent.duration.*
 
 /** Specified-origin Blackbox/Good Communication: controlled vectors establish
@@ -17,8 +16,7 @@ import scala.concurrent.duration.*
   * with what pinned metadata and which are pending; never a lexical score or the order of equal scores, which are each
   * store's own.
   */
-abstract class SearchContract(leg: StoreLeg) extends FunSuite:
-  private def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
+abstract class SearchContract(store: Store.AxisChoiceDef) extends FixtureContract[BackendFixture](store,Files.Filesystem):
   /** `config` with an embedding model: its space names the index's profile; its endpoint is never called. */
   private def modelled(config: Config): Config = config.copy(embedding=Some(BackendFixture.declared(
     EmbeddingEndpoint("http://127.0.0.1:1/embeddings","controlled-metadata","immutable-v1",3,false,"","","cosine","/nonexistent-unused",5.seconds,1024,1,1024,4096),1,1,1,30,1.second)))
@@ -37,7 +35,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
   }
   private def named(name: String): InitUpload = InitUpload(name,ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None)
 
-  test("lexical/semantic/hybrid apply all exact metadata filters before counts and bounded selection") { run { f =>
+  check("lexical/semantic/hybrid apply all exact metadata filters before counts and bounded selection") { f =>
       val configured=modelled(f.config)
       val stores=f.backend.stores(configured)
       val projection=new SearchProjection(f.config)
@@ -100,9 +98,9 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
           assert(projection.tagKey("release") != projection.tagKey("Release"))
         }
       yield ()
-  }}
+  }
 
-  test("semantic declares an in-scope unpublished artifact as pending; unavailability keeps its fixed reason") { run { f =>
+  check("semantic declares an in-scope unpublished artifact as pending; unavailability keeps its fixed reason") { f =>
       val configured=modelled(f.config)
       val stores=f.backend.stores(configured)
       val failing=new EmbeddingClient:
@@ -133,9 +131,9 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
           assertEquals(failure(unconfigured),Some(("search-unavailable",Some(UnavailableReason.NotConfigured))))
         }
       yield ()
-  }}
+  }
 
-  test("all 32 supported tags can be combined with every other exact search filter") { run { f =>
+  check("all 32 supported tags can be combined with every other exact search filter") { f =>
       val tags=Vector.tabulate(MetadataRules.MaxTags)(i => "tag-" + i)
       val input=InitUpload("needle",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,tags,Some("host"),Some("/project"))
       val search=new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
@@ -146,9 +144,9 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
           wire.SearchFilter(Some(wire.Visibility.Internal),Some(wire.ArtifactKind.Directory),Some(f.identity.userId),tags.toList,input.hostname,input.projectPath),1,None),f.config.apiOrigin)
         _ <- IO { assertEquals(page.total,1L);assertEquals(page.hits.map(_.artifact.artifactId),List(ready.id)) }
       yield ()
-  }}
+  }
 
-  test("an artifact and its projection take effect together: it is found once ready, under its last committed content, and not after its deletion; a transaction that fails changes neither") { run { f =>
+  check("an artifact and its projection take effect together: it is found once ready, under its last committed content, and not after its deletion; a transaction that fails changes neither") { f =>
     val search=new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
     /** The artifacts a lexical query finds, each with the name its hit shows. */
     def found(text: String): IO[List[(String,String)]] =
@@ -175,9 +173,9 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
         assertEquals(afterDelete,(Nil,Vector.empty))
       }
     yield ()
-  }}
+  }
 
-  test("an artifact is found until its expiry; at that instant itself it is no longer found") { run { f =>
+  check("an artifact is found until its expiry; at that instant itself it is no longer found") { f =>
     val search=new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
     val found=search.query(f.other,wire.SearchQuery("expiryneedle",wire.SearchMode.Lexical,unfiltered,10,None),f.config.apiOrigin).map(_.hits.map(_.artifact.artifactId))
     for
@@ -190,9 +188,9 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
       at <- found
       _ <- IO { assertEquals(before,List(ready.id)); assertEquals(at,Nil) }
     yield ()
-  }}
+  }
 
-  test("a hit shows the artifact as its indexed version did: a renamed artifact keeps its published version in semantic results until the new one is published") { run { f =>
+  check("a hit shows the artifact as its indexed version did: a renamed artifact keeps its published version in semantic results until the new one is published") { f =>
     val configured=modelled(f.config)
     val stores=f.backend.stores(configured)
     val projection=new SearchProjection(f.config)
@@ -227,9 +225,9 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
         assertEquals(republished,(List(late),0L))
       }
     yield ()
-  }}
+  }
 
-  test("start-up's reprojection changes no result and may be repeated; under a newly configured model it queues every artifact for the worker") { run { f =>
+  check("start-up's reprojection changes no result and may be repeated; under a newly configured model it queues every artifact for the worker") { f =>
     val configured=modelled(f.config)
     val stores=f.backend.stores(configured)
     val before=new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
@@ -261,9 +259,9 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
         assertEquals(stored.toSet,Set(first,second,uploading.artifact))
       }
     yield ()
-  }}
+  }
 
-  test("start-up brings a snapshot kept in an earlier form to the current one, and a hit of that version is delivered in the current form before and after") { run { f =>
+  check("start-up brings a snapshot kept in an earlier form to the current one, and a hit of that version is delivered in the current form before and after") { f =>
     val projection=new SearchProjection(f.config)
     val search=new Search(f.search,f.lease,f.config,f.auth,f.clock,projection,None)
     val delivered=search.query(f.other,wire.SearchQuery("formneedle",wire.SearchMode.Lexical,unfiltered,10,None),f.config.apiOrigin).map(_.hits.map(_.artifact))
@@ -303,9 +301,9 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
         assertEquals(repeated,upgraded)
       }
     yield ()
-  }}
+  }
 
-  test("a manager whose id is 4096 bytes long publishes and is found under exactly that id as the creator, and finds what others published") { run { f =>
+  check("a manager whose id is 4096 bytes long publishes and is found under exactly that id as the creator, and finds what others published") { f =>
     val wide=java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(
       (0 until 96).flatMap(i => java.security.MessageDigest.getInstance("SHA-256").digest(Exact.utf8(s"manure-wide-search-contract:$i"))).toArray)
     val token=SecretCodec.token()
@@ -337,12 +335,12 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
         assertEquals(byDigest,Nil) // The creator filter is the exact id, never a digest of it.
       }
     yield ()
-  }}
+  }
 
 /** In memory, lexical matching is by whole words and the semantic scan is always exact (see `MemoryMetadata`). */
   // ---- Units of work that only read (slice S2-PM, design 2.2). ----
 
-  test("both units of a query only read; a query that meets a changed declared directory runs that unit again as one that may write, and finds what it found") { run { f =>
+  check("both units of a query only read; a query that meets a changed declared directory runs that unit again as one that may write, and finds what it found") { f =>
     val faults=new StoreFaults
     val search=new Search(faults.search(f.search),f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
     val file=f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
@@ -363,11 +361,11 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
         assertEquals(reconciled,unchanged)
       }
     yield ()
-  }}
+  }
 
   // ---- The store's own failures at the indexing worker (slice S2-PM, design 2.1). ----
 
-  test("the indexing worker over a store that fails its units: a unit of a claimed job refused for another writer is made again at once and the job is published; any other class ends the attempt and leaves the job to a later one; a refused claim costs the job nothing") { run { f =>
+  check("the indexing worker over a store that fails its units: a unit of a claimed job refused for another writer is made again at once and the job is published; any other class ends the attempt and leaves the job to a later one; a refused claim costs the job nothing") { f =>
     val configured=modelled(f.config)
     val stores=f.backend.stores(configured)
     val faults=new StoreFaults
@@ -415,7 +413,7 @@ abstract class SearchContract(leg: StoreLeg) extends FunSuite:
       last <- found
       _ <- IO { assert(claimed); assertEquals(last,(3,3L)) }
     yield ()
-  }}
+  }
 
-final class SearchMemorySuite extends SearchContract(MemoryLeg)
-final class SearchPostgresSuite extends SearchContract(PostgresLeg)
+final class SearchMemorySuite extends SearchContract(Store.Memory)
+final class SearchPostgresSuite extends SearchContract(Store.Postgres)
