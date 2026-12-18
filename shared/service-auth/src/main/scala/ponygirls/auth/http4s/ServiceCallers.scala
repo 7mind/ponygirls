@@ -1,12 +1,16 @@
 package ponygirls.auth.http4s
 
 import cats.effect.IO
+import distage.ModuleDef
 import org.http4s.{Header, Request, Response}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountJson, AccountRefusal, AccountRefused, AccountSnapshot, CallerReads, CallerRefusal, CallerRefused, Captured,
-  DeclarativeAccountService, Secrets}
-import ponygirls.auth.boundary.{BoundaryRefused, CredentialAccept, CredentialSelection, OriginPolicy, Presented, Refusal, SecureAttribute, SessionCookie,
-  SessionCookies}
+import ponygirls.auth.{AccountSnapshot, AuthPolicyGraph, CallerReads, Captured, DeclarativeAccountService}
+import ponygirls.auth.boundary.{CredentialAccept, OriginPolicy, Presented, PresentedHeaders, SecureAttribute, SessionCookie, SessionCookies}
+import ponygirls.runtime.CheckedIO
+
+private[http4s] object CheckedAccess {
+  def apply[A](work: => IO[A]): CheckedIO[AccessFailure, A] = IO.defer(work).map(Right(_)).recover { case refused: AccessFailure => Left(refused) }
+}
 
 /** Which kind of authenticated credential a service route serves. The other kind is refused after authentication
   * (`CallerRefusal.CredentialKindNotServed`), unlike `CredentialAccept.BearerOnly`, which refuses a session cookie before
@@ -41,47 +45,25 @@ final case class ServiceCallerSettings[S, C](origins: S => OriginPolicy, cookies
   * service maps each to its own failure. */
 final class ServiceCallers[S <: AccountSnapshot[S], C](service: DeclarativeAccountService[S], settings: ServiceCallerSettings[S, C]) {
   import ServiceCallers.*
-  /** The ambiguity rule, then the credential selection, under the configuration the decision reads. */
-  private def selected(r: Request[IO], route: CallerRoute)(s: S): Presented = {
-    val headers = AccountPlane.headers(r)
-    settings.ambiguity match {
-      case RequestAmbiguity.FirstHostClassCookie => ()
-      case RequestAmbiguity.OneHostAnyCookie =>
-        if (r.headers.headers.count(_.name == HostName) != 1) throw BoundaryRefused(Refusal.AmbiguousHost)
-        // Presence alone: a bearer beside duplicate cookies of one name is ambiguous before the duplicates are looked at.
-        val cookie = Vector(settings.cookies.secure, settings.cookies.plain).exists(SessionCookie.present(headers.cookie, _))
-        if (headers.authorization.nonEmpty && cookie) throw BoundaryRefused(Refusal.AmbiguousCredentials)
-    }
-    CredentialSelection.resolve(settings.origins(s), settings.cookies, headers, route.accept, route.mutate)
+  private val policy = AuthPolicyGraph.checked[CallerPolicy[CheckedIO]](new ModuleDef {
+    include(CallerPolicy.logic[CheckedIO])
+    make[RequestAmbiguity].fromValue(settings.ambiguity)
+    make[SessionCookies].fromValue(settings.cookies)
+  })
+  private final class Incoming(r: Request[IO]) extends CallerRequest[CheckedIO, C] {
+    def headers: PresentedHeaders = AccountPlane.headers(r)
+    def hosts: Int = r.headers.headers.count(_.name == HostName)
+    def actors: Vector[String] = r.headers.headers.filter(_.name == ActorName).map(_.value).toVector
+    def captured(caller: C): Captured = settings.reads.captured(caller)
+    def read(select: (() => OriginPolicy) => Either[TransportRefusal, Presented]): CheckedIO[AccessFailure, C] =
+      CheckedAccess(settings.reads.read(service, s => select(() => settings.origins(s)).fold(throw _, identity)))
   }
-  private def identify(r: Request[IO], route: CallerRoute): IO[C] = settings.reads.read(service, selected(r, route))
-  private def actors(r: Request[IO]): Vector[String] = r.headers.headers.filter(_.name == ActorName).map(_.value).toVector
   /** Before the body, in this order: the ambiguity rule, the transport and the one credential, the authority it resolves
     * to (with what `reads` names), the kind the route serves, the actor of a browser session. */
-  def admit(r: Request[IO], route: CallerRoute): IO[C] = identify(r, route).map { caller =>
-    val identified = settings.reads.captured(caller)
-    val browser = identified.presented.cookie
-    val served = route.serves match {
-      case RouteCredential.Bearer => !browser
-      case RouteCredential.BrowserSession => browser
-      case RouteCredential.Either => true
-    }
-    if (!served) throw CallerRefused(CallerRefusal.CredentialKindNotServed)
-    if (browser && route.actor == ActorRule.Required) {
-      val offered = actors(r)
-      if (offered.size != 1 || !offered.head.matches(ActorPattern)) throw CallerRefused(CallerRefusal.ActorRequired)
-      if (!Secrets.equal(offered.head, AccountJson.actor(identified.authority.userId))) throw CallerRefused(CallerRefusal.ActorMismatch)
-    }
-    caller
-  }
+  def admit(r: Request[IO], route: CallerRoute): IO[C] = policy.admit(new Incoming(r), route).rethrow
   /** After the body or a wait, under the current configuration: the request still presents the admitted credential and
     * it still authenticates the same authority; what `reads` names is read again. */
-  def recheck(r: Request[IO], route: CallerRoute, admitted: Captured): IO[C] = identify(r, route).map { current =>
-    val now = settings.reads.captured(current)
-    if (now.authority != admitted.authority || now.presented.secret != admitted.presented.secret || now.presented.cookie != admitted.presented.cookie)
-      throw AccountRefused(AccountRefusal.AuthorityChanged)
-    current
-  }
+  def recheck(r: Request[IO], route: CallerRoute, admitted: Captured): IO[C] = policy.recheck(new Incoming(r), route, admitted).rethrow
   /** The response with a browser session's cookie renewed (its persistent lifetime starts again). */
   def renewed(response: Response[IO], current: Captured): Response[IO] =
     if (!current.presented.cookie) response
@@ -91,6 +73,5 @@ final class ServiceCallers[S <: AccountSnapshot[S], C](service: DeclarativeAccou
 object ServiceCallers {
   private val ActorName = CIString(AccountPlane.ActorHeader)
   private val HostName = CIString("Host")
-  private val ActorPattern = "[0-9a-f]{64}"
   private val SetCookie = CIString("Set-Cookie")
 }

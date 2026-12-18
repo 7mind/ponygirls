@@ -46,6 +46,20 @@ final class AttemptLimiterSuite extends munit.FunSuite {
     assertEquals(attempt("192.0.2.3", IO.pure(true)), Right(true))
   }
 
+  test("a sign-in that succeeds after its window closed cannot refund an attempt from the next window") {
+    import cats.effect.IO
+    import cats.effect.unsafe.implicits.global
+    val clock = new MovableClock(start)
+    val limiter = new AttemptLimiter(1, 1, clock)
+    val client = "192.0.2.1"
+    def enter = limiter.signIn(client)(_ => IO.pure(false))(identity)
+    val settled = for {
+      late <- limiter.signIn(client)(_ => IO(clock.advance(RequestWindow)) *> enter)(_.contains(false))
+      next <- enter
+    } yield (late, next)
+    assertEquals(settled.unsafeRunSync(), (Right(Right(false)), Left(RequestWindow)))
+  }
+
   test("successful signups are bounded per address and globally; a refunded reservation frees its slot") {
     val clock = new MovableClock(start)
     val limiter = new AttemptLimiter(Capacity, RequestsPerAddress, clock)

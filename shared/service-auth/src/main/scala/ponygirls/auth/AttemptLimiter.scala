@@ -3,6 +3,8 @@ package ponygirls.auth
 import cats.effect.{IO, Ref, Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
+import distage.ModuleDef
+import ponygirls.runtime.CheckedIO
 import java.net.{Inet4Address, InetAddress}
 import java.time.{Clock, Duration, Instant}
 import java.util.concurrent.atomic.AtomicBoolean
@@ -41,17 +43,18 @@ final class AttemptLimiter(capacity: Int, loginAttempts: Int, clock: Clock) {
   private val globalSignups = new FixedWindows(SignupsGlobal, GlobalSignupWindow, 1)
   private val proofs = new FixedWindows(ProofFailuresPerActor, ProofWindow, capacity)
 
+  private val window = AuthPolicyGraph.checked[SignInWindow[CheckedIO]](new ModuleDef {
+    include(SignInWindow.logic[CheckedIO])
+    make[String => Either[Duration, () => Unit]].fromValue(slot)
+    make[SignInSlots[CheckedIO]].from[Slots]
+  })
+
   /** One password sign-in attempt of the client in its window: with the window full, the wait until it admits again, and
     * `attempt` does not run; otherwise `attempt` runs with the admission and its slot is given back when, and only when,
     * `attempt` completed and `established` holds for its result. A failure or a cancellation keeps the slot, whenever it
     * happens. */
   def signIn[A](address: String)(attempt: LoginAttempt => IO[A])(established: A => Boolean): IO[Either[Duration, A]] =
-    IO.uncancelable { poll =>
-      IO(slot(address)).flatMap {
-        case Left(wait) => IO.pure(Left(wait))
-        case Right(release) => poll(attempt(AttemptLimiter.admitted())).flatMap(result => IO(if (established(result)) release()).as(Right(result)))
-      }
-    }
+    window.run[Nothing, A](address)(run => IO.uncancelable(poll => run(token => poll(attempt(token)).map(Right(_)))))(established)
   /** A slot of the client's sign-in window and the way to give it back, or the wait. */
   private def slot(address: String): Either[Duration, () => Unit] = synchronized {
     val bucket = ClientBucket.of(address)
@@ -106,6 +109,12 @@ object AttemptLimiter {
     def use(): Unit = if (!used.compareAndSet(false, true)) throw new IllegalStateException("a sign-in admission was used twice")
   }
   private def admitted(): LoginAttempt = new LoginAttempt()
+
+  private final class Slots(slot: String => Either[Duration, () => Unit]) extends SignInSlots[CheckedIO] {
+    def take(address: String): CheckedIO[Duration, SignInSlot[CheckedIO]] = IO {
+      slot(address).map(release => SignInSlot[CheckedIO](admitted(), IO(release()).map(Right(_))))
+    }
+  }
 
   private final case class Window(start: Instant, count: Int)
 

@@ -2,15 +2,18 @@ package ponygirls.auth.http4s
 
 import cats.effect.{IO, SyncIO}
 import cats.syntax.all.*
+import distage.ModuleDef
 import io.circe.Json
+import java.time.Duration
 import org.http4s.{Header, MediaType, Method, Request, Response, Status}
 import org.http4s.dsl.io.*
 import org.typelevel.ci.CIString
 import org.typelevel.vault.Key
-import ponygirls.auth.{AccountEvent, AccountJson, CookieEffect, LoginAttempt, AccountRefusal, AccountRefused, AccountReply, AccountScopes, AccountSnapshot, Captured,
-  DeclarativeAccountService, ImperativeAccountApi, IndexingAccountEndpoint}
-import ponygirls.auth.boundary.{BoundaryRefused, CredentialAccept, CredentialSelection, OriginPolicy, PresentedHeaders, Refusal,
+import ponygirls.auth.{AccountEvent, AccountFailure, AccountIssued, AccountJson, AccountReply, AccountSnapshot, AccountView, AuthPolicyGraph, Captured,
+  DeclarativeAccountService, ImperativeAccountApi, ImperativeSettings, IndexingAccountEndpoint, LoginAttempt, SignedIn}
+import ponygirls.auth.boundary.{BoundaryRefused, CredentialAccept, CredentialSelection, OriginPolicy, Presented, PresentedHeaders, Refusal,
   SecureAttribute, SessionCookie, SessionCookies}
+import ponygirls.runtime.CheckedIO
 import scala.concurrent.duration.FiniteDuration
 
 /** A service's choices for its account plane. `current` is the configuration supplier of its transport decisions
@@ -51,189 +54,121 @@ final case class AccountPlaneSettings[S](
   */
 final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountService[S], settings: AccountPlaneSettings[S]) {
   import AccountPlane.*
-  private def refuse(refusal: Refusal): Nothing = throw BoundaryRefused(refusal)
-  private def all(r: Request[IO], name: String): Vector[String] = r.headers.headers.filter(_.name == CIString(name)).map(_.value).toVector
-  private def headers(r: Request[IO]): PresentedHeaders = AccountPlane.headers(r)
-  private def respond(status: Status, value: Json): Response[IO] = settings.respond(status, value)
-  private def cookie(secret: Option[String], secure: Boolean): Header.Raw =
-    Header.Raw(CIString("Set-Cookie"), SessionCookie.serialize(settings.cookies.name(secure), secret, secure, settings.cookieOrder))
-  private def bodyHeaders(r: Request[IO]): Unit = {
-    if (r.uri.query.nonEmpty) refuse(Refusal.QueryParameters)
-    if (!r.contentType.exists(_.mediaType == MediaType.application.json)) refuse(Refusal.JsonRequired)
-    if (r.contentLength.exists(_ > BodyLimit)) refuse(Refusal.BodyTooLarge)
+
+  private final class Incoming(r: Request[IO]) extends PlaneRequest[CheckedIO] {
+    private def all(name: String): Vector[String] = r.headers.headers.filter(_.name == CIString(name)).map(_.value).toVector
+    def actors: Vector[String] = all(ActorHeader)
+    def method: String = r.method.name
+    def path: String = relative(r)
+    def post: Boolean = r.method == Method.POST
+    def hasEntity: Boolean = post || r.contentLength.exists(_ > 0) || r.isChunked
+    def client: CheckedIO[Nothing, String] = IO(Right(settings.clientAddress(r)))
+    def boundary(policy: => OriginPolicy, indexing: Boolean): CheckedIO[TransportRefusal, Unit] = IO {
+      if (all("Host").size != 1 || all("Sec-Fetch-Site").size > 1) Left(BoundaryRefused(Refusal.AmbiguousHost))
+      else if (r.uri.query.nonEmpty) Left(BoundaryRefused(Refusal.QueryParameters))
+      else try {
+        policy.accountTransport(headers(r), safeRead = r.method == Method.GET, settings.cookies)
+        if (indexing && post && all("Origin").size != 1) Left(BoundaryRefused(Refusal.OriginRequired))
+        else if (indexing && post && all("Content-Type").size != 1) Left(BoundaryRefused(Refusal.OneContentTypeRequired))
+        else Right(())
+      } catch { case refused: TransportRefusal => Left(refused) }
+    }
+    def bodyHeaders: CheckedIO[BoundaryRefused, Unit] = IO {
+      if (r.uri.query.nonEmpty) Left(BoundaryRefused(Refusal.QueryParameters))
+      else if (!r.contentType.exists(_.mediaType == MediaType.application.json)) Left(BoundaryRefused(Refusal.JsonRequired))
+      else if (r.contentLength.exists(_ > BodyLimit)) Left(BoundaryRefused(Refusal.BodyTooLarge))
+      else Right(())
+    }
+    /** The body of a request whose headers `bodyHeaders` admitted. */
+    def readBody: CheckedIO[BoundaryRefused | AccountFailure, Json] = r.body.take(BodyLimit.toLong + 1).compile.to(Array).timeout(settings.bodyTimeout).map { bytes =>
+      if (bytes.length > BodyLimit) Left(BoundaryRefused(Refusal.BodyTooLarge))
+      else try Right(AccountJson.parseUtf8(bytes)) catch { case refused: AccountFailure => Left(refused) }
+    }
+    def emptyGet: CheckedIO[BoundaryRefused, Unit] = r.body.take(1).compile.last.timeout(settings.bodyTimeout).map { first =>
+      if (first.nonEmpty || r.contentLength.exists(_ > 0)) Left(BoundaryRefused(Refusal.BodyOnGet)) else Right(())
+    }
+    def credential(policy: OriginPolicy): Presented =
+      CredentialSelection.resolve(policy, settings.cookies, headers(r), CredentialAccept.BearerOrCookie, mutate = false)
+    /** Whether the request's session cookie is `Secure`, and the session secret it presents. */
+    def session(policy: OriginPolicy): (Boolean, Option[String]) = {
+      val h = headers(r)
+      val secure = policy.secureCookie(h)
+      (secure, SessionCookie.select(h.cookie, settings.cookies.name(secure), settings.cookies.value))
+    }
   }
-  /** The body of a request whose headers `bodyHeaders` admitted. */
-  private def readBody(r: Request[IO]): IO[Json] = r.body.take(BodyLimit.toLong + 1).compile.to(Array).timeout(settings.bodyTimeout).map { bytes =>
-    if (bytes.length > BodyLimit) refuse(Refusal.BodyTooLarge)
-    AccountJson.parseUtf8(bytes)
+
+  private object Accounts extends PlaneAccounts[CheckedIO] {
+    type Snapshot = S
+    def current: CheckedIO[AccessFailure, S] = CheckedAccess(IO(settings.current()))
+    def origins(s: S): OriginPolicy = settings.origins(s)
+    def resolve(select: S => Presented): CheckedIO[AccessFailure, Captured] = CheckedAccess(service.resolve(select))
+    def account(caller: Captured): CheckedIO[AccessFailure, AccountView] = CheckedAccess(service.account(caller))
+    def issue(caller: Captured, name: String, scopes: Vector[String], actors: Vector[String]): CheckedIO[AccessFailure, AccountIssued] =
+      CheckedAccess(service.issue(caller, name, scopes, actors))
+    def revoke(caller: Captured, id: String, actors: Vector[String]): CheckedIO[AccessFailure, Unit] = CheckedAccess(service.revoke(caller, id, actors))
+    def logout(caller: Captured, actors: Vector[String]): CheckedIO[AccessFailure, Unit] = CheckedAccess(service.logout(caller, Some(actors)))
+    def admitting[A](client: String)(attempt: LoginAttempt => CheckedIO[AccessFailure, A])(established: A => Boolean): CheckedIO[AccessFailure, Either[Duration, A]] =
+      service.admitting(client)(attempt)(_.exists(established)).map(_.sequence)
+    def login(attempt: LoginAttempt, login: String, password: String, previous: Option[String]): CheckedIO[AccessFailure, Option[SignedIn]] =
+      CheckedAccess(service.login(attempt, login, password, previous))
+    def imperativeLogin(attempt: LoginAttempt, s: S, active: ImperativeSettings, raw: Json, previous: Option[String], client: String): CheckedIO[AccessFailure, AccountReply] =
+      CheckedAccess(service.imperativeLogin(attempt, s, active, raw, previous, client))
+    def imperative(s: S, active: ImperativeSettings, method: String, path: String, body: Option[Json], actors: Vector[String],
+        previous: Option[String], client: String): CheckedIO[AccessFailure, AccountReply] =
+      CheckedAccess(service.imperativeRequest(s, active, method, path, body, actors, previous, client))
+    def indexing(s: S, method: String, path: String, body: Option[Json], actors: Vector[String], previous: Option[String], client: String): CheckedIO[AccessFailure, AccountReply] =
+      CheckedAccess(service.indexingRequest(s, method, path, body, actors, previous, client))
   }
-  private def accountBody(r: Request[IO]): IO[Json] = IO(bodyHeaders(r)) *> readBody(r)
-  private def boundary(r: Request[IO]): Unit = boundary(r, settings.current())
-  private def boundary(r: Request[IO], s: S): Unit = {
-    if (all(r, "Host").size != 1 || all(r, "Sec-Fetch-Site").size > 1) refuse(Refusal.AmbiguousHost)
-    if (r.uri.query.nonEmpty) refuse(Refusal.QueryParameters)
-    settings.origins(s).accountTransport(headers(r), safeRead = r.method == Method.GET, settings.cookies)
+
+  private object Responses extends PlaneResponses[CheckedIO, Response[IO]] {
+    def admitted(caller: Captured): CheckedIO[AccessFailure, Unit] = CheckedAccess(IO(settings.admitted(caller)))
+    def delivered(response: Response[IO], current: Captured): Response[IO] = settings.delivered(response, current)
+    def audit(event: AccountEvent): CheckedIO[Nothing, Unit] = settings.audit(event).map(Right(_))
+    def endSession(secret: String): CheckedIO[Nothing, Unit] = settings.endSession(secret).map(Right(_))
+    def ok(body: Json): Response[IO] = settings.respond(Status.Ok, body)
+    def notFound: Response[IO] = settings.respond(Status.NotFound, AccountJson.failure(NotFound))
+    def render(reply: AccountReply): Response[IO] = AccountReplies.render(reply, settings.respond)
+    def cookie(response: Response[IO], secret: Option[String], secure: Boolean): Response[IO] =
+      response.putHeaders(Header.Raw(CIString("Set-Cookie"), SessionCookie.serialize(settings.cookies.name(secure), secret, secure, settings.cookieOrder)))
+    /** A refusal the plane answers itself, with `Retry-After`. */
+    private def waiting(code: String, seconds: Long): Response[IO] =
+      settings.respond(settings.status(code), AccountJson.failure(code)).putHeaders(Header.Raw(RetryAfter, seconds.toString))
+    def unavailable: Response[IO] = waiting(Unavailable, ImperativeAccountApi.UnavailableRetryAfterSeconds)
+    def limited(wait: Duration): Response[IO] = waiting(RateLimited, ImperativeAccountApi.retryAfterSeconds(wait)).withAttribute(WindowRefusal, ())
+    def handled(dispatch: => CheckedIO[AccessFailure, Response[IO]]): CheckedIO[Nothing, Response[IO]] = AccountPlane.this.handled(dispatch).map(Right(_))
   }
+
+  private val flow = AuthPolicyGraph.checked[AccountFlow[CheckedIO, Response[IO]]](new ModuleDef {
+    include(AccountFlow.logic[CheckedIO, Response[IO]])
+    make[PlaneAccounts[CheckedIO]].fromValue(Accounts)
+    make[PlaneResponses[CheckedIO, Response[IO]]].fromValue(Responses)
+  })
+  private def relative(r: Request[IO]): String = r.uri.path.renderString.stripPrefix(AccountRoot)
   /** Every route's answer: a failure as the service's failure; a `503` also carries `Retry-After` where the service chose
     * so (one that already has it keeps its own). */
-  private def handled(operation: => IO[Response[IO]]): IO[Response[IO]] = IO.defer(operation).handleError { error =>
+  private def handled(operation: => CheckedIO[AccessFailure, Response[IO]]): IO[Response[IO]] = IO.defer(operation.rethrow).handleError { error =>
     val code = AccountJson.code(settings.failureCode(error))
-    respond(settings.status(code), AccountJson.failure(code))
+    settings.respond(settings.status(code), AccountJson.failure(code))
   }.map(response => if (settings.retryAfterOn503) AccountReplies.unavailableRetryAfter(response) else response)
   /** The account protocol's caching rule; a responder that already writes exactly it keeps its headers as they are. */
   private def noStore(response: Response[IO]): Response[IO] =
     if (response.headers.headers.filter(_.name == CacheControl).map(_.value) == List(NoStore)) response
     else response.removeHeader(CacheControl).putHeaders(Header.Raw(CacheControl, NoStore))
-  /** A refusal the plane answers itself, with `Retry-After`. */
-  private def waiting(code: String, seconds: Long): Response[IO] =
-    respond(settings.status(code), AccountJson.failure(code)).putHeaders(Header.Raw(RetryAfter, seconds.toString))
-  private def resolve(r: Request[IO]): IO[Captured] =
-    service.resolve(s => CredentialSelection.resolve(settings.origins(s), settings.cookies, headers(r), CredentialAccept.BearerOrCookie, mutate = false))
-  /** Initial auth admits bounded body work only. Dispatch must use the same still-current identity after that read. */
-  private def revalidate(r: Request[IO], captured: Captured): IO[Captured] = resolve(r).map { current =>
-    if (current.authority != captured.authority || current.presented.secret != captured.presented.secret || current.presented.cookie != captured.presented.cookie)
-      throw AccountRefused(AccountRefusal.AuthorityChanged)
-    current
-  }
-  private def authed(r: Request[IO], renew: Boolean)(f: Captured => IO[Response[IO]]): IO[Response[IO]] = IO.defer {
-    boundary(r)
-    resolve(r).flatMap { captured =>
-      if (!captured.presented.cookie) throw AccountRefused(AccountRefusal.BrowserSessionRequired)
-      IO(settings.admitted(captured)) *> f(captured).flatMap { response =>
-        if (!renew) IO.pure(response)
-        else IO(boundary(r)) *> revalidate(r, captured).map(current =>
-          settings.delivered(response, current).putHeaders(cookie(Some(current.presented.secret), current.presented.secureCookie)))
-      }
-    }
-  }
-  /** After the body of an account mutation, under one current configuration: the boundary, and the credential the
-    * request presents. While that is still the captured one, the mutation looks the session up itself, in its own
-    * transaction before any effect, and no lookup is made here. Another credential is refused by the full check, with
-    * its answers. */
-  private def mutationBoundary(r: Request[IO], captured: Captured): IO[Unit] = IO.defer {
-    val s = settings.current()
-    boundary(r, s)
-    val offered = CredentialSelection.resolve(settings.origins(s), settings.cookies, headers(r), CredentialAccept.BearerOrCookie, mutate = false)
-    if (offered.secret == captured.presented.secret && offered.cookie == captured.presented.cookie) IO.unit else revalidate(r, captured).void
-  }
-  private def emptyBody(r: Request[IO], captured: Captured): IO[Unit] = accountBody(r).flatMap { raw =>
-    if (!raw.asObject.exists(_.isEmpty)) refuse(Refusal.EmptyObjectRequired)
-    mutationBoundary(r, captured)
-  }
-  /** Whether the request's session cookie is `Secure`, and the session secret it presents. */
-  private def presented(s: S, r: Request[IO]): (Boolean, Option[String]) = {
-    val h = headers(r)
-    val secure = settings.origins(s).secureCookie(h)
-    (secure, SessionCookie.select(h.cookie, settings.cookies.name(secure), settings.cookies.value))
-  }
-  /** Writes a dispatcher reply after its transaction committed, then its security events. */
-  private def reply(reply: AccountReply, secure: Boolean, previous: Option[String]): IO[Response[IO]] =
-    AccountReplies.write(reply, respond, settings.audit, secret => cookie(Some(secret), secure), previous.traverse_(settings.endSession))
-  private def relative(r: Request[IO]): String = r.uri.path.renderString.stripPrefix(AccountRoot)
-  /** Account paths added for imperative accounts, behind the same boundary as the five existing endpoints. The
-    * configuration is taken again after the body was read: availability, cookie selection and dispatch never use
-    * a snapshot older than the body. */
-  private def imperative(r: Request[IO]): IO[Response[IO]] = {
-    val entity = r.method == Method.POST || r.contentLength.exists(_ > 0) || r.isChunked
-    (if (entity) accountBody(r).map(Some(_)) else IO.pure(None)).flatMap { body =>
-      boundary(r)
-      val s = settings.current()
-      s.imperative match {
-        case None => IO.pure(respond(Status.NotFound, AccountJson.failure(NotFound)))
-        case Some(active) =>
-          val (secure, previous) = presented(s, r)
-          service.imperativeRequest(s, active, r.method.name, relative(r), body, all(r, ActorHeader), previous, settings.clientAddress(r))
-            .flatMap(reply(_, secure, previous))
-      }
-    }
-  }
-  private def indexingBoundary(r: Request[IO], s: S): Unit = {
-    boundary(r, s)
-    if (r.method == Method.POST) {
-      if (all(r, "Origin").size != 1) refuse(Refusal.OriginRequired)
-      if (all(r, "Content-Type").size != 1) refuse(Refusal.OneContentTypeRequired)
-    }
-  }
-  private def indexing(r: Request[IO]): IO[Response[IO]] = {
-    val body: IO[Option[Json]] = if (r.method == Method.POST) accountBody(r).map(Some(_))
-    else r.body.take(1).compile.last.timeout(settings.bodyTimeout).map { first =>
-      if (first.nonEmpty || r.contentLength.exists(_ > 0)) refuse(Refusal.BodyOnGet)
-      None
-    }
-    IO(indexingBoundary(r, settings.current())) *> body.flatMap { value =>
-      val s = settings.current()
-      indexingBoundary(r, s)
-      val (secure, previous) = presented(s, r)
-      service.indexingRequest(s, r.method.name, relative(r), value, all(r, ActorHeader), previous, settings.clientAddress(r))
-        .flatMap(reply(_, secure, previous))
-    }
-  }
-  private val ok: Json = Json.obj("ok" -> Json.True)
-  /** A password sign-in within its slot of the window: the body, then the verification in the gate, the replacement of
-    * the previous session and the response. A failure leaves the window as it is and is answered by the route. */
-  private def signIn(r: Request[IO], client: String, attempt: LoginAttempt): IO[SignInAnswer] = readBody(r).flatMap { raw =>
-    val s = settings.current()
-    s.imperative match {
-      case Some(active) =>
-        boundary(r)
-        val (secure, previous) = presented(s, r)
-        service.imperativeLogin(attempt, s, active, raw, previous, client).flatMap { answer =>
-          reply(answer, secure, previous).map(SignInAnswer(_, answer.cookie match {
-            case CookieEffect.Set(_) => true
-            case CookieEffect.Keep => false
-          }))
-        }
-      case None =>
-        val (login, password) = AccountJson.decodeLogin(raw)
-        boundary(r)
-        val h = headers(r)
-        val secure = settings.origins(settings.current()).secureCookie(h)
-        val previous = SessionCookie.select(h.cookie, settings.cookies.name(secure), settings.cookies.value)
-        service.login(attempt, login, password, previous).flatMap {
-          case None => IO.pure(SignInAnswer(waiting(Unavailable, ImperativeAccountApi.UnavailableRetryAfterSeconds), established = false))
-          case Some(signed) => previous.traverse_(settings.endSession).as(SignInAnswer(
-            respond(Status.Ok, Json.obj("user" -> AccountJson.user(signed.user))).putHeaders(cookie(Some(signed.session.secret), secure)), established = true))
-        }
-    }
-  }
 
   /** Every request under `/api/account/`. */
   val routes: PartialFunction[Request[IO], IO[Response[IO]]] = account.andThen(_.map(noStore))
   private def account: PartialFunction[Request[IO], IO[Response[IO]]] = {
-    case r @ POST -> Root / "api" / "account" / "v1" / "login" => handled {
-      IO { boundary(r); bodyHeaders(r); settings.clientAddress(r) }.flatMap { client =>
-        service.admitting(client)(signIn(r, client, _))(_.established).map {
-          case Left(wait) => waiting(RateLimited, ImperativeAccountApi.retryAfterSeconds(wait)).withAttribute(WindowRefusal, ())
-          case Right(answer) => answer.response
-        }
-      }
-    }
-    case r @ GET -> Root / "api" / "account" / "v1" => handled { authed(r, renew = true) { a =>
-      service.account(a).map(view => respond(Status.Ok, AccountJson.account(view.user, view.tokens, AccountScopes.Api)))
-    }}
-    case r @ POST -> Root / "api" / "account" / "v1" / "tokens" => handled { authed(r, renew = true) { a =>
-      accountBody(r).flatMap { raw =>
-        val (name, scopes) = AccountJson.decodeIssue(raw)
-        mutationBoundary(r, a) *> service.issue(a, name, scopes, all(r, ActorHeader)).map(issued => respond(Status.Ok, AccountJson.issued(issued)))
-      }
-    }}
-    case r @ POST -> Root / "api" / "account" / "v1" / "tokens" / id / "revoke" => handled { authed(r, renew = true) { a =>
-      emptyBody(r, a) *> service.revoke(a, id, all(r, ActorHeader)).as(respond(Status.Ok, ok))
-    }}
-    case r @ POST -> Root / "api" / "account" / "v1" / "logout" => handled { authed(r, renew = false) { a =>
-      emptyBody(r, a) *> service.logout(a, Some(all(r, ActorHeader))) *> settings.endSession(a.presented.secret)
-        .as(respond(Status.Ok, ok).putHeaders(cookie(None, a.presented.secureCookie)))
-    }}
-    case r if r.uri.path.renderString.startsWith(AccountPrefix) && IndexingAccountEndpoint.route(r.method.name, relative(r)).nonEmpty => handled(indexing(r))
-    case r if r.uri.path.renderString.startsWith(AccountPrefix) => handled { IO(boundary(r)) *> IO.defer {
-      if (settings.current().imperative.isEmpty) IO.pure(respond(Status.NotFound, AccountJson.failure(NotFound))) else handled(imperative(r))
-    }}
-    case r if r.uri.path.renderString.startsWith(AccountSpace) => handled { IO { boundary(r); respond(Status.NotFound, AccountJson.failure(NotFound)) } }
+    case r @ POST -> Root / "api" / "account" / "v1" / "login" => handled(flow.login(new Incoming(r)))
+    case r @ GET -> Root / "api" / "account" / "v1" => handled(flow.account(new Incoming(r)))
+    case r @ POST -> Root / "api" / "account" / "v1" / "tokens" => handled(flow.issue(new Incoming(r)))
+    case r @ POST -> Root / "api" / "account" / "v1" / "tokens" / id / "revoke" => handled(flow.revoke(new Incoming(r), id))
+    case r @ POST -> Root / "api" / "account" / "v1" / "logout" => handled(flow.logout(new Incoming(r)))
+    case r if r.uri.path.renderString.startsWith(AccountPrefix) && IndexingAccountEndpoint.route(r.method.name, relative(r)).nonEmpty => handled(flow.indexing(new Incoming(r)))
+    case r if r.uri.path.renderString.startsWith(AccountPrefix) => handled(flow.imperative(new Incoming(r)))
+    case r if r.uri.path.renderString.startsWith(AccountSpace) => handled(flow.unknown(new Incoming(r)))
   }
 }
 object AccountPlane {
-  /** A sign-in's response, and whether it established a session. */
-  private final case class SignInAnswer(response: Response[IO], established: Boolean)
   /** Marks the plane's `429` that refused a sign-in at its window: a request no account was looked up for, whose
     * response a service's own layers must not look a caller up for either. */
   val WindowRefusal: Key[Unit] = Key.newKey[SyncIO, Unit].unsafeRunSync()
