@@ -5,5 +5,5 @@ import chronicle.EmbeddingPartRetirementContract
 
 final class PassagePersistenceMongoTest extends PassagePersistenceContract(MongoAdapter)
 final class PassageWorkerMongoTest extends PassageWorkerContract(MongoAdapter)
-final class ContextWorkerRecoveryMongoTest extends ContextWorkerRecoveryContract(MongoAdapter)
+final class ContextWorkerRecoveryMongoTest extends ContextWorkerRecoveryContract(ponygirls.storage.Store.Mongo)
 final class EmbeddingPartRetirementMongoTest extends EmbeddingPartRetirementContract(MongoAdapter)

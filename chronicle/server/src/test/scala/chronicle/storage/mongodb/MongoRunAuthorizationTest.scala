@@ -5,8 +5,10 @@ import chronicle.*
 import chronicle.api.LoginRequest
 import java.util.UUID
 
-final class MongoRunAuthorizationTest extends RunAuthorizationContract {
-  def withFixture(f: RunAuthorizationFixture => IO[Unit]): Unit = MongoSelectedFixture.prepared(Fixtures.config().copy(listenPort = 0)) { ports => IO.blocking {
+final class MongoRunAuthorizationTest extends RunAuthorizationContract(ponygirls.storage.Store.Mongo)
+
+private[chronicle] final class MongoAuthorizationCases extends RunAuthorizationCases with org.scalatest.Assertions {
+  def run(f: RunAuthorizationFixture => IO[Unit]): Unit = MongoSelectedFixture.prepared(Fixtures.config().copy(listenPort = 0)) { ports => IO.blocking {
     import ports.{archive, auth, reads}
     val storage = ports.selected.storage
     def share(on: Boolean): Unit = MongoAccountHooks.sharing(storage, "a", "b", on)
@@ -15,7 +17,7 @@ final class MongoRunAuthorizationTest extends RunAuthorizationContract {
     assert(archive.publish(archive.claim(archive.knownProfiles, ClaimScope.Owner("a"), 300).get, Nil))
     share(true)
     val reader = auth.browser(Fixtures.signIn(auth, LoginRequest("b", "synthetic"))._2)
-    assertEquals(reads.session("b", source.sessionId).ownerId, "a")
+    assertResult("a")(reads.session("b", source.sessionId).ownerId)
     new RunAuthorizationFixture {
       def authorization: RunAuthorization = ports.authorization
       def identity: Identity = reader

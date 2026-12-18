@@ -1,6 +1,6 @@
 package chronicle
 import cats.effect.IO
-import cats.effect.unsafe.implicits.global
+import cats.effect.unsafe.IORuntime
 import cats.syntax.all.*
 import chronicle.api.*
 import chronicle.plugins.{BlockingCollectorReports,CollectorProgressModule}
@@ -8,6 +8,7 @@ import distage.ModuleDef
 import java.time.{Clock,Instant}
 import java.util.UUID
 import ponygirls.runtime.{CheckedIO,CheckedIOError}
+import ponygirls.storage.Store
 import scala.concurrent.duration.*
 
 /** For fixtures that assemble Application directly. The contract below uses the production bindings. */
@@ -19,11 +20,9 @@ private[chronicle] object TestCollectorProgress {
   def report(id: String,seq: Long): CollectorProgressUpdate = CollectorProgressUpdate(id,seq,UUID.randomUUID(),CollectorPhase.Uploading,now.toString,CollectorCounters(1,1,0,0,0,0,2,0,0,0,0,0,9007199254740993L),10000000000L,9000000000L,Some(1000000000L),None)
 }
 
-abstract class CollectorProgressContract(adapter: StoreAdapter) extends munit.FunSuite {
-  override val munitTimeout=adapter.caseBound(super.munitTimeout)
+abstract class CollectorProgressContract(choice: Store.AxisChoiceDef) extends StoreAdapterSpec(choice) {
   export TestCollectorProgress.{now,report}
-  def withStore(f: CollectorProgressStore => Unit): Unit = adapter.store(Fixtures.config())(store => f(store.collectors))
-  private def withService(storage: CollectorProgressStore)(run: (CollectorProgress[CheckedIO],StoreClock) => IO[Unit]): Unit = {
+  private def withService(storage: CollectorProgressStore)(run: (CollectorProgress[CheckedIO],StoreClock) => IO[Unit])(using IORuntime): Unit = {
     val clock=new StoreClock(now)
     val graph=new ModuleDef {
       include(CollectorProgressModule)
@@ -37,7 +36,8 @@ abstract class CollectorProgressContract(adapter: StoreAdapter) extends munit.Fu
   private def denied[A](action: CheckedIO[CollectorProgress.Failure,A],code: String): IO[Unit] =
     action.map(result => assertEquals(result.left.toOption.collect { case refused: DomainError => refused.code },Some(code)))
 
-  test("specified: owner scoped durable Long sequences, duplicates never refresh freshness, capacity is per owner") { withStore { s =>
+  onStore("specified: owner scoped durable Long sequences, duplicates never refresh freshness, capacity is per owner") { store =>
+    val s=store.collectors
     val r=report("collector",9007199254740993L)
     assertEquals(s.update("a",r,now),CollectorProgressAck(r.sequence,true))
     assertEquals(s.update("a",r.copy(sequence=r.sequence-1),now.plusSeconds(100)),CollectorProgressAck(r.sequence,false))
@@ -48,19 +48,17 @@ abstract class CollectorProgressContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(intercept[DomainError](s.update("a",report("overflow",1),now)).code,"invalid")
     assertEquals(s.update("a",r.copy(sequence=r.sequence+1),now.plusSeconds(121)),CollectorProgressAck(r.sequence+1,true))
     assertEquals(s.update("b",report("overflow",1),now),CollectorProgressAck(1,true))
-  }}
-  test("specified: a disabled or unknown owner cannot leave a collector report") {
-    adapter.store(Fixtures.config()) { store =>
-      store.disable("a")
-      val collectors=store.collectors
-      List("a","unknown").foreach { owner =>
-        assertEquals(intercept[DomainError](collectors.update(owner,report("collector",1),now)).code,"unauthorized")
-        assertEquals(collectors.status(owner),Nil)
-      }
+  }
+  onStore("specified: a disabled or unknown owner cannot leave a collector report") { store =>
+    store.disable("a")
+    val collectors=store.collectors
+    List("a","unknown").foreach { owner =>
+      assertEquals(intercept[DomainError](collectors.update(owner,report("collector",1),now)).code,"unauthorized")
+      assertEquals(collectors.status(owner),Nil)
     }
   }
-  test("specified: validation denies malformed counters/identifiers/timestamps but allows prior pending uploads") { withStore { storage =>
-    withService(storage) { (s,clock) =>
+  onStore("specified: validation denies malformed counters/identifiers/timestamps but allows prior pending uploads") { store =>
+    withService(store.collectors) { (s,clock) =>
       val r=report("collector",1)
       val invalid=List(r.copy(sequence=0),r.copy(collectorId="/raw/path"),r.copy(error=Some("raw error text")),r.copy(startedAt="bad"),r.copy(uploadedBytes=r.totalUploadBytes+1),r.copy(counters=r.counters.copy(scannedBytes= -1)))
       for {
@@ -78,9 +76,9 @@ abstract class CollectorProgressContract(adapter: StoreAdapter) extends munit.Fu
         _ = assert(later.collectors.head.stale)
       } yield ()
     }
-  }}
-  test("specified: a refused attempt is timed afresh on execution, but a replay never refreshes the accepted report") { withStore { storage =>
-    val failing=new FailingCollectors(storage)
+  }
+  onStore("specified: a refused attempt is timed afresh on execution, but a replay never refreshes the accepted report") { store =>
+    val failing=new FailingCollectors(store.collectors)
     withService(failing) { (s,clock) =>
       val r=report("later",42)
       val send=s.update(ingest,r).rethrow
@@ -103,9 +101,9 @@ abstract class CollectorProgressContract(adapter: StoreAdapter) extends munit.Fu
         _ = assertEquals(other.collectors,Nil)
       } yield ()
     }
-  }}
-  test("specified: access precedes validation and storage; classified failures are values and defects remain failures of IO") { withStore { storage =>
-    val failing=new FailingCollectors(storage)
+  }
+  onStore("specified: access precedes validation and storage; classified failures are values and defects remain failures of IO") { store =>
+    val failing=new FailingCollectors(store.collectors)
     withService(failing) { (s,_) =>
       val r=report("ordered",1)
       val invalid=r.copy(sequence=0)
@@ -125,11 +123,12 @@ abstract class CollectorProgressContract(adapter: StoreAdapter) extends munit.Fu
         _ = assertEquals(ack,CollectorProgressAck(r.sequence,true))
       } yield ()
     }
-  }}
+  }
 }
-class CollectorProgressDummyTest extends CollectorProgressContract(MemoryAdapter)
-class CollectorProgressPostgresTest extends CollectorProgressContract(PostgresAdapter) {
-  test("GoodCommunication specified: identity capacity is atomic under concurrent submissions and reports survive adapter restart") { withStore { s =>
+final class CollectorProgressDummyTest extends CollectorProgressContract(Store.Memory)
+final class CollectorProgressPostgresTest extends CollectorProgressContract(Store.Postgres) {
+  onStore("GoodCommunication specified: identity capacity is atomic under concurrent submissions and reports survive adapter restart") { store =>
+    val s=store.collectors
     (1 to 98).foreach(n => s.update("a",report(s"existing-$n",1),now))
     val executor=java.util.concurrent.Executors.newFixedThreadPool(math.min(4,Runtime.getRuntime.availableProcessors()))
     try {
@@ -141,7 +140,7 @@ class CollectorProgressPostgresTest extends CollectorProgressContract(PostgresAd
       val db=new Database(Fixtures.config(),IndexProfileCatalog.current(Fixtures.config())); db.initialize()
       assertEquals(new PostgresCollectorProgressStore(db).status("a"),s.status("a"))
     } finally executor.shutdownNow()
-  }}
+  }
 }
 /** The ClickHouse leg (chronicle.storage.clickhouse.ClickHouseCollectorProgress). */
-class CollectorProgressClickHouseTest extends CollectorProgressContract(chronicle.storage.clickhouse.ClickHouseAdapter)
+final class CollectorProgressClickHouseTest extends CollectorProgressContract(Store.ClickHouse)
