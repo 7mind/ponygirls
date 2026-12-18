@@ -1,7 +1,6 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
-import cats.effect.unsafe.IORuntime
 import cats.syntax.all.*
 import chronicle.*
 import chronicle.NativeStoreSettings.Placement
@@ -216,7 +215,8 @@ private[chronicle] object ClickHouseSelectedStore {
         case _ => Resource.eval(IO(ClickHouseFileRows.bindingFailure()))
       }
       catalog <- Resource.eval(IO(IndexProfileCatalog.current(config)))
-      native <- Resource.eval(open(engine, StorageLimits.of(engineConfig), config, catalog, held.map(_._1)))
+      submit <- ClickHouseStorage.dispatcher
+      native = ClickHouseStorage.serving(engine, config, catalog, submit, StorageLimits.of(engineConfig), held.map(_._1))
       _ <- Resource.eval(IO.blocking(held.foreach(_._1.activate(native))))
       // The logical walk may never touch a vector table on an empty archive. Check its definition without DDL.
       _ <- Resource.eval(engine.verifyCollectionTables(requiredSearchUnits(native).tables))
@@ -232,10 +232,5 @@ private[chronicle] object ClickHouseSelectedStore {
       val verify = new SearchVerify(new ClickHouseSearchVerify(native, catalog), IO.sleep(SearchVerify.SecondLookPause))
       SearchVerify.reporting(print)(verify.run(pieces, _))
     case held => ClickHouseStrictSearchCommands.runOn(held, native, catalog, saved, probed, root, confirm, print)
-  }
-
-  private def open(engine: ClickHouseEngine, limits: StorageLimits, config: Config, catalog: IndexProfileCatalog,
-      files: Option[ClickHouseFilePlacement.Selection]): IO[ClickHouseStorage] = IO {
-    ClickHouseStorage.withHeadWrites(engine, config, catalog, IORuntime.global, limits, UnitSeam.none, files, () => ())
   }
 }

@@ -1,7 +1,6 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
-import cats.effect.unsafe.IORuntime
 import chronicle.*
 import chronicle.NativeStoreSettings.Placement
 import chronicle.storage.files.{ByteFailure, DiskImmutableBytes, RootBinding}
@@ -144,17 +143,17 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
 
   /** The standing of the database, read-only. For a caller that needs `saved` before it resolves its identity. */
   def observe(settings: EngineConfig, config: Config, placement: Placement): IO[Standing] =
-    (for {
-      engine <- ClickHouseEngine.resource(settings)
-      wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes)))
-    } yield (engine, wire)).use((engine, wire) => new Plan(engine, wire, settings, config, placement).observe)
+    inspection(settings, config, placement).use(_.observe)
 
   /** As [[observe]], and the occurrence of an archive's deployment captured on the deciding observation's own view. */
   private[clickhouse] def probe(settings: EngineConfig, config: Config, placement: Placement): IO[Probe] =
-    (for {
-      engine <- ClickHouseEngine.resource(settings)
-      wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes)))
-    } yield (engine, wire)).use((engine, wire) => new Plan(engine, wire, settings, config, placement).probe)
+    inspection(settings, config, placement).use(_.probe)
+
+  private def inspection(settings: EngineConfig, config: Config, placement: Placement): Resource[IO, Plan] = for {
+    engine <- ClickHouseEngine.resource(settings)
+    wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes)))
+    submit <- ClickHouseStorage.dispatcher
+  } yield new Plan(engine, wire, settings, config, placement, submit)
 
   /** The start on an observation of the caller's own ([[probe]], and the resolution made on its `saved`): the standing is
     * not observed again, and an archive's deciding writer refuses a deployment whose placed ledger entry or newest
@@ -186,8 +185,8 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
       placement: Placement, seam: Seam): Resource[IO, Ready] = startFrom(engine, wire, settings, config, resolution, placement, seam, None)
 
   private def startFrom(engine: ClickHouseEngine, wire: Wire, settings: EngineConfig, config: Config, resolution: EmbeddingResolution,
-      placement: Placement, seam: Seam, observed: Option[Probe]): Resource[IO, Ready] = {
-    val plan = new Plan(engine, wire, settings, config, placement)
+      placement: Placement, seam: Seam, observed: Option[Probe]): Resource[IO, Ready] = ClickHouseStorage.dispatcher.flatMap { submit =>
+    val plan = new Plan(engine, wire, settings, config, placement, submit)
     Resource.eval(observed.fold(plan.observe)(probe => IO.pure(probe.standing))).flatMap { standing =>
       val occurrence = observed.flatMap(_.occurrence)
       standing match {
@@ -207,7 +206,7 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
   }
   private final case class Physical(identity: UUID, names: Vector[String], empty: Boolean, rows: Boolean)
 
-  private final class Plan(engine: ClickHouseEngine, wire: Wire, settings: EngineConfig, config: Config, placement: Placement) {
+  private final class Plan(engine: ClickHouseEngine, wire: Wire, settings: EngineConfig, config: Config, placement: Placement, submit: ClickHouseStorage.Submit) {
     import ChronicleKinds.*
     private val database = settings.endpoint.database
     private val client = new ClickHouseClient(wire, database, settings.statements, () => UUID.randomUUID().toString)
@@ -215,7 +214,7 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
     private val catalog = IndexProfileCatalog.current(config)
     private val limits = StorageLimits.of(settings)
     private def storage(files: Option[ClickHouseFilePlacement.Selection]): ClickHouseStorage =
-      ClickHouseStorage.withHeadWrites(engine, config, catalog, IORuntime.global, limits, UnitSeam.none, files, () => ())
+      ClickHouseStorage.serving(engine, config, catalog, submit, limits, files)
     /** The tables a start makes, in the order of its statements (`createTables`: the engine's two first). */
     private val tables = {
       val native = storage(None)
@@ -396,7 +395,7 @@ private[chronicle] object ClickHouseDeclaredBootstrap {
 
     private def run(files: Option[ClickHouseFilePlacement.Selection], standing: Standing, resolution: EmbeddingResolution, seam: Seam,
         seen: Option[ClickHouseStrictSearchCommands.Occurrence] = None): IO[Ready] = {
-      val native = ClickHouseStorage.withHeadWrites(engine, config, catalog, IORuntime.global, limits, UnitSeam.none, files, () => ())
+      val native = storage(files)
       val lines = List.newBuilder[String]
       IO.blocking {
         native.startDeclared(ArchiveDeclaration.of(config, catalog), line => { lines += line; () })(decide(standing, resolution, seen))

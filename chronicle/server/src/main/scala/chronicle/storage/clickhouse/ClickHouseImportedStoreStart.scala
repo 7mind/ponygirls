@@ -1,7 +1,6 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.{IO, Resource}
-import cats.effect.unsafe.IORuntime
 import chronicle.{Config, EmbeddingResolution, IndexProfileCatalog, TransferCommandBindings, TransferCommandConfig}
 import chronicle.storage.transfer.{Backend, CommitEvidence, Phase, Refusal, Sequence, TargetStanding, TransferFailure}
 import chronicle.storage.transfer.Manifest.{Bounds, Placement, utf8}
@@ -173,7 +172,7 @@ private[chronicle] object ClickHouseImportedStoreStart {
       engine <- ClickHouseEngine.resource(settings)
       wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes)))
       reader = new Reader(engine, wire, settings)
-      ready <- Resource.eval(lend(reader, config, seen))
+      ready <- lend(reader, config, seen)
     } yield new Lent(ready, engine, view =>
       if (ClickHouseImportedStoreEvidence.facts(view, reader.native, reader.client, settings.endpoint.database, seen.identity) != seen)
         throw Refused(Reason.Moved, "the completed import changed"))
@@ -197,7 +196,7 @@ private[chronicle] object ClickHouseImportedStoreStart {
       seen <- Resource.eval(observe(settings, config, resolution, probed, bounds, released, current))
       engine <- ClickHouseEngine.resource(settings)
       wire <- Resource.fromAutoCloseable(IO.blocking(HttpWire(settings.endpoint, settings.connectTimeout, settings.maxAnswerBytes)))
-      ready <- Resource.eval(lend(new Reader(engine, wire, settings), config, seen))
+      ready <- lend(new Reader(engine, wire, settings), config, seen)
     } yield ready
 
   private def trusted(config: Config, resolution: EmbeddingResolution, probed: Probe): TransferCommandBindings.Authority = {
@@ -295,14 +294,14 @@ private[chronicle] object ClickHouseImportedStoreStart {
   }
 
   /** On the engine that will serve: the occurrence again, before any writable port exists. */
-  private def lend(reader: Reader, config: Config, seen: ClickHouseImportedStoreEvidence.Facts): IO[ClickHouseDeclaredBootstrap.Ready] =
-    reader.facts.flatMap { again =>
+  private def lend(reader: Reader, config: Config, seen: ClickHouseImportedStoreEvidence.Facts): Resource[IO, ClickHouseDeclaredBootstrap.Ready] =
+    ClickHouseStorage.dispatcher.evalMap { submit => reader.facts.flatMap { again =>
       if (again != seen) IO.raiseError(Refused(Reason.Moved, "the completed import changed before its acquisition"))
       else IO {
         val catalog = IndexProfileCatalog.current(config)
-        val native = ClickHouseStorage.withHeadWrites(reader.engine, config, catalog, IORuntime.global, StorageLimits.of(reader.settings), UnitSeam.none, None, () => ())
+        val native = ClickHouseStorage.serving(reader.engine, config, catalog, submit, StorageLimits.of(reader.settings), None)
         new ClickHouseDeclaredBootstrap.Ready(native, config, catalog, Nil,
           reader.engine.faulted *> IO.raiseError[Nothing](ClickHouseFailure(ClickHouseFailure.Kind.Fault)))
       }
-    }
+    }}
 }
