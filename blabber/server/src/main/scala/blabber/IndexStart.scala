@@ -2,7 +2,7 @@ package blabber
 
 import blabber.application.StoreFailures
 import blabber.domain.ConfigFault
-import blabber.retrieval.{EmbeddingClients, MessageIndexer, MessageProjection, ProjectionPolicy, SearchIndex}
+import blabber.retrieval.{BatchProjection, EmbeddingClients, MessageIndexer, MessageProjection, ProjectionPolicy, SearchIndex}
 import blabber.storage.{BlabberStorage, ChatReads, ChatStore, ChatTransaction, StoreOpening, TransferRefused}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
@@ -298,11 +298,11 @@ object IndexStart {
     * at once ([[StoreFailures.repeated]]). A store that goes on refusing, and any other failure of the store, ends
     * the start with that failure. Answers how many sources it gave the index, one for each retained Chat message:
     * under a profile that none of them was projected for before, each of them is queued to be embedded. */
-  def reproject(background: ChatStore, indexer: MessageIndexer, policy: ProjectionPolicy): IO[Long] = {
+  def reproject(background: ChatStore, indexer: BatchProjection, policy: ProjectionPolicy): IO[Long] = {
     val graph = new ModuleDef {
       include(logic[CheckedIO])
       make[ChatStore].fromValue(background)
-      make[MessageIndexer].fromValue(indexer)
+      make[BatchProjection].fromValue(indexer)
       make[ProjectionPolicy].fromValue(policy)
       make[ProjectionUnits[CheckedIO]].from[BackgroundUnits]
     }
@@ -314,13 +314,13 @@ object IndexStart {
     def transaction[A](work: ChatTransaction => A): F[Failure, A]
   }
   private[blabber] final class BackgroundUnits(background: ChatStore) extends ProjectionUnits[CheckedIO] {
-    def read[A](work: ChatReads => A): CheckedIO[Failure, A] = checked(StoreFailures.repeated(background.read(work)))
-    def transaction[A](work: ChatTransaction => A): CheckedIO[Failure, A] = checked(StoreFailures.repeated(background.transaction(work)))
+    def read[A](work: ChatReads => A): CheckedIO[Failure, A] = checked(background.read(work))
+    def transaction[A](work: ChatTransaction => A): CheckedIO[Failure, A] = checked(background.transaction(work))
   }
   private[blabber] trait Projection[F[+_, +_]] {
     def reproject: F[Failure, Long]
   }
-  private[blabber] final class Reproject[F[+_, +_]: Error2](background: ProjectionUnits[F], indexer: MessageIndexer, policy: ProjectionPolicy)
+  private[blabber] final class Reproject[F[+_, +_]: Error2](background: ProjectionUnits[F], indexer: BatchProjection, policy: ProjectionPolicy)
       extends Projection[F] {
     private def check(transaction: ChatReads): Unit = {
       transaction.chatMessagesOf(ProjectionLimit.smallestRefusable(policy.maxChunkBytes)).iterator.map(m => MessageProjection.chunkCount(m.body, policy.maxChunkBytes))
@@ -329,18 +329,20 @@ object IndexStart {
         }
     }
 
-    private def batch(id: String, after: Int, projected: Long): F[Failure, Long] = background.transaction { transaction =>
+    private def read[A](work: ChatReads => A): F[Failure, A] = StoreFailures.repeated(background.read(work))
+
+    private def batch(id: String, after: Int, projected: Long): F[Failure, Long] = StoreFailures.repeated(background.transaction { transaction =>
       transaction.lockRoom(id).flatMap { room =>
         val messages = transaction.chatMessages(room.id, None, after, ProjectionBatch)
         val sources = indexer.reproject(transaction, room, messages)
         messages.lastOption.map(last => (last.seq, sources))
       }
-    }.flatMap {
+    }).flatMap {
       case None => F.pure(projected)
       case Some((last, sources)) => batch(id, last, projected + sources)
     }
 
-    def reproject: F[Failure, Long] = background.read(check).flatMap(_ => background.read(_.roomIds)).flatMap { rooms =>
+    def reproject: F[Failure, Long] = read(check).flatMap(_ => read(_.roomIds)).flatMap { rooms =>
       def next(i: Int, total: Long): F[Failure, Long] =
         if (i == rooms.size) F.pure(total) else batch(rooms(i), 0, total).flatMap(count => next(i + 1, count))
       next(0, 0L)

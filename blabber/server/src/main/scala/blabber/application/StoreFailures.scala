@@ -1,10 +1,7 @@
 package blabber.application
 
 import blabber.storage.TransferRefused
-import cats.effect.IO
-import cats.syntax.all.*
 import izumi.functional.bio.{Error2, F}
-import ponygirls.runtime.{CheckedIO, CheckedIOError}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** What the service knows of a unit of work that its store failed ([[blabber.storage.ChatStore]], "Failures of the
@@ -25,11 +22,6 @@ object StoreFailures {
   def repeated[F[+_, +_]: Error2, E <: Throwable, A](unit: F[E, A]): F[E, A] = {
     def attempt(left: Int): F[E, A] = unit.catchAll(error => if (left > 0 && refusedForWriter(error)) attempt(left - 1) else F.fail(error))
     attempt(Repeats)
-  }
-  /** The projection at start still consumes the Cats store port directly. */
-  def repeated[A](unit: IO[A]): IO[A] = {
-    val checked = unit.map[Either[StorageFailure, A]](Right(_)).recover { case failed: StorageFailure => Left(failed) }
-    repeated[CheckedIO, StorageFailure, A](checked)(using new CheckedIOError).rethrow
   }
   /** What a log line names of a failure: the store's code of a classified failure, otherwise the class of the error;
     * never its text. */
