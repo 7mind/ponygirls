@@ -9,7 +9,7 @@ import chronicle.*
 // The case of MessageContextContract that pins the rows PostgreSQL's adapter charges between a context read's view
 // and its excerpts is registered by that leg alone: those rows are a backend's own.
 
-final class ArchiveMongoTest extends ArchiveContract(MongoAdapter)
+final class ArchiveMongoTest extends ArchiveContract(ponygirls.storage.Store.Mongo)
 final class SessionReadsMongoTest extends SessionReadsContract(MongoAdapter)
 final class SessionReadsBoundaryMongoTest extends SessionReadsBoundaryContract(MongoAdapter)
 final class SessionMessageSearchMongoTest extends SessionMessageSearchContract(MongoAdapter)

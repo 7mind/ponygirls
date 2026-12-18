@@ -12,15 +12,17 @@ final class OwnerProfilesClickHouseTest extends OwnerProfileContract(ClickHouseA
 final class OwnerOperationBoundClickHouseTest extends OwnerOperationBoundContract(ClickHouseAdapter)
 final class RebuildRetirementClickHouseTest extends RebuildRetirementContract(ClickHouseAdapter)
 
-final class ClickHouseRunAuthorizationTest extends RunAuthorizationContract {
-  def withFixture(f: RunAuthorizationFixture => IO[Unit]): Unit = ClickHouseSelectedFixture.withRunning(Fixtures.config()) { running =>
+final class ClickHouseRunAuthorizationTest extends RunAuthorizationContract(ponygirls.storage.Store.ClickHouse)
+
+private[chronicle] final class ClickHouseAuthorizationCases extends RunAuthorizationCases with org.scalatest.Assertions {
+  def run(f: RunAuthorizationFixture => IO[Unit]): Unit = ClickHouseSelectedFixture.withRunning(Fixtures.config()) { running =>
     val (store, auth, archive, runs) = running.root.authorizationFixture
     val original = Fixtures.snapshot()
     val source = archive.ingest("a", original)
     assert(running.root.publishEmpty("a"))
     store.share("a", "b")
     val reader = auth.browser(Fixtures.signIn(auth, LoginRequest("b", "synthetic"))._2)
-    assertEquals(running.root.reads.session("b", source.sessionId).ownerId, "a")
+    assertResult("a")(running.root.reads.session("b", source.sessionId).ownerId)
     f(new RunAuthorizationFixture {
       def authorization: RunAuthorization = runs
       def identity: Identity = reader

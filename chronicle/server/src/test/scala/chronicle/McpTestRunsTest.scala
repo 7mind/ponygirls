@@ -1,26 +1,44 @@
 package chronicle
 
 import cats.effect.{IO,Deferred,Ref,Resource}
-import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import distage.ModuleDef
+import chronicle.plugins.ChroniclePlugin
+import distage.{Activation,ModuleDef}
+import distage.StandardAxis.World
+import izumi.distage.testkit.model.TestConfig
+import ponygirls.testkit.{BackendSpec,CatsFixture}
 import io.circe.Json
 import java.util.UUID
 import scala.concurrent.duration.*
 
-class McpTestRunsTest extends munit.FunSuite {
-  import McpTestFixtures.*
-  override val munitTimeout = 120.seconds
-
-  private def runtime(tools: McpRunTools,model: McpTestModel,auth: RunAuthorization,clock: McpRunClock): Resource[IO,McpTestRuns] = {
-    val graph=new ModuleDef { include(plugins.ChroniclePlugin) }.overriddenBy(new ModuleDef {
+/** Each script owns its gates, clock and credentials. Use the same runner lifecycle as the application. */
+private final class ScriptedMcpRuns(encoding: McpRunPageEncoding) {
+  def apply(tools: McpRunTools,model: McpTestModel,auth: RunAuthorization,clock: McpRunClock): Resource[IO,McpTestRuns] = {
+    val script=new ModuleDef {
       make[McpRunTools].fromValue(tools)
       make[McpTestModel].fromValue(model)
       make[RunAuthorization].fromValue(auth)
       make[McpRunClock].fromValue(clock)
       make[McpRunPageEncoding].fromValue(encoding)
+    }
+    val production: distage.Module=ChroniclePlugin
+    ChronicleInjector().produceGet[McpTestRuns](production.overriddenBy(script)).toCats[IO]
+  }
+}
+
+final class McpTestRunsTest extends BackendSpec {
+  import McpTestFixtures.*
+  private val caseBound=120.seconds
+
+  override protected def config: TestConfig = {
+    val base=super.config
+    base.copy(activation=base.activation ++ Activation(World -> World.Mock),moduleOverrides=base.moduleOverrides ++ new ModuleDef {
+      make[McpRunPageEncoding].tagged(World.Mock).fromValue(McpTestFixtures.encoding)
+      make[ScriptedMcpRuns].tagged(World.Mock)
     })
-    ChronicleInjector().produceGet[McpTestRuns](graph).toCats[IO]
+  }
+  private def scenario(name: String)(body: ScriptedMcpRuns => IO[Unit]): Unit = name in {
+    (runtime: ScriptedMcpRuns,fixture: CatsFixture) => fixture.run(IO.defer(body(runtime)).timeout(caseBound))
   }
   private def code(result: Either[Throwable,?]): String = result.left.toOption match {
     case Some(error: DomainError) => error.code
@@ -28,8 +46,8 @@ class McpTestRunsTest extends munit.FunSuite {
     case None => fail("expected a domain error")
   }
 
-  test("BG: owner admission is the live authorization, so an owner outside any startup set is admitted and a revoked one is not") {
-    (for {
+  scenario("BG: owner admission is the live authorization, so an owner outside any startup set is admitted and a revoked one is not") { runtime =>
+    for {
       _ <- IO(Fixtures.config().copy(users=Nil).validate())
       auth <- authorization; time <- clock; tools <- ordinaryTools
       llm <- model(_ => IO.pure(finalReply("not callable")))
@@ -45,11 +63,11 @@ class McpTestRunsTest extends munit.FunSuite {
       }
       requests <- llm.requests.get
       _ <- IO(assertEquals(requests.size,0))
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: an invalid catalog refuses standalone acquisition before allocating an instance ID") {
-    (for {
+  scenario("BG: an invalid catalog refuses standalone acquisition before allocating an instance ID") { runtime =>
+    for {
       auth <- authorization; time <- clock
       llm <- model(_ => IO.pure(finalReply("not callable")))
       allocated <- Ref.of[IO,Boolean](false)
@@ -61,11 +79,11 @@ class McpTestRunsTest extends munit.FunSuite {
         assertEquals(code(result),"mcp-catalog")
         assert(!started)
       }
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: a malformed text tool result is refused before it enters the model context or trace") {
-    (for {
+  scenario("BG: a malformed text tool result is refused before it enters the model context or trace") { runtime =>
+    for {
       auth <- authorization; time <- clock
       tools <- McpTestFixtures.tools((access,_,_,_) => access.fresh.as(Json.obj("text"->Json.fromString("not an envelope"))))
       args=Json.obj("responseFormat"->Json.fromString("text"))
@@ -83,11 +101,11 @@ class McpTestRunsTest extends munit.FunSuite {
           }
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: search, use found ID, follow up, final; next run has no carry-over or hidden-reasoning trace") {
-    (for {
+  scenario("BG: search, use found ID, follow up, final; next run has no carry-over or hidden-reasoning trace") { runtime =>
+    for {
       auth <- authorization
       time <- clock
       tools <- ordinaryTools
@@ -129,11 +147,11 @@ class McpTestRunsTest extends munit.FunSuite {
           }
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG regression: caller cancellation cannot split state erasure from local fiber cancellation handoff") {
-    (for {
+  "BG regression: caller cancellation cannot split state erasure from local fiber cancellation handoff" in { (fixture: CatsFixture) =>
+    fixture.run((for {
       stopped <- Deferred[IO,Unit]
       worker <- IO.never[Unit].onCancel(stopped.complete(()).void).start
       handle <- Ref.of[IO,List[cats.effect.FiberIO[Unit]]](List(worker))
@@ -149,11 +167,11 @@ class McpTestRunsTest extends munit.FunSuite {
       didStop <- stopped.tryGet
       _ <- worker.cancel
       _ <- IO { assertEquals(erased,Nil); assertEquals(didStop,Some(())) }
-    } yield ()).unsafeRunSync()
+    } yield ()).timeout(caseBound))
   }
 
-  test("BG regression: race winner consumption adopts loser ownership before caller cancellation") {
-    (for {
+  "BG regression: race winner consumption adopts loser ownership before caller cancellation" in { (fixture: CatsFixture) =>
+    fixture.run((for {
       stopped <- Deferred[IO,Unit]
       workerStarted <- Deferred[IO,Unit]; deadline <- Deferred[IO,Unit]
       adopted <- Deferred[IO,Unit]; release <- Deferred[IO,Unit]
@@ -168,11 +186,11 @@ class McpTestRunsTest extends munit.FunSuite {
       didStop <- stopped.tryGet
       _ <- cleanup.get.flatMap(_.traverse_(_.cancel))
       _ <- IO(assertEquals(didStop,Some(())))
-    } yield ()).unsafeRunSync()
+    } yield ()).timeout(caseBound))
   }
 
-  test("BG regression: a self-cancelled provider cannot leave a permanently Running record") {
-    (for {
+  scenario("BG regression: a self-cancelled provider cannot leave a permanently Running record") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       timerOnly=new McpRunClock {
         def now: IO[java.time.Instant] = time.now
@@ -188,11 +206,11 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- IO { assertEquals(cancelled.state,McpRunState.Cancelled); assertEquals(cancelled.events,Nil) }
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BA: source admission is shared, checked before materialization, and thread safe") {
-    (for {
+  "BA: source admission is shared, checked before materialization, and thread safe" in { (fixture: CatsFixture) =>
+    fixture.run((for {
       admission <- ReadAdmission.limited(64L)
       _ <- IO(admission.consume(32L))
       _ <- IO(admission.consume(32L))
@@ -204,11 +222,11 @@ class McpTestRunsTest extends munit.FunSuite {
       results <- List.fill(200)(IO(concurrent.consume(1L)).attempt).parSequence
       _ <- IO(assertEquals(results.count(_.isRight),100))
       _ <- IO(ReadAdmission.unlimited.consume(Long.MaxValue))
-    } yield ()).unsafeRunSync()
+    } yield ()).timeout(caseBound))
   }
 
-  test("BG: detached start, duplicate observation, changed prompt conflict, owner-wide concurrent admission") {
-    (for {
+  scenario("BG: detached start, duplicate observation, changed prompt conflict, owner-wide concurrent admission") { runtime =>
+    for {
       auth <- authorization
       time <- clock
       tools <- ordinaryTools
@@ -239,11 +257,11 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- settled(runner,identity,catalog.instanceId,id)
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: cancellation interrupts the initial authority check before admission and does not reserve the run ID") {
-    (for {
+  scenario("BG: cancellation interrupts the initial authority check before admission and does not reserve the run ID") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       entered <- Deferred[IO,Unit]; interrupted <- Deferred[IO,Unit]
       llm <- model(_ => IO.pure(finalReply("accepted")))
@@ -267,11 +285,11 @@ class McpTestRunsTest extends munit.FunSuite {
           }
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: simultaneous starts admit exactly one active run per owner, including separate cookies") {
-    (for {
+  scenario("BG: simultaneous starts admit exactly one active run per owner, including separate cookies") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       llm <- model(_ => IO.never)
       _ <- runtime(tools,llm,auth,time).use { runner => runner.connection(UUID.randomUUID()).use { connection =>
@@ -284,11 +302,11 @@ class McpTestRunsTest extends munit.FunSuite {
           }
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: cancel during provider call erases, forbids late completion, and does not claim zero provider cost") {
-    (for {
+  scenario("BG: cancel during provider call erases, forbids late completion, and does not claim zero provider cost") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       entered <- Deferred[IO,Unit]; release <- Deferred[IO,Unit]
       llm <- model(_ => entered.complete(()).void *> IO.uncancelable(_ => release.get).as(finalReply("late private completion")))
@@ -310,11 +328,11 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- IO(assertEquals(requests.size,1))
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: disconnect cancels only originating socket; same-cookie other tab can inspect erased metadata") {
-    (for {
+  scenario("BG: disconnect cancels only originating socket; same-cookie other tab can inspect erased metadata") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       entered <- Deferred[IO,Unit]
       llm <- model(_ => entered.complete(()).void *> IO.never)
@@ -335,11 +353,11 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- IO(assertEquals(code(restart),"mcp-disconnected"))
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: closing an unrelated tab does not cancel active run; start waiting on authorization cannot resurrect closed socket") {
-    (for {
+  scenario("BG: closing an unrelated tab does not cancel active run; start waiting on authorization cannot resurrect closed socket") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       llm <- model(_ => IO.never)
       _ <- runtime(tools,llm,auth,time).use { runner => runner.connection(UUID.randomUUID()).use { origin =>
@@ -361,11 +379,11 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- IO(assertEquals(code(result),"mcp-disconnected"))
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: whole deadline and retention use local monotonic time; terminal expiry never authorizes replay") {
-    (for {
+  scenario("BG: whole deadline and retention use local monotonic time; terminal expiry never authorizes replay") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       llm <- model(_ => IO.never)
       _ <- runtime(tools,llm,auth,time).use { runner => runner.connection(UUID.randomUUID()).use { connection =>
@@ -397,11 +415,11 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- IO { assertEquals(expired.state,McpRunState.Expired); assertEquals(expired.events,Nil) }
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG regression: whole-run timer publishes Expired without awaiting a cancellation-resistant provider") {
-    (for {
+  scenario("BG regression: whole-run timer publishes Expired without awaiting a cancellation-resistant provider") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       entered <- Deferred[IO,Unit]; release <- Deferred[IO,Unit]
       timerOnly=new McpRunClock {
@@ -420,11 +438,11 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- IO { assertEquals(expired.state,McpRunState.Expired); assertEquals(expired.events,Nil) }
         } yield ()).guarantee(release.complete(()).void)
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG regression: disconnect cannot relabel Expired into a replay-observable Cancelled run") {
-    (for {
+  scenario("BG regression: disconnect cannot relabel Expired into a replay-observable Cancelled run") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       llm <- model(_ => IO.pure(finalReply("done")))
       _ <- runtime(tools,llm,auth,time).use { runner =>
@@ -440,11 +458,11 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- runner.connection(UUID.randomUUID()).use { connection => runner.start(identity,connection,catalog.instanceId,id,"expire then disconnect").attempt.map { result => assertEquals(code(result),"mcp-run-uncertain") } }
         } yield ()
       }
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG regression: repeated authorization loss does not restart terminal retention") {
-    (for {
+  scenario("BG regression: repeated authorization loss does not restart terminal retention") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       llm <- model(_ => IO.pure(finalReply("done")))
       _ <- runtime(tools,llm,auth,time).use { runner => runner.connection(UUID.randomUUID()).use { connection =>
@@ -460,12 +478,12 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- IO { assertEquals(expired.state,McpRunState.Expired); assertEquals(expired.events,Nil) }
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: complete and failed traces are reauthorized; ACL ABA and cookie expiry erase permanently") {
-    List(false,true).foreach { failed =>
-      (for {
+  scenario("BG: complete and failed traces are reauthorized; ACL ABA and cookie expiry erase permanently") { runtime =>
+    List(false,true).traverse_ { failed =>
+      for {
         auth <- authorization; time <- clock; tools <- ordinaryTools
         llm <- model { request =>
           if(!failed) IO.pure(finalReply("private terminal response"))
@@ -493,14 +511,14 @@ class McpTestRunsTest extends munit.FunSuite {
             _ <- IO(assertEquals(code(cookie),"unauthorized"))
           } yield ()
         }}
-      } yield ()).unsafeRunSync()
+      } yield ()
     }
   }
 
-  test("BG: a failed caller lookup preserves the trace unless the credential was revoked; a failed snapshot verification always erases it") {
+  scenario("BG: a failed caller lookup preserves the trace unless the credential was revoked; a failed snapshot verification always erases it") { runtime =>
     val defect=new IllegalStateException("synthetic verification defect")
-    List[Throwable](defect,StorageFailure(StorageFailureClass.Unavailable,None,defect)).foreach { failure =>
-      (for {
+    List[Throwable](defect,StorageFailure(StorageFailureClass.Unavailable,None,defect)).traverse_ { failure =>
+      for {
         auth <- authorization; time <- clock; tools <- ordinaryTools
         verification <- Ref.of[IO,IO[Unit]](IO.unit)
         checked=new RunAuthorization {
@@ -537,12 +555,12 @@ class McpTestRunsTest extends munit.FunSuite {
             }
           } yield ()
         }}
-      } yield ()).unsafeRunSync()
+      } yield ()
     }
   }
 
-  test("BG: revocation erases all records for that credential only, after validating page bounds") {
-    (for {
+  scenario("BG: revocation erases all records for that credential only, after validating page bounds") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       llm <- model(_ => IO.pure(finalReply("retained")))
       _ <- runtime(tools,llm,auth,time).use { runner => runner.connection(UUID.randomUUID()).use { connection =>
@@ -571,11 +589,11 @@ class McpTestRunsTest extends munit.FunSuite {
           }
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: stale authorization verification cannot return private trace after cancellation") {
-    (for {
+  scenario("BG: stale authorization verification cannot return private trace after cancellation") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       llm <- model(_ => IO.pure(finalReply("must not escape")))
       _ <- runtime(tools,llm,auth,time).use { runner => runner.connection(UUID.randomUUID()).use { connection =>
@@ -595,11 +613,11 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- IO(assertEquals(empty.events,Nil))
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG regression: cancel verification racing normal completion still erases the newly terminal trace") {
-    (for {
+  scenario("BG regression: cancel verification racing normal completion still erases the newly terminal trace") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       providerEntered <- Deferred[IO,Unit]; providerRelease <- Deferred[IO,Unit]
       llm <- model(_ => providerEntered.complete(()).void *> providerRelease.get.as(finalReply("must be erased")))
@@ -619,11 +637,11 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- IO { assertEquals(cancelled.state,McpRunState.Cancelled); assertEquals(cancelled.events,Nil) }
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: nested tool await rechecks authority; security failures abort instead of entering model context") {
-    (for {
+  scenario("BG: nested tool await rechecks authority; security failures abort instead of entering model context") { runtime =>
+    for {
       auth <- authorization; time <- clock
       entered <- Deferred[IO,Unit]; release <- Deferred[IO,Unit]
       tools <- McpTestFixtures.tools { (access,_,_,admission) =>
@@ -646,14 +664,14 @@ class McpTestRunsTest extends munit.FunSuite {
           }
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: complete logical tool arguments/results/final text reconstruct exactly from escaped scalar-safe bounded pages") {
+  scenario("BG: complete logical tool arguments/results/final text reconstruct exactly from escaped scalar-safe bounded pages") { runtime =>
     val payload="\"\\\n🙂"*7000
     val result=Json.obj("text"->Json.fromString(payload))
     val args=Json.obj("q"->Json.fromString("\"\\🙂"*1000))
-    (for {
+    for {
       auth <- authorization; time <- clock
       tools <- McpTestFixtures.tools((access,_,_,admission) => access.fresh *> IO { admission.consume(64L); result })
       llm <- model { request => IO.pure {
@@ -691,11 +709,11 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- IO(assert(invalid.forall(result => code(result)=="invalid")))
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: current-incarnation eviction remains uncertain; owner and credential bindings cannot be substituted") {
-    (for {
+  scenario("BG: current-incarnation eviction remains uncertain; owner and credential bindings cannot be substituted") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       llm <- model(_ => IO.pure(finalReply("done")))
       _ <- runtime(tools,llm,auth,time).use { runner => runner.connection(UUID.randomUUID()).use { connection =>
@@ -713,11 +731,11 @@ class McpTestRunsTest extends munit.FunSuite {
           }
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: admission-incarnation rotation preserves older active runs and their cancellation authority") {
-    (for {
+  scenario("BG: admission-incarnation rotation preserves older active runs and their cancellation authority") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       entered <- Deferred[IO,Unit]
       llm <- model { request =>
@@ -735,7 +753,7 @@ class McpTestRunsTest extends munit.FunSuite {
           }
           next <- runner.catalog(identity)
           old <- runner.start(identity,connection,initial.instanceId,held,"hold older incarnation")
-          _ <- IO { assertNotEquals(next.instanceId,initial.instanceId); assert(old.state.active) }
+          _ <- IO { assert(next.instanceId!=initial.instanceId); assert(old.state.active) }
           cancelled <- runner.cancel(identity,initial.instanceId,held)
           _ <- IO { assertEquals(cancelled.instanceId,initial.instanceId); assertEquals(cancelled.state,McpRunState.Cancelled); assertEquals(cancelled.events,Nil) }
           fresh <- IO(UUID.randomUUID())
@@ -744,11 +762,11 @@ class McpTestRunsTest extends munit.FunSuite {
           _ <- IO(assertEquals(done.state,McpRunState.Complete))
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 
-  test("BG: current-incarnation tombstones and rollover preserve uncertainty without permanent saturation") {
-    (for {
+  scenario("BG: current-incarnation tombstones and rollover preserve uncertainty without permanent saturation") { runtime =>
+    for {
       auth <- authorization; time <- clock; tools <- ordinaryTools
       llm <- model(_ => IO.pure(finalReply("done")))
       _ <- runtime(tools,llm,auth,time).use { runner => runner.connection(UUID.randomUUID()).use { connection =>
@@ -757,7 +775,7 @@ class McpTestRunsTest extends munit.FunSuite {
           ids <- IO(List.fill(McpRunLimits.maximumSeenRuns)(UUID.randomUUID()))
           _ <- ids.traverse_ { id => runner.start(identity,connection,catalog.instanceId,id,"same").void *> settled(runner,identity,catalog.instanceId,id).void }
           next <- runner.catalog(identity)
-          _ <- IO(assertNotEquals(next.instanceId,catalog.instanceId))
+          _ <- IO(assert(next.instanceId!=catalog.instanceId))
           known <- runner.start(identity,connection,catalog.instanceId,ids.last,"same")
           old <- runner.start(identity,connection,catalog.instanceId,ids.head,"same").attempt
           unknown <- runner.start(identity,connection,catalog.instanceId,UUID.randomUUID(),"same").attempt
@@ -772,6 +790,6 @@ class McpTestRunsTest extends munit.FunSuite {
           }
         } yield ()
       }}
-    } yield ()).unsafeRunSync()
+    } yield ()
   }
 }
