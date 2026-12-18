@@ -1,13 +1,16 @@
 package ponygirls.auth
 
+import distage.StandardAxis.Repo
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.sql.{Connection, DriverManager}
 import java.time.Instant
 import scala.collection.mutable
 import scala.util.Using
 
-final class PostgresAccountSuite extends AccountContract {
-  override protected def withRepository(body: AccountRepository => Unit): Unit = {
+private[auth] final class PostgresRepositoryFixture(users: Vector[AccountUser]) extends RepositoryFixture {
+  import org.scalatest.Assertions.{assert, assume, fail}
+
+  def apply(body: AccountRepository => Unit): Unit = {
     val jdbc = sys.env.get("ACCOUNT_TEST_JDBC")
     if (jdbc.isEmpty) {
       assert(!sys.env.contains("ACCOUNT_REQUIRE_POSTGRES"), "PostgreSQL required")
@@ -22,6 +25,17 @@ final class PostgresAccountSuite extends AccountContract {
         body(new PostgresAccounts(connection))
       } finally connection.rollback()
     }
+  }
+
+  def required(): Connection = {
+    val jdbc = sys.env.getOrElse("ACCOUNT_TEST_JDBC", fail("PostgreSQL required: run shared/service-auth/scripts/test-postgres.sh or nix/tests/shared-jvm.sh"))
+    DriverManager.getConnection(jdbc, "account_test", "synthetic-test-password")
+  }
+}
+
+final class PostgresAccountSuite extends AccountContract(Repo.Prod) {
+  private def postgresCase(name: String)(body: PostgresRepositoryFixture => Unit): Unit = name in {
+    (fixture: PostgresRepositoryFixture) => withinCase(body(fixture))
   }
 
   // ---- what PostgreSQL alone can show of the rows of slice L1: the statements, and the tables an older binary made ----
@@ -39,9 +53,8 @@ final class PostgresAccountSuite extends AccountContract {
   /** `body` over the connection of a case as `withRepository` prepares it (the tables, no session and no token, the
     * contract's users installed), over the same connection with its statements recorded, and those statements; in
     * one transaction, which is rolled back. */
-  private def recorded(body: (Connection, Connection, mutable.ArrayBuffer[String]) => Unit): Unit = {
-    val jdbc = sys.env.getOrElse("ACCOUNT_TEST_JDBC", fail("PostgreSQL required: run shared/service-auth/scripts/test-postgres.sh or nix/tests/shared-jvm.sh"))
-    Using.resource(DriverManager.getConnection(jdbc, "account_test", "synthetic-test-password")) { c =>
+  private def recorded(fixture: PostgresRepositoryFixture)(body: (Connection, Connection, mutable.ArrayBuffer[String]) => Unit): Unit = {
+    Using.resource(fixture.required()) { c =>
       c.setAutoCommit(false)
       try {
         AccountSql.initialize(c)
@@ -61,8 +74,8 @@ final class PostgresAccountSuite extends AccountContract {
   private def olderToken(c: Connection, id: String, digest: String): Unit =
     exec(c, s"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,revoked) VALUES('$id','alice','$digest','Older','$At'::timestamptz,false)")
 
-  test("PostgreSQL: on tables of account schema 2 as an older binary left them the initialiser adds the three columns once, after one read of the catalog, and the rows there read with the standard values; run again it reads the catalog and alters nothing; the version stays 2, and the older binary's statements work on the tables after it") {
-    recorded { (c, traced, statements) =>
+  postgresCase("PostgreSQL: on tables of account schema 2 as an older binary left them the initialiser adds the three columns once, after one read of the catalog, and the rows there read with the standard values; run again it reads the catalog and alters nothing; the version stays 2, and the older binary's statements work on the tables after it") { fixture =>
+    recorded(fixture) { (c, traced, statements) =>
       // A schema of this case's own, in which the tables are made by the statements of the code before (455be7d1).
       exec(c, "CREATE SCHEMA account_rows_older")
       exec(c, "SET LOCAL search_path TO account_rows_older")
@@ -132,10 +145,9 @@ final class PostgresAccountSuite extends AccountContract {
 
   /** `body` over two more connections on a schema of the case's own, committed, with the tables as the code of
     * 455be7d1 made them (no column added since) and one token; the schema is dropped afterwards. */
-  private def older(schema: String)(body: (Connection, Connection, Connection) => Unit): Unit = {
-    val jdbc = sys.env.getOrElse("ACCOUNT_TEST_JDBC", fail("PostgreSQL required: run shared/service-auth/scripts/test-postgres.sh or nix/tests/shared-jvm.sh"))
-    def connect(): Connection = { val c = DriverManager.getConnection(jdbc, "account_test", "synthetic-test-password"); exec(c, s"SET search_path TO $schema"); c }
-    Using.resource(DriverManager.getConnection(jdbc, "account_test", "synthetic-test-password")) { owner =>
+  private def older(fixture: PostgresRepositoryFixture, schema: String)(body: (Connection, Connection, Connection) => Unit): Unit = {
+    def connect(): Connection = { val c = fixture.required(); exec(c, s"SET search_path TO $schema"); c }
+    Using.resource(fixture.required()) { owner =>
       exec(owner, s"DROP SCHEMA IF EXISTS $schema CASCADE")
       exec(owner, s"CREATE SCHEMA $schema")
       try {
@@ -160,8 +172,8 @@ final class PostgresAccountSuite extends AccountContract {
     ("read the tokens' table and writes it, as a token's issue or revocation does", "ponygirls_account_tokens", "ALTER TABLE ponygirls_account_tokens"),
     ("read the sessions' table and writes it and the tokens', as a sign-out and an issue do", "ponygirls_account_sessions", "ALTER TABLE ponygirls_account_sessions")
   ).foreach { (what, read, waitsAt) =>
-    test(s"PostgreSQL: the initialiser's first run beside a serving unit that has $what: the initialiser waits for the unit and upgrades no lock, the unit's writes go through, and both succeed") {
-      older("account_rows_first_start") { (unit, initialiser, watcher) =>
+    postgresCase(s"PostgreSQL: the initialiser's first run beside a serving unit that has $what: the initialiser waits for the unit and upgrades no lock, the unit's writes go through, and both succeed") { fixture =>
+      older(fixture, "account_rows_first_start") { (unit, initialiser, watcher) =>
         unit.setAutoCommit(false); initialiser.setAutoCommit(false)
         def scalar(c: Connection, sql: String): String = Using.resource(c.createStatement())(statement => Using.resource(statement.executeQuery(sql)) { r => r.next(); r.getString(1) })
         // The unit of a serving process, of the code before: it reads, and is held before it writes.
@@ -192,8 +204,8 @@ final class PostgresAccountSuite extends AccountContract {
     }
   }
 
-  test("PostgreSQL: the two inserts name the new columns, with no end, the token's scopes and whether configuration manages it; a session without an end is resolved by the statements of before, and the database's clock is asked by one statement for a session that has an end") {
-    recorded { (c, traced, statements) =>
+  postgresCase("PostgreSQL: the two inserts name the new columns, with no end, the token's scopes and whether configuration manages it; a session without an end is resolved by the statements of before, and the database's clock is asked by one statement for a session that has an end") { fixture =>
+    recorded(fixture) { (c, traced, statements) =>
       val accounts = new Accounts(new PostgresAccounts(traced))
       val derived = DerivedBefore.signIn("synthetic-account-password", users.flatMap(_.passwordHash).head)
       val session = accounts.login(users, "alice", "synthetic-account-password", derived)
@@ -225,9 +237,9 @@ final class PostgresAccountSuite extends AccountContract {
     }
   }
 
-  test("PostgreSQL: a row whose scopes are no list of texts is a fault of the read, never a default: a null among them, more than one dimension") {
+  postgresCase("PostgreSQL: a row whose scopes are no list of texts is a fault of the read, never a default: a null among them, more than one dimension") { fixture =>
     Vector("ARRAY['read', NULL]::text[]", "ARRAY[ARRAY['read'], ARRAY['raw']]::text[]").foreach { scopes =>
-      recorded { (c, _, _) =>
+      recorded(fixture) { (c, _, _) =>
         exec(c, s"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,revoked,scopes,managed) VALUES('issued-odd','alice','$Digest','Odd','$At'::timestamptz,false,$scopes,false)")
         val rows = new PostgresAccounts(c)
         Vector[(String, () => Any)]("by id" -> (() => rows.token("issued-odd")), "by digest" -> (() => rows.tokenByDigest(Digest)), "of the owner" -> (() => rows.tokens("alice")),
@@ -241,8 +253,8 @@ final class PostgresAccountSuite extends AccountContract {
 
   // ---- what PostgreSQL alone can show of the operations of slice L2: the statements ----
 
-  test("PostgreSQL: pin is a lock on the credential's row, for writing on a session and shared on a token, and endSession the pin and the delete, without an advisory lock; a rotation names neither the row's owner nor its creation time; a sweeping installation with managed tokens that finds nothing to change is one read each of the fingerprints, the sessions and the tokens under the directory's lock") {
-    recorded { (c, traced, statements) =>
+  postgresCase("PostgreSQL: pin is a lock on the credential's row, for writing on a session and shared on a token, and endSession the pin and the delete, without an advisory lock; a rotation names neither the row's owner nor its creation time; a sweeping installation with managed tokens that finds nothing to change is one read each of the fingerprints, the sessions and the tokens under the directory's lock") { fixture =>
+    recorded(fixture) { (c, traced, statements) =>
       val derived = DerivedBefore.signIn("synthetic-account-password", users.flatMap(_.passwordHash).head)
       val plain = new Accounts(new PostgresAccounts(c))
       val session = plain.login(users, "alice", "synthetic-account-password", derived)
@@ -269,8 +281,8 @@ final class PostgresAccountSuite extends AccountContract {
     }
   }
 
-  test("PostgreSQL: under the standard rules and without managed tokens the store's install sends the statements of installDeclared with reconcile, for a directory that is installed and for one that changes it") {
-    recorded { (c, traced, statements) =>
+  postgresCase("PostgreSQL: under the standard rules and without managed tokens the store's install sends the statements of installDeclared with reconcile, for a directory that is installed and for one that changes it") { fixture =>
+    recorded(fixture) { (c, traced, statements) =>
       ImperativeAccountSql.initialize(c)
       val derived = DerivedBefore.signIn("synthetic-account-password", users.flatMap(_.passwordHash).head)
       val session = new Accounts(new PostgresAccounts(c)).login(users, "bob", "synthetic-account-password", derived)

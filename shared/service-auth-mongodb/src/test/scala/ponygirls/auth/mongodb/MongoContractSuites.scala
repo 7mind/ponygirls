@@ -1,13 +1,22 @@
 package ponygirls.auth.mongodb
 
+import cats.effect.unsafe.IORuntime
+import distage.ModuleDef
+import distage.StandardAxis.Repo
 import java.time.Clock
-import ponygirls.auth.{AccountContract, AccountEffects, AccountRepository, AccountRules, AccountSessions, AccountStorage, AccountStorageContract, AccountStore, AccountUser,
-  Accounts, CheckedInstallation, DeclaredDirectory, DeclaredInstallation, Derived, IdentityHistory, ImperativeAccountContract, ImperativeAccounts, ImperativeSettings, LibraryParts, ImperativeBackend, ImperativeUserRepository, IndexingPolicy, IndexingPreferences, IndexingPreferencesContract, IndexingService, StoredSession,
+import org.scalatest.Assertions.fail
+import ponygirls.auth.{AccountContract, AccountEffects, AccountRepository, AccountRules, AccountStorage, AccountStorageContract, AccountStore, AccountUser,
+  Accounts, CheckedInstallation, DeclaredDirectory, DeclaredInstallation, ImperativeAccountContract, ImperativeBackend, ImperativeFixture, ImperativeUserRepository,
+  IndexingPolicy, IndexingPreferences, IndexingPreferencesContract, IndexingService, LibraryParts, RepositoryFixture, SessionSource, StorageFixture, StoredSession,
   StoredToken, StoredUser}
 import ponygirls.auth.http4s.PlaneSnapshot
 import scala.util.{Failure, Success, Try}
 
-final class MongoAccountSuite extends AccountContract {
+final class MongoAccountSuite extends AccountContract(Repo.Prod) {
+  override protected def production: ModuleDef = new ModuleDef {
+    make[RepositoryFixture].tagged(Repo.Prod).from(repositoryFixture)
+  }
+
   /** Every row as each read of the store gives it: the three tables, and each owner's sessions and tokens. */
   private final case class Held(users: Vector[StoredUser], sessions: Vector[StoredSession], tokens: Vector[StoredToken],
     owned: Vector[(String, Vector[StoredSession], Vector[StoredToken])], byKey: Vector[(Option[StoredSession], Option[StoredToken], Option[StoredToken])])
@@ -20,7 +29,7 @@ final class MongoAccountSuite extends AccountContract {
   }
   private final class Refused(cause: Throwable) extends RuntimeException(cause)
 
-  protected def withRepository(body: AccountRepository => Unit): Unit = TestStores.initialized { (_, engine) =>
+  private def repositoryFixture(users: Vector[AccountUser]): RepositoryFixture = body => TestStores.initialized { (_, engine) =>
     val before = engine.read(_.head)
     val ended = Try(engine.write { view =>
       val rows = new UnitRows(view, Some(view))
@@ -40,8 +49,18 @@ final class MongoAccountSuite extends AccountContract {
   }
 }
 
-final class MongoImperativeAccountSuite extends ImperativeAccountContract {
-  protected def withBackend(body: ImperativeBackend => Unit): Unit = TestStores.initialized { (_, engine) =>
+final class MongoImperativeAccountSuite extends MongoImperativeContract(SessionSource.Accounts)
+
+private[mongodb] abstract class MongoImperativeContract(source: SessionSource.AxisChoiceDef) extends ImperativeAccountContract(Repo.Prod, source) {
+  override protected def production: ModuleDef = new ModuleDef {
+    tag(Repo.Prod)
+    make[ImperativeFixture].tagged(SessionSource.Accounts).from[MongoImperativeFixture]
+    make[ImperativeFixture].tagged(SessionSource.Library).from[MongoLibraryFixture]
+  }
+}
+
+private final class MongoImperativeFixture extends ImperativeFixture {
+  def withBackend(body: ImperativeBackend => Unit): Unit = TestStores.initialized { (_, engine) =>
     body(new ImperativeBackend {
       def transaction[A](work: (ImperativeUserRepository, AccountRepository) => A): A = engine.write { view =>
         val rows = new UnitRows(view, Some(view))
@@ -53,15 +72,12 @@ final class MongoImperativeAccountSuite extends ImperativeAccountContract {
   }
 }
 
-final class MongoImperativeOverLibrarySessionsSuite extends ImperativeAccountContract {
+final class MongoImperativeOverLibrarySessionsSuite extends MongoImperativeContract(SessionSource.Library)
+
+private final class MongoLibraryFixture extends ImperativeFixture {
   private var current = Option.empty[AccountStore]
-  private def store: AccountStore = current.getOrElse(fail("no unit of work is running"))
-  override protected def library: Option[LibraryParts] = Some(new LibraryParts {
-    def sessions(directory: () => Vector[AccountUser]): AccountSessions = store.sessions(directory)
-    def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock): ImperativeAccounts =
-      store.imperativeOver(settings, declared, sessions, history, derived, clock)
-  })
-  protected def withBackend(body: ImperativeBackend => Unit): Unit = TestStores.initialized { (_, engine) =>
+  override def library: Option[LibraryParts] = Some(LibraryParts.over(current.getOrElse(fail("no unit of work is running"))))
+  def withBackend(body: ImperativeBackend => Unit): Unit = TestStores.initialized { (_, engine) =>
     body(new ImperativeBackend {
       def transaction[A](work: (ImperativeUserRepository, AccountRepository) => A): A = engine.write { view =>
         val rows = new UnitRows(view, Some(view))
@@ -88,13 +104,19 @@ final class MongoIndexingPreferencesSuite extends IndexingPreferencesContract {
   }
 }
 
-final class MongoAccountStorageSuite extends AccountStorageContract {
-  protected def withStorage(body: AccountStorage => Unit): Unit = TestStores.initialized((_, store) => body(TestStores.storage(store, Clock.systemUTC())))
-  protected def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit = TestStores.initialized { (_, engine) =>
+final class MongoAccountStorageSuite extends AccountStorageContract(Repo.Prod) {
+  override protected def production: ModuleDef = new ModuleDef {
+    make[StorageFixture].tagged(Repo.Prod).from[MongoStorageFixture]
+  }
+}
+
+private final class MongoStorageFixture(using IORuntime) extends StorageFixture {
+  def withStorage(body: AccountStorage => Unit): Unit = TestStores.initialized((_, store) => body(TestStores.storage(store, Clock.systemUTC())))
+  def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit = TestStores.initialized { (_, engine) =>
     val storage = new MongoAccountStorage(engine, Clock.systemUTC(), (_, fingerprints) => fingerprints, rules)
     body(storage, CheckedInstallation(storage.checked[PlaneSnapshot]((_, _) => ())))
   }
-  protected def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit = TestStores.initialized { (_, engine) =>
+  def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit = TestStores.initialized { (_, engine) =>
     val storage = new MongoAccountStorage(engine, Clock.systemUTC(), (_, fingerprints) => fingerprints, rules, _ => effects)
     body(storage, storage.checked[PlaneSnapshot]((_, _) => ()))
   }

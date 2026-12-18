@@ -1,11 +1,60 @@
 package ponygirls.auth
 
+import cats.effect.unsafe.IORuntime
+import distage.{Activation, DIKey, ModuleDef}
+import distage.StandardAxis.Repo
+import izumi.distage.testkit.model.TestConfig
 import java.time.Instant
+import java.util.concurrent.TimeoutException
+import ponygirls.testkit.BackendSpec
 import scala.collection.mutable
 import scala.util.Try
+import zio.{Task, ZIO}
 
-abstract class AccountContract extends munit.FunSuite with AccountRulesContract with AccountOperationsContract {
-  protected def withRepository(body: AccountRepository => Unit): Unit
+private[auth] abstract class AccountSpec(repo: Repo.AxisChoiceDef) extends BackendSpec {
+  protected def fixtures: ModuleDef
+  override protected def config: TestConfig = {
+    val base = super.config
+    base.copy(
+      activation = base.activation ++ Activation(Repo -> repo),
+      moduleOverrides = base.moduleOverrides ++ fixtures,
+      memoizationRoots = base.memoizationRoots + DIKey[IORuntime]
+    )
+  }
+
+  // Keep the entire synchronous operation, including the owner's commit or rollback, on the blocking thread.
+  protected final def withinCase(body: => Unit): Task[Unit] =
+    ZIO.attemptBlocking(body).timeoutFail(new TimeoutException("account contract case exceeded 30 seconds"))(zio.Duration.fromSeconds(30))
+}
+
+/** A fresh repository for each call: one case can need several independent transactions after refused writes. */
+private[auth] trait RepositoryFixture {
+  def apply(body: AccountRepository => Unit): Unit
+}
+
+abstract class AccountContract(repo: Repo.AxisChoiceDef) extends AccountSpec(repo) with AccountRulesContract with AccountOperationsContract {
+  protected def production: ModuleDef = new ModuleDef {
+    tag(Repo.Prod)
+    make[PostgresRepositoryFixture]
+    make[RepositoryFixture].using[PostgresRepositoryFixture]
+  }
+  protected final def fixtures: ModuleDef = new ModuleDef {
+    make[Vector[AccountUser]].fromEffect(() => ZIO.attemptBlocking {
+      prepareRules()
+      prepareOperations()
+      derived
+      users
+    })
+    make[RepositoryFixture].tagged(Repo.Dummy).from[MemoryRepositoryFixture]
+    include(production)
+  }
+  override protected def config: TestConfig = {
+    val base = super.config
+    base.copy(memoizationRoots = base.memoizationRoots + DIKey[Vector[AccountUser]])
+  }
+  protected final def rowsCase(name: String)(body: RepositoryFixture => Unit): Unit = name in {
+    (fixture: RepositoryFixture) => withinCase(body(fixture))
+  }
   private lazy val passwordHash = Password.hash("synthetic-account-password".toCharArray)
   protected def users: Vector[AccountUser] = Vector(
     AccountUser("alice", "human", "Alice", Some("alice"), Some(passwordHash), true, AccountOrigin.Declarative),
@@ -24,11 +73,6 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     derived.signIn("wrong", passwordHash)
     derived
   }
-  override def beforeAll(): Unit = {
-    super.beforeAll()
-    derived
-    ()
-  }
   /** The sign-ins of these cases, with the derivations made before their unit of work. */
   extension (accounts: Accounts) {
     private def login(users: Vector[AccountUser], login: String, password: String): AccountSession = accounts.login(users, login, password, derived)
@@ -38,7 +82,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
 
   private def rejected(code: String)(body: => Any): Unit = assertEquals(intercept[AccountFailure](body).code, code)
 
-  test("BG specified: password login creates a distinct durable browser-only credential") {
+  rowsCase("BG specified: password login creates a distinct durable browser-only credential") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val session = accounts.login(users, "alice", "synthetic-account-password")
@@ -54,7 +98,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: logout revokes a copied session without revoking API credentials or other sessions") {
+  rowsCase("BG specified: logout revokes a copied session without revoking API credentials or other sessions") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val first = accounts.login(users, "alice", "synthetic-account-password")
@@ -69,7 +113,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: atomic cross-account login replaces only the presented valid session") {
+  rowsCase("BG specified: atomic cross-account login replaces only the presented valid session") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val alice = accounts.login(users, "alice", "synthetic-account-password")
@@ -86,7 +130,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: failed replacement preserves the old session and stale cookies cannot block password login") {
+  rowsCase("BG specified: failed replacement preserves the old session and stale cookies cannot block password login") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val alice = accounts.login(users, "alice", "synthetic-account-password")
@@ -99,7 +143,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: session validity has no idle or absolute clock boundary") {
+  rowsCase("BG specified: session validity has no idle or absolute clock boundary") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val session = accounts.login(users, "alice", "synthetic-account-password")
@@ -109,7 +153,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: only human passwords log in, malformed and wrong credentials fail without state") {
+  rowsCase("BG specified: only human passwords log in, malformed and wrong credentials fail without state") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       Vector(("alice", "wrong"), ("missing", "synthetic-account-password"), ("agent", "synthetic-account-password")).foreach { case (login, password) =>
@@ -121,7 +165,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: owner removal disable and password replacement permanently invalidate sessions") {
+  rowsCase("BG specified: owner removal disable and password replacement permanently invalidate sessions") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       Vector("removed", "disabled", "password").foreach { mode =>
@@ -139,7 +183,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: issued bearer tokens persist, are owner-scoped, and cannot mint tokens") {
+  rowsCase("BG specified: issued bearer tokens persist, are owner-scoped, and cannot mint tokens") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val session = accounts.login(users, "alice", "synthetic-account-password")
@@ -166,7 +210,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: removed or disabled owners' issued tokens never revive after re-add") {
+  rowsCase("BG specified: removed or disabled owners' issued tokens never revive after re-add") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val session = accounts.login(users, "alice", "synthetic-account-password")
@@ -177,7 +221,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: account reconciliation also bounds retained revoked metadata") {
+  rowsCase("BG specified: account reconciliation also bounds retained revoked metadata") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val session = accounts.login(users, "alice", "synthetic-account-password")
@@ -189,7 +233,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: reconciling an unchanged directory reads fingerprints only, without locks or writes") {
+  rowsCase("BG specified: reconciling an unchanged directory reads fingerprints only, without locks or writes") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val session = accounts.login(users, "alice", "synthetic-account-password")
@@ -205,7 +249,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: reconciliation leaves owners outside its scope untouched while targeted revocation reaches them") {
+  rowsCase("BG specified: reconciliation leaves owners outside its scope untouched while targeted revocation reaches them") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val first = accounts.establish(merged, "carol", None).session
@@ -225,7 +269,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: establish has password-login session semantics and declarative login never selects an imperative entry") {
+  rowsCase("BG specified: establish has password-login session semantics and declarative login never selects an imperative entry") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       rejected("unauthorized")(accounts.login(merged, "carol", "synthetic-account-password"))
@@ -245,7 +289,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: active issued tokens have a bounded per-owner limit") {
+  rowsCase("BG specified: active issued tokens have a bounded per-owner limit") { withRepository =>
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val session = accounts.login(users, "alice", "synthetic-account-password")
@@ -257,7 +301,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
     }
   }
 
-  test("BG specified: the store keeps a session unique by digest and id and a token by id and digest, and refuses what its tables refuse") {
+  rowsCase("BG specified: the store keeps a session unique by digest and id and a token by id and digest, and refuses what its tables refuse") { withRepository =>
     val digest = Secrets.digest("synthetic-row")
     val other = Secrets.digest("synthetic-other-row")
     val session = StoredSession("session-synthetic", "alice", digest, Secrets.digest(passwordHash), None)
@@ -302,7 +346,7 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
   private val CreationTimes = Vector("0001-01-01T00:00:00Z", "1000-06-15T12:34:56.789012Z", "1582-10-04T23:59:59.999999Z", "1582-10-14T23:59:59.999999Z",
     "1582-10-15T00:00:00Z", "2026-12-03T18:07:19.123456Z").map(Instant.parse)
 
-  test("a token is read back with the creation time it was given, to the microsecond and at any date: the first instant of the year 1, the year 1000, either side of 15 October 1582, where a calendar changes, and now; the listing of its owner's tokens says that instant, and every read of the rows answers it") {
+  rowsCase("a token is read back with the creation time it was given, to the microsecond and at any date: the first instant of the year 1, the year 1000, either side of 15 October 1582, where a calendar changes, and now; the listing of its owner's tokens says that instant, and every read of the rows answers it") { withRepository =>
     withRepository { repository =>
       val session = new Accounts(repository).login(users, "alice", "synthetic-account-password")
       // The creation time of an issued token is the instant of the clock the account logic is given, on every store.
@@ -326,8 +370,10 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
   }
 }
 
-final class MemoryAccountSuite extends AccountContract {
-  protected def withRepository(body: AccountRepository => Unit): Unit = {
+final class MemoryAccountSuite extends AccountContract(Repo.Dummy)
+
+private[auth] final class MemoryRepositoryFixture(users: Vector[AccountUser]) extends RepositoryFixture {
+  def apply(body: AccountRepository => Unit): Unit = {
     val repository = new MemoryAccounts
     new Accounts(repository).reconcile(users)
     body(repository)

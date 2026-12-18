@@ -1,9 +1,13 @@
 package ponygirls.auth.clickhouse
 
-import cats.effect.unsafe.implicits.global
+import cats.effect.unsafe.IORuntime
+import distage.ModuleDef
+import distage.StandardAxis.Repo
 import java.time.Clock
-import ponygirls.auth.{AccountContract, AccountEffects, AccountRepository, AccountRules, AccountSessions, AccountStorage, AccountStorageContract, AccountStore, AccountUser,
-  Accounts, CheckedInstallation, DeclaredDirectory, DeclaredInstallation, Derived, IdentityHistory, ImperativeAccountContract, ImperativeAccounts, ImperativeSettings, LibraryParts, ImperativeBackend, ImperativeUserRepository, IndexingPolicy, IndexingPreferences, IndexingPreferencesContract, IndexingService, StoredSession,
+import org.scalatest.Assertions.fail
+import ponygirls.auth.{AccountContract, AccountEffects, AccountRepository, AccountRules, AccountStorage, AccountStorageContract, AccountStore, AccountUser,
+  Accounts, CheckedInstallation, DeclaredDirectory, DeclaredInstallation, ImperativeAccountContract, ImperativeBackend, ImperativeFixture, ImperativeUserRepository,
+  IndexingPolicy, IndexingPreferences, IndexingPreferencesContract, IndexingService, LibraryParts, RepositoryFixture, SessionSource, StorageFixture, StoredSession,
   StoredToken, StoredUser}
 import ponygirls.auth.http4s.PlaneSnapshot
 import scala.util.{Failure, Success, Try}
@@ -14,7 +18,11 @@ import scala.util.{Failure, Success, Try}
   * PostgreSQL leg rolls back, this one lets the unit end as the store ends it, and holds two things of that end which
   * the contract cannot: a unit in which the store refused a call commits nothing; any other unit commits, and a unit
   * that only reads then finds exactly the rows the case's unit read at its end, by every way of reading them. */
-final class ClickHouseAccountSuite extends AccountContract {
+final class ClickHouseAccountSuite extends AccountContract(Repo.Prod) {
+  override protected def production: ModuleDef = new ModuleDef {
+    make[RepositoryFixture].tagged(Repo.Prod).from(repositoryFixture)
+  }
+
   /** Every row as each read of the store gives it: the three tables, and each owner's sessions and tokens. */
   private final case class Held(users: Vector[StoredUser], sessions: Vector[StoredSession], tokens: Vector[StoredToken],
     owned: Vector[(String, Vector[StoredSession], Vector[StoredToken])], byKey: Vector[(Option[StoredSession], Option[StoredToken], Option[StoredToken])])
@@ -27,7 +35,7 @@ final class ClickHouseAccountSuite extends AccountContract {
   }
   private final class Refused(cause: Throwable) extends RuntimeException(cause)
 
-  protected def withRepository(body: AccountRepository => Unit): Unit = TestStores.engine { (_, engine) =>
+  private def repositoryFixture(users: Vector[AccountUser], runtime: IORuntime): RepositoryFixture = body => TestStores.engine { (_, engine) =>
     val ended = Try(TestStores.inline(engine) { view =>
       val rows = new UnitRows(view, Some(view))
       val repository = new AccountRows(rows)
@@ -37,7 +45,7 @@ final class ClickHouseAccountSuite extends AccountContract {
       try rows.verify() catch { case failure: Throwable => throw new Refused(failure) }
       held(repository)
     })
-    val after = engine.read(view => (view.head, held(new AccountRows(new UnitRows(view, None))))).unsafeRunSync()
+    val after = engine.read(view => (view.head, held(new AccountRows(new UnitRows(view, None))))).unsafeRunSync()(using runtime)
     ended match {
       case Success(seen) => assertEquals(after, (1L, seen), "a later unit does not read what the case's unit read of its own writes")
       case Failure(_: Refused) => assertEquals(after, (0L, Held(Vector.empty, Vector.empty, Vector.empty, Vector.empty, Vector.empty)), "a refused unit committed")
@@ -48,8 +56,18 @@ final class ClickHouseAccountSuite extends AccountContract {
 
 /** The imperative-account contract on ClickHouse: [[ImperativeRows]] and [[AccountRows]] under the imperative core and
   * `Accounts`, every contract transaction one unit of work of the engine, committed when its work returns. */
-final class ClickHouseImperativeAccountSuite extends ImperativeAccountContract {
-  protected def withBackend(body: ImperativeBackend => Unit): Unit = TestStores.engine { (_, engine) =>
+final class ClickHouseImperativeAccountSuite extends ClickHouseImperativeContract(SessionSource.Accounts)
+
+private[clickhouse] abstract class ClickHouseImperativeContract(source: SessionSource.AxisChoiceDef) extends ImperativeAccountContract(Repo.Prod, source) {
+  override protected def production: ModuleDef = new ModuleDef {
+    tag(Repo.Prod)
+    make[ImperativeFixture].tagged(SessionSource.Accounts).from[ClickHouseImperativeFixture]
+    make[ImperativeFixture].tagged(SessionSource.Library).from[ClickHouseLibraryFixture]
+  }
+}
+
+private final class ClickHouseImperativeFixture extends ImperativeFixture {
+  def withBackend(body: ImperativeBackend => Unit): Unit = TestStores.engine { (_, engine) =>
     body(new ImperativeBackend {
       def transaction[A](work: (ImperativeUserRepository, AccountRepository) => A): A = TestStores.inline(engine) { view =>
         val rows = new UnitRows(view, Some(view))
@@ -66,15 +84,12 @@ final class ClickHouseImperativeAccountSuite extends ImperativeAccountContract {
   * unit's rows (`AccountStore.sessions`), and the core is the store's over a caller's sessions
   * (`AccountStore.imperativeOver`). The contract's own reads and writes of the rows go through row stores of the same
   * unit, as in the suite above. */
-final class ClickHouseImperativeOverLibrarySessionsSuite extends ImperativeAccountContract {
+final class ClickHouseImperativeOverLibrarySessionsSuite extends ClickHouseImperativeContract(SessionSource.Library)
+
+private final class ClickHouseLibraryFixture extends ImperativeFixture {
   private var current = Option.empty[AccountStore]
-  private def store: AccountStore = current.getOrElse(fail("no unit of work is running"))
-  override protected def library: Option[LibraryParts] = Some(new LibraryParts {
-    def sessions(directory: () => Vector[AccountUser]): AccountSessions = store.sessions(directory)
-    def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock): ImperativeAccounts =
-      store.imperativeOver(settings, declared, sessions, history, derived, clock)
-  })
-  protected def withBackend(body: ImperativeBackend => Unit): Unit = TestStores.engine { (_, engine) =>
+  override def library: Option[LibraryParts] = Some(LibraryParts.over(current.getOrElse(fail("no unit of work is running"))))
+  def withBackend(body: ImperativeBackend => Unit): Unit = TestStores.engine { (_, engine) =>
     body(new ImperativeBackend {
       def transaction[A](work: (ImperativeUserRepository, AccountRepository) => A): A = TestStores.inline(engine) { view =>
         val rows = new UnitRows(view, Some(view))
@@ -104,14 +119,20 @@ final class ClickHouseIndexingPreferencesSuite extends IndexingPreferencesContra
 }
 
 /** [[AccountStorage]]'s own contract on ClickHouse: units of work side by side, those that only read at snapshots. */
-final class ClickHouseAccountStorageSuite extends AccountStorageContract {
-  protected def withStorage(body: AccountStorage => Unit): Unit = TestStores.storage(Clock.systemUTC())(body)
-  protected def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit = TestStores.engine { (_, engine) =>
+final class ClickHouseAccountStorageSuite extends AccountStorageContract(Repo.Prod) {
+  override protected def production: ModuleDef = new ModuleDef {
+    make[StorageFixture].tagged(Repo.Prod).from[ClickHouseStorageFixture]
+  }
+}
+
+private final class ClickHouseStorageFixture(using IORuntime) extends StorageFixture {
+  def withStorage(body: AccountStorage => Unit): Unit = TestStores.storage(Clock.systemUTC())(body)
+  def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit = TestStores.engine { (_, engine) =>
     val storage = new ClickHouseAccountStorage(engine, Clock.systemUTC(), (_, fingerprints) => fingerprints, rules)
     storage.initialize.unsafeRunSync()
     body(storage, CheckedInstallation(storage.checked[PlaneSnapshot]((_, _) => ())))
   }
-  protected def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit = TestStores.engine { (_, engine) =>
+  def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit = TestStores.engine { (_, engine) =>
     val storage = new ClickHouseAccountStorage(engine, Clock.systemUTC(), (_, fingerprints) => fingerprints, rules, _ => effects)
     storage.initialize.unsafeRunSync()
     body(storage, storage.checked[PlaneSnapshot]((_, _) => ()))
