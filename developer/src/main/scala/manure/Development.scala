@@ -2,21 +2,20 @@ package manure
 
 import cats.effect.IO
 import io.circe.Json
-import java.nio.file.Files
 import ponygirls.dev.{LocalServer,LocalSettings}
 import ponygirls.retrieval.EmbeddingTransport
 import scala.concurrent.duration.*
 
 final class Development extends LocalServer:
   override def serve(settings: LocalSettings,ready: IO[Unit]): IO[Unit] =
-    IO.blocking(configuration(settings)).flatMap(config => Main.serveMemory(config,settings.embeddings,ready))
+    val hash = settings.home.resolve("manure.sha256").toString
+    IO.blocking(configuration(settings,hash)).flatMap { config =>
+      settings.digests(hash).use(reader => Main.serveMemory(config,settings.embeddings,reader,ready))
+    }
 
-  private def configuration(settings: LocalSettings): Config =
+  private def configuration(settings: LocalSettings,hash: String): Config =
     Require(SecretCodec.canonical(settings.secret),"bad-envelope")
-    // Manure re-reads this digest for every bearer check. The launcher owns the private directory.
-    val hash = Files.createTempFile(settings.home,"manure-",".hash")
-    Files.writeString(hash,SecretCodec.sha256(settings.secret))
-    val token = Json.obj("id" -> Json.fromString("primary"),"hashFile" -> Json.fromString(hash.toString))
+    val token = Json.obj("id" -> Json.fromString("primary"),"hashFile" -> Json.fromString(hash))
     val user = Json.obj("id" -> Json.fromString("developer"),"type" -> Json.fromString("agent"),"tokens" -> Json.arr(token))
     val maxBytes = Json.fromLong(64L * 1024 * 1024)
     val config = Config.decode(Json.obj(

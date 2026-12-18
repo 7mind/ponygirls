@@ -9,6 +9,7 @@ import manure.plugins.{ManurePlugin,RuntimeServices,StorageWiring,StoreModules}
 import manure.storage.clickhouse.StoreCollection
 import manure.storage.{ConfinedDirectory,RootLease,RootLocked,TransferFailure}
 import ponygirls.auth.CredentialGate
+import ponygirls.auth.boundary.DigestReader
 import ponygirls.clickhouse.EngineConfig
 import ponygirls.runtime.{CatsIOInjector,CheckedIO,ProductionLauncher,ServerCommand,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage}
@@ -130,9 +131,10 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
     * brought up without a profile, and the manifest's ledger is neither read nor written. `lines` is given what the
     * start writes beside its failure, and afterwards each transition of the embedding service's binding. */
   private[manure] def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,RuntimeServices] =
-    buildResources(config,recover,provider,embedding(config,watch,lines),lines,identity)
+    buildResources(config,recover,provider,embedding(config,watch,lines),lines,identity,DigestReader.Bounded)
   private def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],
-    embeddings: => Resource[IO,Option[EmbeddingService]],lines: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig): Resource[IO,RuntimeServices] = for
+    embeddings: => Resource[IO,Option[EmbeddingService]],lines: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig,
+    digests: DigestReader): Resource[IO,RuntimeServices] = for
     storeFiles <- Resource.eval(Option.when(config.files == PayloadFiles.InStore)(
       stage("config",IO(config.validate()) *> StoreModules.storeFiles(config,activation(config)))).sequence)
     selected = activation(config)
@@ -147,7 +149,7 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
     gate <- Resource.eval(Semaphore[IO](1L))
     credentials <- CredentialGate.resource
     graph <- Resource.make(IO.pure(CatsIOInjector().produceGet[RuntimeServices](new ModuleDef {
-      include(ManurePlugin)
+      include(ManurePlugin.overriddenBy[Module](new ModuleDef { make[DigestReader].fromValue(digests) }))
       include(storage)
       make[Config].fromValue(StoreModules.withPayloadLimits(config))
       files.foreach(value => make[ConfinedDirectory].fromValue(value.payload))
@@ -220,23 +222,25 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
     runServer(path,ready,IO.sleep(StoreCollection.Interval),standardError,identity)
   private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit],collectionDelay: IO[Unit],
     collectionLog: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig): IO[Unit] = stage("config",servingConfig(path)).flatMap { (config,address) =>
-    serve(config,address,embedding(config,SearchEmbedding.Watch.production,standardError),ready,collectionDelay,collectionLog,clickHouseLimits)
+    serve(config,address,embedding(config,SearchEmbedding.Watch.production,standardError),ready,collectionDelay,collectionLog,clickHouseLimits,DigestReader.Bounded)
   }
   /** In-process serving takes its own declared embedding provider and readiness signal, not the command's
     * process-wide failure reporter. Never open a persistent store or a payload root with this provider. */
-  private[manure] def serveMemory(config: Config,embeddings: => Resource[IO,EmbeddingService],ready: IO[Unit]): IO[Unit] =
+  private[manure] def serveMemory(config: Config,embeddings: => Resource[IO,EmbeddingService],digests: DigestReader,ready: IO[Unit]): IO[Unit] =
     stage("config",IO {
       Require(config.store == StoreConfig.Memory && config.files == PayloadFiles.InStore &&
+        config.accounts.isEmpty && config.users.forall(_.passwordHashFile.isEmpty) &&
         config.loopbackDev && config.listenAddress == "127.0.0.1" && config.apiOrigin.host == config.listenAddress &&
         config.apiOrigin.port == config.port && config.embedding.exists(_.identity.isInstanceOf[EmbeddingIdentity.Declared]),"bad-envelope")
       listener(config)
     }).flatMap { address =>
-      serve(config,address,embeddings.map(Some(_)),(_,_) => ready,IO.sleep(StoreCollection.Interval),standardError,identity)
+      serve(config,address,embeddings.map(Some(_)),(_,_) => ready,IO.sleep(StoreCollection.Interval),standardError,identity,digests)
     }
   private def serve(config: Config,address: (Host,Port),embeddings: => Resource[IO,Option[EmbeddingService]],
-    ready: (String,Int) => IO[Unit],collectionDelay: IO[Unit],collectionLog: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig): IO[Unit] =
+    ready: (String,Int) => IO[Unit],collectionDelay: IO[Unit],collectionLog: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig,
+    digests: DigestReader): IO[Unit] =
     stage("assets",requireAssetDirectories(config)) *>
-      buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),embeddings,standardError,clickHouseLimits).use { services =>
+      buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),embeddings,standardError,clickHouseLimits,digests).use { services =>
     val sweeper = (IO.sleep(config.sweepInterval) *> services.artifacts.sweep().void.handleErrorWith(_ => IO.unit)).foreverM
     val indexer = services.worker.run
     // The loop that writes the models' readings: none for a lexical-only server. It is cancelled with the two above,
