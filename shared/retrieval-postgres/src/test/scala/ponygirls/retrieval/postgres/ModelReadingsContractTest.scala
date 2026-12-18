@@ -63,9 +63,11 @@ private[postgres] final class OwnReadingsBackend extends PgReadingsBackend {
   def drop(): Unit = { PostgresBackend.tx(c => Jdbc.exec(c,s"DROP SCHEMA $schema CASCADE")); () }
 }
 private[postgres] object OwnReadingsBackend extends ModuleDef {
-  make[OwnReadingsBackend].tagged(Repo.Prod).fromResource { (cats: CatsFixture) =>
-    cats.managed(Resource.make(IO.blocking(new OwnReadingsBackend))(own => IO.blocking(own.drop()))
+  make[Resource[IO,OwnReadingsBackend]].tagged(Repo.Prod).fromValue(
+    Resource.make(IO.blocking(new OwnReadingsBackend))(own => IO.blocking(own.drop()))
       .evalTap(own => IO.blocking(own.createTables())))
+  make[OwnReadingsBackend].tagged(Repo.Prod).fromResource { (schemas: Resource[IO,OwnReadingsBackend],cats: CatsFixture) =>
+    cats.managed(schemas)
   }
 }
 private[postgres] trait OnAdapterReadings extends BackendSpec {
@@ -88,14 +90,17 @@ final class PostgresModelReadingsOwnTablesContractTest extends ModelReadingsCont
     })
   }
   "MR: the tables of the offered definition are all that the units had: their schema holds the three and no other table, and the adapter's are not within their reach" in {
-    (own: OwnReadingsBackend,runtime: IORuntime,cats: CatsFixture) => cats.run(IO.interruptible {
+    (source: ReadingsSource,own: OwnReadingsBackend,runtime: IORuntime,cats: CatsFixture) => cats.run(IO.interruptible {
       import ReadingsFixtures.*
-      // Prove the units wrote to these tables even when this is the suite's first case.
-      open(own,runtime).record(first,minute,count(1))
+      // Prove the contract's source writes to these tables independently of the suite's other namespaces.
+      val f=open(source.open(),runtime)
+      f.record(first,minute,count(1))
       assertEquals(own.tx(c => Jdbc.rows(c,"SELECT t.relname FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=? AND t.relkind='r' ORDER BY t.relname",own.schema)(_.getString(1))),
         List("ch_model_adoptions","ch_model_hours","ch_model_minutes"))
       assertEquals(own.tx(c => Jdbc.one(c,"SELECT to_regclass(?) IS NULL",PostgresModelReadings.AdapterTables.minutes)(_.getBoolean(1))),Some(true))
       assert(own.tx(c => Jdbc.one(c,s"SELECT count(*) FROM ${own.tables.minutes}")(_.getLong(1))).exists(_>0L))
+      assertEquals(own.tx(c => Jdbc.one(c,s"SELECT value FROM ${own.tables.minutes} WHERE namespace=? AND writer=? AND minute=? AND series=?",
+        Jdbc.key(f.namespace),first,minute,completed.name)(_.getLong(1))),Some(1L))
     }.timeout(caseBound))
   }
 }
@@ -114,7 +119,10 @@ final class PostgresModelReadingsContractTest extends ModelReadingsContractTest 
     (backend: PgReadingsBackend,runtime: IORuntime,cats: CatsFixture) => cats.run(IO.interruptible(body(using backend,runtime)).timeout(caseBound))
   }
   private def ownCase(name: String)(body: IORuntime ?=> OwnReadingsBackend => Unit): Unit = name in {
-    (own: OwnReadingsBackend,runtime: IORuntime,cats: CatsFixture) => cats.run(IO.interruptible(body(using runtime)(own)).timeout(caseBound))
+    (schemas: Resource[IO,OwnReadingsBackend],runtime: IORuntime,cats: CatsFixture) =>
+      val checked=schemas.use(own => IO.interruptible(body(using runtime)(own)))
+      // Release masks cancellation. Observe a timeout that arrived during the drop before reporting success.
+      cats.run((checked *> IO.cede).timeout(caseBound))
   }
   private def Adapter(using backend: PgReadingsBackend): PostgresModelReadings.Tables = backend.tables
   private def tx[A](run: Connection => A)(using backend: PgReadingsBackend): A = backend.tx(run)
