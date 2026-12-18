@@ -2,6 +2,7 @@ package haystack.storage
 
 import haystack.storage.memory.{MemoryItemRepository, MemoryState, MemoryStorage}
 import cats.effect.{IO, Outcome, Resource}
+import cats.effect.unsafe.IORuntime
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import haystack.domain.*
@@ -29,6 +30,9 @@ import scala.jdk.CollectionConverters.*
   * without explicit test database credentials. Use test-postgres-scala.sh.
   */
 object TestSupport {
+  private[haystack] val ContractTimeout = 60.seconds
+  private[haystack] def runSync[A](program: IO[A])(using runtime: IORuntime): A = program.unsafeRunSync()
+
   val Alice = Principal("alice", "human", "t1")
   val Bot = Principal("bot", "agent", "t2")
   val Now = Instant.parse("2026-10-07T18:00:00Z")
@@ -546,12 +550,19 @@ object ClickHouseStorageAdapter extends StorageAdapter {
   * (`DerivationsOutsideUnits`): one in which a password is verified or hashed inside the work of a unit of work of the
   * account storage fails, on whatever store and behind whatever wrapper the case runs. The units are counted where a
   * suite hands the storage's accounts to its account service (`UnitsOpen.counted`). */
-abstract class ContractSuite extends munit.FunSuite with DerivationsOutsideUnits {
-  override val munitTimeout = 60.seconds
-  def run[A](program: IO[A]): A = program.unsafeRunSync()
+abstract class ContractSuite extends munit.FunSuite with DerivationsOutsideUnits with FaultChecks {
+  override val munitTimeout = TestSupport.ContractTimeout
+  def run[A](program: IO[A]): A = TestSupport.runSync(program)
+  protected def faultEquals[A](actual: A, expected: A): Unit = assertEquals(actual, expected)
+  protected def unexpectedFault(message: String): Nothing = fail(message)
+}
+
+private[haystack] trait FaultChecks {
+  protected def faultEquals[A](actual: A, expected: A): Unit
+  protected def unexpectedFault(message: String): Nothing
   def expectFault[A](program: IO[A], code: String, revision: Option[Long] = None): IO[Fault] = program.attempt.map {
-    case Left(f: Fault) => assertEquals(f.code, code); assertEquals(f.currentRevision, revision); f
-    case Left(other) => fail("expected typed " + code + ", got " + other.getClass.getName)
-    case Right(_) => fail("expected typed " + code + ", operation succeeded")
+    case Left(f: Fault) => faultEquals(f.code, code); faultEquals(f.currentRevision, revision); f
+    case Left(other) => unexpectedFault("expected typed " + code + ", got " + other.getClass.getName)
+    case Right(_) => unexpectedFault("expected typed " + code + ", operation succeeded")
   }
 }

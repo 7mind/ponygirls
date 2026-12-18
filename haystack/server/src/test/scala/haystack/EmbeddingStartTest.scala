@@ -1,13 +1,14 @@
 package haystack
 
 import cats.effect.{IO, Ref, Resource}
+import cats.effect.unsafe.IORuntime
 import cats.syntax.all.*
 import haystack.application.TestItems
 import haystack.auth.{AccountService, Auth}
 import haystack.domain.Fault
 import haystack.http.{Http, LiveHub, Wire}
 import haystack.retrieval.HaystackRetrieval
-import haystack.storage.{ClickHouseStorageAdapter, ContractSuite, HaystackStorage, ImportSource, ImportState, MemoryStorageAdapter, PostgresStorageAdapter, StorageAdapter, StoreUnderTest, TransferRefusal, TransferRefused}
+import haystack.storage.{ComponentSpec, HaystackStorage, ImportSource, ImportState, StorageAdapter, StoreUnderTest, TransferRefusal, TransferRefused}
 import haystack.storage.TestSupport.*
 import io.circe.Json
 import java.nio.file.{Files, Path}
@@ -18,6 +19,7 @@ import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.*
+import ponygirls.storage.Store
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -31,12 +33,13 @@ import scala.jdk.CollectionConverters.*
   * A case that needs a binding to notice what its service reports gives the start a short watch interval through
   * [[EmbeddingStart.Timing]]; `StartupConfigTest` holds the production values. `PostgresEmbeddingMainTest` and
   * `ClickHouseEmbeddingMainTest` run the same start as `Main` composes it, in a child JVM. */
-abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractSuite {
+abstract class EmbeddingStartContract(choice: Store.AxisChoiceDef) extends ComponentSpec(choice, 120.seconds) {
   import ControlledEmbedding.{manifest, space}
   import haystack.auth.AuthFixtures.{BotToken, config as authConfig, imperative, write}
   import haystack.auth.MainFixtures.{set, valid}
-  override val munitTimeout = 120.seconds
-  private def check(name: String)(body: World => IO[Unit])(implicit location: munit.Location): Unit = test(name + " [" + adapter.label + "]")(run(world.use(body)))
+  private def check(name: String)(body: World => IO[Unit]): Unit = caseName(name) in {
+    (adapter: StorageAdapter, runtime: IORuntime) => guarded(runtime)(world(adapter, runtime).use(body))
+  }
 
   private val indexing = IndexingPolicy.defaults
   private val First = manifest("revision-1", 3)
@@ -64,15 +67,17 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
 
   /** What a case has: a directory for its files, a controlled embedding service, an empty store, and every line its
     * starts and their bindings said, in their order. */
-  private final class World(val dir: Path, val service: ControlledEmbedding, val store: StoreUnderTest, val said: Ref[IO, List[String]])
-  private def world: Resource[IO, World] = for {
+  private final class World(val dir: Path, val service: ControlledEmbedding, val store: StoreUnderTest, val said: Ref[IO, List[String]])(using IORuntime) {
+    def beforeNextManifest(effect: => IO[Unit]): Unit = service.beforeNextManifest(() => runSync(effect))
+  }
+  private def world(adapter: StorageAdapter, runtime: IORuntime): Resource[IO, World] = for {
     dir <- Resource.make(IO.blocking(Files.createTempDirectory("haystack-embedding-start-"))) { dir => IO.blocking {
       val paths = Files.walk(dir); try paths.iterator.asScala.toVector.sortBy(_.getNameCount).reverse.foreach(Files.deleteIfExists(_)) finally paths.close()
     } }
     service <- Resource.fromAutoCloseable(IO(new ControlledEmbedding))
     store <- adapter.store
     said <- Resource.eval(Ref.of[IO, List[String]](Nil))
-  } yield new World(dir, service, store, said)
+  } yield new World(dir, service, store, said)(using runtime)
 
   private val files = new AtomicInteger
   /** The section `retrieval` of a complete configuration file whose embedding block reaches the case's service, with
@@ -497,7 +502,7 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
   check("a start whose saved adoption was replaced while it asked its embedding service fails conflict, writes nothing and says nothing, whether it would have adopted or kept; the next start decides on what it finds") { world =>
     val config = reported(world)
     /** While the next start asks the service, another process adopts `manifest`. */
-    def meanwhile(manifest: EmbeddingManifest, at: Instant): Unit = world.service.beforeNextManifest(() => run(world.store.adopt(manifest, ManifestSource.Reported, at)))
+    def meanwhile(manifest: EmbeddingManifest, at: Instant): Unit = world.beforeNextManifest(world.store.adopt(manifest, ManifestSource.Reported, at))
     val conflict = ("RetrievalError", "conflict")
     for {
       _ <- IO(world.service.serve(First))
@@ -679,27 +684,29 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
   }
 }
 
-final class MemoryEmbeddingStartTest extends EmbeddingStartContract(MemoryStorageAdapter)
+final class MemoryEmbeddingStartTest extends EmbeddingStartContract(Store.Memory)
 
 /** On PostgreSQL: a database of its own for each case, on the owned cluster. */
-final class PostgresEmbeddingStartTest extends EmbeddingStartContract(PostgresStorageAdapter)
+final class PostgresEmbeddingStartTest extends EmbeddingStartContract(Store.Postgres)
 
 /** On ClickHouse: a database of its own for each case, on the server the runner owns. */
-final class ClickHouseEmbeddingStartTest extends EmbeddingStartContract(ClickHouseStorageAdapter) {
-  test("a ClickHouse store that holds an adoption and nothing else is not empty: an import does not begin on it, and the adoption stays") {
-    val policy = haystack.retrieval.ProjectionPolicy("embedding-start-import", true, Vector.empty, 4096)
-    val source = ImportSource("postgresql://source.test:5432/haystack", "content-of-the-source")
-    val adopted = AdoptedManifest(ControlledEmbedding.manifest("revision-1", 3), ManifestSource.Reported, Instant.parse("2026-12-05T10:00:00Z"))
-    run(ClickHouseStorageAdapter.store.use { store =>
-      val target = store.target(policy, None, IndexingPolicy.defaults)
-      for {
-        empty <- target.importState; _ = assertEquals(empty, ImportState.Empty)
-        _ <- store.adopt(adopted.manifest, adopted.source, adopted.adoptedAt)
-        state <- target.importState; _ = assertEquals(state, ImportState.Occupied)
-        begun <- target.beginImport(Activity, source, "start").attempt
-        _ = assertEquals(begun.left.toOption.collect { case TransferRefused(refusal) => refusal }, Some(TransferRefusal.TargetOccupied))
-        adoptions <- store.adoptions; _ = assertEquals(adoptions, List(adopted))
-      } yield ()
-    })
+final class ClickHouseEmbeddingStartTest extends EmbeddingStartContract(Store.ClickHouse) {
+  "a ClickHouse store that holds an adoption and nothing else is not empty: an import does not begin on it, and the adoption stays" in {
+    (adapter: StorageAdapter, runtime: IORuntime) => guarded(runtime) {
+      val policy = haystack.retrieval.ProjectionPolicy("embedding-start-import", true, Vector.empty, 4096)
+      val source = ImportSource("postgresql://source.test:5432/haystack", "content-of-the-source")
+      val adopted = AdoptedManifest(ControlledEmbedding.manifest("revision-1", 3), ManifestSource.Reported, Instant.parse("2026-12-05T10:00:00Z"))
+      adapter.store.use { store =>
+        val target = store.target(policy, None, IndexingPolicy.defaults)
+        for {
+          empty <- target.importState; _ = assertEquals(empty, ImportState.Empty)
+          _ <- store.adopt(adopted.manifest, adopted.source, adopted.adoptedAt)
+          state <- target.importState; _ = assertEquals(state, ImportState.Occupied)
+          begun <- target.beginImport(Activity, source, "start").attempt
+          _ = assertEquals(begun.left.toOption.collect { case TransferRefused(refusal) => refusal }, Some(TransferRefusal.TargetOccupied))
+          adoptions <- store.adoptions; _ = assertEquals(adoptions, List(adopted))
+        } yield ()
+      }
+    }
   }
 }
