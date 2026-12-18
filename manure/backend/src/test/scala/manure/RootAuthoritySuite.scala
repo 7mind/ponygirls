@@ -1,8 +1,11 @@
 package manure
 
-import cats.effect.IO
+import cats.effect.{IO,Resource}
 import cats.effect.unsafe.implicits.global
+import distage.{Activation,Module,ModuleDef}
+import distage.StandardAxis.World
 import io.circe.Json
+import ponygirls.runtime.CatsIOInjector
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
 
@@ -34,6 +37,50 @@ final class RootAuthoritySuite extends munit.FunSuite:
       assertEquals(witness.pvUid,RootAuthorityFixture.PvUid)
       assertEquals(fixture.requests.get(),4)
     }}}.unsafeRunSync()
+  }
+  test("the simulated mount requires a development input and is absent from both real and command wiring") {
+    val path=Path.of("/mounted")
+    val witness=RootVolumeWitness(RootVolume("storage.example.test","owned"),"pod","pvc","pv",path)
+    val input=new ModuleDef { make[DevelopmentRootAuthority.Mount].fromValue(DevelopmentRootAuthority.Mount(path,witness)) }
+    def available(graph: Module,world: World.AxisChoiceDef): IO[Boolean] = IO.defer {
+      CatsIOInjector().produceGet[RootVolumeAuthority](graph,Activation(World -> world)).use(_ => IO.unit)
+    }.attempt.map(_.isRight)
+    (for
+      simulated <- available(DevelopmentRootAuthority ++ input,World.Mock)
+      missing <- available(DevelopmentRootAuthority,World.Mock)
+      real <- available(DevelopmentRootAuthority ++ input,World.Real)
+      command <- available(RootIdentityModule ++ input,World.Mock)
+    yield assert(simulated && !missing && !real && !command)).unsafeRunSync()
+  }
+  test("portable ownership checks policy, authority and receipt before consulting the mount") {
+    RootAuthorityFixture.resource.use { fixture =>
+      val backend=fixture.backend
+      val files=RootDirectories(backend.root,backend.lease,None,None)
+      val authority=new RootAuthorityProvider:
+        def resource(path: Path): Resource[IO,RootVolumeAuthority] =
+          assertEquals(path,backend.rootPath)
+          fixture.authority.map(identity[RootVolumeAuthority])
+      val witness=RootVolumeWitness(RootVolume("storage.example.test","computedisk-original"),RootAuthorityFixture.PodUid,
+        RootAuthorityFixture.PvcUid,RootAuthorityFixture.PvUid,backend.rootPath)
+      val marker=Vector.fill[Byte](RootMarker.Bytes)(7)
+      def refusal(work: IO[AcceptedRootOwnership],code: String): IO[Unit] = work.attempt.map { result =>
+        assertEquals(result.left.toOption.collect { case refused: DomainError => refused.code },Some(code))
+      }
+      for
+        observed <- IO.blocking(RootBinding.physical(backend.root))
+        plan=RootMigrationPlan(RootMigrationDatabase("owned","owner","fixture",1L),backend.rootPath,None,observed,observed,witness,None,None,marker,"owned fixture")
+        state=RootOwnershipState(None,Some(plan.portable),false,None)
+        _ <- refusal(RootOwnership.verify(backend.config.copy(rootBinding=RootBindingMode.UnsafeOff),files,state,None),"root-binding-policy")
+        _ <- refusal(RootOwnership.verify(backend.config,files,state,None),"authority-required")
+        _ <- refusal(RootOwnership.verify(backend.config,files,state,Some(authority)),"migration-receipt-invalid")
+        _ <- IO(assertEquals(fixture.requests.get(),0))
+        _ <- IO.blocking(Files.write(backend.rootPath.resolve(RootMarker.Name.toString),marker.toArray))
+        applied=state.copy(migration=Some(StoredRootMigration(plan,StoredRootMigration.Applied)))
+        accepted <- RootOwnership.verify(backend.config,files,applied,Some(authority))
+      yield
+        assertEquals(accepted.observed,plan.portable)
+        assert(fixture.requests.get() > 0)
+    }.unsafeRunSync()
   }
   test("transport rejects status errors, redirect and oversized responses without retry") {
     RootAuthorityFixture.resource.use { fixture =>
