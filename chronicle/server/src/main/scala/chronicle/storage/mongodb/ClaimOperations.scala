@@ -1,10 +1,10 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Check, Claim, SessionArchive}
+import chronicle.{Check, Claim, IndexLane, SessionArchive}
 import chronicle.api.JobState
 import ponygirls.mongodb.WriteUnit
 
-/** What `renew`, `progress` and `defer` write of a claim's job, each the work of one unit after the claim's authority
+/** What `renew`, `progress`, `defer` and `handoff` write of a claim's job, each the work of one unit after the claim's authority
   * was read ([[Authority]]): the job's one document, written whole, and nothing where the claim is no longer current
   * or nothing would change. Each writes the job only while the claim's lease has not ended at the write itself
   * ([[JobDocs.putLeased]], [[ClaimUnits.supersedeLeased]]): one whose lease ends inside its unit leaves the job as
@@ -26,9 +26,15 @@ private[mongodb] object Fenced {
     if (head > standing.claim.revision) { units.supersedeLeased(unit, job, job.copy(total = Some(total))); false }
     else JobDocs.putLeased(unit, job, job.copy(state = JobState.Queued, attempts = job.attempts - 1, until = None, fence = job.fence + 1, completed = 0, total = Some(total)))
   }
+  /** Give back the attempt and route the same run to `next`, without a large-job deferral. */
+  def handoff(units: ClaimUnits, unit: WriteUnit, standing: Standing, next: IndexLane): Boolean = standing.current.exists { (job, head) =>
+    if (head > standing.claim.revision) { units.supersedeLeased(unit, job, job); false }
+    else JobDocs.putLeased(unit, job, job.copy(state = JobState.Queued, attempts = job.attempts - 1, until = None, fence = job.fence + 1, completed = 0, total = None,
+      lane = Some(next), prefix = job.prefix.filter(_ => next == IndexLane.Annotation)))
+  }
 }
 
-/** `renew`, `progress`, `defer` and `authorizeModelDispatch` of `SessionArchive`: each one unit that reads the claim's
+/** `renew`, `progress`, `defer`, `handoff` and `authorizeModelDispatch` of `SessionArchive`: each one unit that reads the claim's
   * authority and, where the claim is current, writes the job; the authorization a unit that only reads. A unit that
   * finds its claim no longer current, or nothing to change, writes nothing and moves no head. A renewal that lost its
   * claim says so: it answers false, at its read or, where the lease ended since, at its write. It waits for the
@@ -56,4 +62,6 @@ private[mongodb] trait ClaimOperations extends SessionArchive with ClaimUnits {
     Check(totalWindows >= 0, "invalid", "invalid indexing progress")
     unit(Units.Defer)(unit => Fenced.defer(this, unit, standing(unit, claim), totalWindows))
   }
+  def handoff(claim: Claim, next: IndexLane): Boolean =
+    unit(Units.Handoff)(unit => Fenced.handoff(this, unit, standing(unit, claim), next))
 }

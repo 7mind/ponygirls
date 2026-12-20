@@ -137,7 +137,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** A job as the queue keeps it. `until`: the end of its lease while Running, of its hold while Queued (None: no hold);
     * `error`: the code of its last recorded failure; `consecutive`: its failures in a row without progress; `range`: the
     * resume hint its next claim hands out (ClaimAttempt). */
-  protected final case class Job(var claim: Claim,var state: JobState,var attempts: Int,var until: Option[Instant],var completed: Int,var total: Option[Int],var error: Option[String],var consecutive: Int,var range: Option[Int]=None)
+  protected final case class Offered(first: Int,ready: Int,completed: Int,ticket: Option[PrefixLease],until: Option[Instant],security: Long)
+  protected final case class Job(var claim: Claim,var state: JobState,var attempts: Int,var until: Option[Instant],var completed: Int,var total: Option[Int],var error: Option[String],var consecutive: Int,var range: Option[Int]=None,var nextStage: Option[IndexLane]=None,var offered: Option[Offered]=None)
   /** The hint a hold leaves (PostgresArchive's `transient_range`): the part the attempt stopped in; without one the
     * job's earlier hint, unless the attempt committed progress. */
   private def stopped(j: Job,attempt: MemoryAttempt): Option[Int] = attempt.stoppedRange.orElse(if(attempt.progressed) None else j.range)
@@ -246,11 +247,16 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** What the claim's rule changes of the queue (MemoryClaims). */
   private val queue=new MemoryQueue {
     def snapshot: QueueSnapshot = queueSnapshot
+    def excluded(scope: ClaimScope): Set[UUID] = scope match {
+      case ClaimScope.ForStage(stage) => jobs.iterator.collect { case (id,job) if job.nextStage.exists(_!=stage) => id }.toSet
+      case _ => Set.empty
+    }
     def supersede(ids: List[UUID]): Unit = queueUnit(ids.foreach(id => MemoryArchive.this.supersede(jobs(id))))
     def exhaust(job: UUID): Unit = { val j=jobs(job); j.state=JobState.Failed; j.error=Some("lease-exhausted"); j.until=None; j.claim=j.claim.copy(fence=j.claim.fence+1); failedStages.remove(job); () }
     // The job's last failure and its count stay.
-    def take(job: UUID,pair: ClaimRule.Pair,charge: Int,leaseSeconds: Int,facts: Option[ClaimFacts]): Claim = {
+    def take(job: UUID,pair: ClaimRule.Pair,scope: ClaimScope,charge: Int,leaseSeconds: Int,facts: Option[ClaimFacts]): Claim = {
       val j=jobs(job)
+      if(scope!=ClaimScope.ForStage(IndexLane.Annotation) || j.claim.indexingEpoch!=pair.indexingEpoch || j.claim.targetEpoch!=pair.targetEpoch) j.offered=None
       j.state=JobState.Running; j.attempts+=charge; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=pair.targetEpoch,attempt=new MemoryAttempt(j.range),indexingEpoch=pair.indexingEpoch,facts=facts)
       j.until=Some(now.plusSeconds(leaseSeconds)); j.completed=0; j.total=None; j.claim
     }
@@ -268,7 +274,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     // Jobs.retry: for an enabled owner whose indexing is on.
     Check(enabled(job.claim.owner),"unauthorized","owner disabled"); Check(eligibility(job.claim.owner)._1,"forbidden","indexing is disabled for this account")
     if(job.state==JobState.Complete) { job.claim=job.claim.copy(runId=UUID.randomUUID()); failedStages.remove(jobId); job.error=None }
-    job.state=JobState.Queued; job.attempts=0; job.claim=job.claim.copy(fence=job.claim.fence+1); job.until=None; job.consecutive=0; job.range=None; job.completed=0; job.total=None
+    job.state=JobState.Queued; job.nextStage=None; job.offered=None; job.attempts=0; job.claim=job.claim.copy(fence=job.claim.fence+1); job.until=None; job.consecutive=0; job.range=None; job.completed=0; job.total=None
     annotationEpochs(jobId)=annotationEpochs.getOrElse(jobId,0L)+1; waiting(jobId)=(Some(now),Some(false))
     partials.filterInPlace((slot,_) => slot._1!=jobId)
   }
@@ -301,7 +307,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   }
   /** The writes of a bulk retry: each job queued again as bulk work that waits from `applied`. */
   protected def requeue(failed: List[Job],applied: Instant): Unit = failed.foreach { j =>
-    j.state=JobState.Queued; j.attempts=0; j.until=None; j.consecutive=0; j.range=None; j.claim=j.claim.copy(fence=j.claim.fence+1); j.completed=0; j.total=None
+    j.state=JobState.Queued; j.nextStage=None; j.offered=None; j.attempts=0; j.until=None; j.consecutive=0; j.range=None; j.claim=j.claim.copy(fence=j.claim.fence+1); j.completed=0; j.total=None
     annotationEpochs(j.claim.jobId)=annotationEpochs.getOrElse(j.claim.jobId,0L)+1; waiting(j.claim.jobId)=(Some(applied),Some(true))
   }
   /** OwnerMutations.retryFailedPlan: what PostgreSQL refuses of a plan, in its order, then the selection. */
@@ -455,6 +461,9 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   }
   def checkpoint(claim: Claim,key: CheckpointKey): Option[io.circe.Json] = locked {
     Check(valid(claim),"stale-claim","indexing claim is no longer current")
+    readAccepted(claim,key)
+  }
+  private def readAccepted(claim: Claim,key: CheckpointKey): Option[io.circe.Json] = {
     acceptedWork.get((claim.jobId,claim.runId,key.stage,key.window,key.part)).map { (input,value) =>
       if(input!=key.inputHash) throw new CheckpointInputMismatch
       value
@@ -483,11 +492,71 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   def checkpoint(claim: Claim,key: CheckpointKey,value: io.circe.Json): Unit = annotation { accepted(claim,key,value); attemptOf(claim).advance() }
   private def accepted(claim: Claim,key: CheckpointKey,value: io.circe.Json): Unit = {
     Check(valid(claim),"stale-claim","indexing claim is no longer current")
+    writeAccepted(claim,key,value)
+  }
+  private def writeAccepted(claim: Claim,key: CheckpointKey,value: io.circe.Json): Unit = {
     publications.accepting(claim,key)
     val slot=(claim.jobId,claim.runId,key.stage,key.window,key.part)
     acceptedWork.get(slot).foreach { (input,stored) => Check(input==key.inputHash && IndexCheckpoints.hash(stored)==IndexCheckpoints.hash(value),"internal","immutable checkpoint output mismatch") }
     acceptedWork(slot)=(key.inputHash,value)
     if(key.stage==IndexingStage.Annotation) { partials.filterInPlace((slot,_) => !(slot._1==claim.jobId && slot._4==key.window)); activeChains.filterInPlace((slot,_) => !(slot._1==claim.jobId && slot._4==key.window)) }
+  }
+  def offerPrefix(claim: Claim,first: Int,ready: Int): Unit = queueUnit {
+    Check(first>=0 && ready>first,"invalid","invalid prefix range")
+    Check(valid(claim) && headRevision(claim)==claim.revision,"stale-claim","prefix offer is no longer current")
+    val job=jobs(claim.jobId)
+    job.nextStage=Some(IndexLane.Annotation)
+    job.offered=Some(job.offered.filter(_.first==first) match {
+      case Some(old) => old.copy(ready=old.ready.max(ready))
+      case None => Offered(first,ready,first,None,None,securityEpoch)
+    })
+  }
+  private def pending(job: Job,at: Instant): Option[Offered] = {
+    val c=job.claim
+    job.offered.filter(p => p.completed<p.ready && job.nextStage.contains(IndexLane.Annotation) &&
+      (job.state==JobState.Running || job.state==JobState.Queued && (job.until.forall(!_.isAfter(at)) ||
+        failedStages.get(c.jobId).contains(IndexingStage.Annotation) && !job.error.contains(Jobs.transientCode))) &&
+      targeted(c) && admitted(c) && !removed(c.sessionId) && headRevision(c)==c.revision)
+  }
+  def claimPrefix(profiles: Set[String],leaseSeconds: Int): Option[PrefixLease] = queueUnit {
+    claimable(profiles,leaseSeconds)
+    val at=now
+    jobs.valuesIterator.filter(job => profiles(job.claim.profile)).flatMap { job =>
+      pending(job,at).filter(p => p.until.forall(!_.isAfter(at)) || p.ticket.nonEmpty && p.security!=securityEpoch).map(job -> _)
+    }.minByOption(_._1.claim.jobId)(using ClaimRule.sourceOrder).map { (job,p) =>
+      val ticket=PrefixLease(job.claim.copy(fence= -1L,attempt=ClaimAttempt.unclaimed(),facts=None),UUID.randomUUID(),p.first,p.ready)
+      job.offered=Some(p.copy(ticket=Some(ticket),until=Some(at.plusSeconds(leaseSeconds.toLong)),security=securityEpoch))
+      ticket
+    }
+  }
+  private def prefixOwner(ticket: PrefixLease): Option[(Job,Offered)] = {
+    val at=now
+    for {
+      job <- jobs.get(ticket.claim.jobId)
+      p <- pending(job,at) if p.security==securityEpoch && p.until.exists(_.isAfter(at)) && p.ticket.contains(ticket)
+      if ticket.claim.revisionBinding.matches(ticket.claim) && ticket.claim.runId==job.claim.runId
+    } yield job -> p
+  }
+  def authorizePrefix(ticket: PrefixLease): Unit = locked(Check(prefixOwner(ticket).nonEmpty,"stale-claim","prefix lease is no longer current"))
+  def prefixCheckpoint(ticket: PrefixLease,key: CheckpointKey): Option[io.circe.Json] = locked {
+    authorizePrefix(ticket); ticket.requireRead(key); readAccepted(ticket.claim,key)
+  }
+  def savePrefix(ticket: PrefixLease,key: CheckpointKey,value: io.circe.Json): Unit = annotation {
+    authorizePrefix(ticket); ticket.requireWrite(key); writeAccepted(ticket.claim,key,value)
+  }
+  def renewPrefix(ticket: PrefixLease,leaseSeconds: Int): Boolean = queueUnit {
+    Check(leaseSeconds>0,"invalid","invalid prefix lease")
+    prefixOwner(ticket).exists { (job,p) =>
+      job.offered=Some(p.copy(until=Some(now.plusSeconds(leaseSeconds.toLong))))
+      true
+    }
+  }
+  def finishPrefix(ticket: PrefixLease,completed: Boolean,delaySeconds: Int): Boolean = queueUnit {
+    Check(delaySeconds>=0,"invalid","invalid prefix delay")
+    prefixOwner(ticket).exists { (job,p) =>
+      job.offered=Some(p.copy(completed=if(completed) ticket.ready else p.completed,ticket=None,until=Option.when(delaySeconds>0)(now.plusSeconds(delaySeconds.toLong))))
+      true
+    }
   }
   /** Waiting for the lock can refuse admission. Once admitted, check at the commit boundary inside
     * the undo unit: even a late write that finished under the lock has not taken effect. */
@@ -1153,6 +1222,15 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       val j=jobs(c.jobId); j.state=JobState.Queued; j.attempts-=1; j.until=None; j.claim=j.claim.copy(fence=j.claim.fence+1); j.completed=0; j.total=Some(totalWindows); true
     }
   }
+  def handoff(c: Claim,next: IndexLane): Boolean = queueUnit {
+    if(!valid(c)) false else if(headRevision(c)>c.revision) { supersede(jobs(c.jobId)); false } else {
+      val j=jobs(c.jobId)
+      j.state=JobState.Queued; j.nextStage=Some(next); j.attempts-=1; j.until=None
+      if(next==IndexLane.Embedding) j.offered=None
+      j.claim=j.claim.copy(fence=Math.incrementExact(c.fence)); j.completed=0; j.total=None
+      true
+    }
+  }
   def renew(c: Claim,leaseSeconds: Int): Boolean = queueUnit {
     Check(leaseSeconds>0,"invalid","invalid claim lease")
     // An attempt that committed progress ends its job's run of consecutive failures.
@@ -1498,7 +1576,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
           val current=jobs.values.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && j.claim.profile==targetProfile) match {
             // Written again under another run, its retry number 0 (ReindexCohort.apply).
             case Some(j) =>
-              j.state=JobState.Queued; j.attempts=0; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=epoch,runId=UUID.randomUUID()); j.until=None; j.completed=0; j.total=None; j.error=None; j.consecutive=0; j.range=None; failedStages.remove(j.claim.jobId)
+              j.state=JobState.Queued; j.nextStage=None; j.offered=None; j.attempts=0; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=epoch,runId=UUID.randomUUID()); j.until=None; j.completed=0; j.total=None; j.error=None; j.consecutive=0; j.range=None; failedStages.remove(j.claim.jobId)
               annotationEpochs.remove(j.claim.jobId); j.claim
             case None =>
               val indexed=h.request.copy(messages=Nil,files=Nil); val messages=ClaimedMessages.decoded(h.request.messages)
@@ -1629,7 +1707,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
           // Written again, as an owner's rebuild writes such a row: a new fence, another run, its progress cleared, its
           // retry number 0.
           case Some(j) =>
-            j.state=state; j.attempts=attempts; j.claim=j.claim.copy(fence=j.claim.fence+1,runId=UUID.randomUUID()); j.until=None; j.completed=0; j.total=None; j.error=error; j.consecutive=0; j.range=None
+            j.state=state; j.nextStage=None; j.offered=None; j.attempts=attempts; j.claim=j.claim.copy(fence=j.claim.fence+1,runId=UUID.randomUUID()); j.until=None; j.completed=0; j.total=None; j.error=error; j.consecutive=0; j.range=None
             annotationEpochs.remove(j.claim.jobId); j
           case None =>
             val indexed=h.request.copy(messages=Nil,files=Nil); val messages=ClaimedMessages.decoded(h.request.messages)

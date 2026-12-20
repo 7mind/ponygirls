@@ -12,8 +12,8 @@ class ModelAdmissionTest extends munit.FunSuite {
     import Config.given
     val json=Wire.parse(Files.readString(Path.of("config.example.json")))
     assertEquals(json.as[Config].toOption.get.indexing,IndexingCapacity(4,8,16))
-    val capacity=Json.obj("annotationSessions"->Json.fromInt(2),"embeddingRequests"->Json.fromInt(3),"embeddingBatchSize"->Json.fromInt(5))
-    assertEquals(json.mapObject(_.add("indexing",capacity)).as[Config].toOption.get.indexing,IndexingCapacity(2,3,5))
+    val capacity=Json.obj("annotationSessions"->Json.fromInt(2),"embeddingSessions"->Json.fromInt(1),"embeddingRequests"->Json.fromInt(3),"embeddingBatchSize"->Json.fromInt(5))
+    assertEquals(json.mapObject(_.add("indexing",capacity)).as[Config].toOption.get.indexing,IndexingCapacity(2,3,5,embeddingSessions=1))
     // SWITCH: an omitted capacity keeps its default, so an empty section is the defaults.
     assertEquals(json.mapObject(_.add("indexing",Json.obj())).as[Config].toOption.get.indexing,IndexingCapacity.defaults)
     List(Json.Null,Json.fromString("invalid"),capacity.mapObject(_.add("embeddingRequests",Json.fromString("3")))).foreach { value =>
@@ -35,12 +35,12 @@ class ModelAdmissionTest extends munit.FunSuite {
   test("BA specified: execution knobs validate independently and never alter either semantic profile") {
     val base=Fixtures.config()
     val original=IndexProfileCatalog.current(base)
-    List(IndexingCapacity(1,1,1),IndexingCapacity(8,32,16),IndexingCapacity(4,8,7),IndexingCapacity(4,8,16,annotationContinuations=true)).foreach { capacity =>
+    List(IndexingCapacity(1,1,1),IndexingCapacity(8,32,16,embeddingSessions=8),IndexingCapacity(4,8,7),IndexingCapacity(4,8,16,annotationContinuations=true)).foreach { capacity =>
       val config=base.copy(indexing=capacity); config.validate()
       assertEquals(config.profile,base.profile)
       assertEquals(IndexProfileCatalog.current(config).profiles,original.profiles)
     }
-    List(IndexingCapacity(0,8,16),IndexingCapacity(9,8,16),IndexingCapacity(4,0,16),IndexingCapacity(4,33,16),IndexingCapacity(4,8,0),IndexingCapacity(4,8,17)).foreach { capacity =>
+    List(IndexingCapacity(0,8,16),IndexingCapacity(9,8,16),IndexingCapacity(1,1,1,embeddingSessions= -1),IndexingCapacity(1,1,1,embeddingSessions=9),IndexingCapacity(4,0,16),IndexingCapacity(4,33,16),IndexingCapacity(4,8,0),IndexingCapacity(4,8,17)).foreach { capacity =>
       assertEquals(intercept[DomainError](base.copy(indexing=capacity).validate()).code,"config")
       assert(ModelAdmission.make(capacity).attempt.unsafeRunSync().isLeft)
     }

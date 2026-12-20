@@ -1,6 +1,7 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Check, Claim, ClaimAttempt, ClaimLane, ClaimOutcome, ClaimRule, ClaimScope, DomainError, JobClaims, Jobs, LargeJobs, OwnerTarget, RevisionBinding, StorageFailure, StorageFailureClass}
+import chronicle.{Check, Claim, ClaimAttempt, ClaimLane, ClaimOutcome, ClaimRule, ClaimScope, DomainError, IndexLane, JobClaims, Jobs, LargeJobs, OwnerTarget,
+  PrefixClaims, PrefixLease, RevisionBinding, StorageFailure, StorageFailureClass}
 import chronicle.api.JobState
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
@@ -53,7 +54,7 @@ private[clickhouse] object Claims {
         val found = view.getAll(Vector(User.name -> User.key(owner), Target.name -> Target.key(owner), OwnerAccess.preference(owner)), Nil).rows
         found(0).map(UserRow.value).zip(found(1).map(TargetRow.value(_)._2)).toVector.map((user, target) => (user, target, OwnerAccess.indexing(found(2), policy)))
       }
-      case ClaimScope.AllOwners =>
+      case ClaimScope.AllOwners | ClaimScope.ForStage(_) =>
         val found = view.getAll(Nil, Vector(User.page()(None, Users.PageRows), Target.page()(None, Users.PageRows), OwnerAccess.preferenceRows(None)))
         val targets = Users.rest(view, Target, found.ranges(1)).map(TargetRow.value).toMap
         val users = Users.rest(view, User, found.ranges(0)).map(UserRow.value).filter(user => user.enabled && targets.get(user.id).exists(t => profiles(t.profile)))
@@ -84,7 +85,7 @@ private[clickhouse] object Claims {
     def hex(value: String): String = java.util.HexFormat.of().formatHex(value.getBytes(UTF_8))
     s"${hex(pair.owner)}:${hex(pair.profile)}:${pair.indexingEpoch}"
   }
-  private def groups(pairs: List[ClaimRule.Pair]): List[Group] = {
+  private def groups(pairs: List[ClaimRule.Pair], includeTarget: Boolean = false): List[Group] = {
     val out = List.newBuilder[Group]
     var current = List.empty[ClaimRule.Pair]
     val words = new StringBuilder
@@ -94,9 +95,9 @@ private[clickhouse] object Claims {
       current = Nil; words.clear(); bytes = 0
     }
     pairs.foreach { pair =>
-      val word = encoded(pair)
-      // Two colons and a separating comma travel as three percent-encoded bytes apiece.
-      val cost = word.length + 7
+      val word = if (includeTarget) s"${encoded(pair)}:${pair.targetEpoch}" else encoded(pair)
+      // Two (with a target epoch three) colons and a separating comma travel as three percent-encoded bytes apiece.
+      val cost = word.length + (if (includeTarget) 9 else 7)
       if (current.nonEmpty && (current.size >= PairsAsked || bytes + cost > RequestLimits.server.valueBytes)) emit()
       if (current.nonEmpty) words.append(',')
       words.append(word); current = pair :: current; bytes += cost
@@ -105,7 +106,12 @@ private[clickhouse] object Claims {
     out.result()
   }
 
-  private def requested(view: ReadView, asking: List[ClaimRule.Pair]): List[Batch] = {
+  private def accepts(scope: ClaimScope, column: String): String = scope match {
+    case ClaimScope.ForStage(stage) => s"$column IN ('', '$stage')"
+    case _ => "1"
+  }
+
+  private def requested(view: ReadView, asking: List[ClaimRule.Pair], scope: ClaimScope): List[Batch] = {
     val batches = groups(asking)
     if (batches.isEmpty) Nil else {
       val parameters = batches.zipWithIndex.map((group, i) => s"queue_asked_$i" -> Parameter.Text(group.encoded))
@@ -113,7 +119,10 @@ private[clickhouse] object Claims {
         s"SELECT unhex(parts[1]), unhex(parts[2]) FROM (SELECT splitByChar(':', arrayJoin(splitByChar(',', {$name:String}))) AS parts)"
       }.mkString(" UNION ALL ")
       // Admit all groups before running any of their selections. Last group overflow cannot leave a prefix plan.
-      val queue = LiveSources.capture(view, QueueTable, s"(s1, s2) IN ($asked)", parameters)
+      // Other stages' queued work must not fill the live-source census. All Running jobs still count:
+      // they can block a head, end superseded, or have exhausted their attempts, whatever their route.
+      val predicate = s"(s1, s2) IN ($asked) AND (n1 = 1 OR ${accepts(scope, "a1[8]")})"
+      val queue = LiveSources.capture(view, QueueTable, predicate, parameters)
       batches.map(Batch(_, queue))
     }
   }
@@ -132,7 +141,7 @@ private[clickhouse] object Claims {
   ), admitted AS (
     SELECT q.key AS job_key, q.a1[1] AS source, q.s1 AS owner, q.n2 AS revision, q.live_head AS live_head,
       q.n1 = 1 AS running, q.t1 AS until, a.owner_epoch AS owner_epoch, toInt64(q.a1[6]) AS job_epoch,
-      toInt64(q.a1[5]) AS attempts, q.a1[2] AS job_class, ${JobWait.queueSql("q.a1[3]")} AS waiting_since, q.a1[4] AS total
+      toInt64(q.a1[5]) AS attempts, q.a1[2] AS job_class, ${JobWait.queueSql("q.a1[3]")} AS waiting_since, q.a1[4] AS total, q.a1[8] AS job_route
     FROM q ALL INNER JOIN asked AS a ON q.s1 = a.owner AND q.s2 = a.profile
   ), checked AS (
     SELECT *, $present AS has_lease, running AND revision < live_head AND (until = 0 OR until <= {now:Int64} OR job_epoch < owner_epoch) AS superseded,
@@ -146,7 +155,7 @@ private[clickhouse] object Claims {
   /** Every expired older revision is already superseded, so exhaustion after supersession only ends heads.
     * A still-Running predecessor prevents either a Queued or Running head from winning. Rank by the first step
     * that admits the candidate; minima by that composite order compose across all groups. */
-  private def selection(order: Order, epochLeases: Boolean): String = {
+  private def selection(order: Order, scope: ClaimScope, epochLeases: Boolean): String = {
     val (steps, sorted) = order match {
       case Order.Today(large) =>
         val permitted = if (large == LargeJobs.Admitted) "1" else s"NOT sized AND toInt64OrZero(total) <= ${LargeJobs.windows}"
@@ -166,6 +175,7 @@ private[clickhouse] object Claims {
     s"""SELECT $job AS job, claim_choice.2 AS source, has_superseded, has_exhausted, first_exhausted_owner FROM (
       WITH ${relation(epochLeases)}
       SELECT argMinIf((job_key, source), (step_no, $sorted), revision = live_head AND NOT blocked AND step_no < ${steps.size} AND
+        ${accepts(scope, "job_route")} AND
         ((running AND job_epoch != owner_epoch) OR (attempts < {limit:Int64} AND
         if(running, has_lease AND until < {now:Int64}, until = 0 OR until <= {now:Int64})))) AS claim_choice,
         max(superseded) AS has_superseded, max(exhausted) AS has_exhausted, minIf(owner, exhausted) AS first_exhausted_owner$check
@@ -193,8 +203,8 @@ private[clickhouse] object Claims {
   }
   def read(view: ReadView, profiles: Set[String], scope: ClaimScope, order: Order, policy: ponygirls.auth.IndexingPolicy): Reading = {
     val asking = pairs(view, profiles, scope, policy)
-    val quick = selection(order, epochLeases = false)
-    lazy val exact = selection(order, epochLeases = true)
+    val quick = selection(order, scope, epochLeases = false)
+    lazy val exact = selection(order, scope, epochLeases = true)
     def select(batch: Batch): Option[Selection] = {
       val group = batch.group
       val text = if (group.epochLeases) exact else quick
@@ -205,7 +215,7 @@ private[clickhouse] object Claims {
           record.whole("has_superseded") != 0L, Option.when(record.whole("has_exhausted") != 0L)(record.text("first_exhausted_owner"))))
       }.headOption
     }
-    val batches = requested(view, asking).map { batch =>
+    val batches = requested(view, asking, scope).map { batch =>
       select(batch) match {
         case Some(Selection.EpochLeases) =>
           val checked = batch.copy(group = batch.group.copy(epochLeases = true))
@@ -216,6 +226,11 @@ private[clickhouse] object Claims {
     val offered = batches.flatMap(_._2).collect { case Selection.Found(found) => found }
     val refs = offered.flatMap(_.winner).toVector
     val (jobs, sources) = canonical(view, refs)
+    scope match {
+      case ClaimScope.ForStage(stage) =>
+        Check(refs.forall(ref => jobs(ref.id).route.forall(_ == stage)), "internal", "the queue's index offered a job routed to another stage")
+      case _ => ()
+    }
     val queue = ClaimRule.Queue(sources, refs.map(ref => jobs(ref.id).ruled).toList, Instant.ofEpochMilli(view.stamp))
     val plan = order match {
       case Order.Today(large) => ClaimRule.today(queue, asking, large, _ => true)
@@ -225,6 +240,33 @@ private[clickhouse] object Claims {
     val through = cutoff(order, plan.taken)
     val exhausted = offered.exists(_.firstExhaustedOwner.exists(owner => through.forall(textOrder.lteq(owner, _))))
     Reading(batches.map(_._1), plan.taken.map(take => take -> jobs(take.job.id)), offered.exists(_.superseded), exhausted)
+  }
+
+  /** Only outstanding offers participate in the live-source census. The same predicate applies at the take:
+    * a live source may have multiple jobs. A security change revokes a grant immediately, never a cooldown. */
+  def prefix(view: ReadView, profiles: Set[String], policy: ponygirls.auth.IndexingPolicy, security: Long): Option[StoredJob] = {
+    val asking = pairs(view, profiles, ClaimScope.AllOwners, policy)
+    val predicate = s"""(s1, s2, a1[6], a2[1]) IN (
+        SELECT unhex(parts[1]), unhex(parts[2]), parts[3], parts[4]
+        FROM (SELECT splitByChar(':', arrayJoin(splitByChar(',', {pairs:String}))) AS parts))
+      AND n1 IN (0, 1) AND a1[8] = '${IndexLane.Annotation}' AND length(a2) = 4
+      AND (a2[4] = '0' OR (a2[4] = '1' AND t1 <= {stamp:Int64} * 1000))
+      AND (toInt64OrNull(a2[2]) <= {stamp:Int64} OR (a2[3] != '' AND toInt64OrNull(a2[3]) != {security:Int64}))"""
+    val text = s"SELECT key, a1[1] AS source FROM q WHERE $predicate AND n2 = live_head ORDER BY key LIMIT 1"
+    val candidate = groups(asking, includeTarget = true).iterator.flatMap { group =>
+      val params = List("pairs" -> Parameter.Text(group.encoded), "stamp" -> Parameter.Whole(view.stamp), "security" -> Parameter.Whole(security))
+      val queue = LiveSources.capture(view, QueueTable, predicate, params)
+      queue.select(SnapshotQuery(text, List(QueueTable), params)) { row =>
+        JobRef(Stored.id(JobQ, row.text("key")), Stored.id(JobQ, row.text("source")))
+      }
+    }.minByOption(_.id.toString)
+    candidate.map { ref =>
+      val (jobs, sources) = canonical(view, Vector(ref))
+      val job = jobs(ref.id)
+      if (job.revision != sources(job.source).head || !job.prefixAllowed(view.stamp) || !job.prefix.exists(_.available(view.stamp, security)) ||
+          !asking.contains(ClaimRule.Pair(job.owner, job.profile, job.targetEpoch, job.indexingEpoch))) Stored.broken(JobQ)
+      job
+    }
   }
 
   private def cutoff(order: Order, taken: Option[ClaimRule.Take]): Option[String] = order match {
@@ -318,21 +360,24 @@ private[clickhouse] object Claims {
 
   /** The first writer, opened only after the preliminary read finds supersession, need not select a winner. */
   def supersede(view: WriteView, profiles: Set[String], scope: ClaimScope, policy: ponygirls.auth.IndexingPolicy): Unit =
-    repair(view, requested(view, pairs(view, profiles, scope, policy)), older = true, spent = false, cutoff = None)
+    repair(view, requested(view, pairs(view, profiles, scope, policy), scope), older = true, spent = false, cutoff = None)
 
   /** Repairs that appeared since the preliminary read are included in the writer's one block with the take. */
-  def take(view: WriteView, reading: Reading, order: Order, leaseSeconds: Int, revision: (UUID, Int) => StoredRevision, messages: (String, StoredRevision) => chronicle.ClaimedMessages): Option[Claim] = {
+  def take(view: WriteView, reading: Reading, order: Order, scope: ClaimScope, leaseSeconds: Int, revision: (UUID, Int) => StoredRevision, messages: (String, StoredRevision) => chronicle.ClaimedMessages): Option[Claim] = {
     repair(view, reading.batches, reading.superseded, reading.exhausted, cutoff(order, reading.winner.map(_._1)))
     reading.winner.map { (taken, job) =>
       val claimed = job.copy(state = JobState.Running, attempts = job.attempts + taken.charge, fence = job.fence + 1, indexingEpoch = taken.pair.indexingEpoch,
-        targetEpoch = taken.pair.targetEpoch, until = Some(ClickHouseJobTimes.fromMillis(Math.addExact(view.stamp, Math.multiplyExact(leaseSeconds.toLong, 1000L)))), completed = 0, total = None)
+        targetEpoch = taken.pair.targetEpoch, until = Some(ClickHouseJobTimes.fromMillis(Math.addExact(view.stamp, Math.multiplyExact(leaseSeconds.toLong, 1000L)))), completed = 0, total = None,
+        prefix = job.prefix.filter(_ => scope == ClaimScope.ForStage(IndexLane.Annotation) && job.targetEpoch == taken.pair.targetEpoch && job.indexingEpoch == taken.pair.indexingEpoch))
       JobRows.put(view, claimed)
       val stored = revision(claimed.source, claimed.revision)
-      val snapshot = stored.request
-      val reader = messages(taken.pair.owner, stored)
-      Claim(claimed.id, claimed.source, claimed.revision, claimed.fence, claimed.profile, snapshot, taken.pair.owner, taken.pair.targetEpoch, claimed.run,
-        RevisionBinding.captured(stored.binding, claimed.source, claimed.revision, snapshot, reader), reader, new ClickHouseAttempt(claimed.retryEpoch), taken.pair.indexingEpoch, taken.facts)
+      issued(claimed, stored, messages(taken.pair.owner, stored), claimed.fence, taken.facts)
     }
+  }
+  def issued(job: StoredJob, stored: StoredRevision, reader: chronicle.ClaimedMessages, fence: Long, facts: Option[chronicle.ClaimFacts]): Claim = {
+    val snapshot = stored.request
+    Claim(job.id, job.source, job.revision, fence, job.profile, snapshot, job.owner, job.targetEpoch, job.run,
+      RevisionBinding.captured(stored.binding, job.source, job.revision, snapshot, reader), reader, new ClickHouseAttempt(job.retryEpoch), job.indexingEpoch, facts)
   }
   /** The row of a claimed revision; a claim of a revision that is not there has nothing to index. */
   def revision(view: ReadView, source: UUID, revision: Int): StoredRevision =
@@ -340,18 +385,41 @@ private[clickhouse] object Claims {
 }
 
 /** `JobClaims` of the storage: a claim of either order as a read and then units ([[Claims]]). */
-private[clickhouse] trait ClaimPorts extends JobClaims with StorageUnits {
+private[clickhouse] trait ClaimPorts extends JobClaims with PrefixClaims with StorageUnits {
   def claim(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int, large: LargeJobs): Option[Claim] = claimed(profiles, scope, leaseSeconds, Claims.Order.Today(large))
   /** No claim of this storage ends `Contended`: no unit holds a job against another, so no candidate is passed. */
   def claimInLane(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int, lane: ClaimLane): ClaimOutcome =
     claimed(profiles, scope, leaseSeconds, Claims.Order.Waiting(lane)).fold(ClaimOutcome.Idle)(ClaimOutcome.Claimed(_))
+  /** Like a main take, fetch the immutable revision outside the writer and reselect at the writer's head.
+    * Unlike a main take, grant only the offered prefix: no repairs, new main fence, charge or progress change. */
+  def claimPrefix(profiles: Set[String], leaseSeconds: Int): Option[PrefixLease] = {
+    validate(profiles, leaseSeconds)
+    val read = reading { view =>
+      Claims.prefix(view, profiles, indexingPolicy, Epochs.security(view)).map(job => Claims.revision(view, job.source, job.revision))
+    }
+    read.flatMap { prior => unit(Units.ClaimPrefix) { view =>
+      val security = Epochs.security(view)
+      Claims.prefix(view, profiles, indexingPolicy, security).map { job =>
+        val stored = if (prior.source == job.source && prior.revision == job.revision) prior else Claims.revision(view, job.source, job.revision)
+        val claim = Claims.issued(job, stored, claimedMessages(job.owner, stored), -1L, None)
+        val prefix = job.prefix.getOrElse(Stored.broken(ChronicleKinds.Job))
+        val grant = StoredPrefix.Grant(UUID.randomUUID(), prefix.ready, security)
+        val until = Math.addExact(view.stamp, Math.multiplyExact(leaseSeconds.toLong, 1000L))
+        JobRows.put(view, job.copy(prefix = Some(prefix.copy(until = Some(until), grant = Some(grant)))))
+        PrefixLease(claim, grant.token, prefix.first, grant.ready)
+      }
+    }}
+  }
+  private def validate(profiles: Set[String], leaseSeconds: Int): Unit = {
+    Check(profiles.nonEmpty && leaseSeconds >= 0, "invalid", "invalid claim profiles or lease")
+    Check(profiles.subsetOf(knownProfiles), "unavailable", "index policy is not executable; explicit rebuild required")
+  }
   /** A claim: a unit that only reads, and units that write only where that read found work ([[Claims]]). The read also
     * fetches the row of the revision it would claim, outside the writers' queue: a revision's row never changes, and
     * the unit that takes the job has judged at its own head that the revision's source lives. A claim that finds
     * nothing to end and nothing to take has sent no block. */
   private def claimed(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int, order: Claims.Order): Option[Claim] = {
-    Check(profiles.nonEmpty && leaseSeconds >= 0, "invalid", "invalid claim profiles or lease")
-    Check(profiles.subsetOf(knownProfiles), "unavailable", "index policy is not executable; explicit rebuild required")
+    validate(profiles, leaseSeconds)
     val (idle, superseding, read) = reading { view =>
       val found = Claims.read(view, profiles, scope, order, indexingPolicy)
       (found.idle, found.superseded, found.winner.map((_, job) => Claims.revision(view, job.source, job.revision)))
@@ -359,7 +427,7 @@ private[clickhouse] trait ClaimPorts extends JobClaims with StorageUnits {
     if (idle) None else {
       if (superseding) unit(Units.Supersede)(view => Claims.supersede(view, profiles, scope, indexingPolicy))
       unit(Units.Claim) { view =>
-        Claims.take(view, Claims.read(view, profiles, scope, order, indexingPolicy), order, leaseSeconds,
+        Claims.take(view, Claims.read(view, profiles, scope, order, indexingPolicy), order, scope, leaseSeconds,
           (source, revision) => read.filter(stored => stored.source == source && stored.revision == revision).getOrElse(Claims.revision(view, source, revision)), claimedMessages)
       }
     }

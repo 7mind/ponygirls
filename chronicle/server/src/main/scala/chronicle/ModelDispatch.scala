@@ -41,7 +41,9 @@ private[chronicle] object ModelDispatch {
         case Some(guard) => guard().leftMap(error => new EmbeddingHeld(error.code,error.detail))
       }
       def observed(exchange: Exchange[F,A]): F[DomainError,A] = scopes.ticket(context) { capture =>
-        val result: F[Failure,A] = exchange.credential.flatMap { send =>
+        def credentialFailure(error: RetrievalError): Failure =
+          if(error.code=="config") new ModelCredentialFailure(error.detail) else error
+        val result: F[Failure,A] = exchange.credential.leftMap(credentialFailure).flatMap { send =>
           // Admission and credential I/O can wait. Recheck here, without keeping JDBC resources across dispatch.
           // This is the authorization point, not a guarantee of recall once dispatch is authorized.
           check *> grant *> send { json =>

@@ -1,5 +1,41 @@
 package chronicle
 
+import java.util.UUID
+import io.circe.Json
+
+/** A bounded interval of accepted decisions. The envelope's negative fence is never normal job authority. */
+final case class PrefixLease(claim: Claim,token: UUID,first: Int,ready: Int) {
+  def requireRead(key: CheckpointKey): Unit =
+    Check(key.window>=first && key.window<ready && (key.stage==IndexingStage.Embedding ||
+      (key.stage==IndexingStage.Annotation && key.part==0)),"invalid","checkpoint outside the leased prefix")
+  def requireWrite(key: CheckpointKey): Unit = {
+    requireRead(key)
+    Check(key.stage==IndexingStage.Embedding,"invalid","a prefix can only save embedding parts")
+  }
+}
+
+/** A separate, non-publishing lease on an annotation run's committed prefix. A job that has no more annotation
+  * work hands off to the ordinary embedding pass, invalidating any prefix lease. That pass alone publishes.
+  * Offers and tickets never change the normal claim, attempt budget, or provider hold. A crash before an offer
+  * replays the accepted decision; a crash during embedding leaves committed parts for the next ticket.
+  *
+  * The job must be its enabled, indexed owner's live head, Queued or Running under the same run, profile and
+  * authority epochs. An annotation provider hold permits a ticket, a database hold does not. Each use rechecks
+  * the token, store-clock expiry, issued range and immutable revision binding. Stale operations refuse with
+  * `stale-claim`, except `finishPrefix` which returns false. User retry or a new run forgets the offer. */
+trait PrefixClaims {
+  /** Following a durable decision, extend the ready range `[first,ready)` from the publication cut. */
+  def offerPrefix(claim: Claim,first: Int,ready: Int): Unit
+  def claimPrefix(profiles: Set[String],leaseSeconds: Int): Option[PrefixLease]
+  def authorizePrefix(ticket: PrefixLease): Unit
+  /** Extend this token from the store clock, never a later grant or the main claim. Stale returns false. */
+  def renewPrefix(ticket: PrefixLease,leaseSeconds: Int): Boolean
+  def prefixCheckpoint(ticket: PrefixLease,key: CheckpointKey): Option[Json]
+  def savePrefix(ticket: PrefixLease,key: CheckpointKey,value: Json): Unit
+  /** Revoke the ticket. A success acknowledges only the offered range it took, never a later extension. */
+  def finishPrefix(ticket: PrefixLease,completed: Boolean,delaySeconds: Int): Boolean
+}
+
 /** A worker lane of the waiting claim order (indexing-claim-order spec §5.3, `indexing.claimOrder` "waiting"): the first
   * `largeLanes` lanes each own a large-job permit and take sized jobs first; the next `bulkLanes` lanes prefer bulk work,
   * the others fresh work. */
@@ -34,7 +70,9 @@ enum ClaimOutcome {
   *
   * '''What it may take.''' A ''candidate'' is the job of such an owner's target profile for the head revision of one of
   * the owner's live sources, when it is ''claimable'' and no job of an older revision of that source and profile is
-  * Running. Claimable (ClaimRule.claimable): Queued and not held (it has no hold, or the store's clock has reached the
+  * Running. `ForStage` asks all owners but excludes jobs handed to the other stage from candidate selection before
+  * ordering and probe limits. Both stages may take an unrouted job. A retry or new run clears the routing hint.
+  * Ordinary unfiltered claims ignore hints. Neither a repair nor a predecessor check is filtered by stage. Claimable (ClaimRule.claimable): Queued and not held (it has no hold, or the store's clock has reached the
   * hold's end), or Running with a lease whose end the store's clock has passed, either with fewer than
   * Jobs.attemptLimit attempts charged; or, whatever its lease and its attempts, Running in another indexing epoch than
   * its owner's current one. A Complete or a Failed job is never claimable.

@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Check, Claim, ClaimRule, DomainError, OwnerTarget}
+import chronicle.{Check, Claim, ClaimRule, DomainError, OwnerTarget, PrefixLease}
 import chronicle.api.JobState
 import java.time.Instant
 import ponygirls.mongodb.{ReadUnit, WriteUnit}
@@ -23,10 +23,18 @@ private[mongodb] final case class Standing(claim: Claim, job: Option[StoredJob],
   def admitted: Boolean = indexing.allowed && indexing.epoch == claim.indexingEpoch
   /** The head revision of the claim's live source, while it is not older than the claim's revision. */
   def head: Option[Int] = source.filter(stored => stored.id == claim.sessionId && stored.owner == claim.owner && stored.head >= claim.revision && !stored.tombstone).map(_.head)
+  private def run: Option[StoredJob] = job.filter(stored => stored.id == claim.jobId && stored.source == claim.sessionId && stored.revision == claim.revision &&
+    stored.profile == claim.profile && stored.run == claim.runId && stored.indexingEpoch == claim.indexingEpoch)
   /** The claim's job as it stands under the claim's fence and run, whatever its state: where a record of the claim's
-    * attempt left it. */
-  def standing: Option[StoredJob] = job.filter(stored => stored.id == claim.jobId && stored.source == claim.sessionId && stored.revision == claim.revision &&
-    stored.profile == claim.profile && stored.fence == claim.fence && stored.run == claim.runId && stored.indexingEpoch == claim.indexingEpoch)
+    * attempt left it. A prefix ticket's claim has no ordinary fence. */
+  def standing: Option[StoredJob] = run.filter(stored => claim.fence != -1L && stored.fence == claim.fence)
+  /** Independent of the job's lease and fence, but not of the live head, owner, run or epochs. */
+  def prefix(ticket: PrefixLease, security: => Long): Option[(StoredJob, PrefixState)] = for {
+    current <- run if claim.fence == -1L && targeted && admitted && claim.revisionBinding.matches(claim) && head.contains(claim.revision)
+    if current.owner == claim.owner && current.targetEpoch == claim.targetEpoch && current.permitsPrefix(judged)
+    offered <- current.prefix if offered.first == ticket.first && offered.ready >= ticket.ready && offered.until.exists(_.isAfter(judged))
+    grant <- offered.grant if grant.token == ticket.token && grant.ready == ticket.ready && grant.security == security
+  } yield current -> offered
   /** The job while it is Running under the claim's fence and run, whatever its lease. */
   def held: Option[StoredJob] = standing.filter(_.state == JobState.Running)
   /** The job while the claim's lease has not ended, at the unit's judging instant. */

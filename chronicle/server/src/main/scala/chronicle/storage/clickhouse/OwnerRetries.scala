@@ -85,6 +85,6 @@ private[clickhouse] object OwnerRetries {
     JobRows.put(view, cleared.copy(state = JobState.Queued, attempts = 0, until = None, consecutive = 0,
       fence = Math.incrementExact(cleared.fence), retryEpoch = Math.incrementExact(cleared.retryEpoch), waitingSince = Some(JobWait.fromMillis(view.stamp)), bulk = Some(false),
       run = if (complete) UUID.randomUUID() else cleared.run, error = if (complete) None else cleared.error, failureStage = if (complete) None else cleared.failureStage,
-      completed = 0, total = None))
+      completed = 0, total = None, route = None, prefix = None))
   }
 }

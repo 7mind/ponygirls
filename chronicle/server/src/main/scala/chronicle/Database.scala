@@ -324,6 +324,26 @@ object Jobs {
   /** [[claimable]] against an SQL expression of the owner's indexing epoch (a column of a joined pair, a parameter). */
   def claimable(job: String,epochSql: String): String =
     s"(${invalidated(job,epochSql)} OR ($job.attempts<$attemptLimit AND (($job.state='Queued' AND ($job.lease_until IS NULL OR $job.lease_until<=clock_timestamp())) OR ($job.state='Running' AND $job.lease_until<clock_timestamp()))))"
+  /** Scope the owner targets `t` for selection and cleanup alike. A stage only narrows the take. */
+  def ownerFilter(scope: ClaimScope): (String,List[Sql.Param]) = scope match {
+    case ClaimScope.AllOwners | ClaimScope.ForStage(_) => ("",Nil)
+    case ClaimScope.Owner(owner) => (" AND t.owner=?",List(owner))
+  }
+  /** NULL is unrouted: either stage may take the job and decide from its checkpoints. */
+  def laneFilter(job: String,scope: ClaimScope): String = scope match {
+    case ClaimScope.ForStage(stage) => s" AND ($job.embedding_lane IS NULL OR $job.embedding_lane=${stage==IndexLane.Embedding})"
+    case ClaimScope.AllOwners | ClaimScope.Owner(_) => ""
+  }
+  /** Only a dedicated annotation take can preserve an independent prefix writer (migration 072). */
+  def takingLane(scope: ClaimScope): String = scope match {
+    case ClaimScope.ForStage(IndexLane.Annotation) => ",prefix_producer_fence=CASE WHEN prefix_ready IS NOT NULL THEN fence+1 END"
+    case _ => ""
+  }
+  /** A prefix is independent of the main lease. A held annotation provider does not hold up the embedder;
+    * a database hold or another stage's hold does. The offer is bound to the run and indexing epoch by 072. */
+  val prefixEligible = s"""j.embedding_lane=false AND j.state IN('Queued','Running') AND j.prefix_completed<j.prefix_ready
+    AND (j.state='Running' OR j.lease_until IS NULL OR j.lease_until<=clock_timestamp()
+      OR (j.failure_stage='Annotation' AND j.error<>'$transientCode'))"""
   /** A job deferred to the large-job lane: Queued with its window count (only a deferral records one while it is queued). */
   def sized(job: String): String = s"($job.state='Queued' AND $job.total_windows IS NOT NULL)"
   def retry(c: Connection,owner: String,id: UUID,defaultEnabled: Boolean = true): Unit = {
@@ -609,10 +629,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
     * the key-share locks of an ingest's projection: inside the claim, FOR UPDATE locks on these sources would hold up their
     * ingests while the claimed snapshot of another source streams. */
   private def supersedeEndedLeases(profiles: Set[String],scope: ClaimScope): Unit = db.transaction { c =>
-    val (scoped,owner)=scope match {
-      case ClaimScope.AllOwners => ("",List.empty[Sql.Param])
-      case ClaimScope.Owner(value) => (" AND t.owner=?",List[Sql.Param](value))
-    }
+    val (scoped,owner)=Jobs.ownerFilter(scope)
     val allowed=ChronicleIndexing.allowsOwnerSql(db.indexingDefaultEnabled,"s.owner")
     val epoch=ChronicleIndexing.epochOwnerSql("s.owner")
     // Supersession is permanent for an old revision; a lost epoch, like an elapsed lease, cannot be regained.
@@ -626,10 +643,7 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
   }
   private def claimHead(profiles: Set[String],scope: ClaimScope,leaseSeconds: Int,large: LargeJobs): Option[Claim] = db.transaction { c =>
     profiles.foreach(IndexProfiles.registered(c,_))
-    val scoped=scope match {
-      case ClaimScope.AllOwners => ("",List.empty[Sql.Param])
-      case ClaimScope.Owner(owner) => (" AND t.owner=?",List[Sql.Param](owner))
-    }
+    val scoped=Jobs.ownerFilter(scope)
     val placeholders=profiles.toList.sorted.map(_ => "?").mkString(",")
     val allowed=ChronicleIndexing.allowsOwnerSql(db.indexingDefaultEnabled,"t.owner")
     val owners=Sql.rows(c,s"SELECT t.owner FROM ch_owner_targets t JOIN ch_users u ON u.id=t.owner AND u.enabled WHERE t.profile IN($placeholders)${scoped._1} AND $allowed ORDER BY t.owner",(profiles.toList.sorted++scoped._2)*)(_.getString(1))
@@ -652,14 +666,14 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
         // them out. With none passed, the statement's text and parameters are the first statement's, unchanged.
         def excluding(passed: Vector[UUID]): String = if(passed.isEmpty) "" else passed.map(_ => "?").mkString(" AND s.id NOT IN(",",",")")
         def candidate(passed: Vector[UUID])=Sql.one(c,s"""SELECT s.id,s.revision FROM ch_sources s WHERE s.owner=? AND NOT s.tombstone AND EXISTS(
-          SELECT 1 FROM ch_jobs j WHERE j.session_id=s.id AND j.revision=s.revision AND j.profile=? AND ${Jobs.claimable("j",epoch)})
+          SELECT 1 FROM ch_jobs j WHERE j.session_id=s.id AND j.revision=s.revision AND j.profile=? AND ${Jobs.claimable("j",epoch)}${Jobs.laneFilter("j",scope)})
           AND NOT EXISTS(SELECT 1 FROM ch_jobs o WHERE o.session_id=s.id AND o.revision<s.revision AND o.profile=? AND o.state='Running')
           AND (? OR NOT EXISTS(SELECT 1 FROM ch_jobs d WHERE d.session_id=s.id AND d.revision=s.revision AND d.profile=? AND (d.total_windows>? OR ${Jobs.sized("d")})))${excluding(passed)}
           ORDER BY s.id FOR UPDATE OF s SKIP LOCKED LIMIT 1""",(List[Sql.Param](owner,target.profile,target.profile,large==LargeJobs.Admitted,target.profile,LargeJobs.windows)++passed)*)(r => (r.getObject(1,classOf[UUID]),r.getInt(2)))
         def claimed(id: UUID,revision: Int): Option[Claim] = {
           Sql.one(c,s"""UPDATE ch_jobs SET state='Running',attempts=attempts+CASE WHEN ${Jobs.invalidated("ch_jobs",epoch.toString)} THEN 0 ELSE 1 END,
-            indexing_epoch=?,fence=fence+1,lease_until=clock_timestamp()+make_interval(secs=>?),completed_windows=0,total_windows=NULL
-            WHERE id=(SELECT id FROM ch_jobs WHERE session_id=? AND revision=? AND profile=? AND ${Jobs.claimable("ch_jobs",epoch)} FOR UPDATE SKIP LOCKED LIMIT 1)
+            indexing_epoch=?,fence=fence+1,lease_until=clock_timestamp()+make_interval(secs=>?),completed_windows=0,total_windows=NULL${Jobs.takingLane(scope)}
+            WHERE id=(SELECT id FROM ch_jobs WHERE session_id=? AND revision=? AND profile=? AND ${Jobs.claimable("ch_jobs",epoch)}${Jobs.laneFilter("ch_jobs",scope)} FOR UPDATE SKIP LOCKED LIMIT 1)
             RETURNING id,fence,run_id,transient_range""",epoch,leaseSeconds,id,revision,target.profile) { row =>
             val range=Option(row.getObject("transient_range",classOf[java.lang.Integer])).map(_.intValue)
             val (snap,binding,messages)=claimedSnapshot(c,id,revision)
@@ -729,6 +743,77 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
   private def prefixAuthority(c: Connection,claim: Claim): Unit = {
     checkpointAuthority(c,claim)
     Check(head(c,claim).contains(claim.revision),"stale-claim","indexing claim is no longer current")
+  }
+  /** Only a bound, current annotation attempt at the live head can offer work. Extend in place even during a
+    * prefix lease or cooldown; a different cut or target starts a new offer. Migration 072 resets the other epochs. */
+  def offerPrefix(claim: Claim,first: Int,ready: Int): Unit = {
+    Check(first>=0 && ready>first,"invalid","invalid indexing prefix")
+    db.transaction { c =>
+      prefixAuthority(c,claim)
+      val extend=Sql.one(c,"SELECT 1 FROM ch_jobs WHERE id=? AND prefix_first=? AND prefix_target_epoch=?",claim.jobId,first,claim.targetEpoch)(_ => true).nonEmpty
+      val changed=if(extend) Sql.exec(c,s"UPDATE ch_jobs SET prefix_ready=greatest(prefix_ready,?) WHERE $validJob",(List[Sql.Param](ready)++jobArgs(claim))*)
+      else Sql.exec(c,s"""UPDATE ch_jobs SET embedding_lane=false,prefix_first=?,prefix_ready=?,prefix_completed=?,prefix_target_epoch=?,prefix_producer_fence=fence,
+        prefix_token=NULL,prefix_lease_ready=NULL,prefix_security_epoch=NULL,prefix_until=NULL WHERE $validJob""",
+        (List[Sql.Param](first,ready,first,claim.targetEpoch)++jobArgs(claim))*)
+      Check(changed==1,"stale-claim","indexing claim is no longer current")
+    }
+  }
+  def claimPrefix(profiles: Set[String],leaseSeconds: Int): Option[PrefixLease] = {
+    Check(profiles.nonEmpty && leaseSeconds>=0,"invalid","invalid claim profiles or lease")
+    Check(profiles.subsetOf(knownProfiles),"unavailable","index policy is not executable; explicit rebuild required")
+    ClaimOrder.claimPrefix(this,profiles,leaseSeconds)
+  }
+  /** Lock in ordinary checkpoint order. The independent token, not the main job fence, authorizes this exact
+    * interval; the global security epoch invalidates even a disable followed by a re-enable of the same owner. */
+  private def lockPrefix(c: Connection,ticket: PrefixLease): Boolean = {
+    val claim=ticket.claim
+    claim.fence == -1L && head(c,claim).contains(claim.revision) &&
+      Sql.one(c,"SELECT 1 FROM ch_jobs WHERE id=? AND prefix_token=? FOR UPDATE",claim.jobId,ticket.token)(_ => true).nonEmpty &&
+      revisionMatches(c,claim)
+  }
+  private val validPrefix=s"""j.id=? AND j.session_id=? AND j.revision=? AND j.profile=? AND j.run_id=? AND j.indexing_epoch=?
+    AND j.prefix_target_epoch=? AND j.prefix_token=? AND j.prefix_first=? AND j.prefix_lease_ready=?
+    AND j.prefix_security_epoch=(SELECT revision FROM ch_security_epoch WHERE singleton)
+    AND j.prefix_until>clock_timestamp() AND ${Jobs.prefixEligible}"""
+  private def prefixArgs(ticket: PrefixLease): List[Sql.Param] = {
+    val claim=ticket.claim
+    List(claim.jobId,claim.sessionId,claim.revision,claim.profile,claim.runId,claim.indexingEpoch,claim.targetEpoch,ticket.token,ticket.first,ticket.ready)
+  }
+  private def checkPrefix(c: Connection,ticket: PrefixLease): Unit =
+    Check(Sql.one(c,s"SELECT 1 FROM ch_jobs j WHERE $validPrefix",prefixArgs(ticket)*)(_ => true).nonEmpty,"stale-claim","prefix lease is no longer current")
+  private def prefixLeaseAuthority(c: Connection,ticket: PrefixLease): Unit = {
+    Check(lockPrefix(c,ticket),"stale-claim","prefix lease is no longer current")
+    checkPrefix(c,ticket)
+  }
+  def authorizePrefix(ticket: PrefixLease): Unit = db.transaction(c => prefixLeaseAuthority(c,ticket))
+  def prefixCheckpoint(ticket: PrefixLease,key: CheckpointKey): Option[Json] = db.transaction { c =>
+    prefixLeaseAuthority(c,ticket)
+    ticket.requireRead(key)
+    val value=IndexCheckpoints.read(c,ticket.claim,key)
+    checkPrefix(c,ticket)
+    value
+  }
+  def savePrefix(ticket: PrefixLease,key: CheckpointKey,value: Json): Unit = db.transaction { c =>
+    prefixLeaseAuthority(c,ticket)
+    ticket.requireWrite(key)
+    IndexCheckpoints.write(c,ticket.claim,key,value)
+    checkPrefix(c,ticket)
+  }
+  def renewPrefix(ticket: PrefixLease,leaseSeconds: Int): Boolean = {
+    Check(leaseSeconds>0,"invalid","invalid prefix lease")
+    db.control { c =>
+      lockPrefix(c,ticket) && Sql.exec(c,s"UPDATE ch_jobs j SET prefix_until=clock_timestamp()+make_interval(secs=>?) WHERE $validPrefix",
+        (List[Sql.Param](leaseSeconds)++prefixArgs(ticket))*)==1
+    }
+  }
+  def finishPrefix(ticket: PrefixLease,completed: Boolean,delaySeconds: Int): Boolean = {
+    Check(delaySeconds>=0,"invalid","invalid prefix delay")
+    db.transaction { c =>
+      lockPrefix(c,ticket) && Sql.exec(c,s"""UPDATE ch_jobs j SET prefix_token=NULL,prefix_lease_ready=NULL,prefix_security_epoch=NULL,
+        prefix_completed=CASE WHEN ? THEN j.prefix_lease_ready ELSE j.prefix_completed END,
+        prefix_until=CASE WHEN ?>0 THEN clock_timestamp()+make_interval(secs=>?) END WHERE $validPrefix""",
+        (List[Sql.Param](completed,delaySeconds,delaySeconds)++prefixArgs(ticket))*)==1
+    }
   }
   private def annotationAuthority(c: Connection,claim: Claim,prefix: Boolean): Unit = if(prefix) prefixAuthority(c,claim) else checkpointAuthority(c,claim)
   def reserveAnnotation(claim: Claim,key: CheckpointKey): AnnotationReservation = db.transaction { c =>
@@ -857,6 +942,16 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
         if(head>claim.revision) { Jobs.supersede(c,s"UPDATE ch_jobs SET ${Jobs.superseding},total_windows=? WHERE $validJob RETURNING id",(List[Sql.Param](totalWindows)++jobArgs(claim))*); false }
         else Sql.exec(c,s"UPDATE ch_jobs SET state='Queued',attempts=attempts-1,lease_until=NULL,fence=fence+1,completed_windows=0,total_windows=? WHERE $validJob",(List[Sql.Param](totalWindows)++jobArgs(claim))*)==1
       }
+    }
+  }
+  /** Like defer, but the next stage must size the job itself. Keep the run, its work and its failure accounting. */
+  def handoff(claim: Claim,next: IndexLane): Boolean = db.transaction { c =>
+    head(c,claim).filter(_ => lockJob(c,claim) && revisionMatches(c,claim)).exists { head =>
+      if(head>claim.revision) {
+        Jobs.supersede(c,s"UPDATE ch_jobs SET ${Jobs.superseding} WHERE $validJob RETURNING id",jobArgs(claim)*)
+        false
+      } else Sql.exec(c,s"""UPDATE ch_jobs SET state='Queued',attempts=attempts-1,lease_until=NULL,fence=fence+1,
+        completed_windows=0,total_windows=NULL,embedding_lane=? WHERE $validJob""",((next==IndexLane.Embedding)::jobArgs(claim))*)==1
     }
   }
   /** On the renewal permit (restart-robustness spec §4, §5 deviation A). An attempt that committed progress restarts its

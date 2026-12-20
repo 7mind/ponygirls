@@ -2243,6 +2243,48 @@ run can still present a claim.
   "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
   one-way step" of that section says how to tell, and what such a release would do.
 
+## Independent indexing workers (migration 072)
+
+Set `indexing.embeddingSessions` to 1–8 in server JSON or `smind.services.chronicle.indexing.embeddingSessions`
+in NixOS and restart Chronicle. Zero or omitted keeps the combined workers. No profile change, reindex or model
+change is needed. A one-slot annotator and a separate one-slot embedding server can start with:
+
+```json
+{"indexing":{"annotationSessions":1,"embeddingSessions":1,"embeddingRequests":4,"embeddingBatchSize":1}}
+```
+
+`annotationSessions` limits annotation jobs and annotation requests (including MCP tests). `embeddingSessions`
+sets the number of workers that embed documents and publish. `embeddingRequests` still bounds simultaneous
+requests to the embedding endpoint, **including search**; raising it does not create workers. Each pool applies
+`largeLanes` independently, up to its own size. With the waiting order, the first workers in each pool take
+large jobs, then bulk and then fresh work by preference; a pool with just one worker can take all sizes and
+classes. Each lane's provider cooldown affects only that lane. Queue rank is the underlying order before stage
+filtering, not a prediction of which pool will finish first.
+
+The startup line `independent indexing pools` lists both counts. During an annotation outage, look for completed
+document requests under **Activity → Models** for published backfill or windows with accepted decisions. During an
+embedding outage, annotation workers continue accepting decisions; they cannot make a partial generation searchable.
+The Models percentage counts published pieces, not accepted annotations. A provider with no ready input can be idle.
+Normal job retry limits still apply to provider failures. Correct a permanent provider failure before retrying failed jobs.
+
+The queue keeps one job per revision and profile. Either pool can inspect an unrouted job. The embedding worker
+checks for missing decisions before sending a document request. An undecided suffix goes to annotation; the accepted
+prefix has a separate lease, so the B50 can drain it even if the next annotation fails. Provider cooldowns and
+embedding identity holds still apply. The offer and confirmed parts survive a restart. Expired tickets can be
+reclaimed. A job that has failed terminally, been superseded or lost indexing permission cannot supply new work.
+
+When all decisions are ready, the handoff to embedding revokes the outstanding prefix lease, changes the job fence,
+not the run, and refunds the take. A response not committed before the handoff can be repeated. A revision overtaken
+by a new head before handoff ends superseded; on a continuously changing conversation, publication can wait for a
+quiet interval. The final pass verifies the existing work, embeds only missing batches and publishes atomically.
+There is no provisional index.
+
+PostgreSQL migration 072 adds a nullable routing hint, prefix bounds, an indexed ready set and lease metadata. It
+clears the route and prefix on a new run or retry epoch. MongoDB and
+ClickHouse also accept older jobs without a hint. Transfer does not need the hint: the destination can rediscover
+the next stage from checkpoints. Drain old workers before switching; an older worker or combined mode can still
+claim either stage. Setting `embeddingSessions` back to zero restores combined scheduling, not an earlier schema.
+
 ## Large lanes (`indexing.largeLanes`)
 
 **The setting.** `indexing.largeLanes` in the server configuration (`server.json`; NixOS
@@ -2267,7 +2309,7 @@ largeLanes=N`, or `claim order mode=source-id lanes=L largeLanes=N`.
   `largeLanes + bulkLanes` at most `annotationSessions - 1`, so that one lane at least prefers fresh work (with 8
   sessions and 1 bulk lane: 1 to 6); under `source-id` at most `annotationSessions`; an integer. The NixOS module
   refuses the same values at evaluation. There is no other bound.
-- **What a large lane costs.** The lanes are `indexing.annotationSessions`, and the setting adds none. Under `waiting`
+- **What a large lane costs.** In combined mode the lanes are `indexing.annotationSessions`, and the setting adds none. Under `waiting`
   each large lane beyond the first is one lane fewer that prefers fresh work (8 sessions and 1 bulk lane: two large
   lanes leave five such lanes, four leave three, six leave one). A large lane that finds no sized job available takes
   other work, so it does not stand idle; a large lane that finds one runs it for as long as its windows take, and
@@ -2355,7 +2397,7 @@ The decision is recorded only while the ledger still holds the adoption it was m
 
 **While the server runs** (reported identity only), every answer of the embedding endpoint must carry the header `X-Embedding-Space` with the id of the bound manifest, for an indexing batch and for a query alike; the server also asks the manifest again every 30 seconds, and at once after an answer with another stamp. Its log has one line for each change of what it knows (while the log does not take them, at most 64 wait, and the oldest of more are dropped):
 
-- `embedding service reports another manifest bound=… reported=… …: embedding is held; restart to adopt`. The hold: no embedding request is sent, and an indexing lane, which asks before each claim, begins none. A claim that had begun when the hold began is completed and its attempt charged. So at the beginning of a hold at most one attempt per lane is charged: the job in flight, or the one whose claim had begun (`model-identity`, stage `Embedding`). A job charged so is queued again and is claimed once the hold has ended; a job that was on its last attempt becomes `Failed`, and its owner retries it as any failed job. A process that serves without workers (`serve-standby`) holds its searches the same way. Semantic and hybrid search answer `embedding-held` ("semantic and hybrid search are held: the embedding service reports another model than the index was built with; word search is not affected"), on the dashboard's socket and through the MCP tool, and the operation record has `outcome=embedding-held`; the server answers no other mode, and the command-line client's `search` without `--mode` then shows lexical results with a notice (`cli/README.md`). Archive search, which the dashboard's search view sends, answers `unavailable` ("query embedding unavailable") as for every failed query embedding. Lexical search, reads and ingest are unaffected, and stored vectors are not touched. Putting the earlier model back ends the hold without a restart (`embedding manifest verified again id=…`) and indexing resumes. A restart adopts the reported manifest instead: that start is a change of the embedding model, made without a confirmation, and its preconditions are to be met before the embedding server serves another model ("A change of the embedding model" below). The start of another process (a `migrate`, a second server) that adopts the reported manifest does not change a process that runs: it stays bound to the manifest it was started under, and holds, until it is started again; what it refuses the retargeted owners meanwhile is said there.
+- `embedding service reports another manifest bound=… reported=… …: embedding is held; restart to adopt`. The hold: no embedding request is sent, and a combined or embedding lane, which asks before each claim, begins none. Dedicated annotation lanes continue. A claim that had begun when the hold began is completed and its attempt charged. So at the beginning of a hold at most one attempt per lane is charged: the job in flight, or the one whose claim had begun (`model-identity`, stage `Embedding`). A job charged so is queued again and is claimed once the hold has ended; a job that was on its last attempt becomes `Failed`, and its owner retries it as any failed job. A process that serves without workers (`serve-standby`) holds its searches the same way. Semantic and hybrid search answer `embedding-held` ("semantic and hybrid search are held: the embedding service reports another model than the index was built with; word search is not affected"), on the dashboard's socket and through the MCP tool, and the operation record has `outcome=embedding-held`; the server answers no other mode, and the command-line client's `search` without `--mode` then shows lexical results with a notice (`cli/README.md`). Archive search, which the dashboard's search view sends, answers `unavailable` ("query embedding unavailable") as for every failed query embedding. Lexical search, reads and ingest are unaffected, and stored vectors are not touched. Putting the earlier model back ends the hold without a restart (`embedding manifest verified again id=…`) and indexing resumes. A restart adopts the reported manifest instead: that start is a change of the embedding model, made without a confirmation, and its preconditions are to be met before the embedding server serves another model ("A change of the embedding model" below). The start of another process (a `migrate`, a second server) that adopts the reported manifest does not change a process that runs: it stays bound to the manifest it was started under, and holds, until it is started again; what it refuses the retargeted owners meanwhile is said there.
 - `embedding manifest unverified id=… code=…: the saved manifest stays bound`: the manifest cannot be asked for. This is no hold. Indexing and search go on, and every answer is still checked for its stamp.
 
 An answer without the stamp, or with another one, gives no vector even while the server reports the bound manifest (a proxy that drops the header, a second server behind one address). The indexing attempt then fails `model-identity` at stage `Embedding` and is charged as a model failure is: the job is `Failed` after five attempts and is retried from **Activity** once the service is corrected. A search answers `unavailable` ("semantic and hybrid search failed: an answer of the embedding service does not carry the stamp of the model the index was built with; word search is not affected"): that is no hold, the sentence says nothing of what the service reports, and the command-line client does not fall back on it. A declared identity has neither check.
@@ -3144,7 +3186,7 @@ retargeting's own statement and with a job's own read of a published decision, o
   ```
 - **A process of the earlier identity, until it is restarted.** It keeps the profile it was started under.
   - *With a reported identity* it holds once the embedding server reports the other manifest ("The embedding
-    identity" above): its lanes begin no claim, and its semantic and hybrid searches answer `embedding-held`.
+    identity" above): its combined or embedding lanes begin no claim, and its semantic and hybrid searches answer `embedding-held`.
   - *With a declared identity* it never holds, and its semantic and hybrid searches are not refused: "A declared
     identity" below says what they answer once the endpoint has changed.
   - For the retargeted owners a process of either kind refuses every ingest and upload while the owner's indexing is

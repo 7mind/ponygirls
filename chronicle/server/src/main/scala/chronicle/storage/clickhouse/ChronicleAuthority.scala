@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Check, Claim, DomainError, OwnerTarget, SessionArchive}
+import chronicle.{Check, Claim, DomainError, IndexLane, OwnerTarget, PrefixLease, SessionArchive}
 import chronicle.api.JobState
 import ponygirls.clickhouse.{ClickHouseFailure, KeyRange, ReadView, Row, WriteView}
 
@@ -25,7 +25,7 @@ private[clickhouse] final case class Standing(claim: Claim, job: Option[StoredJo
   def head: Option[Int] = source.filter(stored => stored.owner == claim.owner && stored.head >= claim.revision && !stored.tombstone).map(_.head)
   /** The claim's job as it stands under the claim's fence and run, whatever its state: where a record of the claim's
     * attempt left it. */
-  def standing: Option[StoredJob] = job.filter(stored => head.nonEmpty && stored.id == claim.jobId && stored.source == claim.sessionId && stored.revision == claim.revision &&
+  def standing: Option[StoredJob] = job.filter(stored => claim.fence >= 0L && head.nonEmpty && stored.id == claim.jobId && stored.source == claim.sessionId && stored.revision == claim.revision &&
     stored.profile == claim.profile && stored.fence == claim.fence && stored.run == claim.runId && stored.indexingEpoch == claim.indexingEpoch)
   /** The job while it is Running under the claim's fence and run, whatever its lease. */
   def held: Option[StoredJob] = standing.filter(_.state == JobState.Running)
@@ -68,6 +68,23 @@ private[clickhouse] object Authority {
 private[clickhouse] trait ClaimUnits extends StorageUnits {
   protected def standing(view: ReadView, claim: Claim, more: Vector[(String, String)] = Vector.empty, ranges: Vector[KeyRange] = Vector.empty): (Standing, Vector[Option[Row]], Vector[Vector[Row]]) =
     Authority.read(view, claim, indexingPolicy, knownProfiles, more, ranges)
+  /** A prefix is fenced by its own token and clock, not the current annotation attempt. Read the security epoch
+    * with the same authority rows so a disable followed by a reactivation cannot resurrect an old token. */
+  protected def prefixStanding(view: ReadView, ticket: PrefixLease, more: Vector[(String, String)] = Vector.empty):
+      (Option[(StoredJob, StoredPrefix)], Vector[Option[Row]]) = {
+    val claim = ticket.claim
+    val (found, rows, _) = standing(view, claim, (ChronicleKinds.Epoch.name -> ChronicleKinds.SecurityKey) +: more)
+    val security = rows.head.map(EpochRow.value).getOrElse(Epochs.security(view))
+    val current = for {
+      job <- found.job if claim.fence == -1L && found.targeted && found.admitted && found.head.contains(claim.revision) &&
+        claim.revisionBinding.matches(claim) && job.prefixAllowed(view.stamp) && job.id == claim.jobId && job.source == claim.sessionId &&
+        job.revision == claim.revision && job.run == claim.runId && job.owner == claim.owner && job.profile == claim.profile &&
+        job.targetEpoch == claim.targetEpoch && job.indexingEpoch == claim.indexingEpoch && job.retryEpoch == ClickHouseAttempt.epoch(claim)
+      prefix <- job.prefix if prefix.first == ticket.first && ticket.ready <= prefix.ready && prefix.until.exists(_ > view.stamp) &&
+        prefix.grant.contains(StoredPrefix.Grant(ticket.token, ticket.ready, security))
+    } yield job -> prefix
+    current -> rows.tail
+  }
   /** A unit that relied on a claim's lease and whose block the server refused because that lease had ended: nothing of
     * it exists, and its operation answers `ended`, what it answers a claim that is no longer current. */
   protected def leased[A](ended: => A)(operation: => A): A =
@@ -81,7 +98,7 @@ private[clickhouse] trait ClaimUnits extends StorageUnits {
   }
 }
 
-/** What `renew`, `progress` and `defer` write of a claim's job, each the work of one unit after the claim's authority
+/** What `renew`, `progress`, `defer` and `handoff` write of a claim's job, each the work of one unit after the claim's authority
   * was read ([[Authority]]). A lease's end is counted from the unit's stamp, the store's clock, and never from this
   * process's. */
 private[clickhouse] object Fenced {
@@ -102,17 +119,22 @@ private[clickhouse] object Fenced {
       true
     }
   }
-  def defer(view: WriteView, standing: Standing, total: Int): Boolean = standing.current match {
+  /** A deferral records a size without changing the route. A handoff changes the route and clears the size. */
+  def requeue(view: WriteView, standing: Standing, total: Option[Int], next: Option[IndexLane]): Boolean = standing.current match {
     case None => false
     case Some((job, head)) =>
       Authority.rely(view, job)
       // A job of an older revision is never queued again: it ends superseded instead.
-      if (head > standing.claim.revision) { Partials.superseded(view, Seq(job.copy(total = Some(total)))); false }
-      else { JobRows.put(view, job.copy(state = JobState.Queued, attempts = job.attempts - 1, until = None, fence = job.fence + 1, completed = 0, total = Some(total))); true }
+      if (head > standing.claim.revision) { Partials.superseded(view, Seq(job.copy(total = total.orElse(job.total)))); false }
+      else {
+        JobRows.put(view, job.copy(state = JobState.Queued, attempts = job.attempts - 1, until = None, fence = job.fence + 1,
+          completed = 0, total = total, route = next.orElse(job.route), prefix = job.prefix.filterNot(_ => next.contains(IndexLane.Embedding))))
+        true
+      }
   }
 }
 
-/** `renew`, `progress`, `defer` and `authorizeModelDispatch` of `SessionArchive`: each one unit that reads the claim's
+/** `renew`, `progress`, `defer`, `handoff` and `authorizeModelDispatch` of `SessionArchive`: each one unit that reads the claim's
   * authority and, where the claim is current, writes the job; the authorization a unit that only reads. A renewal
   * that lost its claim says so: it answers false, at its read or when the server refused its block because the lease
   * had ended meanwhile. */
@@ -129,6 +151,45 @@ private[clickhouse] trait ClaimOperations extends SessionArchive with ClaimUnits
   }
   def defer(claim: Claim, totalWindows: Int): Boolean = {
     Check(totalWindows >= 0, "invalid", "invalid indexing progress")
-    leased(false)(unit(Units.Defer)(view => Fenced.defer(view, standing(view, claim)._1, totalWindows)))
+    leased(false)(unit(Units.Defer)(view => Fenced.requeue(view, standing(view, claim)._1, Some(totalWindows), None)))
   }
+  def handoff(claim: Claim, next: IndexLane): Boolean =
+    leased(false)(unit(Units.Handoff)(view => Fenced.requeue(view, standing(view, claim)._1, None, Some(next))))
+
+  def offerPrefix(claim: Claim, first: Int, ready: Int): Unit = {
+    Check(first >= 0 && ready > first, "invalid", "invalid accepted prefix")
+    leased(Authority.stale)(unit(Units.OfferPrefix) { view =>
+      val job = standing(view, claim)._1.current.collect {
+        case (job, head) if head == claim.revision && job.owner == claim.owner && job.targetEpoch == claim.targetEpoch &&
+          job.retryEpoch == ClickHouseAttempt.epoch(claim) => job
+      }.getOrElse(Authority.stale)
+      Authority.rely(view, job)
+      val next = job.prefix.filter(_.first == first).fold(StoredPrefix(first, ready, first, None, None))(p => p.copy(ready = p.ready.max(ready)))
+      JobRows.put(view, job.copy(route = Some(IndexLane.Annotation), prefix = Some(next)))
+    })
+  }
+  def authorizePrefix(ticket: PrefixLease): Unit = reading { view =>
+    if (prefixStanding(view, ticket)._1.isEmpty) Authority.stale
+  }
+  def renewPrefix(ticket: PrefixLease, leaseSeconds: Int): Boolean = {
+    Check(leaseSeconds > 0, "invalid", "invalid prefix lease")
+    leased(false)(unit(Units.RenewPrefix) { view =>
+      prefixStanding(view, ticket)._1.exists { (job, prefix) =>
+        prefix.rely(view)
+        val until = Math.addExact(view.stamp, Math.multiplyExact(leaseSeconds.toLong, 1000L))
+        JobRows.put(view, job.copy(prefix = Some(prefix.copy(until = Some(until)))))
+        true
+      }
+    })
+  }
+  def finishPrefix(ticket: PrefixLease, completed: Boolean, delaySeconds: Int): Boolean = leased(false)(unit(Units.FinishPrefix) { view =>
+    Check(delaySeconds >= 0, "invalid", "invalid prefix delay")
+    prefixStanding(view, ticket)._1.exists { (job, prefix) =>
+      prefix.rely(view)
+      val until = Option.when(delaySeconds > 0)(Math.addExact(view.stamp, Math.multiplyExact(delaySeconds.toLong, 1000L)))
+      val next = prefix.copy(completed = if (completed) ticket.ready else prefix.completed, grant = None, until = until)
+      JobRows.put(view, job.copy(prefix = Some(next)))
+      true
+    }
+  })
 }

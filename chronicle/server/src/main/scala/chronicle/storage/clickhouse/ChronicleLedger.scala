@@ -1,7 +1,7 @@
 package chronicle.storage.clickhouse
 
 import chronicle.{AnnotationAttempts, AnnotationPartial, AnnotationPartials, AnnotationReservation, Check, CheckpointInputMismatch, CheckpointKey, Claim, DomainError, IndexCheckpoints,
-  IndexingStage, PartialLoad, PublishedContent, PublishedDecisions, StorageFailure, StorageFailureClass, StoredPartial, WindowDecision, WindowWork}
+  IndexingStage, PartialLoad, PrefixClaims, PrefixLease, PublishedContent, PublishedDecisions, StorageFailure, StorageFailureClass, StoredPartial, WindowDecision, WindowWork}
 import io.circe.Json
 import java.util.UUID
 import ponygirls.clickhouse.{KeyRange, ReadView, Row, Stage, WriteView}
@@ -305,7 +305,7 @@ private[clickhouse] object Checkpoints {
 /** `IndexCheckpoints` of the storage: the annotation ledger and the accepted work of a run ([[Ledger]],
   * [[Checkpoints]]). A value is staged before the unit that keeps it, outside the writers' queue, and named by the
   * row that the unit puts; an operation that only reads is a unit that only reads. */
-private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUnits {
+private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with PrefixClaims with ClaimUnits {
   /** The window's row of kept parts and the window's ledger, in the budget epoch the claim was handed. */
   private def windowKey(claim: Claim, key: CheckpointKey): (String, String) = ChronicleKinds.Partial.name -> PartialRow.key(claim.jobId, claim.runId, ClickHouseAttempt.epoch(claim), key.window)
   private def windowLedger(claim: Claim, key: CheckpointKey): KeyRange = AttRow.window(claim.jobId, claim.runId, ClickHouseAttempt.epoch(claim), key.window)
@@ -387,6 +387,29 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     val (found, rows, _) = standing(view, claim, coordinates(claim, key))
     authorized(found, prefix = false)
     accepted(view, claim, key, rows(0), rows(1), Registry.read(view, view.range(Registry.page)))
+  }
+  /** A prefix can read existing decisions and their references, but never choose a donor or create a reference. */
+  def prefixCheckpoint(ticket: PrefixLease, key: CheckpointKey): Option[Json] = {
+    ticket.requireRead(key)
+    val claim = ticket.claim
+    reading { view =>
+      val (held, rows) = prefixStanding(view, ticket, coordinates(claim, key))
+      if (held.isEmpty) Authority.stale
+      accepted(view, claim, key, rows(0), rows(1), Registry.read(view, view.range(Registry.page)))
+    }
+  }
+  /** Like an ordinary checkpoint, only the committing unit can make the staged value visible. It relies on
+    * the independent prefix deadline and records no progress on the annotation attempt. */
+  def savePrefix(ticket: PrefixLease, key: CheckpointKey, value: Json): Unit = {
+    ticket.requireWrite(key)
+    authorizePrefix(ticket) // Don't stage for a ticket already stale; the committing unit checks it again.
+    val claim = ticket.claim
+    val kept = staged(claim, value.noSpaces)
+    leased(Authority.stale)(unit(Units.SavePrefix) { view =>
+      val (held, rows) = prefixStanding(view, ticket, coordinates(claim, key))
+      held.getOrElse(Authority.stale)._2.rely(view)
+      Checkpoints.write(view, claim, key, value, rows(0), rows(1), kept)
+    })
   }
   /** The value is staged first; one unit keeps it if the coordinates hold none and compares it if they hold one. An
     * annotation window's also removes the window's partial answers. Committed, it is progress of the attempt. */

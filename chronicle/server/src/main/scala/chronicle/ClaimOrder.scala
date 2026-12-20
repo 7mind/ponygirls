@@ -1,6 +1,6 @@
 package chronicle
 
-import java.sql.{Connection,ResultSet}
+import java.sql.{Connection,PreparedStatement,ResultSet}
 import java.time.{Instant,OffsetDateTime}
 import java.util.UUID
 import scala.util.Using
@@ -37,8 +37,10 @@ private[chronicle] object ClaimOrder {
   final case class Step(predicate: String,kind: ClaimStep)
   /** The steps of `lane` (ClaimRule.steps: a large lane sized jobs, then any; a class lane its class, then the other one, never a
     * sized job, which it defers when it sizes one above LargeJobs.windows, as today), each as its predicate on `j`. The
-    * bulk predicates are equalities so that ch_jobs_class serves them in order. */
-  def steps(lane: ClaimLane): List[Step] = ClaimRule.steps(lane).map(step => Step(predicate(step),step.kind))
+    * bulk predicates are equalities so that ch_jobs_class serves them in order. Include routing here so the candidate
+    * statement filters before its LIMIT and the job lock rechecks it before the fenced update. */
+  def steps(lane: ClaimLane,scope: ClaimScope = ClaimScope.AllOwners): List[Step] =
+    ClaimRule.steps(lane).map(step => Step(predicate(step)+Jobs.laneFilter("j",scope),step.kind))
   /** What a step of the rule admits, as SQL on `j`: its class and its size, `true` for a step that admits any job. */
   private def predicate(step: ClaimRule.Step): String = {
     val bulk=step.bulk.map(value => s"j.bulk=$value")
@@ -49,23 +51,27 @@ private[chronicle] object ClaimOrder {
   /** No older-revision job of the candidate's source and profile Running. OFFSET 0 keeps it a per-candidate probe of
     * ch_jobs_running: pulled up into an anti-join, the planner may read every Running row instead. */
   private val olderRunning = "NOT EXISTS(SELECT 1 FROM ch_jobs o WHERE o.session_id=j.session_id AND o.profile=j.profile AND o.state='Running' AND o.revision<j.revision OFFSET 0)"
+  private val joinPairs = "JOIN unnest(?::text[],?::text[],?::bigint[],?::bigint[]) e(owner,profile,target_epoch,indexing_epoch) ON e.owner=s.owner AND e.profile=j.profile"
+  private def bindPairs(c: Connection,statement: PreparedStatement,pairs: List[Pair]): Unit = {
+    def array(kind: String,values: Seq[AnyRef]): java.sql.Array = c.createArrayOf(kind,values.toArray)
+    statement.setArray(1,array("text",pairs.map(_.owner)))
+    statement.setArray(2,array("text",pairs.map(_.profile)))
+    statement.setArray(3,array("bigint",pairs.map(pair => java.lang.Long.valueOf(pair.targetEpoch))))
+    statement.setArray(4,array("bigint",pairs.map(pair => java.lang.Long.valueOf(pair.indexingEpoch))))
+  }
   /** The candidate statement of `step` (claim-order DESIGN §2). Five parameters whatever the number of owners: the pairs as
     * four arrays of one length, aligned by position (multi-argument unnest), and the sources passed so far in this claim. */
   def candidateSql(step: Step): String =
     s"""SELECT j.id,j.waiting_since,j.bulk,s.id AS source,s.revision,e.owner,e.profile,e.target_epoch,e.indexing_epoch
       FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id AND j.revision=s.revision AND NOT s.tombstone
-      JOIN unnest(?::text[],?::text[],?::bigint[],?::bigint[]) e(owner,profile,target_epoch,indexing_epoch) ON e.owner=s.owner AND e.profile=j.profile
+      $joinPairs
       WHERE j.state IN('Queued','Running') AND (${step.predicate}) AND ${Jobs.claimable("j","e.indexing_epoch")} AND $olderRunning AND s.id<>ALL(?::uuid[])
       ORDER BY j.waiting_since,j.session_id FOR UPDATE OF s SKIP LOCKED LIMIT 1"""
   /** The candidate of `step`, its source locked. */
   private def candidate(c: Connection,step: Step,pairs: List[Pair],excluded: Vector[UUID]): Option[Candidate] =
     Using.resource(c.prepareStatement(candidateSql(step))) { statement =>
-      def array(kind: String,values: Seq[AnyRef]): java.sql.Array = c.createArrayOf(kind,values.toArray)
-      statement.setArray(1,array("text",pairs.map(_.owner)))
-      statement.setArray(2,array("text",pairs.map(_.profile)))
-      statement.setArray(3,array("bigint",pairs.map(pair => java.lang.Long.valueOf(pair.targetEpoch))))
-      statement.setArray(4,array("bigint",pairs.map(pair => java.lang.Long.valueOf(pair.indexingEpoch))))
-      statement.setArray(5,array("uuid",excluded))
+      bindPairs(c,statement,pairs)
+      statement.setArray(5,c.createArrayOf("uuid",excluded.toArray[AnyRef]))
       Using.resource(statement.executeQuery()) { r =>
         Option.when(r.next())(Candidate(r.getObject("id",classOf[UUID]),instant(r,"waiting_since"),flag(r,"bulk"),r.getObject("source",classOf[UUID]),r.getInt("revision"),
           Pair(r.getString("owner"),r.getString("profile"),r.getLong("target_epoch"),r.getLong("indexing_epoch"))))
@@ -94,17 +100,14 @@ private[chronicle] object ClaimOrder {
     val pairs=eligible(archive,c,profiles,scope)
     if(pairs.isEmpty) ClaimOutcome.Idle else {
       pairs.foreach(pair => leaseExhausted(c,pair))
-      select(archive,c,pairs,leaseSeconds,lane,race)
+      select(archive,c,pairs,scope,leaseSeconds,lane,race)
     }
   }
   /** P1: the statement and the locks of claimHead, for every owner before any source lock. */
   private def eligible(archive: PostgresArchive,c: Connection,profiles: Set[String],scope: ClaimScope): List[Pair] = {
     val db=archive.db
     profiles.foreach(IndexProfiles.registered(c,_))
-    val scoped=scope match {
-      case ClaimScope.AllOwners => ("",List.empty[Sql.Param])
-      case ClaimScope.Owner(owner) => (" AND t.owner=?",List[Sql.Param](owner))
-    }
+    val scoped=Jobs.ownerFilter(scope)
     val placeholders=profiles.toList.sorted.map(_ => "?").mkString(",")
     val allowed=ChronicleIndexing.allowsOwnerSql(db.indexingDefaultEnabled,"t.owner")
     val owners=Sql.rows(c,s"SELECT t.owner FROM ch_owner_targets t JOIN ch_users u ON u.id=t.owner AND u.enabled WHERE t.profile IN($placeholders)${scoped._1} AND $allowed ORDER BY t.owner",(profiles.toList.sorted++scoped._2)*)(_.getString(1))
@@ -112,6 +115,44 @@ private[chronicle] object ClaimOrder {
       OwnerTargets.eligible(c,owner).filter(target => profiles.contains(target.profile)).flatMap { target =>
         val eligibility=ChronicleIndexing.locked(c,db.indexingDefaultEnabled,owner)
         Option.when(eligibility.enabled)(Pair(owner,target.profile,target.epoch,eligibility.epoch))
+      }
+    }
+  }
+  /** The same owner locks as a waiting claim, but no repairs and no change to the main attempt. Lock both the live
+    * head and its job before taking the prefix. A token issued before an account change no longer excludes a take;
+    * a token newer than this statement's view of the security epoch must not be stolen on a locked-row recheck. */
+  def claimPrefix(archive: PostgresArchive,profiles: Set[String],leaseSeconds: Int): Option[PrefixLease] = archive.db.transaction { c =>
+    val pairs=eligible(archive,c,profiles,ClaimScope.AllOwners)
+    if(pairs.isEmpty) None else {
+      val security=SecurityEpoch.current(c)
+      val token=UUID.randomUUID()
+      val sql=s"""WITH candidate AS MATERIALIZED (
+        SELECT j.id,e.owner,e.target_epoch FROM ch_jobs j
+        JOIN ch_sources s ON s.id=j.session_id AND s.revision=j.revision AND NOT s.tombstone
+        $joinPairs
+        WHERE j.prefix_target_epoch=e.target_epoch AND j.indexing_epoch=e.indexing_epoch AND ${Jobs.prefixEligible}
+          AND (j.prefix_until IS NULL OR j.prefix_until<=clock_timestamp() OR j.prefix_security_epoch<?)
+        ORDER BY j.id FOR NO KEY UPDATE OF s,j SKIP LOCKED LIMIT 1)
+        UPDATE ch_jobs j SET prefix_token=?,prefix_lease_ready=j.prefix_ready,prefix_security_epoch=?,
+          prefix_until=clock_timestamp()+make_interval(secs=>?)
+        FROM candidate t WHERE j.id=t.id
+        RETURNING j.id,j.session_id,j.revision,j.profile,j.run_id,j.indexing_epoch,j.prefix_first,j.prefix_ready,t.owner,t.target_epoch"""
+      Using.resource(c.prepareStatement(sql)) { statement =>
+        bindPairs(c,statement,pairs)
+        statement.setLong(5,security)
+        statement.setObject(6,token)
+        statement.setLong(7,security)
+        statement.setInt(8,leaseSeconds)
+        Using.resource(statement.executeQuery()) { r =>
+          Option.when(r.next()) {
+            val source=r.getObject("session_id",classOf[UUID])
+            val revision=r.getInt("revision")
+            val (snap,binding,messages)=archive.claimedSnapshot(c,source,revision)
+            val claim=Claim(r.getObject("id",classOf[UUID]),source,revision,-1L,r.getString("profile"),snap,r.getString("owner"),
+              r.getLong("target_epoch"),r.getObject("run_id",classOf[UUID]),binding,messages,new PostgresAttempt(None),r.getLong("indexing_epoch"))
+            PrefixLease(claim,token,r.getInt("prefix_first"),r.getInt("prefix_ready"))
+          }
+        }
       }
     }
   }
@@ -125,23 +166,23 @@ private[chronicle] object ClaimOrder {
     }
   }
   /** P3: the steps of the lane in order with one budget of failed probes. */
-  private def select(archive: PostgresArchive,c: Connection,pairs: List[Pair],leaseSeconds: Int,lane: ClaimLane,race: Race): ClaimOutcome = {
+  private def select(archive: PostgresArchive,c: Connection,pairs: List[Pair],scope: ClaimScope,leaseSeconds: Int,lane: ClaimLane,race: Race): ClaimOutcome = {
     var failed=0
     var excluded=Vector.empty[UUID]
     def step(remaining: List[Step]): ClaimOutcome = remaining match {
       case Nil => ClaimOutcome.Idle
       case current::rest =>
         if(failed>=maxProbes) ClaimOutcome.Contended
-        else probe(archive,c,pairs,current,excluded,leaseSeconds,lane,race) match {
+        else probe(archive,c,pairs,scope,current,excluded,leaseSeconds,lane,race) match {
           case Probe.Claimed(claim) => ClaimOutcome.Claimed(claim)
           case Probe.Empty => step(rest)
           case Probe.Passed(source) => failed+=1; excluded:+=source; step(remaining)
           case Probe.Changed => failed+=1; step(remaining)
         }
     }
-    step(steps(lane))
+    step(steps(lane,scope))
   }
-  private def probe(archive: PostgresArchive,c: Connection,pairs: List[Pair],step: Step,excluded: Vector[UUID],leaseSeconds: Int,lane: ClaimLane,race: Race): Probe = {
+  private def probe(archive: PostgresArchive,c: Connection,pairs: List[Pair],scope: ClaimScope,step: Step,excluded: Vector[UUID],leaseSeconds: Int,lane: ClaimLane,race: Race): Probe = {
     val savepoint=c.setSavepoint()
     def undo(result: Probe): Probe = { c.rollback(savepoint); c.releaseSavepoint(savepoint); result }
     // Each step's partial index delivers its order: with few candidates the planner would rather sort a bitmap scan's rows
@@ -161,7 +202,7 @@ private[chronicle] object ClaimOrder {
         } match {
           case None => undo(Probe.Passed(found.source))
           case Some(None) => undo(Probe.Changed)
-          case Some(Some(facts)) => claimed(archive,c,found,facts,leaseSeconds) match {
+          case Some(Some(facts)) => claimed(archive,c,found,facts,scope,leaseSeconds) match {
             case None => undo(Probe.Changed)
             case Some(claim) => c.releaseSavepoint(savepoint); Probe.Claimed(claim)
           }
@@ -169,10 +210,10 @@ private[chronicle] object ClaimOrder {
     }
   }
   /** The fenced transition of claimHead (its UPDATE), with the pair's indexing epoch. */
-  private def claimed(archive: PostgresArchive,c: Connection,found: Candidate,facts: ClaimFacts,leaseSeconds: Int): Option[Claim] = {
+  private def claimed(archive: PostgresArchive,c: Connection,found: Candidate,facts: ClaimFacts,scope: ClaimScope,leaseSeconds: Int): Option[Claim] = {
     val epoch=found.pair.indexingEpoch
     Sql.one(c,s"""UPDATE ch_jobs SET state='Running',attempts=attempts+CASE WHEN ${Jobs.invalidated("ch_jobs",epoch.toString)} THEN 0 ELSE 1 END,
-      indexing_epoch=?,fence=fence+1,lease_until=clock_timestamp()+make_interval(secs=>?),completed_windows=0,total_windows=NULL
+      indexing_epoch=?,fence=fence+1,lease_until=clock_timestamp()+make_interval(secs=>?),completed_windows=0,total_windows=NULL${Jobs.takingLane(scope)}
       WHERE id=(SELECT id FROM ch_jobs WHERE session_id=? AND revision=? AND profile=? AND ${Jobs.claimable("ch_jobs",epoch)} FOR UPDATE SKIP LOCKED LIMIT 1)
       RETURNING id,fence,run_id,transient_range""",epoch,leaseSeconds,found.source,found.revision,found.pair.profile) { row =>
       (row.getObject("id",classOf[UUID]),row.getLong("fence"),row.getObject("run_id",classOf[UUID]),Option(row.getObject("transient_range",classOf[java.lang.Integer])).map(_.intValue))

@@ -85,6 +85,8 @@ final class FailingArchive(inner: SessionArchive,val failures: ArmedFailures=new
   def renew(c: Claim,lease: Int): Boolean = failures.at(Renew)(inner.renew(c,lease))
   def authorizeModelDispatch(c: Claim): Unit = failures.at(AuthorizeModelDispatch)(inner.authorizeModelDispatch(c))
   def defer(c: Claim,total: Int): Boolean = failures.at(Defer)(inner.defer(c,total))
+  def handoff(c: Claim,next: IndexLane): Boolean = inner.handoff(c,next)
+  export inner.{offerPrefix,claimPrefix,authorizePrefix,prefixCheckpoint,savePrefix,renewPrefix,finishPrefix}
   def progress(c: Claim,done: Int,total: Int): Boolean = failures.at(Progress)(inner.progress(c,done,total))
   def publishProblems(c: Claim,p: ProblemRows): Boolean = failures.at(PublishProblems)(inner.publishProblems(c,p))
   def publicationParent(c: Claim): Option[PublicationParent] = failures.at(PublicationParent)(inner.publicationParent(c))

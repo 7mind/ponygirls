@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{ClaimRule, IndexingStage, Jobs, ReadBudget}
+import chronicle.{ClaimRule, IndexLane, IndexingStage, Jobs, PrefixLease, ReadBudget}
 import chronicle.api.{IndexingFailureStage, JobInfo, JobState}
 import com.mongodb.client.model.{Aggregates, Filters}
 import io.circe.Json
@@ -11,6 +11,11 @@ import org.bson.{BsonBoolean, BsonDocument, BsonNull, BsonValue}
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, Index, MongoFailure, Query, ReadUnit, Stored, WriteUnit}
 import scala.concurrent.duration.FiniteDuration
+
+/** A prefix belongs to the job's run, retry budget and target/indexing epochs. `until` ends the grant, or
+  * the cooldown when there is no grant. A later offer can extend `ready` without extending a grant. */
+private[mongodb] final case class PrefixState(first: Int, ready: Int, completed: Int, until: Option[Instant], grant: Option[PrefixGrant])
+private[mongodb] final case class PrefixGrant(token: UUID, ready: Int, security: Long)
 
 /** A job as the store keeps it: queued by the head switch that made its revision the head, taken by a claim, changed
   * by the operations of its claims, ended by a failure's record, a newer revision or a publication.
@@ -23,11 +28,15 @@ import scala.concurrent.duration.FiniteDuration
   *                     job that a case planted without them, as an older release would have queued it
   * @param consecutive its failures in a row without progress
   * @param retryEpoch the budget epoch of its annotation ledger, by which the ledger and the kept parts of a window
-  *                   are keyed. An owner's retry advances it */
+  *                   are keyed. An owner's retry advances it
+  * @param lane the routing hint, not evidence of accepted work
+  * @param prefix the independently leased range offered by the annotation worker */
 private[mongodb] final case class StoredJob(id: UUID, source: UUID, owner: String, revision: Int, profile: String, state: JobState, fence: Long, run: UUID, attempts: Int,
   until: Option[Instant], error: Option[String], failureStage: Option[IndexingStage], completed: Int, total: Option[Int], indexingEpoch: Long, targetEpoch: Long,
-  waitingSince: Option[Instant], bulk: Option[Boolean], consecutive: Int, retryEpoch: Long) {
+  waitingSince: Option[Instant], bulk: Option[Boolean], consecutive: Int, retryEpoch: Long, lane: Option[IndexLane] = None, prefix: Option[PrefixState] = None) {
   def unfinished: Boolean = state == JobState.Queued || state == JobState.Running
+  def permitsPrefix(judged: Instant): Boolean = unfinished && lane.contains(IndexLane.Annotation) &&
+    !(state == JobState.Queued && error.contains(Jobs.transientCode) && until.exists(_.isAfter(judged)))
   /** The job as a status page shows a job that is kept as it is shown. */
   def info: JobInfo = JobInfo(id, source, revision, state, attempts, error, completed, total,
     failureStage.map(stage => IndexingFailureStage.parse(stage.toString).getOrElse(throw new IllegalStateException(s"a failure of the stage $stage has no stage of a status page"))))
@@ -50,10 +59,10 @@ private[mongodb] final case class StoredJob(id: UUID, source: UUID, owner: Strin
 
 /** The jobs of the store, a document each under the job's id (`ch_jobs`), and the one object that writes them: the
   * ingest's head switch, the claims, the operations of a claimed job, the records of a failure, a publication's
-  * switch and the start all change a job through [[put]], [[putLeased]], [[queued]], [[superseded]] and [[reseed]],
+  * switch and the start all change a job through [[put]], [[putLeased]], [[queued]], [[superseded]], [[reseed]], [[grantPrefix]] and [[updatePrefix]],
   * and through nothing else, so that a job's order keys and its costs always say what the job says.
   *
-  * '''The document.''' Every field is always there (None is BSON's null); a time is microseconds since the epoch.
+  * '''The document.''' Except for `lane` and `prefix`, every field is always there (None is BSON's null); a time is microseconds since the epoch.
   *
   * | Field | Type | Holds |
   * |---|---|---|
@@ -64,6 +73,8 @@ private[mongodb] final case class StoredJob(id: UUID, source: UUID, owner: Strin
   * | `fence`, `indexingEpoch`, `targetEpoch`, `retryEpoch` | long | the fence, the epochs of the last take, the budget epoch of the ledger |
   * | `until` | long or null | the end of the lease while Running, of the hold while Queued |
   * | `error`, `stage` | text or null | the code and the stage of the last recorded failure |
+  * | `lane` | text if present | `Annotation` or `Embedding`; absent for unrouted jobs, including those from older releases |
+  * | `prefix` | document if present | the offered range, consumed end and separate grant or cooldown; never transferred |
   * | `total` | int or null | the recorded window count |
   * | `waitingSince`, `bulk` | long or null, flag or null | since when it waits, and its class |
   * | `sized` | flag | an order key: Queued with a window count (`ClaimRule.sized`) |
@@ -106,6 +117,8 @@ private[mongodb] object JobDocs {
   private val Until = "until"
   private val Error = "error"
   private val Stage = "stage"
+  private val Lane = "lane"
+  private val Prefix = "prefix"
   private val Total = "total"
   private val WaitingSince = "waitingSince"
   private val Bulk = "bulk"
@@ -157,21 +170,42 @@ private[mongodb] object JobDocs {
     val waitingChanged = stateChanged || sized(before) != sized(after) || before.bulk != after.bulk || since(before) != since(after)
     collection.entries + (if (stateChanged) 1 else 0) + (if (waitingChanged) 1 else 0)
   }
+  private def prefixDocument(prefix: PrefixState): BsonDocument = Doc("first" -> Doc.int(prefix.first), "ready" -> Doc.int(prefix.ready),
+    Completed -> Doc.int(prefix.completed), Until -> Doc.optional(prefix.until)(Doc.instant), "grant" -> Doc.optional(prefix.grant)(grant =>
+      Doc("token" -> Doc.text(grant.token.toString), "ready" -> Doc.int(grant.ready), "security" -> Doc.long(grant.security))))
+
+  private def readPrefix(stored: Stored): PrefixState = {
+    val row = stored.nested(Prefix)
+    val grant = row.document.get("grant") match {
+      case _: BsonNull => None
+      case _ =>
+        val held = row.nested("grant")
+        Some(PrefixGrant(StoredKeys.id(collection, Prefix, held.text("token")), held.int("ready"), held.long("security")))
+    }
+    val p = PrefixState(row.int("first"), row.int("ready"), row.int(Completed), row.instantOption(Until), grant)
+    if (p.first < 0 || p.ready <= p.first || p.completed < p.first || p.completed > p.ready ||
+      grant.exists(g => p.until.isEmpty || g.security < 0 || g.ready <= p.completed || g.ready > p.ready)) StoredKeys.broken(collection, Prefix)
+    p
+  }
+
   private def document(job: StoredJob): BsonDocument = {
     require(job.error.forall(_.length <= ErrorChars), s"a job's error code has at most $ErrorChars characters")
-    Doc(Id -> Doc.text(job.id.toString), Source -> Doc.text(job.source.toString), Owned -> Doc.text(job.owner), Profile -> Doc.text(job.profile), Run -> Doc.text(job.run.toString),
+    val doc = Doc(Id -> Doc.text(job.id.toString), Source -> Doc.text(job.source.toString), Owned -> Doc.text(job.owner), Profile -> Doc.text(job.profile), Run -> Doc.text(job.run.toString),
       Revision -> Doc.int(job.revision), Attempts -> Doc.int(job.attempts), Completed -> Doc.int(job.completed), Consecutive -> Doc.int(job.consecutive), State -> state(job.state),
       Fence -> Doc.long(job.fence), IndexingEpoch -> Doc.long(job.indexingEpoch), TargetEpoch -> Doc.long(job.targetEpoch), RetryEpoch -> Doc.long(job.retryEpoch),
       Until -> Doc.optional(job.until)(Doc.instant), Error -> Doc.optional(job.error)(Doc.text), Stage -> Doc.optional(job.failureStage)(stage => Doc.text(stage.toString)),
       Total -> Doc.optional(job.total)(Doc.int), WaitingSince -> Doc.optional(job.waitingSince)(Doc.instant), Bulk -> Doc.optional(job.bulk)(Doc.flag),
       Sized -> Doc.flag(sized(job)), Since -> Doc.long(since(job)),
       Cost -> Doc.long(cost(job)), ParkedCost -> Doc.long(cost(job.parked)))
+    job.lane.foreach(lane => doc.append(Lane, Doc.text(lane.toString)))
+    job.prefix.foreach(prefix => doc.append(Prefix, prefixDocument(prefix)))
+    doc
   }
   /** Shared with transfer admission: the live codec derives the index keys and both costs before the insert. */
   private[mongodb] def insertionDocument(job: StoredJob): BsonDocument = document(job)
 
   /** The job of a document of the collection. A document that [[put]] did not write so is `stored-row`: one without a
-    * field or with a field of another type, and one whose order keys are not those of its job, which the queue's
+    * required field or with a field of another type, and one whose order keys are not those of its job, which the queue's
     * indexes would show a claim as another job than the document holds (the costs are held to their type: a status
     * page charges what the document says). */
   def job(document: BsonDocument): StoredJob = {
@@ -187,9 +221,12 @@ private[mongodb] object JobDocs {
       case _ => broken(Bulk)
     }
     val stage = stored.textOption(Stage).map(text => IndexingStage.values.find(_.toString == text).getOrElse(broken(Stage)))
+    val lane = Option.when(document.containsKey(Lane))(stored.text(Lane)).map(text => IndexLane.values.find(_.toString == text).getOrElse(broken(Lane)))
+    val prefix = Option.when(document.containsKey(Prefix))(readPrefix(stored))
+    if (prefix.nonEmpty && !lane.contains(IndexLane.Annotation)) broken(Prefix)
     val job = StoredJob(id(Id), id(Source), stored.text(Owned), stored.int(Revision), stored.text(Profile), JobState.parse(stored.text(State)).getOrElse(broken(State)), stored.long(Fence), id(Run),
       stored.int(Attempts), stored.instantOption(Until), stored.textOption(Error), stage, stored.int(Completed), stored.intOption(Total), stored.long(IndexingEpoch), stored.long(TargetEpoch),
-      stored.instantOption(WaitingSince), bulk, stored.int(Consecutive), stored.long(RetryEpoch))
+      stored.instantOption(WaitingSince), bulk, stored.int(Consecutive), stored.long(RetryEpoch), lane, prefix)
     if (stored.flag(Sized) != sized(job)) broken(Sized)
     if (stored.long(Since) != since(job)) broken(Since)
     stored.long(Cost)
@@ -201,11 +238,11 @@ private[mongodb] object JobDocs {
     * how every unit changes a job selected by the live relation. A rebuild may also write a new job, of a live
     * source it admitted in the same unit. One document and [[Collection.entries]] index entries of its unit. */
   def put(unit: WriteUnit, job: StoredJob): Unit = collection.in(unit).put(document(job))
-  private def liveLease(leased: StoredJob): Bson = {
-    val unended = Doc("$gt" -> Doc.array(List(Doc.text("$" + Until), Doc("$multiply" -> Doc.array(List(Doc("$toLong" -> Doc.text("$$NOW")), Doc.long(1000L)))))))
+  private def unended(field: String): Bson = Filters.expr(Doc("$gt" -> Doc.array(List(Doc.text("$" + field),
+    Doc("$multiply" -> Doc.array(List(Doc("$toLong" -> Doc.text("$$NOW")), Doc.long(1000L))))))))
+  private def liveLease(leased: StoredJob): Bson =
     Filters.and(Filters.eq(Id, leased.id.toString), Filters.eq(State, state(JobState.Running)), Filters.eq(Fence, Doc.long(leased.fence)),
-      Filters.eq(Run, leased.run.toString), Filters.expr(unended))
-  }
+      Filters.eq(Run, leased.run.toString), unended(Until))
   /** The same live lease predicate as [[putLeased]], without changing the job or consulting the cached unit clock. */
   def stillLeased(unit: ReadUnit, leased: StoredJob): Boolean =
     collection.in(unit).first(Query(liveLease(leased)).projected(ContentRows.only(Id))).nonEmpty
@@ -223,8 +260,26 @@ private[mongodb] object JobDocs {
     require(leased.id == job.id, "a job is written in the place of its own document")
     val fields = document(job)
     fields.remove(Id)
-    collection.in(unit).update(liveLease(leased), Doc("$set" -> fields))
+    val update = Doc("$set" -> fields)
+    val removed = Doc()
+    if (leased.lane.nonEmpty && job.lane.isEmpty) removed.append(Lane, Doc.int(1))
+    if (leased.prefix.nonEmpty && job.prefix.isEmpty) removed.append(Prefix, Doc.int(1))
+    if (!removed.isEmpty) update.append("$unset", removed)
+    collection.in(unit).update(liveLease(leased), update)
   }
+
+  /** A grant and its release touch only the prefix. As for an ordinary take, the ordered writer grants
+    * from its own snapshot; a concurrent writer cannot commit a second grant over the same state. */
+  private def prefixUpdate(prefix: PrefixState): Bson = Doc("$set" -> Doc(Prefix -> prefixDocument(prefix)))
+  def grantPrefix(unit: WriteUnit, job: StoredJob, prefix: PrefixState): Unit =
+    if (!collection.in(unit).update(Filters.and(Filters.eq(Id, job.id.toString), Filters.eq(Run, job.run.toString)), prefixUpdate(prefix))) Authority.stale
+  private def livePrefix(ticket: PrefixLease): Bson = Filters.and(Filters.eq(Id, ticket.claim.jobId.toString), Filters.eq(Run, ticket.claim.runId.toString),
+    Filters.eq("prefix.grant.token", ticket.token.toString), unended("prefix.until"))
+  def stillPrefixLeased(unit: ReadUnit, ticket: PrefixLease): Boolean =
+    collection.in(unit).first(Query(livePrefix(ticket)).projected(ContentRows.only(Id))).nonEmpty
+  def updatePrefix(unit: WriteUnit, ticket: PrefixLease, prefix: PrefixState): Boolean =
+    collection.in(unit).update(livePrefix(ticket), prefixUpdate(prefix))
+
   /** A job that a head switch queues, inserted. The ingest admitted the source in this unit and read that its
     * revision has no job of the profile ([[unfinished]] and the head it switches from). A second one would fail
     * the unit at the unique index. */
@@ -323,6 +378,30 @@ private[mongodb] object JobDocs {
   def unfinished(unit: ReadUnit, source: UUID, owner: String): Vector[StoredJob] =
     read(unit, Query(Filters.and(unfinishedStates, Filters.eq(Owned, owner), Filters.eq(Source, source.toString))).hinted(QueueToday.keys))
 
+  /** The first due offer of a bounded group of owners of one profile. The purge anti-join and live head
+    * match precede the limit. Security changes revoke a grant immediately, but do not erase a cooldown. */
+  def prefixCandidate(unit: ReadUnit, profile: String, pairs: List[ClaimRule.Pair], security: Long): Option[(StoredJob, PrefixState)] = {
+    def compare(op: String, left: String, right: String): Bson = Filters.expr(Doc(op -> Doc.array(List(Doc.text("$" + left), Doc.text("$" + right)))))
+    val now = judged(unit)
+    val eligible = Filters.or(pairs.map(pair => Filters.and(Filters.eq(Owned, pair.owner), Filters.eq(IndexingEpoch, Doc.long(pair.indexingEpoch)),
+      Filters.eq(TargetEpoch, Doc.long(pair.targetEpoch))))*)
+    val due = Filters.or(Filters.eq("prefix.until", BsonNull.VALUE), Filters.lte("prefix.until", Doc.instant(now)),
+      Filters.and(Filters.exists("prefix.grant.token"), Filters.ne("prefix.grant.security", Doc.long(security))))
+    val databaseHold = Filters.and(Filters.eq(State, JobState.Queued.toString), Filters.eq(Error, Jobs.transientCode), Filters.gt(Until, Doc.instant(now)))
+    val query = Query(Filters.and(unfinishedStates, Filters.eq(Profile, profile), eligible, Filters.eq(Lane, IndexLane.Annotation.toString),
+      Filters.exists(Prefix), compare("$lt", "prefix.completed", "prefix.ready"), due, Filters.nor(databaseHold))).sorted(QueueToday.keys)
+    val head = Filters.and(Filters.eq("liveSource.tombstone", false), compare("$eq", Owned, "liveSource.owner"), compare("$eq", Revision, "liveSource.head"))
+    val pipeline = live(query) ++ Vector(Aggregates.lookup(Sources.collection.name, Source, Id, "liveSource"), Aggregates.unwind("$liveSource"),
+      Aggregates.`match`(head), Aggregates.limit(1))
+    collection.in(unit).aggregate(pipeline, None).headOption.map { row =>
+      val current = job(row)
+      val source = Sources.source(row.getDocument("liveSource"))
+      if (!current.permitsPrefix(now) || source.id != current.source || source.owner != current.owner || source.head != current.revision || source.tombstone)
+        StoredKeys.broken(collection, Prefix)
+      current -> current.prefix.getOrElse(StoredKeys.broken(collection, Prefix))
+    }
+  }
+
   /** The Running jobs of `profile` of the sources of `owners`, whole, at most `limit`: through [[QueueToday]]. */
   def running(view: View, profile: String, owners: Seq[String], limit: Int): Vector[StoredJob] =
     view.read(Query(Filters.and(Filters.eq(State, JobState.Running.toString), Filters.eq(Profile, profile), Filters.in(Owned, owners*))).hinted(QueueToday.keys).limited(limit))
@@ -330,24 +409,25 @@ private[mongodb] object JobDocs {
   /** What a Queued job of `profile` must be for a claim that asks `owners` to be offered it, as far as its own
     * document tells: of one of the owners, with attempts left, not held at `judged` (no hold, or one whose end
     * `judged` has reached), and of none of the sources `blocked` (those with a Running job of the profile, for which
-    * it waits or which the claim ends first). */
-  private def candidates(profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID]): List[Bson] = List(Filters.eq(State, JobState.Queued.toString),
+    * it waits or which the claim ends first). A stage claim admits only unrouted jobs and jobs routed to that
+    * stage, before either order's limit. */
+  private def candidates(profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], stage: Option[IndexLane]): List[Bson] = List(Filters.eq(State, JobState.Queued.toString),
     Filters.eq(Profile, profile), Filters.in(Owned, owners*), Filters.lt(Attempts, Doc.int(Jobs.attemptLimit)), Filters.not(Filters.gt(Until, Doc.instant(judged))),
-    Filters.nin(Source, blocked.map(_.toString)*))
+    Filters.nin(Source, blocked.map(_.toString)*)) ++ stage.map(lane => Filters.or(Filters.exists(Lane, false), Filters.eq(Lane, lane.toString)))
   /** The first `limit` Queued candidates of `profile` in today's order, by owner and source: through
     * [[QueueToday]], whose order that is. `sized`: whether a job with a window count is offered (a claim without the
     * large-job permit passes such a job by, `ClaimRule.permitOnly`). */
-  def today(view: View, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], sized: Boolean, limit: Int): Vector[StoredJob] = {
+  def today(view: View, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], sized: Boolean, limit: Int, stage: Option[IndexLane] = None): Vector[StoredJob] = {
     val permitted = if (sized) Nil else List(Filters.eq(Sized, Doc.flag(false)))
-    view.read(Query(Filters.and((candidates(profile, owners, judged, blocked) ++ permitted)*)).sorted(ascending(Owned, Source)).hinted(QueueToday.keys).limited(limit))
+    view.read(Query(Filters.and((candidates(profile, owners, judged, blocked, stage) ++ permitted)*)).sorted(ascending(Owned, Source)).hinted(QueueToday.keys).limited(limit))
   }
   /** The first `limit` Queued candidates of `profile` that `step` admits, in the waiting order, by the time since
     * which each waits and its source: through [[QueueWaiting]]. A step names its class and its size as equalities,
     * or as each of the values there are (a class: bulk, fresh, none), so that the server merges at most six ranges
     * of the index, each in the waiting order, and sorts nothing. */
-  def waiting(view: View, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], step: ClaimRule.Step, limit: Int): Vector[StoredJob] = {
+  def waiting(view: View, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], step: ClaimRule.Step, limit: Int, stage: Option[IndexLane] = None): Vector[StoredJob] = {
     val sized = step.sized.fold(Filters.in(Sized, Doc.flag(true), Doc.flag(false)))(value => Filters.eq(Sized, Doc.flag(value)))
     val bulk = step.bulk.fold(Filters.in(Bulk, Doc.flag(true), Doc.flag(false), BsonNull.VALUE))(value => Filters.eq(Bulk, Doc.flag(value)))
-    view.read(Query(Filters.and((candidates(profile, owners, judged, blocked) ++ List(sized, bulk))*)).sorted(ascending(Since, Source)).hinted(QueueWaiting.keys).limited(limit))
+    view.read(Query(Filters.and((candidates(profile, owners, judged, blocked, stage) ++ List(sized, bulk))*)).sorted(ascending(Since, Source)).hinted(QueueWaiting.keys).limited(limit))
   }
 }

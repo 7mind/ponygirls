@@ -1125,6 +1125,7 @@ final class PostgresStore private[chronicle] (val config: Config,val catalog: In
     * the lease ends of the Open upload attempts and the times at which the ended ones ended. */
   def advance(duration: FiniteDuration): Unit = db.transaction { c =>
     Sql.exec(c,"UPDATE ch_jobs SET lease_until=lease_until-?*interval '1 microsecond' WHERE lease_until IS NOT NULL",duration.toMicros)
+    Sql.exec(c,"UPDATE ch_jobs SET prefix_until=prefix_until-?*interval '1 microsecond' WHERE prefix_until IS NOT NULL",duration.toMicros)
     Sql.exec(c,"UPDATE ch_uploads SET expires_at=expires_at-?*interval '1 microsecond' WHERE phase='Open'",duration.toMicros)
     Sql.exec(c,"UPDATE ch_uploads SET terminal_at=terminal_at-?*interval '1 microsecond' WHERE terminal_at IS NOT NULL",duration.toMicros); ()
   }

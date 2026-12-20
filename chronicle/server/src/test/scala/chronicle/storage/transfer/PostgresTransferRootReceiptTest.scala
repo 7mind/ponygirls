@@ -161,7 +161,7 @@ final class PostgresTransferRootReceiptTest extends munit.FunSuite {
   test("only Active upgrades and ledger-only re-entry preserves archive and content") {
     owned { f =>
       f.db.initialize()
-      val marker = PostgresLifecycle.searchFillSchema._2
+      val marker = PostgresLifecycle.rootReceiptVersion
       val fence = current(f.db)
       val active = run(fence.standing)
       def change(sql: String): Unit = f.db.transaction(c => Sql.exec(c,sql))

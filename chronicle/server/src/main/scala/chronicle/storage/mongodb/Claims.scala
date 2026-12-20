@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Check, Claim, ClaimLane, ClaimOutcome, ClaimRule, ClaimScope, ClaimedMessages, DomainError, JobClaims, LargeJobs, OwnerTarget, RevisionBinding}
+import chronicle.{Check, Claim, ClaimLane, ClaimOutcome, ClaimRule, ClaimScope, ClaimedMessages, DomainError, IndexLane, JobClaims, LargeJobs, OwnerTarget, RevisionBinding}
 import chronicle.api.JobState
 import java.util.UUID
 import ponygirls.mongodb.{ReadUnit, WriteUnit}
@@ -12,7 +12,7 @@ import ponygirls.mongodb.{ReadUnit, WriteUnit}
   * for each target profile and its asked owners, the Running jobs, whole ([[JobDocs.running]]), with the sources of
   * those that the rule can end or replace (a lease that is not valid, an attempt of another indexing epoch than its
   * owner's: a Running job under a valid lease in its owner's epoch only holds a head back, which needs no source);
-  * and of the Queued jobs the first [[ClaimRule.maxProbes]] that are due, have attempts left and are of no source
+  * and of the Queued jobs the first [[ClaimRule.maxProbes]] that match the stage, are due, have attempts left and are of no source
   * with a Running job of the profile that the rule leaves Running, in the order of the claim: today's order by
   * owner and source ([[JobDocs.today]]), the waiting order for each step of the lane by the time since which a job
   * waits and its source ([[JobDocs.waiting]]). Then the sources of the Queued jobs found. The rule is asked over
@@ -69,7 +69,7 @@ private[mongodb] object Claims {
   def pairs(unit: ReadUnit, profiles: Set[String], scope: ClaimScope, indexing: String => Indexing): List[ClaimRule.Pair] = {
     val owners: Vector[(StoredUser, OwnerTarget)] = scope match {
       case ClaimScope.Owner(owner) => Users.get(unit, owner).zip(Targets.get(unit, owner)).toVector
-      case ClaimScope.AllOwners =>
+      case ClaimScope.AllOwners | ClaimScope.ForStage(_) =>
         val targets = Targets.all(unit)
         Users.all(unit).flatMap(user => targets.get(user.id).map(user -> _))
     }
@@ -86,6 +86,10 @@ private[mongodb] object Claims {
   def read(unit: ReadUnit, profiles: Set[String], scope: ClaimScope, order: Order, indexing: String => Indexing, limits: JobLimits): Reading = {
     val asking = pairs(unit, profiles, scope, indexing)
     if (asking.isEmpty) Reading(Nil, Map.empty, ClaimRule.Plan(Nil, Nil, None, false)) else {
+      val stage = scope match {
+        case ClaimScope.ForStage(stage) => Some(stage)
+        case _ => None
+      }
       val jobs = new JobDocs.View(unit, None)
       val judged = JobDocs.judged(unit)
       val epochs = asking.map(pair => pair.owner -> pair.indexingEpoch).toMap
@@ -102,10 +106,14 @@ private[mongodb] object Claims {
         val ended = ClaimRule.superseded(ClaimRule.Queue(sources, running.map(_.ruled).toList, judged), asking).map(_.id).toSet
         val blocked = running.filterNot(job => ended(job.id)).map(_.source).distinct
         val queued = order match {
-          case Order.Today(large) => JobDocs.today(jobs, profile, owners, judged, blocked, large == LargeJobs.Admitted, ClaimRule.maxProbes)
-          case Order.Waiting(lane) => ClaimRule.steps(lane).toVector.flatMap(step => JobDocs.waiting(jobs, profile, owners, judged, blocked, step, ClaimRule.maxProbes))
+          case Order.Today(large) => JobDocs.today(jobs, profile, owners, judged, blocked, large == LargeJobs.Admitted, ClaimRule.maxProbes, stage)
+          case Order.Waiting(lane) => ClaimRule.steps(lane).toVector.flatMap(step => JobDocs.waiting(jobs, profile, owners, judged, blocked, step, ClaimRule.maxProbes, stage))
         }
-        (judging + running.size, found ++ running ++ queued, sources)
+        // A Running head may itself be reclaimed. Exclude only claimable heads routed elsewhere, never
+        // predecessors or exhausted attempts: the rule still needs those for blocking and cleanup.
+        val forRule = running.filterNot(job => stage.exists(wanted => job.lane.exists(_ != wanted)) &&
+          sources.get(job.source).exists(_.head == job.revision) && ClaimRule.claimable(job.ruled, epochs(job.owner), judged))
+        (judging + running.size, found ++ forRule ++ queued, sources)
       }
       // A step of a lane that admits any job offers again what its sized step offered.
       val offered = selected.distinctBy(_.id)
@@ -135,7 +143,7 @@ private[mongodb] object Claims {
     * so one that was read before the unit is the document of this state as long as the source lives, which the rule
     * has judged). `messages`: the reader of the claimed revision's messages ([[Content.claimed]]), which reads
     * nothing here: each of its reads is a unit of its own, after the claim. */
-  def take(unit: WriteUnit, reading: Reading, leaseSeconds: Int, revision: (UUID, Int) => StoredRevision, messages: StoredRevision => ClaimedMessages, limits: Limits): Option[Claim] = {
+  def take(unit: WriteUnit, reading: Reading, scope: ClaimScope, leaseSeconds: Int, revision: (UUID, Int) => StoredRevision, messages: StoredRevision => ClaimedMessages, limits: Limits): Option[Claim] = {
     val ended = JobDocs.superseding(unit, reading.plan.superseded.map(job => reading.jobs(job.id)), limits.jobs.checkpoints)
     val exhausted = reading.plan.exhausted.map(job => reading.jobs(job.id))
     val taking = reading.plan.taken.map(taken => (taken, reading.jobs(taken.job.id)))
@@ -146,7 +154,8 @@ private[mongodb] object Claims {
     exhausted.foreach(job => JobDocs.put(unit, job.copy(state = JobState.Failed, error = Some(LeaseExhausted), failureStage = None, until = None, fence = job.fence + 1)))
     claimed.map { (taken, job, stored, snapshot) =>
       val running = job.copy(state = JobState.Running, attempts = job.attempts + taken.charge, fence = job.fence + 1, indexingEpoch = taken.pair.indexingEpoch,
-        targetEpoch = taken.pair.targetEpoch, until = Some(unit.now.plusSeconds(leaseSeconds.toLong)), completed = 0, total = None)
+        targetEpoch = taken.pair.targetEpoch, until = Some(unit.now.plusSeconds(leaseSeconds.toLong)), completed = 0, total = None,
+        prefix = job.prefix.filter(_ => scope == ClaimScope.ForStage(IndexLane.Annotation) && taken.pair.targetEpoch == job.targetEpoch && taken.pair.indexingEpoch == job.indexingEpoch))
       JobDocs.put(unit, running)
       val reader = messages(stored)
       Claim(running.id, running.source, running.revision, running.fence, running.profile, snapshot, taken.pair.owner, taken.pair.targetEpoch, running.run,
@@ -189,7 +198,7 @@ private[mongodb] trait ClaimPorts extends JobClaims with StorageUnits {
         taking.map((source, revision) => reading(Claims.revision(_, source, revision)))
       }
       unit(Units.Claim) { unit =>
-        Claims.take(unit, found(unit), leaseSeconds, (source, revision) => read.filter(stored => stored.source == source && stored.revision == revision).getOrElse(Claims.revision(unit, source, revision)),
+        Claims.take(unit, found(unit), scope, leaseSeconds, (source, revision) => read.filter(stored => stored.source == source && stored.revision == revision).getOrElse(Claims.revision(unit, source, revision)),
           stored => Content.claimed(this, stored.extent), limits)
       }
     }

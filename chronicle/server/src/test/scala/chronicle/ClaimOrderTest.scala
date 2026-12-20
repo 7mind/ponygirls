@@ -70,6 +70,141 @@ abstract class ClaimOrderQueueContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(eligible(snapshot(s)),Nil,"no candidate is left that no lane takes")
   }}
 
+  on(StorePart.Content,StorePart.Jobs)("a committed prefix has independent, range-limited authority; extending, expiring and finishing do not consume the job") { store(adapter) { s =>
+    val a=s.archive
+    val input=WindowReuseFixtures.request(WindowReuseFixtures.messages(0,ProblemPassages.maximumWindowFragments*2+1))
+    val id=a.ingest("a",input).jobId
+    val producer=a.claim(a.knownProfiles,ClaimScope.ForStage(IndexLane.Annotation),300).get
+    val initial=s.queueRow(id)
+    def key(stage: IndexingStage,window: Int) = IndexCheckpoints.key(producer,stage,window,0,"synthetic",io.circe.Json.fromInt(window))
+    val decision=key(IndexingStage.Annotation,0)
+    val part=key(IndexingStage.Embedding,0)
+    val vector=CheckpointJson.vectors(List(List(0.0,1.0,0.0)))
+    val accepted=io.circe.Json.obj("decision" -> io.circe.Json.True)
+    a.checkpoint(producer,decision,accepted)
+    a.offerPrefix(producer,0,1)
+    val lost=a.claimPrefix(a.knownProfiles,0).get
+    assert(!a.renewPrefix(lost,300))
+    assert(!a.finishPrefix(lost,true,0))
+    val ticket=a.claimPrefix(a.knownProfiles,300).get
+    assert(ticket.token!=lost.token)
+    assertEquals(a.claimPrefix(a.knownProfiles,300),None)
+    assertEquals(intercept[DomainError](a.savePrefix(lost,part,vector)).code,"stale-claim")
+    assertEquals(intercept[DomainError](a.authorizeModelDispatch(ticket.claim)).code,"stale-claim")
+    assert(!a.handoff(ticket.claim,IndexLane.Embedding))
+    assertEquals(a.prefixCheckpoint(ticket,decision),Some(accepted))
+    assertEquals(intercept[DomainError](a.savePrefix(ticket,decision,accepted)).code,"invalid")
+    a.checkpoint(producer,key(IndexingStage.Annotation,1),accepted)
+    a.offerPrefix(producer,0,2)
+    assertEquals(intercept[DomainError](a.authorizePrefix(ticket.copy(ready=2))).code,"stale-claim")
+    assertEquals(intercept[DomainError](a.savePrefix(ticket,key(IndexingStage.Embedding,1),vector)).code,"invalid")
+    a.authorizePrefix(ticket)
+    assert(a.renewPrefix(ticket,600))
+    a.savePrefix(ticket,part,vector)
+    assertEquals(a.checkpoint(producer,part),Some(vector))
+    assert(a.finishPrefix(ticket,true,0))
+    assert(!a.finishPrefix(ticket,false,0))
+    val extended=a.claimPrefix(a.knownProfiles,300).get
+    assertEquals((extended.first,extended.ready),(0,2))
+    assertEquals(a.prefixCheckpoint(extended,part),Some(vector))
+    assertEquals(s.queueRow(id),initial)
+    assert(a.handoff(producer,IndexLane.Embedding))
+    assert(!a.renewPrefix(extended,300))
+    assertEquals(intercept[DomainError](a.authorizePrefix(extended)).code,"stale-claim")
+    assertEquals(intercept[DomainError](a.savePrefix(extended,key(IndexingStage.Embedding,1),vector)).code,"stale-claim")
+    assertEquals(a.claimPrefix(a.knownProfiles,300),None)
+    val finalClaim=a.claim(a.knownProfiles,ClaimScope.ForStage(IndexLane.Embedding),300).get
+    assertEquals(a.checkpoint(finalClaim,part),Some(vector))
+    assertEquals(s.queueRow(id).attempts,1)
+  }}
+  on(StorePart.Content,StorePart.Jobs)("a prefix cannot bypass owner retry or a change of head, even while its own lease is live") { store(adapter) { s =>
+    val a=s.archive
+    val request=Fixtures.snapshot()
+    val id=a.ingest("a",request).jobId
+    def issue(): PrefixLease = {
+      val producer=a.claim(a.knownProfiles,ClaimScope.ForStage(IndexLane.Annotation),300).get
+      a.offerPrefix(producer,0,1)
+      a.claimPrefix(a.knownProfiles,300).get
+    }
+    val old=issue()
+    s.retry(id)
+    assert(!a.finishPrefix(old,true,0))
+    assertEquals(a.claimPrefix(a.knownProfiles,300),None)
+    val replaced=issue()
+    a.ingest("a",request.copy(requestId=UUID.randomUUID(),expectedRevision=1))
+    assertEquals(intercept[DomainError](a.authorizePrefix(replaced)).code,"stale-claim")
+    assert(!a.finishPrefix(replaced,true,0))
+    assertEquals(a.claimPrefix(a.knownProfiles,300),None)
+  }}
+  for(order <- ClaimOrderSetting.values) {
+    on(StorePart.Content,StorePart.Jobs)(s"$order: a combined takeover revokes outstanding prefix authority and prevents a second writer") { store(adapter) { s =>
+      val a=s.archive
+      val id=job(s,"a",1,false)
+      val original=claimIn(order,a,a.knownProfiles,ClaimScope.ForStage(IndexLane.Annotation),300).get
+      a.offerPrefix(original,0,1)
+      val ticket=a.claimPrefix(a.knownProfiles,300).get
+      a.fail(original,"model-transport",IndexingStage.Annotation)
+      a.authorizePrefix(ticket)
+      val resumed=claimIn(order,a,a.knownProfiles,ClaimScope.ForStage(IndexLane.Annotation),300).get
+      a.authorizePrefix(ticket)
+      a.fail(resumed,"model-transport",IndexingStage.Annotation)
+      val combined=claimIn(order,a,a.knownProfiles,ClaimScope.AllOwners,300).get
+      assertEquals((combined.jobId,combined.runId),(id,original.runId))
+      assertEquals(intercept[DomainError](a.authorizePrefix(ticket)).code,"stale-claim")
+      assertEquals(a.claimPrefix(a.knownProfiles,300),None)
+    }}
+    on(StorePart.Content,StorePart.Jobs)(s"$order: a stage handoff fences the old writer and routes the same run without charging an attempt") { store(adapter) { s =>
+      val a=s.archive
+      def take(stage: IndexLane) = claimIn(order,a,a.knownProfiles,ClaimScope.ForStage(stage),300)
+      val id=job(s,"a",1,false)
+      val original=s.queueRow(id)
+      val first=take(IndexLane.Annotation).get
+      assert(a.progress(first,1,2))
+      val altered=first.copy(snapshot=first.snapshot.copy(requestId=UUID.randomUUID()))
+      assert(!a.handoff(altered,IndexLane.Embedding),"a different immutable input must not fence the legitimate claim")
+      assert(a.handoff(first,IndexLane.Embedding))
+      val queued=s.queueRow(id)
+      assertEquals(queued,original.copy(fence=first.fence+1,indexingEpoch=first.indexingEpoch))
+      assertEquals(take(IndexLane.Annotation),None)
+      assert(!a.handoff(first,IndexLane.Annotation))
+      assert(!a.renew(first,300))
+      assertEquals(intercept[DomainError](a.authorizeModelDispatch(first)).code,"stale-claim")
+      val second=take(IndexLane.Embedding).get
+      assertEquals((second.jobId,second.runId),(first.jobId,first.runId))
+      assert(second.fence>queued.fence)
+      assert(!a.handoff(first,IndexLane.Embedding))
+      assert(a.handoff(second,IndexLane.Annotation))
+      assertEquals(take(IndexLane.Embedding),None)
+      assertEquals(take(IndexLane.Annotation).map(_.jobId),Some(id))
+      assertEquals(s.queueRow(id).attempts,1)
+    }}
+    on(StorePart.Content,StorePart.Jobs)(s"$order: stage-ineligible work never consumes the claim probe limit; ordinary claims ignore routing") { store(adapter) { s =>
+      val a=s.archive
+      def take(scope: ClaimScope) = claimIn(order,a,a.knownProfiles,scope,300)
+      val jobs=List.fill(ClaimRule.maxProbes+2)(job(s,"a",1,false)).sortBy(id => source(s,id).toString)
+      for(id <- jobs.init) {
+        val claim=take(ClaimScope.ForStage(IndexLane.Embedding)).get
+        assertEquals(claim.jobId,id)
+        assert(a.handoff(claim,IndexLane.Annotation))
+      }
+      assertEquals(take(ClaimScope.ForStage(IndexLane.Embedding)).map(_.jobId),Some(jobs.last))
+      assertEquals(take(ClaimScope.AllOwners).map(_.jobId),Some(jobs.head))
+    }}
+    on(StorePart.Content,StorePart.Jobs)(s"$order: a stage handoff never strands a superseded revision or revives an expired claim") { store(adapter) { s =>
+      val a=s.archive
+      def take(lease: Int) = claimIn(order,a,a.knownProfiles,ClaimScope.ForStage(IndexLane.Annotation),lease).get
+      val request=Fixtures.snapshot()
+      val first=a.ingest("a",request)
+      val expired=take(0)
+      assert(!a.handoff(expired,IndexLane.Embedding))
+      val running=take(300)
+      val second=a.ingest("a",request.copy(requestId=UUID.randomUUID(),expectedRevision=1))
+      assert(!a.handoff(running,IndexLane.Embedding))
+      assertEquals(s.queueRow(first.jobId).error,Some(Jobs.supersededRevision))
+      assertEquals(take(300).jobId,second.jobId)
+    }}
+  }
+
   on(StorePart.Content,StorePart.Jobs)("T1: jobs of one age are claimed in session_id order whatever their owners") { store(adapter) { s =>
     val a=s.archive
     val jobs=(0 until 12).map(i => job(s,owners(i%3),5,false))

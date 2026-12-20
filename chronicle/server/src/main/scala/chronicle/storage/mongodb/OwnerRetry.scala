@@ -159,6 +159,6 @@ private[mongodb] final class OwnerRetry(storage: StorageUnits, profiles: IndexPr
     job.copy(state = JobState.Queued, attempts = 0, until = None, consecutive = 0, fence = job.fence + 1,
       retryEpoch = job.retryEpoch + 1, completed = 0, total = None, waitingSince = Some(view.now), bulk = Some(bulk),
       run = if (complete) UUID.randomUUID() else job.run, error = if (complete) None else job.error,
-      failureStage = if (complete) None else job.failureStage)
+      failureStage = if (complete) None else job.failureStage, lane = None, prefix = None)
   }
 }

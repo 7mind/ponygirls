@@ -186,7 +186,7 @@ private[chronicle] object TransferCommandConfig {
     }
     section(root, "databaseLimits", "databaseLimits", Set("maxConnections", "maxQueued", "queueTimeoutMs", "connectTimeoutMs",
       "statementTimeoutMs", "lockTimeoutMs", "idleTransactionTimeoutMs", "socketTimeoutMs", "startWaitMs", "requestConnections", "backgroundConnections"))
-    section(root, "indexing", "indexing", Set("annotationSessions", "embeddingRequests", "embeddingBatchSize", "incrementalPublication",
+    section(root, "indexing", "indexing", Set("annotationSessions", "embeddingSessions", "embeddingRequests", "embeddingBatchSize", "incrementalPublication",
       "metadataHorizonWindows", "publicationStatementTimeoutMs", "annotationContinuations", "claimOrder", "bulkLanes", "providerBackoff",
       "largeLanes", "defaultEnabled", "allowOptIn", "allowOptOut"))
     section(root, "search", "search", Set("index", "indexDeadlineMs", "indexScan"))

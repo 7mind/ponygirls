@@ -50,7 +50,10 @@ trait MongoJobHooks extends MongoCheckpointHooks {
       UploadRows.put(unit, a.copy(expires = if (a.phase == UploadPhase.Open) a.expires.minusNanos(duration.toNanos) else a.expires,
         ended = a.ended.map(_.minusNanos(duration.toNanos))))
     }
-    JobDocs.read(unit, Query.all).filter(_.until.nonEmpty).foreach(job => JobDocs.put(unit, job.copy(until = job.until.map(_.minusNanos(duration.toNanos)))))
+    JobDocs.read(unit, Query.all).filter(job => job.until.nonEmpty || job.prefix.exists(_.until.nonEmpty)).foreach { job =>
+      val prefix = job.prefix.map(p => p.copy(until = p.until.map(_.minusNanos(duration.toNanos))))
+      JobDocs.put(unit, job.copy(until = job.until.map(_.minusNanos(duration.toNanos)), prefix = prefix))
+    }
   }
 }
 object MongoJobHooks {

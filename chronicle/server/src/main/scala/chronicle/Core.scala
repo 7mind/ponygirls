@@ -185,10 +185,12 @@ object ConfigFile {
   * permit; under `SourceId` the permits that iterations hold at once (ModelAdmission). Not part of the index profile.
   * `providerBackoff` (read at start; provider back-off, design note 20261126-1845, owner's decisions Q177/Q178): a classified
   * model-provider failure holds its job (ProviderBackoff) and pauses the lane that ran it; off, every provider failure is
-  * recorded as before. */
-final case class IndexingCapacity(annotationSessions: Int,embeddingRequests: Int,embeddingBatchSize: Int,incrementalPublication: Boolean=true,metadataHorizonWindows: Int=ProblemRows.metadataHorizonWindows,publicationStatementTimeout: Option[FiniteDuration]=None,annotationContinuations: Boolean=false,claimOrder: ClaimOrderSetting=ClaimOrderSetting.SourceId,bulkLanes: Int=1,providerBackoff: Boolean=false,largeLanes: Int=1) {
+  * recorded as before. `embeddingSessions`: dedicated embedding and publication workers. Zero retains the combined
+  * worker for deployments that have not opted into separate scheduling. Neither changes the index profile. */
+final case class IndexingCapacity(annotationSessions: Int,embeddingRequests: Int,embeddingBatchSize: Int,incrementalPublication: Boolean=true,metadataHorizonWindows: Int=ProblemRows.metadataHorizonWindows,publicationStatementTimeout: Option[FiniteDuration]=None,annotationContinuations: Boolean=false,claimOrder: ClaimOrderSetting=ClaimOrderSetting.SourceId,bulkLanes: Int=1,providerBackoff: Boolean=false,largeLanes: Int=1,embeddingSessions: Int=0) {
   def validate(): Unit = {
     Check(annotationSessions>=1 && annotationSessions<=8,"config","annotation session capacity must be 1..8")
+    Check(embeddingSessions>=0 && embeddingSessions<=8,"config","indexing.embeddingSessions must be 0..8")
     Check(embeddingRequests>=1 && embeddingRequests<=32,"config","embedding request capacity must be 1..32")
     Check(embeddingBatchSize>=1 && embeddingBatchSize<=16,"config","embedding batch size must be 1..16")
     Check(bulkLanes>=1,"config","indexing.bulkLanes must be at least 1")
@@ -406,6 +408,7 @@ object Config {
     for {
       _ <- Either.cond(cursor.value.isObject,(),io.circe.DecodingFailure("expected indexing object",cursor.history))
       annotation <- capacity("annotationSessions",IndexingCapacity.defaults.annotationSessions)
+      embeddingSessions <- capacity("embeddingSessions",IndexingCapacity.defaults.embeddingSessions)
       embedding <- capacity("embeddingRequests",IndexingCapacity.defaults.embeddingRequests)
       batch <- capacity("embeddingBatchSize",IndexingCapacity.defaults.embeddingBatchSize)
       incremental <- if(cursor.downField("incrementalPublication").focus.isEmpty) Right(true) else cursor.get[Boolean]("incrementalPublication")
@@ -420,7 +423,7 @@ object Config {
         .toRight(io.circe.DecodingFailure(IndexingCapacity.providerBackoffInvalid,cursor.downField("providerBackoff").history)))
       large <- cursor.downField("largeLanes").focus.fold(Right(IndexingCapacity.defaults.largeLanes))(value => value.asNumber.flatMap(_.toInt)
         .toRight(io.circe.DecodingFailure(IndexingCapacity.largeLanesInvalid,cursor.downField("largeLanes").history)))
-    } yield IndexingCapacity(annotation,embedding,batch,incremental,horizon,publication.map(_.millis),continued,order,bulk,backoff,large)
+    } yield IndexingCapacity(annotation,embedding,batch,incremental,horizon,publication.map(_.millis),continued,order,bulk,backoff,large,embeddingSessions)
   }
   given Decoder[JdbcLimits] = Decoder.instance { cursor => for {
     connections <- cursor.get[Int]("maxConnections")
@@ -555,9 +558,12 @@ object ClaimAttempt {
   * order. */
 final case class Claim(jobId: UUID, sessionId: UUID, revision: Int, fence: Long, profile: String, snapshot: IngestRequest, owner: String, targetEpoch: Long, runId: UUID, revisionBinding: RevisionBinding, messages: ClaimedMessages, attempt: ClaimAttempt = ClaimAttempt.unclaimed(), indexingEpoch: Long = 0L, facts: Option[ClaimFacts] = None)
 final case class IndexedChunk(chunk: Chunk, vector: Seq[Double])
+enum IndexLane { case Annotation,Embedding }
 enum ClaimScope {
   case AllOwners
   case Owner(owner: String)
+  /** All owners, but take only unclassified jobs and jobs handed to this stage. */
+  case ForStage(stage: IndexLane)
 }
 /** Whether a claim may take a large job (more than LargeJobs.windows): a claim that may not passes one it knows by and
   * defers one it finds while running; the job waits in the queue for a claim that may. Large jobs share lane time, not
@@ -705,7 +711,7 @@ object ClaimOrderSetting {
   * parts of the runs that ended without a switch. Neither changes what a read of a session or of a raw file answers,
   * nor a hit of a search; whether a semantic search is answered at all can depend on them ([[StorageMaintenance]],
   * ''Search''). */
-trait SessionArchive extends IndexCheckpoints with JobClaims {
+trait SessionArchive extends IndexCheckpoints with JobClaims with PrefixClaims {
   def knownProfiles: Set[String]
   /** With each revision it stores, the archive stores the revision's lexical projection, which the archive index's
     * literal matching reads: of each message text and of each metadata value (ArchiveProjection.metadataValues), the
@@ -722,6 +728,11 @@ trait SessionArchive extends IndexCheckpoints with JobClaims {
   /** Returns a claimed job to the queue without counting the attempt, recording its window count. A job whose source has
     * a newer revision ends superseded instead and false is returned. */
   def defer(claim: Claim, totalWindows: Int): Boolean
+  /** A fenced, non-failure release to a different stage. Refund the take, clear lease and progress, keep the same
+    * run, accepted work, retry history and position, and queue under a new fence. A stale claim does nothing and
+    * returns false. As for defer, an older revision ends superseded rather than rejoining the queue. The target is
+    * a scheduling hint only: a worker must still revalidate all inputs and decisions before dispatch and publication. */
+  def handoff(claim: Claim,next: IndexLane): Boolean
   /** Renews the lease of a claim that is current: its end becomes `leaseSeconds` after the store's clock at the
     * renewal, and true is answered; false, and nothing is written, for a claim that is no longer current. A renewal by
     * an attempt that committed progress returns the job's count of consecutive failures to 0 (''Holds''). A renewal is

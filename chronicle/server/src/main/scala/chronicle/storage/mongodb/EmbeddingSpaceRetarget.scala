@@ -93,10 +93,10 @@ private[mongodb] object EmbeddingSpaceRetarget {
         val destinations = keys(unit, making, profile)
         live.foreach { job =>
           if (job.unfinished) {
-            put(Some(job), job.superseded.copy(error = Some(EmbeddingSpaceChange.superseded), fence = Math.addExact(job.fence, 1L), run = UUID.randomUUID()))
+            put(Some(job), job.superseded.copy(error = Some(EmbeddingSpaceChange.superseded), fence = Math.addExact(job.fence, 1L), run = UUID.randomUUID(), lane = None, prefix = None))
             ended(job.id) = job
           } else if (job.state == JobState.Failed && job.revision == sources(job.source).head) {
-            put(Some(job), job.copy(run = UUID.randomUUID()))
+            put(Some(job), job.copy(run = UUID.randomUUID(), lane = None, prefix = None))
           }
         }
         making.foreach { job =>

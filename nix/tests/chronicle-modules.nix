@@ -252,6 +252,8 @@ assert enabledServer.systemd.services.chronicle.serviceConfig.User == "chronicle
 assert enabledServer.systemd.services.chronicle.serviceConfig.TimeoutStopSec == 60;
 assert rejectedCapacity "annotationSessions" 0;
 assert rejectedCapacity "annotationSessions" 9;
+assert rejectedCapacity "embeddingSessions" (-1);
+assert rejectedCapacity "embeddingSessions" 9;
 assert rejectedCapacity "embeddingRequests" 0;
 assert rejectedCapacity "embeddingRequests" 33;
 assert rejectedCapacity "embeddingBatchSize" 0;
@@ -413,6 +415,7 @@ pkgs.runCommandLocal "chronicle-modules-test" {
   jq -e '.annotation.requestPolicy.identity == "strict-json-schema:responseTokens32768"' ${lib.last (lib.splitString " " strict32kServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.sessionTtlSeconds == 3600' ${lib.last (lib.splitString " " shortSessionServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.indexing == {annotationSessions:4,embeddingRequests:8,embeddingBatchSize:16}' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
+  jq -e --slurpfile without ${configFile enabledServer} '.indexing.embeddingSessions == 2 and (.indexing | del(.embeddingSessions)) == $without[0].indexing' ${configFile (sourceIdWith { embeddingSessions = 2; })}
   jq -e '.indexing == {annotationSessions:8,embeddingRequests:12,embeddingBatchSize:3,annotationContinuations:true}' ${lib.last (lib.splitString " " capacityServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.indexing == {annotationSessions:4,embeddingRequests:8,embeddingBatchSize:16,claimOrder:"waiting",bulkLanes:2}' ${configFile waitingServer}
   jq -e '.indexing == {annotationSessions:4,embeddingRequests:8,embeddingBatchSize:16,providerBackoff:true}' ${configFile backoffServer}

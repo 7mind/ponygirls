@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{IndexProfile, OwnerTarget, ReadBudget, StorageFailure, StorageFailureClass, Wire}
+import chronicle.{IndexLane, IndexProfile, Jobs, OwnerTarget, ReadBudget, StorageFailure, StorageFailureClass, Wire}
 import chronicle.api.{IndexingFailureStage, IngestReceipt, IngestRequest, JobInfo, JobState}
 import io.circe.{Json, JsonObject}
 import io.circe.parser.parse
@@ -420,6 +420,31 @@ private[clickhouse] object ReceiptRow {
   }
 }
 
+/** The annotation run's contiguous offer. `until` is a store millisecond deadline: the grant's if one is
+  * outstanding, otherwise the cooldown's. A grant covers only the end it was issued for, even as the offer grows. */
+private[clickhouse] final case class StoredPrefix(first: Int, ready: Int, completed: Int, until: Option[Long], grant: Option[StoredPrefix.Grant]) {
+  def available(stamp: Long, security: Long): Boolean = completed < ready && (until.forall(_ <= stamp) || grant.exists(_.security != security))
+  def rely(view: WriteView): Unit = view.relyOnLease(until.getOrElse(Stored.broken(ChronicleKinds.Job)))
+  def json: Json = Json.obj("first" -> Json.fromInt(first), "ready" -> Json.fromInt(ready), "completed" -> Json.fromInt(completed),
+    "until" -> until.fold(Json.Null)(Json.fromLong), "grant" -> grant.fold(Json.Null)(g => Json.obj("token" -> Json.fromString(g.token.toString),
+      "ready" -> Json.fromInt(g.ready), "security" -> Json.fromLong(g.security))))
+}
+private[clickhouse] object StoredPrefix {
+  import Stored.*
+  final case class Grant(token: UUID, ready: Int, security: Long)
+  def value(of: Kind, json: Json): StoredPrefix = {
+    val body = json.asObject.getOrElse(broken(of))
+    val grant = body("grant").filterNot(_.isNull).map { raw =>
+      val held = raw.asObject.getOrElse(broken(of))
+      Grant(held.id(of, "token"), held.number(of, "ready"), held.whole(of, "security"))
+    }
+    val p = StoredPrefix(body.number(of, "first"), body.number(of, "ready"), body.number(of, "completed"), body.maybeWhole(of, "until"), grant)
+    if (p.first < 0 || p.ready <= p.first || p.completed < p.first || p.completed > p.ready || p.until.exists(_ < 0) ||
+        grant.exists(g => p.until.isEmpty || g.security < 0 || g.ready <= p.completed || g.ready > p.ready) || p.json != json) broken(of)
+    p
+  }
+}
+
 /** A job as the store keeps it ([[ChronicleKinds.Job]]): queued by the head switch that made its revision the head,
   * taken by a claim, changed by the operations of its claims, ended by a failure's record, a newer revision or a
   * publication.
@@ -433,11 +458,16 @@ private[clickhouse] object ReceiptRow {
   * @param retryEpoch the budget epoch of its annotation ledger, which an owner's retry advances (slice A5): the ledger
   *                   and the kept parts of a window are keyed by it
   * @param kept whether a unit has written a row of the job under [[ChronicleKinds.Partial]] that no unit has removed
-  *             with the job's rows since: a unit that ends the job reads those rows only then */
+  *             with the job's rows since: a unit that ends the job reads those rows only then
+  * @param route the stage to which this run was handed off, a scheduling hint only; absent on older jobs
+  * @param prefix independent embedding work of this run and these indexing and target epochs, never transferred */
 private[clickhouse] final case class StoredJob(id: UUID, source: UUID, owner: String, revision: Int, profile: String, state: JobState, fence: Long, run: UUID, attempts: Int,
   until: Option[Long], error: Option[String], failureStage: Option[String], completed: Int, total: Option[Int], indexingEpoch: Long, targetEpoch: Long, waitingSince: Option[JobWait],
-  bulk: Option[Boolean], consecutive: Int, retryEpoch: Long = 0L, kept: Boolean = false) {
+  bulk: Option[Boolean], consecutive: Int, retryEpoch: Long = 0L, kept: Boolean = false, route: Option[IndexLane] = None, prefix: Option[StoredPrefix] = None) {
   def unfinished: Boolean = state == JobState.Queued || state == JobState.Running
+  def transientHold: Boolean = state == JobState.Queued && error.contains(Jobs.transientCode) && until.nonEmpty
+  def prefixAllowed(stamp: Long): Boolean = unfinished && route.contains(IndexLane.Annotation) &&
+    !(transientHold && until.exists(_ > ClickHouseJobTimes.fromMillis(stamp)))
   /** The job as a status page shows a job that is kept as it is shown. */
   def info: JobInfo = JobInfo(id, source, revision, state, attempts, error, completed, total, failureStage.map(stage => IndexingFailureStage.parse(stage).getOrElse(Stored.broken(JobRows.kind))))
   /** The job as a status page shows a Running job that its owner's indexing no longer admits (`SessionReads.statuses`):
@@ -475,21 +505,28 @@ private[clickhouse] object JobRows {
     "failure_stage" -> maybe(job.failureStage), "completed_windows" -> Json.fromInt(job.completed), "total_windows" -> whole(job.total)))
   def body(job: StoredJob): String = {
     if (job.error.exists(_.length > ErrorChars)) throw new IllegalArgumentException(s"a job's error code has at most $ErrorChars characters")
-    Json.obj("id" -> Json.fromString(job.id.toString), "source" -> Json.fromString(job.source.toString), "owner" -> Json.fromString(job.owner),
+    val json = Json.obj("id" -> Json.fromString(job.id.toString), "source" -> Json.fromString(job.source.toString), "owner" -> Json.fromString(job.owner),
       "revision" -> Json.fromInt(job.revision), "profile" -> Json.fromString(job.profile), "state" -> Json.fromString(job.state.toString), "fence" -> Json.fromLong(job.fence),
       "run" -> Json.fromString(job.run.toString), "attempts" -> Json.fromInt(job.attempts), ClickHouseJobTimes.field("until", job.until), "error" -> maybe(job.error),
       "failureStage" -> maybe(job.failureStage), "completed" -> Json.fromInt(job.completed), "total" -> whole(job.total), "indexingEpoch" -> Json.fromLong(job.indexingEpoch),
       "targetEpoch" -> Json.fromLong(job.targetEpoch), JobWait.field(job.waitingSince), "bulk" -> job.bulk.fold(Json.Null)(Json.fromBoolean),
-      "consecutive" -> Json.fromInt(job.consecutive), "retryEpoch" -> Json.fromLong(job.retryEpoch), "kept" -> Json.fromBoolean(job.kept)).noSpaces
+      "consecutive" -> Json.fromInt(job.consecutive), "retryEpoch" -> Json.fromLong(job.retryEpoch), "kept" -> Json.fromBoolean(job.kept))
+    val routed = job.route.fold(json)(stage => json.mapObject(_.add("route", Json.fromString(stage.toString))))
+    // Terminal jobs have no prefix authority, including on disk. A later owner retry always starts without one.
+    job.prefix.filter(_ => job.unfinished).fold(routed)(p => routed.mapObject(_.add("prefix", p.json))).noSpaces
   }
   /** The job of a body that [[body]] wrote, whichever of the three kinds holds it. */
   def value(of: Kind, text: String): StoredJob = {
     val body = fields(of, text)
-    StoredJob(body.id(of, "id"), body.id(of, "source"), body.text(of, "owner"), body.number(of, "revision"), body.text(of, "profile"),
+    val job = StoredJob(body.id(of, "id"), body.id(of, "source"), body.text(of, "owner"), body.number(of, "revision"), body.text(of, "profile"),
       JobState.parse(body.text(of, "state")).getOrElse(broken(of)), body.whole(of, "fence"), body.id(of, "run"), body.number(of, "attempts"), ClickHouseJobTimes.read(of, body, "until"),
       body.maybeText(of, "error"), body.maybeText(of, "failureStage"), body.number(of, "completed"), body.maybeWhole(of, "total").map(total => if (total.isValidInt) total.toInt else broken(of)),
       body.whole(of, "indexingEpoch"), body.whole(of, "targetEpoch"), JobWait.read(of, body),
-      body("bulk").filterNot(_.isNull).map(_.asBoolean.getOrElse(broken(of))), body.number(of, "consecutive"), body.whole(of, "retryEpoch"), body.flag(of, "kept"))
+      body("bulk").filterNot(_.isNull).map(_.asBoolean.getOrElse(broken(of))), body.number(of, "consecutive"), body.whole(of, "retryEpoch"), body.flag(of, "kept"),
+      body("route").map(value => IndexLane.values.find(stage => value.asString.contains(stage.toString)).getOrElse(broken(of))),
+      body("prefix").map(StoredPrefix.value(of, _)))
+    if (job.prefix.nonEmpty && (!job.unfinished || !job.route.contains(IndexLane.Annotation))) broken(of)
+    job
   }
   def rows(job: StoredJob): List[Row] = {
     val text = body(job)
@@ -504,10 +541,12 @@ private[clickhouse] object JobRows {
     * claim's statement takes the names of the owners it asks in one parameter. */
   def pair(owner: String, profile: String): String = Wire.hash(owner + "\u0000" + profile)
   /** The row a claim selects by, of an unfinished job ([[ChronicleKinds.JobQ]]): what the claim's statement filters and
-    * orders by, in typed columns, the last of them the name of the job's owner and profile ([[pair]]). */
+    * orders by. Append the route only when set: old and unrouted jobs read as the empty text at `a1[8]`. */
   def queue(job: StoredJob): Row = Row(ChronicleKinds.JobQ.name, ChronicleKinds.JobQ.key(job.id), "", Columns.empty.copy(s1 = job.owner, s2 = job.profile, n1 = state(job.state),
     n2 = job.revision.toLong, t1 = job.until.getOrElse(0L), a1 = Vector(job.source.toString, queueClass(job.bulk), job.waitingSince.fold("")(_.queueText),
-      job.total.fold("")(_.toString), job.attempts.toString, job.indexingEpoch.toString, pair(job.owner, job.profile))))
+      job.total.fold("")(_.toString), job.attempts.toString, job.indexingEpoch.toString, pair(job.owner, job.profile)) ++ job.route.map(_.toString),
+    a2 = job.prefix.filter(p => p.completed < p.ready).fold(Vector.empty[String])(p => Vector(job.targetEpoch.toString,
+      p.until.getOrElse(0L).toString, p.grant.fold("")(_.security.toString), if (job.transientHold) "1" else "0"))))
   /** A job as a unit leaves it: its three rows, and its row of the queue, put while the job is unfinished and deleted
     * once it has ended. */
   def put(view: WriteView, job: StoredJob): Unit = {

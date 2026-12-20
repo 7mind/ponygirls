@@ -52,7 +52,7 @@ trait Embedder {
   def query(owner: String,text: String): IO[List[Double]]
   /** Whether embedding is held: the embedding service reports another manifest than the one this embedder is bound to
     * ([[EmbeddingIdentity.held]]). While it is, a request of this embedder fails `model-identity` without being sent,
-    * and a worker lane begins no claim (Worker.step). An embedder that is bound to no service is never held. */
+    * and a lane that embeds begins no claim (Worker.step). An embedder that is bound to no service is never held. */
   def onHold: IO[Boolean] = IO.pure(false)
   private[chronicle] def documentsGuarded(owner: String,text: List[String],beforeDispatch: IO[Unit]): IO[List[List[Double]]] =
     beforeDispatch *> IO.defer(documents(owner,text))
@@ -101,6 +101,8 @@ object ModelHttp {
 /** A non-2xx answer of a model endpoint (`model-http`, the detail JsonHttp gives it) with the status its response carried:
   * the provider back-off classifies by this value, never by the text. */
 final class ModelHttpStatus(val status: Int,detail: String) extends DomainError("model-http",detail)
+/** A runtime credential refusal belongs to this provider, unlike a structural configuration fault. */
+final class ModelCredentialFailure(detail: String) extends DomainError("config",detail)
 /** The refusal of the embedding identity's guard when a call begins or has its turn (`EmbeddingGuard.before`): the
   * binding is held, its service reporting another manifest than the bound one, and nothing was sent. `code` and
   * `detail` are the guard's (`model-identity`), so a job's error and every reader of a code have what they had; Search
@@ -309,6 +311,9 @@ object Worker {
   private[chronicle] final class LanePause(coolDown: CoolDown) {
     private var level=0
     private var failed=Option.empty[IndexingStage]
+    private var ordinaryDue=false
+    def afterPrefixPause(): Unit = synchronized { ordinaryDue=true }
+    def ordinaryFirst(): Boolean = synchronized { val due=ordinaryDue; ordinaryDue=false; due }
     def current: (Int,Option[IndexingStage]) = synchronized((level,failed))
     def after(attempt: Attempt): PauseChange = synchronized {
       val reset=failed.filter(attempt.answered)

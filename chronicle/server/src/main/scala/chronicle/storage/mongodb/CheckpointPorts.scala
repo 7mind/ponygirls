@@ -1,6 +1,7 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AnnotationPartial, AnnotationReservation, Check, CheckpointKey, Claim, DomainError, IndexCheckpoints, IndexingStage, PartialLoad, PublishedContent, WindowDecision, WindowWork}
+import chronicle.{AnnotationPartial, AnnotationReservation, Check, CheckpointKey, Claim, ClaimScope, DomainError, IndexCheckpoints, IndexLane, IndexingStage, PartialLoad,
+  PrefixClaims, PrefixLease, PublishedContent, RevisionBinding, WindowDecision, WindowWork}
 import io.circe.Json
 import java.util.UUID
 import ponygirls.mongodb.{ReadUnit, WriteUnit}
@@ -13,8 +14,8 @@ import ponygirls.mongodb.{ReadUnit, WriteUnit}
   *
   * '''Units.''' An operation that only reads is one unit that only reads. An operation that writes is one unit,
   * under the operation's name ([[StorageUnits.unit]], [[Units]]), so that a case's store can be asked to fail it.
-  * Every unit judges the claim's authority first, of its own state ([[ClaimUnits.authorized]]: `stale-claim` unless
-  * the claim is current), then reads what its rule compares and decides every refusal, and writes last. So the
+  * Every unit judges its authority first, of its own state ([[ClaimUnits.authorized]] for ordinary claims,
+  * [[Standing.prefix]] for independent prefix tickets), then reads what its rule compares and decides every refusal, and writes last. So the
   * claim's standing, the ledger's density, the immutability of accepted work and the write are one serial step, and
   * a unit that is refused, or that finds nothing to change, has written nothing and moves no head.
   *
@@ -45,8 +46,8 @@ import ponygirls.mongodb.{ReadUnit, WriteUnit}
   * read by no port, and [[clearEnded]] removes it afterwards, a bounded unit a call.
   *
   * '''Progress.''' A kept answer, an accepted answer and an accepted part are progress of the claim's attempt
-  * ([[MongoAttempt.advance]]), told once their unit has ended. */
-private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnits with ClaimUnits {
+  * ([[MongoAttempt.advance]]), told once their unit has ended. An independent prefix grant never changes that attempt. */
+private[mongodb] trait CheckpointPorts extends IndexCheckpoints with PrefixClaims with StorageUnits with ClaimUnits {
   private def bounds: CheckpointLimits = limits.jobs.checkpoints
   /** Runs `writes` as everything that the unit writes: admitted under the bounds of a unit before the first write. */
   private def written(unit: WriteUnit, writes: JobWrites): Unit = {
@@ -138,6 +139,93 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
       written(unit, if (key.stage == IndexingStage.Annotation) work.and(acceptedWindow(unit, job.id, key.window)) else work)
     }
     MongoAttempt.of(claim).advance()
+  }
+
+  /** A producer may extend an offer while a consumer works. Replacing the cut starts a new range and
+    * revokes the old grant. This is the only prefix operation that uses the ordinary job lease. */
+  def offerPrefix(claim: Claim, first: Int, ready: Int): Unit = {
+    Check(first >= 0 && ready > first, "invalid", "invalid prefix window range")
+    unit(Units.OfferPrefix) { unit =>
+      val job = standing(unit, claim).current.collect {
+        case (job, head) if head == claim.revision && job.owner == claim.owner && job.targetEpoch == claim.targetEpoch => job
+      }.getOrElse(Authority.stale)
+      val offered = job.prefix.filter(_.first == first).fold(PrefixState(first, ready, first, None, None))(old => old.copy(ready = old.ready.max(ready)))
+      limits.unit.admit(1L, JobDocs.collection.entries)
+      if (!JobDocs.putLeased(unit, job, job.copy(lane = Some(IndexLane.Annotation), prefix = Some(offered)))) Authority.stale
+    }
+  }
+
+  /** As for an ordinary claim, an idle poll stays out of the writers' queue. Select again inside the
+    * granting unit: the range, epochs, main job and current grant may all have changed. */
+  def claimPrefix(profiles: Set[String], leaseSeconds: Int): Option[PrefixLease] = {
+    Check(profiles.nonEmpty && leaseSeconds >= 0, "invalid", "invalid claim profiles or lease")
+    Check(profiles.subsetOf(executable.knownProfiles), "unavailable", "index policy is not executable; explicit rebuild required")
+    def candidate(unit: ReadUnit, security: Long): Option[(StoredJob, PrefixState)] = {
+      val asking = Claims.pairs(unit, profiles, ClaimScope.AllOwners, ownerIndexing(unit, _, None))
+      asking.groupBy(_.profile).toVector.sortBy(_._1)(using JobDocs.textOrder).iterator.flatMap { (profile, pairs) =>
+        pairs.grouped(limits.jobs.asked).flatMap(group => JobDocs.prefixCandidate(unit, profile, group, security))
+      }.nextOption()
+    }
+    if (reading(unit => candidate(unit, Epochs.security(unit)).isEmpty)) None else unit(Units.ClaimPrefix) { unit =>
+      val security = Epochs.security(unit)
+      candidate(unit, security).map { (job, prefix) =>
+        val stored = Claims.revision(unit, job.source, job.revision)
+        val snapshot = stored.request
+        val messages = Content.claimed(this, stored.extent)
+        val claim = Claim(job.id, job.source, job.revision, -1L, job.profile, snapshot, job.owner, job.targetEpoch, job.run,
+          RevisionBinding.captured(stored.binding, job.source, job.revision, snapshot, messages), messages, new MongoAttempt(job.retryEpoch), job.indexingEpoch)
+        val grant = PrefixGrant(UUID.randomUUID(), prefix.ready, security)
+        limits.unit.admit(1L, JobDocs.collection.entries)
+        JobDocs.grantPrefix(unit, job, prefix.copy(until = Some(unit.now.plusSeconds(leaseSeconds.toLong)), grant = Some(grant)))
+        PrefixLease(claim, grant.token, prefix.first, grant.ready)
+      }
+    }
+  }
+
+  private def issued(unit: ReadUnit, ticket: PrefixLease): Option[(StoredJob, PrefixState)] =
+    standing(unit, ticket.claim).prefix(ticket, Epochs.security(unit))
+
+  private def prefixRead[A](ticket: PrefixLease)(work: ReadUnit => A): A = reading { unit =>
+    if (issued(unit, ticket).isEmpty) Authority.stale
+    val result = work(unit)
+    if (!JobDocs.stillPrefixLeased(unit, ticket)) Authority.stale
+    result
+  }
+  def authorizePrefix(ticket: PrefixLease): Unit = prefixRead(ticket)(_ => ())
+  def prefixCheckpoint(ticket: PrefixLease, key: CheckpointKey): Option[Json] = {
+    ticket.requireRead(key)
+    prefixRead(ticket)(unit => new DecisionLookup(unit, ticket.claim).accepted(key))
+  }
+  /** Use the ordinary immutable write and its bounds, but neither a main attempt nor a decision reference.
+    * A prefix lease that expires while storing chunks aborts the whole write, as for a reuse reference. */
+  def savePrefix(ticket: PrefixLease, key: CheckpointKey, value: Json): Unit = {
+    ticket.requireWrite(key)
+    val chunks = Values.admitted(value.noSpaces, bounds)
+    unit(Units.SavePrefix) { unit =>
+      val (job, _) = issued(unit, ticket).getOrElse(Authority.stale)
+      val at = Coordinates.of(ticket.claim, key)
+      written(unit, Work.accepting(job, at, key, value, chunks, Work.get(unit, at)))
+      if (!JobDocs.stillPrefixLeased(unit, ticket)) Authority.stale
+    }
+  }
+  def renewPrefix(ticket: PrefixLease, leaseSeconds: Int): Boolean = {
+    Check(leaseSeconds > 0, "invalid", "invalid prefix lease")
+    unit(Units.RenewPrefix) { unit =>
+      issued(unit, ticket).exists { (_, prefix) =>
+        limits.unit.admit(1L, JobDocs.collection.entries)
+        JobDocs.updatePrefix(unit, ticket, prefix.copy(until = Some(unit.now.plusSeconds(leaseSeconds.toLong))))
+      }
+    }
+  }
+  def finishPrefix(ticket: PrefixLease, completed: Boolean, delaySeconds: Int): Boolean = {
+    Check(delaySeconds >= 0, "invalid", "invalid prefix delay")
+    unit(Units.FinishPrefix) { unit =>
+      issued(unit, ticket).exists { (_, prefix) =>
+        val delay = Option.when(delaySeconds > 0)(unit.now.plusSeconds(delaySeconds.toLong))
+        limits.unit.admit(1L, JobDocs.collection.entries)
+        JobDocs.updatePrefix(unit, ticket, prefix.copy(completed = if (completed) ticket.ready else prefix.completed, until = delay, grant = None))
+      }
+    }
   }
 
   /** Authorization, exact work and cohort membership come before any search for a donor. `decision` carries

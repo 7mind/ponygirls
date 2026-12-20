@@ -30,6 +30,8 @@ abstract class PassageWorkerContract(adapter: StoreAdapter) extends munit.FunSui
     def renew(claim: Claim,lease: Int): Boolean = delegate.renew(claim,lease)
     def authorizeModelDispatch(claim: Claim): Unit = delegate.authorizeModelDispatch(claim)
     def defer(claim: Claim,total: Int): Boolean = delegate.defer(claim,total)
+    def handoff(claim: Claim,next: IndexLane): Boolean = delegate.handoff(claim,next)
+    export delegate.{offerPrefix,claimPrefix,authorizePrefix,prefixCheckpoint,savePrefix,renewPrefix,finishPrefix}
     def progress(claim: Claim,done: Int,total: Int): Boolean = synchronized { progressCalls+=((done,total)); delegate.progress(claim,done,total) }
     def publishProblems(claim: Claim,publication: ProblemRows): Boolean = synchronized { publications+=ProblemsPublication.collect(publication); delegate.publishProblems(claim,publication) }
     def publicationParent(claim: Claim): Option[PublicationParent] = delegate.publicationParent(claim)
@@ -234,6 +236,238 @@ abstract class PassageWorkerContract(adapter: StoreAdapter) extends munit.FunSui
     assertEquals(archive.publications.size,0); assertEquals(delegate.session("a",receipt.sessionId).indexedRevision,None)
     assertEquals(archive.progressCalls.toList,Nil)
   }}
+  test("an unavailable document embedder does not stop annotation of another conversation with one annotation slot") { withArchive { (base,catalog,delegate,_) =>
+    val config=base.copy(indexing=base.indexing.copy(annotationSessions=1,embeddingSessions=1))
+    delegate.ingest("a",source(List("ready for embedding")))
+    (for {
+      embeddingStarted <- Deferred[IO,Unit]
+      secondAnnotated <- Deferred[IO,Unit]
+      archive=new ForwardingArchive(delegate) {
+        override def checkpoint(c: Claim,key: CheckpointKey,value: Json): Unit = {
+          super.checkpoint(c,key,value)
+          if(c.owner=="b" && key.stage==IndexingStage.Annotation) secondAnnotated.complete(()).unsafeRunSync()
+        }
+      }
+      model=new ScriptedAnnotator {
+        def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
+          IO.pure(ProblemPassageFixtures.one(window,false,"accepted",Nil))
+      }
+      embedder=new Embedder {
+        def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
+        def documents(owner: String,text: List[String]): IO[List[List[Double]]] = embeddingStarted.complete(()).void *> IO.never
+      }
+      _ <- worker(archive,config,catalog,model,embedder).run.background.use { _ =>
+        embeddingStarted.get.timeoutTo(5.seconds,IO.raiseError(new AssertionError("first conversation did not reach embedding"))) *>
+          IO(archive.ingest("b",source(List("needs annotation")))).flatMap { second =>
+            secondAnnotated.get.timeoutTo(5.seconds,IO.raiseError(new AssertionError("embedding occupied the only annotation slot"))) *>
+              IO(assertEquals(archive.session("b",second.sessionId).indexedRevision,None,"no vectors were available to publish"))
+          }
+      }
+    } yield ()).unsafeRunSync()
+  }}
+  test("a held embedding identity parks only embedding; a fresh worker publishes from the durable decision without repeating annotation") { withArchive { (base,catalog,delegate,_) =>
+    val config=base.copy(indexing=base.indexing.copy(annotationSessions=1,embeddingSessions=1))
+    val job=delegate.ingest("a",source(List("wait for the right space")))
+    val held=new Embedder {
+      override def onHold: IO[Boolean] = IO.pure(true)
+      def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
+      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("held provider called"))
+    }
+    val calls=new java.util.concurrent.atomic.AtomicInteger
+    val model=new ScriptedAnnotator {
+      def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO {
+        calls.incrementAndGet()
+        ProblemPassageFixtures.one(window,false,"accepted",Nil)
+      }
+    }
+    val first=worker(delegate,config,catalog,model,held)
+    first.step(new first.Lane(0)).unsafeRunSync()
+    assertEquals(calls.get,1)
+    first.step(new first.Lane(1)).unsafeRunSync()
+    assertEquals(delegate.session("a",job.sessionId).indexedRevision,None)
+    val resumed=worker(delegate,config,catalog,model,new Embeddings)
+    resumed.step(new resumed.Lane(1)).unsafeRunSync()
+    assertEquals(delegate.session("a",job.sessionId).indexedRevision,Some(1))
+    assertEquals(calls.get,1)
+  }}
+  test("an embedding worker finding an undecided suffix hands off before any document request can stall annotation") { withArchive { (base,catalog,delegate,_) =>
+    val config=base.copy(indexing=base.indexing.copy(annotationSessions=1,embeddingSessions=1))
+    val request=source(List.fill(ProblemPassages.maximumWindowFragments+1)("A"))
+    val job=delegate.ingest("a",request)
+    val claim=delegate.claim(delegate.knownProfiles,ClaimScope.Owner("a"),300).get
+    val input=ProblemPassages.Source(request.messages).next(ProblemPassages.SourceCursor.start).get
+    val key=IndexCheckpoints.annotation(claim,0,ProblemPassages.input(input,None))
+    delegate.checkpoint(claim,key,CheckpointJson.decision(ProblemPassageFixtures.one(input,false,"accepted",Nil)))
+    assert(delegate.handoff(claim,IndexLane.Embedding))
+    val embeddings=new Embeddings
+    val split=worker(delegate,config,catalog,new ProblemPassageFixtures.Dummy,embeddings)
+    split.step(new split.Lane(1)).unsafeRunSync()
+    assertEquals(embeddings.batches.size,0,"the embedder must not hold up the undecided suffix")
+    assertEquals(delegate.claim(delegate.knownProfiles,ClaimScope.ForStage(IndexLane.Annotation),300).map(_.jobId),Some(job.jobId))
+  }}
+  test("a later blocked annotation does not hold a committed prefix of the same job away from embedding") { withArchive { (base,catalog,delegate,_) =>
+    val config=base.copy(indexing=base.indexing.copy(annotationSessions=1,embeddingSessions=1))
+    val job=delegate.ingest("a",source(List.fill(ProblemPassages.maximumWindowFragments+1)("A")))
+    (for {
+      blocked <- Deferred[IO,Unit]
+      embedded <- Deferred[IO,Unit]
+      archive=new ForwardingArchive(delegate) {
+        override def savePrefix(ticket: PrefixLease,key: CheckpointKey,value: Json): Unit = {
+          super.savePrefix(ticket,key,value)
+          if(key.stage==IndexingStage.Embedding) embedded.complete(()).unsafeRunSync()
+        }
+      }
+      model=new ScriptedAnnotator {
+        def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
+          if(previous.nonEmpty) blocked.complete(()).void *> IO.never
+          else IO.pure(ProblemPassageFixtures.one(window,false,"accepted",Nil))
+      }
+      _ <- worker(archive,config,catalog,model,new Embeddings).run.background.use { _ =>
+        blocked.get.timeoutTo(5.seconds,IO.raiseError(new AssertionError("did not reach second annotation"))) *>
+          embedded.get.timeoutTo(5.seconds,IO.raiseError(new AssertionError("committed prefix blocked by later annotation"))) *>
+          IO(assertEquals(delegate.session("a",job.sessionId).indexedRevision,None))
+      }
+    } yield ()).unsafeRunSync()
+  }}
+  test("an identity hold starting at the prefix poll still prevents an ordinary embedding claim") { withArchive { (base,catalog,delegate,_) =>
+    val config=base.copy(indexing=base.indexing.copy(annotationSessions=1,embeddingSessions=1))
+    delegate.ingest("a",source(List("new job")))
+    val held=new java.util.concurrent.atomic.AtomicBoolean(false)
+    val claims=new java.util.concurrent.atomic.AtomicInteger
+    val archive=new ForwardingArchive(delegate) {
+      override def claimPrefix(profiles: Set[String],leaseSeconds: Int): Option[PrefixLease] = { held.set(true); None }
+      override def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = {
+        claims.incrementAndGet()
+        super.claim(profiles,scope,lease,large)
+      }
+    }
+    val embedding=new Embedder {
+      override def onHold: IO[Boolean] = IO(held.get)
+      def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
+      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("held provider called"))
+    }
+    val w=worker(archive,config,catalog,new ProblemPassageFixtures.Dummy,embedding)
+    w.step(new w.Lane(1)).unsafeRunSync()
+    assert(held.get)
+    assertEquals(claims.get,0)
+  }}
+  test("one input-specific prefix failure cannot suppress an unrelated ready publication") { withArchive { (base,catalog,archive,_) =>
+    val config=base.copy(indexing=base.indexing.copy(annotationSessions=1,embeddingSessions=1,providerBackoff=true))
+    archive.ingest("a",source(List.fill(ProblemPassages.maximumWindowFragments+1)("A")))
+    val model=new ScriptedAnnotator {
+      def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
+        if(previous.nonEmpty) IO.raiseError(new ModelHttpStatus(503,"unavailable"))
+        else IO.pure(ProblemPassageFixtures.one(window,false,"accepted",Nil))
+    }
+    val embedding=new Embedder {
+      def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
+      def documents(owner: String,text: List[String]): IO[List[List[Double]]] =
+        if(owner=="a") IO.raiseError(new ModelHttpStatus(400,"input rejected"))
+        else IO.pure(text.map(_ => List(1.0,0.0,0.0)))
+    }
+    val w=worker(archive,config,catalog,model,embedding)
+    w.step(new w.Lane(0)).unsafeRunSync()
+    val other=archive.ingest("b",source(List("B")))
+    w.step(new w.Lane(0)).unsafeRunSync()
+    w.step(new w.Lane(1)).unsafeRunSync()
+    assertEquals(archive.session("b",other.sessionId).indexedRevision,Some(1))
+  }}
+  test("an embedding request outlasting the initial prefix lease still commits under a renewed ticket") { adapter.store(suiteConfig()) { store =>
+    val config=store.config.copy(indexing=store.config.indexing.copy(annotationSessions=1,embeddingSessions=1))
+    val a=store.archive
+    val input=source(List.fill(ProblemPassages.maximumWindowFragments+1)("A"))
+    a.ingest("a",input)
+    val producer=a.claim(a.knownProfiles,ClaimScope.ForStage(IndexLane.Annotation),900).get
+    val window=ProblemPassages.Source(input.messages).next(ProblemPassages.SourceCursor.start).get
+    val key=IndexCheckpoints.annotation(producer,0,ProblemPassages.input(window,None))
+    a.checkpoint(producer,key,CheckpointJson.decision(ProblemPassageFixtures.one(window,false,"accepted",Nil)))
+    a.offerPrefix(producer,0,1)
+    val saveCount=new java.util.concurrent.atomic.AtomicInteger
+    val advanced=new java.util.concurrent.atomic.AtomicBoolean(false)
+    val renewed=Deferred[IO,Unit].unsafeRunSync()
+    val held=new ForwardingArchive(a) {
+      override def renewPrefix(t: PrefixLease,leaseSeconds: Int): Boolean = {
+        val afterAdvance=advanced.get
+        val result=super.renewPrefix(t,leaseSeconds)
+        if(afterAdvance && result) renewed.complete(()).unsafeRunSync()
+        result
+      }
+      override def savePrefix(t: PrefixLease,k: CheckpointKey,v: Json): Unit = {
+        super.savePrefix(t,k,v); saveCount.incrementAndGet(); ()
+      }
+    }
+    val leases=Worker.Leases.production.copy(renewal=100.millis)
+    val embedding=new Embedder {
+      def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
+      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = {
+        val halfway=leases.lease/2+1.second
+        val crossing=if(saveCount.get==0) IO.blocking { store.advance(halfway); advanced.set(true) } *>
+          renewed.get.timeout(5.seconds) *> IO.blocking(store.advance(halfway)) else IO.unit
+        crossing.as(text.map(_ => List(1.0,0.0,0.0)))
+      }
+    }
+    val w=WorkerFixture(held,new ProblemPassageFixtures.Dummy,embedding,config,store.catalog,ModelAdmission.make(config.indexing).unsafeRunSync(),new WorkerLog().logger,
+      ModelFixtures.failureBackoff,ModelFixtures.snapshots,leases=leases)
+    w.step(new w.Lane(1)).unsafeRunSync()
+    assert(saveCount.get>0,"no embedding survived the initial lease deadline")
+    assertEquals(a.claimPrefix(a.knownProfiles,300),None)
+  }}
+  test("a restart during an annotation provider hold still drains the committed prefix without publishing") { withArchive { (base,catalog,delegate,_) =>
+    val config=base.copy(indexing=base.indexing.copy(annotationSessions=1,embeddingSessions=1,providerBackoff=true))
+    val job=delegate.ingest("a",source(List.fill(ProblemPassages.maximumWindowFragments+1)("A")))
+    val calls=new java.util.concurrent.atomic.AtomicInteger
+    val model=new ScriptedAnnotator {
+      def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO {
+        calls.incrementAndGet()
+        if(previous.nonEmpty) throw new ModelHttpStatus(503,"unavailable")
+        ProblemPassageFixtures.one(window,false,"accepted",Nil)
+      }
+    }
+    val embeddings=new Embeddings
+    val first=worker(delegate,config,catalog,model,embeddings)
+    assertEquals(first.step(new first.Lane(0)).unsafeRunSync(),Worker.CoolDown.production.delay(1))
+    assertEquals(calls.get,2)
+    val restarted=worker(delegate,config,catalog,model,embeddings)
+    restarted.step(new restarted.Lane(1)).unsafeRunSync()
+    assertEquals(embeddings.batches.flatten.size,ProblemPassages.maximumWindowFragments,"a held annotation suffix cannot hold the committed prefix")
+    assertEquals(calls.get,2)
+    assertEquals(delegate.session("a",job.sessionId).indexedRevision,None)
+  }}
+  test("a refused prefix pauses only the embedding lane; it can resume while annotation is still blocked") { adapter.store(suiteConfig()) { store =>
+    val delegate=store.archive; val catalog=store.catalog; val base=store.config
+    val config=base.copy(indexing=base.indexing.copy(annotationSessions=1,embeddingSessions=1,providerBackoff=true))
+    delegate.ingest("a",source(List.fill(ProblemPassages.maximumWindowFragments+1)("A")))
+    (for {
+      blocked <- Deferred[IO,Unit]
+      attempts <- Ref.of[IO,Int](0)
+      model=new ScriptedAnnotator {
+        def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
+          if(previous.nonEmpty) blocked.complete(()).void *> IO.never
+          else IO.pure(ProblemPassageFixtures.one(window,false,"accepted",Nil))
+      }
+      embedder=new Embedder {
+        def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
+        def documents(owner: String,text: List[String]): IO[List[List[Double]]] = attempts.getAndUpdate(_+1).flatMap {
+          case 0 => IO.raiseError(new ModelHttpStatus(503,"unavailable"))
+          case _ => IO.pure(text.map(_ => List(1.0,0.0,0.0)))
+        }
+      }
+      split=worker(delegate,config,catalog,model,embedder)
+      embedding=new split.Lane(1)
+      _ <- split.step(new split.Lane(0)).background.use { _ => for {
+        _ <- blocked.get.timeout(5.seconds)
+        delay <- split.step(embedding)
+        _ <- IO {
+          assertEquals(delay,Worker.CoolDown.production.delay(1))
+          assertEquals(delegate.claimPrefix(delegate.knownProfiles,300),None)
+          store.advance(delay)
+        }
+        _ <- split.step(embedding)
+        calls <- attempts.get
+        _ <- IO(assert(calls>1,"the accepted prefix was lost during back-off"))
+      } yield () }
+    } yield ()).unsafeRunSync()
+  }}
   test("BG/GoodCommunication: finite worker lanes let an independent owner publish while another annotation is blocked; cancellation releases both gates") { withArchive { (config,catalog,delegate,_) =>
     val a=delegate.ingest("a",source(List("A blocked"))); val b=delegate.ingest("b",source(List("A ready")))
     (for {
@@ -257,6 +491,8 @@ abstract class PassageWorkerContract(adapter: StoreAdapter) extends munit.FunSui
         def renew(c: Claim,l: Int)=delegate.renew(c,l)
         def authorizeModelDispatch(c: Claim): Unit=delegate.authorizeModelDispatch(c)
         def defer(c: Claim,t: Int)=delegate.defer(c,t)
+        def handoff(c: Claim,next: IndexLane)=delegate.handoff(c,next)
+        export delegate.{offerPrefix,claimPrefix,authorizePrefix,prefixCheckpoint,savePrefix,renewPrefix,finishPrefix}
         def progress(c: Claim,n: Int,t: Int)=delegate.progress(c,n,t)
         def publish(c: Claim,chunks: List[IndexedChunk])=delegate.publish(c,chunks)
         def retire(c: Claim): Unit=delegate.retire(c)

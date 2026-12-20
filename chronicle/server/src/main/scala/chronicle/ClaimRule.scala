@@ -25,7 +25,7 @@ object ClaimRule {
   /** A source: its owner, its head revision and whether it lives (not purged). */
   final case class Source(id: UUID,owner: String,head: Int,live: Boolean)
   /** A queue at the instant `now` of its store's clock. */
-  final case class Queue(sources: Map[UUID,Source],jobs: List[Job],now: Instant) {
+  final case class Queue(sources: Map[UUID,Source],jobs: List[Job],now: Instant,excluded: Set[UUID]=Set.empty) {
     /** The Running jobs of each source and profile. */
     private lazy val running: Map[(UUID,String),List[Job]] = jobs.filter(_.state==JobState.Running).groupBy(job => (job.source,job.profile))
     /** Whether a job of an older revision of the job's source and profile is Running, whatever its lease: the job waits
@@ -86,7 +86,7 @@ object ClaimRule {
     queue.jobs.filter(job => sources(job.source) && job.profile==pair.profile && leaseExhausted(job,pair.indexingEpoch,queue.now))
   }
   /** A candidate of `pair`: its head job of a live source, claimable, with no older revision's job Running. */
-  def candidate(queue: Queue,job: Job,pair: Pair): Boolean = queue.head(job,pair) && claimable(job,pair.indexingEpoch,queue.now) && !queue.blocked(job)
+  def candidate(queue: Queue,job: Job,pair: Pair): Boolean = !queue.excluded(job.id) && queue.head(job,pair) && claimable(job,pair.indexingEpoch,queue.now) && !queue.blocked(job)
   /** Today's order within one owner: the candidates of `pair` in the order of their sources' ids; without the
     * large-job permit (`large` Skipped) the ones that are `permitOnly` left out. */
   def headCandidates(queue: Queue,pair: Pair,large: LargeJobs): List[Job] =

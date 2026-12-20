@@ -1,6 +1,6 @@
 package chronicle
 
-import cats.effect.IO
+import cats.effect.{Deferred,IO}
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import io.circe.Json
@@ -144,6 +144,49 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(after.passages.map(_.summary),List("goal s0","goal s64","goal s128","goal s192"))
     assertEquals(after,before,"the passages, summaries and tags of what was published stay")
     assert(published(changed,made.session)!=replaced)
+  }}
+
+  test("a published backfill can finish while the only annotation slot is blocked") { store { s =>
+    val source=s.archive.ingest("b",Fixtures.snapshot())
+    new Lane(s,"before").once()
+    val config=space(s.config,"space-2").copy(indexing=s.config.indexing.copy(annotationSessions=1,embeddingSessions=1))
+    val changed=s.under(config)
+    val backfill=job(changed,source.sessionId)
+    val heldUntil=changed.now.plusSeconds(600)
+    changed.plant(backfill)(_.copy(until=Some(heldUntil)))
+    val fresh=changed.archive.ingest("a",Fixtures.snapshot())
+    (for {
+      annotationStarted <- Deferred[IO,Unit]
+      backfillPublished <- Deferred[IO,Unit]
+      archive=new ForwardingArchive(changed.archive) {
+        override def publishProblems(c: Claim,p: ProblemRows): Boolean = {
+          val published=super.publishProblems(c,p)
+          if(published && c.jobId==backfill) backfillPublished.complete(()).unsafeRunSync()
+          published
+        }
+      }
+      model=new ScriptedAnnotator {
+        def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
+          if(owner=="a") annotationStarted.complete(()).void *> IO.never
+          else IO.raiseError(new AssertionError("published backfill called the annotation provider"))
+      }
+      embedder=new Embedder {
+        def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
+        def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.pure {
+          text.map(_ => List(1.0).padTo(config.embedding.dimensions,0.0))
+        }
+      }
+      _ <- ModelFixtures.worker(archive,model,embedder,config,new WorkerLog().logger).run.background.use { _ =>
+        annotationStarted.get.timeoutTo(5.seconds,IO.raiseError(new AssertionError("fresh work did not reach annotation"))) *>
+          IO(changed.plant(backfill)(_.copy(until=None))) *>
+          backfillPublished.get.timeoutTo(5.seconds,IO.raiseError(new AssertionError("backfill waited behind the only annotation slot"))) *>
+          IO {
+            assertEquals(changed.job(backfill).state,JobState.Complete)
+            assertEquals(changed.evidence(backfill).reservations,0)
+            assertEquals(changed.archive.session("a",fresh.sessionId).indexedRevision,None)
+          }
+      }
+    } yield ()).unsafeRunSync()
   }}
 
   test("N1, N2, N4, N5, N6, N9, N27, N29: a job at the published revision whose window has no published decision that is verified for its input fails at once with annotation-decision-unmatched in the stage Annotation, whatever its attempts, and says what stood in the decision's place; no annotation request is sent, also where a run of a replaced generation, a superseded job, the run that the job continues or another source holds a decision for the same input; the worker goes on, the session stays published as it was, and a retry fails again without a request") { store { s =>

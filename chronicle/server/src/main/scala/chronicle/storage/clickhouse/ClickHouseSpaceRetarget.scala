@@ -77,7 +77,7 @@ private[clickhouse] object ClickHouseSpaceRetarget {
         add(Delete(Partial.name, row.key))
       }
       jobRows(job.copy(state = JobState.Failed, run = UUID.randomUUID(), fence = Math.incrementExact(job.fence), until = None,
-        error = Some(EmbeddingSpaceChange.superseded), failureStage = None, kept = false))
+        error = Some(EmbeddingSpaceChange.superseded), failureStage = None, kept = false, route = None, prefix = None))
       add(Delete(JobQ.name, JobQ.key(job.id)))
       ended += 1
     }
@@ -125,7 +125,7 @@ private[clickhouse] object ClickHouseSpaceRetarget {
           }
           if (job.profile != profile) {
             if (job.unfinished) end(job)
-            else if (head && job.state == JobState.Failed) jobRows(job.copy(run = UUID.randomUUID()))
+            else if (head && job.state == JobState.Failed) jobRows(job.copy(run = UUID.randomUUID(), route = None, prefix = None))
           } else if (head) {
             if (existing.nonEmpty) Stored.broken(JobKey)
             existing = Some(job)

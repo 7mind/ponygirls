@@ -201,16 +201,18 @@ object ChronicleKinds {
     * rows under [[Partial]]. `jobby` and `jobsrc` hold the same body. Written through one place, `JobRows`, by every
     * unit that changes a job: a head switch, a claim, each operation of a claim, a start. */
   val Job: Kind = kind("job", List(Id("job")),
-    "source, revision, profile, state, fence, run, attempts, lease, hold, error, stage, window counts, indexing and target epoch, order values, retry epoch",
+    "source, revision, profile, state, fence, run, attempts, lease, hold, error, stage, window counts, indexing and target epoch, order values, retry epoch, optional route and prefix",
     "s1 owner, s2 source, t1 end of lease or hold", "ch_jobs", "A1, A2")
   val JobKey: Kind = kind("jobkey", List(Id("source"), revision, Text("profile")), "→ job", "", "one job per source, revision and profile", "A1, A2")
   /** What a claim's statement selects by: one row for each job that is Queued or Running, written and deleted with the
     * job's rows. `a1`: the source, the class (`bulk`, `fresh`, or the empty text of a job without one), since when it
     * waits (milliseconds, or the empty text), its window count (the empty text: none), its attempts, its indexing
-    * epoch, and the name of its owner and profile as a claim asks for them, each as text. */
+    * epoch, the name of its owner and profile as a claim asks for them, and optionally its route, each as text.
+    * `a2` only for an outstanding prefix: target epoch, prefix lease or cooldown deadline (ms, 0 if none),
+    * grant's security epoch (empty for no grant), whether the main hold is database-transient. */
   // Fractional waits carry a `u` before the signed epoch microseconds; whole milliseconds keep their old spelling.
   val JobQ: Kind = kind("jobq", List(Id("job")), "none; present while the job is Queued or Running",
-    "s1 owner, s2 profile, n1 state, n2 revision, t1 end of lease or hold (0: none), a1 source, class, waiting since, window count, attempts, indexing epoch, owner and profile",
+    "s1 owner, s2 profile, n1 state, n2 revision, t1 end of lease or hold (0: none), a1 source, class, waiting since, window count, attempts, indexing epoch, owner and profile, optional route, a2 pending prefix",
     "what ClaimOrder selects by", "A1, A2")
   val JobBy: Kind = kind("jobby", List(Text("owner"), Id("job")), "the job, as ch.job holds it: what statuses and Activity show of it",
     "s2 source, n1 state, n2 what its row costs a status page, a1 what it costs shown parked, its indexing epoch", "their joins", "A1, A2")

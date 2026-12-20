@@ -4,7 +4,7 @@ import chronicle.{ArchiveLifecycle, ClaimOrderReseed, IndexCheckpoints, JobClaim
 import ponygirls.mongodb.WriteUnit
 
 /** Jobs (`StorePart.Jobs`): [[JobClaims]] and [[IndexCheckpoints]] whole, with the annotation ledger; of
-  * [[SessionArchive]] the operations of a claimed job (`defer`, `renew`, `authorizeModelDispatch`, `progress`) and
+  * [[SessionArchive]] the operations of a claimed job (`defer`, `handoff`, `renew`, `authorizeModelDispatch`, `progress`) and
   * the records of an attempt's failure (`fail`, `holdTransient`, `holdProvider`); of [[ArchiveLifecycle]] the renewal
   * of the claim order; and what a start does with jobs ([[startJobs]]). The other members of those ports are other
   * concerns': the ingest and the description of a session ([[ContentPorts]]), publications ([[PublicationPorts]]),

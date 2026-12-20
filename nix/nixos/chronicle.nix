@@ -82,6 +82,7 @@ let
     # Retain the capacity settings and write the switches only when nondefault (the claim order and its bulk lanes only
     # with the waiting order; the large lanes only when not 1), so a default configuration renders as before.
     indexing = builtins.removeAttrs cfg.indexing (builtins.attrNames indexingPolicy.options
+      ++ lib.optional (cfg.indexing.embeddingSessions == 0) "embeddingSessions"
       ++ lib.optional (!cfg.indexing.annotationContinuations) "annotationContinuations"
       ++ lib.optional (!cfg.indexing.providerBackoff) "providerBackoff"
       ++ lib.optionals (cfg.indexing.claimOrder == "source-id") [ "claimOrder" "bulkLanes" ]
@@ -142,7 +143,8 @@ in
       });
     };
     indexing = {
-      annotationSessions = lib.mkOption { type = lib.types.ints.between 1 8; default = 4; description = "Concurrent indexing sessions and maximum concurrent annotation-model requests (including MCP testing). Execution capacity does not change semantic profile identity."; };
+      annotationSessions = lib.mkOption { type = lib.types.ints.between 1 8; default = 4; description = "Concurrent annotation sessions and maximum concurrent annotation requests (including MCP testing). Also runs embedding and publication when embeddingSessions is zero."; };
+      embeddingSessions = lib.mkOption { type = lib.types.ints.between 0 8; default = 0; description = "Dedicated workers to embed accepted text and publish it independently of annotation. Zero keeps combined scheduling. Does not change profile identity or the shared embeddingRequests limit."; };
       embeddingRequests = lib.mkOption { type = lib.types.ints.between 1 32; default = 8; description = "Shared concurrent embedding requests across indexing and search, independent of annotation-session admission."; };
       embeddingBatchSize = lib.mkOption { type = lib.types.ints.between 1 16; default = 16; description = "Maximum source pieces in each indexing embedding request."; };
       annotationContinuations = lib.mkOption { type = lib.types.bool; default = false; description = "Keep an annotation answer that stops at a fragment boundary and ask only the rest of its window (migration 031); off, such an answer is rejected and the whole window asked again. Read at start; not part of the profile identity."; };

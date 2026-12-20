@@ -9,8 +9,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import logstage.LogIO2
 import scala.concurrent.duration.*
 
-/** A worker runs both phases under one claim and one heartbeat. No model or storage operation
-  * is retried by the adapters: the unit, authorization and failure-record budgets differ. */
+/** A claim owns its heartbeat and accepted work. Dedicated lanes transfer the run, not the lease:
+  * the next lane verifies the checkpoints again under its own fence. */
 private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
   archive: Archive[F],models: Models[F],admission: Admission[F],runtime: Runtime[F],logger: LogIO2[F],
   config: Config,profiles: IndexProfileCatalog,failureBackoff: Worker.FailureBackoff,leases: Worker.Leases,
@@ -21,6 +21,11 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
   private val providerBackoff = config.indexing.providerBackoff
   private val claimOrder = ClaimOrderMode.of(config)
   private val idleDelay = 1.second
+  private val capacity = config.indexing
+  private val split = capacity.embeddingSessions>0
+  private def scopeOf(index: Int): ClaimScope =
+    if(!split) ClaimScope.AllOwners
+    else ClaimScope.ForStage(if(index<capacity.annotationSessions) IndexLane.Annotation else IndexLane.Embedding)
 
   private def failureCode(error: Cause): String = error match {
     case exhausted: AnnotationExhausted => exhausted.code
@@ -35,7 +40,8 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
   private def exceptionClass(error: Cause): String = reported(error).getClass.getName
   private def sqlState(error: Cause): String = StorageFailure.state(error).getOrElse("unavailable")
   /** Invariant and configuration faults end the worker run (and with it the server). */
-  private def fatal(error: DomainError): Boolean = Set("model-telemetry-invariant","internal","config").contains(error.code)
+  private def fatal(error: DomainError): Boolean =
+    Set("model-telemetry-invariant","internal","config").contains(error.code) && !(split && error.isInstanceOf[ModelCredentialFailure])
   private def transient(error: Cause): Boolean = StorageFailure.classOf(error).exists(c => Worker.transientClasses(c) || Worker.repeatedClasses(c))
   private def recordRetried(error: Cause): Boolean = StorageFailure.classOf(error).exists(c => Worker.recordRetriedClasses(c) || Worker.repeatedClasses(c))
   private final case class FailureDetails(reason: String,httpStatus: String,structure: Json)
@@ -119,10 +125,6 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
         case None => run
       }
     }
-    /** `work`, whose `run` result is checkpointed. */
-    private def accepted[E <: Failure,A](key: CheckpointKey,found: F[E,Option[WindowWork]])(decode: Json => A,encode: A => Json)(run: => F[E,A]): F[E | Cause,A] =
-      work[E | Cause,A](key,found)(decode)(run.tap(value => unit(claim,"checkpoint")(_.checkpoint(claim,key,encode(value)))))
-
     /** An expected window without a verified published decision fails the window. It reserves no
       * annotation attempt and sends no request, including when embedding under a new space. */
     private def decided(key: CheckpointKey,index: Int,published: Boolean): F[Failure,Option[WindowWork]] =
@@ -139,16 +141,17 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
     /** A window's decision and accepting authorization (0: accepted earlier). With continuations
       * on store the chain's complete decision with the accepting authorization's continuations;
       * off, ask for the whole window and checkpoint only after full validation. */
-    def decision(key: CheckpointKey,window: ProblemPassages.Window,state: ProblemPassages.State,index: Int,published: Boolean): F[Failure,(ProblemPassages.Decision,Int)] = {
+    def decision(key: CheckpointKey,window: ProblemPassages.Window,state: ProblemPassages.State,index: Int,published: Boolean,canAnnotate: Boolean): F[Failure,Option[(ProblemPassages.Decision,Int)]] = {
       def decode(json: Json) = (ProblemPassages.decode(window,state.carry.nonEmpty,json),0)
-      val found=decided(key,index,published)
-      if(annotationContinuations) work(key,found)(decode)(annotate(key,window,state,index).flatMap { (merged,attempt,continuations) =>
-        unit(claim,"acceptAnnotation")(_.acceptAnnotation(claim,key,attempt,continuations,CheckpointJson.decision(merged))) *>
-          runtime.syncSafe { if(continuations>0) { continuedWindows.incrementAndGet(); () } }.as((merged,attempt))
-      })
-      else accepted(key,found)(decode,value => CheckpointJson.decision(value._1))(
-        annotate(key,index)(authorize => observed(IndexingStage.Annotation)(models.annotate(claim.owner,window,state.carry,authorize))
-          .tap(value => checked(ProblemPassages.validate(window,state.carry.nonEmpty,value)))))
+      def fresh: F[Failure,(ProblemPassages.Decision,Int)] =
+        if(annotationContinuations) annotate(key,window,state,index).flatMap { (merged,attempt,continuations) =>
+          unit(claim,"acceptAnnotation")(_.acceptAnnotation(claim,key,attempt,continuations,CheckpointJson.decision(merged))) *>
+            runtime.syncSafe { if(continuations>0) { continuedWindows.incrementAndGet(); () } }.as((merged,attempt))
+        }
+        else annotate(key,index)(authorize => observed(IndexingStage.Annotation)(models.annotate(claim.owner,window,state.carry,authorize))
+          .tap(value => checked(ProblemPassages.validate(window,state.carry.nonEmpty,value))))
+          .tap { (value,_) => unit(claim,"checkpoint")(_.checkpoint(claim,key,CheckpointJson.decision(value))) }
+      work(key,decided(key,index,published))(json => Option(decode(json)))(if(canAnnotate) fresh.map(Some(_)) else F.pure(None))
     }
     def report(completed: Int): F[Cause,Unit] = unit(claim,"progress")(_.progress(claim,completed,total)).flatMap(current)
     private def failed(error: Cause,index: Int,failureStage: IndexingStage,attempt: Int): F[StagedFailure,Nothing] = {
@@ -272,7 +275,7 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
 
     /** One part at a time, checkpointed then dropped. Before sending any part the pieces, vectors
       * and Context spans together must fit the window budget. */
-    def embed(delta: ProblemPassages.Delta,index: Int,attempt: Int): F[StagedFailure,Unit] = {
+    def embed(delta: ProblemPassages.Delta,index: Int,attempt: Int,ticket: Option[PrefixLease]): F[StagedFailure,Unit] = {
       val chunks=delta.pieces.map(_.chunk).toList
       val batchSize=config.indexing.embeddingBatchSize
       val batches=chunks.grouped(batchSize).toList
@@ -281,19 +284,88 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
       val parts: F[Cause,Unit]=F.traverse_(batches.zipWithIndex) { (batch,part) =>
         val key=IndexCheckpoints.embedding(claim,index,part,EmbeddingSpaceDescriptor.from(config.embedding).id,batch)
         def validated(vectors: List[List[Double]]): List[List[Double]] = { CheckpointJson.validateVectors(vectors,batch.size,dimensions); vectors }
-        val found=unit(claim,"windowWork")(_.windowWork(claim,key))
-        accepted(key,found)(json => validated(CheckpointJson.vectors(json)),CheckpointJson.vectors)(
-          observed(IndexingStage.Embedding)(models.documents(claim.owner,batch.map(_.text),unit(claim,"authorizeModelDispatch")(_.authorizeModelDispatch(claim))))
-            .flatMap(vectors => checked(validated(vectors)))).void
+        val found=unit(claim,"windowWork") { store => ticket match {
+          case None => store.windowWork(claim,key)
+          case Some(t) => store.prefixCheckpoint(t,key).map(WindowWork.Accepted(_))
+        }}
+        def authorize=unit(claim,"authorizeModelDispatch") { store =>
+          ticket.fold(store.authorizeModelDispatch(claim))(store.authorizePrefix)
+        }
+        work(key,found)(json => validated(CheckpointJson.vectors(json)))(
+          observed(IndexingStage.Embedding)(models.documents(claim.owner,batch.map(_.text),authorize))
+            .flatMap(vectors => checked(validated(vectors))).tap { vectors => unit(claim,"checkpoint") { store =>
+              val value=CheckpointJson.vectors(vectors)
+              ticket.fold(store.checkpoint(claim,key,value))(store.savePrefix(_,key,value))
+            }}).void
       }
       // A part accepted under another batch size addresses other pieces: none of the window's parts is reused.
-      runtime.contained(admitted *> parts.catchSome { case _: CheckpointInputMismatch =>
+      runtime.contained(admitted *> parts.catchSome { case _: CheckpointInputMismatch if ticket.isEmpty =>
         unit(claim,"discardCheckpoints")(_.discardCheckpoints(claim,IndexingStage.Embedding,index)).flatMap { discarded =>
           val currentParts=batches.size
           logger.warn(s"accepted work discarded jobId=${claim.jobId} fence=${claim.fence} windowOrdinal=$index totalWindows=$total stage=embedding discardedParts=$discarded currentParts=$currentParts embeddingBatchSize=$batchSize")
         } *> parts
       }).catchAll(error => failed(error,index,IndexingStage.Embedding,attempt))
     }
+  }
+
+  /** Replay the accepted range under its own token. Never dispatch annotation, mutate the parent attempt,
+    * discard work after regrouping, or publish. Missing parts after a regroup are the final pass's to repair. */
+  private def drainPrefix(ticket: PrefixLease,answers: Answers): F[Failure,Unit] = {
+    val claim=ticket.claim
+    val windows=new Windows(claim,ticket.ready,answers)
+    archive.fetching { fetch =>
+      val source=ProblemPassages.Source(claim.messages.reader(fetch))
+      def loop(state: ProblemPassages.State,index: Int): F[Failure,Unit] =
+        if(index==ticket.ready) F.unit else archive.read(source.next(state.nextSource)).flatMap {
+          case None => F.fail(DomainError("internal","committed prefix has no source window"))
+          case Some(window) =>
+            val key=IndexCheckpoints.annotation(claim,index,ProblemPassages.input(window,state.carry))
+            unit(claim,"prefixCheckpoint")(_.prefixCheckpoint(ticket,key)).flatMap {
+              case None => F.fail(DomainError("internal","committed prefix has no decision"))
+              case Some(json) => checked(ProblemPassages.accept(state,window,ProblemPassages.decode(window,state.carry.nonEmpty,json)))
+                .leftMap(_ => DomainError("internal","invalid accepted annotation state")).flatMap { delta =>
+                  windows.embed(delta,index,0,Some(ticket)) *> loop(delta.state,index+1)
+                }
+            }
+        }
+      unit(claim,"publicationParent")(_.publicationParent(claim)).flatMap { parent =>
+        if(parent.fold(0)(_.cut.window)!=ticket.first) F.fail(DomainError("prefix-cut-changed","publication basis changed"))
+        else loop(parent.fold(ProblemPassages.State.start(claim.sessionId,claim.runId))(_.cut.state),ticket.first)
+      }
+    }
+  }
+  private def consume(ticket: PrefixLease,index: Int,pause: LanePause): F[DomainError,FiniteDuration] = {
+    val claim=ticket.claim
+    val answers=new Answers.Recorded
+    def cooldown(failed: Option[IndexingStage]): F[Nothing,FiniteDuration] =
+      if(providerBackoff) paused(index,pause,Attempt(failed,answers.upstreams)) else F.pure(Duration.Zero)
+    def release(completed: Boolean,delay: FiniteDuration): F[DomainError,FiniteDuration] = {
+      val seconds=if(delay>Duration.Zero) delay.toSeconds.max(1L).toInt else 0
+      unit(claim,"finishPrefix")(_.finishPrefix(ticket,completed,seconds)).as(delay).catchAll {
+        case fault: DomainError if fatal(fault) => F.fail(fault)
+        case error =>
+          val code=failureCode(error)
+          logger.warn(s"embedding prefix release failed jobId=${claim.jobId} code=$code").as(delay.max(failureBackoff.delay))
+      }
+    }
+    val heartbeat=runtime.sleep(leases.renewal) *> unit(claim,"renewPrefix")(_.renewPrefix(ticket,leaseSeconds)).flatMap(current)
+    runtime.race(drainPrefix(ticket,answers),F.forever(heartbeat)).redeem({ failure =>
+      val error=failure match { case StagedFailure(_,cause,_) => cause; case cause: Cause => cause }
+      error match {
+        case DomainError("stale-claim",_) => cooldown(None)
+        case _: CheckpointInputMismatch | DomainError("prefix-cut-changed",_) =>
+          logger.warn(s"embedding prefix left to final pass jobId=${claim.jobId}") *> release(true,Duration.Zero)
+        case fault: DomainError if fatal(fault) => F.fail(fault)
+        case other =>
+          val code=failureCode(other)
+          val classified=ProviderBackoff.classify(Some(IndexingStage.Embedding),other)
+          logger.warn(s"embedding prefix deferred jobId=${claim.jobId} code=$code") *>
+            cooldown(classified.map(_ => IndexingStage.Embedding)).flatMap { delay =>
+              if(delay>Duration.Zero) release(false,delay)
+              else release(false,failureBackoff.delay.max(idleDelay)).as(Duration.Zero)
+            }
+      }
+    },_ => cooldown(None).flatMap(delay => release(true,delay)))
   }
 
   /** The count pass, through the reader the windows use: the source's windows (an incremental
@@ -311,7 +383,7 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
   }
   /** Large is what the job indexes. When allowed to continue a published generation, only the
     * windows from its cut on are charged. Defer a skipped large job without charging an attempt. */
-  private def passages(claim: Claim,large: LargeJobs,fetch: MessageFetch,answers: Answers): F[Failure,Unit] =
+  private def passages(claim: Claim,large: LargeJobs,fetch: MessageFetch,answers: Answers,scope: ClaimScope): F[Failure,Unit] =
     unit(claim,"publicationParent")(_.publicationParent(claim)).flatMap { parent =>
       archive.read(count(claim,fetch,parent)).flatMap { total =>
         val indexed=total-parent.fold(0)(_.cut.window)
@@ -323,35 +395,59 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
               logger.info(s"large job deferred jobId=${claim.jobId} totalWindows=$total indexedWindows=$indexed largeJobWindows=${LargeJobs.windows} waitingSeconds=$waitingSeconds")
             }
           })
-        else indexWindows(claim,ProblemPassages.Source(claim.messages.reader(fetch)),total,parent,answers) *> publish(claim,total,fetch,parent)
+        else {
+          def pass(preflight: Boolean) = indexWindows(claim,ProblemPassages.Source(claim.messages.reader(fetch)),total,parent,answers,scope,preflight)
+          // A retry or append may have decisions for only a prefix. Never let a document request stall discovery
+          // of an undecided suffix. A preflight pins references, but never sends work to either provider.
+          val check=scope==ClaimScope.ForStage(IndexLane.Embedding) && indexed>1
+          val prepared=if(check) pass(true) else F.pure(None)
+          prepared.flatMap {
+            case Some(next) => F.pure(Some(next))
+            case None => pass(false)
+          }.flatMap {
+            case Some(next) => unit(claim,"handoff")(_.handoff(claim,next)).flatMap(current)
+            case None => publish(claim,total,fetch,parent)
+          }
+        }
       }
     }
   /** Phase W (ingest-limits spec §5.2.3). Between windows keep only passage state with its bounded
     * carry. Each decision may be by reference; embedding parts belong to the run alone. Read what
     * the source publishes once: re-embedding published content under another embedding space must
     * either take the published decision or fail without ever reaching the annotation model. */
-  private def indexWindows(claim: Claim,source: ProblemPassages.Source,total: Int,parent: Option[PublicationParent],answers: Answers): F[Failure,Unit] = {
+  private def indexWindows(claim: Claim,source: ProblemPassages.Source,total: Int,parent: Option[PublicationParent],answers: Answers,scope: ClaimScope,preflight: Boolean): F[Failure,Option[IndexLane]] = {
     val windows=new Windows(claim,total,answers)
-    def loop(published: Option[PublishedContent],state: ProblemPassages.State,index: Int): F[Failure,Unit] = archive.read(source.next(state.nextSource)).flatMap {
+    val annotating=scope==ClaimScope.ForStage(IndexLane.Annotation)
+    val canAnnotate=scope!=ClaimScope.ForStage(IndexLane.Embedding)
+    val first=parent.fold(0)(_.cut.window)
+    def loop(published: Option[PublishedContent],state: ProblemPassages.State,index: Int): F[Failure,Option[IndexLane]] = archive.read(source.next(state.nextSource)).flatMap {
       case None =>
         F.ifThenFail(index!=total)(DomainError("internal","source window count changed")) *> {
           val decisions=windows.reusedDecisions.get
-          if(annotationContinuations) {
+          if(preflight) F.unit
+          else if(annotationContinuations) {
             val continued=windows.continuedWindows.get; val resumed=windows.resumedWindows.get
             logger.info(s"windows accepted jobId=${claim.jobId} fence=${claim.fence} totalWindows=$total reusedDecisions=$decisions continuedWindows=$continued resumedWindows=$resumed")
           } else logger.info(s"windows accepted jobId=${claim.jobId} fence=${claim.fence} totalWindows=$total reusedDecisions=$decisions")
-        }
+        }.as(Option.when(annotating)(IndexLane.Embedding))
       case Some(window) =>
         val input=ProblemPassages.input(window,state.carry)
         val key=IndexCheckpoints.annotation(claim,index,input)
-        windows.decision(key,window,state,index,published.exists(_.covers(window))).flatMap { (value,attempt) =>
-          runtime.contained(checked(ProblemPassages.accept(state,window,value))).leftMap(_ => DomainError("internal","invalid accepted annotation state")).flatMap { delta =>
-            windows.embed(delta,index,attempt) *> windows.report(index+1) *> loop(published,delta.state,index+1)
-          }
+        windows.decision(key,window,state,index,published.exists(_.covers(window)),canAnnotate).flatMap {
+          case None =>
+            val offer=if(index>first) unit(claim,"offerPrefix")(_.offerPrefix(claim,first,index)) else F.unit
+            offer.as(Some(IndexLane.Annotation))
+          case Some((value,attempt)) =>
+            runtime.contained(checked(ProblemPassages.accept(state,window,value))).leftMap(_ => DomainError("internal","invalid accepted annotation state")).flatMap { delta =>
+              val accepted=if(annotating && index+1<total) unit(claim,"offerPrefix")(_.offerPrefix(claim,first,index+1))
+                else if(annotating || preflight) F.unit
+                else windows.embed(delta,index,attempt,None) *> windows.report(index+1)
+              accepted *> loop(published,delta.state,index+1)
+            }
         }
     }
-    val first=parent.fold(0)(_.cut.window)
-    windows.report(first) *> unit(claim,"publishedContent")(_.publishedContent(claim)).flatMap(loop(_,parent.fold(ProblemPassages.State.start(claim.sessionId,claim.runId))(_.cut.state),first))
+    val initial=parent.fold(ProblemPassages.State.start(claim.sessionId,claim.runId))(_.cut.state)
+    windows.report(first) *> unit(claim,"publishedContent")(_.publishedContent(claim)).flatMap(loop(_,initial,first))
   }
   /** Phase P and the switch (ingest-limits spec §5.2.4), then retirement of replaced search rows and
     * the run's own embedding parts. Once switched the job is complete; maintenance can finish retirement. */
@@ -376,14 +472,14 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
     def renewed(at: Deadline): Unit = tracked=at+leases.lease-leases.skewMargin
     def end: Deadline = tracked
   }
-  private def process(claim: Claim,large: LargeJobs,lease: AttemptLease): F[DomainError,Attempt] =
+  private def process(claim: Claim,large: LargeJobs,lease: AttemptLease,scope: ClaimScope): F[DomainError,Attempt] =
     if(providerBackoff) {
       val answers=new Answers.Recorded
-      attempt(claim,large,lease,answers).map(failed => Attempt(failed,answers.upstreams))
-    } else attempt(claim,large,lease,Answers.Off).as(Attempt.unobserved)
+      attempt(claim,large,lease,answers,scope).map(failed => Attempt(failed,answers.upstreams))
+    } else attempt(claim,large,lease,Answers.Off,scope).as(Attempt.unobserved)
 
-  private def attempt(claim: Claim,large: LargeJobs,lease: AttemptLease,answers: Answers): F[DomainError,Option[IndexingStage]] = {
-    val work=archive.fetching(fetch => passages(claim,large,fetch,answers))
+  private def attempt(claim: Claim,large: LargeJobs,lease: AttemptLease,answers: Answers,scope: ClaimScope): F[DomainError,Option[IndexingStage]] = {
+    val work=archive.fetching(fetch => passages(claim,large,fetch,answers,scope))
     // Each repeat has its own timestamp, taken before the try that renewed the lease.
     val heartbeat=runtime.sleep(leases.renewal) *> again(claim,"renew") {
       runtime.deadline.flatMap(at => archive(_.renew(claim,leaseSeconds)).flatMap(current).as(at))
@@ -501,15 +597,13 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
   private def claimed[A](claim: SessionArchive => A): F[Cause,(A,Deadline)] =
     runtime.contained(unrefused(repeat => logger.info(s"job claim repeated repeat=$repeat code=${Worker.refusedCode}"))(
       runtime.deadline.flatMap(before => archive(claim).map(_ -> before))))
+  private def ordered(scope: ClaimScope,large: LargeJobs): F[DomainError,Iteration] =
+    claimed(_.claim(profiles.knownProfiles,scope,leaseSeconds,large)).redeem(claimFailed,{
+      case (None,_) => F.pure(Iteration.Idle)
+      case (Some(claim),claimed) => process(claim,large,new AttemptLease(claimed),scope).map(Iteration.Processed(_))
+    })
   private def iteration: F[DomainError,Iteration] = admission.session {
-    admission.tryLarge { admitted =>
-      val large=if(admitted) LargeJobs.Admitted else LargeJobs.Skipped
-      // A claim decodes no message (ingest-limits spec §5.2.1): it waits for no snapshot admission.
-      claimed(_.claim(profiles.knownProfiles,ClaimScope.AllOwners,leaseSeconds,large)).redeem(claimFailed,{
-        case (None,_) => F.pure(Iteration.Idle)
-        case (Some(claim),claimed) => process(claim,large,new AttemptLease(claimed)).map(Iteration.Processed(_))
-      })
-    }
+    admission.tryLarge(admitted => ordered(ClaimScope.AllOwners,if(admitted) LargeJobs.Admitted else LargeJobs.Skipped))
   }
   def once: F[DomainError,Boolean] = iteration.map(_.processed)
   def onceObserved: F[DomainError,Option[Attempt]] = iteration.map {
@@ -517,30 +611,60 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
     case _ => None
   }
   /** In the waiting order a contended claim (its probes ran out) waits like an idle one. */
-  private def laneIteration(lane: ClaimLane): F[DomainError,Iteration] = admission.session {
-    claimed(_.claimInLane(profiles.knownProfiles,ClaimScope.AllOwners,leaseSeconds,lane)).redeem(claimFailed,{
+  private def laneIteration(lane: ClaimLane,scope: ClaimScope): F[DomainError,Iteration] = {
+    claimed(_.claimInLane(profiles.knownProfiles,scope,leaseSeconds,lane)).redeem(claimFailed,{
       case (ClaimOutcome.Idle | ClaimOutcome.Contended,_) => F.pure(Iteration.Idle)
       case (ClaimOutcome.Claimed(claim),claimed) =>
         F.traverse_(claim.facts) { facts =>
           runtime.wall.flatMap(now => logger.log(Log.Level.Info)(Log.Message.raw(ClaimFacts.logLine(claim.jobId,facts,lane,now))))
-        } *> process(claim,lane.large,new AttemptLease(claimed)).map(Iteration.Processed(_))
+        } *> process(claim,lane.large,new AttemptLease(claimed),scope).map(Iteration.Processed(_))
     })
   }
   private def inLane[A](lane: ClaimLane)(work: F[DomainError,A]): F[DomainError,A] =
     if(lane.kind==ClaimLane.Kind.Large) admission.ownLarge(work) else work
-  def onceInLane(lane: ClaimLane): F[DomainError,Boolean] = inLane(lane)(laneIteration(lane)).map(_.processed)
+  def onceInLane(lane: ClaimLane): F[DomainError,Boolean] = inLane(lane)(admission.session(laneIteration(lane,ClaimScope.AllOwners))).map(_.processed)
 
-  /** Ask about an embedding hold before each claim. During a hold at most one attempt per
-    * lane is charged: the job in flight, or one whose claim had already begun. */
-  def step(index: Int,pause: LanePause): F[DomainError,FiniteDuration] = models.onHold.flatMap {
-    case true => F.pure(idleDelay)
-    case false => (claimOrder match {
+  /** Dedicated embedding lanes never acquire an annotation-session permit, even for large jobs. Each pool's
+    * first largeLanes workers may take large jobs. A held embedding identity blocks only lanes that can embed. */
+  private def scheduled(index: Int,scope: ClaimScope): F[DomainError,Iteration] = scope match {
+    case ClaimScope.ForStage(stage) =>
+      val local=if(stage==IndexLane.Embedding) index-capacity.annotationSessions else index
+      val lane=ClaimLane.of(local,capacity.largeLanes,capacity.bulkLanes)
+      claimOrder match {
+        case ClaimOrderMode.SourceId => ordered(scope,lane.large)
+        case _: ClaimOrderMode.Waiting => laneIteration(lane,scope)
+      }
+    case _ => claimOrder match {
       case ClaimOrderMode.SourceId => iteration
-      case ClaimOrderMode.Waiting(largeLanes,bulkLanes) => laneIteration(ClaimLane.of(index,largeLanes,bulkLanes))
-    }).flatMap {
-      case Iteration.Processed(attempt) => if(providerBackoff) paused(index,pause,attempt) else F.pure(Duration.Zero)
-      case Iteration.Idle => F.pure(idleDelay)
-      case Iteration.ClaimFailed => F.pure(failureBackoff.delay)
+      case ClaimOrderMode.Waiting(largeLanes,bulkLanes) => admission.session(laneIteration(ClaimLane.of(index,largeLanes,bulkLanes),scope))
+    }
+  }
+  def step(index: Int,pause: LanePause): F[DomainError,FiniteDuration] = {
+    val scope=scopeOf(index)
+    val held=if(scope==ClaimScope.ForStage(IndexLane.Annotation)) F.pure(false) else models.onHold
+    held.flatMap {
+      case true => F.pure(idleDelay)
+      case false =>
+        def main(worked: Boolean) = scheduled(index,scope).flatMap {
+          case Iteration.Processed(attempt) => if(providerBackoff) paused(index,pause,attempt) else F.pure(Duration.Zero)
+          case Iteration.Idle => F.pure(if(worked) Duration.Zero else idleDelay)
+          case Iteration.ClaimFailed => F.pure(failureBackoff.delay)
+        }
+        def ordinary(worked: Boolean) = models.onHold.flatMap(held => if(held) F.pure(idleDelay) else main(worked))
+        def prefix = claimed(_.claimPrefix(profiles.knownProfiles,leaseSeconds)).redeem(
+          error => claimFailed(error) *> ordinary(false),{
+            case (None,_) => ordinary(false)
+            case (Some(ticket),_) => consume(ticket,index,pause).flatMap { delay =>
+              if(delay>Duration.Zero) runtime.syncSafe(pause.afterPrefixPause()).as(delay)
+              else ordinary(true)
+            }
+          })
+        if(scope!=ClaimScope.ForStage(IndexLane.Embedding)) main(false)
+        else runtime.syncSafe(pause.ordinaryFirst()).flatMap {
+          case false => prefix
+          case true => main(true).flatMap(delay => if(delay>Duration.Zero) F.pure(delay)
+            else models.onHold.flatMap(held => if(held) F.pure(idleDelay) else prefix))
+        }
     }
   }
   private def paused(index: Int,state: LanePause,attempt: Attempt): F[Nothing,FiniteDuration] = runtime.syncSafe(state.after(attempt)).flatMap { change =>
@@ -554,7 +678,7 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
   def lane(index: Int): F[DomainError,Nothing] = {
     val pause=new LanePause(coolDown)
     val loop=F.forever(step(index,pause).flatMap(delay => if(delay==Duration.Zero) F.unit else runtime.sleep(delay)))
-    claimOrder match {
+    if(split) loop else claimOrder match {
       case ClaimOrderMode.SourceId => loop
       case ClaimOrderMode.Waiting(largeLanes,bulkLanes) => inLane(ClaimLane.of(index,largeLanes,bulkLanes))(loop)
     }
@@ -563,7 +687,8 @@ private[chronicle] final class IndexingWorker[F[+_,+_]: Error2](
     val retired=F.traverse_(config.maxSmallJobBudgetBytes)(value => logger.warn(s"retired configuration key ignored key=maxSmallJobBudgetBytes value=$value: a job's heap is one window, bounded by maxIndexingBudgetBytes"))
     val incremental=config.indexing.incrementalPublication; val horizon=config.indexing.metadataHorizonWindows
     val publication=logger.info(s"indexing publication incrementalPublication=$incremental metadataHorizonWindows=$horizon")
-    val lanes=List.tabulate(config.indexing.annotationSessions)(lane)
-    retired *> publication *> runtime.parallel(lanes)
+    val lanes=List.tabulate(capacity.annotationSessions+capacity.embeddingSessions)(lane)
+    val pools=if(split) logger.info(s"independent indexing pools annotationSessions=${capacity.annotationSessions} embeddingSessions=${capacity.embeddingSessions}") else F.unit
+    retired *> publication *> pools *> runtime.parallel(lanes)
   }
 }

@@ -57,8 +57,12 @@ trait ClickHouseJobHooks { self: ClickHouseStore =>
   /** The server's clock runs on by itself and cannot be moved: every stored end of a lease or a hold moves back by
     * `duration` instead, as on PostgreSQL. A job's rows are written through the one place that writes them. */
   def advance(duration: FiniteDuration): Unit = storage.writing { view =>
-    Users.rest(view, JobRows.kind, view.range(JobRows.kind.page()(None, Users.PageRows))).map(row => JobRows.value(JobRows.kind, row.body)).filter(_.until.nonEmpty)
-      .foreach(job => JobRows.put(view, job.copy(until = job.until.map(us => Math.subtractExact(us, duration.toMicros)))))
+    Users.rest(view, JobRows.kind, view.range(JobRows.kind.page()(None, Users.PageRows))).map(row => JobRows.value(JobRows.kind, row.body))
+      .filter(job => job.until.nonEmpty || job.prefix.exists(_.until.nonEmpty)).foreach { job =>
+        def earlier(us: Long): Long = Math.subtractExact(us, duration.toMicros)
+        val prefix = job.prefix.map(p => p.copy(until = p.until.map(ms => Math.subtractExact(ms, duration.toMillis))))
+        JobRows.put(view, job.copy(until = job.until.map(earlier), prefix = prefix))
+      }
   }
   private def target(view: ReadView, owner: String): OwnerTarget =
     view.get(TargetRow.kind.name, TargetRow.kind.key(owner)).map(TargetRow.value(_)._2).getOrElse(throw new NoSuchElementException(s"no target of $owner"))

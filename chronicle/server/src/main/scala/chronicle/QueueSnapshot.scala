@@ -18,7 +18,7 @@ final case class QueueSnapshot(now: Instant,rows: List[QueueSnapshot.Row],owners
   /** The owners a claim asks (JobClaims), in the store's order of their ids (`ownerOrder`): enabled, indexing on, the
     * target profile one of `profiles`, in `scope`. */
   def pairs(profiles: Set[String],scope: ClaimScope): List[ClaimRule.Pair] = owners.values.toList.filter { owner =>
-    owner.enabled && owner.allowed && profiles(owner.profile) && (scope match { case ClaimScope.AllOwners => true; case ClaimScope.Owner(id) => owner.id==id })
+    owner.enabled && owner.allowed && profiles(owner.profile) && (scope match { case ClaimScope.AllOwners | ClaimScope.ForStage(_) => true; case ClaimScope.Owner(id) => owner.id==id })
   }.sortBy(_.id)(using ownerOrder).map(owner => ClaimRule.Pair(owner.id,owner.profile,owner.targetEpoch,owner.indexingEpoch))
 }
 object QueueSnapshot {

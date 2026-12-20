@@ -218,7 +218,7 @@ abstract class ModelAccountingContract extends munit.FunSuite {
         } yield {
           assert(early.left.exists(_.isInstanceOf[EmbeddingHeld]))
           assertEquals((first,acquired),(0,3))
-          assert(unavailable.left.exists { case DomainError("config",_) => true; case _ => false })
+          assert(unavailable.left.exists { case failure: ModelCredentialFailure => failure.code=="config"; case _ => false })
           assert(late.left.exists(_.isInstanceOf[EmbeddingHeld]))
           assertEquals(accepted,Right(Json.obj()))
           assertEquals((granted,requests),(1,1))
