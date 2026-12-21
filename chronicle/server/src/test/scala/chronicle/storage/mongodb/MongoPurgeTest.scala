@@ -218,6 +218,9 @@ final class MongoPurgeTest extends munit.FunSuite {
       val job = JobDocs.get(view, claim.jobId).get
       JobDocs.put(view, job.copy(waitingSince = None, bulk = None))
     }
+    storage.offerPrefix(claim, 0, 1)
+    val ticket = storage.claimPrefix(storage.knownProfiles, 300).get
+    storage.authorizePrefix(ticket)
     assert(storage.mutations.mutate(owner)(_.purge(receipt.sessionId)))
     val raw = storage.reading(view => JobDocs.collection.in(view).get(claim.jobId.toString))
     assert(raw.nonEmpty)
@@ -232,10 +235,19 @@ final class MongoPurgeTest extends munit.FunSuite {
       classOf[JobClaims] -> (Set.empty, List(
         "claim" -> (() => assertEquals(storage.claim(storage.knownProfiles, scope, 300), None)),
         "claimInLane" -> (() => assertEquals(storage.claimInLane(storage.knownProfiles, scope, 300, ClaimLane.of(2, 1, 1)), ClaimOutcome.Idle)))),
+      classOf[PrefixClaims] -> (Set.empty, List(
+        "offerPrefix" -> (() => stale(storage.offerPrefix(claim, 0, 1))),
+        "claimPrefix" -> (() => assertEquals(storage.claimPrefix(storage.knownProfiles, 300), None)),
+        "authorizePrefix" -> (() => stale(storage.authorizePrefix(ticket))),
+        "renewPrefix" -> (() => assert(!storage.renewPrefix(ticket, 300))),
+        "prefixCheckpoint" -> (() => stale(storage.prefixCheckpoint(ticket, key))),
+        "savePrefix" -> (() => stale(storage.savePrefix(ticket, key.copy(stage = IndexingStage.Embedding), Json.Null))),
+        "finishPrefix" -> (() => assert(!storage.finishPrefix(ticket, true, 0))))),
       classOf[SessionArchive] -> (Set("knownProfiles", "session", "publicationParent", "retire"), List(
         "ingest" -> (() => refuses("gone")(storage.ingest(owner, request.copy(requestId = UUID.randomUUID(), expectedRevision = 1)))),
         "renew" -> (() => assert(!storage.renew(claim, 300))),
         "defer" -> (() => assert(!storage.defer(claim, 1))),
+        "handoff" -> (() => assert(!storage.handoff(claim, IndexLane.Embedding))),
         "progress" -> (() => assert(!storage.progress(claim, 1, 1))),
         "authorizeModelDispatch" -> (() => stale(storage.authorizeModelDispatch(claim))),
         "publishProblems" -> (() => assert(!storage.publishProblems(claim, rows))),

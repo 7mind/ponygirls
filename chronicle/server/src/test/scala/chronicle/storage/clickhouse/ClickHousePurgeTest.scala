@@ -133,6 +133,9 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     val raws = storage.rawStore(64)
     val judged: AccountReading => Unit = _ => ()
     val pinned = raws.pin(reader, judged, id, receipt.revision, 0)
+    storage.offerPrefix(running, 0, 1)
+    val ticket = storage.claimPrefix(storage.knownProfiles, 300).get
+    storage.authorizePrefix(ticket)
     val security = storage.security()
     assert(purge(storage, id))
     assertEquals(storage.security(), security + 1)
@@ -191,10 +194,19 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
         sig("start", classOf[ArchiveDeclaration], classOf[Function1[?, ?]]) -> (() => storage.start(declared(), _ => ())),
         sig("reseedClaimOrder") -> (() => assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(0, 0)))),
       classOf[ClaimedMessages] -> List(sig("reader", classOf[MessageFetch]) -> (() => fails("stale-claim")(running.messages.decoded))),
+      classOf[PrefixClaims] -> List(
+        sig("offerPrefix", claimType, intType, intType) -> (() => fails("stale-claim")(storage.offerPrefix(running, 0, 1))),
+        sig("claimPrefix", classOf[Set[?]], intType) -> (() => assertEquals(storage.claimPrefix(storage.knownProfiles, 300), None)),
+        sig("authorizePrefix", classOf[PrefixLease]) -> (() => fails("stale-claim")(storage.authorizePrefix(ticket))),
+        sig("renewPrefix", classOf[PrefixLease], intType) -> (() => assert(!storage.renewPrefix(ticket, 300))),
+        sig("prefixCheckpoint", classOf[PrefixLease], checkpointKeyType) -> (() => fails("stale-claim")(storage.prefixCheckpoint(ticket, key))),
+        sig("savePrefix", classOf[PrefixLease], checkpointKeyType, classOf[Json]) -> (() => fails("stale-claim")(storage.savePrefix(ticket, key.copy(stage = IndexingStage.Embedding), Json.Null))),
+        sig("finishPrefix", classOf[PrefixLease], classOf[Boolean], intType) -> (() => assert(!storage.finishPrefix(ticket, true, 0)))),
       classOf[SessionArchive] -> List(
         sig("ingest", stringType, classOf[IngestRequest]) -> (() => fails("gone")(storage.ingest(owner, again(request, 2)))),
         sig("session", stringType, uuidType) -> (() => fails("not-found")(storage.session(owner, id))),
         sig("defer", claimType, intType) -> (() => assert(!storage.defer(running, 1))),
+        sig("handoff", claimType, classOf[IndexLane]) -> (() => assert(!storage.handoff(running, IndexLane.Embedding))),
         sig("renew", claimType, intType) -> (() => assert(!storage.renew(running, 300))),
         sig("authorizeModelDispatch", claimType) -> (() => fails("stale-claim")(storage.authorizeModelDispatch(running))),
         sig("progress", claimType, intType, intType) -> (() => assert(!storage.progress(running, 0, 1))),
