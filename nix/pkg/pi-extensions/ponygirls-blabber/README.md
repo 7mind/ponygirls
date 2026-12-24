@@ -427,18 +427,23 @@ the code stays. Then the arguments, then the action give way, as whole fields.
 While the call runs, the call line stands alone.
 
 **The border badge** (`BORDER_ORDER.blabber`) is shown only while the session
-is enabled for a room: `💬 deploy-sync` when quiet; `💬 deploy-sync · 2` when
-messages were delivered while idle without waking the session and no run has
-started since; in the attention colour when some of them are direct, the
-direct ones first: `· 1 dm +2` (one direct, two others), `· 2 dm` (all
-direct); `· offline` in the error colour during an outage; `· stopped` when
-polling ended for good or the saved membership cannot be resumed on the
-configured instance. Compact forms, unpadded as the kit's compact badges are:
-`💬2`, `💬1 dm` (the direct ones only), `💬off` (offline and stopped alike).
-A compact label is never cut: when it does not fit the slot, an attention or
-error state shows `💬!`, a quiet one the glyph alone. The count resets when a
-run starts and is not kept across a reload. Without an enabled session, and
-without any connection settings, nothing is published.
+is enabled for a room. While nothing waits it is the kit's indicator: `💬`
+alone, on the quiet chip while polling works and on the error chip during an
+outage and after polling ended for good or the saved membership cannot be
+resumed on the configured instance. Where no chip is drawn (below 120 columns,
+or a theme that gives no fill) a failure is `💬!`, the mark in the error
+colour. The room's name is not on the border; `/blabber` and `/pony` show it.
+While messages wait, delivered while idle without waking the session and no
+run started since, the badge counts them: `💬 2`, and in the attention colour
+when some of them are direct, the direct ones first: `💬 1 dm +2` (one direct,
+two others), `💬 2 dm` (all direct). A failing link is shown instead of the
+count. Compact forms, unpadded as the kit's compact badges are: `💬2`, `💬1 dm`
+(the direct ones only), `💬!` (offline and stopped alike). A compact form is
+never cut: when a count does not fit the slot, direct messages show `💬!` and
+any other count the glyph alone; the mark of a failure gives way to the glyph
+last. The count resets when a run starts and is not kept across a reload.
+Without an enabled session, and without any connection settings, nothing is
+published.
 
 ## When a message starts or continues a run
 

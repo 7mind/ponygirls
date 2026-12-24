@@ -20,9 +20,9 @@ import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
-import { BORDER_ORDER, borderBadge, CustomViewToggle, homeRelative, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, CustomViewToggle, homeRelative, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView } from "@ponygirls/pi-ui";
 import { autoJoinRoom, canAutoJoin, projectRoot } from "./src/auto-join.ts";
-import { blabberBadge, blabberBadgeCompact, blabberOverview, type BadgeInput, type OverviewInput } from "./src/badge.ts";
+import { blabberBadgeCompact, blabberBadgeLine, blabberOverview, type BadgeInput, type OverviewInput } from "./src/badge.ts";
 import { BlabberFailure, CLIENT_CODE, requireCoherentAttach, requireSupportedVersion, sessionKeyFor, type BlabberClient } from "./src/client.ts";
 import { COMMAND_DESCRIPTION, COMMAND_NAME, completeBlabberArguments, defaultNick, parseCommand, type Command } from "./src/commands.ts";
 import { drawMarker, frame, safeHandle, sanitizeNotice } from "./src/framing.ts";
@@ -431,13 +431,13 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const look = () => {
         const now = session === s && s.badge === handle ? badgeInput(s) : null;
         if (now !== null) handle.last = now;
-        return blabberBadge(handle.last);
+        return handle.last;
       };
       // Styled when drawn, through the theme Pi hands over: a theme switch restyles the badge.
       s.ctx.ui.setWidget(BADGE_KEY, (tui, theme) => {
         handle.requestRender = () => tui.requestRender();
         return {
-          render: (width: number) => [borderBadge(theme, look(), width)],
+          render: (width: number) => [blabberBadgeLine(theme, look(), width)],
           renderCompact: (width: number) => blabberBadgeCompact(theme, look(), width),
           invalidate: () => {},
           dispose: () => {

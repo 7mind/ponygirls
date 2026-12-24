@@ -2671,40 +2671,40 @@ test("the badge: published on enable, counts what waits without waking, resets w
   const badge = mountBadge(f);
   assert.equal(badge.published.key, "ponygirls-blabber");
   assert.deepEqual(badge.published.options, { placement: "borderBottomLeft", order: BORDER_ORDER.blabber });
-  assert.deepEqual(badge.draw(), [" 💬 deploy-sync ", "💬"]);
+  assert.deepEqual(badge.draw(), [" 💬 ", "💬"]);
   // Delivered while idle without waking: counted.
   await alice.say([], "a room message, which wake dm does not wake for");
-  assert.deepEqual(badge.draw(), [" 💬 deploy-sync · 1 ", "💬1"]);
+  assert.deepEqual(badge.draw(), [" 💬 1 ", "💬1"]);
   assert.ok(badge.tui.renders > 0, "Pi is asked to redraw");
   await f.command("wake off");
   await alice.say([SELF], "a direct message under wake off");
-  assert.deepEqual(badge.draw(), [" 💬 deploy-sync · 1 dm +1 ", "💬1 dm"]);
+  assert.deepEqual(badge.draw(), [" 💬 1 dm +1 ", "💬1 dm"]);
   // A run starts: it reads what waited.
   f.runStarts();
-  assert.deepEqual(badge.draw(), [" 💬 deploy-sync ", "💬"]);
+  assert.deepEqual(badge.draw(), [" 💬 ", "💬"]);
   // Delivered during a run, or waking the session: not counted.
   await alice.say([SELF], "joins the run");
   f.runSettles();
   await f.command("wake dm");
   await alice.say([SELF], "wakes the session");
-  assert.deepEqual(badge.draw(), [" 💬 deploy-sync ", "💬"]);
+  assert.deepEqual(badge.draw(), [" 💬 ", "💬"]);
   await f.command("wake off");
   await alice.say([SELF], "waits");
-  assert.deepEqual(badge.draw(), [" 💬 deploy-sync · 1 dm ", "💬1 dm"]);
+  assert.deepEqual(badge.draw(), [" 💬 1 dm ", "💬1 dm"]);
   // An outage, and its end.
   f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("network", "the request failed", null, null, null) : null);
   f.runStarts();
   await f.scheduler.advance(250);
-  assert.deepEqual(badge.draw(), [" 💬 deploy-sync · offline ", "💬off"]);
+  assert.deepEqual(badge.draw(), [" 💬! ", "💬!"]);
   f.service.fault = () => null;
   await f.scheduler.advance(1_000);
-  assert.deepEqual(badge.draw(), [" 💬 deploy-sync ", "💬"]);
+  assert.deepEqual(badge.draw(), [" 💬 ", "💬"]);
   // Polling stops for good.
   f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unauthorized", "unauthorized", 401, null, null) : null);
   f.runSettles();
   // The pull after the empty recovery probe waits out the pause before it is sent.
   await f.scheduler.advance(1_000);
-  assert.deepEqual(badge.draw(), [" 💬 deploy-sync · stopped ", "💬off"]);
+  assert.deepEqual(badge.draw(), [" 💬! ", "💬!"]);
   assert.equal(f.widgetCalls.length, 1, "one badge, redrawn in place");
   // Disabled: the badge goes, and nothing is published again.
   f.service.fault = () => null;
@@ -2733,16 +2733,16 @@ test("a session saved as enabled and reopened without any connection settings sh
   assert.equal(f.widgetCalls.length, published);
 });
 
-test("the badge of a resumed session is published at start, says stopped when its settings are unusable, and goes when the runtime ends", async () => {
+test("the badge of a resumed session is published at start, marks a failure when its settings are unusable, and goes when the runtime ends", async () => {
   const { f } = await enabled();
   await f.shutdown("reload");
   assert.deepEqual(f.widgetCalls.map((call) => call.factory === undefined), [false, true], "the runtime took its badge with it");
   await f.start("reload");
-  assert.deepEqual(mountBadge(f).draw(), [" 💬 deploy-sync ", "💬"]);
+  assert.deepEqual(mountBadge(f).draw(), [" 💬 ", "💬"]);
   await f.exit();
   f.host.defaults = JSON.stringify({ version: 1, endpoint: "https://blabber-prod.example", tokenFile: "/run/secrets/blabber-token", allowInsecureHttp: false });
   await f.start("resume");
-  assert.deepEqual(mountBadge(f).draw(), [" 💬 deploy-sync · stopped ", "💬off"]);
+  assert.deepEqual(mountBadge(f).draw(), [" 💬! ", "💬!"]);
 });
 
 // ---- the /pony overview ---------------------------------------------------------------------
