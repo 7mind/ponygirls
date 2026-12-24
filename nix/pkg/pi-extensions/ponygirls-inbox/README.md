@@ -460,7 +460,7 @@ Empty rows are omitted. Each row shows at most five IDs, with exact overflow.
 Current-session items come first in the initial index and subsequent changes,
 oldest by creation time first. For other sessions, pending items are
 oldest-first and resolutions use latest modification rather than the number.
-Subsequent insertions contain only uncommunicated revisions, at most five per
+Subsequent insertions contain only uncommunicated revisions, all of them in one
 message. Follow-ups, blocker changes, answer and note edits, reports, dismissals,
 and reopenings are explicit; reopening withdraws the previous answer or report.
 
@@ -470,23 +470,26 @@ when it changes. The receipt of a first index therefore has a second list,
 `counted`, beside the items it named (`records`), about 50 bytes an item; it
 stays in the journal and is not sent to the model.
 
-After its first index a session is told of every change by name. An item it was
-not told of is new, and a burst of new items is shown in full: what one message
-does not name waits for the next, five at a time (the owner, 24 December 2026:
-nothing is wrong with showing every burst to the model). A change of an item
-the session knew of waits in the same way and is never counted away. When
-nothing is left to name, an unchanged inbox adds no message—not even “No
-changes.”
+After its first index a session is told of every change by name, all of them
+in one message, however many: a message follows a change, and none follows
+while nothing changes—not even “No changes.” An item the session was not told
+of is new, so a burst of new items is shown whole; a long absence gives one
+long message, about 55 characters an item. The owner decided both on
+24 December 2026: nothing is wrong with showing every burst to the model, and
+(inbox Q188 of project `/home/pavel/work/flakes`) all changes go into one
+message, however many, instead of five per message over the following runs.
 
 Until 24 December 2026 a first index recorded only the items it named and left
 the rest for later messages. A project's closed items, hundreds of them, then
 made a message of changes for every run of a session, five at a time, though
 nothing had changed: in the 93 main sessions on host bigvm0 that held an index
 on that day, at least 535 of 1,334 such messages named no item that had changed
-since the session's first index. A session whose first index is from before
-that date settles what it left unnamed once: its next message names five items
-and counts the rest, new arrivals among them, and its receipt has `counted`
-too. What arrives after that message is shown in full.
+since the session's first index. A session whose first index has a receipt
+without `counted`, as every index from before that date has, settles what that
+index left unnamed once: its next message names every change of an item the
+session was told of and five of the items it was never told of, and counts the
+rest of those, new arrivals among them; its receipt has `counted` too. What
+arrives after that message is shown whole.
 
 The live badge continues updating independently.
 An index receipt is not a receipt of the full item; use `get` for current scoped details.
