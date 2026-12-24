@@ -93,7 +93,7 @@ test("the file store refuses to commit a draft when the canonical project root c
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("saved trust counts in an agent directory that the owner's group may write, and not in one that every user may write", () => {
+test("saved trust counts in an agent directory that the owner's group may write, and not in one that others may add files to", () => {
   const dir = mkdtempSync(join(tmpdir(), "blabber-agent-mode-"));
   try {
     const project = join(dir, "project");
@@ -109,6 +109,8 @@ test("saved trust counts in an agent directory that the owner's group may write,
     assert.equal(trusted("private", 0o700), true);
     assert.equal(trusted("group", 0o775), true, "a umask of 002 gives every new directory this mode");
     assert.equal(trusted("everyone", 0o777), false);
+    assert.equal(trusted("sticky", 0o1775), false, "its group can add a file of its own beside files it cannot replace");
+    assert.equal(trusted("sticky-private", 0o1755), true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

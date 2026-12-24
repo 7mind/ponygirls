@@ -120,7 +120,8 @@ Global and per-project preferences in Pi’s user agent directory, separate from
 connection settings. A checkout cannot opt itself in through a committed file.
 Project preferences and Auto-join apply only while that directory is yours, lies
 outside the project and is not writable by every user of the host. A directory
-that your group may write, as a umask of 002 creates it, is accepted.
+that your group may write, as a umask of 002 creates it, is accepted, unless it
+is sticky: there the group could add files beside yours.
 
 Auto-join is off by default. Turn it on at Project or Global scope for new
 interactive Pi sessions in projects with saved trust. Project overrides Global; changing
