@@ -9,6 +9,7 @@ import {
   statusOf, tailFull, waitingOf, type Mode, type Tab,
   accountFragment, itemPlace, namedItem, namedSession, readPlace, sessionPlace, viewPlace, writePlace, type Place,
 } from './view-model.js';
+import { COUNT_TAG, UNSEEN, bellOf, notices, watch, type Bell, type Note, type Notice, type Permission, type Seen } from './notify.js';
 
 export type Connect = (user: User, receive: (snapshot: Snapshot) => void) => Live;
 export interface Environment {
@@ -20,7 +21,21 @@ export interface Environment {
   phone(): boolean;
   copy(text: string): Promise<void>;
   reload(): void;
+  /** Whether this browser lets the page show notifications. */
+  permission(): Permission;
+  /** Asks the person with the browser's own prompt; what the browser lets the page do after it. */
+  askPermission(): Promise<Permission>;
+  /** Shows a notification; `clicked` runs when the person clicks it. `null`: the browser refused to show one. */
+  notify(note: Note, clicked: () => void): Shown | null;
+  /** Whether the page is what the person looks at: visible and focused. */
+  inFront(): boolean;
+  toFront(): void;
+  /** Whether the person chose to be notified. The choice is kept in this browser. */
+  notifying(): boolean;
+  setNotifying(on: boolean): void;
 }
+/** A notification that is shown. */
+export interface Shown { close(): void }
 
 type View = 'inbox' | 'sessions' | 'hosts';
 type Outcome =
@@ -93,6 +108,7 @@ const WHO: Readonly<Record<Entry['kind'], (entry: Entry) => string>> = {
 /** What is read in passing is one line until the reader opens it. */
 const ASIDE: ReadonlySet<Entry['kind']> = new Set(['thinking', 'call', 'output', 'note']);
 const TITLE = 'Reins';
+const BELL_WORDS: Readonly<Record<Bell, string>> = { off: 'off', on: 'on', blocked: 'blocked by the browser', unavailable: 'not available in this browser' };
 const NO_ITEM = 'That item is not in the inbox.';
 const NO_SESSION = 'That session is not connected.';
 const FILTER = 'Filter sessions';
@@ -133,6 +149,11 @@ export class App {
    * stays open, and the text goes nowhere. */
   private filter = '';
   private filterSync = 0;
+  /** What the lists have shown of items that wait; the notifications this page has open, by tag, each with the
+   * items it still stands for; and whether the browser's prompt is open. */
+  private seen: Seen = UNSEEN;
+  private readonly notes = new Map<string, { readonly shown: Shown; readonly keys: Set<string>; readonly open: string | null }>();
+  private asking = false;
   /** What the address named that could not be opened yet, and the item or the route its entry of the browser's
    * history was made for: it is opened once the page holds it, unless the person chose something else meanwhile.
    * Until then the address is left as it is. */
@@ -178,6 +199,7 @@ export class App {
   dispose(): void {
     this.disposed = true;
     this.live.close();
+    this.closeNotes();
     window.clearInterval(this.ticker);
     window.clearTimeout(this.toastTimer);
     window.clearTimeout(this.pollTimer);
@@ -197,6 +219,7 @@ export class App {
     if (this.snapshot.connection === 'live' && snapshot.connection !== 'live') this.lostAt = this.env.now();
     if (snapshot.connection === 'live') this.lostAt = null;
     this.snapshot = snapshot;
+    this.tell(snapshot);
     for (const item of snapshot.items) {
       this.knownItems.set(item.key, item);
       // A staged dismissal was a decision about the revision on screen then; it does not carry over.
@@ -277,6 +300,72 @@ export class App {
     const entry = this.details.get(key);
     if (entry !== undefined && entry.detail === null && !entry.loading) this.details.delete(key);
     this.ensureDetail();
+  }
+  private bell(): Bell { return bellOf(this.env.permission(), this.env.notifying()); }
+  /** Follows what waits. A notification of an item that waits no longer is taken back; what began to wait is
+   * told to the browser while notifications are on and the page is not in front, where it shows the item itself. */
+  private tell(snapshot: Snapshot): void {
+    const { seen, began, ended } = watch(this.seen, snapshot);
+    this.seen = seen;
+    for (const [tag, note] of this.notes) {
+      for (const key of ended) note.keys.delete(key);
+      if (note.keys.size === 0) this.closeNote(tag);
+    }
+    if (began.length === 0 || this.bell() !== 'on' || this.env.inFront()) return;
+    const counting = this.notes.get(COUNT_TAG);
+    for (const notice of notices(began, counting === undefined ? [] : [...counting.keys])) this.showNote(notice);
+  }
+  private showNote({ note, keys, open }: Notice): void {
+    // One of the same tag is closed first: the browser would put the new one in its place without a sign.
+    this.closeNote(note.tag);
+    const shown = this.env.notify(note, () => this.clickNote(note.tag));
+    if (shown !== null) this.notes.set(note.tag, { shown, keys: new Set(keys), open });
+  }
+  private closeNote(tag: string): void {
+    const note = this.notes.get(tag);
+    if (note === undefined) return;
+    this.notes.delete(tag);
+    note.shown.close();
+  }
+  private closeNotes(): void { for (const tag of [...this.notes.keys()]) this.closeNote(tag); }
+  /** A click on a notification brings the page to the front with its item open, as a click on the item's row
+   * opens it; with the Inbox list for an item that is no longer listed and for a notification that counts. It
+   * is the person's choice, and so a new entry of the browser's history. */
+  private clickNote(tag: string): void {
+    const note = this.notes.get(tag);
+    if (this.disposed || note === undefined) return;
+    this.env.toFront();
+    this.closeNote(tag);
+    // As a click beside them: a confirmation that is open is cancelled, and the person's menu closes.
+    this.dialog = null; this.menu = false;
+    const item = note.open === null ? undefined : this.snapshot.items.find((candidate) => candidate.key === note.open);
+    if (accountFragment(window.location.hash)) {
+      // The account pages are shown: nothing is opened in place behind them. The address of what the notification
+      // opens is a navigation that the account module routes like any other, and the page shows what an address
+      // of its own names (`onAddress`). Rendered first: a rendering after it would write the address of what is
+      // on screen now.
+      this.render();
+      window.location.hash = writePlace(item === undefined ? viewPlace('inbox') : itemPlace(item));
+      return;
+    }
+    this.choice();
+    if (item === undefined) { this.view = 'inbox'; this.show.inbox = 'list'; }
+    else { this.toast = null; this.openItem(item.key); }
+    this.follow();
+    this.render();
+  }
+  /** The person's click on the control. Turning on needs the browser's permission, which is asked for once. */
+  private toggleNotify(): void {
+    const bell = this.bell();
+    if (bell === 'on') { this.env.setNotifying(false); this.closeNotes(); return; }
+    if (bell !== 'off' || this.asking) return;
+    if (this.env.permission() === 'granted') { this.env.setNotifying(true); return; }
+    this.asking = true;
+    void this.env.askPermission().then((permission) => {
+      this.asking = false;
+      if (permission === 'granted') this.env.setNotifying(true);
+      this.render();
+    });
   }
   private say(text: string, open: string | null = null): void { this.announce(text, open, false); }
   /** Says in passing what was not done: it is not marked as done. */
@@ -424,6 +513,9 @@ export class App {
         break;
       case 'menu': this.menu = !this.menu; break;
       case 'theme': document.dispatchEvent(new CustomEvent('ui:theme-choice', { detail: document.documentElement.dataset['theme'] === 'dark' ? 'light' : 'dark' })); this.menu = false; break;
+      // The click was on the state the row showed. If the browser's side has changed since, the row is shown
+      // anew and nothing else is done: the next click is on what is seen.
+      case 'notify': if (value === this.bell()) this.toggleNotify(); break;
       case 'retry': this.live.refresh(); break;
       case 'reload': this.env.reload(); break;
       case 'tab': this.tab = value as Tab; break;
@@ -851,8 +943,16 @@ export class App {
         h('button.menu-item', { role: 'menuitem', 'data-act': 'account', 'data-account-settings': true, type: 'button' }, icon('user'), 'Account'),
         h('button.menu-item', { role: 'menuitem', 'data-act': 'account', 'data-account-settings': 'tokens', type: 'button' }, icon('key'), 'Access tokens'),
         h('div.menu-sep', null),
+        this.bellItem(),
         h('button.menu-item', { role: 'menuitem', 'data-act': 'theme', type: 'button' }, icon(dark ? 'sun' : 'moon'), dark ? 'Light theme' : 'Dark theme'),
         h('button.menu-item', { role: 'menuitem', 'data-act': 'account', 'data-account-logout': true, type: 'button' }, icon('out'), 'Sign out')));
+  }
+  /** The control of the notifications. It is built with the open menu only: to say what the browser permits,
+   * the browser may have to be tried. */
+  private bellItem(): HTMLElement {
+    const bell = this.bell();
+    return h('button.menu-item', { role: 'menuitemcheckbox', 'aria-checked': String(bell === 'on'), 'aria-disabled': bell === 'blocked' || bell === 'unavailable' ? 'true' : null, 'data-act': 'notify', 'data-v': bell, type: 'button' },
+      icon('bell'), 'Notifications', h('span.menu-state', null, BELL_WORDS[bell]));
   }
   private staleBar(): HTMLElement | null {
     if (this.snapshot.connection !== 'lost') return null;

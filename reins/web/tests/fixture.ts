@@ -1,7 +1,8 @@
 // Browser fixture for the view's tests: the production App over DummyLive and an invented world. Served only by
 // tests/browser.mjs; not part of the build.
 import { App, type Environment } from '../src/app.js';
-import type { Detail, Entry, Session, User } from '../src/live.js';
+import type { Note, Permission } from '../src/notify.js';
+import type { Detail, Entry, Session, Snapshot, User } from '../src/live.js';
 import { DummyLive, type World } from './dummy-live.js';
 
 const T0 = Date.UTC(2026, 0, 15, 14, 0, 0);
@@ -69,10 +70,39 @@ const environment: Environment = {
   phone: () => window.matchMedia('(max-width: 720px)').matches,
   copy: async (text) => { copied.push(text); },
   reload: () => {},
+  permission: () => desk.permission,
+  askPermission: () => { desk.asked++; return new Promise((resolve) => { desk.answer = resolve; }); },
+  notify: (note, clicked) => {
+    if (desk.refuses) { desk.permission = 'unavailable'; return null; }
+    // As a browser: one with the tag of another takes its place.
+    for (const other of desk.shown) if (other.tag === note.tag) other.open = false;
+    const shown = { ...note, open: true, clicked };
+    desk.shown.push(shown);
+    return { close: () => { shown.open = false; } };
+  },
+  inFront: () => desk.front,
+  toFront: () => { desk.front = true; desk.raised++; },
+  notifying: () => desk.chosen,
+  setNotifying: (on) => { desk.chosen = on; },
 };
 /** What the page put on the clipboard, in order. */
 const copied: string[] = [];
-declare global { interface Window { fixture: { live: DummyLive; app: App; world: World; copied: string[]; lists: { loading: boolean }; made: string } } }
+interface DummyNote extends Note { open: boolean; readonly clicked: () => void }
+/** The browser's side of notifications, by hand. A test sets what the browser permits, whether the page is in
+ * front and whether a notification can be made at all; it answers the browser's prompt and clicks what is shown.
+ * `shown` is every notification the page made, in order, `open` until it is closed or replaced; `asked` and
+ * `raised` count the prompts and the times the page brought itself to the front; `chosen` is what the browser
+ * keeps of the person's choice. */
+const desk = {
+  permission: 'default' as Permission, front: true, chosen: false, refuses: false, asked: 0, raised: 0,
+  shown: [] as DummyNote[],
+  answer: null as ((permission: Permission) => void) | null,
+  /** The person answers the browser's prompt, or leaves it (`default`). */
+  decide(permission: Permission): void { const answer = desk.answer; if (answer === null) throw new Error('no prompt is open'); desk.answer = null; desk.permission = permission; answer(permission); },
+  /** The person clicks the open notification of a tag. */
+  click(tag: string): void { const note = desk.shown.find((shown) => shown.open && shown.tag === tag); if (note === undefined) throw new Error(`no open notification ${tag}`); note.clicked(); },
+};
+declare global { interface Window { fixture: { live: DummyLive; app: App; world: World; copied: string[]; desk: typeof desk; remount(): void; lists: { loading: boolean }; made: string } } }
 const root = document.getElementById('main');
 if (root === null) throw new Error('fixture.html has no #main');
 const state = world();
@@ -81,7 +111,15 @@ const state = world();
 const lists = { loading: new URLSearchParams(window.location.search).has('late') };
 if (lists.loading) state.connection = 'connecting';
 let live: DummyLive | null = null;
-const app = new App(root, user, (who, receive) => (live = new DummyLive(state, who, (snapshot) => receive({ ...snapshot, loading: lists.loading && snapshot.connection === 'live' }))), environment);
+/** A live client over the world whose lists are still being read while a scenario says so (`lists.loading`). */
+const connect = (assign: (made: DummyLive) => void) => (who: typeof user, receive: (snapshot: Snapshot) => void): DummyLive => {
+  const made = new DummyLive(state, who, (snapshot) => receive({ ...snapshot, loading: lists.loading && snapshot.connection === 'live' }));
+  assign(made);
+  return made;
+};
+const app = new App(root, user, connect((made) => { live = made; }), environment);
 // `made`: the fragment of the address when the page was made, before anything arrived.
-window.fixture = { live: live!, app, world: state, copied, lists, made: window.location.hash };
+window.fixture = { live: live!, app, world: state, copied, desk, lists, made: window.location.hash,
+  /** The page is torn down and mounted again in the same browser, over the same world. */
+  remount: () => { window.fixture.app.dispose(); window.fixture.app = new App(root, user, connect((made) => { window.fixture.live = made; }), environment); } };
 document.body.classList.add('r-shell');

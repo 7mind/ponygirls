@@ -3,6 +3,7 @@
 import { connect } from './live.js';
 import type { Snapshot, User } from './live.js';
 import { App, type Environment } from './app.js';
+import type { Permission } from './notify.js';
 
 const ACCOUNT_API = '/api/account/v1';
 const SHELL_CLASS = 'r-shell';
@@ -26,6 +27,20 @@ async function identify(): Promise<Identity> {
   return { state: 'in', user: { id, actor, displayName: text(fields['displayName']), login: text(fields['login']) } };
 }
 
+/** Where this browser keeps the person's choice to be notified, and what is kept for "on". */
+const NOTIFY_KEY = 'reins.notify', NOTIFY_ON = '1';
+/** Whether a page can make a notification here; `null` until that is known. Chrome on Android has the interface
+ * and refuses its constructor to a page. */
+let constructible: boolean | null = null;
+function permission(): Permission {
+  if (typeof Notification === 'undefined') return 'unavailable';
+  // Without the permission, making one shows nothing: it works or throws. With it, the first one shown tells.
+  if (constructible === null && Notification.permission !== 'granted') {
+    try { new Notification('').close(); constructible = true; } catch { constructible = false; }
+  }
+  return constructible === false ? 'unavailable' : Notification.permission;
+}
+
 const environment: Environment = {
   now: () => Date.now(),
   zone: (at) => -new Date(at).getTimezoneOffset(),
@@ -33,6 +48,20 @@ const environment: Environment = {
   phone: () => window.matchMedia('(max-width: 720px)').matches,
   copy: (value) => navigator.clipboard.writeText(value),
   reload: () => window.location.reload(),
+  permission,
+  askPermission: () => Notification.requestPermission().then(() => permission(), () => permission()),
+  notify: (note, clicked) => {
+    let shown: Notification;
+    try { shown = new Notification(note.title, { body: note.body, tag: note.tag, silent: true }); } catch { constructible = false; return null; }
+    constructible = true;
+    shown.addEventListener('click', clicked);
+    return { close: () => shown.close() };
+  },
+  inFront: () => document.visibilityState === 'visible' && document.hasFocus(),
+  toFront: () => window.focus(),
+  // A browser that refuses its storage keeps no choice: notifications stay off there.
+  notifying: () => { try { return window.localStorage.getItem(NOTIFY_KEY) === NOTIFY_ON; } catch { return false; } },
+  setNotifying: (on) => { try { if (on) window.localStorage.setItem(NOTIFY_KEY, NOTIFY_ON); else window.localStorage.removeItem(NOTIFY_KEY); } catch { return; } },
 };
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Readonly<Record<string, string>>, ...children: (Node | string)[]): HTMLElementTagNameMap[K] {

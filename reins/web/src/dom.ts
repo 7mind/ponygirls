@@ -55,6 +55,7 @@ const ICONS = {
   moon: [p('M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z')],
   globe: [['circle', { cx: 12, cy: 12, r: 9 }], p('M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18')],
   key: [['circle', { cx: 8, cy: 15, r: 4 }], p('M11 12l9-9M16 7l3 3')],
+  bell: [p('M6 16v-5a6 6 0 0 1 12 0v5l1.5 2h-15z'), p('M10 21h4')],
   user: [['circle', { cx: 12, cy: 8, r: 4 }], p('M4 20a8 8 0 0 1 16 0')],
   plus: [p('M12 5v14M5 12h14')],
   search: [['circle', { cx: 11, cy: 11, r: 6 }], p('M15.5 15.5 20 20')],

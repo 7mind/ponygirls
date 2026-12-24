@@ -699,6 +699,300 @@ await scenario('a phone turned on its side shows the open session with its messa
   check((await pane(page)).toEnd <= 1 && room >= 60, `when it comes into view it stands at its newest message, with room to read it on a low screen (${room}px)`);
 });
 
+// Notifications: the browser's side is the fixture's `desk`.
+const bell = '.r-menu [data-act="notify"]';
+const bellState = (page) => page.getAttribute(bell, 'data-v');
+const desk = (page) => page.evaluate(() => { const { shown, asked, raised, chosen, front } = window.fixture.desk; return { shown: shown.map(({ tag, title, body, open }) => ({ tag, title, body, open })), open: shown.filter((note) => note.open).map((note) => note.tag), asked, raised, chosen, front }; });
+const background = (page) => page.evaluate(() => { window.fixture.desk.front = false; });
+/** Items that the next snapshot lists: [id, kind, status, title] each, in the project tidepool. */
+const arrive = async (page, ...items) => {
+  await page.evaluate((items) => { const f = window.fixture; for (const [id, kind, status, title] of items) f.world.items.push({ ...f.world.items[0], activity: [], key: `p-tide/${id}`, id, kind, status, title }); f.live.emit(); }, items);
+  await settle(page);
+};
+const turn = async (page, id, status) => {
+  await page.evaluate(([id, status]) => { const f = window.fixture, item = f.world.items.find((candidate) => candidate.id === id); item.status = status; item.rev += 1; f.live.emit(); }, [id, status]);
+  await settle(page);
+};
+/** A click on the row where it does nothing: it says so to assistive software, and a person can still click it. */
+const press = (page) => page.click(bell, { force: true });
+/** The person turns notifications on and lets the browser show them. The menu stays open. */
+const allow = async (page) => { await page.click('.r-user-button'); await page.click(bell); await page.evaluate(() => window.fixture.desk.decide('granted')); await settle(page); };
+
+await scenario('notifications are off until the person turns them on: nothing is asked or shown, the browser is asked once, and refused it shows nothing', 1280, 800, async (page, check) => {
+  await background(page); await arrive(page, ['Q50', 'q', 'pending', 'Asked while off']);
+  let seen = await desk(page);
+  check(seen.asked === 0 && seen.shown.length === 0 && !seen.chosen, 'off by default: nothing is asked, nothing is shown');
+  await page.click('.r-user-button');
+  check(await bellState(page) === 'off' && await page.getAttribute(bell, 'aria-checked') === 'false', `the row says off: ${await bellState(page)}`);
+  await page.click(bell); await page.click(bell); await settle(page);
+  seen = await desk(page);
+  check(seen.asked === 1, `the browser is asked once while its prompt is open: ${seen.asked}`);
+  check(await page.locator(bell).isVisible() && await bellState(page) === 'off' && !seen.chosen, 'the menu stays open, and nothing is on before the browser permits it');
+  await page.evaluate(() => window.fixture.desk.decide('denied')); await settle(page);
+  check(await bellState(page) === 'blocked' && await page.getAttribute(bell, 'aria-disabled') === 'true', `refused: ${await bellState(page)}`);
+  await press(page); await arrive(page, ['Q51', 'q', 'pending', 'Asked while blocked']);
+  seen = await desk(page);
+  check(seen.asked === 1 && seen.shown.length === 0 && !seen.chosen && await page.locator(bell).isVisible(), 'a blocked row does nothing, and nothing is shown');
+  // The person left the prompt without an answer: still off, and the next click asks again.
+  await page.evaluate(() => { const f = window.fixture; f.desk.permission = 'default'; f.live.emit(); }); await settle(page);
+  await page.click(bell); await page.evaluate(() => window.fixture.desk.decide('default')); await settle(page);
+  check(await bellState(page) === 'off' && !(await desk(page)).chosen, 'a prompt left unanswered turns nothing on');
+  await page.click(bell);
+  check((await desk(page)).asked === 3, 'and the browser can be asked again');
+});
+
+await scenario('notifications on: the choice outlives the page; in the background an item that begins to wait is told once, by its key, project, id and title as text; in front nothing is', 1280, 800, async (page, check) => {
+  await allow(page);
+  check(await bellState(page) === 'on' && await page.getAttribute(bell, 'aria-checked') === 'true' && await page.getAttribute(bell, 'aria-disabled') === null, `granted: ${await bellState(page)}`);
+  check((await desk(page)).asked === 1 && await page.locator(bell).isVisible(), 'asked once, and the menu stays open');
+  await page.evaluate(() => window.fixture.remount()); await page.waitForSelector('.r-row-item'); await settle(page);
+  await page.click('.r-user-button');
+  check(await bellState(page) === 'on', `a page mounted again in this browser is still on: ${await bellState(page)}`);
+  await arrive(page, ['Q50', 'q', 'pending', 'Arrived in front']);
+  check((await desk(page)).shown.length === 0, 'in front nothing is shown: the page shows the item itself');
+  await background(page);
+  const title = '<img src=x onerror="window.__xss=1"> & <b>keep</b> one row?';
+  await arrive(page, ['Q51', 'q', 'pending', title]);
+  let seen = await desk(page);
+  check(seen.shown.length === 1, `one notification, and none for what waited before or arrived in front: ${seen.shown.map((note) => note.tag).join(' ')}`);
+  check(seen.shown[0].tag === 'p-tide/Q51' && seen.shown[0].title === 'Reins · tidepool' && seen.shown[0].body === `Q51 ${title}`, `tag, title and body: ${JSON.stringify(seen.shown[0])}`);
+  check(await page.evaluate(() => window.__xss === undefined), 'the title is text');
+  await turn(page, 'Q51', 'blocked'); await turn(page, 'Q41', 'blocked');
+  check((await desk(page)).shown.length === 1, 'an item that goes on waiting is not told again');
+  // The person's own question: told when its answer arrives, not when it is asked.
+  await arrive(page, ['A52', 'a', 'asked', 'Which parser is faster?']);
+  check((await desk(page)).shown.length === 1, 'a question to the model does not wait for the person');
+  await turn(page, 'A52', 'unread');
+  seen = await desk(page);
+  check(seen.shown.length === 2 && seen.shown[1].tag === 'p-tide/A52' && seen.shown[1].body === 'A52 answered: Which parser is faster?', `the answer is told: ${JSON.stringify(seen.shown[1])}`);
+  await arrive(page, ['OA53', 'oa', 'pending', 'Restart the staging worker']);
+  seen = await desk(page);
+  check(seen.shown.length === 3 && seen.shown[2].body === 'OA53 Restart the staging worker' && seen.open.length === 3, 'an operator action is told, and each stays until something closes it');
+  // The connection is lost and comes back with the same lists: nothing is told again, nothing is closed.
+  await page.evaluate(() => { const f = window.fixture; f.world.connection = 'lost'; f.live.emit(); f.world.connection = 'live'; f.live.emit(); }); await settle(page);
+  seen = await desk(page);
+  check(seen.shown.length === 3 && seen.open.length === 3, 'a reconnection tells nothing again');
+});
+
+await scenario('a click on the row of the notifications does what the row says, or nothing: a row that the browser has left behind is shown anew, and the next click acts', 1280, 800, async (page, check) => {
+  await allow(page);
+  check(await bellState(page) === 'on', 'the row says on');
+  // The permission is reset to "ask" in the browser's settings while the menu is open: nothing renders.
+  await page.evaluate(() => { window.fixture.desk.permission = 'default'; });
+  check(await bellState(page) === 'on', 'the row still says on');
+  await page.click(bell); await settle(page);
+  let seen = await desk(page);
+  check(seen.asked === 1, `a click meant to turn them off does not ask the browser: ${seen.asked} prompts`);
+  check(seen.chosen && await page.locator(bell).isVisible() && await bellState(page) === 'off', `the choice is unchanged, and the row says what is the case now: ${await bellState(page)}`);
+  await page.click(bell); await settle(page);
+  seen = await desk(page);
+  check(seen.asked === 2, `the next click acts on what is seen, and asks: ${seen.asked} prompts`);
+  await page.evaluate(() => window.fixture.desk.decide('granted')); await settle(page);
+  check(await bellState(page) === 'on', 'granted, they are on again');
+});
+
+await scenario('a project that connects while the page is open brings what waits in it as known: nothing is told of it, and what begins to wait there afterwards is', 1280, 800, async (page, check) => {
+  await allow(page);
+  await background(page);
+  // The person starts Pi in another project, whose inbox holds two items from earlier.
+  const lists = (ids) => page.evaluate((ids) => {
+    const f = window.fixture;
+    if (!f.world.sessions.some((session) => session.project === 'p-reef')) f.world.sessions.push({ ...f.world.sessions[0], key: 'route-9', id: 's-reef', name: 'reef', project: 'p-reef', projectName: 'reef' });
+    for (const id of ids) f.world.items.push({ ...f.world.items[0], activity: [], key: `p-reef/${id}`, project: 'p-reef', projectName: 'reef', session: 's-reef', id, title: `Question ${id}` });
+    f.live.emit();
+  }, ids);
+  await lists(['Q1', 'Q2']); await settle(page);
+  check(await page.locator('[data-key="p-reef/Q1"] >> button').first().isVisible(), 'the items of the new project are listed');
+  check((await desk(page)).shown.length === 0, `what waited in a project before it connected is not told: ${(await desk(page)).shown.map((note) => note.tag).join(' ')}`);
+  await lists(['Q3']); await settle(page);
+  const seen = await desk(page);
+  check(seen.shown.length === 1 && seen.shown[0].tag === 'p-reef/Q3' && seen.shown[0].title === 'Reins · reef', `what begins to wait there afterwards is told: ${JSON.stringify(seen.shown)}`);
+});
+
+await scenario('a click on a notification brings the page to the front with its item open and closes it; an item answered elsewhere, turning off and the end of the page close theirs', 390, 844, async (page, check) => {
+  await allow(page);
+  await page.click('.r-tabbar [data-v="sessions"]'); await page.click('.r-row-item:has-text("csv-import")'); await settle(page);
+  await background(page);
+  await arrive(page, ['Q60', 'q', 'pending', 'First'], ['OA61', 'oa', 'pending', 'Second'], ['Q62', 'q', 'pending', 'Third']);
+  check((await desk(page)).open.length === 3, 'three that begin to wait together are told one by one');
+  const reads = () => page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'read' && call.key === 'p-tide/Q60').length);
+  check(await reads() === 0, 'the item was not read before');
+  await page.evaluate(() => window.fixture.desk.click('p-tide/Q60')); await settle(page);
+  let seen = await desk(page);
+  check(seen.raised === 1 && seen.front, 'the page is brought to the front');
+  check(await text(page, '.r-d-kicker .r-tag') === 'Q60' && await page.locator('.r-d-title').isVisible() && await reads() === 1, 'the item is open and read, as from its row in the list');
+  check(seen.open.join(' ') === 'p-tide/OA61 p-tide/Q62', `the clicked notification is closed, the others stay: ${seen.open.join(' ')}`);
+  await turn(page, 'OA61', 'done');
+  check((await desk(page)).open.join(' ') === 'p-tide/Q62', 'an item that was dealt with elsewhere takes its notification back');
+  // Its project leaves: the item still waits there. A click then shows the list.
+  await page.evaluate(() => { const f = window.fixture; f.world.items = f.world.items.filter((item) => item.id !== 'Q62'); f.live.emit(); }); await settle(page);
+  check((await desk(page)).open.join(' ') === 'p-tide/Q62', 'an item that is merely not listed keeps its notification');
+  await background(page);
+  await page.evaluate(() => window.fixture.desk.click('p-tide/Q62')); await settle(page);
+  seen = await desk(page);
+  check(seen.raised === 2 && seen.open.length === 0, 'a click on it brings the page to the front and closes it');
+  check(await page.locator('.r-tabbar [data-v="inbox"][aria-current="page"]').count() === 1 && await page.locator('[data-key="p-tide/Q41"] >> button').first().isVisible() && !(await page.locator('.r-d-title').isVisible()), 'the Inbox list is shown for an item that is no longer listed');
+  await background(page);
+  await arrive(page, ['Q63', 'q', 'pending', 'Fourth'], ['Q64', 'q', 'pending', 'Fifth']);
+  check((await desk(page)).open.length === 2, 'two more are open');
+  await page.click('.r-user-button'); await page.click(bell); await settle(page);
+  seen = await desk(page);
+  check(await bellState(page) === 'off' && !seen.chosen && seen.open.length === 0, `turning off closes all that are open: ${seen.open.join(' ')}`);
+  await arrive(page, ['Q65', 'q', 'pending', 'Sixth']);
+  check((await desk(page)).shown.length === 5, 'and nothing more is shown');
+  await page.click(bell); await settle(page);
+  check(await bellState(page) === 'on' && (await desk(page)).asked === 1, 'on again without a second prompt: the browser still permits it');
+  await arrive(page, ['Q66', 'q', 'pending', 'Seventh']);
+  check((await desk(page)).open.join(' ') === 'p-tide/Q66', 'what begins to wait then is told');
+  await page.evaluate(() => window.fixture.app.dispose());
+  check((await desk(page)).open.length === 0, 'the page that goes takes its notifications with it');
+});
+
+/** The address as it reads, whatever the page escaped in it, and the number of entries of the browser's history. */
+const addressRead = (page) => page.evaluate(() => decodeURIComponent(window.location.hash));
+const steps = (page) => page.evaluate(() => window.history.length);
+const clickNote = async (page, tag) => { await page.evaluate((tag) => window.fixture.desk.click(tag), tag); await settle(page); };
+
+await scenario("a click on a notification is the person's choice: the address is the item's in a new entry of the history, and Back shows what was open", 1280, 800, async (page, check) => {
+  await allow(page);
+  await page.click('.r-nav [data-v="sessions"]'); await page.click('.r-row-item[data-key="route-2"]'); await settle(page);
+  const session = await addressRead(page), before = await steps(page);
+  await background(page);
+  await arrive(page, ['Q60', 'q', 'pending', 'First']);
+  check(await addressRead(page) === session && await steps(page) === before, 'an item that begins to wait changes neither the address nor the history');
+  await clickNote(page, 'p-tide/Q60');
+  check(await text(page, '.r-d-kicker .r-tag') === 'Q60' && await addressRead(page) === '#/inbox/p-tide/Q60', `the item is open under its address: ${await addressRead(page)}`);
+  check(await steps(page) === before + 1, `the history is one entry longer: ${await steps(page)} after ${before}`);
+  await page.goBack(); await settle(page);
+  check(await addressRead(page) === session && await text(page, '.r-s-title') === 'release-notes', `Back shows the session again: ${await addressRead(page)}`);
+  // A notification that counts leads to the Inbox list in the same way.
+  await background(page);
+  await arrive(page, ...[70, 71, 72, 73].map((n) => [`Q${n}`, 'q', 'pending', `Question ${n}`]));
+  await page.evaluate(() => { const f = window.fixture; f.world.items = f.world.items.filter((item) => item.id !== 'Q60'); f.live.emit(); }); await settle(page);
+  await clickNote(page, (await desk(page)).open[0]);
+  check((await addressRead(page)).startsWith('#/inbox') && await page.locator('.r-nav [data-v="inbox"][aria-current="page"]').count() === 1 && await steps(page) === before + 1, `the Inbox under its address, in a new entry: ${await addressRead(page)}`);
+  await page.goBack(); await settle(page);
+  check(await addressRead(page) === session && await text(page, '.r-s-title') === 'release-notes', `and Back shows the session: ${await addressRead(page)}`);
+});
+
+await scenario('a click on a notification while the account pages are shown leaves them through the address: the address becomes that of the item in a new entry of the history, and the item opens from it', 1280, 800, async (page, check) => {
+  await allow(page);
+  await page.click('.r-nav [data-v="sessions"]'); await page.click('.r-row-item[data-key="route-2"]'); await settle(page);
+  await page.evaluate(() => { window.location.hash = '#account/tokens'; }); await settle(page);
+  const before = await steps(page);
+  await background(page);
+  await arrive(page, ['Q60', 'q', 'pending', 'First']);
+  await clickNote(page, 'p-tide/Q60');
+  const seen = await desk(page);
+  check(await addressRead(page) === '#/inbox/p-tide/Q60', `the address is the item's: ${await addressRead(page)}`);
+  check(await steps(page) === before + 1, `the history is one entry longer: ${await steps(page)} after ${before}`);
+  check(await text(page, '.r-d-kicker .r-tag') === 'Q60' && seen.raised === 1 && seen.open.length === 0, 'the item is open, the page in front, the notification closed');
+  await page.goBack(); await settle(page);
+  check(await addressRead(page) === '#account/tokens', `Back leads to the account page: ${await addressRead(page)}`);
+  // An item that is no longer listed: the address of the Inbox, where a wide screen keeps the item beside the list.
+  await background(page);
+  await arrive(page, ['Q62', 'q', 'pending', 'Third']);
+  await page.evaluate(() => { const f = window.fixture; f.world.items = f.world.items.filter((item) => item.id !== 'Q62'); f.live.emit(); }); await settle(page);
+  await clickNote(page, 'p-tide/Q62');
+  check((await addressRead(page)).startsWith('#/inbox') && await page.locator('.r-nav [data-v="inbox"][aria-current="page"]').count() === 1, `the Inbox for an item that is gone: ${await addressRead(page)}`);
+});
+
+await scenario("a click on a notification cancels a confirmation that is open and closes the person's menu; what was to be confirmed is not done", 1280, 900, async (page, check) => {
+  await allow(page);
+  await page.evaluate(() => { window.fixture.world.network = { state: 'online', url: 'https://node.example.test', failure: null, detail: null }; });
+  await page.click('.r-nav [data-v="hosts"]'); await settle(page);
+  await page.click('.r-user-button');
+  await background(page);
+  await arrive(page, ['Q60', 'q', 'pending', 'First'], ['Q61', 'q', 'pending', 'Second']);
+  check(await page.locator('.r-menu').count() === 1, 'the menu is open');
+  await clickNote(page, 'p-tide/Q60');
+  check(await page.locator('.r-menu').count() === 0 && await text(page, '.r-d-kicker .r-tag') === 'Q60', 'the menu is closed and the item open');
+  await page.click('.r-nav [data-v="hosts"]'); await settle(page);
+  await page.click('[data-act="tn-disconnect"]');
+  check(await page.locator('[role="alertdialog"]').count() === 1, 'the confirmation is open');
+  await background(page);
+  await clickNote(page, 'p-tide/Q61');
+  check(await page.locator('[role="alertdialog"]').count() === 0, 'no dialog is on screen');
+  check(await text(page, '.r-d-kicker .r-tag') === 'Q61', 'the item is open');
+  check(await page.evaluate(() => window.fixture.live.calls.every((call) => !(call.call === 'network' && call.key === 'disconnect')) && window.fixture.world.network.state === 'online'), 'nothing was disconnected');
+});
+
+await scenario('many items that begin to wait at once are one notification that counts them; a click on it shows the Inbox', 390, 844, async (page, check) => {
+  await allow(page);
+  await page.click('.r-tabbar [data-v="hosts"]'); await settle(page);
+  await background(page);
+  await arrive(page, ...[70, 71, 72, 73, 74].map((n) => [`Q${n}`, 'q', 'pending', `Question ${n}`]));
+  let seen = await desk(page);
+  check(seen.shown.length === 1 && seen.shown[0].title === 'Reins' && /^5 /.test(seen.shown[0].body) && !seen.shown[0].tag.includes('/'), `one that counts five: ${JSON.stringify(seen.shown)}`);
+  check(!seen.shown[0].body.includes('Question'), 'it carries no text of an item');
+  await arrive(page, ...[75, 76, 77, 78].map((n) => [`Q${n}`, 'q', 'pending', `Question ${n}`]));
+  seen = await desk(page);
+  check(seen.open.length === 1 && /^9 /.test(seen.shown[1].body), `the next one takes its place and counts all nine: ${JSON.stringify(seen.shown[1])}`);
+  await page.evaluate(() => window.fixture.desk.click(window.fixture.desk.shown[1].tag)); await settle(page);
+  seen = await desk(page);
+  check(seen.raised === 1 && seen.open.length === 0, 'a click brings the page to the front and closes it');
+  check(await page.locator('.r-tabbar [data-v="inbox"][aria-current="page"]').count() === 1 && await page.locator('[data-key="p-tide/Q78"] >> button').first().isVisible(), 'the Inbox list is shown');
+  // A count is taken back when none of its items waits any longer.
+  await background(page);
+  await arrive(page, ...[80, 81, 82, 83].map((n) => [`Q${n}`, 'q', 'pending', `Question ${n}`]));
+  for (const n of [80, 81, 82]) await turn(page, `Q${n}`, 'answered');
+  check((await desk(page)).open.length === 1, 'the count stays while one of its items waits');
+  await turn(page, 'Q83', 'answered');
+  check((await desk(page)).open.length === 0, 'and is closed with the last of them');
+});
+
+await scenario('a browser that cannot notify, or that took the permission back: the row says so, does nothing and fits a narrow screen', 320, 640, async (page, check) => {
+  await page.evaluate(() => { window.fixture.desk.permission = 'unavailable'; });
+  await page.click('.r-user-button');
+  check(await bellState(page) === 'unavailable' && await page.getAttribute(bell, 'aria-disabled') === 'true', `not available: ${await bellState(page)}`);
+  await press(page); await settle(page);
+  let seen = await desk(page);
+  check(seen.asked === 0 && !seen.chosen && await page.locator(bell).isVisible(), 'the row is inert, and the menu stays open');
+  const fit = await page.evaluate(() => {
+    const menu = document.querySelector('.r-menu').getBoundingClientRect(), row = document.querySelector('.r-menu [data-act="notify"]'), box = row.getBoundingClientRect(), state = row.querySelector('.r-menu-state');
+    return { menu: [menu.left, menu.right], inside: menu.left >= 0 && menu.right <= innerWidth && state.getBoundingClientRect().right <= box.right, whole: state.scrollWidth <= state.clientWidth && state.getClientRects().length === 1, same: box.height === document.querySelector('.r-menu [data-act="theme"]').getBoundingClientRect().height };
+  });
+  check(fit.inside && fit.whole && fit.same, `the longest state is whole, inside the menu and the screen, on a row like the others: ${JSON.stringify(fit)}`);
+  // Chosen and permitted once, then blocked in the browser's settings: the row says so and nothing is shown.
+  await page.evaluate(() => { const desk = window.fixture.desk; desk.chosen = true; desk.permission = 'denied'; desk.front = false; });
+  await arrive(page, ['Q90', 'q', 'pending', 'Asked while blocked']);
+  check(await bellState(page) === 'blocked' && (await desk(page)).shown.length === 0, `the permission was taken away: ${await bellState(page)}`);
+  // Permitted, but the browser refuses to make one for a page (Chrome on Android): not available from then on.
+  await page.evaluate(() => { const desk = window.fixture.desk; desk.permission = 'granted'; desk.refuses = true; });
+  check(await bellState(page) === 'blocked', 'the row follows the browser when the page next renders');
+  await arrive(page, ['Q91', 'q', 'pending', 'Asked where none can be made']);
+  seen = await desk(page);
+  check(seen.shown.length === 0 && await bellState(page) === 'unavailable', `a refused notification makes the row say so: ${await bellState(page)}`);
+});
+
+for (const [width, height] of [[390, 844], [1280, 800]]) {
+  await scenario(`layout ${width}: the menu says each state of the notifications in its own words, whole, legible and on a row like the others, light and dark`, width, height, async (page, check) => {
+    await page.click('.r-user-button');
+    const words = new Set();
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme }); await settle(page);
+      for (const [state, permission, chosen] of [['off', 'default', false], ['on', 'granted', true], ['blocked', 'denied', true], ['unavailable', 'unavailable', false]]) {
+        await page.evaluate(([permission, chosen]) => { const f = window.fixture; f.desk.permission = permission; f.desk.chosen = chosen; f.live.emit(); }, [permission, chosen]); await settle(page);
+        check(await bellState(page) === state, `${scheme}: ${state} is ${await bellState(page)}`);
+        const seen = await page.evaluate(() => {
+          const parse = (value) => value.match(/[\d.]+/g).slice(0, 3).map(Number);
+          const lum = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+          const menu = document.querySelector('.r-menu'), row = menu.querySelector('[data-act="notify"]'), state = row.querySelector('.r-menu-state'), frame = menu.getBoundingClientRect(), box = row.getBoundingClientRect();
+          const ground = lum(parse(getComputedStyle(menu).backgroundColor)), contrast = (node) => { const ink = lum(parse(getComputedStyle(node).color)); return (Math.max(ink, ground) + 0.05) / (Math.min(ink, ground) + 0.05); };
+          return { words: state.textContent, theme: document.documentElement.dataset.theme, menu: [frame.left, frame.right], inside: frame.left >= 0 && frame.right <= innerWidth && state.getBoundingClientRect().right <= box.right,
+            whole: state.scrollWidth <= state.clientWidth && state.getClientRects().length === 1, same: box.height === menu.querySelector('[data-act="theme"]').getBoundingClientRect().height, contrast: Math.min(contrast(row), contrast(state)) };
+        });
+        check(seen.theme === scheme, `the page is ${scheme}`);
+        check(seen.inside && seen.whole && seen.same, `${scheme} ${state}: the row is whole, inside the menu and the screen, as high as the others: ${JSON.stringify(seen)}`);
+        check(seen.contrast >= 4.5, `${scheme} ${state}: contrast ${seen.contrast.toFixed(2)}`);
+        if (scheme === 'light') words.add(seen.words.trim());
+        if (shots !== null) { await mkdir(shots, { recursive: true }); await page.screenshot({ path: join(shots, `menu-${width}-${scheme}-${state}.png`) }); }
+      }
+    }
+    check(words.size === 4 && !words.has(''), `each state has words of its own: ${[...words].join(' | ')}`);
+  });
+}
+
 await scenario('tailnet: the key leaves the page once, the field is emptied, a failed enrollment must be removed first', 1280, 900, async (page, check) => {
   await page.click('.r-nav [data-v="hosts"]'); await settle(page);
   await page.click('[data-act="tn-form"]');
