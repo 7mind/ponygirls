@@ -5,6 +5,7 @@ import { ClientFrame, ClientFrame_Finish, ClientFrame_Publish } from "@ponygirls
 import { Failure } from "@ponygirls/reins-api/reins/api/Failure.js";
 import { Result_Refused, Result_Submitted } from "@ponygirls/reins-api/reins/api/Result.js";
 import { Bridge, TIMING } from "../src/bridge.ts";
+import { indicatorOf } from "../src/indicator.ts";
 import { MemoryClock, MemoryConnection, MemorySession, MemoryTransport } from "../src/memory.ts";
 import { dispatch, MAX_FRAME_BYTES, MAX_I32 } from "../src/protocol.ts";
 
@@ -153,6 +154,38 @@ test("session loss at open, shutdown while connecting, and late events leave no 
     assert.equal(f.credentialReads(), 1);
     assert.equal(socket.sent.length, 0);
   }
+});
+
+test("a failure is remembered through the attempts that follow it, whenever the bridge is read, until a connection works or access goes", () => {
+  const f = setup();
+  const shown = () => indicatorOf(f.bridge.connection());
+  assert.equal(shown(), "none", "access is off");
+  f.session.flags.prompts = true;
+  f.bridge.refresh();
+  assert.deepEqual([f.bridge.status, shown()], ["connecting", "live"], "a first attempt is no alarm");
+  f.transport.sockets[0].accept();
+  assert.deepEqual([f.bridge.status, shown()], ["online", "live"]);
+  f.transport.sockets[0].close();
+  assert.deepEqual([f.bridge.status, shown()], ["disconnected", "failing"]);
+  // The retry begins: read only now, as a reader that slept through the failure would.
+  f.clock.advance(TIMING.retryMs);
+  assert.deepEqual([f.bridge.status, shown()], ["connecting", "failing"]);
+  // The attempt stalls and fails, and another begins.
+  f.clock.advance(TIMING.handshakeMs);
+  assert.equal(shown(), "failing");
+  f.clock.advance(TIMING.retryMs * 2);
+  assert.deepEqual([f.bridge.status, shown()], ["connecting", "failing"]);
+  f.transport.sockets.at(-1)!.accept();
+  assert.deepEqual([f.bridge.status, shown()], ["online", "live"]);
+  // Switched off during an outage and on again: the new attempt does not inherit the failure.
+  f.transport.sockets.at(-1)!.close();
+  f.session.flags.prompts = false;
+  f.bridge.refresh();
+  assert.deepEqual([f.bridge.status, shown()], ["disabled", "none"]);
+  f.session.flags.prompts = true;
+  f.clock.advance(TIMING.pollMs);
+  assert.deepEqual([f.bridge.status, shown()], ["connecting", "live"]);
+  f.bridge.stop();
 });
 
 test("production timing for connection establishment, ping expiry, polling and exponential reconnect", () => {

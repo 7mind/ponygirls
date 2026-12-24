@@ -351,6 +351,20 @@ test("Pi SDK: the border indicator is there while access is on, fails when the c
   await until(() => f.widgets.filter(call => call.key === BADGE_KEY).at(-1).factory === undefined, "the indicator stayed after access was switched off");
 });
 
+test("Pi SDK: a journal replaced under the session without a new start takes the indicator off the border", { timeout: 15_000 }, async t => {
+  const f = await host(t, { inbox: false, prompts: true }, "normal");
+  await f.runtime.session.bindExtensions(f.bindings);
+  await f.peer(0);
+  const shown = () => f.widgets.filter(call => call.key === BADGE_KEY).map(call => call.factory !== undefined);
+  assert.deepEqual(shown(), [true]);
+  // The same context and manager, another session in them, and no session_start: the binding is nobody's now.
+  f.runtime.session.sessionManager.newSession();
+  await until(() => shown().length === 2, "the indicator of the replaced session stayed");
+  assert.deepEqual(shown(), [true, false]);
+  await wait(2_500);
+  assert.deepEqual(shown(), [true, false], "its clock has stopped: nothing is removed twice or published again");
+});
+
 test("Pi SDK: overview actions open real kit panes, title survives narrowing, staged settings die at shutdown", { timeout: 15_000 }, async t => {
   const f = await host(t, { inbox: true, prompts: true }, "normal");
   const { session } = f.runtime;

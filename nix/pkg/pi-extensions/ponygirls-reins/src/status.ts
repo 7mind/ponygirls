@@ -1,7 +1,7 @@
 import type { ScopedSettingsSnapshot } from "@ponygirls/pi-settings";
 import { formatAgo, shortId, type Fact, type FactsState, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { actionLabel, type RemoteAction } from "./activity.ts";
-import type { ConnectionStatus } from "./bridge.ts";
+import { phaseOf, type ConnectionStatus } from "./bridge.ts";
 import { permission, type Access } from "./settings.ts";
 
 export interface Reading {
@@ -21,12 +21,12 @@ const UNTRUSTED = "Untrusted project. Only a session override can grant access h
  * border indicator both come from here.
  */
 export function connectionMeaning({ state, presence }: ConnectionStatus): UiState {
-  switch (state) {
-    case "unconfigured": case "disabled": case "stopped": return "settled";
-    case "connecting": return "running";
-    case "online": return presence ? "ok" : "error";
-    case "settings-error": case "configuration-error": case "project-error": case "inbox-error":
-    case "transcript-error": case "protocol-error": case "disconnected": return "error";
+  switch (phaseOf(state)) {
+    case "off": return "settled";
+    case "attempt": return "running";
+    // A socket that has closed under an online bridge has no presence any more.
+    case "working": return presence ? "ok" : "error";
+    case "failed": return "error";
   }
 }
 

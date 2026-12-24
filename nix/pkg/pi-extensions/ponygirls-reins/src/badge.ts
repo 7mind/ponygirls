@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BORDER_ORDER, borderIndicator, borderIndicatorCompact, type BorderIndicator, type UiState } from "@ponygirls/pi-ui";
-import { indicatorAfter, type Indicator } from "./indicator.ts";
+import { BORDER_ORDER, borderIndicator, borderIndicatorCompact, type BorderIndicator } from "@ponygirls/pi-ui";
+import type { Indicator } from "./indicator.ts";
 
 export const GLYPH = "🪢";
 /** Widget key of the border indicator; its place on the border is BORDER_ORDER.reins. */
@@ -22,12 +22,12 @@ export class Badge {
 
   constructor(ui: WidgetHost) { this.ui = ui; }
 
-  /** The connection now means `meaning`: the indicator is published, redrawn or removed when what it shows changes. */
-  update(meaning: UiState): void {
+  /** Publishes, redraws or removes the indicator when what it is to show has changed. */
+  show(indicator: Indicator): void {
     const before = this.shown;
-    this.shown = indicatorAfter(before, meaning);
-    if (this.shown === before) return;
-    if (this.shown === "none") { this.unpublish(); return; }
+    if (indicator === before) return;
+    this.shown = indicator;
+    if (indicator === "none") { this.unpublish(); return; }
     if (before !== "none") { this.redraw?.(); return; }
     this.ui.setWidget(BADGE_KEY, (tui, theme) => {
       this.redraw = () => tui.requestRender();
@@ -42,11 +42,7 @@ export class Badge {
   }
 
   /** The session's runtime ends: the indicator goes with it. */
-  remove(): void {
-    if (this.shown === "none") return;
-    this.shown = "none";
-    this.unpublish();
-  }
+  remove(): void { this.show("none"); }
 
   private unpublish(): void {
     this.redraw = null;

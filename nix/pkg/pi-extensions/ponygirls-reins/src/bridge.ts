@@ -81,11 +81,26 @@ interface Link {
 export type BridgeState = "stopped" | "unconfigured" | "disabled" | "settings-error" | "configuration-error" |
   "project-error" | "inbox-error" | "transcript-error" | "connecting" | "online" | "disconnected" | "protocol-error";
 
+/** What a state says of the bridge: it is off, attempting a connection, working, or has failed at something. */
+export type Phase = "off" | "attempt" | "working" | "failed";
+
+export function phaseOf(state: BridgeState): Phase {
+  switch (state) {
+    case "stopped": case "unconfigured": case "disabled": return "off";
+    case "connecting": return "attempt";
+    case "online": return "working";
+    case "settings-error": case "configuration-error": case "project-error": case "inbox-error":
+    case "transcript-error": case "protocol-error": case "disconnected": return "failed";
+  }
+}
+
 export interface ConnectionStatus {
   readonly state: BridgeState;
   readonly presence: Presence | null;
   readonly connectedMs: number | null;
   readonly retryMs: number | null;
+  /** A failure occurred and nothing has worked since: an attempt to connect leaves it standing. */
+  readonly unrecovered: boolean;
 }
 
 /** A connection owns its ticket watermark. Neither messages nor replies outlive it. */
@@ -100,6 +115,7 @@ export class Bridge {
   private delay: number = TIMING.retryMs;
   private busySince: string | undefined;
   private state: BridgeState = "stopped";
+  private unrecovered = false;
 
   constructor(session: Session, ports: Ports) {
     this.session = session;
@@ -115,12 +131,20 @@ export class Bridge {
       state: this.state, presence: open?.presence ?? null,
       connectedMs: open && open.openedAt !== null ? now - open.openedAt : null,
       retryMs: this.retryAt > 0 ? Math.max(0, this.retryAt - now) : null,
+      unrecovered: this.unrecovered,
     };
+  }
+
+  /** Every change of state passes here, so that a failure is remembered through the attempts that follow it. */
+  private become(state: BridgeState): void {
+    this.state = state;
+    const phase = phaseOf(state);
+    if (phase !== "attempt") this.unrecovered = phase === "failed";
   }
 
   start(): void {
     if (this.cancel !== null) throw new Error("Reins is already running");
-    if (this.ports.credentials === null) { this.state = "unconfigured"; return; }
+    if (this.ports.credentials === null) { this.become("unconfigured"); return; }
     this.cancel = this.ports.clock.every(TIMING.pollMs, () => this.refresh());
     this.refresh();
   }
@@ -150,10 +174,10 @@ export class Bridge {
   private retire(state: BridgeState): void {
     const old = this.link;
     this.link = null;
-    this.state = state;
+    this.become(state);
     this.retryAt = 0;
     if (old !== null) old.socket.close();
-    try { this.closeInbox(); } catch { this.state = "inbox-error"; }
+    try { this.closeInbox(); } catch { this.become("inbox-error"); }
   }
 
   private retry(state: BridgeState): void {
@@ -214,7 +238,7 @@ export class Bridge {
       const link: Link = { socket, expires: clock.now() + TIMING.handshakeMs, ticket: "", published: null, presence: null, openedAt: null, tail: null, unread: false };
       this.retryAt = 0;
       this.link = link;
-      this.state = "connecting";
+      this.become("connecting");
     } catch { this.retry("disconnected"); }
   }
 
@@ -248,7 +272,7 @@ export class Bridge {
       link.published = frame;
       link.presence = presence;
       const tail = this.read(link);
-      this.state = access.inbox && !presence.inbox ? "inbox-error" : tail.failed ? "transcript-error" : "online";
+      this.become(access.inbox && !presence.inbox ? "inbox-error" : tail.failed ? "transcript-error" : "online");
       for (const text of tail.frames) link.socket.send(text);
     } catch { this.retry("disconnected"); }
   }

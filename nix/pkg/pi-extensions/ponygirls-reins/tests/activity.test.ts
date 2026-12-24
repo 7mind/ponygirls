@@ -69,7 +69,7 @@ test("blocked global access and invalid operator configuration are reported with
   const server = serverOrigin("https://user:private@example.test");
   assert.equal(server, null);
   const reading = { settings: blocked, recent: null, server, now: 0,
-    connection: { state: "configuration-error", presence: null, retryMs: 2000, connectedMs: null } } as const;
+    connection: { state: "configuration-error", presence: null, retryMs: 2000, connectedMs: null, unrecovered: true } } as const;
   const reported = presentation(reading);
   assert.equal(reported.overview.state.state, "error");
   assert.equal(JSON.stringify(reported).includes("private"), false);

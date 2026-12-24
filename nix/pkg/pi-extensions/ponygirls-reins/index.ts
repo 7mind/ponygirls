@@ -7,7 +7,7 @@ import { Bridge, TIMING, type Session } from "./src/bridge.ts";
 import { childProcess, credentials, serverOrigin } from "./src/configuration.ts";
 import { DiskPreferences, DiskTokenFile, localProject, SystemClock, WebSocketTransport } from "./src/node.ts";
 import { ReinsSettings } from "./src/settings.ts";
-import { connectionMeaning } from "./src/status.ts";
+import { indicatorOf } from "./src/indicator.ts";
 import { TranscriptFeed } from "./src/transcript.ts";
 import { registerUI, ReinsView, type ViewContext } from "./src/ui.ts";
 
@@ -55,12 +55,15 @@ function bind(pi: ExtensionAPI, ctx: ExtensionContext) {
   const badge = new Badge(ctx.ui);
   let stopBadge = () => {};
   const showConnection = () => {
-    try { if (current()) badge.update(connectionMeaning(bridge.connection())); }
-    catch (error) {
+    try {
+      if (current()) { badge.show(indicatorOf(bridge.connection())); return; }
+    } catch (error) {
+      // Pi replaced the context without a shutdown: its widgets went with it.
       if (!staleContext(error)) throw error;
-      // Pi replaced the context without a shutdown: its widgets went with it, and nothing is left to show.
-      stopBadge();
     }
+    // No longer this session's binding, as the bridge finds by the same test and stops: nothing is left to show.
+    stopBadge();
+    badge.remove();
   };
   showConnection();
   // The bridge moves on its own clock and tells nobody: it is read at the same pace. Without a server to reach
