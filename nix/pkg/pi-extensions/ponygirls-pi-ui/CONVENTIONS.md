@@ -69,6 +69,13 @@ implements the pane parts; use it instead of formatting by hand.
 - Below 120 columns, keep the plain form. Provide `borderBadgeCompact` for
   tight slots at any width; Pi can then drop wide details instead of clipping
   a label or key hint.
+- A service that is only on or failing takes `borderIndicator`: its glyph alone
+  on the quiet chip, on the red chip while it cannot do its work. Where no chip
+  is drawn, a red `!` follows the glyph (`borderIndicatorCompact` in tight
+  slots), so the failure never rests on a fill alone.
+- A badge with nothing to show is taken off the border
+  (`setWidget(key, undefined)`), not drawn empty: an empty badge still costs
+  its neighbours a column.
 
 ## Overview entries
 

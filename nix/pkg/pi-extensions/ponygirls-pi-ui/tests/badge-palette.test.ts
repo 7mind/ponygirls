@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { colorToHex, colorToRgb, foregroundAnsi, indexedColor, parseColor, rgbColor, visibleWidth, type Color, type TerminalColorMode } from "@earendil-works/pi-tui";
-import { borderBadge, borderBadgeCompact, type BorderBadge } from "../src/badge.ts";
+import { borderBadge, borderBadgeCompact, borderIndicator, type BorderBadge } from "../src/badge.ts";
 import { PLAIN_THEME, type UiState } from "../src/theme.ts";
 
 const PALETTES = {
@@ -100,6 +100,20 @@ test("a mounted glyph-only badge uses the live theme and changes tint with state
   assert.deepEqual(bg({ ...badge, state: "settled" }), [CHIP_BACKGROUNDS.dark.settled]);
   appearance = "light";
   assert.deepEqual(bg(badge), [CHIP_BACKGROUNDS.light.running]);
+});
+
+test("an indicator's chip is the quiet one while its service works and the error one while it fails; below the wide size a mark says so instead", () => {
+  const theme = fixture("dark", "truecolor");
+  const fill = (failing: boolean, width: number) => emittedColors(borderIndicator(theme, { glyph: "🪢", failing }, width), 48).map(colorToHex);
+  const chipOf = (state: UiState) => emittedColors(borderBadge(theme, { glyph: "🪢", state, label: "", compact: "" }, 120), 48).map(colorToHex);
+  assert.deepEqual(fill(false, 120), chipOf("settled"));
+  assert.deepEqual(fill(true, 120), chipOf("error"));
+  assert.notDeepEqual(fill(true, 120), fill(false, 120));
+  // The chip is the whole message: no mark on it.
+  assert.ok(!borderIndicator(theme, { glyph: "🪢", failing: true }, 120).includes("!"));
+  assert.deepEqual(fill(true, 119), []);
+  assert.ok(borderIndicator(theme, { glyph: "🪢", failing: true }, 119).includes("!"));
+  assert.ok(!borderIndicator(theme, { glyph: "🪢", failing: false }, 119).includes("!"));
 });
 
 test("a theme with terminal-defined ANSI colours keeps its own ink and width rather than guessing a tint", () => {

@@ -10,6 +10,7 @@ export const BORDER_ORDER = {
   tasks: 30,
   inbox: 40,
   blabber: 45,
+  reins: 46,
   cuckoo: 50,
   historian: 60,
   compaction: 65,

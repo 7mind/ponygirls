@@ -4,7 +4,8 @@ export { MARKER_WIDTH, columnCells, columnHeader, fit, fitRight, listRow, reopen
 export { GRID_SEPARATOR, countCell, gridRule, gridSeparator, zebra, type RuleJunction } from "./table.ts";
 export { ATTENTION_FRACTION, fractionState, usageBar } from "./meter.ts";
 export { BORDER_ORDER } from "./border.ts";
-export { borderBadge, borderBadgeCompact, type BorderBadge } from "./badge.ts";
+export { borderBadge, borderBadgeCompact, borderIndicator, borderIndicatorCompact, type BorderBadge, type BorderIndicator } from "./badge.ts";
+export { type BadgeTheme } from "./badge-palette.ts";
 export { HINT, KEY, ctrlKey } from "./keys.ts";
 export { cutText, formatAgo, formatBytes, formatCompact, formatCount, homeRelative, shortId } from "./format.ts";
 export { CustomViewToggle, type CustomViewFactory, type CustomViewUI, type InlinePane } from "./custom-view.ts";

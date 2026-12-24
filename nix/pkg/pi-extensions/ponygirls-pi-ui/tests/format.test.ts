@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { BORDER_ORDER, HINT, KEY, PLAIN_THEME, borderBadge, borderBadgeCompact, ctrlKey, cutText, formatAgo, formatBytes, formatCompact, formatCount, frameTitle, homeRelative, keyHints, shortId, type UiTheme } from "../src/index.ts";
+import { BORDER_ORDER, HINT, KEY, PLAIN_THEME, borderBadge, borderBadgeCompact, borderIndicator, borderIndicatorCompact, ctrlKey, cutText, formatAgo, formatBytes, formatCompact, formatCount, frameTitle, homeRelative, keyHints, shortId, type UiTheme } from "../src/index.ts";
 
 test("formatCount groups thousands independently of the process locale", () => {
   assert.equal(formatCount(0), "0");
@@ -63,6 +63,20 @@ test("wide-only details remain available with a token-only theme; no tool backgr
 test("a wide badge that exceeds the whole render width falls back without clipping the hint", () => {
   const badge = { glyph: "📥", state: "attention", label: "5", compact: "5", wideLabel: "x".repeat(122), wideShortcut: "⌃⌥D" } as const;
   assert.equal(borderBadge(PLAIN_THEME, badge, 120), "📥5");
+});
+
+test("an indicator without a chip marks a failure after its glyph, and its compact form drops the mark before it would be cut", () => {
+  const tagged: UiTheme = { fg: (color, text) => `<${color}>${text}</>`, bg: (_color, text) => text, bold: (text) => text };
+  const live = { glyph: "🪢", failing: false }, failing = { glyph: "🪢", failing: true };
+  // Below the wide size, and at it under a theme that gives no fill.
+  for (const width of [60, 120]) {
+    assert.equal(borderIndicator(tagged, live, width), " 🪢 ", String(width));
+    assert.equal(borderIndicator(tagged, failing, width), " 🪢<error>!</> ", String(width));
+  }
+  // Colour codes take no columns, as a terminal counts them.
+  const coded: UiTheme = { fg: (color, text) => (color === "error" ? `\x1b[31m${text}\x1b[39m` : text), bg: (_color, text) => text, bold: (text) => text };
+  assert.deepEqual([3, 2, 1].map((width) => borderIndicatorCompact(coded, failing, width)), ["🪢\x1b[31m!\x1b[39m", "🪢", ""]);
+  assert.deepEqual([2, 1].map((width) => borderIndicatorCompact(coded, live, width)), ["🪢", ""]);
 });
 
 test("formatBytes uses binary units with one decimal below ten", () => {
