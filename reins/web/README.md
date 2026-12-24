@@ -4,6 +4,7 @@ The signed-in view of Reins (inbox, sessions, hosts) in strict TypeScript, witho
 
 - `src/app.ts` renders and holds what the person typed (memory only, one account); `src/view-model.ts` is the pure
   part; `src/notify.ts` is the pure part of the browser notifications (which items begin to wait, what is said);
+  `src/markdown.ts` reads the Markdown of replies, prompts and item texts into a tree, without DOM;
   `src/dom.ts` builds DOM without markup strings and patches it in place (`morph`); `src/main.ts` asks the
   account service who is signed in and mounts one `App` per account beside the shared account module.
 - `src/live.ts`, `link.ts`, `browser-link.ts`, `model.ts` implement the transport and the live state: inboxes,

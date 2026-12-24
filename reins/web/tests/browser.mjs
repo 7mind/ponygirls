@@ -1382,10 +1382,261 @@ await scenario('a screen that turns wide while a link waits does not end the wai
 const misplaced = (page) => page.evaluate(() => {
   const out = [], vw = innerWidth, vh = innerHeight;
   if (document.documentElement.scrollWidth > vw) out.push(`document ${document.documentElement.scrollWidth}>${vw}`);
-  for (const el of document.querySelectorAll('#main *')) { const r = el.getBoundingClientRect(); if (r.width === 0 || getComputedStyle(el).visibility === 'hidden') continue; if (r.right > vw + 0.5 || r.left < -0.5) { out.push(`outside: ${el.className} ${Math.round(r.left)}..${Math.round(r.right)}`); break; } }
+  for (const el of document.querySelectorAll('#main *')) { const r = el.getBoundingClientRect(); if (r.width === 0 || getComputedStyle(el).visibility === 'hidden' || el.closest('.r-md-table table') !== null) continue; if (r.right > vw + 0.5 || r.left < -0.5) { out.push(`outside: ${el.className} ${Math.round(r.left)}..${Math.round(r.right)}`); break; } }
   for (const el of document.querySelectorAll('.r-composer, .r-tabbar')) { const r = el.getBoundingClientRect(); if (r.height > 0 && r.bottom > vh + 1) out.push(`${el.className} below the viewport`); }
   return out;
 });
+// ── Markdown ─────────────────────────────────────────────────────────────────────────────────────────────────────
+// A text with every construct that is rendered, and with what must stay text: markup, and links to anything but an
+// http or https address.
+const EVERY = [
+  '# Title', '## Export works', '',
+  'First line of a paragraph', 'second line with **bold**, *italic*, __bold__, _italic_, ~~struck~~, `code` and snake_case_names.', '',
+  '### Findings', '#### Four', '##### Five', '###### Six', '',
+  '- **Rounding** per line', '  - Fixed in `invoiceTotal`, [export.ts](src/billing/export.ts)', '    - deeper', '- The old script wrote <br> there', '',
+  '3. Third', '4. Fourth:', '   1. inner', '',
+  '- [x] Done', '- [ ] Open', '',
+  '```ts', 'const a = "<b>**not bold**</b>";', '```', '',
+  '| Check | Before | After |', '|:--|--:|:-:|', '| Rows | 1,293 | `1,284` |', '',
+  '> The ledger is the source.', '> > An export never corrects it.', '',
+  '---', '',
+  '[notes](https://ok.example/docs#a), <https://ok.example/auto>, https://ok.example/bare.',
+  '![chart](https://ok.example/chart.png) ![local](charts/a.png)',
+  '[js](javascript:window.__xss=1) [file](file:///etc/hosts) [mail](mailto:a@b.example) [data](data:text/html,<script>window.__xss=1</script>) [rel](/path) [net](//host/path) <javascript:window.__xss=1>',
+  '<img src=x onerror="window.__xss=1"> <script>window.__xss=1</script> &amp; <a href="javascript:window.__xss=1">x</a>',
+].join('\n');
+const EVERY_ELEMENTS = ['h1', 'h2', 'p(strong em strong em del code)', 'h3', 'h4', 'h5', 'h6',
+  'ul(li(strong ul(li(code span.r-md-target) li)) li)', 'ol(li li(ol(li)))', 'ul(li.r-md-task(span.r-md-box(svg(path))) li.r-md-task(span.r-md-box))',
+  'pre.r-md-code(span.r-md-lang code)', 'div.r-md-table(table(thead(tr(th th.r-md-right th.r-md-center)) tbody(tr(td td.r-md-right td.r-md-center(code)))))',
+  'blockquote(p p)', 'hr', `p(a a a a${' span.r-md-target'.repeat(7)})`].join(' ');
+const EVERY_LINKS = [['https://ok.example/docs#a', 'notes'], ['https://ok.example/auto', 'https://ok.example/auto'], ['https://ok.example/bare', 'https://ok.example/bare'], ['https://ok.example/chart.png', 'chart']];
+const EVERY_ATTRIBUTES = ['aria-hidden', 'aria-label', 'class', 'd', 'data-done', 'href', 'rel', 'role', 'start', 'target', 'viewBox'];
+// What a rendered text is made of: its elements as they nest, its links, and every attribute name under it.
+const rendered = (page, selector) => page.locator(selector).last().evaluate((root) => {
+  const outline = (element) => `${element.localName}${[...element.classList].filter((name) => name.startsWith('r-md-')).map((name) => `.${name}`).join('')}${element.children.length === 0 ? '' : `(${[...element.children].map(outline).join(' ')})`}`;
+  const all = [...root.querySelectorAll('*')];
+  return { elements: [...root.children].map(outline).join(' '), text: root.textContent,
+    links: [...root.querySelectorAll('a')].map((link) => [link.getAttribute('href'), link.textContent, link.getAttribute('target'), link.getAttribute('rel')]),
+    attributes: [...new Set(all.flatMap((element) => element.getAttributeNames()))].sort(),
+    targets: [...root.querySelectorAll('.r-md-target')].map((target) => target.textContent),
+    foreign: all.filter((element) => element.matches('img, script, iframe, style, object, embed, form, input, button, base, link, meta, [style]') || element.getAttributeNames().some((name) => name.startsWith('on'))).length };
+});
+const everything = async (page, check, selector, where) => {
+  const found = await rendered(page, selector);
+  check(found.elements === EVERY_ELEMENTS, `${where}: the elements of the text, and no others: ${found.elements}`);
+  check(JSON.stringify(found.links) === JSON.stringify(EVERY_LINKS.map(([href, shown]) => [href, shown, '_blank', 'noopener noreferrer'])), `${where}: links to http and https addresses alone, each in a new tab without an opener: ${JSON.stringify(found.links)}`);
+  check(JSON.stringify(found.targets) === JSON.stringify(['src/billing/export.ts', 'charts/a.png', 'javascript:window.__xss=1', 'file:///etc/hosts', 'mailto:a@b.example', 'data:text/html,<script>window.__xss=1</script>', '/path', '//host/path'].map((target) => `(${target})`)), `${where}: every other target is shown as text: ${JSON.stringify(found.targets)}`);
+  check(found.foreign === 0 && JSON.stringify(found.attributes) === JSON.stringify(EVERY_ATTRIBUTES), `${where}: no image, script, frame, style or handler, and no attribute but the renderer's own: ${found.foreign}, ${found.attributes}`);
+  check(found.text.includes('<img src=x onerror="window.__xss=1"> <script>window.__xss=1</script> &amp; <a href="javascript:window.__xss=1">x</a>') && found.text.includes('const a = "<b>**not bold**</b>";') && found.text.includes('wrote <br> there'), `${where}: markup and character references are shown as written`);
+  check(await page.evaluate(() => window.__xss === undefined), `${where}: nothing of the text ran`);
+};
+// One more entry of any kind, as `say` adds a reply.
+const add = (page, route, kind, text, label = '') => page.evaluate(([route, kind, text, label]) => {
+  const f = window.fixture;
+  f.arrived = (f.arrived ?? 9000) + 1;
+  f.world.transcripts[route].push({ key: f.arrived, at: null, kind, label, text, cut: false, failed: false });
+  f.live.emit();
+}, [route, kind, text, label]);
+// How many texts the page has parsed: the counter of the module the page itself loaded.
+const parses = (page) => page.evaluate(async () => (await import('/t/web/src/markdown.js')).parseCount());
+
+await scenario('Markdown: a reply and an item\'s context are made of the elements of their text and no others; only an http or https address is a link', 1280, 800, async (page, check) => {
+  await page.evaluate((every) => { const f = window.fixture, item = f.world.items[0]; item.context = every; item.rev++; f.live.emit(); }, EVERY);
+  await page.click('[data-key="p-tide/Q41"] >> button'); await settle(page);
+  await everything(page, check, '.r-detail .r-prose:not(.r-quote) > .r-md-flow', 'an item\'s context');
+  check(await page.locator('.r-md-flow ol[start="3"]').count() === 1 && await page.locator('.r-md-flow ol:not([start])').count() === 1, 'a list of numbers begins with its first number');
+  check(await page.locator('.r-md-box[data-done]').count() === 1 && await page.locator('.r-md-box').count() === 2 && await page.locator('.r-md-flow :is(input, button, [tabindex])').count() === 0, 'a task has a box, ticked or not, that is no control');
+  await openSession(page, 'csv-import');
+  await say(page, 'route-1', EVERY); await settle(page);
+  await everything(page, check, '.r-line-assistant .r-line-text > .r-md-flow', 'a reply');
+  check(await text(page, '.r-line-assistant:last-child .r-md-lang') === 'ts' && await text(page, '.r-line-assistant:last-child .r-md-code code') === 'const a = "<b>**not bold**</b>";', 'a fenced block shows its label and its text');
+});
+
+await scenario('Markdown: an item\'s instructions, recommendation and answer are rendered; its title, options and history, and a session\'s thoughts, calls, output and notes stay as written', 1280, 800, async (page, check) => {
+  const marked = '**bold** `code` [link](https://ok.example/) <b>b</b>';
+  const plain = (selector) => page.locator(selector).evaluateAll((found, marked) => found.length > 0 && found.every((element) => element.children.length === 0 && element.textContent.includes(marked)), marked);
+  const rich = (selector) => page.locator(selector).evaluateAll((found) => found.length === 1 && found[0].querySelectorAll(':scope > .r-md-flow > p > :is(strong, code, a[href="https://ok.example/"])').length === 3 && found[0].querySelector('b') === null);
+  await page.evaluate((marked) => {
+    const f = window.fixture, [question, action] = f.world.items;
+    Object.assign(question, { title: marked, context: marked, options: [marked, 'Other'], recommendation: marked, rev: question.rev + 1 });
+    question.activity.push({ kind: 'followup', text: marked, at: question.updated });
+    Object.assign(action, { instructions: marked, rev: action.rev + 1 });
+    f.live.emit();
+  }, marked);
+  await page.click('[data-key="p-tide/Q41"] >> button'); await settle(page);
+  check(await rich('.r-detail .r-prose:not(.r-quote)') && await rich('.r-detail .r-prose.r-quote-agent'), 'context and recommendation are rendered');
+  check(await plain('.r-d-title') && await plain('.r-opt >> nth=0 >> .r-opt-text') && await plain('.r-act .r-quote') && await plain('.r-row-item[aria-current="true"] .r-ri-title'), 'title, option and history are as written');
+  await page.fill(draft, marked); await page.click(primary); await settle(page);
+  check(await text(page, '.r-d-kicker .r-tag') === 'OA12' && await rich('.r-detail .r-steps'), 'instructions are rendered');
+  await page.click('[data-act="tab"][data-v="all"]'); await page.click('[data-key="p-tide/Q41"] >> button'); await settle(page);
+  check(await rich('.r-detail .r-prose.r-saved'), 'a saved answer is rendered');
+
+  await openSession(page, 'csv-import');
+  for (const [kind, label] of [['user', ''], ['thinking', ''], ['call', 'bash'], ['output', 'bash'], ['note', 'compaction']]) await add(page, 'route-1', kind, `${kind}: ${marked}\n# second line`, label);
+  await settle(page);
+  check(await page.locator('.r-line-user:has-text("user: ") .r-line-text').evaluate((prompt) => prompt.querySelectorAll(':scope > .r-md-flow > p > :is(strong, code, a), :scope > .r-md-flow > h1').length === 4), 'a prompt is rendered');
+  for (const kind of ['thinking', 'call', 'output', 'note']) {
+    const line = page.locator(`.r-line-${kind}`, { hasText: `${kind}: ` });
+    check(await line.locator('.r-line-peek').evaluate((peek, marked) => peek.children.length === 0 && peek.textContent.endsWith(marked), marked), `${kind}: its one line is as written`);
+    await line.locator('.r-line-row').evaluate((button) => button.click()); await settle(page);
+    check(await line.locator('.r-line-text').evaluate((shown, source) => shown.children.length === 0 && shown.textContent === source, `${kind}: ${marked}\n# second line`), `${kind}: opened, it is as written`);
+  }
+});
+
+await scenario('Markdown: a text is parsed once while it is on screen, and its elements stay: a new message parses that message alone, and what left the screen is forgotten', 1280, 800, async (page, check) => {
+  await openSession(page, 'csv-import');
+  for (let n = 0; n < 60; n++) await say(page, 'route-1', `## Step ${n}\n\n- **done** \`${n}\`\n- [log](https://ok.example/${n})`);
+  await settle(page);
+  const shown = await page.locator('.r-line-text > .r-md-flow').count(), before = await parses(page);
+  await page.evaluate(() => { window.kept = [...document.querySelectorAll('.r-line-text > .r-md-flow *')]; });
+  check(shown === 63, `the prompt and the replies are rendered: ${shown}`);
+  for (let n = 0; n < 5; n++) await page.evaluate(() => { const f = window.fixture; f.world.sessions[1].busy = !f.world.sessions[1].busy; f.live.emit(); });
+  await page.evaluate(() => { const f = window.fixture; f.world.connection = 'lost'; f.live.emit(); f.world.connection = 'live'; f.live.emit(); });
+  await settle(page);
+  check(await parses(page) === before, `snapshots that bring no new text parse nothing: ${await parses(page) - before}`);
+  await say(page, 'route-1', 'One **new** reply.'); await say(page, 'route-1', 'One **new** reply.', 'bash'); await settle(page);
+  check(await parses(page) === before + 1, `a new reply is one parse, a tool's output none: ${await parses(page) - before}`);
+  check(await page.evaluate(() => window.kept.length > 300 && window.kept.every((element) => element.isConnected)), 'the elements of a text are left in place by a rendering after it');
+  // An item's texts are parsed when it opens, and not again while it is read.
+  await page.click('.r-nav [data-v="inbox"]'); await page.click('[data-key="p-tide/Q41"] >> button'); await settle(page);
+  const opened = await parses(page);
+  await page.evaluate(() => { const f = window.fixture; f.world.sessions[1].busy = !f.world.sessions[1].busy; f.live.emit(); f.live.emit(); });
+  await page.click(draft); await page.keyboard.type('typing renders too'); await settle(page);
+  check(await page.locator('.r-detail .r-md-flow').count() === 2 && opened > before + 1 && await parses(page) === opened, `an item's context and recommendation are parsed when it opens and not again: ${opened - before - 1}, then ${await parses(page) - opened}`);
+  // What left the screen is not kept parsed: shown again, the session's texts are parsed again.
+  await page.click('.r-nav [data-v="sessions"]'); await settle(page);
+  check(await parses(page) === opened + shown + 1, `the texts of a session that was off screen are parsed when it returns: ${await parses(page) - opened} of ${shown + 1}`);
+});
+
+await scenario('Markdown: a rendering does not visit a rendered text that is still the same, and makes anew one whose message changed', 1280, 800, async (page, check) => {
+  await openSession(page, 'csv-import');
+  await say(page, 'route-1', 'The totals **match** to the cent.'); await say(page, 'route-1', 'The second reply is *as it was*.'); await settle(page);
+  const replies = page.locator('.r-line-assistant .r-line-text'), first = replies.nth(-2), second = replies.nth(-1);
+  // Written into the document behind the page's back: a rendering that visited these texts would write them back.
+  for (const reply of [first, second]) await reply.locator('strong, em').evaluate((marked) => { marked.firstChild.nodeValue = 'changed in the document'; });
+  await page.evaluate(() => { const f = window.fixture; f.world.sessions[1].busy = !f.world.sessions[1].busy; f.live.emit(); });
+  await page.focus('textarea[data-draft="session"]'); await page.keyboard.type('a key'); await settle(page);
+  check(await first.innerText() === 'The totals changed in the document to the cent.' && await second.innerText() === 'The second reply is changed in the document.', `after a snapshot and typing, both texts are as they were left: ${await first.innerText()} / ${await second.innerText()}`);
+  // The first message's text changes in the world; the second stays.
+  await page.evaluate(() => { const f = window.fixture; f.world.transcripts['route-1'].at(-2).text = 'The totals **differ** by 0.14.'; f.live.emit(); }); await settle(page);
+  check(await first.innerText() === 'The totals differ by 0.14.' && await first.locator('strong').innerText() === 'differ', `a message whose text changed is shown anew: ${await first.innerText()}`);
+  check(await second.innerText() === 'The second reply is changed in the document.', 'and the one beside it is still not visited');
+});
+
+await scenario('Markdown: a reader who scrolled back among rendered replies keeps their place and their selection while messages arrive', 1280, 800, async (page, check) => {
+  const reply = (n) => `## Step ${n}\n\nDone **${n}** of *many*, see [the log](https://ok.example/log/${n}):\n\n- first \`item\`\n  - under it\n- [x] second\n\n\`\`\`sh\nmake step-${n}\n\`\`\`\n\n| step | rows |\n|---|--:|\n| ${n} | ${n * 12} |\n\n> Quoted ${n}.`;
+  await openSession(page, 'csv-import');
+  for (let n = 0; n < 200; n++) await say(page, 'route-1', n % 3 === 0 ? reply(n) : `Message ${n} of a long session.`);
+  await settle(page);
+  const lines = page.locator('.r-tail-list .r-line');
+  check(await lines.count() === 200 && (await pane(page)).toEnd <= 1, 'a full tail is shown, at its end');
+  await page.evaluate(() => { const p = document.querySelector('[data-tail]'); p.scrollTop = Math.round(p.scrollHeight / 2); });
+  const key = await firstShown(page), at = await where(page, key), oldest = await lines.first().getAttribute('data-key');
+  // The selection runs through a rendered reply that is on screen: its heading, list, code and table.
+  const selected = await page.evaluate(() => {
+    const pane = document.querySelector('[data-tail]'), edge = pane.getBoundingClientRect().top;
+    const reply = [...pane.querySelectorAll('.r-line-text > .r-md-flow')].find((shown) => shown.querySelector('table') !== null && shown.getBoundingClientRect().top >= edge);
+    window.getSelection().selectAllChildren(reply);
+    window.selectedIn = reply.querySelector('td');
+    return window.getSelection().toString();
+  });
+  for (let n = 0; n < 3; n++) { await say(page, 'route-1', reply(900 + n)); await settle(page); }
+  check(await lines.count() === 200 && await lines.first().getAttribute('data-key') !== oldest, 'the oldest entries left');
+  check(kept(await where(page, key), at), `the entry being read stays where it was (${px(at)} → ${px(await where(page, key))})`);
+  check(selected.includes('make step-') && selected.includes('Quoted') && await page.evaluate(() => window.getSelection().toString()) === selected && await page.evaluate(() => window.selectedIn.isConnected && window.getSelection().containsNode(window.selectedIn, true)), 'a selected rendered text stays selected, in the elements it was selected in');
+  for (let n = 0; n < 40; n++) await say(page, 'route-1', n % 2 === 0 ? reply(1000 + n) : `Arrival ${n} of many.`);
+  await settle(page);
+  check(kept(await where(page, key), at), `after many more arrivals it is still there (${px(at)} → ${px(await where(page, key))})`);
+  await page.evaluate(() => { const p = document.querySelector('[data-tail]'); p.scrollTop = p.scrollHeight; });
+  await say(page, 'route-1', reply(2000)); await settle(page);
+  check((await pane(page)).toEnd <= 1, 'a reader at the end stays at the end when a rendered reply arrives');
+});
+
+// A text whose parts are each wider than a narrow pane: a table of five columns, a line of code, a word, an address.
+const WIDE = [`Totals by option, in \`${'a_long_identifier_'.repeat(12)}\`, at https://ok.example/${'path/'.repeat(40)} and ${'W'.repeat(200)}.`, '',
+  '| Option | File is imported | Prices changed unseen | Left to do | Risk |', '|---|---|--:|---|---|',
+  '| 1. Reject the file | no | 0 | error report | the supplier sends it again, a day is lost |', '| 2. Keep the last row | yes | 8 | one warning per duplicate | a wrong price goes live |', '',
+  '```ts', `  return round(lines.reduce((sum, line) => sum + line.net * (1 + line.vatRate), 0), 2); // ${'x'.repeat(300)}`, '```', '',
+  `- [ ] ${'A task whose text wraps on any screen. '.repeat(5)}`, `  - **${'under-it-'.repeat(30)}**`, '', `> ${'A quote that wraps. '.repeat(12)}`, '', `#### ${'A heading that wraps. '.repeat(8)}`].join('\n');
+// Where a rendered text stands: what of it is outside its own box or its pane, and how much its table and its code
+// hold and show. What a table's own frame clips is not outside: the frame says whether a person can scroll it.
+const stands = (page, selector) => page.locator(selector).last().evaluate((root) => {
+  const out = [], box = root.getBoundingClientRect(), pane = root.closest('.r-pane'), frame = pane.getBoundingClientRect(), px = (value) => Math.round(value * 10) / 10;
+  const beyond = (rect) => rect.width > 0 && (rect.left < box.left - 0.5 || rect.right > box.right + 0.5);
+  const clipped = (element) => element.closest('.r-md-table table') !== null;
+  if (box.left < frame.left - 0.5 || box.right > frame.right + 0.5 || pane.scrollWidth > pane.clientWidth) out.push(`the text ${px(box.left)}..${px(box.right)} leaves its pane ${px(frame.left)}..${px(frame.right)}`);
+  for (const element of root.querySelectorAll('*')) if (!clipped(element) && beyond(element.getBoundingClientRect())) out.push(`${element.localName}.${element.className} leaves the text`);
+  // Every word: a space may hang past the end of a line of code, a letter may not.
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+    if (clipped(node.parentElement)) continue;
+    for (const word of node.nodeValue.matchAll(/\S+/g)) {
+      const range = document.createRange(); range.setStart(node, word.index); range.setEnd(node, word.index + word[0].length);
+      if ([...range.getClientRects()].some(beyond)) out.push(`"${word[0].slice(0, 24)}" in ${node.parentElement.localName} leaves the text`);
+    }
+  }
+  const table = root.querySelector('.r-md-table'), code = root.querySelector('.r-md-code'), label = root.querySelector('.r-md-lang').getBoundingClientRect(), written = document.createRange();
+  written.selectNodeContents(code.querySelector('code'));
+  return { out, table: [table.scrollWidth, table.clientWidth], scrolls: getComputedStyle(table).overflowX, code: [code.scrollWidth, code.clientWidth], lines: Math.round(code.getBoundingClientRect().height / parseFloat(getComputedStyle(code).lineHeight)),
+    covered: [...written.getClientRects()].some((rect) => rect.right > label.left && rect.left < label.right && rect.bottom > label.top + 1 && rect.top < label.bottom - 1) };
+});
+for (const [width, height] of [[320, 640], [390, 844], [1280, 800]]) {
+  await scenario(`Markdown at ${width}: nothing of a rendered item text or reply leaves its pane; a table too wide scrolls inside itself, code and long words wrap`, width, height, async (page, check) => {
+    const measured = async (selector, where) => {
+      const found = await stands(page, selector), outside = [...found.out, ...await misplaced(page)];
+      check(outside.length === 0, `${where}: ${outside.slice(0, 4).join('; ')}`);
+      check(width > 720 ? found.table[0] <= found.table[1] : found.table[0] > found.table[1] && ['auto', 'scroll'].includes(found.scrolls), `${where}: the table ${width > 720 ? 'fits' : 'is wider than its frame, which the reader can scroll'}: it holds ${found.table[0]} in ${found.table[1]}, overflow ${found.scrolls}`);
+      check(found.code[0] <= found.code[1] && found.lines > 1 && !found.covered, `${where}: the line of code wraps, clear of its label: ${found.code[0]} in ${found.code[1]}, ${found.lines} lines`);
+      if (shots !== null) { await mkdir(shots, { recursive: true }); await page.screenshot({ path: join(shots, `markdown-${width}-${where}.png`) }); }
+    };
+    await page.evaluate((wide) => { const f = window.fixture, item = f.world.items[0]; item.context = wide; item.rev++; f.live.emit(); }, WIDE);
+    await page.click('[data-key="p-tide/Q41"] >> button'); await settle(page);
+    await measured('.r-detail .r-prose:not(.r-quote) > .r-md-flow', 'item');
+    const back = page.locator('.r-detail-bar .r-back:visible');
+    if (await back.count()) await back.click();
+    await page.locator('.r-tabbar [data-v="sessions"], .r-nav [data-v="sessions"]').locator('visible=true').first().click();
+    await page.click('.r-row-item:has-text("csv-import")');
+    await say(page, 'route-1', WIDE); await settle(page);
+    await measured('.r-line-assistant .r-line-text > .r-md-flow', 'reply');
+  });
+}
+
+await scenario('Markdown on a narrow screen: inline code keeps its spaces and wraps, a list number too long to hang is written in its item, a task without text takes its line, a short row has its line whole, markers without end nest no deeper than emphasis goes', 320, 640, async (page, check) => {
+  await page.click('.r-tabbar [data-v="sessions"]'); await page.click('.r-row-item:has-text("csv-import")'); await settle(page);
+  const reply = async (source) => { await say(page, 'route-1', source); await settle(page); return page.locator('.r-line-assistant .r-line-text > .r-md-flow').last(); };
+  // Every element of the reply, and every number written into an item, lies inside the reply.
+  const inside = (shown) => shown.evaluate((root) => { const box = root.getBoundingClientRect(); return [...root.querySelectorAll('*')].filter((element) => element.closest('.r-md-table table') === null).every((element) => [...element.getClientRects()].every((rect) => rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5)); });
+
+  const spaced = await reply(`Match \`a  b\`, not \`a b\`.\n\n| code |\n|---|\n| \`a  b\` |\n| \`a b\` |\n\n\`${'two  spaces  '.repeat(30)}\``);
+  const widths = await spaced.locator('code').evaluateAll((codes) => codes.map((code) => code.getBoundingClientRect().width));
+  check(widths[0] > widths[1] + 2 && widths[2] > widths[3] + 2, `two spaces in inline code are wider than one, in a paragraph and in a table: ${widths.slice(0, 4).map((width) => width.toFixed(1))}`);
+  check(await spaced.locator('code').last().evaluate((code) => code.getClientRects().length > 3) && await inside(spaced), 'a long inline code wraps inside the reply');
+
+  const long = await reply('999999999. First step\n1000000000. is no item');
+  check(await long.locator('ol.r-md-wide > li > .r-md-number').allInnerTexts().then((numbers) => numbers.join()) === '999999999.' && await inside(long), `the number is written whole inside its item: ${await long.locator('.r-md-number').allInnerTexts()}`);
+  const numbered = await reply('998. a\n999. b\n\nThen:\n\n3. c\n   - [x] d');
+  check(await numbered.locator('.r-md-number').count() === 0 && await numbered.locator('ol[start="998"], ol[start="3"]').count() === 2, 'numbers of up to three digits hang beside their items as list markers');
+  const turned = await reply('999. a\n1000. [x] b\n      - c');
+  check(await turned.locator('.r-md-number').allInnerTexts().then((numbers) => numbers.join()) === '999.,1000.' && await inside(turned) && await turned.locator('.r-md-body > .r-md-box').count() === 1, 'a list that reaches four digits writes all its numbers, a task among them with its box inside');
+  check((await misplaced(page)).length === 0, `nothing leaves the page: ${await misplaced(page)}`);
+
+  const tasks = await reply('- [x]\n- [ ] Pending');
+  const boxes = await tasks.locator('.r-md-box').evaluateAll((found) => found.map((box) => { const rect = box.getBoundingClientRect(); return [rect.top, rect.bottom, box.hasAttribute('data-done')]; }));
+  check(boxes.length === 2 && boxes[0][2] && !boxes[1][2] && boxes[0][1] <= boxes[1][0], `a task without text has its own line, its box above the next one: ${JSON.stringify(boxes)}`);
+
+  const table = await reply('| a | b | c |\n|---|---|---|\n| only |\n| 1 | 2 | 3 | 4 |\n| last |');
+  const rows = await table.locator('tr').evaluateAll((found) => found.map((row) => [row.cells.length, parseFloat(getComputedStyle(row).borderBottomWidth), Math.round(row.getBoundingClientRect().width - row.closest('table').getBoundingClientRect().width)]));
+  check(JSON.stringify(rows) === JSON.stringify([[3, 1, 0], [1, 1, 0], [3, 1, 0], [1, 0, 0]]), `a row has the cells it supplies, three at most, and its line under all of the table; the last row has none: ${JSON.stringify(rows)}`);
+
+  // One run of 60,000 markers on either side of a word, alone and as the text of a link.
+  const run = `${'*'.repeat(60000)}x${'*'.repeat(60000)}`;
+  for (const source of [run, `[${run}](https://ok.example)`]) {
+    const deep = await reply(source);
+    const depth = await deep.evaluate((root) => { let most = 0; for (const text of root.querySelectorAll('strong:not(:has(strong))')) { let at = 0; for (let up = text; up !== root; up = up.parentElement) at++; most = Math.max(most, at); } return [most, root.textContent.length, root.querySelectorAll('a[href="https://ok.example/"]').length]; });
+    check(depth[0] > 0 && depth[0] <= 10 && depth[1] > 100000 && depth[2] === (source === run ? 0 : 1), `a reply of markers without end is shown, a few elements deep: ${depth}`);
+  }
+});
+
 for (const [width, height] of [[320, 640], [390, 844], [1280, 800]]) {
   await scenario(`layout ${width}: nothing overflows sideways, the composer and the tab bar stay on screen`, width, height, async (page, check) => {
     for (const step of [null, '[data-key="p-tide/Q41"] >> button', '.r-tabbar [data-v="sessions"], .r-nav [data-v="sessions"]', '.r-tabbar [data-v="hosts"], .r-nav [data-v="hosts"]']) {

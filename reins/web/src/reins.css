@@ -285,6 +285,75 @@ button.r-line-row:hover { background: var(--bg-hover); }
 .r-line-thinking .r-line-text { font-style: italic; border-left: 2px solid var(--border-strong); padding-left: var(--s3); }
 .r-line[data-failed="true"] .r-line-who { color: var(--danger-fg); }
 .r-line-output[data-failed="true"] .r-line-text { border-color: var(--danger-bd); background: var(--danger-bg); color: var(--text); }
+/* Rendered Markdown. `.r-md-flow` is the one element inside the element that holds a text: a reply or a prompt
+   (`.r-line-text`), an item's context, recommendation and answer (`.r-prose`) and its instructions (`.r-steps`). Blocks follow each
+   other half a line apart; a line break inside a paragraph or a list item stays one. `pre-line`, not the
+   `pre-wrap` of plain text: that keeps the space at the end of a wrapped line, where it hangs outside the column
+   and a struck or linked span paints its line on it. Inline code keeps every space it was written with, and takes
+   one that ends a line down to the next. */
+:where(.r-md-flow) :is(h1, h2, h3, h4, h5, h6, blockquote, hr) { margin: 0; }
+.r-md-flow { white-space: normal; }
+.r-md-flow > * + *, .r-md-flow blockquote > * + * { margin-top: var(--s2); }
+.r-md-flow :is(p, li, h1, h2, h3, h4, h5, h6) { white-space: pre-line; }
+.r-md-flow :not(pre) > code { white-space: break-spaces; }
+/* Headings are bold text of the size around them; the first two levels are one step larger. */
+.r-md-flow :is(h1, h2, h3, h4, h5, h6) { font-size: inherit; line-height: 1.35; font-weight: 600; }
+.r-md-flow :is(h1, h2) { font-size: var(--text-lg); letter-spacing: -0.01em; }
+.r-md-flow > :is(h1, h2, h3, h4, h5, h6):not(:first-child) { margin-top: var(--s4); }
+.r-md-flow > :is(h1, h2, h3, h4, h5, h6) + * { margin-top: var(--s1); }
+.r-md-flow strong { font-weight: 600; }
+.r-md-flow del { color: var(--text-muted); }
+.r-md-flow a { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
+.r-md-flow a:hover { text-decoration-thickness: 2px; }
+/* Where a link that is not followed would have led: text. */
+.r-md-target { font-family: var(--font-mono); font-size: 0.93em; color: var(--text-muted); }
+/* Lists: one inside another at most. What an item holds under its first line, a further paragraph too, stands
+   half a line under it. A task has a box where its bullet would be. */
+.r-md-flow :is(ul, ol) { padding-left: var(--s5); }
+.r-md-flow ul { list-style: disc; }
+.r-md-flow ul ul { list-style: circle; }
+.r-md-flow ol { list-style: decimal; }
+.r-md-flow li::marker { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.r-md-flow li + li, .r-md-flow :is(li, .r-md-body) > :is(ul, ol) { margin-top: var(--s0); }
+.r-md-flow :is(li, .r-md-body) > :is(p, pre, blockquote, hr, h1, h2, h3, h4, h5, h6, .r-md-table) { margin-top: var(--s2); }
+/* A task without text still takes its line, so that its box has its own place. */
+.r-md-flow li.r-md-task { list-style: none; position: relative; min-height: 1lh; }
+.r-md-box { position: absolute; left: calc(-1 * var(--s5) + var(--s1)); top: 0.28em; width: 14px; height: 14px; border: 1.5px solid var(--border-strong); border-radius: var(--r-sm); display: grid; place-items: center; }
+.r-md-box[data-done] { background: var(--neutral-bg); color: var(--text); }
+.r-md-box .r-icon { width: 10px; height: 10px; stroke-width: 3.5; }
+/* A list whose numbers are too long to hang beside it: each number is a box in its item, beside what the item
+   holds, and so inside the pane. */
+.r-md-flow ol.r-md-wide { list-style: none; padding-left: 0; }
+.r-md-wide > li { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: var(--s2); }
+.r-md-number { color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.r-md-body { position: relative; white-space: pre-line; }
+.r-md-wide > .r-md-task > .r-md-body { padding-left: var(--s5); }
+.r-md-body > .r-md-box { left: var(--s1); }
+.r-md-flow blockquote { border-left: 3px solid var(--border-strong); padding: var(--s0) 0 var(--s0) var(--s3); color: var(--text-muted); }
+.r-md-flow hr { border: 0; border-top: 1px solid var(--border); margin-block: var(--s3); }
+.r-md-flow > :first-child { margin-top: 0; }
+.r-md-flow > :last-child { margin-bottom: 0; }
+/* A fenced block looks as tool output does, and wraps as it does. Its label stands at the end of its first line. */
+.r-md-code { font-family: var(--font-mono); font-size: var(--text-xs); line-height: 1.5; color: var(--text); background: var(--bg-sunken); border: 1px solid var(--border); border-radius: var(--r-md); padding: var(--s2) var(--s3); white-space: pre-wrap; overflow-wrap: anywhere; }
+.r-md-code code { font-size: inherit; background: none; border-radius: 0; padding: 0; box-shadow: none; }
+.r-md-lang { float: right; max-width: 50%; margin-left: var(--s3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-sans); color: var(--text-muted); user-select: none; }
+/* A table is as wide as what it holds. Wider than the column, its cells wrap between words; it is never pressed
+   under three quarters of the prose measure, and scrolls inside its own frame where the screen is narrower. */
+.r-md-table { width: fit-content; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border: 1px solid var(--border); border-radius: var(--r-md); }
+.r-md-table table { border-collapse: collapse; width: max-content; max-width: max(100%, calc(var(--measure) * 0.75)); font-size: var(--text-sm); line-height: 1.45; font-variant-numeric: tabular-nums; }
+.r-md-table :is(th, td) { padding: var(--s1) var(--s3); text-align: left; vertical-align: top; white-space: normal; overflow-wrap: normal; }
+.r-md-table th { font-size: var(--text-xs); font-weight: 600; color: var(--text-muted); background: var(--bg-sunken); }
+/* The line under a row is the row's: it is whole also where the row has fewer cells than the table has columns. */
+.r-md-table tr { border-bottom: 1px solid var(--border); }
+.r-md-table :is(thead, tbody):last-child > tr:last-child { border-bottom: 0; }
+.r-md-table .r-md-right { text-align: right; }
+.r-md-table .r-md-center { text-align: center; }
+/* On a ground that is tinted or sunken already (a prompt, the instructions, a saved answer), code and a table
+   stand on the surface colour. */
+.r-line-user .r-md-flow code, .r-line-user :is(.r-md-code, .r-md-table), .r-saved .r-md-flow code, :is(.r-steps, .r-saved) .r-md-flow :is(.r-md-code, .r-md-table) { background: var(--bg-surface); }
+.r-line-user .r-md-flow :not(pre) > code { box-shadow: inset 0 0 0 1px var(--accent-soft-border); }
+.r-saved .r-md-flow :not(pre) > code { box-shadow: inset 0 0 0 1px var(--border); }
+.r-line-user :is(.r-md-code, .r-md-table) { border-color: var(--accent-soft-border); }
 .r-mini-item { display: flex; align-items: center; gap: var(--s3); width: 100%; padding: var(--s2) var(--s3); border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg-surface); text-align: left; font-size: var(--text-sm); }
 .r-mini-item:hover { background: var(--bg-hover); border-color: var(--border-strong); }
 .r-mini-item .r-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

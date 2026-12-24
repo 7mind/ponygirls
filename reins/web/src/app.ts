@@ -2,7 +2,8 @@
 // memory only, for one account: the page mounts a new App when the account changes). It sends through `Live` and
 // never repeats a request by itself.
 import type { Change, Detail, Entry, Live, Network, NetworkFailure, Problem, Session, Snapshot, Summary, User } from './live.js';
-import { h, icon, morph, SYNC, type Child } from './dom.js';
+import { h, icon, MADE, morph, SYNC, type Child } from './dom.js';
+import { Parsed, type Align, type Block, type Inline, type Item, type Level } from './markdown.js';
 import {
   KIND_WORDS, PAST, account, afterUncertain, ago, agoWords, clock, dateTime, duration, filterSessions, filterShown, gateOf, hostRows, inboxGroups, inboxOrder, isOpen, isPending,
   modesOf, needsText, nextPending, pathParts, peek, pendingCount, problemWords, sessionGroups, sessionOf, sessionOrder, sessionTitle, shortId, span, stamp,
@@ -107,6 +108,11 @@ const WHO: Readonly<Record<Entry['kind'], (entry: Entry) => string>> = {
 };
 /** What is read in passing is one line until the reader opens it. */
 const ASIDE: ReadonlySet<Entry['kind']> = new Set(['thinking', 'call', 'output', 'note']);
+/** The elements of rendered Markdown that differ by a heading's level and by a column's alignment. */
+const HEADING: Readonly<Record<Level, string>> = { 1: 'h1', 2: 'h2', 3: 'h3', 4: 'h4', 5: 'h5', 6: 'h6' };
+const ALIGNED: Readonly<Record<Align, string>> = { left: '', right: '.md-right', center: '.md-center' };
+/** The largest number that has room where a list's numbers hang, beside its items. */
+const NUMBER_HANGS = 999;
 const TITLE = 'Reins';
 const BELL_WORDS: Readonly<Record<Bell, string>> = { off: 'off', on: 'on', blocked: 'blocked by the browser', unavailable: 'not available in this browser' };
 const NO_ITEM = 'That item is not in the inbox.';
@@ -144,6 +150,8 @@ export class App {
   /** The entry the reader was last kept at: the place it is to have, and the scroll position that gave it that
    * place as nearly as a scroll position can. */
   private kept: { readonly key: string; readonly at: number; readonly top: number } | null = null;
+  /** The Markdown on screen, parsed once per text. */
+  private readonly parsed = new Parsed();
   private renaming: Renaming | null = null;
   /** What the filter of the session list holds. It narrows what is listed and nothing else: the open session
    * stays open, and the text goes nowhere. */
@@ -855,6 +863,7 @@ export class App {
     // What waits is in the tab's title too: it is seen while another tab is open.
     document.title = pending > 0 ? `(${pending}) ${TITLE}` : TITLE;
     this.node = morph(this.node, this.build());
+    this.parsed.sweep();
     for (const area of this.root.querySelectorAll('textarea')) {
       area.style.height = 'auto';
       area.style.height = `${Math.min(area.scrollHeight + 2, window.innerHeight * 0.4)}px`;
@@ -1032,18 +1041,18 @@ export class App {
       h('div.notice-actions', null, h('button.btn.btn-sm', { 'data-act': 'read-item', type: 'button' }, icon('refresh'), 'Read again')))));
     const section = (title: string, ...children: Child[]): HTMLElement => h('div.sect', null, h('h2.eyebrow', null, title), children);
     if (detail.blocker !== null && item.status === 'blocked') parts.push(h('div.notice', null, icon('info'), h('div.notice-body', null, h('span', null, h('b', null, 'Blocked: '), detail.blocker))));
-    if (item.kind === 'oa' && detail.instructions !== '') parts.push(section('What to do', h('div.steps', null, detail.instructions)));
-    if (detail.context !== '') parts.push(section('Context', h('p.prose', null, detail.context)));
+    if (item.kind === 'oa' && detail.instructions !== '') parts.push(section('What to do', this.rich('div.steps', detail.instructions)));
+    if (detail.context !== '') parts.push(section('Context', this.rich('div.prose', detail.context)));
     if (item.kind === 'q' && detail.options.length > 0) {
       parts.push(section('Options', h('div.sect', { role: 'radiogroup', 'aria-label': 'Options' }, detail.options.map((option, index) =>
         h('button.opt', { role: 'radio', 'aria-checked': String(ui.chosen === index), disabled: !open || !this.fresh(item) || this.moved(item, ui), 'data-act': 'choose', 'data-v': index, type: 'button' },
           h('span.opt-key', null, index + 1), h('span.opt-text', null, option), detail.recommended.includes(index) ? h('span.opt-star', null, '★ Recommended') : h('span', null))))));
     }
-    if (item.kind === 'q' && detail.recommendation !== '') parts.push(section('Recommendation', h('p.prose.quote.quote-agent', null, detail.recommendation)));
+    if (item.kind === 'q' && detail.recommendation !== '') parts.push(section('Recommendation', this.rich('div.prose.quote.quote-agent', detail.recommendation)));
     if (item.kind === 'a') parts.push(detail.answer === null
       ? h('p.muted', null, 'No answer yet.')
-      : section('Answer', h('p.prose', null, detail.answer)));
-    else if (detail.answer !== null && detail.answer !== '') parts.push(section(item.kind === 'q' ? 'Answer' : 'Your note', h('p.prose.saved', null, detail.answer)));
+      : section('Answer', this.rich('div.prose', detail.answer)));
+    else if (detail.answer !== null && detail.answer !== '') parts.push(section(item.kind === 'q' ? 'Answer' : 'Your note', this.rich('div.prose.saved', detail.answer)));
     parts.push(this.history(detail));
     return parts;
   }
@@ -1248,13 +1257,62 @@ export class App {
   private line(entry: Entry): HTMLElement {
     const time = entry.at === null ? null : h('time', { 'data-at': entry.at, title: dateTime(entry.at, this.env.zone) }, ago(entry.at, this.env.now()));
     const who = h('span.line-who', null, WHO[entry.kind](entry)), cut = entry.cut ? h('span.line-cut', null, 'shortened') : null;
-    if (!ASIDE.has(entry.kind)) return h(`li.line.line-${entry.kind}`, { 'data-key': `e${entry.key}` }, h('div.line-head', null, who, cut, time), entry.text === '' ? null : h('div.line-text', null, entry.text));
+    if (!ASIDE.has(entry.kind)) return h(`li.line.line-${entry.kind}`, { 'data-key': `e${entry.key}` }, h('div.line-head', null, who, cut, time), entry.text === '' ? null : this.rich('div.line-text', entry.text));
     // Read in passing: its first line, and all of it when the reader opens it.
     const first = peek(entry.text), open = this.unfolded.has(entry.key) && first !== '';
     const head: Child[] = [first === '' ? h('span.line-mark', null) : h('span.line-mark', null, icon(open ? 'down' : 'right', true)), who, open ? null : h('span.line-peek', null, first), cut, time];
     return h(`li.line.line-aside.line-${entry.kind}`, { 'data-key': `e${entry.key}`, 'data-failed': entry.failed ? 'true' : null, 'data-open': open ? 'true' : null },
       first === '' ? h('div.line-row', null, head) : h('button.line-row', { 'data-act': 'unfold', 'data-key': entry.key, 'aria-expanded': String(open), type: 'button' }, head),
       open ? h('div.line-text', null, entry.text) : null);
+  }
+  /** A reply, a prompt or a text of an item with its Markdown rendered. Each element is one of a fixed few, made
+   * for a node of the parsed text: the text itself only ever becomes text, or the address of a link, which the
+   * parser lets through for http and https alone.
+   * The inner element carries the number of the parsing it was made from, and a rendering leaves such an element
+   * as it is without visiting what it holds (`morph`). So it, its attributes and everything `block`, `listItem`
+   * and `inlines` make under it must follow from the parsed text alone: nothing of the time, of where the text is
+   * shown, or of what is open or selected. What depends on the place (`spec`) is on the outer element. */
+  private rich(spec: string, text: string): HTMLElement {
+    const reading = this.parsed.of(text);
+    return h(spec, null, h('div.md-flow', { [MADE]: reading.made }, reading.blocks.map((block) => this.block(block))));
+  }
+  private block(block: Block): HTMLElement {
+    switch (block.kind) {
+      case 'paragraph': return h('p', null, this.inlines(block.children));
+      case 'heading': return h(HEADING[block.level], null, this.inlines(block.children));
+      case 'code': return h('pre.md-code', null, block.label === '' ? null : h('span.md-lang', null, block.label), h('code', null, block.text));
+      case 'list':
+        // A longer number would be cut where the pane begins: it is written into its item instead.
+        if (block.ordered && block.start + block.items.length - 1 > NUMBER_HANGS) return h('ol.md-wide', null, block.items.map((item, index) => this.listItem(item, `${block.start + index}.`)));
+        return h(block.ordered ? 'ol' : 'ul', block.ordered && block.start !== 1 ? { start: block.start } : null, block.items.map((item) => this.listItem(item, null)));
+      case 'quote': return h('blockquote', null, block.blocks.map((inner) => this.block(inner)));
+      case 'rule': return h('hr', null);
+      case 'table': {
+        const row = (tag: 'th' | 'td', cells: (typeof block.rows)[number]): HTMLElement => h('tr', null, cells.map((cell) => h(tag + ALIGNED[cell.align], null, this.inlines(cell.children))));
+        return h('div.md-table', null, h('table', null, h('thead', null, row('th', block.head)), block.rows.length === 0 ? null : h('tbody', null, block.rows.map((cells) => row('td', cells)))));
+      }
+    }
+  }
+  /** An item begins with its text on the line of its bullet; a task has a box there, which is not a control.
+   * `number`: what stands before the item where the list writes its numbers itself, or `null`. */
+  private listItem(item: Item, number: string | null): HTMLElement {
+    const [first, ...rest] = item.blocks;
+    const held: Child = [item.done === null ? null : h('span.md-box', { 'data-done': item.done, role: 'img', 'aria-label': item.done ? 'done' : 'not done' }, item.done ? icon('check') : null),
+      first === undefined ? null : first.kind === 'paragraph' ? this.inlines(first.children) : this.block(first), rest.map((block) => this.block(block))];
+    return h(item.done === null ? 'li' : 'li.md-task', null, number === null ? held : [h('span.md-number', null, number), h('div.md-body', null, held)]);
+  }
+  private inlines(nodes: readonly Inline[]): Child {
+    return nodes.map((node): Child => {
+      switch (node.kind) {
+        case 'text': return node.text;
+        case 'code': return h('code', null, node.text);
+        case 'strong': return h('strong', null, this.inlines(node.children));
+        case 'em': return h('em', null, this.inlines(node.children));
+        case 'del': return h('del', null, this.inlines(node.children));
+        case 'link': return h('a', { href: node.href, target: '_blank', rel: 'noopener noreferrer' }, this.inlines(node.children));
+        case 'target': return [' ', h('span.md-target', null, `(${node.text})`)];
+      }
+    });
   }
 
   // Hosts

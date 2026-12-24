@@ -79,10 +79,14 @@ export function icon(name: IconName, small = false): SVGSVGElement {
 const keyOf = (node: Node): string | null => (node instanceof Element ? node.getAttribute('data-key') : null);
 /** The attribute that says a text control's value was changed by the program, not by typing. */
 export const SYNC = 'data-sync';
+/** The attribute that numbers what an element was made from, when it and all it holds are made from that alone. */
+export const MADE = 'data-made';
 
 /** Makes `from` look like `to`, keeping the elements that stay: their focus, caret, scroll position and, for a text
  * control that the program did not change (same `data-sync`), what the person typed. A node of another kind or
- * another `data-key` is replaced. Returns the node now in the document. */
+ * another `data-key` is replaced. An element made from the same as the one in its place (same `data-made` on both)
+ * is that element already: it is left as it is and what it holds is not visited. Returns the node now in the
+ * document. */
 export function morph(from: Node, to: Node): Node {
   if (from.nodeType !== to.nodeType || from.nodeName !== to.nodeName || keyOf(from) !== keyOf(to)) {
     (from as ChildNode).replaceWith(to);
@@ -92,6 +96,8 @@ export function morph(from: Node, to: Node): Node {
     if (from.nodeValue !== to.nodeValue) from.nodeValue = to.nodeValue;
     return from;
   }
+  const made = to.getAttribute(MADE);
+  if (made !== null && from.getAttribute(MADE) === made) return from;
   const control = (from instanceof HTMLTextAreaElement && to instanceof HTMLTextAreaElement) || (from instanceof HTMLInputElement && to instanceof HTMLInputElement);
   const programmatic = control && from.getAttribute(SYNC) !== to.getAttribute(SYNC);
   for (const { name } of Array.from(from.attributes)) if (name !== 'style' && !to.hasAttribute(name)) from.removeAttribute(name);
