@@ -4,6 +4,7 @@ import { ScopedSettingsController } from "@ponygirls/pi-settings";
 import { completeArgument, CustomViewToggle, FactsView, frameRule, frameTitle, HINT, keyHints, PONY_ENTER, PONY_ORDER,
   providePonyEntry, ScopedSettingsView, type PanelParts, type PonySummary } from "@ponygirls/pi-ui";
 import { ACTIVITY_ENTRY, actionLabel, readAction } from "./activity.ts";
+import { GLYPH } from "./badge.ts";
 import { TIMING, type Clock } from "./bridge.ts";
 import { FIELDS, KEYS, permission, type Access, type ReinsSettings } from "./settings.ts";
 import { presentation, type Reading } from "./status.ts";
@@ -111,7 +112,7 @@ export function registerUI(pi: ExtensionAPI, active: () => ReinsView | undefined
     },
   });
   providePonyEntry<ExtensionContext>(pi.events, {
-    id: COMMAND, title: TITLE, glyph: "🪢", order: PONY_ORDER.reins,
+    id: COMMAND, title: TITLE, glyph: GLYPH, order: PONY_ORDER.reins,
     actions: [{ key: PONY_ENTER, label: "status", command: COMMAND }, { key: "s", label: SETTINGS, command: `${COMMAND} ${SETTINGS}` }],
     summary: () => active()?.overview() ?? { state: { text: "off · not interactive", state: "settled" }, facts: [] },
   });

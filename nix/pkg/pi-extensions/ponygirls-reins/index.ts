@@ -2,10 +2,12 @@ import { hostname } from "node:os";
 import { CONFIG_DIR_NAME, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { journalOf } from "@ponygirls/pi-settings";
 import { ACTIVITY_ENTRY, readAction, type RemoteAction } from "./src/activity.ts";
-import { Bridge, type Session } from "./src/bridge.ts";
+import { Badge, staleContext } from "./src/badge.ts";
+import { Bridge, TIMING, type Session } from "./src/bridge.ts";
 import { childProcess, credentials, serverOrigin } from "./src/configuration.ts";
 import { DiskPreferences, DiskTokenFile, localProject, SystemClock, WebSocketTransport } from "./src/node.ts";
 import { ReinsSettings } from "./src/settings.ts";
+import { connectionMeaning } from "./src/status.ts";
 import { TranscriptFeed } from "./src/transcript.ts";
 import { registerUI, ReinsView, type ViewContext } from "./src/ui.ts";
 
@@ -50,10 +52,24 @@ function bind(pi: ExtensionAPI, ctx: ExtensionContext) {
   };
   let view = new ReinsView(context);
   bridge.start();
+  const badge = new Badge(ctx.ui);
+  let stopBadge = () => {};
+  const showConnection = () => {
+    try { if (current()) badge.update(connectionMeaning(bridge.connection())); }
+    catch (error) {
+      if (!staleContext(error)) throw error;
+      // Pi replaced the context without a shutdown: its widgets went with it, and nothing is left to show.
+      stopBadge();
+    }
+  };
+  showConnection();
+  // The bridge moves on its own clock and tells nobody: it is read at the same pace. Without a server to reach
+  // nothing can change, and nothing is armed.
+  if (bridge.status !== "unconfigured") stopBadge = clock.every(TIMING.pollMs, showConnection);
   return {
     get view() { return view; }, bridge,
     navigate() { view.dispose(); view = new ReinsView(context); bridge.refresh(); },
-    stop() { active = false; bridge.stop(); view.dispose(); },
+    stop() { active = false; stopBadge(); badge.remove(); bridge.stop(); view.dispose(); },
   };
 }
 

@@ -1,5 +1,5 @@
 import type { ScopedSettingsSnapshot } from "@ponygirls/pi-settings";
-import { formatAgo, shortId, type Fact, type FactsState, type PonySummary } from "@ponygirls/pi-ui";
+import { formatAgo, shortId, type Fact, type FactsState, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { actionLabel, type RemoteAction } from "./activity.ts";
 import type { ConnectionStatus } from "./bridge.ts";
 import { permission, type Access } from "./settings.ts";
@@ -16,29 +16,44 @@ const SETUP = "Set PI_REINS_URL and PI_REINS_TOKEN_FILE before starting Pi.";
 const OFFLINE = "No offline queue or replay.";
 const UNTRUSTED = "Untrusted project. Only a session override can grant access here.";
 
+/**
+ * What the bridge's state means for the session, whatever the settings say: the state of the status and the
+ * border indicator both come from here.
+ */
+export function connectionMeaning({ state, presence }: ConnectionStatus): UiState {
+  switch (state) {
+    case "unconfigured": case "disabled": case "stopped": return "settled";
+    case "connecting": return "running";
+    case "online": return presence ? "ok" : "error";
+    case "settings-error": case "configuration-error": case "project-error": case "inbox-error":
+    case "transcript-error": case "protocol-error": case "disconnected": return "error";
+  }
+}
+
 function stateOf({ connection, settings }: Reading): FactsState {
   if (!settings) return { text: "settings unavailable", state: "error" };
   const { presence } = connection;
+  const state = connectionMeaning(connection);
   switch (connection.state) {
-    case "unconfigured": return { text: "not configured", state: "settled" };
+    case "unconfigured": return { text: "not configured", state };
     case "disabled": {
       const inbox = permission(settings, "inbox"), prompts = permission(settings, "prompts");
-      if (inbox.blocked || prompts.blocked) return { text: "off · untrusted project", state: "settled" };
-      return { text: `off · ${inbox.origin === prompts.origin ? inbox.origin : "settings"}`, state: "settled" };
+      if (inbox.blocked || prompts.blocked) return { text: "off · untrusted project", state };
+      return { text: `off · ${inbox.origin === prompts.origin ? inbox.origin : "settings"}`, state };
     }
-    case "stopped": return { text: "not connected", state: "settled" };
-    case "connecting": return { text: "connecting", state: "running" };
-    case "settings-error": return { text: "settings unavailable", state: "error" };
-    case "configuration-error": return { text: "check server and token file", state: "error" };
-    case "project-error": return { text: "cannot identify project or session", state: "error" };
-    case "inbox-error": return { text: presence?.prompts ? "prompts on · inbox unavailable" : "inbox unavailable", state: "error" };
-    case "transcript-error": return { text: "connected · messages unreadable", state: "error" };
-    case "protocol-error": return { text: "invalid server message", state: "error" };
-    case "disconnected": return { text: "reconnecting · connection failed", state: "error" };
+    case "stopped": return { text: "not connected", state };
+    case "connecting": return { text: "connecting", state };
+    case "settings-error": return { text: "settings unavailable", state };
+    case "configuration-error": return { text: "check server and token file", state };
+    case "project-error": return { text: "cannot identify project or session", state };
+    case "inbox-error": return { text: presence?.prompts ? "prompts on · inbox unavailable" : "inbox unavailable", state };
+    case "transcript-error": return { text: "connected · messages unreadable", state };
+    case "protocol-error": return { text: "invalid server message", state };
+    case "disconnected": return { text: "reconnecting · connection failed", state };
     case "online": {
-      if (!presence) return { text: "connection lost", state: "error" };
+      if (!presence) return { text: "connection lost", state };
       const what = [presence.inbox ? "inbox" : "", presence.prompts ? "prompts" : ""].filter(Boolean).join(" + ");
-      return { text: `connected · ${what}`, state: "ok" };
+      return { text: `connected · ${what}`, state };
     }
   }
 }

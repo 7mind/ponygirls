@@ -13,6 +13,7 @@ import { WebSocketServer } from "ws";
 import { checkPonySummary, collectPonyEntries, PLAIN_THEME, PONY_ENTER, PONY_ORDER } from "@ponygirls/pi-ui";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { ACTIVITY_ENTRY } from "../src/activity.ts";
+import { BADGE_KEY } from "../src/badge.ts";
 import { SqliteInboxStore } from "../../ponygirls-inbox/src/store.ts";
 import { FILENAME, SESSION_SETTING } from "../src/settings.ts";
 
@@ -54,7 +55,7 @@ async function host(t, flags, scenario) {
   mkdirSync(cwd);
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await once(server, "listening");
-  const clients = [], requests = [], inputs = [], errors = [];
+  const clients = [], requests = [], inputs = [], errors = [], widgets = [];
   const release = Promise.withResolvers();
   let runtime, api;
   t.after(async () => {
@@ -75,7 +76,7 @@ async function host(t, flags, scenario) {
       socket.send(JSON.stringify({ Dispatch: { ticket, command } }));
       return ticket;
     };
-    clients.push({ frames, closed, send,
+    clients.push({ frames, closed, send, terminate: () => socket.terminate(),
       presence: () => frames.filter(f => f.Publish).at(-1)?.Publish.presence,
       async call(command) {
         const ticket = send(command);
@@ -94,7 +95,7 @@ async function host(t, flags, scenario) {
   if (scenario === "inbox") paths.push(stageInbox(root));
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   settingsManager.setProjectTrusted(true);
-  const uiContext = { setWidget() {}, notify(message, type) { if (type === "error") errors.push(message); } };
+  const uiContext = { setWidget(key, factory, options) { widgets.push({ key, factory, options }); }, notify(message, type) { if (type === "error") errors.push(message); } };
   const bindings = { mode: "tui", uiContext, onError: error => errors.push(error) };
   runtime = await createAgentSessionRuntime(async ({ sessionManager, sessionStartEvent }) => {
     const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, additionalExtensionPaths: paths,
@@ -147,7 +148,7 @@ async function host(t, flags, scenario) {
     await until(() => clients[index]?.presence(), `Pi did not publish on connection ${index}`);
     return clients[index];
   };
-  return { runtime, agentDir, cwd, requests, inputs, errors, release, save, settingsManager, bindings, peer, clients, get api() { return api; } };
+  return { runtime, agentDir, cwd, requests, inputs, errors, widgets, release, save, settingsManager, bindings, peer, clients, get api() { return api; } };
 }
 
 function activity(session) {
@@ -331,6 +332,23 @@ test("Pi SDK: no RPC, print, JSON or headless link; trust loss revokes global op
   await until(() => f.requests.length > 0, "session opt-in not honored");
   await session.waitForIdle();
   assert.deepEqual(f.requests.map(users), [["explicit session grant"]]);
+});
+
+test("Pi SDK: the border indicator is there while access is on, fails when the connection drops until it is back, and goes with the access", { timeout: 15_000 }, async t => {
+  const f = await host(t, { inbox: false, prompts: true }, "normal");
+  await f.runtime.session.bindExtensions(f.bindings);
+  const first = await f.peer(0);
+  const published = f.widgets.filter(call => call.key === BADGE_KEY);
+  assert.deepEqual(published.map(call => call.factory !== undefined), [true]);
+  const component = published[0].factory({ requestRender() {} }, PLAIN_THEME);
+  const drawn = () => component.render(80)[0];
+  assert.equal(drawn(), " 🪢 ");
+  first.terminate();
+  await until(() => drawn() === " 🪢! ", "a dropped connection did not show");
+  await f.peer(1);
+  await until(() => drawn() === " 🪢 ", "the new connection did not show");
+  f.save({ inbox: false, prompts: false });
+  await until(() => f.widgets.filter(call => call.key === BADGE_KEY).at(-1).factory === undefined, "the indicator stayed after access was switched off");
 });
 
 test("Pi SDK: overview actions open real kit panes, title survives narrowing, staged settings die at shutdown", { timeout: 15_000 }, async t => {
