@@ -21,6 +21,7 @@ const maximumContextProvider = (base, catalog) => {
   return { ...decorated, provider: composeModelProvider(base.id, base, { getProvider: () => undefined }, { modelMetadata: decorated.metadata }) };
 };
 const { registerCodexLimits } = await jiti.import("./index.ts");
+const { withSessionWindow } = await jiti.import("../model-window.ts");
 const { builtinProviders } = await import(pathToFileURL(join(aiRoot, "dist/providers/all.js")));
 const sdk = await import(pathToFileURL(join(root, "dist/index.js")));
 const credential = { type: "oauth", access: "test-access", refresh: "test-refresh", expires: Date.now() + 3600000, accountId: "test-account" };
@@ -290,6 +291,27 @@ test("lifecycle updates the active model before use, warns on failure, and expos
   assert.deepEqual(await limits(""), { type: "info", message: "Codex limits: Discovery failed; last-known limits (or Pi catalog defaults) retained." },
     "without a selected Codex model there are no limits to state");
 });
+
+for (const window of [undefined, 200000]) {
+  test(`a limit refresh keeps the session's thinking level (session window: ${window})`, async () => {
+    const decorated = maximumContextProvider(base(), new MemoryCatalog());
+    const handlers = new Map();
+    const sessionLevel = "low", settingsLevel = "high";
+    const stale = { ...base().getModels()[0], maxTokens: 64000 };
+    let model = withSessionWindow(stale, window), level = sessionLevel;
+    const ctx = { get model() { return model; }, get thinkingLevel() { return level; }, modelRegistry: {
+      refresh: async () => { await decorated.provider.refreshModels(refreshContext({})); return { errors: new Map() }; },
+      find: (_provider, id) => decorated.provider.getModels().find((m) => m.id === id),
+    }, ui: { notify: () => {} } };
+    // Pi's setModel applies the level that the settings hold for the model it is given.
+    const pi = { registerProvider: () => {}, on: (name, handler) => handlers.set(name, handler), registerCommand: () => {},
+      setModel: async (next) => { model = next; level = settingsLevel; return true; }, setThinkingLevel: (next) => { level = next; } };
+    registerCodexLimits(pi, decorated);
+    await handlers.get("session_start")({}, ctx);
+    assert.equal(model.maxTokens, decorated.provider.getModels()[0].maxTokens, "the refresh must have replaced the stale model");
+    assert.equal(level, sessionLevel);
+  });
+}
 
 test("a start before discovery could run does not warn about a missing limit; the completed discovery decides", async () => {
   const source = new MemoryCatalog();

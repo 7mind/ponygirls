@@ -22,7 +22,8 @@ export function registerCodexLimits(pi: ExtensionAPI, decorated: MaximumContextP
           ctx.ui.notify(`Could not update limits for ${selected.id}: no credentials`, "error");
           return;
         }
-        if (pin !== undefined && effort !== undefined) pi.setThinkingLevel(effort);
+        // Pi's setModel applies the settings' level for the model it is given; this is the same model with new limits.
+        if (effort !== undefined) pi.setThinkingLevel(effort);
         if (invalid) ctx.ui.notify(`Context ${pin} exceeds the new limit for ${selected.id}; using Auto (${updated.contextWindow})`, "warning");
       }
     }
