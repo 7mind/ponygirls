@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,6 +131,66 @@ func (s deafServer) Up(context.Context) (*ipnstate.Status, error) {
 	return nil, stalled{ipn.NeedsLogin}
 }
 
+// A node whose own wait fails only once its time is up.
+type lateServer struct {
+	dummyServer
+	fail func(context.Context) error
+}
+
+func (s lateServer) Up(ctx context.Context) (*ipnstate.Status, error) {
+	<-ctx.Done()
+	return nil, s.fail(ctx)
+}
+
+func TestLateFailureThatIsNotAWait(t *testing.T) {
+	for _, c := range []struct {
+		fail func(context.Context) error
+		want reason
+	}{
+		{func(context.Context) error { return errors.New("state store failed") }, internal},
+		{func(ctx context.Context) error { return fmt.Errorf("tsnet.Up: %w", ctx.Err()) }, timedOut},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), setupTimeout)
+			defer cancel()
+			_, err := listenTailnet(ctx, lateServer{newDummyServer(testNode), c.fail}, false, func(context.Context) error {
+				t.Error("probed although the node did not report a wait")
+				return nil
+			})
+			if reasonOf(err) != c.want {
+				t.Errorf("got %v, want %s", err, c.want)
+			}
+		})
+	}
+}
+
+func TestProbeIsBounded(t *testing.T) {
+	hanging := func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), setupTimeout)
+		defer cancel()
+		start := time.Now()
+		_, err := listenTailnet(ctx, waitingServer{newDummyServer(testNode), ipn.NeedsLogin}, false, hanging)
+		// An unanswered probe is evidence, and it must leave time before the deadline.
+		if waited := time.Since(start); reasonOf(err) != unreachable || waited != setupTimeout-diagnosisReserve+probeTimeout || waited >= setupTimeout {
+			t.Fatalf("got %v after %v", err, waited)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), setupTimeout)
+		defer cancel()
+		// The wait ends so late that the setup deadline interrupts the probe.
+		late, stop := context.WithTimeout(t.Context(), setupTimeout-probeTimeout/2)
+		defer stop()
+		if _, err := listenTailnet(ctx, deafServer{newDummyServer(testNode), late}, false, hanging); reasonOf(err) != timedOut {
+			t.Fatalf("a probe cut short by the deadline counted as evidence: %v", err)
+		}
+	})
+}
+
 func TestLateWaitIsNotBlamedOnTheNetwork(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), setupTimeout)
@@ -180,13 +243,66 @@ func TestReach(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	probe := reach("https://" + ln.Addr().String())
+	direct := func(*http.Request) (*url.URL, error) { return nil, nil }
+	probe := reach("https://"+ln.Addr().String(), direct)
 	if err := probe(t.Context()); err != nil {
 		t.Fatalf("a listening server was reported unreachable: %v", err)
 	}
 	ln.Close()
 	if err := probe(t.Context()); err == nil {
 		t.Fatal("a closed port was reported reachable")
+	}
+	// Behind a proxy the node does not connect directly, so a failed direct connection says nothing.
+	proxied := func(*http.Request) (*url.URL, error) { return url.Parse("http://proxy.invalid:3128") }
+	if err := reach("https://"+ln.Addr().String(), proxied)(t.Context()); err != nil {
+		t.Fatalf("claimed unreachability from a direct connection the node would not make: %v", err)
+	}
+}
+
+func TestSettle(t *testing.T) {
+	state := func(s ipn.State) ipn.Notify { return ipn.Notify{State: &s} }
+	said := "invalid key"
+	broken := errors.New("notification stream broke")
+	for _, c := range []struct {
+		events []ipn.Notify
+		ended  bool // the wait's context ends after the events
+		want   error
+	}{
+		{[]ipn.Notify{state(ipn.NeedsLogin), {}, state(ipn.Starting), state(ipn.Running)}, false, nil},
+		{[]ipn.Notify{state(ipn.NeedsLogin), {ErrMessage: &said}}, false, refusal{said}},
+		{[]ipn.Notify{state(ipn.NeedsLogin), state(ipn.NeedsMachineAuth), {}}, true, stalled{ipn.NeedsMachineAuth}},
+		{nil, true, stalled{ipn.NoState}},
+		{[]ipn.Notify{state(ipn.NeedsLogin)}, false, broken},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		events := c.events
+		got := settle(ctx, func() (ipn.Notify, error) {
+			if len(events) == 0 {
+				if c.ended {
+					cancel()
+				}
+				return ipn.Notify{}, broken
+			}
+			event := events[0]
+			events = events[1:]
+			return event, nil
+		})
+		cancel()
+		if got != c.want {
+			t.Errorf("%v, ended=%t: got %v, want %v", c.events, c.ended, got, c.want)
+		}
+	}
+}
+
+func TestMissingStateIsNotStarted(t *testing.T) {
+	dirs := diskRegistry(t.TempDir())
+	id := testOwner("a")
+	if err := dirs.Add(id); err != nil {
+		t.Fatal(err)
+	}
+	// No key and nothing saved: there is no node to start, and no tailnet is contacted.
+	if _, err := tailnetNodes(dirs)(t.Context(), id, ""); reasonOf(err) != nodeInvalid {
+		t.Fatalf("restore without saved state: %v", err)
 	}
 }
 

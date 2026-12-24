@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -61,7 +62,7 @@ func listenTailnet(ctx context.Context, s tailnetServer, saved bool, reach probe
 	st, err := s.Up(up)
 	switch {
 	case err != nil:
-		return fail(diagnose(ctx, up, err, saved, reach))
+		return fail(diagnose(ctx, err, saved, reach))
 	case ctx.Err() != nil:
 		return fail(timedOut, "", nil)
 	case st.Self == nil || st.CurrentTailnet == nil:
@@ -92,8 +93,8 @@ func listenTailnet(ctx context.Context, s tailnetServer, saved bool, reach probe
 }
 
 // diagnose explains a node that did not come up. Only a wait that lasted
-// until up's deadline is examined; a node stopped on request is not.
-func diagnose(ctx, up context.Context, err error, saved bool, reach probe) (reason, string, error) {
+// until its deadline is examined; a node stopped on request is not.
+func diagnose(ctx context.Context, err error, saved bool, reach probe) (reason, string, error) {
 	var no refusal
 	var wait stalled
 	switch {
@@ -101,15 +102,21 @@ func diagnose(ctx, up context.Context, err error, saved bool, reach probe) (reas
 		return refused, clean(no.message), err
 	case ctx.Err() != nil:
 		return timedOut, "", nil
-	case !errors.Is(up.Err(), context.DeadlineExceeded):
-		return internal, "", err
+	case !errors.As(err, &wait) && errors.Is(err, context.DeadlineExceeded):
+		return timedOut, "", err // the library's own wait gave up at the deadline
 	case !errors.As(err, &wait):
-		return timedOut, "", err
+		return internal, "", err // the node failed by itself
 	case wait.state == ipn.NeedsMachineAuth:
 		return approvalPending, "", err
 	case wait.state == ipn.NeedsLogin || wait.state == ipn.NoState:
 		// Before sign-in the node cannot tell an unanswered request from a slow one.
-		if cause := reach(ctx); cause != nil {
+		limited, cancel := context.WithTimeout(ctx, probeTimeout)
+		cause := reach(limited)
+		cancel()
+		if ctx.Err() != nil { // a probe cut short proves nothing
+			return timedOut, "", nil
+		}
+		if cause != nil {
 			return unreachable, "", cause
 		}
 		// With a key, NeedsLogin is where every node starts and says nothing.
@@ -144,21 +151,19 @@ func clean(text string) string {
 
 // reach returns a probe that opens a plain TCP connection to the coordination
 // server. Behind an HTTP proxy that proves nothing, so nothing is claimed.
-func reach(controlURL string) probe {
+func reach(controlURL string, proxy func(*http.Request) (*url.URL, error)) probe {
 	return func(ctx context.Context) error {
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, controlURL, nil)
 		if err != nil {
 			return nil
 		}
-		if proxy, err := tshttpproxy.ProxyFromEnvironment(request); err != nil || proxy != nil {
+		if via, err := proxy(request); err != nil || via != nil {
 			return nil
 		}
 		port := request.URL.Port()
 		if port == "" {
 			port = "443"
 		}
-		ctx, cancel := context.WithTimeout(ctx, probeTimeout)
-		defer cancel()
 		conn, err := new(net.Dialer).DialContext(ctx, "tcp", net.JoinHostPort(request.URL.Hostname(), port))
 		if err != nil {
 			return err
@@ -181,19 +186,30 @@ func (n tailnetNode) Up(ctx context.Context) (*ipnstate.Status, error) {
 		return nil, err
 	}
 	defer bus.Close()
+	if err := settle(ctx, bus.Next); err != nil {
+		return nil, err
+	}
+	return n.Server.Up(ctx)
+}
+
+// settle follows a node's notifications until it runs. Otherwise it returns
+// the coordination server's refusal, where the node stood when ctx ended, or
+// the error of the notifications themselves.
+func settle(ctx context.Context, next func() (ipn.Notify, error)) error {
 	for last := ipn.NoState; last != ipn.Running; {
-		event, err := bus.Next()
-		if err != nil {
-			return nil, stalled{last}
-		}
-		if event.ErrMessage != nil {
-			return nil, refusal{*event.ErrMessage}
-		}
-		if event.State != nil {
+		event, err := next()
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return stalled{last}
+		case err != nil:
+			return err
+		case event.ErrMessage != nil:
+			return refusal{*event.ErrMessage}
+		case event.State != nil:
 			last = *event.State
 		}
 	}
-	return n.Server.Up(ctx)
+	return nil
 }
 
 func tailnetNodes(dirs diskRegistry) attachNode {
@@ -209,6 +225,6 @@ func tailnetNodes(dirs diskRegistry) attachNode {
 			Dir: dir, Hostname: "reins", AuthKey: key,
 			ControlURL: ipn.DefaultControlURL,
 			Logf:       logger.Discard, UserLogf: logger.Discard,
-		}}, key == "", reach(ipn.DefaultControlURL))
+		}}, key == "", reach(ipn.DefaultControlURL, tshttpproxy.ProxyFromEnvironment))
 	}
 }

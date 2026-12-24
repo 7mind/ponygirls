@@ -173,15 +173,15 @@ func (m *manager) fail(ctx context.Context, n *enrollment, id owner, why *setupE
 
 func (m *manager) run(ctx context.Context, n *enrollment, id owner, key string) {
 	defer close(n.done)
+	setup, cancel := context.WithTimeout(ctx, setupTimeout)
+	// The library's synchronous Start and ListenTLS have no context argument.
+	// Publish failure at the deadline, even if cleanup has not returned yet.
+	stop := context.AfterFunc(setup, func() { m.fail(ctx, n, id, &setupError{reason: timedOut}) })
 	if key == "" {
 		m.logf("node %s: connecting from saved state", id)
 	} else {
 		m.logf("node %s: connecting with a new key", id)
 	}
-	setup, cancel := context.WithTimeout(ctx, setupTimeout)
-	// The library's synchronous Start and ListenTLS have no context argument.
-	// Publish failure at the deadline, even if cleanup has not returned yet.
-	stop := context.AfterFunc(setup, func() { m.fail(ctx, n, id, &setupError{reason: timedOut}) })
 	node, err := m.attach(setup, id, key)
 	pending := stop() // false: the deadline has published the failure, which stays
 	ready := pending && err == nil && setup.Err() == nil

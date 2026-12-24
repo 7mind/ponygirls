@@ -106,9 +106,10 @@ func TestListenerFailure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var log recorder
 		m, err := restore(make(memoryRegistry), 1, func(ctx context.Context, _ owner, _ string) (endpoint, error) {
 			return listenTailnet(ctx, s, false, reachable)
-		}, g.serve, quiet)
+		}, g.serve, log.logf)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -118,13 +119,17 @@ func TestListenerFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if m.Status(id).State != "online" {
-			t.Fatal("listener never came up")
+		if m.Status(id).State != "online" || log.count(string(id)+": online") != 1 {
+			t.Fatalf("listener never came up: %v, log %q", m.Status(id), log.lines)
 		}
 		s.listener.Close()
 		synctest.Wait()
-		if m.Status(id) != (status{State: "failed", Reason: internal}) {
-			t.Fatal("stale endpoint after listener failure")
+		if m.Status(id) != (status{State: "failed", Reason: internal}) || log.count(string(id)+": failed: internal: ") != 1 {
+			t.Fatalf("stale endpoint after listener failure: %v, log %q", m.Status(id), log.lines)
+		}
+		// The log may leave the service; the tailnet's name must not leave with it.
+		if log.count(testNode) != 0 || log.count("tenant") != 0 {
+			t.Fatalf("log names the tailnet: %q", log.lines)
 		}
 	})
 }
@@ -312,6 +317,36 @@ func TestDeadlineVerdictStays(t *testing.T) {
 		// A browser stops asking once it has seen the failure, so it must not change.
 		if got := m.Status(id); got != (status{State: "failed", Reason: timedOut}) || log.count(": failed: ") != 1 || log.count("after its deadline: refused") != 1 {
 			t.Fatalf("status %v, log %q", got, log.lines)
+		}
+	})
+}
+
+type stuckRegistry struct{ memoryRegistry }
+
+func (stuckRegistry) Forget(owner) error { return errors.New("directory is busy") }
+
+func TestFailedRemovalKeepsTheEnrollment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		id := testOwner("e")
+		var log recorder
+		m, err := restore(stuckRegistry{make(memoryRegistry)}, 1, dummyNode, waitForCancel, log.logf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.shutdown()
+		if _, err := m.Connect(id, "synthetic"); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if _, err := m.Disconnect(id); err != unavailable {
+			t.Fatalf("disconnect: %v", err)
+		}
+		// Its node is stopped, so it must not look online, and it still occupies its place.
+		if got := m.Status(id); got != (status{State: "failed", Reason: internal}) || log.count(string(id)+": could not be removed") != 1 {
+			t.Fatalf("status %v, log %q", got, log.lines)
+		}
+		if _, err := m.Connect(id, "another"); err != conflict {
+			t.Fatalf("a stuck enrollment was overwritten: %v", err)
 		}
 	})
 }
