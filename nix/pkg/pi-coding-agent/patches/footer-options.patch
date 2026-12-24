@@ -40,19 +40,19 @@ index db9f03a..0317db1 100644
  	 *
  	 * The factory receives a FooterDataProvider for data not otherwise accessible:
 diff --git a/packages/coding-agent/src/modes/interactive/components/footer.ts b/packages/coding-agent/src/modes/interactive/components/footer.ts
-index 8bb7b35..e3f7909 100644
+index 881833e..e031465 100644
 --- a/packages/coding-agent/src/modes/interactive/components/footer.ts
 +++ b/packages/coding-agent/src/modes/interactive/components/footer.ts
-@@ -2,7 +2,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
- import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+@@ -3,7 +3,7 @@ import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/p
  import type { AgentSession } from "../../../core/agent-session.ts";
+ import { getBillingLabel } from "../../../core/billing.ts";
  import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
 -import type { ContextUsage } from "../../../core/extensions/types.ts";
 +import type { ContextUsage, FooterOptions } from "../../../core/extensions/types.ts";
  import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
  import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../../../core/usage-totals.ts";
  import { theme } from "../theme/theme.ts";
-@@ -61,6 +61,7 @@ interface SessionStats {
+@@ -62,6 +62,7 @@ interface SessionStats {
   */
  export class FooterComponent implements Component {
  	private autoCompactEnabled = true;
@@ -60,7 +60,7 @@ index 8bb7b35..e3f7909 100644
  	private session: AgentSession;
  	private footerData: ReadonlyFooterDataProvider;
  	private sessionStats?: SessionStats;
-@@ -78,6 +79,11 @@ export class FooterComponent implements Component {
+@@ -79,6 +80,11 @@ export class FooterComponent implements Component {
  		this.autoCompactEnabled = enabled;
  	}
  
@@ -72,7 +72,7 @@ index 8bb7b35..e3f7909 100644
  	/**
  	 * No-op: git branch caching now handled by provider.
  	 * Kept for compatibility with existing call sites in interactive-mode.
-@@ -154,6 +160,40 @@ export class FooterComponent implements Component {
+@@ -155,6 +161,40 @@ export class FooterComponent implements Component {
  		return this.sessionStats;
  	}
  
@@ -113,7 +113,7 @@ index 8bb7b35..e3f7909 100644
  	render(width: number): string[] {
  		const state = this.session.state;
  		const { usageTotals, latestCacheHitRate, contextUsage } = this.getSessionStats();
-@@ -214,18 +254,12 @@ export class FooterComponent implements Component {
+@@ -210,18 +250,12 @@ export class FooterComponent implements Component {
  			statsParts.push(`${theme.fg("dim", "•")} ${theme.bold(theme.fg("warning", "xp"))}`);
  		}
  
@@ -134,7 +134,7 @@ index 8bb7b35..e3f7909 100644
  
  		// Calculate available space for padding (minimum 2 spaces between stats and model)
  		const minPadding = 2;
-@@ -254,38 +288,23 @@ export class FooterComponent implements Component {
+@@ -250,38 +284,23 @@ export class FooterComponent implements Component {
  			}
  		}
  

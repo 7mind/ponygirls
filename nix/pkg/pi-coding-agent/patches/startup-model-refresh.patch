@@ -30,10 +30,10 @@ index 9673ba6..c13cf6a 100644
  			const message = error instanceof Error ? error.message : String(error);
  			diagnostics.push({
 diff --git a/packages/coding-agent/src/core/model-runtime.ts b/packages/coding-agent/src/core/model-runtime.ts
-index ff5f42b..edd592f 100644
+index e8d9451..2d9b5dc 100644
 --- a/packages/coding-agent/src/core/model-runtime.ts
 +++ b/packages/coding-agent/src/core/model-runtime.ts
-@@ -107,6 +107,10 @@ interface ModelRuntimeSnapshot {
+@@ -108,6 +108,10 @@ interface ModelRuntimeSnapshot {
  	auth: ReadonlyMap<string, AuthCheck | undefined>;
  }
  
@@ -44,8 +44,8 @@ index ff5f42b..edd592f 100644
  export interface CreateModelRuntimeOptions {
  	/** Credential storage. Defaults to the file at authPath. */
  	credentials?: CredentialStore;
-@@ -925,7 +929,7 @@ export class ModelRuntime implements Models {
- 		return { aborted: result.aborted || (options.signal?.aborted ?? false), errors };
+@@ -968,7 +972,7 @@ export class ModelRuntime implements Models {
+ 		return { aborted: result.aborted || signal.aborted, errors };
  	}
  
 -	registerNativeProvider(provider: Provider): void {
@@ -53,7 +53,7 @@ index ff5f42b..edd592f 100644
  		if (!provider.id.trim()) throw new Error("Provider id must not be empty.");
  		this.extensionProviders.delete(provider.id);
  		this.nativeExtensionProviders.set(provider.id, provider);
-@@ -936,7 +940,7 @@ export class ModelRuntime implements Models {
+@@ -979,7 +983,7 @@ export class ModelRuntime implements Models {
  			configuredRequestAuthStatus(this.config.getProvider(provider.id), undefined),
  			provider.auth.oauth && !provider.auth.apiKey ? "oauth" : "api_key",
  		);
@@ -62,7 +62,7 @@ index ff5f42b..edd592f 100644
  	}
  
  	/**
-@@ -962,7 +966,7 @@ export class ModelRuntime implements Models {
+@@ -1005,7 +1009,7 @@ export class ModelRuntime implements Models {
  		};
  	}
  
@@ -71,7 +71,7 @@ index ff5f42b..edd592f 100644
  		// Validate the incoming registration on its own, like the legacy registry:
  		// a broken re-registration must throw without touching the stored config.
  		validateExtensionProvider(providerId, this.builtins.get(providerId), this.config.getProvider(providerId), config);
-@@ -982,7 +986,7 @@ export class ModelRuntime implements Models {
+@@ -1025,7 +1029,7 @@ export class ModelRuntime implements Models {
  			configuredRequestAuthStatus(this.config.getProvider(providerId), effective),
  			effective.oauth && !effective.apiKey ? "oauth" : "api_key",
  		);
@@ -80,7 +80,7 @@ index ff5f42b..edd592f 100644
  	}
  
  	unregisterProvider(providerId: string): void {
-@@ -998,7 +1002,7 @@ export class ModelRuntime implements Models {
+@@ -1041,7 +1045,7 @@ export class ModelRuntime implements Models {
  	 * several virtual models. Re-registering the same provider and id replaces the virtual model.
  	 * Throws when the id belongs to a physical model of that provider.
  	 */
@@ -89,7 +89,7 @@ index ff5f42b..edd592f 100644
  		const { provider: providerId, id } = definition;
  		if (!providerId.trim() || !id.trim()) throw new Error("Virtual model provider and id must not be empty.");
  		const existing = this.models.getModel(providerId, id);
-@@ -1016,7 +1020,7 @@ export class ModelRuntime implements Models {
+@@ -1059,7 +1063,7 @@ export class ModelRuntime implements Models {
  			this.snapshot = { ...this.snapshot, auth, configuredProviders };
  		}
  		this.updateModelSnapshot();

@@ -440,10 +440,10 @@ index c394653..a607805 100644
  export { type RenderDiffOptions, renderDiff } from "./diff.ts";
  export { DynamicBorder } from "./dynamic-border.ts";
 diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-index 41015b4..941014f 100644
+index 76c06da..2d791d5 100644
 --- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 +++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-@@ -96,6 +96,7 @@ import type {
+@@ -101,6 +101,7 @@ import type {
  	MarkdownTransformer,
  	ProjectTrustContext,
  	UserBashEventResult,
@@ -451,16 +451,16 @@ index 41015b4..941014f 100644
  	WorkingIndicatorOptions,
  } from "../../core/extensions/index.ts";
  import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
-@@ -153,7 +154,7 @@ import { AssistantMessageComponent } from "./components/assistant-message.ts";
- import { BashExecutionComponent } from "./components/bash-execution.ts";
+@@ -161,7 +162,7 @@ import { BashExecutionComponent } from "./components/bash-execution.ts";
  import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
+ import { CompactedHistoryNoticeComponent } from "./components/compacted-history-notice.ts";
  import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
 -import { CustomEditor } from "./components/custom-editor.ts";
 +import { CustomEditor, type EditorBorderContent, type EditorBorderSlot } from "./components/custom-editor.ts";
  import { CustomEntryComponent } from "./components/custom-entry.ts";
  import { CustomMessageComponent } from "./components/custom-message.ts";
  import { DynamicBorder } from "./components/dynamic-border.ts";
-@@ -244,6 +245,44 @@ function isEmbeddedStatus(editor: EditorComponent): editor is WorkingStatusEdito
+@@ -252,6 +253,44 @@ function isEmbeddedStatus(editor: EditorComponent): editor is WorkingStatusEdito
  	);
  }
  
@@ -505,7 +505,7 @@ index 41015b4..941014f 100644
  function isExpandable(obj: unknown): obj is Expandable {
  	return typeof obj === "object" && obj !== null && "setExpanded" in obj && typeof obj.setExpanded === "function";
  }
-@@ -693,9 +732,8 @@ export class InteractiveMode {
+@@ -721,9 +760,8 @@ export class InteractiveMode {
  		unsubscribe: () => void;
  	}>();
  
@@ -517,7 +517,7 @@ index 41015b4..941014f 100644
  	private widgetContainerAbove!: Container;
  	private widgetContainerBelow!: Container;
  
-@@ -2636,25 +2674,21 @@ export class InteractiveMode {
+@@ -2673,25 +2711,21 @@ export class InteractiveMode {
  	 */
  	private setExtensionWidget(
  		key: string,
@@ -549,7 +549,7 @@ index 41015b4..941014f 100644
  
  		if (Array.isArray(content)) {
  			// Wrap string array in a Container with Text components
-@@ -2666,25 +2700,28 @@ export class InteractiveMode {
+@@ -2703,25 +2737,28 @@ export class InteractiveMode {
  				container.addChild(new ThemedText(() => theme.fg("muted", "... (widget truncated)"), 1, 0));
  			}
  			component = container;
@@ -587,7 +587,7 @@ index 41015b4..941014f 100644
  		this.renderWidgets();
  	}
  
-@@ -2725,24 +2762,41 @@ export class InteractiveMode {
+@@ -2762,24 +2799,41 @@ export class InteractiveMode {
  	private static readonly MAX_WIDGET_LINES = 10;
  
  	/**
@@ -634,7 +634,7 @@ index 41015b4..941014f 100644
  			if (spacerWhenEmpty) {
  				container.addChild(new Spacer(1));
  			}
-@@ -2752,7 +2806,7 @@ export class InteractiveMode {
+@@ -2789,7 +2843,7 @@ export class InteractiveMode {
  		if (leadingSpacer) {
  			container.addChild(new Spacer(1));
  		}
@@ -643,7 +643,7 @@ index 41015b4..941014f 100644
  			container.addChild(component);
  		}
  	}
-@@ -3157,6 +3211,7 @@ export class InteractiveMode {
+@@ -3196,6 +3250,7 @@ export class InteractiveMode {
  				this.statusContainer.addChild(this.activeStatusIndicator);
  			}
  		}
@@ -1074,13 +1074,13 @@ index 0000000..8612409
 +	});
 +});
 diff --git a/packages/tui/src/components/editor.ts b/packages/tui/src/components/editor.ts
-index a7844f7..799f0a8 100644
+index 5fa61b3..5adb95d 100644
 --- a/packages/tui/src/components/editor.ts
 +++ b/packages/tui/src/components/editor.ts
-@@ -315,7 +315,7 @@ export class Editor implements Component, Focusable {
- 
- 	// Store last render geometry for cursor navigation and mouse hit-testing.
+@@ -355,7 +355,7 @@ export class Editor implements Component, Focusable {
  	private lastWidth: number = 80;
+ 	// Cursor movement and rendering share it; without it every key wrapped the whole text several times.
+ 	private visualLayout?: VisualLayout;
 -	private renderedVisibleLineCount = 1;
 +	protected renderedVisibleLineCount = 1;
  	private renderedAutocompleteHeight = 0;

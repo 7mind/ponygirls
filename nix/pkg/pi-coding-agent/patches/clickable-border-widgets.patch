@@ -137,7 +137,7 @@ index 1c1d9e1..14929c2 100644
  		return super.handleMouse(event);
  	}
 diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-index 941014f..1810ea9 100644
+index 2d791d5..36ceb74 100644
 --- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 +++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 @@ -55,6 +55,7 @@ import {
@@ -148,7 +148,7 @@ index 941014f..1810ea9 100644
  } from "@earendil-works/pi-tui";
  import chalk from "chalk";
  import { spawn } from "child_process";
-@@ -259,6 +260,14 @@ function isBorderContentEditor(editor: EditorComponent): editor is BorderContent
+@@ -267,6 +268,14 @@ function isBorderContentEditor(editor: EditorComponent): editor is BorderContent
  	);
  }
  
@@ -163,7 +163,7 @@ index 941014f..1810ea9 100644
  /** The border slot a border placement renders in, or undefined for above/below placements. */
  function borderSlotOf(placement: WidgetPlacement): EditorBorderSlot | undefined {
  	switch (placement) {
-@@ -613,7 +622,7 @@ export class InteractiveMode {
+@@ -641,7 +650,7 @@ export class InteractiveMode {
  	private autocompleteProvider: AutocompleteProvider | undefined;
  	private autocompleteProviderWrappers: AutocompleteProviderFactory[] = [];
  	private fdPath: string | undefined;
@@ -172,7 +172,7 @@ index 941014f..1810ea9 100644
  	private activeSelectorToken?: object;
  	private activeSelectorDispose?: () => void;
  	private footer: FooterComponent;
-@@ -719,7 +728,7 @@ export class InteractiveMode {
+@@ -747,7 +756,7 @@ export class InteractiveMode {
  	// Extension UI state
  	// Extension dialogs shown in the editor slot (select, confirm, input, editor, inline custom).
  	// The last entry is visible; see pushExtensionDialog().
@@ -181,7 +181,7 @@ index 941014f..1810ea9 100644
  	/** Numbers the program status sources of blocking overlays, so closing one keeps the others. */
  	private nextBlockingOverlayId = 0;
  	/**
-@@ -727,10 +736,11 @@ export class InteractiveMode {
+@@ -755,10 +764,11 @@ export class InteractiveMode {
  	 * order. Reset removes only these, not pi's own overlays.
  	 */
  	private readonly extensionOverlays = new Map<OverlayHandle, () => void>();
@@ -196,7 +196,7 @@ index 941014f..1810ea9 100644
  
  	// Extension widgets (rendered above/below the editor or in its border slots)
  	private extensionWidgets = new Map<string, ExtensionWidget>();
-@@ -825,7 +835,7 @@ export class InteractiveMode {
+@@ -853,7 +863,7 @@ export class InteractiveMode {
  			embedWorkingStatus: true,
  		});
  		this.editor = this.defaultEditor;
@@ -205,7 +205,7 @@ index 941014f..1810ea9 100644
  		this.editorContainer.addChild(this.editor as Component);
  		this.footerDataProvider = new FooterDataProvider(this.sessionManager.getCwd());
  		this.footer = new FooterComponent(this.session, this.footerDataProvider);
-@@ -2989,9 +2999,9 @@ export class InteractiveMode {
+@@ -3026,9 +3036,9 @@ export class InteractiveMode {
  	 * the previous one again. Every dialog stays answerable, so no dialog promise is left pending,
  	 * and dialogs opened from inside another dialog (for example a confirm from a custom component) work.
  	 */
@@ -217,10 +217,10 @@ index 941014f..1810ea9 100644
  		this.showTopExtensionDialog();
  	}
  
-@@ -3006,8 +3016,15 @@ export class InteractiveMode {
- 	private showTopExtensionDialog(): void {
- 		const top = this.extensionDialogs.at(-1);
+@@ -3045,8 +3055,15 @@ export class InteractiveMode {
  		const component = top?.component ?? this.editor;
+ 		// A covered dialog or the editor missed invalidations while unmounted, such as a theme change.
+ 		component.invalidate();
 +		const owner = {};
 +		this.extensionDialogBorderOwner = owner;
  		this.editorContainer.clear();
@@ -233,7 +233,7 @@ index 941014f..1810ea9 100644
  		this.ui.setFocus(component);
  		this.programStatus.setBlocked("extension-dialog", top?.blocked);
  		this.ui.requestRender();
-@@ -3043,7 +3060,7 @@ export class InteractiveMode {
+@@ -3082,7 +3099,7 @@ export class InteractiveMode {
  				() => finish(undefined),
  				{ tui: this.ui, timeout: opts?.timeout, onToggleToolsExpanded: () => this.toggleToolOutputExpansion() },
  			);
@@ -242,7 +242,7 @@ index 941014f..1810ea9 100644
  		});
  	}
  
-@@ -3103,7 +3120,7 @@ export class InteractiveMode {
+@@ -3142,7 +3159,7 @@ export class InteractiveMode {
  				() => finish(undefined),
  				{ tui: this.ui, timeout: opts?.timeout },
  			);
@@ -251,7 +251,7 @@ index 941014f..1810ea9 100644
  		});
  	}
  
-@@ -3126,7 +3143,7 @@ export class InteractiveMode {
+@@ -3165,7 +3182,7 @@ export class InteractiveMode {
  				undefined,
  				this.settingsManager.getExternalEditorCommand(),
  			);
@@ -260,7 +260,7 @@ index 941014f..1810ea9 100644
  		});
  	}
  
-@@ -3239,6 +3256,7 @@ export class InteractiveMode {
+@@ -3278,6 +3295,7 @@ export class InteractiveMode {
  		) => (Component & { dispose?(): void }) | Promise<Component & { dispose?(): void }>,
  		options?: {
  			overlay?: boolean;
@@ -268,7 +268,7 @@ index 941014f..1810ea9 100644
  			overlayOptions?: OverlayOptions | (() => OverlayOptions);
  			onHandle?: (handle: OverlayHandle) => void;
  			blocked?: BlockedStatus;
-@@ -3315,7 +3333,7 @@ export class InteractiveMode {
+@@ -3354,7 +3372,7 @@ export class InteractiveMode {
  						// Expose handle to caller for visibility control
  						options?.onHandle?.(overlayHandle);
  					} else {

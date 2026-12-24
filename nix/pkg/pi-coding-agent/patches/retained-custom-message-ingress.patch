@@ -708,7 +708,7 @@ index 9a7b322..4816cc0 100644
  	appendEntry: AppendEntryHandler;
  	appendUsage: AppendUsageHandler;
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index cf03961..531aefb 100644
+index 410af25..0e5b244 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -17,12 +17,15 @@ import {
@@ -733,9 +733,9 @@ index cf03961..531aefb 100644
  	private flushed: boolean = false;
 +	private _persistenceFault: AggregateError | undefined;
  	private fileEntries: FileEntry[] = [];
- 	private byId: Map<string, SessionEntry> = new Map();
- 	private labelsById: Map<string, string> = new Map();
-@@ -1199,22 +1203,51 @@ export class SessionManager {
+ 	/** The last getSessionName() answer and the entries it covers, see getSessionName(). */
+ 	private sessionNameCache?: { entries: FileEntry[]; length: number; name: string | undefined };
+@@ -1201,22 +1205,51 @@ export class SessionManager {
  
  	_persist(entry: SessionEntry): void {
  		if (!this.persist || !this.sessionFile) return;

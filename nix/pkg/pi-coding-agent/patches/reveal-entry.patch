@@ -277,10 +277,10 @@ index f03ff65..f669547 100644
  		setTitle: () => {},
  		custom: async <T>() => undefined as T,
 diff --git a/packages/tui/src/tui.ts b/packages/tui/src/tui.ts
-index c7f9704..079d7e4 100644
+index dfa34bd..c2324e5 100644
 --- a/packages/tui/src/tui.ts
 +++ b/packages/tui/src/tui.ts
-@@ -599,6 +599,24 @@ export class Container implements Component {
+@@ -820,6 +820,24 @@ export class Container implements Component {
  		return result;
  	}
  
@@ -297,11 +297,11 @@ index c7f9704..079d7e4 100644
 +				const inner = child.lineOffsetOf(descendant);
 +				if (inner !== undefined) return offset + inner;
 +			}
-+			offset += this.childLines.parts[index]?.length ?? 0;
++			offset += entryHeight(this.childLines.entries[index]!);
 +		}
 +		return undefined;
 +	}
 +
  	render(width: number): readonly string[] {
- 		this.childLines = renderChildLines(this.children, width, this.childLines);
- 		this.mouseLayout = updateChildMouseLayout(this.childLines, this.mouseLayout, (child) =>
+ 		return this[RENDER_CHILD_LINES](width).joinLines();
+ 	}

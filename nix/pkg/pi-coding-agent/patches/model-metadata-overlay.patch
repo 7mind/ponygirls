@@ -64,10 +64,10 @@ index 2f9529c..e59c39c 100644
  	 * Refresh this provider's model list. The returned list replaces extension-provided models.
  	 * Use context.publish({ persist: entry }) when the catalog should persist across sessions.
 diff --git a/packages/coding-agent/src/core/provider-composer.ts b/packages/coding-agent/src/core/provider-composer.ts
-index 5e9575d..d6a3e42 100644
+index d19c4ad..4be114d 100644
 --- a/packages/coding-agent/src/core/provider-composer.ts
 +++ b/packages/coding-agent/src/core/provider-composer.ts
-@@ -114,6 +114,13 @@ export interface ProviderClassifierModelConfig extends ProviderModelConfigBase {
+@@ -123,6 +123,13 @@ export interface ProviderClassifierModelConfig extends ProviderModelConfigBase {
  /** Configuration for a model within a provider. */
  export type ProviderModelConfig = ProviderChatModelConfig | ProviderImageModelConfig | ProviderClassifierModelConfig;
  
@@ -81,25 +81,32 @@ index 5e9575d..d6a3e42 100644
  /** Input type for the extension registerProvider API. */
  export interface ProviderConfigInput {
  	name?: string;
-@@ -131,6 +138,7 @@ export interface ProviderConfigInput {
+@@ -140,6 +147,7 @@ export interface ProviderConfigInput {
  	authHeader?: boolean;
  	oauth?: ExtensionOAuthConfig;
  	models?: ProviderModelConfig[];
 +	modelMetadata?: ProviderModelMetadata;
  	refreshModels?(context: RefreshModelsContext): Promise<ProviderModelConfig[]>;
+ 	getDefaultModelId?(): string | undefined;
  }
- 
-@@ -567,7 +575,34 @@ export function validateExtensionProvider(
+@@ -721,13 +729,40 @@ export function validateExtensionProvider(
  	if (extension.streamSimple && !extension.api) {
  		throw new Error(`Provider ${providerId}: "api" is required when registering streamSimple.`);
  	}
--	applyExtension(providerId, applyModelsJson(providerId, getAllProviderModels(base), modelsConfig), extension);
+-	applyExtension(
+-		providerId,
+-		applyModelsJson(providerId, getAllProviderModels(base), modelsConfig, extension),
+-		extension,
 +	applyModelMetadata(
-+		applyExtension(providerId, applyModelsJson(providerId, getAllProviderModels(base), modelsConfig), extension),
++		applyExtension(
++			providerId,
++			applyModelsJson(providerId, getAllProviderModels(base), modelsConfig, extension),
++			extension,
++		),
 +		extension.modelMetadata,
-+	);
-+}
-+
+ 	);
+ }
+ 
 +function applyModelMetadata(models: AnyModel[], metadata: ProviderModelMetadata | undefined): AnyModel[] {
 +	if (!metadata) return models;
 +	const overrides = metadata.getOverrides();
@@ -122,20 +129,22 @@ index 5e9575d..d6a3e42 100644
 +			...(limits.maxTokens === undefined ? {} : { maxTokens: limits.maxTokens }),
 +		};
 +	});
- }
- 
++}
++
  /** Compose built-in, models.json, and extension layers without reading credentials. */
-@@ -600,7 +635,7 @@ export function composeModelProvider(
+ export function composeModelProvider(
+ 	providerId: string,
+@@ -758,7 +793,7 @@ export function composeModelProvider(
  				...models.filter((model) => !isModelType(model, "chat")),
  			];
  		}
--		return models.map((model) => {
-+		return applyModelMetadata(models, extension?.modelMetadata).map((model) => {
- 			const override = config?.modelOverrides?.[model.id];
- 			return override && isModelType(model, "chat") ? applyModelOverride(model, override) : model;
- 		});
-@@ -649,11 +684,27 @@ export function composeModelProvider(
- 		getAllModels,
+-		return models.map((model) => applyModelOverrides(model, config));
++		return applyModelMetadata(models, extension?.modelMetadata).map((model) => applyModelOverrides(model, config));
+ 	};
+ 	// Validate eagerly so registration/reload reports structural errors immediately.
+ 	getAllModels();
+@@ -824,11 +859,27 @@ export function composeModelProvider(
+ 				: undefined,
  		// Extension hooks read context.credential, so they need the default credential refresh.
  		refreshModelsAuth:
 -			extension?.refreshModels || extension?.oauth?.modifyModels ? undefined : base?.refreshModelsAuth,

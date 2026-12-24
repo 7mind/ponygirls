@@ -27,10 +27,10 @@ index 6ebec930f..c4bad92f1 100644
  			/** Overlay positioning/sizing options. Can be static or a function for dynamic updates. */
  			overlayOptions?: OverlayOptions | (() => OverlayOptions);
 diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-index 7c2f201ff..deeae4fe1 100644
+index 8c78a0f..909d532 100644
 --- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 +++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-@@ -760,7 +760,13 @@ export class InteractiveMode {
+@@ -763,7 +763,13 @@ export class InteractiveMode {
  	// Extension UI state
  	// Extension dialogs shown in the editor slot (select, confirm, input, editor, inline custom).
  	// The last entry is visible; see pushExtensionDialog().
@@ -45,7 +45,7 @@ index 7c2f201ff..deeae4fe1 100644
  	/** Numbers the program status sources of blocking overlays, so closing one keeps the others. */
  	private nextBlockingOverlayId = 0;
  	/**
-@@ -1138,8 +1144,16 @@ export class InteractiveMode {
+@@ -1141,8 +1147,16 @@ export class InteractiveMode {
  	}
  
  	private stopInteractiveTui(fullscreenExitOutput: FullscreenExitOutput): void {
@@ -62,7 +62,7 @@ index 7c2f201ff..deeae4fe1 100644
  			this.switchTuiMode("regular", false, false);
  			this.renderer.renderNow();
  		}
-@@ -3098,9 +3112,18 @@ export class InteractiveMode {
+@@ -3103,9 +3117,18 @@ export class InteractiveMode {
  	 * the previous one again. Every dialog stays answerable, so no dialog promise is left pending,
  	 * and dialogs opened from inside another dialog (for example a confirm from a custom component) work.
  	 */
@@ -83,7 +83,7 @@ index 7c2f201ff..deeae4fe1 100644
  		this.showTopExtensionDialog();
  	}
  
-@@ -3108,29 +3131,60 @@ export class InteractiveMode {
+@@ -3113,12 +3136,39 @@ export class InteractiveMode {
  	private removeExtensionDialog(component: ExtensionDialogComponent): void {
  		const index = this.extensionDialogs.findIndex((dialog) => dialog.component === component);
  		if (index === -1) return;
@@ -124,7 +124,9 @@ index 7c2f201ff..deeae4fe1 100644
  		const top = this.extensionDialogs.at(-1);
 +		const fullscreen = this.extensionDialogs.some((dialog) => dialog.fullscreen);
  		const component = top?.component ?? this.editor;
- 		const owner = {};
+ 		// A covered dialog or the editor missed invalidations while unmounted, such as a theme change.
+ 		component.invalidate();
+@@ -3126,18 +3176,22 @@ export class InteractiveMode {
  		this.extensionDialogBorderOwner = owner;
  		this.editorContainer.clear();
  		const editor = this.editor;
@@ -150,7 +152,7 @@ index 7c2f201ff..deeae4fe1 100644
  		this.ui.requestRender();
  	}
  
-@@ -3368,14 +3422,17 @@ export class InteractiveMode {
+@@ -3375,14 +3429,17 @@ export class InteractiveMode {
  		) => (Component & { dispose?(): void }) | Promise<Component & { dispose?(): void }>,
  		options?: {
  			overlay?: boolean;
@@ -169,7 +171,7 @@ index 7c2f201ff..deeae4fe1 100644
  
  		return new Promise((resolve, reject) => {
  			let component: ExtensionDialogComponent | undefined;
-@@ -3445,12 +3502,16 @@ export class InteractiveMode {
+@@ -3452,12 +3509,16 @@ export class InteractiveMode {
  						// Expose handle to caller for visibility control
  						options?.onHandle?.(overlayHandle);
  					} else {
@@ -188,7 +190,7 @@ index 7c2f201ff..deeae4fe1 100644
  					reject(err);
  				});
  		});
-@@ -4357,7 +4418,7 @@ export class InteractiveMode {
+@@ -4367,7 +4428,7 @@ export class InteractiveMode {
  	 * id yet: it is the entry's own message object, which the session stores as it was emitted.
  	 */
  	private revealEntry(entryId: string): RevealEntryResult {
@@ -197,7 +199,7 @@ index 7c2f201ff..deeae4fe1 100644
  		const entry = this.sessionManager.getEntry(entryId);
  		const message = entry?.type === "message" ? entry.message : undefined;
  		const component = this.chatContainer.children.find(
-@@ -4365,7 +4426,14 @@ export class InteractiveMode {
+@@ -4375,7 +4436,14 @@ export class InteractiveMode {
  				child instanceof UserMessageComponent &&
  				(child.entryId === entryId || (message !== undefined && child.shownMessage === message)),
  		);
