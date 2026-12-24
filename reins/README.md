@@ -38,7 +38,7 @@ Use one running instance, a dedicated OS user and a fresh PostgreSQL database. T
   --target http://127.0.0.1:8723 --origin https://reins.example.org
 ```
 
-4. Sign in directly. In **Hosts**, pair the Pi hosts. For personal access, enable MagicDNS and HTTPS in the tailnet, then add a short-lived, single-use Tailscale auth key. Open the returned address from a device on that tailnet and sign in there too. TLS certificate transparency can publish the node DNS name. `Online` means the gateway opened its listener, not that any given device can reach it.
+4. Sign in directly. In **Hosts**, pair the Pi hosts. For personal access, enable MagicDNS and HTTPS in the tailnet, then add a short-lived, single-use Tailscale auth key. Open the returned address from a device on that tailnet and sign in there too. TLS certificate transparency can publish the node DNS name. `Online` means the gateway opened its listener, not that any given device can reach it. When joining fails, the gateway logs the cause; [its README](tsnet/README.md) lists the reasons.
 
 Treat the gateway state directory as credentials. Disconnecting forgets local node state, not the device entry in the Tailscale console. Disable the node there too when retiring one. Removing an account does not remove its transport; disconnect before deprovisioning. Do not reuse account IDs.
 

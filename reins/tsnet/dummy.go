@@ -59,6 +59,6 @@ func newDummyServer(host string) dummyServer {
 	}, listener: memnet.Listen(host + ":443")}
 }
 
-func dummyNode(ctx context.Context, id owner, _ string) (endpoint, error) {
-	return listenTailnet(ctx, newDummyServer("reins-"+string(id[:16])+".test.ts.net"))
+func dummyNode(ctx context.Context, id owner, key string) (endpoint, error) {
+	return listenTailnet(ctx, newDummyServer("reins-"+string(id[:16])+".test.ts.net"), key == "", func(context.Context) error { return nil })
 }

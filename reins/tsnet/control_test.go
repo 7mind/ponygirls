@@ -56,7 +56,7 @@ func wireContract(t *testing.T, dial func() net.Conn) {
 }
 
 func TestControlInProcess(t *testing.T) {
-	m, err := restore(make(memoryRegistry), 1, dummyNode, waitForCancel)
+	m, err := restore(make(memoryRegistry), 1, dummyNode, waitForCancel, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestControlUnix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := restore(make(memoryRegistry), 1, dummyNode, waitForCancel)
+	m, err := restore(make(memoryRegistry), 1, dummyNode, waitForCancel, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}

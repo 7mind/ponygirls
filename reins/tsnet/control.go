@@ -17,6 +17,7 @@ import (
 const (
 	maxLine        = 8192
 	controlTimeout = 10 * time.Second
+	keyAlphabet    = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 )
 
 type request struct {
@@ -31,9 +32,8 @@ func execute(c controller, line []byte) (status, error) {
 		return status{}, invalid
 	}
 	if r.Operation == "connect" {
-		const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 		tail, ok := strings.CutPrefix(*r.AuthKey, "tskey-auth-")
-		if !ok || len(tail) < 1 || len(tail) > 512 || strings.Trim(tail, alphabet) != "" {
+		if !ok || len(tail) < 1 || len(tail) > 512 || strings.Trim(tail, keyAlphabet) != "" {
 			return status{}, invalid
 		}
 		return c.Connect(r.Owner, *r.AuthKey)

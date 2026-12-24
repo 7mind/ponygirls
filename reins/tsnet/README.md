@@ -38,9 +38,41 @@ from browser input. One UTF-8 JSON line each way per connection, at most
   URL. It means the listener opened, not that certificate issuance or ongoing
   reachability was verified. An expired or removed node can still show
   `online` while the listener lives. Setup or listener failure gives `failed`.
+- `failed` carries a `reason`, and with `refused` a `detail`:
+  `{"state":"failed","url":"","reason":"unreachable"}`. Once published it
+  stays until the owner disconnects or the gateway restarts.
+
+  | `reason` | What the gateway established |
+  | --- | --- |
+  | `unreachable` | The node had not signed in ten seconds before the deadline, and a TCP connection to the coordination server then failed. The key has normally not been used. Check outbound access and DNS where the gateway runs. |
+  | `refused` | The coordination server answered with an error. `detail` holds its words (printable ASCII, at most 200 bytes, key-shaped text removed), for example `invalid key: API key does not exist`. |
+  | `approval-pending` | The node registered, but the tailnet had not approved the device in time. The key is used. |
+  | `magicdns-off` | The node joined a tailnet without MagicDNS. |
+  | `https-off` | The node joined, but the tailnet offers no certificate for its name: HTTPS certificates are off, or the name is not under `ts.net`. |
+  | `node-invalid` | After a restart: the enrollment has no saved node, or the saved node cannot sign in again (never registered, removed or expired). |
+  | `timeout` | The deadline passed and none of the above was established. |
+  | `internal` | The node could not start, or its listener stopped. The gateway log has the cause. |
+
+  After `approval-pending`, `magicdns-off` and `https-off` the device exists in
+  the tailnet. Remove
+  it in the admin console before joining again, or the next node gets another
+  name. Behind an HTTP proxy the gateway does not test the coordination server,
+  and reports `timeout` where it would report `unreachable`.
 - Errors: `{"error":"invalid"}`, `conflict` (already enabled), `unavailable`.
   Disconnect before retrying. Failed nodes count toward `--max-nodes` (64 by
   default); startup refuses to restore more than the configured limit.
+
+The gateway writes one line to standard error when an enrollment starts, comes
+online, fails or is removed. It names the owner, never a key or a tailnet
+name; a failure line ends with the cause:
+
+```text
+reins-tsnet: node aaaa…aaaa: connecting with a new key
+reins-tsnet: node aaaa…aaaa: failed: unreachable: dial tcp 192.200.0.105:443: i/o timeout
+```
+
+The node's own log stays discarded: it lists the tailnet's other devices and
+their addresses.
 
 Add `--dummy` for protocol tests with synthetic keys. Only the private socket
 is real. No tailnet, public listener, backend calls or persistent state.
