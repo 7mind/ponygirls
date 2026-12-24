@@ -594,7 +594,7 @@
               ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
             done
             ln -s "$PI_SDK_ROOT/node_modules/@types" node_modules/@types
-            # No test loads the file that registers the command and the /pony entry.
+            # Type-check the entry point; the session discovery test loads it through Pi.
             tsc --noEmit --strict --skipLibCheck --allowImportingTsExtensions --target ES2022 --module ESNext --moduleResolution bundler ponygirls-usage.ts
             node --test ponygirls-usage-state.test.ts
             touch $out

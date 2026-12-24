@@ -678,9 +678,15 @@ test("/usage scans every default workspace but only the active custom store", as
 	assert.equal((await scan(readOnly(first))).totals.cost, 30);
 });
 
+test("POSIX project names keep literal backslashes and drive-like directories", () => {
+	assert.notEqual(projectLabelFromCwd("/D:/work/repo"), projectLabelFromCwd("/work/repo"));
+	assert.notEqual(projectLabelFromCwd(String.raw`/srv/work\unit/project`), projectLabelFromCwd("/srv/work/unit/project"));
+});
+
 test("merged session histories group Windows and Unix checkouts by project", () => {
 	assert.equal(projectLabelFromCwd(String.raw`C:\Users\alice\dev\project\.worktrees\feature`), projectLabelFromCwd("/home/bob/dev/project"));
 	assert.equal(projectLabelFromCwd(String.raw`D:\work\repo\sub`), "work/repo");
+	assert.equal(projectLabelFromCwd(String.raw`\\server\share\repo`), projectLabelFromCwd("//server/share/repo"));
 });
 
 test("/usage preserves the split from session records through cache rebuild and reuse", async (t) => {

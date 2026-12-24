@@ -1068,6 +1068,11 @@ function emptyPeriodRawData(): PeriodRawData {
 	};
 }
 
+// Backslashes are literal on POSIX. Translate only absolute drive and UNC paths.
+function projectPath(path: string): string {
+	return /^(?:[A-Za-z]:[\\/]|\\\\)/.test(path) ? path.replaceAll("\\", "/") : path;
+}
+
 /**
  * Collapse a session cwd to a short, stable project label: `~` for the home
  * directory, up to two path segments below home (worktrees collapse to their
@@ -1075,13 +1080,10 @@ function emptyPeriodRawData(): PeriodRawData {
  */
 export function projectLabelFromCwd(cwd: string): string {
 	if (!cwd) return "(unknown)";
-	// Normalize Windows separators so backslash paths (C:\Users\me\...) match the
-	// forward-slash forms compared below. Path text after the home prefix keeps
-	// its normalized forward slashes, which is what the label displays.
-	const normalized = cwd.replaceAll("\\", "/");
+	const normalized = projectPath(cwd);
 	// Collapse any home-directory prefix to "~", not just the current user's —
 	// session stores merged from other machines can carry a different username.
-	const home = homedir().replaceAll("\\", "/");
+	const home = projectPath(homedir());
 	let homePrefix: string | null = null;
 	if (normalized === home || normalized.startsWith(home + "/")) {
 		homePrefix = home;
@@ -1097,10 +1099,8 @@ export function projectLabelFromCwd(cwd: string): string {
 	if (homePrefix !== null) return `~/${parts.slice(0, 2).join("/")}`;
 	// Windows drive paths outside a home (D:/work/repo/sub): drop the drive segment
 	// so the label keeps meaningful segments (work/repo) and stays slash-separated.
-	const segments = /^[A-Za-z]:$/.test(parts[0] ?? "") ? parts.slice(1) : parts;
-	const label = segments.slice(0, 2).join("/");
-	if (/^[A-Za-z]:\//.test(normalized)) return label;
-	return `/${label}`;
+	if (/^[A-Za-z]:\//.test(normalized)) return parts.slice(1, 3).join("/");
+	return `/${parts.slice(0, 2).join("/")}`;
 }
 
 function emptyUsageData(bounds: PeriodBounds): UsageData {
