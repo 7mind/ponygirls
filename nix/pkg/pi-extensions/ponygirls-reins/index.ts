@@ -52,18 +52,20 @@ function bind(pi: ExtensionAPI, ctx: ExtensionContext) {
   };
   let view = new ReinsView(context);
   bridge.start();
-  const badge = new Badge(ctx.ui);
+  const badge = new Badge(() => ctx.ui);
   let stopBadge = () => {};
   const showConnection = () => {
     try {
       if (current()) { badge.show(indicatorOf(bridge.connection())); return; }
+      // The session was replaced under a context that still stands: the bridge stops itself by the same test,
+      // and the indicator goes with it.
+      badge.remove();
     } catch (error) {
-      // Pi replaced the context without a shutdown: its widgets went with it.
+      // Pi replaced the context without a shutdown and took its widgets with it: the border is not this
+      // binding's to touch any more.
       if (!staleContext(error)) throw error;
     }
-    // No longer this session's binding, as the bridge finds by the same test and stops: nothing is left to show.
     stopBadge();
-    badge.remove();
   };
   showConnection();
   // The bridge moves on its own clock and tells nobody: it is read at the same pace. Without a server to reach

@@ -16,11 +16,15 @@ type WidgetHost = Pick<ExtensionContext["ui"], "setWidget">;
 
 /** The border indicator of one session: on the border while Reins is on, taken off while it is off. */
 export class Badge {
-  private readonly ui: WidgetHost;
+  private readonly host: () => WidgetHost;
   private shown: Indicator = "none";
   private redraw: (() => void) | null = null;
 
-  constructor(ui: WidgetHost) { this.ui = ui; }
+  /**
+   * `host` reads the session context's `ui` anew at every use. Pi guards that read, not the object it returns:
+   * a host kept from a replaced context would still act on the border, where the key may be another session's by now.
+   */
+  constructor(host: () => WidgetHost) { this.host = host; }
 
   /** Publishes, redraws or removes the indicator when what it is to show has changed. */
   show(indicator: Indicator): void {
@@ -29,7 +33,7 @@ export class Badge {
     this.shown = indicator;
     if (indicator === "none") { this.unpublish(); return; }
     if (before !== "none") { this.redraw?.(); return; }
-    this.ui.setWidget(BADGE_KEY, (tui, theme) => {
+    this.host().setWidget(BADGE_KEY, (tui, theme) => {
       this.redraw = () => tui.requestRender();
       const indicator = (): BorderIndicator => ({ glyph: GLYPH, failing: this.shown === "failing" });
       return {
@@ -46,7 +50,7 @@ export class Badge {
 
   private unpublish(): void {
     this.redraw = null;
-    try { this.ui.setWidget(BADGE_KEY, undefined); }
+    try { this.host().setWidget(BADGE_KEY, undefined); }
     catch (error) {
       if (!staleContext(error)) throw error;
     }

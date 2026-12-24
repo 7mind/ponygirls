@@ -14,7 +14,7 @@ test("a socket that is open but has published nothing is a failure, and an attem
 
 test("the badge is published once, redrawn in place, and taken off the border while Reins is off", () => {
   const calls: Array<{ key: string; factory: unknown; options: unknown }> = [];
-  const badge = new Badge({ setWidget: (key: string, factory: unknown, options?: unknown) => { calls.push({ key, factory, options }); } });
+  const badge = new Badge(() => ({ setWidget: (key: string, factory: unknown, options?: unknown) => { calls.push({ key, factory, options }); } }));
   badge.show("none");
   assert.deepEqual(calls.map((call) => call.key), [], "off: nothing is published");
   badge.show("live");
@@ -35,12 +35,35 @@ test("the badge is published once, redrawn in place, and taken off the border wh
   assert.equal(calls.length, 3, "published again");
 });
 
-test("removing the badge on a context that Pi has replaced is quiet; any other refusal is not", () => {
-  const refusing = (message: string) => new Badge({ setWidget: (_key: string, factory: unknown) => { if (factory === undefined) throw new Error(message); } });
-  const replaced = refusing("This extension ctx is stale after session replacement or reload.");
-  replaced.show("live");
-  replaced.remove();
-  const broken = refusing("the widget host is gone");
-  broken.show("live");
-  assert.throws(() => broken.remove(), /widget host is gone/);
+/** Pi's border as a context reaches it: reading `ui` of a replaced context throws; the host it returned before does not. */
+function border() {
+  const widgets = new Map<string, unknown>();
+  const host = { setWidget: (key: string, factory: unknown) => { if (factory === undefined) widgets.delete(key); else widgets.set(key, factory); } };
+  const context = () => {
+    const state = { replaced: false };
+    return { state, ui: () => { if (state.replaced) throw new Error("This extension ctx is stale after session replacement or reload."); return host; } };
+  };
+  return { widgets, context };
+}
+
+test("the badge of a replaced context leaves the border alone: its key may be another session's by now", () => {
+  const { widgets, context } = border();
+  const first = context(), second = context();
+  const old = new Badge(first.ui);
+  old.show("live");
+  first.state.replaced = true;
+  const successor = new Badge(second.ui);
+  successor.show("failing");
+  const published = widgets.get(BADGE_KEY);
+  old.remove();
+  assert.equal(widgets.get(BADGE_KEY), published, "the successor's indicator stands");
+  // While its own context stands, a badge does take its indicator off.
+  successor.remove();
+  assert.equal(widgets.has(BADGE_KEY), false);
+});
+
+test("a refusal of the border that is not a replaced context is not swallowed", () => {
+  const badge = new Badge(() => ({ setWidget: (_key: string, factory: unknown) => { if (factory === undefined) throw new Error("the widget host is gone"); } }));
+  badge.show("live");
+  assert.throws(() => badge.remove(), /widget host is gone/);
 });
