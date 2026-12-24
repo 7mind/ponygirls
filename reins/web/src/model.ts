@@ -18,6 +18,29 @@ export interface Session {
   prompts: boolean;
 }
 
+/** The server's bounds of a session's recent conversation, in entries and in UTF-16 units of text: the page holds
+ * no more of a session than the server does. */
+export const TAIL_ENTRIES = 200;
+export const TAIL_SIZE = 256 * 1024;
+
+/** One entry of a session's recent conversation. `key` tells entries apart for as long as their session is
+ * watched; `label` is the tool of a call or of its output, or the sort of a note. */
+export interface Entry {
+  key: number;
+  at: number | null;
+  kind: 'user' | 'assistant' | 'thinking' | 'call' | 'output' | 'note';
+  label: string;
+  text: string;
+  cut: boolean;
+  failed: boolean;
+}
+/** The recent conversation of the one session being watched, oldest first. `entries` is `null` until the server
+ * has said what it holds, and empty for a session that has sent it nothing. */
+export interface Transcript {
+  session: string;
+  entries: Entry[] | null;
+}
+
 export interface Summary {
   key: string;
   project: string;
@@ -54,6 +77,7 @@ export interface Snapshot {
   items: Summary[];
   loading: boolean;
   error: Problem | null;
+  transcript: Transcript | null;
 }
 export type NetworkFailure = 'unreachable' | 'refused' | 'approval-pending' | 'magicdns-off' | 'https-off' | 'node-invalid' | 'timeout' | 'internal';
 /** failure: why a failed enrollment failed, when the gateway said. detail: the tailnet's own words, with a refusal only. */
@@ -65,6 +89,9 @@ export interface Live {
   update(item: Summary, change: Change, text: string): Promise<Answer<{ rev: number }>>;
   prompt(session: Session, text: string): Promise<Answer<{ busy: boolean }>>;
   network(action: NetworkAction): Promise<Answer<Network>>;
+  /** Names the one session whose recent conversation the snapshot should carry, or none. A session that has left
+   * has none. */
+  watch(session: Session | null): void;
   refresh(): void;
   close(): void;
 }

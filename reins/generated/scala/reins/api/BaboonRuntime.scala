@@ -19,10 +19,12 @@ package reins.api {
   object BaboonCodecsJson extends AbstractBaboonJsonCodecs{
     register("reins.api/:#ClientFrame", Lazy(ClientFrame_JsonCodec))
     register("reins.api/:#ServerFrame", Lazy(ServerFrame_JsonCodec))
+    register("reins.api/:#EntryKind", Lazy(EntryKind_JsonCodec))
     register("reins.api/:#Session", Lazy(Session_JsonCodec))
     register("reins.api/:#Failure", Lazy(Failure_JsonCodec))
     register("reins.api/:#NetworkFailure", Lazy(NetworkFailure_JsonCodec))
     register("reins.api/:#VersionInfo", Lazy(VersionInfo_JsonCodec))
+    register("reins.api/:#Entry", Lazy(Entry_JsonCodec))
     register("reins.api/:#NetworkRequest", Lazy(NetworkRequest_JsonCodec))
     register("reins.api/:#Change", Lazy(Change_JsonCodec))
     register("reins.api/:#Summary", Lazy(Summary_JsonCodec))

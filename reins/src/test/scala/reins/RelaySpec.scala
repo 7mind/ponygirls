@@ -12,6 +12,8 @@ import zio.{IO, ZIO}
 private[reins] object Examples {
   val project = "a" * 64
   def presence(session: String): Presence = Presence("workstation", project, "Example", session, "Analyse", false, None, true, true, "0")
+  val Time = "2026-03-04T00:02:00.000Z"
+  def said(text: String): Entry = Entry(Time, EntryKind.Assistant, "", text, false, false)
   val list = Command.ListInbox(pendingOnly = true, 0)
   val prompt = Command.Prompt("Check the first result")
   val ask = Call(1, Target.Project(project), list)
@@ -93,6 +95,52 @@ abstract class Conversations extends Spec2[IO] {
         _ <- ZIO.succeed(assert(empty == Reply(2, Result.Refused(Failure.Offline))))
       } yield () }
     }
+
+    "give a reader the tail its bridge sent and what follows, and keep nothing of a bridge that left" in { (factory: SceneFactory) =>
+      check(factory) { s => for {
+        browser <- s.browser
+        _ <- browser.read
+        a <- s.bridge
+        _ <- a.send(Publish(presence("agent")))
+        first <- browser.read.map(_.asInstanceOf[Roster].sessions.head)
+        _ <- browser.send(Watch(Some(first.route)))
+        unsent <- browser.read
+        _ <- a.send(ClientFrame.Transcript(reset = true, List(said("one"), said("two"))))
+        held <- browser.read
+        _ <- a.send(ClientFrame.Transcript(reset = false, List(said("three"))))
+        more <- browser.read
+        _ <- a.send(ClientFrame.Transcript(reset = true, List(said("another branch"))))
+        replaced <- browser.read
+        // A reader that comes later is sent what the server kept.
+        _ <- browser.send(Watch(None))
+        _ <- browser.send(Watch(Some(first.route)))
+        kept <- browser.read
+        _ <- ZIO.succeed {
+          assert(unsent == ServerFrame.Transcript(first.route, reset = true, Nil))
+          assert(held == ServerFrame.Transcript(first.route, reset = true, List(said("one"), said("two"))))
+          assert(more == ServerFrame.Transcript(first.route, reset = false, List(said("three"))))
+          assert(replaced == ServerFrame.Transcript(first.route, reset = true, List(said("another branch"))))
+          assert(kept == replaced)
+        }
+        _ <- a.close
+        gone <- browser.read
+        _ <- ZIO.succeed(assert(gone == Roster(Nil)))
+        // The same session returns on another route. Nothing of the earlier connection is there to read.
+        b <- s.bridge
+        _ <- b.send(Publish(presence("agent")))
+        second <- browser.read.map(_.asInstanceOf[Roster].sessions.head)
+        _ <- ZIO.succeed(assert(second.route != first.route))
+        _ <- browser.send(Watch(Some(first.route)))
+        _ <- browser.send(Watch(Some(second.route)))
+        nothing <- browser.read
+        _ <- b.send(ClientFrame.Transcript(reset = true, List(said("sent again"))))
+        again <- browser.read
+        _ <- ZIO.succeed {
+          assert(nothing == ServerFrame.Transcript(second.route, reset = true, Nil))
+          assert(again == ServerFrame.Transcript(second.route, reset = true, List(said("sent again"))))
+        }
+      } yield () }
+    }
   }
 }
 
@@ -150,6 +198,9 @@ final class RelaySpec extends Spec2[IO] with RelayEnv {
         _ <- relay.receive(agent, Publish(presence("first")))
         fake <- relay.receive(browser, Publish(presence("fake"))).either
         wrong <- relay.receive(other, ask).either
+        // A host's token is not a reader: a bridge cannot watch another session, nor a browser write a tail.
+        peeking <- relay.receive(other, Watch(Some(agent.id))).either
+        planted <- relay.receive(browser, ClientFrame.Transcript(reset = true, Nil)).either
         swapped <- relay.receive(agent, Publish(presence("another"))).either
         _ <- relay.receive(browser, ask)
         replay <- relay.receive(browser, ask).either
@@ -159,7 +210,7 @@ final class RelaySpec extends Spec2[IO] with RelayEnv {
         _ <- relay.receive(agent, Finish(ticket, Result.Refused(Failure.Conflict)))
         got <- relay.next(browser)
         _ <- ZIO.succeed {
-          assert(List(fake, wrong, swapped, replay, forged).forall(_ == Left(Failure.Invalid)))
+          assert(List(fake, wrong, peeking, planted, swapped, replay, forged).forall(_ == Left(Failure.Invalid)))
           assert(got.contains(Reply(1, Result.Refused(Failure.Conflict))))
         }
       } yield ()
@@ -196,6 +247,86 @@ final class RelaySpec extends Spec2[IO] with RelayEnv {
         _ <- ZIO.succeed(assert(closed.isEmpty && revived == Left(Failure.Invalid)))
       } yield ()
     }
+    "show a tail to its owner's readers only, and hold one only for a session that is listed" in { (relay: Relay[IO]) =>
+      val owner = Owner("one")
+      for {
+        agent <- relay.open(owner, Side.Bridge)
+        unannounced <- relay.receive(agent, ClientFrame.Transcript(reset = true, List(said("early")))).either
+        _ <- relay.receive(agent, Publish(presence("s")))
+        _ <- relay.receive(agent, ClientFrame.Transcript(reset = true, List(said("private"))))
+        stranger <- relay.open(Owner("two"), Side.Browser)
+        _ <- relay.next(stranger)
+        _ <- relay.receive(stranger, Watch(Some(agent.id)))
+        _ <- relay.receive(stranger, ask)
+        answer <- relay.next(stranger)
+        // With its own answer read, the other account has nothing more to read: not the tail it asked to watch.
+        leaked <- relay.next(stranger).timeout(zio.Duration.fromMillis(300))
+        reader <- relay.open(owner, Side.Browser)
+        _ <- relay.next(reader)
+        _ <- relay.receive(reader, Watch(Some(agent.id)))
+        shown <- relay.next(reader)
+        _ <- ZIO.succeed {
+          assert(unannounced == Left(Failure.Invalid))
+          assert(answer.contains(Reply(1, Result.Refused(Failure.Offline))))
+          assert(leaked.isEmpty)
+          assert(shown.contains(ServerFrame.Transcript(agent.id, reset = true, List(said("private")))))
+        }
+      } yield ()
+    }
+    "bound a tail by entries and by size, restart a reader the tail left behind, and take a whole tail in one frame" in { () => ZIO.succeed {
+      def entries(from: Int, count: Int, text: Int): List[Entry] = (from until from + count).toList.map(n => said(f"$n%06d" + "x" * (text - 6)))
+      // What a browser is sent of the tail until it has nothing more to read, and the room after that.
+      def sent(room: Room, id: String): (List[ServerFrame.Transcript], Room) = Iterator.unfold(room)(r => r.take(id) match {
+        case (Some(frame: ServerFrame.Transcript), next) => Some((frame, next) -> next)
+        case _ => None
+      }).toList.unzip match { case (frames, rooms) => (frames, rooms.lastOption.getOrElse(room)) }
+      val open = Room.Empty.open("pi", Side.Bridge).flatMap(_.open("user", Side.Browser))
+        .flatMap(_.receive("pi", Publish(presence("agent")), 0L)).map(_.take("user")._2).toOption.get
+      def send(room: Room, reset: Boolean, lines: List[Entry]): Room = room.receive("pi", ClientFrame.Transcript(reset, lines), 0L).toOption.get
+      def watch(room: Room, id: String): Room = room.receive(id, Watch(Some("pi")), 0L).toOption.get
+      // A session that has sent nothing reads as an empty tail, once.
+      val (nothing, idle) = sent(watch(open, "user"), "user")
+      assert(nothing == List(ServerFrame.Transcript("pi", reset = true, Nil)) && !idle.ready("user"))
+      val (start, caught) = sent(watch(send(open, reset = true, entries(0, 10, 100)), "user"), "user")
+      assert(start == List(ServerFrame.Transcript("pi", reset = true, entries(0, 10, 100))) && !caught.ready("user"))
+
+      // More entries than a tail holds arrive while the reader is away: it gets the kept ones at once, as a restart.
+      val (catchUp, level) = sent(send(caught, reset = false, entries(10, Room.MaxTailEntries + 50, 100)), "user")
+      val kept = entries(60, Room.MaxTailEntries, 100)
+      assert(catchUp == List(ServerFrame.Transcript("pi", reset = true, kept)))
+      // A reader that keeps up is sent the new entries only.
+      val (next, _) = sent(send(level, reset = false, entries(1000, 3, 100)), "user")
+      assert(next == List(ServerFrame.Transcript("pi", reset = false, entries(1000, 3, 100))))
+      // So is a reader that stopped exactly where the kept entries now begin: nothing between is missing.
+      val (edge, _) = sent(send(level, reset = false, entries(1000, Room.MaxTailEntries, 100)), "user")
+      assert(edge == List(ServerFrame.Transcript("pi", reset = false, entries(1000, Room.MaxTailEntries, 100))))
+      // Each reader has its own place: one that starts now gets all that is kept, the other only what is new.
+      val both = send(watch(level.open("late", Side.Browser).map(_.take("late")._2).toOption.get, "late"), reset = false, entries(2000, 1, 100))
+      assert(sent(both, "user")._1 == List(ServerFrame.Transcript("pi", reset = false, entries(2000, 1, 100))))
+      assert(sent(both, "late")._1 == List(ServerFrame.Transcript("pi", reset = true, kept.drop(1) ++ entries(2000, 1, 100))))
+
+      // Large entries are dropped oldest first once the size bound is passed.
+      val large = entries(0, 100, Room.MaxEntryText)
+      val held = sent(send(level, reset = true, large), "user")._1.flatMap(_.entries)
+      assert(held == large.takeRight(held.size) && held.size < large.size)
+      assert(held.map(_.text.length).sum <= Room.MaxTailSize && (held.size + 1) * Room.MaxEntryText > Room.MaxTailSize)
+      // A whole tail is one frame in both directions, so its largest forms have to pass: every character three
+      // bytes long on the way in, where the frame is measured in bytes; every character an escape on the way out,
+      // where the browser counts characters.
+      def full(char: String): List[Entry] = List.fill(Room.MaxTailEntries)(said(char * (Room.MaxTailSize / Room.MaxTailEntries - Time.length)))
+      val wide = Wire.encode(ClientFrame.codecJson, ClientFrame.Transcript(reset = true, full("語")))
+      assert(wide.getBytes("UTF-8").length < Wire.FrameBytes && Wire.decode(ClientFrame.codecJson, wide) == Right(ClientFrame.Transcript(reset = true, full("語"))))
+      val escaped = sent(send(level, reset = true, full("\"")), "user")._1
+      assert(escaped == List(ServerFrame.Transcript("pi", reset = true, full("\""))) && Wire.encode(ServerFrame.codecJson, escaped.head).length < Wire.FrameBytes)
+      // An entry over a limit is a protocol fault of the bridge, not something to cut silently. So is a control
+      // character: tab and line feed are text, the rest is what a bridge removes.
+      assert(level.receive("pi", ClientFrame.Transcript(reset = false, List(said("a\tb\nc"))), 0L).isRight)
+      for (over <- List(said("x" * (Room.MaxEntryText + 1)), said("x").copy(label = "l" * 129), said("x").copy(at = "t" * 65),
+        said("bell \u0007"), said("csi \u009b"), said("x").copy(label = "del \u007f"))) {
+        assert(level.receive("pi", ClientFrame.Transcript(reset = false, List(over)), 0L) == Left(Failure.Invalid))
+      }
+      assert(level.receive("user", Watch(Some("r" * 65)), 0L) == Left(Failure.Invalid))
+    }}
     "expire only at the deadline, never queue a timed-out request or reuse its reply" in { () => ZIO.succeed {
       assert(Room.ReplyDeadline.toSeconds == 30)
       val initial = Room.Empty.open("pi", Side.Bridge).flatMap(_.open("user", Side.Browser))

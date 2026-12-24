@@ -99,9 +99,16 @@ export function morph(from: Node, to: Node): Node {
     return from;
   }
   // Children: a keyed child is matched by its key wherever it stands, an unkeyed one by position and kind. What stays
-  // is never moved when something is inserted before it, so a focused control keeps its focus.
+  // is never moved when something is inserted or removed before it, so a focused control keeps its focus and a
+  // selected text stays selected: keyed children that are gone leave first.
+  const wanted = new Set<string>();
+  for (const next of Array.from(to.children)) { const key = keyOf(next); if (key !== null) wanted.add(key); }
   const keyed = new Map<string, Element>();
-  for (const child of Array.from(from.children)) { const key = keyOf(child); if (key !== null && !keyed.has(key)) keyed.set(key, child); }
+  for (const child of Array.from(from.children)) {
+    const key = keyOf(child);
+    if (key === null) continue;
+    if (!wanted.has(key)) child.remove(); else if (!keyed.has(key)) keyed.set(key, child);
+  }
   let cursor: ChildNode | null = from.firstChild;
   for (const next of Array.from(to.childNodes)) {
     const key = keyOf(next);

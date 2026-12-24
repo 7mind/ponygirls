@@ -43,7 +43,7 @@ test("a saved change still has exactly one local receipt when the socket closes 
   socket.events.received(payload);
   assert.equal(bridge.connection().presence, null);
   assert.equal(bridge.connection().retryMs, TIMING.retryMs);
-  assert.equal(socket.sent.length, 1);
+  assert.ok(socket.sent.every(frame => !("Finish" in JSON.parse(frame))));
   assert.equal(store.get(session.cwd, item.id).revision, item.revision + 1);
   assert.deepEqual(session.activity, [{ kind: "answer", id: item.id, at }]);
 });

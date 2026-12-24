@@ -7,6 +7,7 @@ export const project = '8'.repeat(64);
 export const session = 'unique-session';
 export const time = '2026-03-04T00:02:00.000Z';
 export const presence = version => new api.Presence('computer', project, 'one', session, 'Fix parser', false, undefined, true, true, version);
+export const entry = (text, at) => new api.Entry(at, api.EntryKind.Assistant, '', text, false, false);
 export const summary = (id, version) => new api.Summary(id, version, api.ItemStatus.Pending, `Title ${id}`, time, session, time);
 export const full = (row, offset) => new api.Result_Detail(new api.Item(row, 'Question', 'Context', undefined,
   new api.Content_Question(['one', 'two'], [2], 'two', undefined),

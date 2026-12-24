@@ -1,11 +1,12 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
 import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
 import {Command, Command_JsonCodec} from './Command.js'
+import {Entry, Entry_JsonCodec} from './Entry.js'
 import {Presence, Presence_JsonCodec} from './Presence.js'
 import {Result, Result_JsonCodec} from './Result.js'
 import {Target, Target_JsonCodec} from './Target.js'
 
-export type ClientFrame = ClientFrame_Publish | ClientFrame_Finish | ClientFrame_Call
+export type ClientFrame = ClientFrame_Publish | ClientFrame_Finish | ClientFrame_Call | ClientFrame_Transcript | ClientFrame_Watch
 
 export const ClientFrame = {
     BaboonDomainVersion: '0.1.0',
@@ -374,6 +375,232 @@ export class ClientFrame_Call_JsonCodec {
     }
 }
 
+export class ClientFrame_Transcript implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'reins.api/[reins.api/:#ClientFrame]#Transcript' as const;
+    private readonly _reset: boolean;
+    private readonly _entries: Array<Entry>;
+
+    constructor(reset: boolean, entries: Array<Entry>) {
+        this._reset = reset
+        this._entries = entries
+    }
+
+    public get reset(): boolean {
+        return this._reset;
+    }
+    public get entries(): Array<Entry> {
+        return this._entries;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            reset: this._reset,
+            entries: this._entries
+        };
+    }
+
+    public with(overrides: {reset?: boolean; entries?: Array<Entry>}): ClientFrame_Transcript {
+        return new ClientFrame_Transcript(
+            'reset' in overrides ? overrides.reset! : this._reset,
+            'entries' in overrides ? overrides.entries! : this._entries
+        );
+    }
+
+    public static fromPlain(obj: {reset: boolean; entries: Array<Entry>}): ClientFrame_Transcript {
+        return new ClientFrame_Transcript(
+            obj.reset,
+            obj.entries
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return ClientFrame_Transcript.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return ClientFrame_Transcript.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#ClientFrame]#Transcript'
+    public baboonTypeIdentifier() {
+        return ClientFrame_Transcript.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public baboonSameInVersions() {
+        return ClientFrame_Transcript.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public baboonForwardReadable() {
+        return ClientFrame_Transcript.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public baboonMinReaderVersions() {
+        return ClientFrame_Transcript.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#ClientFrame'
+    public baboonAdtTypeIdentifier() {
+        return ClientFrame_Transcript.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): ClientFrame_Transcript_JsonCodec {
+        return ClientFrame_Transcript_JsonCodec.instance
+    }
+}
+
+export class ClientFrame_Transcript_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: ClientFrame_Transcript): unknown {
+        if (this !== ClientFrame_Transcript_JsonCodec.lazyInstance.value) {
+          return ClientFrame_Transcript_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "reset": value.reset,
+            "entries": Array.from(value.entries).map(item => Entry_JsonCodec.instance.encode(BaboonCodecContext.Default, item)),
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): ClientFrame_Transcript {
+        if (this !== ClientFrame_Transcript_JsonCodec .lazyInstance.value) {
+            return ClientFrame_Transcript_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new ClientFrame_Transcript (
+            obj["reset"] as boolean,
+            (obj["entries"] as unknown[]).map(item => Entry_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return ClientFrame_Transcript_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return ClientFrame_Transcript_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#ClientFrame]#Transcript'
+    public baboonTypeIdentifier() {
+        return ClientFrame_Transcript_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#ClientFrame'
+    public baboonAdtTypeIdentifier() {
+        return ClientFrame_Transcript_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ClientFrame_Transcript_JsonCodec())
+    public static get instance(): ClientFrame_Transcript_JsonCodec {
+        return ClientFrame_Transcript_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ClientFrame_Watch implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'reins.api/[reins.api/:#ClientFrame]#Watch' as const;
+    private readonly _route: string | undefined;
+
+    constructor(route: string | undefined) {
+        this._route = route
+    }
+
+    public get route(): string | undefined {
+        return this._route;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            route: this._route !== undefined ? this._route : undefined
+        };
+    }
+
+    public with(overrides: {route?: string | undefined}): ClientFrame_Watch {
+        return new ClientFrame_Watch(
+            'route' in overrides ? overrides.route! : this._route
+        );
+    }
+
+    public static fromPlain(obj: {route: string | undefined}): ClientFrame_Watch {
+        return new ClientFrame_Watch(
+            obj.route
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return ClientFrame_Watch.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return ClientFrame_Watch.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#ClientFrame]#Watch'
+    public baboonTypeIdentifier() {
+        return ClientFrame_Watch.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public baboonSameInVersions() {
+        return ClientFrame_Watch.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public baboonForwardReadable() {
+        return ClientFrame_Watch.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public baboonMinReaderVersions() {
+        return ClientFrame_Watch.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#ClientFrame'
+    public baboonAdtTypeIdentifier() {
+        return ClientFrame_Watch.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): ClientFrame_Watch_JsonCodec {
+        return ClientFrame_Watch_JsonCodec.instance
+    }
+}
+
+export class ClientFrame_Watch_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: ClientFrame_Watch): unknown {
+        if (this !== ClientFrame_Watch_JsonCodec.lazyInstance.value) {
+          return ClientFrame_Watch_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "route": value.route === undefined ? null : value.route,
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): ClientFrame_Watch {
+        if (this !== ClientFrame_Watch_JsonCodec .lazyInstance.value) {
+            return ClientFrame_Watch_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new ClientFrame_Watch (
+            obj["route"] === undefined || obj["route"] === null ? undefined : obj["route"] === undefined || obj["route"] === null ? undefined : obj["route"] as string,
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return ClientFrame_Watch_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return ClientFrame_Watch_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#ClientFrame]#Watch'
+    public baboonTypeIdentifier() {
+        return ClientFrame_Watch_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#ClientFrame'
+    public baboonAdtTypeIdentifier() {
+        return ClientFrame_Watch_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ClientFrame_Watch_JsonCodec())
+    public static get instance(): ClientFrame_Watch_JsonCodec {
+        return ClientFrame_Watch_JsonCodec.lazyInstance.value
+    }
+}
+
 
 export class ClientFrame_JsonCodec {
     public encode(ctx: BaboonCodecContext, value: ClientFrame): unknown {
@@ -390,6 +617,12 @@ export class ClientFrame_JsonCodec {
             if (value instanceof ClientFrame_Call) {
                 return { "Call": ClientFrame_Call_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
             }
+            if (value instanceof ClientFrame_Transcript) {
+                return { "Transcript": ClientFrame_Transcript_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
+            if (value instanceof ClientFrame_Watch) {
+                return { "Watch": ClientFrame_Watch_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
         throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
     }
     public decode(ctx: BaboonCodecContext, json: unknown): ClientFrame {
@@ -403,6 +636,8 @@ export class ClientFrame_JsonCodec {
             case "Publish": return ClientFrame_Publish_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "Finish": return ClientFrame_Finish_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "Call": return ClientFrame_Call_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "Transcript": return ClientFrame_Transcript_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "Watch": return ClientFrame_Watch_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
             default: throw new Error("Unknown ADT branch: " + key);
         }
     }

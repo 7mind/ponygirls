@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import * as api from '../.cache/test/generated/typescript/reins/api/index.js';
 import { LocalLink } from '../.cache/test/web/src/link.js';
 import { LiveClient } from '../.cache/test/web/src/live.js';
-import { exercise, fixture, full, presence, project, summary, until } from './contract.mjs';
+import { TAIL_ENTRIES, TAIL_SIZE } from '../.cache/test/web/src/model.js';
+import { entry, exercise, fixture, full, presence, project, summary, time, until } from './contract.mjs';
 
 const session = (route, version) => new api.Session(route, presence(version));
 const unused = async () => assert.fail('Unexpected call');
@@ -78,5 +79,135 @@ test('refuse a detail whose revision changed between activity pages', async () =
   await until(() => !state.loading);
   assert.deepEqual(await client.read(state.items[0]), { ok: false, error: 'conflict' });
   await until(() => state.items[0].rev === 2);
+  client.close();
+});
+
+// These sessions share an inbox as well; its list is read beside the tail and holds nothing.
+const emptyInbox = async () => success(new api.Result_Page([], undefined));
+
+test('the watched session has the tail its server sent, extended in order; nothing of another route or of an unreceived tail', () => {
+  const link = new LocalLink(emptyInbox, unused);
+  let state;
+  const client = new LiveClient(link, s => { state = s; });
+  link.publish([session('a', '1'), session('b', '1')]);
+  assert.equal(state.transcript, null);
+  const [a, b] = state.sessions;
+  client.watch(a);
+  assert.deepEqual(link.watches, ['a']);
+  assert.deepEqual(state.transcript, { session: 'a', entries: null });
+  link.say('a', false, [entry('continues nothing', time)]);
+  link.say('b', true, [entry('not asked for', time)]);
+  assert.equal(state.transcript.entries, null);
+  // A session that has sent its server nothing is known to be empty, which is not the same as not known yet.
+  link.say('a', true, []);
+  assert.deepEqual(state.transcript, { session: 'a', entries: [] });
+  link.say('a', true, [entry('one', time), new api.Entry('not a time', api.EntryKind.Output, 'bash', 'two', true, true)]);
+  link.say('a', false, [entry('three', time)]);
+  assert.deepEqual(state.transcript.entries.map(e => [e.kind, e.label, e.text, e.at, e.cut, e.failed]),
+    [['assistant', '', 'one', Date.parse(time), false, false], ['output', 'bash', 'two', null, true, true], ['assistant', '', 'three', Date.parse(time), false, false]]);
+  link.say('a', true, [entry('another branch', time)]);
+  assert.deepEqual(state.transcript.entries.map(e => e.text), ['another branch']);
+  // An entry keeps its identity for the view; a replaced tail does not reuse one.
+  link.say('a', false, [entry('next', time)]);
+  const keys = state.transcript.entries.map(e => e.key);
+  link.say('a', false, [entry('later', time)]);
+  assert.deepEqual(state.transcript.entries.map(e => e.key).slice(0, 2), keys);
+  assert.equal(new Set([...keys, ...state.transcript.entries.map(e => e.key), 1, 2, 3]).size, 6);
+
+  client.watch(b);
+  assert.deepEqual(link.watches, ['a', 'b']);
+  assert.deepEqual(state.transcript, { session: 'b', entries: null });
+  link.say('a', false, [entry('late for the route left behind', time)]);
+  assert.equal(state.transcript.entries, null);
+  client.watch(null);
+  assert.deepEqual([link.watches.at(-1), state.transcript], [null, null]);
+  client.close();
+});
+
+test('a tail that is sent again keeps the identity of the entries it repeats: the same tail, one that lost its oldest and gained a new one, another branch up to where it differs', () => {
+  const link = new LocalLink(emptyInbox, unused);
+  let state;
+  const client = new LiveClient(link, s => { state = s; });
+  link.publish([session('a', '1')]);
+  client.watch(state.sessions[0]);
+  // Two entries may be equal: each keeps its own identity, in order.
+  const texts = ['one', 'two', 'two', 'three'];
+  const say = list => link.say('a', true, list.map(text => entry(text, time)));
+  const keys = () => state.transcript.entries.map(e => e.key);
+  say(texts);
+  const first = keys();
+  assert.equal(new Set(first).size, texts.length);
+  // This page's connection returns and the server sends what it holds.
+  link.disconnect();
+  link.reconnect();
+  say(texts);
+  assert.deepEqual(keys(), first);
+  say([...texts.slice(1), 'four']);
+  assert.deepEqual(keys().slice(0, 3), first.slice(1));
+  assert.ok(!first.includes(keys()[3]));
+  const before = keys();
+  say(['two', 'two', 'another way']);
+  assert.deepEqual(keys().slice(0, 2), before.slice(0, 2));
+  assert.ok(![...first, ...before].includes(keys()[2]));
+  client.close();
+});
+
+test('the page holds no more of a session than its server: the oldest entries go by number and by size, one frame at a time', () => {
+  const link = new LocalLink(emptyInbox, unused);
+  let state;
+  const client = new LiveClient(link, s => { state = s; });
+  link.publish([session('a', '1')]);
+  client.watch(state.sessions[0]);
+  link.say('a', true, []);
+  const shown = () => state.transcript.entries.map(e => e.text.slice(0, 8));
+  for (let n = 0; n < TAIL_ENTRIES + 7; n++) link.say('a', false, [entry(`line ${String(n).padStart(3, '0')}`, time)]);
+  assert.deepEqual([shown().length, shown()[0], shown().at(-1)], [TAIL_ENTRIES, 'line 007', `line ${TAIL_ENTRIES + 6}`]);
+
+  // Entries of the largest size a server takes: it keeps as many as fit its size bound, and so does the page.
+  const large = n => entry(`big ${String(n).padStart(4, '0')}` + 'x'.repeat(8000 - 8), time);
+  const weight = 8000 + time.length;
+  const fit = Math.floor(TAIL_SIZE / weight);
+  link.say('a', true, [large(0)]);
+  for (let n = 1; n <= fit + 2; n++) link.say('a', false, [large(n)]);
+  assert.ok(fit < TAIL_ENTRIES);
+  assert.deepEqual([shown().length, shown()[0], shown().at(-1)], [fit, 'big 0003', `big ${String(fit + 2).padStart(4, '0')}`]);
+  client.close();
+});
+
+test('a tail leaves with its session and is asked for again on every connection; a lost connection keeps what was read', () => {
+  const link = new LocalLink(emptyInbox, unused);
+  let state;
+  const client = new LiveClient(link, s => { state = s; });
+  link.publish([session('a', '1'), session('b', '1')]);
+  const [a, b] = state.sessions;
+  client.watch(a);
+  link.say('a', true, [entry('held', time)]);
+
+  link.disconnect();
+  assert.deepEqual(state.transcript.entries.map(e => e.text), ['held']);
+  // A session chosen while the connection is lost is listed but not read yet: that is not the same as gone.
+  client.watch(b);
+  assert.deepEqual([link.watches, state.transcript], [['a'], { session: 'b', entries: null }]);
+  client.watch(a);
+  assert.deepEqual(state.transcript, { session: 'a', entries: null });
+  link.publish([session('a', '1'), session('b', '1')]);
+  assert.deepEqual(link.watches, ['a', 'a']);
+  link.say('a', true, [entry('sent again', time)]);
+  assert.deepEqual(state.transcript.entries.map(e => e.text), ['sent again']);
+  link.disconnect();
+  link.publish([session('a', '1'), session('b', '1')]);
+  assert.deepEqual([link.watches, state.transcript.entries.map(e => e.text)], [['a', 'a', 'a'], ['sent again']]);
+
+  // The session reconnects: its Pi has another route, and what was read of the old one is gone with it.
+  link.publish([session('c', '1')]);
+  assert.deepEqual([link.watches.at(-1), state.transcript], [null, null]);
+  link.say('a', false, [entry('for a route that left', time)]);
+  assert.equal(state.transcript, null);
+  // Nothing read stays with a page that is signed out, out of step or closed.
+  client.watch(state.sessions[0]);
+  link.say('c', true, [entry('private', time)]);
+  assert.deepEqual(state.transcript.entries.map(e => e.text), ['private']);
+  link.signal('signed-out');
+  assert.deepEqual([state.sessions, state.transcript], [[], null]);
   client.close();
 });

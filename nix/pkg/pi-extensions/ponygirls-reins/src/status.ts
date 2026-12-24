@@ -32,6 +32,7 @@ function stateOf({ connection, settings }: Reading): FactsState {
     case "configuration-error": return { text: "check server and token file", state: "error" };
     case "project-error": return { text: "cannot identify project or session", state: "error" };
     case "inbox-error": return { text: presence?.prompts ? "prompts on · inbox unavailable" : "inbox unavailable", state: "error" };
+    case "transcript-error": return { text: "connected · messages unreadable", state: "error" };
     case "protocol-error": return { text: "invalid server message", state: "error" };
     case "disconnected": return { text: "reconnecting · connection failed", state: "error" };
     case "online": {
@@ -75,6 +76,7 @@ export function presentation(reading: Reading): { overview: PonySummary; status:
     fact("Token", "PI_REINS_TOKEN_FILE", presence ? "accepted" : "not verified")];
   if (connection.state === "settings-error" || !settings) connectionFacts.push(fact("Settings", "Check reins.json and this session's overrides."));
   if (connection.state === "inbox-error" && presence) connectionFacts.push(fact("Inbox store", "unavailable", "checking again on the next poll"));
+  if (connection.state === "transcript-error") connectionFacts.push(fact("Recent messages", "not sent: session journal unreadable", "reading again on the next poll"));
   const access = [inbox, prompts];
   if (settings && !settings.projectTrusted) access.push(fact("Trust", UNTRUSTED));
   access.push(presence ? fact("Visible as", presence.name || shortId(presence.sessionId), presence.project, presence.host)

@@ -6,6 +6,7 @@ import { Bridge, type Session } from "./src/bridge.ts";
 import { childProcess, credentials, serverOrigin } from "./src/configuration.ts";
 import { DiskPreferences, DiskTokenFile, localProject, SystemClock, WebSocketTransport } from "./src/node.ts";
 import { ReinsSettings } from "./src/settings.ts";
+import { TranscriptFeed } from "./src/transcript.ts";
 import { registerUI, ReinsView, type ViewContext } from "./src/ui.ts";
 
 function bind(pi: ExtensionAPI, ctx: ExtensionContext) {
@@ -21,6 +22,7 @@ function bind(pi: ExtensionAPI, ctx: ExtensionContext) {
   let recent: RemoteAction | null | undefined;
   const session: Session = {
     sessionId, current, access: () => settings.access(), name: () => pi.getSessionName() ?? "", isIdle: () => ctx.isIdle(),
+    tail: () => new TranscriptFeed(journal),
     // Pi checks busy again after async input hooks. Specify the race policy even when idle now.
     offer: text => pi.sendUserMessage(text, { deliverAs: "followUp", expandPromptTemplates: false }),
     record(action) {

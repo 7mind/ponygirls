@@ -2,6 +2,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { JournalSource } from "@ponygirls/pi-settings";
 import type { Clock, Connection, Credentials, Events, Session, Transport } from "./bridge.ts";
 import type { Access, Overrides, Preferences, SettingsContext } from "./settings.ts";
+import { TranscriptFeed, type Branch, type Tail } from "./transcript.ts";
 import type { TokenFile } from "./configuration.ts";
 import type { RemoteAction } from "./activity.ts";
 
@@ -22,6 +23,7 @@ export class MemoryPreferences implements Preferences {
   }
 }
 
+/** A journal as pi keeps it: append-only entries, each under the leaf of its time, and a leaf that navigation can move. */
 export class MemorySession implements Session, SettingsContext {
   sessionId = "local";
   cwd = "/project";
@@ -33,17 +35,29 @@ export class MemorySession implements Session, SettingsContext {
   readonly prompts: string[] = [];
   readonly activity: RemoteAction[] = [];
   readonly entries: SessionEntry[] = [];
-  readonly sessionManager: JournalSource = {
+  leaf: string | null = null;
+  readonly sessionManager: JournalSource & Branch = {
     getSessionId: () => this.sessionId,
     getHeader: () => this.entries,
     getEntryCount: () => this.entries.length,
     getEntries: () => [...this.entries],
+    getLeafId: () => this.leaf,
+    getEntry: id => this.entries.find(entry => entry.id === id),
   };
   isProjectTrusted(): boolean { return this.trusted; }
-  appendEntry(customType: string, data: unknown): void {
-    this.entries.push({ type: "custom", customType, data, id: String(this.entries.length),
-      parentId: this.entries.at(-1)?.id ?? null, timestamp: new Date(this.entries.length).toISOString() });
+  /** Adds an entry under the leaf and moves the leaf to it. */
+  append(entry: Record<string, unknown> & { type: SessionEntry["type"] }): string {
+    const id = String(this.entries.length);
+    // The journal holds what pi wrote, of any shape.
+    this.entries.push({ timestamp: new Date(this.entries.length).toISOString(), ...entry, id, parentId: this.leaf } as SessionEntry);
+    this.leaf = id;
+    return id;
   }
+  appendEntry(customType: string, data: unknown): void { this.append({ type: "custom", customType, data }); }
+  say(role: "user" | "assistant", text: string): string {
+    return this.append({ type: "message", message: { role, content: role === "user" ? text : [{ type: "text", text }] } });
+  }
+  tail(): Tail { return new TranscriptFeed(this.sessionManager); }
   current(): boolean { return this.active; }
   access(): Access { return this.flags; }
   name(): string { return this.label; }
@@ -79,6 +93,8 @@ export class MemoryConnection implements Connection {
   readonly sent: string[] = [];
   readonly events: Events;
   private state: "connecting" | "open" | "closed" = "connecting";
+  /** What a slow network has not taken yet. */
+  pending = 0;
   constructor(events: Events) { this.events = events; }
   accept(): void {
     if (this.state !== "connecting") throw new Error("Not connecting");
@@ -86,6 +102,7 @@ export class MemoryConnection implements Connection {
     this.events.opened();
   }
   isOpen(): boolean { return this.state === "open"; }
+  buffered(): number { return this.pending; }
   send(text: string): void {
     if (!this.isOpen()) throw new Error("Connection is not open");
     this.sent.push(text);

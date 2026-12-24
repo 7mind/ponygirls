@@ -1,7 +1,8 @@
 // The signed-in Reins view: inbox, sessions, hosts. It owns what is on screen and what the person has typed (in
 // memory only, for one account: the page mounts a new App when the account changes). It sends through `Live` and
 // never repeats a request by itself.
-import type { Change, Detail, Live, Network, NetworkFailure, Problem, Session, Snapshot, Summary, User } from './live.js';
+import type { Change, Detail, Entry, Live, Network, NetworkFailure, Problem, Session, Snapshot, Summary, User } from './live.js';
+import { TAIL_ENTRIES } from './model.js';
 import { h, icon, morph, SYNC, type Child } from './dom.js';
 import {
   KIND_WORDS, PAST, afterUncertain, ago, agoWords, bridges, clock, duration, gateOf, hostRows, inboxGroups, inboxOrder, isOpen, isPending,
@@ -29,7 +30,9 @@ type Outcome =
  * nothing is written. What was written for one revision is never sent against another without their say-so. */
 interface ItemUi { mode: Mode | null; drafts: Partial<Record<Mode, string>>; chosen: number | null; sending: Change | null; outcome: Outcome | null; confirm: boolean; sync: number; basis: number | null }
 interface Receipt { readonly at: number; readonly text: string; readonly out: 'idle' | 'working' | Problem }
-interface SessionUi { draft: string; sending: boolean; receipts: Receipt[]; sync: number }
+/** `receipt`: how the last prompt sent from this tab ended. The prompt itself appears among the session's messages
+ * once Pi has read it. */
+interface SessionUi { draft: string; sending: boolean; receipt: Receipt | null; sync: number }
 /** `asked`: the revision of the summary the latest read was started for. */
 interface DetailEntry { detail: Detail | null; loading: boolean; problem: Problem | null; asked: number }
 interface Dialog { readonly title: string; readonly text: string; readonly ok: string; run(): void }
@@ -65,6 +68,16 @@ const FAILURES: Record<NetworkFailure, FailureWords> = {
     steps: ['Tell whoever runs this Reins.', 'Remove this enrollment before joining again.'] },
 };
 const NETWORK_POLL_MS = 2000;
+/** How near its end a pane counts as scrolled to it: new messages then keep it there. */
+const END_PX = 32;
+/** Who an entry is from. A call and its output carry the name of their tool, a note that of its sort. */
+const WHO: Readonly<Record<Entry['kind'], (entry: Entry) => string>> = {
+  user: () => 'You', assistant: () => 'Assistant', thinking: () => 'Thinking',
+  call: (entry) => entry.label, output: (entry) => `${entry.label} · ${entry.failed ? 'failed' : 'output'}`,
+  note: (entry) => (entry.label === '' ? 'Note' : entry.label),
+};
+/** What is read in passing is shown short until the reader asks for all of it. */
+const FOLDED: ReadonlySet<Entry['kind']> = new Set(['thinking', 'call', 'output']);
 const SEND_KEY = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘⏎' : 'Ctrl ⏎';
 /** A session on screen is one route: one connection of one Pi process. Two processes may open the same session id,
  * and a reconnect gives a new route; neither is ever the target of what was written for another route. */
@@ -73,7 +86,7 @@ const spinner = (): HTMLElement => h('span.spin', null);
 const dot = (kind: 'ok' | 'run' | 'idle' | 'off' | 'bad'): HTMLElement => h(`span.dot.dot-${kind}`, null);
 
 export class App {
-  private snapshot: Snapshot = { connection: 'connecting', sessions: [], items: [], loading: true, error: null };
+  private snapshot: Snapshot = { connection: 'connecting', sessions: [], items: [], loading: true, error: null, transcript: null };
   private view: View = 'inbox';
   private tab: Tab = 'pending';
   private selectedItem: string | null = null;
@@ -86,6 +99,15 @@ export class App {
   /** The last summary and session seen under a key, for what has left the snapshot while it is open. */
   private readonly knownItems = new Map<string, Summary>();
   private readonly knownSessions = new Map<string, Session>();
+  /** The session whose messages the server is asked for; the entries of it that the reader unfolded and those
+   * whose folded text was measured too long for its fold; the session whose messages were last brought to their
+   * end; and the entry a click folded or unfolded, until the next rendering. */
+  private watched: string | null = null;
+  private readonly unfolded = new Set<number>();
+  private readonly long = new Set<number>();
+  private endShown: string | null = null;
+  private toggled: { readonly key: number; readonly folding: boolean } | null = null;
+  private resizing = false;
   private readonly network: NetworkUi = { status: null, problem: null, busy: false, form: false, fieldError: null };
   private lostAt: number | null = null;
   private menu = false;
@@ -106,6 +128,7 @@ export class App {
     root.addEventListener('click', this.onClick);
     root.addEventListener('input', this.onInput);
     document.addEventListener('keydown', this.onKey);
+    window.addEventListener('resize', this.onResize);
     this.ticker = window.setInterval(this.tick, 1000);
     this.live = connect(user, (snapshot) => { if (!this.disposed) this.receive(snapshot); });
   }
@@ -119,6 +142,7 @@ export class App {
     this.root.removeEventListener('click', this.onClick);
     this.root.removeEventListener('input', this.onInput);
     document.removeEventListener('keydown', this.onKey);
+    window.removeEventListener('resize', this.onResize);
     this.root.replaceChildren();
   }
 
@@ -160,7 +184,7 @@ export class App {
   }
   private sessionUi(key: string): SessionUi {
     let ui = this.sessions.get(key);
-    if (ui === undefined) { ui = { draft: '', sending: false, receipts: [], sync: 0 }; this.sessions.set(key, ui); }
+    if (ui === undefined) { ui = { draft: '', sending: false, receipt: null, sync: 0 }; this.sessions.set(key, ui); }
     return ui;
   }
   private currentItem(): Summary | null { return this.selectedItem === null ? null : this.snapshot.items.find((item) => item.key === this.selectedItem) ?? null; }
@@ -276,8 +300,8 @@ export class App {
     void this.live.prompt(session, text).then((answer) => {
       if (this.disposed) return;
       ui.sending = false;
-      if (answer.ok) { ui.receipts.unshift({ at: this.env.now(), text, out: answer.value.busy ? 'working' : 'idle' }); ui.draft = ''; ui.sync++; }
-      else ui.receipts.unshift({ at: this.env.now(), text, out: answer.error });
+      if (answer.ok) { ui.receipt = { at: this.env.now(), text, out: answer.value.busy ? 'working' : 'idle' }; ui.draft = ''; ui.sync++; }
+      else ui.receipt = { at: this.env.now(), text, out: answer.error };
       this.render();
     });
   }
@@ -332,6 +356,7 @@ export class App {
       case 'read-item': { const item = this.currentItem(); if (item !== null) this.readDetail(item); break; }
       case 'next-pending': if (this.selectedItem !== null) { this.itemUi(this.selectedItem).outcome = null; this.selectedItem = nextPending(this.snapshot.items, this.selectedItem); if (this.selectedItem === null) this.show.inbox = 'list'; this.ensureDetail(); } break;
       case 'prompt': this.prompt(); return;
+      case 'unfold': { const entry = Number(key), folding = this.unfolded.delete(entry); if (!folding) this.unfolded.add(entry); this.toggled = { key: entry, folding }; break; }
       case 'copy': void this.env.copy(element.dataset['text'] ?? '').then(() => { this.say('Copied'); this.render(); }, () => { this.say('Could not copy. Select the text instead.'); this.render(); }); return;
       case 'pair': this.pairing = value === '1'; break;
       case 'tn-form': this.network.form = value === '1'; this.network.fieldError = null; break;
@@ -343,8 +368,26 @@ export class App {
       case 'account': this.menu = false; break;
       default: return;
     }
+    this.follow();
     this.render();
   };
+  /** Which folded texts fit, and whether a narrow screen shows the open session at all, depend on the width. */
+  private readonly onResize = (): void => {
+    if (this.resizing) return;
+    this.resizing = true;
+    window.requestAnimationFrame(() => { this.resizing = false; this.render(); });
+  };
+  /** The session that is open in Sessions is the one whose messages the server is asked for. A narrow screen that
+   * shows the list keeps it: whether the session is visible then depends on the width alone. */
+  private follow(): void {
+    const session = this.view === 'sessions' ? this.currentSession() : null;
+    const route = session === null ? null : routeOf(session);
+    if (route === this.watched) return;
+    this.watched = route;
+    this.unfolded.clear();
+    this.long.clear();
+    this.live.watch(session);
+  }
   private join(): void {
     const input = this.root.querySelector<HTMLInputElement>('#r-tn-key');
     if (input === null) return;
@@ -424,11 +467,62 @@ export class App {
   // ── Rendering ────────────────────────────────────────────────────────────────────────────────────────────────────
   private render(): void {
     if (this.disposed) return;
+    const before = this.place();
     this.node = morph(this.node, this.build());
     for (const area of this.root.querySelectorAll('textarea')) {
       area.style.height = 'auto';
       area.style.height = `${Math.min(area.scrollHeight + 2, window.innerHeight * 0.4)}px`;
     }
+    this.replace(before);
+  }
+  /** The pane of the open session's messages, while it has messages and is on screen. */
+  private messages(): HTMLElement | null {
+    const pane = this.root.querySelector<HTMLElement>('[data-tail]');
+    return pane === null || pane.dataset['tail'] === '' || pane.clientHeight === 0 ? null : pane;
+  }
+  /** Where the reader is in the messages before they change: at their end, or at the entries now on screen, each
+   * with the distance of its top from the pane's. For an entry that a click folds it is the entry's end instead:
+   * that is where the click was. */
+  private place(): { readonly atEnd: boolean; readonly held: readonly { readonly key: string; readonly end: boolean; readonly at: number }[] } | null {
+    const pane = this.messages();
+    if (pane === null) return null;
+    const edge = pane.getBoundingClientRect(), held: { key: string; end: boolean; at: number }[] = [];
+    for (const line of pane.querySelectorAll<HTMLElement>('.r-line')) {
+      const box = line.getBoundingClientRect(), key = line.dataset['key'] ?? '';
+      if (this.toggled !== null && key === `e${this.toggled.key}`) held.unshift({ key, end: this.toggled.folding, at: (this.toggled.folding ? box.bottom : box.top) - edge.top });
+      else if (box.bottom > edge.top && box.top < edge.bottom) held.push({ key, end: false, at: box.top - edge.top });
+    }
+    return { atEnd: this.toggled === null && pane.scrollHeight - pane.scrollTop - pane.clientHeight <= END_PX, held };
+  }
+  /** After a rendering: which folded texts do not fit, and the reader's place. The newest message is at the end:
+   * a session opens there and stays there while its reader has not scrolled away. A reader elsewhere keeps the
+   * entry they were at where it was, whatever came or went above it. */
+  private replace(before: ReturnType<App['place']>): void {
+    const pane = this.messages();
+    this.toggled = null;
+    if (pane === null) { this.endShown = null; return; }
+    // Only a text that does not fit its fold offers to show all of it. Read all, then write.
+    const changed: { readonly line: HTMLElement; readonly key: number; readonly long: boolean }[] = [];
+    for (const text of pane.querySelectorAll<HTMLElement>('.r-line-fold')) {
+      const line = text.closest<HTMLElement>('.r-line'), key = Number((line?.dataset['key'] ?? '').slice(1)), long = text.scrollHeight > text.clientHeight + 1;
+      if (line !== null && long !== this.long.has(key)) changed.push({ line, key, long });
+    }
+    for (const { line, key, long } of changed) {
+      if (long) this.long.add(key); else this.long.delete(key);
+      line.toggleAttribute('data-long', long);
+    }
+    const shown = pane.dataset['tail'] ?? null;
+    if (shown !== this.endShown || (before !== null && before.atEnd)) pane.scrollTop = pane.scrollHeight;
+    else if (before !== null) {
+      for (const { key, end, at } of before.held) {
+        const line = pane.querySelector<HTMLElement>(`.r-line[data-key="${key}"]`);
+        if (line === null) continue;
+        const box = line.getBoundingClientRect();
+        pane.scrollTop += (end ? box.bottom : box.top) - pane.getBoundingClientRect().top - at;
+        break;
+      }
+    }
+    this.endShown = shown;
   }
   private build(): HTMLElement {
     const deep = this.view !== 'hosts' && this.show[this.view] === 'detail';
@@ -471,7 +565,8 @@ export class App {
   }
   private staleBar(): HTMLElement | null {
     if (this.snapshot.connection !== 'lost') return null;
-    return h('div.stale-bar', { role: 'status' }, icon('unplug'),
+    // Keyed: it comes and goes before the view, which must stay the element it is, with its scroll and its focus.
+    return h('div.stale-bar', { 'data-key': 'stale', role: 'status' }, icon('unplug'),
       h('span.grow', null, h('b', null, 'Reconnecting.'), this.lostAt === null ? ' What you see may be out of date.' : ` This is what was known at ${clock(this.lostAt, true)}.`, ' Sending is paused; what you have written stays in this tab.'),
       h('button.btn.btn-sm', { 'data-act': 'retry', type: 'button' }, 'Retry now'));
   }
@@ -685,22 +780,26 @@ export class App {
       : receipt.out === 'working' ? [h('span.chip.chip-accent', null, 'submitted'), h('span.muted', null, 'Pi took it while the session was working; it waits behind the current turn')]
         : receipt.out === 'uncertain' ? [h('span.chip.chip-danger', null, 'not confirmed'), h('span.muted', null, 'it may or may not have reached Pi; it is not sent again')]
           : [h('span.chip.chip-danger', null, 'not sent'), h('span.muted', null, problemWords(receipt.out))];
-    return h('div.receipt', null, h('time', null, clock(receipt.at).slice(0, 5)), h('div', null, h('p', null, receipt.text), h('div.out', null, out)));
+    return h('div.receipt', { 'data-key': 'receipt' }, h('time', { title: 'Sent from this tab' }, clock(receipt.at).slice(0, 5)), h('div', null, h('p', null, receipt.text), h('div.out', null, out)));
   }
   private sessionDetail(): HTMLElement {
     const key = this.selectedSession, live = this.currentSession(), session = live ?? (key === null ? null : this.knownSessions.get(key) ?? null);
-    if (key === null || session === null) return h('div.pane-detail', null, h('div.empty', null, h('h2', null, 'Choose a session'), h('p', null, 'You see what each session is doing and what it waits for, and you can type a prompt where the session accepts them. Reins shows no transcript.')));
+    if (key === null || session === null) return h('div.pane-detail', null, h('div.empty', null, h('h2', null, 'Choose a session'), h('p', null, 'You see what each session is doing, what it waits for and its recent messages, and you can type a prompt where the session accepts them.')));
     const ui = this.sessionUi(key), stale = this.snapshot.connection !== 'live', waiting = waitingOf(this.snapshot.items, session);
     const name = sessionName(session), id = 'r-prompt';
     const area = (label: string, placeholder: string | null): HTMLElement => h('textarea.textarea', { id, rows: 2, 'data-key': `prompt:${key}`, 'data-draft': 'session', 'data-route': key, [SYNC]: ui.sync, placeholder, 'aria-label': label, value: ui.draft });
+    // How the last prompt ended stays beside the box it was written in, under the newest message.
+    const sent = ui.receipt === null ? null : this.receipt(ui.receipt);
     let composer: HTMLElement;
     if (live === null && !stale) {
       composer = h('div.composer', null, h('div.composer-in', null, h('div.notice.notice-warn', { role: 'alert' }, icon('unplug'), h('div.notice-body', null, h('span.notice-title', null, `${name} is no longer connected`),
         h('span', null, 'This connection of the session has ended. A prompt is never held for it and never sent to another connection, also when the session returns: it is then listed again and starts with an empty box.', ui.draft === '' ? '' : ' Your text is kept below for copying.'))),
-        ui.draft === '' ? null : [h('textarea.textarea', { rows: 2, readonly: true, 'data-key': `gone:${key}`, 'aria-label': 'Unsent text', value: ui.draft }), h('div.composer-actions', null, h('button.btn', { 'data-act': 'copy', 'data-text': ui.draft, type: 'button' }, icon('copy'), 'Copy text'))]));
+        ui.draft === '' ? null : [h('textarea.textarea', { rows: 2, readonly: true, 'data-key': `gone:${key}`, 'aria-label': 'Unsent text', value: ui.draft }), h('div.composer-actions', null, h('button.btn', { 'data-act': 'copy', 'data-text': ui.draft, type: 'button' }, icon('copy'), 'Copy text'))],
+        sent));
     } else if (!session.prompts) {
       composer = h('div.composer', null, h('div.composer-in', null, h('div.notice', null, icon('lock'), h('div.notice-body', null, h('span.notice-title', null, 'This session does not accept prompts'),
-        h('span', null, '“Accept prompts” is off for it. It is turned on in Pi, on the host, with ', h('code', null, '/reins settings'), '; it cannot be turned on from a browser.')))));
+        h('span', null, '“Accept prompts” is off for it. It is turned on in Pi, on the host, with ', h('code', null, '/reins settings'), '; it cannot be turned on from a browser.'))),
+        sent));
     } else {
       const busy = session.busy;
       composer = h('div.composer', null, h('div.composer-in', null,
@@ -709,11 +808,18 @@ export class App {
         area(`${busy ? 'Follow-up' : 'Prompt'} for ${name}`, busy ? 'Write a follow-up…' : 'Write a prompt…'),
         h('div.composer-actions', null,
           h('button.btn.btn-primary', { 'data-act': 'prompt', disabled: stale || ui.sending || ui.draft.trim() === '', type: 'button' }, ui.sending ? spinner() : icon('send'), busy ? 'Queue follow-up' : 'Send prompt', h('kbd', null, SEND_KEY)),
-          h('span.composer-note.grow', null, session.inbox ? 'No transcript is shown. Ask a question and its answer arrives in the Inbox.' : 'No transcript is shown, and this session’s inbox is not shared.'))));
+          session.inbox ? null : h('span.composer-note.grow', null, 'This session’s inbox is not shared.')),
+        sent));
     }
+    const read = this.snapshot.transcript, entries = read !== null && read.session === key ? read.entries : null;
+    const messages: Child = live === null && !stale ? h('p.muted.small', null, 'Reins keeps nothing of a connection that has ended.')
+      : entries === null ? h('p.muted.small', null, stale ? 'Not read before the connection was lost.' : 'Reading…')
+        : entries.length === 0 ? h('p.muted.small', null, 'Reins holds no messages of this session yet. They appear as the session writes them; a Pi that was started before it could send its messages sends none until it is restarted.')
+          : [h('p.hint', null, `The last ${TAIL_ENTRIES} entries at most; a tool call and its output are one each. Reins holds them in memory while this session is connected and drops them when it disconnects. A reply that is still being written appears when it is finished.`),
+            h('ol.tail-list', null, entries.map((entry) => this.line(entry)))];
     return h('div.pane-detail', null,
       h('div.detail-bar', null, h('button.btn.btn-ghost.btn-sm.back', { 'data-act': 'back', type: 'button' }, icon('left'), 'Sessions'), h('div.crumbs', null, h('span.proj', null, session.projectName), h('span', null, `on ${session.host}`)), h('span.push.mono.xs', { title: session.id }, shortId(session.id))),
-      h('div.pane.pane-col', { 'data-key': `session:${key}` },
+      h('div.pane.pane-col', { 'data-key': `session:${key}`, 'data-tail': entries !== null && entries.length > 0 ? key : '' },
         h('article.detail', null,
           h('header.d-head', null,
             h('div.d-kicker', null, live === null && !stale ? h('span.state', null, dot('bad'), 'disconnected') : [h('span.state', null, dot(stale ? 'off' : session.busy ? 'run' : 'idle'), this.sessionState(session)), stale ? h('span.sep', null, 'last known') : null]),
@@ -725,10 +831,16 @@ export class App {
             !session.inbox ? h('p.muted.small', null, 'This session does not share its project inbox, so its items are not visible here.')
               : waiting.length > 0 ? waiting.map((item) => h('button.mini-item', { 'data-act': 'open-item', 'data-key': item.key, type: 'button' }, h(`span.tag.tag-${item.kind}`, null, item.id), h('span.t', null, item.title), h('span.muted.xs.num', { 'data-at': item.created }, ago(item.created, this.env.now())), icon('right', true)))
                 : h('p.muted.small', null, 'Nothing. It is not waiting for you.')),
-          h('div.sect', null, h('h2.eyebrow', null, 'Sent from this tab'),
-            ui.receipts.length > 0 ? h('div', null, ui.receipts.map((receipt) => this.receipt(receipt))) : h('p.muted.small', null, 'Nothing yet. This list lives in this tab only; Reins keeps no record of prompts.'),
-            h('p.hint', null, '“Submitted” means Pi took the text. Reins is not told whether or when it runs.'))),
+          h('div.sect', { 'data-key': 'messages' }, h('h2.eyebrow', null, 'Recent messages'), messages)),
         composer));
+  }
+  private line(entry: Entry): HTMLElement {
+    const fold = FOLDED.has(entry.kind) && entry.text !== '', open = this.unfolded.has(entry.key);
+    return h(`li.line.line-${entry.kind}`, { 'data-key': `e${entry.key}`, 'data-failed': entry.failed ? 'true' : null, 'data-open': open ? 'true' : null, 'data-long': fold && !open && this.long.has(entry.key) },
+      h('div.line-head', null, h('span.line-who', null, WHO[entry.kind](entry)), entry.cut ? h('span.line-cut', null, 'shortened') : null,
+        entry.at === null ? null : h('time', { 'data-at': entry.at }, ago(entry.at, this.env.now()))),
+      entry.text === '' ? null : h('div.line-text', null, h(fold && !open ? 'div.line-fold' : 'div', null, entry.text)),
+      fold ? h('button.link-button.line-more', { 'data-act': 'unfold', 'data-key': entry.key, type: 'button' }, open ? 'Show less' : 'Show all') : null);
   }
 
   // Hosts
@@ -750,7 +862,7 @@ export class App {
         step(3, 'Point Pi at Reins', h('p', null, 'Set both variables in the environment Pi starts from (shell profile or Home Manager). They are read from there only: a project or a session cannot change them.'),
           this.codeLine(`export PI_REINS_URL=${this.env.origin}`, 'URL variable'), this.codeLine('export PI_REINS_TOKEN_FILE=~/.config/reins/token', 'token file variable'),
           tailnet === null || tailnet === '' ? null : h('p.hint', null, `A host on your tailnet can use ${tailnet} as the URL.`)),
-        step(4, 'In Pi, choose what a session shares', h('p', null, 'Run ', h('code', null, '/reins settings'), '. “Share project inbox” and “Accept prompts” are both off until you turn them on, for a session, a project or everywhere.')),
+        step(4, 'In Pi, choose what a session shares', h('p', null, 'Run ', h('code', null, '/reins settings'), '. “Share project inbox” and “Accept prompts” are both off until you turn them on, for a session, a project or everywhere. A session with either one on also sends its recent messages.')),
         step(5, 'The host appears above when its Pi connects', h('p', null, 'This page updates by itself. Nothing connects until one of the two settings is on.')))));
   }
   private tailnetCard(): HTMLElement {
@@ -796,7 +908,7 @@ export class App {
     const sessions = this.snapshot.sessions, rows = hostRows(sessions), live = this.snapshot.connection === 'live';
     const shared = new Set(sessions.filter((session) => session.inbox).map((session) => session.project)).size;
     return h('div.page', null, h('div.page-in', null,
-      h('header', null, h('h1.page-title', null, 'Hosts'), h('p.page-sub', null, 'Reins relays between this browser and the Pi sessions that are connected right now. It keeps no inbox items, prompts or transcripts: when the last Pi of a project disconnects, the project leaves this app.')),
+      h('header', null, h('h1.page-title', null, 'Hosts'), h('p.page-sub', null, 'Reins relays between this browser and the Pi sessions that are connected right now. It keeps no inbox items or prompts, and of a session only its recent messages, in memory, while it is connected: when the last Pi of a project disconnects, the project leaves this app.')),
       h('section.path', { 'aria-label': 'Access path' },
         h('div.path-node', null, h('h3', null, icon('user'), 'This browser'), h('p', null, `Signed in as ${this.user.login || this.user.displayName}.`), h('p.mono', null, this.env.origin.replace(/^https?:\/\//, ''))),
         h('div.path-link', { 'data-live': String(live) }, h('span', null, live ? 'live' : 'retrying')),

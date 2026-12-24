@@ -6,6 +6,8 @@ export * from './ClientFrame.js';
 export * from './Command.js';
 export * from './Content.js';
 export * from './DomainReinsApiFacade.js';
+export * from './Entry.js';
+export * from './EntryKind.js';
 export * from './Failure.js';
 export * from './Item.js';
 export * from './ItemStatus.js';

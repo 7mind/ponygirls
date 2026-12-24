@@ -1,7 +1,7 @@
 import * as api from '../../generated/typescript/reins/api/index.js';
 import { BrowserLink } from './browser-link.js';
-import type { Link, Signal } from './link.js';
-import type { Answer, Change, Detail, Live, NetworkAction, Problem, Session, Snapshot, Summary, User } from './model.js';
+import type { Link, Signal, Tail } from './link.js';
+import { TAIL_ENTRIES, TAIL_SIZE, type Answer, type Change, type Detail, type Entry, type Live, type NetworkAction, type Problem, type Session, type Snapshot, type Summary, type User } from './model.js';
 export type * from './model.js';
 
 export function connect(user: User, receive: (snapshot: Snapshot) => void): Live {
@@ -31,6 +31,11 @@ const asSession = ({route, presence: p}: api.Session): Session => ({
   key: route, id: p.sessionId, name: p.name, host: p.host, project: p.projectKey, projectName: p.project,
   busy: p.busy, busySince: p.busySince ? Date.parse(p.busySince) : null, inbox: p.inbox, prompts: p.prompts,
 });
+const kinds: Record<api.EntryKind, Entry['kind']> = {
+  User: 'user', Assistant: 'assistant', Thinking: 'thinking', Call: 'call', Output: 'output', Note: 'note',
+};
+const same = (a: Entry, b: Entry): boolean =>
+  a.at === b.at && a.kind === b.kind && a.cut === b.cut && a.failed === b.failed && a.label === b.label && a.text === b.text;
 
 type Source = Pick<Session, 'project' | 'projectName' | 'host'>;
 interface Inbox extends Source {
@@ -70,11 +75,16 @@ export class LiveClient implements Live {
   private readonly receive: (snapshot: Snapshot) => void;
   private closed = false;
   private reading = false;
+  /** The route the view wants to read, the route this connection's server was asked for, and what it sent. */
+  private wanted: string | null = null;
+  private asked: string | null = null;
+  private tail: { route: string; entries: Entry[] | null; weights: number[] } | null = null;
+  private keys = 0;
 
   constructor(link: Link, receive: (snapshot: Snapshot) => void) {
     this.link = link;
     this.receive = receive;
-    link.start(signal => this.onSignal(signal));
+    link.start({ signal: signal => this.onSignal(signal), transcript: tail => this.onTranscript(tail) });
   }
 
   private publish(): void {
@@ -82,7 +92,57 @@ export class LiveClient implements Live {
     const projects = [...this.projects.values()];
     this.receive({ connection: this.connection, sessions: this.sessions, items: projects.flatMap(p => p.items),
       loading: this.connection === 'live' && projects.some(p => p.loading),
-      error: projects.find(p => p.error)?.error ?? null });
+      error: projects.find(p => p.error)?.error ?? null,
+      transcript: this.tail === null ? null : { session: this.tail.route, entries: this.tail.entries } });
+  }
+
+  /** The wanted route while it is listed: what was read of a route that has left is dropped with it. The roster
+   * of a lost connection is kept, and so is what was read. This connection's server is asked for the route once. */
+  private follow(): void {
+    const route = this.sessions.some(s => s.key === this.wanted) ? this.wanted : null;
+    if (this.tail?.route !== route) this.tail = route === null ? null : { route, entries: null, weights: [] };
+    if (this.connection !== 'live' || route === this.asked) return;
+    this.asked = route;
+    this.link.watch(route);
+  }
+
+  private onTranscript(sent: Tail): void {
+    const tail = this.tail;
+    // Only the route this connection was asked for, and never a continuation of something that was not received.
+    if (this.closed || tail === null || sent.route !== this.asked || sent.route !== tail.route || (!sent.reset && tail.entries === null)) return;
+    const held = tail.entries ?? [];
+    const entries = sent.reset ? [] : [...held], weights = sent.reset ? [] : [...tail.weights];
+    // A tail that is sent again (this page reconnected, the session moved to another branch) mostly repeats what
+    // is held. An entry that is the same keeps its key, in order: what a reader unfolded and where they read
+    // belong to an entry, not to a transfer.
+    let known = 0;
+    for (const e of sent.entries) {
+      const at = Date.parse(e.at);
+      const entry: Entry = { key: 0, at: Number.isNaN(at) ? null : at, kind: kinds[e.kind], label: e.label, text: e.text, cut: e.cut, failed: e.failed };
+      let match = sent.reset ? known : held.length;
+      while (match < held.length && !same(held[match]!, entry)) match++;
+      if (match < held.length) { entry.key = held[match]!.key; known = match + 1; } else entry.key = ++this.keys;
+      entries.push(entry);
+      weights.push(e.text.length + e.label.length + e.at.length);
+    }
+    // The oldest go as on the server, so that every reader of a session ends with the same tail.
+    let size = weights.reduce((sum, weight) => sum + weight, 0), dropped = 0;
+    for (const weight of weights) {
+      if (entries.length - dropped <= TAIL_ENTRIES && size <= TAIL_SIZE) break;
+      size -= weight;
+      dropped++;
+    }
+    tail.entries = entries.slice(dropped);
+    tail.weights = weights.slice(dropped);
+    this.publish();
+  }
+
+  watch(session: Session | null): void {
+    const route = session?.key ?? null;
+    if (this.closed || route === this.wanted) return;
+    this.wanted = route;
+    this.follow();
+    this.publish();
   }
 
   private onSignal(signal: Signal): void {
@@ -113,6 +173,9 @@ export class LiveClient implements Live {
       this.projects.clear();
       this.sessions = [];
     }
+    // A new connection's server has been asked for nothing.
+    if (signal.state !== 'live') this.asked = null;
+    this.follow();
     this.publish();
     void this.load();
   }
@@ -229,6 +292,7 @@ export class LiveClient implements Live {
     this.closed = true;
     this.sessions = [];
     this.projects.clear();
+    this.tail = null;
     this.link.close();
   }
 }

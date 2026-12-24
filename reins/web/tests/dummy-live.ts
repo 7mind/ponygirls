@@ -1,15 +1,22 @@
 // A hand-written in-memory Live for the view's tests: one world of sessions and items that answers as the real
 // client is specified to (live.ts, model.ts). It lives with the tests because the production page has no way to
 // choose a transport: the bundle must not be able to show invented data.
-import type { Answer, Change, Detail, Live, Network, NetworkAction, Problem, Session, Snapshot, Summary, User } from '../src/live.js';
+import type { Answer, Change, Detail, Entry, Live, Network, NetworkAction, Problem, Session, Snapshot, Summary, User } from '../src/live.js';
+import { TAIL_ENTRIES } from '../src/model.js';
 
-export interface World { connection: Snapshot['connection']; sessions: Session[]; items: Detail[]; network: Network }
+/** `transcripts`: by route, what the server has said it holds of a session's recent conversation; a listed
+ * session without an entry here is one the server has said nothing about yet. */
+export interface World { connection: Snapshot['connection']; sessions: Session[]; items: Detail[]; network: Network; transcripts: Record<string, Entry[]> }
 type Call = 'read' | 'update' | 'prompt' | 'network';
 
 export class DummyLive implements Live {
   readonly calls: { readonly call: Call; readonly key: string; readonly text: string }[] = [];
   refreshes = 0;
   closed = false;
+  /** The route the view asked to read, whatever became of it, and the route the server answered for: only a live
+   * connection can be asked. */
+  watched: string | null = null;
+  private answered: string | null = null;
   /** Answer of the next call of a kind, once. */
   private readonly failures = new Map<Call, Problem>();
   /** When set, answers wait until `release()`. */
@@ -22,8 +29,14 @@ export class DummyLive implements Live {
   release(): void { const held = this.held ?? []; this.held = null; for (const run of held) run(); }
   emit(): void {
     if (this.closed) return;
-    const { connection, sessions, items } = this.world;
-    this.receive({ connection, sessions: sessions.map((session) => ({ ...session })), items: items.map(summary), loading: false, error: null });
+    const { connection, sessions, items, transcripts } = this.world;
+    // As the real client: only a listed session has one; a lost connection keeps what was read and reads nothing
+    // new; no more is held than a tail, the oldest entries go; an entry keeps its key for as long as it is held.
+    for (const held of Object.values(transcripts)) held.splice(0, Math.max(0, held.length - TAIL_ENTRIES));
+    const listed = sessions.some((session) => session.key === this.watched) ? this.watched : null;
+    if (connection === 'live' || this.answered !== listed) this.answered = connection === 'live' ? listed : null;
+    const transcript = listed === null ? null : { session: listed, entries: this.answered === listed ? transcripts[listed]?.map((entry) => ({ ...entry })) ?? null : null };
+    this.receive({ connection, sessions: sessions.map((session) => ({ ...session })), items: items.map(summary), loading: false, error: null, transcript });
   }
   private answer<T>(call: Call, key: string, text: string, work: () => Answer<T>): Promise<Answer<T>> {
     this.calls.push({ call, key, text });
@@ -67,6 +80,7 @@ export class DummyLive implements Live {
       return { ok: true, value: { ...this.world.network } };
     });
   }
+  watch(session: Session | null): void { this.watched = session?.key ?? null; this.emit(); }
   refresh(): void { this.refreshes++; this.emit(); }
   close(): void { this.closed = true; }
 }

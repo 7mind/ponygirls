@@ -111,9 +111,13 @@ const exercise = backend => withDemo(async ({ root, base }) => {
       await desktop.locator('textarea[data-draft=session]').fill(prompt);
       await desktop.locator('[data-act=prompt]').click();
       await waitForTurn(session, turns, 2, prompt);
+      // The session's page shows what the real session wrote down: the prompt it took and the reply to it.
+      await desktop.locator('.r-line-user .r-line-text', { hasText: prompt }).waitFor();
+      await desktop.locator('.r-line-user + .r-line-assistant .r-line-text', { hasText: 'synthetic response' }).waitFor();
+      assert.equal(await desktop.locator('.r-line-user .r-line-text', { hasText: prompt }).count(), 1);
       assert.deepEqual(errors, []);
       assert.equal(existsSync(join(root, 'agent', 'decisions', 'questions.sqlite')), backend === 'SQLite');
-      console.log(`Reins: mobile answer → ${backend} and origin turn; desktop prompt → Pi provider`);
+      console.log(`Reins: mobile answer → ${backend} and origin turn; desktop prompt → Pi provider → session page`);
     } finally { await runtime.dispose(); store.close(); }
   } finally { await browser.close(); }
 });

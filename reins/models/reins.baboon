@@ -65,17 +65,28 @@ adt Result {
   data Refused { code: Failure }
 }
 
+// One entry of a session's recent conversation, already shortened by its bridge.
+// label names the tool of a Call or its Output, and the sort of a Note.
+enum EntryKind { User Assistant Thinking Call Output Note }
+data Entry { at: str kind: EntryKind label: str text: str cut: bit failed: bit }
+
 // Browser ids strictly increase on one connection. Only the server assigns
 // tickets; a reply is valid only on the exact bridge that received it.
+// Transcript: a bridge replaces (reset) or extends the tail the server keeps
+// for its connection. Watch: a browser names the one route whose tail it
+// wants, or none.
 root adt ClientFrame {
   data Publish { presence: Presence }
   data Finish { ticket: str result: Result }
   data Call { id: i32 target: Target command: Command }
+  data Transcript { reset: bit entries: lst[Entry] }
+  data Watch { route: opt[str] }
 }
 root adt ServerFrame {
   data Roster { sessions: lst[Session] }
   data Dispatch { ticket: str command: Command }
   data Reply { id: i32 result: Result }
+  data Transcript { route: str reset: bit entries: lst[Entry] }
 }
 
 // Browser-only, same session and actor checks as account mutations.

@@ -13,6 +13,9 @@ function prompt(text: unknown) { return { Prompt: { text } }; }
 function frames(socket: MemoryConnection) {
   return socket.sent.map(text => ClientFrame.jsonCodec().decode(BaboonCodecContext.Default, JSON.parse(text)));
 }
+/** How many times the session was announced, and how many commands were answered: its tail is sent beside both. */
+function announcements(socket: MemoryConnection) { return frames(socket).filter(value => value instanceof ClientFrame_Publish).length; }
+function replies(socket: MemoryConnection) { return frames(socket).filter(value => value instanceof ClientFrame_Finish).length; }
 function presence(socket: MemoryConnection) {
   const publication = frames(socket).filter(value => value instanceof ClientFrame_Publish).at(-1);
   assert.ok(publication);
@@ -91,7 +94,7 @@ test("busy start is stable until settle, only changes publish, and a disconnecte
   const f = setup();
   const socket = f.enable();
   f.clock.advance(TIMING.pollMs);
-  assert.equal(socket.sent.length, 1);
+  assert.equal(announcements(socket), 1);
   f.session.flags.inbox = true;
   socket.events.received(wire("1", prompt("first\nline")));
   assert.deepEqual(result(socket), new Result_Submitted(false));
@@ -127,7 +130,7 @@ test("tickets are consumed before attempting an effect, even when Pi throws; not
   socket.events.received(wire("6", prompt("late")));
   socket.events.disconnected();
   assert.deepEqual(f.session.prompts, ["first"]);
-  assert.equal(second.sent.length, 1);
+  assert.deepEqual([announcements(second), replies(second)], [1, 0]);
   second.events.received(wire("1", prompt("second")));
   assert.deepEqual(f.session.prompts, ["first", "second"]);
   f.session.active = false;

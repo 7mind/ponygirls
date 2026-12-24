@@ -5,8 +5,8 @@ The signed-in view of Reins (inbox, sessions, hosts) in strict TypeScript, witho
 - `src/app.ts` renders and holds what the person typed (memory only, one account); `src/view-model.ts` is the pure
   part; `src/dom.ts` builds DOM without markup strings and patches it in place (`morph`); `src/main.ts` asks the
   account service who is signed in and mounts one `App` per account beside the shared account module.
-- `src/live.ts`, `link.ts`, `browser-link.ts`, `model.ts` implement the transport and live inbox state. The view uses
-  only the `Live` interface.
+- `src/live.ts`, `link.ts`, `browser-link.ts`, `model.ts` implement the transport and the live state: inboxes,
+  sessions and the recent messages of the session on screen. The view uses only `model.ts`.
 - `src/reins.css`: every class is prefixed `r-`; tokens come from `shared/ui-web/tokens.css`.
 - `assets/theme.js` is the shared theme loader from `shared/ui-web/theme-init.js`.
 

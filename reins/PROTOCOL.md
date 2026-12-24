@@ -1,8 +1,8 @@
 # Reins: what a connection can do
 
-Reins is a live relay, not a second inbox. The Pi host owns every answer, user action and prompt. The server knows which bridges are connected and holds messages in transit. It has no history database, offline delivery or replay. A project can remain available through another bridge on the same host after a particular session has closed.
+Reins is a live relay, not a second inbox. The Pi host owns every answer, user action and prompt. The server knows which bridges are connected and holds messages in transit. Of a connected session it also holds the recent messages, in memory and for as long as that one connection lasts. It has no history database, offline delivery or replay. A project can remain available through another bridge on the same host after a particular session has closed.
 
-The server is trusted. A compromised server can send instructions to every enabled session, including through answers to questions. Pair Pi only with a server trusted to that extent. This is not end-to-end encryption between a browser and Pi. Both public transport and tailnet transport require HTTPS and application authentication. Never expose the loopback HTTP listener to untrusted clients or let an untrusted process serve the gateway control socket.
+The server is trusted. A compromised server can send instructions to every enabled session, including through answers to questions, and can read the recent messages of every connected one. Pair Pi only with a server trusted to that extent. This is not end-to-end encryption between a browser and Pi. Both public transport and tailnet transport require HTTPS and application authentication. Never expose the loopback HTTP listener to untrusted clients or let an untrusted process serve the gateway control socket.
 
 ## Identity and transport
 
@@ -30,7 +30,10 @@ One generated JSON value per text message, at most 1 MiB. The server rejects dup
 | Sender | Frame | Meaning |
 | --- | --- | --- |
 | Bridge, `/api/v1/bridge` | `Publish` | Announce the session and enabled capabilities; repeat on status or inbox changes. No transcript or inbox body. Host, session id and project key cannot change on a connection. |
+| Bridge | `Transcript` | After `Publish`. `reset` replaces the tail the server holds for this connection, as on a move to another branch; otherwise the entries extend it. An entry has at most 8,000 UTF-16 units of text, 128 of label and 64 of time, and no control character but tab and line feed. |
 | Server → browser, `/api/v1/browser` | `Roster` | Replace the previous roster, including on initial connection. Collapse inboxes by project key, never by display name. Changes in `inboxVersion` invalidate a prior read. |
+| Browser | `Watch` | Name the one route whose tail this connection wants, or none; it holds until the next `Watch`. A route that has left has no tail to send. |
+| Server → browser | `Transcript` | The watched route's tail: first all of it in one frame (`reset`), then what is added. `reset` again means: what follows replaces what was sent. A session that has sent nothing reads as an empty tail. |
 | Browser | `Call` | Strictly increasing positive id on this socket. `Target.Project` for inbox commands; `Target.Session` for a prompt, using the exact current route. |
 | Server → bridge | `Dispatch` | Single command and a fresh ticket. Only that connection can finish it. No alternate recipient after dispatch. |
 | Bridge | `Finish` | Return the result for this ticket. Late replies to expired calls are discarded. |
@@ -46,3 +49,13 @@ A bridge's project key represents the host's selected inbox store and canonical 
 - A plain `Prompt` can be offered to an idle Pi or handed to its in-process follow-up mechanism when busy. `Submitted` is not proof of execution or persistence. It is never a remote shell or a Pi command channel.
 - Before dispatch, a vanished target is `Offline`. After dispatch, a missing acknowledgement is `Uncertain`. A lost browser connection can also leave the result unknown. Re-read the inbox or inspect Pi before taking further action. Neither reconnects nor timeouts replay prompts or answers.
 - Calls expire after 30 seconds; the next activity or heartbeat collects expired calls. An overloaded bridge can return `Busy`. A browser that stops consuming results is disconnected rather than accumulating an unbounded outbox.
+
+## Recent messages
+
+- A tail is the newest entries of one connection's session: at most 200, and at most 256 KiB of text (UTF-16 units). Older entries are dropped as newer ones arrive. The bridge chooses and shortens what it sends: finished messages of the current branch, with tool calls and their output; never the system prompt, images or what Pi hides. A reply that is still being written is sent when it is finished.
+- The server keeps a tail in memory only, under the account and the route of the connection that sent it. Closing that connection removes it at once. Nothing of it survives for the session's next connection, which sends its tail again.
+- Only browsers of the same account can read a tail, one route per browser connection; a bridge cannot read one. A reader that falls behind what the tail still holds is restarted with `reset` instead of being sent a tail with a gap.
+- A whole tail fits one frame, so a reader never holds half of one: without control characters, 256 KiB of text with its entries stay below the 1 MiB frame limit in either direction. A `Transcript` before `Publish`, or with an entry that breaks a limit, ends the connection.
+- If the bridge cannot read its session's journal, it replaces the tail with an empty one and reads again from the start; the inbox and prompts go on.
+- An account can have 64 bridges, so its tails can hold about 32 MiB at most. No limit spans accounts: give the server memory for the accounts it has.
+- A Pi whose extension is older than this part of the protocol stays connected and sends no messages; a Pi with this extension is refused by an older server. Upgrade the server first.

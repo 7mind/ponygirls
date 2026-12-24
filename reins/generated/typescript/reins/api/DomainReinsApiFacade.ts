@@ -8,6 +8,8 @@ import { Change, Change_JsonCodec } from './Change.js';
 import { ClientFrame, ClientFrame_JsonCodec } from './ClientFrame.js';
 import { Command, Command_JsonCodec } from './Command.js';
 import { Content, Content_JsonCodec } from './Content.js';
+import { Entry, Entry_JsonCodec } from './Entry.js';
+import { EntryKind, EntryKind_JsonCodec } from './EntryKind.js';
 import { Failure, Failure_JsonCodec } from './Failure.js';
 import { Item, Item_JsonCodec } from './Item.js';
 import { ItemStatus, ItemStatus_JsonCodec } from './ItemStatus.js';
@@ -31,6 +33,8 @@ class DomainReinsApiV0_1_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(ClientFrame_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ClientFrame_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(Command_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Command_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(Content_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Content_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(Entry_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Entry_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(EntryKind_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => EntryKind_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(Failure_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Failure_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(Item_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Item_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ItemStatus_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ItemStatus_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -67,6 +71,8 @@ class DomainReinsApiV0_1_0Meta implements BaboonMeta {
         "reins.api/:#ClientFrame": ['0.1.0'],
         "reins.api/:#Command": ['0.1.0'],
         "reins.api/:#Content": ['0.1.0'],
+        "reins.api/:#Entry": ['0.1.0'],
+        "reins.api/:#EntryKind": ['0.1.0'],
         "reins.api/:#Failure": ['0.1.0'],
         "reins.api/:#Item": ['0.1.0'],
         "reins.api/:#ItemStatus": ['0.1.0'],
@@ -89,6 +95,8 @@ class DomainReinsApiV0_1_0Meta implements BaboonMeta {
         "reins.api/[reins.api/:#ClientFrame]#Call": ['0.1.0'],
         "reins.api/[reins.api/:#ClientFrame]#Finish": ['0.1.0'],
         "reins.api/[reins.api/:#ClientFrame]#Publish": ['0.1.0'],
+        "reins.api/[reins.api/:#ClientFrame]#Transcript": ['0.1.0'],
+        "reins.api/[reins.api/:#ClientFrame]#Watch": ['0.1.0'],
         "reins.api/[reins.api/:#Command]#ListInbox": ['0.1.0'],
         "reins.api/[reins.api/:#Command]#Prompt": ['0.1.0'],
         "reins.api/[reins.api/:#Command]#ReadItem": ['0.1.0'],
@@ -107,6 +115,7 @@ class DomainReinsApiV0_1_0Meta implements BaboonMeta {
         "reins.api/[reins.api/:#ServerFrame]#Dispatch": ['0.1.0'],
         "reins.api/[reins.api/:#ServerFrame]#Reply": ['0.1.0'],
         "reins.api/[reins.api/:#ServerFrame]#Roster": ['0.1.0'],
+        "reins.api/[reins.api/:#ServerFrame]#Transcript": ['0.1.0'],
         "reins.api/[reins.api/:#Target]#Project": ['0.1.0'],
         "reins.api/[reins.api/:#Target]#Session": ['0.1.0'],
     };
@@ -116,6 +125,8 @@ class DomainReinsApiV0_1_0Meta implements BaboonMeta {
         "reins.api/:#ClientFrame": { '0.1.0': 'identical' },
         "reins.api/:#Command": { '0.1.0': 'identical' },
         "reins.api/:#Content": { '0.1.0': 'identical' },
+        "reins.api/:#Entry": { '0.1.0': 'identical' },
+        "reins.api/:#EntryKind": { '0.1.0': 'identical' },
         "reins.api/:#Failure": { '0.1.0': 'identical' },
         "reins.api/:#Item": { '0.1.0': 'identical' },
         "reins.api/:#ItemStatus": { '0.1.0': 'identical' },
@@ -138,6 +149,8 @@ class DomainReinsApiV0_1_0Meta implements BaboonMeta {
         "reins.api/[reins.api/:#ClientFrame]#Call": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#ClientFrame]#Finish": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#ClientFrame]#Publish": { '0.1.0': 'identical' },
+        "reins.api/[reins.api/:#ClientFrame]#Transcript": { '0.1.0': 'identical' },
+        "reins.api/[reins.api/:#ClientFrame]#Watch": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#Command]#ListInbox": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#Command]#Prompt": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#Command]#ReadItem": { '0.1.0': 'identical' },
@@ -156,6 +169,7 @@ class DomainReinsApiV0_1_0Meta implements BaboonMeta {
         "reins.api/[reins.api/:#ServerFrame]#Dispatch": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#ServerFrame]#Reply": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#ServerFrame]#Roster": { '0.1.0': 'identical' },
+        "reins.api/[reins.api/:#ServerFrame]#Transcript": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#Target]#Project": { '0.1.0': 'identical' },
         "reins.api/[reins.api/:#Target]#Session": { '0.1.0': 'identical' },
     };

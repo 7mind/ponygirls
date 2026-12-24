@@ -12,8 +12,8 @@ export const FILENAME = "reins.json";
 export const SESSION_SETTING = "ponygirls.reins.settings";
 export const KEYS = ["inbox", "prompts"] as const;
 export const FIELDS = {
-  inbox: scopedBooleanField("Share project inbox", "Your signed-in browsers can read and update this project's inbox, including items from closed sessions. Trust the server with those items and session details."),
-  prompts: scopedBooleanField("Accept prompts", "Your signed-in browsers can prompt this session with all its permissions. Trust the server with prompts and session details."),
+  inbox: scopedBooleanField("Share project inbox", "Your signed-in browsers can read and update this project's inbox, including items from closed sessions, and read this session's recent messages. Trust the server with those items, the messages and session details."),
+  prompts: scopedBooleanField("Accept prompts", "Your signed-in browsers can prompt this session with all its permissions and read its recent messages. Trust the server with prompts, the messages and session details."),
 };
 
 export interface Preferences {

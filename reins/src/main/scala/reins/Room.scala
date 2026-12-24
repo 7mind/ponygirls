@@ -4,8 +4,9 @@ import reins.api.*
 import scala.concurrent.duration.*
 
 // One account. The only copy of a command is in the queue until its one dispatch.
+// A bridge's tail lives here and nowhere else: it leaves with the bridge.
 private[reins] final case class Room(
-  bridges: Map[String, Option[Presence]],
+  bridges: Map[String, Room.Bridge],
   browsers: Map[String, Room.Browser],
   pending: Vector[Room.Pending],
   serial: Long,
@@ -19,8 +20,8 @@ private[reins] final case class Room(
   def open(id: String, side: Side): Either[Failure, Room] =
     if (contains(id)) Left(Failure.Invalid)
     else side match {
-      case Side.Browser if browsers.size < MaxBrowsers => Right(copy(browsers = browsers.updated(id, Browser(0, true, Vector.empty))))
-      case Side.Bridge if bridges.size < MaxBridges => Right(copy(bridges = bridges.updated(id, None)))
+      case Side.Browser if browsers.size < MaxBrowsers => Right(copy(browsers = browsers.updated(id, Browser(0, true, Vector.empty, None))))
+      case Side.Bridge if bridges.size < MaxBridges => Right(copy(bridges = bridges.updated(id, Bridge(None, Tail.Empty))))
       case _ => Left(Failure.Busy)
     }
 
@@ -46,19 +47,35 @@ private[reins] final case class Room(
   }
 
   private def publish(id: String, p: Presence): Either[Failure, Room] = {
-    val previous = bridges(id)
+    val bridge = bridges(id)
+    val previous = bridge.presence
     if (!valid(p) || previous.exists(old => old.sessionId != p.sessionId || old.projectKey != p.projectKey || old.host != p.host)) Left(Failure.Invalid)
     else if (previous.contains(p)) Right(this)
-    else Right(copy(bridges = bridges.updated(id, Some(p))).cancel(t => t.bridge == id && t.queued.exists {
+    else Right(copy(bridges = bridges.updated(id, bridge.copy(presence = Some(p)))).cancel(t => t.bridge == id && t.queued.exists {
       case _: Command.Prompt => !p.prompts
       case _ => !p.inbox
     }).refresh)
   }
 
+  // Only a session that is listed has a tail to read.
+  private def transcript(id: String, frame: ClientFrame.Transcript): Either[Failure, Room] = {
+    val bridge = bridges(id)
+    if (bridge.presence.isEmpty || !frame.entries.forall(valid)) Left(Failure.Invalid)
+    else {
+      val base = if (frame.reset) Tail(Vector.empty, 0, 0L, bridge.tail.epoch + 1) else bridge.tail
+      Right(copy(bridges = bridges.updated(id, bridge.copy(tail = base.extended(frame.entries)))))
+    }
+  }
+
+  // A watch is a route and how far its reader got: it is sent the tail that route has and what is added to it.
+  private def watch(id: String, route: Option[String]): Either[Failure, Room] =
+    if (route.exists(_.length > MaxRoute)) Left(Failure.Invalid)
+    else Right(copy(browsers = browsers.updated(id, browsers(id).copy(watch = route.map(Watch(_, Unseen, 0L))))))
+
   private def target(call: ClientFrame.Call): Option[String] = (call.target, call.command) match {
-    case (Target.Session(id), _: Command.Prompt) => bridges.get(id).flatten.filter(_.prompts).map(_ => id)
+    case (Target.Session(id), _: Command.Prompt) => bridges.get(id).flatMap(_.presence).filter(_.prompts).map(_ => id)
     case (Target.Project(key), _: Command.Prompt) => None
-    case (Target.Project(key), _) => bridges.collectFirst { case (id, Some(p)) if p.inbox && p.projectKey == key => id }
+    case (Target.Project(key), _) => bridges.collectFirst { case (id, Bridge(Some(p), _)) if p.inbox && p.projectKey == key => id }
     case _ => None
   }
 
@@ -81,6 +98,8 @@ private[reins] final case class Room(
 
   def receive(id: String, input: ClientFrame, now: Long): Either[Failure, Room] = input match {
     case ClientFrame.Publish(p) if bridges.contains(id) => publish(id, p)
+    case frame: ClientFrame.Transcript if bridges.contains(id) => transcript(id, frame)
+    case ClientFrame.Watch(route) if browsers.contains(id) => watch(id, route)
     case call: ClientFrame.Call if browsers.contains(id) => dispatch(id, browsers(id), call, now)
     case ClientFrame.Finish(ticket, result) if bridges.contains(id) => pending.find(_.ticket == ticket) match {
       case None => Right(this) // A late reply cannot be reassigned to a newer request.
@@ -91,15 +110,29 @@ private[reins] final case class Room(
     case _ => Left(Failure.Invalid)
   }
 
-  def ready(id: String): Boolean = !contains(id) || browsers.get(id).exists(b => b.dirty || b.replies.nonEmpty) ||
+  // What a watching browser has not been sent: nothing yet, the tail was replaced since, or it grew.
+  private def unsent(b: Browser): Option[(Watch, Tail)] = for {
+    w <- b.watch
+    tail <- bridges.get(w.route).map(_.tail)
+    if w.epoch != tail.epoch || w.next < tail.end
+  } yield (w, tail)
+
+  def ready(id: String): Boolean = !contains(id) || browsers.get(id).exists(b => b.dirty || b.replies.nonEmpty || unsent(b).isDefined) ||
     pending.exists(p => p.bridge == id && p.queued.isDefined)
 
   def take(id: String): (Option[ServerFrame], Room) = browsers.get(id) match {
     case Some(b) if b.replies.nonEmpty =>
       (b.replies.headOption, copy(browsers = browsers.updated(id, b.copy(replies = b.replies.tail))))
     case Some(b) if b.dirty =>
-      val sessions = bridges.iterator.collect { case (route, Some(p)) => Session(route, p) }.toList.sortBy(_.route)
+      val sessions = bridges.iterator.collect { case (route, Bridge(Some(p), _)) => Session(route, p) }.toList.sortBy(_.route)
       (Some(Roster(sessions)), copy(browsers = browsers.updated(id, b.copy(dirty = false))))
+    case Some(b) if unsent(b).isDefined =>
+      val (w, tail) = unsent(b).get
+      // Entries dropped before this reader got them leave a hole: then it starts over with what is kept.
+      val restart = w.epoch != tail.epoch || w.next < tail.first
+      val from = if (restart) tail.first else w.next
+      val entries = tail.from(from)
+      (Some(Transcript(w.route, restart, entries)), copy(browsers = browsers.updated(id, b.copy(watch = Some(Watch(w.route, tail.epoch, from + entries.size))))))
     case _ => pending.indexWhere(p => p.bridge == id && p.queued.isDefined) match {
       case -1 => (None, this)
       case index =>
@@ -110,14 +143,54 @@ private[reins] final case class Room(
 }
 
 private[reins] object Room {
-  final case class Browser(last: Int, dirty: Boolean, replies: Vector[ServerFrame.Reply])
+  final case class Bridge(presence: Option[Presence], tail: Tail)
+  /** The route a browser reads and how far it got: `epoch` of the tail it was sent from, `next` entry to send. */
+  final case class Watch(route: String, epoch: Long, next: Long)
+  final case class Browser(last: Int, dirty: Boolean, replies: Vector[ServerFrame.Reply], watch: Option[Watch])
   final case class Pending(ticket: String, caller: String, request: Int, bridge: String, started: Long, queued: Option[Command])
+
+  /** The newest entries a bridge sent of its session's conversation, bounded in number and in size. `first`
+    * numbers the oldest one kept. The numbers of a tail never repeat; a tail that replaces it has the next
+    * `epoch`. A bridge that has sent nothing has the empty tail. */
+  final case class Tail(entries: Vector[Entry], size: Int, first: Long, epoch: Long) {
+    def end: Long = first + entries.size
+    def extended(more: Seq[Entry]): Tail = {
+      val all = entries ++ more
+      var total = size + more.iterator.map(weight).sum
+      var dropped = 0
+      while (all.size - dropped > MaxTailEntries || total > MaxTailSize) { total -= weight(all(dropped)); dropped += 1 }
+      Tail(all.drop(dropped), total, first + dropped, epoch)
+    }
+    /** The entries from number `from` on. A tail, and so any part of it, is small enough for one frame. */
+    def from(from: Long): List[Entry] = entries.drop((from - first).toInt).toList
+  }
+  object Tail { val Empty: Tail = Tail(Vector.empty, 0, 0L, 0L) }
+
   val Empty: Room = Room(Map.empty, Map.empty, Vector.empty, 0L)
   val ReplyDeadline: FiniteDuration = 30.seconds
+  // A whole tail travels in one frame, so that a reader never holds half of one. Plain text takes at most three
+  // bytes a unit on the way in and two characters a unit on the way out, which keeps this many units with their
+  // entries below Wire.FrameBytes, as a bridge's frame is measured and as a browser measures the server's.
+  val MaxTailEntries = 200
+  val MaxTailSize: Int = 256 * 1024
+  val MaxEntryText = 8000
+  private val MaxEntryLabel = 128
+  private val MaxEntryTime = 64
+  // No tail has this epoch.
+  private val Unseen = -1L
+  private val MaxRoute = 64
   private val MaxBrowsers = 16
   private val MaxBridges = 64
   private val MaxReplies = 32
   private val MaxPending = 16
+
+  // UTF-16 units, as the bridge counts them.
+  private def weight(e: Entry): Int = e.text.length + e.label.length + e.at.length
+  // Text as a bridge cleans it. An escaped control character takes six times its length on the wire, and a tail
+  // of them would not fit the one frame it travels in.
+  private def plain(text: String): Boolean = text.forall(c => !Character.isISOControl(c) || c == '\n' || c == '\t')
+  private def valid(e: Entry): Boolean =
+    e.text.length <= MaxEntryText && e.label.length <= MaxEntryLabel && e.at.length <= MaxEntryTime && plain(e.text) && plain(e.label) && plain(e.at)
 
   private def valid(p: Presence): Boolean =
     (p.inbox || p.prompts) && p.projectKey.matches("[a-f0-9]{64}") &&

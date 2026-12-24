@@ -1,6 +1,6 @@
 import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.js';
 import * as api from '../../generated/typescript/reins/api/index.js';
-import type { Link, Listen } from './link.js';
+import type { Link, Listener } from './link.js';
 import type { Answer, Network, NetworkAction, NetworkFailure, User } from './model.js';
 
 const protocol = `reins.${api.ClientFrame.BaboonDomainVersion}`;
@@ -29,7 +29,7 @@ interface Waiting {
 export class BrowserLink implements Link {
   private readonly page: Window & typeof globalThis;
   private readonly actor: string;
-  private listener: Listen | null = null;
+  private listener: Listener | null = null;
   private socket: WebSocket | null = null;
   private readonly calls = new Map<number, Waiting>();
   private request = 0;
@@ -43,8 +43,8 @@ export class BrowserLink implements Link {
     this.actor = user.actor;
   }
 
-  start(receive: Listen): void {
-    this.listener = receive;
+  start(listener: Listener): void {
+    this.listener = listener;
     this.page.addEventListener('offline', this.offline);
     this.page.addEventListener('online', this.online);
     this.page.addEventListener('pageshow', this.restored);
@@ -100,7 +100,9 @@ export class BrowserLink implements Link {
           this.page.clearTimeout(this.timeout);
           this.ready = true;
           this.delay = FIRST_RETRY_MS;
-          this.listener?.({ state: 'live', roster: frame.sessions });
+          this.listener?.signal({ state: 'live', roster: frame.sessions });
+        } else if (frame instanceof api.ServerFrame_Transcript) {
+          this.listener?.transcript(frame);
         } else if (frame instanceof api.ServerFrame_Reply) {
           const call = this.calls.get(frame.id);
           if (!call) { this.drop('lost'); return; }
@@ -134,13 +136,19 @@ export class BrowserLink implements Link {
       this.timeout = this.page.setTimeout(() => void this.dial(), this.delay);
       this.delay = Math.min(MAX_RETRY_MS, 2 * this.delay);
     }
-    this.listener({ state });
+    this.listener.signal({ state });
   }
 
   reconnect(): void {
     this.reset();
-    this.listener?.({ state: 'lost' });
+    this.listener?.signal({ state: 'lost' });
     void this.dial();
+  }
+  watch(route: string | null): void {
+    const socket = this.socket;
+    if (!socket || !this.ready || socket.readyState !== this.page.WebSocket.OPEN) return;
+    try { socket.send(JSON.stringify(api.ClientFrame.jsonCodec().encode(codec, new api.ClientFrame_Watch(route ?? undefined)))); }
+    catch { this.drop('lost'); }
   }
   close(): void {
     this.listener = null;

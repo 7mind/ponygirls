@@ -278,6 +278,37 @@ test("Pi SDK + inbox extension: remote CAS wakes only the origin once; reload pu
   }
 });
 
+test("Pi SDK: a connected session's recent messages follow pi's own journal: the turn with its tool call and output, the branch after a navigation, never the system prompt", { timeout: 20_000 }, async t => {
+  const f = await host(t, { prompts: true }, "tool");
+  const { session } = f.runtime;
+  await session.bindExtensions(f.bindings);
+  const peer = await f.peer(0);
+  const sent = () => peer.frames.filter(frame => frame.Transcript).map(frame => frame.Transcript);
+  // What a receiver holds after applying the frames in order.
+  const held = () => sent().reduce((tail, frame) => frame.reset ? [...frame.entries] : [...tail, ...frame.entries], []).map(entry => [entry.kind, entry.label, entry.text]);
+  await until(() => sent().length === 1 && sent()[0].reset, "the tail was not sent on connection");
+  const run = session.prompt("watch me");
+  await until(() => held().some(([kind]) => kind === "Call"), "the tool call was not sent while its tool ran");
+  f.release.resolve();
+  await run;
+  await session.waitForIdle();
+  const turn = [["User", "", "watch me"], ["Call", "gate", ""], ["Output", "gate", "released"], ["Assistant", "", "reply"]];
+  await until(() => held().length === turn.length, "the turn was not sent");
+  assert.deepEqual(held(), turn);
+  assert.ok(sent().slice(1).every(frame => !frame.reset), "a growing branch was sent again instead of extended");
+
+  const entries = session.sessionManager.getEntries();
+  const system = entries.find(entry => entry.type === "message" && entry.message.role === "system");
+  const prompt = Object.values(system.message.sections).find(section => typeof section === "string" && section.length > 40);
+  assert.ok(JSON.stringify(f.requests[0]).includes(prompt.slice(0, 40)), "the fixture did not find the system prompt pi sent to the model");
+  assert.ok(!JSON.stringify(peer.frames).includes(prompt.slice(0, 40)));
+
+  const output = entries.find(entry => entry.type === "message" && entry.message.role === "toolResult");
+  assert.equal((await session.navigateTree(output.id, { summarize: false })).cancelled, false);
+  await until(() => sent().at(-1).reset && sent().length > 2, "the other branch was not sent");
+  assert.deepEqual(held(), turn.slice(0, 3));
+});
+
 test("Pi SDK: no RPC, print, JSON or headless link; trust loss revokes global opt-in, explicit session setting stands alone", { timeout: 15_000 }, async t => {
   const f = await host(t, { inbox: true, prompts: true }, "normal");
   const { session } = f.runtime;

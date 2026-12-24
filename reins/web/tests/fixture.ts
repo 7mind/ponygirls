@@ -1,13 +1,16 @@
 // Browser fixture for the view's tests: the production App over DummyLive and an invented world. Served only by
 // tests/browser.mjs; not part of the build.
 import { App, type Environment } from '../src/app.js';
-import type { Detail, Session, User } from '../src/live.js';
+import type { Detail, Entry, Session, User } from '../src/live.js';
 import { DummyLive, type World } from './dummy-live.js';
 
 const T0 = Date.UTC(2026, 0, 15, 14, 0, 0);
 const MIN = 60_000;
 const session = (key: string, name: string, project: string, projectName: string, host: string, id: string, busy: boolean, inbox: boolean, prompts: boolean): Session =>
   ({ key, id, host, name, project, projectName, busy, busySince: busy ? T0 - 4 * MIN : null, inbox, prompts });
+let keys = 0;
+const entry = (minutes: number, kind: Entry['kind'], label: string, text: string, rest: Partial<Entry> = {}): Entry =>
+  ({ key: ++keys, at: T0 - minutes * MIN, kind, label, text, cut: false, failed: false, ...rest });
 const item = (project: string, projectName: string, host: string, id: string, kind: Detail['kind'], status: Detail['status'], sessionId: string, minutes: number, title: string, rest: Partial<Detail>): Detail =>
   ({ key: `${project}/${id}`, project, projectName, host, id, kind, status, session: sessionId, rev: 2, title, created: T0 - minutes * MIN, updated: T0 - minutes * MIN,
     context: '', options: [], recommended: [], recommendation: '', instructions: '', answer: null, blocker: null, activity: [{ kind: 'created', text: '', at: T0 - minutes * MIN }], ...rest });
@@ -22,6 +25,26 @@ export function world(): World {
       session('route-3', 'flaky-tests', 'p-lantern', 'lanternfish', 'kestrel', 's-flaky', true, true, false),
       session('route-4', '', 'p-sand', 'sandbox', 'wren', 's-scratch', false, false, true),
     ],
+    // route-2 has sent the server nothing (a Pi that was not restarted since its upgrade); of route-4 the server
+    // has said nothing yet.
+    transcripts: {
+      'route-2': [],
+      'route-1': [
+        entry(34, 'user', '', 'Add duplicate-SKU validation to the CSV importer. Reject a file in which a SKU appears twice, unless you find a reason not to.'),
+        entry(34, 'thinking', '', 'The importer reads rows in batches of 500, so a duplicate can straddle two batches. The check needs a set that lives for the whole file.'),
+        entry(33, 'assistant', '', 'I will read how the importer reports validation errors before I change the validation step.'),
+        entry(33, 'call', 'read', 'path: src/import/csv.ts'),
+        entry(33, 'output', 'read', Array.from({ length: 14 }, (_, line) => `${String(line + 1).padStart(2)}  const row${line} = parse(file, ${line});`).join('\n'), { cut: true }),
+        entry(31, 'call', 'bash', 'command: npm test -- import\ntimeout: 120'),
+        entry(30, 'output', 'bash', 'FAIL src/import/csv.test.ts\n  ✕ rejects a file with a duplicate SKU (41 ms)\n\nTests: 1 failed, 41 passed, 42 total', { failed: true }),
+        entry(30, 'assistant', '', 'The sample file has 12,480 rows, and 37 SKUs appear more than once.\n\nRejecting the whole file and keeping one row each change what gets imported, so this is your decision: Q41 is in your inbox.'),
+        entry(12, 'note', 'compaction', 'Context compacted. The summary keeps the importer structure, the failing test and the open question Q41.'),
+      ],
+      'route-3': [
+        entry(3, 'user', '', '<img src=x onerror="window.__xss=1"> why is scheduler_resume_test flaky?'),
+        entry(3, 'output', '<b>bash</b>', '<script>window.__xss=1</script> 6 of the last 40 runs failed'),
+      ],
+    },
     items: [
       item('p-tide', 'tidepool', 'kestrel', 'Q41', 'q', 'pending', 's-csv', 34, 'Duplicate SKUs in an import file: reject the file or keep one row?', {
         context: 'The sample file has 12,480 rows. 37 SKUs appear more than once.\n\nI am paused on the validation step.',

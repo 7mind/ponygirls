@@ -96,7 +96,7 @@ export class WebSocketTransport implements Transport {
       if (binary || !Buffer.isBuffer(data)) { close(); return; }
       if (isOpen()) events.received(data.toString("utf8"));
     });
-    return { isOpen, close, send: text => {
+    return { isOpen, close, buffered: () => socket.bufferedAmount, send: text => {
       const bytes = Buffer.byteLength(text);
       if (!isOpen() || bytes > MAX_FRAME_BYTES || socket.bufferedAmount + bytes > MAX_BUFFERED_BYTES) throw new Error("Reins transport unavailable");
       socket.send(text, error => { if (error) close(); });

@@ -1,4 +1,4 @@
-import { ClientFrame_Finish, ClientFrame_Publish } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
+import { ClientFrame_Finish, ClientFrame_Publish, ClientFrame_Transcript } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
 import { Command_Prompt, type Command } from "@ponygirls/reins-api/reins/api/Command.js";
 import { Failure } from "@ponygirls/reins-api/reins/api/Failure.js";
 import { Presence } from "@ponygirls/reins-api/reins/api/Presence.js";
@@ -7,8 +7,13 @@ import { completed, type RemoteAction } from "./activity.ts";
 import type { ProjectInbox } from "./inbox.ts";
 import { abbreviated, dispatch, encode } from "./protocol.ts";
 import type { Access } from "./settings.ts";
+import type { Step, Tail } from "./transcript.ts";
 
 export const TIMING = Object.freeze({ pollMs: 1_000, handshakeMs: 15_000, pingTimeoutMs: 60_000, retryMs: 1_000, maxRetryMs: 60_000 });
+/** The transcript waits while the socket holds more than this: it is the one thing sent in bulk, and a later poll
+ * sends what is newest then. */
+export const DRAINED_BYTES = 64 * 1024;
+const frame = (step: Step): string => encode(new ClientFrame_Transcript(step.reset, [...step.entries]));
 const LABEL_LENGTH = 256;
 const HOST_LENGTH = 255;
 
@@ -26,6 +31,8 @@ export interface Session {
   isIdle(): boolean;
   offer(text: string): void;
   record(action: RemoteAction): void;
+  /** A reader of the session's recent conversation that has sent nothing yet. */
+  tail(): Tail;
 }
 
 export interface LocalProject {
@@ -44,6 +51,8 @@ export interface Events {
 }
 export interface Connection {
   isOpen(): boolean;
+  /** Bytes accepted by send and not yet written to the network. */
+  buffered(): number;
   send(text: string): void;
   close(): void;
 }
@@ -63,10 +72,14 @@ interface Link {
   published: string | null;
   presence: Presence | null;
   openedAt: number | null;
+  /** The reader of what this connection's server was sent; null before the first reading and after a failed one. */
+  tail: Tail | null;
+  /** Whether the last reading of the journal failed. */
+  unread: boolean;
 }
 
 export type BridgeState = "stopped" | "unconfigured" | "disabled" | "settings-error" | "configuration-error" |
-  "project-error" | "inbox-error" | "connecting" | "online" | "disconnected" | "protocol-error";
+  "project-error" | "inbox-error" | "transcript-error" | "connecting" | "online" | "disconnected" | "protocol-error";
 
 export interface ConnectionStatus {
   readonly state: BridgeState;
@@ -198,7 +211,7 @@ export class Bridge {
         received: text => { if (this.link === link) this.receive(link, text); },
         disconnected: () => { if (this.link === link) this.retry("disconnected"); },
       });
-      const link: Link = { socket, expires: clock.now() + TIMING.handshakeMs, ticket: "", published: null, presence: null, openedAt: null };
+      const link: Link = { socket, expires: clock.now() + TIMING.handshakeMs, ticket: "", published: null, presence: null, openedAt: null, tail: null, unread: false };
       this.retryAt = 0;
       this.link = link;
       this.state = "connecting";
@@ -234,8 +247,31 @@ export class Bridge {
       if (link.published !== frame) link.socket.send(frame);
       link.published = frame;
       link.presence = presence;
-      this.state = access.inbox && !presence.inbox ? "inbox-error" : "online";
+      const tail = this.read(link);
+      this.state = access.inbox && !presence.inbox ? "inbox-error" : tail.failed ? "transcript-error" : "online";
+      for (const text of tail.frames) link.socket.send(text);
     } catch { this.retry("disconnected"); }
+  }
+
+  /** What to send of the session's recent messages now. The server keeps them for this connection only, so each
+   * connection starts with a reader that has sent nothing: the tail is transferred again. A journal that cannot
+   * be read is read again on the next poll with a new reader, which starts over. Until then the server is told
+   * to hold nothing of this session: what it has may be of a branch the session has left. The inbox and the
+   * prompts of the session do not depend on any of it. */
+  private read(link: Link): { readonly frames: string[]; readonly failed: boolean } {
+    // Nothing is read while the socket has not drained: what was known of the journal stands.
+    if (link.socket.buffered() > DRAINED_BYTES) return { frames: [], failed: link.unread };
+    const reading = link.tail !== null;
+    try {
+      link.tail ??= this.session.tail();
+      const step = link.tail.poll();
+      link.unread = false;
+      return { frames: step === null ? [] : [frame(step)], failed: false };
+    } catch {
+      link.tail = null;
+      link.unread = true;
+      return { frames: reading ? [frame({ reset: true, entries: [] })] : [], failed: true };
+    }
   }
 
   private perform(command: Command | null, advertised: Access, current: Access): Result {

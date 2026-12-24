@@ -1,6 +1,6 @@
 # Reins — remote Pi
 
-Answer a project's inbox or send a prompt to one connected Pi session. Reins runs a shared Scala service. Browsers reach it directly or through a personal Tailscale node. **Both paths require the same account login**, including a second factor where configured. The bridge connects outbound; it opens no listening port on the Pi machine.
+Answer a project's inbox, read the recent messages of a connected Pi session or send it a prompt. Reins runs a shared Scala service. Browsers reach it directly or through a personal Tailscale node. **Both paths require the same account login**, including a second factor where configured. The bridge connects outbound; it opens no listening port on the Pi machine.
 
 ## Try it locally
 
@@ -19,9 +19,11 @@ Open http://127.0.0.1:8723 and sign in as `demo` with password `reins-demo-only`
 
 1. In the authenticated web app, issue one API token per host under **Access tokens**. Save it to a private, owner-only file on the Pi machine. Treat it as a credential. Do not put it in a repository or a command line.
 2. Set `PI_REINS_URL` to the canonical HTTPS origin (the demo uses the loopback URL above). Set `PI_REINS_TOKEN_FILE` to the token file's absolute path. Start Pi with the Reins extension loaded.
-3. In `/pony` → Reins → settings, enable **Share project inbox**, **Accept prompts**, or both. Both start off. Either shares session metadata. A prompt has the authority of the local Pi session; use a server trusted to exercise that authority.
+3. In `/pony` → Reins → settings, enable **Share project inbox**, **Accept prompts**, or both. Both start off. Either shares session metadata and the session's recent messages. A prompt has the authority of the local Pi session; use a server trusted to exercise that authority.
 
-Pi’s own inbox remains authoritative. SQLite is the default; [PostgreSQL for Pi](../nix/pkg/pi-extensions/ponygirls-inbox/README.md#persistence-and-isolation) is a separate option from the server’s account database. Choosing it does not migrate existing SQLite data or enable offline access. No transcript is uploaded. No action is replayed after reconnect. If delivery is uncertain, check Pi or reload the item before deciding whether to send again.
+Pi’s own inbox remains authoritative. SQLite is the default; [PostgreSQL for Pi](../nix/pkg/pi-extensions/ponygirls-inbox/README.md#persistence-and-isolation) is a separate option from the server’s account database. Choosing it does not migrate existing SQLite data or enable offline access. No action is replayed after reconnect. If delivery is uncertain, check Pi or reload the item before deciding whether to send again.
+
+A connected session sends the server its recent messages: at most the last 200 entries of its current branch, each shortened, with tool calls and their output, without the system prompt. **Tool output can contain secrets.** The server holds these entries in memory for that connection only and never writes them down. They are gone when the session disconnects; a reconnecting Pi sends them again.
 
 See [protocol and trust boundaries](PROTOCOL.md), [accounts](accounts.md) and [the tsnet gateway](tsnet/README.md).
 

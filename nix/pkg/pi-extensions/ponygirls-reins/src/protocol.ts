@@ -1,6 +1,6 @@
 import { BaboonCodecContext } from "@ponygirls/reins-api/BaboonSharedRuntime.js";
 import { Change_Answer, Change_Dismiss, Change_Done, Change_FollowUp, Change_Viewed } from "@ponygirls/reins-api/reins/api/Change.js";
-import { ClientFrame, type ClientFrame_Finish, type ClientFrame_Publish } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
+import { ClientFrame, type ClientFrame_Finish, type ClientFrame_Publish, type ClientFrame_Transcript } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
 import { type Command, Command_ListInbox, Command_Prompt, Command_ReadItem, Command_UpdateItem } from "@ponygirls/reins-api/reins/api/Command.js";
 import { ServerFrame, ServerFrame_Dispatch } from "@ponygirls/reins-api/reins/api/ServerFrame.js";
 import { INBOX_LIMITS, parseItemId } from "../../ponygirls-inbox/src/store.ts";
@@ -67,7 +67,7 @@ export function dispatch(frame: string, lastTicket: string): Dispatch {
   return { ticket, command: null };
 }
 
-export function encode(frame: ClientFrame_Publish | ClientFrame_Finish): string {
+export function encode(frame: ClientFrame_Publish | ClientFrame_Finish | ClientFrame_Transcript): string {
   const value = ClientFrame.jsonCodec().encode(BaboonCodecContext.Default, frame);
   const body = JSON.stringify(value, (_key, field: unknown) => {
     if (typeof field === "string" && (!field.isWellFormed() || field.includes("\0"))) throw new Error("Invalid Reins text");

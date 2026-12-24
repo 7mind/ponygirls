@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { withDemo } from './server.mjs';
-import { exercise, fixture, presence, until } from '../web/tests/contract.mjs';
+import { entry, exercise, fixture, presence, time, until } from '../web/tests/contract.mjs';
 import { BrowserLink } from '../web/.cache/test/web/src/browser-link.js';
 import { LiveClient } from '../web/.cache/test/web/src/live.js';
 import { BaboonCodecContext } from '../web/.cache/test/generated/typescript/BaboonSharedRuntime.js';
@@ -24,10 +24,14 @@ async function endpoints(base) {
   const paired = await post('/tokens', { name: 'browser test', scopes: ['api'] }, sessionHeaders);
   assert.ok(paired.ok);
   const { secret } = await paired.json();
-  const agent = new WebSocket(base.replace('http:', 'ws:') + '/api/v1/bridge', {
-    protocols: [protocol], headers: { authorization: `Bearer ${secret}` },
-  });
-  await once(agent, 'open');
+  const bridge = async () => {
+    const socket = new WebSocket(base.replace('http:', 'ws:') + '/api/v1/bridge', {
+      protocols: [protocol], headers: { authorization: `Bearer ${secret}` },
+    });
+    await once(socket, 'open');
+    return socket;
+  };
+  const agent = await bridge();
   const clients = [];
   class BrowserSocket extends WebSocket {
     constructor(url, protocols) {
@@ -40,9 +44,10 @@ async function endpoints(base) {
     fetch: (path, options) => fetch(base + path, { ...options, headers: { ...options.headers, cookie, origin: base, 'sec-fetch-site': 'same-origin' } }),
   });
   const link = new BrowserLink(page, user);
-  const send = frame => agent.send(JSON.stringify(api.ClientFrame.jsonCodec().encode(codec, frame)));
+  const encoded = frame => JSON.stringify(api.ClientFrame.jsonCodec().encode(codec, frame));
+  const send = frame => agent.send(encoded(frame));
   const attach = () => send(new api.ClientFrame_Publish(presence('1')));
-  return { link, agent, send, attach, clients, logout: () => post('/logout', {}, sessionHeaders) };
+  return { link, agent, send, attach, clients, bridge, encoded, logout: () => post('/logout', {}, sessionHeaders) };
 }
 
 test('project and prompt contract over the browser transport and the shipped server', { timeout: 60000 }, async () => {
@@ -108,5 +113,56 @@ test('no automatic replay after a lost prompt receipt, no state retained on logo
       assert.equal(state.sessions.length, 0);
       assert.equal(state.items.length, 0);
     } finally { client.close(); agent.close(); }
+  });
+});
+
+test('a watched session shows the tail its bridge sent; nothing is left of a bridge that went; its next connection sends the tail again', { timeout: 60000 }, async () => {
+  await withDemo(async ({ base }) => {
+    const { link, agent, clients, send, attach, bridge, encoded } = await endpoints(base);
+    let state;
+    const client = new LiveClient(link, s => { state = s; });
+    const idle = socket => socket.addEventListener('message', ({ data }) => {
+      const dispatch = api.ServerFrame.jsonCodec().decode(codec, JSON.parse(data));
+      socket.send(encoded(new api.ClientFrame_Finish(dispatch.ticket, new api.Result_Page([], undefined))));
+    });
+    const shown = () => state.transcript?.entries?.map(e => e.text);
+    idle(agent);
+    let again;
+    try {
+      attach();
+      await until(() => state?.connection === 'live' && state.sessions.length && !state.loading);
+      const [first] = state.sessions;
+      client.watch(first);
+      // A session that has sent nothing reads as empty, not as unknown.
+      await until(() => shown()?.length === 0);
+      send(new api.ClientFrame_Transcript(true, [entry('first', time), entry('second', time)]));
+      await until(() => shown().length === 2);
+      send(new api.ClientFrame_Transcript(false, [entry('third', time)]));
+      await until(() => shown().length === 3);
+      assert.deepEqual(shown(), ['first', 'second', 'third']);
+      // Leaving the session and returning to it is a new reading of the kept tail, on the same connection.
+      client.watch(null);
+      assert.equal(state.transcript, null);
+      client.watch(first);
+      await until(() => shown()?.length === 3);
+      assert.deepEqual(shown(), ['first', 'second', 'third']);
+      assert.equal(clients.length, 1);
+
+      agent.close();
+      await until(() => state.sessions.length === 0);
+      assert.equal(state.transcript, null);
+      again = await bridge();
+      idle(again);
+      again.send(encoded(new api.ClientFrame_Publish(presence('1'))));
+      await until(() => state.sessions.length === 1 && !state.loading);
+      const [second] = state.sessions;
+      assert.notEqual(second.key, first.key);
+      // The server holds nothing of the earlier connection for the new one.
+      client.watch(second);
+      await until(() => state.transcript?.session === second.key && shown()?.length === 0);
+      again.send(encoded(new api.ClientFrame_Transcript(true, [entry('sent again', time)])));
+      await until(() => shown().length === 1);
+      assert.deepEqual(shown(), ['sent again']);
+    } finally { client.close(); agent.close(); again?.close(); }
   });
 });

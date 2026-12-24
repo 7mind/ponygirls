@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { test, type TestContext } from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
 import { BaboonCodecContext } from "@ponygirls/reins-api/BaboonSharedRuntime.js";
-import { ClientFrame, ClientFrame_Finish, ClientFrame_Publish } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
+import { ClientFrame, ClientFrame_Finish, ClientFrame_Publish, ClientFrame_Transcript } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
 import { Failure } from "@ponygirls/reins-api/reins/api/Failure.js";
 import { Result_Refused, Result_Submitted } from "@ponygirls/reins-api/reins/api/Result.js";
 import { Bridge, type Credentials, type Transport } from "../src/bridge.ts";
@@ -80,7 +80,13 @@ function contract(name: string, setup: (t: TestContext) => Fixture | Promise<Fix
     bridge.start();
     t.after(() => bridge.stop());
     const peer = await fixture.peer();
-    const next = async () => ClientFrame.jsonCodec().decode(BaboonCodecContext.Default, JSON.parse(await peer.frame()));
+    // The next frame of the relay's conversation; the session's recent messages travel beside it.
+    const next = async () => {
+      for (;;) {
+        const frame = ClientFrame.jsonCodec().decode(BaboonCodecContext.Default, JSON.parse(await peer.frame()));
+        if (!(frame instanceof ClientFrame_Transcript)) return frame;
+      }
+    };
     const send = (ticket: string, text: string) => peer.send(JSON.stringify({ Dispatch: { ticket, command: { Prompt: { text } } } }));
     const first = await next();
     assert.ok(first instanceof ClientFrame_Publish);
