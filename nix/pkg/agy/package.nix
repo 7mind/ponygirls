@@ -9,26 +9,26 @@
   writableTmpDirAsHomeHook,
 }:
 let
-  version = "1.5.32";
+  version = "1.6.4";
   # Upstream install.sh obtains these pinned archives and SHA-512 digests
   # from /manifests/{linux,darwin}_{amd64,arm64}.json on the update server.
-  release = "${version}-6473668667244544";
+  release = "${version}-4620199824064512";
   sources = {
     x86_64-linux = {
       path = "linux-x64/cli_linux_x64.tar.gz";
-      hash = "sha256-4n6+UEng3THV1zQKwCN14VysyJLoeQUDQ60kRv+zWls=";
+      hash = "sha256-ZwNMkPvYmlC/R0oQMcKu+KSvkjPum6sIWhA2Ns1Bf/A=";
     };
     aarch64-linux = {
       path = "linux-arm/cli_linux_arm64.tar.gz";
-      hash = "sha256-gWRdN3O1jkehcrcUEQzIasmP81M9YL1habc2I0gX+jI=";
+      hash = "sha256-7q3hsrTxO7lQwezuogK6PtNHbdwJo1buRCxxEpM2FWQ=";
     };
     x86_64-darwin = {
       path = "darwin-x64/cli_mac_x64.tar.gz";
-      hash = "sha256-eI/+HQBE0rkno3ZNUau8YNKgPLRYgkidTxSd/Uc9uZI=";
+      hash = "sha256-lCngzEDWx8yhMYEBr7GJbP1ayEGyeucQC1KT+gNO9dc=";
     };
     aarch64-darwin = {
       path = "darwin-arm/cli_mac_arm64.tar.gz";
-      hash = "sha256-Y11joO9AiQqfXtIHkniSXj3laK5UPndzCerSOzNpnII=";
+      hash = "sha256-PvsteL2PDSL6gRSwTJFbJCUR/nyFfruharcKcSb6Wtg=";
     };
   };
   platform = stdenvNoCC.hostPlatform;
