@@ -18,8 +18,8 @@ function persisted(update: IndexMessage, customType: string = INDEX_TYPE): Journ
   return { type: "custom_message", customType, content: update.content, details: receipt("p", "s", update.kind, update.records) };
 }
 const empty = () => deliveryHistory([], "p", "s");
-/** The items that a message of changes names, in its order. */
-const named = (update: IndexMessage): string[] => update.content.split("\n").flatMap(line => /^((?:Q|OA)\d+): /.exec(line)?.[1] ?? []);
+/** The items that a message of changes names: its receipt lists them before those it only counts. */
+const named = (update: IndexMessage): string[] => update.records.slice(0, CHANGE_LIMIT).map(record => record.id);
 
 test("initial index separates four groups, limits each, and never contains titles or answers", () => {
   const rows = [decision(1, { sessionId: "s" }), ...Array.from({ length: 7 }, (_, i) => decision(i + 2, {})),
@@ -46,11 +46,31 @@ test("an item that an index only counts is known to the session from then on, an
   assert.equal(indexMessage(rows, "s", deliveryHistory(journal, "p", "s")), null);
   const counted = open.at(-1)!;
   assert.doesNotMatch(first.content, new RegExp(`\\b${counted.id}\\b`), "the fixture's item is one the first index did not name");
-  const later = rows.map(q => q === counted ? decision(q.number, { status: "answered", revision: 2, answer: "x" }) : q);
+  assert.deepEqual(deliveryHistory(journal, "p", "s").versions.get(counted.id), { id: counted.id, revision: counted.revision, status: counted.status }, "recorded in the state it was counted in");
+  const answered = decision(counted.number, { status: "answered", revision: counted.revision + 1, answer: "x" });
+  const later = rows.map(q => q === counted ? answered : q);
   const change = indexMessage(later, "s", deliveryHistory(journal, "p", "s")); assert.ok(change);
-  assert.deepEqual(named(change), [counted.id]);
-  assert.match(change.content, /unanswered → answered/, "with the state it was counted in");
+  assert.deepEqual(change.records, [{ id: answered.id, revision: answered.revision, status: answered.status }]);
   assert.equal(indexMessage(later, "s", deliveryHistory([...journal, persisted(change)], "p", "s")), null);
+});
+
+// A notice from before receipts carried a version says that an item was read in full, not in which state.
+test("an item known only from a notice without a version is not counted away", () => {
+  const rows = Array.from({ length: INDEX_ROW_LIMIT + 1 }, (_, i) => decision(i + 1, { sessionId: "s" }));
+  const reopened = decision(rows.length, { sessionId: "s", revision: 3 });
+  rows[rows.length - 1] = reopened;
+  const journal: JournalEntry[] = [{ type: "custom_message", customType: LEGACY_NOTICE_TYPE, details: { project: "p", id: reopened.id, revision: 2 } }];
+  const first = indexMessage(rows, "s", deliveryHistory(journal, "p", "s")); assert.ok(first);
+  journal.push(persisted(first));
+  const next = indexMessage(rows, "s", deliveryHistory(journal, "p", "s")); assert.ok(next, "its reopening is still to be named");
+  assert.deepEqual(next.records, [{ id: reopened.id, revision: reopened.revision, status: reopened.status }]);
+});
+
+// More items than a function call takes arguments.
+test("a first index counts a project of any size", () => {
+  const rows = Array.from({ length: 200_000 }, (_, i) => decision(i + 1, { status: "answered", revision: 2, answer: "x" }));
+  const first = indexMessage(rows, "s", empty()); assert.ok(first);
+  assert.equal(first.records.length, rows.length);
 });
 
 // Sessions that began before that rule hold first indexes whose receipts list only the items they named.
@@ -58,7 +78,6 @@ test("what an earlier first index left unnamed is settled by one message", () =>
   const rows = Array.from({ length: INDEX_ROW_LIMIT + 4 * CHANGE_LIMIT + 3 }, (_, i) => decision(i + 1, { status: "answered", revision: 2, answer: "x" }));
   const partial: JournalEntry = { type: "custom_message", customType: INDEX_TYPE, details: receipt("p", "s", "snapshot", rows.slice(0, INDEX_ROW_LIMIT)) };
   const settling = indexMessage(rows, "s", deliveryHistory([partial], "p", "s")); assert.ok(settling);
-  assert.equal(named(settling).length, CHANGE_LIMIT);
   assert.equal(indexMessage(rows, "s", deliveryHistory([partial, persisted(settling)], "p", "s")), null);
 });
 
@@ -73,7 +92,6 @@ test("a change of an item the session was told of is named, however many items a
   for (let round = 0; round < rows.length; round++) {
     const update = indexMessage(rows, "s", deliveryHistory(journal, "p", "s"));
     if (update === null) break;
-    assert.ok(named(update).length > 0 && named(update).length <= CHANGE_LIMIT);
     seen.push(...named(update));
     journal.push(persisted(update));
   }

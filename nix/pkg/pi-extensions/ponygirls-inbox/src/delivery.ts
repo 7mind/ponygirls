@@ -127,6 +127,11 @@ export function versionKey(record: Pick<ItemVersion, "id" | "revision" | "hasAct
   return `${record.id}:${record.revision}${record.hasActivity ? ":activity" : ""}`;
 }
 
+/** The item of a version key. */
+function keyItem(key: string): string {
+  return key.slice(0, key.indexOf(":"));
+}
+
 export function receipt(project: string, sessionId: string, kind: DeliveryReceipt["kind"], records: ItemVersion[]): DeliveryReceipt {
   return { version: 1, project, recipientSessionId: sessionId, kind, records: records.map(({ id, revision, status, hasActivity }) => ({ id, revision, status, ...activityFlag(hasActivity === true) })) };
 }
@@ -351,9 +356,13 @@ export function indexMessage(items: readonly DecisionItem[], sessionId: string, 
   if (records.length === 0) return null;
   // An item that is new to the session and only counted is told by its count, and `list` shows it: left for later
   // messages, a project's closed items made one for every run of a session, five at a time, with nothing changed.
-  // A change of an item the session was told of is not counted away: it stays until a message names it.
+  // A change of an item the session was told of is not counted away: it stays until a message names it. Notices
+  // from before receipts carried a version left what they told of in `full` alone.
   const named = new Set(records.map(record => record.id));
-  records.push(...changed.filter(item => !named.has(item.id) && !history.versions.has(item.id)).map(versionOf));
+  const read = new Set([...history.full].map(keyItem));
+  for (const item of changed) {
+    if (!named.has(item.id) && !history.versions.has(item.id) && !read.has(item.id)) records.push(versionOf(item));
+  }
   return {
     kind: history.initialized ? "changes" : "snapshot",
     records,
