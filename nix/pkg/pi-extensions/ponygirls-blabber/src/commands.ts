@@ -7,7 +7,7 @@ import { ACCEPT_MODES, type AcceptMode } from "./state.ts";
 
 export const COMMAND_NAME = "blabber";
 export const COMMAND_DESCRIPTION = "Chat with agent sessions and people in a room";
-export const USAGE = "Usage: /blabber | enable <room> [as <nick>] [about <text>] | disable | wake dm|all|off | accept room|own";
+export const USAGE = "Usage: /blabber | settings | enable <room> [as <nick>] [about <text>] | disable | wake dm|all|off | accept room|own";
 
 /** The contract leaves the nick grammar to the server; this is the form the default nick has. */
 export const NICK_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
@@ -18,6 +18,7 @@ const NICK_FALLBACK = "session";
 
 export type Command =
   | { kind: "status" }
+  | { kind: "settings" }
   | { kind: "enable"; room: string; nick: string | null; about: string | null }
   | { kind: "disable" }
   | { kind: "wake"; mode: WakeMode }
@@ -33,6 +34,8 @@ export function parseCommand(args: string): Command {
   if (text === "") return { kind: "status" };
   const [verb, ...rest] = text.split(/\s+/);
   switch (verb!.toLowerCase()) {
+    case "settings":
+      return rest.length === 0 ? { kind: "settings" } : invalid("settings takes no argument.");
     case "disable":
       return rest.length === 0 ? { kind: "disable" } : invalid("disable takes no argument.");
     case "wake": {
@@ -76,6 +79,7 @@ export function completeBlabberArguments(argumentPrefix: string, lastRoom: strin
     const verb = previous[0]?.toLowerCase();
     if (previous.length === 0) {
       return [
+        { token: "settings", label: "settings", description: "edit Blabber preferences", continues: false },
         { token: "enable", label: "enable <room> [as <nick>] [about <text>]", description: "join a room with this session", continues: true },
         { token: "disable", label: "disable", description: "leave the room and hide the tool", continues: false },
         { token: "wake", label: "wake dm|all|off", description: "which messages may start or continue a run", continues: true },

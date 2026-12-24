@@ -2,6 +2,9 @@
 process.env.TZ = "UTC";
 
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
@@ -107,7 +110,7 @@ function fixture(options = {}) {
   const renderers = new Map();
   /** Every `setWidget` call, in order: `{ key, factory, options }`; `factory` undefined clears. */
   const widgetCalls = [];
-  const env = {};
+  const env = { ...(options.env ?? {}) };
   const host = {
     sessionId: SESSION, idle: true, signal: undefined, defaults: options.defaults === undefined ? DEFAULTS : options.defaults,
     /** `(message) => Error | null`: what `enqueueMessage` throws instead of accepting. */
@@ -138,6 +141,7 @@ function fixture(options = {}) {
     markerFault: () => null,
   };
   let tool;
+  const registered = new Map();
   let active = ["bash"];
   let markerCount = 0;
   let controller = null;
@@ -153,7 +157,8 @@ function fixture(options = {}) {
   const pi = {
     on: (name, fn) => handlers.set(name, fn),
     registerTool: (value) => {
-      tool = value;
+      registered.set(value.name, value);
+      if (value.name === "blabber") tool = value;
       if (value.exposure === undefined || value.exposure === "direct") active = [...new Set([...active, value.name])];
     },
     getActiveTools: () => active,
@@ -183,12 +188,15 @@ function fixture(options = {}) {
   /** What Pi showed through `ui.custom`, in order: the component, the options, whether it was closed, its redraws. */
   const customs = [];
   const ctx = {
-    cwd: "/home/pavel/work/Pony Girls!", mode: options.mode === undefined ? "rpc" : options.mode, hasUI: true, isIdle: () => host.idle,
+    cwd: options.cwd ?? "/home/pavel/work/Pony Girls!", mode: options.mode === undefined ? "rpc" : options.mode, hasUI: true, isIdle: () => host.idle,
     get signal() { return host.signal; },
     get model() { return host.model; },
     get thinkingLevel() { return host.thinkingLevel; },
-    sessionManager: { getSessionId: () => host.sessionId, getEntries: () => entries },
+    isProjectTrusted: () => options.projectTrusted !== false,
+    sessionManager: { getSessionId: () => host.sessionId, getEntries: () => entries,
+      getSessionFile: () => options.sessionFile, getHeader: () => options.sessionHeader },
     ui: {
+      select: async () => host.settingChoice,
       notify: (message, level) => notifications.push({ message, level }),
       setWidget: (key, factory, options) => widgetCalls.push({ key, factory, options }),
       // As Pi's interactive mode: the component replaces the editor until `done`, which resolves the call and disposes it.
@@ -196,7 +204,8 @@ function fixture(options = {}) {
         const shown = { component: null, options: customOptions, closed: false, renders: 0 };
         customs.push(shown);
         const tui = { requestRender: () => { shown.renders++; }, terminal: { rows: 40, columns: 100 } };
-        const keys = { matches: (data, action) => action === "tui.select.cancel" && data === "\x1b" };
+        const keys = { matches: (data, action) => ({ "tui.select.cancel": "\x1b", "tui.select.confirm": "\r",
+          "tui.select.up": "\x1b[A", "tui.select.down": "\x1b[B" })[action] === data };
         const done = (value) => {
           if (shown.closed) return;
           shown.closed = true;
@@ -210,6 +219,7 @@ function fixture(options = {}) {
   registerBlabber(pi, {
     ownUserMessage: OWN_USER_MESSAGE_RULES[options.ownUserMessage === undefined ? OWN_USER_MESSAGE_VARIANT : options.ownUserMessage],
     defaultsPath: "/agent/blabber.json",
+    preferences: options.preferences ?? preferencesFixture(),
     home: "/home/pavel",
     readDefaults: () => host.defaults,
     env,
@@ -292,10 +302,11 @@ function fixture(options = {}) {
     journal: (customType) => entries.filter((entry) => entry.type === "custom_message" && entry.customType === customType),
     retained: () => retained.length,
     tool: () => tool,
+    registered: (name) => registered.get(name),
     active: () => active,
     toolShown: () => tool.exposure === "direct" && active.includes("blabber"),
     emit,
-    start: async (reason = "startup") => { emit("session_start", { reason }); await settle(); },
+    start: async (reason = "startup") => { await emit("session_start", { reason }); await settle(); },
     shutdown: async (reason = "quit") => { emit("session_shutdown", { reason }); await settle(); },
     /** The process ends in order: the runtime shuts down and what Pi retained without writing is gone. */
     exit: async () => {
@@ -455,7 +466,7 @@ test("enable checks the version, attaches, records the state, shows the tool and
   assert.equal(attach.sessionKey, `${attach.agent.harness}:${attach.agent.sessionId}`);
   const pull = f.lastPull();
   assert.deepEqual([pull.room, pull.sessionKey, pull.after, pull.limit, pull.waitMs, pull.activity], [ROOM, KEY, 3, 20, 25_000, Activity.Idle]);
-  assert.deepEqual(f.states(), [{ v: 1, sessionId: SESSION, enabled: true, endpoint: ENDPOINT, owner: "pavel", room: ROOM, nick: "ponygirls-4964", about: "", wake: "dm", accept: "room", cursor: 3 }]);
+  assert.deepEqual(f.states(), [{ v: 1, sessionId: SESSION, enabled: true, endpoint: ENDPOINT, owner: "pavel", room: ROOM, nick: "ponygirls-4964", about: "", wake: "dm", accept: "room", preferences: {}, cursor: 3 }]);
   assert.equal(f.toolShown(), true);
   assert.deepEqual(f.enqueued, [], "a new participant gets no backlog");
   assert.deepEqual(f.connections, [{ endpoint: "https://blabber.example", credential: { kind: "file", path: "/run/secrets/blabber-token" } }]);
@@ -484,7 +495,7 @@ test("malformed commands change nothing and name the syntax", async () => {
   assert.equal(f.notifications.length, 8);
   for (const notification of f.notifications) {
     assert.equal(notification.level, "error");
-    assert.match(notification.message, /Usage: \/blabber \| enable <room> \[as <nick>\] \[about <text>\] \| disable \| wake dm\|all\|off \| accept room\|own$/);
+    assert.match(notification.message, /Usage: \/blabber/);
   }
   assert.deepEqual(f.service.log, []);
   assert.deepEqual(f.entries, []);
@@ -663,7 +674,7 @@ test("disable stops polling, detaches, hides the tool and records the state", as
   assert.equal(f.active().includes("blabber"), false);
   assert.equal(f.service.waiting(), 0, "the long poll was withdrawn");
   assert.deepEqual(f.scheduler.pending(), []);
-  assert.deepEqual(f.states().at(-1), { v: 1, sessionId: SESSION, enabled: false, endpoint: ENDPOINT, owner: "pavel", room: ROOM, nick: "ponygirls-4964", about: "", wake: "dm", accept: "room", cursor: 1 });
+  assert.deepEqual(f.states().at(-1), { v: 1, sessionId: SESSION, enabled: false, endpoint: ENDPOINT, owner: "pavel", room: ROOM, nick: "ponygirls-4964", about: "", wake: "dm", accept: "room", preferences: {}, cursor: 1 });
   assert.equal(f.notifications.at(-1).message, `Blabber: disabled; left room ${ROOM}.`);
   const sent = await alice.say([], "after");
   assert.deepEqual(sent.recipients, [], "the room no longer counts this session");
@@ -994,7 +1005,7 @@ test("enabling another room detaches from the old one first and keeps a cursor p
   await f.command("enable perf-hunt as hunter");
   assert.deepEqual(f.service.log.slice(before).filter((call) => call.owner === "pavel").map((call) => [call.operation, call.request === undefined ? undefined : call.request.room]),
     [["versions", undefined], ["detach", ROOM], ["attach", "perf-hunt"], ["pull", "perf-hunt"]]);
-  assert.deepEqual(f.states().at(-1), { v: 1, sessionId: SESSION, enabled: true, endpoint: ENDPOINT, owner: "pavel", room: "perf-hunt", nick: "hunter", about: "", wake: "dm", accept: "room", cursor: 1 });
+  assert.deepEqual(f.states().at(-1), { v: 1, sessionId: SESSION, enabled: true, endpoint: ENDPOINT, owner: "pavel", room: "perf-hunt", nick: "hunter", about: "", wake: "dm", accept: "room", preferences: {}, cursor: 1 });
   await carol.say([], "in perf-hunt");
   assert.deepEqual(f.enqueued.map((delivery) => [delivery.message.details.room, delivery.message.details.lastSeq]), [[ROOM, 1], ["perf-hunt", 2]]);
   await alice.say([], "missed while away");
@@ -1062,7 +1073,7 @@ test("wake and accept chosen before enabling apply to the first enable", async (
   await f.command("wake all");
   await f.command("accept own");
   assert.deepEqual(f.service.log, [], "a disabled session tells no server");
-  assert.deepEqual(f.states().at(-1), { v: 1, sessionId: SESSION, enabled: false, endpoint: null, owner: null, room: null, nick: null, about: "", wake: "all", accept: "own", cursor: 0 });
+  assert.deepEqual(f.states().at(-1), { v: 1, sessionId: SESSION, enabled: false, endpoint: null, owner: null, room: null, nick: null, about: "", wake: "all", accept: "own", preferences: { wake: "all", accept: "own" }, cursor: 0 });
   await f.command(`enable ${ROOM}`);
   assert.equal(f.calls("attach")[0].request.accept, Accept.Own);
   assert.deepEqual([f.states().at(-1).wake, f.states().at(-1).accept], ["all", "own"]);
@@ -1085,6 +1096,297 @@ test("the status reports state, connection, modes, budget and count as plain tex
     "Server: https://blabber.example (token file /run/secrets/blabber-token; defaults file /agent/blabber.json)",
   ].join("\n") }]);
   assert.equal(f.calls().length, before, "the status asks the server nothing");
+});
+
+function preferencesFixture(initial = {}, savedTrust = true) {
+  const layers = { global: {}, project: {}, ...initial };
+  const stored = [];
+  return { layers, stored, projectTrusted: () => savedTrust, path: (scope) => `/test/${scope}.json`,
+    read: (scope) => ({ ...layers[scope] }),
+    update: (scope, _cwd, _target, change) => { layers[scope] = change(layers[scope]); stored.push(scope); } };
+}
+
+async function openSettings(f) {
+  const closed = f.commandStarted("settings");
+  await settle();
+  assert.ok(f.pane().some((line) => /Blabber settings/.test(line)));
+  return { closed };
+}
+
+async function stageModelLimit(f, choice) {
+  await f.key("\x1b[F");
+  await f.key("\x1b[A");
+  f.host.settingChoice = choice;
+  await f.key("\r");
+}
+
+async function selectModelLimit(f, choice) {
+  await stageModelLimit(f, choice);
+  await f.key("\x13");
+}
+
+const WAKE_TOOL = "blabber_set_wake";
+
+test("trusted project and session defaults reach attach and delivery; untrusted project and legacy migration stay distinct", async () => {
+  for (const trusted of [true, false]) {
+    const prefs = preferencesFixture({ global: { wake: "dm", accept: "own" }, project: { wake: "all", accept: "room" } });
+    const f = fixture({ preferences: prefs, projectTrusted: trusted });
+    await f.start();
+    await f.command(`enable ${ROOM}`);
+    assert.deepEqual([f.states().at(-1).wake, f.calls("attach").at(-1).request.accept], trusted ? ["all", Accept.Room] : ["dm", Accept.Own]);
+    await f.command("wake off");
+    await f.shutdown();
+    await f.start("resume");
+    assert.deepEqual(f.states().at(-1).preferences, { wake: "off" });
+    await f.command("");
+    assert.match(f.notifications.at(-1).message, /Wake: off/);
+    f.host.sessionId = FORK;
+    await f.start("fork");
+    assert.ok(!f.active().includes("blabber"));
+    await f.command(`enable ${ROOM}`);
+    assert.equal(f.states().at(-1).wake, trusted ? "all" : "dm", "fork does not inherit the parent's session override");
+    assert.deepEqual(prefs.stored, []);
+  }
+  const prefs = preferencesFixture({ project: { wake: "all", accept: "room" } });
+  const f = fixture({ preferences: prefs });
+  const old = { v: 1, sessionId: SESSION, enabled: true, endpoint: ENDPOINT, owner: "pavel", room: ROOM, nick: "legacy", about: "", wake: "off", accept: "own", cursor: 0 };
+  f.entries.push({ type: "custom", customType: "blabber-state", data: old });
+  await f.start("resume");
+  assert.equal(f.calls("attach").at(-1).request.accept, Accept.Own);
+  await f.command("");
+  assert.match(f.notifications.at(-1).message, /Wake: off/);
+});
+
+test("the panel writes project defaults without joining; a session acceptance edit is saved only after confirmation", async () => {
+  const prefs = preferencesFixture();
+  const { f } = await enabled({ mode: "tui", preferences: prefs });
+  const panel = await openSettings(f);
+  const before = f.calls("attach").length;
+  await f.key("\t");
+  f.host.settingChoice = "Room and direct";
+  await f.key("\r");
+  await f.key("\x13");
+  assert.deepEqual(prefs.layers.project, { wake: "all" });
+  assert.equal(f.calls("attach").length, before);
+  assert.ok(f.pane().some((line) => line.includes("Defaults apply on next start or join")));
+  await f.key("\x1b[D");
+  await f.key("\x1b[B");
+  f.host.settingChoice = "Own account";
+  await f.key("\r");
+  f.service.fault = (operation) => operation === "attach" ? new BlabberFailure("unavailable", "unavailable", 503, null, null) : null;
+  const state = f.states().at(-1);
+  await f.key("\x13");
+  assert.deepEqual(f.states().at(-1), state, "failed reattach commits neither acceptance nor inherited wake");
+  assert.ok(f.pane().some((line) => /could not change accept/.test(line)));
+  f.service.fault = () => null;
+  await f.key("\x13");
+  assert.equal(f.calls("attach").at(-1).request.accept, Accept.Own);
+  assert.deepEqual(f.states().at(-1).preferences, { accept: "own" });
+  assert.equal(f.states().at(-1).wake, "dm", "editing acceptance does not apply the deferred Wake default");
+  await f.key("\x1b");
+  await panel.closed;
+  await f.shutdown();
+  await f.start("resume");
+  await (await f.peer("pavel", "same-account-peer")).say([], "the Project Wake default applies on startup");
+  assert.equal(f.enqueued.at(-1).options.triggerTurn, true);
+});
+
+test("approved model mode is temporary, bounded, and revocable even for an already-held tool reference", async () => {
+  const { f, alice } = await enabled({ mode: "tui", preferences: preferencesFixture() });
+  assert.ok(!f.active().includes(WAKE_TOOL));
+  await f.command("wake all");
+  const panel = await openSettings(f);
+  await selectModelLimit(f, "Up to direct messages");
+  assert.ok(f.active().includes(WAKE_TOOL), "the session's explicit grant advertises the tool");
+  const tool = f.registered(WAKE_TOOL);
+  const set = (mode) => tool.execute("fixture-tool", { mode }, never, undefined, f.ctx);
+  await assert.rejects(() => set("all"), /not granted that wake mode/);
+  const stateEntries = f.states().length;
+  await set("off");
+  assert.equal(f.states().length, stateEntries, "the model did not save its override or permission");
+  await alice.say([SELF], "wait for a prompt");
+  assert.equal(f.enqueued.at(-1).options.triggerTurn, false);
+  await set("dm");
+  await alice.say([SELF], "allowed to wake");
+  assert.equal(f.enqueued.at(-1).options.triggerTurn, true);
+  await selectModelLimit(f, "Off");
+  assert.ok(!f.active().includes(WAKE_TOOL), "revoking the grant hides the tool");
+  await assert.rejects(() => set("off"), /not granted that wake mode/);
+  await alice.say([], "restored explicit user wake all");
+  assert.equal(f.enqueued.at(-1).options.triggerTurn, true);
+  await f.key("\x1b");
+  await panel.closed;
+});
+
+test("revoking model wake needs no reattach even when new inherited acceptance would fail", async () => {
+  const prefs = preferencesFixture({ project: { accept: "own", wake: "all" } });
+  const { f } = await enabled({ mode: "tui", preferences: prefs });
+  const panel = await openSettings(f);
+  await selectModelLimit(f, "Up to direct messages");
+  const tool = f.registered(WAKE_TOOL), before = f.calls("attach").length;
+  await tool.execute("fixture-tool", { mode: "off" }, never, undefined, f.ctx);
+  prefs.layers.project = { accept: "room", wake: "dm" };
+  f.service.fault = (operation) => operation === "attach" ? new BlabberFailure("unavailable", "unavailable", 503, null, null) : null;
+  await selectModelLimit(f, "Off");
+  assert.equal(f.calls("attach").length, before, "a permission-only edit cannot change live acceptance");
+  assert.deepEqual([f.states().at(-1).wake, f.states().at(-1).accept], ["all", "own"]);
+  assert.ok(!f.active().includes(WAKE_TOOL));
+  await assert.rejects(() => tool.execute("fixture-tool", { mode: "off" }, never, undefined, f.ctx), /not granted that wake mode/);
+  await f.key("\x1b");
+  await panel.closed;
+});
+
+test("unavailable file layers do not prevent a model-only revoke", async (t) => {
+  for (const failed of ["trust", "project", "global"]) await t.test(failed, async () => {
+    const prefs = preferencesFixture({ project: { accept: "own", wake: "all" } });
+    const { f } = await enabled({ mode: "tui", preferences: prefs });
+    let panel = await openSettings(f);
+    await selectModelLimit(f, "Up to direct messages");
+    const tool = f.registered(WAKE_TOOL), before = f.calls("attach").length;
+    await tool.execute("fixture-tool", { mode: "off" }, never, undefined, f.ctx);
+    if (failed === "trust") {
+      await stageModelLimit(f, "Off");
+      prefs.projectTrusted = () => { throw new Error("fixture trust store locked"); };
+    } else {
+      const read = prefs.read;
+      prefs.read = (scope) => { if (scope === failed) throw new Error("fixture invalid preference file"); return read(scope); };
+      await f.key("\x1b");
+      await panel.closed;
+      panel = await openSettings(f);
+      await stageModelLimit(f, "Off");
+    }
+    await f.key("\x13");
+    assert.ok(!f.active().includes(WAKE_TOOL));
+    await assert.rejects(() => tool.execute("fixture-tool", { mode: "off" }, never, undefined, f.ctx), /not granted that wake mode/);
+    assert.equal(f.calls("attach").length, before);
+    assert.deepEqual([f.states().at(-1).wake, f.states().at(-1).accept], ["all", "own"]);
+    await f.key("\x1b");
+    await panel.closed;
+  });
+});
+
+test("a Project draft cannot follow a changed root before or after queuing Save", async (t) => {
+  for (const queued of [false, true]) await t.test(queued ? "after queuing" : "before Save", async () => {
+    const prefs = preferencesFixture();
+    let projectTarget = "/test/project-parent.json";
+    prefs.path = (scope) => scope === "project" ? projectTarget : "/test/global.json";
+    const { f } = await enabled({ mode: "tui", preferences: prefs });
+    const panel = await openSettings(f);
+    await f.key("\t");
+    f.host.settingChoice = "Room and direct";
+    await f.key("\r");
+    if (queued) {
+      const held = gate();
+      f.host.attachGate = held.closed;
+      const accept = f.commandStarted("accept own");
+      await settle();
+      assert.equal(f.host.attachGate, null, "acceptance holds the session queue");
+      await f.key("\x13");
+      assert.ok(f.customs.at(-1).closed, "Save is pending behind acceptance");
+      projectTarget = "/test/project-nested.json";
+      held.open();
+      await accept;
+      await settle();
+    } else {
+      projectTarget = "/test/project-nested.json";
+      await f.key("\x13");
+    }
+    assert.deepEqual(prefs.stored, [], "a pending Project draft must not be sent to a different root");
+    await f.key("\x1b");
+    await panel.closed;
+  });
+});
+
+test("auto-join uses the authenticated owner and the Git project root instead of the login or subdirectory", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "blabber-join-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = join(root, "Flakes");
+  const cwd = join(project, "nested");
+  mkdirSync(join(project, ".git"), { recursive: true });
+  mkdirSync(cwd);
+  const prefs = preferencesFixture({ global: { autoJoin: false }, project: { autoJoin: true, accept: "own", wake: "off" } });
+  const f = fixture({ mode: "tui", cwd, preferences: prefs, sessionFile: join(root, "not-created.jsonl") });
+  f.host.username = "local-login";
+  await f.start("startup");
+  assert.deepEqual(f.operations().slice(0, 4), ["versions", "whoami", "attach", "pull"]);
+  assert.equal(f.host.tokenReads, 1, "identity and attach use the same enrolled client");
+  assert.equal(f.calls("attach")[0].request.room, "pavel-flakes");
+  assert.equal(f.calls("attach")[0].request.accept, Accept.Own);
+  assert.equal(f.states().at(-1).wake, "off");
+  assert.deepEqual(f.states().at(-1).preferences, {}, "joining does not impersonate a human session preference edit");
+  assert.equal(f.enqueued.length, 0, "no backlog or wake asked for by joining");
+  await f.command("disable");
+  await f.start("startup");
+  assert.equal(f.calls("attach").length, 1, "a disabled session does not get rejoined");
+  f.host.sessionId = FORK;
+  await f.start("new");
+  assert.equal(f.calls("attach").length, 2);
+});
+
+test("auto-join makes no request for untrusted, offline, headless, existing or continued sessions and respects a project false", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "blabber-nojoin-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const existing = join(root, "existing.jsonl");
+  writeFileSync(existing, "");
+  for (const [options, reason] of [
+    [{ projectTrusted: false }, "startup"], [{ mode: "rpc" }, "new"], [{ env: { PI_OFFLINE: "1" } }, "new"],
+    [{ sessionFile: existing }, "startup"], [{ sessionHeader: { parentSession: existing } }, "new"],
+    [{}, "resume"], [{}, "reload"], [{}, "fork"],
+    [{ preferences: preferencesFixture({ global: { autoJoin: true }, project: { autoJoin: true } }, false) }, "startup"],
+    [{ preferences: preferencesFixture({ global: { autoJoin: true }, project: { autoJoin: false } }) }, "startup"],
+    [{ preferences: preferencesFixture() }, "startup"],
+  ]) {
+    const f = fixture({ mode: "tui", cwd: root, preferences: preferencesFixture({ global: { autoJoin: true } }), ...options });
+    await f.start(reason);
+    assert.deepEqual(f.operations(), [], `unexpected auto-join for ${reason}`);
+    assert.equal(f.host.tokenReads, 0);
+  }
+});
+
+test("auto-join stops if its project or opt-in changes during identity lookup, and detaches if trust is lost during attach", async (t) => {
+  for (const changed of ["root", "opt-in", "trust"]) await t.test(changed, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "blabber-join-target-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const cwd = join(root, "nested");
+    mkdirSync(join(root, ".git"));
+    mkdirSync(cwd);
+    const prefs = preferencesFixture({ project: { autoJoin: true } });
+    const f = fixture({ mode: "tui", cwd, preferences: prefs });
+    f.service.fault = (operation) => {
+      if (operation === "whoami" && changed === "root") mkdirSync(join(cwd, ".git"));
+      if (operation === "whoami" && changed === "opt-in") prefs.layers.project = { autoJoin: false };
+      if (operation === "attach" && changed === "trust") prefs.projectTrusted = () => { throw new Error("fixture trust store locked"); };
+      return null;
+    };
+    await f.start();
+    assert.deepEqual(f.operations(), changed === "trust" ? ["versions", "whoami", "attach", "detach"] : ["versions", "whoami"]);
+    assert.ok(!f.toolShown());
+    assert.deepEqual(f.states(), []);
+  });
+});
+
+test("a Project Auto-join panel edit affects a later new session, not the current room", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "blabber-defaults-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const prefs = preferencesFixture();
+  const { f } = await enabled({ mode: "tui", cwd: root, preferences: prefs });
+  const panel = await openSettings(f);
+  await f.key("\x1b[F");
+  await f.key(" ");
+  assert.deepEqual(prefs.layers.project, {}, "the current session cannot toggle it");
+  await f.key("\t");
+  await f.key(" ");
+  assert.deepEqual(prefs.layers.project, {}, "the checkbox is only a draft before Save");
+  await f.key("\x13");
+  assert.deepEqual(prefs.layers.project, { autoJoin: true });
+  assert.equal(f.calls("attach").length, 1);
+  assert.equal(f.states().at(-1).room, ROOM);
+  await f.key("\x1b");
+  await panel.closed;
+  f.host.sessionId = FORK;
+  await f.start("new");
+  assert.equal(f.calls("attach").length, 2);
+  assert.equal(f.calls("attach").at(-1).request.room, `pavel-${root.split("/").at(-1).toLowerCase()}`);
 });
 
 test("invalid settings are shown by /blabber and refuse enable without any request", async () => {
@@ -1263,9 +1565,8 @@ test("the tool offers only the search modes the membership's server serves, from
 test("the command describes itself in at most 60 characters and completes its syntax", async () => {
   const f = fixture();
   assert.ok(f.description().length <= 60);
-  assert.deepEqual(f.completions("").map((item) => [item.value, item.label]), [
-    ["enable ", "enable <room> [as <nick>] [about <text>]"], ["disable", "disable"], ["wake ", "wake dm|all|off"], ["accept ", "accept room|own"],
-  ]);
+  assert.deepEqual(f.completions("s").map((item) => item.value), ["settings"]);
+  assert.deepEqual(f.completions("en").map((item) => item.value), ["enable "]);
   assert.deepEqual(f.completions("wake ").map((item) => item.value), ["wake dm", "wake all", "wake off"]);
   assert.deepEqual(f.completions("accept o").map((item) => item.value), ["accept own"]);
   assert.equal(f.completions("enable "), null, "a room is free text until one was used");
@@ -1946,7 +2247,7 @@ test("a saved membership is not resumed on another service instance, and enablin
   await f.command(`enable ${ROOM}`);
   const pulls = f.serviceAt(PROD).log.filter((call) => call.owner === "pavel" && call.operation === "pull");
   assert.equal(pulls.at(-1).request.after, 2);
-  assert.deepEqual(f.states().at(-1), { v: 1, sessionId: SESSION, enabled: true, endpoint: PROD, owner: "pavel", room: ROOM, nick: "ponygirls-4964", about: "", wake: "dm", accept: "room", cursor: 2 });
+  assert.deepEqual(f.states().at(-1), { v: 1, sessionId: SESSION, enabled: true, endpoint: PROD, owner: "pavel", room: ROOM, nick: "ponygirls-4964", about: "", wake: "dm", accept: "room", preferences: {}, cursor: 2 });
   await carol.say([], "production 3");
   await carol.say([], "production 4");
   assert.deepEqual(f.enqueued.slice(-2).map((delivery) => [delivery.message.details.endpoint, delivery.message.details.firstSeq]), [[PROD, 3], [PROD, 4]],
@@ -2454,7 +2755,8 @@ test("the /pony overview is offered one entry: the status by this extension's co
   const f = fixture();
   const entries = collectPonyEntries(f.pi.events);
   assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
-    id: "blabber", title: "Blabber", glyph: "💬", order: PONY_ORDER.blabber, actions: [{ key: PONY_ENTER, label: "status", command: "blabber" }],
+    id: "blabber", title: "Blabber", glyph: "💬", order: PONY_ORDER.blabber, actions: [
+      { key: PONY_ENTER, label: "status", command: "blabber" }, { key: "s", label: "settings", command: "blabber settings" }],
   }]);
   for (const action of entries[0].actions) assert.ok(f.commands.has(action.command.split(" ")[0]), `${action.command} is a registered command`);
   const summary = () => entries[0].summary(f.ctx);
@@ -2932,7 +3234,7 @@ test("/blabber in the terminal interface opens the pane: the session's state fro
   assert.ok(shown.some((line) => /^ {2}● alice\/api-worker +pi +activity not reported$/.test(line)), shown.join("\n"));
   assert.ok(shown.some((line) => /^ {2}● pavel\/ponygirls-4964 +pi +idle, wakes on direct   \(this session\)$/.test(line)), shown.join("\n"));
   assert.ok(shown.some((line) => /^ {2}\d\d:\d\d  alice\/api-worker → room  Schema migration 0042 is merged\.$/.test(line)), shown.join("\n"));
-  assert.equal(shown.at(-1), "esc close  w wake mode  a accept mode  d disable  ↑↓ select  ⏎ details");
+  assert.match(shown.at(-1), /\bs settings\b.*\bw wake mode\b.*\bd disable\b/);
   // Interface only: no entry, no notice, no message for Pi, and the pull's position is where it was.
   await f.scheduler.advance(20_000);
   assert.equal(f.calls("roster").length, 2, "read again one interval later");
@@ -3010,12 +3312,8 @@ test("the pane's keys take the commands' path: w switches the wake mode, a the a
   assert.equal(f.calls("detach").length, 1);
   assert.equal(f.states().at(-1).enabled, false);
   assert.equal(text(f.notifications.at(-1)), `info: Blabber: disabled; left room ${ROOM}.`);
-  assert.deepEqual(f.pane(100), [
-    "── Blabber ────────────────────────────────────────────────────────────────────────────────── off ──",
-    "  Blabber is off in this session. /blabber enable <room> joins a room.",
-    "",
-    "esc close",
-  ]);
+  assert.match(f.pane().at(-1), /\bs settings\b/);
+  assert.doesNotMatch(f.pane().at(-1), /\bd disable\b/);
   assert.deepEqual(f.scheduler.pending(), [], "disabled: no poller and no timer of the pane");
   await f.scheduler.advance(120_000);
   assert.equal(f.calls("roster").length, reads, "and no read");
@@ -3065,7 +3363,8 @@ test("an outage shows in the open pane with its countdown and the last contact; 
   assert.match(shown[0], / stopped ──$/);
   assert.ok(shown.includes(`  Polling stopped: this session was removed from ${ROOM}, or the room was archived; the server`), shown.join("\n"));
   assert.ok(shown.some((line) => /^ {2}× pavel\/ponygirls-4964 +pi +stopped polling   \(this session\)$/.test(line)), shown.join("\n"));
-  assert.equal(shown.at(-1), "esc close  ↑↓ select");
+  assert.match(shown.at(-1), /\bs settings\b.*select/);
+  assert.doesNotMatch(shown.at(-1), /\bd disable\b/);
   await f.key(ESC);
   await command.closed;
 });

@@ -7,7 +7,9 @@
  */
 import { ROOM_PATTERN } from "./framing.ts";
 import { DEFAULT_WAKE, WAKE_BUDGET, WAKE_MODES, type WakeMode } from "./policy.ts";
+import { ACCEPT_MODES, DEFAULT_ACCEPT, MODEL_WAKE_LIMITS, decodeRoomOverrides, type SessionPreferences, type AcceptMode } from "./preference-values.ts";
 
+export { ACCEPT_MODES, DEFAULT_ACCEPT, type AcceptMode };
 export const STATE_TYPE = "blabber-state";
 /** What is left of the wake budget and whether the abort hold is set, stamped with the session id. */
 export const WAKE_TYPE = "blabber-wake";
@@ -15,10 +17,6 @@ export const MESSAGE_TYPE = "blabber-message";
 /** A transcript line for the user about the connection or the wake budget; never part of a provider request. */
 export const NOTICE_TYPE = "blabber-notice";
 export const STATE_VERSION = 1;
-
-export type AcceptMode = "room" | "own";
-export const ACCEPT_MODES: readonly AcceptMode[] = ["room", "own"];
-export const DEFAULT_ACCEPT: AcceptMode = "room";
 
 export interface BlabberState {
   v: typeof STATE_VERSION;
@@ -34,6 +32,8 @@ export interface BlabberState {
   about: string;
   wake: WakeMode;
   accept: AcceptMode;
+  /** Explicit human settings; a legacy record owns both wake and acceptance. */
+  preferences?: SessionPreferences;
   /** The cursor of `room` on `endpoint` that the journal alone establishes at the time of the entry. */
   cursor: number;
 }
@@ -104,7 +104,20 @@ export function parseState(data: unknown): BlabberState | null {
   const accept = ACCEPT_MODES.find((mode) => mode === value.accept);
   if (wake === undefined || accept === undefined) return null;
   if (value.enabled && (value.room === null || value.nick === null || value.endpoint === null)) return null;
-  return { v: STATE_VERSION, sessionId: value.sessionId, enabled: value.enabled, endpoint: value.endpoint, owner, room: value.room, nick: value.nick, about: value.about, wake, accept, cursor: value.cursor };
+  let preferences: SessionPreferences | undefined;
+  if (value.preferences !== undefined) {
+    const stored = row(value.preferences);
+    if (stored === null) return null;
+    const { modelLimit, ...room } = stored;
+    try { preferences = decodeRoomOverrides(room); } catch { return null; }
+    if (modelLimit !== undefined) {
+      const limit = MODEL_WAKE_LIMITS.find((entry) => entry === modelLimit);
+      if (limit === undefined) return null;
+      preferences.modelLimit = limit;
+    }
+  }
+  return { v: STATE_VERSION, sessionId: value.sessionId, enabled: value.enabled, endpoint: value.endpoint, owner, room: value.room, nick: value.nick, about: value.about, wake, accept, cursor: value.cursor,
+    ...(preferences === undefined ? {} : { preferences }) };
 }
 
 export function parseBatchDetails(details: unknown): BatchDetails | null {

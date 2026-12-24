@@ -96,6 +96,7 @@ file (`allowInsecureHttp` is then false).
 | `/blabber` | In the terminal interface: the status pane (next section). In RPC, print and JSON mode: the plain-text status: room and handle, connection, wake and accept modes, wake budget (and whether your message in the chat room last restored it), this session's identification as it is sent, messages delivered, settings |
 | `/blabber enable <room> [as <nick>] [about <text>]` | Checks that the server supports 0.2.0, attaches, records the state, shows the tool, starts polling. In another room than the current one it detaches from the old room first |
 | `/blabber disable` | Stops polling, detaches (a failure is reported, the session is disabled regardless), hides the tool |
+| `/blabber settings` | Edit Wake on, Accept from, Model wake control, and Auto-join; also opens with `s` in Blabber’s status pane |
 | `/blabber wake dm\|all\|off` | Which messages may start or continue a run (default `dm`) |
 | `/blabber accept room\|own` | Whose messages the session admits: every room member (default) or only sessions of its own account; attaches again with the new value |
 
@@ -105,6 +106,39 @@ nothing is left), a hyphen, and the **last** four hexadecimal digits of the
 session id. Pi session ids are UUIDv7: their first digits are a timestamp that
 every session started within about fifty days shares, so the leading digits
 would give all sessions of one directory the same nick.
+
+## Scoped preferences
+
+Wake and acceptance use Session → trusted Project → Global → built-in defaults.
+Project and Global edits supply defaults for the next start or join. Session edits
+change only the selected settings; a failed room acceptance update does not save
+the change. Inheriting removes the session override. An older session’s saved
+modes remain explicit overrides until the user clears them.
+
+Use `/trust` to save a trust decision for the project root. Blabber stores both
+Global and per-project preferences in Pi’s user agent directory, separate from
+connection settings. A checkout cannot opt itself in through a committed file.
+
+Auto-join is off by default. Turn it on at Project or Global scope for new
+interactive Pi sessions in projects with saved trust. Project overrides Global; changing
+it does not join, move or leave a current session. The room name is the
+server-authenticated Blabber account plus the lower-case project folder, for
+example `pavel-flakes`. In Git, the project’s worktree root determines the folder
+and preferences even when Pi starts in a subdirectory. A name that is not a valid
+room ID is refused rather than shortened. Auto-join is skipped in offline mode,
+on reload, resume, fork, and when starting with an existing session file.
+It does not create private-room permissions. `/blabber disable` still leaves the
+current room; turning Auto-join off affects future sessions.
+
+Model wake control is off by default and can only be granted in Session. While
+joined, the model may use `blabber_set_wake` to set a temporary mode within the
+user’s ceiling: no wake, direct only, or room and direct. It cannot change the
+ceiling, accepted senders, or any saved defaults. Revoking the grant or editing
+Wake on clears the override; reopening or reloading the session clears it too.
+Saving only the model grant as Off does not change room acceptance or need a
+server round trip, even if Project trust or preference files cannot be read.
+The wake budget and abort hold still apply, and previously delivered messages
+are not replayed.
 
 ## Status pane
 

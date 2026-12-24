@@ -109,7 +109,7 @@ export type PaneModel =
   | PaneRoomModel;
 
 /** What the user can do from the pane; each runs the command of the same name. */
-export type PaneAction = "wake" | "accept" | "disable";
+export type PaneAction = "wake" | "accept" | "disable" | "settings";
 
 /** Which participant is selected (its row key: the handle as shown) and whether its identification is open. */
 export interface PaneSelection {
@@ -524,7 +524,8 @@ function stateLines(theme: UiTheme, model: PaneRoomModel, width: number, now: nu
 
 // ---- the whole pane -------------------------------------------------------------------------
 
-const CLOSE_ONLY: readonly KeyHint[] = [HINT.close];
+const SETTINGS: KeyHint = { key: "s", action: "settings" };
+const CLOSE_ONLY: readonly KeyHint[] = [HINT.close, SETTINGS];
 const PAGE: KeyHint = { key: KEY.page, action: "scroll" };
 
 function hintsFor(model: PaneRoomModel, rows: number, selection: PaneSelection, width: number, overflow: boolean): KeyHint[] {
@@ -535,11 +536,11 @@ function hintsFor(model: PaneRoomModel, rows: number, selection: PaneSelection, 
   const wake: KeyHint = { key: "w", action: narrow ? "wake" : "wake mode" };
   const accept: KeyHint = { key: "a", action: narrow ? "accept" : "accept mode" };
   const disable: KeyHint = { key: "d", action: "disable" };
-  if (model.link.kind === "stopped") return [HINT.close, ...(rows > 0 ? [select] : []), ...(selection.selected === null ? [] : [details]), ...page];
-  if (selection.selected !== null) return [HINT.close, select, details, ...page, wake, accept];
-  if (overflow) return [HINT.close, ...(rows > 0 ? [select] : []), PAGE, wake, accept, disable];
-  if (narrow) return [HINT.close, wake, accept, disable];
-  return [HINT.close, wake, accept, disable, ...(rows > 0 ? [select, details] : [])];
+  if (model.link.kind === "stopped") return [HINT.close, SETTINGS, ...(rows > 0 ? [select] : []), ...(selection.selected === null ? [] : [details]), ...page];
+  if (selection.selected !== null) return [HINT.close, SETTINGS, select, details, ...page, wake, accept];
+  if (overflow) return [HINT.close, SETTINGS, ...(rows > 0 ? [select] : []), PAGE, wake, accept, disable];
+  if (narrow) return [HINT.close, SETTINGS, wake, accept, disable];
+  return [HINT.close, SETTINGS, wake, accept, disable, ...(rows > 0 ? [select, details] : [])];
 }
 
 /** The participants of the snapshot, when it is of the session's room. */
@@ -716,6 +717,10 @@ export class BlabberPane extends PanelLayout {
   handleInput(data: string): void {
     if (this.host.keys.matches(data, "tui.select.cancel") || data === "q") {
       this.host.close();
+      return;
+    }
+    if (data === "s") {
+      this.host.act("settings");
       return;
     }
     const model = this.host.model();

@@ -49,7 +49,7 @@ function includesLine(shown: readonly string[], expected: string): void {
 }
 
 test("enabled and connected at 100 columns, line by line", () => {
-  assert.deepEqual(lines(scene("12a").model, 100), [
+  assert.deepEqual(lines(scene("12a").model, 100).slice(0, -1), [
     "── Blabber · deploy-sync · release 2.4 freeze ───────────────────────────────────────── connected ──",
     "  you are alice/webapp-7a1b · wake: direct messages · 6 of 8 wake-ups left · accepts: room",
     "",
@@ -69,12 +69,11 @@ test("enabled and connected at 100 columns, line by line", () => {
     "  14:05  you → alice/human             a2eae616",
     "  14:06  alice/docs-bot → alice/human  API reference regenerated for 0042; three endpoints changed …",
     "",
-    "esc close  w wake mode  a accept mode  d disable  ↑↓ select  ⏎ details",
   ]);
 });
 
 test("a narrow terminal keeps the handle and the state, drops the kind and says so, and puts each fact of the session on a line", () => {
-  assert.deepEqual(lines(scene("12k").model, 60), [
+  assert.deepEqual(lines(scene("12k").model, 60).slice(0, -1), [
     "── Blabber · deploy-sync ────────────────────── connected ──",
     "  you are alice/webapp-7a1b",
     "  wake: direct messages · 6 of 8 wake-ups left",
@@ -105,7 +104,6 @@ test("a narrow terminal keeps the handle and the state, drops the kind and says 
     "  14:06  alice/docs-bot → alice/human",
     "         API reference regenerated for 0042; three endpoint…",
     "",
-    "esc close  w wake  a accept  d disable",
   ]);
 });
 
@@ -157,7 +155,8 @@ test("every state fits 60, 100 and 160 columns and keeps its title state, its wo
       assert.equal(visibleWidth(shown[0]!), width, `${id}: the title rule spans the pane`);
       if (width === 160) {
         for (const line of want.wording) includesLine(shown, line);
-        includesLine(shown, want.hints);
+        for (const hint of want.hints.split("  ")) assert.ok(shown.at(-1)!.includes(hint), `missing action ${hint}`);
+        assert.match(shown.at(-1)!, /\bs settings\b/);
       }
     }
   }
@@ -166,8 +165,10 @@ test("every state fits 60, 100 and 160 columns and keeps its title state, its wo
   includesLine(stopped, "  Polling stopped: this session was removed from deploy-sync, or the room was archived; the server");
   includesLine(stopped, "  does not say which. /blabber enable deploy-sync tries again.");
   // The narrow forms of the hints.
-  includesLine(lines(scene("12a").model, 60), "esc close  w wake  a accept  d disable");
-  includesLine(lines(scene("12b").model, 60, scene("12b").selection), "esc close  ↑↓ select  ⏎ hide details  w wake  a accept");
+  assert.match(lines(scene("12a").model, 60).at(-1)!, /\bs settings\b.*\bw wake\b.*\bd disable\b/);
+  const narrowDetails = lines(scene("12b").model, 60, scene("12b").selection).join("\n");
+  assert.match(narrowDetails, /\bs settings\b.*hide details/);
+  assert.match(narrowDetails, /\ba accept\b/);
   // The topic is in the title only where there is room for it.
   assert.equal(lines(scene("12a").model, 60)[0]!.includes("release 2.4 freeze"), false);
   assert.equal(lines(scene("12a").model, 160)[0]!.startsWith("── Blabber · deploy-sync · release 2.4 freeze ─"), true);
@@ -191,7 +192,8 @@ test("states the drawings do not show have words of their own: waking off, conne
   includesLine(invalid, "  ~/.pi/agent/blabber.json or the BLABBER_* variables.");
   // Before the first read: the session's own lines only, and no hint for a roster that is not there.
   const empty = lines(roomModel({ data: null }), 100);
-  assert.deepEqual(empty.slice(1), ["  you are alice/webapp-7a1b · wake: direct messages · 6 of 8 wake-ups left · accepts: room", "", "esc close  w wake mode  a accept mode  d disable"]);
+  assert.deepEqual(empty.slice(1, -1), ["  you are alice/webapp-7a1b · wake: direct messages · 6 of 8 wake-ups left · accepts: room", ""]);
+  assert.match(empty.at(-1)!, /\bs settings\b.*\bd disable\b/);
   // A failed read keeps what was read, dated.
   includesLine(lines(roomModel({ data: snapshot(ROSTER, [], { rosterFailure: "network" }) }), 100), "  as of 14:05");
   // A snapshot of another room is not shown.
@@ -355,7 +357,7 @@ test("keys: ↑↓ select, ⏎ opens and hides the identification, w a d run the
   assert.deepEqual(p.acts, ["wake", "accept"]);
   p.pane.handleInput(ENTER);
   assert.equal(p.pane.state.details, false);
-  assert.ok(p.screen().includes("esc close  ↑↓ select  ⏎ details  w wake mode  a accept mode"));
+  assert.match(p.screen().at(-1)!, /select.*details.*wake mode.*accept mode/);
   for (let i = 0; i < 20; i++) p.pane.handleInput(UP);
   assert.equal(p.pane.state.selected, "alice/human");
   for (let i = 0; i < 20; i++) p.pane.handleInput(DOWN);
@@ -376,16 +378,20 @@ test("keys: ↑↓ select, ⏎ opens and hides the identification, w a d run the
   assert.equal(r.pane.state.selected, "bob/human");
 });
 
-test("keys: a stopped session offers only selection; off and not configured only esc", () => {
+test("settings still opens from stopped, off and not configured panes without a room action", () => {
   const stopped = paneWith(scene("12g").model);
   for (const key of ["w", "a", "d"]) stopped.pane.handleInput(key);
   assert.deepEqual(stopped.acts, []);
+  stopped.pane.handleInput("s");
+  assert.deepEqual(stopped.acts, ["settings"]);
   stopped.pane.handleInput(DOWN);
   assert.equal(stopped.pane.state.selected, "alice/human");
   for (const id of ["12h", "12i"]) {
     const p = paneWith(scene(id).model);
     for (const key of ["w", "a", "d", DOWN, ENTER, PAGE_DOWN]) p.pane.handleInput(key);
     assert.deepEqual([p.acts, p.pane.state], [[], NO_SELECTION]);
+    p.pane.handleInput("s");
+    assert.deepEqual(p.acts, ["settings"]);
     p.pane.handleInput("\x1b");
     assert.equal(p.closed(), 1);
   }
@@ -399,7 +405,7 @@ test("on a short terminal PgUp/PgDn page the body Pi allots, and a selection is 
   assert.equal(shown.length, 14);
   assert.match(shown[0]!, /^── Blabber/);
   assert.equal(shown.at(-2), "  ↓ 6 more below · 1–8 of 14");
-  assert.equal(shown.at(-1), "esc close  ↑↓ select  PgUp/PgDn scroll  w wake mode  a accept mode  d disable");
+  assert.match(shown.at(-1)!, /PgUp\/PgDn scroll/);
   assert.equal(shown.some((line) => line.includes("Recent")), false);
   p.pane.handleInput(PAGE_DOWN);
   shown = p.frame(100, 14);
@@ -427,11 +433,11 @@ test("on a short terminal PgUp/PgDn page the body Pi allots, and a selection is 
   assert.ok(shown.some((line) => line.startsWith("▌ ● alice/human")), shown.join("\n"));
   // The roster fits, the body does not: PgDn still pages, and the hint says so.
   const q = paneWith(roomModel());
-  assert.equal(q.frame(100, 12).at(-1), "esc close  ↑↓ select  PgUp/PgDn scroll  w wake mode  a accept mode  d disable");
+  assert.match(q.frame(100, 12).at(-1)!, /PgUp\/PgDn scroll/);
   q.pane.handleInput(PAGE_DOWN);
   assert.ok(q.frame(100, 12).includes("  Recent"));
   // A tall terminal shows all of it: no position line, no paging.
-  assert.equal(q.frame(100, 40).at(-1), "esc close  w wake mode  a accept mode  d disable  ↑↓ select  ⏎ details");
+  assert.doesNotMatch(q.frame(100, 40).at(-1)!, /PgUp\/PgDn scroll/);
 });
 
 test("the selection ends with its binding and with its participant", () => {

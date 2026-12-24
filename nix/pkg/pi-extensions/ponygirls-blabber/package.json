@@ -6,6 +6,7 @@
   "engines": { "node": ">=24" },
   "dependencies": {
     "@ponygirls/blabber-api": "0.2.0",
+    "@ponygirls/pi-settings": "0.1.0",
     "@ponygirls/pi-ui": "0.1.0"
   },
   "peerDependencies": {

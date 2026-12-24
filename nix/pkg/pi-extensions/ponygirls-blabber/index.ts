@@ -9,6 +9,8 @@ import { readFileSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import { defineTool, getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { applyScopedSettingsChanges, type ScopedSettingChange, type ScopedSettingsScope } from "@ponygirls/pi-settings";
+import { Type } from "typebox";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import type { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
@@ -18,7 +20,8 @@ import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
-import { BORDER_ORDER, borderBadge, CustomViewToggle, homeRelative, PONY_ENTER, PONY_ORDER, providePonyEntry } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, borderBadge, CustomViewToggle, homeRelative, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView } from "@ponygirls/pi-ui";
+import { autoJoinRoom, canAutoJoin, projectRoot } from "./src/auto-join.ts";
 import { blabberBadge, blabberBadgeCompact, blabberOverview, type BadgeInput, type OverviewInput } from "./src/badge.ts";
 import { BlabberFailure, CLIENT_CODE, requireCoherentAttach, requireSupportedVersion, sessionKeyFor, type BlabberClient } from "./src/client.ts";
 import { COMMAND_DESCRIPTION, COMMAND_NAME, completeBlabberArguments, defaultNick, parseCommand, type Command } from "./src/commands.ts";
@@ -29,8 +32,11 @@ import { PaneFeed, type PaneSource } from "./src/pane-feed.ts";
 import { sameAgent, selfIdentity, type SelfIdentity } from "./src/identity.ts";
 import {
   afterOwnUserMessages, decideDelivery, isDirect, isEligible, isOwnUserMessageToSession, OWN_USER_MESSAGE_RULES, OWN_USER_MESSAGE_VARIANT, reportedActivity, splitBatches, WAKE_BUDGET,
-  type OwnUserMessageRule, type WakeMode,
+  type OwnUserMessageRule, type WakeMode, WAKE_MODES,
 } from "./src/policy.ts";
+import { choose, DEFAULT_PREFERENCES, modelWakeAllowed, resolveRoomPreferences, type BlabberPreferencesValues, type FileOverrides, type RoomOverrides, type RoomPreferences, type SessionPreferences } from "./src/preference-values.ts";
+import { PREFERENCE_ORDER, preferenceFields, showPreferences, type PreferencesSnapshot } from "./src/preferences-pane.ts";
+import { filePreferences, type FileScope, type PreferenceStore } from "./src/preferences.ts";
 import { describeFailure, Poller, type PollFailure } from "./src/poller.ts";
 import {
   configurationHelp, DEFAULTS_FILENAME, readToken, requireUsableCredential, resolveConnection, savedEndpointUsable, type Connection, type Credential, type SettingsEnvironment,
@@ -53,6 +59,7 @@ const NOT_ENABLED = "Blabber is not enabled in this session; the user enables it
 const HALT_UNCONFIGURED = "unconfigured";
 /** Widget key of the border badge; its place on the border is BORDER_ORDER.blabber. */
 const BADGE_KEY = "ponygirls-blabber";
+const MODEL_WAKE_TOOL = "blabber_set_wake";
 
 type NoticeLevel = "info" | "warning" | "error";
 /** The transitions that leave a line in the transcript. */
@@ -65,7 +72,8 @@ export interface BlabberDependencies {
   home: string;
   /** Content of the defaults file; null when there is none. */
   readDefaults(): string | null;
-  env: SettingsEnvironment;
+  env: SettingsEnvironment & { readonly PI_OFFLINE?: string };
+  preferences: PreferenceStore;
   /** Reads the token now; throws `SettingsError` when it is unusable. Called at `/blabber enable` and at session start only. */
   readToken(credential: Credential): string;
   /** A client whose every request carries `token`; it does not read the token itself. */
@@ -85,6 +93,10 @@ interface Session {
   ctx: ExtensionContext;
   sessionId: string;
   state: BlabberState;
+  /** The user's scope settings and a non-persistent model override. */
+  preferences: SessionPreferences;
+  modelWake: WakeMode | null;
+  settingsView: ScopedSettingsView;
   /** The room membership while the session is enabled and connected; null otherwise. */
   membership: Membership | null;
   poller: Poller | null;
@@ -214,6 +226,17 @@ function stopNotice(room: string, failure: PollFailure): string {
 export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): void {
   let session: Session | null = null;
   let toolVisible = false;
+  let modelToolVisible = false;
+  const effectiveWake = (s: Session): WakeMode => s.modelWake !== null && modelWakeAllowed(s.preferences.modelLimit, s.modelWake)
+    ? s.modelWake : s.state.wake;
+  const trusted = (ctx: ExtensionContext): boolean => ctx.isProjectTrusted() && deps.preferences.projectTrusted(ctx.cwd);
+  const fileLayer = (ctx: ExtensionContext, scope: FileScope): FileOverrides => scope === "project" && !trusted(ctx)
+    ? {} : deps.preferences.read(scope, ctx.cwd);
+  const roomPreferences = (ctx: ExtensionContext, overrides: RoomOverrides): RoomPreferences =>
+    resolveRoomPreferences(fileLayer(ctx, "global"), fileLayer(ctx, "project"), overrides);
+  const autoJoinOptIn = (ctx: ExtensionContext): boolean => trusted(ctx) && (deps.preferences.read("project", ctx.cwd).autoJoin
+    ?? deps.preferences.read("global", ctx.cwd).autoJoin ?? DEFAULT_PREFERENCES.autoJoin);
+  const autoJoinAllowed = (ctx: ExtensionContext, root: string): boolean => projectRoot(ctx.cwd) === root && autoJoinOptIn(ctx);
   /** The search modes the registered tool offers. */
   let offered: readonly ToolSearchMode[] = ["lexical"];
 
@@ -227,6 +250,40 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     }
     return resolveConnection(text, deps.env);
   };
+
+  const modelWakeTool = defineTool({
+    name: MODEL_WAKE_TOOL, label: "Blabber wake mode", exposure: "hidden",
+    description: "Set the temporary wake mode of this Blabber session within its user's explicit limit. Does not replay messages or modify permissions.",
+    parameters: Type.Object({ mode: Type.Union([Type.Literal("off"), Type.Literal("dm"), Type.Literal("all")]) }, { additionalProperties: false }),
+    async execute(_id, args, signal, _onUpdate, ctx) {
+      const s = current(ctx);
+      if (s === null) throw new Error("Blabber session is not available");
+      const mode = choose(WAKE_MODES, args.mode, "wake mode");
+      return enqueue(s, async () => {
+        signal?.throwIfAborted();
+        if (!alive(s) || !s.state.enabled || s.membership === null || !modelWakeAllowed(s.preferences.modelLimit, mode)) {
+          throw new Error("This Blabber session has not granted that wake mode to the model");
+        }
+        s.modelWake = mode;
+        pokePoller(s);
+        s.pane?.changed();
+        return { content: [{ type: "text" as const, text: `Blabber wake is temporarily ${mode} in this session.` }], details: { mode } };
+      });
+    },
+  });
+
+  function reconcileModelWakeTool(enabled: boolean): void {
+    const limit = session?.preferences.modelLimit;
+    const exposed = enabled && session !== null && limit !== undefined && limit !== "disabled";
+    if (modelToolVisible !== exposed) {
+      pi.registerTool({ ...modelWakeTool, exposure: exposed ? "direct" : "hidden" });
+      modelToolVisible = exposed;
+    }
+    const active = pi.getActiveTools();
+    if (active.includes(MODEL_WAKE_TOOL) !== exposed) {
+      pi.setActiveTools(exposed ? [...active, MODEL_WAKE_TOOL] : active.filter((name) => name !== MODEL_WAKE_TOOL));
+    }
+  }
 
   /** The settings with the token, read once; the endpoint is checked against it before it is shown, requested or recorded. */
   const readSettings = (): ReadSettings => {
@@ -258,8 +315,10 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       offered = modes;
     }
     const active = pi.getActiveTools();
-    if (active.includes(TOOL_NAME) === enabled) return;
-    pi.setActiveTools(enabled ? [...active, TOOL_NAME] : active.filter((name) => name !== TOOL_NAME));
+    if (active.includes(TOOL_NAME) !== enabled) {
+      pi.setActiveTools(enabled ? [...active, TOOL_NAME] : active.filter((name) => name !== TOOL_NAME));
+    }
+    reconcileModelWakeTool(enabled);
   };
 
   const cancelIdentityTimer = (s: Session): void => {
@@ -289,6 +348,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     stopPolling(s);
     s.lifetime.abort();
     s.paneView.dispose();
+    s.settingsView.dispose();
     removeBadge(s);
     if (session === s) session = null;
   };
@@ -437,9 +497,12 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
 
   /** Appends the state entry with exactly this cursor: the one that discards a checkpoint beyond the room's head. */
   const recordAt = (s: Session, next: BlabberState, cursor: number): void => {
-    const state: BlabberState = { ...next, cursor };
+    const preferences = next.preferences ?? s.preferences;
+    const state: BlabberState = { ...next, preferences, cursor };
     pi.appendEntry(STATE_TYPE, state);
+    if (preferences.wake !== s.preferences.wake || preferences.modelLimit !== s.preferences.modelLimit || state.wake !== s.state.wake) s.modelWake = null;
     s.state = state;
+    s.preferences = preferences;
     s.tracked = true;
   };
 
@@ -608,12 +671,13 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const restored = grantForOwnUser(s, membership, confirmed, batch);
       // The unit is debited in the journal before Pi is asked for the turn: a wake whose debit
       // cannot be written is not asked for, so no reload can find it unspent.
-      const triggerTurn = decideDelivery(direct, s.state.wake, s.budget, s.abortHold).triggerTurn
+      const wake = effectiveWake(s);
+      const triggerTurn = decideDelivery(direct, wake, s.budget, s.abortHold).triggerTurn
         && writeWake(s, { budget: s.budget - 1, abortHold: false }, false, null);
       if (triggerTurn) s.budget -= 1;
       // What kept the batch from asking for a turn, in the order decideDelivery weighs it; a refused debit last.
       const held: Held | null = triggerTurn ? null
-        : !isEligible(direct, s.state.wake) ? "wake" : s.abortHold ? s.holdCause : s.budget === 0 ? "budget" : "unsaved";
+        : !isEligible(direct, wake) ? "wake" : s.abortHold ? s.holdCause : s.budget === 0 ? "budget" : "unsaved";
       const details: BatchView = {
         v: STATE_VERSION, sessionId: s.sessionId, endpoint, owner, room, firstSeq: batch[0]!.seq, lastSeq: batch[batch.length - 1]!.seq,
         count: batch.length, omitted, direct, triggered: triggerTurn,
@@ -679,7 +743,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         s.baseCursor = choice.cursor;
         return choice.cursor;
       }),
-      activity: () => withHost(s, Activity.Unknown, () => reportedActivity(!s.ctx.isIdle(), s.state.wake, s.budget, s.abortHold)),
+      activity: () => withHost(s, Activity.Unknown, () => reportedActivity(!s.ctx.isIdle(), effectiveWake(s), s.budget, s.abortHold)),
       deliver: (result) => deliver(s, membership, result),
       reporter: {
         failing: (kind, failure) => {
@@ -784,24 +848,44 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
   };
 
   pi.on("session_start", (event, ctx) => {
-    if (session !== null) release(session);
     const sessionId = ctx.sessionManager.getSessionId();
+    const alreadyStarted = session?.sessionId === sessionId;
+    if (session !== null) release(session);
     const entries: readonly JournalEntry[] = ctx.sessionManager.getEntries();
-    const state = reconstructState(entries, sessionId);
+    const recorded = reconstructState(entries, sessionId);
+    const tracked = hasBlabberRecord(entries, sessionId);
+    const preferences: SessionPreferences = recorded.preferences
+      ?? (tracked ? { wake: recorded.wake, accept: recorded.accept } : {});
+    let state: BlabberState = recorded;
+    let preferencesError: unknown = null;
+    try { state = { ...recorded, ...roomPreferences(ctx, preferences) }; }
+    catch (error) { preferencesError = error; }
     // The budget and the hold belong to the session, not to this run of it. A session that existed before carries
     // them over only with proof of a clean stop; a new one (a new session, a fork, a clone) starts full.
     const wake = reconstructWake(entries, sessionId, event.reason !== "new" && event.reason !== "fork");
     const s: Session = {
-      ctx, sessionId, state, membership: null, poller: null, baseCursor: 0, budget: wake.budget, abortHold: wake.abortHold,
-      holdCause: holdCauseAtStart(entries, sessionId), budgetRestoredBy: null, journalFloor: null,
-      tracked: hasBlabberRecord(entries, sessionId),
+      ctx, sessionId, state, preferences, modelWake: null, settingsView: new ScopedSettingsView("fullscreen"),
+      membership: null, poller: null, baseCursor: 0, budget: wake.budget, abortHold: wake.abortHold,
+      holdCause: holdCauseAtStart(entries, sessionId), budgetRestoredBy: null, journalFloor: null, tracked,
       delivered: deliveredCount(entries, sessionId), halted: null, reportedAgent: null, identityFailure: null, identityTimer: null,
       unsavedDisable: false, wakeUnsaved: false, lifetime: new AbortController(), queue: Promise.resolve(),
       outage: false, waiting: 0, waitingDirect: 0, badge: null, paneView: new CustomViewToggle("fullscreen"), pane: null,
     };
     session = s;
-    if (state.enabled && state.room !== null && state.nick !== null && state.endpoint !== null) resume(s, state.endpoint, state.room, entries);
-    else reconcileTool(false);
+    if (preferencesError !== null) withHost(s, undefined, () => ctx.ui.notify("Blabber preferences could not be read. Keeping this session's saved settings.", "warning"));
+    if (state.enabled && state.room !== null && state.nick !== null && state.endpoint !== null) {
+      resume(s, state.endpoint, state.room, entries);
+    } else {
+      reconcileTool(false);
+      if (!tracked && !alreadyStarted && preferencesError === null && !/^(?:1|true|yes)$/i.test(deps.env.PI_OFFLINE ?? "")) {
+        return enqueue(s, async () => {
+          if (!alive(s) || !canAutoJoin(ctx, event.reason) || !autoJoinOptIn(ctx)) return;
+          await enable(s, ctx, { kind: "auto-join", root: projectRoot(ctx.cwd) });
+        }).catch((error: unknown) => {
+          if (alive(s)) withHost(s, undefined, () => say(ctx, `Blabber: could not auto-join (${reasonOf(error)}).`, "warning"));
+        });
+      }
+    }
   });
 
   pi.on("session_tree", (_event, ctx) => {
@@ -941,13 +1025,14 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     return view === null ? undefined : renderBatch(view, options.expanded, theme, options.outputPad);
   });
 
-  const say = (ctx: ExtensionCommandContext, message: string, level: NoticeLevel): void => ctx.ui.notify(sanitizeNotice(message), level);
+  const say = (ctx: ExtensionContext, message: string, level: NoticeLevel): void => ctx.ui.notify(sanitizeNotice(message), level);
   const alive = (s: Session): boolean => session === s && !s.lifetime.signal.aborted;
   const reasonOf = (error: unknown): string => failureText(describeFailure(error));
 
   /** The runtime of a session that is in no room: nothing polls, nothing can be sent, the tool is hidden. */
   const leaveRuntime = (s: Session): void => {
     stopPolling(s);
+    s.modelWake = null;
     s.membership = null;
     s.halted = null;
     s.reportedAgent = null;
@@ -989,12 +1074,14 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
    * nick, owner and policy, and a state the journal took, replace the
    * membership as a whole.
    */
-  const enable = async (s: Session, ctx: ExtensionCommandContext, command: Extract<Command, { kind: "enable" }>): Promise<void> => {
+  const enable = async (s: Session, ctx: ExtensionContext,
+    joinRequest: Extract<Command, { kind: "enable" }> | { kind: "auto-join"; root: string }): Promise<void> => {
     if (typeof pi.enqueueMessage !== "function") {
       say(ctx, UNSUPPORTED_SDK, "error");
       return;
     }
     const previous = s.state;
+    const policies = roomPreferences(ctx, s.preferences);
     const old = s.membership;
     const oldPoller = s.poller;
     // What the running poller of the old membership already handed to Pi: not pulled again under the same account.
@@ -1015,15 +1102,26 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       return;
     }
     const endpoint = read.connection.endpoint;
-    // The same room of the same service instance: a room of that name elsewhere is another membership.
-    const sameRoom = previous.room === command.room && previous.endpoint === endpoint;
-    const nick = command.nick !== null ? command.nick : sameRoom && previous.nick !== null ? previous.nick : defaultNick(ctx.cwd, s.sessionId);
-    const about = command.about !== null ? command.about : sameRoom ? previous.about : "";
     const sessionKey = sessionKeyFor(s.sessionId);
     const signal = s.lifetime.signal;
     const client = deps.connect(read.connection, read.token);
+    let command: Extract<Command, { kind: "enable" }>;
+    let expectedOwner: string | null = null;
     try {
       await requireSupportedVersion(client, signal);
+      if (!alive(s)) return;
+      if (joinRequest.kind === "auto-join") {
+        if (!autoJoinAllowed(ctx, joinRequest.root)) return;
+        const identity = await client.whoami(signal);
+        if (!alive(s) || !autoJoinAllowed(ctx, joinRequest.root)) return;
+        const room = autoJoinRoom(identity.userId, joinRequest.root);
+        if (room === null) {
+          say(ctx, "Blabber: auto-join skipped: the account and project do not form a valid room id.", "warning");
+          return;
+        }
+        command = { kind: "enable", room, nick: null, about: null };
+        expectedOwner = identity.userId;
+      } else command = joinRequest;
     } catch (error) {
       if (!alive(s)) return;
       say(ctx, `Blabber: cannot enable (${reasonOf(error)}). Nothing changed.`, "error");
@@ -1031,6 +1129,10 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       return;
     }
     if (!alive(s)) return;
+    // The same room of the same service instance: a room of that name elsewhere is another membership.
+    const sameRoom = previous.room === command.room && previous.endpoint === endpoint;
+    const nick = command.nick !== null ? command.nick : sameRoom && previous.nick !== null ? previous.nick : defaultNick(ctx.cwd, s.sessionId);
+    const about = command.about !== null ? command.about : sameRoom ? previous.about : "";
     // Leaving another room comes first, with the old membership's own token.
     let leftPrevious = false;
     if (previous.enabled && previous.room !== null && !sameRoom) {
@@ -1048,7 +1150,21 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     }
     let result: AttachResult;
     try {
-      result = await attachNow(s, client, command.room, nick, about, previous.accept, signal);
+      result = await attachNow(s, client, command.room, nick, about, policies.accept, signal);
+      if (joinRequest.kind === "auto-join") {
+        try {
+          if (result.participant.owner !== expectedOwner || !autoJoinAllowed(ctx, joinRequest.root)) {
+            throw new Error("Blabber account, project, trust, or Auto-join preference changed");
+          }
+        } catch (error) {
+          try { await client.detach(new DetachRequest(command.room, sessionKey, undefined), signal); }
+          catch {
+            if (alive(s)) say(ctx, "Blabber: auto-join was not saved; detach did not confirm, and the room may show this session until presence expires.", "warning");
+            return;
+          }
+          throw error;
+        }
+      }
     } catch (error) {
       if (!alive(s)) return;
       const reason = reasonOf(error);
@@ -1087,7 +1203,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     const choice = decidePosition(s, key, carried, result, entries);
     const base = choice.cursor;
     try {
-      const next: BlabberState = { ...previous, enabled: true, endpoint, owner, room: command.room, nick, about };
+      const next: BlabberState = { ...previous, ...policies, enabled: true, endpoint, owner, room: command.room, nick, about };
       if (choice.discarded) recordDiscard(s, key, next, base, entries);
       else record(s, next, entries, base);
     } catch (error) {
@@ -1112,6 +1228,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       s.waiting = 0;
       s.waitingDirect = 0;
     }
+    s.modelWake = null;
     s.membership = membership;
     s.baseCursor = base;
     s.halted = null;
@@ -1157,24 +1274,30 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     if (alive(s)) say(ctx, `Blabber: disabled; left room ${room}.${saved}`, unsaved === null ? "info" : "error");
   };
 
-  const accept = async (s: Session, ctx: ExtensionCommandContext, mode: AcceptMode): Promise<void> => {
+  const accept = async (s: Session, ctx: ExtensionCommandContext, mode: AcceptMode,
+    desired: Pick<BlabberState, "wake" | "preferences"> = { wake: s.state.wake, preferences: { ...s.preferences, accept: mode } },
+    reportFailure = true): Promise<void> => {
     const { room, nick, endpoint } = s.state;
     const before = s.state.accept;
-    if (!s.state.enabled || room === null || nick === null || endpoint === null) {
+    const refuse = (message: string): void => {
+      if (!reportFailure) throw new Error(message);
+      say(ctx, `Blabber: ${message}`, "error");
+    };
+    if (!s.state.enabled || room === null || nick === null || endpoint === null || (!reportFailure && mode === before)) {
       // No room to tell: the value is a preference for the next enable.
       try {
-        record(s, { ...s.state, accept: mode }, ctx.sessionManager.getEntries(), s.baseCursor);
+        record(s, { ...s.state, ...desired, accept: mode }, ctx.sessionManager.getEntries(), s.baseCursor);
       } catch (error) {
-        say(ctx, `Blabber: accept stays ${before}: the session journal refused the change (${reasonOf(error)}).`, "error");
+        refuse(`accept stays ${before}: the session journal refused the change (${reasonOf(error)}).`);
         return;
       }
-      say(ctx, `Blabber: accept ${mode}: ${ACCEPT_TEXT[mode]}.`, "info");
+      if (reportFailure) say(ctx, `Blabber: accept ${mode}: ${ACCEPT_TEXT[mode]}.`, "info");
       return;
     }
     const membership = s.membership;
     // A resumed session whose first attach is pending may change it: this attach, with the membership's token, confirms it.
     if (membership === null || s.poller === null || s.poller.connection.kind === "stopped") {
-      say(ctx, `Blabber: not connected, so the room cannot be told; run /blabber for details and /blabber enable ${room} to connect again.`, "error");
+      refuse(`not connected, so the room cannot be told; run /blabber for details and /blabber enable ${room} to connect again.`);
       return;
     }
     // A pull that is under way is answered by the old policy: it is withdrawn and whatever it still returns is not delivered.
@@ -1199,7 +1322,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     if (!alive(s)) return;
     if (confirmed !== null) {
       try {
-        const next: BlabberState = { ...s.state, accept: mode, owner: confirmed.owner };
+        const next: BlabberState = { ...s.state, ...desired, accept: mode, owner: confirmed.owner };
         if (confirmed.choice.discarded) recordDiscard(s, confirmed.key, next, confirmed.choice.cursor, ctx.sessionManager.getEntries());
         else record(s, next, ctx.sessionManager.getEntries(), confirmed.base);
         if (membership.confirmed === null && cursorOwner !== null && cursorOwner !== confirmed.owner) accountNotice(s, room, confirmed.handle);
@@ -1214,12 +1337,70 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       // The room may hold either policy now: a lost answer does not say whether the change was made. The journal's
       // value stands, and the next poller attaches with it and pulls only once the room has confirmed it.
       startPoller(s, membership, true, cursor, cursorOwner, contact);
-      say(ctx, `Blabber: ${refused}. Accept stays ${before}; nothing is delivered until the room has confirmed that.`, "error");
+      refuse(`${refused}. Accept stays ${before}; nothing is delivered until the room has confirmed that.`);
       return;
     }
     startPoller(s, membership, false, confirmed!.choice.cursor, confirmed!.owner, deps.scheduler.now());
-    say(ctx, `Blabber: accept ${mode}: ${ACCEPT_TEXT[mode]}.`, "info");
+    if (reportFailure) say(ctx, `Blabber: accept ${mode}: ${ACCEPT_TEXT[mode]}.`, "info");
   };
+
+  const preferencesSnapshot = (s: Session, ctx: ExtensionCommandContext): PreferencesSnapshot => {
+    const unavailable: string[] = [];
+    const read = (scope: FileScope): FileOverrides => {
+      try { return deps.preferences.read(scope, ctx.cwd); }
+      catch {
+        unavailable.push(scope === "project" ? "Project defaults" : "Global defaults");
+        return {};
+      }
+    };
+    let target: string | null = null;
+    try { if (trusted(ctx)) target = deps.preferences.path("project", ctx.cwd); }
+    catch { unavailable.push("project trust or project location"); }
+    return {
+      defaults: DEFAULT_PREFERENCES, managed: {}, global: read("global"),
+      project: target === null ? {} : read("project"), session: s.preferences, projectTrusted: target !== null, unavailable,
+      targets: { session: "This Pi session", project: target ?? "Save trust with /trust at the project root",
+        global: deps.preferences.path("global", ctx.cwd) },
+    };
+  };
+
+  const applyPreferences = (s: Session, ctx: ExtensionCommandContext, scope: ScopedSettingsScope, target: string,
+    changes: readonly ScopedSettingChange<BlabberPreferencesValues>[], signal: AbortSignal): Promise<void> => enqueue(s, async () => {
+    signal.throwIfAborted();
+    if (!alive(s)) throw new Error("This Blabber session has ended");
+    if (scope === "session") {
+      if (changes.some(({ key }) => key === "autoJoin")) throw new Error("Auto-join is a Project or Global setting for new sessions");
+      const { autoJoin, ...preferences } = applyScopedSettingsChanges(preferenceFields(ctx), PREFERENCE_ORDER, s.preferences, changes);
+      if (autoJoin !== undefined) throw new Error("Auto-join is not a session setting");
+      const changed = (key: keyof SessionPreferences): boolean => changes.some((change) => change.key === key);
+      const defaults = (changed("wake") && preferences.wake === undefined) || (changed("accept") && preferences.accept === undefined)
+        ? roomPreferences(ctx, preferences) : DEFAULT_PREFERENCES;
+      const wake = changed("wake") ? preferences.wake ?? defaults.wake : s.state.wake;
+      const acceptance = changed("accept") ? preferences.accept ?? defaults.accept : s.state.accept;
+      await accept(s, ctx, acceptance, { wake, preferences }, false);
+      if (!alive(s)) return;
+      if (changed("wake") || changed("modelLimit")) {
+        s.modelWake = null;
+        s.pane?.changed();
+      }
+      reconcileTool(toolVisible);
+      pokePoller(s);
+    } else {
+      if (scope === "project" && !trusted(ctx)) throw new Error("Save trust with /trust at the project root before editing Project preferences");
+      if (changes.some(({ key }) => key === "modelLimit")) throw new Error("Model wake control is a session setting");
+      if (deps.preferences.path(scope, ctx.cwd) !== target) throw new Error("Blabber preferences target changed; reopen settings before saving");
+      deps.preferences.update(scope, ctx.cwd, target, (current) => {
+        const { modelLimit, ...saved } = applyScopedSettingsChanges(preferenceFields(ctx), PREFERENCE_ORDER, current, changes);
+        if (modelLimit !== undefined) throw new Error("Model wake control is a session setting");
+        return saved;
+      });
+    }
+  });
+
+  const openPreferences = (s: Session, ctx: ExtensionCommandContext): Promise<void> =>
+    showPreferences(s.settingsView, ctx, () => preferencesSnapshot(s, ctx),
+      (scope, target, changes, signal) => applyPreferences(s, ctx, scope, target, changes, signal),
+      () => ({ wake: effectiveWake(s), accept: s.state.accept, modelWake: s.modelWake }));
 
   const run = async (s: Session, ctx: ExtensionCommandContext, command: Exclude<Command, { kind: "invalid" }>): Promise<void> => {
     if (command.kind === "disable" && (s.state.enabled || s.unsavedDisable)) {
@@ -1230,7 +1411,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       // The token is read here only to check the endpoint before it is shown; it is compared and dropped, and no request carries it.
       const shown = shownSettings(readSettings());
       say(ctx, statusText({
-        settings: shown, defaultsPath: deps.defaultsPath, state: s.state, handle: handleOf(s.membership), connection: s.poller === null ? null : s.poller.connection,
+        settings: shown, defaultsPath: deps.defaultsPath, state: { ...s.state, wake: effectiveWake(s) }, handle: handleOf(s.membership), connection: s.poller === null ? null : s.poller.connection,
         halted: s.halted, budget: s.budget, abortHold: s.abortHold, budgetRestoredBy: s.budgetRestoredBy, delivered: s.delivered,
         identity: identityOf(s), identityFailure: s.identityFailure, unsavedDisable: s.unsavedDisable,
       }), shown.kind === "error" ? "error" : "info");
@@ -1245,13 +1426,17 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       case "disable":
         await disable(s, ctx);
         return;
+      case "settings":
+        throw new Error("Open Blabber settings in an interactive Pi session.");
       case "wake":
         try {
-          record(s, { ...s.state, wake: command.mode }, ctx.sessionManager.getEntries(), s.baseCursor);
+          record(s, { ...s.state, wake: command.mode, preferences: { ...s.preferences, wake: command.mode } }, ctx.sessionManager.getEntries(), s.baseCursor);
         } catch (error) {
           say(ctx, `Blabber: wake stays ${s.state.wake}: the session journal refused the change (${reasonOf(error)}).`, "error");
           return;
         }
+        s.modelWake = null;
+        s.pane?.changed();
         pokePoller(s);
         say(ctx, `Blabber: wake ${command.mode}: ${WAKE_TEXT[command.mode]}.`, "info");
         return;
@@ -1301,8 +1486,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const running = withHost(s, false, () => !s.ctx.isIdle());
       return {
         kind: "room", room: state.room, self: handle === null ? String(state.nick) : handle, selfHandle: handle, link: paneLink(s),
-        wake: state.wake, accept: state.accept, budget: s.budget, hold: s.abortHold ? s.holdCause : null, waiting: s.waiting,
-        activity: reportedActivity(running, state.wake, s.budget, s.abortHold), data: feed.dataFor(paneSource(s)),
+        wake: effectiveWake(s), accept: state.accept, budget: s.budget, hold: s.abortHold ? s.holdCause : null, waiting: s.waiting,
+        activity: reportedActivity(running, effectiveWake(s), s.budget, s.abortHold), data: feed.dataFor(paneSource(s)),
       };
     }
     if (settings.kind === "unconfigured") return { kind: "unconfigured", defaultsPath };
@@ -1327,7 +1512,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
   const paneAct = (s: Session, ctx: ExtensionCommandContext, action: PaneAction): void => {
     void enqueue(s, async () => {
       if (!alive(s) || !s.state.enabled || s.state.room === null || paneLink(s).kind === "stopped") return;
-      const command: Exclude<Command, { kind: "invalid" }> = action === "wake" ? { kind: "wake", mode: NEXT_WAKE[s.state.wake] }
+      const command: Exclude<Command, { kind: "invalid" }> = action === "wake" ? { kind: "wake", mode: NEXT_WAKE[effectiveWake(s)] }
         : action === "accept" ? { kind: "accept", mode: s.state.accept === "room" ? "own" : "room" }
         : { kind: "disable" };
       await run(s, ctx, command);
@@ -1344,6 +1529,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
    */
   const openPane = async (s: Session, ctx: ExtensionCommandContext): Promise<void> => {
     let settings = settingsOf();
+    let showSettings = false;
     await s.paneView.open(ctx.ui, (tui, theme, keys, done) => {
       let redraw = (): void => tui.requestRender();
       const feed: PaneFeed = new PaneFeed({
@@ -1366,7 +1552,10 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       };
       const pane = new BlabberPane({
         theme, keys, model: () => paneModel(s, settings, feed), now: () => deps.scheduler.now(),
-        act: (action) => paneAct(s, ctx, action), close: done, requestRender: () => redraw(),
+        act: (action) => {
+          if (action === "settings") { showSettings = true; done(); }
+          else paneAct(s, ctx, action);
+        }, close: done, requestRender: () => redraw(),
       });
       s.pane = handle;
       feed.start();
@@ -1378,6 +1567,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         },
       });
     });
+    if (showSettings && alive(s)) await openPreferences(s, ctx);
   };
 
   pi.registerCommand(COMMAND_NAME, {
@@ -1395,9 +1585,10 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         return;
       }
       // The terminal interface shows the pane; every other mode keeps the plain-text report.
-      if (command.kind === "status" && ctx.mode === "tui") {
+      if ((command.kind === "status" || command.kind === "settings") && ctx.mode === "tui") {
         try {
-          await openPane(s, ctx);
+          if (command.kind === "settings") await openPreferences(s, ctx);
+          else await openPane(s, ctx);
         } catch (error) {
           say(ctx, `Blabber: ${reasonOf(error)}`, "error");
         }
@@ -1420,7 +1611,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
   // reads this runtime's state and nothing else: a session in no room stays without a request and without a timer.
   providePonyEntry<ExtensionContext>(pi.events, {
     id: "blabber", title: "Blabber", glyph: GLYPH, order: PONY_ORDER.blabber,
-    actions: [{ key: PONY_ENTER, label: "status", command: COMMAND_NAME }],
+    actions: [{ key: PONY_ENTER, label: "status", command: COMMAND_NAME }, { key: "s", label: "settings", command: `${COMMAND_NAME} settings` }],
     summary: (ctx) => {
       const s = current(ctx);
       if (s === null) throw new Error("Blabber is not initialized for this session; /reload and try again");
@@ -1444,6 +1635,7 @@ export default function blabberExtension(pi: ExtensionAPI): void {
       }
     },
     env: process.env,
+    preferences: filePreferences(getAgentDir()),
     readToken,
     connect: (connection, token) => new HttpBlabberClient({
       endpoint: connection.endpoint, readToken: () => token,
