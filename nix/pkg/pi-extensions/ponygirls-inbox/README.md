@@ -464,22 +464,29 @@ Subsequent insertions contain only uncommunicated revisions, at most five per
 message. Follow-ups, blocker changes, answer and note edits, reports, dismissals,
 and reopenings are explicit; reopening withdraws the previous answer or report.
 
-An item that a message only counts (`+N more`) and that was new to the session
-is known to it from then on: its count says that it exists, `list` shows it, and
-it is named when it changes. A change of an item the session already knew of is
-never counted away: what a message does not name stays for the next ones, five
-at a time. Unchanged state adds no new message—not even “No changes.” The
-receipt of a message therefore lists, beside the items it named, those it
-counted that were new to the session, about 50 bytes each; it stays in the
-journal and is not sent to the model.
+What a session's first index only counts (`+N more`) is known to the session
+from then on: its count says that it exists, `list` shows it, and it is named
+when it changes. The receipt of a first index therefore has a second list,
+`counted`, beside the items it named (`records`), about 50 bytes an item; it
+stays in the journal and is not sent to the model.
 
-Until 24 December 2026 every counted item was left for later messages to name. A
-project's closed items, hundreds of them, then made a message of changes for
-every run of a session, five at a time, though nothing had changed: in the 93
-main sessions on host bigvm0 that held an index on that day, at least 535 of
-1,334 such messages named no item that had changed since the session's first
-index. A session from before that date settles what its first index left
-unnamed with one more message.
+After its first index a session is told of every change by name. An item it was
+not told of is new, and a burst of new items is shown in full: what one message
+does not name waits for the next, five at a time (the owner, 24 December 2026:
+nothing is wrong with showing every burst to the model). A change of an item
+the session knew of waits in the same way and is never counted away. When
+nothing is left to name, an unchanged inbox adds no message—not even “No
+changes.”
+
+Until 24 December 2026 a first index recorded only the items it named and left
+the rest for later messages. A project's closed items, hundreds of them, then
+made a message of changes for every run of a session, five at a time, though
+nothing had changed: in the 93 main sessions on host bigvm0 that held an index
+on that day, at least 535 of 1,334 such messages named no item that had changed
+since the session's first index. A session whose first index is from before
+that date settles what it left unnamed once: its next message names five items
+and counts the rest, new arrivals among them, and its receipt has `counted`
+too. What arrives after that message is shown in full.
 
 The live badge continues updating independently.
 An index receipt is not a receipt of the full item; use `get` for current scoped details.

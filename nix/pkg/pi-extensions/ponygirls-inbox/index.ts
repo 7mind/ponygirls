@@ -14,7 +14,7 @@ import { InboxPane, type RetainedDrafts } from "./src/pane.ts";
 import { contextLine, summarizeContext } from "./src/context.ts";
 import { completeInboxArguments } from "./src/complete.ts";
 import { currentSessionFirst } from "./src/order.ts";
-import { ANSWER_NOTICE_TYPE, ANSWER_OUTCOME_TYPE, DeliveryLedger, deliveryVersionOf, fullToolVersion, indexMessage, INDEX_TYPE, isIndexType, isNoticeType, itemVersion, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, NOTICE_LIMIT, NOTICE_TYPE, noticeVersion, OUTCOME_TYPE, outcomeRecord, receipt, TOOL_NAME, versionKey, type ItemVersion, type NoticeOutcome } from "./src/delivery.ts";
+import { ANSWER_NOTICE_TYPE, ANSWER_OUTCOME_TYPE, DeliveryLedger, deliveryVersionOf, fullToolVersion, indexMessage, indexReceipt, INDEX_TYPE, isIndexType, isNoticeType, itemVersion, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, NOTICE_LIMIT, NOTICE_TYPE, noticeVersion, OUTCOME_TYPE, outcomeRecord, receipt, TOOL_NAME, versionKey, type ItemVersion, type NoticeOutcome } from "./src/delivery.ts";
 import { ACTIVITY_PAGE_SIZE, created, notice, summary, superseded, title, UNVERIFIED } from "./src/texts.ts";
 
 const POLL_MS = 1000;
@@ -44,6 +44,7 @@ interface MessageMetadata {
   version?: unknown;
   kind?: unknown;
   records?: unknown;
+  counted?: unknown;
 }
 
 function messageMetadata(value: unknown): MessageMetadata | null {
@@ -567,7 +568,8 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       if (message.role === "custom" && isIndexType(message.customType)) {
         const data = messageMetadata(message.details);
         if (b === null || data === null || data.version !== 1 || data.project !== b.ledger.project || data.recipientSessionId !== b.sessionId ||
-            (data.kind !== "snapshot" && data.kind !== "changes") || !Array.isArray(data.records) || data.records.some(record => itemVersion(record) === null)) return [];
+            (data.kind !== "snapshot" && data.kind !== "changes") || !Array.isArray(data.records) || data.records.some(record => itemVersion(record) === null) ||
+            (data.counted !== undefined && (!Array.isArray(data.counted) || data.counted.some(record => itemVersion(record) === null)))) return [];
       }
       if (message.role !== "custom" || !isNoticeType(message.customType)) return [message];
       const data = messageMetadata(message.details);
@@ -602,7 +604,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     if (update === null) return;
     return { message: {
       customType: INDEX_TYPE, display: true, content: update.content,
-      details: receipt(b.ledger.project, b.sessionId, update.kind, update.records),
+      details: indexReceipt(b.ledger.project, b.sessionId, update),
     } };
   });
 

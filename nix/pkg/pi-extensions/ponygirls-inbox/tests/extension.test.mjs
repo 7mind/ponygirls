@@ -331,9 +331,10 @@ test("automatic index projection is scoped to the project and recipient session"
   const current = { role: "custom", ...f.handlers.get("before_agent_start")({}, f.ctx).message };
   const foreign = { ...current, details: { ...current.details, project: "foreign-project" } };
   const parent = { ...current, details: { ...current.details, recipientSessionId: "parent-session" } };
-  const input = [foreign, parent, current];
+  const miscounted = { ...current, details: { ...current.details, counted: [{}] } };
+  const input = [foreign, parent, miscounted, current];
   assert.deepEqual(f.handlers.get("context_with_system")({ messages: input }, f.ctx).messages, [current]);
-  assert.equal(input.length, 3, "raw inherited transcript is not mutated");
+  assert.equal(input.length, 4, "raw inherited transcript is not mutated");
 });
 
 test("historical answer revisions do not replay identical current answers", async (t) => {

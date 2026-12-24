@@ -41,6 +41,11 @@ export interface DeliveryReceipt {
   recipientSessionId: string;
   kind: "snapshot" | "changes" | "full";
   records: ItemVersion[];
+  /**
+   * Of an index that settles what the session did not know: the items it counted without naming them. A session's
+   * first index has it, and the first message after a first index from before this member existed.
+   */
+  counted?: ItemVersion[];
 }
 
 /**
@@ -77,6 +82,8 @@ export interface JournalEntry {
 
 export interface DeliveryHistory {
   initialized: boolean;
+  /** An index has recorded what it only counted: an item the session was not told of since then is new. */
+  settled: boolean;
   versions: Map<string, ItemVersion>;
   full: Set<string>;
   /** The outcomes recorded for this session's notices, by the key of the notice's item version. */
@@ -86,9 +93,13 @@ export interface DeliveryHistory {
 export interface IndexMessage {
   content: string;
   kind: "snapshot" | "changes";
-  /** What the session knows of once the message is in its journal: the items it names, then those it only counts that were new to the session. */
+  /** The items the message names. */
   records: ItemVersion[];
+  /** The items it only counts and thereby makes known to the session; null where what it does not name waits for later messages. */
+  counted: ItemVersion[] | null;
 }
+
+const emptyHistory = (): DeliveryHistory => ({ initialized: false, settled: false, versions: new Map(), full: new Set(), outcomes: new Map() });
 
 function object(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null ? value as Record<string, unknown> : null;
@@ -134,6 +145,11 @@ function keyItem(key: string): string {
 
 export function receipt(project: string, sessionId: string, kind: DeliveryReceipt["kind"], records: ItemVersion[]): DeliveryReceipt {
   return { version: 1, project, recipientSessionId: sessionId, kind, records: records.map(({ id, revision, status, hasActivity }) => ({ id, revision, status, ...activityFlag(hasActivity === true) })) };
+}
+
+/** The receipt of an index message. */
+export function indexReceipt(project: string, sessionId: string, update: IndexMessage): DeliveryReceipt {
+  return { ...receipt(project, sessionId, update.kind, update.records), ...(update.counted === null ? {} : { counted: update.counted }) };
 }
 
 /** The item version a notice is about, as its details name it; null when they name none. */
@@ -198,7 +214,7 @@ export function fullToolVersion(message: NonNullable<JournalEntry["message"]>, p
 }
 
 export function deliveryHistory(entries: readonly JournalEntry[], project: string, sessionId: string): DeliveryHistory {
-  const history: DeliveryHistory = { initialized: false, versions: new Map(), full: new Set(), outcomes: new Map() };
+  const history = emptyHistory();
   fold(history, entries, project, sessionId);
   return history;
 }
@@ -211,7 +227,7 @@ export class DeliveryLedger {
   private readonly tail = new JournalTail();
   readonly project: string;
   private readonly sessionId: string;
-  private history: DeliveryHistory = { initialized: false, versions: new Map(), full: new Set(), outcomes: new Map() };
+  private history = emptyHistory();
   private failure: { readonly error: unknown } | null = null;
 
   constructor(project: string, sessionId: string) {
@@ -222,7 +238,7 @@ export class DeliveryLedger {
   read(journal: JournalSource): DeliveryHistory {
     const { restarted, entries } = this.tail.advance(journal);
     if (restarted) {
-      this.history = { initialized: false, versions: new Map(), full: new Set(), outcomes: new Map() };
+      this.history = emptyHistory();
       this.failure = null;
     }
     if (this.failure === null && entries.length > 0) {
@@ -263,13 +279,17 @@ function fold(history: DeliveryHistory, entries: readonly JournalEntry[], projec
         continue;
       }
       if (data.recipientSessionId !== sessionId) continue;
-      if (data.version !== 1 || !Array.isArray(data.records) ||
+      const counted = data.counted === undefined ? [] : data.counted;
+      if (data.version !== 1 || !Array.isArray(data.records) || !Array.isArray(counted) || (data.counted !== undefined && data.kind === "full") ||
           (data.kind !== "snapshot" && data.kind !== "changes" && data.kind !== "full")) throw new Error("Invalid inbox delivery receipt");
       if (data.kind === "snapshot") history.initialized = true;
-      for (const raw of data.records) {
-        const record = itemVersion(raw);
-        if (record === null) throw new Error("Invalid inbox delivery record");
-        observe(record, data.kind === "full");
+      if (data.counted !== undefined) history.settled = true;
+      for (const rows of [data.records, counted]) {
+        for (const raw of rows) {
+          const record = itemVersion(raw);
+          if (record === null) throw new Error("Invalid inbox delivery record");
+          observe(record, data.kind === "full");
+        }
       }
     }
     if (entry.type === "message" && entry.message !== undefined) {
@@ -354,20 +374,27 @@ export function indexMessage(items: readonly DecisionItem[], sessionId: string, 
     if (changed.length > shown.length) lines.push(`+${changed.length - shown.length} more changes; use ${TOOL_NAME} list/get.`);
   }
   if (records.length === 0) return null;
-  // An item that is new to the session and only counted is told by its count, and `list` shows it: left for later
-  // messages, a project's closed items made one for every run of a session, five at a time, with nothing changed.
-  // A change of an item the session was told of is not counted away: it stays until a message names it. Notices
-  // from before receipts carried a version left what they told of in `full` alone; they went to the session that
-  // asked, so of another session's item (a fork inherits them) they say nothing.
-  const named = new Set(records.map(record => record.id));
-  const read = new Set([...history.full].map(keyItem));
-  for (const item of changed) {
-    const told = history.versions.has(item.id) || (item.sessionId === sessionId && read.has(item.id));
-    if (!named.has(item.id) && !told) records.push(versionOf(item));
+  // What a session's first index only counts is told by its count, and `list` shows it: left for later messages, a
+  // project's closed items made one for every run of a session, five at a time, with nothing changed. The first
+  // message after a first index from before receipts recorded what was counted settles the same once. From then on
+  // an item the session was not told of is new, and every new item is named: what a message does not name waits
+  // for the next. A change of an item the session was told of is never counted away either. Notices from before
+  // receipts carried a version left what they told of in `full` alone; they went to the session that asked, so of
+  // another session's item (a fork inherits them) they say nothing.
+  let counted: ItemVersion[] | null = null;
+  if (!history.initialized || !history.settled) {
+    counted = [];
+    const named = new Set(records.map(record => record.id));
+    const read = new Set([...history.full].map(keyItem));
+    for (const item of changed) {
+      const told = history.versions.has(item.id) || (item.sessionId === sessionId && read.has(item.id));
+      if (!named.has(item.id) && !told) counted.push(versionOf(item));
+    }
   }
   return {
     kind: history.initialized ? "changes" : "snapshot",
     records,
+    counted,
     content: [history.initialized ? "Inbox changed — index only" : "Inbox — same project, index only", ...lines,
       `Use ${TOOL_NAME} get <id> for current details; list for overflow. An index entry is not a delivered answer or report. An open (pending or blocked) or dismissed item is not approval. Continue only independent work; never poll waiting for a response.`,
     ].join("\n"),
