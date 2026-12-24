@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class RawFileInfo implements BaboonGeneratedLatest {
     private readonly _index: number;
@@ -103,10 +103,10 @@ export class RawFileInfo_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new RawFileInfo (
-            obj["index"] as number,
+            BaboonJsonDecode.i32(obj["index"]),
             obj["path"] as string,
             obj["sha256"] as string,
-            BaboonInt64.read(obj["bytes"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["bytes"]),
         )
     }
 

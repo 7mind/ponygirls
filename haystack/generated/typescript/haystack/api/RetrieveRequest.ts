@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {RetrievalMode, RetrievalMode_JsonCodec} from './RetrievalMode.js'
 
 export class RetrieveRequest implements BaboonGeneratedLatest {
@@ -126,8 +126,8 @@ export class RetrieveRequest_JsonCodec {
             RetrievalMode_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["mode"]),
             obj["project"] === undefined || obj["project"] === null ? undefined : obj["project"] === undefined || obj["project"] === null ? undefined : obj["project"] as string,
             obj["includeArchived"] as boolean,
-            obj["offset"] as number,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["offset"]),
+            BaboonJsonDecode.i32(obj["limit"]),
         )
     }
 

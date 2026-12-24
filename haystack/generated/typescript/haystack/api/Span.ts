@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class Span implements BaboonGeneratedLatest {
     private readonly _message: string;
@@ -95,8 +95,8 @@ export class Span_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Span (
             obj["message"] as string,
-            obj["start"] as number,
-            obj["end"] as number,
+            BaboonJsonDecode.i32(obj["start"]),
+            BaboonJsonDecode.i32(obj["end"]),
         )
     }
 

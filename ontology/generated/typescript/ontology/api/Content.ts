@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Acceptance, Acceptance_JsonCodec} from './Acceptance.js'
 import {Assessment, Assessment_JsonCodec} from './Assessment.js'
 import {ConflictState, ConflictState_JsonCodec} from './ConflictState.js'
@@ -1488,7 +1488,7 @@ export class Content_Artifact_JsonCodec {
             obj["digest"] as string,
             obj["mediaType"] as string,
             obj["locator"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
         )
     }
 

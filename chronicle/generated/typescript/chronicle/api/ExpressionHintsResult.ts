@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ExpressionHint, ExpressionHint_JsonCodec} from './ExpressionHint.js'
 
 export class ExpressionHintsResult implements BaboonGeneratedLatest {
@@ -124,8 +124,8 @@ export class ExpressionHintsResult_JsonCodec {
         return new ExpressionHintsResult (
             obj["queryHash"] as string,
             obj["observedAt"] as string,
-            obj["replaceStartUtf16"] as number,
-            obj["replaceEndUtf16"] as number,
+            BaboonJsonDecode.i32(obj["replaceStartUtf16"]),
+            BaboonJsonDecode.i32(obj["replaceEndUtf16"]),
             (obj["hints"] as unknown[]).map(item => ExpressionHint_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             obj["truncated"] as boolean,
         )

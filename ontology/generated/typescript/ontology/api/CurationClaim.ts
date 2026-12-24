@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CoordinatorFence, CoordinatorFence_JsonCodec} from './CoordinatorFence.js'
 import {CurationAdmissionLimits, CurationAdmissionLimits_JsonCodec} from './CurationAdmissionLimits.js'
 
@@ -198,9 +198,9 @@ export class CurationClaim_JsonCodec {
             obj["attemptId"] as string,
             obj["scope"] as string,
             CoordinatorFence_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["fence"]),
-            BaboonInt64.read(obj["baseGeneration"], "i64/u64"),
-            BaboonInt64.read(obj["frontier"], "i64/u64"),
-            BaboonInt64.read(obj["previousCoveredFrontier"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["baseGeneration"]),
+            BaboonJsonDecode.i64(obj["frontier"]),
+            BaboonJsonDecode.i64(obj["previousCoveredFrontier"]),
             CurationAdmissionLimits_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["admissionLimits"]),
             obj["profileId"] as string,
             obj["profileDigest"] as string,

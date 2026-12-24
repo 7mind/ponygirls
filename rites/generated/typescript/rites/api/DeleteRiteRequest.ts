@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class DeleteRiteRequest implements BaboonGeneratedLatest {
     private readonly _repositoryId: string;
@@ -96,7 +96,7 @@ export class DeleteRiteRequest_JsonCodec {
         return new DeleteRiteRequest (
             obj["repositoryId"] as string,
             obj["id"] as string,
-            obj["expectedRevision"] as number,
+            BaboonJsonDecode.i32(obj["expectedRevision"]),
         )
     }
 

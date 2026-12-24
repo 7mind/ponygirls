@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Target, Target_JsonCodec} from './Target.js'
 
 export type PresentedSelectionInput = PresentedSelectionInput_Whole | PresentedSelectionInput_Alternative
@@ -235,7 +235,7 @@ export class PresentedSelectionInput_Alternative_JsonCodec {
         return new PresentedSelectionInput_Alternative (
             Target_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["target"]),
             Target_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["definition"]),
-            obj["index"] as number,
+            BaboonJsonDecode.i32(obj["index"]),
             obj["label"] as string,
         )
     }

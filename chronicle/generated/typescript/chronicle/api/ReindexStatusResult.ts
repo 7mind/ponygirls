@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class ReindexStatusResult implements BaboonGeneratedLatest {
     private readonly _requestId: string;
@@ -132,11 +132,11 @@ export class ReindexStatusResult_JsonCodec {
         return new ReindexStatusResult (
             obj["requestId"] as string,
             obj["targetProfile"] as string,
-            BaboonInt64.read(obj["total"], "i64/u64"),
-            BaboonInt64.read(obj["complete"], "i64/u64"),
-            BaboonInt64.read(obj["superseded"], "i64/u64"),
-            BaboonInt64.read(obj["failed"], "i64/u64"),
-            BaboonInt64.read(obj["pending"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["total"]),
+            BaboonJsonDecode.i64(obj["complete"]),
+            BaboonJsonDecode.i64(obj["superseded"]),
+            BaboonJsonDecode.i64(obj["failed"]),
+            BaboonJsonDecode.i64(obj["pending"]),
         )
     }
 

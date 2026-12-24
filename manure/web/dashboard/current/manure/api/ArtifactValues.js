@@ -1,4 +1,4 @@
-import { BaboonCodecContext, BaboonInt64, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 import { ValueEntry_JsonCodec } from './ValueEntry.js';
 export class ArtifactValues {
     _artifactId;
@@ -89,7 +89,7 @@ export class ArtifactValues_JsonCodec {
             return ArtifactValues_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new ArtifactValues(obj["artifactId"], obj["editable"], BaboonInt64.read(obj["revision"], "i64/u64"), obj["updatedAt"] === undefined || obj["updatedAt"] === null ? undefined : obj["updatedAt"] === undefined || obj["updatedAt"] === null ? undefined : obj["updatedAt"], obj["entries"].map(item => ValueEntry_JsonCodec.instance.decode(BaboonCodecContext.Default, item)));
+        return new ArtifactValues(obj["artifactId"], obj["editable"], BaboonJsonDecode.i64(obj["revision"]), obj["updatedAt"] === undefined || obj["updatedAt"] === null ? undefined : obj["updatedAt"] === undefined || obj["updatedAt"] === null ? undefined : obj["updatedAt"], obj["entries"].map(item => ValueEntry_JsonCodec.instance.decode(BaboonCodecContext.Default, item)));
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

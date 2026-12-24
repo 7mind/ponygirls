@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ArtifactKind, ArtifactKind_JsonCodec} from './ArtifactKind.js'
 import {ArtifactState, ArtifactState_JsonCodec} from './ArtifactState.js'
 import {Visibility, Visibility_JsonCodec} from './Visibility.js'
@@ -204,8 +204,8 @@ export class Artifact_JsonCodec {
             obj["createdByUser"] as string,
             obj["createdAt"] as string,
             obj["expiresAt"] === undefined || obj["expiresAt"] === null ? undefined : obj["expiresAt"] === undefined || obj["expiresAt"] === null ? undefined : obj["expiresAt"] as string,
-            BaboonInt64.read(obj["totalBytes"], "i64/u64"),
-            obj["fileCount"] as number,
+            BaboonJsonDecode.i64(obj["totalBytes"]),
+            BaboonJsonDecode.i32(obj["fileCount"]),
             obj["contentUrl"] as string,
             (obj["tags"] as unknown[]).map(item => item as string),
             obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"] as string,

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class Summary implements BaboonGeneratedLatest {
     private readonly _key: string;
@@ -178,7 +178,7 @@ export class Summary_JsonCodec {
             obj["key"] as string,
             obj["project"] as string,
             obj["item"] as string,
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
             obj["title"] as string,
             obj["docType"] as string,
             obj["status"] as string,

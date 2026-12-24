@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class MarkReadResult implements BaboonGeneratedLatest {
     private readonly _room: string;
@@ -86,7 +86,7 @@ export class MarkReadResult_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new MarkReadResult (
             obj["room"] as string,
-            obj["readSeq"] as number,
+            BaboonJsonDecode.i32(obj["readSeq"]),
         )
     }
 

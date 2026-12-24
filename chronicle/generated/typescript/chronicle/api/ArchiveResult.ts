@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ArchiveRow, ArchiveRow_JsonCodec} from './ArchiveRow.js'
 import {ArchiveTextScope, ArchiveTextScope_JsonCodec} from './ArchiveTextScope.js'
 
@@ -124,10 +124,10 @@ export class ArchiveResult_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new ArchiveResult (
             (obj["rows"] as unknown[]).map(item => ArchiveRow_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            BaboonInt64.read(obj["total"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["total"]),
             obj["nextCursor"] === undefined || obj["nextCursor"] === null ? undefined : obj["nextCursor"] === undefined || obj["nextCursor"] === null ? undefined : obj["nextCursor"] as string,
             ArchiveTextScope_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["textScope"]),
-            obj["annChunkLimitPerOperand"] === undefined || obj["annChunkLimitPerOperand"] === null ? undefined : obj["annChunkLimitPerOperand"] === undefined || obj["annChunkLimitPerOperand"] === null ? undefined : obj["annChunkLimitPerOperand"] as number,
+            obj["annChunkLimitPerOperand"] === undefined || obj["annChunkLimitPerOperand"] === null ? undefined : obj["annChunkLimitPerOperand"] === undefined || obj["annChunkLimitPerOperand"] === null ? undefined : BaboonJsonDecode.i32(obj["annChunkLimitPerOperand"]),
             obj["relevanceOrdered"] as boolean,
         )
     }

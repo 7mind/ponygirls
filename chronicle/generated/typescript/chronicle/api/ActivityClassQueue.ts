@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class ActivityClassQueue implements BaboonGeneratedLatest {
     private readonly _queued: bigint;
@@ -112,10 +112,10 @@ export class ActivityClassQueue_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new ActivityClassQueue (
-            BaboonInt64.read(obj["queued"], "i64/u64"),
-            BaboonInt64.read(obj["claimable"], "i64/u64"),
-            BaboonInt64.read(obj["held"], "i64/u64"),
-            BaboonInt64.read(obj["awaitingReclaim"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["queued"]),
+            BaboonJsonDecode.i64(obj["claimable"]),
+            BaboonJsonDecode.i64(obj["held"]),
+            BaboonJsonDecode.i64(obj["awaitingReclaim"]),
             obj["oldestWaitingSince"] === undefined || obj["oldestWaitingSince"] === null ? undefined : obj["oldestWaitingSince"] === undefined || obj["oldestWaitingSince"] === null ? undefined : obj["oldestWaitingSince"] as string,
         )
     }

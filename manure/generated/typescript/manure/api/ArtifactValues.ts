@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ValueEntry, ValueEntry_JsonCodec} from './ValueEntry.js'
 
 export class ArtifactValues implements BaboonGeneratedLatest {
@@ -115,7 +115,7 @@ export class ArtifactValues_JsonCodec {
         return new ArtifactValues (
             obj["artifactId"] as string,
             obj["editable"] as boolean,
-            BaboonInt64.read(obj["revision"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["revision"]),
             obj["updatedAt"] === undefined || obj["updatedAt"] === null ? undefined : obj["updatedAt"] === undefined || obj["updatedAt"] === null ? undefined : obj["updatedAt"] as string,
             (obj["entries"] as unknown[]).map(item => ValueEntry_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
         )

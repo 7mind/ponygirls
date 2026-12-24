@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class QueryLimitsResult implements BaboonGeneratedLatest {
     private readonly _maxPageRecords: number;
@@ -76,7 +76,7 @@ export class QueryLimitsResult_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new QueryLimitsResult (
-            obj["maxPageRecords"] as number,
+            BaboonJsonDecode.i32(obj["maxPageRecords"]),
         )
     }
 

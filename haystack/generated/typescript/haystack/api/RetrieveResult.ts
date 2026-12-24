@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {RetrievalMode, RetrievalMode_JsonCodec} from './RetrievalMode.js'
 import {RetrievedSource, RetrievedSource_JsonCodec} from './RetrievedSource.js'
 
@@ -126,9 +126,9 @@ export class RetrieveResult_JsonCodec {
             (obj["sources"] as unknown[]).map(item => RetrievedSource_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             RetrievalMode_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["mode"]),
             obj["countScope"] as string,
-            BaboonInt64.read(obj["total"], "i64/u64"),
-            obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : obj["rankingLimit"] as number,
-            BaboonInt64.read(obj["pending"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["total"]),
+            obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : BaboonJsonDecode.i32(obj["rankingLimit"]),
+            BaboonJsonDecode.i64(obj["pending"]),
         )
     }
 

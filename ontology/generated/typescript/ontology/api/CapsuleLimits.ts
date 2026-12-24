@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class CapsuleLimits implements BaboonGeneratedLatest {
     private readonly _maxRecords: number;
@@ -85,8 +85,8 @@ export class CapsuleLimits_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new CapsuleLimits (
-            obj["maxRecords"] as number,
-            obj["maxPayloadBytes"] as number,
+            BaboonJsonDecode.i32(obj["maxRecords"]),
+            BaboonJsonDecode.i32(obj["maxPayloadBytes"]),
         )
     }
 

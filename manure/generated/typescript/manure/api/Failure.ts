@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ErrorCode, ErrorCode_JsonCodec} from './ErrorCode.js'
 
 export class Failure implements BaboonGeneratedLatest {
@@ -97,7 +97,7 @@ export class Failure_JsonCodec {
         return new Failure (
             ErrorCode_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["code"]),
             obj["message"] as string,
-            obj["retryAfterSeconds"] === undefined || obj["retryAfterSeconds"] === null ? undefined : obj["retryAfterSeconds"] === undefined || obj["retryAfterSeconds"] === null ? undefined : obj["retryAfterSeconds"] as number,
+            obj["retryAfterSeconds"] === undefined || obj["retryAfterSeconds"] === null ? undefined : obj["retryAfterSeconds"] === undefined || obj["retryAfterSeconds"] === null ? undefined : BaboonJsonDecode.i32(obj["retryAfterSeconds"]),
         )
     }
 

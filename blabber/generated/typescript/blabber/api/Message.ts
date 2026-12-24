@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {AgentInfo, AgentInfo_JsonCodec} from './AgentInfo.js'
 import {MessageKind, MessageKind_JsonCodec} from './MessageKind.js'
 import {ParticipantKind, ParticipantKind_JsonCodec} from './ParticipantKind.js'
@@ -180,7 +180,7 @@ export class Message_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Message (
             obj["room"] as string,
-            obj["seq"] as number,
+            BaboonJsonDecode.i32(obj["seq"]),
             MessageKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]),
             obj["actor"] as string,
             obj["sender"] === undefined || obj["sender"] === null ? undefined : obj["sender"] === undefined || obj["sender"] === null ? undefined : obj["sender"] as string,
@@ -189,7 +189,7 @@ export class Message_JsonCodec {
             obj["event"] === undefined || obj["event"] === null ? undefined : obj["event"] === undefined || obj["event"] === null ? undefined : SystemEvent_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["event"]),
             (obj["to"] as unknown[]).map(item => item as string),
             obj["body"] as string,
-            obj["replyTo"] === undefined || obj["replyTo"] === null ? undefined : obj["replyTo"] === undefined || obj["replyTo"] === null ? undefined : obj["replyTo"] as number,
+            obj["replyTo"] === undefined || obj["replyTo"] === null ? undefined : obj["replyTo"] === undefined || obj["replyTo"] === null ? undefined : BaboonJsonDecode.i32(obj["replyTo"]),
             obj["createdAt"] as string,
         )
     }

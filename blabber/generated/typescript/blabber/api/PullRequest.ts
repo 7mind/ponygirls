@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Activity, Activity_JsonCodec} from './Activity.js'
 
 export class PullRequest implements BaboonGeneratedLatest {
@@ -124,9 +124,9 @@ export class PullRequest_JsonCodec {
         return new PullRequest (
             obj["room"] as string,
             obj["sessionKey"] as string,
-            obj["after"] as number,
-            obj["limit"] as number,
-            obj["waitMs"] as number,
+            BaboonJsonDecode.i32(obj["after"]),
+            BaboonJsonDecode.i32(obj["limit"]),
+            BaboonJsonDecode.i32(obj["waitMs"]),
             Activity_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["activity"]),
         )
     }

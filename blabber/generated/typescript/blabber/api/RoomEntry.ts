@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {RoomInfo, RoomInfo_JsonCodec} from './RoomInfo.js'
 
 export class RoomEntry implements BaboonGeneratedLatest {
@@ -170,14 +170,14 @@ export class RoomEntry_JsonCodec {
             RoomInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["room"]),
             obj["member"] as boolean,
             obj["joined"] as boolean,
-            obj["people"] as number,
-            obj["agents"] as number,
-            obj["peopleOnline"] as number,
-            obj["agentsOnline"] as number,
+            BaboonJsonDecode.i32(obj["people"]),
+            BaboonJsonDecode.i32(obj["agents"]),
+            BaboonJsonDecode.i32(obj["peopleOnline"]),
+            BaboonJsonDecode.i32(obj["agentsOnline"]),
             obj["lastVisibleAt"] === undefined || obj["lastVisibleAt"] === null ? undefined : obj["lastVisibleAt"] === undefined || obj["lastVisibleAt"] === null ? undefined : obj["lastVisibleAt"] as string,
-            obj["readSeq"] === undefined || obj["readSeq"] === null ? undefined : obj["readSeq"] === undefined || obj["readSeq"] === null ? undefined : obj["readSeq"] as number,
-            obj["unread"] === undefined || obj["unread"] === null ? undefined : obj["unread"] === undefined || obj["unread"] === null ? undefined : obj["unread"] as number,
-            obj["unreadDirect"] === undefined || obj["unreadDirect"] === null ? undefined : obj["unreadDirect"] === undefined || obj["unreadDirect"] === null ? undefined : obj["unreadDirect"] as number,
+            obj["readSeq"] === undefined || obj["readSeq"] === null ? undefined : obj["readSeq"] === undefined || obj["readSeq"] === null ? undefined : BaboonJsonDecode.i32(obj["readSeq"]),
+            obj["unread"] === undefined || obj["unread"] === null ? undefined : obj["unread"] === undefined || obj["unread"] === null ? undefined : BaboonJsonDecode.i32(obj["unread"]),
+            obj["unreadDirect"] === undefined || obj["unreadDirect"] === null ? undefined : obj["unreadDirect"] === undefined || obj["unreadDirect"] === null ? undefined : BaboonJsonDecode.i32(obj["unreadDirect"]),
         )
     }
 

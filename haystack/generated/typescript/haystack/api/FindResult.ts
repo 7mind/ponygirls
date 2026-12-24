@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {FindRecord, FindRecord_JsonCodec} from './FindRecord.js'
 import {RetrievalMode, RetrievalMode_JsonCodec} from './RetrievalMode.js'
 
@@ -156,9 +156,9 @@ export class FindResult_JsonCodec {
             obj["defaulted"] as boolean,
             obj["fallbackReason"] === undefined || obj["fallbackReason"] === null ? undefined : obj["fallbackReason"] === undefined || obj["fallbackReason"] === null ? undefined : obj["fallbackReason"] as string,
             obj["relevanceOrdered"] as boolean,
-            obj["total"] === undefined || obj["total"] === null ? undefined : obj["total"] === undefined || obj["total"] === null ? undefined : BaboonInt64.read(obj["total"], "i64/u64"),
-            obj["nearestPerText"] === undefined || obj["nearestPerText"] === null ? undefined : obj["nearestPerText"] === undefined || obj["nearestPerText"] === null ? undefined : obj["nearestPerText"] as number,
-            BaboonInt64.read(obj["pending"], "i64/u64"),
+            obj["total"] === undefined || obj["total"] === null ? undefined : obj["total"] === undefined || obj["total"] === null ? undefined : BaboonJsonDecode.i64(obj["total"]),
+            obj["nearestPerText"] === undefined || obj["nearestPerText"] === null ? undefined : obj["nearestPerText"] === undefined || obj["nearestPerText"] === null ? undefined : BaboonJsonDecode.i32(obj["nearestPerText"]),
+            BaboonJsonDecode.i64(obj["pending"]),
         )
     }
 

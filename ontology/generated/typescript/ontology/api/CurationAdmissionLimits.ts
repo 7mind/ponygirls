@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class CurationAdmissionLimits implements BaboonGeneratedLatest {
     private readonly _maxOrdinals: number;
@@ -112,11 +112,11 @@ export class CurationAdmissionLimits_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new CurationAdmissionLimits (
-            obj["maxOrdinals"] as number,
-            obj["maxAuditBytes"] as number,
-            BaboonInt64.read(obj["maxInputBytes"], "i64/u64"),
-            obj["maxPins"] as number,
-            obj["maxLabelChars"] as number,
+            BaboonJsonDecode.i32(obj["maxOrdinals"]),
+            BaboonJsonDecode.i32(obj["maxAuditBytes"]),
+            BaboonJsonDecode.i64(obj["maxInputBytes"]),
+            BaboonJsonDecode.i32(obj["maxPins"]),
+            BaboonJsonDecode.i32(obj["maxLabelChars"]),
         )
     }
 

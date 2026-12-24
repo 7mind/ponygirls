@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CurationProposal, CurationProposal_JsonCodec} from './CurationProposal.js'
 
 export class CurationCandidate implements BaboonGeneratedLatest {
@@ -124,7 +124,7 @@ export class CurationCandidate_JsonCodec {
         return new CurationCandidate (
             obj["attemptId"] as string,
             obj["inputDigest"] as string,
-            obj["responseOrdinal"] as number,
+            BaboonJsonDecode.i32(obj["responseOrdinal"]),
             obj["responseDigest"] as string,
             CurationProposal_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["proposal"]),
             obj["proposalDigest"] as string,

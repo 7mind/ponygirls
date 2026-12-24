@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ModelPurpose, ModelPurpose_JsonCodec} from './ModelPurpose.js'
 import {TokenRateWindow, TokenRateWindow_JsonCodec} from './TokenRateWindow.js'
 
@@ -151,11 +151,11 @@ export class ModelUsageSlice_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new ModelUsageSlice (
             ModelPurpose_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["purpose"]),
-            obj["inFlight"] as number,
-            BaboonInt64.read(obj["finishedCalls"], "i64/u64"),
-            BaboonInt64.read(obj["failedCalls"], "i64/u64"),
-            BaboonInt64.read(obj["cancelledCalls"], "i64/u64"),
-            BaboonInt64.read(obj["invalidUsageCalls"], "i64/u64"),
+            BaboonJsonDecode.i32(obj["inFlight"]),
+            BaboonJsonDecode.i64(obj["finishedCalls"]),
+            BaboonJsonDecode.i64(obj["failedCalls"]),
+            BaboonJsonDecode.i64(obj["cancelledCalls"]),
+            BaboonJsonDecode.i64(obj["invalidUsageCalls"]),
             TokenRateWindow_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["input"]),
             obj["output"] === undefined || obj["output"] === null ? undefined : obj["output"] === undefined || obj["output"] === null ? undefined : TokenRateWindow_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["output"]),
             obj["reasoningSubset"] === undefined || obj["reasoningSubset"] === null ? undefined : obj["reasoningSubset"] === undefined || obj["reasoningSubset"] === null ? undefined : TokenRateWindow_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["reasoningSubset"]),

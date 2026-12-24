@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class RetrievedSource implements BaboonGeneratedLatest {
     private readonly _key: string;
@@ -176,7 +176,7 @@ export class RetrievedSource_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new RetrievedSource (
             obj["key"] as string,
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
             obj["pointer"] as string,
             obj["text"] as string,
             obj["score"] as number,
@@ -185,8 +185,8 @@ export class RetrievedSource_JsonCodec {
             obj["embeddingSpace"] === undefined || obj["embeddingSpace"] === null ? undefined : obj["embeddingSpace"] === undefined || obj["embeddingSpace"] === null ? undefined : obj["embeddingSpace"] as string,
             obj["policy"] as string,
             obj["field"] as string,
-            obj["start"] === undefined || obj["start"] === null ? undefined : obj["start"] === undefined || obj["start"] === null ? undefined : obj["start"] as number,
-            obj["end"] === undefined || obj["end"] === null ? undefined : obj["end"] === undefined || obj["end"] === null ? undefined : obj["end"] as number,
+            obj["start"] === undefined || obj["start"] === null ? undefined : obj["start"] === undefined || obj["start"] === null ? undefined : BaboonJsonDecode.i32(obj["start"]),
+            obj["end"] === undefined || obj["end"] === null ? undefined : obj["end"] === undefined || obj["end"] === null ? undefined : BaboonJsonDecode.i32(obj["end"]),
         )
     }
 

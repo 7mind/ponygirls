@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ArchiveSort, ArchiveSort_JsonCodec} from './ArchiveSort.js'
 import {SortDirection, SortDirection_JsonCodec} from './SortDirection.js'
 
@@ -127,7 +127,7 @@ export class ArchiveQuery_JsonCodec {
             ArchiveSort_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["sort"]),
             SortDirection_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["direction"]),
             obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] as string,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["limit"]),
             obj["preferRelevance"] as boolean,
         )
     }

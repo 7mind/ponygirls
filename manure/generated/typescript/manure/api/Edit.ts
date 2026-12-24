@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ValueChange, ValueChange_JsonCodec} from './ValueChange.js'
 
 export class Edit implements BaboonGeneratedLatest {
@@ -104,7 +104,7 @@ export class Edit_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new Edit (
-            BaboonInt64.read(obj["revision"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["revision"]),
             obj["createdAt"] as string,
             obj["author"] === undefined || obj["author"] === null ? undefined : obj["author"] === undefined || obj["author"] === null ? undefined : obj["author"] as string,
             ValueChange_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["change"]),

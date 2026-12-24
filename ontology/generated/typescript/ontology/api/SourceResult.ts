@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CapturedEvent, CapturedEvent_JsonCodec} from './CapturedEvent.js'
 
 export class SourceResult implements BaboonGeneratedLatest {
@@ -106,8 +106,8 @@ export class SourceResult_JsonCodec {
         return new SourceResult (
             obj["scope"] as string,
             (obj["events"] as unknown[]).map(item => CapturedEvent_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            BaboonInt64.read(obj["frontier"], "i64/u64"),
-            obj["nextAfter"] === undefined || obj["nextAfter"] === null ? undefined : obj["nextAfter"] === undefined || obj["nextAfter"] === null ? undefined : BaboonInt64.read(obj["nextAfter"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["frontier"]),
+            obj["nextAfter"] === undefined || obj["nextAfter"] === null ? undefined : obj["nextAfter"] === undefined || obj["nextAfter"] === null ? undefined : BaboonJsonDecode.i64(obj["nextAfter"]),
         )
     }
 

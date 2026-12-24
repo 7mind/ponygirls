@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {InheritanceAnchor, InheritanceAnchor_JsonCodec} from './InheritanceAnchor.js'
 import {InheritanceKind, InheritanceKind_JsonCodec} from './InheritanceKind.js'
 import {Ref, Ref_JsonCodec} from './Ref.js'
@@ -144,9 +144,9 @@ export class ReportedInheritance_JsonCodec {
         return new ReportedInheritance (
             InheritanceKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]),
             obj["sourceScope"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
-            BaboonInt64.read(obj["sourceFrontier"], "i64/u64"),
-            BaboonInt64.read(obj["coveredFrontier"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
+            BaboonJsonDecode.i64(obj["sourceFrontier"]),
+            BaboonJsonDecode.i64(obj["coveredFrontier"]),
             (obj["bindingRefs"] as unknown[]).map(item => Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             (obj["sourceRefs"] as unknown[]).map(item => Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             obj["anchor"] === undefined || obj["anchor"] === null ? undefined : obj["anchor"] === undefined || obj["anchor"] === null ? undefined : InheritanceAnchor_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["anchor"]),

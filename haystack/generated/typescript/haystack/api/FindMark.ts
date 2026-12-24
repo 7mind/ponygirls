@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class FindMark implements BaboonGeneratedLatest {
     private readonly _start: number;
@@ -85,8 +85,8 @@ export class FindMark_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new FindMark (
-            obj["start"] as number,
-            obj["end"] as number,
+            BaboonJsonDecode.i32(obj["start"]),
+            BaboonJsonDecode.i32(obj["end"]),
         )
     }
 

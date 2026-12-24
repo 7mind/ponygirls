@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Artifact, Artifact_JsonCodec} from './Artifact.js'
 import {ArtifactState, ArtifactState_JsonCodec} from './ArtifactState.js'
 import {ArtifactValues, ArtifactValues_JsonCodec} from './ArtifactValues.js'
@@ -674,7 +674,7 @@ export class Result_UploadInitialized_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Result_UploadInitialized (
             obj["artifactId"] as string,
-            obj["chunkBytes"] as number,
+            BaboonJsonDecode.i32(obj["chunkBytes"]),
             obj["contentUrl"] as string,
             obj["externalPassword"] === undefined || obj["externalPassword"] === null ? undefined : obj["externalPassword"] === undefined || obj["externalPassword"] === null ? undefined : obj["externalPassword"] as string,
         )
@@ -1580,7 +1580,7 @@ export class Result_GrantCreated_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Result_GrantCreated (
             obj["grant"] as string,
-            obj["expiresInSeconds"] as number,
+            BaboonJsonDecode.i32(obj["expiresInSeconds"]),
         )
     }
 

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {McpTestLimits, McpTestLimits_JsonCodec} from './McpTestLimits.js'
 import {McpToolDefinition, McpToolDefinition_JsonCodec} from './McpToolDefinition.js'
 
@@ -135,7 +135,7 @@ export class McpTestCatalog_JsonCodec {
             obj["instanceId"] as string,
             obj["model"] as string,
             obj["modelRevision"] as string,
-            obj["maximumOutputTokens"] as number,
+            BaboonJsonDecode.i32(obj["maximumOutputTokens"]),
             obj["reasoningPolicy"] as string,
             McpTestLimits_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["limits"]),
             (obj["tools"] as unknown[]).map(item => McpToolDefinition_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),

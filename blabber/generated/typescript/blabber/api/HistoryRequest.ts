@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class HistoryRequest implements BaboonGeneratedLatest {
     private readonly _room: string;
@@ -113,9 +113,9 @@ export class HistoryRequest_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new HistoryRequest (
             obj["room"] as string,
-            obj["before"] === undefined || obj["before"] === null ? undefined : obj["before"] === undefined || obj["before"] === null ? undefined : obj["before"] as number,
-            obj["after"] === undefined || obj["after"] === null ? undefined : obj["after"] === undefined || obj["after"] === null ? undefined : obj["after"] as number,
-            obj["limit"] as number,
+            obj["before"] === undefined || obj["before"] === null ? undefined : obj["before"] === undefined || obj["before"] === null ? undefined : BaboonJsonDecode.i32(obj["before"]),
+            obj["after"] === undefined || obj["after"] === null ? undefined : obj["after"] === undefined || obj["after"] === null ? undefined : BaboonJsonDecode.i32(obj["after"]),
+            BaboonJsonDecode.i32(obj["limit"]),
             obj["othersDirect"] as boolean,
         )
     }

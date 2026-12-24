@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {IndexingSettings, IndexingSettings_JsonCodec} from './IndexingSettings.js'
 import {ModelRateBasis, ModelRateBasis_JsonCodec} from './ModelRateBasis.js'
 import {ModelUsageSlice, ModelUsageSlice_JsonCodec} from './ModelUsageSlice.js'
@@ -146,7 +146,7 @@ export class ModelUsageResult_JsonCodec {
             obj["processStartedAt"] as string,
             obj["windowStartAt"] as string,
             obj["windowEndAt"] as string,
-            obj["coveredMillis"] as number,
+            BaboonJsonDecode.i32(obj["coveredMillis"]),
             ModelRateBasis_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["basis"]),
             IndexingSettings_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["settings"]),
             (obj["samples"] as unknown[]).map(item => ModelUsageSlice_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),

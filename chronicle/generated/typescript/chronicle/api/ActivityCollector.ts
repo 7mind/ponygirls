@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CollectorStatus, CollectorStatus_JsonCodec} from './CollectorStatus.js'
 import {JobCounts, JobCounts_JsonCodec} from './JobCounts.js'
 
@@ -125,8 +125,8 @@ export class ActivityCollector_JsonCodec {
         return new ActivityCollector (
             obj["collectorId"] as string,
             obj["status"] === undefined || obj["status"] === null ? undefined : obj["status"] === undefined || obj["status"] === null ? undefined : CollectorStatus_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["status"]),
-            BaboonInt64.read(obj["archiveHeads"], "i64/u64"),
-            BaboonInt64.read(obj["headsWithoutTargetJob"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["archiveHeads"]),
+            BaboonJsonDecode.i64(obj["headsWithoutTargetJob"]),
             JobCounts_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["current"]),
             JobCounts_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["historical"]),
         )

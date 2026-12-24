@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class RoomInfo implements BaboonGeneratedLatest {
     private readonly _id: string;
@@ -141,8 +141,8 @@ export class RoomInfo_JsonCodec {
         return new RoomInfo (
             obj["id"] as string,
             obj["topic"] as string,
-            obj["retentionDays"] as number,
-            obj["lastSeq"] as number,
+            BaboonJsonDecode.i32(obj["retentionDays"]),
+            BaboonJsonDecode.i32(obj["lastSeq"]),
             obj["createdBy"] as string,
             obj["createdAt"] as string,
             obj["archivedAt"] === undefined || obj["archivedAt"] === null ? undefined : obj["archivedAt"] === undefined || obj["archivedAt"] === null ? undefined : obj["archivedAt"] as string,

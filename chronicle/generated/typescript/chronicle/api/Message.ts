@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class Message implements BaboonGeneratedLatest {
     private readonly _id: string;
@@ -126,7 +126,7 @@ export class Message_JsonCodec {
             obj["role"] as string,
             obj["text"] as string,
             obj["timestamp"] === undefined || obj["timestamp"] === null ? undefined : obj["timestamp"] === undefined || obj["timestamp"] === null ? undefined : obj["timestamp"] as string,
-            obj["recordIndex"] as number,
+            BaboonJsonDecode.i32(obj["recordIndex"]),
         )
     }
 

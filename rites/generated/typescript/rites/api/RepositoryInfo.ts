@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ForgeKind, ForgeKind_JsonCodec} from './ForgeKind.js'
 import {GrantInfo, GrantInfo_JsonCodec} from './GrantInfo.js'
 
@@ -157,7 +157,7 @@ export class RepositoryInfo_JsonCodec {
             obj["project"] as string,
             obj["baseBranch"] as string,
             obj["credentialId"] as string,
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
             (obj["grants"] as unknown[]).map(item => GrantInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
         )
     }

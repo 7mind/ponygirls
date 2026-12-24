@@ -1,4 +1,4 @@
-import { BaboonCodecContext, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 import { Artifact_JsonCodec } from './Artifact.js';
 import { ArtifactState_JsonCodec } from './ArtifactState.js';
 import { ArtifactValues_JsonCodec } from './ArtifactValues.js';
@@ -546,7 +546,7 @@ export class Result_UploadInitialized_JsonCodec {
             return Result_UploadInitialized_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new Result_UploadInitialized(obj["artifactId"], obj["chunkBytes"], obj["contentUrl"], obj["externalPassword"] === undefined || obj["externalPassword"] === null ? undefined : obj["externalPassword"] === undefined || obj["externalPassword"] === null ? undefined : obj["externalPassword"]);
+        return new Result_UploadInitialized(obj["artifactId"], BaboonJsonDecode.i32(obj["chunkBytes"]), obj["contentUrl"], obj["externalPassword"] === undefined || obj["externalPassword"] === null ? undefined : obj["externalPassword"] === undefined || obj["externalPassword"] === null ? undefined : obj["externalPassword"]);
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {
@@ -1286,7 +1286,7 @@ export class Result_GrantCreated_JsonCodec {
             return Result_GrantCreated_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new Result_GrantCreated(obj["grant"], obj["expiresInSeconds"]);
+        return new Result_GrantCreated(obj["grant"], BaboonJsonDecode.i32(obj["expiresInSeconds"]));
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

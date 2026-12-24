@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {DefinitionKind, DefinitionKind_JsonCodec} from './DefinitionKind.js'
 
 export class FindRequest implements BaboonGeneratedLatest {
@@ -117,7 +117,7 @@ export class FindRequest_JsonCodec {
             obj["kind"] === undefined || obj["kind"] === null ? undefined : obj["kind"] === undefined || obj["kind"] === null ? undefined : DefinitionKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]),
             obj["query"] as string,
             obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] as string,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["limit"]),
         )
     }
 

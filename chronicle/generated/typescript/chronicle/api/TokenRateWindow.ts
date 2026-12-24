@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class TokenRateWindow implements BaboonGeneratedLatest {
     private readonly _knownTokens: bigint;
@@ -112,11 +112,11 @@ export class TokenRateWindow_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new TokenRateWindow (
-            BaboonInt64.read(obj["knownTokens"], "i64/u64"),
-            BaboonInt64.read(obj["reportedCalls"], "i64/u64"),
-            BaboonInt64.read(obj["unknownCalls"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["knownTokens"]),
+            BaboonJsonDecode.i64(obj["reportedCalls"]),
+            BaboonJsonDecode.i64(obj["unknownCalls"]),
             obj["tokensPerSecond"] === undefined || obj["tokensPerSecond"] === null ? undefined : obj["tokensPerSecond"] === undefined || obj["tokensPerSecond"] === null ? undefined : obj["tokensPerSecond"] as number,
-            obj["sampleAgeMillis"] === undefined || obj["sampleAgeMillis"] === null ? undefined : obj["sampleAgeMillis"] === undefined || obj["sampleAgeMillis"] === null ? undefined : BaboonInt64.read(obj["sampleAgeMillis"], "i64/u64"),
+            obj["sampleAgeMillis"] === undefined || obj["sampleAgeMillis"] === null ? undefined : obj["sampleAgeMillis"] === undefined || obj["sampleAgeMillis"] === null ? undefined : BaboonJsonDecode.i64(obj["sampleAgeMillis"]),
         )
     }
 

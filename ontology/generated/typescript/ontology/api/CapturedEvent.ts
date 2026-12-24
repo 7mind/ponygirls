@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CaptureMetadata, CaptureMetadata_JsonCodec} from './CaptureMetadata.js'
 import {ContextRecord, ContextRecord_JsonCodec} from './ContextRecord.js'
 import {EventOrigin, EventOrigin_JsonCodec} from './EventOrigin.js'
@@ -175,7 +175,7 @@ export class CapturedEvent_JsonCodec {
             obj["id"] as string,
             obj["scope"] as string,
             obj["sourceNamespace"] as string,
-            BaboonInt64.read(obj["frontier"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["frontier"]),
             ContextRecord_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["context"]),
             EventOrigin_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["origin"]),
             CaptureMetadata_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["metadata"]),

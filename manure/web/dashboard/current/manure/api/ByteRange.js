@@ -1,4 +1,4 @@
-import { BaboonInt64, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 export class ByteRange {
     _start;
     _endExclusive;
@@ -67,7 +67,7 @@ export class ByteRange_JsonCodec {
             return ByteRange_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new ByteRange(BaboonInt64.read(obj["start"], "i64/u64"), BaboonInt64.read(obj["endExclusive"], "i64/u64"));
+        return new ByteRange(BaboonJsonDecode.i64(obj["start"]), BaboonJsonDecode.i64(obj["endExclusive"]));
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

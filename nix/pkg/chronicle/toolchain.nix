@@ -23,19 +23,19 @@ let
   binaries = {
     x86_64-linux = {
       name = "baboon-linux-amd64";
-      hash = "sha256-HQ3r93G4oiM05oz35vmdVUQ/JFEnnq43E60bFVqWz8Q=";
+      hash = "sha256-0MHRBEHT5tCtz2ln1yDfrYlW72J8JtSZiyjXyR9Wgww=";
     };
     aarch64-darwin = {
       name = "baboon-macos-aarch64-14";
-      hash = "sha256-BC9+PN3OTN0rbae5vw3C16MWg/b1CyPRXy6QL4FVMn4=";
+      hash = "sha256-8FuMegOYfNd0areWpm/5pucxWiL208ndL3Oi6z06dYw=";
     };
   };
   binary = binaries.${stdenvNoCC.hostPlatform.system};
   baboon = stdenvNoCC.mkDerivation {
     pname = "chronicle-baboon";
-    version = "0.0.200";
+    version = "0.0.202";
     src = fetchurl {
-      url = "https://github.com/7mind/baboon/releases/download/v0.0.200/${binary.name}";
+      url = "https://github.com/7mind/baboon/releases/download/v0.0.202/${binary.name}";
       inherit (binary) hash;
     };
     dontUnpack = true;

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ContentView, ContentView_JsonCodec} from './ContentView.js'
 import {Message, Message_JsonCodec} from './Message.js'
 
@@ -106,8 +106,8 @@ export class MessagesResult_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new MessagesResult (
             (obj["messages"] as unknown[]).map(item => Message_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            obj["total"] as number,
-            obj["offset"] as number,
+            BaboonJsonDecode.i32(obj["total"]),
+            BaboonJsonDecode.i32(obj["offset"]),
             ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["view"]),
         )
     }

@@ -8,7 +8,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-COMPILER_SHA256 = "1d0debf771b8a22334e68cf7e6f99d55443f2451279eae3713ad1b155a96cfc4"
+COMPILER_SHA256 = "d0c1d10441d3e6d0adcf6967d720dfad8956ef627c26d4998b28d7c91f56830c"
 
 
 def contents(directory):

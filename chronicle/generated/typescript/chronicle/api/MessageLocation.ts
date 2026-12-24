@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ContentView, ContentView_JsonCodec} from './ContentView.js'
 
 export class MessageLocation implements BaboonGeneratedLatest {
@@ -96,8 +96,8 @@ export class MessageLocation_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new MessageLocation (
             ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["view"]),
-            obj["position"] as number,
-            obj["total"] as number,
+            BaboonJsonDecode.i32(obj["position"]),
+            BaboonJsonDecode.i32(obj["total"]),
         )
     }
 

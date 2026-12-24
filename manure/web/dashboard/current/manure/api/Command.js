@@ -1,4 +1,4 @@
-import { BaboonCodecContext, BaboonInt64, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 import { ArtifactKind_JsonCodec } from './ArtifactKind.js';
 import { ArtifactPatch_JsonCodec } from './ArtifactPatch.js';
 import { CatalogueQuery_JsonCodec } from './CatalogueQuery.js';
@@ -631,7 +631,7 @@ export class Command_InitUpload_JsonCodec {
             return Command_InitUpload_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new Command_InitUpload(obj["name"], ArtifactKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]), Visibility_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["visibility"]), obj["expiresInSeconds"] === undefined || obj["expiresInSeconds"] === null ? undefined : obj["expiresInSeconds"] === undefined || obj["expiresInSeconds"] === null ? undefined : obj["expiresInSeconds"], obj["files"].map(item => ManifestEntry_JsonCodec.instance.decode(BaboonCodecContext.Default, item)), obj["tags"].map(item => item), obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"], obj["projectPath"] === undefined || obj["projectPath"] === null ? undefined : obj["projectPath"] === undefined || obj["projectPath"] === null ? undefined : obj["projectPath"]);
+        return new Command_InitUpload(obj["name"], ArtifactKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]), Visibility_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["visibility"]), obj["expiresInSeconds"] === undefined || obj["expiresInSeconds"] === null ? undefined : obj["expiresInSeconds"] === undefined || obj["expiresInSeconds"] === null ? undefined : BaboonJsonDecode.i32(obj["expiresInSeconds"]), obj["files"].map(item => ManifestEntry_JsonCodec.instance.decode(BaboonCodecContext.Default, item)), obj["tags"].map(item => item), obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"], obj["projectPath"] === undefined || obj["projectPath"] === null ? undefined : obj["projectPath"] === undefined || obj["projectPath"] === null ? undefined : obj["projectPath"]);
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {
@@ -1912,7 +1912,7 @@ export class Command_ListEdits_JsonCodec {
             return Command_ListEdits_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new Command_ListEdits(obj["artifactId"], obj["before"] === undefined || obj["before"] === null ? undefined : obj["before"] === undefined || obj["before"] === null ? undefined : BaboonInt64.read(obj["before"], "i64/u64"), obj["limit"]);
+        return new Command_ListEdits(obj["artifactId"], obj["before"] === undefined || obj["before"] === null ? undefined : obj["before"] === undefined || obj["before"] === null ? undefined : BaboonJsonDecode.i64(obj["before"]), BaboonJsonDecode.i32(obj["limit"]));
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

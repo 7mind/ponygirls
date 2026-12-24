@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ExpressionHintTarget, ExpressionHintTarget_JsonCodec} from './ExpressionHintTarget.js'
 
 export class ExpressionHintQuery implements BaboonGeneratedLatest {
@@ -106,8 +106,8 @@ export class ExpressionHintQuery_JsonCodec {
         return new ExpressionHintQuery (
             ExpressionHintTarget_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["target"]),
             obj["expression"] as string,
-            obj["caretUtf16"] as number,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["caretUtf16"]),
+            BaboonJsonDecode.i32(obj["limit"]),
         )
     }
 

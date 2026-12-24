@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CurationAttemptSummary, CurationAttemptSummary_JsonCodec} from './CurationAttemptSummary.js'
 import {CurationState, CurationState_JsonCodec} from './CurationState.js'
 
@@ -142,12 +142,12 @@ export class CurationStatus_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new CurationStatus (
             obj["scope"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
-            BaboonInt64.read(obj["frontier"], "i64/u64"),
-            BaboonInt64.read(obj["coveredFrontier"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
+            BaboonJsonDecode.i64(obj["frontier"]),
+            BaboonJsonDecode.i64(obj["coveredFrontier"]),
             CurationState_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["state"]),
             obj["failure"] === undefined || obj["failure"] === null ? undefined : obj["failure"] === undefined || obj["failure"] === null ? undefined : obj["failure"] as string,
-            obj["lastPublicationGeneration"] === undefined || obj["lastPublicationGeneration"] === null ? undefined : obj["lastPublicationGeneration"] === undefined || obj["lastPublicationGeneration"] === null ? undefined : BaboonInt64.read(obj["lastPublicationGeneration"], "i64/u64"),
+            obj["lastPublicationGeneration"] === undefined || obj["lastPublicationGeneration"] === null ? undefined : obj["lastPublicationGeneration"] === undefined || obj["lastPublicationGeneration"] === null ? undefined : BaboonJsonDecode.i64(obj["lastPublicationGeneration"]),
             obj["attempt"] === undefined || obj["attempt"] === null ? undefined : obj["attempt"] === undefined || obj["attempt"] === null ? undefined : CurationAttemptSummary_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["attempt"]),
         )
     }

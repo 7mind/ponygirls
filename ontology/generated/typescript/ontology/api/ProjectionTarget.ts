@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ProjectionTargetOrigin, ProjectionTargetOrigin_JsonCodec} from './ProjectionTargetOrigin.js'
 
 export class ProjectionTarget implements BaboonGeneratedLatest {
@@ -105,7 +105,7 @@ export class ProjectionTarget_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new ProjectionTarget (
             obj["scope"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
             obj["digest"] as string,
             ProjectionTargetOrigin_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["origin"]),
         )

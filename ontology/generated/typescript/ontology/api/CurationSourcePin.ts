@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Ref, Ref_JsonCodec} from './Ref.js'
 
 export class CurationSourcePin implements BaboonGeneratedLatest {
@@ -96,7 +96,7 @@ export class CurationSourcePin_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new CurationSourcePin (
             Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["ref"]),
-            BaboonInt64.read(obj["frontier"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["frontier"]),
             obj["digest"] as string,
         )
     }

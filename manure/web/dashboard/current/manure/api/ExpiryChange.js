@@ -1,4 +1,4 @@
-import { BaboonCodecContext, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 export const ExpiryChange = {
     BaboonDomainVersion: '1.0.0',
     BaboonDomainIdentifier: 'manure.api',
@@ -237,7 +237,7 @@ export class ExpiryChange_Set_JsonCodec {
             return ExpiryChange_Set_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new ExpiryChange_Set(obj["seconds"]);
+        return new ExpiryChange_Set(BaboonJsonDecode.i32(obj["seconds"]));
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

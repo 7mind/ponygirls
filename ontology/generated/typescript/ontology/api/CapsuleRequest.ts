@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ContextRecordInput, ContextRecordInput_JsonCodec} from './ContextRecordInput.js'
 
 export class CapsuleRequest implements BaboonGeneratedLatest {
@@ -126,7 +126,7 @@ export class CapsuleRequest_JsonCodec {
             obj["requestId"] as string,
             obj["workContext"] as string,
             obj["reportedContext"] === undefined || obj["reportedContext"] === null ? undefined : obj["reportedContext"] === undefined || obj["reportedContext"] === null ? undefined : ContextRecordInput_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["reportedContext"]),
-            BaboonInt64.read(obj["expectedFrontier"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["expectedFrontier"]),
             obj["previousCapsuleId"] === undefined || obj["previousCapsuleId"] === null ? undefined : obj["previousCapsuleId"] === undefined || obj["previousCapsuleId"] === null ? undefined : obj["previousCapsuleId"] as string,
         )
     }

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ForgeKind, ForgeKind_JsonCodec} from './ForgeKind.js'
 
 export class SaveRepositoryRequest implements BaboonGeneratedLatest {
@@ -137,7 +137,7 @@ export class SaveRepositoryRequest_JsonCodec {
             obj["project"] as string,
             obj["baseBranch"] as string,
             obj["credentialId"] as string,
-            obj["expectedRevision"] as number,
+            BaboonJsonDecode.i32(obj["expectedRevision"]),
         )
     }
 

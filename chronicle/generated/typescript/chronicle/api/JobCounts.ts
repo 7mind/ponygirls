@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class JobCounts implements BaboonGeneratedLatest {
     private readonly _total: bigint;
@@ -139,14 +139,14 @@ export class JobCounts_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new JobCounts (
-            BaboonInt64.read(obj["total"], "i64/u64"),
-            BaboonInt64.read(obj["queued"], "i64/u64"),
-            BaboonInt64.read(obj["running"], "i64/u64"),
-            BaboonInt64.read(obj["failed"], "i64/u64"),
-            BaboonInt64.read(obj["complete"], "i64/u64"),
-            BaboonInt64.read(obj["activeRunning"], "i64/u64"),
-            BaboonInt64.read(obj["expiredRunning"], "i64/u64"),
-            BaboonInt64.read(obj["unleasedRunning"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["total"]),
+            BaboonJsonDecode.i64(obj["queued"]),
+            BaboonJsonDecode.i64(obj["running"]),
+            BaboonJsonDecode.i64(obj["failed"]),
+            BaboonJsonDecode.i64(obj["complete"]),
+            BaboonJsonDecode.i64(obj["activeRunning"]),
+            BaboonJsonDecode.i64(obj["expiredRunning"]),
+            BaboonJsonDecode.i64(obj["unleasedRunning"]),
         )
     }
 

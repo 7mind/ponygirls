@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class OwnerReindexResult implements BaboonGeneratedLatest {
     private readonly _requestId: string;
@@ -123,10 +123,10 @@ export class OwnerReindexResult_JsonCodec {
         return new OwnerReindexResult (
             obj["requestId"] as string,
             obj["targetProfile"] as string,
-            BaboonInt64.read(obj["heads"], "i64/u64"),
-            BaboonInt64.read(obj["queued"], "i64/u64"),
-            BaboonInt64.read(obj["alreadyCurrent"], "i64/u64"),
-            BaboonInt64.read(obj["invalidatedClaims"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["heads"]),
+            BaboonJsonDecode.i64(obj["queued"]),
+            BaboonJsonDecode.i64(obj["alreadyCurrent"]),
+            BaboonJsonDecode.i64(obj["invalidatedClaims"]),
         )
     }
 

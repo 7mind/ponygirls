@@ -1,4 +1,4 @@
-import { BaboonCodecContext, BaboonInt64, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 import { ByteRange_JsonCodec } from './ByteRange.js';
 export class FileProgress {
     _path;
@@ -82,7 +82,7 @@ export class FileProgress_JsonCodec {
             return FileProgress_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new FileProgress(obj["path"], BaboonInt64.read(obj["size"], "i64/u64"), BaboonInt64.read(obj["receivedBytes"], "i64/u64"), obj["receivedRanges"].map(item => ByteRange_JsonCodec.instance.decode(BaboonCodecContext.Default, item)));
+        return new FileProgress(obj["path"], BaboonJsonDecode.i64(obj["size"]), BaboonJsonDecode.i64(obj["receivedBytes"]), obj["receivedRanges"].map(item => ByteRange_JsonCodec.instance.decode(BaboonCodecContext.Default, item)));
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

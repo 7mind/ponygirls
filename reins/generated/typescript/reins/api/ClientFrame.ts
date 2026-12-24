@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Command, Command_JsonCodec} from './Command.js'
 import {Entry, Entry_JsonCodec} from './Entry.js'
 import {Presence, Presence_JsonCodec} from './Presence.js'
@@ -346,7 +346,7 @@ export class ClientFrame_Call_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new ClientFrame_Call (
-            obj["id"] as number,
+            BaboonJsonDecode.i32(obj["id"]),
             Target_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["target"]),
             Command_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["command"]),
         )

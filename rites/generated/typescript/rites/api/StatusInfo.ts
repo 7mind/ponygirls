@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class StatusInfo implements BaboonGeneratedLatest {
     private readonly _queuedRuns: bigint;
@@ -94,8 +94,8 @@ export class StatusInfo_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new StatusInfo (
-            BaboonInt64.read(obj["queuedRuns"], "i64/u64"),
-            BaboonInt64.read(obj["activeRuns"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["queuedRuns"]),
+            BaboonJsonDecode.i64(obj["activeRuns"]),
             obj["schedulerEnabled"] as boolean,
         )
     }

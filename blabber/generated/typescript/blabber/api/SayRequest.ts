@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class SayRequest implements BaboonGeneratedLatest {
     private readonly _room: string;
@@ -115,7 +115,7 @@ export class SayRequest_JsonCodec {
             obj["room"] as string,
             (obj["to"] as unknown[]).map(item => item as string),
             obj["body"] as string,
-            obj["replyTo"] === undefined || obj["replyTo"] === null ? undefined : obj["replyTo"] === undefined || obj["replyTo"] === null ? undefined : obj["replyTo"] as number,
+            obj["replyTo"] === undefined || obj["replyTo"] === null ? undefined : obj["replyTo"] === undefined || obj["replyTo"] === null ? undefined : BaboonJsonDecode.i32(obj["replyTo"]),
             obj["requestId"] as string,
         )
     }

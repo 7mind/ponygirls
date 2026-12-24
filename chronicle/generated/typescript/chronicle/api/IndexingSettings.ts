@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class IndexingSettings implements BaboonGeneratedLatest {
     private readonly _annotationSessions: number;
@@ -94,9 +94,9 @@ export class IndexingSettings_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new IndexingSettings (
-            obj["annotationSessions"] as number,
-            obj["embeddingRequests"] as number,
-            obj["embeddingBatchSize"] as number,
+            BaboonJsonDecode.i32(obj["annotationSessions"]),
+            BaboonJsonDecode.i32(obj["embeddingRequests"]),
+            BaboonJsonDecode.i32(obj["embeddingBatchSize"]),
         )
     }
 

@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ActivityClaimOrderJobsQuery, ActivityClaimOrderJobsQuery_JsonCodec} from './ActivityClaimOrderJobsQuery.js'
 import {ActivityJobsQuery, ActivityJobsQuery_JsonCodec} from './ActivityJobsQuery.js'
 import {ActivityQuery, ActivityQuery_JsonCodec} from './ActivityQuery.js'
@@ -791,8 +791,8 @@ export class Operation_GetChunks_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Operation_GetChunks (
             obj["sessionId"] as string,
-            obj["offset"] as number,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["offset"]),
+            BaboonJsonDecode.i32(obj["limit"]),
             obj["view"] === undefined || obj["view"] === null ? undefined : obj["view"] === undefined || obj["view"] === null ? undefined : ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["view"]),
         )
     }
@@ -929,8 +929,8 @@ export class Operation_GetMessages_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Operation_GetMessages (
             obj["sessionId"] as string,
-            obj["offset"] as number,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["offset"]),
+            BaboonJsonDecode.i32(obj["limit"]),
             obj["view"] === undefined || obj["view"] === null ? undefined : obj["view"] === undefined || obj["view"] === null ? undefined : ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["view"]),
         )
     }
@@ -1079,7 +1079,7 @@ export class Operation_SearchSessionMessages_JsonCodec {
             ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["view"]),
             obj["literal"] as string,
             obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] as string,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["limit"]),
         )
     }
 
@@ -1226,8 +1226,8 @@ export class Operation_ReadMessageContext_JsonCodec {
             obj["sessionId"] as string,
             ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["view"]),
             Span_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["anchor"]),
-            obj["beforeBytes"] as number,
-            obj["afterBytes"] as number,
+            BaboonJsonDecode.i32(obj["beforeBytes"]),
+            BaboonJsonDecode.i32(obj["afterBytes"]),
         )
     }
 
@@ -1345,7 +1345,7 @@ export class Operation_GetRaw_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Operation_GetRaw (
             obj["sessionId"] as string,
-            obj["revision"] === undefined || obj["revision"] === null ? undefined : obj["revision"] === undefined || obj["revision"] === null ? undefined : obj["revision"] as number,
+            obj["revision"] === undefined || obj["revision"] === null ? undefined : obj["revision"] === undefined || obj["revision"] === null ? undefined : BaboonJsonDecode.i32(obj["revision"]),
         )
     }
 
@@ -1463,7 +1463,7 @@ export class Operation_Related_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Operation_Related (
             obj["sessionId"] as string,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["limit"]),
         )
     }
 
@@ -1793,8 +1793,8 @@ export class Operation_IngestStatus_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new Operation_IngestStatus (
-            obj["offset"] as number,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["offset"]),
+            BaboonJsonDecode.i32(obj["limit"]),
         )
     }
 
@@ -4480,8 +4480,8 @@ export class Operation_GetPassages_JsonCodec {
         return new Operation_GetPassages (
             obj["sessionId"] as string,
             ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["view"]),
-            obj["offset"] as number,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["offset"]),
+            BaboonJsonDecode.i32(obj["limit"]),
         )
     }
 
@@ -4628,8 +4628,8 @@ export class Operation_GetPassageSpans_JsonCodec {
             obj["sessionId"] as string,
             ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["view"]),
             obj["passageId"] as string,
-            obj["offset"] as number,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["offset"]),
+            BaboonJsonDecode.i32(obj["limit"]),
         )
     }
 
@@ -5340,8 +5340,8 @@ export class Operation_ReadMcpTest_JsonCodec {
         return new Operation_ReadMcpTest (
             obj["instanceId"] as string,
             obj["runId"] as string,
-            BaboonInt64.read(obj["afterSequence"], "i64/u64"),
-            obj["limit"] as number,
+            BaboonJsonDecode.i64(obj["afterSequence"]),
+            BaboonJsonDecode.i32(obj["limit"]),
         )
     }
 

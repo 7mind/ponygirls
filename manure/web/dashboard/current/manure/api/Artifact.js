@@ -1,4 +1,4 @@
-import { BaboonCodecContext, BaboonInt64, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 import { ArtifactKind_JsonCodec } from './ArtifactKind.js';
 import { ArtifactState_JsonCodec } from './ArtifactState.js';
 import { Visibility_JsonCodec } from './Visibility.js';
@@ -154,7 +154,7 @@ export class Artifact_JsonCodec {
             return Artifact_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new Artifact(obj["artifactId"], obj["name"], ArtifactKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]), Visibility_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["visibility"]), ArtifactState_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["state"]), obj["createdByUser"], obj["createdAt"], obj["expiresAt"] === undefined || obj["expiresAt"] === null ? undefined : obj["expiresAt"] === undefined || obj["expiresAt"] === null ? undefined : obj["expiresAt"], BaboonInt64.read(obj["totalBytes"], "i64/u64"), obj["fileCount"], obj["contentUrl"], obj["tags"].map(item => item), obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"], obj["projectPath"] === undefined || obj["projectPath"] === null ? undefined : obj["projectPath"] === undefined || obj["projectPath"] === null ? undefined : obj["projectPath"]);
+        return new Artifact(obj["artifactId"], obj["name"], ArtifactKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]), Visibility_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["visibility"]), ArtifactState_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["state"]), obj["createdByUser"], obj["createdAt"], obj["expiresAt"] === undefined || obj["expiresAt"] === null ? undefined : obj["expiresAt"] === undefined || obj["expiresAt"] === null ? undefined : obj["expiresAt"], BaboonJsonDecode.i64(obj["totalBytes"]), BaboonJsonDecode.i32(obj["fileCount"]), obj["contentUrl"], obj["tags"].map(item => item), obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"], obj["projectPath"] === undefined || obj["projectPath"] === null ? undefined : obj["projectPath"] === undefined || obj["projectPath"] === null ? undefined : obj["projectPath"]);
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

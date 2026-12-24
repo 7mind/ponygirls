@@ -1,4 +1,4 @@
-import { BaboonCodecContext, BaboonInt64, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 export const ManifestEntry = {
     BaboonDomainVersion: '1.0.0',
     BaboonDomainIdentifier: 'manure.api',
@@ -91,7 +91,7 @@ export class ManifestEntry_File_JsonCodec {
             return ManifestEntry_File_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new ManifestEntry_File(obj["path"], BaboonInt64.read(obj["size"], "i64/u64"), obj["sha256"]);
+        return new ManifestEntry_File(obj["path"], BaboonJsonDecode.i64(obj["size"]), obj["sha256"]);
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ActivityJobWaiting, ActivityJobWaiting_JsonCodec} from './ActivityJobWaiting.js'
 
 export class ActivityJobClaimOrder implements BaboonGeneratedLatest {
@@ -117,7 +117,7 @@ export class ActivityJobClaimOrder_JsonCodec {
             obj["waitingSince"] === undefined || obj["waitingSince"] === null ? undefined : obj["waitingSince"] === undefined || obj["waitingSince"] === null ? undefined : obj["waitingSince"] as string,
             obj["bulk"] === undefined || obj["bulk"] === null ? undefined : obj["bulk"] === undefined || obj["bulk"] === null ? undefined : obj["bulk"] as boolean,
             obj["waiting"] === undefined || obj["waiting"] === null ? undefined : obj["waiting"] === undefined || obj["waiting"] === null ? undefined : ActivityJobWaiting_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["waiting"]),
-            obj["ahead"] === undefined || obj["ahead"] === null ? undefined : obj["ahead"] === undefined || obj["ahead"] === null ? undefined : BaboonInt64.read(obj["ahead"], "i64/u64"),
+            obj["ahead"] === undefined || obj["ahead"] === null ? undefined : obj["ahead"] === undefined || obj["ahead"] === null ? undefined : BaboonJsonDecode.i64(obj["ahead"]),
         )
     }
 

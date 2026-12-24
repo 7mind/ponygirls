@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ArtifactState, ArtifactState_JsonCodec} from './ArtifactState.js'
 import {CatalogueSort, CatalogueSort_JsonCodec} from './CatalogueSort.js'
 import {SortDirection, SortDirection_JsonCodec} from './SortDirection.js'
@@ -176,7 +176,7 @@ export class CatalogueQuery_JsonCodec {
             obj["state"] === undefined || obj["state"] === null ? undefined : obj["state"] === undefined || obj["state"] === null ? undefined : ArtifactState_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["state"]),
             CatalogueSort_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["sort"]),
             SortDirection_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["direction"]),
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["limit"]),
             obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] as string,
             (obj["tags"] as unknown[]).map(item => item as string),
             obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"] as string,

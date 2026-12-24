@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {PassagePoint, PassagePoint_JsonCodec} from './PassagePoint.js'
 
 export class PassageInfo implements BaboonGeneratedLatest {
@@ -150,14 +150,14 @@ export class PassageInfo_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new PassageInfo (
             obj["id"] as string,
-            obj["ordinal"] as number,
+            BaboonJsonDecode.i32(obj["ordinal"]),
             obj["summary"] as string,
             (obj["tags"] as unknown[]).map(item => item as string),
             PassagePoint_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["start"]),
             PassagePoint_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["end"]),
-            BaboonInt64.read(obj["sourceBytes"], "i64/u64"),
-            BaboonInt64.read(obj["spanCount"], "i64/u64"),
-            BaboonInt64.read(obj["pieceCount"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["sourceBytes"]),
+            BaboonJsonDecode.i64(obj["spanCount"]),
+            BaboonJsonDecode.i64(obj["pieceCount"]),
         )
     }
 

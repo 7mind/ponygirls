@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class QueryRequest implements BaboonGeneratedLatest {
     private readonly _query: string;
@@ -86,7 +86,7 @@ export class QueryRequest_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new QueryRequest (
             obj["query"] as string,
-            obj["caret"] as number,
+            BaboonJsonDecode.i32(obj["caret"]),
         )
     }
 

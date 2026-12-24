@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ArtifactKind, ArtifactKind_JsonCodec} from './ArtifactKind.js'
 import {ArtifactPatch, ArtifactPatch_JsonCodec} from './ArtifactPatch.js'
 import {CatalogueQuery, CatalogueQuery_JsonCodec} from './CatalogueQuery.js'
@@ -806,7 +806,7 @@ export class Command_InitUpload_JsonCodec {
             obj["name"] as string,
             ArtifactKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]),
             Visibility_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["visibility"]),
-            obj["expiresInSeconds"] === undefined || obj["expiresInSeconds"] === null ? undefined : obj["expiresInSeconds"] === undefined || obj["expiresInSeconds"] === null ? undefined : obj["expiresInSeconds"] as number,
+            obj["expiresInSeconds"] === undefined || obj["expiresInSeconds"] === null ? undefined : obj["expiresInSeconds"] === undefined || obj["expiresInSeconds"] === null ? undefined : BaboonJsonDecode.i32(obj["expiresInSeconds"]),
             (obj["files"] as unknown[]).map(item => ManifestEntry_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             (obj["tags"] as unknown[]).map(item => item as string),
             obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"] === undefined || obj["hostname"] === null ? undefined : obj["hostname"] as string,
@@ -2371,8 +2371,8 @@ export class Command_ListEdits_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Command_ListEdits (
             obj["artifactId"] as string,
-            obj["before"] === undefined || obj["before"] === null ? undefined : obj["before"] === undefined || obj["before"] === null ? undefined : BaboonInt64.read(obj["before"], "i64/u64"),
-            obj["limit"] as number,
+            obj["before"] === undefined || obj["before"] === null ? undefined : obj["before"] === undefined || obj["before"] === null ? undefined : BaboonJsonDecode.i64(obj["before"]),
+            BaboonJsonDecode.i32(obj["limit"]),
         )
     }
 

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CredentialMode, CredentialMode_JsonCodec} from './CredentialMode.js'
 import {ForgeKind, ForgeKind_JsonCodec} from './ForgeKind.js'
 
@@ -164,7 +164,7 @@ export class SaveCredentialRequest_JsonCodec {
             ForgeKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["forge"]),
             obj["host"] as string,
             obj["secret"] as string,
-            obj["expectedRevision"] as number,
+            BaboonJsonDecode.i32(obj["expectedRevision"]),
             CredentialMode_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["mode"]),
             obj["oauthClientId"] === undefined || obj["oauthClientId"] === null ? undefined : obj["oauthClientId"] === undefined || obj["oauthClientId"] === null ? undefined : obj["oauthClientId"] as string,
             obj["refreshToken"] === undefined || obj["refreshToken"] === null ? undefined : obj["refreshToken"] === undefined || obj["refreshToken"] === null ? undefined : obj["refreshToken"] as string,

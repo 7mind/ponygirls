@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class SaveRiteRequest implements BaboonGeneratedLatest {
     private readonly _repositoryId: string;
@@ -136,7 +136,7 @@ export class SaveRiteRequest_JsonCodec {
             obj["promptPath"] as string,
             obj["modelId"] as string,
             obj["enabled"] as boolean,
-            obj["expectedRevision"] as number,
+            BaboonJsonDecode.i32(obj["expectedRevision"]),
         )
     }
 

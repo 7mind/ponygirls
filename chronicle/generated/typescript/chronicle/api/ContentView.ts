@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class ContentView implements BaboonGeneratedLatest {
     private readonly _revision: number;
@@ -85,7 +85,7 @@ export class ContentView_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new ContentView (
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
             obj["generationId"] === undefined || obj["generationId"] === null ? undefined : obj["generationId"] === undefined || obj["generationId"] === null ? undefined : obj["generationId"] as string,
         )
     }

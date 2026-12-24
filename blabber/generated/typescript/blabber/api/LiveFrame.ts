@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class LiveFrame implements BaboonGeneratedLatest {
     private readonly _kind: string;
@@ -126,7 +126,7 @@ export class LiveFrame_JsonCodec {
             obj["clientTs"] === undefined || obj["clientTs"] === null ? undefined : obj["clientTs"] === undefined || obj["clientTs"] === null ? undefined : obj["clientTs"] as number,
             obj["serverTs"] === undefined || obj["serverTs"] === null ? undefined : obj["serverTs"] === undefined || obj["serverTs"] === null ? undefined : obj["serverTs"] as number,
             obj["room"] === undefined || obj["room"] === null ? undefined : obj["room"] === undefined || obj["room"] === null ? undefined : obj["room"] as string,
-            obj["head"] === undefined || obj["head"] === null ? undefined : obj["head"] === undefined || obj["head"] === null ? undefined : obj["head"] as number,
+            obj["head"] === undefined || obj["head"] === null ? undefined : obj["head"] === undefined || obj["head"] === null ? undefined : BaboonJsonDecode.i32(obj["head"]),
         )
     }
 

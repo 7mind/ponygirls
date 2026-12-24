@@ -1,4 +1,4 @@
-import { BaboonCodecContext, BaboonInt64, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 import { ContentMode_JsonCodec } from './ContentMode.js';
 import { SearchMode_JsonCodec } from './SearchMode.js';
 export class Capabilities {
@@ -132,7 +132,7 @@ export class Capabilities_JsonCodec {
             return Capabilities_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new Capabilities(ContentMode_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["contentMode"]), obj["searchModes"].map(item => SearchMode_JsonCodec.instance.decode(BaboonCodecContext.Default, item)), obj["metadataOnlySearch"], obj["chunkBytes"], obj["maxListLimit"], BaboonInt64.read(obj["maxRequestBodyBytes"], "i64/u64"), BaboonInt64.read(obj["maxFileBytes"], "i64/u64"), BaboonInt64.read(obj["maxArtifactBytes"], "i64/u64"), obj["maxFilesPerArtifact"], obj["maxTtlSeconds"], obj["cataloguePolicy"]);
+        return new Capabilities(ContentMode_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["contentMode"]), obj["searchModes"].map(item => SearchMode_JsonCodec.instance.decode(BaboonCodecContext.Default, item)), obj["metadataOnlySearch"], BaboonJsonDecode.i32(obj["chunkBytes"]), BaboonJsonDecode.i32(obj["maxListLimit"]), BaboonJsonDecode.i64(obj["maxRequestBodyBytes"]), BaboonJsonDecode.i64(obj["maxFileBytes"]), BaboonJsonDecode.i64(obj["maxArtifactBytes"]), BaboonJsonDecode.i32(obj["maxFilesPerArtifact"]), BaboonJsonDecode.i32(obj["maxTtlSeconds"]), obj["cataloguePolicy"]);
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

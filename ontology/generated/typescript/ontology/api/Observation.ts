@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Ref, Ref_JsonCodec} from './Ref.js'
 
 export type Observation = Observation_None | Observation_FileVersion | Observation_FileAbsent | Observation_Execution
@@ -231,9 +231,9 @@ export class Observation_FileVersion_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Observation_FileVersion (
             obj["path"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
             obj["digest"] as string,
-            BaboonInt64.read(obj["length"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["length"]),
         )
     }
 
@@ -351,7 +351,7 @@ export class Observation_FileAbsent_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Observation_FileAbsent (
             obj["path"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
         )
     }
 
@@ -518,7 +518,7 @@ export class Observation_Execution_JsonCodec {
             obj["contract"] === undefined || obj["contract"] === null ? undefined : obj["contract"] === undefined || obj["contract"] === null ? undefined : Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["contract"]),
             (obj["inputs"] as unknown[]).map(item => Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             (obj["outputs"] as unknown[]).map(item => Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            obj["exitCode"] === undefined || obj["exitCode"] === null ? undefined : obj["exitCode"] === undefined || obj["exitCode"] === null ? undefined : obj["exitCode"] as number,
+            obj["exitCode"] === undefined || obj["exitCode"] === null ? undefined : obj["exitCode"] === undefined || obj["exitCode"] === null ? undefined : BaboonJsonDecode.i32(obj["exitCode"]),
             obj["complete"] as boolean,
         )
     }

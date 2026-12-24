@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Ref, Ref_JsonCodec} from './Ref.js'
 
 export class IngestResult implements BaboonGeneratedLatest {
@@ -146,7 +146,7 @@ export class IngestResult_JsonCodec {
             obj["sourceNamespace"] as string,
             Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["source"]),
             (obj["artifacts"] as unknown[]).map(item => Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            BaboonInt64.read(obj["frontier"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["frontier"]),
             obj["replayed"] as boolean,
         )
     }

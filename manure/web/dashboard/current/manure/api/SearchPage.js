@@ -1,4 +1,4 @@
-import { BaboonCodecContext, BaboonInt64, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 import { SearchCountScope_JsonCodec } from './SearchCountScope.js';
 import { SearchHit_JsonCodec } from './SearchHit.js';
 export class SearchPage {
@@ -97,7 +97,7 @@ export class SearchPage_JsonCodec {
             return SearchPage_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new SearchPage(obj["hits"].map(item => SearchHit_JsonCodec.instance.decode(BaboonCodecContext.Default, item)), BaboonInt64.read(obj["total"], "i64/u64"), SearchCountScope_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["countScope"]), obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : obj["rankingLimit"], obj["nextCursor"] === undefined || obj["nextCursor"] === null ? undefined : obj["nextCursor"] === undefined || obj["nextCursor"] === null ? undefined : obj["nextCursor"], BaboonInt64.read(obj["pending"], "i64/u64"));
+        return new SearchPage(obj["hits"].map(item => SearchHit_JsonCodec.instance.decode(BaboonCodecContext.Default, item)), BaboonJsonDecode.i64(obj["total"]), SearchCountScope_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["countScope"]), obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : BaboonJsonDecode.i32(obj["rankingLimit"]), obj["nextCursor"] === undefined || obj["nextCursor"] === null ? undefined : obj["nextCursor"] === undefined || obj["nextCursor"] === null ? undefined : obj["nextCursor"], BaboonJsonDecode.i64(obj["pending"]));
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

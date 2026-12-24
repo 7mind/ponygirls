@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {SearchCountScope, SearchCountScope_JsonCodec} from './SearchCountScope.js'
 import {SearchHit, SearchHit_JsonCodec} from './SearchHit.js'
 
@@ -106,9 +106,9 @@ export class SearchResult_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new SearchResult (
             (obj["hits"] as unknown[]).map(item => SearchHit_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            obj["total"] as number,
+            BaboonJsonDecode.i32(obj["total"]),
             SearchCountScope_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["countScope"]),
-            obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : obj["rankingLimit"] as number,
+            obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : BaboonJsonDecode.i32(obj["rankingLimit"]),
         )
     }
 
