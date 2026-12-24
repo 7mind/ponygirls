@@ -6,8 +6,8 @@ import { DummyLive, type World } from './dummy-live.js';
 
 const T0 = Date.UTC(2026, 0, 15, 14, 0, 0);
 const MIN = 60_000;
-const session = (key: string, name: string, project: string, projectName: string, host: string, id: string, busy: boolean, inbox: boolean, prompts: boolean): Session =>
-  ({ key, id, host, name, project, projectName, busy, busySince: busy ? T0 - 4 * MIN : null, inbox, prompts });
+const session = (key: string, name: string, project: string, projectName: string, host: string, id: string, busy: boolean, inbox: boolean, prompts: boolean, rest: Partial<Session> = {}): Session =>
+  ({ key, id, host, user: 'mira', cwd: `~/src/${projectName}`, name, firstMessage: '', project, projectName, started: T0 - 95 * MIN, busy, since: T0 - (busy ? 4 : 42) * MIN, inbox, prompts, ...rest });
 let keys = 0;
 const entry = (minutes: number, kind: Entry['kind'], label: string, text: string, rest: Partial<Entry> = {}): Entry =>
   ({ key: ++keys, at: T0 - minutes * MIN, kind, label, text, cut: false, failed: false, ...rest });
@@ -20,10 +20,11 @@ export function world(): World {
     connection: 'live',
     network: { state: 'off', url: '', failure: null, detail: null },
     sessions: [
-      session('route-1', 'csv-import', 'p-tide', 'tidepool', 'kestrel', 's-csv', true, true, true),
-      session('route-2', 'release-notes', 'p-tide', 'tidepool', 'kestrel', 's-rel', false, true, true),
-      session('route-3', 'flaky-tests', 'p-lantern', 'lanternfish', 'kestrel', 's-flaky', true, true, false),
-      session('route-4', '', 'p-sand', 'sandbox', 'wren', 's-scratch', false, false, true),
+      session('route-1', 'csv-import', 'p-tide', 'tidepool', 'kestrel', 's-csv', true, true, true, { started: T0 - 36 * MIN, firstMessage: 'Add duplicate-SKU validation to the CSV importer. Reject a file in which a SKU appears twice, unless you find a reason not to.' }),
+      session('route-2', 'release-notes', 'p-tide', 'tidepool', 'kestrel', 's-rel', false, true, true, { started: T0 - 26 * 60 * MIN, since: T0 - 9 * MIN }),
+      session('route-3', 'flaky-tests', 'p-lantern', 'lanternfish', 'kestrel', 's-flaky', true, true, false, { cwd: '~/src/lanternfish/.worktrees/wt-lanternfish-scheduler-resume' }),
+      // Never named: listed by the beginning of its first prompt, which is text like any other remote text.
+      session('route-4', '', 'p-sand', 'sandbox', 'wren', 's-scratch', false, false, true, { user: 'ops', cwd: '/srv/scratch', started: T0 - 9 * 24 * 60 * MIN, since: T0 - 3 * 60 * MIN, firstMessage: 'Compare the two parsers on the scratch data <img src=x onerror="window.__xss=1">' }),
     ],
     // route-2 has sent the server nothing (a Pi that was not restarted since its upgrade); of route-4 the server
     // has said nothing yet.
@@ -63,16 +64,19 @@ export function world(): World {
 const user: User = { id: 'u-1', actor: 'a-1', displayName: 'Mira', login: 'mira' };
 const environment: Environment = {
   now: () => T0,
+  zone: () => 60,
   origin: 'https://reins.example.test',
   phone: () => window.matchMedia('(max-width: 720px)').matches,
-  copy: async () => {},
+  copy: async (text) => { copied.push(text); },
   reload: () => {},
 };
-declare global { interface Window { fixture: { live: DummyLive; app: App; world: World } } }
+/** What the page put on the clipboard, in order. */
+const copied: string[] = [];
+declare global { interface Window { fixture: { live: DummyLive; app: App; world: World; copied: string[] } } }
 const root = document.getElementById('main');
 if (root === null) throw new Error('fixture.html has no #main');
 const state = world();
 let live: DummyLive | null = null;
 const app = new App(root, user, (who, receive) => (live = new DummyLive(state, who, receive)), environment);
-window.fixture = { live: live!, app, world: state };
+window.fixture = { live: live!, app, world: state, copied };
 document.body.classList.add('r-shell');

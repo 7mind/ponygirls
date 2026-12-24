@@ -1,5 +1,6 @@
 // What the views show, derived from a snapshot. Pure: no DOM, no clock of its own.
-import type { Change, Detail, Problem, Session, Snapshot, Summary } from './live.js';
+import type { Change, Detail, Entry, Problem, Session, Snapshot, Summary } from './live.js';
+import { TAIL_ENTRIES, TAIL_SIZE } from './model.js';
 
 export type Tab = 'pending' | 'all';
 export type Mode = 'answer' | 'done' | 'followup';
@@ -24,9 +25,38 @@ export function duration(since: number, now: number): string {
   if (minutes > 0) return `${minutes}m${two(seconds % 60)}s`;
   return `${seconds}s`;
 }
-export function clock(at: number, seconds = false): string {
-  const date = new Date(at);
-  return `${two(date.getUTCHours())}:${two(date.getUTCMinutes())}${seconds ? `:${two(date.getUTCSeconds())}` : ''} UTC`;
+/** `12m`, `2h`, `3d`; empty under a minute. For how long something has been as it is, when the minute is enough. */
+export function span(since: number, now: number): string {
+  const elapsed = Math.max(0, now - since);
+  if (elapsed < MINUTE) return '';
+  if (elapsed < HOUR) return `${Math.floor(elapsed / MINUTE)}m`;
+  return elapsed < DAY ? `${Math.floor(elapsed / HOUR)}h` : `${Math.floor(elapsed / DAY)}d`;
+}
+/** Minutes east of UTC that the reader's clock shows at an instant. Times are shown as that clock shows them. */
+export type Zone = (at: number) => number;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+/** The instant as a date whose UTC fields read what the reader's clock shows. */
+const local = (at: number, zone: Zone): Date => new Date(at + zone(at) * MINUTE);
+const dayOf = (date: Date): number => Math.floor(date.getTime() / DAY);
+export function clock(at: number, zone: Zone, seconds = false): string {
+  const date = local(at, zone);
+  return `${two(date.getUTCHours())}:${two(date.getUTCMinutes())}${seconds ? `:${two(date.getUTCSeconds())}` : ''}`;
+}
+/** When something happened, as short as tells it apart: `17:29` today, `Mon 09:14` within the last six days, then
+ * `24 Dec`, and `24 Dec 2025` in another year. A host whose clock is a little ahead of the reader's can date
+ * something after now: within a day that is a time too, also when midnight lies between. */
+export function stamp(at: number, now: number, zone: Zone): string {
+  const date = local(at, zone), today = local(now, zone), days = dayOf(today) - dayOf(date);
+  if (days === 0 || (at > now && at - now < DAY)) return clock(at, zone);
+  if (days > 0 && days < 7) return `${DAYS[date.getUTCDay()]!} ${clock(at, zone)}`;
+  const day = `${date.getUTCDate()} ${MONTHS[date.getUTCMonth()]!}`;
+  return date.getUTCFullYear() === today.getUTCFullYear() ? day : `${day} ${date.getUTCFullYear()}`;
+}
+/** `24 Dec 2026, 17:29`. */
+export function dateTime(at: number, zone: Zone): string {
+  const date = local(at, zone);
+  return `${date.getUTCDate()} ${MONTHS[date.getUTCMonth()]!} ${date.getUTCFullYear()}, ${clock(at, zone)}`;
 }
 
 export const isPending = (item: Summary): boolean => item.status === 'pending' || item.status === 'blocked' || item.status === 'asked' || item.status === 'unread';
@@ -55,8 +85,20 @@ export function nextPending(items: readonly Summary[], key: string): string | nu
   if (rest.length === 0) return null;
   return (order[index + 1] ?? rest[0]!).key;
 }
-export const sessionGroups = (sessions: readonly Session[]): Group<Session>[] =>
-  grouped(sessions).map((group) => ({ ...group, rows: [...group.rows].sort((a, b) => sessionName(a).localeCompare(sessionName(b)) || a.key.localeCompare(b.key)) }));
+/** The sessions one user runs on one host, which is where a Pi process lives. */
+export interface Fleet { readonly key: string; readonly host: string; readonly user: string; readonly rows: readonly Session[] }
+/** Sessions as listed: by host and user; within one the newest session first, so that a row keeps its place
+ * whatever its session does. */
+export function sessionGroups(sessions: readonly Session[]): Fleet[] {
+  const fleets = new Map<string, Session[]>();
+  for (const session of sessions) { const key = `${session.host}\n${session.user}`, list = fleets.get(key); if (list === undefined) fleets.set(key, [session]); else list.push(session); }
+  return Array.from(fleets, ([key, list]) => ({ key, host: list[0]!.host, user: list[0]!.user,
+    rows: [...list].sort((a, b) => (b.started ?? 0) - (a.started ?? 0) || a.id.localeCompare(b.id) || a.key.localeCompare(b.key)) }))
+    .sort((a, b) => a.host.localeCompare(b.host) || a.user.localeCompare(b.user));
+}
+export const sessionOrder = (sessions: readonly Session[]): Session[] => sessionGroups(sessions).flatMap((fleet) => fleet.rows);
+/** `user@host`, or the host alone for a user that is not known. */
+export const account = (from: { readonly user: string; readonly host: string }): string => (from.user === '' ? from.host : `${from.user}@${from.host}`);
 
 /** Connected sessions that serve this project's inbox. */
 export const bridges = (sessions: readonly Session[], project: string): number => sessions.filter((session) => session.project === project && session.inbox).length;
@@ -66,8 +108,27 @@ export const waitingOf = (items: readonly Summary[], session: Session): Summary[
 const SHORT_ID = 8;
 /** The end of a long id: Pi's ids are time-based, so their tails tell two sessions apart and their heads do not. */
 export const shortId = (id: string): string => (id.length > SHORT_ID + 4 ? `…${id.slice(-SHORT_ID)}` : id);
-/** Most sessions have no name: then `Session …<tail of the id>`. The whole id is in the session's detail. */
-export const sessionName = (session: Session): string => (session.name === '' ? `Session ${shortId(session.id)}` : session.name);
+export const UNTITLED = 'New session';
+/** What a session is called: the name it was given, else the beginning of its first prompt, as in Pi's own list
+ * of sessions. Before its first prompt it has neither. The id is in the session's detail. */
+export const sessionTitle = (session: Session): string => session.name || session.firstMessage || UNTITLED;
+/** A directory in two parts, so that a narrow place can shorten the first and keep the last name whole. */
+export function pathParts(path: string): { readonly head: string; readonly tail: string } {
+  const cut = path.lastIndexOf('/', path.length - 2);
+  return cut <= 0 ? { head: '', tail: path } : { head: path.slice(0, cut), tail: path.slice(cut) };
+}
+/** The most text one entry has, and the length of a time, as the wire carries them (UTF-16 units). */
+const TAIL_ENTRY = 8000, TIME_UNITS = 24;
+/** Whether a tail holds as much as a tail can, by number or by size: then its session has, or soon will have,
+ * earlier messages that are not in it. The page is not told what was left out; a tail with room has all of them. */
+export function tailFull(entries: readonly Entry[]): boolean {
+  if (entries.length >= TAIL_ENTRIES) return true;
+  let size = 0;
+  for (const entry of entries) size += entry.text.length + entry.label.length + TIME_UNITS;
+  return size > TAIL_SIZE - TAIL_ENTRY;
+}
+/** The first line of a text that says something. */
+export const peek = (text: string): string => text.split('\n').find((line) => line.trim() !== '')?.trim() ?? '';
 
 /** Why nothing can be sent for a project now. */
 export function gateOf(snapshot: Snapshot, project: string): Gate {
@@ -75,13 +136,9 @@ export function gateOf(snapshot: Snapshot, project: string): Gate {
   return bridges(snapshot.sessions, project) > 0 ? null : 'gone';
 }
 
-export interface HostRow { readonly host: string; readonly sessions: readonly Session[]; readonly shared: readonly string[] }
-export function hostRows(sessions: readonly Session[]): HostRow[] {
-  const hosts = new Map<string, Session[]>();
-  for (const session of sessions) { const list = hosts.get(session.host); if (list === undefined) hosts.set(session.host, [session]); else list.push(session); }
-  return Array.from(hosts, ([host, list]) => ({ host, sessions: list, shared: Array.from(new Set(list.filter((session) => session.inbox).map((session) => session.projectName))).sort() }))
-    .sort((a, b) => a.host.localeCompare(b.host));
-}
+export interface HostRow { readonly key: string; readonly host: string; readonly user: string; readonly sessions: readonly Session[]; readonly working: number; readonly shared: readonly string[] }
+export const hostRows = (sessions: readonly Session[]): HostRow[] => sessionGroups(sessions).map(({ key, host, user, rows }) => ({ key, host, user, sessions: rows,
+  working: rows.filter((session) => session.busy).length, shared: Array.from(new Set(rows.filter((session) => session.inbox).map((session) => session.projectName))).sort() }));
 
 export type Tone = 'pending' | 'unread' | 'blocked' | 'closed';
 export function statusOf(item: Summary): { readonly text: string; readonly tone: Tone } {

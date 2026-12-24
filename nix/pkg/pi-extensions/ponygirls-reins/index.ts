@@ -1,4 +1,4 @@
-import { hostname } from "node:os";
+import { homedir, hostname, userInfo } from "node:os";
 import { CONFIG_DIR_NAME, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { journalOf } from "@ponygirls/pi-settings";
 import { ACTIVITY_ENTRY, readAction, type RemoteAction } from "./src/activity.ts";
@@ -8,8 +8,13 @@ import { childProcess, credentials, serverOrigin } from "./src/configuration.ts"
 import { DiskPreferences, DiskTokenFile, localProject, SystemClock, WebSocketTransport } from "./src/node.ts";
 import { ReinsSettings } from "./src/settings.ts";
 import { indicatorOf } from "./src/indicator.ts";
-import { TranscriptFeed } from "./src/transcript.ts";
+import { FirstPrompt, instant, lastSpoken, TranscriptFeed } from "./src/transcript.ts";
 import { registerUI, ReinsView, type ViewContext } from "./src/ui.ts";
+
+/** The OS user this Pi runs as; empty where the system has no name for it. */
+function account(): string {
+  try { return userInfo().username; } catch { return ""; }
+}
 
 function bind(pi: ExtensionAPI, ctx: ExtensionContext) {
   const agentDir = getAgentDir();
@@ -22,8 +27,13 @@ function bind(pi: ExtensionAPI, ctx: ExtensionContext) {
   const settings = new ReinsSettings(pi, { cwd, sessionManager: journal, isProjectTrusted: () => ctx.isProjectTrusted() },
     new DiskPreferences(), agentDir, CONFIG_DIR_NAME, current);
   let recent: RemoteAction | null | undefined;
+  const first = new FirstPrompt();
   const session: Session = {
     sessionId, current, access: () => settings.access(), name: () => pi.getSessionName() ?? "", isIdle: () => ctx.isIdle(),
+    firstMessage: () => first.read(journal),
+    startedAt: () => header !== null && "timestamp" in header ? instant(header.timestamp) : undefined,
+    spoken: () => lastSpoken(journal),
+    rename(name) { pi.setSessionName(name); return pi.getSessionName() ?? ""; },
     tail: () => new TranscriptFeed(journal),
     // Pi checks busy again after async input hooks. Specify the race policy even when idle now.
     offer: text => pi.sendUserMessage(text, { deliverAs: "followUp", expandPromptTemplates: false }),
@@ -36,7 +46,7 @@ function bind(pi: ExtensionAPI, ctx: ExtensionContext) {
   const clock = new SystemClock(), server = serverOrigin(process.env.PI_REINS_URL);
   const bridge = new Bridge(session, {
     credentials: credentials(process.env, new DiskTokenFile()), clock, transport: new WebSocketTransport(),
-    project: () => localProject(hostname(), agentDir, cwd),
+    project: () => localProject(hostname(), account(), homedir(), agentDir, cwd),
   });
   const context: ViewContext = {
     sessionId, current, clock, settings, server, refresh: () => bridge.refresh(),

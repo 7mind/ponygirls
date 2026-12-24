@@ -8,7 +8,7 @@ final class WireSpec extends Spec2[IO] {
   "The versioned JSON boundary" should {
     "preserve nested commands, optional notes and roster updates" in { () =>
       val call = ClientFrame.Call(9, Target.Project("live"), Command.UpdateItem("OA4", 2, Change.Done(None)))
-      val roster = ServerFrame.Roster(List(Session("r", Presence("host", "project", "名", "s", "name", true, None, true, false, "3"))))
+      val roster = ServerFrame.Roster(List(Session("r", Presence("host", "user", "~/名", "project", "名", "s", "name", "first", None, true, Some("2026-03-04T00:02:00.000Z"), true, false, "3"))))
       zio.ZIO.succeed {
         assert(Wire.decode(ClientFrame.codecJson, Wire.encode(ClientFrame.codecJson, call)) == Right(call))
         assert(Wire.decode(ServerFrame.codecJson, Wire.encode(ServerFrame.codecJson, roster)) == Right(roster))

@@ -7,7 +7,7 @@ import { EntryKind } from "@ponygirls/reins-api/reins/api/EntryKind.js";
 import { Bridge, DRAINED_BYTES, TIMING } from "../src/bridge.ts";
 import { MemoryClock, MemoryConnection, MemorySession, MemoryTransport } from "../src/memory.ts";
 import { encode, MAX_FRAME_BYTES } from "../src/protocol.ts";
-import { LIMITS, lines, TranscriptFeed } from "../src/transcript.ts";
+import { FirstPrompt, lastSpoken, LIMITS, lines, TranscriptFeed } from "../src/transcript.ts";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
 const shown = (session: MemorySession, id: string) => lines(session.sessionManager.getEntry(id)!);
@@ -164,10 +164,101 @@ test("the tail is bounded: the newest entries only, and a burst larger than the 
   assert.ok(Buffer.byteLength(encode(new ClientFrame_Transcript(true, [...whole.entries]))) < MAX_FRAME_BYTES);
 });
 
+test("a session is called by the beginning of its first prompt: its text on one line, found once and never another", () => {
+  const session = new MemorySession(), first = new FirstPrompt();
+  let copies = 0;
+  // What reading the journal costs: pi copies all of it on every getEntries().
+  const journal = { ...session.sessionManager, getEntries: () => { copies++; return session.sessionManager.getEntries(); } };
+  assert.equal(first.read(journal), "");
+  // Neither bookkeeping, nor a reply, nor a prompt that is only an image is the first prompt.
+  session.appendEntry("ponygirls.reins.settings", { version: 1 });
+  session.say("assistant", "a reply before any prompt");
+  session.append({ type: "message", message: { role: "user", content: [{ type: "image", data: "AAAA", mimeType: "image/png" }] } });
+  assert.equal(first.read(journal), "");
+  session.append({ type: "message", message: { role: "user", content: [{ type: "text", text: "  Fix the\n\nimporter \x1b[1mnow\x1b[0m " }, { type: "image", data: "AAAA", mimeType: "image/png" }] } });
+  assert.equal(first.read(journal), "Fix the importer now");
+  session.say("user", "a later prompt");
+  session.leaf = null;
+  session.say("user", "a prompt on another branch");
+  assert.equal(first.read(journal), "Fix the importer now");
+  // Once found, the journal is not read for it again; while there is none, only when the journal grew.
+  const read = copies;
+  for (let n = 0; n < 5; n++) first.read(journal);
+  assert.equal(copies, read);
+  const empty = new MemorySession(), none = new FirstPrompt();
+  let scans = 0;
+  const idle = { ...empty.sessionManager, getEntries: () => { scans++; return empty.sessionManager.getEntries(); } };
+  for (let n = 0; n < 5; n++) none.read(idle);
+  assert.equal(scans, 1);
+
+  const long = new MemorySession();
+  long.say("user", `${"word ".repeat(LIMITS.title)}end`);
+  const title = new FirstPrompt().read(long.sessionManager);
+  assert.ok(title.length === LIMITS.title && title.startsWith("word word") && title.endsWith("…"));
+
+  // A first prompt of which nothing is left to show is still the first: a later one never takes its place.
+  const blank = new MemorySession();
+  blank.say("user", " \n\t ");
+  blank.say("user", "a second prompt, which is not the first");
+  assert.equal(new FirstPrompt().read(blank.sessionManager), "");
+  // Much space before its words is not its beginning.
+  const padded = new MemorySession();
+  padded.say("user", `${" ".repeat(LIMITS.title * 20)}after much space`);
+  assert.equal(new FirstPrompt().read(padded.sessionManager), "after much space");
+  // Several images without a word are no prompt to call a session by, as in pi.
+  const pictures = new MemorySession(), image = { type: "image", data: "AAAA", mimeType: "image/png" };
+  pictures.append({ type: "message", message: { role: "user", content: [image, image] } });
+  pictures.say("user", "the first words");
+  assert.equal(new FirstPrompt().read(pictures.sessionManager), "the first words");
+});
+
+test("a session rests since someone last spoke on its branch: its newest prompt or reply, not pi's bookkeeping after it", () => {
+  const session = new MemorySession();
+  assert.equal(lastSpoken(session.sessionManager), null);
+  session.appendEntry("ponygirls.reins.settings", { version: 1 });
+  assert.equal(lastSpoken(session.sessionManager), null);
+  const prompt = session.say("user", "first");
+  const reply = session.say("assistant", "answer");
+  session.append({ type: "message", message: { role: "toolResult", toolName: "read", content: [] } });
+  session.appendEntry("ponygirls.reins.remote", { version: 1 });
+  const time = (id: string) => new Date(session.sessionManager.getEntry(id)!.timestamp).toISOString();
+  assert.deepEqual(lastSpoken(session.sessionManager), { at: time(reply) });
+  // The session moved to an earlier point of its tree: what was said after it is not on this branch.
+  session.leaf = prompt;
+  assert.deepEqual(lastSpoken(session.sessionManager), { at: time(prompt) });
+  assert.notEqual(time(prompt), time(reply));
+  // A message's own time comes before its entry's, as in pi.
+  const own = Date.UTC(2026, 0, 2), dated = "2026-03-04T00:02:00.000Z";
+  const saying = (timestamp: unknown, at: unknown) => { session.append({ type: "message", timestamp, message: { role: "user", content: "hello", timestamp: at } } as never); return lastSpoken(session.sessionManager); };
+  assert.deepEqual(saying("damaged", own), { at: new Date(own).toISOString() });
+  // A number that is no time (a finite one beyond what a date holds) is none: the entry's own time stands.
+  for (const none of [8640000000000001, Infinity, NaN]) assert.deepEqual(saying(dated, none), { at: dated });
+  // Someone spoke, at a time the journal does not tell: that is not "nobody spoke".
+  assert.deepEqual(saying("damaged", undefined), { at: undefined });
+  // An imported journal can name an entry as its own ancestor, or one it does not hold: the way up is walked once,
+  // and nothing is told of who spoke. One that ends at its root without a word says that nobody did.
+  const walked = (parent: (id: string) => string | null, held: (id: string) => boolean = () => true) => {
+    let steps = 0;
+    const entry = (id: string) => ({ type: "custom", customType: "note", id, parentId: parent(id), timestamp: dated }) as SessionEntry;
+    return lastSpoken({ getLeafId: () => "a", getEntry: id => { if (++steps > 100) throw new Error("walked in a circle"); return held(id) ? entry(id) : undefined; } });
+  };
+  assert.deepEqual(walked(id => id === "a" ? "b" : "a"), { at: undefined });
+  assert.deepEqual(walked(() => "b", id => id === "a"), { at: undefined });
+  assert.equal(walked(() => ""), null);
+  assert.equal(walked(() => null), null);
+  // Pi follows whatever an imported journal uses for ids, numbers too, and ends a branch at an entry without a
+  // parent: who spoke there is told as pi would find them.
+  const numbered = new Map<unknown, SessionEntry>([
+    [1, { type: "message", id: 1, parentId: null, timestamp: "2026-01-02T00:00:00.000Z", message: { role: "user", content: "hello" } } as never],
+    ["b", { type: "session_info", id: "b", parentId: 1, timestamp: "2026-01-03T00:00:00.000Z", name: "example" } as never],
+  ]);
+  assert.deepEqual(lastSpoken({ getLeafId: () => "b", getEntry: id => numbered.get(id) }), { at: "2026-01-02T00:00:00.000Z" });
+});
+
 function setup() {
   const clock = new MemoryClock(), transport = new MemoryTransport(), session = new MemorySession();
   const bridge = new Bridge(session, { transport, clock, credentials: () => ({ url: "ws://127.0.0.1", token: "dummy" }),
-    project: () => ({ host: "machine", project: "repo", projectKey: "c".repeat(64), openInbox() { throw new Error("Unavailable inbox"); } }) });
+    project: () => ({ host: "machine", user: "ada", cwd: "~/repo", project: "repo", projectKey: "c".repeat(64), openInbox() { throw new Error("Unavailable inbox"); } }) });
   const sent = (socket: MemoryConnection) => socket.sent.map(text => ClientFrame.jsonCodec().decode(BaboonCodecContext.Default, JSON.parse(text)));
   const tails = (socket: MemoryConnection) => sent(socket).filter(frame => frame instanceof ClientFrame_Transcript)
     .map(frame => [frame.reset, texts(frame.entries)] as const);

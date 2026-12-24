@@ -11,9 +11,11 @@ export type Overrides = ScopedSettingOverrides<Access>;
 export const FILENAME = "reins.json";
 export const SESSION_SETTING = "ponygirls.reins.settings";
 export const KEYS = ["inbox", "prompts"] as const;
+/** What a session that is listed says of itself, whichever switch lists it. */
+const LISTED = "The session is listed with its name, the beginning of its first prompt, its host, user and directory.";
 export const FIELDS = {
-  inbox: scopedBooleanField("Share project inbox", "Your signed-in browsers can read and update this project's inbox, including items from closed sessions, and read this session's recent messages. Trust the server with those items, the messages and session details."),
-  prompts: scopedBooleanField("Accept prompts", "Your signed-in browsers can prompt this session with all its permissions and read its recent messages. Trust the server with prompts, the messages and session details."),
+  inbox: scopedBooleanField("Share project inbox", `Your signed-in browsers can read and update this project's inbox, including items from closed sessions, read this session's recent messages and rename it. ${LISTED} Trust the server with all of that.`),
+  prompts: scopedBooleanField("Accept prompts", `Your signed-in browsers can prompt this session with all its permissions, read its recent messages and rename it. ${LISTED} Trust the server with all of that.`),
 };
 
 export interface Preferences {

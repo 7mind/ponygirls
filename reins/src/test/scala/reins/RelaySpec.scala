@@ -11,8 +11,9 @@ import zio.{IO, ZIO}
 
 private[reins] object Examples {
   val project = "a" * 64
-  def presence(session: String): Presence = Presence("workstation", project, "Example", session, "Analyse", false, None, true, true, "0")
   val Time = "2026-03-04T00:02:00.000Z"
+  def presence(session: String): Presence =
+    Presence("workstation", "ada", "~/src/example", project, "Example", session, "Analyse", "Analyse the first result", Some(Time), false, Some(Time), true, true, "0")
   def said(text: String): Entry = Entry(Time, EntryKind.Assistant, "", text, false, false)
   val list = Command.ListInbox(pendingOnly = true, 0)
   val prompt = Command.Prompt("Check the first result")
@@ -72,6 +73,34 @@ abstract class Conversations extends Spec2[IO] {
         _ <- a.send(Finish(inbox.ticket, Result.Page(Nil, None)))
         page <- browser.read
         _ <- ZIO.succeed(assert(page == Reply(3, Result.Page(Nil, None))))
+      } yield () }
+    }
+
+    "give a name to the one session it is sent to, whatever that session shares, and to no project" in { (factory: SceneFactory) =>
+      check(factory) { s => for {
+        browser <- s.browser
+        _ <- browser.read
+        a <- s.bridge
+        b <- s.bridge
+        _ <- a.send(Publish(presence("a")))
+        _ <- browser.read
+        // The other session of the project takes no prompts.
+        _ <- b.send(Publish(presence("b").copy(prompts = false)))
+        both <- browser.read
+        target = both.asInstanceOf[Roster].sessions.find(_.presence.sessionId == "b").get.route
+        rename = Command.Rename("importer")
+        _ <- browser.send(Call(1, Target.Session(target), rename))
+        call <- b.read.map(_.asInstanceOf[Dispatch])
+        _ <- b.send(Finish(call.ticket, Result.Renamed("importer")))
+        named <- browser.read
+        // Sent to the project, either of its bridges could take the name: it is sent to neither.
+        _ <- browser.send(Call(2, Target.Project(project), rename))
+        unsent <- browser.read
+        _ <- ZIO.succeed {
+          assert(call.command == rename)
+          assert(named == Reply(1, Result.Renamed("importer")))
+          assert(unsent == Reply(2, Result.Refused(Failure.Offline)))
+        }
       } yield () }
     }
 
@@ -215,8 +244,9 @@ final class RelaySpec extends Spec2[IO] with RelayEnv {
         }
       } yield ()
     }
-    "withdraw an undispatched prompt when a browser leaves or a capability is revoked" in { (relay: Relay[IO]) =>
+    "withdraw an undispatched prompt when a browser leaves or prompts are revoked, and keep a name that waits" in { (relay: Relay[IO]) =>
       val owner = Owner("one")
+      val rename = Command.Rename("kept")
       for {
         agent <- relay.open(owner, Side.Bridge)
         _ <- relay.receive(agent, Publish(presence("s")))
@@ -226,14 +256,18 @@ final class RelaySpec extends Spec2[IO] with RelayEnv {
         _ <- relay.close(gone)
         browser <- relay.open(owner, Side.Browser)
         _ <- relay.receive(browser, send)
+        _ <- relay.receive(browser, Call(2, Target.Session(agent.id), rename))
         _ <- relay.receive(agent, Publish(presence("s").copy(prompts = false)))
         refused <- relay.next(browser)
-        _ <- relay.receive(browser, ask.copy(id = 2))
-        delivered <- relay.next(agent)
+        _ <- relay.receive(browser, ask.copy(id = 3))
+        named <- relay.next(agent)
+        // Checked before anything more is awaited: without the name nothing more would come.
         _ <- ZIO.succeed {
           assert(refused.contains(Reply(1, Result.Refused(Failure.Offline))))
-          assert(delivered.get.asInstanceOf[Dispatch].command == list)
+          assert(named.get.asInstanceOf[Dispatch].command == rename)
         }
+        delivered <- relay.next(agent)
+        _ <- ZIO.succeed(assert(delivered.get.asInstanceOf[Dispatch].command == list))
       } yield ()
     }
     "wake a blocked consumer on disconnect and never revive an old handle" in { (relay: Relay[IO]) =>
@@ -326,6 +360,18 @@ final class RelaySpec extends Spec2[IO] with RelayEnv {
         assert(level.receive("pi", ClientFrame.Transcript(reset = false, List(over)), 0L) == Left(Failure.Invalid))
       }
       assert(level.receive("user", Watch(Some("r" * 65)), 0L) == Left(Failure.Invalid))
+    }}
+    "list a session only with one-line facts within their bounds" in { () => ZIO.succeed {
+      val open = Room.Empty.open("pi", Side.Bridge).toOption.get
+      def listed(p: Presence): Boolean = open.receive("pi", Publish(p), 0L).isRight
+      val p = presence("agent")
+      // A session that knows none of them says so with empty text.
+      assert(listed(p) && listed(p.copy(user = "", cwd = "", name = "", firstMessage = "", startedAt = None, since = None)))
+      for (bad <- List(p.copy(cwd = "~/a\nb"), p.copy(firstMessage = "one\ttwo"), p.copy(name = "bell \u0007"), p.copy(project = "csi \u009b"),
+        p.copy(name = "first\u2028second"), p.copy(host = "node\n7"), p.copy(startedAt = Some("a\nb")), p.copy(since = Some("a\tb")),
+        p.copy(user = "u" * 257), p.copy(cwd = "/" + "d" * 1024), p.copy(firstMessage = "m" * 257), p.copy(startedAt = Some("t" * 65)), p.copy(since = Some("t" * 65)))) {
+        assert(!listed(bad))
+      }
     }}
     "expire only at the deadline, never queue a timed-out request or reuse its reply" in { () => ZIO.succeed {
       assert(Room.ReplyDeadline.toSeconds == 30)

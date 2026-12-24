@@ -164,7 +164,7 @@ export class BrowserLink implements Link {
     if (!socket || !this.ready || socket.readyState !== this.page.WebSocket.OPEN) return { ok: false, error: 'offline' };
     if (this.calls.size >= MAX_PENDING || socket.bufferedAmount > MAX_BYTES) return { ok: false, error: 'busy' };
     const id = ++this.request;
-    const write = command instanceof api.Command_Prompt || command instanceof api.Command_UpdateItem;
+    const write = command instanceof api.Command_Prompt || command instanceof api.Command_UpdateItem || command instanceof api.Command_Rename;
     const raw = JSON.stringify(api.ClientFrame.jsonCodec().encode(codec, new api.ClientFrame_Call(id, target, command)));
     if (new TextEncoder().encode(raw).length > MAX_BYTES) return { ok: false, error: 'invalid' };
     return new Promise(resolve => {

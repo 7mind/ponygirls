@@ -6,7 +6,7 @@ import { LiveClient } from '../.cache/test/web/src/live.js';
 export const project = '8'.repeat(64);
 export const session = 'unique-session';
 export const time = '2026-03-04T00:02:00.000Z';
-export const presence = version => new api.Presence('computer', project, 'one', session, 'Fix parser', false, undefined, true, true, version);
+export const presence = version => new api.Presence('computer', 'ada', '~/one', project, 'one', session, 'Fix parser', 'Fix the parser first', time, false, time, true, true, version);
 export const entry = (text, at) => new api.Entry(at, api.EntryKind.Assistant, '', text, false, false);
 export const summary = (id, version) => new api.Summary(id, version, api.ItemStatus.Pending, `Title ${id}`, time, session, time);
 export const full = (row, offset) => new api.Result_Detail(new api.Item(row, 'Question', 'Context', undefined,
@@ -40,6 +40,11 @@ export function fixture() {
       received.push(command.text);
       return new api.Result_Submitted(true);
     }
+    // As pi: the name it set is the one it was given without the space around it.
+    if (command instanceof api.Command_Rename) {
+      received.push(command.name);
+      return new api.Result_Renamed(command.name.trim());
+    }
     throw new Error('unexpected command');
   }
   return { received, answer, edit: () => { revision++; } };
@@ -65,10 +70,12 @@ export async function exercise(link, host, attach, detach) {
     assert.deepEqual(await client.update(state.items[0], 'answer', 'correct'), { ok: true, value: { rev: 3 } });
     await until(() => state.items[0]?.rev === 3);
     assert.deepEqual(await client.prompt(target, 'next'), { ok: true, value: { busy: true } });
+    assert.deepEqual(await client.rename(target, ' importer '), { ok: true, value: { name: 'importer' } });
     await detach();
     await until(() => state.sessions.length === 0);
     assert.equal(state.items.length, 0);
     assert.deepEqual(await client.prompt(target, 'late'), { ok: false, error: 'offline' });
-    assert.deepEqual(host.received, ['correct', 'next']);
+    assert.deepEqual(await client.rename(target, 'late'), { ok: false, error: 'offline' });
+    assert.deepEqual(host.received, ['correct', 'next', ' importer ']);
   } finally { client.close(); }
 }

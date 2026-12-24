@@ -296,6 +296,74 @@ package reins.api {
       override protected def LazyInstance: Lazy[BaboonJsonCodec[Command.Prompt]] = cachedLazyInstance
       override def instance: BaboonJsonCodec[Command.Prompt] = LazyInstance.value
     }
+    
+    
+    final case class Rename(
+      name: String
+    ) extends Command with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = Command.Rename.baboonDomainVersion
+      override def baboonDomainIdentifier: String = Command.Rename.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = Command.Rename.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = Command.Rename.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = Command.Rename.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = Command.Rename.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = Command.Rename.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = Command.Rename.baboonAdtType
+    }
+    
+    object Rename {
+      def baboonDomainVersion: String = "0.1.0"
+      def baboonDomainIdentifier: String = "reins.api"
+      def baboonTypeIdentifier: String = "reins.api/[reins.api/:#Command]#Rename"
+      private lazy val _baboonSameInVersions: List[String] = List("0.1.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("0.1.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "reins.api/:#Command"
+      def baboonAdtType: _root_.java.lang.Class[?] = Command.getClass
+      def codecJson: BaboonJsonCodec[Command.Rename] = Command.Rename_JsonCodec.instance
+    }
+    
+    object Rename_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[Command.Rename, BaboonJsonCodec[Command.Rename]] {
+      def encode(ctx: BaboonCodecContext, value: Command.Rename): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "name" -> Json.fromString(value.name)
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, Command.Rename] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              name <- getField(jsonObject, "name").flatMap(v => decodeString(v.hcursor))
+            } yield Command.Rename(name)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to Rename: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = Command.Rename.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = Command.Rename.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = Command.Rename.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = Command.Rename.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = Command.Rename.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Command.Rename]] = Lazy(Command.Rename_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[Command.Rename]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[Command.Rename] = LazyInstance.value
+    }
     def baboonDomainVersion: String = "0.1.0"
     def baboonDomainIdentifier: String = "reins.api"
     def baboonTypeIdentifier: String = "reins.api/:#Command"
@@ -322,6 +390,8 @@ package reins.api {
         case updateitem: Command.UpdateItem => Json.obj("UpdateItem" -> Command.UpdateItem_JsonCodec.instance.encode(ctx, updateitem))
         
         case prompt: Command.Prompt => Json.obj("Prompt" -> Command.Prompt_JsonCodec.instance.encode(ctx, prompt))
+        
+        case rename: Command.Rename => Json.obj("Rename" -> Command.Rename_JsonCodec.instance.encode(ctx, rename))
       
         case _ => throw new IllegalArgumentException(s"Cannot encode $value: unexpected subclass")
       }
@@ -348,6 +418,9 @@ package reins.api {
                 
                 case "Prompt" =>
                   Command.Prompt_JsonCodec.instance.decode(ctx, json)
+                
+                case "Rename" =>
+                  Command.Rename_JsonCodec.instance.decode(ctx, json)
       
                 case _ => Left(new IllegalArgumentException(s"Cannot decode $wire to Command: no matching value"))
               }

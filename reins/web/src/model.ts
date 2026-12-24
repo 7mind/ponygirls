@@ -5,15 +5,22 @@ export interface User {
   login: string;
 }
 
+/** `cwd`: the directory Pi runs in, as its host writes it, the user's home as `~`. `name`: the name the person gave
+ * the session, or empty. `firstMessage`: the beginning of its first prompt on one line, or empty; what Pi itself lists
+ * an unnamed session by. `started`: when the session was created. `since`: when it began to work, or came to rest. */
 export interface Session {
   key: string;
   id: string;
   host: string;
+  user: string;
+  cwd: string;
   name: string;
+  firstMessage: string;
   project: string;
   projectName: string;
+  started: number | null;
   busy: boolean;
-  busySince: number | null;
+  since: number | null;
   inbox: boolean;
   prompts: boolean;
 }
@@ -88,6 +95,8 @@ export interface Live {
   read(item: Summary): Promise<Answer<Detail>>;
   update(item: Summary, change: Change, text: string): Promise<Answer<{ rev: number }>>;
   prompt(session: Session, text: string): Promise<Answer<{ busy: boolean }>>;
+  /** Gives the session a name, or with an empty one takes its name away. The answer holds the name Pi set. */
+  rename(session: Session, name: string): Promise<Answer<{ name: string }>>;
   network(action: NetworkAction): Promise<Answer<Network>>;
   /** Names the one session whose recent conversation the snapshot should carry, or none. A session that has left
    * has none. */

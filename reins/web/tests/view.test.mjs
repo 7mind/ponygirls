@@ -2,9 +2,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as vm from '../.cache/test/web/src/view-model.js';
+import { TAIL_ENTRIES, TAIL_SIZE } from '../.cache/test/web/src/model.js';
 
 const item = (id, over = {}) => ({ key: `p/${id}`, project: 'p', projectName: 'alpha', host: 'h1', id, kind: 'q', status: 'pending', session: 's1', rev: 1, title: id, created: 0, updated: 0, ...over });
-const session = (key, over = {}) => ({ key, id: 's1', host: 'h1', name: key, project: 'p', projectName: 'alpha', busy: false, busySince: null, inbox: true, prompts: true, ...over });
+const session = (key, over = {}) => ({ key, id: 's1', host: 'h1', user: 'ada', cwd: '~/alpha', name: key, firstMessage: '', project: 'p', projectName: 'alpha', started: null, busy: false, since: null, inbox: true, prompts: true, ...over });
 const live = (sessions, items = []) => ({ connection: 'live', sessions, items, loading: false, error: null });
 
 test('pending holds what waits for the person; the rest is only under All', () => {
@@ -56,17 +57,59 @@ test('an item names its session only while that session is connected in the same
   assert.deepEqual(vm.waitingOf([item('A'), item('B', { status: 'done' }), item('C', { session: 's2' })], sessions[0]).map((entry) => entry.id), ['A']);
 });
 
-test('hosts come from the roster, with the inboxes their sessions share', () => {
-  const rows = vm.hostRows([session('r1'), session('r2', { inbox: false, projectName: 'beta' }), session('r3', { host: 'h2', projectName: 'gamma' })]);
-  assert.deepEqual(rows.map((row) => [row.host, row.sessions.length, row.shared]), [['h1', 2, ['alpha']], ['h2', 1, ['gamma']]]);
+test('hosts come from the roster: one row for a user on a host, with how many of its sessions work and the inboxes they share', () => {
+  const rows = vm.hostRows([session('r1', { busy: true }), session('r2', { inbox: false, projectName: 'beta' }), session('r3', { host: 'h2', projectName: 'gamma' }), session('r4', { user: 'bob' })]);
+  assert.deepEqual(rows.map((row) => [vm.account(row), row.sessions.length, row.working, row.shared]),
+    [['ada@h1', 2, 1, ['alpha']], ['bob@h1', 1, 0, ['alpha']], ['ada@h2', 1, 0, ['gamma']]]);
+  assert.equal(vm.account({ user: '', host: 'h3' }), 'h3');
 });
 
-test('a session without a name is shown by the tail of its id, which is where time-based ids differ', () => {
-  const first = session('r1', { name: '', id: '019b2f40-7c1e-7aa2-9d3e-5f6a7b8c9d01' }), second = { ...first, id: '019b2f40-7c1e-7aa2-9d3e-5f6a7b8c9d02' };
-  assert.equal(vm.sessionName(first), 'Session …7b8c9d01');
-  assert.notEqual(vm.sessionName(first), vm.sessionName(second));
-  assert.equal(vm.sessionName(session('r1', { name: 'docs' })), 'docs');
+test('a session is called by its name, without one by the beginning of its first prompt, and before that it is new', () => {
+  const said = 'Fix the importer';
+  assert.equal(vm.sessionTitle(session('r1', { name: 'docs', firstMessage: said })), 'docs');
+  assert.equal(vm.sessionTitle(session('r1', { name: '', firstMessage: said })), said);
+  assert.equal(vm.sessionTitle(session('r1', { name: '', firstMessage: '' })), vm.UNTITLED);
+  // The end of a long id, which is where time-based ids differ; a short one whole.
+  assert.equal(vm.shortId('019b2f40-7c1e-7aa2-9d3e-5f6a7b8c9d01'), '…7b8c9d01');
   assert.equal(vm.shortId('s1'), 's1');
+});
+
+test('sessions are listed by host and user, the newest first, and a row keeps its place whatever its session does', () => {
+  const listed = (sessions) => vm.sessionGroups(sessions).map((fleet) => [vm.account(fleet), fleet.rows.map((row) => row.key)]);
+  const sessions = [session('old', { started: 10 }), session('new', { started: 30 }), session('unknown', { id: 's0' }), session('mid', { started: 20 }),
+    session('other-user', { user: 'bob', started: 99 }), session('other-host', { host: 'h0', started: 5 })];
+  const order = [['ada@h0', ['other-host']], ['ada@h1', ['new', 'mid', 'old', 'unknown']], ['bob@h1', ['other-user']]];
+  assert.deepEqual(listed(sessions), order);
+  assert.deepEqual(vm.sessionOrder(sessions).map((row) => row.key), ['other-host', 'new', 'mid', 'old', 'unknown', 'other-user']);
+  // The older ones working while the newer rest, all renamed, and sent in another order by the server: the same list.
+  const moved = sessions.map((row) => ({ ...row, busy: row.key === 'old' || row.key === 'unknown', since: 77, name: `z ${row.key}` })).reverse();
+  assert.deepEqual(listed(moved), order);
+  // Two connections of one session, or two sessions created in the same instant, stand in one order.
+  const twins = [session('b', { started: 1 }), session('a', { started: 1 })];
+  assert.deepEqual(listed(twins), listed([...twins].reverse()));
+});
+
+test('a tail that is full says so: by number, or by size when its entries are large', () => {
+  const entry = (text) => ({ key: 0, at: null, kind: 'output', label: 'bash', text, cut: false, failed: false });
+  const many = (count, text) => Array.from({ length: count }, () => entry(text));
+  assert.equal(vm.tailFull(many(TAIL_ENTRIES - 1, 'short')), false);
+  assert.equal(vm.tailFull(many(TAIL_ENTRIES, 'short')), true);
+  // Fewer than a tail's number of entries, but as much text as a tail takes: another one would push the oldest out.
+  const large = 'x'.repeat(5000), fit = Math.floor(TAIL_SIZE / 5000);
+  assert.ok(fit < TAIL_ENTRIES);
+  assert.equal(vm.tailFull(many(fit, large)), true);
+  assert.equal(vm.tailFull(many(Math.floor(fit / 2), large)), false);
+});
+
+test('a directory is shortened before its last name, and a text is read in passing by its first line that says something', () => {
+  assert.deepEqual(vm.pathParts('~/src/tidepool'), { head: '~/src', tail: '/tidepool' });
+  assert.deepEqual(vm.pathParts('/srv'), { head: '', tail: '/srv' });
+  assert.deepEqual(vm.pathParts('~'), { head: '', tail: '~' });
+  assert.deepEqual(vm.pathParts('/'), { head: '', tail: '/' });
+  assert.deepEqual(vm.pathParts('~/src/tidepool/'), { head: '~/src', tail: '/tidepool/' });
+  for (const path of ['~/src/tidepool', '/srv', '~', '/', '', 'relative/dir']) { const { head, tail } = vm.pathParts(path); assert.equal(head + tail, path); }
+  assert.equal(vm.peek('\n  \n  command: make\ntimeout: 5'), 'command: make');
+  assert.equal(vm.peek(' \n\t'), '');
 });
 
 test('reading an item after an unconfirmed send tells a change from none by revision or status', () => {
@@ -76,7 +119,7 @@ test('reading an item after an unconfirmed send tells a change from none by revi
   assert.equal(vm.afterUncertain(before, { ...before }), 'unchanged');
 });
 
-test('times: relative ages, running durations, UTC clock', () => {
+test('times: relative ages, running durations, how long something has been so', () => {
   const now = Date.UTC(2026, 0, 15, 14, 2, 11);
   assert.equal(vm.ago(now - 30_000, now), 'now');
   assert.equal(vm.ago(now - 12 * 60_000, now), '12m');
@@ -84,5 +127,33 @@ test('times: relative ages, running durations, UTC clock', () => {
   assert.equal(vm.ago(now - 49 * 3_600_000, now), '2d');
   assert.equal(vm.duration(now - 252_000, now), '4m12s');
   assert.equal(vm.duration(now - 3_900_000, now), '1h05m');
-  assert.equal(vm.clock(now, true), '14:02:11 UTC');
+  assert.deepEqual([30_000, 59_999, 60_000, 59 * 60_000, 125 * 60_000, 49 * 3_600_000, -5_000].map((elapsed) => vm.span(now - elapsed, now)), ['', '', '1m', '59m', '2h', '2d', '']);
+});
+
+test('a time is shown as the clock of its reader shows it, as short as tells it apart from another day', () => {
+  const HOUR = 3_600_000, now = Date.UTC(2026, 0, 15, 14, 2, 11);
+  const utc = () => 0, east = () => 5 * 60 + 30, west = () => -8 * 60;
+  assert.equal(vm.clock(now, utc, true), '14:02:11');
+  assert.equal(vm.clock(now, east), '19:32');
+  assert.equal(vm.clock(now, west), '06:02');
+  // Today, on an earlier day of the last week, earlier this year, in another year.
+  assert.equal(vm.stamp(now - 3 * HOUR, now, utc), '11:02');
+  assert.equal(vm.stamp(now - 27 * HOUR, now, utc), 'Wed 11:02');
+  assert.equal(vm.stamp(now - 6 * 24 * HOUR, now, utc), 'Fri 14:02');
+  assert.equal(vm.stamp(now - 7 * 24 * HOUR, now, utc), '8 Jan');
+  assert.equal(vm.stamp(Date.UTC(2025, 11, 31, 23, 0), now, utc), '31 Dec 2025');
+  // A host's clock that is a few minutes ahead of the reader's, across midnight: still a time, not tomorrow's date.
+  const beforeMidnight = Date.UTC(2026, 0, 15, 23, 58);
+  assert.equal(vm.stamp(beforeMidnight + 5 * 60_000, beforeMidnight, utc), '00:03');
+  assert.equal(vm.stamp(beforeMidnight + 3 * 24 * HOUR, beforeMidnight, utc), '18 Jan');
+  // Which day it is depends on where the reader is: 23:30 UTC yesterday is today further east, and 07:00 UTC
+  // today is still yesterday on the west coast.
+  const late = Date.UTC(2026, 0, 14, 23, 30);
+  assert.equal(vm.stamp(late, now, utc), 'Wed 23:30');
+  assert.equal(vm.stamp(late, now, east), '05:00');
+  assert.equal(vm.stamp(Date.UTC(2026, 0, 15, 7, 0), now, west), 'Wed 23:00');
+  assert.equal(vm.dateTime(late, east), '15 Jan 2026, 05:00');
+  // The offset is the one in force at that instant, not today's: a summer time seen from winter.
+  const summer = (at) => (at < Date.UTC(2025, 9, 26, 1) ? 60 : 0);
+  assert.equal(vm.dateTime(Date.UTC(2025, 6, 1, 12, 0), summer), '1 Jul 2025, 13:00');
 });

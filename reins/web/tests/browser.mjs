@@ -51,7 +51,7 @@ const draft = 'textarea[data-draft="item"]';
 const primary = '.r-composer .r-btn-primary';
 
 await scenario('phone triage: option, send, next item, counts', 390, 844, async (page, check) => {
-  check(await text(page, '.r-tabbar .r-count') === '5', 'five waiting');
+  check(await text(page, '.r-tabbar .r-count') === '5' && (await page.title()).includes('5'), 'five waiting, in the tab bar and in the title of the browser tab');
   await page.click('[data-key="p-tide/Q41"] >> button');
   await page.click('.r-opt >> nth=0');
   check(await page.inputValue(draft) === await page.evaluate(() => window.fixture.world.items[0].options[0]), 'the option fills the answer');
@@ -59,10 +59,14 @@ await scenario('phone triage: option, send, next item, counts', 390, 844, async 
   check(await text(page, '.r-d-kicker .r-tag') === 'OA12', 'the next waiting item opens');
   const saved = await page.evaluate(() => window.fixture.world.items[0]);
   const receipt = await text(page, '.r-toast');
+  check(await page.locator('.r-toast[data-failed="true"]').count() === 0, 'what was done is not marked as failed');
   check(receipt.includes(saved.id) && receipt.includes(`r${saved.rev}`), 'the toast names the saved revision');
-  check(await text(page, '.r-tabbar .r-count') === '4', 'four left');
+  check(await text(page, '.r-tabbar .r-count') === '4' && (await page.title()).includes('4') && !(await page.title()).includes('5'), 'four left, in both places');
   const sent = await page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'update'));
   check(sent.length === 1 && sent[0].key === 'p-tide/Q41', 'exactly one update was sent');
+  // Signed out, or another account's: the page that goes takes its count out of the tab's title.
+  await page.evaluate(() => window.fixture.app.dispose());
+  check(!/\d/.test(await page.title()), `nothing of the account is left in the title: ${await page.title()}`);
 });
 
 await scenario('the primary button is legible: its text contrasts with its ground (a cascade slip made it dark on blue)', 390, 844, async (page, check) => {
@@ -94,6 +98,159 @@ await scenario('remote text is text: no element is made from it', 1280, 800, asy
   check(await page.evaluate(() => window.__xss === undefined && document.querySelector('#main img, #main script, .r-opt b:not([class])') === null), 'no markup from remote text');
   check((await text(page, '.r-d-title')).includes('<img src=x'), 'the markup is shown as written');
   check(await page.evaluate(() => document.querySelectorAll('style, [style]:not(textarea), script:not([src])').length) === 0, 'no inline style or script in the document');
+  // A session without a name is called by its first prompt, which is remote text too.
+  await page.click('.r-nav [data-v="sessions"]'); await page.click('.r-row-item:has-text("Compare the two parsers")'); await settle(page);
+  check(await page.evaluate(() => window.__xss === undefined && document.querySelector('#main img, #main script') === null), 'no markup from what a session is called');
+  check((await text(page, '.r-row-item[aria-current="true"] .r-sess-name')).includes('<img src=x') && (await text(page, '.r-s-title')).includes('<img src=x'), 'a first prompt is shown as written, in the list and above the session');
+});
+
+await scenario('a session is listed by what it is called, with where it runs, what it does and since when; never by its id', 1280, 800, async (page, check) => {
+  await page.click('.r-nav [data-v="sessions"]'); await settle(page);
+  const world = await page.evaluate(() => window.fixture.world.sessions);
+  const [csv, notes, flaky, scratch] = world;
+  const groups = await page.locator('.r-pane-list section').evaluateAll((sections) => sections.map((section) => [section.querySelector('.r-group-head strong').textContent, [...section.querySelectorAll('.r-sess-name')].map((name) => name.textContent)]));
+  check(JSON.stringify(groups) === JSON.stringify([[`${csv.user}@${csv.host}`, [csv.name, flaky.name, notes.name]], [`${scratch.user}@${scratch.host}`, [scratch.firstMessage]]]),
+    `by user and host, the newest first, a session without a name by its first prompt: ${JSON.stringify(groups)}`);
+  const list = await text(page, '.r-pane-list');
+  check(world.every((session) => !list.includes(session.id)), 'no row shows a session id');
+  const row = (session) => page.locator(`.r-pane-list .r-row-item[data-key="${session.key}"]`);
+  check(await row(flaky).locator('.r-path').getAttribute('title') === flaky.cwd && (await row(flaky).locator('.r-path').innerText()).replace(/\s/g, '') === flaky.cwd, 'the directory is there whole, however it is shortened on screen');
+  check((await row(csv).locator('.r-ri-age').innerText()).includes('4m00s') && (await row(notes).locator('.r-ri-age').innerText()).includes('9m'), 'a session says for how long it has worked or rested');
+  // The start as the reader's clock shows it: the fixture's reader is an hour east of UTC.
+  const local = new Date(csv.started + 60 * 60_000).toISOString().slice(11, 16);
+  check((await row(csv).locator('.r-sess-start').innerText()).includes(local), `the start is in the reader's time (${local}): ${await row(csv).locator('.r-sess-start').innerText()}`);
+  // A chip is an exception: something waits, or the session does not share or take what others do.
+  const chips = async (session) => [await row(session).locator('.r-chip-warn').count(), await row(session).locator('.r-chip-line').count()];
+  check(JSON.stringify([await chips(csv), await chips(flaky), await chips(scratch)]) === JSON.stringify([[1, 0], [1, 1], [0, 1]]), 'chips only for what waits and for what a session does not share or take');
+  // The id is with the open session: short on screen, whole on the clipboard.
+  await row(notes).click(); await settle(page);
+  await page.click('.r-s-id [data-act="copy"]'); await settle(page);
+  check(JSON.stringify(await page.evaluate(() => window.fixture.copied)) === JSON.stringify([notes.id]), 'the whole id is copied');
+});
+
+await scenario('a session is renamed from here: the name goes once to the session on screen, an empty one takes the name away, a name that was not confirmed is not shown as set', 1280, 800, async (page, check) => {
+  const renames = () => page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'rename').map((call) => [call.key, call.text]));
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const field = 'input[data-draft="rename"]', title = '.r-s-title', listed = '.r-row-item[aria-current="true"] .r-sess-name', begin = '[data-act="rename-open"]';
+  const focused = (selector) => page.evaluate((selector) => document.activeElement?.matches(selector) === true, selector);
+  await page.click('.r-nav [data-v="sessions"]'); await page.click('.r-row-item[data-key="route-2"]'); await settle(page);
+  const old = await text(page, title);
+  await page.click(begin);
+  check(await page.inputValue(field) === old && await focused(field), 'the box opens with the name, ready to be typed over');
+  // The name is typed while an unrelated snapshot arrives.
+  await page.fill(field, '  notes for 2.8');
+  await page.evaluate(() => { const f = window.fixture; f.world.sessions[0].busy = false; f.live.emit(); }); await settle(page);
+  await page.keyboard.type('!');
+  check(await page.inputValue(field) === '  notes for 2.8!' && await focused(field), 'typing a name survives an unrelated snapshot');
+  // The Enter that accepts a word of an input method is that method's: marked as composing, or in Safari by its key code.
+  await page.evaluate((selector) => { const input = document.querySelector(selector); for (const init of [{ isComposing: true }, { keyCode: 229 }]) input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init })); }, field); await settle(page);
+  check((await renames()).length === 0 && await page.locator(field).count() === 1, 'a key of an input method neither saves nor closes');
+  await page.keyboard.press('Enter'); await settle(page);
+  check(same(await renames(), [['route-2', 'notes for 2.8!']]), `Enter sends the name, without the space around it, to the open session: ${JSON.stringify(await renames())}`);
+  check(await page.locator(field).count() === 0 && await text(page, title) === 'notes for 2.8!' && await text(page, listed) === 'notes for 2.8!', 'the session is called that, above its messages and in the list');
+  check(await focused(begin), 'the keyboard is back at the button that began it');
+  // Escape, and a name that is the one it has, send nothing.
+  await page.keyboard.press('Enter'); await page.fill(field, 'something else'); await page.keyboard.press('Escape'); await settle(page);
+  check(await page.locator(field).count() === 0 && await focused(begin), 'Escape closes the box');
+  await page.click(begin); await page.keyboard.press('Enter'); await settle(page);
+  check((await renames()).length === 1 && await page.locator(field).count() === 0 && await text(page, title) === 'notes for 2.8!', 'Escape and an unchanged name send nothing');
+
+  // An empty name takes the name away: the session is called by its first prompt again.
+  await page.click('.r-row-item[data-key="route-1"]'); await settle(page);
+  await page.click(begin); await page.fill(field, '   '); await page.click('[data-act="rename-save"]'); await settle(page);
+  const first = await page.evaluate(() => window.fixture.world.sessions[0].firstMessage);
+  check(same((await renames()).at(-1), ['route-1', '']) && await text(page, title) === first && await text(page, listed) === first, 'an empty name takes the name away');
+
+  // A session that takes no prompts takes a name. One that Pi did not confirm is not shown as set, and the text stays.
+  await page.click('.r-row-item[data-key="route-3"]'); await settle(page);
+  const before = await text(page, title);
+  await page.click(begin); await page.fill(field, 'scheduler');
+  await page.evaluate(() => window.fixture.live.failNext('rename', 'uncertain'));
+  await page.keyboard.press('Enter'); await settle(page);
+  check(same((await renames()).at(-1), ['route-3', 'scheduler']), 'the name is sent to a session with prompts off');
+  check(await page.inputValue(field) === 'scheduler' && await page.locator('.r-rename [role="alert"]').isVisible() && await text(page, listed) === before, 'a name that was not confirmed is said, the text kept, the old name shown');
+  check(await focused(field), 'and the keyboard is in the box again');
+  // The box belongs to the session it was opened for.
+  await page.click('.r-row-item[data-key="route-2"]'); await settle(page);
+  await page.click('.r-row-item[data-key="route-3"]'); await settle(page);
+  check(await page.locator(field).count() === 0 && (await renames()).length === 3, 'a box left behind is closed, and nothing was sent from it');
+  // A name that was not set is said also when its box is no longer on screen: the person opened another session
+  // before the answer came, or the session left without answering.
+  const unanswered = async (leave) => {
+    await page.click('.r-row-item[data-key="route-2"]'); await settle(page);
+    await page.click(begin); await page.fill(field, 'never confirmed');
+    await page.evaluate(() => { const f = window.fixture; f.live.hold(); f.live.failNext('rename', 'uncertain'); });
+    await page.keyboard.press('Enter'); await settle(page);
+    await leave(); await settle(page);
+    await page.evaluate(() => window.fixture.live.release()); await settle(page);
+    // Said once, and not with the mark of something done.
+    return await page.locator('.r-toast').count() === 1 && await page.locator('.r-toast[data-failed="true"]').count() === 1;
+  };
+  check(await unanswered(() => page.click('.r-row-item[data-key="route-1"]')) && await page.locator(field).count() === 0, 'said when another session was opened meanwhile');
+  await page.waitForFunction(() => document.querySelector('.r-toast') === null);
+  const second = await page.evaluate(() => window.fixture.world.sessions.find((session) => session.key === 'route-2'));
+  check(await unanswered(() => page.evaluate(() => { const f = window.fixture; f.world.sessions = f.world.sessions.filter((session) => session.key !== 'route-2'); f.live.emit(); })), 'said when the session left before it answered');
+  await page.evaluate((session) => { const f = window.fixture; f.world.sessions.push(session); f.live.emit(); }, second);
+  await page.waitForFunction(() => document.querySelector('.r-toast') === null);
+  // On a narrow screen the list can stand over the session whose name is being set: said over it, and the box
+  // has the name and what became of it when the session is opened again.
+  await page.setViewportSize({ width: 390, height: 844 }); await settle(page);
+  await page.click('.r-s-head .r-back'); await settle(page);
+  check(await unanswered(() => page.click('.r-s-head .r-back')) && !(await page.locator(field).isVisible()), 'said when a narrow screen shows the list over it');
+  await page.click('.r-row-item[data-key="route-2"]'); await settle(page);
+  check(await page.inputValue(field) === 'never confirmed' && await page.locator('.r-rename [role="alert"]').isVisible(), 'and the box still says it when the session is opened again');
+  await page.click('[data-act="rename-cancel"]');
+  await page.setViewportSize({ width: 1280, height: 800 }); await settle(page);
+  await page.waitForFunction(() => document.querySelector('.r-toast') === null);
+  await page.click('.r-row-item[data-key="route-3"]'); await settle(page);
+  const sent = (await renames()).length;
+  // A name being written when this page loses its connection is not sent, and stays in its box.
+  await page.click(begin); await page.fill(field, 'written before the connection was lost');
+  await page.evaluate(() => { const f = window.fixture; f.world.connection = 'lost'; f.live.emit(); }); await settle(page);
+  await page.keyboard.press('Enter'); await settle(page);
+  check((await renames()).length === sent && await page.inputValue(field) === 'written before the connection was lost' && await page.locator('[data-act="rename-save"]').isDisabled(), 'nothing is renamed while this page reconnects, and the name written stays');
+  await page.keyboard.press('Escape'); await settle(page);
+  check(await page.locator(begin).isDisabled(), 'nor is a box opened then');
+});
+
+await scenario('beside the list a wide screen opens the first session; j and k move through the list in its order', 1280, 800, async (page, check) => {
+  const current = () => page.locator('.r-row-item[aria-current="true"]').getAttribute('data-key');
+  const watched = () => page.evaluate(() => window.fixture.live.watched);
+  const box = 'textarea[data-draft="session"]';
+  await page.click('.r-nav [data-v="sessions"]'); await settle(page);
+  const order = await page.locator('.r-pane-list .r-row-item').evaluateAll((rows) => rows.map((row) => row.dataset.key));
+  check(order.length === 4 && await current() === order[0] && await page.locator('.r-s-title').isVisible(), 'the first session is open');
+  // It was not tapped: a screen that turns narrow now shows the list, not that session over it.
+  await page.setViewportSize({ width: 390, height: 844 }); await settle(page);
+  check(await page.locator('.r-pane-list .r-row-item').first().isVisible() && !(await page.locator('.r-s-title').isVisible()), 'turned narrow, the list is what shows');
+  await page.setViewportSize({ width: 1280, height: 800 }); await settle(page);
+  await page.keyboard.press('j'); await page.keyboard.press('j'); await settle(page);
+  check(await current() === order[2] && await watched() === order[2], 'j goes down, and the session reached is the one read');
+  await page.keyboard.press('k'); await settle(page);
+  check(await current() === order[1], 'k goes up');
+  for (let n = 0; n < 9; n++) await page.keyboard.press('j');
+  await settle(page);
+  check(await current() === order[3], 'the list ends at its last session');
+  await page.focus(box); await page.keyboard.type('jk'); await settle(page);
+  check(await current() === order[3] && await page.inputValue(box) === 'jk', 'a letter typed into a text is a letter');
+  // A session that disconnected stays on screen with what was typed for it, also after a look elsewhere.
+  await page.evaluate((key) => { const f = window.fixture; f.world.sessions = f.world.sessions.filter((session) => session.key !== key); f.live.emit(); }, order[3]); await settle(page);
+  await page.click('.r-nav [data-v="inbox"]'); await page.click('.r-nav [data-v="sessions"]'); await settle(page);
+  check(await page.inputValue('.r-composer textarea[readonly]') === 'jk' && await watched() === null, 'a session that left is not replaced by another while its unsent text is there');
+});
+
+await scenario('nothing connected: a view says how to connect and opens the pairing steps; sessions that connect then are shown', 1280, 800, async (page, check) => {
+  const held = await page.evaluate(() => { const f = window.fixture, held = { sessions: f.world.sessions, items: f.world.items }; f.world.sessions = []; f.world.items = []; f.live.emit(); return held; });
+  await settle(page);
+  const pair = '.r-pane-list .r-empty [data-act="nav"][data-v="hosts"]';
+  check(await page.locator(pair).isVisible(), 'the inbox offers to pair a host');
+  await page.click('.r-nav [data-v="sessions"]'); await settle(page);
+  check(await page.locator('.r-pane-detail *').count() === 0, 'no session is open');
+  await page.click(pair); await settle(page);
+  check(await page.locator('.r-stepper').isVisible(), 'its button opens Hosts with the pairing steps');
+  await page.click('.r-nav [data-v="sessions"]');
+  await page.evaluate((held) => { const f = window.fixture; f.world.sessions = held.sessions; f.world.items = held.items; f.live.emit(); }, held); await settle(page);
+  check(await page.locator('.r-row-item[aria-current="true"]').count() === 1 && await page.evaluate(() => window.fixture.live.watched) !== null, 'when sessions connect, the first is opened beside the list and read');
 });
 
 await scenario('a send that is not confirmed is never repeated; reading again decides', 1280, 800, async (page, check) => {
@@ -199,7 +356,7 @@ await scenario('prompts: idle and working wording, refusal where prompts are off
   check((await text(page, '.r-receipt')).includes(prompt) && await page.locator('.r-receipt .r-chip-ok').isVisible(), 'an idle submission has a receipt for its own text');
   check(before !== await text(page, primary), 'an idle prompt and busy follow-up have distinct actions');
   await page.click('.r-row-item:has-text("flaky-tests")');
-  check(await page.locator('[data-act="prompt"]').count() === 0 && await page.locator('.r-composer .r-notice').isVisible(), 'prompts off is explained and cannot submit');
+  check(await page.locator('[data-act="prompt"]').count() === 0 && await page.locator('textarea[data-draft="session"]').count() === 0 && await page.locator('.r-composer-off').isVisible(), 'prompts off is said, and nothing can be written or submitted');
 });
 
 const pane = (page) => page.evaluate(() => { const p = document.querySelector('[data-tail]'); return { top: p.scrollTop, toEnd: p.scrollHeight - p.scrollTop - p.clientHeight }; });
@@ -214,15 +371,18 @@ const tall = (lines) => Array.from({ length: lines }, (_, n) => `output line ${n
 // Where an entry stands in the pane of messages, and the first entry that begins inside it.
 const where = (page, key, edge = 'top') => page.evaluate(([key, edge]) => {
   const pane = document.querySelector('[data-tail]'), line = pane.querySelector(`.r-line[data-key="${key}"]`);
-  return line === null ? null : Math.round(line.getBoundingClientRect()[edge] - pane.getBoundingClientRect().top);
+  return line === null ? null : line.getBoundingClientRect()[edge] - pane.getBoundingClientRect().top;
 }, [key, edge]);
+// A place is kept when it is the same to less than a pixel: a pane scrolls by whole pixels, its entries are not that tall.
+const kept = (now, then) => now !== null && then !== null && Math.abs(now - then) < 1;
+const px = (value) => (value === null ? 'gone' : value.toFixed(2));
 const firstShown = (page) => page.evaluate(() => {
   const pane = document.querySelector('[data-tail]'), edge = pane.getBoundingClientRect().top;
   return [...pane.querySelectorAll('.r-line')].find((line) => line.getBoundingClientRect().top >= edge).dataset.key;
 });
 const openSession = async (page, name) => { await page.click('.r-nav [data-v="sessions"]'); await page.click(`.r-row-item:has-text("${name}")`); await settle(page); };
 
-await scenario('a session shows its recent messages: newest at the end, the long ones folded, and the reader is not moved while reading back', 1280, 800, async (page, check) => {
+await scenario('a session shows its recent messages: newest at the end, what is read in passing as one line that opens, and the reader is not moved while reading back', 1280, 800, async (page, check) => {
   await page.click('.r-nav [data-v="sessions"]'); await page.click('.r-row-item:has-text("csv-import")'); await settle(page);
   check(await page.evaluate(() => window.fixture.live.watched) === 'route-1', 'the open session is the one asked for');
   const lines = page.locator('.r-tail-list .r-line');
@@ -236,24 +396,36 @@ await scenario('a session shows its recent messages: newest at the end, the long
   check(await page.locator('.r-line-output', { hasText: 'const row0' }).locator('.r-line-cut').count() === 1 && await page.locator('.r-line-call .r-line-cut').count() === 0, 'only a shortened entry is marked');
   check(await lines.first().locator('time[data-at]').count() === 1, 'an entry has its age');
 
-  const long = page.locator('.r-line-output', { hasText: 'const row0' }), short = page.locator('.r-line-call', { hasText: 'path: src/import/csv.ts' });
-  check(await long.locator('.r-line-more').isVisible() && !(await short.locator('.r-line-more').isVisible()), 'only a text that does not fit offers the rest');
-  check(await long.evaluate((li) => { const t = li.querySelector('.r-line-fold'); return t !== null && t.scrollHeight > t.clientHeight; }), 'the long output is folded');
-  // Unfolded by a reader who is at the end, where new messages would otherwise keep the pane.
-  const before = await pane(page);
-  await long.locator('.r-line-more').evaluate((button) => button.click()); await settle(page);
-  check(await long.locator('.r-line-fold').count() === 0 && await long.locator('.r-line-more').innerText() === 'Show less', 'all of it is shown on request');
-  check(before.toEnd <= 1 && (await pane(page)).top === before.top, 'unfolding does not move the reader');
+  // A prompt and a reply are there whole. A thought, a call, its output and a note are one line each until opened.
+  const whole = (kind) => page.locator(`.r-line-${kind} .r-line-text`).count();
+  check(await whole('user') === 1 && await whole('assistant') === 2 && await page.locator('.r-line-aside .r-line-text').count() === 0, 'a prompt and a reply are shown whole, everything else closed');
+  const output = page.locator('.r-line-output', { hasText: 'const row0' }), row = output.locator('.r-line-row'), key = await output.getAttribute('data-key');
+  check(await row.getAttribute('aria-expanded') === 'false' && (await output.innerText()).includes('const row0') && !(await output.innerText()).includes('const row1 ='), 'a closed entry shows its first line and no more');
+  // Opened by a reader who is at the end, where new messages would otherwise keep the pane.
+  const before = await pane(page), top = await where(page, key);
+  await row.evaluate((button) => button.click()); await settle(page);
+  check(await row.getAttribute('aria-expanded') === 'true' && (await output.locator('.r-line-text').innerText()).includes('const row13 ='), 'all of it is shown on request');
+  check(before.toEnd <= 1 && (await pane(page)).top === before.top && kept(await where(page, key), top), 'opening does not move the reader');
+  // What says nothing more than its heading has nothing to open.
+  await say(page, 'route-1', '', 'noop'); await say(page, 'route-1', ' \n\n', 'blank'); await settle(page);
+  check(await page.locator('.r-line-output', { hasText: 'noop' }).locator('button').count() === 0 && await page.locator('.r-line-output', { hasText: 'blank' }).locator('button').count() === 0, 'an entry without text, or of blank lines only, is not a button');
 
   await page.evaluate(() => { const p = document.querySelector('[data-tail]'); p.scrollTop = p.scrollHeight; });
   await say(page, 'route-1', 'A new message while the reader is at the end.'); await settle(page);
   check((await lines.last().innerText()).includes('A new message while') && (await pane(page)).toEnd <= 1, 'a reader at the end stays at the end');
-  check(await long.locator('.r-line-more').innerText() === 'Show less', 'what was unfolded stays unfolded');
+  check(await row.getAttribute('aria-expanded') === 'true', 'what was opened stays open');
   await page.evaluate(() => { const f = window.fixture; f.world.connection = 'lost'; f.live.emit(); f.world.connection = 'live'; f.live.emit(); }); await settle(page);
-  check(await long.locator('.r-line-more').innerText() === 'Show less', 'also when this page reconnects and is sent the tail again');
+  check(await row.getAttribute('aria-expanded') === 'true', 'also when this page reconnects and is sent the tail again');
   await page.evaluate(() => { document.querySelector('[data-tail]').scrollTop = 120; });
   await say(page, 'route-1', 'Another one while the reader reads back.'); await settle(page);
   check((await pane(page)).top === 120, 'a reader who scrolled back is left where they read');
+  // It is a button: the keyboard closes it again.
+  await row.focus(); await page.keyboard.press('Enter'); await settle(page);
+  check(await row.getAttribute('aria-expanded') === 'false' && await output.locator('.r-line-text').count() === 0, 'and it closes again, from the keyboard too');
+  // What was opened in one session is not open in another, nor on return.
+  await row.evaluate((button) => button.click()); await settle(page);
+  await page.click('.r-row-item[data-key="route-2"]'); await page.click('.r-row-item[data-key="route-1"]'); await settle(page);
+  check(await page.locator('.r-line-aside[data-open]').count() === 0, 'a session is opened with everything closed');
 });
 
 await scenario('a session\'s messages are text: no element is made from them', 1280, 800, async (page, check) => {
@@ -272,12 +444,13 @@ await scenario('messages belong to the open session: read when it opens, gone wi
     check(shown === 0 && ![...said.values()].includes(words), `${reason}: explained in words of its own, with no list (${shown} shown)`);
     said.set(reason, words);
   };
-  await page.click('.r-nav [data-v="sessions"]');
-  check(await watched() === null, 'nothing is asked for before a session is opened');
+  check(await watched() === null, 'nothing is asked for while no session is on screen');
+  await page.click('.r-nav [data-v="sessions"]'); await settle(page);
+  check(await watched() === 'route-1', 'the session that opens beside the list is asked for');
   await page.click('.r-row-item:has-text("release-notes")'); await settle(page);
   check(await watched() === 'route-2', 'the open session is asked for');
   await explained('a session that sent nothing');
-  await page.click('.r-row-item:has-text("Session")'); await settle(page);
+  await page.click('.r-row-item[data-key="route-4"]'); await settle(page);
   check(await watched() === 'route-4', 'so is the next one');
   await explained('a session the server has not answered for yet');
   await page.click('.r-row-item:has-text("csv-import")'); await settle(page);
@@ -308,15 +481,19 @@ await scenario('a long session: a reader who scrolled back keeps their place and
   const selected = await page.evaluate(() => window.getSelection().toString());
   for (let n = 0; n < 3; n++) { await say(page, 'route-1', `Arrival ${n} while the reader reads back.`); await settle(page); }
   check(await lines.count() === 200 && await lines.first().getAttribute('data-key') !== oldest, 'the oldest entries left');
-  check(await where(page, key) === at, `the entry being read stays where it was (${at} → ${await where(page, key)})`);
+  check(kept(await where(page, key), at), `the entry being read stays where it was (${px(at)} → ${px(await where(page, key))})`);
   check(selected !== '' && await page.evaluate(() => window.getSelection().toString()) === selected, 'a selected text stays selected');
+  // Nor does it creep: every arrival moves the pane by a whole number of pixels for entries that are not that tall.
+  for (let n = 0; n < 40; n++) await say(page, 'route-1', `Arrival ${n} of many.`);
+  await settle(page);
+  check(kept(await where(page, key), at), `after many more arrivals it is still there (${px(at)} → ${px(await where(page, key))})`);
   // This page's own connection drops and returns: the reader is where they were at each step, and so is a text
   // being typed. Then at the end: still at the end.
   const lose = (state) => page.evaluate((state) => { const f = window.fixture; f.world.connection = state; f.live.emit(); }, state);
   await page.focus('textarea[data-draft="session"]'); await page.keyboard.type('half a');
   for (const state of ['lost', 'live']) {
     await lose(state); await settle(page);
-    check(await where(page, key) === at, `the entry being read stays where it was when the connection is ${state} (${at} → ${await where(page, key)})`);
+    check(kept(await where(page, key), at), `the entry being read stays where it was when the connection is ${state} (${px(at)} → ${px(await where(page, key))})`);
   }
   await page.keyboard.type(' thought');
   check(await page.inputValue('textarea[data-draft="session"]') === 'half a thought', 'a text being typed keeps its focus across the reconnection');
@@ -329,27 +506,35 @@ await scenario('a long session: a reader who scrolled back keeps their place and
   await page.evaluate(() => { const p = document.querySelector('[data-tail]'); p.scrollTop = p.scrollHeight - p.clientHeight - 60; });
   const near = await firstShown(page), nearAt = await where(page, near);
   await page.evaluate(() => { const f = window.fixture; f.world.sessions[1].busy = !f.world.sessions[1].busy; f.live.emit(); }); await settle(page);
-  check(await where(page, near) === nearAt, `a reader near the end is not pushed back by a change elsewhere (${nearAt} → ${await where(page, near)})`);
+  check(kept(await where(page, near), nearAt), `a reader near the end is not pushed back by a change elsewhere (${px(nearAt)} → ${px(await where(page, near))})`);
 });
 
-await scenario('a text taller than the screen: unfolding keeps its beginning in place, folding it keeps the reader at it', 1280, 800, async (page, check) => {
+await scenario('a text taller than the screen: opening keeps its heading in place, the heading stays in sight while it is read, and closing it there leaves the reader at it', 1280, 800, async (page, check) => {
   await openSession(page, 'csv-import');
   for (let n = 0; n < 40; n++) await say(page, 'route-1', `Message ${n} before the long output.`);
   await say(page, 'route-1', tall(80), 'make');
   for (let n = 0; n < 40; n++) await say(page, 'route-1', `Message ${n} after the long output.`);
   await settle(page);
-  const long = page.locator('.r-line-output', { hasText: 'output line 0' }), key = await long.getAttribute('data-key'), more = long.locator('.r-line-more');
+  const long = page.locator('.r-line-output', { hasText: 'output line 0' }), key = await long.getAttribute('data-key'), row = long.locator('.r-line-row');
+  // Where the heading of the entry is shown in the pane, which is not where the entry begins once it sticks.
+  const heading = () => row.evaluate((button) => button.getBoundingClientRect().top - document.querySelector('[data-tail]').getBoundingClientRect().top);
   // The clicks are the page's own: a driver that scrolls its target into view first would move the reader itself.
-  await long.evaluate((line) => line.scrollIntoView({ block: 'start' }));
+  await long.evaluate((line) => line.scrollIntoView({ block: 'center' }));
   const top = await where(page, key);
-  await more.evaluate((button) => button.click()); await settle(page);
-  check(await long.locator('.r-line-fold').count() === 0 && await where(page, key) === top, `unfolding keeps the beginning of the text where it was (${top} → ${await where(page, key)})`);
+  await row.evaluate((button) => button.click()); await settle(page);
+  check(await row.getAttribute('aria-expanded') === 'true' && kept(await where(page, key), top), `opening keeps the entry where it was (${px(top)} → ${px(await where(page, key))})`);
   check(await long.evaluate((line) => line.getBoundingClientRect().height > document.querySelector('[data-tail]').clientHeight), 'the text is taller than the pane');
-  await more.evaluate((button) => button.scrollIntoView({ block: 'center' }));
-  const end = await where(page, key, 'bottom');
-  await more.evaluate((button) => button.click()); await settle(page);
-  check(await long.locator('.r-line-fold').count() === 1 && await more.innerText() === 'Show all', 'it folds again');
-  check(await where(page, key, 'bottom') === end, `the reader stays at the text they folded (${end} → ${await where(page, key, 'bottom')})`);
+  // Read on into the middle of it: the entry began far above, its heading is still at the top of the pane.
+  await page.evaluate(() => { const p = document.querySelector('[data-tail]'); p.scrollTop += p.clientHeight; }); await settle(page);
+  check(await where(page, key) < -100 && kept(await heading(), 0), `the heading stays in sight while the text is read (entry at ${px(await where(page, key))}, heading at ${px(await heading())})`);
+  check(await page.evaluate(() => { const p = document.querySelector('[data-tail]').getBoundingClientRect(), found = document.elementFromPoint(p.left + 80, p.top + 8); return found?.closest('.r-line-row')?.getAttribute('aria-expanded'); }) === 'true', 'and is what a click there reaches');
+  await row.evaluate((button) => button.click()); await settle(page);
+  check(await row.getAttribute('aria-expanded') === 'false' && kept(await where(page, key), 0), `closed from there, the entry is where its heading was (${px(await where(page, key))})`);
+  // An entry whose heading is partly above the pane opens with its beginning in sight.
+  await page.evaluate(() => { document.querySelector('[data-tail]').scrollTop += 10; });
+  check(kept(await where(page, key), -10), 'the heading is cut by the top of the pane');
+  await row.evaluate((button) => button.click()); await settle(page);
+  check(kept(await where(page, key), 0), `opened, it begins at the top of the pane (${px(await where(page, key))})`);
 });
 
 await scenario('a prompt sent from here is answered under its box, and the newest message stays in sight', 1280, 800, async (page, check) => {
@@ -368,15 +553,18 @@ await scenario('a prompt sent from here is answered under its box, and the newes
 });
 
 await scenario('a phone turned on its side shows the open session with its messages, also after a look at the list', 390, 844, async (page, check) => {
-  await page.click('.r-tabbar [data-v="sessions"]'); await page.click('.r-row-item:has-text("csv-import")'); await settle(page);
-  await page.click('.r-detail-bar .r-back'); await settle(page);
+  await page.click('.r-tabbar [data-v="sessions"]'); await settle(page);
+  check(await page.locator('.r-row-item[aria-current="true"]').count() === 0 && await page.evaluate(() => window.fixture.live.watched) === null, 'a narrow screen shows the list alone: no session is opened or read before one is chosen');
+  await page.click('.r-row-item:has-text("csv-import")'); await settle(page);
+  await page.click('.r-s-head .r-back'); await settle(page);
   check(!(await page.locator('.r-line').first().isVisible()), 'the list covers the session on a narrow screen');
-  // What arrives meanwhile is laid out without a box: nothing can be measured or scrolled until the pane shows.
-  await say(page, 'route-1', tall(30), 'bash'); await settle(page);
+  // What arrives meanwhile is laid out without a box: nothing can be scrolled until the pane shows.
+  for (let n = 0; n < 30; n++) await say(page, 'route-1', `Message ${n} that arrived behind the list.`);
+  await settle(page);
   await page.setViewportSize({ width: 844, height: 390 }); await settle(page);
-  check(await page.locator('.r-line').first().isVisible() && await page.locator('.r-row-item:has-text("csv-import")').isVisible(), 'side by side, the session has its messages');
-  const arrived = page.locator('.r-line-output', { hasText: 'output line 0' });
-  check(await arrived.locator('.r-line-more').isVisible() && (await pane(page)).toEnd <= 1, 'when it comes into view it is measured and stands at its newest message');
+  check(await page.locator('.r-line').last().isVisible() && await page.locator('.r-row-item:has-text("csv-import")').isVisible(), 'side by side, the session has its messages');
+  const room = await page.evaluate(() => { const p = document.querySelector('[data-tail]'), box = p.getBoundingClientRect(), composer = p.querySelector('.r-composer').getBoundingClientRect(); return Math.round(composer.top - box.top); });
+  check((await pane(page)).toEnd <= 1 && room >= 60, `when it comes into view it stands at its newest message, with room to read it on a low screen (${room}px)`);
 });
 
 await scenario('tailnet: the key leaves the page once, the field is emptied, a failed enrollment must be removed first', 1280, 900, async (page, check) => {
@@ -449,6 +637,21 @@ for (const [width, height] of [[320, 640], [390, 844], [1280, 800]]) {
     const found = await misplaced(page);
     check(found.length === 0, found.join('; '));
     if (shots !== null) { await mkdir(shots, { recursive: true }); await page.screenshot({ path: join(shots, `view-${width}-session.png`) }); }
+    // Opened, a long line wraps as well; so does a long name while it is written.
+    for (const row of await page.locator('.r-line-aside button.r-line-row').all()) await row.evaluate((button) => button.click());
+    await page.click('[data-act="rename-open"]'); await page.fill('input[data-draft="rename"]', 'a long name '.repeat(16)); await settle(page);
+    const opened = await misplaced(page);
+    check(await page.locator('.r-line-aside[data-open]').count() > 4 && opened.length === 0, `opened and renaming: ${opened.join('; ')}`);
+    if (shots !== null) await page.screenshot({ path: join(shots, `view-${width}-session-open.png`) });
+    // A session in a deep directory that takes no prompts, and one called by a long first prompt.
+    for (const route of ['route-3', 'route-4']) {
+      const back = page.locator('.r-s-head .r-back:visible');
+      if (await back.count()) await back.click();
+      await page.click(`.r-row-item[data-key="${route}"]`); await settle(page);
+      const other = await misplaced(page);
+      check(await page.locator('.r-s-title').isVisible() && other.length === 0, `${route}: ${other.join('; ')}`);
+      if (shots !== null) await page.screenshot({ path: join(shots, `view-${width}-session-${route}.png`) });
+    }
   });
 }
 

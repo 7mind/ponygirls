@@ -53,6 +53,7 @@ private[reins] final case class Room(
     else if (previous.contains(p)) Right(this)
     else Right(copy(bridges = bridges.updated(id, bridge.copy(presence = Some(p)))).cancel(t => t.bridge == id && t.queued.exists {
       case _: Command.Prompt => !p.prompts
+      case _: Command.Rename => false
       case _ => !p.inbox
     }).refresh)
   }
@@ -72,9 +73,12 @@ private[reins] final case class Room(
     if (route.exists(_.length > MaxRoute)) Left(Failure.Invalid)
     else Right(copy(browsers = browsers.updated(id, browsers(id).copy(watch = route.map(Watch(_, Unseen, 0L))))))
 
+  // A prompt needs a session that takes prompts. A name is for one session and is not a prompt: every listed
+  // session takes one, whatever it shares. Neither goes to a project, where any of its bridges would answer.
   private def target(call: ClientFrame.Call): Option[String] = (call.target, call.command) match {
     case (Target.Session(id), _: Command.Prompt) => bridges.get(id).flatMap(_.presence).filter(_.prompts).map(_ => id)
-    case (Target.Project(key), _: Command.Prompt) => None
+    case (Target.Session(id), _: Command.Rename) => bridges.get(id).flatMap(_.presence).map(_ => id)
+    case (Target.Project(_), _: Command.Prompt | _: Command.Rename) => None
     case (Target.Project(key), _) => bridges.collectFirst { case (id, Bridge(Some(p), _)) if p.inbox && p.projectKey == key => id }
     case _ => None
   }
@@ -179,6 +183,9 @@ private[reins] object Room {
   // No tail has this epoch.
   private val Unseen = -1L
   private val MaxRoute = 64
+  private val MaxLabel = 256
+  private val MaxPath = 1024
+  private val MaxTime = 64
   private val MaxBrowsers = 16
   private val MaxBridges = 64
   private val MaxReplies = 32
@@ -192,8 +199,12 @@ private[reins] object Room {
   private def valid(e: Entry): Boolean =
     e.text.length <= MaxEntryText && e.label.length <= MaxEntryLabel && e.at.length <= MaxEntryTime && plain(e.text) && plain(e.label) && plain(e.at)
 
+  // What a list shows of a session is one line: a bridge sends it as such.
+  private def line(text: String, limit: Int): Boolean =
+    text.length <= limit && !text.exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029')
   private def valid(p: Presence): Boolean =
     (p.inbox || p.prompts) && p.projectKey.matches("[a-f0-9]{64}") &&
-      p.host.nonEmpty && p.host.length <= 255 && p.sessionId.nonEmpty && p.sessionId.length <= 256 &&
-      p.name.length <= 256 && p.project.length <= 256 && p.inboxVersion.length <= 128 && p.busySince.forall(_.length <= 64)
+      p.host.nonEmpty && line(p.host, 255) && p.sessionId.nonEmpty && p.sessionId.length <= 256 &&
+      line(p.user, MaxLabel) && line(p.cwd, MaxPath) && line(p.name, MaxLabel) && line(p.firstMessage, MaxLabel) && line(p.project, MaxLabel) &&
+      p.inboxVersion.length <= 128 && p.startedAt.forall(line(_, MaxTime)) && p.since.forall(line(_, MaxTime))
 }

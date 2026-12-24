@@ -28,6 +28,7 @@ async function identify(): Promise<Identity> {
 
 const environment: Environment = {
   now: () => Date.now(),
+  zone: (at) => -new Date(at).getTimezoneOffset(),
   origin: window.location.origin,
   phone: () => window.matchMedia('(max-width: 720px)').matches,
   copy: (value) => navigator.clipboard.writeText(value),

@@ -75,7 +75,7 @@ function contract(name: string, setup: (t: TestContext) => Fixture | Promise<Fix
     const session = new MemorySession();
     session.flags.prompts = true;
     const bridge = new Bridge(session, { transport: fixture.transport, clock: new MemoryClock(), credentials: () => fixture.credentials,
-      project: () => ({ host: "test", project: "repo", projectKey: "9".repeat(64), openInbox() { throw new Error("Unavailable"); } }),
+      project: () => ({ host: "test", user: "ada", cwd: "~/repo", project: "repo", projectKey: "9".repeat(64), openInbox() { throw new Error("Unavailable"); } }),
     });
     bridge.start();
     t.after(() => bridge.stop());

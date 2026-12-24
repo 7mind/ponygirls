@@ -13,7 +13,7 @@ const success = value => ({ ok: true, value });
 test('project and prompt contract over the in-process link', async () => {
   const host = fixture();
   const link = new LocalLink(async (target, command) => {
-    if (command instanceof api.Command_Prompt) assert.equal(target.route, 'route');
+    if (command instanceof api.Command_Prompt || command instanceof api.Command_Rename) assert.equal(target.route, 'route');
     else assert.equal(target.projectKey, project);
     return success(host.answer(command));
   }, unused);
@@ -38,6 +38,7 @@ test('collapse duplicate bridges but not same-named projects and ignore supersed
   const original = state.sessions[0];
   link.publish([session('3', 'new')]);
   assert.deepEqual(await client.prompt(original, 'not for the replacement'), { ok: false, error: 'offline' });
+  assert.deepEqual(await client.rename(original, 'not for the replacement'), { ok: false, error: 'offline' });
   await until(() => !state.loading);
   assert.equal(state.items.length, 1);
   link.disconnect();
@@ -84,6 +85,38 @@ test('refuse a detail whose revision changed between activity pages', async () =
 
 // These sessions share an inbox as well; its list is read beside the tail and holds nothing.
 const emptyInbox = async () => success(new api.Result_Page([], undefined));
+
+test('a session is listed with where it runs, what it is called and its times; a time that is no time is none', () => {
+  const link = new LocalLink(emptyInbox, unused);
+  let state;
+  const client = new LiveClient(link, s => { state = s; });
+  const later = '2026-03-04T09:30:00.000Z';
+  link.publish([new api.Session('a', presence('1').with({ since: later })),
+    new api.Session('b', presence('1').with({ user: '', name: '', firstMessage: '', startedAt: undefined, since: 'yesterday' }))]);
+  const [a, b] = state.sessions;
+  assert.deepEqual([a.host, a.user, a.cwd, a.projectName, a.name, a.firstMessage], ['computer', 'ada', '~/one', 'one', 'Fix parser', 'Fix the parser first']);
+  assert.deepEqual([a.started, a.since], [Date.parse(time), Date.parse(later)]);
+  assert.deepEqual([b.user, b.name, b.firstMessage, b.started, b.since], ['', '', '', null, null]);
+  client.close();
+});
+
+test('a name is an answer only when the session says which name it set', async () => {
+  const answers = [new api.Result_Renamed('importer'), new api.Result_Submitted(false), new api.Result_Refused(api.Failure.Uncertain)];
+  const link = new LocalLink(async (_, command) => success(command instanceof api.Command_Rename ? answers.shift() : new api.Result_Page([], undefined)), unused);
+  let state;
+  const client = new LiveClient(link, s => { state = s; });
+  link.publish([session('a', '1')]);
+  const [a] = state.sessions;
+  const before = a.name;
+  assert.deepEqual(await client.rename(a, 'importer'), { ok: true, value: { name: 'importer' } });
+  // The session is listed by the name it said it has, before its server announces it again.
+  assert.notEqual(before, 'importer');
+  assert.equal(state.sessions[0].name, 'importer');
+  assert.deepEqual(await client.rename(a, 'another'), { ok: false, error: 'uncertain' });
+  assert.deepEqual(await client.rename(a, 'another'), { ok: false, error: 'uncertain' });
+  assert.equal(state.sessions[0].name, 'importer');
+  client.close();
+});
 
 test('the watched session has the tail its server sent, extended in order; nothing of another route or of an unreceived tail', () => {
   const link = new LocalLink(emptyInbox, unused);

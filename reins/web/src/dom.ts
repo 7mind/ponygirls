@@ -44,6 +44,7 @@ const ICONS = {
   down: [p('M6 9l6 6 6-6')],
   check: [p('M5 12.5l4.5 4.5L19 7.5')],
   copy: [['rect', { x: 9, y: 9, width: 11, height: 11, rx: 2 }], p('M5 15V6a2 2 0 0 1 2-2h9')],
+  edit: [p('M4 20h4L19 9l-4-4L4 16z'), p('M13 7l4 4')],
   send: [p('M4 12l16-8-6 16-3-7z')],
   alert: [p('M12 4l9 16H3z'), p('M12 10v4M12 17h.01')],
   info: [['circle', { cx: 12, cy: 12, r: 9 }], p('M12 11v5M12 8h.01')],

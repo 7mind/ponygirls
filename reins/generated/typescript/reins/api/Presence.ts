@@ -3,24 +3,32 @@ import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class Presence implements BaboonGeneratedLatest {
     private readonly _host: string;
+    private readonly _user: string;
+    private readonly _cwd: string;
     private readonly _projectKey: string;
     private readonly _project: string;
     private readonly _sessionId: string;
     private readonly _name: string;
+    private readonly _firstMessage: string;
+    private readonly _startedAt: string | undefined;
     private readonly _busy: boolean;
-    private readonly _busySince: string | undefined;
+    private readonly _since: string | undefined;
     private readonly _inbox: boolean;
     private readonly _prompts: boolean;
     private readonly _inboxVersion: string;
 
-    constructor(host: string, projectKey: string, project: string, sessionId: string, name: string, busy: boolean, busySince: string | undefined, inbox: boolean, prompts: boolean, inboxVersion: string) {
+    constructor(host: string, user: string, cwd: string, projectKey: string, project: string, sessionId: string, name: string, firstMessage: string, startedAt: string | undefined, busy: boolean, since: string | undefined, inbox: boolean, prompts: boolean, inboxVersion: string) {
         this._host = host
+        this._user = user
+        this._cwd = cwd
         this._projectKey = projectKey
         this._project = project
         this._sessionId = sessionId
         this._name = name
+        this._firstMessage = firstMessage
+        this._startedAt = startedAt
         this._busy = busy
-        this._busySince = busySince
+        this._since = since
         this._inbox = inbox
         this._prompts = prompts
         this._inboxVersion = inboxVersion
@@ -28,6 +36,12 @@ export class Presence implements BaboonGeneratedLatest {
 
     public get host(): string {
         return this._host;
+    }
+    public get user(): string {
+        return this._user;
+    }
+    public get cwd(): string {
+        return this._cwd;
     }
     public get projectKey(): string {
         return this._projectKey;
@@ -41,11 +55,17 @@ export class Presence implements BaboonGeneratedLatest {
     public get name(): string {
         return this._name;
     }
+    public get firstMessage(): string {
+        return this._firstMessage;
+    }
+    public get startedAt(): string | undefined {
+        return this._startedAt;
+    }
     public get busy(): boolean {
         return this._busy;
     }
-    public get busySince(): string | undefined {
-        return this._busySince;
+    public get since(): string | undefined {
+        return this._since;
     }
     public get inbox(): boolean {
         return this._inbox;
@@ -60,42 +80,54 @@ export class Presence implements BaboonGeneratedLatest {
     public toJSON(): Record<string, unknown> {
         return {
             host: this._host,
+            user: this._user,
+            cwd: this._cwd,
             projectKey: this._projectKey,
             project: this._project,
             sessionId: this._sessionId,
             name: this._name,
+            firstMessage: this._firstMessage,
+            startedAt: this._startedAt !== undefined ? this._startedAt : undefined,
             busy: this._busy,
-            busySince: this._busySince !== undefined ? this._busySince : undefined,
+            since: this._since !== undefined ? this._since : undefined,
             inbox: this._inbox,
             prompts: this._prompts,
             inboxVersion: this._inboxVersion
         };
     }
 
-    public with(overrides: {host?: string; projectKey?: string; project?: string; sessionId?: string; name?: string; busy?: boolean; busySince?: string | undefined; inbox?: boolean; prompts?: boolean; inboxVersion?: string}): Presence {
+    public with(overrides: {host?: string; user?: string; cwd?: string; projectKey?: string; project?: string; sessionId?: string; name?: string; firstMessage?: string; startedAt?: string | undefined; busy?: boolean; since?: string | undefined; inbox?: boolean; prompts?: boolean; inboxVersion?: string}): Presence {
         return new Presence(
             'host' in overrides ? overrides.host! : this._host,
+            'user' in overrides ? overrides.user! : this._user,
+            'cwd' in overrides ? overrides.cwd! : this._cwd,
             'projectKey' in overrides ? overrides.projectKey! : this._projectKey,
             'project' in overrides ? overrides.project! : this._project,
             'sessionId' in overrides ? overrides.sessionId! : this._sessionId,
             'name' in overrides ? overrides.name! : this._name,
+            'firstMessage' in overrides ? overrides.firstMessage! : this._firstMessage,
+            'startedAt' in overrides ? overrides.startedAt! : this._startedAt,
             'busy' in overrides ? overrides.busy! : this._busy,
-            'busySince' in overrides ? overrides.busySince! : this._busySince,
+            'since' in overrides ? overrides.since! : this._since,
             'inbox' in overrides ? overrides.inbox! : this._inbox,
             'prompts' in overrides ? overrides.prompts! : this._prompts,
             'inboxVersion' in overrides ? overrides.inboxVersion! : this._inboxVersion
         );
     }
 
-    public static fromPlain(obj: {host: string; projectKey: string; project: string; sessionId: string; name: string; busy: boolean; busySince: string | undefined; inbox: boolean; prompts: boolean; inboxVersion: string}): Presence {
+    public static fromPlain(obj: {host: string; user: string; cwd: string; projectKey: string; project: string; sessionId: string; name: string; firstMessage: string; startedAt: string | undefined; busy: boolean; since: string | undefined; inbox: boolean; prompts: boolean; inboxVersion: string}): Presence {
         return new Presence(
             obj.host,
+            obj.user,
+            obj.cwd,
             obj.projectKey,
             obj.project,
             obj.sessionId,
             obj.name,
+            obj.firstMessage,
+            obj.startedAt,
             obj.busy,
-            obj.busySince,
+            obj.since,
             obj.inbox,
             obj.prompts,
             obj.inboxVersion
@@ -139,12 +171,16 @@ export class Presence_JsonCodec {
     
         return {
             "host": value.host,
+            "user": value.user,
+            "cwd": value.cwd,
             "projectKey": value.projectKey,
             "project": value.project,
             "sessionId": value.sessionId,
             "name": value.name,
+            "firstMessage": value.firstMessage,
+            "startedAt": value.startedAt === undefined ? null : value.startedAt,
             "busy": value.busy,
-            "busySince": value.busySince === undefined ? null : value.busySince,
+            "since": value.since === undefined ? null : value.since,
             "inbox": value.inbox,
             "prompts": value.prompts,
             "inboxVersion": value.inboxVersion,
@@ -158,12 +194,16 @@ export class Presence_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Presence (
             obj["host"] as string,
+            obj["user"] as string,
+            obj["cwd"] as string,
             obj["projectKey"] as string,
             obj["project"] as string,
             obj["sessionId"] as string,
             obj["name"] as string,
+            obj["firstMessage"] as string,
+            obj["startedAt"] === undefined || obj["startedAt"] === null ? undefined : obj["startedAt"] === undefined || obj["startedAt"] === null ? undefined : obj["startedAt"] as string,
             obj["busy"] as boolean,
-            obj["busySince"] === undefined || obj["busySince"] === null ? undefined : obj["busySince"] === undefined || obj["busySince"] === null ? undefined : obj["busySince"] as string,
+            obj["since"] === undefined || obj["since"] === null ? undefined : obj["since"] === undefined || obj["since"] === null ? undefined : obj["since"] as string,
             obj["inbox"] as boolean,
             obj["prompts"] as boolean,
             obj["inboxVersion"] as string,

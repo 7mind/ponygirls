@@ -6,14 +6,22 @@ root data VersionInfo { current: str minimum: str }
 
 // A fresh opaque route for each connection, not a reusable session id.
 // projectKey identifies one local database and project, not a display name.
+// user and cwd say where the Pi process runs; cwd is written with the user's home as ~.
+// name is the name the session was given, or empty; firstMessage the beginning of its
+// first prompt on one line, or empty. startedAt: when the session was created.
+// since: when the session began to work (busy), or came to rest.
 data Presence {
   host: str
+  user: str
+  cwd: str
   projectKey: str
   project: str
   sessionId: str
   name: str
+  firstMessage: str
+  startedAt: opt[str]
   busy: bit
-  busySince: opt[str]
+  since: opt[str]
   inbox: bit
   prompts: bit
   inboxVersion: str
@@ -49,11 +57,14 @@ adt Target {
   data Project { projectKey: str }
   data Session { route: str }
 }
+// Prompt and Rename go to a Target.Session, the others to a Target.Project.
+// Rename gives the session a name, or with an empty name takes its name away.
 adt Command {
   data ListInbox { pendingOnly: bit offset: i32 }
   data ReadItem { id: str activityOffset: i32 }
   data UpdateItem { id: str revision: i32 change: Change }
   data Prompt { text: str }
+  data Rename { name: str }
 }
 
 enum Failure { Offline Conflict Invalid Unavailable Uncertain NotFound Busy }
@@ -62,6 +73,7 @@ adt Result {
   data Detail { item: Item }
   data Saved { id: str revision: i32 }
   data Submitted { busy: bit }
+  data Renamed { name: str }
   data Refused { code: Failure }
 }
 

@@ -292,6 +292,74 @@ package reins.api {
     }
     
     
+    final case class Renamed(
+      name: String
+    ) extends Result with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = Result.Renamed.baboonDomainVersion
+      override def baboonDomainIdentifier: String = Result.Renamed.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = Result.Renamed.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = Result.Renamed.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = Result.Renamed.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = Result.Renamed.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = Result.Renamed.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = Result.Renamed.baboonAdtType
+    }
+    
+    object Renamed {
+      def baboonDomainVersion: String = "0.1.0"
+      def baboonDomainIdentifier: String = "reins.api"
+      def baboonTypeIdentifier: String = "reins.api/[reins.api/:#Result]#Renamed"
+      private lazy val _baboonSameInVersions: List[String] = List("0.1.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("0.1.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "reins.api/:#Result"
+      def baboonAdtType: _root_.java.lang.Class[?] = Result.getClass
+      def codecJson: BaboonJsonCodec[Result.Renamed] = Result.Renamed_JsonCodec.instance
+    }
+    
+    object Renamed_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[Result.Renamed, BaboonJsonCodec[Result.Renamed]] {
+      def encode(ctx: BaboonCodecContext, value: Result.Renamed): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "name" -> Json.fromString(value.name)
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, Result.Renamed] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              name <- getField(jsonObject, "name").flatMap(v => decodeString(v.hcursor))
+            } yield Result.Renamed(name)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to Renamed: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = Result.Renamed.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = Result.Renamed.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = Result.Renamed.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = Result.Renamed.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = Result.Renamed.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Result.Renamed]] = Lazy(Result.Renamed_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[Result.Renamed]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[Result.Renamed] = LazyInstance.value
+    }
+    
+    
     final case class Refused(
       code: Failure
     ) extends Result with BaboonAdtMemberMeta with BaboonGeneratedLatest {
@@ -385,6 +453,8 @@ package reins.api {
         
         case submitted: Result.Submitted => Json.obj("Submitted" -> Result.Submitted_JsonCodec.instance.encode(ctx, submitted))
         
+        case renamed: Result.Renamed => Json.obj("Renamed" -> Result.Renamed_JsonCodec.instance.encode(ctx, renamed))
+        
         case refused: Result.Refused => Json.obj("Refused" -> Result.Refused_JsonCodec.instance.encode(ctx, refused))
       
         case _ => throw new IllegalArgumentException(s"Cannot encode $value: unexpected subclass")
@@ -412,6 +482,9 @@ package reins.api {
                 
                 case "Submitted" =>
                   Result.Submitted_JsonCodec.instance.decode(ctx, json)
+                
+                case "Renamed" =>
+                  Result.Renamed_JsonCodec.instance.decode(ctx, json)
                 
                 case "Refused" =>
                   Result.Refused_JsonCodec.instance.decode(ctx, json)

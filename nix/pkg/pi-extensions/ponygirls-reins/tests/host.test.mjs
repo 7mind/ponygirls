@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -14,6 +14,7 @@ import { checkPonySummary, collectPonyEntries, PLAIN_THEME, PONY_ENTER, PONY_ORD
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { ACTIVITY_ENTRY } from "../src/activity.ts";
 import { BADGE_KEY } from "../src/badge.ts";
+import { fromHome } from "../src/node.ts";
 import { SqliteInboxStore } from "../../ponygirls-inbox/src/store.ts";
 import { FILENAME, SESSION_SETTING } from "../src/settings.ts";
 
@@ -173,9 +174,17 @@ test("Pi SDK: real busy turn delivers a follow-up only after its tools and next 
   const peer = await f.peer(0);
   session.setSessionName("remote test");
   await until(() => peer.presence().name === "remote test", "renamed session not published");
+  // Where the session runs and when it was created, from pi itself; before a prompt it is called by nothing.
+  const announced = peer.presence();
+  // The temporary directory of this run may lie below the home of who runs it: then it is written from there.
+  assert.deepEqual([announced.user, announced.cwd, announced.firstMessage], [userInfo().username, fromHome(f.cwd, homedir()), ""]);
+  assert.equal(announced.startedAt, new Date(session.sessionManager.getHeader().timestamp).toISOString());
+  assert.equal(announced.since, announced.startedAt);
   const run = session.prompt("local first");
   await until(() => peer.presence().busy && f.requests.length === 1, "first turn did not start");
-  assert.ok(Number.isFinite(Date.parse(peer.presence().busySince)));
+  const started = Date.parse(peer.presence().since);
+  assert.ok(Number.isFinite(started) && started >= Date.parse(announced.startedAt));
+  await until(() => peer.presence().firstMessage === "local first", "the session is not called by its first prompt");
   const text = "remote\nfollow-up";
   assert.deepEqual(await peer.call({ Prompt: { text } }), { Submitted: { busy: true } });
   await until(() => session.getFollowUpMessages().includes(text), "not enqueued as a follow-up");
@@ -190,6 +199,8 @@ test("Pi SDK: real busy turn delivers a follow-up only after its tools and next 
   assert.deepEqual(users(f.requests[2]), ["local first", text]);
   assert.deepEqual(f.requests[2].messages.map(m => m.role).slice(-4), ["assistant", "toolResult", "assistant", "user"]);
   await until(() => !peer.presence().busy, "idle state not published");
+  assert.ok(Date.parse(peer.presence().since) >= started, "an idle session rests since its run ended");
+  assert.equal(peer.presence().firstMessage, "local first");
   assert.deepEqual(await peer.call({ Prompt: { text: "transform" } }), { Submitted: { busy: false } });
   await until(() => f.requests.length === 4, "idle prompt not submitted");
   await session.waitForIdle();
@@ -245,6 +256,15 @@ test("Pi SDK + inbox extension: remote CAS wakes only the origin once; reload pu
   assert.equal(before.prompts, false);
   assert.deepEqual(await peer.call({ Prompt: { text: "not allowed" } }), { Refused: { code: "Offline" } });
   assert.equal(f.inputs.length, 0);
+  // A name is not a prompt: this session takes one, pi sets it as its own /name would, and an empty one clears it.
+  assert.deepEqual(await peer.call({ Rename: { name: " from a browser " } }), { Renamed: { name: "from a browser" } });
+  assert.equal(session.sessionManager.getSessionName(), "from a browser");
+  await until(() => peer.presence().name === "from a browser", "the new name was not published");
+  assert.deepEqual(await peer.call({ Rename: { name: "two\nlines" } }), { Refused: { code: "Invalid" } });
+  assert.deepEqual(await peer.call({ Rename: { name: "" } }), { Renamed: { name: "" } });
+  assert.equal(session.sessionManager.getSessionName(), undefined);
+  await until(() => peer.presence().name === "", "the cleared name was not published");
+  assert.equal(f.inputs.length, 0);
   const returned = await peer.call({ ReadItem: { id: other.id, activityOffset: 0 } });
   assert.equal(returned.Detail.item.title, other.question);
   assert.equal(returned.Detail.item.summary.sessionId, other.sessionId);
@@ -265,15 +285,15 @@ test("Pi SDK + inbox extension: remote CAS wakes only the origin once; reload pu
   const notices = session.sessionManager.getEntries().filter(e => e.type === "custom_message" && e.customType === "inbox-notice");
   assert.deepEqual(notices.map(e => e.details.id), [own.id]);
   const saved = activity(session);
-  assert.deepEqual(saved.map(action => action.id), [other.id, own.id]);
-  assert.ok(saved.every(action => action.kind === "answer"));
+  assert.deepEqual(saved.map(action => [action.kind, action.id]), [["rename", null], ["rename", null], ["answer", other.id], ["answer", own.id]]);
+  assert.ok(!JSON.stringify(saved).includes("from a browser"));
   assert.ok(!JSON.stringify(saved).includes("reply"));
   const latest = checkPonySummary(reinsRow(f.api).summary({}));
   assert.ok(JSON.stringify(latest).includes(own.id));
   assert.ok(!JSON.stringify(latest).includes("origin reply"));
   assert.equal(f.requests.length, 2);
   for (const client of [peer, reopened]) for (const publication of client.frames.filter(f => f.Publish)) {
-    for (const hidden of [own.question, other.context, own.toolCallId, f.cwd, "closed reply", "origin reply"]) {
+    for (const hidden of [own.question, other.context, own.toolCallId, "closed reply", "origin reply"]) {
       assert.equal(JSON.stringify(publication).includes(hidden), false);
     }
   }

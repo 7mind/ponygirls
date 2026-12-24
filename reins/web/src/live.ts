@@ -27,9 +27,15 @@ const action = (change: Change, text: string): api.Change => {
     case 'viewed': return new api.Change_Viewed();
   }
 };
+/** A time a bridge sent, or `null` for none and for one that is no time. */
+const instant = (text: string | undefined): number | null => {
+  const at = text === undefined ? NaN : Date.parse(text);
+  return Number.isNaN(at) ? null : at;
+};
 const asSession = ({route, presence: p}: api.Session): Session => ({
-  key: route, id: p.sessionId, name: p.name, host: p.host, project: p.projectKey, projectName: p.project,
-  busy: p.busy, busySince: p.busySince ? Date.parse(p.busySince) : null, inbox: p.inbox, prompts: p.prompts,
+  key: route, id: p.sessionId, name: p.name, firstMessage: p.firstMessage, host: p.host, user: p.user, cwd: p.cwd,
+  project: p.projectKey, projectName: p.project, started: instant(p.startedAt),
+  busy: p.busy, since: instant(p.since), inbox: p.inbox, prompts: p.prompts,
 });
 const kinds: Record<api.EntryKind, Entry['kind']> = {
   User: 'user', Assistant: 'assistant', Thinking: 'thinking', Call: 'call', Output: 'output', Note: 'note',
@@ -283,6 +289,18 @@ export class LiveClient implements Live {
     const result = await this.request(new api.Target_Session(session.key), new api.Command_Prompt(text));
     if (!result.ok) return result;
     return result.value instanceof api.Result_Submitted ? ok({ busy: result.value.busy }) : fail('uncertain');
+  }
+
+  async rename(session: Session, name: string): Promise<Answer<{ name: string }>> {
+    if (!this.sessions.some(s => s.key === session.key && s.id === session.id)) return fail('offline');
+    const result = await this.request(new api.Target_Session(session.key), new api.Command_Rename(name));
+    if (!result.ok) return result;
+    if (!(result.value instanceof api.Result_Renamed)) return fail('uncertain');
+    // The session said which name it has: it is listed by it now, not only from its next announcement on.
+    const set = result.value.name;
+    this.sessions = this.sessions.map(s => (s.key === session.key ? { ...s, name: set } : s));
+    this.publish();
+    return ok({ name: set });
   }
 
   async network(operation: NetworkAction) {

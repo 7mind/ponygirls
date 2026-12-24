@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { SqliteInboxStore } from "../../ponygirls-inbox/src/store.ts";
 import { childProcess, credentials } from "../src/configuration.ts";
-import { DiskPreferences, DiskTokenFile, localProject } from "../src/node.ts";
+import { DiskPreferences, DiskTokenFile, fromHome, localProject } from "../src/node.ts";
 import { FILENAME, ReinsSettings, SESSION_SETTING } from "../src/settings.ts";
 import { Bridge } from "../src/bridge.ts";
 import { MemoryClock, MemorySession, MemoryTransport } from "../src/memory.ts";
@@ -86,13 +86,29 @@ test("project routing follows resolved identity and is partitioned by host and s
   mkdirSync(first, { recursive: true });
   mkdirSync(second, { recursive: true });
   symlinkSync(first, alias);
-  const project = localProject("test", root, first);
+  const project = localProject("test", "ada", "/home/ada", root, first);
   assert.match(project.projectKey, /^[0-9a-f]{64}$/);
-  assert.equal(project.projectKey, localProject("test", root, alias).projectKey);
-  assert.equal(project.project, localProject("test", root, second).project);
-  assert.notEqual(project.projectKey, localProject("test", root, second).projectKey);
-  assert.notEqual(project.projectKey, localProject("other", root, first).projectKey);
-  assert.notEqual(project.projectKey, localProject("test", join(root, "other"), first).projectKey);
+  assert.equal(project.projectKey, localProject("test", "ada", "/home/ada", root, alias).projectKey);
+  assert.equal(project.project, localProject("test", "ada", "/home/ada", root, second).project);
+  assert.notEqual(project.projectKey, localProject("test", "ada", "/home/ada", root, second).projectKey);
+  assert.notEqual(project.projectKey, localProject("other", "ada", "/home/ada", root, first).projectKey);
+  assert.notEqual(project.projectKey, localProject("test", "ada", "/home/ada", join(root, "other"), first).projectKey);
+});
+
+test("a directory is written from the user's home as ~, and only below that home", t => {
+  const root = temporary(t), home = join(root, "home", "ada"), work = join(home, "work", "repo");
+  mkdirSync(work, { recursive: true });
+  const at = (directory: string) => localProject("test", "ada", home, root, directory).cwd;
+  assert.equal(at(work), "~/work/repo");
+  assert.equal(at(home), "~");
+  // Another user's home begins with the same letters and is not this one.
+  const other = join(root, "home", "adam");
+  mkdirSync(other);
+  assert.equal(at(other), other);
+  assert.equal(fromHome("/srv/data", "/"), "/srv/data");
+  assert.equal(fromHome("/srv/data", ""), "/srv/data");
+  // A home written with a separator at its end is the same home.
+  assert.deepEqual([fromHome("/home/ada/repo", "/home/ada/"), fromHome("/home/ada", "/home/ada//")], ["~/repo", "~"]);
 });
 
 test("a replacement store at the same host and paths cannot inherit a reviewed item's routing key", t => {
@@ -105,7 +121,7 @@ test("a replacement store at the same host and paths cannot inherit a reviewed i
     } finally { store.close(); }
   };
   const attached = () => {
-    const project = localProject("workstation", root, root);
+    const project = localProject("workstation", "ada", "/home/ada", root, root);
     const inbox = project.openInbox();
     try { return project.projectKey; } finally { inbox.close(); }
   };
@@ -125,7 +141,7 @@ test("opting into the inbox retires a prompt-only route before it can address th
   const root = temporary(t), db = join(root, "decisions", "questions.sqlite");
   const session = new MemorySession(), transport = new MemoryTransport();
   const bridge = new Bridge(session, { clock: new MemoryClock(), transport,
-    credentials: () => ({ url: "ws://127.0.0.1", token: "dummy" }), project: () => localProject("test", root, root) });
+    credentials: () => ({ url: "ws://127.0.0.1", token: "dummy" }), project: () => localProject("test", "ada", "/home/ada", root, root) });
   t.after(() => bridge.stop());
   session.flags.prompts = true;
   bridge.start();

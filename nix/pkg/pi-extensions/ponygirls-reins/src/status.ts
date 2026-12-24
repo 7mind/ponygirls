@@ -94,8 +94,8 @@ export function presentation(reading: Reading): { overview: PonySummary; status:
   if (connection.state === "transcript-error") connectionFacts.push(fact("Recent messages", "not sent: session journal unreadable", "reading again on the next poll"));
   const access = [inbox, prompts];
   if (settings && !settings.projectTrusted) access.push(fact("Trust", UNTRUSTED));
-  access.push(presence ? fact("Visible as", presence.name || shortId(presence.sessionId), presence.project, presence.host)
-    : fact("Visible as", "not published"));
+  access.push(presence ? fact("Visible as", presence.name || presence.firstMessage || shortId(presence.sessionId), presence.project,
+    `${presence.user === "" ? "" : `${presence.user}@`}${presence.host}:${presence.cwd}`) : fact("Visible as", "not published"));
   const activity = [fact("Last remote", ...last, ...(recent ? [recent.at] : []))];
   if (recent?.kind === "prompt") activity.push(fact("Submitted", "Offered to Pi, not confirmation that the model received it."));
   if (retryMs !== null) activity.push(fact("While offline", OFFLINE));

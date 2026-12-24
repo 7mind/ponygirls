@@ -2,7 +2,7 @@ import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../Baboon
 import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
 import {Change, Change_JsonCodec} from './Change.js'
 
-export type Command = Command_ListInbox | Command_ReadItem | Command_UpdateItem | Command_Prompt
+export type Command = Command_ListInbox | Command_ReadItem | Command_UpdateItem | Command_Prompt | Command_Rename
 
 export const Command = {
     BaboonDomainVersion: '0.1.0',
@@ -489,6 +489,114 @@ export class Command_Prompt_JsonCodec {
     }
 }
 
+export class Command_Rename implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'reins.api/[reins.api/:#Command]#Rename' as const;
+    private readonly _name: string;
+
+    constructor(name: string) {
+        this._name = name
+    }
+
+    public get name(): string {
+        return this._name;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            name: this._name
+        };
+    }
+
+    public with(overrides: {name?: string}): Command_Rename {
+        return new Command_Rename(
+            'name' in overrides ? overrides.name! : this._name
+        );
+    }
+
+    public static fromPlain(obj: {name: string}): Command_Rename {
+        return new Command_Rename(
+            obj.name
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Command_Rename.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Command_Rename.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#Command]#Rename'
+    public baboonTypeIdentifier() {
+        return Command_Rename.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public baboonSameInVersions() {
+        return Command_Rename.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public baboonForwardReadable() {
+        return Command_Rename.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public baboonMinReaderVersions() {
+        return Command_Rename.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Command'
+    public baboonAdtTypeIdentifier() {
+        return Command_Rename.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Command_Rename_JsonCodec {
+        return Command_Rename_JsonCodec.instance
+    }
+}
+
+export class Command_Rename_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Command_Rename): unknown {
+        if (this !== Command_Rename_JsonCodec.lazyInstance.value) {
+          return Command_Rename_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "name": value.name,
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Command_Rename {
+        if (this !== Command_Rename_JsonCodec .lazyInstance.value) {
+            return Command_Rename_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Command_Rename (
+            obj["name"] as string,
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Command_Rename_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Command_Rename_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#Command]#Rename'
+    public baboonTypeIdentifier() {
+        return Command_Rename_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Command'
+    public baboonAdtTypeIdentifier() {
+        return Command_Rename_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Command_Rename_JsonCodec())
+    public static get instance(): Command_Rename_JsonCodec {
+        return Command_Rename_JsonCodec.lazyInstance.value
+    }
+}
+
 
 export class Command_JsonCodec {
     public encode(ctx: BaboonCodecContext, value: Command): unknown {
@@ -508,6 +616,9 @@ export class Command_JsonCodec {
             if (value instanceof Command_Prompt) {
                 return { "Prompt": Command_Prompt_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
             }
+            if (value instanceof Command_Rename) {
+                return { "Rename": Command_Rename_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
         throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
     }
     public decode(ctx: BaboonCodecContext, json: unknown): Command {
@@ -522,6 +633,7 @@ export class Command_JsonCodec {
                 case "ReadItem": return Command_ReadItem_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "UpdateItem": return Command_UpdateItem_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "Prompt": return Command_Prompt_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "Rename": return Command_Rename_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
             default: throw new Error("Unknown ADT branch: " + key);
         }
     }

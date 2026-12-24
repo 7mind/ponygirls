@@ -19,7 +19,7 @@ test("a saved change still has exactly one local receipt when the socket closes 
     toolCallId: "private-transcript-tool", sessionId: "closed" });
   const bridge = new Bridge(session, { clock, transport,
     credentials: () => ({ url: "ws://127.0.0.1", token: "dummy" }),
-    project: () => ({ host: "machine", project: "repo", projectKey: "4".repeat(64),
+    project: () => ({ host: "machine", user: "ada", cwd: "~/repo", project: "repo", projectKey: "4".repeat(64),
       openInbox: () => ({
         inboxVersion: () => inbox.inboxVersion(),
         execute(command) {
@@ -53,7 +53,9 @@ test("an imported or copied receipt cannot render as this session's remote activ
   const record = { version: 1, sessionId, at, kind: "done", id: "OA7" };
   assert.deepEqual(readAction(record, sessionId), { kind: "done", id: record.id, at });
   assert.equal(readAction(record, "other"), null);
-  for (const receipt of [{ ...record, id: "OA7\x1b[m" }, { ...record, kind: "control" }, { ...record, at: "invalid" }]) {
+  // A rename is of the session, not of an item: its receipt names none.
+  assert.deepEqual(readAction({ ...record, kind: "rename", id: null }, sessionId), { kind: "rename", id: null, at });
+  for (const receipt of [{ ...record, id: "OA7\x1b[m" }, { ...record, kind: "control" }, { ...record, at: "invalid" }, { ...record, kind: "rename" }]) {
     assert.equal(readAction(receipt, sessionId), null);
   }
 });

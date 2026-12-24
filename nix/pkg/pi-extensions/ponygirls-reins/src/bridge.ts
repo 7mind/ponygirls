@@ -1,13 +1,13 @@
 import { ClientFrame_Finish, ClientFrame_Publish, ClientFrame_Transcript } from "@ponygirls/reins-api/reins/api/ClientFrame.js";
-import { Command_Prompt, type Command } from "@ponygirls/reins-api/reins/api/Command.js";
+import { Command_Prompt, Command_Rename, type Command } from "@ponygirls/reins-api/reins/api/Command.js";
 import { Failure } from "@ponygirls/reins-api/reins/api/Failure.js";
 import { Presence } from "@ponygirls/reins-api/reins/api/Presence.js";
-import { type Result, Result_Refused, Result_Submitted } from "@ponygirls/reins-api/reins/api/Result.js";
+import { type Result, Result_Refused, Result_Renamed, Result_Submitted } from "@ponygirls/reins-api/reins/api/Result.js";
 import { completed, type RemoteAction } from "./activity.ts";
 import type { ProjectInbox } from "./inbox.ts";
-import { abbreviated, dispatch, encode } from "./protocol.ts";
+import { abbreviated, dispatch, encode, ending, MAX_NAME } from "./protocol.ts";
 import type { Access } from "./settings.ts";
-import type { Step, Tail } from "./transcript.ts";
+import { LIMITS, oneLine, plainLine, type Spoken, type Step, type Tail } from "./transcript.ts";
 
 export const TIMING = Object.freeze({ pollMs: 1_000, handshakeMs: 15_000, pingTimeoutMs: 60_000, retryMs: 1_000, maxRetryMs: 60_000 });
 /** The transcript waits while the socket holds more than this: it is the one thing sent in bulk, and a later poll
@@ -16,6 +16,10 @@ export const DRAINED_BYTES = 64 * 1024;
 const frame = (step: Step): string => encode(new ClientFrame_Transcript(step.reset, [...step.entries]));
 const LABEL_LENGTH = 256;
 const HOST_LENGTH = 255;
+const PATH_LENGTH = 1024;
+/** What a list shows of a session is one line of bounded length: the server takes nothing else. A name keeps the
+ * spaces inside it. */
+const label = (text: string, limit = LABEL_LENGTH): string => abbreviated(plainLine(text).trim(), limit);
 
 export interface Clock {
   now(): number;
@@ -28,15 +32,26 @@ export interface Session {
   current(): boolean;
   access(): Access;
   name(): string;
+  /** The beginning of the session's first prompt on one line, or empty before it. */
+  firstMessage(): string;
+  /** When the session was created, if its journal says. */
+  startedAt(): string | undefined;
+  /** The last prompt or reply written in it; `null` where nobody has spoken. */
+  spoken(): Spoken | null;
   isIdle(): boolean;
   offer(text: string): void;
+  /** Gives the session a name, or with an empty one takes its name away. Returns the name it then has. */
+  rename(name: string): string;
   record(action: RemoteAction): void;
   /** A reader of the session's recent conversation that has sent nothing yet. */
   tail(): Tail;
 }
 
+/** `user` and `cwd`: who runs this Pi and in which directory, as a person would write them (the home as `~`). */
 export interface LocalProject {
   readonly host: string;
+  readonly user: string;
+  readonly cwd: string;
   readonly project: string;
   readonly projectKey: string;
   openInbox(): Pick<ProjectInbox, "inboxVersion" | "execute" | "close">;
@@ -114,6 +129,8 @@ export class Bridge {
   private retryAt = 0;
   private delay: number = TIMING.retryMs;
   private busySince: string | undefined;
+  /** When the session came to rest; before its first run under this bridge, what its journal says. */
+  private idleSince: (() => string | undefined) | null = null;
   private state: BridgeState = "stopped";
   private unrecovered = false;
 
@@ -156,6 +173,8 @@ export class Bridge {
 
   settled(): void {
     this.busySince = undefined;
+    const at = this.ports.clock.timestamp();
+    this.idleSince = () => at;
     this.refresh();
   }
 
@@ -215,7 +234,7 @@ export class Bridge {
     try { credentials = this.ports.credentials(); } catch { this.retry("configuration-error"); return; }
     try {
       this.project ??= this.ports.project();
-      if (!this.project.host.trim() || this.project.host.length > HOST_LENGTH ||
+      if (!label(this.project.host, HOST_LENGTH) || this.project.host.length > HOST_LENGTH ||
           !this.session.sessionId.trim() || this.session.sessionId.length > LABEL_LENGTH) throw new Error("Invalid Reins identity");
     } catch { this.retry("project-error"); return; }
     try {
@@ -264,9 +283,12 @@ export class Bridge {
         return;
       }
       const busy = !this.session.isIdle();
-      const presence = new Presence(project.host, project.projectKey, abbreviated(project.project, LABEL_LENGTH),
-        this.session.sessionId, abbreviated(this.session.name(), LABEL_LENGTH), busy, busy ? this.busySince : undefined,
-        this.inbox !== null, access.prompts, version);
+      // Before the first run under this bridge the session rests since someone last spoke in it, which its journal
+      // may not date; only one in which nobody has spoken rests since it began.
+      this.idleSince ??= () => { const spoken = this.session.spoken(); return spoken === null ? this.session.startedAt() : spoken.at; };
+      const presence = new Presence(label(project.host, HOST_LENGTH), label(project.user), ending(plainLine(project.cwd), PATH_LENGTH), project.projectKey, label(project.project),
+        this.session.sessionId, label(this.session.name()), abbreviated(oneLine(this.session.firstMessage()), LIMITS.title), this.session.startedAt(),
+        busy, busy ? this.busySince : this.idleSince(), this.inbox !== null, access.prompts, version);
       const frame = encode(new ClientFrame_Publish(presence));
       if (link.published !== frame) link.socket.send(frame);
       link.published = frame;
@@ -300,6 +322,10 @@ export class Bridge {
 
   private perform(command: Command | null, advertised: Access, current: Access): Result {
     if (command === null) return new Result_Refused(Failure.Invalid);
+    // A name is not a prompt and touches no inbox: a session that is listed takes one, whatever it shares.
+    if (command instanceof Command_Rename) {
+      try { return new Result_Renamed(label(this.session.rename(command.name), MAX_NAME)); } catch { return new Result_Refused(Failure.Uncertain); }
+    }
     if (command instanceof Command_Prompt) {
       if (!advertised.prompts || !current.prompts) return new Result_Refused(Failure.Offline);
       const busy = !this.session.isIdle();
@@ -325,7 +351,13 @@ export class Bridge {
       if (this.link !== link || !link.socket.isOpen()) return;
       const sending = this.access();
       if (sending === null || this.link !== link) return;
-      const allowed = request.command === null || (request.command instanceof Command_Prompt ? sending.prompts : sending.inbox);
+      const allowed = request.command === null || request.command instanceof Command_Rename ||
+        (request.command instanceof Command_Prompt ? sending.prompts : sending.inbox);
+      // A new name is announced before the word that it was set: no list a browser gets after that word has the old one.
+      if (result instanceof Result_Renamed) {
+        this.publish(link, sending);
+        if (this.link !== link || !link.socket.isOpen()) return;
+      }
       link.socket.send(encode(new ClientFrame_Finish(request.ticket, allowed ? result : new Result_Refused(Failure.Offline))));
       this.publish(link, sending);
     } catch { this.retry("disconnected"); }

@@ -4,7 +4,7 @@ import {Failure, Failure_JsonCodec} from './Failure.js'
 import {Item, Item_JsonCodec} from './Item.js'
 import {Summary, Summary_JsonCodec} from './Summary.js'
 
-export type Result = Result_Page | Result_Detail | Result_Saved | Result_Submitted | Result_Refused
+export type Result = Result_Page | Result_Detail | Result_Saved | Result_Submitted | Result_Renamed | Result_Refused
 
 export const Result = {
     BaboonDomainVersion: '0.1.0',
@@ -471,6 +471,114 @@ export class Result_Submitted_JsonCodec {
     }
 }
 
+export class Result_Renamed implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'reins.api/[reins.api/:#Result]#Renamed' as const;
+    private readonly _name: string;
+
+    constructor(name: string) {
+        this._name = name
+    }
+
+    public get name(): string {
+        return this._name;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            name: this._name
+        };
+    }
+
+    public with(overrides: {name?: string}): Result_Renamed {
+        return new Result_Renamed(
+            'name' in overrides ? overrides.name! : this._name
+        );
+    }
+
+    public static fromPlain(obj: {name: string}): Result_Renamed {
+        return new Result_Renamed(
+            obj.name
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Result_Renamed.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Result_Renamed.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#Result]#Renamed'
+    public baboonTypeIdentifier() {
+        return Result_Renamed.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public baboonSameInVersions() {
+        return Result_Renamed.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public baboonForwardReadable() {
+        return Result_Renamed.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public baboonMinReaderVersions() {
+        return Result_Renamed.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Result'
+    public baboonAdtTypeIdentifier() {
+        return Result_Renamed.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Result_Renamed_JsonCodec {
+        return Result_Renamed_JsonCodec.instance
+    }
+}
+
+export class Result_Renamed_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Result_Renamed): unknown {
+        if (this !== Result_Renamed_JsonCodec.lazyInstance.value) {
+          return Result_Renamed_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "name": value.name,
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Result_Renamed {
+        if (this !== Result_Renamed_JsonCodec .lazyInstance.value) {
+            return Result_Renamed_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Result_Renamed (
+            obj["name"] as string,
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '0.1.0'
+    public baboonDomainVersion() {
+        return Result_Renamed_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'reins.api'
+    public baboonDomainIdentifier() {
+        return Result_Renamed_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'reins.api/[reins.api/:#Result]#Renamed'
+    public baboonTypeIdentifier() {
+        return Result_Renamed_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'reins.api/:#Result'
+    public baboonAdtTypeIdentifier() {
+        return Result_Renamed_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Result_Renamed_JsonCodec())
+    public static get instance(): Result_Renamed_JsonCodec {
+        return Result_Renamed_JsonCodec.lazyInstance.value
+    }
+}
+
 export class Result_Refused implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
     public readonly $type = 'reins.api/[reins.api/:#Result]#Refused' as const;
     private readonly _code: Failure;
@@ -598,6 +706,9 @@ export class Result_JsonCodec {
             if (value instanceof Result_Submitted) {
                 return { "Submitted": Result_Submitted_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
             }
+            if (value instanceof Result_Renamed) {
+                return { "Renamed": Result_Renamed_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
             if (value instanceof Result_Refused) {
                 return { "Refused": Result_Refused_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
             }
@@ -615,6 +726,7 @@ export class Result_JsonCodec {
                 case "Detail": return Result_Detail_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "Saved": return Result_Saved_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "Submitted": return Result_Submitted_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "Renamed": return Result_Renamed_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "Refused": return Result_Refused_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
             default: throw new Error("Unknown ADT branch: " + key);
         }

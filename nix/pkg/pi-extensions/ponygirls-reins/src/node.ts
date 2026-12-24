@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import { readJsonPreferences, withFileLock, writeJsonPreferences } from "@ponygirls/pi-settings";
 import WebSocket from "ws";
 import { projectDisplayName, resolveProject } from "../../ponygirls-inbox/src/project.ts";
@@ -39,14 +39,24 @@ export class DiskTokenFile implements TokenFile {
   }
 }
 
-export function localProject(host: string, agentDir: string, cwd: string): LocalProject {
+/** A directory as its user writes it: below their home, from `~`. A home may be written with a separator at its
+ * end; no home, or the root as one, shortens nothing. */
+export function fromHome(directory: string, home: string): string {
+  let end = home.length;
+  while (end > 1 && home[end - 1] === sep) end--;
+  const base = home.slice(0, end);
+  if (base === "" || base === sep) return directory;
+  return directory === base ? "~" : directory.startsWith(base + sep) ? "~" + directory.slice(base.length) : directory;
+}
+
+export function localProject(host: string, user: string, home: string, agentDir: string, cwd: string): LocalProject {
   const path = resolve(agentDir, "decisions", "questions.sqlite");
   const open = inboxOpener(process.env.PI_INBOX_POSTGRES_CONFIG);
   const identity = resolveProject(cwd);
   const key = (database: string) => createHash("sha256").update(JSON.stringify([host, path, identity, database])).digest("hex");
   let projectKey = key("");
   return {
-    host, project: projectDisplayName(identity), get projectKey() { return projectKey; },
+    host, user, cwd: fromHome(cwd, home), project: projectDisplayName(identity), get projectKey() { return projectKey; },
     openInbox() {
       const store = open(path);
       try {

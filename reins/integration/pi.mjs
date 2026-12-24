@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { hostname, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium } from '../web/node_modules/playwright-core/index.mjs';
@@ -106,7 +107,12 @@ const exercise = backend => withDemo(async ({ root, base }) => {
       assert.equal(store.get(cwd, question.id).answer, question.options[0]);
       const desktop = await operator(browser, base, 1280);
       await desktop.locator('[data-act=nav][data-v=sessions]:visible').first().click();
-      await desktop.locator('[data-act=open-session]:visible').first().click();
+      // The real session is listed by who runs it and where: this process, in a directory below its home.
+      const row = desktop.locator('[data-act=open-session]:visible').first();
+      await row.waitFor();
+      assert.equal(await desktop.locator('.r-pane-list .r-group-head strong').innerText(), `${userInfo().username}@${hostname()}`);
+      assert.equal(await row.locator('.r-path').getAttribute('title'), '~/project');
+      await row.click();
       const prompt = 'Review the synthetic example.';
       await desktop.locator('textarea[data-draft=session]').fill(prompt);
       await desktop.locator('[data-act=prompt]').click();
@@ -115,9 +121,24 @@ const exercise = backend => withDemo(async ({ root, base }) => {
       await desktop.locator('.r-line-user .r-line-text', { hasText: prompt }).waitFor();
       await desktop.locator('.r-line-user + .r-line-assistant .r-line-text', { hasText: 'synthetic response' }).waitFor();
       assert.equal(await desktop.locator('.r-line-user .r-line-text', { hasText: prompt }).count(), 1);
+      // The session has no name: it is called by its first prompt, which the answer to its question was not.
+      const title = desktop.locator('.r-s-title'), listed = desktop.locator('.r-pane-list .r-sess-name');
+      assert.equal(session.sessionManager.getSessionName(), undefined);
+      await listed.filter({ hasText: prompt }).waitFor();
+      // A name written in the browser is set by Pi itself; one set in Pi reaches the browser; an empty one takes it away.
+      const name = async value => { await desktop.locator('[data-act=rename-open]').click(); await desktop.locator('input[data-draft=rename]').fill(value); await desktop.keyboard.press('Enter'); };
+      await name('  from the browser ');
+      await listed.filter({ hasText: /^from the browser$/ }).waitFor();
+      assert.equal(session.sessionManager.getSessionName(), 'from the browser');
+      assert.equal(await title.innerText(), 'from the browser');
+      session.setSessionName('from pi');
+      await listed.filter({ hasText: /^from pi$/ }).waitFor();
+      await name('');
+      await listed.filter({ hasText: prompt }).waitFor();
+      assert.equal(session.sessionManager.getSessionName(), undefined);
       assert.deepEqual(errors, []);
       assert.equal(existsSync(join(root, 'agent', 'decisions', 'questions.sqlite')), backend === 'SQLite');
-      console.log(`Reins: mobile answer → ${backend} and origin turn; desktop prompt → Pi provider → session page`);
+      console.log(`Reins: mobile answer → ${backend} and origin turn; desktop prompt → Pi provider → session page; name → Pi and back`);
     } finally { await runtime.dispose(); store.close(); }
   } finally { await browser.close(); }
 });

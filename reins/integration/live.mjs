@@ -3,9 +3,9 @@ import { once, on } from 'node:events';
 import { test } from 'node:test';
 import { BaboonCodecContext } from '../web/.cache/test/generated/typescript/BaboonSharedRuntime.js';
 import {
-  ClientFrame, ClientFrame_Call, ClientFrame_Finish, ClientFrame_Publish, Command_Prompt, Command_ReadItem,
+  ClientFrame, ClientFrame_Call, ClientFrame_Finish, ClientFrame_Publish, Command_Prompt, Command_ReadItem, Command_Rename,
   Content_Question, Failure, Item, ItemStatus, NetworkRequest, NetworkRequest_Connect, NetworkRequest_Disconnect,
-  NetworkRequest_Status, NetworkState, NetworkStatus, Presence, Result_Detail, Result_Refused, ServerFrame,
+  NetworkRequest_Status, NetworkState, NetworkStatus, Presence, Result_Detail, Result_Refused, Result_Renamed, ServerFrame,
   ServerFrame_Dispatch, ServerFrame_Reply, ServerFrame_Roster, Summary, Target_Project, Target_Session,
 } from '../web/.cache/test/generated/typescript/reins/api/index.js';
 import { withDemo } from './server.mjs';
@@ -66,8 +66,12 @@ test('login, enroll, pair, read, revoke: the issued token never authorizes an op
     try {
       assert.equal((await browser.read(ServerFrame_Roster)).sessions.length, 0);
       const projectKey = '1'.repeat(64);
-      agent.send(new ClientFrame_Publish(new Presence('sample', projectKey, 'workspace', 's', 'demo', false, undefined, true, true, '1')));
+      // A session is listed as it announced itself: where it runs, what it is called and since when.
+      const began = new Date().toISOString();
+      const announced = new Presence('sample', 'ada', '~/workspace', projectKey, 'workspace', 's', 'demo', 'Find the knot 🪢', began, false, began, true, true, '1');
+      agent.send(new ClientFrame_Publish(announced));
       const [session] = (await browser.read(ServerFrame_Roster)).sessions;
+      assert.deepEqual(session.presence, announced);
       browser.send(new ClientFrame_Call(1, new Target_Project(projectKey), new Command_ReadItem('Q17', 0)));
       const dispatched = await agent.read(ServerFrame_Dispatch);
       assert.equal(dispatched.command.id, 'Q17');
@@ -78,15 +82,22 @@ test('login, enroll, pair, read, revoke: the issued token never authorizes an op
       const reply = await browser.read(ServerFrame_Reply);
       assert.equal(reply.id, 1);
       assert.deepEqual(reply.result.item, item);
+      // A name goes to the one session and comes back as that session set it.
+      browser.send(new ClientFrame_Call(2, new Target_Session(session.route), new Command_Rename(' importer ')));
+      const naming = await agent.read(ServerFrame_Dispatch);
+      assert.deepEqual(naming.command, new Command_Rename(' importer '));
+      agent.send(new ClientFrame_Finish(naming.ticket, new Result_Renamed('importer')));
+      const named = await browser.read(ServerFrame_Reply);
+      assert.deepEqual([named.id, named.result], [2, new Result_Renamed('importer')]);
       const revoked = await request(accounts + '/tokens/' + encodeURIComponent(token.id) + '/revoke', {}, auth);
       assert.ok(revoked.ok);
-      browser.send(new ClientFrame_Call(2, new Target_Session(session.route), new Command_Prompt('Do not deliver')));
+      browser.send(new ClientFrame_Call(3, new Target_Session(session.route), new Command_Prompt('Do not deliver')));
       // The heartbeat can notice revocation before the browser makes its call.
       const first = await browser.read(ServerFrame_Roster, ServerFrame_Reply);
       const roster = first instanceof ServerFrame_Roster ? first : await browser.read(ServerFrame_Roster);
       const lost = first instanceof ServerFrame_Reply ? first : await browser.read(ServerFrame_Reply);
       assert.equal(roster.sessions.length, 0);
-      assert.equal(lost.id, 2);
+      assert.equal(lost.id, 3);
       assert.ok(lost.result instanceof Result_Refused);
       assert.ok([Failure.Offline, Failure.Uncertain].includes(lost.result.code));
       assert.ok(await agent.ended(), 'a revoked bridge received a frame');

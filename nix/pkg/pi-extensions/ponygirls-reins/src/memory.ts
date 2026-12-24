@@ -2,7 +2,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { JournalSource } from "@ponygirls/pi-settings";
 import type { Clock, Connection, Credentials, Events, Session, Transport } from "./bridge.ts";
 import type { Access, Overrides, Preferences, SettingsContext } from "./settings.ts";
-import { TranscriptFeed, type Branch, type Tail } from "./transcript.ts";
+import { TranscriptFeed, type Branch, type Spoken, type Tail } from "./transcript.ts";
 import type { TokenFile } from "./configuration.ts";
 import type { RemoteAction } from "./activity.ts";
 
@@ -31,6 +31,9 @@ export class MemorySession implements Session, SettingsContext {
   active = true;
   idle = true;
   label = "";
+  first = "";
+  created: string | undefined = undefined;
+  said: Spoken | null = null;
   flags: Access = { inbox: false, prompts: false };
   readonly prompts: string[] = [];
   readonly activity: RemoteAction[] = [];
@@ -61,6 +64,11 @@ export class MemorySession implements Session, SettingsContext {
   current(): boolean { return this.active; }
   access(): Access { return this.flags; }
   name(): string { return this.label; }
+  firstMessage(): string { return this.first; }
+  startedAt(): string | undefined { return this.created; }
+  spoken(): Spoken | null { return this.said; }
+  /** As pi: a name is one line without space around it. */
+  rename(name: string): string { this.label = name.replace(/[\r\n]+/g, " ").trim(); return this.label; }
   isIdle(): boolean { return this.idle; }
   offer(text: string): void { this.prompts.push(text); this.idle = false; }
   record(action: RemoteAction): void { this.activity.push(action); }

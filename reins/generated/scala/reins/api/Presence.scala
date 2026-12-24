@@ -5,12 +5,16 @@ import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, Baboon
 package reins.api {
   final case class Presence(
     host: String,
+    user: String,
+    cwd: String,
     projectKey: String,
     project: String,
     sessionId: String,
     name: String,
+    firstMessage: String,
+    startedAt: Option[String],
     busy: Boolean,
-    busySince: Option[String],
+    since: Option[String],
     inbox: Boolean,
     prompts: Boolean,
     inboxVersion: String
@@ -44,12 +48,16 @@ package reins.api {
       
       Json.obj(
         "host" -> Json.fromString(value.host),
+        "user" -> Json.fromString(value.user),
+        "cwd" -> Json.fromString(value.cwd),
         "projectKey" -> Json.fromString(value.projectKey),
         "project" -> Json.fromString(value.project),
         "sessionId" -> Json.fromString(value.sessionId),
         "name" -> Json.fromString(value.name),
+        "firstMessage" -> Json.fromString(value.firstMessage),
+        "startedAt" -> value.startedAt.map(v => Json.fromString(v)).getOrElse(Json.Null),
         "busy" -> Json.fromBoolean(value.busy),
-        "busySince" -> value.busySince.map(v => Json.fromString(v)).getOrElse(Json.Null),
+        "since" -> value.since.map(v => Json.fromString(v)).getOrElse(Json.Null),
         "inbox" -> Json.fromBoolean(value.inbox),
         "prompts" -> Json.fromBoolean(value.prompts),
         "inboxVersion" -> Json.fromString(value.inboxVersion)
@@ -64,16 +72,20 @@ package reins.api {
       wire.asObject match {
         case Some(jsonObject) => for {
             host <- getField(jsonObject, "host").flatMap(v => decodeString(v.hcursor))
+            user <- getField(jsonObject, "user").flatMap(v => decodeString(v.hcursor))
+            cwd <- getField(jsonObject, "cwd").flatMap(v => decodeString(v.hcursor))
             projectKey <- getField(jsonObject, "projectKey").flatMap(v => decodeString(v.hcursor))
             project <- getField(jsonObject, "project").flatMap(v => decodeString(v.hcursor))
             sessionId <- getField(jsonObject, "sessionId").flatMap(v => decodeString(v.hcursor))
             name <- getField(jsonObject, "name").flatMap(v => decodeString(v.hcursor))
+            firstMessage <- getField(jsonObject, "firstMessage").flatMap(v => decodeString(v.hcursor))
+            startedAt <- getField(jsonObject, "startedAt").flatMap(v => decodeOption(decodeString)(v.hcursor))
             busy <- getField(jsonObject, "busy").flatMap(v => decodeBoolean(v.hcursor))
-            busySince <- getField(jsonObject, "busySince").flatMap(v => decodeOption(decodeString)(v.hcursor))
+            since <- getField(jsonObject, "since").flatMap(v => decodeOption(decodeString)(v.hcursor))
             inbox <- getField(jsonObject, "inbox").flatMap(v => decodeBoolean(v.hcursor))
             prompts <- getField(jsonObject, "prompts").flatMap(v => decodeBoolean(v.hcursor))
             inboxVersion <- getField(jsonObject, "inboxVersion").flatMap(v => decodeString(v.hcursor))
-          } yield Presence(host,projectKey,project,sessionId,name,busy,busySince,inbox,prompts,inboxVersion)
+          } yield Presence(host,user,cwd,projectKey,project,sessionId,name,firstMessage,startedAt,busy,since,inbox,prompts,inboxVersion)
         case _ => Left(new IllegalArgumentException("Cannot decode $wire to Presence: object expected"))
       }
     }

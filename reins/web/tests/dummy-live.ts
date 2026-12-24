@@ -7,7 +7,7 @@ import { TAIL_ENTRIES } from '../src/model.js';
 /** `transcripts`: by route, what the server has said it holds of a session's recent conversation; a listed
  * session without an entry here is one the server has said nothing about yet. */
 export interface World { connection: Snapshot['connection']; sessions: Session[]; items: Detail[]; network: Network; transcripts: Record<string, Entry[]> }
-type Call = 'read' | 'update' | 'prompt' | 'network';
+type Call = 'read' | 'update' | 'prompt' | 'rename' | 'network';
 
 export class DummyLive implements Live {
   readonly calls: { readonly call: Call; readonly key: string; readonly text: string }[] = [];
@@ -71,6 +71,15 @@ export class DummyLive implements Live {
       const busy = found.busy;
       found.busy = true;
       return { ok: true, value: { busy } };
+    });
+  }
+  rename(session: Session, name: string): Promise<Answer<{ name: string }>> {
+    return this.answer('rename', session.key, name, () => {
+      const found = this.world.sessions.find((candidate) => candidate.key === session.key);
+      if (found === undefined) return { ok: false, error: 'offline' };
+      // As Pi: the name it sets has no space around it.
+      found.name = name.trim();
+      return { ok: true, value: { name: found.name } };
     });
   }
   network(action: NetworkAction): Promise<Answer<Network>> {

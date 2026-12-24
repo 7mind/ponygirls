@@ -11,7 +11,14 @@ Create an access token in your Reins account. Put the issued token alone in a pr
 
 ## Choose access
 
-Both switches start off. Either publishes session and project identifiers, display names, host, busy state and capabilities, and sends the session's recent messages. Trust the server with all of that and whatever you enable:
+Both switches start off. Either lists the session for your signed-in browsers and sends its recent messages. Trust the server with all of that and whatever you enable. What a listed session says of itself:
+
+- the host, the OS user that runs Pi and its directory, written from the home as `~`; the project's name and an identifier of its inbox;
+- the session's id, its name and, for telling sessions without a name apart, the first 160 characters of its first prompt on one line;
+- when it was created, whether it is working, and since when it works or rests; which of the two switches are on.
+
+A listed session can be renamed from a browser, with either switch: Pi sets the name as `/name` does, an empty one takes the name away, and the transcript gets a marker that says so without the name.
+
 
 - **Share project inbox** lets signed-in browsers review and update this project's inbox, including items from closed sessions. Another enabled Pi can keep the inbox available when you disconnect.
 - **Accept prompts** lets signed-in browsers send user messages with this session's permissions. Busy sessions take follow-ups. Submitted means offered to Pi, not necessarily received by a model. Disconnecting cannot withdraw an already submitted message.
@@ -22,4 +29,4 @@ Tab changes scope. Space toggles, `r` inherits, Ctrl-S saves the selected scope,
 
 **Border indicator.** While either switch is on for the session, `🪢` stands on the editor's bottom border: on the standard chip while Reins works, on the red chip in every state that `/reins` reports as an error (reconnecting, a rejected token or server, an unreadable inbox or journal). A first connection attempt counts as working; after a failure the indicator stays red until a connection works again. Where no chip is drawn (below 120 columns, or a theme that gives no fill) a failure is `🪢!`. While Reins is off or not configured there is no indicator.
 
-Only interactive Pi connects. Reins does not queue offline requests or replay prompts. Local transcript markers identify submitted prompts and saved inbox changes without their text.
+Only interactive Pi connects. Reins does not queue offline requests or replay prompts. Local transcript markers identify submitted prompts, saved inbox changes and renames without their text.

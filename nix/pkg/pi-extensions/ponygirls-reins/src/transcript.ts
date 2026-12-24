@@ -1,4 +1,5 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { JournalTail, type JournalSource } from "@ponygirls/pi-settings";
 import { Entry } from "@ponygirls/reins-api/reins/api/Entry.js";
 import { EntryKind } from "@ponygirls/reins-api/reins/api/EntryKind.js";
 import { abbreviated } from "./protocol.ts";
@@ -7,7 +8,7 @@ import { abbreviated } from "./protocol.ts";
  * `text` is the server's limit for one entry, `aside` this bridge's own for what is read in passing.
  * A whole tail travels in one frame, so that a receiver never holds half of one: cleaned text takes at most three
  * bytes a unit on the wire, which keeps `size` units with their entries below the frame limit of 1 MiB. */
-export const LIMITS = Object.freeze({ entries: 200, size: 256 * 1024, text: 8000, aside: 2000, value: 500, label: 128 });
+export const LIMITS = Object.freeze({ entries: 200, size: 256 * 1024, text: 8000, aside: 2000, value: 500, label: 128, title: 160 });
 
 /** The part of pi's session manager a transcript reader uses, for one journal. Neither call copies the journal. */
 export interface Branch {
@@ -31,7 +32,25 @@ const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 
 /** Text as a browser can show it and the wire can carry it: tool output holds terminal escapes, NULs and halves of surrogate pairs. */
 function clean(text: string): string {
-  return text.toWellFormed().replace(/\r\n?/g, "\n").replace(ESCAPES, "").replace(CONTROLS, "");
+  // Well formed again at the end: an escape of bounded length can end between the halves of a surrogate pair.
+  return text.toWellFormed().replace(/\r\n?/g, "\n").replace(ESCAPES, "").replace(CONTROLS, "").toWellFormed();
+}
+
+/** A text on one line, as a list shows it: nothing a terminal wrote for itself, every run of white space one space. */
+export function oneLine(text: string): string {
+  return clean(text).replace(/\s+/g, " ").trim();
+}
+
+/** A name or a path on one line, otherwise as it is written: a line break or a tab in it becomes a space, and the
+ * spaces it has stay, so that two names or directories that differ are not shown as one. */
+export function plainLine(text: string): string {
+  return clean(text).replace(/[\t\n\u2028\u2029]/g, " ");
+}
+
+/** A time as the wire carries it, or undefined for what is no time. */
+export function instant(value: unknown): string | undefined {
+  const time = typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(time) ? new Date(time).toISOString() : undefined;
 }
 
 /** The beginning and the end of a long text: an answer's conclusion and a command's error are at the end. */
@@ -59,7 +78,7 @@ function unpadded(text: string): string {
 
 function line(at: string, kind: EntryKind, label: string, raw: string, limit: number, failed = false): Entry {
   const { text, cut } = shortened(unpadded(clean(raw)), limit);
-  return new Entry(at, kind, abbreviated(clean(label).replace(/\s+/g, " ").trim(), LIMITS.label), text, cut, failed);
+  return new Entry(at, kind, abbreviated(oneLine(label), LIMITS.label), text, cut, failed);
 }
 
 function plain(content: unknown): string {
@@ -114,8 +133,7 @@ function message(at: string, value: unknown): Entry[] {
  * for the system prompt, and for what pi itself hides. The journal may have been imported, so shapes are checked. */
 export function lines(entry: SessionEntry): Entry[] {
   const source: Record<string, unknown> = { ...entry };
-  const time = typeof source.timestamp === "string" ? Date.parse(source.timestamp) : NaN;
-  const at = Number.isFinite(time) ? new Date(time).toISOString() : "";
+  const at = instant(source.timestamp) ?? "";
   const text = (value: unknown) => typeof value === "string" ? value : "";
   switch (source.type) {
     case "message": return message(at, source.message);
@@ -127,6 +145,63 @@ export function lines(entry: SessionEntry): Entry[] {
 }
 
 function weight(entry: Entry): number { return entry.text.length + entry.label.length + entry.at.length; }
+
+/** Who spoke in a journal entry, if it is a prompt or a reply, and the message that says what. */
+function spoken(entry: SessionEntry): { readonly role: "user" | "assistant"; readonly message: Record<string, unknown> } | null {
+  const source: Record<string, unknown> = { ...entry };
+  const message = source.type === "message" && record(source.message) ? source.message : null;
+  return message !== null && (message.role === "user" || message.role === "assistant") ? { role: message.role, message } : null;
+}
+
+/** The beginning of a session's first prompt on one line: what pi's own list of sessions calls a session that has
+ * no name. As there, a prompt is its text; one that is only an image is not the first. The journal is read once,
+ * then only what was added to it, until a prompt is found: a session's first prompt never becomes another one,
+ * also when nothing of it is left to show. */
+export class FirstPrompt {
+  private readonly journal = new JournalTail();
+  private found: string | null = null;
+
+  read(source: JournalSource): string {
+    if (this.found !== null) return this.found;
+    for (const entry of this.journal.advance(source).entries) {
+      const said = spoken(entry);
+      if (said === null || said.role !== "user") continue;
+      const content = said.message.content;
+      const text = typeof content === "string" ? content : !Array.isArray(content) ? ""
+        : content.flatMap(block => record(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []).join(" ");
+      if (text === "") continue;
+      // Only its beginning is shown; a prompt of megabytes is not cleaned to find it.
+      this.found = abbreviated(oneLine(text.trimStart().slice(0, LIMITS.title * 16)), LIMITS.title);
+      return this.found;
+    }
+    return "";
+  }
+}
+
+/** That someone spoke in a session, and when: `at` is absent where its journal does not tell the time. */
+export interface Spoken { readonly at: string | undefined }
+const UNTOLD: Spoken = { at: undefined };
+
+/** The newest prompt or reply on the session's branch; `null` where the branch was read to its root and nobody
+ * has spoken. As pi, a branch ends at an entry without a parent, whatever a journal uses for ids, and a message's
+ * own time comes before its entry's; a time that is none is no time. An imported journal can name an entry as its
+ * own ancestor, or one it does not hold: of such a branch nothing is told. */
+export function lastSpoken(branch: Branch): Spoken | null {
+  const passed = new Set<string>();
+  for (let id = branch.getLeafId(); id;) {
+    if (passed.has(id)) return UNTOLD;
+    passed.add(id);
+    const entry = branch.getEntry(id);
+    if (entry === undefined) return UNTOLD;
+    const said = spoken(entry);
+    if (said !== null) {
+      const own = said.message.timestamp, time = typeof own === "number" ? new Date(own).getTime() : NaN;
+      return { at: Number.isNaN(time) ? instant(entry.timestamp) : new Date(time).toISOString() };
+    }
+    id = entry.parentId;
+  }
+  return null;
+}
 
 /** One reader's view of a session's branch: the newest entries first, then only what was added since.
  * Entries never change and keep their parents, so the leaf alone says what the branch is, and reaching the leaf
