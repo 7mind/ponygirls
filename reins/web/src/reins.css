@@ -133,6 +133,10 @@ body.r-shell { height: 100dvh; overflow: hidden; }
 .r-list-head { flex: none; display: flex; align-items: center; gap: var(--s2); padding: var(--s3) var(--s4); border-bottom: 1px solid var(--border); }
 .r-list-head .r-seg { flex: 1; }
 .r-list-head .r-seg button { flex: 1; justify-content: center; }
+/* The filter of the session list: a text field with its mark inside it, on the left. */
+.r-filter { position: relative; flex: 1; min-width: 0; display: flex; align-items: center; }
+.r-filter .r-icon { position: absolute; left: var(--s3); color: var(--text-faint); pointer-events: none; }
+.r-filter .r-input { padding-left: calc(var(--s3) + 16px + var(--s2)); }
 .r-group-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: baseline; gap: var(--s2); padding: var(--s2) var(--s4); background: var(--bg-sunken); border-bottom: 1px solid var(--border); font-size: var(--text-xs); color: var(--text-muted); min-width: 0; }
 .r-group-head strong { color: var(--text); font-weight: 600; font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .r-group-head .r-at { color: var(--text-muted); white-space: nowrap; }

@@ -239,6 +239,138 @@ await scenario('beside the list a wide screen opens the first session; j and k m
   check(await page.inputValue('.r-composer textarea[readonly]') === 'jk' && await watched() === null, 'a session that left is not replaced by another while its unsent text is there');
 });
 
+await scenario('a filter above many sessions narrows the list by what is typed, and only the list: the open session, the count of all and what is sent stay', 1280, 800, async (page, check) => {
+  const field = 'input[data-draft="filter"]', clear = '[data-act="filter-clear"]';
+  const rows = () => page.locator('.r-pane-list .r-row-item').evaluateAll((rows) => rows.map((row) => row.dataset.key).join(' '));
+  const groups = () => page.locator('.r-pane-list section').evaluateAll((sections) => sections.map((section) => `${section.querySelector('.r-group-head strong').textContent} ${section.querySelector('.r-group-head .r-num').textContent}`).join(', '));
+  const current = () => page.evaluate(() => document.querySelector('.r-row-item[aria-current="true"]')?.dataset.key ?? null);
+  const watched = () => page.evaluate(() => window.fixture.live.watched);
+  const focused = () => page.evaluate((selector) => document.activeElement?.matches(selector) === true, field);
+  const all = () => text(page, '.r-nav [data-v="sessions"] .r-count');
+  const calls = () => page.evaluate(() => JSON.stringify(window.fixture.live.calls));
+  const connect = (...sessions) => page.evaluate((sessions) => { const f = window.fixture; for (const session of sessions) f.world.sessions.push({ ...f.world.sessions[0], firstMessage: '', busy: false, ...session }); f.live.emit(); }, sessions);
+  const ops = { user: 'ops', cwd: '/srv/work', project: 'p-harbor', projectName: 'harbor' };
+  await page.click('.r-nav [data-v="sessions"]'); await settle(page);
+  const sent = await calls();
+  // Six sessions are their own overview; the seventh brings the field.
+  await connect({ key: 'route-5', id: 's-bill', name: 'billing-export', started: Date.UTC(2026, 0, 15, 13, 50) }, { ...ops, key: 'route-6', id: 's-bench', name: 'parser-bench', host: 'wren' }); await settle(page);
+  check(await page.locator(field).count() === 0 && await all() === '6', 'six sessions are listed without a filter');
+  await page.focus('.r-row-item[data-key="route-4"]');
+  await connect({ ...ops, key: 'route-7', id: 's-deploy', name: 'deploy-check', host: 'heron' }); await settle(page);
+  check(await page.locator(field).isVisible() && await rows() === 'route-7 route-5 route-1 route-3 route-2 route-6 route-4' && await current() === 'route-1', `seven have one above them: ${await rows()}`);
+  check(await page.evaluate(() => document.activeElement?.matches('.r-row-item[data-key="route-4"]') === true), 'the list under the field that came is the list it was: the keyboard is still at its row');
+  await page.keyboard.press('/'); await settle(page);
+  check(await focused() && await page.inputValue(field) === '', 'the slash leads to the field and is not typed into it');
+  // From a row in the middle of the list, where either key would have a row to go to if it were taken as a key.
+  await page.click('.r-pane-list .r-row-item[data-key="route-3"]'); await settle(page);
+  await page.keyboard.press('/'); await settle(page);
+  for (const letter of ['j', 'k']) {
+    await page.keyboard.type(letter); await settle(page);
+    check(await page.inputValue(field) === letter && await watched() === 'route-3', `a ${letter} typed into the field is text, and the open session is the one it was: ${await watched()}`);
+    await page.keyboard.press('Backspace'); await settle(page);
+  }
+  await page.click('.r-pane-list .r-row-item[data-key="route-1"]'); await settle(page);
+  await page.keyboard.press('/'); await settle(page);
+  // A word of the project name, in other letters: the sessions of that project, their group with its smaller count, no other group.
+  await page.keyboard.type('TIDEPOOL'); await settle(page);
+  check(await rows() === 'route-5 route-1 route-2' && await groups() === 'mira@kestrel 3', `the list is narrowed, and its groups with it: ${await rows()}; ${await groups()}`);
+  check(await all() === '7', 'the count of all sessions is not narrowed');
+  await page.keyboard.type(' notes'); await settle(page);
+  check(await rows() === 'route-2' && await groups() === 'mira@kestrel 1', `a second word narrows further: ${await rows()}`);
+  check(await current() === null && await text(page, '.r-s-title') === 'csv-import' && await watched() === 'route-1', 'the open session stays open when its row is no longer listed');
+  // Typed in the middle of the text while an unrelated snapshot arrives.
+  await page.fill(field, 'wen'); await page.keyboard.press('ArrowLeft'); await page.keyboard.press('ArrowLeft');
+  await page.evaluate(() => { const f = window.fixture; f.world.sessions[1].busy = true; f.live.emit(); }); await settle(page);
+  await page.keyboard.type('r'); await settle(page);
+  check(await page.inputValue(field) === 'wren' && await focused(), `text, focus and caret survive a snapshot: ${await page.inputValue(field)}`);
+  check(await rows() === 'route-6 route-4' && await groups() === 'ops@wren 2', `a word of user@host: ${await rows()}`);
+  // j and k know the rows that are listed. The open session is not one of them: either key opens the first.
+  await page.click('.r-s-title');
+  await page.keyboard.press('k'); await settle(page);
+  check(await current() === 'route-6' && await watched() === 'route-6', `from a session that is not listed a key opens the first that is: ${await current()}`);
+  await page.keyboard.press('j'); await page.keyboard.press('j'); await settle(page);
+  check(await current() === 'route-4', 'j goes down and stops at the last one listed');
+  await page.keyboard.press('k'); await page.keyboard.press('k'); await settle(page);
+  check(await current() === 'route-6', `k goes up and stops at the first one listed, not at the session before it in the whole list: ${await current()}`);
+  // Enter opens the first one listed, which is not the first of all.
+  await page.keyboard.press('/'); await page.keyboard.type('tidepool'); await page.keyboard.press('Enter'); await settle(page);
+  check(await rows() === 'route-5 route-1 route-2' && await current() === 'route-5' && await watched() === 'route-5', `Enter in the field opens the first session listed: ${await current()}`);
+  // Beside the list the keyboard is then at that session's row: j moves on at once, and the slash leads back.
+  check(await page.evaluate(() => document.activeElement?.matches('.r-row-item[data-key="route-5"]') === true), 'after Enter the keyboard is at the row of the session that opened');
+  await page.keyboard.press('j'); await settle(page);
+  check(await current() === 'route-1' && await watched() === 'route-1' && await page.inputValue(field) === 'tidepool' && await rows() === 'route-5 route-1 route-2', `j then opens the next one listed, and the filter is as it was: ${await current()}`);
+  await page.keyboard.press('/'); await settle(page);
+  check(await focused() && await page.evaluate((selector) => { const input = document.querySelector(selector); return input.selectionStart === 0 && input.selectionEnd === input.value.length; }, field) && await page.inputValue(field) === 'tidepool', 'the slash leads back to the field, with its text selected');
+  // A key of an input method's composition is neither.
+  await page.fill(field, 'wren');
+  await page.evaluate((selector) => { const input = document.querySelector(selector); for (const key of ['Enter', 'Escape']) for (const init of [{ isComposing: true }, { keyCode: 229 }]) input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init })); }, field); await settle(page);
+  check(await current() === null && await watched() === 'route-1' && await page.inputValue(field) === 'wren' && await focused(), 'a key of an input method neither opens a session nor empties the field');
+  // j too, from a session that is not listed, opens the first that is.
+  await page.click('.r-s-title'); await page.keyboard.press('j'); await settle(page);
+  check(await current() === 'route-6' && await watched() === 'route-6', `from a session that is not listed j opens the first that is: ${await current()}`);
+  await page.keyboard.press('/');
+  await page.keyboard.press('Escape'); await settle(page);
+  check(await page.inputValue(field) === '' && await focused() && (await rows()).split(' ').length === 7, 'Escape empties a field that holds text and stays in it');
+  await page.keyboard.press('Escape'); await settle(page);
+  check(!(await focused()) && await page.locator(field).isVisible(), 'Escape in an empty field gives the focus up');
+  // The slash closes an open menu: Escape in the empty field then gives the focus up, and the next key is not typed.
+  await page.click('.r-user-button'); await settle(page);
+  check(await page.locator('.r-menu').isVisible(), 'the menu is open');
+  await page.keyboard.press('/'); await settle(page);
+  check(await focused() && await page.locator('.r-menu').count() === 0, 'the slash leads to the field and closes the menu');
+  await page.keyboard.press('Escape'); await page.keyboard.press('j'); await settle(page);
+  check(!(await focused()) && await page.inputValue(field) === '' && await current() === 'route-4', `Escape then gives the focus up, and j moves through the list: ${await current()}`);
+  const open = await text(page, '.r-s-title');
+  // Nothing matches: said instead of the rows, with the way back.
+  await page.keyboard.press('/'); await page.keyboard.type('no such session'); await settle(page);
+  check(await rows() === '' && await page.locator('.r-pane-list section').count() === 0 && await page.locator(clear).isVisible() && await text(page, '.r-s-title') === open, 'no rows and no groups, and the open session is still open');
+  await page.click(clear); await settle(page);
+  check(await page.inputValue(field) === '' && await focused() && (await rows()).split(' ').length === 7 && await page.locator(clear).count() === 0, 'the button empties the field and leaves the keyboard in it');
+  // The text is the page's for as long as it lives: a look elsewhere does not lose it.
+  await page.keyboard.type('wren');
+  await page.click('.r-nav [data-v="inbox"]'); await page.click('.r-nav [data-v="sessions"]'); await settle(page);
+  check(await page.inputValue(field) === 'wren' && await rows() === 'route-6 route-4', 'the filter is as it was after a look at the inbox');
+
+  // A narrow screen has the same field above its list, as wide as the list.
+  await page.setViewportSize({ width: 390, height: 844 }); await settle(page);
+  await page.click('.r-s-head .r-back'); await settle(page);
+  const [left, right, heading] = await page.evaluate((selector) => { const edges = (found) => document.querySelector(found).getBoundingClientRect(), input = edges(selector), list = edges('.r-pane-list'); return [input.left - list.left, list.right - input.right, edges('.r-group-head strong').left - list.left]; }, field);
+  check(await page.locator(field).isVisible() && left === right && left === heading, `the field spans the list as its headings do: ${left} px before it, ${right} px after it, a heading begins at ${heading} px`);
+  await page.click('.r-row-item[data-key="route-4"]'); await settle(page);
+  check(await page.locator('.r-s-title').isVisible() && !(await page.locator(field).isVisible()), 'a session opens over the narrowed list');
+  await page.click('.r-s-head .r-back'); await settle(page);
+  check(await page.inputValue(field) === 'wren' && await rows() === 'route-6 route-4', 'and the list is still narrowed on the way back');
+  // Not every engine takes the keyboard from a field that is hidden; this one does, but only when it next draws.
+  await page.focus(field);
+  const released = await page.evaluate((selector) => { const input = document.querySelector(selector); input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); return document.activeElement !== input; }, field); await settle(page);
+  check(await page.locator('.r-s-title').isVisible() && await watched() === 'route-6', `Enter opens the first session listed over the list there: ${await watched()}`);
+  check(released, 'and the keyboard is not left in a field that is out of sight');
+  // The list scrolls under the field.
+  await page.click('.r-s-head .r-back'); await page.fill(field, ''); await page.setViewportSize({ width: 390, height: 420 }); await settle(page);
+  const top = () => page.evaluate((selector) => document.querySelector(selector).getBoundingClientRect().top, field);
+  const above = await top();
+  const scrolled = await page.evaluate(() => { const pane = document.querySelector('.r-pane-list .r-pane'); pane.scrollTop = pane.scrollHeight; return pane.scrollTop; });
+  check(scrolled > 0 && await top() === above && await page.locator(field).isVisible(), 'the field stays where it is while the list scrolls');
+  await page.setViewportSize({ width: 1280, height: 800 }); await settle(page);
+
+  // A field that holds text stays when fewer sessions are left; emptied then, it goes.
+  await page.fill(field, 'wren');
+  await page.evaluate(() => { const f = window.fixture; f.world.sessions = f.world.sessions.filter((session) => session.key !== 'route-7'); f.live.emit(); }); await settle(page);
+  check(await all() === '6' && await page.inputValue(field) === 'wren' && await rows() === 'route-6 route-4', 'with six sessions a filter that holds text is still there');
+  await page.keyboard.press('Escape'); await settle(page);
+  check(await page.locator(field).count() === 0 && (await rows()).split(' ').length === 6, 'and is gone once it is empty');
+  check(await calls() === sent, `the filter sent nothing: ${await calls()}`);
+});
+
+await scenario('a screen that turns wide under a filter opens the first session that is listed', 390, 844, async (page, check) => {
+  await page.evaluate(() => { const f = window.fixture; for (const key of ['route-5', 'route-6', 'route-7']) f.world.sessions.push({ ...f.world.sessions[0], key, name: key }); f.live.emit(); });
+  await page.click('.r-tabbar [data-v="sessions"]'); await settle(page);
+  await page.fill('input[data-draft="filter"]', 'wren'); await settle(page);
+  await page.setViewportSize({ width: 1280, height: 800 }); await settle(page);
+  const open = await page.evaluate(() => [document.querySelector('.r-row-item[aria-current="true"]')?.dataset.key ?? null, window.fixture.live.watched]);
+  check(open[0] === 'route-4' && open[1] === 'route-4', `the session beside a narrowed list is one of that list: ${open}`);
+});
+
 await scenario('nothing connected: a view says how to connect and opens the pairing steps; sessions that connect then are shown', 1280, 800, async (page, check) => {
   const held = await page.evaluate(() => { const f = window.fixture, held = { sessions: f.world.sessions, items: f.world.items }; f.world.sessions = []; f.world.items = []; f.live.emit(); return held; });
   await settle(page);

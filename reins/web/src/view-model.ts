@@ -94,11 +94,27 @@ export function sessionGroups(sessions: readonly Session[]): Fleet[] {
   for (const session of sessions) { const key = `${session.host}\n${session.user}`, list = fleets.get(key); if (list === undefined) fleets.set(key, [session]); else list.push(session); }
   return Array.from(fleets, ([key, list]) => ({ key, host: list[0]!.host, user: list[0]!.user,
     rows: [...list].sort((a, b) => (b.started ?? 0) - (a.started ?? 0) || a.id.localeCompare(b.id) || a.key.localeCompare(b.key)) }))
-    .sort((a, b) => a.host.localeCompare(b.host) || a.user.localeCompare(b.user));
+    // Names that are written differently can compare equal: their keys decide, so that the order of groups never
+    // depends on the order the sessions came in.
+    .sort((a, b) => a.host.localeCompare(b.host) || a.user.localeCompare(b.user) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }
 export const sessionOrder = (sessions: readonly Session[]): Session[] => sessionGroups(sessions).flatMap((fleet) => fleet.rows);
 /** `user@host`, or the host alone for a user that is not known. */
 export const account = (from: { readonly user: string; readonly host: string }): string => (from.user === '' ? from.host : `${from.user}@${from.host}`);
+/** The most sessions that are listed without a filter above them: that many are their own overview. */
+const UNFILTERED_SESSIONS = 6;
+/** Whether the session list has its filter: above that many connected sessions, and for as long as it holds text. */
+export const filterShown = (connected: number, text: string): boolean => connected > UNFILTERED_SESSIONS || text !== '';
+/** The sessions a filter's text leaves, in the order given: those in which every word of the text occurs, whatever
+ * the letters' case, each word in any of what the session is called by, where it runs and what it belongs to. A
+ * text without a word leaves all of them. */
+export function filterSessions(sessions: readonly Session[], text: string): Session[] {
+  const words = text.toLowerCase().split(/\s+/).filter((word) => word !== '');
+  return sessions.filter((session) => {
+    const fields = [sessionTitle(session), session.firstMessage, session.cwd, account(session), session.projectName, session.id].map((field) => field.toLowerCase());
+    return words.every((word) => fields.some((field) => field.includes(word)));
+  });
+}
 
 /** Connected sessions that serve this project's inbox. */
 export const bridges = (sessions: readonly Session[], project: string): number => sessions.filter((session) => session.project === project && session.inbox).length;

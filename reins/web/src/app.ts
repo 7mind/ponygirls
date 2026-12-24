@@ -4,7 +4,7 @@
 import type { Change, Detail, Entry, Live, Network, NetworkFailure, Problem, Session, Snapshot, Summary, User } from './live.js';
 import { h, icon, morph, SYNC, type Child } from './dom.js';
 import {
-  KIND_WORDS, PAST, account, afterUncertain, ago, agoWords, clock, dateTime, duration, gateOf, hostRows, inboxGroups, inboxOrder, isOpen, isPending,
+  KIND_WORDS, PAST, account, afterUncertain, ago, agoWords, clock, dateTime, duration, filterSessions, filterShown, gateOf, hostRows, inboxGroups, inboxOrder, isOpen, isPending,
   modesOf, needsText, nextPending, pathParts, peek, pendingCount, problemWords, sessionGroups, sessionOf, sessionOrder, sessionTitle, shortId, span, stamp,
   statusOf, tailFull, waitingOf, type Mode, type Tab,
 } from './view-model.js';
@@ -82,6 +82,7 @@ const WHO: Readonly<Record<Entry['kind'], (entry: Entry) => string>> = {
 /** What is read in passing is one line until the reader opens it. */
 const ASIDE: ReadonlySet<Entry['kind']> = new Set(['thinking', 'call', 'output', 'note']);
 const TITLE = 'Reins';
+const FILTER = 'Filter sessions';
 /** The key code of a key that an input method took for itself. */
 const IME_KEY = 229;
 const SEND_KEY = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘⏎' : 'Ctrl ⏎';
@@ -115,6 +116,10 @@ export class App {
    * place as nearly as a scroll position can. */
   private kept: { readonly key: string; readonly at: number; readonly top: number } | null = null;
   private renaming: Renaming | null = null;
+  /** What the filter of the session list holds. It narrows what is listed and nothing else: the open session
+   * stays open, and the text goes nowhere. */
+  private filter = '';
+  private filterSync = 0;
   private resizing = false;
   private readonly network: NetworkUi = { status: null, problem: null, busy: false, form: false, fieldError: null };
   private lostAt: number | null = null;
@@ -405,6 +410,7 @@ export class App {
       case 'rename-open': { const session = this.currentSession(); if (session !== null) this.renaming = { route: routeOf(session), draft: session.name, sending: false, problem: null }; this.render(); this.focusRename(); return; }
       case 'rename-cancel': this.closeRename(); return;
       case 'rename-save': this.rename(); return;
+      case 'filter-clear': this.clearFilter(); return;
       case 'copy': void this.env.copy(element.dataset['text'] ?? '').then(() => { this.say('Copied'); this.render(); }, () => { this.sayFailed('Could not copy. Select the text instead.'); this.render(); }); return;
       case 'pair': this.pairing = value === '1'; break;
       case 'tn-form': this.network.form = value === '1'; this.network.fieldError = null; break;
@@ -453,18 +459,33 @@ export class App {
     this.render();
     if (!left) this.root.querySelector<HTMLElement>('[data-act="rename-open"]')?.focus();
   }
-  /** Beside the list a wide screen shows a session: the first one, until the person chooses. */
+  /** The sessions that are listed, in the list's order: those the filter leaves. */
+  private listed(): Session[] { return sessionOrder(filterSessions(this.snapshot.sessions, this.filter)); }
+  /** The filter's field, while it is on screen. */
+  private filterField(): HTMLInputElement | null {
+    const field = this.root.querySelector<HTMLInputElement>('input[data-draft="filter"]');
+    return field === null || field.offsetParent === null ? null : field;
+  }
+  /** Empties the filter. The keyboard is in its field afterwards, if the list still has one. */
+  private clearFilter(): void {
+    this.filter = ''; this.filterSync++;
+    this.firstSession();
+    this.render();
+    this.filterField()?.focus();
+  }
+  /** Beside the list a wide screen shows a session: the first one listed, until the person chooses. */
   private firstSession(): void {
     if (this.view !== 'sessions' || this.env.phone() || this.selectedSession !== null) return;
     // Selected, not opened over the list: a screen that turns narrow later still shows its list.
-    const first = sessionOrder(this.snapshot.sessions)[0];
+    const first = this.listed()[0];
     if (first === undefined) return;
     this.selectedSession = routeOf(first);
     this.follow();
   }
-  /** The session `direction` rows from the open one in the list; the first when none is open. */
+  /** The session `direction` rows from the open one in the list; the first when none is open or the open one is
+   * not listed. */
   private stepSession(direction: number): void {
-    const order = sessionOrder(this.snapshot.sessions), index = order.findIndex((session) => routeOf(session) === this.selectedSession);
+    const order = this.listed(), index = order.findIndex((session) => routeOf(session) === this.selectedSession);
     const next = order[index < 0 ? 0 : index + direction];
     if (next !== undefined) { this.selectedSession = routeOf(next); this.show.sessions = 'detail'; }
   }
@@ -496,6 +517,7 @@ export class App {
   private readonly onInput = (event: Event): void => {
     const element = event.target;
     if (element instanceof HTMLInputElement && element.dataset['draft'] === 'rename') { if (this.renaming !== null) this.renaming.draft = element.value; return; }
+    if (element instanceof HTMLInputElement && element.dataset['draft'] === 'filter') { this.filter = element.value; this.firstSession(); this.render(); return; }
     if (!(element instanceof HTMLTextAreaElement)) return;
     const key = element.dataset['item'] ?? '';
     if (element.dataset['draft'] === 'item') {
@@ -523,6 +545,21 @@ export class App {
       if (event.key === 'Enter') this.rename(); else this.closeRename();
       return;
     }
+    // In the filter Enter opens the first session listed, and Escape empties it. Escape in an empty one is the
+    // Escape of any text field.
+    if (target instanceof HTMLInputElement && target.dataset['draft'] === 'filter' && (event.key === 'Enter' || (event.key === 'Escape' && this.filter !== ''))) {
+      event.preventDefault();
+      if (event.key === 'Escape') { this.clearFilter(); return; }
+      const first = this.listed()[0];
+      if (first === undefined) return;
+      this.selectedSession = routeOf(first); this.show.sessions = 'detail';
+      this.follow();
+      this.render();
+      // A narrow screen now shows the session over the list: the keyboard is not left in a field out of sight.
+      // Beside the list it goes to the row of the session that opened, from where j and k move on.
+      if (target.offsetParent === null) target.blur(); else this.root.querySelector<HTMLElement>('.r-pane-list [aria-current="true"]')?.focus();
+      return;
+    }
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && target instanceof HTMLTextAreaElement) {
       event.preventDefault();
       if (target.dataset['draft'] === 'item') this.send(target.dataset['mode'] as Change); else if (target.dataset['draft'] === 'session') this.prompt();
@@ -537,6 +574,10 @@ export class App {
     if (typing || event.metaKey || event.ctrlKey || event.altKey || this.view === 'hosts' || this.root.hidden || this.root.offsetParent === null) return;
     if (this.view === 'sessions') {
       if (event.key === 'j' || event.key === 'k') { this.stepSession(event.key === 'j' ? 1 : -1); this.follow(); this.render(); }
+      const field = event.key === '/' ? this.filterField() : null;
+      // The key is taken: it is not typed into the field it leads to. An open menu closes: Escape in the field
+      // is then the field's.
+      if (field !== null) { event.preventDefault(); if (this.menu) { this.menu = false; this.render(); } field.focus(); field.select(); }
       return;
     }
     if (event.key === 'j' || event.key === 'k') { this.step(event.key === 'j' ? 1 : -1); this.render(); return; }
@@ -861,7 +902,7 @@ export class App {
   }
   private sessionsView(): HTMLElement { return h('div.split', { 'data-show': this.show.sessions }, this.sessionList(), this.sessionDetail()); }
   private sessionList(): HTMLElement {
-    const fleets = sessionGroups(this.snapshot.sessions), live = this.snapshot.connection === 'live', now = this.env.now(), zone = this.env.zone;
+    const sessions = this.snapshot.sessions, fleets = sessionGroups(filterSessions(sessions, this.filter)), live = this.snapshot.connection === 'live', now = this.env.now(), zone = this.env.zone;
     const row = (session: Session): HTMLElement => {
       const waiting = waitingOf(this.snapshot.items, session).length;
       const chips: Child[] = [waiting > 0 ? h('span.chip.chip-warn', null, `${waiting} waiting`) : null, this.flags(session)];
@@ -875,9 +916,13 @@ export class App {
     };
     const body: Child = fleets.length > 0
       ? fleets.map((fleet) => h('section', { 'aria-label': account(fleet), 'data-key': account(fleet) }, this.groupHead(account(fleet), '', fleet.rows.length), h('ul', null, fleet.rows.map(row))))
+      : sessions.length > 0 ? h('div.empty', null, h('p', null, 'No session matches.'), h('button.btn', { 'data-act': 'filter-clear', type: 'button' }, 'Clear filter'))
       : this.snapshot.connection === 'connecting' ? h('div.empty', null, spinner(), h('p', null, 'Connecting…'))
         : this.unpaired('No sessions connected', '“Share project inbox” or “Accept prompts”');
-    return h('div.pane-list', null, h('div.pane', null, body));
+    // Keyed: it comes and goes above the list, which must stay the element it is, with its scroll.
+    const filter = !filterShown(sessions.length, this.filter) ? null : h('div.list-head', { 'data-key': 'filter' }, h('label.filter', null, icon('search'),
+      h('input.input', { type: 'text', 'data-draft': 'filter', [SYNC]: this.filterSync, autocomplete: 'off', spellcheck: 'false', placeholder: FILTER, 'aria-label': FILTER, value: this.filter })));
+    return h('div.pane-list', null, filter, h('div.pane', null, body));
   }
   private receipt(receipt: Receipt): HTMLElement {
     const out: Child = receipt.out === 'idle' ? h('span.chip.chip-ok', null, icon('check', true), 'sent')

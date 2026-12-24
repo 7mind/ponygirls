@@ -57,6 +57,7 @@ const ICONS = {
   key: [['circle', { cx: 8, cy: 15, r: 4 }], p('M11 12l9-9M16 7l3 3')],
   user: [['circle', { cx: 12, cy: 8, r: 4 }], p('M4 20a8 8 0 0 1 16 0')],
   plus: [p('M12 5v14M5 12h14')],
+  search: [['circle', { cx: 11, cy: 11, r: 6 }], p('M15.5 15.5 20 20')],
   out: [p('M14 4h5v16h-5M10 8l-4 4 4 4M6 12h10')],
 } as const satisfies Record<string, readonly Shape[]>;
 export type IconName = keyof typeof ICONS;

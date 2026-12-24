@@ -89,6 +89,37 @@ test('sessions are listed by host and user, the newest first, and a row keeps it
   assert.deepEqual(listed(twins), listed([...twins].reverse()));
 });
 
+test('a filter leaves the sessions that have every word of it, in any case, each word in any of name, first prompt, directory, user@host, project name and id', () => {
+  const one = session('r1', { name: 'csv-import', firstMessage: 'Reject Duplicate rows', cwd: '~/work/checkout', user: 'mira', host: 'kestrel', projectName: 'tidepool', id: '01a2-ffee' });
+  const other = session('r2', { name: 'notes', firstMessage: 'Draft them', cwd: '/srv/scratch', user: 'ops', host: 'wren', projectName: 'sandbox', id: '77b1-0c0c' });
+  const namesake = session('r3', { name: 'notes', firstMessage: '', cwd: '/tmp', user: 'ops', host: 'heron', projectName: 'harbor', id: '5d5d' });
+  const left = (text) => vm.filterSessions([one, other, namesake], text).map((row) => row.key);
+  // A word that only one field of one session has: the name, the first prompt, the directory, user@host, the project name, the id.
+  for (const word of ['csv', 'duplicate', 'checkout', 'mira@kes', 'tidepool', 'ffee']) assert.deepEqual(left(word), ['r1'], word);
+  assert.deepEqual(left('IMPORT rows'), ['r1']);
+  // Two words in two fields; the session that has only one of them is not left.
+  assert.deepEqual(left('notes'), ['r2', 'r3']);
+  assert.deepEqual(left('wren  notes'), ['r2']);
+  assert.deepEqual(left('notes kestrel'), []);
+  // No word: all of them, in the order given.
+  for (const text of ['', ' \t']) assert.deepEqual(vm.filterSessions([namesake, one, other], text).map((row) => row.key), ['r3', 'r1', 'r2']);
+  // A session with neither a name nor a first prompt is found by what its row calls it.
+  const unnamed = session('r4', { name: '', firstMessage: '', cwd: '/tmp', user: 'ops', host: 'heron', projectName: 'harbor', id: '6e6e' });
+  assert.deepEqual(vm.filterSessions([one, unnamed], vm.sessionTitle(unnamed).toUpperCase()).map((row) => row.key), ['r4']);
+});
+
+test('groups of users whose names compare equal but are written differently stand in one order, whatever order their sessions come in and whatever a filter leaves', () => {
+  // The same name with one code point for its last letter, and with a letter and a combining accent.
+  const composed = 'Jos\u00e9', combined = 'Jose\u0301';
+  assert.equal(composed.localeCompare(combined), 0);
+  const sessions = [session('a', { user: composed, name: 'other' }), session('b', { user: combined, name: 'match b' }), session('c', { user: composed, name: 'match c' })];
+  const listed = (given, text) => vm.sessionOrder(vm.filterSessions(given, text)).map((row) => row.key);
+  const all = listed(sessions, '');
+  assert.deepEqual(listed(sessions, 'match'), all.filter((key) => key !== 'a'));
+  assert.deepEqual(listed([...sessions].reverse(), ''), all);
+  assert.deepEqual(listed([...sessions].reverse(), 'match'), listed(sessions, 'match'));
+});
+
 test('a tail that is full says so: by number, or by size when its entries are large', () => {
   const entry = (text) => ({ key: 0, at: null, kind: 'output', label: 'bash', text, cut: false, failed: false });
   const many = (count, text) => Array.from({ length: count }, () => entry(text));
