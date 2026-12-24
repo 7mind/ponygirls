@@ -29,25 +29,25 @@
   socat,
 }:
 let
-  version = "2.1.351";
+  version = "2.1.358";
 
   # Skip the umbrella stub; fetch the per-platform native pkg directly (see header).
   sources = {
     "x86_64-linux" = {
       pkg = "claude-code-linux-x64";
-      hash = "sha256-xlTCvXNE5cKrdJqFqXYzYsRFYb5su8rZ0XkeFXsRCc8=";
+      hash = "sha256-+VTIWItgTnAUqaeqgBLuHI9h8yfGTRsRAWhseFWWn6A=";
     };
     "aarch64-linux" = {
       pkg = "claude-code-linux-arm64";
-      hash = "sha256-p0PvbXjy7XOj50KWFTophXaW3z8vbMsiKDPoXNSVk9w=";
+      hash = "sha256-k54TQxbRe3dCnqsYLqQvLtjCUin+dS0/4gwR1I6wG2w=";
     };
     "x86_64-darwin" = {
       pkg = "claude-code-darwin-x64";
-      hash = "sha256-G+Y22RfBQmXmHkLPDNkLJYcit+1keSEwDwnmEcuaEXQ=";
+      hash = "sha256-WwsCrQbqu4Kuaq5dow5vjndOTMkE/bzv9E7/rc4P5qk=";
     };
     "aarch64-darwin" = {
       pkg = "claude-code-darwin-arm64";
-      hash = "sha256-J8otxx5+PY0bgyEhsHhAsKHQa3LqZ8zpSU4tdC2k+ZM=";
+      hash = "sha256-y40yFphenyfJeF3xGasICe6yNTXDXAXVgG34gCF07yg=";
     };
   };
 
