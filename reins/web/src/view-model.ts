@@ -196,3 +196,56 @@ export function problemWords(problem: Problem): string {
 
 /** After a send that was not confirmed, what reading the item again showed. */
 export function afterUncertain(before: Summary, after: Detail): 'changed' | 'unchanged' { return after.rev !== before.rev || after.status !== before.status ? 'changed' : 'unchanged'; }
+
+/** What a fragment of the page's address names: a view, and in Inbox or Sessions the item or the session that is
+ * open there, if one is. An item is named by the beginning of its project's key and its id, a session by its id;
+ * both as an address can carry them. */
+export type Place =
+  | { readonly view: 'inbox'; readonly item: { readonly project: string; readonly id: string } | null }
+  | { readonly view: 'sessions'; readonly session: string | null }
+  | { readonly view: 'hosts' };
+/** How much of a project's key an address carries. */
+const PROJECT_PART = 12;
+/** Fragments that begin so are the shared account module's: they name its pages, not anything of Reins. */
+const ACCOUNT_FRAGMENT = '#account/';
+export const accountFragment = (fragment: string): boolean => fragment.startsWith(ACCOUNT_FRAGMENT);
+/** Half a surrogate pair cannot be percent-encoded: an address carries a replacement character in its place. */
+const sound = (text: string): string => text.replace(/\p{Surrogate}/gu, '\uFFFD');
+const projectPart = (project: string): string => sound(project.slice(0, PROJECT_PART));
+export const viewPlace = (view: Place['view']): Place => (view === 'inbox' ? { view, item: null } : view === 'sessions' ? { view, session: null } : { view });
+export const itemPlace = (item: Summary): Place => ({ view: 'inbox', item: { project: projectPart(item.project), id: sound(item.id) } });
+export const sessionPlace = (session: Session): Place => ({ view: 'sessions', session: sound(session.id) });
+/** The fragment that names a place: `#/inbox`, `#/inbox/<project>/<item id>`, `#/sessions`, `#/sessions/<session id>`
+ * or `#/hosts`. */
+export function writePlace(place: Place): string {
+  const parts: string[] = [place.view];
+  if (place.view === 'inbox' && place.item !== null) parts.push(place.item.project, place.item.id);
+  if (place.view === 'sessions' && place.session !== null) parts.push(place.session);
+  return `#/${parts.map((part) => encodeURIComponent(part)).join('/')}`;
+}
+/** What a fragment names; `null` for one that is not written as `writePlace` writes them: a project part is never
+ * longer than an address carries. */
+export function readPlace(fragment: string): Place | null {
+  if (!fragment.startsWith('#/')) return null;
+  let parts: string[];
+  try { parts = fragment.slice(2).split('/').map((part) => decodeURIComponent(part)); } catch { return null; }
+  if (parts.includes('')) return null;
+  const [view, first, second] = parts;
+  if (view === 'inbox' && first !== undefined && second !== undefined && parts.length === 3) return first.length > PROJECT_PART ? null : { view, item: { project: first, id: second } };
+  if (view === 'sessions' && first !== undefined && parts.length === 2) return { view, session: first };
+  return (view === 'inbox' || view === 'sessions' || view === 'hosts') && parts.length === 1 ? viewPlace(view) : null;
+}
+/** The item a place names among those listed. Where the keys of two projects begin alike, the first project in
+ * the list's order is meant, and only an item of that project. */
+export function namedItem(items: readonly Summary[], place: Place): Summary | null {
+  if (place.view !== 'inbox' || place.item === null) return null;
+  const { project, id } = place.item;
+  const group = inboxGroups(items, 'all').find((candidate) => projectPart(candidate.project) === project);
+  return group?.rows.find((item) => sound(item.id) === id) ?? null;
+}
+/** The connected session a place names. Where several have that id, the first in the list's order is meant. */
+export function namedSession(sessions: readonly Session[], place: Place): Session | null {
+  if (place.view !== 'sessions' || place.session === null) return null;
+  const id = place.session;
+  return sessionOrder(sessions).find((session) => sound(session.id) === id) ?? null;
+}

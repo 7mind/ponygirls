@@ -10,6 +10,12 @@ The signed-in view of Reins (inbox, sessions, hosts) in strict TypeScript, witho
 - `src/reins.css`: every class is prefixed `r-`; tokens come from `shared/ui-web/tokens.css`.
 - `assets/theme.js` is the shared theme loader from `shared/ui-web/theme-init.js`.
 
+The fragment of the address says what is on screen: `#/inbox`, `#/inbox/<project>/<item>` (the first 12 characters
+of the project's key, and the item's id), `#/sessions`, `#/sessions/<session id>`, `#/hosts`. The account pages keep
+`#account/…`, which the view neither reads nor writes. A view, an item or a session that the person chose is an entry
+of the browser's history; whatever else changes what is on screen replaces the current entry. A link names a session
+by its id, not by its connection: it opens the first connected session of that id, also after its Pi reconnected.
+
 ```sh
 nix develop .#reins --command bash -c 'cd reins/web && npm ci && npm run build && npm test && npm run test:browser'
 ```

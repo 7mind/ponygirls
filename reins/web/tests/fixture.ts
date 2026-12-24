@@ -72,11 +72,16 @@ const environment: Environment = {
 };
 /** What the page put on the clipboard, in order. */
 const copied: string[] = [];
-declare global { interface Window { fixture: { live: DummyLive; app: App; world: World; copied: string[] } } }
+declare global { interface Window { fixture: { live: DummyLive; app: App; world: World; copied: string[]; lists: { loading: boolean }; made: string } } }
 const root = document.getElementById('main');
 if (root === null) throw new Error('fixture.html has no #main');
 const state = world();
+// With `?late` in its address the fixture begins as a page does that was just opened: not connected yet, and once
+// it is (`world.connection`), with its lists still being read until a scenario says they are (`lists.loading`).
+const lists = { loading: new URLSearchParams(window.location.search).has('late') };
+if (lists.loading) state.connection = 'connecting';
 let live: DummyLive | null = null;
-const app = new App(root, user, (who, receive) => (live = new DummyLive(state, who, receive)), environment);
-window.fixture = { live: live!, app, world: state, copied };
+const app = new App(root, user, (who, receive) => (live = new DummyLive(state, who, (snapshot) => receive({ ...snapshot, loading: lists.loading && snapshot.connection === 'live' }))), environment);
+// `made`: the fragment of the address when the page was made, before anything arrived.
+window.fixture = { live: live!, app, world: state, copied, lists, made: window.location.hash };
 document.body.classList.add('r-shell');

@@ -740,6 +740,351 @@ await scenario('tailnet: leaving Hosts does not strand a connecting or stale nod
   check((await text(page, '[aria-label="Tailnet"]')).includes('https://node.example.test'), 'returning to Hosts reads the latest network state');
 });
 
+// The address and the browser's history.
+const address = (page) => page.evaluate(() => window.location.hash);
+const entries = (page) => page.evaluate(() => window.history.length);
+const back = async (page) => { await page.goBack(); await settle(page); };
+const forward = async (page) => { await page.goForward(); await settle(page); };
+/** The fixture loaded anew on an address, as from a link or a bookmark. */
+const follow = async (page, at) => { await page.goto('about:blank'); await page.goto(`${base}/fixture.html${at}`); await page.waitForFunction(() => window.fixture !== undefined); await settle(page); };
+const current = (page) => page.evaluate(() => document.querySelector('.r-row-item[aria-current="true"]')?.dataset.key ?? null);
+const watched = (page) => page.evaluate(() => window.fixture.live.watched);
+const connect = (page) => page.evaluate(() => { const f = window.fixture; f.world.connection = 'live'; f.live.emit(); });
+const loaded = (page) => page.evaluate(() => { const f = window.fixture; f.lists.loading = false; f.live.emit(); });
+const said = (page) => page.locator('.r-toast[data-failed="true"]').count();
+
+await scenario("a narrow screen: the browser's Back leads from a session to its list and Forward to the session again, and the page's own ways back are that Back", 390, 844, async (page, check) => {
+  const title = '.r-s-title', row = '.r-row-item[data-key="route-2"]', arrow = '.r-s-head .r-back';
+  const session = async () => (await page.locator(title).isVisible() ? text(page, title) : null);
+  const made = await page.evaluate(() => window.fixture.made);
+  check(made === '#/inbox' && await address(page) === '#/inbox', `the address says what is shown from when the page is made, before anything arrives: ${made}`);
+  await page.click('.r-tabbar [data-v="sessions"]'); await settle(page);
+  check(await address(page) === '#/sessions' && await session() === null, `the list of sessions has its address: ${await address(page)}`);
+  await page.click(row); await settle(page);
+  check(await address(page) === '#/sessions/s-rel' && await session() === 'release-notes', `an open session is named by its id: ${await address(page)}`);
+  const length = await entries(page);
+  await back(page);
+  check(await address(page) === '#/sessions' && await session() === null && await page.locator(row).isVisible(), `Back shows the list: ${await address(page)}`);
+  await forward(page);
+  check(await address(page) === '#/sessions/s-rel' && await session() === 'release-notes', `Forward shows the session again: ${await address(page)}`);
+  // The arrow and its key: no entry is added, and the session is still the one after the list.
+  for (const [way, leave] of [['the arrow', () => page.click(arrow)], ['Escape', () => page.keyboard.press('Escape')]]) {
+    await leave(); await settle(page);
+    check(await address(page) === '#/sessions' && await session() === null && await entries(page) === length, `${way} shows the list and adds no entry: ${await address(page)}, ${await entries(page)} entries`);
+    await forward(page);
+    check(await session() === 'release-notes', `${way} was the browser's Back: Forward leads to the session`);
+  }
+  // A key opens another session in the entry of this one: the list is still the entry before it.
+  await page.keyboard.press('j'); await settle(page);
+  check(await address(page) === '#/sessions/s-scratch' && await entries(page) === length, `a key opens the next session in the same entry: ${await address(page)}`);
+  await page.click(arrow); await settle(page);
+  check(await address(page) === '#/sessions' && await session() === null, `the arrow shows the list: ${await address(page)}`);
+  await forward(page);
+  check(await address(page) === '#/sessions/s-scratch' && await session() !== null, `and was the browser's Back from there too: ${await address(page)}`);
+  // The entry of the list has come to name another session since (a key opened it there): the arrow leads to the list all the same.
+  await back(page); await page.keyboard.press('k'); await settle(page);
+  check(await address(page) === '#/sessions/s-rel' && await entries(page) === length, `a key opens a session in the entry of the list: ${await address(page)}`);
+  await forward(page); await page.click(arrow); await settle(page);
+  check(await address(page) === '#/sessions' && await session() === null, `the arrow shows the list, not what its entry had come to name: ${await address(page)}`);
+  // Over an item the name of the page leads to the inbox, which is the list of that item: the same way back.
+  await page.click('.r-tabbar [data-v="inbox"]'); await page.click('[data-key="p-tide/Q41"] >> button'); await settle(page);
+  const deep = await entries(page);
+  await page.click('.r-brand'); await settle(page);
+  check(await address(page) === '#/inbox' && !(await page.locator('.r-d-title').isVisible()) && await entries(page) === deep, `the name of the view on screen shows its list: ${await address(page)}`);
+  await forward(page);
+  check(await address(page) === '#/inbox/p-tide/Q41' && await page.locator('.r-d-title').isVisible(), `and the item is still the entry after it: ${await address(page)}`);
+  // Enter in the filter opens a session as a click on its row does: Back leads to the list, still narrowed.
+  await follow(page, '#/sessions');
+  await page.evaluate(() => { const f = window.fixture; for (const key of ['route-5', 'route-6', 'route-7']) f.world.sessions.push({ ...f.world.sessions[0], key, id: `s-${key}`, name: key }); f.live.emit(); }); await settle(page);
+  const before = await entries(page);
+  await page.fill('input[data-draft="filter"]', 'release'); await settle(page);
+  await page.keyboard.press('Enter'); await settle(page);
+  check(await address(page) === '#/sessions/s-rel' && await session() === 'release-notes' && await entries(page) === before + 1, `Enter in the filter is an entry: ${await address(page)}, ${await entries(page) - before} more`);
+  await back(page);
+  check(await address(page) === '#/sessions' && await session() === null && await page.inputValue('input[data-draft="filter"]') === 'release' && await page.locator('.r-pane-list .r-row-item').count() === 1, `Back shows the list as it was narrowed: ${await address(page)}`);
+  // Opened on a link, the session has no list before it: the arrow shows the list in place and does not leave the page.
+  await follow(page, '#/sessions/s-rel');
+  const alone = await entries(page);
+  check(await session() === 'release-notes', 'the link shows its session over the list');
+  await page.click(arrow); await settle(page);
+  check(page.url() === `${base}/fixture.html#/sessions` && await session() === null && await page.locator(row).isVisible() && await entries(page) === alone, `the arrow stays in the page: ${page.url()}`);
+});
+
+await scenario('a wide screen: a view, an item or a session that the person chose is an entry of the history; what the page opens by itself, a key or an arrow is none', 1280, 800, async (page, check) => {
+  const item = () => text(page, '.r-d-kicker .r-tag'), session = () => text(page, '.r-s-title');
+  const at = async (fragment, length, what) => check(await address(page) === fragment && await entries(page) === length, `${what}: ${await address(page)}, ${await entries(page)} entries`);
+  const length = await entries(page);
+  await at('#/inbox/p-lantern/Q7', length, 'the item that is open beside the list is in the address');
+  await page.keyboard.press('j'); await settle(page);
+  await at('#/inbox/p-tide/Q39', length, 'a key moves the address and adds no entry');
+  await page.click('[data-act="step"][data-v="1"]'); await settle(page);
+  await at('#/inbox/p-tide/Q41', length, 'nor does an arrow');
+  await page.click('.r-opt >> nth=0'); await page.click(primary); await settle(page);
+  await at('#/inbox/p-tide/OA12', length, 'nor the next waiting item after an answer');
+  await page.fill(draft, 'done on staging');
+  await page.click('.r-nav [data-v="sessions"]'); await settle(page);
+  await at('#/sessions/s-csv', length + 1, 'Sessions is one entry, with the session that opened beside the list');
+  await page.keyboard.press('j'); await page.keyboard.press('j'); await page.keyboard.press('k'); await settle(page);
+  await at('#/sessions/s-flaky', length + 1, 'keys in Sessions add none');
+  await page.click('.r-nav [data-v="hosts"]'); await page.click('.r-nav [data-v="hosts"]'); await settle(page);
+  await at('#/hosts', length + 2, 'Hosts is one entry, chosen twice');
+  await back(page);
+  check(await address(page) === '#/sessions/s-flaky' && await session() === 'flaky-tests' && await watched(page) === 'route-3', `Back shows Sessions with the session that was open, and reads it: ${await address(page)}`);
+  await back(page);
+  check(await address(page) === '#/inbox/p-tide/OA12' && await item() === 'OA12' && await page.inputValue(draft) === 'done on staging', `Back again shows the inbox with its item and what was written for it: ${await address(page)}`);
+  await forward(page); await forward(page);
+  check(await page.locator('.r-page-title').isVisible(), 'Forward twice shows Hosts');
+  await at('#/hosts', length + 2, 'Back and Forward wrote no entry');
+  // An item or a session that is clicked is an entry, also where one leads to the other.
+  await back(page); await back(page);
+  await page.click('[data-key="p-lantern/Q7"] >> button'); await settle(page);
+  await at('#/inbox/p-lantern/Q7', length + 1, 'a clicked item is an entry');
+  await page.click('.r-d-from .r-from'); await settle(page);
+  await at('#/sessions/s-flaky', length + 2, 'so is the session it is from');
+  await page.click('.r-mini-item'); await settle(page);
+  await at('#/inbox/p-lantern/Q7', length + 3, 'and the item that waits on that session');
+  await back(page); await back(page); await back(page);
+  check(await address(page) === '#/inbox/p-tide/OA12' && await item() === 'OA12', `three times Back: ${await address(page)}`);
+  // An address edited by hand is shown. One that names nothing of Reins is put right, in the entry the browser made for it.
+  await page.evaluate(() => { window.location.hash = '#/hosts'; }); await settle(page);
+  const edited = await entries(page);
+  check(await page.locator('.r-page-title').isVisible(), 'an edited address is shown');
+  await page.evaluate(() => { window.location.hash = '#/nowhere'; }); await settle(page);
+  check(await page.locator('.r-page-title').isVisible(), 'an address that names nothing leaves the page as it is');
+  await at('#/hosts', edited + 1, 'and is replaced by the address of what is shown');
+  await page.evaluate(() => { window.location.hash = '#/sessions'; }); await settle(page);
+  check(await address(page) === '#/sessions/s-flaky' && await session() === 'flaky-tests', `a wide screen has its open session in the address: ${await address(page)}`);
+});
+
+await scenario('a session that a wide screen opened by itself is not opened over its list by Back: turned narrow, the list is what shows', 1280, 800, async (page, check) => {
+  await page.click('.r-nav [data-v="sessions"]'); await page.click('.r-nav [data-v="hosts"]'); await settle(page);
+  await back(page);
+  const length = await entries(page);
+  check(await address(page) === '#/sessions/s-csv' && await page.locator('.r-s-title').isVisible(), `Back shows Sessions with its first session: ${await address(page)}`);
+  await page.setViewportSize({ width: 390, height: 844 }); await settle(page);
+  check(await page.locator('.r-pane-list .r-row-item').first().isVisible() && !(await page.locator('.r-s-title').isVisible()) && await address(page) === '#/sessions', `turned narrow, the list shows and the address is the list's: ${await address(page)}`);
+  await page.setViewportSize({ width: 1280, height: 800 }); await settle(page);
+  check(await address(page) === '#/sessions/s-csv' && await entries(page) === length, `turned wide, the session is in the address again, in the same entry: ${await address(page)}`);
+});
+
+for (const [width, height] of [[390, 844], [1280, 800]]) {
+  await scenario(`links ${width}: a link opens its session as soon as the page is connected and its item as soon as the lists hold it, and nothing else before`, width, height, async (page, check) => {
+    const reads = () => page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'read').map((call) => call.key).join(' '));
+    const asked = () => page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'network').length);
+    const view = () => page.locator(`${width > 720 ? '.r-nav' : '.r-tabbar'} [aria-current="page"]`).getAttribute('data-v');
+    const item = async () => (await page.locator('.r-d-title').isVisible() ? text(page, '.r-d-kicker .r-tag') : null);
+    const session = async () => (await page.locator('.r-s-title').isVisible() ? text(page, '.r-s-title') : null);
+    // An item that no longer waits is listed under All only.
+    await follow(page, '#/inbox/p-tide/Q38');
+    check(await item() === 'Q38' && await page.getAttribute('[data-act="tab"][data-v="all"]', 'aria-pressed') === 'true', `an answered item is opened under All: ${await item()}`);
+    check(await address(page) === '#/inbox/p-tide/Q38' && await reads() === 'p-tide/Q38' && await page.locator('.r-toast').count() === 0, `it is the one item read, and its address stays: ${await reads()}`);
+    await follow(page, '#/sessions/s-rel');
+    check(await session() === 'release-notes' && await watched(page) === 'route-2' && await address(page) === '#/sessions/s-rel', `a session is opened and read: ${await session()}`);
+    await follow(page, '#/hosts');
+    check(await page.locator('.r-page-title').isVisible() && await asked() === 1, 'Hosts is shown with the state of the tailnet');
+
+    // A page that was just opened is not connected. The sessions come with the connection: the one of the link is
+    // opened then, while the lists of the inboxes are still being read.
+    const reading = () => page.evaluate(() => window.fixture.lists.loading);
+    await follow(page, '?late#/sessions/s-rel');
+    const length = await entries(page);
+    check(await view() === 'sessions' && await session() === null && await current(page) === null && await watched(page) === null && await address(page) === '#/sessions/s-rel', `the view is shown at once, and no session before the page is connected, not the first one either: ${await current(page)}`);
+    await connect(page); await settle(page);
+    check(await reading() && await session() === 'release-notes' && await watched(page) === 'route-2' && await current(page) === 'route-2', `connected, the session of the link is opened without waiting for the inboxes: ${await session()}`);
+    check(await address(page) === '#/sessions/s-rel' && await entries(page) === length, 'in the entry of the link');
+    // An item comes with the list of its inbox, which may be read after others: until it is there nothing is opened
+    // in its place, read or said, and it is opened when its list has come, whatever is still being read.
+    await follow(page, '?late#/inbox/p-tide/OA12');
+    await page.evaluate(() => { const f = window.fixture; window.held = f.world.items.splice(f.world.items.findIndex((entry) => entry.key === 'p-tide/OA12'), 1); });
+    await connect(page); await settle(page);
+    check(await view() === 'inbox' && await item() === null && await reads() === '' && await said(page) === 0 && await address(page) === '#/inbox/p-tide/OA12', `while its list is being read no item is opened, read or said to be missing: ${await reads()}`);
+    await page.evaluate(() => { const f = window.fixture; f.world.items.push(...window.held); f.live.emit(); }); await settle(page);
+    check(await reading() && await item() === 'OA12' && await reads() === 'p-tide/OA12' && await address(page) === '#/inbox/p-tide/OA12', `the item of the link is opened when the lists hold it, and no other: ${await item()}, read ${await reads()}`);
+    // The person did not wait for the connection: what a key or a click opened instead stays, and the link is not opened over it.
+    await follow(page, '?late#/sessions/s-rel');
+    await page.keyboard.press('j'); await settle(page);
+    check(await session() === 'csv-import' && await address(page) === '#/sessions/s-csv', `a key opens the first session and the address follows: ${await address(page)}`);
+    await connect(page); await loaded(page); await settle(page);
+    check(await session() === 'csv-import' && await watched(page) === 'route-1' && await address(page) === '#/sessions/s-csv', `the session of the link is not opened over it: ${await session()}`);
+    await follow(page, '?late#/inbox/p-tide/OA12');
+    await page.keyboard.press('j'); await settle(page);
+    check(await item() === 'Q7' && await address(page) === '#/inbox/p-lantern/Q7', `a key opens the first item and the address follows: ${await address(page)}`);
+    await connect(page); await loaded(page); await settle(page);
+    check(await item() === 'Q7' && await address(page) === '#/inbox/p-lantern/Q7', `the item of the link is not opened over it: ${await item()}`);
+    await follow(page, '?late#/inbox/p-tide/OA12');
+    await page.locator('.r-tabbar [data-v="sessions"], .r-nav [data-v="sessions"]').locator('visible=true').first().click(); await settle(page);
+    check(await view() === 'sessions' && await current(page) === (width > 720 ? 'route-1' : null), `Sessions is shown as it is without a link: ${await current(page)}`);
+    await connect(page); await loaded(page); await settle(page);
+    check(await view() === 'sessions' && await address(page) === (width > 720 ? '#/sessions/s-csv' : '#/sessions'), `and the item of the link does not take its place: ${await address(page)}`);
+    // The state of the tailnet cannot be read before the page is connected: it is asked for once it is.
+    await follow(page, '?late#/hosts');
+    check(await view() === 'hosts' && await asked() === 0, 'nothing is asked of a page that is not connected');
+    await connect(page); await settle(page);
+    check(await asked() === 1 && await page.locator('[aria-label="Tailnet"] [role="alert"]').count() === 0 && (await text(page, '[aria-label="Tailnet"] .r-card-head')).includes('off'), 'connected, Hosts has the state of the tailnet');
+  });
+}
+
+await scenario('a link to a session that is not connected, or to an item that is gone, shows the list, says so once and leaves the address of the list', 390, 844, async (page, check) => {
+  const list = () => page.locator('.r-pane-list .r-row-item').first().isVisible();
+  await follow(page, '#/sessions/s-gone');
+  check(await said(page) === 1 && await page.locator('.r-toast').count() === 1, 'it is said, as something that was not done');
+  check(await address(page) === '#/sessions' && await list() && !(await page.locator('.r-s-title').isVisible()), `the list is shown under its own address: ${await address(page)}`);
+  await page.waitForFunction(() => document.querySelector('.r-toast') === null);
+  await page.evaluate(() => window.fixture.live.emit()); await settle(page);
+  check(await said(page) === 0 && await address(page) === '#/sessions', 'and it is not said again');
+  for (const gone of ['#/inbox/p-tide/Q999', '#/inbox/p-nowhere/Q41']) {
+    await follow(page, gone);
+    check(await said(page) === 1 && await address(page) === '#/inbox' && await list() && !(await page.locator('.r-d-title').isVisible()), `${gone} shows the inbox: ${await address(page)}`);
+  }
+  // An address that is edited while something is open over the list: what it names is not there, and the list is shown.
+  await page.click('.r-tabbar [data-v="sessions"]'); await page.click('.r-row-item[data-key="route-2"]'); await settle(page);
+  await page.waitForFunction(() => document.querySelector('.r-toast') === null);
+  await page.evaluate(() => { window.location.hash = '#/sessions/s-gone'; }); await settle(page);
+  check(await said(page) === 1 && await address(page) === '#/sessions' && await list() && !(await page.locator('.r-s-title').isVisible()), `the session that was open does not stand for the one that is missing: ${await address(page)}`);
+  // Whether a session is there is known with the connection, which brings all of them: not before, and without
+  // waiting for the lists of the inboxes.
+  await follow(page, '?late#/sessions/s-gone');
+  check(await said(page) === 0 && await address(page) === '#/sessions/s-gone', 'no session is said to be missing before the page is connected');
+  await connect(page); await settle(page);
+  check(await page.evaluate(() => window.fixture.lists.loading) && await said(page) === 1 && await address(page) === '#/sessions', `connected, it is said while the inboxes are still being read: ${await address(page)}`);
+  // Whether an item is there is known only when every list was read.
+  await follow(page, '?late#/inbox/p-tide/Q999');
+  await connect(page); await settle(page);
+  check(await said(page) === 0 && await address(page) === '#/inbox/p-tide/Q999', `no item is said to be missing while the lists are being read: ${await address(page)}`);
+  await loaded(page); await settle(page);
+  check(await said(page) === 1 && await address(page) === '#/inbox' && await list(), `read without it, it is: ${await address(page)}`);
+  // A wide screen opens the first session beside the list, as it does without a link, and the address names that one.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await follow(page, '#/sessions/s-gone');
+  check(await said(page) === 1 && await current(page) === 'route-1' && await address(page) === '#/sessions/s-csv', `on a wide screen: ${await address(page)}`);
+});
+
+await scenario("the addresses of the account pages are not the page's: it keeps its open session and writes nothing until the address is its own again", 1280, 800, async (page, check) => {
+  const box = 'textarea[data-draft="session"]';
+  await page.click('.r-nav [data-v="sessions"]'); await page.click('.r-row-item[data-key="route-2"]'); await page.fill(box, 'kept'); await settle(page);
+  await page.evaluate(() => { window.location.hash = '#account/tokens'; }); await settle(page);
+  const length = await entries(page);
+  await page.evaluate(() => { const f = window.fixture; f.world.sessions[0].busy = false; f.live.emit(); }); await settle(page);
+  check(await address(page) === '#account/tokens' && await page.evaluate(() => window.history.state) === null && await entries(page) === length, `the address and its entry are left alone: ${await address(page)}`);
+  check(await text(page, '.r-s-title') === 'release-notes' && await watched(page) === 'route-2', 'the session stays open');
+  // The account module leaves its pages for an address without a fragment, and says so as a change of the fragment.
+  await page.evaluate(() => { window.history.pushState(null, '', window.location.pathname + window.location.search); });
+  const left = await entries(page);
+  await page.evaluate(() => window.dispatchEvent(new HashChangeEvent('hashchange'))); await settle(page);
+  check(await address(page) === '#/sessions/s-rel' && await entries(page) === left, `no fragment: the page writes what it has, in that entry: ${await address(page)}`);
+  check(await text(page, '.r-s-title') === 'release-notes' && await page.inputValue(box) === 'kept', 'and still shows it, with what was written');
+  await back(page);
+  check(await address(page) === '#account/tokens' && await text(page, '.r-s-title') === 'release-notes', 'Back onto an account page changes nothing of the page');
+  await back(page);
+  check(await address(page) === '#/sessions/s-rel' && await page.inputValue(box) === 'kept', `and Back from it shows what the address says: ${await address(page)}`);
+});
+
+await scenario('Back and Forward show the session that was open with what was written for it: the same connection, also one that has left; nothing is sent', 1280, 800, async (page, check) => {
+  const box = 'textarea[data-draft="session"]';
+  const prompts = () => page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'prompt').length);
+  // Two connections with one session id have one address.
+  await page.evaluate(() => { const f = window.fixture; f.world.sessions.push({ ...f.world.sessions[1], key: 'route-9' }); f.live.emit(); });
+  await page.click('.r-nav [data-v="sessions"]');
+  await page.click('.r-row-item[data-key="route-2"]'); await page.fill(box, 'for the first');
+  await page.click('.r-row-item[data-key="route-9"]'); await page.fill(box, 'for the second');
+  await page.click('.r-row-item[data-key="route-1"]'); await settle(page);
+  check(await page.inputValue(box) === '', 'another session has its own box');
+  await back(page);
+  check(await address(page) === '#/sessions/s-rel' && await current(page) === 'route-9' && await watched(page) === 'route-9' && await page.inputValue(box) === 'for the second', `Back shows the connection that was open, not the first of its id: ${await current(page)}`);
+  await back(page);
+  check(await address(page) === '#/sessions/s-rel' && await current(page) === 'route-2' && await page.inputValue(box) === 'for the first', `and before it the other one: ${await current(page)}`);
+  await forward(page); await forward(page);
+  check(await current(page) === 'route-1' && await page.inputValue(box) === '', 'Forward twice shows the third with its empty box');
+  // The second connection ends. Back shows it as it is now: nothing can be sent on it.
+  await page.evaluate(() => { const f = window.fixture; f.world.sessions = f.world.sessions.filter((session) => session.key !== 'route-9'); f.live.emit(); });
+  await back(page);
+  check(await page.locator('.r-composer [role="alert"]').isVisible() && await page.inputValue('.r-composer textarea[readonly]') === 'for the second' && await page.locator(primary).count() === 0, 'a session that has left is shown with its text for copying, and no way to send');
+  await page.focus('.r-composer textarea[readonly]'); await page.keyboard.press('Control+Enter'); await settle(page);
+  check(await prompts() === 0, 'nothing was sent by any of this');
+  // The first connection goes on with another session. The entry that was made for it names the session it had then.
+  await page.evaluate(() => { const f = window.fixture; Object.assign(f.world.sessions[1], { id: 's-next', name: 'what came next' }); f.live.emit(); });
+  await back(page);
+  check(await said(page) === 1 && await current(page) === null && await watched(page) === null, `a connection that has another session now is not shown for the one it had: ${await current(page)}`);
+});
+
+await scenario('a reload returns to the connection that its entry had open while that one is connected, and to the first of that session id once it is gone', 1280, 800, async (page, check) => {
+  const second = () => page.evaluate(() => { const f = window.fixture; f.world.sessions.push({ ...f.world.sessions[1], key: 'route-9' }); });
+  const reload = async () => { await page.reload(); await page.waitForFunction(() => window.fixture !== undefined); };
+  await follow(page, '?late');
+  await second(); await connect(page); await loaded(page);
+  await page.click('.r-nav [data-v="sessions"]'); await page.click('.r-row-item[data-key="route-9"]'); await settle(page);
+  check(await address(page) === '#/sessions/s-rel' && await current(page) === 'route-9', `the second of two connections with one session id is open: ${await current(page)}`);
+  // The browser keeps what the page wrote with the entry across a reload.
+  await reload(); await second(); await connect(page); await settle(page);
+  check(await current(page) === 'route-9' && await watched(page) === 'route-9' && await address(page) === '#/sessions/s-rel', `reloaded with both connected, the entry shows its own connection, not the first in the list: ${await current(page)}`);
+  await reload(); await connect(page); await settle(page);
+  check(await current(page) === 'route-2' && await text(page, '.r-s-title') === 'release-notes' && await address(page) === '#/sessions/s-rel', `reloaded without it, the address means the first connected session of that id: ${await current(page)}`);
+});
+
+await scenario('a session that has left is read-only also while this page reconnects', 1280, 800, async (page, check) => {
+  const box = 'textarea[data-draft="session"]';
+  await page.click('.r-nav [data-v="sessions"]'); await page.click('.r-row-item[data-key="route-2"]'); await page.fill(box, 'for the notes');
+  await page.click('.r-row-item[data-key="route-1"]'); await settle(page);
+  // The session leaves, and then the page loses its own connection.
+  await page.evaluate(() => { const f = window.fixture; f.world.sessions = f.world.sessions.filter((session) => session.key !== 'route-2'); f.live.emit(); f.world.connection = 'lost'; f.live.emit(); }); await settle(page);
+  await back(page);
+  check(await text(page, '.r-s-title') === 'release-notes' && await page.locator('.r-composer [role="alert"]').isVisible(), 'Back shows the session that left, as disconnected');
+  check(await page.inputValue('.r-composer textarea[readonly]') === 'for the notes' && await page.locator(box).count() === 0 && await page.locator(primary).count() === 0, 'its text is there for copying, in no box that can be written in or sent from');
+});
+
+for (const [width, height] of [[390, 844], [1280, 800]]) {
+  await scenario(`waiting ${width}: while an address names an item that cannot be opened yet, no other item stands under it`, width, height, async (page, check) => {
+    const nav = (view) => page.locator(`.r-tabbar [data-v="${view}"], .r-nav [data-v="${view}"]`).locator('visible=true').first().click();
+    const leave = async () => { const arrow = page.locator('.r-detail-bar .r-back:visible'); if (await arrow.count()) await arrow.click(); };
+    // The list of one project is still being read; an item of another is open, with an answer begun.
+    await follow(page, '?late');
+    await page.evaluate(() => { const f = window.fixture; window.held = f.world.items.splice(f.world.items.findIndex((entry) => entry.key === 'p-lantern/Q7'), 1); });
+    await connect(page); await settle(page);
+    await page.click('[data-key="p-tide/Q41"] >> button'); await page.fill(draft, 'reject the file'); await settle(page);
+    await leave(); await nav('sessions'); await settle(page);
+    await page.evaluate(() => { window.location.hash = '#/inbox/p-lantern/Q7'; }); await settle(page);
+    check(await page.locator(draft).count() === 0 && await page.locator('.r-d-title').count() === 0 && await current(page) === null, `no item is open under the address of another, and no answer form: ${await current(page)}`);
+    check(await page.locator('.r-pane-list .r-row-item[data-key="p-tide/Q41"]').isVisible() && await address(page) === '#/inbox/p-lantern/Q7' && await said(page) === 0, `the inbox shows its list, and the address waits: ${await address(page)}`);
+    await page.evaluate(() => { const f = window.fixture; f.world.items.push(...window.held); f.live.emit(); }); await settle(page);
+    check(await page.locator('.r-d-title').isVisible() && await text(page, '.r-d-kicker .r-tag') === 'Q7' && await address(page) === '#/inbox/p-lantern/Q7', 'the item of the address opens when its list holds it');
+    await leave(); await page.click('[data-key="p-tide/Q41"] >> button'); await settle(page);
+    check(await page.inputValue(draft) === 'reject the file', `what was written for the earlier item is there when it is opened again: ${await page.inputValue(draft)}`);
+  });
+}
+
+await scenario('a key that moves to another session ends the wait for a link, also between two connections of one session id', 1280, 800, async (page, check) => {
+  await page.evaluate(() => { const f = window.fixture; f.world.sessions.push({ ...f.world.sessions[1], key: 'route-9' }); f.live.emit(); });
+  await page.click('.r-nav [data-v="sessions"]'); await page.click('.r-row-item[data-key="route-2"]'); await settle(page);
+  // The page loses its connection, and the address of the open session is written by hand, spelled in another way:
+  // what it names waits for the connection, and is what is open.
+  await page.evaluate(() => { const f = window.fixture; f.world.connection = 'lost'; f.live.emit(); window.location.hash = '#/sessions/s%2Drel'; }); await settle(page);
+  check(await current(page) === 'route-2' && await address(page) === '#/sessions/s%2Drel', `an address that names what is open changes nothing: ${await current(page)}`);
+  await page.keyboard.press('j'); await settle(page);
+  check(await current(page) === 'route-9', `a key moves to the other connection of that id: ${await current(page)}`);
+  await connect(page); await settle(page);
+  check(await current(page) === 'route-9' && await watched(page) === 'route-9' && await address(page) === '#/sessions/s-rel', `connected again, the connection that was moved to stays open: ${await current(page)}`);
+});
+
+await scenario("the page's own way back to the list ends the wait for a link: the session is not opened again over the list", 390, 844, async (page, check) => {
+  const title = '.r-s-title', row = '.r-row-item[data-key="route-2"]';
+  await page.click('.r-tabbar [data-v="sessions"]'); await page.click(row); await settle(page);
+  // The page loses its connection, and the address of the open session is written by hand, spelled in another way.
+  await page.evaluate(() => { const f = window.fixture; f.world.connection = 'lost'; f.live.emit(); window.location.hash = '#/sessions/s%2Drel'; }); await settle(page);
+  check(await page.locator(title).isVisible() && await address(page) === '#/sessions/s%2Drel', `the session stays open, and what the address names waits for the connection: ${await address(page)}`);
+  await page.click('.r-s-head .r-back'); await settle(page);
+  check(await page.locator(row).isVisible() && !(await page.locator(title).isVisible()), 'the arrow shows the list');
+  await connect(page); await settle(page);
+  check(await page.locator(row).isVisible() && !(await page.locator(title).isVisible()) && await address(page) === '#/sessions', `connected again, the list is still what shows: ${await address(page)}`);
+});
+
+await scenario('a screen that turns wide while a link waits does not end the wait: the link opens', 390, 844, async (page, check) => {
+  await follow(page, '?late#/sessions/s-rel');
+  await page.setViewportSize({ width: 1280, height: 800 }); await settle(page);
+  check(await current(page) === null && await address(page) === '#/sessions/s-rel', `turned wide, no session is opened in its place: ${await current(page)}`);
+  await connect(page); await settle(page);
+  check(await current(page) === 'route-2' && await text(page, '.r-s-title') === 'release-notes' && await address(page) === '#/sessions/s-rel', `connected, the session of the link is opened: ${await current(page)}`);
+});
+
 const misplaced = (page) => page.evaluate(() => {
   const out = [], vw = innerWidth, vh = innerHeight;
   if (document.documentElement.scrollWidth > vw) out.push(`document ${document.documentElement.scrollWidth}>${vw}`);

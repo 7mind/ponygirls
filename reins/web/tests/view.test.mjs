@@ -188,3 +188,52 @@ test('a time is shown as the clock of its reader shows it, as short as tells it 
   const summer = (at) => (at < Date.UTC(2025, 9, 26, 1) ? 60 : 0);
   assert.equal(vm.dateTime(Date.UTC(2025, 6, 1, 12, 0), summer), '1 Jul 2025, 13:00');
 });
+
+test('an address names a view, an item or a session, and is read back as it was written', () => {
+  const q = item('Q41', { project: 'tidepool-9f3a77c2', key: 'tidepool-9f3a77c2:Q41' }), s = session('route-1', { id: '2026-01-15T14-00-00_ab12' });
+  const places = [vm.viewPlace('inbox'), vm.itemPlace(q), vm.viewPlace('sessions'), vm.sessionPlace(s), vm.viewPlace('hosts')];
+  // What a bookmark holds: a change of these spellings breaks the links people have kept.
+  assert.deepEqual(places.map(vm.writePlace), ['#/inbox', '#/inbox/tidepool-9f3/Q41', '#/sessions', '#/sessions/2026-01-15T14-00-00_ab12', '#/hosts']);
+  for (const place of places) assert.deepEqual(vm.readPlace(vm.writePlace(place)), place);
+  // An id is any text. The fragment is one a browser keeps as written, and its parts are still two or one.
+  for (const id of ['a/b', 'a#b', '100%', '%2F', 'two words', 'who?', '..', 'naïve ✓ 🐎', "it's (1)*!"]) {
+    const places = [vm.itemPlace(item(id, { project: 'p/#% x' })), vm.sessionPlace(session('route-1', { id }))];
+    for (const place of places) {
+      const fragment = vm.writePlace(place);
+      assert.deepEqual(vm.readPlace(fragment), place, id);
+      assert.equal(new URL(`https://reins.example.test/${fragment}`).hash, fragment, id);
+    }
+    assert.equal(vm.readPlace(vm.writePlace(places[0])).item.id, id);
+    assert.equal(vm.readPlace(vm.writePlace(places[1])).session, id);
+  }
+});
+
+test('a fragment that is not an address of Reins names nothing; the account pages are told apart from the rest', () => {
+  for (const fragment of ['', '#', '#/', '#account/tokens', '#/account/tokens', '#inbox', '#/nowhere', '#/Inbox', '#/hosts/kestrel', '#/hosts/', '#/inbox/p-tide', '#/inbox/p-tide/', '#/inbox/p-tide/Q41/x', '#/inbox/workspace-01-/Q1', '#/inbox/workspace-01-apple/Q1',
+    '#/sessions/', '#/sessions/a/b', '#/sessions/%', '#/sessions/%E0%A4%A', '#/sessions?id=a']) assert.equal(vm.readPlace(fragment), null, fragment);
+  assert.deepEqual(['#account/tokens', '#account/', '#account', '#/sessions/account', ''].map(vm.accountFragment), [true, true, false, false, false]);
+});
+
+test('an address finds its item in the first project of the list that begins so, and its session as the first of that id in the list', () => {
+  // Two projects whose keys begin alike, the second in the list's order (by name) given first.
+  const zebra = { project: 'workspace-01-zebra', projectName: 'zebra' }, apple = { project: 'workspace-01-apple', projectName: 'apple' };
+  const items = [item('Q1', { ...zebra, key: 'z:Q1' }), item('Q2', { ...zebra, key: 'z:Q2' }), item('Q1', { ...apple, key: 'a:Q1', status: 'answered' }), item('Q1', { key: 'p:Q1' })];
+  assert.equal(vm.writePlace(vm.itemPlace(items[0])), '#/inbox/workspace-01/Q1');
+  assert.equal(vm.namedItem(items, vm.itemPlace(items[0])).key, 'a:Q1', 'the first project in the order of the list, also for an item that no longer waits');
+  assert.equal(vm.namedItem(items, vm.itemPlace(items[1])), null, 'an item of the second project is not taken for one of the first');
+  assert.equal(vm.namedItem(items, vm.itemPlace(items[3])).key, 'p:Q1');
+  assert.equal(vm.namedItem(items, vm.readPlace('#/inbox/workspace-01/Q1')).key, 'a:Q1', 'a project part as long as an address carries names its project');
+  assert.equal(vm.namedItem(items, vm.readPlace('#/inbox/p/Q1')).key, 'p:Q1', 'and so does all of a key that is shorter');
+  assert.equal(vm.namedItem(items, vm.readPlace('#/inbox/workspace-0/Q1')), null, 'a shorter beginning is another project');
+  assert.equal(vm.namedItem(items, vm.readPlace('#/inbox/p/Q9')), null);
+  assert.equal(vm.namedItem(items, vm.viewPlace('inbox')), null);
+  // Two connections with one session id: the list has the newer one first.
+  const sessions = [session('route-1', { started: 10 }), session('route-2', { started: 20 }), session('route-3', { id: 's2', host: 'a0' })];
+  assert.equal(vm.namedSession(sessions, vm.readPlace('#/sessions/s1')).key, 'route-2');
+  assert.equal(vm.namedSession(sessions, vm.readPlace('#/sessions/s2')).key, 'route-3');
+  assert.equal(vm.namedSession(sessions, vm.readPlace('#/sessions/s3')), null);
+  assert.equal(vm.namedSession(sessions, vm.readPlace('#/inbox/s1/s1')), null);
+  // Half a surrogate pair cannot be written into an address: the id still has one, and is found under it.
+  const odd = session('route-4', { id: 'x\uD83Dy' });
+  assert.equal(vm.namedSession([...sessions, odd], vm.readPlace(vm.writePlace(vm.sessionPlace(odd)))).key, 'route-4');
+});

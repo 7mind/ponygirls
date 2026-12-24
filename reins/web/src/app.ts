@@ -7,6 +7,7 @@ import {
   KIND_WORDS, PAST, account, afterUncertain, ago, agoWords, clock, dateTime, duration, filterSessions, filterShown, gateOf, hostRows, inboxGroups, inboxOrder, isOpen, isPending,
   modesOf, needsText, nextPending, pathParts, peek, pendingCount, problemWords, sessionGroups, sessionOf, sessionOrder, sessionTitle, shortId, span, stamp,
   statusOf, tailFull, waitingOf, type Mode, type Tab,
+  accountFragment, itemPlace, namedItem, namedSession, readPlace, sessionPlace, viewPlace, writePlace, type Place,
 } from './view-model.js';
 
 export type Connect = (user: User, receive: (snapshot: Snapshot) => void) => Live;
@@ -40,6 +41,16 @@ interface Renaming { readonly route: string; draft: string; sending: boolean; pr
 interface DetailEntry { detail: Detail | null; loading: boolean; problem: Problem | null; asked: number }
 interface Dialog { readonly title: string; readonly text: string; readonly ok: string; run(): void }
 interface NetworkUi { status: Network | null; problem: Problem | null; busy: boolean; form: boolean; fieldError: string | null }
+/** What the page keeps with an entry of the browser's history. `before`: the address of the entry before it, when
+ * that entry is this page's too: the way back to a list can then be the browser's own. `key`: the item or the
+ * route that was open, which an address does not always tell apart from another. */
+interface Mark { readonly before: string | null; readonly key: string | null }
+function markOf(state: unknown): Mark {
+  const mark: unknown = typeof state === 'object' && state !== null ? (state as { reins?: unknown }).reins : undefined;
+  if (typeof mark !== 'object' || mark === null) return { before: null, key: null };
+  const { before, key } = mark as { before?: unknown; key?: unknown };
+  return { before: typeof before === 'string' ? before : null, key: typeof key === 'string' ? key : null };
+}
 
 const TOAST_MS = 4200;
 // What the tailnet card says about a failed enrollment, by the reason the gateway gave. A refusal's lead is
@@ -82,6 +93,8 @@ const WHO: Readonly<Record<Entry['kind'], (entry: Entry) => string>> = {
 /** What is read in passing is one line until the reader opens it. */
 const ASIDE: ReadonlySet<Entry['kind']> = new Set(['thinking', 'call', 'output', 'note']);
 const TITLE = 'Reins';
+const NO_ITEM = 'That item is not in the inbox.';
+const NO_SESSION = 'That session is not connected.';
 const FILTER = 'Filter sessions';
 /** The key code of a key that an input method took for itself. */
 const IME_KEY = 229;
@@ -120,6 +133,16 @@ export class App {
    * stays open, and the text goes nowhere. */
   private filter = '';
   private filterSync = 0;
+  /** What the address named that could not be opened yet, and the item or the route its entry of the browser's
+   * history was made for: it is opened once the page holds it, unless the person chose something else meanwhile.
+   * Until then the address is left as it is. */
+  private wanted: { readonly place: Place; readonly key: string | null } | null = null;
+  /** Whether the next address written is a new entry of the browser's history: the person chose what it names. */
+  private entry = false;
+  /** The view whose list the page's own back arrow is on its way to, through the browser's history. */
+  private returning: 'inbox' | 'sessions' | null = null;
+  /** The address named Hosts before the page was connected: the tailnet's state is read once it is. */
+  private unasked = false;
   private resizing = false;
   private readonly network: NetworkUi = { status: null, problem: null, busy: false, form: false, fieldError: null };
   private lostAt: number | null = null;
@@ -136,14 +159,20 @@ export class App {
   private readonly live: Live;
 
   constructor(private readonly root: HTMLElement, private readonly user: User, connect: Connect, private readonly env: Environment) {
+    this.adopt();
     this.node = this.build();
     root.replaceChildren(this.node);
     root.addEventListener('click', this.onClick);
     root.addEventListener('input', this.onInput);
     document.addEventListener('keydown', this.onKey);
     window.addEventListener('resize', this.onResize);
+    // Back and Forward are told by the first; an address edited by hand, and the account module's way back from
+    // its pages, by the second.
+    window.addEventListener('popstate', this.onAddress);
+    window.addEventListener('hashchange', this.onAddress);
     this.ticker = window.setInterval(this.tick, 1000);
     this.live = connect(user, (snapshot) => { if (!this.disposed) this.receive(snapshot); });
+    this.record();
   }
 
   dispose(): void {
@@ -156,6 +185,8 @@ export class App {
     this.root.removeEventListener('input', this.onInput);
     document.removeEventListener('keydown', this.onKey);
     window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('popstate', this.onAddress);
+    window.removeEventListener('hashchange', this.onAddress);
     this.root.replaceChildren();
     // The count of what waits is this account's: it does not outlive its page in the tab's title.
     document.title = TITLE;
@@ -185,11 +216,14 @@ export class App {
       }
     }
     for (const session of snapshot.sessions) this.knownSessions.set(routeOf(session), session);
+    this.seek();
     this.firstSession();
-    if (!this.autoSelected && !this.env.phone() && snapshot.items.length > 0) {
+    // Not while the address names an item that is still to be opened: that one is the first to be open.
+    if (!this.autoSelected && !this.env.phone() && snapshot.items.length > 0 && this.wanted === null) {
       this.autoSelected = true;
       if (this.selectedItem === null) this.selectedItem = inboxOrder(snapshot.items, 'pending')[0]?.key ?? null;
     }
+    this.askUnasked();
     this.ensureDetail();
     this.render();
   }
@@ -379,8 +413,11 @@ export class App {
     const value = element.dataset['v'] ?? '', key = element.dataset['key'] ?? '';
     switch (element.dataset['act']) {
       case 'nav':
-        this.view = value as View; this.menu = false;
-        if (this.env.phone() && this.view !== 'hosts') this.show[this.view] = 'list';
+        // Another view is a new entry of the browser's history. The name of the view on screen leads to its list
+        // as the back arrow does.
+        if (value === this.view) { if (this.env.phone()) this.toList(); }
+        else { this.choice(); this.view = value as View; if (this.env.phone() && this.view !== 'hosts') this.show[this.view] = 'list'; }
+        this.menu = false;
         if (this.view === 'hosts') this.askNetwork('status');
         if (this.view === 'hosts' && element.dataset['pair'] === '1') this.pairing = true;
         this.firstSession();
@@ -390,10 +427,10 @@ export class App {
       case 'retry': this.live.refresh(); break;
       case 'reload': this.env.reload(); break;
       case 'tab': this.tab = value as Tab; break;
-      case 'open-item': this.toast = null; this.openItem(key); break;
-      case 'open-session': this.view = 'sessions'; this.selectedSession = key; this.show.sessions = 'detail'; break;
-      case 'back': if (this.view !== 'hosts') this.show[this.view] = 'list'; break;
-      case 'close-item': this.selectedItem = null; this.show.inbox = 'list'; break;
+      case 'open-item': this.toast = null; this.choice(); this.openItem(key); break;
+      case 'open-session': this.choice(); this.view = 'sessions'; this.selectedSession = key; this.show.sessions = 'detail'; break;
+      case 'back': this.toList(); break;
+      case 'close-item': this.wanted = null; this.selectedItem = null; this.show.inbox = 'list'; break;
       case 'step': this.step(Number(value)); break;
       case 'choose': this.choose(Number(value)); break;
       case 'mode': if (this.selectedItem !== null) this.itemUi(this.selectedItem).mode = value as Mode; break;
@@ -432,6 +469,124 @@ export class App {
     this.resizing = true;
     window.requestAnimationFrame(() => { this.resizing = false; this.firstSession(); this.render(); });
   };
+
+  // ── Address ──────────────────────────────────────────────────────────────────────────────────────────────────────
+  /** The address of what is on screen, and the item or the route it names. A narrow screen shows an item or a
+   * session only over its list; a wide one has it open beside the list. */
+  private shown(): { readonly fragment: string; readonly key: string | null } {
+    const view = this.view, open = view !== 'hosts' && (!this.env.phone() || this.show[view] === 'detail');
+    const item = open && view === 'inbox' && this.selectedItem !== null ? this.knownItems.get(this.selectedItem) : undefined;
+    const session = open && view === 'sessions' && this.selectedSession !== null ? this.knownSessions.get(this.selectedSession) : undefined;
+    if (item !== undefined) return { fragment: writePlace(itemPlace(item)), key: item.key };
+    if (session !== undefined) return { fragment: writePlace(sessionPlace(session)), key: routeOf(session) };
+    return { fragment: writePlace(viewPlace(view)), key: null };
+  }
+  /** Writes the address of what is on screen, unless the address is the account module's or names what is still
+   * to be opened. What the person chose is a new entry of the browser's history; everything else takes the place
+   * of the current one. */
+  private record(): void {
+    const entry = this.entry, fragment = window.location.hash, shown = this.shown();
+    this.entry = false;
+    if (accountFragment(fragment) || this.wanted !== null) return;
+    // Compared as read, not as written: a browser may spell the same address in another way.
+    const place = readPlace(fragment), current = place === null ? null : writePlace(place), mark = markOf(window.history.state);
+    if (current === shown.fragment && mark.key === shown.key) return;
+    try {
+      if (entry) window.history.pushState({ reins: { before: current, key: shown.key } }, '', shown.fragment);
+      else window.history.replaceState({ reins: { before: mark.before, key: shown.key } }, '', shown.fragment);
+    } catch {
+      // A browser may refuse (Safari allows a hundred in half a minute). The page goes on with the address it has.
+    }
+  }
+  /** Shows what the address names: the view at once, and an item or a session as soon as `seek` can tell which.
+   * An address that names nothing of Reins, as those of the account pages do, leaves the page as it is. */
+  private adopt(): void {
+    const place = readPlace(window.location.hash);
+    if (place === null) return;
+    this.wanted = null;
+    if (place.view === 'hosts' && this.view !== 'hosts') this.unasked = true;
+    this.view = place.view;
+    if (place.view === 'hosts') return;
+    if (place.view === 'inbox' ? place.item === null : place.session === null) {
+      // A wide screen keeps what is open beside the list; the address is then written with it.
+      if (this.env.phone()) this.show[place.view] = 'list';
+      return;
+    }
+    this.wanted = { place, key: markOf(window.history.state).key };
+    this.seek();
+    if (this.wanted === null) return;
+    // Until it can be opened, nothing else stands under its address: another item or session that is open in this
+    // view is closed. What was written for that one stays with it.
+    const fragment = writePlace(place);
+    const item = this.selectedItem === null ? undefined : this.knownItems.get(this.selectedItem), session = this.selectedSession === null ? undefined : this.knownSessions.get(this.selectedSession);
+    if (place.view === 'inbox' ? item !== undefined && writePlace(itemPlace(item)) === fragment : session !== undefined && writePlace(sessionPlace(session)) === fragment) return;
+    if (place.view === 'inbox') this.selectedItem = null; else this.selectedSession = null;
+    this.show[place.view] = 'list';
+  }
+  /** Opens what the address named. The very item or route that the entry of the browser's history was made for is
+   * opened at once while the page knows it, connected or not: Back shows what was left, with what was written for
+   * it. Otherwise it is what the page holds under that address as soon as it is connected. What it does not hold is
+   * said, over the list, once that can be told: of a session with the connection, which brings all of them; of an
+   * item when every list has been read. */
+  private seek(): void {
+    const wanted = this.wanted;
+    if (wanted === null) return;
+    const { place, key } = wanted, view = place.view, fragment = writePlace(place);
+    const live = this.snapshot.connection === 'live', complete = live && (view !== 'inbox' || !this.snapshot.loading);
+    const item = key === null ? undefined : this.knownItems.get(key), session = key === null ? undefined : this.knownSessions.get(key);
+    let found: string | null = null;
+    if (item !== undefined && writePlace(itemPlace(item)) === fragment) found = item.key;
+    else if (session !== undefined && writePlace(sessionPlace(session)) === fragment) found = routeOf(session);
+    else if (live) {
+      const listed = namedSession(this.snapshot.sessions, place);
+      found = listed === null ? namedItem(this.snapshot.items, place)?.key ?? null : routeOf(listed);
+    }
+    if (found === null && !complete) return;
+    this.wanted = null;
+    if (view === 'hosts') return;
+    if (found === null) {
+      this.show[view] = 'list';
+      this.sayFailed(view === 'inbox' ? NO_ITEM : NO_SESSION);
+    } else {
+      // On a wide screen what is already open beside its list stays as it is there, chosen by the person or not.
+      const show = !this.env.phone() && found === (view === 'inbox' ? this.selectedItem : this.selectedSession) ? this.show[view] : 'detail';
+      if (view === 'inbox') { this.openItem(found); this.selectedItem = found; } else this.selectedSession = found;
+      this.show[view] = show;
+    }
+    this.follow();
+  }
+  /** The person chose what is shown next: its address is a new entry of the browser's history, and what an
+   * earlier address named is no longer to be opened. A key or an arrow that moves through a list ends that wait
+   * as well (`step`, `stepSession`), and so does going back to a list or closing what is open (`toList`,
+   * `close-item`); nothing else does. */
+  private choice(): void { this.entry = true; this.wanted = null; }
+  private askUnasked(): void {
+    if (!this.unasked || this.snapshot.connection !== 'live') return;
+    this.unasked = false;
+    if (this.view === 'hosts') this.askNetwork('status');
+  }
+  /** Back, Forward, or an address that was edited: the page shows what the address says now. */
+  private readonly onAddress = (): void => {
+    this.adopt();
+    // The back arrow came this way for the list, whatever that entry has come to name since it was left.
+    if (this.returning !== null && this.view === this.returning) { this.wanted = null; this.show[this.returning] = 'list'; }
+    this.returning = null;
+    this.askUnasked();
+    this.firstSession();
+    this.follow();
+    this.render();
+  };
+  /** From what a narrow screen shows over a list, back to that list. Where the entry before this one in the
+   * browser's history is that list, this is the browser's Back; otherwise the list takes the place of this entry,
+   * so that the page is never left this way. */
+  private toList(): void {
+    const view = this.view;
+    if (view === 'hosts' || this.show[view] === 'list') return;
+    // The person chose the list: what an address named is not opened over it later.
+    this.wanted = null;
+    if (markOf(window.history.state).before === writePlace(viewPlace(view))) { this.returning = view; window.history.back(); return; }
+    this.show[view] = 'list';
+  }
   /** The session that is open in Sessions is the one whose messages the server is asked for. A narrow screen that
    * shows the list keeps it: whether the session is visible then depends on the width alone. */
   private follow(): void {
@@ -475,7 +630,7 @@ export class App {
   }
   /** Beside the list a wide screen shows a session: the first one listed, until the person chooses. */
   private firstSession(): void {
-    if (this.view !== 'sessions' || this.env.phone() || this.selectedSession !== null) return;
+    if (this.view !== 'sessions' || this.env.phone() || this.selectedSession !== null || this.wanted !== null) return;
     // Selected, not opened over the list: a screen that turns narrow later still shows its list.
     const first = this.listed()[0];
     if (first === undefined) return;
@@ -487,7 +642,7 @@ export class App {
   private stepSession(direction: number): void {
     const order = this.listed(), index = order.findIndex((session) => routeOf(session) === this.selectedSession);
     const next = order[index < 0 ? 0 : index + direction];
-    if (next !== undefined) { this.selectedSession = routeOf(next); this.show.sessions = 'detail'; }
+    if (next !== undefined) { this.selectedSession = routeOf(next); this.show.sessions = 'detail'; this.wanted = null; }
   }
   private join(): void {
     const input = this.root.querySelector<HTMLInputElement>('#r-tn-key');
@@ -502,7 +657,7 @@ export class App {
   private step(direction: number): void {
     const order = inboxOrder(this.snapshot.items, this.tab), index = order.findIndex((item) => item.key === this.selectedItem);
     const next = order[index < 0 ? 0 : index + direction];
-    if (next !== undefined) { this.selectedItem = next.key; this.show.inbox = 'detail'; this.ensureDetail(); }
+    if (next !== undefined) { this.selectedItem = next.key; this.show.inbox = 'detail'; this.wanted = null; this.ensureDetail(); }
   }
   private choose(index: number): void {
     const item = this.currentItem(), detail = item === null ? null : this.details.get(item.key)?.detail ?? null;
@@ -552,6 +707,8 @@ export class App {
       if (event.key === 'Escape') { this.clearFilter(); return; }
       const first = this.listed()[0];
       if (first === undefined) return;
+      // Chosen by the person, as a click on that row is.
+      this.choice();
       this.selectedSession = routeOf(first); this.show.sessions = 'detail';
       this.follow();
       this.render();
@@ -568,7 +725,7 @@ export class App {
     if (event.key === 'Escape') {
       if (this.menu) { this.menu = false; this.render(); return; }
       if (typing) { target.blur(); return; }
-      if (this.env.phone() && this.view !== 'hosts' && this.show[this.view] === 'detail') { this.show[this.view] = 'list'; this.render(); }
+      if (this.env.phone() && this.view !== 'hosts' && this.show[this.view] === 'detail') { this.toList(); this.render(); }
       return;
     }
     if (typing || event.metaKey || event.ctrlKey || event.altKey || this.view === 'hosts' || this.root.hidden || this.root.offsetParent === null) return;
@@ -611,6 +768,7 @@ export class App {
       area.style.height = `${Math.min(area.scrollHeight + 2, window.innerHeight * 0.4)}px`;
     }
     this.replace(before);
+    this.record();
   }
   /** The pane of the open session's messages, while it has messages and is on screen. */
   private messages(): HTMLElement | null {
@@ -941,7 +1099,7 @@ export class App {
   private sessionDetail(): HTMLElement {
     const key = this.selectedSession, live = this.currentSession(), session = live ?? (key === null ? null : this.knownSessions.get(key) ?? null);
     if (key === null || session === null) return h('div.pane-detail', null);
-    const ui = this.sessionUi(key), stale = this.snapshot.connection !== 'live', gone = live === null && !stale, zone = this.env.zone;
+    const ui = this.sessionUi(key), stale = this.snapshot.connection !== 'live', gone = live === null, zone = this.env.zone;
     const waiting = live === null ? [] : waitingOf(this.snapshot.items, session), title = sessionTitle(session), id = 'r-prompt';
     const renaming = this.renaming !== null && this.renaming.route === key && live !== null ? this.renaming : null;
     // How the last prompt ended stays beside the box it was written in, under the newest message.
