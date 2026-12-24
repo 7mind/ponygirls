@@ -462,9 +462,26 @@ oldest by creation time first. For other sessions, pending items are
 oldest-first and resolutions use latest modification rather than the number.
 Subsequent insertions contain only uncommunicated revisions, at most five per
 message. Follow-ups, blocker changes, answer and note edits, reports, dismissals,
-and reopenings are explicit; reopening withdraws the previous answer or report. Omitted records are never
-marked delivered, so later runs can drain overflow. Unchanged state adds no new
-message—not even “No changes.” The live badge continues updating independently.
+and reopenings are explicit; reopening withdraws the previous answer or report.
+
+An item that a message only counts (`+N more`) and that was new to the session
+is known to it from then on: its count says that it exists, `list` shows it, and
+it is named when it changes. A change of an item the session already knew of is
+never counted away: what a message does not name stays for the next ones, five
+at a time. Unchanged state adds no new message—not even “No changes.” The
+receipt of a message therefore lists, beside the items it named, those it
+counted that were new to the session, about 50 bytes each; it stays in the
+journal and is not sent to the model.
+
+Until 24 December 2026 every counted item was left for later messages to name. A
+project's closed items, hundreds of them, then made a message of changes for
+every run of a session, five at a time, though nothing had changed: in the 93
+main sessions on host bigvm0 that held an index on that day, at least 535 of
+1,334 such messages named no item that had changed since the session's first
+index. A session from before that date settles what its first index left
+unnamed with one more message.
+
+The live badge continues updating independently.
 An index receipt is not a receipt of the full item; use `get` for current scoped details.
 Only indices matching the active project and recipient session reach the provider;
 inherited indices remain in raw history without mislabelling their origin.

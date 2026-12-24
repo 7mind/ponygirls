@@ -86,6 +86,7 @@ export interface DeliveryHistory {
 export interface IndexMessage {
   content: string;
   kind: "snapshot" | "changes";
+  /** What the session knows of once the message is in its journal: the items it names, then those it only counts that were new to the session. */
   records: ItemVersion[];
 }
 
@@ -348,6 +349,11 @@ export function indexMessage(items: readonly DecisionItem[], sessionId: string, 
     if (changed.length > shown.length) lines.push(`+${changed.length - shown.length} more changes; use ${TOOL_NAME} list/get.`);
   }
   if (records.length === 0) return null;
+  // An item that is new to the session and only counted is told by its count, and `list` shows it: left for later
+  // messages, a project's closed items made one for every run of a session, five at a time, with nothing changed.
+  // A change of an item the session was told of is not counted away: it stays until a message names it.
+  const named = new Set(records.map(record => record.id));
+  records.push(...changed.filter(item => !named.has(item.id) && !history.versions.has(item.id)).map(versionOf));
   return {
     kind: history.initialized ? "changes" : "snapshot",
     records,
