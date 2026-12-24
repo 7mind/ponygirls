@@ -14,7 +14,7 @@
       flake = false;
     };
     crawl4ai = {
-      url = "github:unclecode/crawl4ai/v0.9.6";
+      url = "github:unclecode/crawl4ai/v0.9.7";
       flake = false;
     };
     openai-codex-plugin = {
