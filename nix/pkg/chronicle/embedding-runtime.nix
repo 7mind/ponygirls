@@ -1,6 +1,6 @@
 { lib, stdenv, fetchurl, python312, uv, autoPatchelfHook, makeWrapper
 , zlib, libglvnd, numactl, rdma-core, openssl, libffi, gcc14
-, tbb, openmpi, ucx, libfabric, pmix, libheif, linkFarm, writeText }:
+, tbb, openmpi, ucx, libfabric, pmix, libheif, ffmpeg_8, linkFarm, writeText }:
 let
   wheels = builtins.fromJSON (builtins.readFile ./embedding-wheels.json);
   sources = map (wheel: fetchurl {
@@ -26,14 +26,14 @@ stdenv.mkDerivation {
   # before the change as its reference: it refuses this pin's own program file and cannot tell another file that
   # starts the same build. The revision text of an embedding space does not change with this pin, and so shows
   # nothing of the runtime.
-  version = "0.34.0";
+  version = "0.35.0";
   dontUnpack = true;
   dontStrip = true;
   dontPatchELF = true;
   autoPatchelfFlags = [ "--preserve-origin" ];
   nativeBuildInputs = [ uv autoPatchelfHook makeWrapper ];
   buildInputs = [ (lib.getLib stdenv.cc.cc) zlib libglvnd numactl rdma-core openssl libffi python312
-    tbb openmpi ucx libfabric pmix libheif ];
+    tbb openmpi ucx libfabric pmix libheif (lib.getLib ffmpeg_8) ];
   autoPatchelfIgnoreMissingDeps = [ "libcuda.so.1" ];
   installPhase = ''
     runHook preInstall

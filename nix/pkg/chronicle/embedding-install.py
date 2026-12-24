@@ -9,7 +9,7 @@ import sys
 import zipfile
 
 known_collision = {
-    "flashinfer_python": "2e0bd73223080166fbe242c3f328e8395e0381c6b9ff3c639c6d75265d33fa9f",
+    "flashinfer_python": "7aeef88333e3bea9018cc305163e748cfe6753a8c2e5ef65f2140569f2935b39",
     "torch_c_dlpack_ext": "59480145c7bb8be2bb86d4dda092763953d22d550056ff03bfe704b5af204f89",
 }
 
