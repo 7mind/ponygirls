@@ -9,6 +9,7 @@ export * from './DomainReinsApiFacade.js';
 export * from './Failure.js';
 export * from './Item.js';
 export * from './ItemStatus.js';
+export * from './NetworkFailure.js';
 export * from './NetworkRequest.js';
 export * from './NetworkState.js';
 export * from './NetworkStatus.js';

@@ -13,7 +13,7 @@ nix build .#reins
 
 For declarative setup, see [Pi pairing, Home Manager and NixOS services](modules.md).
 
-Open http://127.0.0.1:8723 and sign in as `demo` with password `reins-demo-only`. This mode uses in-memory accounts and simulates tailnet enrollment. **Use only a disposable Pi home and project.** The sockets are real; anyone on the host can use this known login. Do not proxy the demo or enter a real Tailscale key.
+Open http://127.0.0.1:8723 and sign in as `demo` with password `reins-demo-only`. This mode uses in-memory accounts and simulates tailnet enrollment; the key `tskey-auth-refused` is refused, to show a failed enrollment. **Use only a disposable Pi home and project.** The sockets are real; anyone on the host can use this known login. Do not proxy the demo or enter a real Tailscale key.
 
 ## Pair a Pi host
 
@@ -38,7 +38,7 @@ Use one running instance, a dedicated OS user and a fresh PostgreSQL database. T
   --target http://127.0.0.1:8723 --origin https://reins.example.org
 ```
 
-4. Sign in directly. In **Hosts**, pair the Pi hosts. For personal access, enable MagicDNS and HTTPS in the tailnet, then add a short-lived, single-use Tailscale auth key. Open the returned address from a device on that tailnet and sign in there too. TLS certificate transparency can publish the node DNS name. `Online` means the gateway opened its listener, not that any given device can reach it. When joining fails, the gateway logs the cause; [its README](tsnet/README.md) lists the reasons.
+4. Sign in directly. In **Hosts**, pair the Pi hosts. For personal access, enable MagicDNS and HTTPS in the tailnet, then add a short-lived, single-use Tailscale auth key. Open the returned address from a device on that tailnet and sign in there too. TLS certificate transparency can publish the node DNS name. `Online` means the gateway opened its listener, not that any given device can reach it. When joining fails, the card says why, as far as the gateway could establish it. The gateway logs the cause as well; [its README](tsnet/README.md) lists the reasons.
 
 Treat the gateway state directory as credentials. Disconnecting forgets local node state, not the device entry in the Tailscale console. Disable the node there too when retiring one. Removing an account does not remove its transport; disconnect before deprovisioning. Do not reuse account IDs.
 
@@ -60,4 +60,4 @@ java -cp 'target/server/lib/*' reins.Launcher :help
 
 `./scripts/test.sh` in `reins/` builds the components, runs the Go, Scala, TypeScript and cross-language suites, and uses temporary PostgreSQL and demo instances. No Tailscale account is needed. The Scala build is separate because the role launcher and testkit require different dependencies from the root service build. It still uses the shared accounts, Baboon runtime and lossless JSON sources.
 
-Regenerate both clients' and the server's codecs with `./scripts/generate.sh`. The lock protects the original wire signatures. Change the model first, not its generated output.
+Regenerate both clients' and the server's codecs with `./scripts/generate.sh`. The lock holds the model's wire signature, so an unintended change fails there. While Reins is not in production use, a deliberate change keeps version 0.1.0: remove `models/lock.json` and regenerate, which records the new signature. Change the model first, not its generated output.

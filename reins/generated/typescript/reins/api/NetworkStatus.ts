@@ -1,14 +1,19 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
 import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {NetworkFailure, NetworkFailure_JsonCodec} from './NetworkFailure.js'
 import {NetworkState, NetworkState_JsonCodec} from './NetworkState.js'
 
 export class NetworkStatus implements BaboonGeneratedLatest {
     private readonly _state: NetworkState;
     private readonly _url: string;
+    private readonly _failure: NetworkFailure | undefined;
+    private readonly _detail: string | undefined;
 
-    constructor(state: NetworkState, url: string) {
+    constructor(state: NetworkState, url: string, failure: NetworkFailure | undefined, detail: string | undefined) {
         this._state = state
         this._url = url
+        this._failure = failure
+        this._detail = detail
     }
 
     public get state(): NetworkState {
@@ -17,25 +22,37 @@ export class NetworkStatus implements BaboonGeneratedLatest {
     public get url(): string {
         return this._url;
     }
+    public get failure(): NetworkFailure | undefined {
+        return this._failure;
+    }
+    public get detail(): string | undefined {
+        return this._detail;
+    }
 
     public toJSON(): Record<string, unknown> {
         return {
             state: this._state,
-            url: this._url
+            url: this._url,
+            failure: this._failure !== undefined ? this._failure : undefined,
+            detail: this._detail !== undefined ? this._detail : undefined
         };
     }
 
-    public with(overrides: {state?: NetworkState; url?: string}): NetworkStatus {
+    public with(overrides: {state?: NetworkState; url?: string; failure?: NetworkFailure | undefined; detail?: string | undefined}): NetworkStatus {
         return new NetworkStatus(
             'state' in overrides ? overrides.state! : this._state,
-            'url' in overrides ? overrides.url! : this._url
+            'url' in overrides ? overrides.url! : this._url,
+            'failure' in overrides ? overrides.failure! : this._failure,
+            'detail' in overrides ? overrides.detail! : this._detail
         );
     }
 
-    public static fromPlain(obj: {state: NetworkState; url: string}): NetworkStatus {
+    public static fromPlain(obj: {state: NetworkState; url: string; failure: NetworkFailure | undefined; detail: string | undefined}): NetworkStatus {
         return new NetworkStatus(
             obj.state,
-            obj.url
+            obj.url,
+            obj.failure,
+            obj.detail
         );
     }
 
@@ -77,6 +94,8 @@ export class NetworkStatus_JsonCodec {
         return {
             "state": NetworkState_JsonCodec.instance.encode(BaboonCodecContext.Default, value.state),
             "url": value.url,
+            "failure": value.failure === undefined ? null : NetworkFailure_JsonCodec.instance.encode(BaboonCodecContext.Default, value.failure),
+            "detail": value.detail === undefined ? null : value.detail,
         }
     }
     public decode(ctx: BaboonCodecContext, json: unknown): NetworkStatus {
@@ -88,6 +107,8 @@ export class NetworkStatus_JsonCodec {
         return new NetworkStatus (
             NetworkState_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["state"]),
             obj["url"] as string,
+            obj["failure"] === undefined || obj["failure"] === null ? undefined : obj["failure"] === undefined || obj["failure"] === null ? undefined : NetworkFailure_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["failure"]),
+            obj["detail"] === undefined || obj["detail"] === null ? undefined : obj["detail"] === undefined || obj["detail"] === null ? undefined : obj["detail"] as string,
         )
     }
 

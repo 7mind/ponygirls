@@ -58,6 +58,28 @@ test('project and prompt contract over the browser transport and the shipped ser
   });
 });
 
+test("a refused tailnet key reaches the page with its reason and the tailnet's own words", { timeout: 60000 }, async () => {
+  await withDemo(async ({ base }) => {
+    const { link, agent, send, attach } = await endpoints(base);
+    let state;
+    const client = new LiveClient(link, s => { state = s; });
+    agent.addEventListener('message', ({ data }) => {
+      const dispatch = api.ServerFrame.jsonCodec().decode(codec, JSON.parse(data));
+      send(new api.ClientFrame_Finish(dispatch.ticket, new api.Result_Page([], undefined)));
+    });
+    try {
+      attach();
+      await until(() => state?.connection === 'live' && state.sessions.length && !state.loading);
+      // The demo's stand-in tailnet refuses this key.
+      assert.equal((await client.network({ authKey: 'tskey-auth-refused' })).value.state, 'connecting');
+      const { detail, ...settled } = (await client.network('status')).value;
+      assert.deepEqual(settled, { state: 'failed', url: '', failure: 'refused' });
+      assert.ok(detail.length > 0);
+      assert.deepEqual((await client.network('disconnect')).value, { state: 'off', url: '', failure: null, detail: null });
+    } finally { client.close(); agent.close(); }
+  });
+});
+
 test('no automatic replay after a lost prompt receipt, no state retained on logout', { timeout: 60000 }, async () => {
   await withDemo(async ({ base }) => {
     const { link, agent, clients, send, attach, logout } = await endpoints(base);

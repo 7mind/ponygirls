@@ -55,7 +55,9 @@ export interface Snapshot {
   loading: boolean;
   error: Problem | null;
 }
-export interface Network { state: 'off' | 'connecting' | 'online' | 'failed'; url: string }
+export type NetworkFailure = 'unreachable' | 'refused' | 'approval-pending' | 'magicdns-off' | 'https-off' | 'node-invalid' | 'timeout' | 'internal';
+/** failure: why a failed enrollment failed, when the gateway said. detail: the tailnet's own words, with a refusal only. */
+export interface Network { state: 'off' | 'connecting' | 'online' | 'failed'; url: string; failure: NetworkFailure | null; detail: string | null }
 export type NetworkAction = 'status' | 'disconnect' | { authKey: string };
 
 export interface Live {

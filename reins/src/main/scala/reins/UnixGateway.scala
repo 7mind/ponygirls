@@ -2,7 +2,7 @@ package reins
 
 import io.circe.{Json, parser}
 import izumi.functional.bio.{BlockingIO2, Error2, F}
-import reins.api.{NetworkRequest, NetworkState, NetworkStatus}
+import reins.api.{NetworkFailure, NetworkRequest, NetworkState, NetworkStatus}
 
 import java.net.{StandardProtocolFamily, UnixDomainSocketAddress}
 import java.nio.ByteBuffer
@@ -31,28 +31,7 @@ final class UnixGateway[F[+_, +_]: Error2](config: GatewayConfig, blocking: Bloc
     val line = Json.obj("operation" -> Json.fromString(operation), "owner" -> Json.fromString(owner.actor), "authKey" -> Json.fromString(key)).noSpaces
     val lost = if (request == NetworkRequest.Status()) NetworkError.Unavailable else NetworkError.Uncertain
     blocking.syncBlocking(call(line + "\n")).leftMap(_ => lost).flatMap { reply =>
-      F.fromEither(reply.flatMap(decode).getOrElse(Left(lost)))
-    }
-  }
-
-  private def decode(line: String): Option[Either[NetworkError, NetworkStatus]] = parser.parse(line).toOption.flatMap { json =>
-    val cursor = json.hcursor
-    cursor.get[String]("error").toOption match {
-      case Some("invalid") => Some(Left(NetworkError.Invalid))
-      case Some("conflict") => Some(Left(NetworkError.Conflict))
-      case Some("unavailable") => Some(Left(NetworkError.Unavailable))
-      case Some(_) => None
-      case None => for {
-        state <- cursor.get[String]("state").toOption.flatMap {
-          case "off" => Some(NetworkState.Off)
-          case "connecting" => Some(NetworkState.Connecting)
-          case "online" => Some(NetworkState.Online)
-          case "failed" => Some(NetworkState.Failed)
-          case _ => None
-        }
-        url <- cursor.get[String]("url").toOption
-        if (if (state == NetworkState.Online) url.matches("https://[a-zA-Z0-9.-]+") else url.isEmpty)
-      } yield Right(NetworkStatus(state, url))
+      F.fromEither(reply.flatMap(UnixGateway.decode).getOrElse(Left(lost)))
     }
   }
 
@@ -85,6 +64,44 @@ final class UnixGateway[F[+_, +_]: Error2](config: GatewayConfig, blocking: Bloc
           Option.when(end && reply.position() > 0 && reply.get(reply.position() - 1) == '\n'.toByte)(UTF_8.newDecoder().decode(reply.flip()).toString)
         }
       }
+    }
+  }
+}
+
+object UnixGateway {
+  // The gateway's words for a failed enrollment and its bound on the coordination server's text (tsnet/README.md).
+  private val failures = Map(
+    "unreachable" -> NetworkFailure.Unreachable, "refused" -> NetworkFailure.Refused,
+    "approval-pending" -> NetworkFailure.ApprovalPending, "magicdns-off" -> NetworkFailure.MagicDnsOff,
+    "https-off" -> NetworkFailure.HttpsOff, "node-invalid" -> NetworkFailure.NodeInvalid,
+    "timeout" -> NetworkFailure.Timeout, "internal" -> NetworkFailure.Internal,
+  )
+  private val detailShape = "[ -~]{1,200}"
+
+  /** One reply line. None: not a reply this server accepts. A reason it does not know, as from a newer
+    * gateway, leaves the failure unexplained; the status itself stands. */
+  private[reins] def decode(line: String): Option[Either[NetworkError, NetworkStatus]] = parser.parse(line).toOption.flatMap { json =>
+    val cursor = json.hcursor
+    cursor.get[String]("error").toOption match {
+      case Some("invalid") => Some(Left(NetworkError.Invalid))
+      case Some("conflict") => Some(Left(NetworkError.Conflict))
+      case Some("unavailable") => Some(Left(NetworkError.Unavailable))
+      case Some(_) => None
+      case None => for {
+        state <- cursor.get[String]("state").toOption.flatMap {
+          case "off" => Some(NetworkState.Off)
+          case "connecting" => Some(NetworkState.Connecting)
+          case "online" => Some(NetworkState.Online)
+          case "failed" => Some(NetworkState.Failed)
+          case _ => None
+        }
+        url <- cursor.get[String]("url").toOption
+        if (if (state == NetworkState.Online) url.matches("https://[a-zA-Z0-9.-]+") else url.isEmpty)
+        failure = if (state == NetworkState.Failed) cursor.get[String]("reason").toOption.flatMap(failures.get) else None
+        words = cursor.downField("detail")
+        detail <- (if (!failure.contains(NetworkFailure.Refused) || words.failed) Some(None)
+          else words.as[String].toOption.filter(_.matches(detailShape)).map(Some(_))): Option[Option[String]]
+      } yield Right(NetworkStatus(state, url, failure, detail))
     }
   }
 }

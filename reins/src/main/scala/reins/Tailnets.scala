@@ -2,7 +2,7 @@ package reins
 
 import distage.Lifecycle
 import izumi.functional.bio.{Error2, F, Primitives2}
-import reins.api.{NetworkRequest, NetworkState, NetworkStatus}
+import reins.api.{NetworkFailure, NetworkRequest, NetworkState, NetworkStatus}
 
 enum NetworkError { case Invalid, Conflict, Unavailable, Uncertain }
 
@@ -22,19 +22,23 @@ trait Gateway[F[+_, +_]] {
   def exchange(owner: Owner, request: NetworkRequest): F[NetworkError, NetworkStatus]
 }
 object Gateway {
+  /** The key that the stand-in tailnets refuse: this one and the gateway's `--dummy` mode. */
+  val RefusedKey = "tskey-auth-refused"
+
   final class Dummy[F[+_, +_]: Error2: Primitives2] extends Lifecycle.LiftF[F[Nothing, _], Gateway[F]](for {
-    active <- F.mkRef(Set.empty[Owner])
+    nodes <- F.mkRef(Map.empty[Owner, NetworkStatus])
   } yield new Gateway[F] {
-    private val off = NetworkStatus(NetworkState.Off, "")
+    private val off = NetworkStatus(NetworkState.Off, "", None, None)
+    private def settled(owner: Owner, key: String) =
+      if (key == RefusedKey) NetworkStatus(NetworkState.Failed, "", Some(NetworkFailure.Refused), Some("invalid key: the stand-in tailnet refuses this key"))
+      else NetworkStatus(NetworkState.Online, s"https://reins-${owner.actor.take(12)}.example.test", None, None)
     def exchange(owner: Owner, request: NetworkRequest): F[NetworkError, NetworkStatus] = request match {
-      case NetworkRequest.Status() => active.get.map { all =>
-        if (all.contains(owner)) NetworkStatus(NetworkState.Online, s"https://reins-${owner.actor.take(12)}.example.test") else off
-      }
-      case NetworkRequest.Connect(_) => active.modify { all =>
+      case NetworkRequest.Status() => nodes.get.map(_.getOrElse(owner, off))
+      case NetworkRequest.Connect(key) => nodes.modify { all =>
         if (all.contains(owner)) (Left(NetworkError.Conflict), all)
-        else (Right(NetworkStatus(NetworkState.Connecting, "")), all + owner)
+        else (Right(NetworkStatus(NetworkState.Connecting, "", None, None)), all + (owner -> settled(owner, key)))
       }.flatMap(result => F.fromEither(result))
-      case NetworkRequest.Disconnect() => active.update_(_ - owner).as(off)
+      case NetworkRequest.Disconnect() => nodes.update_(_ - owner).as(off)
     }
   })
 }

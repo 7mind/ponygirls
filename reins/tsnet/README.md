@@ -58,6 +58,10 @@ from browser input. One UTF-8 JSON line each way per connection, at most
   it in the admin console before joining again, or the next node gets another
   name. Behind an HTTP proxy the gateway does not test the coordination server,
   and reports `timeout` where it would report `unreachable`.
+
+  The Reins server passes `reason` and `detail` to its web view. It shows a
+  reason it does not know as a failure without a reason, and does not accept
+  a refusal whose `detail` breaks the bound above.
 - Errors: `{"error":"invalid"}`, `conflict` (already enabled), `unavailable`.
   Disconnect before retrying. Failed nodes count toward `--max-nodes` (64 by
   default); startup refuses to restore more than the configured limit.
@@ -74,5 +78,6 @@ reins-tsnet: node aaaa…aaaa: failed: unreachable: dial tcp 192.200.0.105:443: 
 The node's own log stays discarded: it lists the tailnet's other devices and
 their addresses.
 
-Add `--dummy` for protocol tests with synthetic keys. Only the private socket
+Add `--dummy` for protocol tests with synthetic keys. The dummy tailnet refuses
+the key `tskey-auth-refused`, so that a failed enrollment can be exercised. Only the private socket
 is real. No tailnet, public listener, backend calls or persistent state.

@@ -102,6 +102,17 @@ async function verify(root, database) {
       assert.ok(profile.tokens.some(t => t.id === tokenId));
       assert.equal(JSON.parse((await call(network, { Status: {} }, session, 200)).text).state, 'Online');
       assert.equal(JSON.parse((await call(network, { Disconnect: {} }, session, 200)).text).state, 'Off');
+      // The gateway's dummy tailnet refuses this key; its words cross the control socket and the native server.
+      await call(network, { Connect: { authKey: 'tskey-auth-refused' } }, session, 200);
+      let refused;
+      for (const deadline = Date.now() + 5000; ; await sleep(50)) {
+        refused = JSON.parse((await call(network, { Status: {} }, session, 200)).text);
+        if (refused.state !== 'Connecting') break;
+        assert.ok(Date.now() < deadline, 'the refused enrollment stayed connecting');
+      }
+      assert.deepEqual([refused.state, refused.failure, refused.url], ['Failed', 'Refused', '']);
+      assert.ok(refused.detail.length > 0);
+      assert.equal(JSON.parse((await call(network, { Disconnect: {} }, session, 200)).text).state, 'Off');
       await call(account + '/logout', {}, session, 200);
       await call(account, null, session, 401);
     });

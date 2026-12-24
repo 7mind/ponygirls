@@ -202,13 +202,13 @@ await scenario('prompts: idle and working wording, refusal where prompts are off
   check(await page.locator('[data-act="prompt"]').count() === 0 && await page.locator('.r-composer .r-notice').isVisible(), 'prompts off is explained and cannot submit');
 });
 
-await scenario('tailnet: the key leaves the page once, the field is emptied, failure gives remedies without a cause', 1280, 900, async (page, check) => {
+await scenario('tailnet: the key leaves the page once, the field is emptied, a failed enrollment must be removed first', 1280, 900, async (page, check) => {
   await page.click('.r-nav [data-v="hosts"]'); await settle(page);
   await page.click('[data-act="tn-form"]');
   await page.fill('#r-tn-key', 'synthetic-key-for-the-test'); await page.click('[data-act="tn-join"]'); await settle(page);
   check(await page.evaluate(() => !document.documentElement.outerHTML.includes('synthetic-key-for-the-test')), 'the key is nowhere in the document');
   check(await page.locator('[aria-label="Tailnet"] .r-spin').isVisible(), 'connecting is shown');
-  await page.evaluate(() => { window.fixture.world.network = { state: 'failed', url: '' }; }); await page.waitForTimeout(2300);
+  await page.evaluate(() => { window.fixture.world.network = { state: 'failed', url: '', failure: null, detail: null }; }); await page.waitForTimeout(2300);
   check(await page.locator('[aria-label="Tailnet"] [role="alert"]').isVisible(), 'show the failed enrollment');
   check(await page.locator('[data-act="tn-form"]').count() === 0, 'a failed enrollment must be removed before offering a second key');
   await page.click('[data-act="tn-disconnect"]'); await page.click('[data-act="dialog-ok"]');
@@ -216,12 +216,29 @@ await scenario('tailnet: the key leaves the page once, the field is emptied, fai
   check(await page.evaluate(() => window.fixture.world.network.state === 'off'), 'explicit removal frees the enrollment slot');
 });
 
+await scenario("tailnet: a failure's reason changes the explanation; a refusal quotes the tailnet as text, and its long words wrap", 320, 640, async (page, check) => {
+  const failedWith = async (failure, detail) => {
+    await page.evaluate((network) => { window.fixture.world.network = network; }, { state: 'failed', url: '', failure, detail });
+    await page.click('.r-tabbar [data-v="sessions"]'); await page.click('.r-tabbar [data-v="hosts"]'); await settle(page);
+    return text(page, '[aria-label="Tailnet"] [role="alert"]');
+  };
+  const unexplained = await failedWith(null, null);
+  check(await failedWith('unreachable', null) !== unexplained, 'a reason gives its own explanation');
+  check(await page.locator('[data-act="tn-disconnect"]').count() === 1 && await page.locator('[data-act="tn-form"]').count() === 0, 'an explained failure must be removed first, too');
+  const words = `<img src=x onerror="window.__xss=1"> ${'k'.repeat(160)}`;
+  check((await failedWith('refused', words)).includes(words), "the tailnet's words are shown as they came");
+  check(await page.evaluate(() => window.__xss === undefined && document.querySelector('[aria-label="Tailnet"] img') === null), 'they are text, never markup');
+  check(await page.evaluate(() => { const box = document.querySelector('[aria-label="Tailnet"] code').getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth; }), 'a long word from the tailnet wraps inside the card');
+  await failedWith('refused', null);
+  check(await page.locator('[aria-label="Tailnet"] code').count() === 0, 'a refusal without words quotes nothing');
+});
+
 await scenario('tailnet: leaving Hosts does not strand a connecting or stale node', 390, 844, async (page, check) => {
   const hosts = '.r-tabbar [data-v="hosts"]';
-  await page.evaluate(() => { window.fixture.world.network = { state: 'connecting', url: '' }; });
+  await page.evaluate(() => { window.fixture.world.network = { state: 'connecting', url: '', failure: null, detail: null }; });
   await page.click(hosts); await settle(page);
   await page.click('.r-tabbar [data-v="sessions"]');
-  await page.evaluate(() => { window.fixture.world.network = { state: 'online', url: 'https://node.example.test' }; });
+  await page.evaluate(() => { window.fixture.world.network = { state: 'online', url: 'https://node.example.test', failure: null, detail: null }; });
   await page.click(hosts); await settle(page);
   check((await text(page, '[aria-label="Tailnet"]')).includes('https://node.example.test'), 'returning to Hosts reads the latest network state');
 });

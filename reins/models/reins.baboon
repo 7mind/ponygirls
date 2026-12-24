@@ -85,4 +85,8 @@ root adt NetworkRequest {
   data Disconnect {}
 }
 enum NetworkState { Off Connecting Online Failed }
-root data NetworkStatus { state: NetworkState url: str }
+// Why an enrollment is Failed, as the tailnet gateway established it; absent
+// when the gateway gave no reason. detail holds the coordination server's
+// words and comes with Refused only.
+enum NetworkFailure { Unreachable Refused ApprovalPending MagicDnsOff HttpsOff NodeInvalid Timeout Internal }
+root data NetworkStatus { state: NetworkState url: str failure: opt[NetworkFailure] detail: opt[str] }

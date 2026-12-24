@@ -21,6 +21,7 @@ package reins.api {
     register("reins.api/:#ServerFrame", Lazy(ServerFrame_JsonCodec))
     register("reins.api/:#Session", Lazy(Session_JsonCodec))
     register("reins.api/:#Failure", Lazy(Failure_JsonCodec))
+    register("reins.api/:#NetworkFailure", Lazy(NetworkFailure_JsonCodec))
     register("reins.api/:#VersionInfo", Lazy(VersionInfo_JsonCodec))
     register("reins.api/:#NetworkRequest", Lazy(NetworkRequest_JsonCodec))
     register("reins.api/:#Change", Lazy(Change_JsonCodec))

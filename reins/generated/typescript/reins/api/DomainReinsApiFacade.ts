@@ -11,6 +11,7 @@ import { Content, Content_JsonCodec } from './Content.js';
 import { Failure, Failure_JsonCodec } from './Failure.js';
 import { Item, Item_JsonCodec } from './Item.js';
 import { ItemStatus, ItemStatus_JsonCodec } from './ItemStatus.js';
+import { NetworkFailure, NetworkFailure_JsonCodec } from './NetworkFailure.js';
 import { NetworkRequest, NetworkRequest_JsonCodec } from './NetworkRequest.js';
 import { NetworkState, NetworkState_JsonCodec } from './NetworkState.js';
 import { NetworkStatus, NetworkStatus_JsonCodec } from './NetworkStatus.js';
@@ -33,6 +34,7 @@ class DomainReinsApiV0_1_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(Failure_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Failure_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(Item_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Item_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ItemStatus_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ItemStatus_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(NetworkFailure_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => NetworkFailure_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(NetworkRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => NetworkRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(NetworkState_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => NetworkState_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(NetworkStatus_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => NetworkStatus_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -68,6 +70,7 @@ class DomainReinsApiV0_1_0Meta implements BaboonMeta {
         "reins.api/:#Failure": ['0.1.0'],
         "reins.api/:#Item": ['0.1.0'],
         "reins.api/:#ItemStatus": ['0.1.0'],
+        "reins.api/:#NetworkFailure": ['0.1.0'],
         "reins.api/:#NetworkRequest": ['0.1.0'],
         "reins.api/:#NetworkState": ['0.1.0'],
         "reins.api/:#NetworkStatus": ['0.1.0'],
@@ -116,6 +119,7 @@ class DomainReinsApiV0_1_0Meta implements BaboonMeta {
         "reins.api/:#Failure": { '0.1.0': 'identical' },
         "reins.api/:#Item": { '0.1.0': 'identical' },
         "reins.api/:#ItemStatus": { '0.1.0': 'identical' },
+        "reins.api/:#NetworkFailure": { '0.1.0': 'identical' },
         "reins.api/:#NetworkRequest": { '0.1.0': 'identical' },
         "reins.api/:#NetworkState": { '0.1.0': 'identical' },
         "reins.api/:#NetworkStatus": { '0.1.0': 'identical' },

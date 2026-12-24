@@ -15,7 +15,7 @@ const item = (project: string, projectName: string, host: string, id: string, ki
 export function world(): World {
   return {
     connection: 'live',
-    network: { state: 'off', url: '' },
+    network: { state: 'off', url: '', failure: null, detail: null },
     sessions: [
       session('route-1', 'csv-import', 'p-tide', 'tidepool', 'kestrel', 's-csv', true, true, true),
       session('route-2', 'release-notes', 'p-tide', 'tidepool', 'kestrel', 's-rel', false, true, true),

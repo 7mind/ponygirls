@@ -59,6 +59,13 @@ func newDummyServer(host string) dummyServer {
 	}, listener: memnet.Listen(host + ":443")}
 }
 
+// The key that the dummy tailnet refuses, for protocol tests of a failed
+// enrollment. The Reins server's own stand-in gateway refuses the same key.
+const dummyRefusedKey = "tskey-auth-refused"
+
 func dummyNode(ctx context.Context, id owner, key string) (endpoint, error) {
+	if key == dummyRefusedKey {
+		return endpoint{}, &setupError{reason: refused, detail: "invalid key: the dummy tailnet refuses this key"}
+	}
 	return listenTailnet(ctx, newDummyServer("reins-"+string(id[:16])+".test.ts.net"), key == "", func(context.Context) error { return nil })
 }

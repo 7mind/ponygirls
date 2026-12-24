@@ -62,8 +62,8 @@ export class DummyLive implements Live {
   }
   network(action: NetworkAction): Promise<Answer<Network>> {
     return this.answer('network', typeof action === 'string' ? action : 'connect', '', () => {
-      if (action === 'disconnect') this.world.network = { state: 'off', url: '' };
-      else if (action !== 'status') this.world.network = { state: 'connecting', url: '' };
+      if (action === 'disconnect') this.world.network = { state: 'off', url: '', failure: null, detail: null };
+      else if (action !== 'status') this.world.network = { state: 'connecting', url: '', failure: null, detail: null };
       return { ok: true, value: { ...this.world.network } };
     });
   }

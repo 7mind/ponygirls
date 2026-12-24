@@ -1,11 +1,13 @@
-import io.circe.Decoder.decodeString
+import io.circe.Decoder.{decodeOption, decodeString}
 import io.circe.Json
 import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
 
 package reins.api {
   final case class NetworkStatus(
     state: NetworkState,
-    url: String
+    url: String,
+    failure: Option[NetworkFailure],
+    detail: Option[String]
   ) extends BaboonGeneratedLatest {
     override def baboonDomainVersion: String = NetworkStatus.baboonDomainVersion
     override def baboonDomainIdentifier: String = NetworkStatus.baboonDomainIdentifier
@@ -36,7 +38,9 @@ package reins.api {
       
       Json.obj(
         "state" -> NetworkState_JsonCodec.instance.encode(ctx, value.state),
-        "url" -> Json.fromString(value.url)
+        "url" -> Json.fromString(value.url),
+        "failure" -> value.failure.map(v => NetworkFailure_JsonCodec.instance.encode(ctx, v)).getOrElse(Json.Null),
+        "detail" -> value.detail.map(v => Json.fromString(v)).getOrElse(Json.Null)
       )
     }
     
@@ -49,7 +53,9 @@ package reins.api {
         case Some(jsonObject) => for {
             state <- getField(jsonObject, "state").flatMap(v => NetworkState_JsonCodec.circeDecoder(v.hcursor))
             url <- getField(jsonObject, "url").flatMap(v => decodeString(v.hcursor))
-          } yield NetworkStatus(state,url)
+            failure <- getField(jsonObject, "failure").flatMap(v => decodeOption(NetworkFailure_JsonCodec.circeDecoder)(v.hcursor))
+            detail <- getField(jsonObject, "detail").flatMap(v => decodeOption(decodeString)(v.hcursor))
+          } yield NetworkStatus(state,url,failure,detail)
         case _ => Left(new IllegalArgumentException("Cannot decode $wire to NetworkStatus: object expected"))
       }
     }

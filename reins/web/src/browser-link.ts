@@ -1,7 +1,7 @@
 import { BaboonCodecContext } from '../../generated/typescript/BaboonSharedRuntime.js';
 import * as api from '../../generated/typescript/reins/api/index.js';
 import type { Link, Listen } from './link.js';
-import type { Answer, Network, NetworkAction, User } from './model.js';
+import type { Answer, Network, NetworkAction, NetworkFailure, User } from './model.js';
 
 const protocol = `reins.${api.ClientFrame.BaboonDomainVersion}`;
 const codec = BaboonCodecContext.Default;
@@ -13,6 +13,10 @@ const MAX_PENDING = 24;
 const MAX_BYTES = 1024 * 1024;
 const states: Record<api.NetworkState, Network['state']> = {
   Off: 'off', Connecting: 'connecting', Online: 'online', Failed: 'failed',
+};
+const failures: Record<api.NetworkFailure, NetworkFailure> = {
+  Unreachable: 'unreachable', Refused: 'refused', ApprovalPending: 'approval-pending', MagicDnsOff: 'magicdns-off',
+  HttpsOff: 'https-off', NodeInvalid: 'node-invalid', Timeout: 'timeout', Internal: 'internal',
 };
 
 interface Waiting {
@@ -184,7 +188,8 @@ export class BrowserLink implements Link {
           (result.state === api.NetworkState.Online ? !/^https:\/\/[a-z\d.-]+$/i.test(result.url) : result.url !== '')) {
         return { ok: false, error: failed };
       }
-      return { ok: true, value: { state: states[result.state], url: result.url } };
+      return { ok: true, value: { state: states[result.state], url: result.url,
+        failure: result.failure === undefined ? null : failures[result.failure], detail: result.detail === undefined ? null : result.detail } };
     } catch { return { ok: false, error: failed }; }
   }
 }

@@ -1,7 +1,7 @@
 // The signed-in Reins view: inbox, sessions, hosts. It owns what is on screen and what the person has typed (in
 // memory only, for one account: the page mounts a new App when the account changes). It sends through `Live` and
 // never repeats a request by itself.
-import type { Change, Detail, Live, Network, Problem, Session, Snapshot, Summary, User } from './live.js';
+import type { Change, Detail, Live, Network, NetworkFailure, Problem, Session, Snapshot, Summary, User } from './live.js';
 import { h, icon, morph, SYNC, type Child } from './dom.js';
 import {
   KIND_WORDS, PAST, afterUncertain, ago, agoWords, bridges, clock, duration, gateOf, hostRows, inboxGroups, inboxOrder, isOpen, isPending,
@@ -36,6 +36,34 @@ interface Dialog { readonly title: string; readonly text: string; readonly ok: s
 interface NetworkUi { status: Network | null; problem: Problem | null; busy: boolean; form: boolean; fieldError: string | null }
 
 const TOAST_MS = 4200;
+// What the tailnet card says about a failed enrollment, by the reason the gateway gave. A refusal's lead is
+// followed by the tailnet's own words.
+interface FailureWords { readonly title: string; readonly lead: string; readonly steps: readonly string[] }
+const REMOVE_DEVICE = 'Remove this enrollment here, and the device “reins” in the tailnet admin console.';
+const UNEXPLAINED: FailureWords = { title: 'The tailnet connection failed',
+  lead: 'Remove the failed enrollment before adding a new key. The previous key may already have been used. Check the following:',
+  steps: ['Create a fresh key: one-time, not expired, not used before.', 'Turn on HTTPS certificates and MagicDNS in the tailnet; signing in needs HTTPS.', 'If the tailnet approves devices by hand, approve the new Reins node.', 'Check that the node was not removed or disabled in the admin console.'] };
+const FAILURES: Record<NetworkFailure, FailureWords> = {
+  unreachable: { title: 'Reins could not reach Tailscale',
+    lead: "The Reins server got no connection to Tailscale's coordination server within two minutes. The cause is on the network path from where Reins runs, not in your key or your tailnet.",
+    steps: ['Ask whoever runs this Reins to check that it may open outbound HTTPS (TCP 443).', 'Then remove this enrollment and join again. The key was normally not used: it works until it expires.'] },
+  refused: { title: 'Tailscale refused the key', lead: 'Tailscale answered: ',
+    steps: ['Create a fresh auth key: one-time, not expired, not used before.', 'Remove this enrollment and join again with the new key.'] },
+  'approval-pending': { title: 'The new device was not approved in time',
+    lead: 'Your tailnet approves devices by hand. The node “reins” registered, but it was not approved within two minutes.',
+    steps: [REMOVE_DEVICE, 'Join again with a new key and approve the device at once, or create the key as pre-approved.'] },
+  'magicdns-off': { title: 'MagicDNS is off in your tailnet', lead: 'The node joined, but without MagicDNS it has no name to sign in at.',
+    steps: ['Turn on MagicDNS and HTTPS certificates on the DNS page of the tailnet admin console.', REMOVE_DEVICE, 'Join again with a new key.'] },
+  'https-off': { title: 'HTTPS certificates are off in your tailnet', lead: 'The node joined, but the tailnet offers no certificate for its name, and signing in needs HTTPS.',
+    steps: ['Turn on HTTPS certificates on the DNS page of the tailnet admin console.', REMOVE_DEVICE, 'Join again with a new key.'] },
+  'node-invalid': { title: 'The saved node can no longer sign in',
+    lead: 'Reins restarted and could not bring this node back: it was never registered, was removed from the tailnet, or its key expired.',
+    steps: ['Remove this enrollment and join again with a new key.'] },
+  timeout: { title: 'Joining took longer than two minutes', lead: 'The node did not come up in time, and Reins could not tell why.',
+    steps: ['Remove this enrollment and try again with a new key.', "If it happens again, whoever runs this Reins can find the cause in the gateway's log."] },
+  internal: { title: 'The node failed on the Reins server', lead: "The tailnet node could not start, or it stopped. The fault is on the Reins server; its gateway's log has the cause.",
+    steps: ['Tell whoever runs this Reins.', 'Remove this enrollment before joining again.'] },
+};
 const NETWORK_POLL_MS = 2000;
 const SEND_KEY = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘⏎' : 'Ctrl ⏎';
 /** A session on screen is one route: one connection of one Pi process. Two processes may open the same session id,
@@ -745,9 +773,11 @@ export class App {
     } else if (state === 'connecting') {
       body = h('div.notice.notice-info', null, spinner(), h('div.notice-body', null, h('span.notice-title', null, 'Joining your tailnet…'), h('span', null, 'Setup can take up to two minutes.')));
     } else if (state === 'failed') {
-      body = h('div.notice.notice-danger', { role: 'alert' }, icon('alert'), h('div.notice-body', null, h('span.notice-title', null, 'The tailnet connection failed'),
-        h('span', null, 'Remove the failed enrollment before adding a new key. The previous key may already have been used. Check the following:'),
-        h('ul.small', null, ['Create a fresh key: one-time, not expired, not used before.', 'Turn on HTTPS certificates and MagicDNS in the tailnet; signing in needs HTTPS.', 'If the tailnet approves devices by hand, approve the new Reins node.', 'Check that the node was not removed or disabled in the admin console.'].map((line) => h('li', null, `· ${line}`))),
+      const failure = net.status?.failure ?? null, detail = net.status?.detail ?? null;
+      const words = failure === null ? UNEXPLAINED : FAILURES[failure];
+      const lead = failure !== 'refused' ? h('span', null, words.lead) : detail === null ? null : h('span', null, words.lead, h('code.wrap-any', null, detail));
+      body = h('div.notice.notice-danger', { role: 'alert' }, icon('alert'), h('div.notice-body', null, h('span.notice-title', null, words.title), lead,
+        h('ul.small', null, words.steps.map((line) => h('li', null, `· ${line}`))),
         h('div.notice-actions', null, h('button.btn.btn-sm', { 'data-act': 'tn-disconnect', disabled: net.busy, type: 'button' }, 'Remove failed enrollment…'))));
     } else {
       const url = net.status?.url ?? '';
