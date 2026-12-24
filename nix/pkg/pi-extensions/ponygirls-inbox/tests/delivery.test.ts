@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { JournalSource } from "@ponygirls/pi-settings";
-import { DeliveryLedger, deliveryHistory, fullToolVersion, indexMessage, itemVersion, noticeVersion, outcomeRecord, receipt, versionKey, INDEX_TYPE, OUTCOME_TYPE, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, LEGACY_TOOL_NAME, NOTICE_TYPE, TOOL_NAME, type DeliveryHistory, type IndexMessage, type JournalEntry } from "../src/delivery.ts";
+import { DeliveryLedger, deliveryHistory, fullToolVersion, indexMessage, itemVersion, noticeVersion, outcomeRecord, receipt, versionKey, CHANGE_LIMIT, INDEX_ROW_LIMIT, INDEX_TYPE, OUTCOME_TYPE, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, LEGACY_TOOL_NAME, NOTICE_TYPE, TOOL_NAME, type DeliveryHistory, type IndexMessage, type JournalEntry } from "../src/delivery.ts";
 import type { DecisionItem, OperatorAction, Question } from "../src/store.ts";
 
 function decision(number: number, patch: Partial<Question>): Question {
@@ -18,6 +18,8 @@ function persisted(update: IndexMessage, customType: string = INDEX_TYPE): Journ
   return { type: "custom_message", customType, content: update.content, details: receipt("p", "s", update.kind, update.records) };
 }
 const empty = () => deliveryHistory([], "p", "s");
+/** The items that a message of changes names: its receipt lists them before those it only counts. */
+const named = (update: IndexMessage): string[] => update.records.slice(0, CHANGE_LIMIT).map(record => record.id);
 
 test("initial index separates four groups, limits each, and never contains titles or answers", () => {
   const rows = [decision(1, { sessionId: "s" }), ...Array.from({ length: 7 }, (_, i) => decision(i + 2, {})),
@@ -28,12 +30,83 @@ test("initial index separates four groups, limits each, and never contains title
   assert.match(update.content, /Answered in other sessions: Q9/);
   assert.match(update.content, /Dismissed in other sessions: Q10/);
   assert.doesNotMatch(update.content, /SECRET|\[this session\]/);
-  assert.deepEqual(update.records.map(q => q.id), ["Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q9", "Q10"]);
   const history = deliveryHistory([persisted(update)], "p", "s");
   assert.equal(history.full.size, 0, "a summary is not an answer receipt");
-  const remaining = indexMessage(rows, "s", history); assert.ok(remaining);
-  assert.deepEqual(remaining.records.map(q => q.id), ["Q7", "Q8"]);
-  assert.equal(indexMessage(rows, "s", deliveryHistory([persisted(update), persisted(remaining)], "p", "s")), null);
+  assert.equal(indexMessage(rows, "s", history), null, "the two that the row only counted are not announced as changes");
+});
+
+// A project's closed items outnumber what a first index names by hundreds: announced five at a time, they made a
+// message of changes for every run of a session in which nothing had changed.
+test("an item that an index only counts is known to the session from then on, and is named when it changes", () => {
+  const open = Array.from({ length: INDEX_ROW_LIMIT + 3 }, (_, i) => decision(i + 1, {}));
+  const closed = Array.from({ length: INDEX_ROW_LIMIT + 4 }, (_, i) => decision(open.length + i + 1, { status: "answered", revision: 2, answer: "x" }));
+  const rows = [...open, ...closed];
+  const first = indexMessage(rows, "s", empty()); assert.ok(first);
+  const journal = [persisted(first)];
+  assert.equal(indexMessage(rows, "s", deliveryHistory(journal, "p", "s")), null);
+  const counted = open.at(-1)!;
+  assert.doesNotMatch(first.content, new RegExp(`\\b${counted.id}\\b`), "the fixture's item is one the first index did not name");
+  assert.deepEqual(deliveryHistory(journal, "p", "s").versions.get(counted.id), { id: counted.id, revision: counted.revision, status: counted.status }, "recorded in the state it was counted in");
+  const answered = decision(counted.number, { status: "answered", revision: counted.revision + 1, answer: "x" });
+  const later = rows.map(q => q === counted ? answered : q);
+  const change = indexMessage(later, "s", deliveryHistory(journal, "p", "s")); assert.ok(change);
+  assert.deepEqual(change.records, [{ id: answered.id, revision: answered.revision, status: answered.status }]);
+  assert.equal(indexMessage(later, "s", deliveryHistory([...journal, persisted(change)], "p", "s")), null);
+});
+
+// A notice from before receipts carried a version says that an item was read in full, not in which state.
+test("an item known only from a notice without a version is not counted away", () => {
+  const rows = Array.from({ length: INDEX_ROW_LIMIT + 1 }, (_, i) => decision(i + 1, { sessionId: "s" }));
+  const reopened = decision(rows.length, { sessionId: "s", revision: 3 });
+  rows[rows.length - 1] = reopened;
+  const journal: JournalEntry[] = [{ type: "custom_message", customType: LEGACY_NOTICE_TYPE, details: { project: "p", id: reopened.id, revision: 2 } }];
+  const first = indexMessage(rows, "s", deliveryHistory(journal, "p", "s")); assert.ok(first);
+  journal.push(persisted(first));
+  const next = indexMessage(rows, "s", deliveryHistory(journal, "p", "s")); assert.ok(next, "its reopening is still to be named");
+  assert.deepEqual(next.records, [{ id: reopened.id, revision: reopened.revision, status: reopened.status }]);
+});
+
+// Such notices went to the session that asked. A fork inherits them, and they say nothing of what it was told.
+test("notices without a version about another session's items do not keep those items for later messages", () => {
+  const rows = Array.from({ length: INDEX_ROW_LIMIT + 2 * CHANGE_LIMIT + 1 }, (_, i) => decision(i + 1, { status: "answered", revision: 2, answer: "x" }));
+  const journal: JournalEntry[] = rows.map(q => ({ type: "custom_message", customType: LEGACY_NOTICE_TYPE, details: { project: "p", id: q.id, revision: q.revision } }));
+  const first = indexMessage(rows, "s", deliveryHistory(journal, "p", "s")); assert.ok(first);
+  assert.equal(indexMessage(rows, "s", deliveryHistory([...journal, persisted(first)], "p", "s")), null);
+});
+
+// More items than a function call takes arguments.
+test("a first index counts a project of any size", () => {
+  const rows = Array.from({ length: 200_000 }, (_, i) => decision(i + 1, { status: "answered", revision: 2, answer: "x" }));
+  const first = indexMessage(rows, "s", empty()); assert.ok(first);
+  assert.equal(first.records.length, rows.length);
+});
+
+// Sessions that began before that rule hold first indexes whose receipts list only the items they named.
+test("what an earlier first index left unnamed is settled by one message", () => {
+  const rows = Array.from({ length: INDEX_ROW_LIMIT + 4 * CHANGE_LIMIT + 3 }, (_, i) => decision(i + 1, { status: "answered", revision: 2, answer: "x" }));
+  const partial: JournalEntry = { type: "custom_message", customType: INDEX_TYPE, details: receipt("p", "s", "snapshot", rows.slice(0, INDEX_ROW_LIMIT)) };
+  const settling = indexMessage(rows, "s", deliveryHistory([partial], "p", "s")); assert.ok(settling);
+  assert.equal(indexMessage(rows, "s", deliveryHistory([partial, persisted(settling)], "p", "s")), null);
+});
+
+test("a change of an item the session was told of is named, however many items a message counts", () => {
+  const told = Array.from({ length: CHANGE_LIMIT + 3 }, (_, i) => decision(i + 1, {}));
+  const first = indexMessage(told, "s", empty()); assert.ok(first);
+  const journal = [persisted(first)];
+  // All of them are answered, and more new questions wait than one message names: the new ones come first.
+  const fresh = Array.from({ length: CHANGE_LIMIT + 1 }, (_, i) => decision(told.length + i + 1, {}));
+  const rows = [...told.map(q => decision(q.number, { status: "answered", revision: 2, answer: "x" })), ...fresh];
+  const seen: string[] = [];
+  for (let round = 0; round < rows.length; round++) {
+    const update = indexMessage(rows, "s", deliveryHistory(journal, "p", "s"));
+    if (update === null) break;
+    seen.push(...named(update));
+    journal.push(persisted(update));
+  }
+  assert.equal(indexMessage(rows, "s", deliveryHistory(journal, "p", "s")), null);
+  const byNumber = (a: string, b: string) => Number(a.slice(1)) - Number(b.slice(1));
+  assert.deepEqual(seen.filter(id => told.some(q => q.id === id)).sort(byNumber), told.map(q => q.id), "every change of a known item, once");
+  assert.deepEqual(seen.filter(id => fresh.some(q => q.id === id)), fresh.slice(0, CHANGE_LIMIT).map(q => q.id), "the new item beyond the limit was counted");
 });
 
 test("blocked items stay in the compact index, and comments are not mistaken for reopenings", () => {
@@ -77,7 +150,7 @@ test("current-session questions come first by creation instant in both compact i
     const first = indexMessage([decision(7, {})], "s", empty()); assert.ok(first);
     const history = deliveryHistory([persisted(first)], "p", "s");
     const changes = indexMessage(rows, "s", history); assert.ok(changes);
-    assert.deepEqual(changes.records.map(q => q.id), ["Q4", "Q2", "Q5", "Q3", "Q1"]);
+    assert.deepEqual(named(changes), ["Q4", "Q2", "Q5", "Q3", "Q1"]);
     assert.match(changes.content, /\+1 more changes/);
   });
 });
@@ -85,8 +158,7 @@ test("current-session questions come first by creation instant in both compact i
 test("changes are revision-sensitive, bounded, and explicitly withdraw reopened answers", () => {
   const first = Array.from({ length: 9 }, (_, i) => decision(i + 1, { status: "answered", revision: 2, answer: "old" }));
   const one = indexMessage(first, "s", empty()); assert.ok(one);
-  const two = indexMessage(first, "s", deliveryHistory([persisted(one)], "p", "s")); assert.ok(two);
-  const entries = [persisted(one), persisted(two)];
+  const entries = [persisted(one)];
   const rows: Question[] = first.map(q => ({ ...q, revision: 3, answer: "new" }));
   rows[0] = { ...rows[0]!, status: "pending", answer: null };
   rows[1] = { ...rows[1]!, status: "dismissed", answer: null };

@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SqliteInboxStore } from "../src/store.ts";
+import { INDEX_ROW_LIMIT } from "../src/delivery.ts";
 
 delete process.env.PI_INBOX_POSTGRES_CONFIG;
 const root = process.env.PI_INBOX_SDK_ROOT;
@@ -119,7 +120,10 @@ async function eventually(check, message) {
 test("real Pi: index receipts survive unchanged prompts, abandoned branches, reload and compaction", { timeout: 15000 }, async (t) => {
   const f = await fixture(t, ["one", "two", "branch", "summary", "after"], { compaction: { enabled: false, keepRecentTokens: 50 } });
   const store = new SqliteInboxStore(join(f.dir, "decisions", "questions.sqlite"));
-  store.ask(f.dir, { question: "PRIVATE OTHER TITLE", context: "", options: [], recommended: [], recommendation: "", sessionId: "other", toolCallId: "other" });
+  // More than a row of the first index names: what it only counts must not follow as changes.
+  for (let i = 0; i < INDEX_ROW_LIMIT + 2; i++) {
+    store.ask(f.dir, { question: `PRIVATE OTHER TITLE ${i}`, context: "", options: [], recommended: [], recommendation: "", sessionId: "other", toolCallId: `other-${i}` });
+  }
   store.close();
   const indexes = () => f.manager.getEntries().filter(e => e.type === "custom_message" && e.customType === "inbox-index");
   await f.session.prompt("First " + "padding text ".repeat(1500));

@@ -118,11 +118,7 @@ test("index insertion is durable, bounded, title-free and unchanged revisions do
   assert.doesNotMatch(first.content, /PRIVATE TITLE|\[this session\]/);
   assert.match(first.content, /Q1, Q2, Q3, Q4, Q5 \(\+2 more\)/);
   f.entries.push({ type: "custom_message", ...first });
-  const next = f.handlers.get("before_agent_start")({}, f.ctx).message;
-  assert.match(next.content, /Q6/); assert.match(next.content, /Q7/);
-  assert.doesNotMatch(next.content, /Q1\b/);
-  f.entries.push({ type: "custom_message", ...next });
-  assert.equal(f.handlers.get("before_agent_start")({}, f.ctx), undefined);
+  assert.equal(f.handlers.get("before_agent_start")({}, f.ctx), undefined, "the two that the row only counted are not announced as changes");
   f.ctx.sessionManager.getBranch = () => [];
   f.start();
   assert.equal(f.handlers.get("before_agent_start")({}, f.ctx), undefined, "all-session receipts survive branch navigation and reload");

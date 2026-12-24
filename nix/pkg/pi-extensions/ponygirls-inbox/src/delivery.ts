@@ -86,6 +86,7 @@ export interface DeliveryHistory {
 export interface IndexMessage {
   content: string;
   kind: "snapshot" | "changes";
+  /** What the session knows of once the message is in its journal: the items it names, then those it only counts that were new to the session. */
   records: ItemVersion[];
 }
 
@@ -124,6 +125,11 @@ export function deliveryVersionOf(item: InboxItem): ItemVersion | null {
 
 export function versionKey(record: Pick<ItemVersion, "id" | "revision" | "hasActivity">): string {
   return `${record.id}:${record.revision}${record.hasActivity ? ":activity" : ""}`;
+}
+
+/** The item of a version key. */
+function keyItem(key: string): string {
+  return key.slice(0, key.indexOf(":"));
 }
 
 export function receipt(project: string, sessionId: string, kind: DeliveryReceipt["kind"], records: ItemVersion[]): DeliveryReceipt {
@@ -348,6 +354,17 @@ export function indexMessage(items: readonly DecisionItem[], sessionId: string, 
     if (changed.length > shown.length) lines.push(`+${changed.length - shown.length} more changes; use ${TOOL_NAME} list/get.`);
   }
   if (records.length === 0) return null;
+  // An item that is new to the session and only counted is told by its count, and `list` shows it: left for later
+  // messages, a project's closed items made one for every run of a session, five at a time, with nothing changed.
+  // A change of an item the session was told of is not counted away: it stays until a message names it. Notices
+  // from before receipts carried a version left what they told of in `full` alone; they went to the session that
+  // asked, so of another session's item (a fork inherits them) they say nothing.
+  const named = new Set(records.map(record => record.id));
+  const read = new Set([...history.full].map(keyItem));
+  for (const item of changed) {
+    const told = history.versions.has(item.id) || (item.sessionId === sessionId && read.has(item.id));
+    if (!named.has(item.id) && !told) records.push(versionOf(item));
+  }
   return {
     kind: history.initialized ? "changes" : "snapshot",
     records,
