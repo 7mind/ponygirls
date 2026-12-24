@@ -20,7 +20,7 @@
  */
 
 import { CancellableLoader, matchesKey, parseKey, type Component, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { SessionMemo, journalOf } from "@ponygirls/pi-settings";
 import { formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, type InlinePane, type PonySummary } from "@ponygirls/pi-ui";
 
@@ -131,6 +131,16 @@ class UsageTableView implements Component {
 	}
 }
 
+/** Pi resolved CLI > environment > startup project > global before any resume changed cwd.
+ * Only a custom store replaces the all-projects scan; the default getSessionDir() is per cwd. */
+function customSessionsDir(manager: ExtensionContext["sessionManager"]): string | undefined {
+	if (manager instanceof SessionManager) return manager.getCustomSessionDir();
+	// The read-only SDK surface omits getCustomSessionDir. Compare with Pi's own
+	// default for this cwd (create writes nothing until a message is appended).
+	const dir = manager.getSessionDir();
+	return dir && dir !== SessionManager.create(manager.getCwd()).getSessionDir() ? dir : undefined;
+}
+
 export default function (pi: ExtensionAPI): void {
 	pi.registerCommand("usage", {
 		description: "Usage and cost by provider and model",
@@ -166,7 +176,7 @@ export default function (pi: ExtensionAPI): void {
 						loader.setMessage(`Building your usage history for the first time… (${files})`);
 					}
 				};
-				collectUsageData({ signal: loader.signal, onProgress })
+				collectUsageData({ sessionsDir: customSessionsDir(ctx.sessionManager), signal: loader.signal, onProgress })
 					.then(finish)
 					.catch(() => finish(null));
 				return loader;

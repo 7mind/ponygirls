@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { DefaultResourceLoader, SessionManager, type ExtensionCommandContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { PLAIN_THEME, type UiTheme } from "@ponygirls/pi-ui";
 
 import {
@@ -22,7 +22,7 @@ import {
 	type UsageTableMode,
 	type UsageTableRow,
 } from "./ponygirls-usage-state.ts";
-import { collectUsageData, type CollectProgress, type ModelStats, type ProviderStats, type TimeFilteredStats, type TotalStats } from "./ponygirls-usage-data.ts";
+import { collectUsageData, projectLabelFromCwd, type CollectProgress, type ModelStats, type ProviderStats, type TimeFilteredStats, type TotalStats, type UsageData } from "./ponygirls-usage-data.ts";
 
 /** Wraps styled text in `<token>…</token>` (bold as `<b>`); for checking which style a cell got, not widths. */
 const TAG_THEME: UiTheme = {
@@ -618,6 +618,69 @@ test("the breakdown retains distinguishing suffixes on wide-character model ids"
 	assert.equal(modelCells.length, 2);
 	assert.match(modelCells[0]!, /….*-v1$/);
 	assert.match(modelCells[1]!, /….*-v2$/);
+});
+
+test("/usage scans every default workspace but only the active custom store", async (t) => {
+	const agentDir = await mkdtemp(join(tmpdir(), "pi-usage-agent-"));
+	const original = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	t.after(async () => {
+		if (original === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = original;
+		await rm(agentDir, { recursive: true, force: true });
+	});
+	const loader = new DefaultResourceLoader({
+		cwd: agentDir, agentDir, additionalExtensionPaths: [join(import.meta.dirname, "ponygirls-usage.ts")],
+		noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+	});
+	await loader.reload();
+	const { extensions, errors } = loader.getExtensions();
+	assert.deepEqual(errors, []);
+	const command = extensions[0]!.commands.get("usage")!;
+	const session = (cwd: string, input: number, dir?: string) => {
+		const manager = SessionManager.create(join(agentDir, cwd), dir);
+		manager.appendMessage({
+			role: "assistant", provider: "fixture", model: "test", api: "openai-completions", content: [],
+			timestamp: 1_700_000_000_000 + input, stopReason: "stop",
+			usage: { input, output: 1, cacheRead: 2, cacheWrite: 3, totalTokens: input + 6,
+				cost: { input, output: 0, cacheRead: 0, cacheWrite: 0, total: input } },
+		});
+		return manager;
+	};
+	const first = session("project", 10);
+	session("other", 20);
+	const custom = session("project", 40, join(agentDir, "custom"));
+	// Even when --session points outside the selected store, that store still owns /usage.
+	const resumed = SessionManager.open(first.getSessionFile()!, custom.getSessionDir());
+	type Loader = (tui: object, theme: UiTheme, kb: object, done: (data: UsageData | null) => void) => void;
+	const scan = async (sessionManager: Pick<SessionManager, "getCwd" | "getSessionDir">) => {
+		// Capture the loader's result, then dismiss the UI before it opens the table.
+		const loaded: UsageData[] = [];
+		const ui = {
+			custom: (build: Loader) => new Promise<void>((resolve) => {
+				build({ requestRender() {} }, PLAIN_THEME, {}, (data) => {
+					if (data) loaded.push(data);
+					resolve();
+				});
+			}),
+		};
+		await command.handler("", { mode: "tui", sessionManager, ui } as unknown as ExtensionCommandContext);
+		assert.ok(loaded[0]);
+		return loaded[0].allTime;
+	};
+	const readOnly = (manager: SessionManager) => ({ getCwd: () => manager.getCwd(), getSessionDir: () => manager.getSessionDir() });
+	assert.equal((await scan(first)).totals.cost, 30);
+	for (const manager of [custom, resumed, readOnly(custom)]) {
+		const stats = await scan(manager);
+		assert.deepEqual(stats.inputSizes, [{ input: 40, cacheRead: 2, cacheWrite: 3 }]);
+		assert.equal(stats.totals.costBreakdown.known?.input, 40);
+	}
+	assert.equal((await scan(readOnly(first))).totals.cost, 30);
+});
+
+test("merged session histories group Windows and Unix checkouts by project", () => {
+	assert.equal(projectLabelFromCwd(String.raw`C:\Users\alice\dev\project\.worktrees\feature`), projectLabelFromCwd("/home/bob/dev/project"));
+	assert.equal(projectLabelFromCwd(String.raw`D:\work\repo\sub`), "work/repo");
 });
 
 test("/usage preserves the split from session records through cache rebuild and reuse", async (t) => {

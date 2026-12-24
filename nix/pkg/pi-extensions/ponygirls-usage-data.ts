@@ -1,8 +1,9 @@
 /**
  * Vendored from tmustier/pi-extensions, usage-extension/data.ts at
- * usage-extension/v0.9.5 (rev 4a63a2ebd3683d86597e226c7ff778ea4837dd73),
- * MIT License, Copyright (c) 2026 Thomas Mustier. When refreshing the pin,
- * retain the local input-size distribution and cost breakdown. The latter
+ * usage-extension/v0.11.0 (rev e510814fdb992925809f501542d6697e83178bf7),
+ * MIT License, Copyright (c) 2026 Thomas Mustier. We keep the five local
+ * periods, take Pi's session root from the command instead of re-parsing
+ * startup options, and retain input-size distribution and cost breakdown. The latter
  * extends the parsed-usage cache (usage-extension-cache.json): older formats
  * are rebuilt from session files.
  *
@@ -21,6 +22,7 @@
 import { readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 // =============================================================================
 // Types
@@ -259,10 +261,7 @@ export interface ParsedSessionFile {
 // Paths
 // =============================================================================
 
-export function getAgentDir(): string {
-	// Replicate Pi's logic: respect PI_CODING_AGENT_DIR env var
-	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-}
+export { getAgentDir };
 
 export function getSessionsDir(): string {
 	return join(getAgentDir(), "sessions");
@@ -279,15 +278,18 @@ export function getDefaultCachePath(): string {
 async function collectSessionFilesRecursively(dir: string, files: string[], signal?: AbortSignal): Promise<void> {
 	try {
 		const entries = await readdir(dir, { withFileTypes: true });
+		if (signal?.aborted) return;
+		// Sibling directories are read concurrently; callers sort the result.
+		const subdirs: Promise<void>[] = [];
 		for (const entry of entries) {
-			if (signal?.aborted) return;
 			const entryPath = join(dir, entry.name);
 			if (entry.isDirectory()) {
-				await collectSessionFilesRecursively(entryPath, files, signal);
+				subdirs.push(collectSessionFilesRecursively(entryPath, files, signal));
 			} else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
 				files.push(entryPath);
 			}
 		}
+		await Promise.all(subdirs);
 	} catch {
 		// Skip directories we can't read
 	}
@@ -1073,23 +1075,32 @@ function emptyPeriodRawData(): PeriodRawData {
  */
 export function projectLabelFromCwd(cwd: string): string {
 	if (!cwd) return "(unknown)";
+	// Normalize Windows separators so backslash paths (C:\Users\me\...) match the
+	// forward-slash forms compared below. Path text after the home prefix keeps
+	// its normalized forward slashes, which is what the label displays.
+	const normalized = cwd.replaceAll("\\", "/");
 	// Collapse any home-directory prefix to "~", not just the current user's —
 	// session stores merged from other machines can carry a different username.
-	const home = homedir();
+	const home = homedir().replaceAll("\\", "/");
 	let homePrefix: string | null = null;
-	if (cwd === home || cwd.startsWith(home + "/")) {
+	if (normalized === home || normalized.startsWith(home + "/")) {
 		homePrefix = home;
 	} else {
-		const m = /^(\/Users\/[^/]+|\/home\/[^/]+)(?=\/|$)/.exec(cwd);
+		const m = /^(\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:\/Users\/[^/]+)(?=\/|$)/.exec(normalized);
 		if (m) homePrefix = m[1]!;
 	}
-	if (homePrefix !== null && cwd.length <= homePrefix.length) return "~";
-	let rel = homePrefix !== null ? cwd.slice(homePrefix.length + 1) : cwd;
+	if (homePrefix !== null && normalized.length <= homePrefix.length) return "~";
+	let rel = homePrefix !== null ? normalized.slice(homePrefix.length + 1) : normalized;
 	const wt = rel.indexOf("/.worktrees/");
 	if (wt !== -1) rel = rel.slice(0, wt);
 	const parts = rel.split("/").filter(Boolean);
-	const label = parts.slice(0, 2).join("/");
-	return homePrefix !== null ? `~/${label}` : `/${label}`;
+	if (homePrefix !== null) return `~/${parts.slice(0, 2).join("/")}`;
+	// Windows drive paths outside a home (D:/work/repo/sub): drop the drive segment
+	// so the label keeps meaningful segments (work/repo) and stays slash-separated.
+	const segments = /^[A-Za-z]:$/.test(parts[0] ?? "") ? parts.slice(1) : parts;
+	const label = segments.slice(0, 2).join("/");
+	if (/^[A-Za-z]:\//.test(normalized)) return label;
+	return `/${label}`;
 }
 
 function emptyUsageData(bounds: PeriodBounds): UsageData {
@@ -1405,7 +1416,8 @@ export interface CollectUsageOptions {
 export async function collectUsageData(options: CollectUsageOptions = {}): Promise<UsageData | null> {
 	const signal = options.signal;
 	const now = options.now ?? new Date();
-	const sessionsDir = options.sessionsDir ?? getSessionsDir();
+	// Relative session roots in different working directories must not share cache keys.
+	const sessionsDir = resolve(options.sessionsDir ?? getSessionsDir());
 	const cachePath = options.cachePath === undefined ? getDefaultCachePath() : options.cachePath;
 	const parseConcurrency = Math.max(1, options.parseConcurrency ?? DEFAULT_PARSE_CONCURRENCY);
 
@@ -1432,7 +1444,17 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
 	startOfLast30Days.setDate(startOfLast30Days.getDate() - 29);
 	const last30DaysStartMs = startOfLast30Days.getTime();
 
-	// 1. Discover session files.
+	// 1. Discover session files. The cache does not depend on discovery, so
+	// load it at the same time.
+	const cacheStatePromise = Promise.all([
+		cachePath
+			? stat(cachePath).then(
+					() => true,
+					() => false // No cache file yet — first run.
+				)
+			: false,
+		cachePath ? loadUsageCache(cachePath) : new Map<string, CachedFileState>(),
+	]);
 	const filePaths = await getAllSessionFiles(sessionsDir, signal);
 	if (signal?.aborted) return null;
 
@@ -1458,16 +1480,7 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
 	if (signal?.aborted) return null;
 
 	// 3. Load the cache and decide which files actually need parsing.
-	let cacheFileExists = false;
-	if (cachePath) {
-		try {
-			await stat(cachePath);
-			cacheFileExists = true;
-		} catch {
-			// No cache file yet — first run.
-		}
-	}
-	const previous = cachePath ? await loadUsageCache(cachePath) : new Map<string, CachedFileState>();
+	const [cacheFileExists, previous] = await cacheStatePromise;
 	if (signal?.aborted) return null;
 	const current = new Map<string, CachedFileState>();
 	const toParse: string[] = [];
