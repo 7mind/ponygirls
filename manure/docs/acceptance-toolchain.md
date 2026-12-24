@@ -3,7 +3,7 @@
 `../scripts/acceptance-tools-x86_64-linux.json` contains **public tool paths**,
 not credentials: the exact values the `manure-native` check exports (Chromium
 157.0.8103.38, `playwright-core` 1.64.1, the official `@modelcontextprotocol/sdk`
-1.32.2 from `nix/pkg/manure/test-dependencies.nix`, OpenSSL and a DejaVu
+1.32.3 from `nix/pkg/manure/test-dependencies.nix`, OpenSSL and a DejaVu
 `fonts.conf`). `.#chronicle` alone does **not** export them. After a nixpkgs or
 dependency update, regenerate the file from the check's derivation:
 
