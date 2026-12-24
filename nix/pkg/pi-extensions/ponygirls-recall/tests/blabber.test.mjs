@@ -152,6 +152,9 @@ async function sessionWithBlabber(t, modes) {
     ownUserMessage: OWN_USER_MESSAGE_RULES[OWN_USER_MESSAGE_VARIANT], defaultsPath: '/agent/blabber.json', home: '/home/fixture',
     readDefaults: () => JSON.stringify({ version: 1, endpoint: 'https://blabber.example', tokenFile: '/run/secrets/blabber-token', allowInsecureHttp: false }),
     env: {}, readToken: () => TOKEN,
+    // No saved defaults of any scope and no saved trust: these sessions run on Blabber's built-in preferences.
+    preferences: { projectTrusted: () => false, path: scope => `/agent/blabber-${scope}.json`, read: () => ({}),
+      update: () => { throw new Error('these sessions save no Blabber preference'); } },
     connect: () => {
       const client = service.client('pavel');
       return { ...client, attach: async (request, signal) => { const held = gate.attach; gate.attach = null; if (held !== null) await held; return client.attach(request, signal); } };
