@@ -36,6 +36,17 @@ func TestCommandBeforeLaunch(t *testing.T) {
 	}
 }
 
+func TestEnrollmentLinesGoToStandardError(t *testing.T) {
+	var out, diag bytes.Buffer
+	code := command(append(daemonArgs(t.TempDir()), "--dummy"), &out, &diag, func(c config) error {
+		c.logf("node %s: online", "an-owner")
+		return nil
+	})
+	if code != 0 || out.Len() != 0 || !strings.HasSuffix(diag.String(), "node an-owner: online\n") {
+		t.Fatalf("exit %d, out %q, err %q", code, &out, &diag)
+	}
+}
+
 func TestEmptyDaemonWiring(t *testing.T) {
 	for _, dummy := range []bool{false, true} {
 		dir := t.TempDir()

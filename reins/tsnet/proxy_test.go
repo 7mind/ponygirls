@@ -221,7 +221,7 @@ func TestDisconnectWebSocket(t *testing.T) {
 	defer ln.Close()
 	m, err := restore(make(memoryRegistry), 1, func(context.Context, owner, string) (endpoint, error) {
 		return endpoint{host: name, listener: tls.NewListener(ln, cert.TLS.Clone()), close: ln.Close}, nil
-	}, g.serve)
+	}, g.serve, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -22,6 +22,7 @@ type config struct {
 	limit         int
 	dummy         bool
 	serve         serveNode
+	logf          func(string, ...any)
 }
 
 func command(args []string, stdout, stderr io.Writer, launch func(config) error) int {
@@ -65,6 +66,7 @@ func command(args []string, stdout, stderr io.Writer, launch func(config) error)
 		return usage("invalid loopback target or public HTTPS origin")
 	}
 	c.serve = gateway.serve
+	c.logf = log.New(stderr, "reins-tsnet: ", 0).Printf
 	if err := launch(c); err != nil {
 		fmt.Fprintln(stderr, "reins-tsnet:", err)
 		return 1
@@ -103,7 +105,7 @@ func run(ctx context.Context, c config) error {
 		}
 		defer lock.Close()
 	}
-	m, err := restore(store, c.limit, attach, c.serve)
+	m, err := restore(store, c.limit, attach, c.serve, c.logf)
 	if err != nil {
 		return errors.New("cannot restore node directories; check permissions and node limit")
 	}
