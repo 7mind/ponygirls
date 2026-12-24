@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -93,6 +93,25 @@ test("the file store refuses to commit a draft when the canonical project root c
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("saved trust counts in an agent directory that the owner's group may write, and not in one that every user may write", () => {
+  const dir = mkdtempSync(join(tmpdir(), "blabber-agent-mode-"));
+  try {
+    const project = join(dir, "project");
+    mkdirSync(project);
+    const trusted = (name: string, mode: number): boolean => {
+      const agent = join(dir, name);
+      mkdirSync(agent);
+      new ProjectTrustStore(agent).set(project, true);
+      // Set after creation: mkdir's own mode is cut by the umask of whoever runs the suite.
+      chmodSync(agent, mode);
+      return filePreferences(agent).projectTrusted(project);
+    };
+    assert.equal(trusted("private", 0o700), true);
+    assert.equal(trusted("group", 0o775), true, "a umask of 002 gives every new directory this mode");
+    assert.equal(trusted("everyone", 0o777), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("file layers cannot grant model authority, follow a preference link, or trust an agent directory owned by the checkout", () => {
   const dir = mkdtempSync(join(tmpdir(), "blabber-boundary-"));
   try {
@@ -101,7 +120,8 @@ test("file layers cannot grant model authority, follow a preference link, or tru
     mkdirSync(project);
     const store = filePreferences(global);
     const path = store.path("global", project);
-    writeFileSync(path, JSON.stringify({ version: 1, modelLimit: "all" }));
+    // The mode the store itself writes: the file has to pass the store's check of it under any umask.
+    writeFileSync(path, JSON.stringify({ version: 1, modelLimit: "all" }), { mode: 0o600 });
     assert.throws(() => store.read("global", project), /Unexpected Blabber preference/);
     new ProjectTrustStore(global).set(project, true);
     const target = store.path("project", project);

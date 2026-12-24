@@ -8,6 +8,8 @@ import { decodeRoomOverrides, type FileOverrides } from "./preference-values.ts"
 
 export const GLOBAL_PREFERENCES = "blabber-preferences.json";
 export type FileScope = "project" | "global";
+/** The permission bit of a directory that lets every user of the host replace its files. */
+const WRITABLE_BY_EVERYONE = 0o002;
 
 export interface PreferenceStore {
   projectTrusted(cwd: string): boolean;
@@ -41,8 +43,10 @@ export function filePreferences(agentDir: string): PreferenceStore {
     // Pi can implicitly trust a directory with no recognised resources. Do not
     // let that, or a checkout acting as PI_CODING_AGENT_DIR, authorize a join.
     if (!isAbsolute(fromProject) && fromProject !== ".." && !fromProject.startsWith(`..${sep}`)) return false;
+    // The owner's group may write it: a umask of 002 creates every directory so, and whoever writes Pi's agent
+    // directory already decides what code Pi loads.
     const info = statSync(agent);
-    if (!info.isDirectory() || (info.mode & 0o022) !== 0 || (process.getuid && info.uid !== process.getuid())) return false;
+    if (!info.isDirectory() || (info.mode & WRITABLE_BY_EVERYONE) !== 0 || (process.getuid && info.uid !== process.getuid())) return false;
     return grants.getReadOnly(root) === true && grants.getReadOnly(cwd) === true;
   };
   const path = (scope: FileScope, cwd: string): string => scope === "project"

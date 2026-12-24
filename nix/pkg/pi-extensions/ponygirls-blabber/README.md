@@ -118,6 +118,9 @@ modes remain explicit overrides until the user clears them.
 Use `/trust` to save a trust decision for the project root. Blabber stores both
 Global and per-project preferences in Pi’s user agent directory, separate from
 connection settings. A checkout cannot opt itself in through a committed file.
+Project preferences and Auto-join apply only while that directory is yours, lies
+outside the project and is not writable by every user of the host. A directory
+that your group may write, as a umask of 002 creates it, is accepted.
 
 Auto-join is off by default. Turn it on at Project or Global scope for new
 interactive Pi sessions in projects with saved trust. Project overrides Global; changing
