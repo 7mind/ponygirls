@@ -66,6 +66,14 @@ test("an item known only from a notice without a version is not counted away", (
   assert.deepEqual(next.records, [{ id: reopened.id, revision: reopened.revision, status: reopened.status }]);
 });
 
+// Such notices went to the session that asked. A fork inherits them, and they say nothing of what it was told.
+test("notices without a version about another session's items do not keep those items for later messages", () => {
+  const rows = Array.from({ length: INDEX_ROW_LIMIT + 2 * CHANGE_LIMIT + 1 }, (_, i) => decision(i + 1, { status: "answered", revision: 2, answer: "x" }));
+  const journal: JournalEntry[] = rows.map(q => ({ type: "custom_message", customType: LEGACY_NOTICE_TYPE, details: { project: "p", id: q.id, revision: q.revision } }));
+  const first = indexMessage(rows, "s", deliveryHistory(journal, "p", "s")); assert.ok(first);
+  assert.equal(indexMessage(rows, "s", deliveryHistory([...journal, persisted(first)], "p", "s")), null);
+});
+
 // More items than a function call takes arguments.
 test("a first index counts a project of any size", () => {
   const rows = Array.from({ length: 200_000 }, (_, i) => decision(i + 1, { status: "answered", revision: 2, answer: "x" }));

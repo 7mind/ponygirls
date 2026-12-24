@@ -357,11 +357,13 @@ export function indexMessage(items: readonly DecisionItem[], sessionId: string, 
   // An item that is new to the session and only counted is told by its count, and `list` shows it: left for later
   // messages, a project's closed items made one for every run of a session, five at a time, with nothing changed.
   // A change of an item the session was told of is not counted away: it stays until a message names it. Notices
-  // from before receipts carried a version left what they told of in `full` alone.
+  // from before receipts carried a version left what they told of in `full` alone; they went to the session that
+  // asked, so of another session's item (a fork inherits them) they say nothing.
   const named = new Set(records.map(record => record.id));
   const read = new Set([...history.full].map(keyItem));
   for (const item of changed) {
-    if (!named.has(item.id) && !history.versions.has(item.id) && !read.has(item.id)) records.push(versionOf(item));
+    const told = history.versions.has(item.id) || (item.sessionId === sessionId && read.has(item.id));
+    if (!named.has(item.id) && !told) records.push(versionOf(item));
   }
   return {
     kind: history.initialized ? "changes" : "snapshot",
