@@ -89,6 +89,8 @@ body.r-shell { height: 100dvh; overflow: hidden; }
 .r-btn-icon { width: var(--control-h); padding: 0; }
 .r-btn-icon.r-btn-sm { width: var(--control-h-sm); }
 .r-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+/* The button whose request is under way is not a faded one: it says what it does. */
+.r-btn-sending:disabled { opacity: 1; cursor: progress; }
 .r-btn kbd, .r-hintkey { font-size: var(--text-xs); font-family: var(--font-sans); opacity: 0.75; font-weight: 500; }
 .r-link-button { border: 0; background: none; padding: 0; color: var(--accent); font-size: inherit; text-align: left; }
 .r-link-button:hover { text-decoration: underline; }
@@ -100,7 +102,7 @@ body.r-shell { height: 100dvh; overflow: hidden; }
 .r-textarea { height: auto; min-height: 64px; max-height: 40dvh; padding: var(--s2) var(--s3); line-height: 1.45; resize: none; display: block; }
 .r-input::placeholder, .r-textarea::placeholder { color: var(--text-faint); }
 .r-input:focus-visible, .r-textarea:focus-visible { border-color: var(--focus); box-shadow: 0 0 0 3px var(--accent-soft-border); border-radius: var(--r-md); }
-.r-input[readonly], .r-textarea:disabled { background: var(--bg-sunken); color: var(--text-muted); }
+.r-input[readonly], .r-textarea[data-draft][readonly], .r-textarea:disabled { background: var(--bg-sunken); color: var(--text-muted); }
 .r-field { display: flex; flex-direction: column; gap: var(--s1); }
 .r-seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: var(--r-md); overflow: hidden; background: var(--bg-surface); flex: none; }
 .r-seg button { border: 0; background: none; height: calc(var(--control-h) - 2px); padding: 0 var(--s3); font-size: var(--text-sm); font-weight: 500; color: var(--text-muted); display: inline-flex; align-items: center; gap: var(--s2); white-space: nowrap; }
@@ -168,6 +170,7 @@ body.r-shell { height: 100dvh; overflow: hidden; }
 .r-st-blocked { color: var(--text-muted); }
 .r-st-closed { color: var(--text-faint); }
 .r-st-run { color: var(--run-fg); }
+.r-st .r-spin { width: 10px; height: 10px; }
 .r-sep::before { content: "·"; margin-right: var(--s2); color: var(--text-faint); }
 /* A session in the list: what it is called and what it does, then where it runs and since when. A name the
    person gave is heavier than the beginning of a prompt that stands in for one. */
@@ -218,6 +221,8 @@ body.r-shell { height: 100dvh; overflow: hidden; }
 .r-opt[aria-checked="true"] { border-color: var(--accent-solid); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-solid); }
 .r-opt-key { width: 22px; height: 22px; border-radius: var(--r-sm); border: 1px solid var(--border-strong); display: grid; place-items: center; font-family: var(--font-mono); font-size: var(--text-xs); font-weight: 600; color: var(--text-muted); background: var(--bg-surface); }
 .r-opt[aria-checked="true"] .r-opt-key { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--text-on-solid); }
+[data-sending] > .r-opt { cursor: progress; }
+[data-sending] > .r-opt[aria-checked="false"] { opacity: 0.5; }
 .r-opt-text { line-height: 1.45; overflow-wrap: anywhere; }
 .r-opt-star { color: var(--accent); font-size: var(--text-xs); font-weight: 600; white-space: nowrap; padding-top: 2px; }
 .r-quote { border-left: 3px solid var(--border-strong); padding: var(--s1) 0 var(--s1) var(--s3); color: var(--text-muted); }

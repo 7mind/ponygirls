@@ -388,7 +388,7 @@ export class App {
   }
   private say(text: string, open: string | null = null): void { this.announce(text, open, false); }
   /** Says in passing what was not done: it is not marked as done. */
-  private sayFailed(text: string): void { this.announce(text, null, true); }
+  private sayFailed(text: string, open: string | null = null): void { this.announce(text, open, true); }
   private announce(text: string, open: string | null, failed: boolean): void {
     this.toast = { text, open, failed };
     window.clearTimeout(this.toastTimer);
@@ -430,7 +430,15 @@ export class App {
       this.carry(this.knownItems.get(item.key) ?? item);
       this.ensureDetail();
       this.render();
+      // What was not saved is said with the item, and over the page when the person went on to something else.
+      if (answer.ok || this.reading(item)) return;
+      this.sayFailed(answer.error === 'uncertain' ? `${item.id} may or may not have been saved.` : `${item.id} was not saved. ${problemWords(answer.error)}`, item.key);
+      this.render();
     });
+  }
+  /** Whether the item is what the person has open on screen. */
+  private reading(item: Summary): boolean {
+    return this.view === 'inbox' && this.selectedItem === item.key && !this.covered() && (!this.env.phone() || this.show.inbox === 'detail');
   }
   /** After a send that was not confirmed: read the item and say what is there. Nothing is sent again. */
   private readAgain(): void {
@@ -790,7 +798,7 @@ export class App {
     const option = detail.options[index];
     if (option === undefined) return;
     const ui = this.itemUi(item.key);
-    if (!this.fresh(item) || this.moved(item, ui)) return;
+    if (ui.sending !== null || !this.fresh(item) || this.moved(item, ui)) return;
     this.touch(item, ui);
     ui.chosen = index; ui.mode = 'answer'; ui.drafts.answer = option; ui.sync++;
   }
@@ -1023,16 +1031,20 @@ export class App {
     return h('div.empty', null, h('h2', null, title), h('p', null, 'In Pi, run ', h('code', null, '/reins settings'), ` and turn on ${setting}.`),
       h('button.btn', { 'data-act': 'nav', 'data-v': 'hosts', 'data-pair': '1', type: 'button' }, 'Pair a host'));
   }
+  /** What stands in place of an item's status while something is being sent for it. */
+  private sendingOf(item: Summary): HTMLElement | null {
+    return (this.items.get(item.key)?.sending ?? null) === null ? null : h('span.st.st-run.state', null, spinner(), 'sending…');
+  }
   private itemRow(item: Summary): HTMLElement {
     const status = statusOf(item), session = sessionOf(this.snapshot.sessions, item), open = isPending(item);
     const at = this.tab === 'all' ? item.updated : item.created;
     // Under Pending an item that simply waits says nothing more of its status: the list says it.
-    const plain = this.tab === 'pending' && item.status === 'pending';
+    const sending = this.sendingOf(item), plain = this.tab === 'pending' && item.status === 'pending' && sending === null;
     return h('li', { 'data-key': item.key }, h(`button.row-item.${open ? 'is-open' : 'is-closed'}`, { 'data-act': 'open-item', 'data-key': item.key, 'aria-current': this.selectedItem === item.key ? 'true' : null, type: 'button' },
       h(`span.tag.tag-${open ? item.kind : 'closed'}`, null, item.id),
       h('span.ri-title', null, item.title),
       h('span.ri-age', { 'data-at': at }, ago(at, this.env.now())),
-      h('span.ri-meta', null, plain ? null : h(`span.st.st-${status.tone}`, null, status.text),
+      h('span.ri-meta', null, plain ? null : sending ?? h(`span.st.st-${status.tone}`, null, status.text),
         h(plain ? 'span.ri-from' : 'span.ri-from.sep', null, session === null ? h('span.muted', { title: item.session }, 'closed session') : this.sessionRef(session)))));
   }
   private inboxList(): HTMLElement {
@@ -1076,8 +1088,8 @@ export class App {
     if (item.kind === 'oa' && detail.instructions !== '') parts.push(section('What to do', this.rich('div.steps', detail.instructions)));
     if (detail.context !== '') parts.push(section('Context', this.rich('div.prose', detail.context)));
     if (item.kind === 'q' && detail.options.length > 0) {
-      parts.push(section('Options', h('div.sect', { role: 'radiogroup', 'aria-label': 'Options' }, detail.options.map((option, index) =>
-        h('button.opt', { role: 'radio', 'aria-checked': String(ui.chosen === index), disabled: !open || !this.fresh(item) || this.moved(item, ui), 'data-act': 'choose', 'data-v': index, type: 'button' },
+      parts.push(section('Options', h('div.sect', { role: 'radiogroup', 'aria-label': 'Options', 'data-sending': ui.sending === null ? null : 'true' }, detail.options.map((option, index) =>
+        h('button.opt', { role: 'radio', 'aria-checked': String(ui.chosen === index), disabled: !open || ui.sending !== null || !this.fresh(item) || this.moved(item, ui), 'data-act': 'choose', 'data-v': index, type: 'button' },
           h('span.opt-key', null, index + 1), h('span.opt-text', null, option), detail.recommended.includes(index) ? h('span.opt-star', null, '★ Recommended') : h('span', null))))));
     }
     if (item.kind === 'q' && detail.recommendation !== '') parts.push(section('Recommendation', this.rich('div.prose.quote.quote-agent', detail.recommendation)));
@@ -1122,13 +1134,15 @@ export class App {
     if (gate === 'stale') note = 'Sending is paused while reconnecting.';
     else if (gate === null && !fresh) note = this.details.get(item.key)?.loading === false ? `r${item.rev} is not loaded.` : `Loading r${item.rev}…`;
     else if (gate === 'gone') note = `${item.projectName} is not connected.`;
-    const button = (change: Change, label: string, main: boolean, disabled: boolean, hint: string | null): HTMLElement =>
-      h(main ? 'button.btn.btn-primary' : 'button.btn', { 'data-act': 'send', 'data-v': change, disabled, type: 'button' }, ui.sending === change ? spinner() : null, label, hint === null ? null : h('kbd', null, hint));
+    const button = (change: Change, label: string, main: boolean, disabled: boolean, hint: string | null): HTMLElement => ui.sending === change
+      ? h(main ? 'button.btn.btn-primary.btn-sending' : 'button.btn.btn-sending', { 'data-act': 'send', 'data-v': change, disabled: true, type: 'button' }, spinner(), 'Sending…')
+      : h(main ? 'button.btn.btn-primary' : 'button.btn', { 'data-act': 'send', 'data-v': change, disabled, type: 'button' }, label, hint === null ? null : h('kbd', null, hint));
     let actions: Child;
     if (ui.confirm) {
       actions = [h('span.small.grow', null, item.kind === 'q' ? `Dismiss ${item.id}? It records “no answer”, not approval.` : `Dismiss ${item.id}? It records that this was not done.`),
-        h('button.btn.btn-danger', { 'data-act': 'send', 'data-v': 'dismiss', disabled: held, type: 'button' }, ui.sending === 'dismiss' ? spinner() : null, 'Dismiss'),
-        h('button.btn', { 'data-act': 'confirm-dismiss', 'data-v': '0', type: 'button' }, 'Keep')];
+        ui.sending === 'dismiss' ? h('button.btn.btn-danger.btn-sending', { 'data-act': 'send', 'data-v': 'dismiss', disabled: true, type: 'button' }, spinner(), 'Sending…')
+          : h('button.btn.btn-danger', { 'data-act': 'send', 'data-v': 'dismiss', disabled: held, type: 'button' }, 'Dismiss'),
+        h('button.btn', { 'data-act': 'confirm-dismiss', 'data-v': '0', disabled: ui.sending !== null, type: 'button' }, 'Keep')];
     } else {
       actions = [item.kind === 'a' && item.status === 'unread'
         ? [button('viewed', 'Mark viewed', true, held, 'v'), button('followup', 'Add follow-up', false, held || empty, null)]
@@ -1143,10 +1157,10 @@ export class App {
         h('div.notice-actions', null, h('button.btn.btn-sm', { 'data-act': 'adopt', disabled: !fresh, type: 'button' }, `Use my text for r${item.rev}`), h('button.btn.btn-ghost.btn-sm', { 'data-act': 'discard', type: 'button' }, 'Discard my text'))))
         : this.outcomeNotice(item, ui),
       h('div.composer-top', null,
-        modes.length > 1 ? h('div.seg', { role: 'group', 'aria-label': 'What to send' }, modes.map((candidate) => h('button', { 'data-act': 'mode', 'data-v': candidate, 'aria-pressed': String(candidate === mode), type: 'button' }, labels[candidate])))
+        modes.length > 1 ? h('div.seg', { role: 'group', 'aria-label': 'What to send' }, modes.map((candidate) => h('button', { 'data-act': 'mode', 'data-v': candidate, 'aria-pressed': String(candidate === mode), disabled: ui.sending !== null, type: 'button' }, labels[candidate])))
           : h('label.label', { for: id }, 'Follow-up'),
         h('span.composer-note.grow', null, note)),
-      h('textarea.textarea', { id, rows: 2, 'data-key': `draft:${item.key}/${mode}`, 'data-draft': 'item', 'data-item': item.key, 'data-mode': mode, [SYNC]: ui.sync, placeholder: placeholders[mode], 'aria-label': `${labels[mode]} for ${item.id}`, value: text }),
+      h('textarea.textarea', { id, rows: 2, 'data-key': `draft:${item.key}/${mode}`, 'data-draft': 'item', 'data-item': item.key, 'data-mode': mode, [SYNC]: ui.sync, readonly: ui.sending !== null, placeholder: placeholders[mode], 'aria-label': `${labels[mode]} for ${item.id}`, value: text }),
       h('div.composer-actions', null, actions)));
   }
   private itemDetail(): HTMLElement {
@@ -1177,7 +1191,7 @@ export class App {
             h('span', null, `This is ${item.id} as it was last read. Nothing can be sent until a Pi shares this inbox again.`),
             h('div.notice-actions', null, h('button.btn.btn-sm', { 'data-act': 'close-item', type: 'button' }, 'Close')))),
           h('header.d-head', null,
-            h('div.d-kicker', null, h(`span.tag.tag-${isPending(item) ? item.kind : 'closed'}`, null, item.id), h('span', null, KIND_WORDS[item.kind]), h(`span.st.st-${status.tone}.sep`, null, status.text), h('span.sep', { title: 'Revision' }, `r${item.rev}`),
+            h('div.d-kicker', null, h(`span.tag.tag-${isPending(item) ? item.kind : 'closed'}`, null, item.id), h('span', null, KIND_WORDS[item.kind]), h('span.sep', { role: 'status' }, this.sendingOf(item) ?? h(`span.st.st-${status.tone}`, null, status.text)), h('span.sep', { title: 'Revision' }, `r${item.rev}`),
               entry?.loading === true && detail !== null ? h('span.sep.state', null, spinner(), 'updating') : null),
             h('h1.d-title', null, detail?.title ?? item.title),
             h('div.d-kicker', null, h('span.d-where', null, item.projectName), h('span.d-where.sep', null, item.host), h('span.d-from', null, 'from', from), h('span.sep', { title: dateTime(item.created, this.env.zone) }, `${item.kind === 'oa' ? 'requested' : 'asked'} ${agoWords(item.created, now)}`))),

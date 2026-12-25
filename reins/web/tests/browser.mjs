@@ -388,6 +388,45 @@ await scenario('nothing connected: a view says how to connect and opens the pair
   check(await page.locator('.r-row-item[aria-current="true"]').count() === 1 && await page.evaluate(() => window.fixture.live.watched) !== null, 'when sessions connect, the first is opened beside the list and read');
 });
 
+for (const [width, height] of [[1280, 800], [390, 844]]) await scenario(`an answer under way at ${width}: it is seen with the item and in the list, nothing of it is changed or sent again, and its end is said wherever the person is`, width, height, async (page, check) => {
+  const row = (id) => `.r-row-item[data-key="p-tide/${id}"]`, narrow = width === 390, failure = page.locator('.r-toast[data-failed="true"]');
+  const updates = () => page.evaluate(() => JSON.stringify(window.fixture.live.calls.filter((call) => call.call === 'update').map((call) => [call.key, call.text])));
+  const under = (selector) => page.locator(`${selector} .r-spin`).count();
+  // Answers with the first option; Pi's reply is held, and is what `problem` says when it comes.
+  const answer = async (id, problem) => {
+    if (await page.locator(row(id)).isVisible()) await page.click(row(id));
+    await settle(page); await page.click('.r-opt >> nth=0');
+    await page.evaluate((problem) => { const { live } = window.fixture; if (problem !== null) live.failNext('update', problem); live.hold(); }, problem);
+    await page.click(primary); await settle(page);
+    return page.inputValue(draft);
+  };
+  const reply = async () => { await page.evaluate(() => window.fixture.live.release()); await settle(page); };
+
+  const text41 = await answer('Q41', null), button = page.locator('.r-composer [data-act="send"]').first();
+  check(await under(row('Q41')) === 1 && await under('.r-pane-list') === 1 && await under('.r-d-kicker') === 1 && await under('.r-composer') === 1, 'the item says so in the list, in its heading and on its button; no other item does');
+  check(await button.isDisabled() && await button.evaluate((node) => getComputedStyle(node).opacity) === '1', 'the button cannot be used, and is not faded as one that has nothing to do');
+  await page.locator('.r-opt').nth(1).click({ force: true }); await button.click({ force: true });
+  await page.focus(draft); await page.keyboard.type(' and more'); await page.keyboard.press('Control+Enter');
+  await page.click('.r-d-title'); await page.keyboard.press('2'); await settle(page);
+  check(await updates() === JSON.stringify([['p-tide/Q41', text41]]) && await page.inputValue(draft) === text41, `sent once, and what stands there is what was sent: ${await page.inputValue(draft)}`);
+  await reply();
+  check(await page.locator('.r-app .r-spin').count() === 0 && await text(page, '.r-d-kicker .r-tag') === 'OA12', 'saved: nothing is under way, and the next item is open');
+
+  // Refused after the person went on to something else: said over the page, with the way back to the item.
+  if (narrow) await page.click('.r-detail-bar .r-back');
+  const text39 = await answer('Q39', 'offline');
+  await page.click(narrow ? '.r-detail-bar .r-back' : row('A19')); await settle(page);
+  check(await under(row('Q39')) === 1 && await failure.count() === 0, 'the list still says what is under way');
+  await reply();
+  check(await under('.r-pane-list') === 0 && (await failure.innerText()).includes('Q39'), 'what was not saved is said over the page');
+  await failure.locator('[data-act="open-item"]').click(); await settle(page);
+  check(await text(page, '.r-d-kicker .r-tag') === 'Q39' && await page.inputValue(draft) === text39 && await page.locator('.r-composer [role="alert"]').isVisible() && await page.locator(primary).isEnabled(), 'which leads back to the item, its text and what went wrong');
+  // With the item on screen it is said there, and not twice.
+  await answer('Q39', 'offline'); await reply();
+  check(await page.locator('.r-composer [role="alert"]').isVisible() && await failure.count() === 0, 'with the item on screen it is said with the item only');
+  await page.click('.r-opt >> nth=1'); check(await page.inputValue(draft) !== text39, 'and another answer can be chosen again');
+});
+
 await scenario('a send that is not confirmed is never repeated; reading again decides', 1280, 800, async (page, check) => {
   await page.click('[data-key="p-tide/Q41"] >> button'); await settle(page);
   await page.keyboard.press('1');
