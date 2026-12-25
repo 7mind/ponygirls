@@ -12,13 +12,13 @@ diff --git a/src/provider.ts b/src/provider.ts
 diff --git a/src/stream.ts b/src/stream.ts
 --- a/src/stream.ts
 +++ b/src/stream.ts
-@@ -363,4 +363,5 @@
+@@ -366,4 +366,5 @@
        const initialSystemMessages = getInitialSystemMessages(transcript.messages);
        const preparedTools = prepareTools(tools);
 +      const retention = options?.cacheRetention ?? options?.env?.PI_CACHE_RETENTION ?? process.env.PI_CACHE_RETENTION;
        const extraBody = buildExtraBody(
          model.id,
-@@ -379,7 +380,7 @@
+@@ -382,7 +383,7 @@
          extraBody,
          signal: options?.signal,
          timeoutMs: options?.timeoutMs,
@@ -30,8 +30,8 @@ diff --git a/src/stream.ts b/src/stream.ts
 diff --git a/src/claude-cli.ts b/src/claude-cli.ts
 --- a/src/claude-cli.ts
 +++ b/src/claude-cli.ts
-@@ -847,6 +847,17 @@
-   }
+@@ -994,6 +994,17 @@
+   return [...output, { role: "system", content: newest }];
  }
 
 +function* cacheBreakpoints(system: unknown, messages: NativeRequestMessage[], tools?: unknown) {
@@ -48,7 +48,7 @@ diff --git a/src/claude-cli.ts b/src/claude-cli.ts
  export function rewriteInitialRequest(
    body: Buffer,
    frames: NativeFrame[],
-@@ -856,15 +867,17 @@
+@@ -1003,6 +1014,7 @@
    const payload = JSON.parse(body.toString("utf8")) as {
      messages?: NativeRequestMessage[];
      system?: unknown;
@@ -56,6 +56,10 @@ diff --git a/src/claude-cli.ts b/src/claude-cli.ts
    };
    let messages = payload.messages;
    const first = messages?.[0];
+@@ -1010,27 +1022,32 @@
+   if (first?.role === "user" && typeof first.content === "string") {
+     first.content = [{ type: "text", text: first.content }];
+   }
 -  if (first?.role !== "user" || !Array.isArray(first.content)) {
 +  if (!messages || first?.role !== "user" || !Array.isArray(first.content)) {
      throw new Error("Claude Code request is missing its initial user message");
@@ -69,16 +73,21 @@ diff --git a/src/claude-cli.ts b/src/claude-cli.ts
      let systemEnd = 1;
      while (messages[systemEnd]?.role === "system") systemEnd += 1;
      messages.splice(1, systemEnd - 1, ...(structuredClone(initialSystemMessages) as NativeRequestMessage[]));
-@@ -880,11 +893,18 @@
    }
+-  if (messages) {
+-    messages = withDateReminderAtEnd(withoutRepeatedSystemMessages(messages));
+-    payload.messages = messages;
+-  }
++  messages = withDateReminderAtEnd(withoutRepeatedSystemMessages(messages));
 
    if (nativeSystemInjections) {
 -    messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
+-    payload.messages = messages;
 +    messages = injectNativeSystemMessages(messages, nativeSystemInjections);
-     payload.messages = messages;
      normalizeLeadingSystemCache(payload.system);
    }
 -  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
++  payload.messages = messages;
 +  if (initialSystemMessages?.length || nativeSystemInjections) {
 +    setReplayCacheBreakpoints(messages);
 +    for (const { block, marker } of cacheBreakpoints(payload.system, messages, payload.tools)) {
@@ -90,3 +99,28 @@ diff --git a/src/claude-cli.ts b/src/claude-cli.ts
 
    return Buffer.from(JSON.stringify(payload));
  }
+diff --git a/tests/claude-cli.test.ts b/tests/claude-cli.test.ts
+--- a/tests/claude-cli.test.ts
++++ b/tests/claude-cli.test.ts
+@@ -148,6 +148,7 @@
+
+ test("moves a new date reminder to the end so warm and fresh turns share a prefix", () => {
+   const environment = { role: "system", content: "environment reminder\nToday's date is 2026-11-25." };
++  const wireEnvironment = { role: "system", content: [{ ...text(environment.content), cache_control: { type: "ephemeral" } }] };
+   const date = { role: "system", content: "Today's date is 2026-11-26." };
+   const first = { role: "user", content: [text("first")] };
+   const answer = { role: "assistant", content: [text("answer")] };
+@@ -157,10 +158,10 @@
+   const history = [first, answer, second, reply, third];
+
+   // The first turn after midnight: Claude Code appends the new date.
+-  const before = rewrite([first, environment, answer, second, date], framesFor([first, answer, second]), [environment]);
++  const before = rewrite([first, wireEnvironment, answer, second, date], framesFor([first, answer, second]), [environment]);
+   // A warm process keeps the reminder where that turn ended; a fresh one appends it again.
+-  const warm = rewrite([first, environment, answer, second, date, reply, third], framesFor(history), [environment]);
+-  const fresh = rewrite([first, environment, answer, second, reply, third, date], framesFor(history), [environment]);
++  const warm = rewrite([first, wireEnvironment, answer, second, date, reply, third], framesFor(history), [environment]);
++  const fresh = rewrite([first, wireEnvironment, answer, second, reply, third, date], framesFor(history), [environment]);
+
+   assert.deepEqual(warm, fresh);
+   assert.deepEqual(withoutMarkers(warm.at(-1)), date);

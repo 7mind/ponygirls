@@ -4,15 +4,15 @@ let
 in
 stdenvNoCC.mkDerivation {
   pname = "pi-claude-code";
-  version = "0.1.0-unstable-2026-11-05";
+  version = "0.1.0-unstable-2026-12-22";
 
   src = applyPatches {
     name = "pi-claude-code-source";
     src = fetchFromGitHub {
       owner = "earendil-works";
       repo = "pi-claude-code";
-      rev = "d5b5e04c314d3452d357174d16d10dda34daa2d2";
-      hash = "sha256-86zfGr9YoM+I/PmWHDJb8AbcxhYC1m8aOeghJjvN414=";
+      rev = "53f46bb5f05ac97c01f077b5bc7b6bb765ce415f";
+      hash = "sha256-a7D5xoe3qR78z4gm9hH2hTcVgMLyNrABTYtef21W4+k=";
     };
     patches = [ ./prompt-cache.patch ./model-catalog.patch ./model-catalog-tests.patch ];
   };

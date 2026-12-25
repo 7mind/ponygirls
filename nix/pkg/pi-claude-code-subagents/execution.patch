@@ -299,7 +299,7 @@ diff --git a/src/claude-cli.ts b/src/claude-cli.ts
      });
    }
    return uuid;
-@@ -962,14 +1065,15 @@
+@@ -1126,14 +1229,15 @@
      private readonly readTask: Promise<void>,
      private readonly exitOutcome: Promise<{ code?: number; error?: Error }>,
      private readonly timeoutMs: number,
@@ -317,7 +317,7 @@ diff --git a/src/claude-cli.ts b/src/claude-cli.ts
  
      const root = await mkdtemp(join(tmpdir(), "pi-claude-code-"));
      const toolsPath = join(root, "tools.json");
-@@ -1025,6 +1129,8 @@
+@@ -1189,6 +1293,8 @@
          JSON.stringify(mcp),
        ];
  
@@ -326,7 +326,7 @@ diff --git a/src/claude-cli.ts b/src/claude-cli.ts
        child = spawnCommand(command, args, {
          // Claude Code tells the model its process cwd. Keep transport files
          // private while exposing Pi's real working directory to the model.
-@@ -1055,12 +1161,22 @@
+@@ -1219,12 +1325,22 @@
          (code) => ({ code }),
          (error: unknown) => ({ error: error instanceof Error ? error : new Error(String(error)) }),
        );
@@ -353,7 +353,7 @@ diff --git a/src/claude-cli.ts b/src/claude-cli.ts
        throw error;
      }
    }
-@@ -1128,12 +1244,10 @@
+@@ -1292,12 +1408,10 @@
        deliver,
        (body) => rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
        input.betas,
@@ -368,7 +368,7 @@ diff --git a/src/claude-cli.ts b/src/claude-cli.ts
      input.signal?.addEventListener("abort", abort, { once: true });
      const assistants: NativeMessage[] = [];
      let result: NativeResult | undefined;
-@@ -1144,7 +1258,9 @@
+@@ -1308,7 +1422,9 @@
      try {
        const frames = continuation ? input.frames.slice(-1) : input.frames;
        for (const frame of frames) {
@@ -379,7 +379,7 @@ diff --git a/src/claude-cli.ts b/src/claude-cli.ts
          if (frame.shouldQuery === false) {
            for (;;) {
              const event = await this.queue.next(input.signal, this.timeoutMs);
-@@ -1259,18 +1375,32 @@
+@@ -1428,18 +1544,32 @@
      }
    }
  
@@ -421,7 +421,7 @@ diff --git a/src/claude-cli.ts b/src/claude-cli.ts
    }
  
    private async exitError(fallback: string): Promise<Error> {
-@@ -1288,134 +1418,142 @@
+@@ -1457,134 +1587,142 @@
    sessionId?: string;
  }
  
@@ -708,7 +708,7 @@ new file mode 100644
 diff --git a/src/turn-relay.ts b/src/turn-relay.ts
 --- a/src/turn-relay.ts
 +++ b/src/turn-relay.ts
-@@ -150,6 +150,7 @@
+@@ -153,6 +153,7 @@
    private baseUrl?: string;
    private transformRequest?: (body: Buffer) => Buffer;
    private requestBetas: string[] = [];
@@ -716,7 +716,7 @@ diff --git a/src/turn-relay.ts b/src/turn-relay.ts
  
    constructor(
      upstream = "https://api.anthropic.com",
-@@ -183,7 +184,9 @@
+@@ -186,7 +187,9 @@
      onEvent?: (event: AnthropicStreamEvent) => void,
      transformRequest?: (body: Buffer) => Buffer,
      requestBetas: string[] = [],
@@ -726,7 +726,7 @@ diff --git a/src/turn-relay.ts b/src/turn-relay.ts
      if (this.closed) throw new Error("Claude Code turn relay is closed");
      if (this.active.size > 0) throw new Error("Claude Code turn relay still has an active request");
      this.capture = new AnthropicCapture(onEvent);
-@@ -303,6 +306,8 @@
+@@ -306,6 +309,8 @@
  
        const pathPrefix = this.upstream.pathname.replace(/\/$/u, "");
        const transport = this.upstream.protocol === "https:" ? https : http;
