@@ -495,12 +495,43 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
     requests.push((request.url ?? "").split("?")[0]!);
     forwardUpgrade(bridge!, request, socket, head, "127.0.0.1", traffic, connections, ended);
   });
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  const port = (server.address() as AddressInfo).port;
-  const origin = `http://127.0.0.1:${port}`, insecureOrigin = `http://${INSECURE_HOST}:${port}`;
-  bridge = await openHttpBridge(service, limits, 0, [origin, insecureOrigin]);
-  // The insecure name resolves to the loopback in this browser only.
-  const browser = await chromium.launch({ headless: true, args: [`--host-resolver-rules=MAP ${INSECURE_HOST} 127.0.0.1`] });
+  // Until the caller owns the world, startup must unwind even a partially opened fixture.
+  const close = async (browser?: Browser): Promise<void> => {
+    const failures: unknown[] = [];
+    try { await browser?.close(); } catch (error) { failures.push(error); }
+    try { service.close(); } catch (error) { failures.push(error); }
+    try { await bridge?.close(); } catch (error) { failures.push(error); }
+    if (server.listening) {
+      try {
+        await new Promise<void>((done, reject) => {
+          server.close((error) => error ? reject(error) : done());
+          server.closeAllConnections();
+        });
+      } catch (error) { failures.push(error); }
+    }
+    if (failures.length) throw new AggregateError(failures, "browser world cleanup failed");
+  };
+  let origin: string, insecureOrigin: string, browser: Browser;
+  try {
+    await new Promise<void>((done, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        done();
+      });
+    });
+    const port = (server.address() as AddressInfo).port;
+    origin = `http://127.0.0.1:${port}`;
+    insecureOrigin = `http://${INSECURE_HOST}:${port}`;
+    bridge = await openHttpBridge(service, limits, 0, [origin, insecureOrigin]);
+    // The insecure name resolves to the loopback in this browser only.
+    browser = await chromium.launch({ headless: true, args: [`--host-resolver-rules=MAP ${INSECURE_HOST} 127.0.0.1`] });
+  } catch (error) {
+    try { await close(); } catch (cleanup) {
+      throw new AggregateError([error, cleanup], "browser world startup and cleanup failed", { cause: error });
+    }
+    throw error;
+  }
   const tokens = new Map<string, string>();
   const token = (accountId: string) => { if (!tokens.has(accountId)) tokens.set(accountId, service.issueToken(accountId)); return tokens.get(accountId)!; };
   const people = new Map<string, string>();
@@ -665,13 +696,7 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
     advance: (ms) => stepped(ms, () => [...pages]),
     advanceService: (ms) => stepped(ms, () => []),
     quiet,
-    async close() {
-      await browser.close();
-      service.close();
-      await bridge!.close();
-      server.closeAllConnections();
-      await new Promise<void>((done) => server.close(() => done()));
-    },
+    close: () => close(browser),
   };
   return world;
 }
