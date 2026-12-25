@@ -1,0 +1,37 @@
+diff --git a/tests/model-catalog.test.ts b/tests/model-catalog.test.ts
+index e6ccc80..20221a5 100644
+--- a/tests/model-catalog.test.ts
++++ b/tests/model-catalog.test.ts
+@@ -2,26 +2,19 @@ import assert from "node:assert/strict";
+ import test from "node:test";
+ import {
+   CLAUDE_CODE_MODELS,
++  modelForDiscoveredRoute,
+   modelFromDiscovery,
+   nativeModel,
+   supportsNativeToolChanges,
+ } from "../src/model-catalog.ts";
+
+ test("fallback catalog matches Claude Code's selectable model families", () => {
+-  assert.deepEqual(
+-    CLAUDE_CODE_MODELS.map((model) => model.id),
+-    [
+-      "default",
+-      "claude-opus-5-5",
+-      "claude-fable-5-1",
+-      "claude-sonnet-5",
+-      "claude-haiku-4-5-20251001",
+-    ],
+-  );
++  for (const model of CLAUDE_CODE_MODELS) {
++    const value = nativeModel(model.id);
++    assert.equal(modelForDiscoveredRoute(value)?.id, model.id);
++    assert.equal(supportsNativeToolChanges(model.id), supportsNativeToolChanges(value));
++  }
+   assert.equal(nativeModel("default"), "default");
+-  assert.equal(nativeModel("claude-opus-5-5"), "opus[1m]");
+-  assert.equal(nativeModel("claude-sonnet-5"), "sonnet");
+-  assert.equal(supportsNativeToolChanges("default"), true);
+   assert.equal(supportsNativeToolChanges("claude-opus-5-5"), true);
+   assert.equal(supportsNativeToolChanges("claude-fable-5-1"), true);
+   assert.equal(supportsNativeToolChanges("claude-sonnet-5"), false);

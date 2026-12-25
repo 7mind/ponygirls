@@ -16,8 +16,8 @@ for (const value of [sdkRoot, providerPackage, addonPackage, corePackage, fakeCl
 const { createAgentSession, DefaultResourceLoader, initTheme, ModelRegistry, ModelRuntime, SessionManager, SettingsManager } = await import(pathToFileURL(join(sdkRoot, "dist/index.js")));
 const { createAssistantMessageEventStream, InMemoryCredentialStore } = await import(pathToFileURL(join(sdkRoot, "node_modules/@earendil-works/pi-ai/dist/index.js")));
 const originalPaths = [join(providerPackage, "src/index.ts"), join(corePackage, "index.ts"), join(addonPackage, "index.ts")];
-const CLAUDE = { provider: "claude-code", id: "claude-opus-5-5", thinkingLevel: "off" };
-const SONNET = { provider: "claude-code", id: "claude-sonnet-5-5", thinkingLevel: "off" };
+const CLAUDE = { provider: "claude-code", id: "claude-opus-5-6", thinkingLevel: "off" };
+const SONNET = { provider: "claude-code", id: "claude-sonnet-5-6", thinkingLevel: "off" };
 const PORTABLE = { provider: "composition-portable", id: "portable-control", thinkingLevel: "off" };
 
 async function lines(path) {
@@ -153,7 +153,7 @@ for (const paths of [originalPaths, [...originalPaths].reverse()]) {
     const listed = (await f.call("list_agents", {})).agents.find((agent) => agent.id === child.agentId);
     const { status } = await f.call("read_agent", { target: child.agentId, view: "status" });
     for (const view of [child, listed, status]) {
-      assert.equal(view.model, "claude-code/claude-opus-5-5");
+      assert.equal(view.model, `${CLAUDE.provider}/${CLAUDE.id}`);
       assert.equal(view.requestedThinkingLevel, "high");
       assert.equal(view.thinkingLevel, "high");
     }

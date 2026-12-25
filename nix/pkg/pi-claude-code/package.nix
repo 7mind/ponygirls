@@ -14,7 +14,7 @@ stdenvNoCC.mkDerivation {
       rev = "d5b5e04c314d3452d357174d16d10dda34daa2d2";
       hash = "sha256-86zfGr9YoM+I/PmWHDJb8AbcxhYC1m8aOeghJjvN414=";
     };
-    patches = [ ./prompt-cache.patch ];
+    patches = [ ./prompt-cache.patch ./model-catalog.patch ./model-catalog-tests.patch ];
   };
 
   patches = [ ./execution.patch ];

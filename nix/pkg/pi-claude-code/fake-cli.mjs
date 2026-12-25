@@ -26,8 +26,8 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
   const frame = JSON.parse(line);
   if (frame.type === "control_request") {
     console.log(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: frame.request_id, response: { models: [
-      { value: "fixture-opus-route", resolvedModel: "claude-opus-5-5", displayName: "Opus 5.5", description: "controlled catalog", supportsAdaptiveThinking: true },
-      { value: "fixture-sonnet-route", resolvedModel: "claude-sonnet-5-5", displayName: "Sonnet 5.5", description: "controlled catalog", supportsAdaptiveThinking: true },
+      { value: "fixture-opus-route", resolvedModel: "claude-opus-5-6", displayName: "Opus 5.6", description: "controlled catalog", supportsAdaptiveThinking: true },
+      { value: "fixture-sonnet-route", resolvedModel: "claude-sonnet-5-6", displayName: "Sonnet 5.6", description: "controlled catalog", supportsAdaptiveThinking: true },
     ] } } }));
     continue;
   }

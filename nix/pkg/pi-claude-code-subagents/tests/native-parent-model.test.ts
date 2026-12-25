@@ -368,7 +368,7 @@ test("GoodCommunication native SDK retry preserves distinct billed invocation ow
   assert.equal(new Set(receipts.map((record) => record.body["receiptId"])).size, 3);
 });
 
-test("GoodCommunication pinned Claude package: actual SDK loader, native 5.5 workers, gates and retained reload", { timeout: 60_000 }, async (t) => {
+test("GoodCommunication pinned Claude package: actual SDK loader, native workers, gates and retained reload", { timeout: 60_000 }, async (t) => {
   const packagePath = process.env["PI_SUBAGENTS_CLAUDE_PACKAGE"];
   const fakeCli = process.env["PI_SUBAGENTS_CLAUDE_FIXTURE"];
   if (packagePath === undefined || fakeCli === undefined) { t.skip("immutable Claude package/controlled CLI paths unset"); return; }
@@ -396,9 +396,9 @@ test("GoodCommunication pinned Claude package: actual SDK loader, native 5.5 wor
   registry.registerProvider(provider);
   const refreshed = await registry.refresh({ providers: [provider.id], allowNetwork: true, force: true });
   assert.deepEqual([...refreshed.errors], []);
-  t.diagnostic("controlled 5.5 catalog refreshed");
-  const opus = { provider: "claude-code", id: "claude-opus-5-5", thinkingLevel: "off" };
-  const sonnet = { provider: "claude-code", id: "claude-sonnet-5-5", thinkingLevel: "off" };
+  t.diagnostic("controlled catalog refreshed");
+  const opus = { provider: "claude-code", id: "claude-opus-5-6", thinkingLevel: "off" };
+  const sonnet = { provider: "claude-code", id: "claude-sonnet-5-6", thinkingLevel: "off" };
   assert.equal(registry.find(opus.provider, opus.id)!.api, "claude-code-stream-json");
   assert.ok(registry.find(sonnet.provider, sonnet.id));
   const portable = await portableControl(registry, ANSWER);
@@ -415,7 +415,7 @@ test("GoodCommunication pinned Claude package: actual SDK loader, native 5.5 wor
   assert.equal(explicitResult.outcome, "passed", JSON.stringify(explicitResult));
   const inherited = await f.supervisor.spawn("governor", { taskName: "actual-inherited", message: "Read probe.txt, then answer.", profile: "reader", isolation: "none" }, "actual-inherited");
   assert.equal((await terminal(f.supervisor, inherited)).outcome, "succeeded");
-  assert.equal(f.supervisor.list("governor").find((agent) => agent.id === inherited.agentId)!.model, "claude-code/claude-sonnet-5-5");
+  assert.equal(f.supervisor.list("governor").find((agent) => agent.id === inherited.agentId)!.model, `${sonnet.provider}/${sonnet.id}`);
   f.supervisor.refreshBackendAuthority();
   const next = await f.supervisor.sendMessage("governor", inherited.agentId, "task", "Continue with the retained conversation.", {}, "actual-continue");
   assert.ok(next.taskRunId);
@@ -451,7 +451,7 @@ test("GoodCommunication pinned Claude package: actual SDK loader, native 5.5 wor
   assert.equal((await terminal(f.supervisor, { ...inherited, taskRunId: returned.taskRunId })).outcome, "succeeded");
   assert.ok(portable.requests() >= 2);
   const switchedStatus = f.supervisor.list("governor").find((agent) => agent.id === inherited.agentId)!;
-  assert.equal(switchedStatus.model, "claude-code/claude-opus-5-5");
+  assert.equal(switchedStatus.model, `${opus.provider}/${opus.id}`);
   assert.equal(switchedStatus.usage.inputTokens, 51);
   assert.equal(switchedStatus.usage.outputTokens, 17);
   for (const ending of ["worker-death", "forced-close"]) {

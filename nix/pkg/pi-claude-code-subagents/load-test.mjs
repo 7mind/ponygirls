@@ -56,8 +56,8 @@ registry.registerProvider(provider);
 assert.equal(registry.getRegisteredNativeProvider("claude-code"), provider);
 const refreshed = await registry.refresh({ providers: ["claude-code"], allowNetwork: true, force: true });
 assert.deepEqual([...refreshed.errors], []);
-const opus = registry.find("claude-code", "claude-opus-5-5");
-const sonnet = registry.find("claude-code", "claude-sonnet-5-5");
+const opus = registry.find("claude-code", "claude-opus-5-6");
+const sonnet = registry.find("claude-code", "claude-sonnet-5-6");
 assert.ok(opus);
 assert.ok(sonnet);
 assert.equal(opus.api, "claude-code-stream-json");
@@ -265,4 +265,4 @@ const authEvidence = (await readFile(join(resolve("pending-config"), "auth.jsonl
 for (const launch of [...launchEvidence, ...authEvidence]) {
   assert.ok(stopped(launch.pid), `owned CLI ${launch.pid} remains live`);
 }
-console.log("Read-only pinned Claude package: SDK loader, published 5.5 catalog, native CLI routes/cwd/config, raw usage, pending acquisition/history replay/active concurrent/none-retention/warm disposal verified (controlled CLI, not Anthropic acceptance)");
+console.log("Read-only pinned Claude package: SDK loader, controlled catalog, native CLI routes/cwd/config, raw usage, pending acquisition/history replay/active concurrent/none-retention/warm disposal verified (controlled CLI, not Anthropic acceptance)");
