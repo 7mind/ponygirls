@@ -139,7 +139,9 @@ export class MainTurn {
     const path = event.input.path ?? (["grep", "find", "ls"].includes(call.name) ? "." : undefined);
     if (typeof path !== "string") return;
     try {
-      const real = realpathSync.native((call.name === "read" ? resolveReadPath : resolveToCwd)(path, ctx.cwd));
+      // Only write creates the path as spelled. The other stock tools look up existing entries.
+      const resolvePath = call.name === "write" ? resolveToCwd : resolveReadPath;
+      const real = realpathSync.native(resolvePath(path, ctx.cwd));
       call.directory = directoryIdentity(statSync(real).isDirectory() ? real : dirname(real));
     }
     catch { return; }

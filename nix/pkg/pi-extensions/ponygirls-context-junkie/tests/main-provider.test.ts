@@ -17,7 +17,7 @@ import { readContribution, REGISTER, rootSelection } from "./contribution-fixtur
 import { DISCOVERY_OFF } from "../rules.ts";
 
 const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
-const cases = ["direct", "progressive", "codemode", "codemode-replaced", "direct-replaced", "direct-final-error", "codemode-final-error", "codemode-caught-error", "disabled", "disabled-mid-batch", "enabled-mid-response", "codemode-enabled-mid-script", "blocked", "abort", "override", "occupied-host", "late-occupied-host"] as const;
+const cases = ["direct", "progressive", "ls-fallback", "codemode", "codemode-replaced", "direct-replaced", "direct-final-error", "codemode-final-error", "codemode-caught-error", "disabled", "disabled-mid-batch", "enabled-mid-response", "codemode-enabled-mid-script", "blocked", "abort", "override", "occupied-host", "late-occupied-host"] as const;
 for (const mode of cases) test(`standalone model requests: ${mode}`, async t => {
   const root = mkdtempSync(join(tmpdir(), "context-junkie-")), cwd = join(root, 'project &<"\t'), agent = join(root, "agent");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -29,12 +29,15 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   for (const [dir, text] of [["section", sectionBody], ["other", "OTHER_RULE"], ["unused", "UNVISITED_RULE"], ["../outside", "OUTSIDE_RULE"]]) {
     writeFileSync(join(cwd, dir, "AGENTS.md"), text); write(join(cwd, dir, "probe"), { number: 42 });
   }
-  symlinkSync(join(cwd, "section"), join(cwd, "alias"));
+  // Pi file tools keep a leading @. Dropping it would visit a different scope.
+  symlinkSync(join(cwd, "section"), join(cwd, "@alias"));
+  symlinkSync(join(cwd, "unused"), join(cwd, "alias"));
+  write(join(cwd, "unused/probe"), { number: 73 });
+  if (mode === "ls-fallback") symlinkSync(join(cwd, "section"), join(cwd, "nested alias"));
   const code = mode.startsWith("codemode");
   write(join(agent, "settings.json"), { codemode: { mode: mode.endsWith("error") ? "on" : "only" }, retry: { enabled: false } });
   const enabledMidTurn = mode === "enabled-mid-response" || mode === "codemode-enabled-mid-script";
   write(join(agent, "context-junkie.json"), { version: 1, enabled: mode !== "disabled" && !enabledMidTurn, mainNested: true });
-  if (mode === "codemode-enabled-mid-script") write(join(cwd, "unused/probe"), { number: 73 });
   if (mode.endsWith("-replaced")) write(join(cwd, "other/probe"), { number: 73 });
   const hook = join(root, "late.ts");
   const hooks: Record<string, string> = {
@@ -62,7 +65,7 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
     if (e.toolName === "read" && !e.isError) { renameSync("section", "previous"); renameSync("other", "section"); }
   });`;
   const patch = mode === "codemode-caught-error" ? { isError: true, content: [{ type: "text", text: "fixture rejection" }] } : { isError: true };
-  const late = mode.endsWith("error") ? `pi.on("tool_result", e => e.toolName === "read" ? ${JSON.stringify(patch)} : undefined);` : hooks[mode];
+  const late = mode.endsWith("error") ? `pi.on("tool_result", e => e.toolName === "read" && !e.isError ? ${JSON.stringify(patch)} : undefined);` : hooks[mode];
   const conflict = mode === "occupied-host" || mode === "late-occupied-host";
   const bridge = new URL("../../child-context/contract.ts", import.meta.url).href;
   const occupied = `import { hostChildContext, registerChildContext } from ${JSON.stringify(bridge)};
@@ -78,6 +81,7 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
       pi.on('session_shutdown', () => { stop(); host.close() });
     }`;
   writeFileSync(hook, conflict ? occupied : `import { Type } from 'typebox'; import { renameSync } from 'node:fs'; export default pi => { ${late ?? ""} }`);
+  const section = `<project_instructions path="${cwd}/section/AGENTS.md">\n${sectionBody}\n</project_instructions>`;
   const requests: string[] = [];
   const toolResults: string[] = [];
   const call = (name: string, args: unknown) => ({ name, arguments: JSON.stringify(args) });
@@ -88,12 +92,16 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
     toolResults.push(...messages.filter((m: { role: string }) => m.role === "tool").map((m: { content: string }) => m.content));
     const script = mode === "codemode-enabled-mid-script"
       ? `return [JSON.parse(await tools.read({path:"unused/probe"})).number, JSON.parse(await tools.read({path:"@alias/probe"})).number];`
-      : `try { return JSON.parse(await tools.read({path:"@alias/probe"})).number; } catch { return "caught inner error"; }`;
+      : `try { return JSON.parse(await tools.read({path:"@alias/probe"})).number; } catch (error) { if (error.message !== "fixture rejection") throw error; return "caught inner error"; }`;
     const calls = code ? [call("codemode", { code: script })]
+      : mode === "ls-fallback" ? [call("ls", { path: "nested\u00a0alias" })]
       : mode === "direct" ? [call("read", { path: "@alias/probe" }), call("write", { path: "other/created", content: "already written" }), call("read", { path: "section/probe" }), call("read", { path: "unused/missing" }), call("read", { path: "../outside/probe" }), call("bash", {command: "printf unused/probe"})]
       : [call("read", { path: "section/probe" })];
     const turn = requests.length;
-    const toolCalls = turn === 1 ? calls : mode === "progressive" && turn === 2 ? [call("read", { path: "other/probe" })] : [];
+    const toolCalls = turn === 1 ? calls
+      : mode === "progressive" && turn === 2 ? [call("read", { path: "other/probe" })]
+      : mode === "ls-fallback" && turn === 2 && messages.at(-1)?.role === "user" && messages.at(-1).content[0]?.text === section
+        ? [call("read", { path: "section/probe" })] : [];
     const delta = toolCalls.length ? { role: "assistant", tool_calls: toolCalls.map((fn, index) => ({ index, id: `call_${turn}_${index}`, type: "function", function: fn })) } : { role: "assistant", content: "complete" };
     res.writeHead(200, { "Content-Type": "text/event-stream", ...(turn === 1 && mode === "enabled-mid-response" ? { "x-fixture-activate": "1" } : {}) });
     for (const choice of [{ index: 0, delta, finish_reason: null }, { index: 0, delta: {}, finish_reason: toolCalls.length ? "tool_calls" : "stop" }]) res.write(`data: ${JSON.stringify({ id: "fixture", choices: [choice] })}\n\n`);
@@ -106,7 +114,7 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   const bin = process.env.PI_BIN; assert.ok(bin);
   const session = join(root, "session.jsonl");
   async function run(args: string[], workdir = cwd) {
-    const cli = promisify(execFile)(bin!, ["--offline", "--model", "fixture/model", "-ne", "-e", conflict ? hook : extension, "-e", conflict ? extension : hook, ...(code ? ["-e", "builtin:codemode", "--tools", "+codemode"] : []), ...args, "-p", "Inspect."], { cwd: workdir, timeout: 45000, env: { PATH: process.env.PATH, HOME: root, PI_CODING_AGENT_DIR: agent, PI_TELEMETRY: "0" } });
+    const cli = promisify(execFile)(bin!, ["--offline", "--model", "fixture/model", "-ne", "-e", conflict ? hook : extension, "-e", conflict ? extension : hook, ...(code ? ["-e", "builtin:codemode", "--tools", "+codemode"] : mode === "ls-fallback" ? ["--tools", "+ls"] : []), ...args, "-p", "Inspect."], { cwd: workdir, timeout: 45000, env: { PATH: process.env.PATH, HOME: root, PI_CODING_AGENT_DIR: agent, PI_TELEMETRY: "0" } });
     cli.child.stdin!.end();
     const { stderr } = await cli;
     assert.doesNotMatch(stderr, /failed to load|extension.*error/i);
@@ -125,8 +133,8 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
     assert.equal(requests.length, 2, "enabling adds no model turn");
     assert.match(toolResults.join(""), code ? /73[\s\S]*42/ : /number.*42/);
   }
-  const accepted = mode === "direct" || mode === "codemode" || enabledMidTurn || conflict;
-  const section = `<project_instructions path="${cwd}/section/AGENTS.md">\n${sectionBody}\n</project_instructions>`;
+  if (mode === "ls-fallback") assert.ok(toolResults[0].split("\n").includes("probe"), toolResults[0]);
+  const accepted = mode === "direct" || mode === "ls-fallback" || mode === "codemode" || enabledMidTurn || conflict;
   const other = `<project_instructions path="${cwd}/other/AGENTS.md">\nOTHER_RULE\n</project_instructions>`;
   if (accepted) {
     const message = JSON.parse(requests[1]).at(-1);
@@ -152,7 +160,10 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
     }
     return;
   }
-  if (mode !== "abort") assert.equal(requests.length, 2);
+  if (mode === "ls-fallback") {
+    assert.equal(requests.length, 3);
+    assert.deepEqual(JSON.parse(toolResults.at(-1)!), { number: 42 });
+  } else if (mode !== "abort") assert.equal(requests.length, 2);
   assert.equal((requests[1]?.match(/SECTION_RULE/g) ?? []).length, Number(accepted), requests[1]);
   assert.equal((requests[1]?.match(/OTHER_RULE/g) ?? []).length, Number(mode === "direct"));
   assert.doesNotMatch(requests.join(""), /UNVISITED_RULE|OUTSIDE_RULE/);
@@ -175,6 +186,7 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   }
   if (mode === "override") assert.match(toolResults.join(""), /override success/);
   if (mode === "direct") {
+    assert.deepEqual(JSON.parse(toolResults[0]), { number: 42 });
     assert.equal(readFileSync(join(cwd, "other/created"), "utf8"), "already written");
     writeFileSync(join(cwd, "section/AGENTS.md"), "CHANGED_AFTER_ACCESS");
     const instructions = { role: "user", content: [{ type: "text", text: `${section}\n\n${other}` }] };
