@@ -14,7 +14,8 @@ The signed-in view of Reins (inbox, sessions, hosts) in strict TypeScript, witho
 
 The fragment of the address says what is on screen: `#/inbox`, `#/inbox/<project>/<item>` (the first 12 characters
 of the project's key, and the item's id), `#/sessions`, `#/sessions/<session id>`, `#/hosts`. The account pages keep
-`#account/…`, which the view neither reads nor writes. A view, an item or a session that the person chose is an entry
+`#account/…`, which the view neither reads nor writes; they stand between its header and, on a narrow screen, its
+tab bar, which lead back from them. A view, an item or a session that the person chose is an entry
 of the browser's history; whatever else changes what is on screen replaces the current entry. A link names a session
 by its id, not by its connection: it opens the first connected session of that id, also after its Pi reconnected.
 

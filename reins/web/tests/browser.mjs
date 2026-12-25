@@ -1276,6 +1276,47 @@ await scenario("the addresses of the account pages are not the page's: it keeps 
   check(await address(page) === '#/sessions/s-rel' && await page.inputValue(box) === 'kept', `and Back from it shows what the address says: ${await address(page)}`);
 });
 
+// The shared account module as the page loads it, over a server without runtime accounts: it has access tokens only.
+const withAccounts = async (page) => {
+  await page.evaluate(() => {
+    const answer = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+    window.fetch = async (path) => (path === '/api/account/v1'
+      ? answer(200, { user: { id: 'u-1', actor: 'a-1', login: 'mira', displayName: 'Mira' }, tokens: [], scopes: ['api'] }) : answer(404, { error: { code: 'not-found', message: '' } }));
+  });
+  await page.addScriptTag({ type: 'module', url: '/assets/account/account.js' });
+  await settle(page);
+};
+const openAccount = async (page) => { await page.click('.r-user-button'); await page.click('.r-menu [data-account-settings]'); await page.waitForSelector('[data-account-outlet] .account-section'); await settle(page); };
+for (const [width, height] of [[1280, 800], [390, 844]]) await scenario(`account page at ${width}: the header stays above it and leads away from it; what was open is as it was left`, width, height, async (page, check) => {
+  const box = 'textarea[data-draft="session"]', narrow = width === 390, bar = narrow ? '.r-tabbar' : '.r-nav';
+  const outlet = page.locator('[data-account-outlet]'), main = page.locator('#main'), header = page.locator('.r-masthead');
+  await withAccounts(page);
+  await page.click(`${bar} [data-v="sessions"]`); await page.click('.r-row-item[data-key="route-2"]'); await page.fill(box, 'kept'); await settle(page);
+  await openAccount(page);
+  const shown = async () => await header.isVisible() && await page.locator(bar).isVisible() && await outlet.isVisible() && !(await main.isVisible());
+  check(await address(page) === '#account/tokens' && await shown(), 'the account page is shown between the header and nothing of the page itself');
+  check(await page.locator('[aria-current="page"][data-act="nav"]').count() === 0, 'no view is named as the open one');
+  const [head, place, list, below] = await page.evaluate(() => ['.r-masthead', '[data-account-outlet]', '.account-list-head', '.account-list-head + *'].map((found) => { const { top, bottom } = document.querySelector(found).getBoundingClientRect(); return { top, bottom }; }));
+  check(head.top === 0 && place.top === head.bottom && list.bottom <= below.top, `nothing of it is under the header or under its own heading: ${JSON.stringify([head, place, list, below])}`);
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth && document.documentElement.scrollHeight <= window.innerHeight), 'the page itself does not scroll');
+  // The header lives on: a snapshot changes its count, its menu opens, and Escape closes that menu and nothing else.
+  await page.evaluate(() => { const f = window.fixture; f.world.items = f.world.items.filter((item) => item.id !== 'Q7'); f.live.emit(); }); await settle(page);
+  check(await shown() && await text(page, `${bar} [data-v="inbox"] .r-count`) === '4', 'a snapshot is seen in the header and does not uncover the page');
+  await page.click('.r-user-button'); await settle(page);
+  check(await page.locator('.r-menu').isVisible(), 'the menu opens');
+  await page.keyboard.press('Escape'); await page.keyboard.press('j'); await settle(page);
+  check(await page.locator('.r-menu').count() === 0 && await shown() && await watched(page) === 'route-2', 'Escape closes it; no key reaches the page under the account page');
+  await page.click(`${bar} [data-v="sessions"]`); await settle(page);
+  check(await main.isVisible() && !(await outlet.isVisible()) && await page.locator(`${bar} [data-v="sessions"][aria-current="page"]`).count() === 1, 'the name of the view that was open leads back to it');
+  if (narrow) { check(await address(page) === '#/sessions', `to its list: ${await address(page)}`); await page.click('.r-row-item[data-key="route-2"]'); await settle(page); }
+  check(await address(page) === '#/sessions/s-rel' && await page.inputValue(box) === 'kept', `the session has what was written for it: ${await address(page)}`);
+  await openAccount(page);
+  await page.click('.r-brand'); await settle(page);
+  check(await main.isVisible() && (await address(page)).startsWith('#/inbox') && await page.locator('.r-row-item').first().isVisible(), `the name of the page leads to the inbox: ${await address(page)}`);
+  await back(page);
+  check(await address(page) === '#account/tokens' && await shown(), 'Back shows the account page again');
+});
+
 await scenario('Back and Forward show the session that was open with what was written for it: the same connection, also one that has left; nothing is sent', 1280, 800, async (page, check) => {
   const box = 'textarea[data-draft="session"]';
   const prompts = () => page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'prompt').length);

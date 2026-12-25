@@ -184,13 +184,24 @@ export class App {
   private readonly ticker: number;
   private autoSelected = false;
   private disposed = false;
-  private node: Node;
+  /** The page: its header, what it shows, the place of the shared account module's pages, and a narrow screen's tab
+   * bar. While an account page is open the module hides `main`, which is only its to hide and to show again: the
+   * header and the tab bar stay, and a rendering leaves that attribute alone. */
+  private readonly frame = h('div.app', null);
+  private readonly main = h('main.main', { id: 'main' });
+  private readonly outlet: HTMLElement;
+  private head: Node;
+  private body: Node;
+  private tabs: Node;
   private readonly live: Live;
 
   constructor(private readonly root: HTMLElement, private readonly user: User, connect: Connect, private readonly env: Environment) {
+    this.outlet = h('div', { 'data-account-outlet': true, 'data-account-user-id': user.id, hidden: true });
     this.adopt();
-    this.node = this.build();
-    root.replaceChildren(this.node);
+    this.head = this.masthead(); this.body = this.build(); this.tabs = this.tabbar();
+    this.main.append(this.body);
+    this.frame.append(this.head, this.main, this.outlet, this.tabs);
+    root.replaceChildren(this.frame);
     root.addEventListener('click', this.onClick);
     root.addEventListener('input', this.onInput);
     document.addEventListener('keydown', this.onKey);
@@ -199,6 +210,7 @@ export class App {
     // its pages, by the second.
     window.addEventListener('popstate', this.onAddress);
     window.addEventListener('hashchange', this.onAddress);
+    document.addEventListener('account:route', this.onAccount);
     this.ticker = window.setInterval(this.tick, 1000);
     this.live = connect(user, (snapshot) => { if (!this.disposed) this.receive(snapshot); });
     this.record();
@@ -217,6 +229,7 @@ export class App {
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('popstate', this.onAddress);
     window.removeEventListener('hashchange', this.onAddress);
+    document.removeEventListener('account:route', this.onAccount);
     this.root.replaceChildren();
     // The count of what waits is this account's: it does not outlive its page in the tab's title.
     document.title = TITLE;
@@ -353,15 +366,7 @@ export class App {
     // As a click beside them: a confirmation that is open is cancelled, and the person's menu closes.
     this.dialog = null; this.menu = false;
     const item = note.open === null ? undefined : this.snapshot.items.find((candidate) => candidate.key === note.open);
-    if (accountFragment(window.location.hash)) {
-      // The account pages are shown: nothing is opened in place behind them. The address of what the notification
-      // opens is a navigation that the account module routes like any other, and the page shows what an address
-      // of its own names (`onAddress`). Rendered first: a rendering after it would write the address of what is
-      // on screen now.
-      this.render();
-      window.location.hash = writePlace(item === undefined ? viewPlace('inbox') : itemPlace(item));
-      return;
-    }
+    if (accountFragment(window.location.hash)) { this.leaveAccount(item === undefined ? viewPlace('inbox') : itemPlace(item)); return; }
     this.choice();
     if (item === undefined) { this.view = 'inbox'; this.show.inbox = 'list'; }
     else { this.toast = null; this.openItem(item.key); }
@@ -517,6 +522,7 @@ export class App {
     const value = element.dataset['v'] ?? '', key = element.dataset['key'] ?? '';
     switch (element.dataset['act']) {
       case 'nav':
+        if (accountFragment(window.location.hash)) { this.menu = false; this.leaveAccount(viewPlace(value as View)); return; }
         // Another view is a new entry of the browser's history. The name of the view on screen leads to its list
         // as the back arrow does.
         if (value === this.view) { if (this.env.phone()) this.toList(); }
@@ -667,6 +673,18 @@ export class App {
    * as well (`step`, `stepSession`), and so does going back to a list or closing what is open (`toList`,
    * `close-item`); nothing else does. */
   private choice(): void { this.entry = true; this.wanted = null; }
+  /** An account page is open: it stands where the page's own view is. */
+  private covered(): boolean { return this.main.hasAttribute('hidden'); }
+  /** The account module opened one of its pages, or closed them. */
+  private readonly onAccount = (): void => this.render();
+  /** From an account page to a place of this page. Nothing is opened in place behind the account pages: the address
+   * is a navigation that the account module routes like any other, and may hold back; the page shows what an address
+   * of its own names (`onAddress`). Rendered first: a rendering after it would write the address of what is on
+   * screen now. */
+  private leaveAccount(place: Place): void {
+    this.render();
+    window.location.hash = writePlace(place);
+  }
   private askUnasked(): void {
     if (!this.unasked || this.snapshot.connection !== 'live') return;
     this.unasked = false;
@@ -798,6 +816,8 @@ export class App {
     if (this.dialog !== null) { if (event.key === 'Escape') { this.dialog = null; this.render(); } return; }
     const target = event.target instanceof HTMLElement ? event.target : null;
     if (target !== null && !this.root.contains(target) && target !== document.body) return;
+    // Under an account page no key is this page's, but for the one that closes the menu of its header.
+    if (this.covered() && !(this.menu && event.key === 'Escape')) return;
     // A key pressed inside a composition of an input method belongs to that composition: its Enter is not "save".
     // Safari sends the key that ends one after the composition, marked only by this key code.
     if (event.isComposing || event.keyCode === IME_KEY) return;
@@ -835,7 +855,7 @@ export class App {
       if (this.env.phone() && this.view !== 'hosts' && this.show[this.view] === 'detail') { this.toList(); this.render(); }
       return;
     }
-    if (typing || event.metaKey || event.ctrlKey || event.altKey || this.view === 'hosts' || this.root.hidden || this.root.offsetParent === null) return;
+    if (typing || event.metaKey || event.ctrlKey || event.altKey || this.view === 'hosts') return;
     if (this.view === 'sessions') {
       if (event.key === 'j' || event.key === 'k') { this.stepSession(event.key === 'j' ? 1 : -1); this.follow(); this.render(); }
       const field = event.key === '/' ? this.filterField() : null;
@@ -869,9 +889,13 @@ export class App {
     const before = this.place(), pending = pendingCount(this.snapshot.items);
     // What waits is in the tab's title too: it is seen while another tab is open.
     document.title = pending > 0 ? `(${pending}) ${TITLE}` : TITLE;
-    this.node = morph(this.node, this.build());
+    this.head = morph(this.head, this.masthead());
+    this.body = morph(this.body, this.build());
+    this.tabs = morph(this.tabs, this.tabbar());
+    // An open item or session takes the place of the tab bar on a narrow screen; an account page does not.
+    this.frame.dataset['deep'] = String(this.view !== 'hosts' && this.show[this.view] === 'detail' && !this.covered());
     this.parsed.sweep();
-    for (const area of this.root.querySelectorAll('textarea')) {
+    for (const area of this.main.querySelectorAll('textarea')) {
       area.style.height = 'auto';
       area.style.height = `${Math.min(area.scrollHeight + 2, window.innerHeight * 0.4)}px`;
     }
@@ -923,16 +947,15 @@ export class App {
     }
     this.endShown = shown;
   }
+  /** What stands between the header and the tab bar. */
   private build(): HTMLElement {
-    const deep = this.view !== 'hosts' && this.show[this.view] === 'detail';
     const stale = this.snapshot.connection !== 'live';
     const body = this.snapshot.connection === 'incompatible'
       ? h('div.page', null, h('div.empty', null, h('h2', null, 'Reins was updated'), h('p', null, 'Reload to continue. Text that you have not sent is lost on reload.'), h('button.btn.btn-primary', { 'data-act': 'reload', type: 'button' }, 'Reload')))
       : this.view === 'inbox' ? this.inboxView() : this.view === 'sessions' ? this.sessionsView() : this.hostsView();
-    return h('div.app', { 'data-deep': String(deep) },
-      this.masthead(), this.staleBar(),
+    return h('div.body', null,
+      this.staleBar(),
       h('div.view', { 'data-stale': stale ? 'true' : null }, body),
-      this.tabbar(),
       h('div.toasts', { 'aria-live': 'polite' }, this.toast === null ? null : h('div.toast', { 'data-failed': this.toast.failed ? 'true' : null }, icon(this.toast.failed ? 'info' : 'check'), h('span', null, this.toast.text),
         this.toast.open === null ? null : h('button.link-button', { 'data-act': 'open-item', 'data-key': this.toast.open, type: 'button' }, 'Show'))),
       this.dialog === null ? null : h('div.scrim', { 'data-act': 'dialog-cancel' }, h('div.dialog', { role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': 'r-dialog-title' },
@@ -940,10 +963,12 @@ export class App {
         h('div.dialog-actions', null, h('button.btn', { 'data-act': 'dialog-cancel', type: 'button' }, 'Cancel'), h('button.btn.btn-danger', { 'data-act': 'dialog-ok', type: 'button' }, this.dialog.ok)))),
     );
   }
+  /** The view that the header and the tab bar name as open: none while an account page is. */
+  private named(): View | null { return this.covered() ? null : this.view; }
   private masthead(): HTMLElement {
     const pending = pendingCount(this.snapshot.items);
     const nav = (view: View, label: string, count: number | null, attention: boolean): HTMLElement =>
-      h('button', { 'data-act': 'nav', 'data-v': view, 'aria-current': this.view === view ? 'page' : null, type: 'button' }, label,
+      h('button', { 'data-act': 'nav', 'data-v': view, 'aria-current': this.named() === view ? 'page' : null, type: 'button' }, label,
         count === null ? null : h(`span.count${attention && count > 0 ? '.count-attn' : ''}`, null, count));
     const connection = this.snapshot.connection;
     const dark = document.documentElement.dataset['theme'] === 'dark';
@@ -980,7 +1005,7 @@ export class App {
   private tabbar(): HTMLElement {
     const pending = pendingCount(this.snapshot.items);
     const tab = (view: View, name: 'inbox' | 'sessions' | 'hosts', label: string, count: number): HTMLElement =>
-      h('button', { 'data-act': 'nav', 'data-v': view, 'aria-current': this.view === view ? 'page' : null, type: 'button' }, icon(name), label, count > 0 ? h('span.count.count-attn', null, count) : null);
+      h('button', { 'data-act': 'nav', 'data-v': view, 'aria-current': this.named() === view ? 'page' : null, type: 'button' }, icon(name), label, count > 0 ? h('span.count.count-attn', null, count) : null);
     return h('nav.tabbar', { 'aria-label': 'Sections' }, tab('inbox', 'inbox', 'Inbox', pending), tab('sessions', 'sessions', 'Sessions', 0), tab('hosts', 'hosts', 'Hosts', 0));
   }
   private groupHead(name: string, where: string, count: number): HTMLElement {

@@ -1,5 +1,5 @@
 // Page entry: who is signed in decides what is mounted. Signed out, the shared account module renders its own pages
-// into [data-account-auth]; signed in, one App per account, beside the module's [data-account-outlet].
+// into [data-account-auth]; signed in, one App per account, which holds the place of the module's other pages.
 import { connect } from './live.js';
 import type { Snapshot, User } from './live.js';
 import { App, type Environment } from './app.js';
@@ -80,10 +80,6 @@ class Page {
 
   constructor(private readonly root: HTMLElement) {
     document.addEventListener('account:changed', () => void this.revalidate());
-    document.addEventListener('account:route', (event) => {
-      const section = (event as CustomEvent<{ section: string | null } | null>).detail?.section ?? null;
-      document.body.classList.toggle(SHELL_CLASS, this.app !== null && section === null);
-    });
     void this.revalidate();
   }
 
@@ -110,11 +106,9 @@ class Page {
     // The same account stays mounted with what it holds; another account gets a new App and none of the old drafts.
     if (this.app !== null && this.owner === `${user.id}\n${user.actor}`) return;
     this.unmount();
-    const main = element('main', { id: 'main' });
-    this.root.replaceChildren(main, element('div', { 'data-account-outlet': '', 'data-account-user-id': user.id, hidden: '' }));
     this.owner = `${user.id}\n${user.actor}`;
-    this.app = new App(main, user, (who, receive) => connect(who, (snapshot) => this.observe(snapshot, receive)), environment);
-    document.body.classList.toggle(SHELL_CLASS, !window.location.hash.startsWith('#account'));
+    this.app = new App(this.root, user, (who, receive) => connect(who, (snapshot) => this.observe(snapshot, receive)), environment);
+    document.body.classList.add(SHELL_CLASS);
   }
   private observe(snapshot: Snapshot, receive: (snapshot: Snapshot) => void): void {
     if (snapshot.connection === 'signed-out') {

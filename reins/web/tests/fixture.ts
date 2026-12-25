@@ -103,8 +103,8 @@ const desk = {
   click(tag: string): void { const note = desk.shown.find((shown) => shown.open && shown.tag === tag); if (note === undefined) throw new Error(`no open notification ${tag}`); note.clicked(); },
 };
 declare global { interface Window { fixture: { live: DummyLive; app: App; world: World; copied: string[]; desk: typeof desk; remount(): void; lists: { loading: boolean }; made: string } } }
-const root = document.getElementById('main');
-if (root === null) throw new Error('fixture.html has no #main');
+const root = document.getElementById('root');
+if (root === null) throw new Error('fixture.html has no #root');
 const state = world();
 // With `?late` in its address the fixture begins as a page does that was just opened: not connected yet, and once
 // it is (`world.connection`), with its lists still being read until a scenario says they are (`lists.loading`).

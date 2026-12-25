@@ -6,12 +6,16 @@
   --tabbar-h: 56px; --list-w: 384px; --run-fg: var(--accent);
   height: 100dvh; display: flex; flex-direction: column; background: var(--bg-surface);
 }
+.r-main, .r-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* An account page of the shared module takes the place of .r-main and scrolls by itself, under the header: what
+   sticks in it sticks to its own top, not below a header that scrolls with it. */
+.r-app > [data-account-outlet] { flex: 1; min-height: 0; overflow-y: auto; --masthead-h: 0px; }
 @media (max-width: 1100px) { .r-app { --list-w: 328px; } }
 body.r-shell { height: 100dvh; overflow: hidden; }
 /* :where keeps these element rules below every class rule of this file (a button's colour is its class's). */
-:where(.r-app) button { cursor: pointer; }
+:where(.r-masthead, .r-main, .r-tabbar) button { cursor: pointer; }
 .r-mono { font-family: var(--font-mono); }
-:where(.r-app) code { font-family: var(--font-mono); font-size: 0.93em; background: var(--bg-sunken); border-radius: var(--r-sm); padding: 1px var(--s1); }
+:where(.r-main) code { font-family: var(--font-mono); font-size: 0.93em; background: var(--bg-sunken); border-radius: var(--r-sm); padding: 1px var(--s1); }
 .r-icon { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; vertical-align: -3px; }
 .r-icon-sm { width: 14px; height: 14px; }
 .r-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
