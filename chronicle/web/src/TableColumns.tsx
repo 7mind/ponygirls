@@ -88,10 +88,19 @@ export function useStoredTableColumns(choices: ColumnChoiceStore, specs: readonl
       return { ...column, width: clampColumn(column.spec, width) };
     });
   }
+  // A retained view can switch width classes while hidden. Fit on the commit that shows it again:
+  // waiting for ResizeObserver would expose the unfitted columns for the first visible frame.
+  const shown = useRef(false);
+  useLayoutEffect(() => {
+    const element = container.current;
+    const visible = enabled && element !== null && element.closest('[hidden]') === null;
+    if (visible && !shown.current) setAvailable(availableWidth(element));
+    shown.current = visible;
+  });
   useLayoutEffect(() => {
     if (!enabled) return;
     const element = container.current; if (element === null) throw new Error('Table viewport is missing.');
-    const observer = new ResizeObserver(() => setAvailable(availableWidth(element))); observer.observe(element); setAvailable(availableWidth(element)); return () => observer.disconnect();
+    const observer = new ResizeObserver(() => setAvailable(availableWidth(element))); observer.observe(element); return () => observer.disconnect();
   }, [enabled]);
   useLayoutEffect(() => { if (enabled && automatic.current && available > 0) setState(previous => fit(previous, available)); }, [available, enabled]);
   useLayoutEffect(() => { if (enabled && !measured.current && rowCount > 0 && available > 0) { measured.current = true; if (automatic.current) setState(fit(natural(state), available)); } }, [rowCount, available, enabled]);

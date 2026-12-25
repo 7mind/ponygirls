@@ -11,7 +11,7 @@ export const SECONDARY = { width: 1024, height: 700, tag: '1024' };
 export const PHONE = { width: 390, height: 844, tag: '390' };
 
 export async function startRig() {
-  if (!process.env.PLAYWRIGHT_BROWSERS_PATH) throw new Error('Set PLAYWRIGHT_BROWSERS_PATH to the pinned Playwright 1.64.1 browsers (the chronicle dev shell does this); nothing is downloaded.');
+  if (!process.env.PLAYWRIGHT_BROWSERS_PATH) throw new Error('Set PLAYWRIGHT_BROWSERS_PATH to the pinned Playwright 1.65.2 browsers (the chronicle dev shell does this); nothing is downloaded.');
   const server = await createServer({ root: WEB_ROOT, server: { host: '127.0.0.1', port: 0, watch: null }, logLevel: 'error' });
   await server.listen();
   const address = server.httpServer.address();

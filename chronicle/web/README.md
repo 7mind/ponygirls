@@ -12,11 +12,11 @@ npm test
 npm run typecheck
 npm run build
 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
-PLAYWRIGHT_BROWSERS_PATH=/path/to/playwright-1.64.1-browsers \
+PLAYWRIGHT_BROWSERS_PATH=/path/to/playwright-1.65.2-browsers \
   npm run test:browser
 ```
 
-The provisioned development browser directory is `/nix/store/3jc1mc38kwqi6vqzns8z1nqq70affw5k-playwright-browsers`. Tests never download browsers. `npm test` uses Node's experimental TypeScript transformation for generated enums, plus a test-only resolver for the generator's `.js` imports. Production uses Vite's TypeScript compilation.
+The provisioned development browser directory is `/nix/store/w8d3331b18mzcwsb5xhsspq1mcac3b16-playwright-browsers`. Tests never download browsers. `npm test` uses Node's experimental TypeScript transformation for generated enums, plus a test-only resolver for the generator's `.js` imports. Production uses Vite's TypeScript compilation.
 
 Serve `dist/` on the **same origin** as `/api/login`, `/api/ws`, and the remaining server API. TLS and the server's exact Origin, session-cookie, and CSRF policies are required in deployment. The dashboard has no cross-origin/token configuration. Vite caches are source-local under ignored `.cache/vite`, including when an identical pinned dependency tree is shared read-only. `npm run dev` starts Vite on loopback; a local same-origin API reverse proxy is needed to use a real server. The browser fixture instead serves a separate, test-only entry through Vite.
 
