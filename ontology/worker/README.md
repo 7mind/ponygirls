@@ -18,7 +18,7 @@ For source development, use the pinned backend shell, provision `npm ci --ignore
 ONTOLOGY_PI_SDK_ROOT=/absolute/pi/lib/node_modules/pi-monorepo npm test
 ```
 
-The local package manifest points to compiled `.cache/worker/src/extension.js`; compile before loading it. Controlled SDK tests have exercised Pi 1.5.0 and 1.5.2. Test commands never use a configured personal model: the SDK fixtures use isolated settings, synthetic credentials and owned loopback providers.
+The local package manifest points to compiled `.cache/worker/src/extension.js`; compile before loading it. Compilation requires the installed `@earendil-works/pi-coding-agent` 1.5.x or 1.11.0 with a matching `@earendil-works/pi-agent-core`. Controlled SDK tests have exercised Pi 1.5.0, 1.5.2 and 1.11.0. Test commands never use a configured personal model: the SDK fixtures use isolated settings, synthetic credentials and owned loopback providers.
 
 ## Explicit configuration
 
