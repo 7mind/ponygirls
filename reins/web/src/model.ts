@@ -93,6 +93,7 @@ export type NetworkAction = 'status' | 'disconnect' | { authKey: string };
 
 export interface Live {
   read(item: Summary): Promise<Answer<Detail>>;
+  /** Sends one change of an item. When Pi has saved it, the snapshot lists the item so before the answer is here. */
   update(item: Summary, change: Change, text: string): Promise<Answer<{ rev: number }>>;
   prompt(session: Session, text: string): Promise<Answer<{ busy: boolean }>>;
   /** Gives the session a name, or with an empty one takes its name away. The answer holds the name Pi set. */

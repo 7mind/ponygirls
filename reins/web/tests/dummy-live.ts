@@ -44,7 +44,10 @@ export class DummyLive implements Live {
     this.failures.delete(call);
     const result: Answer<T> = failure !== undefined ? { ok: false, error: failure } : this.world.connection !== 'live' ? { ok: false, error: 'offline' } : work();
     return new Promise((resolve) => {
-      const settle = (): void => { resolve(result); if (result.ok) queueMicrotask(() => this.emit()); };
+      // As the real client: what Pi saved of an item, and a name it set, are in the snapshot before the answer is
+      // given; anything else a call changed is told afterwards.
+      const first = call === 'update' || call === 'rename';
+      const settle = (): void => { if (result.ok && first) this.emit(); resolve(result); if (result.ok && !first) queueMicrotask(() => this.emit()); };
       if (this.held !== null) this.held.push(settle); else setTimeout(settle, 0);
     });
   }

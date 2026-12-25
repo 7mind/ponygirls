@@ -78,12 +78,13 @@ export function inboxGroups(items: readonly Summary[], tab: Tab): Group<Summary>
 }
 export const inboxOrder = (items: readonly Summary[], tab: Tab): Summary[] => inboxGroups(items, tab).flatMap((group) => group.rows);
 export const pendingCount = (items: readonly Summary[]): number => items.filter(isPending).length;
-/** The waiting item after `key` in the pending order, wrapping to the first; `null` when no other waits. */
-export function nextPending(items: readonly Summary[], key: string): string | null {
-  const order = inboxOrder(items, 'pending'), index = order.findIndex((item) => item.key === key);
-  const rest = order.filter((item) => item.key !== key);
+/** The waiting item after `from` in the pending order, wrapping to the first; `null` when no other waits. `from`
+ * has its place in that order whether or not it still waits. */
+export function nextPending(items: readonly Summary[], from: Summary): string | null {
+  const rest = items.filter((item) => item.key !== from.key && isPending(item));
   if (rest.length === 0) return null;
-  return (order[index + 1] ?? rest[0]!).key;
+  const order = inboxOrder([...rest, { ...from, status: 'pending' }], 'pending');
+  return (order[order.findIndex((item) => item.key === from.key) + 1] ?? order[0]!).key;
 }
 /** The sessions one user runs on one host, which is where a Pi process lives. */
 export interface Fleet { readonly key: string; readonly host: string; readonly user: string; readonly rows: readonly Session[] }

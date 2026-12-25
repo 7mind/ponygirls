@@ -230,21 +230,7 @@ export class App {
     this.tell(snapshot);
     for (const item of snapshot.items) {
       this.knownItems.set(item.key, item);
-      // A staged dismissal was a decision about the revision on screen then; it does not carry over.
-      const ui = this.items.get(item.key);
-      if (ui === undefined) continue;
-      if (ui.basis !== null && ui.basis !== item.rev) ui.confirm = false;
-      // What was written as an answer or a note for an item that can no longer take one stays on screen: it moves
-      // into the follow-up box, where the person decides.
-      const modes = modesOf(item);
-      for (const mode of ['answer', 'done'] as const) {
-        const text = ui.drafts[mode] ?? '';
-        if (modes.includes(mode) || text.trim() === '') continue;
-        const followup = ui.drafts.followup ?? '';
-        ui.drafts.followup = followup.trim() === '' ? text : `${followup}\n\n${text}`;
-        delete ui.drafts[mode];
-        ui.chosen = null; ui.mode = 'followup'; ui.sync++;
-      }
+      this.carry(item);
     }
     for (const session of snapshot.sessions) this.knownSessions.set(routeOf(session), session);
     this.seek();
@@ -257,6 +243,25 @@ export class App {
     this.askUnasked();
     this.ensureDetail();
     this.render();
+  }
+  /** What was written and staged for an item, after the item may have changed. While something is being sent for it,
+   * the answer to that decides over the text: the item may have changed because of it. */
+  private carry(item: Summary): void {
+    const ui = this.items.get(item.key);
+    if (ui === undefined || ui.sending !== null) return;
+    // A staged dismissal was a decision about the revision on screen then; it does not carry over.
+    if (ui.basis !== null && ui.basis !== item.rev) ui.confirm = false;
+    // What was written as an answer or a note for an item that can no longer take one stays on screen: it moves
+    // into the follow-up box, where the person decides.
+    const modes = modesOf(item);
+    for (const mode of ['answer', 'done'] as const) {
+      const text = ui.drafts[mode] ?? '';
+      if (modes.includes(mode) || text.trim() === '') continue;
+      const followup = ui.drafts.followup ?? '';
+      ui.drafts.followup = followup.trim() === '' ? text : `${followup}\n\n${text}`;
+      delete ui.drafts[mode];
+      ui.chosen = null; ui.mode = 'followup'; ui.sync++;
+    }
   }
   private itemUi(key: string): ItemUi {
     let ui = this.items.get(key);
@@ -271,10 +276,11 @@ export class App {
   private currentItem(): Summary | null { return this.selectedItem === null ? null : this.snapshot.items.find((item) => item.key === this.selectedItem) ?? null; }
   private currentSession(): Session | null { return this.selectedSession === null ? null : this.snapshot.sessions.find((session) => routeOf(session) === this.selectedSession) ?? null; }
 
-  /** Reads the open item when no read was started for its current revision. Only while live: a stale detail stays. */
+  /** Reads the open item when no read was started for its current revision. Only while live: a stale detail stays.
+   * Not while something is being sent for it: it is then left, or read once, when that was answered. */
   private ensureDetail(): void {
     const item = this.currentItem();
-    if (item === null || this.snapshot.connection !== 'live') return;
+    if (item === null || this.snapshot.connection !== 'live' || (this.items.get(item.key)?.sending ?? null) !== null) return;
     const entry = this.details.get(item.key);
     if (entry !== undefined && (entry.loading || entry.asked === item.rev)) return;
     this.readDetail(item);
@@ -402,13 +408,12 @@ export class App {
       if (this.disposed) return;
       ui.sending = null; ui.confirm = false;
       if (answer.ok) {
-        const next = change === 'followup' ? item.key : nextPending(this.snapshot.items, item.key);
+        const next = change === 'followup' ? item.key : nextPending(this.snapshot.items, item);
         if (mode !== null) { ui.drafts[mode] = ''; ui.sync++; }
         ui.chosen = null;
         if (Object.values(ui.drafts).every((value) => value === undefined || value === '')) ui.basis = null;
         this.say(`${item.id} ${PAST[change]} · saved as r${answer.value.rev}`, change === 'followup' ? null : item.key);
         if (change !== 'followup' && this.selectedItem === item.key) { this.selectedItem = next; if (next === null) this.show.inbox = 'list'; }
-        this.ensureDetail();
       } else if (answer.error === 'conflict') {
         ui.outcome = { type: 'conflict' };
         this.live.refresh();
@@ -417,6 +422,8 @@ export class App {
       } else {
         ui.outcome = { type: 'refused', problem: answer.error };
       }
+      this.carry(this.knownItems.get(item.key) ?? item);
+      this.ensureDetail();
       this.render();
     });
   }
@@ -541,7 +548,7 @@ export class App {
       case 'outcome-clear': if (this.selectedItem !== null) this.itemUi(this.selectedItem).outcome = null; break;
       case 'reread': this.readAgain(); return;
       case 'read-item': { const item = this.currentItem(); if (item !== null) this.readDetail(item); break; }
-      case 'next-pending': if (this.selectedItem !== null) { this.itemUi(this.selectedItem).outcome = null; this.selectedItem = nextPending(this.snapshot.items, this.selectedItem); if (this.selectedItem === null) this.show.inbox = 'list'; this.ensureDetail(); } break;
+      case 'next-pending': if (this.selectedItem !== null) { this.itemUi(this.selectedItem).outcome = null; const from = this.knownItems.get(this.selectedItem); this.selectedItem = from === undefined ? null : nextPending(this.snapshot.items, from); if (this.selectedItem === null) this.show.inbox = 'list'; this.ensureDetail(); } break;
       case 'prompt': this.prompt(); return;
       case 'unfold': { const entry = Number(key); if (!this.unfolded.delete(entry)) this.unfolded.add(entry); this.toggled = entry; break; }
       case 'rename-open': { const session = this.currentSession(); if (session !== null) this.renaming = { route: routeOf(session), draft: session.name, sending: false, problem: null }; this.render(); this.focusRename(); return; }

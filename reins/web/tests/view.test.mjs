@@ -28,9 +28,13 @@ test('the same project name on two hosts is two groups', () => {
 
 test('the next waiting item follows in list order, wraps, and is null when nothing else waits', () => {
   const items = [item('A', { created: 1 }), item('B', { created: 2 }), item('C', { created: 3, status: 'answered' })];
-  assert.equal(vm.nextPending(items, 'p/A'), 'p/B');
-  assert.equal(vm.nextPending(items, 'p/B'), 'p/A');
-  assert.equal(vm.nextPending([item('A')], 'p/A'), null);
+  const [a, b, c] = items;
+  assert.equal(vm.nextPending(items, a), 'p/B');
+  assert.equal(vm.nextPending(items, b), 'p/A');
+  assert.equal(vm.nextPending([a], a), null);
+  // The item has just been answered, and is listed so: what follows is what followed it while it waited.
+  const three = [a, { ...b, status: 'answered' }, { ...c, status: 'pending' }];
+  assert.deepEqual([vm.nextPending(three, b), vm.nextPending(three, three[1])], ['p/C', 'p/C']);
 });
 
 test('nothing can be sent for a project without a live inbox bridge, or while not live', () => {

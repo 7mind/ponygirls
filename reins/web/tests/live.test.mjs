@@ -67,6 +67,34 @@ test('a late detail cannot roll back the newer revision already visible in the l
   client.close();
 });
 
+test('a change that Pi saved is listed at once, before the inbox is read again; one that was refused or not confirmed is not', async () => {
+  const saved = (command) => new api.Result_Saved(command.id, command.revision + 1);
+  for (const [change, status] of [['answer', 'answered'], ['done', 'done'], ['dismiss', 'dismissed'], ['viewed', 'viewed'], ['followup', 'pending']]) {
+    const reread = Promise.withResolvers();
+    let reads = 0, reply = saved;
+    const link = new LocalLink(async (_, command) => {
+      if (command instanceof api.Command_UpdateItem) return success(reply(command));
+      if (reads++ > 0) await reread.promise;
+      return success(new api.Result_Page([summary('Q1', 1), summary('Q2', 1)], undefined));
+    }, unused);
+    let state;
+    const client = new LiveClient(link, s => { state = s; });
+    link.publish([session('1', 'v')]);
+    await until(() => !state.loading);
+    const listed = () => state.items.map(i => [i.id, i.status, i.rev]);
+    const [first, second] = state.items;
+    assert.deepEqual(await client.update(first, change, 'text'), { ok: true, value: { rev: 2 } });
+    assert.deepEqual(listed(), [['Q1', status, 2], ['Q2', 'pending', 1]], change);
+    for (const [other, error] of [[() => new api.Result_Refused(api.Failure.Conflict), 'conflict'], [() => new api.Result_Saved('Q2', 7), 'uncertain']]) {
+      reply = other;
+      assert.deepEqual(await client.update(second, change, 'text'), { ok: false, error });
+      assert.deepEqual(listed(), [['Q1', status, 2], ['Q2', 'pending', 1]], `${change}: ${error}`);
+    }
+    reread.resolve();
+    client.close();
+  }
+});
+
 test('refuse a detail whose revision changed between activity pages', async () => {
   let rev = 1;
   const link = new LocalLink(async (_, command) => {

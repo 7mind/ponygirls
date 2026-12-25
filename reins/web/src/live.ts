@@ -27,6 +27,10 @@ const action = (change: Change, text: string): api.Change => {
     case 'viewed': return new api.Change_Viewed();
   }
 };
+/** The status an item has once Pi has saved a change of it. A follow-up leaves the status as it is. */
+const savedAs: Readonly<Record<Change, Summary['status'] | null>> = {
+  answer: 'answered', done: 'done', dismiss: 'dismissed', viewed: 'viewed', followup: null,
+};
 /** A time a bridge sent, or `null` for none and for one that is no time. */
 const instant = (text: string | undefined): number | null => {
   const at = text === undefined ? NaN : Date.parse(text);
@@ -236,6 +240,12 @@ export class LiveClient implements Live {
     const project = this.projects.get(key);
     if (project) this.projects.set(key, { ...project, loading: true, error: null });
   }
+  /** Lists an item as Pi said it saved it. Reading a long inbox again takes many requests, and until the last of
+   * them the item would be listed as if nothing had been sent. */
+  private saved(item: Summary, change: Change, rev: number): void {
+    const project = this.projects.get(item.project);
+    if (project) project.items = project.items.map(i => (i.id === item.id && i.rev < rev ? { ...i, rev, status: savedAs[change] ?? i.status } : i));
+  }
   refresh(): void {
     if (this.closed) return;
     if (this.connection !== 'live') { this.link.reconnect(); return; }
@@ -275,13 +285,15 @@ export class LiveClient implements Live {
     if (!project || !this.active(project)) return fail('offline');
     if (!project.items.some(i => i.id === item.id && i.rev === item.rev && i.session === item.session)) return fail('conflict');
     const result = await this.request(new api.Target_Project(item.project), new api.Command_UpdateItem(item.id, item.rev, action(change, text)));
+    const rev = result.ok && result.value instanceof api.Result_Saved && result.value.id === item.id && result.value.revision === item.rev + 1
+      ? result.value.revision : null;
     if (!this.closed && this.connection === 'live') {
       this.invalidate(item.project);
+      if (rev !== null) { this.saved(item, change, rev); this.publish(); }
       void this.load();
     }
     if (!result.ok) return result;
-    return result.value instanceof api.Result_Saved && result.value.id === item.id && result.value.revision === item.rev + 1
-      ? ok({ rev: result.value.revision }) : fail('uncertain');
+    return rev === null ? fail('uncertain') : ok({ rev });
   }
 
   async prompt(session: Session, text: string): Promise<Answer<{ busy: boolean }>> {

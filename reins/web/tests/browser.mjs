@@ -64,6 +64,9 @@ await scenario('phone triage: option, send, next item, counts', 390, 844, async 
   check(await text(page, '.r-tabbar .r-count') === '4' && (await page.title()).includes('4') && !(await page.title()).includes('5'), 'four left, in both places');
   const sent = await page.evaluate(() => window.fixture.live.calls.filter((call) => call.call === 'update'));
   check(sent.length === 1 && sent[0].key === 'p-tide/Q41', 'exactly one update was sent');
+  await page.click('.r-toast [data-act="open-item"]'); await settle(page);
+  check(await text(page, '.r-d-kicker .r-tag') === 'Q41' && await page.inputValue(draft) === '', `an answer that was saved is not left as a draft: "${await page.inputValue(draft)}"`);
+  await page.click('.r-detail-bar .r-back'); await settle(page);
   // Signed out, or another account's: the page that goes takes its count out of the tab's title.
   await page.evaluate(() => window.fixture.app.dispose());
   check(!/\d/.test(await page.title()), `nothing of the account is left in the title: ${await page.title()}`);
