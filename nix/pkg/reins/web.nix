@@ -31,7 +31,7 @@ in buildNpmPackage {
   npmDeps = fetchNpmDeps {
     name = "reins-web-npm-dependencies";
     src = fs.toSource { root = ../../../reins/web; fileset = manifests; };
-    hash = "sha256-QRLIluWhkFjAq9jSVZiqwnD6cCkJ5vhcfF4ATMjQFaY=";
+    hash = "sha256-hOC5vnh0TpLq8I7KutJOib3LcW27S9D9nfGXZu28Ex4=";
   };
   buildPhase = ''
     runHook preBuild

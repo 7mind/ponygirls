@@ -13,7 +13,7 @@ in buildNpmPackage {
       root = ../../../ontology/web;
       fileset = lib.fileset.unions [ ../../../ontology/web/package.json ../../../ontology/web/package-lock.json ];
     };
-    hash = "sha256-1I6f8qeJab/OWNI0NLLoBlOxJiQbivWN7Rzucs22658=";
+    hash = "sha256-Gg0rddmB83X1H5dWDynH3Zq+9gVbWYmOendDvuT5LXs=";
   };
   buildPhase = ''
     runHook preBuild

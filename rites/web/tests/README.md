@@ -1,6 +1,6 @@
 # Rites web UI browser tests
 
-Real-browser (pinned Chromium via `playwright-core` 1.64.1, no browser
+Real-browser (pinned Chromium via `playwright-core` 1.65.2, no browser
 downloads) tests for the vanilla TypeScript UI in `rites/web/app.ts`.
 
 ## What this is — and what it is not
