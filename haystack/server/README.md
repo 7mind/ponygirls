@@ -1913,7 +1913,7 @@ back"); it carries nothing.
 
 | | |
 |---|---|
-| **Carried exactly** | Every revision of every item: its text byte for byte, the item's creation, the revision's time, author and token id, and which revision is current. The ledger of recorded writes: the identity (user, token, request id), the operation's digest, the outcome (accepted with its revision, or the final refusal with its code, message and revision found) and its time, so a request retried across the cut-over answers its recorded outcome. The account rows: the fingerprints of the declared directory (tombstones of removed users among them), browser sessions and issued tokens (revoked ones too: users stay signed in, agents' tokens stay valid, a revoked token stays revoked), imperative accounts with their password hashes, sealed TOTP secrets, last steps and failure counters with the time of the last failure (a lock lasts as long as it would have; the secrets open with the same key file), pending invitations and resets, and the indexing preferences of Haystack's accounts with their epochs. The activity project |
+| **Carried exactly** | Every revision of every item: its text byte for byte, the item's creation, the revision's time, author and token id, and which revision is current. The ledger of recorded writes: the identity (user, token, request id), the operation's digest, the outcome (accepted with its revision, or the final refusal with its code, message and revision found) and its time, so a request retried across the cut-over answers its recorded outcome. The account rows: the fingerprints of the declared directory (tombstones of removed users among them), browser sessions and issued tokens (revoked ones too: users stay signed in, agents' tokens stay valid, a revoked token stays revoked), imperative accounts with their password hashes, sealed TOTP secrets, last steps and failure counters with the time of the last failure (a lock lasts as long as it would have; the secrets open with the same key file), pending invitations and resets, the indexing preferences of Haystack's accounts with their epochs, and the identities of provider sign-in (an account that a provider sign-in made is found by its identity on the target as on the source). The activity project |
 | **Rebuilt, not copied** | What a commit derives: each item's weight row, the identities the items name. PostgreSQL's derived tables (`item_links`, `item_search`, `item_tag_values`) have no counterpart on ClickHouse, whose search reads the documents. The retrieval index: the first start on ClickHouse projects every current item (`initializeProjection`), and the worker embeds again; until an item is published, semantic search counts it as `pending` |
 | **Not carried** | Index jobs, leases and attempt counters, publications and vectors, and the record of the embedding manifests the index was built with (the first start on ClickHouse makes its first adoption: "The embedding identity"); the rate-limit windows and sign-in gates (they live in the process); the notes of the old contract cut-over (`haystack_contract_cutovers`); the indexing preferences of other services in the same table |
 
@@ -1946,14 +1946,14 @@ before cut-over.
 **The run.** `haystack-server migrate-store CONFIG.json` prints one line for each step to standard error and exits 0:
 
 ```
-haystack migrate-store source revisions=359 writes=206 fingerprints=3 sessions=4 tokens=2 imperative-users=0 enrollments=0 preferences=1
+haystack migrate-store source revisions=359 writes=206 fingerprints=3 sessions=4 tokens=2 imperative-users=0 enrollments=0 preferences=1 identities=0
 haystack migrate-store target begun                                   (or: target resumed after piece=N)
 haystack migrate-store copy kind=revisions piece=1 records=256        (one line for each piece: revisions, writes, accounts)
 haystack migrate-store verify content revisions=359 writes=206 …
 haystack migrate-store verify answers items=250 revisions=359
 haystack migrate-store verify source unchanged
 haystack migrate-store retire source
-haystack migrate-store complete pieces=10
+haystack migrate-store complete pieces=11
 ```
 
 | Stage | What it does | Ends the run with (one line `haystack failure stage=… code=… error=… message="…"`, exit 1) |

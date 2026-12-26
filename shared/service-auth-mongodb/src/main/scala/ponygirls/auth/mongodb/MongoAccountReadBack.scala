@@ -7,9 +7,9 @@ import ponygirls.mongodb.{Query, ReadUnit, Stored}
 /** Account rows in the caller's snapshot, for verifying an import. Each piece reads one kind in `_id` order;
   * preferences are restricted to `service`. No call opens a transaction or writes. */
 object MongoAccountReadBack {
-  import MongoAccounts.{Enrollments, Fingerprints, ImperativeUsers, Preferences, Sessions, Tokens}
+  import MongoAccounts.{Enrollments, Fingerprints, Identities, ImperativeUsers, Preferences, Sessions, Tokens}
 
-  private val Collections = Vector(Fingerprints, Sessions, Tokens, ImperativeUsers, Enrollments, Preferences)
+  private val Collections = Vector(Fingerprints, Sessions, Tokens, ImperativeUsers, Enrollments, Preferences, Identities)
 
   def on(unit: ReadUnit, service: IndexingService): AccountExport = (after: Option[String], limit: Int) => {
     require(limit >= 1, "invalid piece size")
@@ -31,6 +31,7 @@ object MongoAccountReadBack {
         case ImperativeUsers => new AccountRecord.Imperative(AccountDocuments.imperativeUser(row))
         case Enrollments => new AccountRecord.Enrollment(AccountDocuments.enrollment(row))
         case Preferences => new AccountRecord.Preference(service, row.id.drop(prefix.length), PreferenceRows.decode(row))
+        case Identities => new AccountRecord.Identity(AccountDocuments.identity(row))
       }
       record
     }

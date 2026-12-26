@@ -255,10 +255,10 @@ completed = lines()[len(interrupted):]
 assert ended() == {'ActiveState': 'inactive', 'Result': 'success', 'ExecMainStatus': '0'} and manager('Finished ') == 1 and manager('Deactivated successfully') == 1, ended()
 assert completed[0].startswith('haystack migrate-store source revisions=4 writes=5 ') and ' sessions=1 tokens=1 ' in completed[0], completed
 assert completed[1] == 'haystack migrate-store target resumed after piece=' + str(copied) and copied >= 1, completed
-assert sum(line.startswith('haystack migrate-store copy ') for line in completed) == 8 - copied, completed
+assert sum(line.startswith('haystack migrate-store copy ') for line in completed) == 9 - copied, completed
 # Its last steps: the verification, then the one write to PostgreSQL, the row that retires it, then the target's last unit.
 assert completed[-5].startswith('haystack migrate-store verify content revisions=4 writes=5 ') and completed[-4:] == ['haystack migrate-store verify answers items=3 revisions=4',
-    'haystack migrate-store verify source unchanged', 'haystack migrate-store retire source', 'haystack migrate-store complete pieces=8'], completed
+    'haystack migrate-store verify source unchanged', 'haystack migrate-store retire source', 'haystack migrate-store complete pieces=9'], completed
 assert not any(line.startswith('haystack failure') for line in completed)
 observed('the-run-that-completes', seconds=seconds, lines=len(completed),
     consumed=[line.split(': ', 1)[1] for line in host.succeed('journalctl -b --no-pager -o cat UNIT=' + MIGRATION).splitlines() if 'memory peak' in line])
@@ -456,7 +456,7 @@ observed('the-second-migration', seconds=round(time.monotonic() - began))
 until(lambda: any(line.startswith('haystack migrate-store complete ') for line in lines()[earlier:]), 'the second run did not write its last line: ' + json.dumps(lines()[earlier:]))
 second = lines()[earlier:]
 assert ended() == {'ActiveState': 'inactive', 'Result': 'success', 'ExecMainStatus': '0'} and second[1] == 'haystack migrate-store target begun', (ended(), second)
-assert second[-2:] == ['haystack migrate-store retire source', 'haystack migrate-store complete pieces=8'] and not any(line.startswith('haystack failure') for line in second), second
+assert second[-2:] == ['haystack migrate-store retire source', 'haystack migrate-store complete pieces=9'] and not any(line.startswith('haystack failure') for line in second), second
 # The ClickHouse server is away: its unit is stopped, and the key's unit with it. The unit named for an unreachable
 # target is started: it brings nothing of that side up, its command finds the row of the retirement and waits for the
 # server, as long as a start would. While it waits, the unit's mark stands and no other; a start of the server is

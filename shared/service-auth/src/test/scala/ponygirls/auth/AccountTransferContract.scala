@@ -4,6 +4,7 @@ import cats.effect.unsafe.implicits.global
 import java.nio.file.Files
 import java.sql.{Connection, DriverManager}
 import java.time.{Clock, Instant}
+import ponygirls.auth.sso.{IdentityKey, ProviderName, ProviderSignIn, RuleOutcome, SignInRefusal, StoredIdentity}
 import scala.util.Using
 import AccountTransferSupport.*
 
@@ -46,10 +47,14 @@ abstract class AccountTransferContract extends munit.FunSuite {
       val pieces = first.exporting(all(_, 3))
       assert(pieces.forall(_.size <= 3), pieces.map(_.size))
       val records = pieces.flatten
-      // Every kind is there, each row once: two fingerprints and a tombstone, two sessions, two tokens, three
-      // imperative users, an invitation, three preferences.
-      assertEquals(AccountRecord.Kinds.map(kind => kind -> records.count(_.kind == kind)), Vector(AccountRecord.Fingerprints -> 3, AccountRecord.Sessions -> 2, AccountRecord.Tokens -> 2,
-        AccountRecord.ImperativeUsers -> 3, AccountRecord.Enrollments -> 1, AccountRecord.Preferences -> 3))
+      // Every kind is there, each row once: two fingerprints and a tombstone; two sessions of password sign-ins and
+      // three of provider sign-ins; two tokens; three imperative users with credentials of their own and three
+      // without; an invitation; three preferences; four identities.
+      assertEquals(AccountRecord.Kinds.map(kind => kind -> records.count(_.kind == kind)), Vector(AccountRecord.Fingerprints -> 3, AccountRecord.Sessions -> 5, AccountRecord.Tokens -> 2,
+        AccountRecord.ImperativeUsers -> 6, AccountRecord.Enrollments -> 1, AccountRecord.Preferences -> 3, AccountRecord.Identities -> 4))
+      // The four identities: of an account, of an application, of a declared user (no account), and one denied.
+      assertEquals(records.collect { case record: AccountRecord.Identity => (record.row.account, record.row.outcome) }.toSet,
+        Set[(Option[String], RuleOutcome)]((Some("olga"), RuleOutcome.Admit), (Some("quinn"), RuleOutcome.Review), (None, RuleOutcome.Admit), (Some("ruth"), RuleOutcome.Deny)))
       assertEquals(records.distinct.size, records.size)
       assertEquals(records.map(_.kind), records.map(_.kind).sortBy(AccountRecord.Kinds.indexOf))
       // The same rows from the same positions, whatever the pieces' size, and no record tells what it holds.
@@ -71,7 +76,13 @@ abstract class AccountTransferContract extends munit.FunSuite {
       assertEquals(answer("tokens as bearers").asInstanceOf[Vector[(String, Option[AccountCredential])]].map((name, credential) => name -> credential.map(_.userId)),
         Vector("kept" -> Some("alice"), "revoked" -> None))
       def locked(name: String): Map[String, Boolean] = answer(name).asInstanceOf[Either[String, Vector[ListedAccount]]].toOption.get.flatMap(account => account.imperative.map(account.id -> _.locked)).toMap
-      assertEquals((locked(LockedListing), locked(OpenListing)), (Map("ivan" -> true, "dora" -> false, "petra" -> false), Map("ivan" -> false, "dora" -> false, "petra" -> false)))
+      val unlocked = Vector("dora", "petra", "olga", "quinn", "ruth").map(_ -> false).toMap
+      assertEquals((locked(LockedListing), locked(OpenListing)), (unlocked + ("ivan" -> true), unlocked + ("ivan" -> false)))
+      // Provider sign-in on the second store finds what the first one left: the identity's account by the instant that
+      // binds the two rows, the application, the declared user; and a new identity gets a name of its own.
+      assertEquals(Vector(AdmittedSignIn, WaitingSignIn, AssignedSignIn, DeniedSignIn, FirstSignIn).map(answer), Vector[Any](
+        Right(("established", "olga", false)), Right(ProviderSignIn.Waiting("quinn", created = false, byRule = true)), Right(("established", "alice", false)),
+        Right(ProviderSignIn.Refused(SignInRefusal.Denied, Some("ruth"))), Right(("established", "olga-2", true))))
       assertEquals(answer("a sign-in with the second factor").asInstanceOf[Either[String, AccountUser]].map(_.id), Right("ivan"))
       assert(answer("the same code again").asInstanceOf[Either[String, AccountUser]].isLeft)
       assertEquals(answer("preferences").asInstanceOf[Vector[(String, IndexingPreference)]].toMap.view.mapValues(_.epoch).toMap, Map("alice" -> 3L, "ivan" -> 1L, "bot" -> 0L, "carol" -> 0L, "nobody" -> 0L))
@@ -102,6 +113,11 @@ abstract class AccountTransferContract extends munit.FunSuite {
         assertEquals(refused(third.importing(Vector(new AccountRecord.Session(session.copy(id = "session-new", digest = "not a digest"))))), Some(AccountImportRefusal.Invalid))
         assertEquals(refused(third.importing(Vector(new AccountRecord.Imperative(user.copy(id = "Not A Name"))))), Some(AccountImportRefusal.Invalid))
         assertEquals(refused(third.importing(Vector(new AccountRecord.Preference(IndexingService.Haystack, "no key", IndexingPreference.inherited)))), Some(AccountImportRefusal.Invalid))
+        // An identity under a key that is free, of an account outside the username pattern, and one whose key the rows refuse.
+        val identity = records.collectFirst { case record: AccountRecord.Identity => record.row }.get
+        val free = identity.copy(key = identity.key.copy(subject = "subject-free"))
+        assertEquals(refused(third.importing(Vector(new AccountRecord.Identity(free.copy(account = Some("Not A Name")))))), Some(AccountImportRefusal.Invalid))
+        assertEquals(refused(third.importing(Vector(new AccountRecord.Identity(identity.copy(key = identity.key.copy(subject = "subject\u0007free")))))), Some(AccountImportRefusal.Invalid))
         assertEquals(third.exporting(all(_, 1000)).flatten.toSet, records.toSet)
       }
     }
@@ -164,6 +180,18 @@ abstract class AccountTransferContract extends munit.FunSuite {
       new AccountRecord.Token(plain.copy(scopes = Vector("a", "b"))) -> new AccountRecord.Token(plain.copy(scopes = Vector("a,b"))))
     others.foreach((one, other) => assert(one != other && !java.util.Arrays.equals(one.fingerprint, other.fingerprint), s"two rows of ${one.kind} that differ are one record"))
     assertEquals(new AccountRecord.Token(plain), new AccountRecord.Token(plain.copy()))
+  }
+
+  test("the record of an identity holds every value of its row: rows that differ in one value, or hold two values under each other's name, are different records") {
+    val row = StoredIdentity(IdentityKey(ProviderName.parse("acme").get, "tenant-one", "subject-one"), Some("olga"), Some("olga.k"), Some("Olga K"), Some("olga@example.org"),
+      RuleOutcome.Review, Some("guests"), Instant.parse("2026-01-02T03:04:05.678901Z"), Instant.parse("2026-02-03T04:05:06.789012Z"))
+    val others = Vector(row.copy(key = row.key.copy(provider = ProviderName.parse("acme-2").get)), row.copy(key = row.key.copy(scope = "tenant-two")),
+      row.copy(key = row.key.copy(subject = "subject-two")), row.copy(key = IdentityKey(row.key.provider, "tenant-onesubject-", "one")), row.copy(account = None),
+      row.copy(account = Some("olga-2")), row.copy(login = None), row.copy(name = None), row.copy(email = None), row.copy(login = row.name, name = row.login),
+      row.copy(outcome = RuleOutcome.Admit), row.copy(rule = None), row.copy(rule = Some("staff")), row.copy(createdAt = row.createdAt.plusNanos(1000)),
+      row.copy(checkedAt = row.checkedAt.plusNanos(1000)), row.copy(createdAt = row.checkedAt, checkedAt = row.createdAt))
+    assertEquals((row +: others).map(new AccountRecord.Identity(_): AccountRecord).distinct.size, others.size + 1)
+    assertEquals(new AccountRecord.Identity(row.copy()): AccountRecord, new AccountRecord.Identity(row))
   }
 
   test("an export of a store without a row is one empty piece after the other, and the preferences of another service are not this service's") {

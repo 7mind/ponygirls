@@ -356,7 +356,7 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
       summary <- migration(source, target, small, lines).run
       _ = assertEquals(summary.content.count(StoreMigration.Revisions), written.items.count(_.answer.isRight).toLong)
       _ = assertEquals(summary.content.count(StoreMigration.Writes), written.items.size.toLong)
-      _ = assertEquals(ponygirls.auth.AccountRecord.Kinds.map(summary.content.count), Vector(3L, 2L, 2L, 3L, 1L, 3L))
+      _ = assertEquals(ponygirls.auth.AccountRecord.Kinds.map(summary.content.count), Vector(3L, 5L, 2L, 6L, 1L, 3L, 4L))
       _ <- target.importState.map(state => assert(state.isInstanceOf[ImportState.Complete], state))
       // No line of the run holds a value of the store: names of steps and kinds, and numbers.
       _ = assert(lines.asScala.forall(_.matches("[a-z]+( [a-z]+)*( [a-z-]+=[0-9a-z,]+)*")), lines.asScala.toVector)
