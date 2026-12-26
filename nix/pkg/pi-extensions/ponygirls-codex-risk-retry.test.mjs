@@ -20,6 +20,13 @@ const usage = { input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3
 // Specified Behavioral-Active / Blackbox-Group: real Pi lifecycle, scripted provider, no network.
 async function fixture(t, replies, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), "codex-risk-retry-"));
+  // getAgentDir() in the goals extension reads this independently of the SDK loader's agentDir.
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+  });
   const settingsManager = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const loader = new sdk.DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager,
     additionalExtensionPaths: [
