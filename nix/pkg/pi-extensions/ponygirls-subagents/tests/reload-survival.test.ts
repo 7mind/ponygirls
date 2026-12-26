@@ -258,6 +258,8 @@ for (const hasHooks of [false, true]) test(`a retained supervisor ${hasHooks ? "
       legacyBinding = retained()?.get(root);
       assert.ok(legacyBinding);
       const sup = legacyBinding.supervisor;
+      // A binding retained from before model-facing numbers has no presentation adapter either.
+      Reflect.deleteProperty(legacyBinding, "refs");
       legacyBinding.supervisor = {
         refreshBackendAuthority: () => sup.refreshBackendAuthority(),
         ...(hasHooks ? { childContextEvidence: oldInspection } : {}),
@@ -300,6 +302,7 @@ for (const hasHooks of [false, true]) test(`a retained supervisor ${hasHooks ? "
   assert.equal(oldInspection.mock.callCount(), 0);
   assert.equal(reports[2]!.error, false, reports[2]!.content);
   assert.equal(JSON.parse(reports[2]!.content).path, "/root/child");
+  assert.match(JSON.parse(reports[2]!.content).agentId, /^[1-9]\d*$/);
   assert.deepEqual(inspected, [undefined, []]);
   assert.deepEqual(errors, []);
 });

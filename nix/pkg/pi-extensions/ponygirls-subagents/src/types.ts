@@ -326,5 +326,7 @@ export interface JournalEventView {
   agentId: AgentId | null;
   taskRunId: TaskRunId | null;
   summary: string;
+  /** A mailbox event's native endpoints; the model sees the route in the summary. */
+  route?: { from: string; to: string };
   at: string;
 }

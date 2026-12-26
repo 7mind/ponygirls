@@ -16,7 +16,9 @@ import { join, relative } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
 import { CAPACITY_SESSION_SETTING } from "../src/capacity-settings.ts";
-import { Supervisor } from "../src/supervisor.ts";
+import { Supervisor, type WorkerPort } from "../src/supervisor.ts";
+import { isUuid, profileIds } from "../../model-ids.ts";
+import { parseNotices } from "../src/render.ts";
 import { GateController } from "../src/gate.ts";
 import { DEFAULT_LIMITS, type CapacitySnapshot } from "../src/scheduler.ts";
 import { WorkerHandle } from "../src/worker-launch.ts";
@@ -483,6 +485,96 @@ test("an incompatible retained pre-bridge binding fails clearly without cancelli
     await second.handlers.get("session_start")!({}, second.ctx);
     await second.handlers.get("session_shutdown")!({ reason: "quit" }, second.ctx);
     rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("governing controls, worker questions, notices and resumed sessions agree on typed references", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-tool-refs-"));
+  writeFileSync(join(dir, "subagents-policy.json"), JSON.stringify({ allowedModels: null }));
+  const calls: Parameters<WorkerPort["setToolRequestHandler"]>[0][] = [];
+  const events: Parameters<WorkerPort["setEventHandler"]>[0][] = [];
+  t.mock.method(WorkerHandle.prototype, "setToolRequestHandler", (handler: typeof calls[number]) => calls.push(handler));
+  t.mock.method(WorkerHandle.prototype, "setEventHandler", (handler: typeof events[number]) => events.push(handler));
+  t.mock.method(WorkerHandle.prototype, "launch", async () => {});
+  t.mock.method(WorkerHandle.prototype, "request", async () => ({ ok: true, materialized: false }));
+  let ext = await loadExtension(dir);
+  const ids = profileIds(dir, "sess-1");
+  let request = 0;
+  const invoke = async (tool: string, args: object, failure?: RegExp) => {
+    const result = await ext.tools.get(tool)!(String(++request), args, undefined, undefined, ext.ctx);
+    const text = result.content[0]!.text;
+    if (failure) {
+      assert.equal(result.isError, true);
+      assert.match(text, failure);
+      return;
+    }
+    assert.equal(result.isError, undefined, text);
+    return JSON.parse(text);
+  };
+  try {
+    const ordinary = { task_name: "a", profile: "reader", message: "work" };
+    const a = await invoke("spawn_agent", ordinary);
+    const b = await invoke("spawn_agent", { ...ordinary, task_name: "b", gate: { model: { provider: "p", id: "m" }, thinkingLevel: "low", prompt: "review" } });
+    const agent = ids.resolve("agent", a.agentId), run = ids.resolve("run", a.taskRunId);
+    assert.ok(isUuid(agent) && isUuid(run));
+    assert.match(a.agentId, /^[1-9]\d*$/);
+    assert.match(a.taskRunId, /^[1-9]\d*$/);
+    const gate = { action: "set_limits", max_rounds: 2 };
+    await invoke("manage_gate", { ...gate, target: b.agentId }, /^NOT_FOUND:/);
+    assert.equal((await invoke("manage_gate", { ...gate, target: b.taskRunId })).taskRunId, b.taskRunId);
+    const foreign = profileIds(dir, "other").short("agent", agent);
+    await invoke("interrupt_agent", { target: foreign }, /^NOT_FOUND:/);
+    const question = await calls[0]!({ tool: "send_message", args: { target: "parent", mode: "note", request_reply: true, message: "question" }, toolCallId: "ask", usage: null }, { taskRunId: run, executionGeneration: 1 });
+    assert.equal(question.isError, false);
+    const { messageId } = JSON.parse(String(question.content));
+    const nativeMessage = ids.resolve("message", messageId);
+    assert.ok(isUuid(nativeMessage));
+    const notice = JSON.stringify(ext.sent.at(-1)!.message);
+    assert.ok(!notice.includes(agent) && !notice.includes(nativeMessage));
+    assert.ok(notice.includes(`(${a.agentId})`));
+    assert.match(notice, new RegExp(`\\b${messageId}\\b`));
+    const { agents } = await invoke("list_agents", {});
+    assert.equal(agents[0].id, a.agentId);
+    assert.equal(agents[0].openQuestion.messageId, messageId);
+    assert.equal(agents[1].gateTaskRunId, b.taskRunId);
+    assert.equal(agents[2].managedGateFor, b.taskRunId);
+    const targets = [{ agentId: a.agentId, taskRunId: a.taskRunId }];
+    const waiting = await invoke("wait_agent", { targets, condition: "all_settled" });
+    assert.equal(waiting.messages[0].messageId, messageId);
+    assert.equal(waiting.messages[0].from, a.agentId);
+    assert.equal(waiting.messages[0].replyTo, null);
+    assert.deepEqual(waiting.joinTaskRunIds, [a.taskRunId]);
+    assert.match(waiting.joinToken, /^[1-9]\d*$/);
+    const answer = { mode: "note", reply_to: messageId, message: "answer" };
+    // Regression: a reply naming B and A's question was delivered to A even though B was the target.
+    await invoke("send_message", { ...answer, target: b.agentId }, /^NOT_FOUND:/);
+    await invoke("send_message", { ...answer, target: a.agentId, reply_to: a.taskRunId }, /^NOT_FOUND:/);
+    const reply = await invoke("send_message", { ...answer, target: agent });
+    assert.match(reply.messageId, /^[1-9]\d*$/);
+    await invoke("send_message", { ...answer, target: a.agentId, reply_to: nativeMessage }, /^NOT_FOUND:/);
+    const previous = (await invoke("interrupt_agent", { target: b.agentId })).previous;
+    assert.equal(previous.id, b.agentId);
+    assert.equal(previous.currentTaskRunId, b.taskRunId);
+    events[1]!({ kind: "settled", taskRunId: ids.resolve("run", b.taskRunId), executionGeneration: 1, detail: { status: "interrupted" } });
+    events[0]!({ kind: "settled", taskRunId: run, executionGeneration: 1, detail: { status: "succeeded", lastAssistantText: agent } });
+    const joined = await invoke("wait_agent", { targets, condition: "all_settled" });
+    assert.equal(joined.reason, "settled");
+    assert.ok(!JSON.stringify(joined.events).includes(agent));
+    assert.ok(ext.sent.some(({ message }) => parseNotices((message as { content: { text: string }[] }).content[0]!.text)
+      .some(n => n.kind === "ended" && n.taskRunId === a.taskRunId)));
+    assert.equal((await invoke("close_agent", { target: agent })).closed, a.agentId);
+    await ext.handlers.get("session_shutdown")!({ reason: "quit" }, ext.ctx);
+    ext = await loadExtension(dir);
+    await ext.handlers.get("session_start")!({ reason: "resume" }, ext.ctx);
+    for (const [target, task_run_id] of [[agent, run], [a.agentId, a.taskRunId]]) {
+      const page = await invoke("read_agent", { target, task_run_id, view: "result" });
+      assert.equal(page.status.id, a.agentId);
+      assert.equal(page.result.taskRunId, a.taskRunId);
+      assert.equal(page.result.text, agent);
+    }
+  } finally {
+    await ext.handlers.get("session_shutdown")!({ reason: "quit" }, ext.ctx);
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

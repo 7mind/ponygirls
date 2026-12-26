@@ -55,7 +55,7 @@ test("an omitted isolation inherits a stricter owner's", async () => {
   const res = await byAgent(s.agentId)[0]!.call("spawn_agent", { task_name: "k", message: "m", profile: "reader", repo_id: "r1" });
   assert.equal(res.isError, false, res.content);
   const kidId = (JSON.parse(res.content) as { agentId: string }).agentId;
-  assert.equal(sup.list("governor").find((v) => v.id === kidId)!.isolation, "sandbox");
+  assert.equal(sup.list("governor").find((v) => v.id === sup.refs.resolve("agent", kidId))!.isolation, "sandbox");
 });
 
 test("with isolation none a writer needs no policy: its tools run on the host in the governor's directory", async () => {
