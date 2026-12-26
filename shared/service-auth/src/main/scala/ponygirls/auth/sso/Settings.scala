@@ -13,9 +13,10 @@ enum PasswordForm(val text: String) {
   case Folded extends PasswordForm("folded")
 }
 
-/** `fingerprint`: what the provider was built from. */
+/** `fingerprint`: what the provider was built from. `scope`: the one issuer scope of every identity of this provider,
+  * as its descriptor stated it when the provider was built; none for a provider that has no one scope. */
 final case class ConfiguredProvider(name: ProviderName, kind: ProviderKindName, enabled: Boolean, label: String,
-  fingerprint: ProviderFingerprint)
+  fingerprint: ProviderFingerprint, scope: Option[String])
 
 /** Where in the configuration, and why; rendered as fixed text without a value. */
 final case class SignInConfigFault(member: String, reason: SignInConfigReason)

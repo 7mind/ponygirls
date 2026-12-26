@@ -9,11 +9,14 @@ import java.net.{Inet4Address, InetAddress}
 import java.time.{Clock, Duration, Instant}
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable
+import scala.concurrent.duration.*
 
 /** Unauthenticated account endpoints that take a per-address request window (design §4.7). Password sign-in has a window
-  * of its own, `AttemptLimiter.login`. */
+  * of its own, `AttemptLimiter.login`. The two endpoints of provider sign-in, `SsoStart` and `SsoCallback`, have a wider
+  * window than the others (`AttemptLimiter.SignInRequestsPerAddress`): the people of an office behind one address sign in
+  * within the same minutes, and a request there derives nothing. */
 enum CredentialEndpoint {
-  case Signup, Recover, Inspect, Redeem
+  case Signup, Recover, Inspect, Redeem, SsoStart, SsoCallback
 }
 
 /** An admitted password sign-in attempt (`AttemptLimiter.LoginAttempt`). */
@@ -39,6 +42,7 @@ final class AttemptLimiter(capacity: Int, loginAttempts: Int, clock: Clock) {
 
   private val logins = new FixedWindows(loginAttempts, RequestWindow, capacity)
   private val requests = new FixedWindows(RequestsPerAddress, RequestWindow, capacity)
+  private val signInRequests = new FixedWindows(SignInRequestsPerAddress, RequestWindow, capacity)
   private val addressSignups = new FixedWindows(SignupsPerAddress, AddressSignupWindow, capacity)
   private val globalSignups = new FixedWindows(SignupsGlobal, GlobalSignupWindow, 1)
   private val proofs = new FixedWindows(ProofFailuresPerActor, ProofWindow, capacity)
@@ -62,7 +66,11 @@ final class AttemptLimiter(capacity: Int, loginAttempts: Int, clock: Clock) {
   }
   /** Counts one request; the wait until the window admits again when it is refused. */
   def request(address: String, endpoint: CredentialEndpoint): Option[Duration] = synchronized {
-    requests.take(endpoint.toString + "\u0000" + ClientBucket.of(address), clock.instant()).left.toOption
+    val windows = endpoint match {
+      case CredentialEndpoint.SsoStart | CredentialEndpoint.SsoCallback => signInRequests
+      case CredentialEndpoint.Signup | CredentialEndpoint.Recover | CredentialEndpoint.Inspect | CredentialEndpoint.Redeem => requests
+    }
+    windows.take(endpoint.toString + "\u0000" + ClientBucket.of(address), clock.instant()).left.toOption
   }
   /** Takes a slot of both successful-signup windows, or neither; kept by a signup that succeeded. */
   def reserveSignup(address: String): Either[Duration, AttemptReservation] = synchronized {
@@ -88,6 +96,8 @@ object AttemptLimiter {
   /** Production bound of every per-key map. */
   val Capacity = 16384
   val RequestsPerAddress = 10
+  /** Requests a minute for a client at each of the two endpoints of provider sign-in. */
+  val SignInRequestsPerAddress = 30
   val RequestWindow: Duration = Duration.ofMinutes(1)
   val SignupsPerAddress = 5
   val AddressSignupWindow: Duration = Duration.ofDays(1)
@@ -143,8 +153,9 @@ object AttemptLimiter {
   }
 }
 
-/** The two global bounds on PBKDF2 work (design §4.7; owner decision Q280). Each has places of its own and takes none
-  * of the other's: a flood of sign-ins leaves the derivations of signed-in callers their places, and the reverse.
+/** The two global bounds on PBKDF2 work (design §4.7; owner decision Q280) and the bound on the operations of provider
+  * sign-in that ask a provider. Each has places of its own and takes none of another's: a flood of sign-ins leaves the
+  * derivations of signed-in callers their places, and the reverse, and neither waits for a provider.
   *
   *  - [[run]] bounds the account operations of callers without a session (password sign-in in both modes, sign-up,
   *    redemption, recovery): `Concurrency` running operations and at most `QueueLength` waiting. Its bracket is the
@@ -157,10 +168,24 @@ object AttemptLimiter {
   *    so one account's derivations run one after another and one account holds at most one place and one waiter
   *    of the bound, whatever it sends.
   *
-  * Anything beyond a bound is refused, and the caller answers `503`. A waiting operation has no deadline of its own:
-  * cancelling it (a request timeout) frees its place at once. The waiting are served in the order they began to wait.
+  *  - [[provider]] bounds the operations that ask an identity provider (the address a sign-in starts at, the exchange of
+  *    a code with every check of the answer): `ProviderConcurrency` at once and at most `ProviderQueueLength` waiting.
+  *    Its bracket is that operation alone: no unit of work of the account storage is open, or waited for, while a place
+  *    is held or waited for. An operation is cancelled when it has not ended `ProviderDeadline` after it got its place.
+  *
+  * Anything beyond a bound is refused, and the caller answers `503` (a callback of provider sign-in: the outcome
+  * `unavailable`). A waiting operation has no deadline of its own: cancelling it (a request timeout) frees its place at
+  * once. The waiting are served in the order they began to wait.
   */
-final class CredentialGate private (signIns: CredentialGate.Bound, signedInCallers: CredentialGate.Bound, shares: CredentialGate.Shares) {
+final class CredentialGate private (signIns: CredentialGate.Bound, signedInCallers: CredentialGate.Bound, shares: CredentialGate.Shares,
+    providers: CredentialGate.Bound, providerDeadline: FiniteDuration) {
+  /** One operation that asks an identity provider. `None` when the bound refused it, and it was not begun, and when it
+    * had not ended `providerDeadline` after it got its place, and was cancelled. A failure of the operation is
+    * propagated unchanged. */
+  def provider[A](operation: IO[A]): IO[Option[A]] = providers.admitted.use(entered =>
+    if (entered) providers.permitted(operation.map(Option(_)).timeoutTo(providerDeadline, IO.pure(None))) else IO.pure(None))
+  /** Running plus waiting operations that ask a provider. */
+  private[auth] def providerOccupancy: IO[Int] = providers.occupancy
   /** `None` when the gate refused the work; failures of the work itself are propagated unchanged. */
   def run[A](work: IO[A]): IO[Option[A]] = signIns.run(work)
   /** One password derivation that the signed-in caller `account` causes; `derivation` is the derivation alone.
@@ -200,6 +225,12 @@ object CredentialGate {
   val SignedInQueueLength = 16
   /** The derivations of one account that wait, in the gate of signed-in callers, for the one the account has running. */
   val SignedInWaitingPerAccount = 1
+  /** The operations of provider sign-in that ask a provider at once, and that wait. */
+  val ProviderConcurrency = 4
+  val ProviderQueueLength = 16
+  /** How long such an operation may take once it has its place: one sign-in makes at most a handful of calls, each
+    * bounded by the transport. */
+  val ProviderDeadline: FiniteDuration = 20.seconds
   /** One bound: `running` has the places, `admitted` counts the running and the waiting, at most `capacity`. */
   private final class Bound(running: Semaphore[IO], counted: Ref[IO, Int], capacity: Int) {
     /** Counted among the running and the waiting until released; false when the bound is full, and then not counted. */
@@ -238,10 +269,16 @@ object CredentialGate {
   private[auth] def resource(concurrency: Int, queueLength: Int): Resource[IO, CredentialGate] =
     resource(concurrency, queueLength, SignedInConcurrency, SignedInQueueLength)
   /** With both bounds given. */
-  private[auth] def resource(concurrency: Int, queueLength: Int, signedInConcurrency: Int, signedInQueueLength: Int): Resource[IO, CredentialGate] = {
-    require(concurrency > 0 && queueLength >= 0 && signedInConcurrency > 0 && signedInQueueLength >= 0, "invalid gate bounds")
-    Resource.eval((bound(concurrency, queueLength), bound(signedInConcurrency, signedInQueueLength), Ref.of[IO, Map[String, Share]](Map.empty)).tupled)
-      .map((signIns, signedIn, shares) => new CredentialGate(signIns, signedIn, new Shares(shares)))
+  private[auth] def resource(concurrency: Int, queueLength: Int, signedInConcurrency: Int, signedInQueueLength: Int): Resource[IO, CredentialGate] =
+    resource(concurrency, queueLength, signedInConcurrency, signedInQueueLength, ProviderConcurrency, ProviderQueueLength, ProviderDeadline)
+  /** With the bound of provider operations and their deadline given too. */
+  private[auth] def resource(concurrency: Int, queueLength: Int, signedInConcurrency: Int, signedInQueueLength: Int,
+      providerConcurrency: Int, providerQueueLength: Int, providerDeadline: FiniteDuration): Resource[IO, CredentialGate] = {
+    require(concurrency > 0 && queueLength >= 0 && signedInConcurrency > 0 && signedInQueueLength >= 0 && providerConcurrency > 0 &&
+      providerQueueLength >= 0, "invalid gate bounds")
+    Resource.eval((bound(concurrency, queueLength), bound(signedInConcurrency, signedInQueueLength), Ref.of[IO, Map[String, Share]](Map.empty),
+      bound(providerConcurrency, providerQueueLength)).tupled)
+      .map((signIns, signedIn, shares, providers) => new CredentialGate(signIns, signedIn, new Shares(shares), providers, providerDeadline))
   }
 }
 

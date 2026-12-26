@@ -80,7 +80,7 @@ object AccountTransferSupport {
   private val Assigned = identity("subject-alice", "alice.at.acme")
   private def rule(name: String, outcome: RuleOutcome): AdmissionRule =
     AdmissionRule(RuleName.parse(name).get, Provider, RuleSubject.Asserting(Vector(Requirement(MemberOf, Set(name)))), outcome)
-  private val SignIn = ExternalSignIn(URI.create("https://transfer.example.org"), Vector(ConfiguredProvider(Provider, ProviderKind, true, "Acme", Built)),
+  private val SignIn = ExternalSignIn(URI.create("https://transfer.example.org"), Vector(ConfiguredProvider(Provider, ProviderKind, true, "Acme", Built, None)),
     Vector(rule("leavers", RuleOutcome.Deny), rule("staff", RuleOutcome.Admit), rule("guests", RuleOutcome.Review)), RuleOutcome.Deny, Duration.ofDays(7), PasswordForm.Shown,
     Map(Assigned.key -> "alice"))
 

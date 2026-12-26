@@ -5,6 +5,7 @@ import izumi.functional.bio.{Error2, F}
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.auth.boundary.{BoundaryRefused, ConfigRefused, Presented}
+import ponygirls.auth.sso.{SignInAnswer, SignInReturn, SignInStart, SignInStarted}
 import ponygirls.storage.StorageFailure
 
 /** Only refusals declared by the account, selection and storage ports. In particular a failed connection, a
@@ -27,6 +28,14 @@ trait AccountPolicy[F[+_, +_], S <: AccountSnapshot[S]] {
   def imperativeRequest(s: S, settings: ImperativeSettings, method: String, path: String, body: Option[Json], actor: Vector[String],
     presented: Option[String], clientAddress: String): F[AccountProblem, AccountReply]
   def indexingRequest(s: S, method: String, path: String, body: Option[Json], actor: Vector[String], presented: Option[String],
+    clientAddress: String): F[AccountProblem, AccountReply]
+  /** `POST /sso/{provider}/start` under the snapshot `s`; `404 not-found` in a service without the sign-in dispatcher. */
+  def signInStart(s: S, request: SignInStart): F[AccountProblem, SignInStarted]
+  /** `GET /sso/{provider}/callback` under the snapshot `s`; `AccountFailure("not-found")` in a service without the
+    * sign-in dispatcher, and no other refusal. */
+  def signInReturn(s: S, request: SignInReturn): F[AccountProblem, SignInAnswer]
+  /** `GET /admin/sign-in`; `404 not-found` in a service without the sign-in dispatcher. */
+  def signInMethods(s: S, method: String, path: String, body: Option[Json], actor: Vector[String], presented: Option[String],
     clientAddress: String): F[AccountProblem, AccountReply]
   def logout(captured: Captured, actor: Option[Vector[String]]): F[AccountProblem, Unit]
   def account(captured: Captured): F[AccountProblem, AccountView]
@@ -106,6 +115,9 @@ trait CredentialLimits[F[+_, +_]] {
   def proof[E, A](actor: String)(work: AttemptHold => F[E, A]): F[E, Either[Duration, A]]
   def run[E, A](work: F[E, A]): F[E, Option[A]]
   def signedIn[E, A](owner: String)(work: F[E, A]): F[E, Option[A]]
+  /** One operation of provider sign-in that asks a provider, in the bound of such operations: none when the bound
+    * refused it, and when its deadline ended it. */
+  def provider[E, A](work: F[E, A]): F[E, Option[A]]
 }
 
 /** The only integration step here is making one derivation on the blocking pool. A unit that needs another

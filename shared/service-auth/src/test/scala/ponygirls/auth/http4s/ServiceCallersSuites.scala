@@ -57,7 +57,7 @@ final class PostgresServiceCallersSuite extends ServiceCallersContract {
   }
   private def empty(c: Connection): Unit = {
     Using.resource(c.createStatement())(_.execute("""TRUNCATE ponygirls_imperative_users,ponygirls_imperative_enrollments,
-      ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens,ponygirls_indexing_preferences,consumer_declared_ids"""))
+      ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens,ponygirls_indexing_preferences,ponygirls_account_identities,consumer_declared_ids"""))
     c.commit()
   }
   private def records(c: Connection): Map[String, Boolean] = Using.resource(c.prepareStatement("SELECT id,removed FROM consumer_declared_ids")) { statement =>

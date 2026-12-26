@@ -7,6 +7,7 @@ import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.spec.{GCMParameterSpec, SecretKeySpec}
 import ponygirls.auth.boundary.DigestReader
+import ponygirls.auth.sso.FlowSeal
 
 /** Row-shaped encrypted TOTP secret: `keyId`, 12-byte `nonce`, and ciphertext with the 16-byte GCM tag. */
 final case class SealedTotp(keyId: String, nonce: Array[Byte], data: Array[Byte])
@@ -16,6 +17,8 @@ final case class SealedTotp(keyId: String, nonce: Array[Byte], data: Array[Byte]
 final class TotpVault private (key: SecretKeySpec, val keyId: String, service: String) {
   import TotpVault._
   private val random = new SecureRandom()
+  /** The seal of the flow cookies of provider sign-in, under a key of its own derived from this one. */
+  val flows: FlowSeal = FlowSeal.derived(key.getEncoded, service)
 
   def seal(userId: String, secret: Array[Byte]): SealedTotp = {
     require(secret.length == Totp.SecretBytes, "TOTP secret must be 20 bytes")
