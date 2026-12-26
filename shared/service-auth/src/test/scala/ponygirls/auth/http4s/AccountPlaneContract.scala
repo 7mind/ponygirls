@@ -3,7 +3,8 @@ package ponygirls.auth.http4s
 import cats.effect.{Deferred, IO, Resource}
 import cats.effect.unsafe.{IORuntime, IORuntimeConfig, Scheduler}
 import cats.syntax.all.*
-import io.circe.Json
+import distage.{Activation, DIKey, ModuleDef, PlannerInput, StandardAxis}
+import io.circe.{Json, JsonObject}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.time.{Clock, Duration, Instant, ZoneOffset}
@@ -13,6 +14,8 @@ import org.http4s.{Header, Headers, Method, Request, Response, Status, Uri}
 import org.typelevel.ci.CIString
 import ponygirls.auth.*
 import ponygirls.auth.boundary.*
+import ponygirls.auth.sso.{Flow, IdentityProviders, MemoryHosts, ProviderName, ReturnPath, SignInProviders}
+import ponygirls.runtime.{CatsIOInjector, CheckedIO}
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -116,7 +119,9 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   private lazy val declared: Declared = declare(Vector.empty)
   private lazy val switchedOff = PlaneSnapshot(declared.users, declared.directory, None, declared.tokens)
   private lazy val switchedOn = switchedOff.copy(imperative = Some(ImperativeSettings("svc", false, true, false, 10, Duration.ofHours(24), "Service",
-    Set.empty, TotpVault.load(Path.of(write("totp.key", Secrets.generate())), "svc"))))
+    Set.empty, TotpVault.load(Path.of(write("totp.key", vaultKey)), "svc"))))
+  /** The accounts key of these suites, for a case that seals what the service would. */
+  private lazy val vaultKey = Secrets.generate()
 
   /** The failure codes of these suites: the protocol's codes for the shared refusals. */
   private def failureCode(error: Throwable): String = error match {
@@ -225,8 +230,8 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   }
   /** What a world varies. */
   private final case class Choices(retryAfterOn503: Boolean, order: SecureAttribute, respond: (Status, Json) => Response[IO],
-    codes: Throwable => String, passwords: BearerSecretPasswords)
-  private val Defaults = Choices(retryAfterOn503 = true, SecureAttribute.Last, plainJson, failureCode, BearerSecretPasswords.Accepted)
+    codes: Throwable => String, passwords: BearerSecretPasswords, policy: OriginPolicy)
+  private val Defaults = Choices(retryAfterOn503 = true, SecureAttribute.Last, plainJson, failureCode, BearerSecretPasswords.Accepted, Policy)
 
   /** One service and plane over a store, with a fresh credential runtime (limiter windows, gate) on the fixed clock, or
     * on the clock its case moves. `rowWrites` is the leg's count of the writes of imperative user rows. */
@@ -241,7 +246,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     val service = new DeclarativeAccountService[PlaneSnapshot](store, () => snapshot.get, runtime, IndexingService.Haystack, Indexing,
       choices.passwords, DeclaredInstallation.Reconciled, AccountLifecycle.Unobserved)
     val plane = new AccountPlane[PlaneSnapshot](service, AccountPlaneSettings[PlaneSnapshot](
-      current = () => snapshot.get, origins = _ => Policy, cookies = Cookies, cookieOrder = choices.order, respond = choices.respond,
+      current = () => snapshot.get, origins = _ => choices.policy, cookies = Cookies, cookieOrder = choices.order, respond = choices.respond,
       failureCode = choices.codes, status = status, audit = event => IO(events.add(event)).void,
       endSession = secret => IO.defer(if (failEnd.getAndSet(false)) IO.raiseError(new IllegalStateException("synthetic end failure")) else IO(ended.add(secret)).void),
       clientAddress = r => r.headers.get(CIString(ClientName)).fold("client-a")(_.head.value), admitted = _ => admitted.incrementAndGet(),
@@ -346,12 +351,13 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   /** `service` is the hasher of the imperative accounts: PBKDF2, or the test hasher for a case that makes many
     * derivations and states their number, not their cost. A declared sign-in is PBKDF2 in every world. */
   private def world(choices: Choices = Defaults, gate: Resource[IO, CredentialGate] = CredentialGate.resource, paced: Option[Paced] = None,
-      clock: Clock = FrozenTime.clock, service: PasswordHasher = PasswordHasher.Pbkdf2)(body: World => Unit): Unit = withStorage { (storage, rowWrites) =>
+      clock: Clock = FrozenTime.clock, service: PasswordHasher = PasswordHasher.Pbkdf2, providers: Option[SignInProviders[CheckedIO]] = None)(
+      body: World => Unit): Unit = withStorage { (storage, rowWrites) =>
     // A declared sign-in's password is verified by the runtime, outside the store: counted there.
     val verifications = new AtomicInteger
     def hasher(underlying: PasswordHasher): PasswordHasher = paced.fold(underlying)(_.over(underlying))
     val derivations = new PasswordDerivations(hasher(service), hasher(counting(verifications)))
-    val (runtime, release) = ImperativeRuntime.resource(clock, derivations, gate).allocated.unsafeRunSync()
+    val (runtime, release) = ImperativeRuntime.resource(clock, derivations, gate, providers).allocated.unsafeRunSync()
     try {
       val w = new World(storage, runtime, choices, verifications, rowWrites)
       w.service.install(w.snapshot.get).unsafeRunSync()
@@ -2120,6 +2126,400 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       assertEquals(signingIn(w, clients.next(), "dora", secret)._1.status, Status.Ok)
     }
   }
+
+  // ---- provider sign-in (sso design, section 7). The providers are of the kind `dummy` of a mock world, which asks
+  // nobody: its start answers the service's own callback with the first person's id as the code, and a callback with
+  // another person's id as the code signs that person in. ----
+
+  /** What a browser sends with a navigation that another site started: no `Origin`, no session cookie. */
+  private val Navigation: Vector[(String, String)] = Vector("Host" -> Host, "Sec-Fetch-Site" -> "cross-site")
+  private val SignInRoot = "/api/account/v1/sso"
+  private val OneScope = "people.test"
+  private def dummyPerson(id: String, login: String, scope: String, teams: String*): Json = Json.obj("id" -> text(id), "scope" -> text(scope),
+    "subject" -> text(s"subject-of-$id"), "login" -> text(login), "name" -> text(s"Person $id"), "asserted" -> Json.obj("team" -> Json.fromValues(teams.map(text))))
+  private def person(id: String, teams: String*): Json = dummyPerson(id, id, OneScope, teams*)
+  private val People: Vector[Json] = Vector(person("stan", "staff"), person("gail", "guests"), person("lee", "leavers"), person("vic", "visitors"))
+  private def teamRule(name: String, provider: String, team: String, outcome: String): RuleConfig = RuleConfig(name, provider, false, Vector("team" -> Vector(team)), None, outcome)
+  /** `people`: every identity of one scope. `mixed`: identities of two scopes. `off`: switched off. */
+  private def signInConfig(origin: String, otherwise: String, people: Vector[Json]): SignInConfig = SignInConfig(Some(origin), 7, otherwise, "folded", Vector(
+      ProviderConfig("people", "dummy", true, "People", Json.obj("people" -> Json.fromValues(people))),
+      ProviderConfig("off", "dummy", false, "Switched off", Json.obj("people" -> Json.arr(person("nobody")))),
+      ProviderConfig("mixed", "dummy", true, "Mixed", Json.obj("people" -> Json.arr(dummyPerson("east", "east", "east.test", "staff"), dummyPerson("west", "west", "west.test"))))),
+    Vector(teamRule("leavers", "people", "leavers", "deny"), teamRule("staff", "people", "staff", "admit"), teamRule("guests", "people", "guests", "review"),
+      RuleConfig("one-of-people", "people", false, Vector.empty, Some(IdentityConfig(None, "subject-of-nobody-here")), "deny"),
+      RuleConfig("one-of-mixed", "mixed", false, Vector.empty, Some(IdentityConfig(Some("west.test"), "subject-of-west")), "review"),
+      RuleConfig("all-of-mixed", "mixed", true, Vector.empty, None, "admit")))
+  private lazy val standardSignIn = signInConfig(Origin, "deny", People)
+  /** A registry of a mock world: the kinds of a production command and the kind `dummy`. */
+  private def withProviders(body: SignInProviders[CheckedIO] => Unit): Unit = {
+    val graph = IdentityProviders.module ++ new ModuleDef { make[MemoryHosts].fromValue(MemoryHosts(Map.empty)) }
+    val (registry, release) = CatsIOInjector().produce(PlannerInput(graph, Activation(StandardAxis.World -> StandardAxis.World.Mock), DIKey[SignInProviders[CheckedIO]]))
+      .toCats[IO].map(_.get[SignInProviders[CheckedIO]]).allocated.unsafeRunSync()
+    try body(registry) finally release.unsafeRunSync()
+  }
+  /** Imperative accounts with provider sign-in as `config` states it, loaded as a service loads it. */
+  private def signedOn(registry: SignInProviders[CheckedIO], config: SignInConfig, allowed: Vector[String] = Vector(Origin),
+      change: ImperativeSettings => ImperativeSettings = identity): PlaneSnapshot =
+    switchedOn.copy(imperative = SignInSettings.load(switchedOn.imperative.map(change), Some(config), Vector.empty, declared.directory, allowed,
+      KeyFilePolicy.LiteralStorePrefix, DigestReader.Bounded, registry).fold(fault => fail(s"refused: $fault"), identity))
+  /** A world whose runtime has the sign-in dispatcher, under a snapshot with provider sign-in. */
+  private def signInWorld(config: SignInConfig = standardSignIn, choices: Choices = Defaults, clock: Clock = FrozenTime.clock, allowed: Vector[String] = Vector(Origin),
+      change: ImperativeSettings => ImperativeSettings = identity)(body: (World, SignInProviders[CheckedIO]) => Unit): Unit = withProviders { registry =>
+    world(choices, clock = clock, providers = Some(registry)) { w =>
+      w.snapshot.set(signedOn(registry, config, allowed, change))
+      body(w, registry)
+    }
+  }
+  private def cookies(response: Response[IO]): Vector[String] = response.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value).toVector
+  private def cookieNamed(response: Response[IO], name: String): Option[String] = cookies(response).find(_.startsWith(name + "="))
+  private def valueOf(cookie: String): String = cookie.takeWhile(_ != ';').dropWhile(_ != '=').drop(1)
+  /** A cookie's name and the set of its attributes. */
+  private def attributes(cookie: String): (String, Set[String]) = {
+    val parts = cookie.split("; ").toVector
+    parts.head.takeWhile(_ != '=') -> parts.tail.toSet
+  }
+  /** An accepted start: the sealed flow of its cookie and the state the provider is to return. */
+  private final case class Started(flow: String, state: String)
+  private def startBody(returnTo: Json): Option[String] = Some(Json.obj("returnTo" -> returnTo).noSpaces)
+  private def started(w: World, provider: String, returnTo: String = "/"): Started = {
+    val (response, body) = w.run(Method.POST, s"$SignInRoot/$provider/start", startBody(text(returnTo)), json*)
+    assertEquals(response.status, Status.Ok)
+    val location = body.hcursor.get[String]("location").fold(throw _, identity)
+    assert(location.startsWith(s"$Origin$SignInRoot/$provider/callback?"), "the kind dummy sends the browser to the provider's own callback")
+    Started(valueOf(cookieNamed(response, "__Host-svc-sso").getOrElse(fail("no flow cookie"))), location.split("state=", 2)(1).takeWhile(_ != '&'))
+  }
+  private def flowCookie(flow: String): (String, String) = "Cookie" -> s"__Host-svc-sso=$flow"
+  /** The callback that signs the person `id` in, as the provider's site sends the browser to it. */
+  private def returning(w: World, provider: String, start: Started, id: String, more: (String, String)*): Response[IO] =
+    w.run(Method.GET, s"$SignInRoot/$provider/callback?code=$id&state=${start.state}", None, ((Navigation :+ flowCookie(start.flow)) ++ more)*)._1
+  private def providerSignIn(w: World, provider: String, id: String): Response[IO] = returning(w, provider, started(w, provider), id)
+  /** Where a callback sends the browser: every answer after its boundary is a `303`. */
+  private def sentTo(response: Response[IO]): String = {
+    assertEquals(response.status, Status.SeeOther)
+    response.headers.get(CIString("Location")).map(_.head.value).getOrElse(fail("no Location"))
+  }
+  private def sessionOf(response: Response[IO]): Option[String] = cookieNamed(response, "__Host-svc").map(valueOf)
+  private val SignedInStan = "/#account-sso=ok&provider=people&user=stan"
+
+  test("provider sign-in: the flow cookie is host-only, HttpOnly, SameSite=Lax, lives ten minutes and is Secure exactly on a secure origin; the callback clears it and sets the Strict session cookie of the request's class") {
+    val session = s"Max-Age=${PersistentCookie.maxAgeSeconds}"
+    signInWorld() { (w, _) =>
+      val (start, _) = w.run(Method.POST, s"$SignInRoot/people/start", startBody(text("/")), json*)
+      assertEquals(cookies(start).map(attributes), Vector("__Host-svc-sso" -> Set("Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=600", "Secure")))
+      val done = providerSignIn(w, "people", "stan")
+      assertEquals(sentTo(done), SignedInStan)
+      assertEquals(cookies(done).map(attributes).toSet, Set("__Host-svc-sso" -> Set("Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0", "Secure"),
+        "__Host-svc" -> Set("Path=/", "HttpOnly", "SameSite=Strict", session, "Secure")))
+      assertEquals(cookieNamed(done, "__Host-svc-sso").map(valueOf), Some(""))
+    }
+    val Plain = "http://svc.test:8080"
+    val both = OriginPolicy.load(Vector("svc.test"), Vector(Origin, Plain), Vector(Plain), cookieSecure = true).fold(r => fail(s"refused: $r"), identity)
+    signInWorld(config = signInConfig(Plain, "deny", People), choices = Defaults.copy(policy = both), allowed = Vector(Origin, Plain)) { (w, _) =>
+      val (start, body) = w.run(Method.POST, s"$SignInRoot/people/start", startBody(text("/")), "Host" -> "svc.test:8080", "Origin" -> Plain, "Content-Type" -> "application/json")
+      assertEquals(cookies(start).map(attributes), Vector("svc-dev-sso" -> Set("Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=600")))
+      val state = body.hcursor.get[String]("location").fold(throw _, identity).split("state=", 2)(1).takeWhile(_ != '&')
+      val (done, _) = w.run(Method.GET, s"$SignInRoot/people/callback?code=stan&state=$state", None, "Host" -> "svc.test:8080",
+        "Cookie" -> s"svc-dev-sso=${valueOf(cookies(start).head)}")
+      assertEquals(sentTo(done), SignedInStan)
+      assertEquals(cookies(done).map(attributes).toSet, Set("svc-dev-sso" -> Set("Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0"),
+        "svc-dev" -> Set("Path=/", "HttpOnly", "SameSite=Strict", session)))
+    }
+  }
+  test("a start from an allowed origin that is not the sign-in origin is forbidden and uses up none of the client's window; the callback at that origin is not found") {
+    val Second = "https://svc.test:9443"
+    val two = OriginPolicy.load(Vector("svc.test"), Vector(Origin, Second), Vector.empty, cookieSecure = true).fold(r => fail(s"refused: $r"), identity)
+    signInWorld(choices = Defaults.copy(policy = two), allowed = Vector(Origin, Second)) { (w, _) =>
+      (1 to 40).foreach { _ =>
+        val (response, body) = w.run(Method.POST, s"$SignInRoot/people/start", startBody(text("/")), "Host" -> "svc.test:9443", "Origin" -> Second, "Content-Type" -> "application/json")
+        assertEquals((response.status, code(body), cookies(response)), (Status.Forbidden, Some("forbidden"), Vector.empty))
+      }
+      val start = started(w, "people")
+      val (elsewhere, body) = w.run(Method.GET, s"$SignInRoot/people/callback?code=stan&state=${start.state}", None, "Host" -> "svc.test:9443", flowCookie(start.flow))
+      assertEquals((elsewhere.status, code(body), cookies(elsewhere)), (Status.NotFound, Some("not-found"), Vector.empty))
+      assertEquals(sentTo(returning(w, "people", start, "stan")), SignedInStan)
+    }
+  }
+  test("the three routes of provider sign-in exist for a provider that is switched on, with provider sign-in configured, the master switch on and a runtime that has the dispatcher; otherwise each is not found") {
+    def statuses(w: World, provider: String, alice: String): (Status, Status, Status) = (
+      w.run(Method.POST, s"$SignInRoot/$provider/start", startBody(text("/")), json*)._1.status,
+      w.run(Method.GET, s"$SignInRoot/$provider/callback?code=stan&state=${Secrets.generate()}", None, Navigation*)._1.status,
+      w.run(Method.GET, "/api/account/v1/admin/sign-in", None, (read :+ session(alice))*)._1.status)
+    signInWorld() { (w, _) =>
+      val on = w.snapshot.get
+      val alice = w.login("alice")
+      assertEquals(statuses(w, "people", alice), (Status.Ok, Status.SeeOther, Status.Ok))
+      Vector("off", "gone", "Not-A-Name").foreach(provider => assertEquals(statuses(w, provider, alice), (Status.NotFound, Status.NotFound, Status.Ok), provider))
+      w.snapshot.set(switchedOn)
+      assertEquals(statuses(w, "people", alice), (Status.NotFound, Status.NotFound, Status.Ok))
+      w.snapshot.set(switchedOff)
+      assertEquals(statuses(w, "people", alice), (Status.NotFound, Status.NotFound, Status.NotFound))
+      w.snapshot.set(on)
+      assertEquals(statuses(w, "people", alice), (Status.Ok, Status.SeeOther, Status.Ok))
+    }
+    // The same settings in a service whose runtime was built without the registry.
+    withProviders { registry => world() { w =>
+      w.snapshot.set(signedOn(registry, standardSignIn))
+      assertEquals(statuses(w, "people", w.login("alice")), (Status.NotFound, Status.NotFound, Status.NotFound))
+    }}
+  }
+  test("start refuses every form of a return path that is not a path of the page's own origin and takes the longest one; the callback sends the browser to the path that start took, whatever its own request says") { signInWorld() { (w, _) =>
+    def refused(returnTo: Json): (Status, Option[String], Vector[String]) = {
+      val (response, body) = w.run(Method.POST, s"$SignInRoot/people/start", startBody(returnTo), json*)
+      (response.status, code(body), cookies(response))
+    }
+    // Each wrong in one respect: no leading slash; a second slash; a backslash second, and later; a fragment; a control
+    // character; another origin outright; one character too many; none.
+    Vector("notes", "//evil.test/", "/\\evil.test", "/a\\b", "/a#b", "/a\nb", "/a\u007fb", "https://evil.test/", "/" + "a" * 512, "").foreach { path =>
+      assertEquals(refused(text(path)), (Status.BadRequest, Some("invalid"), Vector.empty), path)
+    }
+    assertEquals(refused(Json.Null), (Status.BadRequest, Some("invalid"), Vector.empty))
+    val longest = "/" + "a" * 511
+    val start = started(w, "people", returnTo = longest)
+    val (response, _) = w.run(Method.GET, s"$SignInRoot/people/callback?code=stan&state=${start.state}&returnTo=https%3A%2F%2Fevil.test%2F&redirect_uri=%2F%2Fevil.test", None,
+      (Navigation :+ flowCookie(start.flow))*)
+    assertEquals(sentTo(response), longest + "#account-sso=ok&provider=people&user=stan")
+  }}
+  test("the thirty-first start of a client within a minute is refused with the wait") { signInWorld() { (w, _) =>
+    (1 to 30).foreach(_ => started(w, "people"))
+    val (response, body) = w.run(Method.POST, s"$SignInRoot/people/start", startBody(text("/")), json*)
+    assertEquals((response.status, code(body), response.headers.get(CIString("Retry-After")).map(_.head.value), cookies(response)),
+      (Status.TooManyRequests, Some("rate-limited"), Some("60"), Vector.empty))
+    assertEquals(w.run(Method.POST, s"$SignInRoot/people/start", startBody(text("/")), (json :+ from("192.0.2.7"))*)._1.status, Status.Ok)
+  }}
+  test("the callback's boundary asks no proof of same origin, and refuses a second Host or Sec-Fetch-Site, a disallowed host or Origin, a bearer, a body, a second session or flow cookie and a query it cannot read; every answer keeps the address from caches and referrers") { signInWorld() { (w, _) =>
+    val start = started(w, "people")
+    val flow = flowCookie(start.flow)
+    val target = s"$SignInRoot/people/callback?code=stan&state=${start.state}"
+    def shielded(response: Response[IO]): Response[IO] = {
+      assertEquals(response.headers.headers.filter(_.name == CacheControl).map(_.value), List("no-store"))
+      assertEquals(response.headers.headers.filter(_.name == CIString("Referrer-Policy")).map(_.value), List("no-referrer"))
+      response
+    }
+    def refusal(path: String, body: Option[String], headers: (String, String)*)(using munit.Location): (Status, Option[String]) = {
+      val (response, answer) = w.run(Method.GET, path, body, headers*)
+      assertEquals(sessionOf(shielded(response)), None)
+      (response.status, code(answer))
+    }
+    val forbidden = (Status.Forbidden, Some("forbidden"))
+    val unauthorized = (Status.Unauthorized, Some("unauthorized"))
+    val invalid = (Status.BadRequest, Some("invalid"))
+    assertEquals(refusal(target, None, (Navigation :+ flow :+ ("Host" -> Host))*), forbidden)
+    assertEquals(refusal(target, None, (Navigation :+ flow :+ ("Sec-Fetch-Site" -> "cross-site"))*), forbidden)
+    assertEquals(refusal(target, None, "Host" -> "evil.test", flow), forbidden)
+    assertEquals(refusal(target, None, (Navigation :+ flow :+ ("Origin" -> "https://evil.test"))*), forbidden)
+    assertEquals(refusal(target, None, (Navigation :+ flow :+ ("Authorization" -> ("Bearer " + Configured)))*), unauthorized)
+    assertEquals(refusal(target, Some("{}"), (Navigation :+ flow)*), invalid)
+    assertEquals(refusal(target, None, (Navigation :+ flow :+ ("Cookie" -> s"__Host-svc=${Secrets.generate()}; __Host-svc=${Secrets.generate()}"))*), unauthorized)
+    assertEquals(refusal(target, None, (Navigation :+ flow :+ flow)*), unauthorized)
+    val state = s"state=${start.state}"
+    Vector(s"code=stan&code=stan&$state", s"code=stan&$state&$state", s"code=stan&$state&error=a&error=a", s"code=stan&$state&iss=a&iss=a",
+      s"code=${"c" * 4097}&$state", "code=stan&state=not-a-state", s"code=stan&%63ode=stan&$state", s"code=stan&$state&x=${"p" * 8192}").foreach { query =>
+      assertEquals(refusal(s"$SignInRoot/people/callback?$query", None, (Navigation :+ flow)*), invalid, query.take(60))
+    }
+    val (posted, postedBody) = w.run(Method.POST, target, Some("{}"), (json :+ flow)*)
+    assertEquals((posted.status, code(postedBody), sessionOf(posted)), (Status.BadRequest, Some("invalid"), None))
+    // None of these was the person's callback: the flow is still theirs. A navigation carries what `Navigation` has
+    // and no more; parameters that are not the four are not read.
+    val done = w.run(Method.GET, target + "&session_state=x&code_verifier=y&unknown", None, (Navigation :+ flow)*)._1
+    assertEquals(sentTo(shielded(done)), SignedInStan)
+    assert(sessionOf(done).nonEmpty)
+  }}
+  test("the callback answers a redirect with the outcome's word and a session cookie for ok alone: ok, pending, refused, cancelled, failed, rate-limited, unavailable") {
+    val visitors = (1 to 5).toVector.map(number => s"visitor-$number")
+    signInWorld(config = signInConfig(Origin, "review", People ++ visitors.map(person(_, "visitors")))) { (w, _) =>
+      /** The redirect's address, whether a session cookie is set, and the value the flow cookie is left with. */
+      def outcome(response: Response[IO]): (String, Boolean, Option[String]) = (sentTo(response), sessionOf(response).nonEmpty, cookieNamed(response, "__Host-svc-sso").map(valueOf))
+      def bare(query: String, cookie: Option[String]): Response[IO] =
+        w.run(Method.GET, s"$SignInRoot/people/callback?$query", None, (Navigation ++ cookie.map(flowCookie))*)._1
+      val kept = started(w, "people", returnTo = "/notes?tag=a b")
+      assertEquals(outcome(returning(w, "people", kept, "stan")), ("/notes?tag=a%20b#account-sso=ok&provider=people&user=stan", true, Some("")))
+      assertEquals(w.events.asScala.toVector.map(_.fields.toMap), Vector(Map("event" -> "account.sso.signed-in", "target" -> "stan", "outcome" -> "created",
+        "clientAddress" -> "client-a", "provider" -> "people")))
+      assertEquals(outcome(providerSignIn(w, "people", "gail")), ("/#account-sso=pending&provider=people&user=gail", false, Some("")))
+      assertEquals(outcome(providerSignIn(w, "people", "lee")), ("/#account-sso=refused&provider=people", false, Some("")))
+      val start = started(w, "people")
+      assertEquals(outcome(bare(s"error=access_denied&state=${start.state}", Some(start.flow))), ("/#account-sso=cancelled&provider=people", false, Some("")))
+      assertEquals(outcome(bare(s"error=server_error&state=${start.state}", Some(start.flow))), ("/#account-sso=failed&provider=people", false, Some("")))
+      // Not this browser's attempt: no cookie; a state that is not the cookie's; the cookie of another provider's
+      // attempt; a cookie sealed under the same key for another service. The same forged cookie for this service is taken.
+      val failed = ("/#account-sso=failed", false, Some(""))
+      assertEquals(outcome(bare(s"code=stan&state=${start.state}", None)), failed)
+      assertEquals(outcome(bare(s"code=stan&state=${Secrets.generate()}", Some(start.flow))), failed)
+      val other = started(w, "mixed")
+      assertEquals(outcome(bare(s"code=stan&state=${other.state}", Some(other.flow))), failed)
+      val forged = Flow(ProviderName.parse("people").get, Secrets.generate(), Secrets.generate(), Secrets.generate(), ReturnPath.parse("/").get, FrozenTime.Now.plusSeconds(60))
+      def sealedFor(service: String): String = TotpVault.load(Path.of(write(s"flow-$service.key", vaultKey)), service).flows.seal(forged)
+      assertEquals(outcome(bare(s"code=stan&state=${forged.state}", Some(sealedFor("another-service")))), failed)
+      assertEquals(outcome(bare(s"code=stan&state=${forged.state}", Some(sealedFor("svc")))), (SignedInStan, true, Some("")))
+      // The window of new applications holds five of this client; the sixth that no rule names is not made.
+      ("vic" +: visitors.take(4)).foreach(id => assertEquals(sentTo(providerSignIn(w, "people", id)), s"/#account-sso=pending&provider=people&user=$id"))
+      assertEquals(outcome(providerSignIn(w, "people", "visitor-5")), ("/#account-sso=rate-limited", false, Some("")))
+      val before = w.events.size
+      w.store.broken.set(true)
+      assertEquals(outcome(providerSignIn(w, "people", "stan")), ("/#account-sso=unavailable", false, Some("")))
+      w.store.broken.set(false)
+      assertEquals(w.events.size, before)
+    }
+  }
+  test("a flow is the person's own until ten minutes after its start, and failed from then on; a sign-in that presents a session replaces it, and the service is told") {
+    val clock = new MovedClock
+    signInWorld(clock = clock) { (w, _) =>
+      val late = started(w, "people")
+      clock.advance(Duration.ofSeconds(600))
+      assertEquals((sentTo(returning(w, "people", late, "stan")), w.events.size), ("/#account-sso=failed", 0))
+      val timely = started(w, "people")
+      clock.advance(Duration.ofSeconds(599))
+      val first = returning(w, "people", timely, "stan")
+      assertEquals(sentTo(first), SignedInStan)
+      val earlier = sessionOf(first).getOrElse(fail("no session"))
+      val second = returning(w, "people", started(w, "people"), "stan", session(earlier))
+      val later = sessionOf(second).getOrElse(fail("no session"))
+      assertEquals((sentTo(second), w.ended.asScala.toVector), (SignedInStan, Vector(earlier)))
+      assertEquals(code(w.run(Method.GET, "/api/account/v1", None, (read :+ session(earlier))*)._2), Some("unauthorized"))
+      assertEquals(w.run(Method.GET, "/api/account/v1", None, (read :+ session(later))*)._2.hcursor.downField("user").get[String]("id").toOption, Some("stan"))
+    }
+  }
+  test("a denied identity, a disabled account, a full store and a name space without a free name are one answer to the browser, and four words in the audit") {
+    val sams = (1 to 21).toVector.map(number => dummyPerson(s"sam-$number", "sam", OneScope, "staff"))
+    signInWorld(config = signInConfig(Origin, "deny", People ++ sams :+ person("newcomer", "staff")), change = _.copy(maxUsers = 25)) { (w, _) =>
+      val on = w.snapshot.get
+      (1 to 20).foreach(number => assertEquals(sentTo(providerSignIn(w, "people", s"sam-$number")), s"/#account-sso=ok&provider=people&user=${if (number == 1) "sam" else s"sam-$number"}"))
+      w.events.clear()
+      val noName = providerSignIn(w, "people", "sam-21")
+      val denied = providerSignIn(w, "people", "lee")
+      val alice = w.login("alice")
+      assertEquals(w.run(Method.POST, "/api/account/v1/admin/users/sam/enabled", Some("""{"enabled":false}"""), (json :+ session(alice) :+ actor("alice"))*)._1.status, Status.Ok)
+      val disabled = providerSignIn(w, "people", "sam-1")
+      w.snapshot.set(on.copy(imperative = on.imperative.map(_.copy(maxUsers = 20))))
+      val full = providerSignIn(w, "people", "newcomer")
+      def shape(response: Response[IO]) = (response.status, response.headers.headers.map(header => header.name.toString -> header.value).toSet)
+      assertEquals(Vector(noName, denied, disabled, full).map(sentTo).distinct, Vector("/#account-sso=refused&provider=people"))
+      assertEquals(Vector(denied, disabled, full).map(shape).filter(_ != shape(noName)), Vector.empty)
+      assertEquals(w.events.asScala.toVector.filter(_.kind == AccountEventKind.SsoRefused).map(event => (event.target, event.outcome)), Vector(
+        (None, Some("no-name")), (None, Some("denied")), (Some("sam"), Some("disabled")), (None, Some("full"))))
+    }
+  }
+
+  private def answered(w: World, path: String, headers: Vector[(String, String)]): Json = {
+    val (response, body) = w.run(Method.GET, "/api/account/v1" + path, None, headers*)
+    assertEquals(response.status, Status.Ok, path)
+    body
+  }
+  private def listedUsers(w: World, alice: String): Map[String, JsonObject] = answered(w, "/admin/users", read :+ session(alice)).hcursor.get[Vector[JsonObject]]("users")
+    .fold(throw _, identity).map(user => user("id").flatMap(_.asString).getOrElse(fail("a user without an id")) -> user).toMap
+  private def member(of: JsonObject, name: String): Json = of(name).getOrElse(fail(s"no member $name"))
+  test("without provider sign-in and without an identity row the policy, the profile and the users list are the answers of before; with it the policy names the providers that are on and the form, and the list gains its members and loses none") { signInWorld() { (w, _) =>
+    val on = w.snapshot.get
+    val alice = w.login("alice")
+    def answers(): Vector[Json] = Vector(answered(w, "/policy", read), answered(w, "/profile", read :+ session(alice)), answered(w, "/admin/users", read :+ session(alice)))
+    w.snapshot.set(switchedOn)
+    val Vector(policyBefore, profileBefore, usersBefore) = answers(): @unchecked
+    w.snapshot.set(on)
+    val Vector(policy, profile, users) = answers(): @unchecked
+    def without(value: Json, members: String*): Option[String] = value.asObject.map(found => Json.fromJsonObject(members.foldLeft(found)(_.remove(_))).noSpaces)
+    def has(value: Json, members: String*): Option[Vector[Boolean]] = value.asObject.map(found => members.toVector.map(found.contains))
+    assertEquals(has(policyBefore, "providers", "passwordForm"), Some(Vector(false, false)))
+    assertEquals(without(policy, "providers", "passwordForm"), Some(policyBefore.noSpaces))
+    assertEquals(policy.hcursor.get[Vector[Map[String, String]]]("providers").toOption, Some(Vector(Map("name" -> "people", "label" -> "People"), Map("name" -> "mixed", "label" -> "Mixed"))))
+    assertEquals(policy.hcursor.get[String]("passwordForm").toOption, Some("folded"))
+    // A declared user without an identity: its profile is the one of before.
+    assertEquals(profile.noSpaces, profileBefore.noSpaces)
+    def each(list: Json): Vector[Json] = list.hcursor.get[Vector[Json]]("users").fold(throw _, identity)
+    assertEquals(each(usersBefore).flatMap(has(_, "identities", "standing", "credentials")).distinct, Vector(Vector(false, false, false)))
+    assertEquals(each(users).flatMap(without(_, "identities", "standing", "credentials")), each(usersBefore).map(_.noSpaces))
+    assertEquals(each(users).flatMap(_.asObject).map(user => (member(user, "identities"), member(user, "standing"), member(user, "credentials"))).distinct,
+      Vector((Json.arr(), Json.Null, Json.Null)))
+  }}
+  test("accounts that provider sign-ins made: no credentials of their own in the profile and the list, no reset, the identity with its declaration and the standing; the declaration has the scope exactly for a provider without one scope, and is absent once the provider is not configured") { signInWorld() { (w, registry) =>
+    val stan = sessionOf(providerSignIn(w, "people", "stan")).getOrElse(fail("no session"))
+    assertEquals(sentTo(providerSignIn(w, "people", "gail")), "/#account-sso=pending&provider=people&user=gail")
+    assertEquals(sentTo(providerSignIn(w, "mixed", "east")), "/#account-sso=ok&provider=mixed&user=east")
+    val profile = answered(w, "/profile", read :+ session(stan)).hcursor
+    assertEquals(profile.downField("manage").as[Map[String, Boolean]].toOption.map(manage => (manage("email"), manage("password"), manage("totp"), manage("reset"))), Some((true, false, false, false)))
+    assertEquals(profile.downField("totp").get[String]("state").toOption, Some("none"))
+    val own = profile.get[Vector[JsonObject]]("identities").fold(throw _, identity)
+    assertEquals(own.map(identity => (member(identity, "provider"), member(identity, "label"), member(identity, "login"), member(identity, "name"), member(identity, "checkedAt").isString)),
+      Vector((text("people"), text("People"), text("stan"), text("Person stan"), true)))
+    val alice = w.login("alice")
+    val users = listedUsers(w, alice)
+    def identityOf(user: String): JsonObject = member(users(user), "identities").asArray.flatMap(_.headOption).flatMap(_.asObject).getOrElse(fail(s"$user has no identity"))
+    assertEquals((member(users("stan"), "standing"), member(users("stan"), "credentials"), member(users("stan"), "totpState")), (text("admitted"), text("none"), text("none")))
+    assertEquals((member(users("gail"), "status"), member(users("gail"), "standing")), (text("pending"), text("waiting")))
+    assertEquals((member(users("alice"), "standing"), member(users("alice"), "credentials"), member(users("alice"), "identities")), (Json.Null, Json.Null, Json.arr()))
+    assertEquals(Vector("provider", "scope", "subject", "login", "email", "outcome", "rule").map(member(identityOf("stan"), _)),
+      Vector(text("people"), text(OneScope), text("subject-of-stan"), text("stan"), Json.Null, text("admit"), text("staff")))
+    // One scope: the configuration names the subject alone. No one scope: it names the scope too.
+    assertEquals(member(identityOf("stan"), "declaration"), Json.obj("provider" -> text("people"), "subject" -> text("subject-of-stan")))
+    assertEquals(member(identityOf("east"), "declaration"), Json.obj("provider" -> text("mixed"), "scope" -> text("east.test"), "subject" -> text("subject-of-east")))
+    val (reset, resetBody) = w.run(Method.POST, "/api/account/v1/admin/users/stan/reset", Some(s"""{"currentPassword":"$Password"}"""), (json :+ session(alice) :+ actor("alice"))*)
+    assertEquals((reset.status, code(resetBody)), (Status.Forbidden, Some("forbidden")))
+    // Stan is asserted to have left: the sign-in is refused and the list says so.
+    w.snapshot.set(signedOn(registry, signInConfig(Origin, "deny", person("stan", "leavers") +: People.drop(1) :+ person("sam", "staff"))))
+    assertEquals(sentTo(providerSignIn(w, "people", "stan")), "/#account-sso=refused&provider=people")
+    assertEquals(member(listedUsers(w, alice)("stan"), "standing"), text("denied"))
+    // Provider sign-in off: the rows stay and are listed, and no configuration can name their provider.
+    w.snapshot.set(switchedOn)
+    val kept = listedUsers(w, alice)("stan")
+    assertEquals(member(kept, "identities").asArray.map(_.flatMap(_.asObject).map(found => (member(found, "subject"), found.contains("declaration")))),
+      Some(Vector((text("subject-of-stan"), false))))
+  }}
+  test("the sign-in methods are read by an administrator alone, as the users list is, and show the providers, the rules and the switches without a secret or the path of one; without provider sign-in they are empty") {
+    withProviders { registry => world(providers = Some(registry)) { w =>
+      val secret = "zz-synthetic-client-secret"
+      val secretFile = write("client-secret-of-the-issuer", secret)
+      val issuer = ProviderConfig("issuer", "oidc", false, "Issuer", Json.obj("issuer" -> text("https://issuer.test"), "clientId" -> text("client-of-svc"), "clientSecretFile" -> text(secretFile)))
+      w.snapshot.set(signedOn(registry, standardSignIn.copy(providers = standardSignIn.providers :+ issuer)))
+      def refusal(path: String, headers: Vector[(String, String)]): (Status, Option[String]) = {
+        val (response, body) = w.run(Method.GET, "/api/account/v1" + path, None, headers*)
+        (response.status, code(body))
+      }
+      val (alice, bob) = (w.login("alice"), w.login("bob"))
+      assertEquals(refusal("/admin/sign-in", read), (Status.Unauthorized, Some("unauthorized")))
+      assertEquals(refusal("/admin/sign-in", read :+ session(bob)), (Status.Forbidden, Some("forbidden")))
+      assertEquals(Vector(read, read :+ session(bob)).map(refusal("/admin/users", _)), Vector(read, read :+ session(bob)).map(refusal("/admin/sign-in", _)))
+      val body = answered(w, "/admin/sign-in", read :+ session(alice))
+      val methods = body.hcursor
+      assertEquals((methods.get[String]("origin").toOption, methods.get[Int]("sessionDays").toOption, methods.get[String]("otherwise").toOption, methods.get[String]("passwordForm").toOption),
+        (Some(Origin), Some(7), Some("deny"), Some("folded")))
+      val providers = methods.get[Vector[JsonObject]]("providers").fold(throw _, identity)
+      assertEquals(providers.map(provider => (member(provider, "name"), member(provider, "kind"), member(provider, "enabled"), member(provider, "redirect"))), Vector(
+        (text("people"), text("dummy"), Json.True, text(s"$Origin$SignInRoot/people/callback")), (text("off"), text("dummy"), Json.False, text(s"$Origin$SignInRoot/off/callback")),
+        (text("mixed"), text("dummy"), Json.True, text(s"$Origin$SignInRoot/mixed/callback")), (text("issuer"), text("oidc"), Json.False, text(s"$Origin$SignInRoot/issuer/callback"))))
+      assert(member(providers.last, "settings").asArray.exists(_.contains(Json.obj("name" -> text("clientId"), "value" -> text("client-of-svc")))), "a public setting of the provider is not shown")
+      val rules = methods.get[Vector[JsonObject]]("rules").fold(throw _, identity)
+      def asserting(team: String): Json = Json.arr(Json.obj("attribute" -> text("team"), "values" -> Json.arr(text(team))))
+      assertEquals(rules.map(rule => (member(rule, "name"), member(rule, "everyone"), member(rule, "asserted"), member(rule, "identity"), member(rule, "outcome"))), Vector(
+        (text("leavers"), Json.False, asserting("leavers"), Json.Null, text("deny")),
+        (text("staff"), Json.False, asserting("staff"), Json.Null, text("admit")),
+        (text("guests"), Json.False, asserting("guests"), Json.Null, text("review")),
+        (text("one-of-people"), Json.False, Json.arr(), Json.obj("subject" -> text("subject-of-nobody-here")), text("deny")),
+        (text("one-of-mixed"), Json.False, Json.arr(), Json.obj("scope" -> text("west.test"), "subject" -> text("subject-of-west")), text("review")),
+        (text("all-of-mixed"), Json.True, Json.arr(), Json.Null, text("admit"))))
+      assertEquals(methods.downField("switches").as[Map[String, Boolean]].toOption, Some(Map("signup" -> false, "approval" -> true, "enrollment" -> false, "reset" -> true)))
+      Vector(secret, secretFile, "client-secret-of-the-issuer").foreach(hidden => assert(!body.noSpaces.contains(hidden), "the sign-in methods show a secret or the path of one"))
+      w.snapshot.set(switchedOn)
+      val empty = answered(w, "/admin/sign-in", read :+ session(alice)).hcursor
+      assertEquals((empty.downField("origin").focus, empty.downField("sessionDays").focus, empty.downField("otherwise").focus, empty.downField("passwordForm").focus,
+        empty.downField("providers").focus, empty.downField("rules").focus), (Some(Json.Null), Some(Json.Null), Some(Json.Null), Some(Json.Null), Some(Json.arr()), Some(Json.arr())))
+    }}
+  }
+  /** Moves the store's clock forward, on a leg whose store has a clock that the leg moves; none on a store whose clock
+    * is not the leg's to move. */
+  protected def advanceStoreClock: Option[Duration => Unit] = None
+  test("the session of a provider sign-in answers the account read; where the leg moves the store's clock, until its end, seven days after the sign-in, and not from then on") { signInWorld() { (w, _) =>
+    val secret = sessionOf(providerSignIn(w, "people", "stan")).getOrElse(fail("no session"))
+    def account(): (Status, Option[String]) = {
+      val (response, body) = w.run(Method.GET, "/api/account/v1", None, (read :+ session(secret))*)
+      (response.status, body.hcursor.downField("user").get[String]("id").toOption)
+    }
+    assertEquals(account(), (Status.Ok, Some("stan")))
+    advanceStoreClock.foreach { advance =>
+      advance(Duration.ofDays(7).minusSeconds(1))
+      assertEquals(account(), (Status.Ok, Some("stan")))
+      advance(Duration.ofSeconds(1))
+      assertEquals(account(), (Status.Unauthorized, None))
+    }
+  }}
 }
 
 /** BA: the types this stage added print no credential. */
@@ -2139,5 +2539,10 @@ final class AccountPlaneTypesSuite extends munit.FunSuite {
     assertEquals(AccountPlane.label(Method.POST, "/api/account/v1/signup"), Some("account/signup"))
     assertEquals(AccountPlane.label(Method.GET, "/api/account/v1"), None)
     assertEquals(AccountPlane.label(Method.GET, "/api/account/v1/unknown"), None)
+    // A provider's name is no part of a label.
+    assertEquals(Vector("acme", "people").map(provider => AccountPlane.label(Method.POST, s"/api/account/v1/sso/$provider/start")).distinct, Vector(Some("account/sso/{provider}/start")))
+    assertEquals(Vector("acme", "people").map(provider => AccountPlane.label(Method.GET, s"/api/account/v1/sso/$provider/callback")).distinct, Vector(Some("account/sso/{provider}/callback")))
+    assertEquals(AccountPlane.label(Method.GET, "/api/account/v1/admin/sign-in"), Some("account/admin/sign-in"))
+    assertEquals(AccountPlane.label(Method.GET, "/api/account/v1/sso/acme/start"), None)
   }
 }

@@ -4,15 +4,17 @@ import cats.effect.{IO, SyncIO}
 import cats.syntax.all.*
 import distage.ModuleDef
 import io.circe.Json
+import java.net.URI
 import java.time.Duration
+import ponygirls.auth.sso.{SignInAnswer, SignInReturn, SignInStart, SignInStarted}
 import org.http4s.{Header, MediaType, Method, Request, Response, Status}
 import org.http4s.dsl.io.*
 import org.typelevel.ci.CIString
 import org.typelevel.vault.Key
 import ponygirls.auth.{AccountEvent, AccountFailure, AccountIssued, AccountJson, AccountReply, AccountSnapshot, AccountView, Captured,
   DeclarativeAccountService, ImperativeAccountApi, ImperativeSettings, IndexingAccountEndpoint, LoginAttempt, SignedIn}
-import ponygirls.auth.boundary.{BoundaryRefused, CredentialAccept, CredentialSelection, OriginPolicy, Presented, PresentedHeaders, Refusal,
-  SecureAttribute, SessionCookie, SessionCookies}
+import ponygirls.auth.boundary.{BoundaryRefused, CredentialAccept, CredentialSelection, FlowCookie, OriginPolicy, Presented, PresentedCallback,
+  PresentedHeaders, Refusal, SecureAttribute, SessionCookie, SessionCookies}
 import ponygirls.runtime.{CheckedIO, CheckedModule}
 import scala.concurrent.duration.FiniteDuration
 
@@ -95,6 +97,15 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
       val secure = policy.secureCookie(h)
       (secure, SessionCookie.select(h.cookie, settings.cookies.name(secure), settings.cookies.value))
     }
+    def origins: Vector[String] = all("Origin")
+    private def refusing[A](check: => A): CheckedIO[TransportRefusal | AccountFailure, A] =
+      IO(try Right(check) catch { case refused: (TransportRefusal | AccountFailure) => Left(refused) })
+    def callbackTransport(policy: => OriginPolicy, signInOrigin: Option[URI]): CheckedIO[TransportRefusal | AccountFailure, Unit] = refusing {
+      if (all("Host").size != 1 || all("Sec-Fetch-Site").size > 1) throw BoundaryRefused(Refusal.AmbiguousHost)
+      policy.callbackTransport(headers(r), signInOrigin)
+    }
+    def callbackPresented(policy: => OriginPolicy): CheckedIO[TransportRefusal | AccountFailure, PresentedCallback] =
+      refusing(policy.callbackPresented(headers(r), settings.cookies, r.uri.query.renderString))
   }
 
   private object Accounts extends PlaneAccounts[CheckedIO] {
@@ -118,6 +129,10 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
       CheckedAccess(service.imperativeRequest(s, active, method, path, body, actors, previous, client))
     def indexing(s: S, method: String, path: String, body: Option[Json], actors: Vector[String], previous: Option[String], client: String): CheckedIO[AccessFailure, AccountReply] =
       CheckedAccess(service.indexingRequest(s, method, path, body, actors, previous, client))
+    def signInStart(s: S, request: SignInStart): CheckedIO[AccessFailure, SignInStarted] = CheckedAccess(service.signInStart(s, request))
+    def signInReturn(s: S, request: SignInReturn): CheckedIO[AccessFailure, SignInAnswer] = CheckedAccess(service.signInReturn(s, request))
+    def signInMethods(s: S, method: String, path: String, body: Option[Json], actors: Vector[String], previous: Option[String], client: String): CheckedIO[AccessFailure, AccountReply] =
+      CheckedAccess(service.signInMethods(s, method, path, body, actors, previous, client))
   }
 
   private object Responses extends PlaneResponses[CheckedIO, Response[IO]] {
@@ -130,6 +145,9 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
     def render(reply: AccountReply): Response[IO] = AccountReplies.render(reply, settings.respond)
     def cookie(response: Response[IO], secret: Option[String], secure: Boolean): Response[IO] =
       response.putHeaders(Header.Raw(CIString("Set-Cookie"), SessionCookie.serialize(settings.cookies.name(secure), secret, secure, settings.cookieOrder)))
+    def redirect(location: String): Response[IO] = AccountReplies.redirect(location, settings.respond)
+    def flowCookie(response: Response[IO], value: Option[String], secure: Boolean): Response[IO] =
+      AccountReplies.adding(response, Header.Raw(CIString("Set-Cookie"), FlowCookie.serialize(settings.cookies.flow(secure), value, secure)))
     /** A refusal the plane answers itself, with `Retry-After`. */
     private def waiting(code: String, seconds: Long): Response[IO] =
       settings.respond(settings.status(code), AccountJson.failure(code)).putHeaders(Header.Raw(RetryAfter, seconds.toString))
@@ -163,6 +181,11 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
     case r @ POST -> Root / "api" / "account" / "v1" / "tokens" => handled(flow.issue(new Incoming(r)))
     case r @ POST -> Root / "api" / "account" / "v1" / "tokens" / id / "revoke" => handled(flow.revoke(new Incoming(r), id))
     case r @ POST -> Root / "api" / "account" / "v1" / "logout" => handled(flow.logout(new Incoming(r)))
+    case r @ POST -> Root / "api" / "account" / "v1" / "sso" / provider / "start" => handled(flow.signInStart(new Incoming(r), provider))
+    // Every answer of the callback, a refusal of its boundary included, keeps its address out of the next `Referer`.
+    case r @ GET -> Root / "api" / "account" / "v1" / "sso" / provider / "callback" => handled(flow.signInReturn(new Incoming(r), provider))
+      .map(_.putHeaders(Header.Raw(AccountReplies.ReferrerPolicy, AccountReplies.NoReferrer)))
+    case r @ GET -> Root / "api" / "account" / "v1" / "admin" / "sign-in" => handled(flow.signInMethods(new Incoming(r)))
     case r if r.uri.path.renderString.startsWith(AccountPrefix) && IndexingAccountEndpoint.route(r.method.name, relative(r)).nonEmpty => handled(flow.indexing(new Incoming(r)))
     case r if r.uri.path.renderString.startsWith(AccountPrefix) => handled(flow.imperative(new Incoming(r)))
     case r if r.uri.path.renderString.startsWith(AccountSpace) => handled(flow.unknown(new Incoming(r)))
@@ -190,10 +213,21 @@ object AccountPlane {
     PresentedHeaders(all("Host").headOption.getOrElse(""), all("Authorization"), all("Cookie"), all("Origin"), all("Sec-Fetch-Site").headOption,
       all(OriginPolicy.AccountRequestHeader))
   }
+  private val SignInStartRoute = "/sso/([^/]+)/start".r
+  private val SignInReturnRoute = "/sso/([^/]+)/callback".r
+  private val SignInMethodsRoute = "/admin/sign-in"
+  /** The three routes of provider sign-in, with the provider's name left out of the label. */
+  private def signInLabel(method: Method, relative: String): Option[String] = (method, relative) match {
+    case (Method.POST, SignInStartRoute(_)) => Some("account/sso/{provider}/start")
+    case (Method.GET, SignInReturnRoute(_)) => Some("account/sso/{provider}/callback")
+    case (Method.GET, SignInMethodsRoute) => Some("account" + SignInMethodsRoute)
+    case _ => None
+  }
   /** Fixed telemetry labels of the shared account endpoints. */
   def label(method: Method, path: String): Option[String] =
     Option.when(path.startsWith(AccountPrefix))(path.stripPrefix(AccountRoot)).flatMap { relative =>
       IndexingAccountEndpoint.route(method.name, relative).map("account" + _.path)
         .orElse(ImperativeAccountApi.route(method.name, relative).map("account" + _.endpoint.label))
+        .orElse(signInLabel(method, relative))
     }
 }

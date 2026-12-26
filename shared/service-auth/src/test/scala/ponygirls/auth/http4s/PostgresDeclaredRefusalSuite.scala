@@ -34,7 +34,7 @@ final class PostgresDeclaredRefusalSuite extends munit.FunSuite {
   }
   private def execute(c: Connection, sql: String): Unit = Using.resource(c.createStatement())(_.execute(sql))
   private val Tables = """ponygirls_imperative_users,ponygirls_imperative_enrollments,ponygirls_account_users,ponygirls_account_sessions,
-    ponygirls_account_tokens,ponygirls_indexing_preferences"""
+    ponygirls_account_tokens,ponygirls_indexing_preferences,ponygirls_account_identities"""
   override def afterAll(): Unit = {
     val paths = Files.walk(directory)
     try paths.iterator.asScala.toVector.sortBy(_.getNameCount).reverse.foreach(Files.deleteIfExists(_)) finally paths.close()

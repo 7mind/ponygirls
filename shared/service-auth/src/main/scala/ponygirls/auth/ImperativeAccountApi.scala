@@ -4,6 +4,7 @@ import cats.effect.IO
 import io.circe.Json
 import izumi.functional.bio.{Error2, F}
 import java.time.Duration
+import ponygirls.auth.sso.{SignInAnswer, SignInDispatch, SignInReturn, SignInStart, SignInStarted}
 import ponygirls.runtime.CheckedIO
 
 /** A request to the account plane, already through the service boundary (exact Host/Origin, no query string,
@@ -53,15 +54,25 @@ enum AccountEventKind(val text: String) {
   case ProofRejected extends AccountEventKind("account.proof.rejected")
   case IndexingChoiceChanged extends AccountEventKind("account.indexing.choice-changed")
   case IndexingOverrideChanged extends AccountEventKind("account.indexing.override-changed")
+  /** A provider sign-in gave a session; `outcome`: `created` when it made the account. */
+  case SsoSignedIn extends AccountEventKind("account.sso.signed-in")
+  /** A provider sign-in left or made an application that waits for an administrator; `outcome`: `created` when it made it. */
+  case SsoApplied extends AccountEventKind("account.sso.applied")
+  /** A provider sign-in that reached the rows was refused; `outcome`: `denied`, `disabled`, `full` or `no-name`. */
+  case SsoRefused extends AccountEventKind("account.sso.refused")
+  /** A provider took the code and what it answered failed a check; `outcome`: the check, in lower case. */
+  case SsoFailed extends AccountEventKind("account.sso.failed")
 }
 /** An audit event; by construction it holds only the allowlisted fields, never a secret, e-mail, code or body.
-  * `actor` and `target` are account ids, usernames or enrollment ids; `outcome` is a fixed word.
+  * `actor` and `target` are account ids, usernames or enrollment ids; `outcome` is a fixed word; `provider` is the
+  * configured name of the identity provider of a provider sign-in, and nothing a provider reported.
   */
 final case class AccountEvent(kind: AccountEventKind, actor: Option[String], target: Option[String], outcome: Option[String],
-  clientAddress: String) {
+  clientAddress: String, provider: Option[String]) {
   /** The fields to log, named as in the allowlist; absent ones are omitted. */
-  def fields: Vector[(String, String)] = Vector(AccountEvent.Event -> kind.text) ++ actor.map(AccountEvent.Actor -> _) ++
-    target.map(AccountEvent.Target -> _) ++ outcome.map(AccountEvent.Outcome -> _) :+ (AccountEvent.ClientAddress -> clientAddress)
+  def fields: Vector[(String, String)] = (Vector(AccountEvent.Event -> kind.text) ++ actor.map(AccountEvent.Actor -> _) ++
+    target.map(AccountEvent.Target -> _) ++ outcome.map(AccountEvent.Outcome -> _) :+ (AccountEvent.ClientAddress -> clientAddress)) ++
+    provider.map(AccountEvent.Provider -> _)
 }
 object AccountEvent {
   val Event = "event"
@@ -69,7 +80,11 @@ object AccountEvent {
   val Target = "target"
   val Outcome = "outcome"
   val ClientAddress = "clientAddress"
-  val Allowlist: Vector[String] = Vector(Event, Actor, Target, Outcome, ClientAddress)
+  val Provider = "provider"
+  val Allowlist: Vector[String] = Vector(Event, Actor, Target, Outcome, ClientAddress, Provider)
+  /** An event that is not of a provider sign-in: the construction of before it. */
+  def apply(kind: AccountEventKind, actor: Option[String], target: Option[String], outcome: Option[String], clientAddress: String): AccountEvent =
+    AccountEvent(kind, actor, target, outcome, clientAddress, None)
 }
 
 /** The adapter writes `status`, `body` (with `Cache-Control: no-store`), the cookie effect and `Retry-After`,
@@ -160,6 +175,18 @@ final class ImperativeAccountApi private[auth] (private[auth] val program: Crede
       (name, password, previous) => AccountIO.checked(IO.defer(declarative.login(name, password, previous))), request).rethrow
   def admitLogin(clientAddress: String)(signIn: LoginAttempt => IO[AccountReply]): IO[AccountReply] =
     program.api.admitLogin(clientAddress)(attempt => AccountIO.checked(signIn(attempt))).rethrow
+}
+
+/** Cats boundary of provider sign-in for services with their own transaction owner, beside `ImperativeAccountApi`:
+  * `dispatch` comes from a graph that includes `AccountModule.signIn`. The shared service uses the dispatcher directly. */
+final class SignInApi(dispatch: SignInDispatch[CheckedIO]) {
+  def start(settings: Option[ImperativeSettings], request: SignInStart): IO[SignInStarted] = dispatch.start(settings, request).rethrow
+  /** Always an answer: a failure outside every declared refusal (a store that is not reached) is the outcome
+    * `unavailable`, sent to `/`. */
+  def complete(settings: Option[ImperativeSettings], transactions: ImperativeTransactions, request: SignInReturn): IO[SignInAnswer] =
+    dispatch.complete(settings, AccountIO.imperative(transactions), request).map(_.merge).handleError(_ => SignInDispatch.unavailable)
+  def methods(settings: Option[ImperativeSettings], transactions: ImperativeTransactions, request: AccountRequest): IO[AccountReply] =
+    dispatch.methods(settings, AccountIO.imperative(transactions), request).rethrow
 }
 
 /** Transport-neutral dispatcher of the account endpoints added for imperative accounts (design §5.1 with the
@@ -353,7 +380,7 @@ private[auth] final class ImperativeDispatcher[F[+_, +_]: Error2](limits: Creden
       }
       case E.ListUsers => authenticated(request, mutation = false) { session =>
         noBody(request.body)
-        signedInUnit(transactions, session)(_.listUsers(session)).map(reply(request, _, None, None, None)(listed => ok(ImperativeAccountJson.users(listed))))
+        signedInUnit(transactions, session)(_.listUsers(session)).map(reply(request, _, None, None, None)(listed => ok(ImperativeAccountJson.users(listed, active))))
       }
       case E.Approve => administered(request, transactions)(_.approve(_, id), AccountEventKind.Approved, Some(id))
       case E.Reject => administered(request, transactions)(_.reject(_, id), AccountEventKind.ApplicationRejected, Some(id))

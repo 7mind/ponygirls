@@ -3,6 +3,7 @@ package ponygirls.auth
 import cats.effect.IO
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
+import ponygirls.auth.sso.MemoryProviderTransport
 import scala.concurrent.Future
 import scala.jdk.CollectionConverters.*
 
@@ -19,6 +20,11 @@ import scala.jdk.CollectionConverters.*
   * (`Password.hash`, `Password.verify`: a computation without them on its stack is none of the accounts', for example
   * the SCRAM exchange of a database connection that opens meanwhile). A hasher that is not PBKDF2 (a suite's test
   * hasher) reports its calls when the fixture passes it through [[hasher]].
+  *
+  * '''Provider calls.''' By the same reasoning no call to an identity provider is made while a unit is open (sso design
+  * R15, R92). The in-memory transport of a mock world reports each request on the thread that makes it, once a fixture
+  * has passed the transport through [[providerCalls]]; [[callsOutside]] and the guard of a suite ask of them what
+  * [[outside]] and the guard ask of derivations.
   *
   * Two questions are asked of them. [[outside]]: an operation that runs alone made exactly so many derivations, each
   * while no counted unit was open anywhere in the JVM: what the account plane's contract asserts of every operation
@@ -111,19 +117,43 @@ object UnitsOpen {
   def outsideIO[A](what: String, derivations: Int)(operation: IO[A])(using runtime: cats.effect.unsafe.IORuntime): IO[A] =
     IO.blocking(outside(what, derivations)(operation.unsafeRunSync()))
 
-  /** Both suite runners keep the observer installed until the whole operation has finished. */
+  /** The observers of provider calls: each is told, on the calling thread, before the request is answered. */
+  private val callObservers = new java.util.concurrent.CopyOnWriteArrayList[() => Unit]
+  /** `transport`, whose every request from now on is reported as a provider call, on the thread that makes it. */
+  def providerCalls[F[+_, +_]](transport: MemoryProviderTransport[F]): MemoryProviderTransport[F] = {
+    transport.observe(_ => callObservers.forEach(_.apply()))
+    transport
+  }
+  private def observingCalls[A](seen: () => Unit)(body: => A): A = {
+    callObservers.add(seen)
+    try body finally { callObservers.remove(seen); () }
+  }
+  /** `operation`, which runs alone, makes exactly `calls` provider calls through the transports passed through
+    * [[providerCalls]], each while no counted unit of work is open; otherwise an `AssertionError` that says what was
+    * open at each. */
+  def callsOutside[A](what: String, calls: Int)(operation: => A): A = {
+    val seen = new ConcurrentLinkedQueue[Int]
+    val result = observingCalls(() => { seen.add(open.get); () })(operation)
+    if (seen.asScala.toVector != Vector.fill(calls)(0))
+      throw new AssertionError(s"$what: the units of work open at each of its provider calls were ${seen.asScala.mkString("[", ", ", "]")}, expected $calls calls with none open")
+    result
+  }
+
+  /** The frames between a derivation or a provider call and the store: who made it, and in whose unit. */
+  private def place(): String = Thread.currentThread.getStackTrace.toVector.drop(1)
+    .filterNot(frame => frame.getClassName.startsWith("java.") || frame.getClassName.startsWith("javax.")).take(12).mkString("\n    at ", "\n    at ", "")
+  /** Both suite runners keep the observers installed until the whole operation has finished. */
   def guarded[A](operation: => A): A = {
     val inside = new ConcurrentLinkedQueue[String]
-    val result = UnitsOpen.observing { () =>
-      if (UnitsOpen.here) {
-        // The frames between the derivation and the store: who derived, and in whose unit.
-        val frames = Thread.currentThread.getStackTrace.toVector.drop(1).filterNot(frame => frame.getClassName.startsWith("java.") || frame.getClassName.startsWith("javax."))
-        inside.add(frames.take(12).mkString("\n    at ", "\n    at ", ""))
-      }
+    val called = new ConcurrentLinkedQueue[String]
+    val result = observingCalls(() => if (UnitsOpen.here) { called.add(place()); () })(UnitsOpen.observing { () =>
+      if (UnitsOpen.here) inside.add(place())
       ()
-    }(scala.util.Try(operation))
+    }(scala.util.Try(operation)))
     if (!inside.isEmpty)
       throw new AssertionError(s"${inside.size} password derivation(s) inside the work of a unit of work of the account storage (owner decision Q266), the first:${inside.peek}")
+    if (!called.isEmpty)
+      throw new AssertionError(s"${called.size} call(s) to an identity provider inside the work of a unit of work of the account storage, the first:${called.peek}")
     result.get
   }
 
@@ -132,7 +162,8 @@ object UnitsOpen {
   def imperativeUserWrites(storage: MemoryAccountStorage): Long = storage.imperativeUserWrites
 }
 
-/** Every case of the suite runs under the guard of [[UnitsOpen]]: a case in which a password derivation is made on a
+/** Every case of the suite runs under the guard of [[UnitsOpen]]: a case in which a password derivation, or a call to an
+  * identity provider through a transport passed through [[UnitsOpen.providerCalls]], is made on a
   * thread that is running the work of a counted unit of work fails, whatever it asserts itself, with the place of the
   * derivation. A case's body is watched to its end (a body that answers later is awaited here), so the suites that mix
   * this in run one at a time in their JVM, as the service modules run them. A case that passes made every one of its

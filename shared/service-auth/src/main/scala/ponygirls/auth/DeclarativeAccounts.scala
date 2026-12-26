@@ -8,6 +8,7 @@ import java.sql.Connection
 import java.time.{Clock, Duration}
 import java.util.concurrent.atomic.AtomicBoolean
 import ponygirls.auth.boundary.{ConfiguredTokens, Presented}
+import ponygirls.auth.sso.{SignInAnswer, SignInDispatch, SignInProviders, SignInReturn, SignInStart, SignInStarted}
 import ponygirls.runtime.{CatsIOInjector, CheckedIO, JdbcDatabase, JdbcFailure}
 import scala.util.Using
 
@@ -16,17 +17,33 @@ import scala.util.Using
   * derivations of signed-in callers pass (`CredentialGate`: one object, so a service that has the one has the other);
   * the shared dispatcher over them; the clock of the imperative core; and the password derivations, which hold the
   * service's hasher and make every derivation outside the units of work of the account storage
-  * (`PasswordDerivations`). */
+  * (`PasswordDerivations`). `signIn`: the dispatcher of provider sign-in over the same windows and gate, in a runtime
+  * that was given the registry of providers; a runtime without it has none, and the service then has no route of
+  * provider sign-in. */
 final class ImperativeRuntime private (val api: ImperativeAccountApi, private[auth] val limiter: AttemptLimiter, private[auth] val gate: CredentialGate,
-  val clock: Clock, private[auth] val derivations: PasswordDerivations)
+  val clock: Clock, private[auth] val derivations: PasswordDerivations, private[auth] val signIn: Option[SignInDispatch[CheckedIO]])
 object ImperativeRuntime {
   def resource(clock: Clock, hasher: PasswordHasher): Resource[IO, ImperativeRuntime] = resource(clock, hasher, CredentialGate.resource)
+  /** With provider sign-in: `providers` is the registry of the process (`IdentityProviders.resource`), the one every
+    * load of the configuration is given (`SignInSettings.load`). */
+  def resource(clock: Clock, hasher: PasswordHasher, providers: SignInProviders[CheckedIO]): Resource[IO, ImperativeRuntime] =
+    resource(clock, new PasswordDerivations(hasher), CredentialGate.resource, Some(providers))
   /** With the gate `gate` builds, for tests of a saturated gate. */
   private[auth] def resource(clock: Clock, hasher: PasswordHasher, gate: Resource[IO, CredentialGate]): Resource[IO, ImperativeRuntime] =
     resource(clock, new PasswordDerivations(hasher), gate)
   /** With the derivations given, for tests that observe them. */
-  private[auth] def resource(clock: Clock, derivations: PasswordDerivations, gate: Resource[IO, CredentialGate]): Resource[IO, ImperativeRuntime] = {
-    val graph = AccountModule.checkedCredentials ++ new ModuleDef {
+  private[auth] def resource(clock: Clock, derivations: PasswordDerivations, gate: Resource[IO, CredentialGate]): Resource[IO, ImperativeRuntime] =
+    resource(clock, derivations, gate, None)
+  /** With or without the registry of providers. */
+  private[auth] def resource(clock: Clock, derivations: PasswordDerivations, gate: Resource[IO, CredentialGate],
+      providers: Option[SignInProviders[CheckedIO]]): Resource[IO, ImperativeRuntime] = {
+    val signIn = providers.fold(new ModuleDef {
+      make[Option[SignInDispatch[CheckedIO]]].fromValue(None)
+    })(registry => AccountModule.signIn[CheckedIO] ++ new ModuleDef {
+      make[SignInProviders[CheckedIO]].fromValue(registry)
+      make[Option[SignInDispatch[CheckedIO]]].from((dispatch: SignInDispatch[CheckedIO]) => Option(dispatch))
+    })
+    val graph = AccountModule.checkedCredentials ++ signIn ++ new ModuleDef {
       make[Clock].fromValue(clock)
       make[AttemptLimiter].from((now: Clock) => new AttemptLimiter(AttemptLimiter.Capacity, AttemptLimiter.RequestsPerAddress, now))
       make[PasswordDerivations].fromValue(derivations)
@@ -509,6 +526,13 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]: Tag](storage: Acc
     policy.imperativeRequest(s, settings, method, path, body, actor, presented, clientAddress).rethrow
   def indexingRequest(s: S, method: String, path: String, body: Option[Json], actor: Vector[String], presented: Option[String], clientAddress: String): IO[AccountReply] =
     policy.indexingRequest(s, method, path, body, actor, presented, clientAddress).rethrow
+  def signInStart(s: S, request: SignInStart): IO[SignInStarted] = policy.signInStart(s, request).rethrow
+  /** An answer, or `AccountFailure("not-found")` in a service without the sign-in dispatcher. A failure outside every
+    * declared refusal (a store that is not reached) is the outcome `unavailable`, sent to `/`. */
+  def signInReturn(s: S, request: SignInReturn): IO[SignInAnswer] =
+    policy.signInReturn(s, request).handleError(_ => Right(SignInDispatch.unavailable)).rethrow
+  def signInMethods(s: S, method: String, path: String, body: Option[Json], actor: Vector[String], presented: Option[String], clientAddress: String): IO[AccountReply] =
+    policy.signInMethods(s, method, path, body, actor, presented, clientAddress).rethrow
   def logout(captured: Captured, actor: Option[Vector[String]]): IO[Unit] = policy.logout(captured, actor).rethrow
   def account(captured: Captured): IO[AccountView] = policy.account(captured).rethrow
   def issue(captured: Captured, name: String, requested: Vector[String], actor: Vector[String]): IO[AccountIssued] =
@@ -544,7 +568,8 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]: Tag](storage: Acc
   */
 private[auth] final class DeclarativeAccountPolicy[F[+_, +_]: Error2, S <: AccountSnapshot[S]](storage: AccountWork[F],
     snapshots: AccountDirectory[F, S], runtime: CredentialProgram[F], clock: Clock, indexing: IndexingService,
-    indexingPolicy: IndexingPolicy, passwords: BearerSecretPasswords, observer: Option[AccountObserver[F]]) extends AccountPolicy[F, S] {
+    indexingPolicy: IndexingPolicy, passwords: BearerSecretPasswords, observer: Option[AccountObserver[F]],
+    signIn: Option[SignInDispatch[F]]) extends AccountPolicy[F, S] {
   import DeclarativeAccountPolicy.*
   import snapshots.current
   private def refuse(refusal: AccountRefusal): Nothing = throw AccountRefused(refusal)
@@ -778,6 +803,21 @@ private[auth] final class DeclarativeAccountPolicy[F[+_, +_]: Error2, S <: Accou
     presentedSession(s, presented).flatMap(found =>
       runtime.api.handleIndexing(indexingPolicy, s.declared, transactions, AccountRequest(method, path, body, actor, found, presented, clientAddress)))
   }
+  // ---- provider sign-in: the service's dispatcher, when its runtime has one ----
+
+  private def noSuchRoute: AccountReply = ImperativeAccountApi.failure(ImperativeAccountApi.NotFoundCode, None, Vector.empty)
+  def signInStart(s: S, request: SignInStart): F[AccountProblem, SignInStarted] =
+    signIn.fold[F[AccountProblem, SignInStarted]](F.pure(SignInStarted(noSuchRoute, None)))(_.start(s.imperative, request))
+  /** The deciding unit is a unit of the imperative core as every other: through the storage, on the configuration it
+    * reads itself, with the lifecycle record, so that an observed service is told of the session a provider sign-in
+    * replaced and of an account it activated. */
+  def signInReturn(s: S, request: SignInReturn): F[AccountProblem, SignInAnswer] =
+    signIn.fold[F[AccountProblem, SignInAnswer]](F.fail(AccountFailure(ImperativeAccountApi.NotFoundCode)))(_.complete(s.imperative, transactions, request))
+  def signInMethods(s: S, method: String, path: String, body: Option[Json], actor: Vector[String], presented: Option[String],
+      clientAddress: String): F[AccountProblem, AccountReply] = signIn.fold[F[AccountProblem, AccountReply]](F.pure(noSuchRoute))(dispatch =>
+    presentedSession(s, presented).flatMap(found =>
+      dispatch.methods(s.imperative, transactions, AccountRequest(method, path, body, actor, found, presented, clientAddress))))
+
   /** The presented cookie's session under the merged directory. */
   private def presentedSession(s: S, presented: Option[String]): F[AccountProblem, Option[AccountCredential]] = presented.filter(Secrets.canonical) match {
     case None => F.pure(None)

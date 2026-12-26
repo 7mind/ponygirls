@@ -5,6 +5,7 @@ import cats.syntax.all.*
 import distage.{ModuleDef, Tag, TagKK}
 import java.time.{Clock, Duration}
 import java.util.concurrent.atomic.AtomicReference
+import ponygirls.auth.sso.{SignInDispatch, SignInDispatcher}
 import ponygirls.runtime.{CheckedIO, CheckedModule}
 
 /** A service supplies its already selected AccountStorage (including any service-owned effects and retained
@@ -14,6 +15,11 @@ object AccountModule {
   def credentials[F[+_, +_]: TagKK]: ModuleDef = new ModuleDef {
     make[ImperativeDispatch[F]].from[ImperativeDispatcher[F]]
     make[CredentialProgram[F]]
+  }
+  /** The dispatcher of provider sign-in, a module of its own: a graph that includes it holds `CredentialLimits[F]`,
+    * `SignInProviders[F]` and `java.time.Clock`. The graphs of `credentials` need nothing of it. */
+  def signIn[F[+_, +_]: TagKK]: ModuleDef = new ModuleDef {
+    make[SignInDispatch[F]].from[SignInDispatcher[F]]
   }
   def policy[F[+_, +_]: TagKK, S <: AccountSnapshot[S]: Tag]: ModuleDef = new ModuleDef {
     make[AccountPolicy[F, S]].from[DeclarativeAccountPolicy[F, S]]
@@ -44,6 +50,7 @@ object AccountModule {
       make[AccountStorage].fromValue(storage)
       make[() => S].fromValue(current)
       make[CredentialProgram[CheckedIO]].fromValue(runtime.api.program)
+      make[Option[SignInDispatch[CheckedIO]]].fromValue(runtime.signIn)
       make[Clock].fromValue(runtime.clock)
       make[IndexingService].fromValue(indexing)
       make[IndexingPolicy].fromValue(indexingPolicy)
@@ -130,6 +137,7 @@ private final class CredentialBrackets(limiter: AttemptLimiter, gate: Credential
     limiter.signIn(address)(attempt)(_.exists(established)).map(_.sequence)
   def run[E, A](work: CheckedIO[E, A]): CheckedIO[E, Option[A]] = gate.run(work).map(_.sequence)
   def signedIn[E, A](owner: String)(work: CheckedIO[E, A]): CheckedIO[E, Option[A]] = gate.signedIn(owner)(work).map(_.sequence)
+  def provider[E, A](work: CheckedIO[E, A]): CheckedIO[E, Option[A]] = gate.provider(work).map(_.sequence)
   def request(address: String, endpoint: CredentialEndpoint): CheckedIO[Nothing, Option[Duration]] = IO(Right(limiter.request(address, endpoint)))
   def signup[E, A](address: String)(work: AttemptHold => CheckedIO[E, A]): CheckedIO[E, Either[Duration, A]] = holding(limiter.reserveSignup(address))(work)
   def proof[E, A](actor: String)(work: AttemptHold => CheckedIO[E, A]): CheckedIO[E, Either[Duration, A]] = holding(limiter.reserveProof(actor))(work)
