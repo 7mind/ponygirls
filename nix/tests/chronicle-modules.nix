@@ -174,8 +174,36 @@ let
   releasedMongodb = import ../lib/chronicle-native-store.nix { inherit lib; release = { mongodb = true; clickhouse = false; }; };
   releasedClickhouse = import ../lib/chronicle-native-store.nix { inherit lib; release = { mongodb = false; clickhouse = true; }; };
   vetoPasses = module: store: lib.all (a: a.assertion) (module.veto "Chronicle" { storage = store; });
+  # Provider sign-in (accounts.sso): an issuer with a secret and trust anchors, and a declared user's identity.
+  signIn = {
+    enable = true;
+    providers.corp.oidc = { issuer = "https://id.example.org"; clientId = "archive"; clientSecretFile = "/run/secrets/corp-secret"; caFile = "/run/secrets/corp-ca"; };
+    rules = [ { name = "everyone"; provider = "corp"; everyone = true; outcome = "review"; } ];
+  };
+  aliceIdentities = [ { provider = "corp"; subject = "alice"; } ];
+  accountsServer = sso: edit: server (lib.recursiveUpdate (lib.recursiveUpdate serverConfig { smind.services.chronicle = {
+    users.alice = { admin = true; identities = aliceIdentities; };
+    accounts = { enable = true; keyFile = "/run/secrets/accounts-key"; inherit sso; };
+  }; }) { smind.services.chronicle = edit; });
+  accountsOnly = accountsServer { } { users.alice.identities = [ ]; };
+  signInServer = accountsServer signIn { };
+  signInOffServer = accountsServer (signIn // { enable = false; }) { };
   directoryNames = [ "../escape" "a/b" "." ".." ".hidden" "" "credentials" "backups" "with space" "/abs" ];
 in
+# Provider sign-in. Switched off, with everything of it stated, the files and the units are those of the same server
+# without its options; switched on, the server and its migration each load the secret and the trust anchors.
+assert ownAssertions signInServer == [ ] && ownAssertions signInOffServer == [ ] && ownAssertions accountsOnly == [ ];
+assert configFile signInOffServer == configFile accountsOnly && migrationFile signInOffServer == migrationFile accountsOnly;
+assert lib.all (name: unitOf signInOffServer name == unitOf accountsOnly name && unitOf signInServer name != unitOf accountsOnly name) [ "chronicle.service" "chronicle-migrate.service" ];
+assert lib.all (name: lib.all (credential: lib.hasInfix "LoadCredential=${credential}\n" signInServer.systemd.units.${name}.text)
+  [ "sso-corp-client-secret:/run/secrets/corp-secret" "sso-corp-ca:/run/secrets/corp-ca" ]) [ "chronicle.service" "chronicle-migrate.service" ];
+assert ownAssertions (accountsServer signIn { accounts.enable = lib.mkForce false; }) != [ ];
+assert ownAssertions (accountsServer signIn { accounts.sso.providers.corp.oidc.clientSecretFile = "/nix/store/secret"; }) != [ ];
+assert ownAssertions (accountsServer signIn { accounts.sso.providers.corp.oidc.caFile = "anchors.pem"; }) != [ ];
+assert ownAssertions (accountsServer signIn { accounts.sso.providers.corp.github.clientId = "0123456789abcdef0123"; }) != [ ];
+assert ownAssertions (accountsServer signIn { accounts.sso.rules = [ { name = "absent"; provider = "absent"; everyone = true; outcome = "deny"; } ]; }) != [ ];
+assert ownAssertions (accountsServer signIn { accounts.sso.rules = [ { name = "bare"; provider = "corp"; outcome = "admit"; } ]; }) != [ ];
+assert ownAssertions (accountsServer signIn { users.alice.identities = [ { provider = "absent"; subject = "alice"; } ]; }) != [ ];
 assert ownAssertions staticServer == [ ];
 assert ownAssertions invalidStaticOwner != [ ];
 assert ownAssertions duplicateStaticId != [ ];
@@ -405,6 +433,11 @@ pkgs.runCommandLocal "chronicle-modules-test" {
   declaredEmbedding = builtins.toJSON (renderedAccess // embeddingIdentity // { sendDimensions = false; });
   reportedEmbedding = builtins.toJSON (renderedAccess // embeddingManifest);
 } ''
+  # Provider sign-in: each unit's file names the secret and the trust anchors among that unit's own credentials.
+  jq -e '.accounts.sso.origin == .allowedOrigin and (.accounts.sso.providers[0].settings | .clientSecretFile == "/run/credentials/chronicle.service/sso-corp-client-secret" and .caFile == "/run/credentials/chronicle.service/sso-corp-ca")' ${configFile signInServer}
+  jq -e '.accounts.sso.providers[0].settings | .clientSecretFile == "/run/credentials/chronicle-migrate.service/sso-corp-client-secret" and .caFile == "/run/credentials/chronicle-migrate.service/sso-corp-ca"' ${migrationFile signInServer}
+  jq -e --argjson identities ${lib.escapeShellArg (builtins.toJSON aliceIdentities)} '.users[0].identities == $identities' ${configFile signInServer}
+  jq -e '(.accounts | has("sso") | not) and (.users[0] | has("identities") | not)' ${configFile signInOffServer}
   # The embedding block of each kind, key for key, in the server's file and in the migration's: a declared one has no
   # manifestUrl, a reported one none of the six identity keys (sendDimensions among them).
   jq -e --argjson block "$declaredEmbedding" '.embedding == $block' ${configFile enabledServer}

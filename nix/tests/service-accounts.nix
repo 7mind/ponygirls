@@ -176,6 +176,42 @@ let
   chronicleHmAccounts = settings: chronicleHm ({ accounts.enabled = true; users = [ (chronicleAlice // { admin = true; }) ]; } // settings);
   chronicleHmOn = chronicleHmAccounts { };
   chronicleHmSetup = config: config.systemd.user.services.chronicle-setup.Service.ExecStart;
+  # Provider sign-in (accounts.sso): a generic issuer with a secret and trust anchors, an OAuth app, and an issuer,
+  # switched off, whose client is authenticated by an assertion that the platform rotates.
+  assertionFile = "/var/run/platform/tokens/exchange";
+  sso = {
+    enable = true;
+    providers = {
+      corp = { label = "Acme"; oidc = { issuer = "https://id.example.org"; clientId = "memory"; clientSecretFile = "/run/secrets/corp-secret"; caFile = "/run/secrets/corp-ca"; asserted.groups = "groups"; }; };
+      github = { kind = "github"; github = { clientId = "0123456789abcdef0123"; clientSecretFile = "/run/secrets/github-secret"; organisations = [ { login = "acme"; id = 1234567; } ]; }; };
+      workload = { enable = false; oidc = { issuer = "https://workload.example.org"; clientId = "memory"; clientAuthentication = "assertion"; clientAssertionFile = assertionFile; clientAssertionAudience = "api://exchange"; }; };
+    };
+    rules = [
+      { name = "staff"; provider = "corp"; asserted.groups = [ "staff" "contractors" ]; outcome = "admit"; }
+      { name = "acme"; provider = "github"; asserted.organisation = "acme"; outcome = "review"; }
+      { name = "one-contractor"; provider = "github"; identity.subject = "7654321"; outcome = "admit"; }
+      { name = "rest"; provider = "workload"; everyone = true; outcome = "deny"; }
+    ];
+  };
+  aliceIdentities = [ { provider = "github"; subject = "1234567"; } { provider = "corp"; subject = "alice"; scope = "https://id.example.org"; } ];
+  ssoWith = name: change: onWith name { smind.services.${name} = lib.recursiveUpdate { accounts.sso = sso; users.alice.identities = aliceIdentities; } change; };
+  ssoOn = name: ssoWith name { };
+  # Everything of provider sign-in stated, and its switch off.
+  ssoOff = name: ssoWith name { accounts.sso.enable = false; };
+  hmSsoWith = change: hmAccounts { smind.hm.services.agentic = lib.genAttrs services (_: lib.recursiveUpdate { accounts.sso = sso; users.alice = users.alice // { identities = aliceIdentities; }; } change); };
+  hmSsoOn = hmSsoWith { };
+  hmSsoOff = hmSsoWith { accounts.sso.enable = false; };
+  hmAlice = hmAccounts { smind.hm.services.agentic = lib.genAttrs services (_: { users.alice = users.alice; }); };
+  loaded = name: config: config.systemd.services.${name}.serviceConfig.LoadCredential;
+  # The same with other values of the block's own members, and a provider of a kind that a deployment links.
+  linkedSettings = { tenant = "acme"; clientSecretFile = "/etc/acme/secret"; nothing = null; };
+  ssoChanged = name: ssoWith name { accounts.sso = {
+    origin = "https://other.example.test"; sessionDays = 30; otherwise = "review"; passwordForm = "folded";
+    providers.linked = { kind = "acme"; settings = linkedSettings; };
+  }; };
+  # A change of the fixture's provider sign-in that every module refuses with a message naming `needle`.
+  ssoRejects = needle: change: lib.all (name: rejects needle (ssoWith name change)) accountServices
+    && rejects needle (hmSsoWith change);
   checks = {
     nixos-positive = lib.all (name: valid (system name { })) services;
     nixos-password-only = lib.all (name: (system name { }).smind.services.${name}.users.password-only.tokens == { }) services;
@@ -324,6 +360,57 @@ let
       && rejects "enabled declarative admin" (chronicleHmAccounts { users = [ chronicleAlice ]; })
       && rejects "admin = true" (chronicleHmAccounts { users = [ (builtins.removeAttrs chronicleAlice [ "passwordHashFile" ] // { admin = true; }) ]; })
       && rejects "public origin" (chronicleHmAccounts { allowedOrigin = null; });
+    sso-valid = lib.all (name: valid (ssoOn name) && valid (ssoOff name)) accountServices && valid hmSsoOn && valid hmSsoOff;
+    # With the switch off nothing of it is generated: the same file and the same credentials as without the options.
+    sso-off-generates-nothing = lib.all (name:
+      generatedConfig name (ssoOff name) == generatedConfig name (serviceSystem name (accountsOn name))
+      && loaded name (ssoOff name) == loaded name (serviceSystem name (accountsOn name))) accountServices
+      && lib.all (name: generatedConfig name (ssoOn name) != generatedConfig name (ssoOff name)) accountServices;
+    hm-sso-off-generates-nothing = lib.all (name: hmRendered hmSsoOff name == hmRendered hmAlice name && hmRendered hmSsoOn name != hmRendered hmAlice name) services
+      && hmSetup hmSsoOff == hmSetup hmAlice;
+    # A secret and the trust anchors are credentials of the unit and of its migration; the client's assertion is not.
+    sso-credentials = lib.all (name:
+      let units = (ssoOn name).systemd.services;
+      in lib.subtractLists (loaded name (ssoOff name)) (loaded name (ssoOn name))
+          == [ "sso-corp-client-secret:/run/secrets/corp-secret" "sso-corp-ca:/run/secrets/corp-ca" "sso-github-client-secret:/run/secrets/github-secret" ]
+        && units.${migrationUnit.${name}}.serviceConfig.LoadCredential == loaded name (ssoOn name)) accountServices;
+    sso-requires-master = lib.all (name: rejects "accounts.sso.enable" (serviceSystem name (lib.recursiveUpdate (accountsOff name) { smind.services.${name}.accounts.sso = sso; }))) accountServices
+      && rejects "accounts.sso.enable" (hm { smind.hm.services.agentic.haystack.accounts.sso = sso; });
+    sso-origin-required = rejects "accounts.sso.origin" (ssoWith "haystack" { publicUrl = lib.mkForce null; })
+      && !(rejects "accounts.sso.origin" (ssoWith "haystack" { publicUrl = lib.mkForce null; accounts.sso.origin = "https://memory.example.test"; }));
+    sso-runtime-files = lib.all (path:
+      lib.all (member: ssoRejects "providers.corp.oidc.${member}" { accounts.sso.providers.corp.oidc.${member} = path; }) [ "clientSecretFile" "caFile" ]
+      && ssoRejects "providers.workload.oidc.clientAssertionFile" { accounts.sso.providers.workload.oidc.clientAssertionFile = path; }
+      && ssoRejects "providers.github.github.clientSecretFile" { accounts.sso.providers.github.github.clientSecretFile = path; }) [ "relative" "/nix/store/secret" "${pkgs.hello}/secret" ];
+    sso-client-assertion = lib.all (ssoRejects "providers.workload.oidc.clientAuthentication") [
+      { accounts.sso.providers.workload.oidc.clientSecretFile = "/run/secrets/workload-secret"; }
+      { accounts.sso.providers.workload.oidc.clientAssertionAudience = null; }
+      { accounts.sso.providers.workload.oidc.clientAssertionFile = null; }
+      { accounts.sso.providers.workload.oidc.clientAuthentication = "post"; }
+    ] && ssoRejects "providers.corp.oidc.clientAuthentication" { accounts.sso.providers.corp.oidc.clientAssertionAudience = "api://exchange"; };
+    sso-settings-of-the-kind = ssoRejects "providers.github.oidc" { accounts.sso.providers.github.oidc.clientId = "memory"; }
+      && ssoRejects "providers.corp.github" { accounts.sso.providers.corp.github.organisations = [ { login = "acme"; id = 1234567; } ]; }
+      && ssoRejects "providers.corp.settings" { accounts.sso.providers.corp.settings.people = [ ]; }
+      && ssoRejects "providers.linked.github" { accounts.sso.providers.linked = { kind = "acme"; github.clientId = "0123456789abcdef0123"; }; }
+      && ssoRejects "providers.linked.oidc" { accounts.sso.providers.linked = { kind = "acme"; oidc.scopes = [ "openid" ]; }; };
+    sso-rules = lib.all (ssoRejects "accounts.sso.rules") [
+      { accounts.sso.rules = [ { name = "nobody"; provider = "absent"; everyone = true; outcome = "deny"; } ]; }
+      { accounts.sso.rules = [ { name = "bare"; provider = "corp"; outcome = "admit"; } ]; }
+      { accounts.sso.rules = [ { name = "empty"; provider = "corp"; asserted = { }; outcome = "admit"; } ]; }
+      { accounts.sso.rules = [ { name = "both"; provider = "corp"; asserted.groups = "staff"; everyone = true; outcome = "admit"; } ]; }
+      { accounts.sso.rules = [ { name = "both"; provider = "github"; identity.subject = "7654321"; everyone = true; outcome = "admit"; } ]; }
+      { accounts.sso.rules = sso.rules ++ [ { name = "staff"; provider = "corp"; everyone = true; outcome = "deny"; } ]; }
+    ];
+    sso-identities = ssoRejects "users.alice.identities" { users.alice.identities = [ { provider = "absent"; subject = "1234567"; } ]; }
+      && lib.all (name: rejects "users.agent.identities" (ssoWith name { users.agent.identities = [ { provider = "github"; subject = "42"; } ]; })
+        && rejects "users.retired.identities" (ssoWith name { users.retired.identities = [ { provider = "github"; subject = "42"; } ]; })) services;
+    hm-sso-files-by-path = lib.all (name:
+      let providers = lib.listToAttrs (map (p: lib.nameValuePair p.name p.settings) (hmRendered hmSsoOn name).accounts.sso.providers);
+      in providers.corp.clientSecretFile == "/run/secrets/corp-secret" && providers.corp.caFile == "/run/secrets/corp-ca"
+        && providers.github.clientSecretFile == "/run/secrets/github-secret" && providers.workload.clientAssertionFile == assertionFile
+        && (hmRendered hmSsoOn name).accounts.sso.origin == hmSsoOn.smind.hm.services.agentic.urls.${name}
+        && (user "alice" (hmRendered hmSsoOn name).users).identities == aliceIdentities
+        && !((user "operator" (hmRendered hmSsoOn name).users) ? identities)) services;
     hm-chronicle-accounts-key = chronicleHmOn.lib.ponygirls.chronicleServer.serverConfig.value.accounts == { enabled = true; keyFile = "/fixture/chronicle/credentials/accounts.key"; }
       && !((chronicleHm { }).lib.ponygirls.chronicleServer.serverConfig.value ? accounts)
       && !(lib.hasInfix "accounts.key" (chronicleHmSetup (chronicleHm { })).text)
@@ -344,6 +431,9 @@ pkgs.runCommandLocal "service-accounts-declarations" {
   configsOff = builtins.toJSON (lib.genAttrs accountServices (name: generatedConfig name (serviceSystem name (accountsOff name))));
   configsOn = builtins.toJSON (lib.genAttrs accountServices (name: generatedConfig name (serviceSystem name (accountsOn name))));
   configsWithout = builtins.toJSON (lib.genAttrs accountServices (name: generatedConfig name (serviceSystem name { })));
+  configsSso = builtins.toJSON (lib.genAttrs accountServices (name: generatedConfig name (ssoOn name)));
+  configsSsoChanged = builtins.toJSON (lib.genAttrs accountServices (name: generatedConfig name (ssoChanged name)));
+  ssoFixture = builtins.toJSON { inherit (sso) rules; inherit aliceIdentities assertionFile linkedSettings; };
   chronicleSetup = chronicleHmSetup chronicleHmOn;
   linkCommand = "${pkgs.coreutils}/bin/ln -T";
   manureLauncher = m.systemd.services.manure.serviceConfig.ExecStart;
@@ -417,6 +507,54 @@ pkgs.runCommandLocal "service-accounts-declarations" {
   subprocess.run([launcher], check=True, env={**os.environ, 'CAPTURE_CONFIG': os.environ['TMPDIR'] + '/captured-on.json'})
   resolved = json.loads(pathlib.Path(os.environ['TMPDIR'], 'captured-on.json').read_text())
   assert resolved['accounts']['key_file'] == os.environ['CREDENTIALS_DIRECTORY'] + '/accounts-key'
+  PY
+  python3 - <<'PY'
+  import json, os, pathlib, re, subprocess
+  def generated(service, path):
+      if service == 'manure':
+          path = re.search(r"TEMPLATE=(\S+)", pathlib.Path(path).read_text()).group(1)
+      return json.loads(pathlib.Path(path).read_text())
+  def directory(service, config):
+      return config['auth'] if service == 'haystack' else config
+  fixture = json.loads(os.environ['ssoFixture'])
+  credentials = {'haystack': '$CREDENTIALS_DIRECTORY', 'chronicle': '/run/credentials/chronicle.service', 'manure': '/run/credentials/manure.service'}
+  origins = {'haystack': 'https://memory.example.test', 'chronicle': 'https://chronicle.example.test', 'manure': 'https://artifacts.example.test'}
+  def settings(block):
+      return {provider['name']: provider['settings'] for provider in block['providers']}
+  # What every service reads of provider sign-in, with the paths of the unit that loads its files.
+  def read(service, config, directory_of_credentials):
+      block = directory(service, config)['accounts']['sso']
+      assert [(p['name'], p['kind'], p['enabled']) for p in block['providers'] if p['name'] != 'linked'] == [('corp', 'oidc', True), ('github', 'github', True), ('workload', 'oidc', False)]
+      assert block['providers'][0]['label'] == 'Acme'
+      of = settings(block)
+      assert of['corp']['clientSecretFile'] == directory_of_credentials + '/sso-corp-client-secret'
+      assert of['corp']['caFile'] == directory_of_credentials + '/sso-corp-ca'
+      assert of['github'] == {'clientId': '0123456789abcdef0123', 'clientSecretFile': directory_of_credentials + '/sso-github-client-secret',
+                              'organisations': [{'login': 'acme', 'id': 1234567}]}
+      # The client's assertion stays where the platform rotates it, and no member without a value is written.
+      assert of['workload']['clientAssertionFile'] == fixture['assertionFile'] and 'clientSecretFile' not in of['workload']
+      assert all(value is not None for name in ('corp', 'github', 'workload') for value in of[name].values())
+      assert block['rules'] == fixture['rules']
+      users = {u['id']: u for u in directory(service, config)['users']}
+      assert users['alice']['identities'] == fixture['aliceIdentities']
+      assert all('identities' not in u for u in users.values() if u['id'] != 'alice')
+      return block
+  changed = json.loads(os.environ['configsSsoChanged'])
+  for service, path in json.loads(os.environ['configsSso']).items():
+      block = read(service, generated(service, path), credentials[service])
+      other = read(service, generated(service, changed[service]), credentials[service])
+      assert block['origin'] == origins[service] and other['origin'] == 'https://other.example.test'
+      assert block['otherwise'] == 'deny' and other['otherwise'] == 'review'
+      # The block's own members in the service's spelling, and in no other.
+      days, form = ('session_days', 'password_form') if service == 'manure' else ('sessionDays', 'passwordForm')
+      assert (block[days], other[days], block[form], other[form]) == (7, 30, 'shown', 'folded')
+      assert set(block) == set(other) == {'origin', days, 'otherwise', form, 'providers', 'rules'}
+      # The settings of a linked kind are the deployment's, as written.
+      assert settings(other)['linked'] == fixture['linkedSettings']
+  # Manure's launcher names the loaded files by the directory it runs under, and no other file.
+  subprocess.run([changed['manure']], check=True, env={**os.environ, 'CAPTURE_CONFIG': os.environ['TMPDIR'] + '/captured-sso.json'})
+  resolved = json.loads(pathlib.Path(os.environ['TMPDIR'], 'captured-sso.json').read_text())
+  assert settings(read('manure', resolved, os.environ['CREDENTIALS_DIRECTORY']))['linked'] == fixture['linkedSettings']
   PY
   # Chronicle (Home Manager) provisions its accounts key once, privately, and retains it.
   substitute "$chronicleSetup" chronicle-setup --replace-fail /fixture "$TMPDIR/fixture"

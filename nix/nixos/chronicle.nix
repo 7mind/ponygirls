@@ -74,7 +74,7 @@ let
       inherit id;
       inherit (user) login enabled;
       passwordHashFile = "${credentialDir}/${passwordName id}";
-    } // accounts.renderAdmin cfg.accounts user) cfg.users;
+    } // accounts.renderAdmin cfg.accounts user // accounts.renderIdentities cfg.accounts user) cfg.users;
     staticTokens = map (token: {
       inherit (token) id userId name scopes;
       tokenFile = "${credentialDir}/${staticTokenName token.id}";
@@ -96,7 +96,11 @@ let
         inherit (cfg.embedding) dimensions sendDimensions queryPrefix documentPrefix;
       };
   } // (if isNative then nativeSettings else databaseSettings)
-    // accounts.renderAccounts accounts.accountsJsonKeys.camel cfg.accounts "${credentialDir}/${accountsKeyName}";
+    // accounts.renderAccounts accounts.accountsJsonKeys.camel cfg.accounts {
+      keyFile = "${credentialDir}/${accountsKeyName}";
+      secretFile = file: "${credentialDir}/${file.credential}";
+      origin = cfg.publicUrl;
+    };
   serverConfig = pkgs.writeText "chronicle-server.json" (builtins.toJSON serverSettings);
   migrationConfig = pkgs.writeText "chronicle-migrate.json" (builtins.replaceStrings [ credentialDir ] [ "/run/credentials/chronicle-migrate.service" ] (builtins.toJSON serverSettings));
   runtimeFiles = (if isNative then [ ] else [ cfg.database.passwordFile ]) ++ [ cfg.annotation.credentialFile cfg.embedding.credentialFile ]
@@ -123,7 +127,7 @@ in
           login = lib.mkOption { type = lib.types.str; description = "Unique login; attribute name is the stable user ID."; };
           passwordHashFile = lib.mkOption { type = lib.types.str; description = "Runtime PBKDF2 password hash file produced by chronicle-server password-hash."; };
           enabled = lib.mkOption { type = lib.types.bool; default = true; };
-          inherit (accounts.browserOptions) admin;
+          inherit (accounts.browserOptions) admin identities;
         };
       });
       default = { };
@@ -222,6 +226,12 @@ in
         users = cfg.users;
         keyFile = cfg.accounts.keyFile;
         origin = cfg.publicUrl;
+      } ++ accounts.signInAssertions {
+        context = "Chronicle";
+        settings = cfg.accounts;
+        # Every user of this module is a person with a login and a password hash.
+        users = lib.mapAttrs (_: user: user // { type = "human"; }) cfg.users;
+        origin = cfg.publicUrl;
       };
       users.groups.chronicle = { };
       users.users.chronicle = { isSystemUser = true; group = "chronicle"; };
@@ -255,7 +265,8 @@ in
             "embedding-key:${cfg.embedding.credentialFile}"
           ] ++ lib.mapAttrsToList (id: u: "${passwordName id}:${u.passwordHashFile}") cfg.users
             ++ map (t: "${staticTokenName t.id}:${t.tokenFile}") cfg.staticTokens
-            ++ lib.optional cfg.accounts.enable "${accountsKeyName}:${cfg.accounts.keyFile}";
+            ++ lib.optional cfg.accounts.enable "${accountsKeyName}:${cfg.accounts.keyFile}"
+            ++ map (file: "${file.credential}:${file.path}") (accounts.signInFiles cfg.accounts);
           # IOApp TERM runs shutdown hooks, then the native runtime exits 128 + SIGTERM.
           SuccessExitStatus = [ 143 ];
           Restart = "on-failure";

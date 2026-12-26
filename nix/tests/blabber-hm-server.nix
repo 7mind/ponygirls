@@ -82,6 +82,27 @@ let
     legacyOrigins = [ "https://chat.example" "http://chat.example:8080" ];
     insecureHttpOrigins = [ "http://chat.example:8080" ];
   };
+  # Provider sign-in: an issuer with a secret and trust anchors, an OAuth app, and an issuer, switched off, whose
+  # client is authenticated by an assertion that the platform rotates. No rendering of it is handed to check-config
+  # below: the server of this package does not read the block.
+  signInUsers.alice = { type = "human"; login = "alice"; passwordHashFile = "/run/secrets/blabber-alice.pbkdf2"; identities = [ { provider = "github"; subject = "1234567"; } ]; };
+  signInAccounts = {
+    enable = true;
+    sso = {
+      enable = true;
+      providers = {
+        corp.oidc = { issuer = "https://id.example.org"; clientId = "chat"; clientSecretFile = "/run/secrets/corp-secret"; caFile = "/run/secrets/corp-ca"; };
+        github = { kind = "github"; github = { clientId = "0123456789abcdef0123"; clientSecretFile = "/run/secrets/github-secret"; }; };
+        workload = { enable = false; oidc = { issuer = "https://workload.example.org"; clientId = "chat"; clientAuthentication = "assertion"; clientAssertionFile = "/run/platform/assertion"; clientAssertionAudience = "api://exchange"; }; };
+      };
+      rules = [ { name = "everyone"; provider = "corp"; everyone = true; outcome = "review"; } ];
+    };
+  };
+  signIn = change: withBlabber (lib.recursiveUpdate { accounts = signInAccounts; users = signInUsers; } change);
+  signInOn = signIn { };
+  signInOff = signIn { accounts.sso.enable = false; };
+  withoutSignIn = withBlabber { accounts.enable = true; users = lib.mapAttrs (_: user: builtins.removeAttrs user [ "identities" ]) signInUsers; };
+  signInSettings = config: lib.listToAttrs (map (provider: lib.nameValuePair provider.name provider.settings) (rendered config).auth.accounts.sso.providers);
   explicitKey = withBlabber { accounts = { enable = true; keyFile = "/run/secrets/blabber-accounts.key"; }; };
   http = withStack { host.scheme = lib.mkForce "http"; } { };
   # A plain listener behind an edge that terminates TLS for the public origin.
@@ -148,6 +169,9 @@ let
     { name = "operator.passwordHashFile"; set = path: { operator.passwordHashFile = path; }; }
     { name = "agentTokenFile"; set = path: { agentTokenFile = path; }; }
     { name = "accounts.keyFile"; set = path: { accounts.keyFile = path; }; }
+    { name = "accounts.sso.providers.corp.oidc.clientSecretFile"; set = path: { accounts = lib.recursiveUpdate signInAccounts { sso.providers.corp.oidc.clientSecretFile = path; }; }; }
+    { name = "accounts.sso.providers.corp.oidc.caFile"; set = path: { accounts = lib.recursiveUpdate signInAccounts { sso.providers.corp.oidc.caFile = path; }; }; }
+    { name = "accounts.sso.providers.github.github.clientSecretFile"; set = path: { accounts = lib.recursiveUpdate signInAccounts { sso.providers.github.github.clientSecretFile = path; }; }; }
     { name = "retrieval.embedding.credentialFile"; set = path: { retrieval.embedding = embedding // { credentialFile = path; }; }; }
     { name = "users.bob.tokens.laptop.tokenHashFile"; set = path: { users.bob = { type = "agent"; tokens.laptop.tokenHashFile = path; }; }; }
     { name = "users.bob.passwordHashFile"; set = path: { users.bob = { type = "human"; login = "bob"; passwordHashFile = path; }; }; }
@@ -283,6 +307,31 @@ assert (rendered full).auth.accounts == {
   issuer = "Blabber (services.example.test)"; reservedUsernames = [ "root" ];
 };
 assert (rendered explicitKey).auth.accounts.keyFile == "/run/secrets/blabber-accounts.key";
+# Provider sign-in. Switched off, with everything of it stated, the configuration and the setup are those of the same
+# child without its options; switched on, the block is written with the stack's origin and the files by their paths.
+assert failures signInOn == [ ] && failures signInOff == [ ];
+assert rendered signInOff == rendered withoutSignIn && blabberSetup signInOff == blabberSetup withoutSignIn;
+assert !((rendered withoutSignIn).auth.accounts ? sso) && lib.all (account: !(account ? identities)) (rendered withoutSignIn).auth.users;
+assert (rendered signInOn).auth.accounts.sso.origin == builtins.head (rendered signInOn).auth.allowedOrigins;
+assert (signInSettings signInOn).corp.clientSecretFile == "/run/secrets/corp-secret" && (signInSettings signInOn).corp.caFile == "/run/secrets/corp-ca"
+  && (signInSettings signInOn).github.clientSecretFile == "/run/secrets/github-secret" && (signInSettings signInOn).workload.clientAssertionFile == "/run/platform/assertion";
+assert (user "alice" signInOn).identities == signInUsers.alice.identities && !((user "operator" signInOn) ? identities);
+assert builtins.removeAttrs (rendered signInOn).auth.accounts [ "sso" ] == (rendered withoutSignIn).auth.accounts;
+# Setup checks, before each start, the files that the server reads at its start: not the client's assertion.
+assert lib.all (check: lib.hasInfix check (blabberSetup signInOn)) [
+  "--check accounts.sso.providers.corp.oidc.clientSecretFile /run/secrets/corp-secret"
+  "--check accounts.sso.providers.corp.oidc.caFile /run/secrets/corp-ca"
+  "--check accounts.sso.providers.github.github.clientSecretFile /run/secrets/github-secret"
+] && !(lib.hasInfix "/run/platform/assertion" (blabberSetup signInOn));
+assert refused "accounts.sso.enable" (signIn { accounts.enable = false; });
+assert refused "providers.workload.oidc.clientAssertionFile" (signIn { accounts.sso.providers.workload.oidc.clientAssertionFile = "/nix/store/assertion"; });
+assert refused "providers.workload.oidc.clientAuthentication" (signIn { accounts.sso.providers.workload.oidc.clientSecretFile = "/run/secrets/workload-secret"; });
+assert refused "providers.github.oidc" (signIn { accounts.sso.providers.github.oidc.clientId = "chat"; });
+assert refused "providers.corp.settings" (signIn { accounts.sso.providers.corp.settings.people = [ ]; });
+assert refused "accounts.sso.rules" (signIn { accounts.sso.rules = [ { name = "absent"; provider = "absent"; everyone = true; outcome = "deny"; } ]; });
+assert refused "accounts.sso.rules" (signIn { accounts.sso.rules = [ { name = "both"; provider = "corp"; everyone = true; identity.subject = "7654321"; outcome = "admit"; } ]; });
+assert refused "users.alice.identities" (signIn { users.alice.identities = [ { provider = "absent"; subject = "1234567"; } ]; });
+assert refused "users.ci.identities" (signIn { users.ci = { type = "agent"; tokens.default.tokenHashFile = "/run/secrets/blabber-ci.sha256"; identities = [ { provider = "github"; subject = "42"; } ]; }; });
 assert (rendered full).administrators.othersDirect == false;
 assert (rendered full).indexing == { defaultEnabled = true; allowOptIn = false; allowOptOut = true; };
 assert (rendered full).retrieval.embedding == embedding;
