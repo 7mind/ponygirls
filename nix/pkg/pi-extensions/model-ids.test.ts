@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { MemoryIdStore, profileIds, sessionIds, type ModelIds } from "./model-ids.ts";
+import { MemoryIdStore, profileIds, sessionIds, UnknownModelId, type ModelIds } from "./model-ids.ts";
 
 function contract(name: string, open: (t: TestContext) => (owner: string) => ModelIds) {
   test(`${name}: addresses are stable, sequential across kinds and scoped to their owner`, async t => {
@@ -28,9 +28,9 @@ function contract(name: string, open: (t: TestContext) => (owner: string) => Mod
     assert.equal(resumed.resolve("agent", raw), raw);
     assert.equal(resumed.resolve("background", task), raw);
     for (const bad of [task, other, `0${agent}`, "9".repeat(60)]) {
-      assert.throws(() => resumed.resolve("agent", bad), /NOT_FOUND/);
+      assert.throws(() => resumed.resolve("agent", bad), UnknownModelId);
     }
-    assert.throws(() => fork.resolve("agent", agent), /NOT_FOUND/);
+    assert.throws(() => fork.resolve("agent", agent), UnknownModelId);
   });
 }
 

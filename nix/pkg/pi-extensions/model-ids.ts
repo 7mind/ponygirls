@@ -2,12 +2,20 @@ import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export type IdKind = "agent" | "run" | "message" | "join" | "background" | "goal" | "dispatch" | "review" | "episode" | "session" | "checkpoint" | "memory" | "task";
+export type IdKind = "agent" | "run" | "message" | "join" | "background" | "goal" | "dispatch" | "review" | "episode" | "session" | "checkpoint" | "memory" | "packet" | "consent" | "critic";
 
 /** A number is an address, not authority. The owning tool still validates the resolved object. */
 export interface ModelIds {
   short(kind: IdKind, native: string): string;
   resolve(kind: IdKind, reference: string): string;
+}
+
+export class UnknownModelId extends Error {
+  readonly code = "NOT_FOUND";
+
+  constructor(kind: IdKind) {
+    super(`NOT_FOUND: unknown ${kind} ID in this scope`);
+  }
 }
 
 interface IdStore {
@@ -23,9 +31,10 @@ function scope(store: IdStore, owner: string): ModelIds {
       return store.number(owner, kind, native);
     },
     resolve(kind, reference) {
+      if (typeof reference !== "string") throw new Error(`INVALID: expected a ${kind} ID string`);
       if (!/^\d+$/.test(reference)) return reference;
       const native = /^[1-9]\d*$/.test(reference) ? store.lookup(owner, kind, reference) : undefined;
-      if (native === undefined) throw new Error(`NOT_FOUND: unknown ${kind} ID ${reference}`);
+      if (native === undefined) throw new UnknownModelId(kind);
       return native;
     },
   };
