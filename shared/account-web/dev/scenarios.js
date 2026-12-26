@@ -66,6 +66,8 @@ export const SCENARIOS = new Map([
   administration('users-application', { hash: '#account/users', steps: async d => { await d.wait('tr[data-row-id="bob-stone"]'); await d.click('Approve bob-stone…'); }, ready: 'dialog[open]' }),
   administration('sign-in-methods', { hash: '#account/sign-in', ready: '[data-view="sign-in"]' }),
   administration('profile', { hash: '#account/profile', fixture: providerMadeProfile, ready: '[data-list="identities"]' }),
+  // A server that has the view and no provider sign-in in its configuration.
+  administration('sign-in-methods-off', { hash: '#account/sign-in', fixture: f => { f.signIn = { origin: null, sessionDays: null, otherwise: null, passwordForm: null, providers: [], rules: [], switches: { signup: true, approval: false, enrollment: false, reset: true } }; }, ready: '[data-view="sign-in"]' }),
   auth('default', {}),
   auth('error', { fixture: f => { f.login = 'rejected'; }, steps: d => signIn(d, 'alice'), ready: '[data-account-login-error]:not([hidden])' }),
   auth('pending', { fixture: f => { f.login = 'pending'; }, steps: d => signIn(d, 'bob'), ready: '[data-account-login-error]:not([hidden])' }),

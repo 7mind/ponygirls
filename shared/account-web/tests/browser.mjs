@@ -1428,6 +1428,17 @@ try {
     assert.deepEqual([await section.locator('input, select, textarea, form, a, [role="menuitem"]').count(), await section.locator('button').count()], [0, methods.providers.length], 'no control but Copy');
     assert.equal(calls.filter(call => call.method === 'POST').length, 0, 'nothing is sent');
 
+    // Provider sign-in not configured: the section has neither providers nor rules, and the switches as they are
+    // (sign-up on without approval, invitations off, resets on).
+    const switches = () => section.locator('.card').last().locator('.card-body').evaluateAll(rows => rows.map(row => [row.querySelector('p').textContent, row.querySelector('.chip').textContent]));
+    const configured = await switches();
+    await open('sign-in-methods-off');
+    await section.waitFor();
+    const plain = await switches();
+    assert.deepEqual([await section.locator('[data-provider]').count(), await section.locator('table[data-list="rules"]').count(), await section.locator('button').count()], [0, 0, 0]);
+    assert.deepEqual([new Set(configured.map(([, chip]) => chip)).size, plain.map(([, chip]) => chip === configured[0][1])], [1, [true, true, false, true]], 'password sign-in, sign-up, invitations, resets: on or off as the server says');
+    assert.notEqual(plain[1][0], configured[1][0], 'sign-up says whether an administrator approves');
+
     // A server without the route: no entry, and the section's address falls back as any section that is not offered.
     await open('users-default', '#account/sign-in');
     await page.locator('[data-view="profile"]').waitFor();
