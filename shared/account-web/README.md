@@ -60,8 +60,8 @@ its own. Both files and `account-client.js` are served next to each other
   flight, a refusal and the second step keep it shown). A policy without
   `providers`, or with an empty list, shows the card as before; a host-rendered
   form gains no buttons. A click sends `POST /sso/{name}/start` with
-  `{returnTo}` (the page's path and query, or `/` when that is longer than 512
-  characters). It is one of the card's requests: the card is disabled while it
+  `{returnTo}` (the page's path and query, or `/` when the server would refuse
+  their form: R53 of the design). It is one of the card's requests: the card is disabled while it
   is in flight, and it waits for a sign-out that has not been answered. On
   `200` the module navigates to `location` only if that is an `https:` URL or
   an `http:` URL of the page's own origin, and the card stays disabled until

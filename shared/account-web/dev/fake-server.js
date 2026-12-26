@@ -120,7 +120,7 @@ export function withProviderSignIn(f) {
   };
 }
 // R53 of the design: a path of the page's own origin.
-const validReturnPath = path => typeof path === 'string' && path.length <= RETURN_PATH_MAX && path.startsWith('/') && !['/', '\\'].includes(path.charAt(1)) && !/[\\#\u0000-\u001f\u007f]/.test(path);
+const validReturnPath = path => typeof path === 'string' && [...path].length <= RETURN_PATH_MAX && path.startsWith('/') && !['/', '\\'].includes(path.charAt(1)) && !/[\\#\p{Cc}]/u.test(path);
 
 const json = (status, body, headers) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers } });
 const failure = (status, code, headers) => json(status, { error: { code, message: 'sanitized' } }, headers);

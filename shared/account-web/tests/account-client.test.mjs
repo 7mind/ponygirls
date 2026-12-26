@@ -357,9 +357,19 @@ test('provider sign-in: the start posts the return path without an actor, and on
   assert.deepEqual((await begin(failure(429, 'rate-limited', { 'Retry-After': '120' }))).result, { phase: 'refused', error: { code: 'rate-limited', retryAfter: 120 } });
   for (const response of [failure(503, 'unavailable'), failure(400, 'invalid'), failure(403, 'forbidden'), new TypeError('Failed to fetch')]) assert.deepEqual((await begin(response)).result, refused('unavailable'));
 
-  assert.equal(signInReturnPath({ pathname: '/app/', search: '?view=inbox' }), '/app/?view=inbox');
-  assert.equal(signInReturnPath({ pathname: `/${'a'.repeat(501)}`, search: '?view=inbox' }), '/', 'a path the server would refuse for its length');
-  assert.equal(signInReturnPath({ pathname: `/${'a'.repeat(511)}`, search: '' }).length, 512, 'the longest path the server accepts is sent');
+});
+
+test('provider sign-in: the page sends its path and query as the return path, and / when the server would refuse their form', () => {
+  const sent = (pathname, search) => signInReturnPath({ pathname, search });
+  for (const [pathname, search] of [['/', ''], ['/app/', '?view=inbox'], ['/a/b', '?q=%23x&r=a%5Cb'], [`/${'a'.repeat(511)}`, ''], [`/${'a'.repeat(500)}`, '?view=inbox'], [`/${'\u{1F600}'.repeat(511)}`, '']]) {
+    assert.equal(sent(pathname, search), pathname + search, 'a path of the form the server takes is sent as it is (at most 512 code points)');
+  }
+  // One address for each form the server refuses, wrong in that respect alone. (A backslash as second character is also "a backslash".)
+  const REFUSED = [['no leading slash', 'app/', '?view=inbox'], ['a slash as second character', '//app.example.org/', ''], ['a backslash as second character', '/\\app.example.org/', ''],
+    ['a backslash in the path', '/app/a\\b', ''], ['a backslash in the query', '/app/', '?next=\\app.example.org'], ['a number sign', '/app/', '?view=inbox#section'],
+    ['a control character', '/app/', '?view=in\u0000box'], ['a tab', '/app/\tinbox', ''], ['a delete character', '/app/\u007finbox', ''], ['a C1 control character', '/app/\u0085inbox', ''],
+    ['513 characters', `/${'a'.repeat(512)}`, ''], ['513 characters with the query', `/${'a'.repeat(501)}`, '?view=inbox'], ['513 code points', `/${'\u{1F600}'.repeat(512)}`, '']];
+  for (const [form, pathname, search] of REFUSED) assert.equal(sent(pathname, search), '/', form);
 });
 
 test('provider sign-in: the returned fragment selects one of seven outcomes, names only a provider of the policy and a username of its pattern, and is removed from the address', () => {

@@ -396,8 +396,14 @@ export const enrollmentLink = (origin, code) => `${origin}/${ENROLLMENT_FRAGMENT
 // ---------------------------------------------------------------------------------------------
 // Provider sign-in: the start, and the outcome the callback returns in the fragment (design §10: R82, R83)
 
-// The path the callback returns the browser to: this page's, or `/` when it is longer than the server accepts.
-export const signInReturnPath = ({ pathname, search }) => (pathname.length + search.length > RETURN_PATH_MAX ? '/' : pathname + search);
+// The form of a `returnTo` the server takes (design R53): it starts with `/`, its second character is neither `/` nor
+// `\`, it has no `\`, no `#` and no control character, and at most 512 code points.
+const isReturnPath = path => path.startsWith('/') && !['/', '\\'].includes(path.charAt(1)) && !/[\\#\p{Cc}]/u.test(path) && [...path].length <= RETURN_PATH_MAX;
+// The path the callback returns the browser to: this page's path and query, or `/` when the server would refuse them.
+export function signInReturnPath({ pathname, search }) {
+  const path = pathname + search;
+  return isReturnPath(path) ? path : '/';
+}
 // Where an answer of `start` may send the browser: an https URL, or an http URL of the page's own origin (a
 // development origin). null for everything else: another scheme, another plain-HTTP origin, a relative reference.
 export function signInDestination(location, origin) {
