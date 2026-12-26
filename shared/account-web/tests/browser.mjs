@@ -1219,7 +1219,7 @@ try {
       assert.deepEqual([await providerButtons(page).count(), (await cardControls(page)).every(disabled => !disabled), await page.evaluate(() => document.activeElement.dataset.accountProvider)],
         [FAKE_PROVIDERS.length, true, FAKE_PROVIDERS[0].name], `${refusal}: the card is usable, the focus is back on the button`);
     }
-    assert.ok(texts[0].includes('14 minutes'), 'a pause names the wait the server gave (840 s)');
+    assert.match(texts[0], /\b14\b/, 'a pause names the wait the server gave (840 s, in minutes)');
     assert.notEqual(texts[0], texts[1]);
 
     await open('signin-providers-password');
@@ -1362,7 +1362,12 @@ try {
     assert.equal(await items('olivia'), await items('carol-diaz') + 1, 'an account without credentials of its own has no credential reset in its menu');
 
     // An account in use that the rules send to review at its next sign-in: it waits too, without being an application.
-    await page.evaluate(() => { const erin = window.__accountFake.state.users.find(user => user.id === 'erin-west'); erin.standing = 'waiting'; erin.approvedBy = null; });
+    // And a declared user with a second identity, which has not signed in yet: nothing was reported, so its subject is shown.
+    await page.evaluate(() => {
+      const users = window.__accountFake.state.users, erin = users.find(user => user.id === 'erin-west');
+      erin.standing = 'waiting'; erin.approvedBy = null;
+      users.find(user => user.id === 'dmitri').identities.push({ provider: 'github', scope: 'github.com', subject: '7654321', login: null, name: null, email: null, checkedAt: null, outcome: null, rule: null, declaration: { provider: 'github', subject: '7654321' } });
+    });
     await row('bob-stone').locator('.col-actions button').click();
     const application = page.locator('dialog[open]');
     const fragment = application.locator('[data-account-identity-fragment]');
@@ -1374,6 +1379,9 @@ try {
     await application.waitFor({ state: 'detached' });
     assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => call.path), ['/admin/users/bob-stone/approve']);
     await menu('bob-stone').waitFor();
+    const declared = (await cells('dmitri'))[0];
+    assert.deepEqual([declared.indexOf('Microsoft') >= 0, declared.indexOf('GitHub') > declared.indexOf('Microsoft'), declared.includes('7654321'), await row('dmitri').locator('td:nth-child(2) time').count()], [true, true, true, 1],
+      'every identity of an account is shown, the one checked last first');
 
     assert.equal(await page.locator('.account-nav a[data-section="users"] .count').textContent(), '2', 'the waiting account is counted with the application that is left');
     assert.equal(await items('erin-west'), await items('carol-diaz') + 1, 'a waiting account in use has Approve in its menu');

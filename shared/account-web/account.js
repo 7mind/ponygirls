@@ -1824,9 +1824,10 @@ export function installAccountUI(environment) {
       // A shown-once link must be acknowledged before another one can replace it (in-flight writes: entry()).
       const linkActionsBlocked = () => view.mode !== 'idle';
       const matches = { all: () => true, pending: awaitsApproval, disabled: user => user.status === 'disabled', admins: user => user.admin };
-      // The identity a row shows and its standing is judged by: the one of the latest provider check.
-      const checkedTime = identity => { const time = identity.checkedAt === null ? NaN : Date.parse(identity.checkedAt); return Number.isNaN(time) ? -Infinity : time; };
-      const latestIdentity = user => (user.identities ?? []).reduce((latest, identity) => (latest === null || checkedTime(identity) > checkedTime(latest) ? identity : latest), null);
+      // An account's identities, the one of the latest provider check first: its standing is judged by that one.
+      const checkedTime = identity => { const time = identity.checkedAt === null ? NaN : Date.parse(identity.checkedAt); return Number.isNaN(time) ? 0 : time; };
+      const identitiesOf = user => [...(user.identities ?? [])].sort((a, b) => checkedTime(b) - checkedTime(a));
+      const latestIdentity = user => identitiesOf(user)[0] ?? null;
       const ruleText = identity => (identity.rule === null ? 'No rule matched' : `Rule ${identity.rule}`);
       // Accounts in use whose latest provider sign-in the rules refused.
       const notAdmitted = user => user.status === 'active' && user.standing === 'denied';
@@ -1901,7 +1902,7 @@ export function installAccountUI(environment) {
           h('td', { class: 'col-actions' }, rowMenu(`Actions for ${userId}`, [indexingAction(userId, indexing)])));
       }
       function userRow(user, indexing) {
-        const identity = latestIdentity(user), others = (user.identities ?? []).length - 1;
+        const identities = identitiesOf(user), identity = identities[0] ?? null;
         const chips = [];
         if (user.status === 'pending') chips.push(chip('warn', 'Pending approval'));
         if (user.status === 'active') chips.push(notAdmitted(user) ? chip('warn', 'No longer admitted') : user.standing === 'waiting' ? chip('warn', 'Waiting for approval')
@@ -1921,7 +1922,7 @@ export function installAccountUI(environment) {
             : [user.createdVia === 'enrollment' ? `Invited by ${user.createdBy ?? 'an administrator'}` : 'Sign-up'];
         const twoFactor = user.totpRequired === null || user.credentials === 'none' ? '—' : user.totpRequired ? 'Required' : 'Recovery only';
         const about = identity === null ? [h('span', {}, user.email ?? (user.displayName === nameOf(user) ? '' : user.displayName))]
-          : [h('span', { class: 'chip' }, providerLabel(identity.provider)), h('span', {}, identity.login ?? identity.name ?? identity.subject, others > 0 ? ` +${others}` : null)];
+          : identities.flatMap(own => [h('span', { class: 'chip' }, providerLabel(own.provider)), h('span', {}, own.login ?? own.name ?? own.subject)]);
         return h('tr', { class: user.status === 'disabled' ? 'is-revoked' : null, 'data-row-id': user.id },
           h('td', {}, h('span', { class: 'cell-title' }, nameOf(user)), h('span', { class: 'cell-sub' }, ...about)),
           h('td', { 'data-label': USER_COLUMNS.status }, h('div', { class: 'row row-wrap' }, ...chips),

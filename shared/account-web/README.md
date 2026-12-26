@@ -138,9 +138,10 @@ validated like every other member.
   (label, the reported name and login, the last check). Password and Two-factor
   follow `manage.password` and `manage.totp` as before, so an account without
   credentials of its own has neither.
-- **Users.** A row with an identity shows the provider's label and the reported
-  login (else the name, else the subject) of the identity checked last, the
-  time of that check, and in "Source" the rule that decided (and who approved).
+- **Users.** A row shows the account's identities, the one checked last first:
+  the provider's label and the reported login (else the name, else the
+  subject); then the time of the last check, and in "Source" the rule that
+  decided at that check (and who approved).
   The label comes from `GET /admin/sign-in`, else from the policy, else it is
   the provider's name: an identity of the list carries none. `standing:
   "denied"` on an account in use reads "No longer admitted" and is announced
