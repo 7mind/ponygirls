@@ -124,9 +124,13 @@ private[sso] object OidcSettings {
       } yield OidcClaims(subject.getOrElse(defaults.claims.subject), scope.orElse(defaults.claims.scope), login.getOrElse(defaults.claims.login),
         name.getOrElse(defaults.claims.name), email.getOrElse(defaults.claims.email))
     })
-    // An empty object is an absent member, as the configuration modules render one: it does not remove what a preset asserts.
-    asserted <- settings.texts("asserted").map(_.filter(_.nonEmpty).getOrElse(defaults.asserted)).flatMap { pairs =>
-      pairs.traverse((attribute, claim) => AttributeName.parse(attribute).filter(_ => SettingsObject.plain(claim)).map(_ -> claim))
+    // What the settings name is merged into what the preset asserts, by attribute: a named attribute takes the place of the preset's of
+    // that name and the others stay, so that a rule on a preset's attribute keeps matching when another attribute is added. An empty
+    // object names nothing, as the configuration modules render an absent member.
+    asserted <- settings.texts("asserted").map(_.getOrElse(Vector.empty)).flatMap { named =>
+      val merged = defaults.asserted.map((attribute, claim) => attribute -> named.toMap.getOrElse(attribute, claim)) ++
+        named.filterNot((attribute, _) => defaults.asserted.exists(_._1 == attribute))
+      merged.traverse((attribute, claim) => AttributeName.parse(attribute).filter(_ => SettingsObject.plain(claim)).map(_ -> claim))
         .toRight(settings.fault("asserted", Malformed)).filterOrElse(_.size <= MaximumAsserted, settings.fault("asserted", OutOfRange))
     }
     anchors <- settings.file("caFile", files).flatMap(_.traverse(file => files.trustAnchors(file).toRight(settings.fault("caFile", Unreadable))))

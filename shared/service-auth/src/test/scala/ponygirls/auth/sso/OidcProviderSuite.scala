@@ -198,6 +198,8 @@ final class OidcProviderSuite extends munit.FunSuite {
       "two segments" -> (token(_, _.split('.').take(2).mkString("."))),
       "four segments" -> (token(_, _ + ".AAAA")),
       "a payload that is a list" -> (token(_, signed => Vector(signed.split('.')(0), TestIssuer.segment(Json.arr()), signed.split('.')(2)).mkString("."))),
+      "a header that is a list" -> (token(_, signed => (TestIssuer.segment(Json.arr()) +: signed.split('.').toVector.drop(1)).mkString("."))),
+      "a signature that is no base64url" -> (token(_, signed => (signed.split('.').toVector.take(2) :+ "AA+A").mkString("."))),
       "a header that is no base64url" -> (token(_, "+" + _)),
       "longer than 16 KiB" -> (set("padding", text("p" * (16 * 1024)))))
   }
@@ -431,6 +433,23 @@ final class OidcProviderSuite extends munit.FunSuite {
       assertEquals(identity.map(_.asserted.values.keySet), Right(Set("tenant", "groups", "roles").map(attribute)))
       assertEquals(identity, scene.signIn(plain, "two", worker))
     }
+  }
+
+  /** What a provider of the microsoft preset with `asserted` as named can assert, and what it asserts for a worker. */
+  private def assertedUnderPreset(named: Json): (Assertable, Either[ProviderRefusal, Asserted]) = atMicrosoft { scene =>
+    val provider = scene.provider(microsoft.deepMerge(Json.obj("asserted" -> named)))
+    provider.descriptor.assertable -> scene.signIn(provider, "one", worker.add("department", text("engines")).add("wids", Json.arr(text("w-1"), text("w-2")))).map(_.asserted)
+  }
+  private val byPreset = Map(attribute("tenant") -> Set(Tenant), attribute("groups") -> Set("g-1"), attribute("roles") -> Set("Editor"))
+
+  test("an attribute added under a preset is asserted beside what the preset asserts") {
+    assertEquals(assertedUnderPreset(Json.obj("dept" -> text("department"))),
+      (Assertable.Attributes(Set("tenant", "groups", "roles", "dept").map(attribute)), Right(Asserted(byPreset + (attribute("dept") -> Set("engines"))))))
+  }
+
+  test("a preset's attribute named again reads the given claim, and the preset's other attributes stay") {
+    assertEquals(assertedUnderPreset(Json.obj("groups" -> text("wids"))),
+      (Assertable.Attributes(Set("tenant", "groups", "roles").map(attribute)), Right(Asserted(byPreset + (attribute("groups") -> Set("w-1", "w-2"))))))
   }
 
   test("the google preset: the identity is the issuer and sub, the login is the address, and the hosted domain is asserted when the token has one") {

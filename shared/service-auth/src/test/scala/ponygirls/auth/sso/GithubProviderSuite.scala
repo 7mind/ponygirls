@@ -126,6 +126,18 @@ final class GithubProviderSuite extends munit.FunSuite {
     }
   }
 
+  test("a token answer that names no scope, with an organisation configured, is rejected and neither the profile nor a membership is asked") {
+    scene { scene =>
+      val provider = scene.provider(acme)
+      scene.github.memberships.put(ada.id -> "acme", Membership.State("active", AcmeId))
+      scene.github.instead = { case "/login/oauth/access_token" =>
+        TestIssuer.json(200, Json.obj("access_token" -> text("gho_without-scope"), "token_type" -> text("bearer")))
+      }
+      assertEquals(scene.signIn(provider, ada).map(_.asserted), Left(Rejected(Check.Profile)))
+      assertEquals(scene.asked(memberships) -> scene.asked(_ == "/user"), 0 -> 0)
+    }
+  }
+
   test("a refused code and a profile without a numeric id and a login are rejected; a failure of GitHub or of the transport at any call is unavailable") {
     scene { scene =>
       val provider = scene.provider(acme)
