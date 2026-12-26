@@ -1,4 +1,4 @@
-import { BaboonInt64, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 export class ChunkReceipt {
     _path;
     _offset;
@@ -81,7 +81,7 @@ export class ChunkReceipt_JsonCodec {
             return ChunkReceipt_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new ChunkReceipt(obj["path"], BaboonInt64.read(obj["offset"], "i64/u64"), obj["length"], BaboonInt64.read(obj["receivedBytes"], "i64/u64"));
+        return new ChunkReceipt(obj["path"], BaboonJsonDecode.i64(obj["offset"]), BaboonJsonDecode.i32(obj["length"]), BaboonJsonDecode.i64(obj["receivedBytes"]));
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

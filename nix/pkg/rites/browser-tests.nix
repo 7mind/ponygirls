@@ -23,7 +23,7 @@ in buildNpmPackage {
       root = ../../../rites/web/tests;
       fileset = lib.fileset.unions [ ../../../rites/web/tests/package.json ../../../rites/web/tests/package-lock.json ];
     };
-    hash = "sha256-TjOFkbsbs3i4akrAC++8MsCcjDKG0j/CYurHHHA6aC8=";
+    hash = "sha256-y2+o6kh2nbTqj/jVFLzoDjzvJg9brvUjBu/wqXZio04=";
   };
   nativeBuildInputs = [ typescript ];
   PLAYWRIGHT_BROWSERS_PATH = playwright-driver.browsers;

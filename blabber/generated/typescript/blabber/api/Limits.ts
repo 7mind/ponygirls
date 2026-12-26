@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class Limits implements BaboonGeneratedLatest {
     private readonly _bodyBytes: number;
@@ -157,16 +157,16 @@ export class Limits_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new Limits (
-            obj["bodyBytes"] as number,
-            obj["recipients"] as number,
-            obj["postsPerMinute"] as number,
-            obj["duplicateWindowMs"] as number,
-            obj["participantsPerRoom"] as number,
-            obj["aboutChars"] as number,
-            obj["topicChars"] as number,
-            obj["pullLimit"] as number,
-            obj["pullWaitMs"] as number,
-            obj["historyLimit"] as number,
+            BaboonJsonDecode.i32(obj["bodyBytes"]),
+            BaboonJsonDecode.i32(obj["recipients"]),
+            BaboonJsonDecode.i32(obj["postsPerMinute"]),
+            BaboonJsonDecode.i32(obj["duplicateWindowMs"]),
+            BaboonJsonDecode.i32(obj["participantsPerRoom"]),
+            BaboonJsonDecode.i32(obj["aboutChars"]),
+            BaboonJsonDecode.i32(obj["topicChars"]),
+            BaboonJsonDecode.i32(obj["pullLimit"]),
+            BaboonJsonDecode.i32(obj["pullWaitMs"]),
+            BaboonJsonDecode.i32(obj["historyLimit"]),
         )
     }
 

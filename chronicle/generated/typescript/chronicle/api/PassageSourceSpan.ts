@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class PassageSourceSpan implements BaboonGeneratedLatest {
     private readonly _messageId: string;
@@ -104,9 +104,9 @@ export class PassageSourceSpan_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new PassageSourceSpan (
             obj["messageId"] as string,
-            obj["messagePosition"] as number,
-            obj["start"] as number,
-            obj["end"] as number,
+            BaboonJsonDecode.i32(obj["messagePosition"]),
+            BaboonJsonDecode.i32(obj["start"]),
+            BaboonJsonDecode.i32(obj["end"]),
         )
     }
 

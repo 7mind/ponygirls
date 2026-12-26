@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {JobInfo, JobInfo_JsonCodec} from './JobInfo.js'
 
 export class StatusResult implements BaboonGeneratedLatest {
@@ -87,7 +87,7 @@ export class StatusResult_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new StatusResult (
             (obj["jobs"] as unknown[]).map(item => JobInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            obj["total"] as number,
+            BaboonJsonDecode.i32(obj["total"]),
         )
     }
 

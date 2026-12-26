@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class ChunkReceipt implements BaboonGeneratedLatest {
     private readonly _path: string;
@@ -104,9 +104,9 @@ export class ChunkReceipt_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new ChunkReceipt (
             obj["path"] as string,
-            BaboonInt64.read(obj["offset"], "i64/u64"),
-            obj["length"] as number,
-            BaboonInt64.read(obj["receivedBytes"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["offset"]),
+            BaboonJsonDecode.i32(obj["length"]),
+            BaboonJsonDecode.i64(obj["receivedBytes"]),
         )
     }
 

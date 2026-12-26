@@ -1,4 +1,4 @@
-import { BaboonCodecContext, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 import { ErrorCode_JsonCodec } from './ErrorCode.js';
 export class Failure {
     _code;
@@ -75,7 +75,7 @@ export class Failure_JsonCodec {
             return Failure_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new Failure(ErrorCode_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["code"]), obj["message"], obj["retryAfterSeconds"] === undefined || obj["retryAfterSeconds"] === null ? undefined : obj["retryAfterSeconds"] === undefined || obj["retryAfterSeconds"] === null ? undefined : obj["retryAfterSeconds"]);
+        return new Failure(ErrorCode_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["code"]), obj["message"], obj["retryAfterSeconds"] === undefined || obj["retryAfterSeconds"] === null ? undefined : obj["retryAfterSeconds"] === undefined || obj["retryAfterSeconds"] === null ? undefined : BaboonJsonDecode.i32(obj["retryAfterSeconds"]));
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

@@ -1,4 +1,4 @@
-import { BaboonCodecContext, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 import { SearchFilter_JsonCodec } from './SearchFilter.js';
 import { SearchMode_JsonCodec } from './SearchMode.js';
 export class SearchQuery {
@@ -90,7 +90,7 @@ export class SearchQuery_JsonCodec {
             return SearchQuery_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new SearchQuery(obj["query"], SearchMode_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["mode"]), SearchFilter_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["filter"]), obj["limit"], obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"]);
+        return new SearchQuery(obj["query"], SearchMode_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["mode"]), SearchFilter_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["filter"]), BaboonJsonDecode.i32(obj["limit"]), obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"]);
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

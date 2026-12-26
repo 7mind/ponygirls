@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {IndexingFailureStage, IndexingFailureStage_JsonCodec} from './IndexingFailureStage.js'
 import {JobState, JobState_JsonCodec} from './JobState.js'
 
@@ -152,12 +152,12 @@ export class JobInfo_JsonCodec {
         return new JobInfo (
             obj["id"] as string,
             obj["sessionId"] as string,
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
             JobState_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["state"]),
-            obj["attempts"] as number,
+            BaboonJsonDecode.i32(obj["attempts"]),
             obj["error"] === undefined || obj["error"] === null ? undefined : obj["error"] === undefined || obj["error"] === null ? undefined : obj["error"] as string,
-            obj["completedWindows"] as number,
-            obj["totalWindows"] === undefined || obj["totalWindows"] === null ? undefined : obj["totalWindows"] === undefined || obj["totalWindows"] === null ? undefined : obj["totalWindows"] as number,
+            BaboonJsonDecode.i32(obj["completedWindows"]),
+            obj["totalWindows"] === undefined || obj["totalWindows"] === null ? undefined : obj["totalWindows"] === undefined || obj["totalWindows"] === null ? undefined : BaboonJsonDecode.i32(obj["totalWindows"]),
             obj["failureStage"] === undefined || obj["failureStage"] === null ? undefined : obj["failureStage"] === undefined || obj["failureStage"] === null ? undefined : IndexingFailureStage_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["failureStage"]),
         )
     }

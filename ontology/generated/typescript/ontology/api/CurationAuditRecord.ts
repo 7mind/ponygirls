@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CoordinatorFence, CoordinatorFence_JsonCodec} from './CoordinatorFence.js'
 import {CurationAuditPayload, CurationAuditPayload_JsonCodec} from './CurationAuditPayload.js'
 import {CurationAuditStage, CurationAuditStage_JsonCodec} from './CurationAuditStage.js'
@@ -145,7 +145,7 @@ export class CurationAuditRecord_JsonCodec {
             obj["attemptId"] as string,
             obj["scope"] as string,
             CoordinatorFence_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["fence"]),
-            obj["ordinal"] as number,
+            BaboonJsonDecode.i32(obj["ordinal"]),
             CurationAuditStage_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["stage"]),
             obj["requestDigest"] as string,
             obj["payload"] === undefined || obj["payload"] === null ? undefined : obj["payload"] === undefined || obj["payload"] === null ? undefined : CurationAuditPayload_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["payload"]),

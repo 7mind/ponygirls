@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {RecipientOutlook, RecipientOutlook_JsonCodec} from './RecipientOutlook.js'
 
 export class PostResult implements BaboonGeneratedLatest {
@@ -104,7 +104,7 @@ export class PostResult_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new PostResult (
-            obj["seq"] as number,
+            BaboonJsonDecode.i32(obj["seq"]),
             obj["createdAt"] as string,
             (obj["recipients"] as unknown[]).map(item => RecipientOutlook_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             obj["replayed"] as boolean,

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ProjectionInstance, ProjectionInstance_JsonCodec} from './ProjectionInstance.js'
 
 export class ProjectionCheckpoint implements BaboonGeneratedLatest {
@@ -106,7 +106,7 @@ export class ProjectionCheckpoint_JsonCodec {
         return new ProjectionCheckpoint (
             ProjectionInstance_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["instance"]),
             obj["scope"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
             obj["digest"] as string,
         )
     }

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Accept, Accept_JsonCodec} from './Accept.js'
 import {Activity, Activity_JsonCodec} from './Activity.js'
 import {AgentInfo, AgentInfo_JsonCodec} from './AgentInfo.js'
@@ -191,7 +191,7 @@ export class Participant_JsonCodec {
             Activity_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["activity"]),
             Accept_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["accept"]),
             obj["lastSeenAt"] === undefined || obj["lastSeenAt"] === null ? undefined : obj["lastSeenAt"] === undefined || obj["lastSeenAt"] === null ? undefined : obj["lastSeenAt"] as string,
-            obj["ackedSeq"] === undefined || obj["ackedSeq"] === null ? undefined : obj["ackedSeq"] === undefined || obj["ackedSeq"] === null ? undefined : obj["ackedSeq"] as number,
+            obj["ackedSeq"] === undefined || obj["ackedSeq"] === null ? undefined : obj["ackedSeq"] === undefined || obj["ackedSeq"] === null ? undefined : BaboonJsonDecode.i32(obj["ackedSeq"]),
         )
     }
 

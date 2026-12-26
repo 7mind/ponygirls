@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {readFileSync, readdirSync} from 'node:fs';
 import * as boundary from '../../web/dashboard/current-protocol.js';
 import * as p from '../../web/dashboard/current/manure/api/index.js';
-import {BaboonCodecContext} from '../../web/dashboard/current/BaboonSharedRuntime.js';
+import {BaboonCodecContext,BaboonDecoderFailure} from '../../web/dashboard/current/BaboonSharedRuntime.js';
 const ctx=BaboonCodecContext.Default;
 const id='01234567-89ab-4def-8123-456789abcdef';
 const artifactId='a'.repeat(32);
@@ -29,6 +29,16 @@ test('generated TypeScript codecs round-trip every golden vector of the sole cur
     count+=vectors.length;
   }
   assert.equal(count,85);
+});
+
+test('generated chunk codec preserves signed integer limits and rejects overflow',()=>{
+  const codec=p.ChunkReceipt_JsonCodec.instance;
+  const receipt={path:'f',offset:'-9223372036854775808',length:2147483647,receivedBytes:'9223372036854775807'};
+  assert.deepEqual(codec.encode(ctx,codec.decode(ctx,receipt)),receipt);
+  for(const offset of ['-9223372036854775809','9223372036854775808']){
+    assert.throws(()=>codec.decode(ctx,{...receipt,offset}),BaboonDecoderFailure);
+  }
+  assert.throws(()=>codec.decode(ctx,{...receipt,length:2147483648}),BaboonDecoderFailure);
 });
 
 test('strict parser rejects duplicate escaped keys, nested duplicates and malformed JSON',()=>{

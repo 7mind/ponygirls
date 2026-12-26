@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CurationClaim, CurationClaim_JsonCodec} from './CurationClaim.js'
 import {CurationInputManifest, CurationInputManifest_JsonCodec} from './CurationInputManifest.js'
 import {CurationProposal, CurationProposal_JsonCodec} from './CurationProposal.js'
@@ -135,7 +135,7 @@ export class CurationPublicationInput_JsonCodec {
         return new CurationPublicationInput (
             CurationClaim_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["claim"]),
             CurationInputManifest_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["manifest"]),
-            obj["responseOrdinal"] as number,
+            BaboonJsonDecode.i32(obj["responseOrdinal"]),
             obj["responseDigest"] as string,
             CurationProposal_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["proposal"]),
             obj["proposalDigest"] as string,

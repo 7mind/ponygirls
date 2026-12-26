@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class CollectorProgressAck implements BaboonGeneratedLatest {
     private readonly _sequence: bigint;
@@ -85,7 +85,7 @@ export class CollectorProgressAck_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new CollectorProgressAck (
-            BaboonInt64.read(obj["sequence"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["sequence"]),
             obj["accepted"] as boolean,
         )
     }

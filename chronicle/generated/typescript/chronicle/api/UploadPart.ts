@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Message, Message_JsonCodec} from './Message.js'
 
 export class UploadPart implements BaboonGeneratedLatest {
@@ -104,7 +104,7 @@ export class UploadPart_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new UploadPart (
-            obj["ordinal"] as number,
+            BaboonJsonDecode.i32(obj["ordinal"]),
             obj["sha256"] as string,
             obj["raw"] as string,
             (obj["messages"] as unknown[]).map(item => Message_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),

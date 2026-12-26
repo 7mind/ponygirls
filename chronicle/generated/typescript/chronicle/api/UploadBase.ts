@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class UploadBase implements BaboonGeneratedLatest {
     private readonly _digest: string;
@@ -104,8 +104,8 @@ export class UploadBase_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new UploadBase (
             obj["digest"] as string,
-            BaboonInt64.read(obj["rawBytes"], "i64/u64"),
-            obj["messageCount"] as number,
+            BaboonJsonDecode.i64(obj["rawBytes"]),
+            BaboonJsonDecode.i32(obj["messageCount"]),
             obj["messageChain"] as string,
         )
     }

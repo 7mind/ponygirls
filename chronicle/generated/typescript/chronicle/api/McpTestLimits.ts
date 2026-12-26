@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class McpTestLimits implements BaboonGeneratedLatest {
     private readonly _maximumRounds: number;
@@ -166,17 +166,17 @@ export class McpTestLimits_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new McpTestLimits (
-            obj["maximumRounds"] as number,
-            obj["maximumToolCalls"] as number,
-            obj["maximumPromptBytes"] as number,
-            obj["maximumSourceBytes"] as number,
-            obj["maximumResultBytes"] as number,
-            obj["maximumRequestBytes"] as number,
-            obj["maximumTraceBytes"] as number,
-            obj["maximumEvents"] as number,
-            obj["pageBytes"] as number,
-            obj["deadlineSeconds"] as number,
-            obj["retentionSeconds"] as number,
+            BaboonJsonDecode.i32(obj["maximumRounds"]),
+            BaboonJsonDecode.i32(obj["maximumToolCalls"]),
+            BaboonJsonDecode.i32(obj["maximumPromptBytes"]),
+            BaboonJsonDecode.i32(obj["maximumSourceBytes"]),
+            BaboonJsonDecode.i32(obj["maximumResultBytes"]),
+            BaboonJsonDecode.i32(obj["maximumRequestBytes"]),
+            BaboonJsonDecode.i32(obj["maximumTraceBytes"]),
+            BaboonJsonDecode.i32(obj["maximumEvents"]),
+            BaboonJsonDecode.i32(obj["pageBytes"]),
+            BaboonJsonDecode.i32(obj["deadlineSeconds"]),
+            BaboonJsonDecode.i32(obj["retentionSeconds"]),
         )
     }
 

@@ -1,4 +1,4 @@
-import { BaboonCodecContext, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 import { ArtifactState_JsonCodec } from './ArtifactState.js';
 import { FileProgress_JsonCodec } from './FileProgress.js';
 export class UploadStatus {
@@ -83,7 +83,7 @@ export class UploadStatus_JsonCodec {
             return UploadStatus_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new UploadStatus(obj["artifactId"], ArtifactState_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["state"]), obj["chunkBytes"], obj["files"].map(item => FileProgress_JsonCodec.instance.decode(BaboonCodecContext.Default, item)));
+        return new UploadStatus(obj["artifactId"], ArtifactState_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["state"]), BaboonJsonDecode.i32(obj["chunkBytes"]), obj["files"].map(item => FileProgress_JsonCodec.instance.decode(BaboonCodecContext.Default, item)));
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

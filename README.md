@@ -987,7 +987,7 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
         nativeDimensions = 768;
         matryoshka = [ 768 512 256 128 ];
         pooling = "mean";
-        runtime = "vLLM 0.34.0";
+        runtime = "vLLM 0.35.0";
       };
     };
     # A client that reads the identity from the server:

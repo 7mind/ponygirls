@@ -5,7 +5,7 @@ import { chromium } from 'playwright-core';
 import { ChronicleFixture, advanceClock, advanceClockUntil, api, connectionConfig, pauseClock, retryBudgetMillis } from './fixture.mjs';
 process.env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = '1';
 const browsers = process.env.PLAYWRIGHT_BROWSERS_PATH;
-if (!browsers) throw new Error('Set PLAYWRIGHT_BROWSERS_PATH to the provisioned Playwright 1.64.1 browsers; tests never download browsers.');
+if (!browsers) throw new Error('Set PLAYWRIGHT_BROWSERS_PATH to the provisioned Playwright 1.65.2 browsers; tests never download browsers.');
 const root = fileURLToPath(new URL('..', import.meta.url));
 const server = await createServer({ root, server: { host: '127.0.0.1', port: 0, allowedHosts: ['chronicle.test'], watch: null }, logLevel: 'error' });
 await server.listen();

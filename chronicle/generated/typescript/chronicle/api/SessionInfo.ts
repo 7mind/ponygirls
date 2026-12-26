@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Completion, Completion_JsonCodec} from './Completion.js'
 import {ContentView, ContentView_JsonCodec} from './ContentView.js'
 import {Metadata, Metadata_JsonCodec} from './Metadata.js'
@@ -155,8 +155,8 @@ export class SessionInfo_JsonCodec {
             ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["view"]),
             obj["id"] as string,
             obj["ownerId"] as string,
-            obj["revision"] as number,
-            obj["indexedRevision"] === undefined || obj["indexedRevision"] === null ? undefined : obj["indexedRevision"] === undefined || obj["indexedRevision"] === null ? undefined : obj["indexedRevision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
+            obj["indexedRevision"] === undefined || obj["indexedRevision"] === null ? undefined : obj["indexedRevision"] === undefined || obj["indexedRevision"] === null ? undefined : BaboonJsonDecode.i32(obj["indexedRevision"]),
             Metadata_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["metadata"]),
             SourceIdentity_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["source"]),
             Completion_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["completion"]),

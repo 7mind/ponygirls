@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Actor, Actor_JsonCodec} from './Actor.js'
 import {ContextRecord, ContextRecord_JsonCodec} from './ContextRecord.js'
 import {InputKind, InputKind_JsonCodec} from './InputKind.js'
@@ -191,7 +191,7 @@ export class InputReceipt_JsonCodec {
         return new InputReceipt (
             Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["ref"]),
             obj["scope"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
             InputKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]),
             Actor_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["contributor"]),
             Actor_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["recorder"]),

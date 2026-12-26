@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Completion, Completion_JsonCodec} from './Completion.js'
 import {Message, Message_JsonCodec} from './Message.js'
 import {Metadata, Metadata_JsonCodec} from './Metadata.js'
@@ -155,7 +155,7 @@ export class IngestRequest_JsonCodec {
         return new IngestRequest (
             obj["requestId"] as string,
             SourceIdentity_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["source"]),
-            obj["expectedRevision"] as number,
+            BaboonJsonDecode.i32(obj["expectedRevision"]),
             obj["digest"] as string,
             Completion_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["completion"]),
             obj["redacted"] as boolean,

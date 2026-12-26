@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {SearchHit, SearchHit_JsonCodec} from './SearchHit.js'
 
 export class FindResult implements BaboonGeneratedLatest {
@@ -105,7 +105,7 @@ export class FindResult_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new FindResult (
             obj["scope"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
             (obj["items"] as unknown[]).map(item => SearchHit_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] as string,
         )

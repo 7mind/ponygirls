@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export type McpTestItem = McpTestItem_ToolCall | McpTestItem_ToolResult | McpTestItem_Response
 
@@ -135,8 +135,8 @@ export class McpTestItem_ToolCall_JsonCodec {
         return new McpTestItem_ToolCall (
             obj["callId"] as string,
             obj["tool"] as string,
-            obj["partIndex"] as number,
-            obj["partCount"] as number,
+            BaboonJsonDecode.i32(obj["partIndex"]),
+            BaboonJsonDecode.i32(obj["partCount"]),
             obj["argumentsJsonPart"] as string,
         )
     }
@@ -273,8 +273,8 @@ export class McpTestItem_ToolResult_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new McpTestItem_ToolResult (
             obj["callId"] as string,
-            obj["partIndex"] as number,
-            obj["partCount"] as number,
+            BaboonJsonDecode.i32(obj["partIndex"]),
+            BaboonJsonDecode.i32(obj["partCount"]),
             obj["resultJsonPart"] as string,
         )
     }
@@ -401,8 +401,8 @@ export class McpTestItem_Response_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new McpTestItem_Response (
-            obj["partIndex"] as number,
-            obj["partCount"] as number,
+            BaboonJsonDecode.i32(obj["partIndex"]),
+            BaboonJsonDecode.i32(obj["partCount"]),
             obj["textPart"] as string,
         )
     }

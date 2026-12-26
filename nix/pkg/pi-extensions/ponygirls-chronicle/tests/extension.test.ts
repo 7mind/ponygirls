@@ -59,13 +59,29 @@ test("the command fits the command menu, and the session's start reads the colle
   assert.deepEqual(s.errors, []);
 });
 
-test("nothing of the extension reaches the model: no tool, and no word in what a turn sends", async (t) => {
+test("the extension adds no model tools or request content", async (t) => {
+  const prompt = "a question for the model";
+  const request = (session: PiSession): unknown => {
+    assert.equal(session.sent.length, 1, "only the ordinary prompt reached the model");
+    const cwd = session.session.sessionManager.getCwd();
+    return JSON.parse(session.sent[0]!, (key, value: unknown) => {
+      if (key === "timestamp" && typeof value === "number") return 0;
+      return typeof value === "string" ? value.replaceAll(cwd, "<fixture cwd>") : value;
+    });
+  };
+  let baseline: { request: unknown; tools: string[] } | undefined;
+  await t.test("control without the extension", async (control) => {
+    const s = await startPiSession(control, { extensions: [], extensionPaths: [], ui: { mode: "rpc", notify() {} } });
+    await s.session.prompt(prompt);
+    baseline = { request: request(s), tools: s.pi.getAllTools().map((tool) => tool.name) };
+  });
+  assert.ok(baseline);
+
   const s = await start(t, new MemoryCollector(), null, []);
   await s.session.prompt("/chronicle pause");
-  await s.session.prompt("a question for the model");
-  assert.equal(s.sent.length, 1, "the command itself asked the model nothing");
-  assert.doesNotMatch(s.sent[0]!, /chronicle|collector/i);
-  assert.deepEqual(s.pi.getAllTools().map((tool) => tool.name).filter((name) => /chronicle/i.test(name)), []);
+  await s.session.prompt(prompt);
+  assert.deepEqual(request(s), baseline.request);
+  assert.deepEqual(s.pi.getAllTools().map((tool) => tool.name), baseline.tools);
 });
 
 test("without the terminal UI the command and its status argument read the collector and notify the status as text", async (t) => {

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CollectorCounters, CollectorCounters_JsonCodec} from './CollectorCounters.js'
 import {CollectorPhase, CollectorPhase_JsonCodec} from './CollectorPhase.js'
 
@@ -160,14 +160,14 @@ export class CollectorProgressUpdate_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new CollectorProgressUpdate (
             obj["collectorId"] as string,
-            BaboonInt64.read(obj["sequence"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["sequence"]),
             obj["runId"] as string,
             CollectorPhase_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["phase"]),
             obj["startedAt"] as string,
             CollectorCounters_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["counters"]),
-            BaboonInt64.read(obj["totalUploadBytes"], "i64/u64"),
-            BaboonInt64.read(obj["uploadedBytes"], "i64/u64"),
-            obj["currentUploadTotalBytes"] === undefined || obj["currentUploadTotalBytes"] === null ? undefined : obj["currentUploadTotalBytes"] === undefined || obj["currentUploadTotalBytes"] === null ? undefined : BaboonInt64.read(obj["currentUploadTotalBytes"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["totalUploadBytes"]),
+            BaboonJsonDecode.i64(obj["uploadedBytes"]),
+            obj["currentUploadTotalBytes"] === undefined || obj["currentUploadTotalBytes"] === null ? undefined : obj["currentUploadTotalBytes"] === undefined || obj["currentUploadTotalBytes"] === null ? undefined : BaboonJsonDecode.i64(obj["currentUploadTotalBytes"]),
             obj["error"] === undefined || obj["error"] === null ? undefined : obj["error"] === undefined || obj["error"] === null ? undefined : obj["error"] as string,
         )
     }

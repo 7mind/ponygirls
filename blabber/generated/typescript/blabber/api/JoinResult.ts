@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Participant, Participant_JsonCodec} from './Participant.js'
 import {RoomInfo, RoomInfo_JsonCodec} from './RoomInfo.js'
 
@@ -107,7 +107,7 @@ export class JoinResult_JsonCodec {
         return new JoinResult (
             RoomInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["room"]),
             Participant_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["participant"]),
-            obj["readSeq"] as number,
+            BaboonJsonDecode.i32(obj["readSeq"]),
             (obj["roster"] as unknown[]).map(item => Participant_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
         )
     }

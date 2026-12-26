@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ArtifactState, ArtifactState_JsonCodec} from './ArtifactState.js'
 import {FileProgress, FileProgress_JsonCodec} from './FileProgress.js'
 
@@ -107,7 +107,7 @@ export class UploadStatus_JsonCodec {
         return new UploadStatus (
             obj["artifactId"] as string,
             ArtifactState_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["state"]),
-            obj["chunkBytes"] as number,
+            BaboonJsonDecode.i32(obj["chunkBytes"]),
             (obj["files"] as unknown[]).map(item => FileProgress_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
         )
     }

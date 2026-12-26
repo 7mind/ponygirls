@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CurationAttemptState, CurationAttemptState_JsonCodec} from './CurationAttemptState.js'
 import {CurationAuditStage, CurationAuditStage_JsonCodec} from './CurationAuditStage.js'
 
@@ -187,12 +187,12 @@ export class CurationAttemptSummary_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new CurationAttemptSummary (
             obj["attemptId"] as string,
-            BaboonInt64.read(obj["baseGeneration"], "i64/u64"),
-            BaboonInt64.read(obj["frontier"], "i64/u64"),
-            BaboonInt64.read(obj["previousCoveredFrontier"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["baseGeneration"]),
+            BaboonJsonDecode.i64(obj["frontier"]),
+            BaboonJsonDecode.i64(obj["previousCoveredFrontier"]),
             CurationAttemptState_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["state"]),
             obj["inputDigest"] === undefined || obj["inputDigest"] === null ? undefined : obj["inputDigest"] === undefined || obj["inputDigest"] === null ? undefined : obj["inputDigest"] as string,
-            obj["lastOrdinal"] === undefined || obj["lastOrdinal"] === null ? undefined : obj["lastOrdinal"] === undefined || obj["lastOrdinal"] === null ? undefined : obj["lastOrdinal"] as number,
+            obj["lastOrdinal"] === undefined || obj["lastOrdinal"] === null ? undefined : obj["lastOrdinal"] === undefined || obj["lastOrdinal"] === null ? undefined : BaboonJsonDecode.i32(obj["lastOrdinal"]),
             obj["lastStage"] === undefined || obj["lastStage"] === null ? undefined : obj["lastStage"] === undefined || obj["lastStage"] === null ? undefined : CurationAuditStage_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["lastStage"]),
             obj["terminalCode"] === undefined || obj["terminalCode"] === null ? undefined : obj["terminalCode"] === undefined || obj["terminalCode"] === null ? undefined : obj["terminalCode"] as string,
             obj["auditUncertain"] as boolean,

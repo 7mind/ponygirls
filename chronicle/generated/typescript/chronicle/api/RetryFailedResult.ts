@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {RetryFailedCounts, RetryFailedCounts_JsonCodec} from './RetryFailedCounts.js'
 
 export class RetryFailedResult implements BaboonGeneratedLatest {
@@ -106,7 +106,7 @@ export class RetryFailedResult_JsonCodec {
         return new RetryFailedResult (
             obj["requestId"] as string,
             obj["targetProfile"] as string,
-            BaboonInt64.read(obj["retried"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["retried"]),
             RetryFailedCounts_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["counts"]),
         )
     }

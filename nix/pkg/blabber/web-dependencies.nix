@@ -6,5 +6,5 @@ fetchNpmDeps {
     root = ../../../blabber/web;
     fileset = lib.fileset.unions [ ../../../blabber/web/package.json ../../../blabber/web/package-lock.json ];
   };
-  hash = "sha256-TYYDlk+DEi5+D1g9pDBTnGOYZ/KX/iR3X/OUXTAs3gU=";
+  hash = "sha256-0sdpE1DY0GdTne5ebpEwq/+65P+uKXMsYtZiMR02BoA=";
 }

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Ref, Ref_JsonCodec} from './Ref.js'
 
 export class CurationPublicationReceipt implements BaboonGeneratedLatest {
@@ -134,9 +134,9 @@ export class CurationPublicationReceipt_JsonCodec {
             obj["attemptId"] as string,
             obj["scope"] as string,
             Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["input"]),
-            BaboonInt64.read(obj["generation"], "i64/u64"),
-            BaboonInt64.read(obj["frontier"], "i64/u64"),
-            BaboonInt64.read(obj["coveredFrontier"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
+            BaboonJsonDecode.i64(obj["frontier"]),
+            BaboonJsonDecode.i64(obj["coveredFrontier"]),
             obj["recordedAt"] as string,
         )
     }

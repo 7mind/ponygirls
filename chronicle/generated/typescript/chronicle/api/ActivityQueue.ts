@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ActivityClaimOrder, ActivityClaimOrder_JsonCodec} from './ActivityClaimOrder.js'
 import {ActivityClassQueue, ActivityClassQueue_JsonCodec} from './ActivityClassQueue.js'
 
@@ -136,9 +136,9 @@ export class ActivityQueue_JsonCodec {
             ActivityClassQueue_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["fresh"]),
             ActivityClassQueue_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["bulk"]),
             ActivityClassQueue_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["unclassified"]),
-            BaboonInt64.read(obj["awaitingLarge"], "i64/u64"),
-            obj["largeAhead"] === undefined || obj["largeAhead"] === null ? undefined : obj["largeAhead"] === undefined || obj["largeAhead"] === null ? undefined : BaboonInt64.read(obj["largeAhead"], "i64/u64"),
-            BaboonInt64.read(obj["activeRunning"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["awaitingLarge"]),
+            obj["largeAhead"] === undefined || obj["largeAhead"] === null ? undefined : obj["largeAhead"] === undefined || obj["largeAhead"] === null ? undefined : BaboonJsonDecode.i64(obj["largeAhead"]),
+            BaboonJsonDecode.i64(obj["activeRunning"]),
         )
     }
 

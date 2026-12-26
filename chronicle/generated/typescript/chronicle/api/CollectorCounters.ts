@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class CollectorCounters implements BaboonGeneratedLatest {
     private readonly _discovered: number;
@@ -184,19 +184,19 @@ export class CollectorCounters_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new CollectorCounters (
-            obj["discovered"] as number,
-            obj["scanned"] as number,
-            obj["waiting"] as number,
-            obj["excluded"] as number,
-            obj["unchanged"] as number,
-            obj["enqueued"] as number,
-            obj["uploaded"] as number,
-            obj["uploadFailures"] as number,
-            obj["quarantined"] as number,
-            obj["pending"] as number,
-            obj["stopped"] as number,
-            obj["conflicts"] as number,
-            BaboonInt64.read(obj["scannedBytes"], "i64/u64"),
+            BaboonJsonDecode.i32(obj["discovered"]),
+            BaboonJsonDecode.i32(obj["scanned"]),
+            BaboonJsonDecode.i32(obj["waiting"]),
+            BaboonJsonDecode.i32(obj["excluded"]),
+            BaboonJsonDecode.i32(obj["unchanged"]),
+            BaboonJsonDecode.i32(obj["enqueued"]),
+            BaboonJsonDecode.i32(obj["uploaded"]),
+            BaboonJsonDecode.i32(obj["uploadFailures"]),
+            BaboonJsonDecode.i32(obj["quarantined"]),
+            BaboonJsonDecode.i32(obj["pending"]),
+            BaboonJsonDecode.i32(obj["stopped"]),
+            BaboonJsonDecode.i32(obj["conflicts"]),
+            BaboonJsonDecode.i64(obj["scannedBytes"]),
         )
     }
 

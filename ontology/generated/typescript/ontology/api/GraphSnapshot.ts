@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ActorRecord, ActorRecord_JsonCodec} from './ActorRecord.js'
 import {Binding, Binding_JsonCodec} from './Binding.js'
 import {BindingSelection, BindingSelection_JsonCodec} from './BindingSelection.js'
@@ -164,9 +164,9 @@ export class GraphSnapshot_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new GraphSnapshot (
             obj["scope"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
-            BaboonInt64.read(obj["coveredFrontier"], "i64/u64"),
-            BaboonInt64.read(obj["sourceFrontier"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
+            BaboonJsonDecode.i64(obj["coveredFrontier"]),
+            BaboonJsonDecode.i64(obj["sourceFrontier"]),
             (obj["definitions"] as unknown[]).map(item => Definition_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             (obj["relations"] as unknown[]).map(item => Relation_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             (obj["bindings"] as unknown[]).map(item => Binding_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),

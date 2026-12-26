@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class CoordinatorFence implements BaboonGeneratedLatest {
     private readonly _ownerId: string;
@@ -86,7 +86,7 @@ export class CoordinatorFence_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new CoordinatorFence (
             obj["ownerId"] as string,
-            BaboonInt64.read(obj["epoch"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["epoch"]),
         )
     }
 

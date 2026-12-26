@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class UploadLimits implements BaboonGeneratedLatest {
     private readonly _maxPartBytes: bigint;
@@ -112,11 +112,11 @@ export class UploadLimits_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new UploadLimits (
-            BaboonInt64.read(obj["maxPartBytes"], "i64/u64"),
-            BaboonInt64.read(obj["maxLargePartBytes"], "i64/u64"),
-            BaboonInt64.read(obj["maxRecordBytes"], "i64/u64"),
-            BaboonInt64.read(obj["maxRawBytes"], "i64/u64"),
-            obj["maxMessages"] as number,
+            BaboonJsonDecode.i64(obj["maxPartBytes"]),
+            BaboonJsonDecode.i64(obj["maxLargePartBytes"]),
+            BaboonJsonDecode.i64(obj["maxRecordBytes"]),
+            BaboonJsonDecode.i64(obj["maxRawBytes"]),
+            BaboonJsonDecode.i32(obj["maxMessages"]),
         )
     }
 

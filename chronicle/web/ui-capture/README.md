@@ -16,7 +16,7 @@ nix develop .#chronicle --command bash -c 'cd chronicle/web && npm ci --offline 
        ui-capture/capture.mjs /path/to/output-dir [scenario-regex]'
 ```
 
-* `npm ci` is only needed on a fresh checkout. The dev shell exports `PLAYWRIGHT_BROWSERS_PATH` (pinned Playwright 1.64.1 / Chromium 1248); nothing is downloaded.
+* `npm ci` is only needed on a fresh checkout. The dev shell exports `PLAYWRIGHT_BROWSERS_PATH` (pinned Playwright 1.65.2 / Chromium 1255); nothing is downloaded.
 * Vite listens on `127.0.0.1:<ephemeral>`; Chromium is headless; everything is stopped on exit. Wall time ≈ 5–8 min under heavy host load.
 * On a host with an exhausted inotify limit Vite prints many `file watcher error: EMFILE` lines; they are harmless here (no watching is needed).
 * Optional second argument: regex over scenario names (`archive-states`, `session-states`, `account-flows`, …) to re-shoot a subset. Numbering restarts per run, so use a fresh output directory.

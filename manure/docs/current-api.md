@@ -1,8 +1,8 @@
 # Manure current API — 1.0.0
 
 Normative schema: [`../models/manure.baboon`](../models/manure.baboon).
-Pinned compiler: Baboon 0.0.200, SHA256
-`1d0debf771b8a22334e68cf7e6f99d55443f2451279eae3713ad1b155a96cfc4`.
+Pinned compiler: Baboon 0.0.202, SHA256
+`d0c1d10441d3e6d0adcf6967d720dfad8956ef627c26d4998b28d7c91f56830c`.
 One current contract only. No old REST dispatch, versioned codecs or cursor
 conversion. This is a coordinated server/owned-client replacement, **not** a
 production activation approval. The historical Python implementation remains

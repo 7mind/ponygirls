@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Ref, Ref_JsonCodec} from './Ref.js'
 
 export class PresentRequest implements BaboonGeneratedLatest {
@@ -97,7 +97,7 @@ export class PresentRequest_JsonCodec {
         return new PresentRequest (
             obj["scope"] as string,
             (obj["targets"] as unknown[]).map(item => Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            BaboonInt64.read(obj["expectedGeneration"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["expectedGeneration"]),
         )
     }
 

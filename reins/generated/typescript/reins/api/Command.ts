@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Change, Change_JsonCodec} from './Change.js'
 
 export type Command = Command_ListInbox | Command_ReadItem | Command_UpdateItem | Command_Prompt | Command_Rename
@@ -108,7 +108,7 @@ export class Command_ListInbox_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Command_ListInbox (
             obj["pendingOnly"] as boolean,
-            obj["offset"] as number,
+            BaboonJsonDecode.i32(obj["offset"]),
         )
     }
 
@@ -226,7 +226,7 @@ export class Command_ReadItem_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Command_ReadItem (
             obj["id"] as string,
-            obj["activityOffset"] as number,
+            BaboonJsonDecode.i32(obj["activityOffset"]),
         )
     }
 
@@ -353,7 +353,7 @@ export class Command_UpdateItem_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Command_UpdateItem (
             obj["id"] as string,
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
             Change_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["change"]),
         )
     }

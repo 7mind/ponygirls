@@ -220,7 +220,7 @@ production shared library with `-Xcheck:jni` (strict and sanitizer runs:
 [`native-tests/README.md`](native-tests/README.md)). Mandatory existing-device rejection
 uses `/dev/null`; the owned-device `mknod` fixture is optional and reported as unavailable
 when the host refuses it. Build-only hosted registration (`scripts/posix-jni-image.sh`) is
-isolated behind an exact Graal CE 25.5.5.0.3 guard and invokes that Java home's tools. Both checks are members of
+isolated behind an exact Graal CE 25.6.5.1 guard and invokes that Java home's tools. Both checks are members of
 `scripts/verify manure`; individually:
 
 ```sh

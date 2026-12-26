@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {DocumentPayload, DocumentPayload_JsonCodec} from './DocumentPayload.js'
 
 export class PutRequest implements BaboonGeneratedLatest {
@@ -106,7 +106,7 @@ export class PutRequest_JsonCodec {
         return new PutRequest (
             obj["key"] as string,
             DocumentPayload_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["document"]),
-            obj["expectedRevision"] as number,
+            BaboonJsonDecode.i32(obj["expectedRevision"]),
             obj["requestId"] as string,
         )
     }

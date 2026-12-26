@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ActivityJob, ActivityJob_JsonCodec} from './ActivityJob.js'
 
 export class ActivityJobsResult implements BaboonGeneratedLatest {
@@ -106,7 +106,7 @@ export class ActivityJobsResult_JsonCodec {
         return new ActivityJobsResult (
             obj["observedAt"] as string,
             (obj["jobs"] as unknown[]).map(item => ActivityJob_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            BaboonInt64.read(obj["total"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["total"]),
             obj["nextCursor"] === undefined || obj["nextCursor"] === null ? undefined : obj["nextCursor"] === undefined || obj["nextCursor"] === null ? undefined : obj["nextCursor"] as string,
         )
     }

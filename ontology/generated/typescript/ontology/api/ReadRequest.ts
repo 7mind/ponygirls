@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ReadView, ReadView_JsonCodec} from './ReadView.js'
 import {Ref, Ref_JsonCodec} from './Ref.js'
 
@@ -118,7 +118,7 @@ export class ReadRequest_JsonCodec {
             ReadView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["view"]),
             (obj["targets"] as unknown[]).map(item => Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] as string,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["limit"]),
         )
     }
 

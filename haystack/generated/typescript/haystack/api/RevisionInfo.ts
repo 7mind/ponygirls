@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class RevisionInfo implements BaboonGeneratedLatest {
     private readonly _revision: number;
@@ -103,7 +103,7 @@ export class RevisionInfo_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new RevisionInfo (
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
             obj["modifiedAt"] as string,
             obj["modifiedBy"] as string,
             obj["tokenId"] as string,

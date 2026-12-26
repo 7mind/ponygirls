@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {GrantRole, GrantRole_JsonCodec} from './GrantRole.js'
 
 export class SetGrantRequest implements BaboonGeneratedLatest {
@@ -107,7 +107,7 @@ export class SetGrantRequest_JsonCodec {
             obj["repositoryId"] as string,
             obj["userId"] as string,
             obj["role"] === undefined || obj["role"] === null ? undefined : obj["role"] === undefined || obj["role"] === null ? undefined : GrantRole_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["role"]),
-            obj["expectedRevision"] as number,
+            BaboonJsonDecode.i32(obj["expectedRevision"]),
         )
     }
 

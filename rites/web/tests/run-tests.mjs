@@ -4,7 +4,7 @@
 //    (tsc -p web/tsconfig.json -> rites/target/browser).
 // 2. Serves the packaged layout (root index.html, web/, generated/) plus a
 //    synthetic in-memory API fixture on one local origin.
-// 3. Drives the compiled UI in pinned Chromium (playwright-core 1.64.1,
+// 3. Drives the compiled UI in pinned Chromium (playwright-core 1.65.2,
 //    PLAYWRIGHT_BROWSERS_PATH) through every tests/*.test.mjs module.
 //
 // The fixture is synthetic; it is not the real Rites backend. Assertions about
@@ -32,7 +32,7 @@ function buildApp() {
 
 async function main() {
   if (!process.env.PLAYWRIGHT_BROWSERS_PATH) {
-    throw new Error('Set PLAYWRIGHT_BROWSERS_PATH to the provisioned Playwright 1.64.1 browsers; tests never download browsers.');
+    throw new Error('Set PLAYWRIGHT_BROWSERS_PATH to the provisioned Playwright 1.65.2 browsers; tests never download browsers.');
   }
   buildApp();
 

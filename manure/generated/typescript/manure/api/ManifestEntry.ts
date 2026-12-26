@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export type ManifestEntry = ManifestEntry_File | ManifestEntry_Directory
 
@@ -116,7 +116,7 @@ export class ManifestEntry_File_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new ManifestEntry_File (
             obj["path"] as string,
-            BaboonInt64.read(obj["size"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["size"]),
             obj["sha256"] as string,
         )
     }

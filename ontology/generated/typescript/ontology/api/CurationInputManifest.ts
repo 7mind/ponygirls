@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CurationRecordPin, CurationRecordPin_JsonCodec} from './CurationRecordPin.js'
 import {CurationSourcePin, CurationSourcePin_JsonCodec} from './CurationSourcePin.js'
 
@@ -137,7 +137,7 @@ export class CurationInputManifest_JsonCodec {
             (obj["sources"] as unknown[]).map(item => CurationSourcePin_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             obj["encoding"] as string,
             obj["inputDigest"] as string,
-            BaboonInt64.read(obj["inputBytes"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["inputBytes"]),
             obj["sealedAt"] as string,
         )
     }

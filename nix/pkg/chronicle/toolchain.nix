@@ -4,15 +4,15 @@ let
   # toolchain. graalvmPackages used to be injected from the consuming flake's
   # nixpkgs, so one ponygirls rev built against different Graal releases
   # depending on who evaluated it: the selected snapshot provides
-  # GraalVM CE 25.5.5.0.3 (JDK 25.0.5.0.3), while consumers with other pins got
+  # GraalVM CE 25.6.5.1 (JDK 25.0.5.1), while consumers with other pins got
   # un-audited builds that the POSIX guard refused. This snapshot import
   # pins the toolchain to the audited derivation under EVERY consuming flake
   # (immune to follows and overlay drift) and fail-closes on any other
   # release. See 49b5d838 for the guard side and the acceptance evidence.
-  auditedGraalRelease = "25.5.5.0.3";
+  auditedGraalRelease = "25.6.5.1";
   auditedPkgs = import (builtins.fetchTarball {
-    url = "https://github.com/NixOS/nixpkgs/archive/04906337b6d53e8bb0eaf0470ae9f070a4d4eb55.tar.gz";
-    sha256 = "sha256-lME2lHoDHAaSHP3/okgiVoJ0icVEvsQH8LeU3We7tcc=";
+    url = "https://github.com/NixOS/nixpkgs/archive/3e4352348487d0355dfa8af25402be0c674fd767.tar.gz";
+    sha256 = "sha256-R8JMWDGpZHM9ZkJ6JPkfGXLM+xF2Rhb+Z8y35VDSbw4=";
   }) {
     # Explicit system: flake evaluation is pure and has no
     # builtins.currentSystem (nixpkgs' impure.nix fallback would abort
@@ -23,19 +23,19 @@ let
   binaries = {
     x86_64-linux = {
       name = "baboon-linux-amd64";
-      hash = "sha256-HQ3r93G4oiM05oz35vmdVUQ/JFEnnq43E60bFVqWz8Q=";
+      hash = "sha256-0MHRBEHT5tCtz2ln1yDfrYlW72J8JtSZiyjXyR9Wgww=";
     };
     aarch64-darwin = {
       name = "baboon-macos-aarch64-14";
-      hash = "sha256-BC9+PN3OTN0rbae5vw3C16MWg/b1CyPRXy6QL4FVMn4=";
+      hash = "sha256-8FuMegOYfNd0areWpm/5pucxWiL208ndL3Oi6z06dYw=";
     };
   };
   binary = binaries.${stdenvNoCC.hostPlatform.system};
   baboon = stdenvNoCC.mkDerivation {
     pname = "chronicle-baboon";
-    version = "0.0.200";
+    version = "0.0.202";
     src = fetchurl {
-      url = "https://github.com/7mind/baboon/releases/download/v0.0.200/${binary.name}";
+      url = "https://github.com/7mind/baboon/releases/download/v0.0.202/${binary.name}";
       inherit (binary) hash;
     };
     dontUnpack = true;
@@ -51,8 +51,8 @@ let
     };
   };
   launcher = fetchurl {
-    url = "https://repo.maven.apache.org/maven2/org/scala-sbt/sbt-launch/2.1.2/sbt-launch-2.1.2.jar";
-    hash = "sha256-CQDWQU5gjfyijRhcy8nw9q3SG+V2fR6uC5FccFF0ttA=";
+    url = "https://repo.maven.apache.org/maven2/org/scala-sbt/sbt-launch/2.1.4/sbt-launch-2.1.4.jar";
+    hash = "sha256-BGj9bHZ3T+0WY59iNUeWECtJGZvx8rY3Gg4USfINHHU=";
   };
   repositories = writeText "chronicle-sbt-repositories" ''
     [repositories]

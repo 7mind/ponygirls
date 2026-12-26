@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {McpTestItem, McpTestItem_JsonCodec} from './McpTestItem.js'
 
 export class McpTestEvent implements BaboonGeneratedLatest {
@@ -95,7 +95,7 @@ export class McpTestEvent_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new McpTestEvent (
-            BaboonInt64.read(obj["sequence"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["sequence"]),
             obj["observedAt"] as string,
             McpTestItem_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["item"]),
         )

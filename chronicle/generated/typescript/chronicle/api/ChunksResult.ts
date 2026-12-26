@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Chunk, Chunk_JsonCodec} from './Chunk.js'
 import {ContentView, ContentView_JsonCodec} from './ContentView.js'
 
@@ -106,8 +106,8 @@ export class ChunksResult_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new ChunksResult (
             (obj["chunks"] as unknown[]).map(item => Chunk_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            obj["total"] as number,
-            obj["offset"] as number,
+            BaboonJsonDecode.i32(obj["total"]),
+            BaboonJsonDecode.i32(obj["offset"]),
             ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["view"]),
         )
     }

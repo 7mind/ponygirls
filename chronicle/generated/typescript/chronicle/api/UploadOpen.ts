@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Completion, Completion_JsonCodec} from './Completion.js'
 import {Metadata, Metadata_JsonCodec} from './Metadata.js'
 import {SourceIdentity, SourceIdentity_JsonCodec} from './SourceIdentity.js'
@@ -181,12 +181,12 @@ export class UploadOpen_JsonCodec {
         return new UploadOpen (
             obj["requestId"] as string,
             SourceIdentity_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["source"]),
-            obj["expectedRevision"] as number,
+            BaboonJsonDecode.i32(obj["expectedRevision"]),
             obj["rawPath"] as string,
             obj["base"] === undefined || obj["base"] === null ? undefined : obj["base"] === undefined || obj["base"] === null ? undefined : UploadBase_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["base"]),
             obj["digest"] as string,
-            BaboonInt64.read(obj["rawBytes"], "i64/u64"),
-            obj["messageCount"] as number,
+            BaboonJsonDecode.i64(obj["rawBytes"]),
+            BaboonJsonDecode.i32(obj["messageCount"]),
             obj["messageChain"] as string,
             Completion_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["completion"]),
             obj["redacted"] as boolean,

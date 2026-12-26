@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ContentView, ContentView_JsonCodec} from './ContentView.js'
 import {JobInfo, JobInfo_JsonCodec} from './JobInfo.js'
 import {PassageFormat, PassageFormat_JsonCodec} from './PassageFormat.js'
@@ -147,7 +147,7 @@ export class ArchiveRow_JsonCodec {
             obj["publishedView"] === undefined || obj["publishedView"] === null ? undefined : obj["publishedView"] === undefined || obj["publishedView"] === null ? undefined : ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["publishedView"]),
             obj["matchedView"] === undefined || obj["matchedView"] === null ? undefined : obj["matchedView"] === undefined || obj["matchedView"] === null ? undefined : ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["matchedView"]),
             obj["lastTimestamp"] === undefined || obj["lastTimestamp"] === null ? undefined : obj["lastTimestamp"] === undefined || obj["lastTimestamp"] === null ? undefined : obj["lastTimestamp"] as string,
-            obj["messageCount"] as number,
+            BaboonJsonDecode.i32(obj["messageCount"]),
             (obj["tags"] as unknown[]).map(item => item as string),
             obj["headJob"] === undefined || obj["headJob"] === null ? undefined : obj["headJob"] === undefined || obj["headJob"] === null ? undefined : JobInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["headJob"]),
             obj["publishedFormat"] === undefined || obj["publishedFormat"] === null ? undefined : obj["publishedFormat"] === undefined || obj["publishedFormat"] === null ? undefined : PassageFormat_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["publishedFormat"]),

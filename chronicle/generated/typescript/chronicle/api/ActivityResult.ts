@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ActivityCollector, ActivityCollector_JsonCodec} from './ActivityCollector.js'
 import {JobCounts, JobCounts_JsonCodec} from './JobCounts.js'
 import {UserInfo, UserInfo_JsonCodec} from './UserInfo.js'
@@ -162,13 +162,13 @@ export class ActivityResult_JsonCodec {
         return new ActivityResult (
             obj["observedAt"] as string,
             UserInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["user"]),
-            BaboonInt64.read(obj["archiveHeads"], "i64/u64"),
-            BaboonInt64.read(obj["headsWithoutTargetJob"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["archiveHeads"]),
+            BaboonJsonDecode.i64(obj["headsWithoutTargetJob"]),
             JobCounts_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["current"]),
             JobCounts_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["historical"]),
             (obj["collectors"] as unknown[]).map(item => ActivityCollector_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            BaboonInt64.read(obj["totalCollectors"], "i64/u64"),
-            BaboonInt64.read(obj["allCollectors"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["totalCollectors"]),
+            BaboonJsonDecode.i64(obj["allCollectors"]),
             obj["nextCursor"] === undefined || obj["nextCursor"] === null ? undefined : obj["nextCursor"] === undefined || obj["nextCursor"] === null ? undefined : obj["nextCursor"] as string,
         )
     }

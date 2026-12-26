@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Span, Span_JsonCodec} from './Span.js'
 
 export class Failure implements BaboonGeneratedLatest {
@@ -107,7 +107,7 @@ export class Failure_JsonCodec {
             obj["code"] as string,
             obj["message"] as string,
             (obj["spans"] as unknown[]).map(item => Span_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            obj["currentRevision"] === undefined || obj["currentRevision"] === null ? undefined : obj["currentRevision"] === undefined || obj["currentRevision"] === null ? undefined : obj["currentRevision"] as number,
+            obj["currentRevision"] === undefined || obj["currentRevision"] === null ? undefined : obj["currentRevision"] === undefined || obj["currentRevision"] === null ? undefined : BaboonJsonDecode.i32(obj["currentRevision"]),
         )
     }
 

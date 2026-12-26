@@ -8,7 +8,7 @@ import { compilePlan } from './schema-plan.js';
 import { definitions, schemaFor, serialize } from './schema-json.js';
 import { fixtures } from './schema-fixtures.js';
 
-const PINNED_COMPILER = '1d0debf771b8a22334e68cf7e6f99d55443f2451279eae3713ad1b155a96cfc4';
+const PINNED_COMPILER = 'd0c1d10441d3e6d0adcf6967d720dfad8956ef627c26d4998b28d7c91f56830c';
 async function main(args: readonly string[]): Promise<void> {
   assert.equal(args.length, 5, 'expected RAW_OPENAPI MODEL OUTPUT_DIR TYPED_PLAN COMPILER_SHA256');
   const [rawFile, modelFile, output, typedPlan, compilerDigest] = args;

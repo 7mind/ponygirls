@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export type ActivityJobWaiting = ActivityJobWaiting_Queued | ActivityJobWaiting_IndexingOff | ActivityJobWaiting_AwaitingReclaim | ActivityJobWaiting_LeaseExpiredAwaitingReclaim | ActivityJobWaiting_LeaseExhaustedPending | ActivityJobWaiting_RunningWithoutLease | ActivityJobWaiting_Held | ActivityJobWaiting_BlockedByOlderRevision | ActivityJobWaiting_AwaitingLargeLane | ActivityJobWaiting_AwaitingLargePermit | ActivityJobWaiting_ProfileNotRun
 
@@ -835,7 +835,7 @@ export class ActivityJobWaiting_BlockedByOlderRevision_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new ActivityJobWaiting_BlockedByOlderRevision (
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
         )
     }
 

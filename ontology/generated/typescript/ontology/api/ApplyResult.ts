@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {AliasRef, AliasRef_JsonCodec} from './AliasRef.js'
 
 export class ApplyResult implements BaboonGeneratedLatest {
@@ -115,7 +115,7 @@ export class ApplyResult_JsonCodec {
         return new ApplyResult (
             obj["scope"] as string,
             obj["requestId"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
             (obj["created"] as unknown[]).map(item => AliasRef_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             obj["replayed"] as boolean,
         )

@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Failure, Failure_JsonCodec} from './Failure.js'
 import {Item, Item_JsonCodec} from './Item.js'
 import {Summary, Summary_JsonCodec} from './Summary.js'
@@ -110,7 +110,7 @@ export class Result_Page_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Result_Page (
             (obj["items"] as unknown[]).map(item => Summary_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            obj["nextOffset"] === undefined || obj["nextOffset"] === null ? undefined : obj["nextOffset"] === undefined || obj["nextOffset"] === null ? undefined : obj["nextOffset"] as number,
+            obj["nextOffset"] === undefined || obj["nextOffset"] === null ? undefined : obj["nextOffset"] === undefined || obj["nextOffset"] === null ? undefined : BaboonJsonDecode.i32(obj["nextOffset"]),
         )
     }
 
@@ -336,7 +336,7 @@ export class Result_Saved_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Result_Saved (
             obj["id"] as string,
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
         )
     }
 

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Actor, Actor_JsonCodec} from './Actor.js'
 import {CoordinatorFence, CoordinatorFence_JsonCodec} from './CoordinatorFence.js'
 import {ProjectionInstance, ProjectionInstance_JsonCodec} from './ProjectionInstance.js'
@@ -138,7 +138,7 @@ export class ProjectionSession_JsonCodec {
             ProjectionInstance_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["instance"]),
             Actor_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["actor"]),
             (obj["scopes"] as unknown[]).map(item => item as string),
-            obj["batchLimit"] as number,
+            BaboonJsonDecode.i32(obj["batchLimit"]),
             obj["openedAt"] as string,
         )
     }

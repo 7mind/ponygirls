@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class SourceRequest implements BaboonGeneratedLatest {
     private readonly _scope: string;
@@ -95,8 +95,8 @@ export class SourceRequest_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new SourceRequest (
             obj["scope"] as string,
-            BaboonInt64.read(obj["after"], "i64/u64"),
-            obj["limit"] as number,
+            BaboonJsonDecode.i64(obj["after"]),
+            BaboonJsonDecode.i32(obj["limit"]),
         )
     }
 

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class LiveFrame implements BaboonGeneratedLatest {
     private readonly _kind: string;
@@ -123,7 +123,7 @@ export class LiveFrame_JsonCodec {
         return new LiveFrame (
             obj["kind"] as string,
             obj["key"] === undefined || obj["key"] === null ? undefined : obj["key"] === undefined || obj["key"] === null ? undefined : obj["key"] as string,
-            obj["revision"] === undefined || obj["revision"] === null ? undefined : obj["revision"] === undefined || obj["revision"] === null ? undefined : obj["revision"] as number,
+            obj["revision"] === undefined || obj["revision"] === null ? undefined : obj["revision"] === undefined || obj["revision"] === null ? undefined : BaboonJsonDecode.i32(obj["revision"]),
             obj["nonce"] === undefined || obj["nonce"] === null ? undefined : obj["nonce"] === undefined || obj["nonce"] === null ? undefined : obj["nonce"] as string,
             obj["clientTs"] === undefined || obj["clientTs"] === null ? undefined : obj["clientTs"] === undefined || obj["clientTs"] === null ? undefined : obj["clientTs"] as number,
             obj["serverTs"] === undefined || obj["serverTs"] === null ? undefined : obj["serverTs"] === undefined || obj["serverTs"] === null ? undefined : obj["serverTs"] as number,

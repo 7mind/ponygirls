@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ContextRecordInput, ContextRecordInput_JsonCodec} from './ContextRecordInput.js'
 import {Operation, Operation_JsonCodec} from './Operation.js'
 
@@ -116,7 +116,7 @@ export class ApplyRequest_JsonCodec {
         return new ApplyRequest (
             obj["scope"] as string,
             obj["requestId"] as string,
-            BaboonInt64.read(obj["expectedGeneration"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["expectedGeneration"]),
             (obj["operations"] as unknown[]).map(item => Operation_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             obj["contributionContext"] === undefined || obj["contributionContext"] === null ? undefined : obj["contributionContext"] === undefined || obj["contributionContext"] === null ? undefined : ContextRecordInput_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["contributionContext"]),
         )

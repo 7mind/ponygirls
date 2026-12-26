@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Message, Message_JsonCodec} from './Message.js'
 
 export class HistoryResult implements BaboonGeneratedLatest {
@@ -96,8 +96,8 @@ export class HistoryResult_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new HistoryResult (
             (obj["messages"] as unknown[]).map(item => Message_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            obj["head"] as number,
-            obj["next"] as number,
+            BaboonJsonDecode.i32(obj["head"]),
+            BaboonJsonDecode.i32(obj["next"]),
         )
     }
 

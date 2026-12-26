@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {SearchCountScope, SearchCountScope_JsonCodec} from './SearchCountScope.js'
 import {SearchHit, SearchHit_JsonCodec} from './SearchHit.js'
 
@@ -124,11 +124,11 @@ export class SearchPage_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new SearchPage (
             (obj["hits"] as unknown[]).map(item => SearchHit_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            BaboonInt64.read(obj["total"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["total"]),
             SearchCountScope_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["countScope"]),
-            obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : obj["rankingLimit"] as number,
+            obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : obj["rankingLimit"] === undefined || obj["rankingLimit"] === null ? undefined : BaboonJsonDecode.i32(obj["rankingLimit"]),
             obj["nextCursor"] === undefined || obj["nextCursor"] === null ? undefined : obj["nextCursor"] === undefined || obj["nextCursor"] === null ? undefined : obj["nextCursor"] as string,
-            BaboonInt64.read(obj["pending"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["pending"]),
         )
     }
 

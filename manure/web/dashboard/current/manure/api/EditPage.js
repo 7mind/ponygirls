@@ -1,4 +1,4 @@
-import { BaboonCodecContext, BaboonInt64, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 import { Edit_JsonCodec } from './Edit.js';
 export class EditPage {
     _edits;
@@ -68,7 +68,7 @@ export class EditPage_JsonCodec {
             return EditPage_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new EditPage(obj["edits"].map(item => Edit_JsonCodec.instance.decode(BaboonCodecContext.Default, item)), obj["nextBefore"] === undefined || obj["nextBefore"] === null ? undefined : obj["nextBefore"] === undefined || obj["nextBefore"] === null ? undefined : BaboonInt64.read(obj["nextBefore"], "i64/u64"));
+        return new EditPage(obj["edits"].map(item => Edit_JsonCodec.instance.decode(BaboonCodecContext.Default, item)), obj["nextBefore"] === undefined || obj["nextBefore"] === null ? undefined : obj["nextBefore"] === undefined || obj["nextBefore"] === null ? undefined : BaboonJsonDecode.i64(obj["nextBefore"]));
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

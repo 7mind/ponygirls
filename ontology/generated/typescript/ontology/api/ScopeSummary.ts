@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CurationAttemptSummary, CurationAttemptSummary_JsonCodec} from './CurationAttemptSummary.js'
 import {CurationState, CurationState_JsonCodec} from './CurationState.js'
 
@@ -151,13 +151,13 @@ export class ScopeSummary_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new ScopeSummary (
             obj["scope"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
-            BaboonInt64.read(obj["frontier"], "i64/u64"),
-            BaboonInt64.read(obj["coveredFrontier"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
+            BaboonJsonDecode.i64(obj["frontier"]),
+            BaboonJsonDecode.i64(obj["coveredFrontier"]),
             CurationState_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["curation"]),
             obj["failure"] === undefined || obj["failure"] === null ? undefined : obj["failure"] === undefined || obj["failure"] === null ? undefined : obj["failure"] as string,
-            obj["rdfGeneration"] === undefined || obj["rdfGeneration"] === null ? undefined : obj["rdfGeneration"] === undefined || obj["rdfGeneration"] === null ? undefined : BaboonInt64.read(obj["rdfGeneration"], "i64/u64"),
-            obj["lastPublicationGeneration"] === undefined || obj["lastPublicationGeneration"] === null ? undefined : obj["lastPublicationGeneration"] === undefined || obj["lastPublicationGeneration"] === null ? undefined : BaboonInt64.read(obj["lastPublicationGeneration"], "i64/u64"),
+            obj["rdfGeneration"] === undefined || obj["rdfGeneration"] === null ? undefined : obj["rdfGeneration"] === undefined || obj["rdfGeneration"] === null ? undefined : BaboonJsonDecode.i64(obj["rdfGeneration"]),
+            obj["lastPublicationGeneration"] === undefined || obj["lastPublicationGeneration"] === null ? undefined : obj["lastPublicationGeneration"] === undefined || obj["lastPublicationGeneration"] === null ? undefined : BaboonJsonDecode.i64(obj["lastPublicationGeneration"]),
             obj["attempt"] === undefined || obj["attempt"] === null ? undefined : obj["attempt"] === undefined || obj["attempt"] === null ? undefined : CurationAttemptSummary_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["attempt"]),
         )
     }

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ForgeKind, ForgeKind_JsonCodec} from './ForgeKind.js'
 
 export class OAuthClientInfo implements BaboonGeneratedLatest {
@@ -117,7 +117,7 @@ export class OAuthClientInfo_JsonCodec {
             ForgeKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["forge"]),
             obj["host"] as string,
             obj["label"] as string,
-            obj["expiryLeadSeconds"] as number,
+            BaboonJsonDecode.i32(obj["expiryLeadSeconds"]),
         )
     }
 

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Activity, Activity_JsonCodec} from './Activity.js'
 import {Content, Content_JsonCodec} from './Content.js'
 import {Summary, Summary_JsonCodec} from './Summary.js'
@@ -139,7 +139,7 @@ export class Item_JsonCodec {
             obj["blocker"] === undefined || obj["blocker"] === null ? undefined : obj["blocker"] === undefined || obj["blocker"] === null ? undefined : obj["blocker"] as string,
             Content_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["content"]),
             (obj["activity"] as unknown[]).map(item => Activity_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            obj["nextActivityOffset"] === undefined || obj["nextActivityOffset"] === null ? undefined : obj["nextActivityOffset"] === undefined || obj["nextActivityOffset"] === null ? undefined : obj["nextActivityOffset"] as number,
+            obj["nextActivityOffset"] === undefined || obj["nextActivityOffset"] === null ? undefined : obj["nextActivityOffset"] === undefined || obj["nextActivityOffset"] === null ? undefined : BaboonJsonDecode.i32(obj["nextActivityOffset"]),
         )
     }
 

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {DocumentPayload, DocumentPayload_JsonCodec} from './DocumentPayload.js'
 import {Metadata, Metadata_JsonCodec} from './Metadata.js'
 
@@ -106,7 +106,7 @@ export class Item_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Item (
             obj["key"] as string,
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
             DocumentPayload_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["document"]),
             Metadata_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["metadata"]),
         )

@@ -1,6 +1,6 @@
 # The CPU target of the native executables of Haystack, Manure and Blabber (owner decision Q242): a machine type
 # (`native-image -march`) and CPU features added to it (`-H:CPUFeatures`). The names are those of the pinned toolchain,
-# GraalVM CE 25.5.5.0.3: its `native-image -march=list` and JVMCI's enums jdk.vm.ci.amd64.AMD64.CPUFeature and
+# GraalVM CE 25.6.5.1: its `native-image -march=list` and JVMCI's enums jdk.vm.ci.amd64.AMD64.CPUFeature and
 # jdk.vm.ci.aarch64.AArch64.CPUFeature. `native` is not offered: it follows the CPU of whichever machine builds the
 # derivation, so one derivation would yield different executables. Chronicle's and Rites' executables do not use this.
 { lib }:

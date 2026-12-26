@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Edit, Edit_JsonCodec} from './Edit.js'
 
 export class EditPage implements BaboonGeneratedLatest {
@@ -87,7 +87,7 @@ export class EditPage_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new EditPage (
             (obj["edits"] as unknown[]).map(item => Edit_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            obj["nextBefore"] === undefined || obj["nextBefore"] === null ? undefined : obj["nextBefore"] === undefined || obj["nextBefore"] === null ? undefined : BaboonInt64.read(obj["nextBefore"], "i64/u64"),
+            obj["nextBefore"] === undefined || obj["nextBefore"] === null ? undefined : obj["nextBefore"] === undefined || obj["nextBefore"] === null ? undefined : BaboonJsonDecode.i64(obj["nextBefore"]),
         )
     }
 

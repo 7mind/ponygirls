@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CredentialMode, CredentialMode_JsonCodec} from './CredentialMode.js'
 import {ForgeKind, ForgeKind_JsonCodec} from './ForgeKind.js'
 import {RefreshHealth, RefreshHealth_JsonCodec} from './RefreshHealth.js'
@@ -173,7 +173,7 @@ export class CredentialInfo_JsonCodec {
             obj["name"] as string,
             ForgeKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["forge"]),
             obj["host"] as string,
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
             obj["createdAt"] as string,
             obj["updatedAt"] as string,
             CredentialMode_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["mode"]),

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class CurationAuditPayload implements BaboonGeneratedLatest {
     private readonly _encoding: string;
@@ -106,7 +106,7 @@ export class CurationAuditPayload_JsonCodec {
             obj["encoding"] as string,
             obj["content"] as string,
             obj["digest"] as string,
-            BaboonInt64.read(obj["bytes"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["bytes"]),
         )
     }
 

@@ -423,6 +423,38 @@ try {
     await context.close();
   });
 
+  await run('a retained Archive fits its first phone layout after a hidden resize, but keeps manual widths', async () => {
+    const { context, page } = await scene();
+    async function leave() { await navLink(page, 'Search').click(); await page.getByRole('main', { name: 'Search', exact: true }).waitFor(); }
+    await leave(); await page.setViewportSize(PHONE);
+    // Observe the first visible layout before paint. Sampling after the navigation can miss an overflowing frame.
+    const firstLayout = await page.locator('table[data-list="archive"]').evaluateHandle(element => {
+      const observer = new ResizeObserver(([entry]) => {
+        if (entry.contentRect.width > 0 && layout.width === null) layout.width = document.documentElement.scrollWidth;
+      });
+      const layout = { element, observer, width: null };
+      observer.observe(element);
+      return layout;
+    });
+    try {
+      await navLink(page, 'Archive').click(); await main(page).waitFor();
+      // Bound the observation by Playwright's timeout, not the paused page clock. Never wait for the width to fit.
+      await page.waitForFunction(layout => layout.width !== null || !layout.element.isConnected, firstLayout);
+      const width = await firstLayout.evaluate(layout => layout.width);
+      assert.notEqual(width, null, 'Archive table detached before its first visible layout');
+      assert.equal(width, PHONE.width, 'the first visible layout fits the document');
+    } finally {
+      await firstLayout.evaluate(layout => layout.observer.disconnect());
+      await firstLayout.dispose();
+    }
+    const resizer = table(page).getByRole('separator', { name: 'Resize Conversation column', exact: true });
+    await resizer.press('End'); const width = await resizer.getAttribute('aria-valuenow');
+    await leave(); await navLink(page, 'Archive').click(); await main(page).waitFor();
+    assert.equal(await resizer.getAttribute('aria-valuenow'), width);
+    assert.equal(await horizontalOverflow(page), true, 'the deliberately enlarged table scrolls with the document');
+    await context.close();
+  });
+
   await run('phone widths start with two columns and still offer every column with its server sort', async () => {
     const { context, page, fixture } = await sceneAt(PHONE, 'light', fixture => { fixture.archiveRowCount = 60; }); await rows(page).first().waitFor(); await idle(page);
     assert.equal(await table(page).locator('thead th').count(), 2); assert.equal(await horizontalOverflow(page), false);

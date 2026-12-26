@@ -1,4 +1,4 @@
-import { BaboonCodecContext, BaboonInt64, Lazy } from '../../BaboonSharedRuntime.js';
+import { BaboonCodecContext, BaboonJsonDecode, Lazy } from '../../BaboonSharedRuntime.js';
 import { ValueChange_JsonCodec } from './ValueChange.js';
 export class Edit {
     _revision;
@@ -82,7 +82,7 @@ export class Edit_JsonCodec {
             return Edit_JsonCodec.lazyInstance.value.decode(ctx, json);
         }
         const obj = json;
-        return new Edit(BaboonInt64.read(obj["revision"], "i64/u64"), obj["createdAt"], obj["author"] === undefined || obj["author"] === null ? undefined : obj["author"] === undefined || obj["author"] === null ? undefined : obj["author"], ValueChange_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["change"]));
+        return new Edit(BaboonJsonDecode.i64(obj["revision"]), obj["createdAt"], obj["author"] === undefined || obj["author"] === null ? undefined : obj["author"] === undefined || obj["author"] === null ? undefined : obj["author"], ValueChange_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["change"]));
     }
     static BaboonDomainVersion = '1.0.0';
     baboonDomainVersion() {

@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class ByteRange implements BaboonGeneratedLatest {
     private readonly _start: bigint;
@@ -85,8 +85,8 @@ export class ByteRange_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new ByteRange (
-            BaboonInt64.read(obj["start"], "i64/u64"),
-            BaboonInt64.read(obj["endExclusive"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["start"]),
+            BaboonJsonDecode.i64(obj["endExclusive"]),
         )
     }
 

@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {CaptureMetadata, CaptureMetadata_JsonCodec} from './CaptureMetadata.js'
 import {ContextRecord, ContextRecord_JsonCodec} from './ContextRecord.js'
 import {EventOrigin, EventOrigin_JsonCodec} from './EventOrigin.js'
@@ -308,7 +308,7 @@ export class SourceDescriptor_DerivedPresentation_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new SourceDescriptor_DerivedPresentation (
             obj["presentationId"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
             obj["payloadDigest"] as string,
             obj["preparedAt"] as string,
             RequestTrace_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["preparationTrace"]),

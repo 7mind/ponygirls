@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {SearchFilter, SearchFilter_JsonCodec} from './SearchFilter.js'
 import {SearchMode, SearchMode_JsonCodec} from './SearchMode.js'
 
@@ -117,8 +117,8 @@ export class SearchQuery_JsonCodec {
             obj["query"] as string,
             SearchMode_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["mode"]),
             SearchFilter_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["filter"]),
-            obj["limit"] as number,
-            obj["offset"] as number,
+            BaboonJsonDecode.i32(obj["limit"]),
+            BaboonJsonDecode.i32(obj["offset"]),
         )
     }
 

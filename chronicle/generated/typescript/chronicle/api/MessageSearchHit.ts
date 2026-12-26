@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class MessageSearchHit implements BaboonGeneratedLatest {
     private readonly _messageId: string;
@@ -86,7 +86,7 @@ export class MessageSearchHit_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new MessageSearchHit (
             obj["messageId"] as string,
-            obj["position"] as number,
+            BaboonJsonDecode.i32(obj["position"]),
         )
     }
 

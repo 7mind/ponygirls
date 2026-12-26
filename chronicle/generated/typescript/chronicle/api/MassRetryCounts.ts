@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {RetryFailedCounts, RetryFailedCounts_JsonCodec} from './RetryFailedCounts.js'
 
 export class MassRetryCounts implements BaboonGeneratedLatest {
@@ -113,10 +113,10 @@ export class MassRetryCounts_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new MassRetryCounts (
-            BaboonInt64.read(obj["requeued"], "i64/u64"),
-            BaboonInt64.read(obj["renewed"], "i64/u64"),
-            BaboonInt64.read(obj["renewedWindows"], "i64/u64"),
-            BaboonInt64.read(obj["renewedWithoutWindowCount"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["requeued"]),
+            BaboonJsonDecode.i64(obj["renewed"]),
+            BaboonJsonDecode.i64(obj["renewedWindows"]),
+            BaboonJsonDecode.i64(obj["renewedWithoutWindowCount"]),
             RetryFailedCounts_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["retry"]),
         )
     }

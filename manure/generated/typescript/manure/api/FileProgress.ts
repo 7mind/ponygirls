@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ByteRange, ByteRange_JsonCodec} from './ByteRange.js'
 
 export class FileProgress implements BaboonGeneratedLatest {
@@ -105,8 +105,8 @@ export class FileProgress_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new FileProgress (
             obj["path"] as string,
-            BaboonInt64.read(obj["size"], "i64/u64"),
-            BaboonInt64.read(obj["receivedBytes"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["size"]),
+            BaboonJsonDecode.i64(obj["receivedBytes"]),
             (obj["receivedRanges"] as unknown[]).map(item => ByteRange_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
         )
     }

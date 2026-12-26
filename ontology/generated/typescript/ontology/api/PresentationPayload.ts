@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {GraphRecord, GraphRecord_JsonCodec} from './GraphRecord.js'
 import {PresentationManifest, PresentationManifest_JsonCodec} from './PresentationManifest.js'
 import {Ref, Ref_JsonCodec} from './Ref.js'
@@ -125,7 +125,7 @@ export class PresentationPayload_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new PresentationPayload (
             obj["scope"] as string,
-            BaboonInt64.read(obj["generation"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["generation"]),
             (obj["targets"] as unknown[]).map(item => Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             (obj["records"] as unknown[]).map(item => GraphRecord_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
             (obj["sourceRefs"] as unknown[]).map(item => Ref_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),

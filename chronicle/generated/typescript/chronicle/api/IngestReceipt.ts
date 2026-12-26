@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class IngestReceipt implements BaboonGeneratedLatest {
     private readonly _requestId: string;
@@ -105,7 +105,7 @@ export class IngestReceipt_JsonCodec {
         return new IngestReceipt (
             obj["requestId"] as string,
             obj["sessionId"] as string,
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
             obj["jobId"] as string,
         )
     }

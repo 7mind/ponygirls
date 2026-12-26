@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {FindEvidenceKind, FindEvidenceKind_JsonCodec} from './FindEvidenceKind.js'
 import {FindMark, FindMark_JsonCodec} from './FindMark.js'
 
@@ -144,7 +144,7 @@ export class FindEvidence_JsonCodec {
             FindEvidenceKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]),
             obj["field"] as string,
             obj["pointer"] as string,
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
             obj["excerpt"] as string,
             obj["cutBefore"] as boolean,
             obj["cutAfter"] as boolean,

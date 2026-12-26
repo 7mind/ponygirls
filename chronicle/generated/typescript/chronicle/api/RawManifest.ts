@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {RawFileInfo, RawFileInfo_JsonCodec} from './RawFileInfo.js'
 
 export class RawManifest implements BaboonGeneratedLatest {
@@ -96,7 +96,7 @@ export class RawManifest_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new RawManifest (
             obj["sessionId"] as string,
-            obj["revision"] as number,
+            BaboonJsonDecode.i32(obj["revision"]),
             (obj["files"] as unknown[]).map(item => RawFileInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
         )
     }

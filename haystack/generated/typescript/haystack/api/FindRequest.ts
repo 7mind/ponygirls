@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {SearchSort, SearchSort_JsonCodec} from './SearchSort.js'
 
 export class FindRequest implements BaboonGeneratedLatest {
@@ -123,7 +123,7 @@ export class FindRequest_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new FindRequest (
             obj["query"] as string,
-            obj["limit"] as number,
+            BaboonJsonDecode.i32(obj["limit"]),
             obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] === undefined || obj["cursor"] === null ? undefined : obj["cursor"] as string,
             SearchSort_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["sort"]),
             obj["preferRelevance"] as boolean,

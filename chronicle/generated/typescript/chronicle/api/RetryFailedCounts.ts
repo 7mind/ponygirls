@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export class RetryFailedCounts implements BaboonGeneratedLatest {
     private readonly _eligibleCurrentFailed: bigint;
@@ -130,13 +130,13 @@ export class RetryFailedCounts_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new RetryFailedCounts (
-            BaboonInt64.read(obj["eligibleCurrentFailed"], "i64/u64"),
-            BaboonInt64.read(obj["supersededRevisionFailed"], "i64/u64"),
-            BaboonInt64.read(obj["obsoleteProfileFailed"], "i64/u64"),
-            BaboonInt64.read(obj["supersededRevisionAndProfileFailed"], "i64/u64"),
-            BaboonInt64.read(obj["unchangedQueued"], "i64/u64"),
-            BaboonInt64.read(obj["unchangedRunning"], "i64/u64"),
-            BaboonInt64.read(obj["unchangedComplete"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["eligibleCurrentFailed"]),
+            BaboonJsonDecode.i64(obj["supersededRevisionFailed"]),
+            BaboonJsonDecode.i64(obj["obsoleteProfileFailed"]),
+            BaboonJsonDecode.i64(obj["supersededRevisionAndProfileFailed"]),
+            BaboonJsonDecode.i64(obj["unchangedQueued"]),
+            BaboonJsonDecode.i64(obj["unchangedRunning"]),
+            BaboonJsonDecode.i64(obj["unchangedComplete"]),
         )
     }
 

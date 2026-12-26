@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {UserInfo, UserInfo_JsonCodec} from './UserInfo.js'
 import {VersionInfo, VersionInfo_JsonCodec} from './VersionInfo.js'
 
@@ -98,7 +98,7 @@ export class LoginResponse_JsonCodec {
         return new LoginResponse (
             UserInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["user"]),
             VersionInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["versions"]),
-            BaboonInt64.read(obj["sessionTtlSeconds"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["sessionTtlSeconds"]),
         )
     }
 

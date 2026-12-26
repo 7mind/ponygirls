@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Failure, Failure_JsonCodec} from './Failure.js'
 import {McpTestEvent, McpTestEvent_JsonCodec} from './McpTestEvent.js'
 import {McpTestState, McpTestState_JsonCodec} from './McpTestState.js'
@@ -147,7 +147,7 @@ export class McpTestSnapshot_JsonCodec {
             McpTestState_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["state"]),
             obj["observedAt"] as string,
             (obj["events"] as unknown[]).map(item => McpTestEvent_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            BaboonInt64.read(obj["lastSequence"], "i64/u64"),
+            BaboonJsonDecode.i64(obj["lastSequence"]),
             obj["hasMore"] as boolean,
             obj["failure"] === undefined || obj["failure"] === null ? undefined : obj["failure"] === undefined || obj["failure"] === null ? undefined : Failure_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["failure"]),
         )

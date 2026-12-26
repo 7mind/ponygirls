@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {Command, Command_JsonCodec} from './Command.js'
 import {Entry, Entry_JsonCodec} from './Entry.js'
 import {Result, Result_JsonCodec} from './Result.js'
@@ -336,7 +336,7 @@ export class ServerFrame_Reply_JsonCodec {
     
         const obj = json as Record<string, unknown>;
         return new ServerFrame_Reply (
-            obj["id"] as number,
+            BaboonJsonDecode.i32(obj["id"]),
             Result_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["result"]),
         )
     }

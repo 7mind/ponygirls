@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {ContentView, ContentView_JsonCodec} from './ContentView.js'
 import {PassageSourceSpan, PassageSourceSpan_JsonCodec} from './PassageSourceSpan.js'
 
@@ -117,8 +117,8 @@ export class PassageSpansResult_JsonCodec {
             ContentView_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["view"]),
             obj["passageId"] as string,
             (obj["spans"] as unknown[]).map(item => PassageSourceSpan_JsonCodec.instance.decode(BaboonCodecContext.Default, item)),
-            BaboonInt64.read(obj["total"], "i64/u64"),
-            obj["offset"] as number,
+            BaboonJsonDecode.i64(obj["total"]),
+            BaboonJsonDecode.i32(obj["offset"]),
         )
     }
 

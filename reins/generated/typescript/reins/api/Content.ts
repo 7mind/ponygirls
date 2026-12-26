@@ -1,5 +1,5 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 
 export type Content = Content_Question | Content_OperatorAction | Content_Answer
 
@@ -125,7 +125,7 @@ export class Content_Question_JsonCodec {
         const obj = json as Record<string, unknown>;
         return new Content_Question (
             (obj["options"] as unknown[]).map(item => item as string),
-            (obj["recommended"] as unknown[]).map(item => item as number),
+            (obj["recommended"] as unknown[]).map(item => BaboonJsonDecode.i32(item)),
             obj["recommendation"] as string,
             obj["answer"] === undefined || obj["answer"] === null ? undefined : obj["answer"] === undefined || obj["answer"] === null ? undefined : obj["answer"] as string,
         )

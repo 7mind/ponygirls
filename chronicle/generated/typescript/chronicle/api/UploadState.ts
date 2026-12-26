@@ -1,5 +1,5 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
-import {BaboonCodecContext, BaboonInt64, Lazy} from '../../BaboonSharedRuntime.js'
+import {BaboonCodecContext, BaboonJsonDecode, Lazy} from '../../BaboonSharedRuntime.js'
 import {IngestReceipt, IngestReceipt_JsonCodec} from './IngestReceipt.js'
 import {UploadLimits, UploadLimits_JsonCodec} from './UploadLimits.js'
 import {UploadPhase, UploadPhase_JsonCodec} from './UploadPhase.js'
@@ -182,11 +182,11 @@ export class UploadState_JsonCodec {
             obj["requestId"] as string,
             UploadPhase_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["phase"]),
             obj["append"] as boolean,
-            obj["receivedParts"] as number,
-            BaboonInt64.read(obj["receivedRawBytes"], "i64/u64"),
-            obj["receivedMessages"] as number,
+            BaboonJsonDecode.i32(obj["receivedParts"]),
+            BaboonJsonDecode.i64(obj["receivedRawBytes"]),
+            BaboonJsonDecode.i32(obj["receivedMessages"]),
             obj["lastPartSha256"] === undefined || obj["lastPartSha256"] === null ? undefined : obj["lastPartSha256"] === undefined || obj["lastPartSha256"] === null ? undefined : obj["lastPartSha256"] as string,
-            obj["expiresInSeconds"] as number,
+            BaboonJsonDecode.i32(obj["expiresInSeconds"]),
             UploadLimits_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["limits"]),
             obj["receipt"] === undefined || obj["receipt"] === null ? undefined : obj["receipt"] === undefined || obj["receipt"] === null ? undefined : IngestReceipt_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["receipt"]),
             obj["failure"] === undefined || obj["failure"] === null ? undefined : obj["failure"] === undefined || obj["failure"] === null ? undefined : obj["failure"] as string,

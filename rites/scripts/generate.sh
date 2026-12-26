@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${BABOON:?use nix develop .#backend from the repository root}"
-echo '1d0debf771b8a22334e68cf7e6f99d55443f2451279eae3713ad1b155a96cfc4  '"$BABOON" | sha256sum -c -
+echo 'd0c1d10441d3e6d0adcf6967d720dfad8956ef627c26d4998b28d7c91f56830c  '"$BABOON" | sha256sum -c -
 "$BABOON" --model-dir models --lockfile models/lock.json \
  :scala --output generated/scala --runtime without --omit-most-recent-version-suffix-from-paths --omit-most-recent-version-suffix-from-namespaces --generate-ueba-codecs=false --generate-json-codecs-by-default=true \
  :typescript --output generated/typescript --omit-most-recent-version-suffix-from-paths --omit-most-recent-version-suffix-from-namespaces --generate-ueba-codecs=false --generate-json-codecs-by-default=true --ts-import-suffix .js
