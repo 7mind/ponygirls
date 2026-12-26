@@ -25,14 +25,14 @@ function element(tag, attributes, ...children) {
   node.append(...children);
   return node;
 }
-function masthead(signedIn) {
+function masthead(signedIn, login) {
   const [name, nav] = APPS[app];
   const header = element('header', { class: 'masthead' }, element('a', { class: 'brand', href: '#' }, element('span', { class: 'brand-mark', 'aria-hidden': 'true' }, name.charAt(0)), name.toLowerCase()));
   if (signedIn) {
     header.append(element('nav', { class: 'nav', 'aria-label': 'Main navigation' }, ...nav.map(label => element('a', { href: `#/${label.toLowerCase().replace(/\s+/g, '-')}` }, label))));
   }
   const end = element('div', { class: 'masthead-end' }, element('button', { class: 'btn btn-ghost btn-icon', type: 'button', 'aria-label': 'Theme' }, '◐'));
-  if (signedIn) end.append(element('button', { class: 'user-button', type: 'button', 'data-account-settings': '' }, element('span', { class: 'avatar' }, 'a'), 'alice'),
+  if (signedIn) end.append(element('button', { class: 'user-button nowrap', type: 'button', 'data-account-settings': '' }, element('span', { class: 'avatar' }, login.charAt(0)), login),
     element('button', { class: 'btn btn-ghost', type: 'button', 'data-account-logout': '' }, 'Sign out'));
   header.append(end);
   return header;
@@ -45,7 +45,7 @@ window.__accountFake = fake;
 window.fetch = fake.fetch;
 
 if (window.location.hash === '' && scenario.hash !== '') window.history.replaceState(null, '', scenario.hash);
-document.body.append(masthead(scenario.signedIn));
+document.body.append(masthead(scenario.signedIn, fixture.user.id));
 if (scenario.signedIn) {
   document.body.append(
     element('main', { id: 'main', class: 'page', 'data-host-main': '' }, element('h1', { class: 'page-title' }, 'Host view'), element('p', { class: 'muted' }, 'The dashboard renders its own views here.')),

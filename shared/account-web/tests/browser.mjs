@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import { startDevServer } from '../dev/serve.mjs';
-import { FAKE_LOCKED_CODE, FAKE_LOCKED_LOGIN, FAKE_PASSWORD, FAKE_TOKEN_SECRET, FAKE_WRONG_CODE } from '../dev/fake-server.js';
+import { FAKE_LOCKED_CODE, FAKE_LOCKED_LOGIN, FAKE_PASSWORD, FAKE_PROVIDER_LOCATION, FAKE_PROVIDERS, FAKE_TOKEN_SECRET, FAKE_WRONG_CODE } from '../dev/fake-server.js';
 import { LONG_TOKEN_NAME, longLogin } from '../dev/scenarios.js';
 import { LAYOUT_SCALES, launchWithScrollbars, layoutContext, resizeWindow, assertQuiescentAroundThreshold } from '../../ui-web/tests/layout-quiescence.mjs';
 
@@ -1101,12 +1101,343 @@ try {
   // Spec §8 item 9 at a phone width: no view scrolls sideways, every text (also user-supplied strings without a break
   // opportunity) is drawn inside the viewport and its clipping boxes, and the list tables keep every cell and row action
   // inside the viewport (no column is dropped and there is no inner scroller, spec §1). Tab follows the reading order.
+  // Provider sign-in (docs/drafts/20261226-1330-sso-plan/design.md §10). The scenarios are those of its mock-ups; a returned
+  // sign-in is the fragment the callback leaves, given to `open` after the scenario.
+  const providerButtons = page => page.locator('form[data-account-login] [data-account-providers] button[data-account-provider]');
+  const unfoldControl = page => page.locator('form[data-account-login] .link-button[aria-expanded]');
+  const cardAlert = page => page.locator('form[data-account-login] [data-account-login-error]');
+  const cardStatus = page => page.locator('form[data-account-login] [data-account-sso-status]');
+  const fake = (page, change, value) => page.evaluate(([name, to]) => { window.__accountFake.state[name] = to; }, [change, value]);
+  const release = page => page.evaluate(() => window.__accountFake.state.release());
+  const cardControls = page => loginCard(page).evaluate(form => [...form.querySelectorAll('input, button')].map(control => control.disabled));
+  const passwordFormShown = page => Promise.all(['input[name="login"]', 'input[name="password"]', 'button[type="submit"]'].map(selector => loginCard(page).locator(selector).isVisible()));
+  // A returned sign-in is a document load: from the same address a fragment alone would not load the page again.
+  const returned = async (page, open, scenario, fragment) => { await page.goto('about:blank'); await open(scenario, fragment); };
+  const cardSettled = page => page.locator('form[data-account-login]:not([aria-busy="true"])').waitFor({ state: 'attached' });
+
+  await run('provider sign-in: the card has one button for each provider of the policy, in its order and with its label, and none without providers or with an older server', async ({ page, calls, open }) => {
+    await open('signin-providers-password');
+    await providerButtons(page).first().waitFor();
+    const buttons = await providerButtons(page).evaluateAll(nodes => nodes.map(node => [node.dataset.accountProvider, node.textContent, node.type, node.getAttribute('style'), node.querySelector('img, svg') === null]));
+    assert.deepEqual(buttons.map(([name]) => name), FAKE_PROVIDERS.map(provider => provider.name));
+    for (const [index, [, text, type, style, textOnly]] of buttons.entries()) {
+      assert.ok(text.includes(FAKE_PROVIDERS[index].label), 'a button carries the label of the policy');
+      assert.deepEqual([type, style, textOnly], ['button', null, true], 'a button is text and classes: it submits nothing and has no inline style or image');
+    }
+    assert.deepEqual(await passwordFormShown(page), [true, true, true], 'the password form stays below the buttons');
+    assert.equal(await unfoldControl(page).count(), 0);
+    assert.equal(calls.filter(call => call.method === 'POST').length, 0, 'showing the buttons sends nothing');
+    for (const scenario of ['login-default', 'login-legacy', 'login-signup-off']) {
+      await open(scenario, '#account-sso=refused&provider=microsoft');
+      await loginCard(page).waitFor();
+      await page.waitForFunction(() => window.__accountFake.calls.some(call => call.path === '/policy'));
+      assert.deepEqual([await page.locator('[data-account-providers]').count(), await unfoldControl(page).count(), await page.locator('.notice').count()], [0, 0, 0], `${scenario}: neither buttons nor a notice of a returned sign-in`);
+      assert.deepEqual(await passwordFormShown(page), [true, true, true], `${scenario}: the form is shown`);
+      assert.equal(await page.evaluate(() => window.location.hash), '', `${scenario}: the fragment is removed all the same`);
+    }
+  });
+
+  await run('provider sign-in: a folded password form is behind its control and stays shown once unfolded or used; a sign-in in flight and a refusal keep it shown', async ({ page, calls, open }) => {
+    const visibleLinks = () => loginCard(page).locator('a').evaluateAll(links => links.filter(link => link.checkVisibility()).map(link => link.getAttribute('href')));
+    await open('signin-providers-only');
+    await providerButtons(page).first().waitFor();
+    assert.deepEqual([await passwordFormShown(page), await visibleLinks()], [[false, false, false], []], 'folded: neither the form nor its links to recovery and sign-up');
+    await unfoldControl(page).click();
+    assert.deepEqual([await passwordFormShown(page), await visibleLinks()], [[true, true, true], ['#account/recover', '#account/signup']], 'unfolded: the form with all it has today');
+    assert.deepEqual([await unfoldControl(page).count(), await providerButtons(page).count(), await page.evaluate(() => document.activeElement.name)], [0, FAKE_PROVIDERS.length, 'login'], 'the control is gone, the buttons stay, the focus is in the form');
+    // For the rest of the page view: another signed-out view and back.
+    await page.evaluate(() => { window.location.hash = '#account/signup'; });
+    await page.locator('[data-view="signup"]').waitFor();
+    await page.evaluate(() => { window.location.hash = ''; });
+    await providerButtons(page).first().waitFor();
+    assert.deepEqual([await passwordFormShown(page), await unfoldControl(page).count()], [[true, true, true], 0], 'the form stays unfolded on a new card of the page view');
+
+    // The policy answers while a password sign-in is in flight: the form stays, and the buttons that appear are disabled with it.
+    await open('signin-providers-only-policy-held');
+    await loginCard(page).getByLabel('Username', { exact: true }).fill('alice');
+    await loginCard(page).getByLabel('Password', { exact: true }).fill('not the password');
+    await fake(page, 'hold', 'POST /login');
+    await button(page, 'Sign in').click();
+    await page.locator('form[data-account-login][aria-busy="true"]').waitFor();
+    await release(page); // the policy; the sign-in is still held
+    await providerButtons(page).first().waitFor();
+    assert.deepEqual([await passwordFormShown(page), await unfoldControl(page).count()], [[true, true, true], 0], 'in flight: the form is not folded away');
+    assert.ok((await cardControls(page)).every(disabled => disabled), 'in flight: the buttons that appeared are disabled with the card');
+    await providerButtons(page).first().evaluate(node => node.click());
+    assert.equal(calls.filter(call => call.path.startsWith('/sso/')).length, 0, 'a click on a provider while the sign-in is in flight sends nothing');
+    await release(page);
+    await cardSettled(page);
+    await cardAlert(page).locator('.notice').waitFor();
+    assert.deepEqual([await passwordFormShown(page), await unfoldControl(page).count()], [[true, true, true], 0], 'refused: the form is shown');
+    assert.ok((await cardControls(page)).every(disabled => !disabled), 'the card is usable again, the provider buttons too');
+  });
+
+  await run('provider sign-in: a click sends one start with the page\'s path, disables the card and follows an https address; another address is not followed', async ({ page, calls, open }) => {
+    const provider = FAKE_PROVIDERS[1], startPath = `/sso/${provider.name}/start`;
+    await open('signin-providers-password');
+    await page.route('https://login.example.org/**', route => route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>provider</title>' }));
+    await fake(page, 'hold', `POST ${startPath}`);
+    await providerButtons(page).nth(1).click();
+    await page.locator('form[data-account-login][aria-busy="true"]').waitFor();
+    assert.ok((await cardControls(page)).every(disabled => disabled), 'the card is disabled while the start is in flight');
+    // A second click, a click on the other provider and a submit of the form send nothing.
+    await page.evaluate(() => { for (const node of document.querySelectorAll('[data-account-provider]')) node.click(); document.querySelector('form[data-account-login]').requestSubmit(); });
+    // What the card is when the page is left: kept by the test's own listener in the tab's session storage and read after Back.
+    await page.evaluate(() => window.addEventListener('pagehide', () => {
+      const form = document.querySelector('form[data-account-login]');
+      sessionStorage.setItem('card-at-pagehide', JSON.stringify({ busy: form.getAttribute('aria-busy'), disabled: [...form.querySelectorAll('input, button')].every(control => control.disabled) }));
+    }));
+    await release(page);
+    await page.waitForURL(FAKE_PROVIDER_LOCATION);
+    assert.equal(await page.title(), 'provider', 'the browser is sent to the address of the answer');
+    assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => [call.path, call.body, call.actor]), [[startPath, { returnTo: '/?scenario=signin-providers-password&steps=0' }, null]], 'one start, with the path and query of the page');
+    await page.goBack();
+    await page.waitForFunction(() => document.documentElement.dataset.harnessReady === 'true');
+    assert.deepEqual(JSON.parse(await page.evaluate(() => sessionStorage.getItem('card-at-pagehide'))), { busy: 'true', disabled: true }, 'the card stays disabled until the page unloads');
+
+    // Addresses that are neither https nor of the page's own origin: nothing is followed, the card says so and is usable.
+    const navigations = [];
+    page.on('request', made => { if (made.isNavigationRequest() && !made.url().startsWith(server.origin)) navigations.push(made.url()); });
+    for (const location of ['javascript:window.__followed = true', 'http://login.example.org/authorize', 'data:text/html,<script>parent.__followed = true</script>']) {
+      await open('signin-providers-password');
+      await fake(page, 'startLocation', location);
+      await providerButtons(page).nth(1).click();
+      await cardAlert(page).locator('.notice').waitFor();
+      assert.deepEqual([navigations, await page.evaluate(() => [window.__followed, window.location.search])], [[], [undefined, '?scenario=signin-providers-password&steps=0']], `${location} is not followed`);
+      assert.ok((await cardControls(page)).every(disabled => !disabled), `${location}: the card is usable again`);
+    }
+  });
+
+  await run('provider sign-in: a refused start shows a state and leaves the card usable; a provider that is gone leaves the card after the policy was read again', async ({ page, calls, open }) => {
+    const texts = [];
+    for (const refusal of ['rate-limited', 'unavailable']) {
+      await open('signin-providers-password');
+      await fake(page, 'start', refusal);
+      await providerButtons(page).first().click();
+      await cardAlert(page).locator('.notice').waitFor();
+      texts.push(await cardAlert(page).textContent());
+      assert.deepEqual([await providerButtons(page).count(), (await cardControls(page)).every(disabled => !disabled), await page.evaluate(() => document.activeElement.dataset.accountProvider)],
+        [FAKE_PROVIDERS.length, true, FAKE_PROVIDERS[0].name], `${refusal}: the card is usable, the focus is back on the button`);
+    }
+    assert.ok(texts[0].includes('14 minutes'), 'a pause names the wait the server gave (840 s)');
+    assert.notEqual(texts[0], texts[1]);
+
+    await open('signin-providers-password');
+    await fake(page, 'start', 'gone');
+    const policyReads = callsTo(calls, '/policy').length;
+    await providerButtons(page).first().click();
+    await cardAlert(page).locator('.notice').waitFor();
+    assert.equal(callsTo(calls, '/policy').length, policyReads + 1, 'the policy is read again');
+    assert.deepEqual(await providerButtons(page).evaluateAll(nodes => nodes.map(node => [node.dataset.accountProvider, node.disabled])), [[FAKE_PROVIDERS[1].name, false]], 'the provider that was switched off has no button any more');
+
+    // The last provider gone from a folded card: the card is the one without providers, with its form.
+    await open('signin-one-provider');
+    await page.evaluate(() => { const state = window.__accountFake.state; state.policy.passwordForm = 'folded'; state.start = 'gone'; });
+    await providerButtons(page).first().click();
+    await cardAlert(page).locator('.notice').waitFor();
+    assert.deepEqual([await page.locator('[data-account-providers]').count(), await unfoldControl(page).count(), await passwordFormShown(page)], [0, 0, [true, true, true]]);
+  });
+
+  await run('provider sign-in: each returned outcome selects its own notice, a failure as an alert and the others as a status; the fragment leaves the address and names nothing by itself', async ({ page, open }) => {
+    const shown = async () => {
+      await providerButtons(page).first().waitFor();
+      return { alert: await cardAlert(page).locator('.notice').evaluateAll(nodes => nodes.map(node => node.textContent)), status: await cardStatus(page).locator('.notice').evaluateAll(nodes => nodes.map(node => node.textContent)),
+        address: await page.evaluate(() => window.location.href), usable: (await cardControls(page)).every(disabled => !disabled) };
+    };
+    const texts = new Map();
+    for (const [word, slot] of [['refused', 'alert'], ['failed', 'alert'], ['rate-limited', 'alert'], ['unavailable', 'alert'], ['cancelled', 'status'], ['ok', 'alert']]) {
+      await returned(page, open, 'signin-providers-password', `#account-sso=${word}&provider=github&user=bob-stone`);
+      const state = await shown();
+      assert.deepEqual([state.alert.length, state.status.length], slot === 'alert' ? [1, 0] : [0, 1], `${word}: one notice, as ${slot}`);
+      assert.deepEqual([state.address.includes('#'), state.address.includes('account-sso'), state.usable], [false, false, true], `${word}: the fragment is gone and the card is usable`);
+      texts.set(word, state[slot][0]);
+    }
+    assert.equal(new Set(['refused', 'failed', 'rate-limited', 'unavailable', 'cancelled'].map(word => texts.get(word))).size, 5, 'refused, failed, rate-limited, unavailable and cancelled each have a notice of their own');
+    for (const word of ['refused', 'failed', 'cancelled']) assert.ok(texts.get(word).includes('GitHub'), `${word}: the provider is named by the label of the policy`);
+
+    // Anything that is no outcome is `failed`; a provider the policy does not list and markup are never shown.
+    for (const fragment of ['admitted&provider=github', 'failed&provider=Evil%20Corp', 'failed&provider=<img src=x onerror=window.__followed=1>', 'pending&provider=github&user=<b>bob</b>', 'pending&provider=Evil&user=bob-stone', 'pending&user=bob-stone']) {
+      await returned(page, open, 'signin-providers-password', `#account-sso=${fragment}`);
+      const state = await shown();
+      assert.deepEqual([state.alert.length, state.status.length, await page.locator('[data-view="sso-pending"]').count()], [1, 0, 0], `${fragment}: the notice of a failed sign-in`);
+      assert.deepEqual(await page.evaluate(() => { const view = document.querySelector('[data-account-auth]'); return [view.textContent.includes('Evil'), view.textContent.includes('<'), view.querySelector('img, b') === null, window.__followed]; }),
+        [false, false, true, undefined], `${fragment}: nothing of the fragment is on the page`);
+      assert.equal(state.alert[0].includes('GitHub'), fragment.includes('provider=github'), `${fragment}: a provider is named only when the policy lists it`);
+    }
+
+    // Shown once: another view of the page and back, and a reload, show the plain card.
+    await returned(page, open, 'refused', '');
+    assert.equal((await shown()).alert.length, 1);
+    await page.evaluate(() => { window.location.hash = '#account/signup'; });
+    await page.locator('[data-view="signup"]').waitFor();
+    await page.evaluate(() => { window.location.hash = ''; });
+    let state = await shown();
+    assert.deepEqual([state.alert.length, state.status.length], [0, 0], 'a new card of the page view has no notice');
+    await returned(page, open, 'signin-providers-password', '#account-sso=refused&provider=microsoft');
+    assert.equal((await shown()).alert.length, 1);
+    await page.reload();
+    await page.waitForFunction(() => document.documentElement.dataset.harnessReady === 'true');
+    state = await shown();
+    assert.deepEqual([state.alert.length, state.status.length], [0, 0], 'a reload shows the plain card');
+    // A start replaces the notice of the returned sign-in by its own state.
+    await returned(page, open, 'refused', '');
+    const before = (await shown()).alert[0];
+    await fake(page, 'start', 'unavailable');
+    await providerButtons(page).first().click();
+    await page.waitForFunction(() => window.__accountFake.calls.some(call => call.path.startsWith('/sso/')));
+    await cardSettled(page);
+    state = await shown();
+    assert.deepEqual([state.alert.length, state.alert[0] === before], [1, false], 'one notice: that of the start');
+  });
+
+  await run('provider sign-in: a sign-in that waits replaces the card by the waiting card, which names the provider\'s label and the username; a signed-in view gets a toast, and none for ok', async ({ page, calls, open }) => {
+    await open('waiting');
+    const waiting = page.locator('[data-view="sso-pending"]');
+    await waiting.waitFor();
+    assert.deepEqual([await loginCard(page).count(), await page.evaluate(() => window.location.hash)], [0, ''], 'the card is replaced and the fragment is gone');
+    const text = await waiting.textContent();
+    assert.deepEqual([text.includes('Microsoft'), text.includes('bob-stone'), text.includes('microsoft'), text.includes('@')], [true, true, false, false], 'the label and the username, neither the name in configuration nor an address');
+    assert.equal(calls.filter(call => call.method === 'POST').length, 0);
+    // The policy decides what is shown: until it answers there is neither the card nor the waiting card.
+    await page.goto(`${server.origin}/?scenario=signin-providers-only-policy-held&steps=0#account-sso=pending&provider=microsoft&user=bob-stone`);
+    await page.waitForFunction(() => document.documentElement.dataset.harnessReady === 'true');
+    assert.deepEqual([await loginCard(page).count(), await waiting.count(), await page.evaluate(() => window.location.hash)], [0, 0, '']);
+    await release(page);
+    await waiting.waitFor();
+    // The way back to the card.
+    await waiting.getByRole('button').click();
+    await providerButtons(page).first().waitFor();
+    assert.deepEqual([await waiting.count(), await page.locator('.notice').count()], [0, 0], 'the card, without a notice');
+
+    for (const word of ['refused', 'pending', 'cancelled', 'failed', 'rate-limited', 'unavailable']) {
+      await returned(page, open, 'profile', `#account-sso=${word}&provider=microsoft&user=bob-stone`);
+      const toast = page.locator('[data-account-toasts] .toast');
+      await toast.waitFor();
+      assert.deepEqual([await toast.count(), await page.locator('[data-host-main]').isVisible(), await page.evaluate(() => window.location.hash), await page.locator('[data-account-outlet]').isHidden()], [1, true, '', true],
+        `${word}: a toast on the host's view, and nothing else changes`);
+    }
+    await returned(page, open, 'profile', '#account-sso=ok&provider=microsoft&user=carol-diaz');
+    assert.equal(await page.evaluate(() => window.location.hash), '');
+    await page.evaluate(() => { window.location.hash = '#account/profile'; });
+    await page.locator('[data-list="identities"]').waitFor();
+    assert.equal(await page.locator('[data-account-toasts] .toast').count(), 0, 'ok: nothing is shown on a signed-in view');
+  });
+
+  await run('provider sign-in: the profile of an account without credentials of its own lists its identities and offers neither Password nor Two-factor', async ({ page, calls, open }) => {
+    await open('profile');
+    const row = page.locator('table[data-list="identities"] tbody tr');
+    await row.first().waitFor();
+    assert.deepEqual(await page.locator('.account-nav a').evaluateAll(links => links.map(link => link.dataset.section)), ['profile', 'tokens']);
+    const rows = await row.evaluateAll(nodes => nodes.map(node => [...node.cells].map(cell => cell.textContent)));
+    assert.deepEqual(rows.map(([provider, reported]) => [provider, reported.includes('Carol Diaz'), reported.includes('carol.diaz@example.org')]), [['Microsoft', true, true]], 'the label, and the name and login the provider reported');
+    assert.equal(await row.first().locator('time').count(), 1, 'the time of the last check');
+    // The e-mail stays editable.
+    await page.locator('[data-view="profile"] input[name="email"]').fill('carol@example.org');
+    await page.locator('[data-view="profile"] button[type="submit"]').click();
+    await page.waitForFunction(() => window.__accountFake.calls.some(call => call.path === '/profile/email'));
+    assert.deepEqual(callsTo(calls, '/profile/email').map(call => call.body), [{ email: 'carol@example.org' }]);
+    assert.equal(callsTo(calls, '/admin/sign-in').length, 0, 'an account that manages no users does not ask for the sign-in methods');
+    // An account without identities has no such list.
+    await open('settings-profile', '#account/profile');
+    await page.locator('[data-view="profile"] input[name="email"]').waitFor();
+    assert.equal(await page.locator('[data-list="identities"]').count(), 0);
+  });
+
+  await run('provider sign-in: Users shows identity, last check and standing; a waiting sign-in is approved from its application, which gives the declaration to copy; no reset without credentials', async ({ page, calls, open }) => {
+    await open('users');
+    const row = id => page.locator(`table[data-list="users"] tr[data-row-id="${id}"]`);
+    const cells = id => row(id).evaluate(node => [...node.cells].map(cell => cell.textContent));
+    const menu = id => row(id).locator('button[aria-haspopup="menu"]');
+    const items = async id => { await menu(id).click(); const count = await row(id).locator('[role="menuitem"]').count(); await page.keyboard.press('Escape'); return count; };
+    await row('grace-lin').waitFor();
+    const IDS = ['bob-stone', 'carol-diaz', 'dmitri', 'erin-west', 'grace-lin', 'olivia'];
+    const [bob, carol, dmitri, erin, grace] = await Promise.all(IDS.map(cells));
+    assert.deepEqual([bob[0].includes('Microsoft'), bob[0].includes('bob.stone@example.org'), erin[0].includes('GitHub'), erin[0].includes('erin-west'), dmitri[0].includes('Microsoft'), dmitri[0].includes('dmitri.k@example.org')], Array(6).fill(true),
+      'a row names the provider by its label and what it reported; a declared user\'s identity too');
+    assert.deepEqual(await Promise.all(IDS.map(id => row(id).locator('td:nth-child(2) time').count())), [1, 1, 1, 1, 1, 0], 'the last check, for the accounts that have an identity');
+    assert.deepEqual([carol[2].includes('acme-staff'), grace[2].includes('ex-contractor'), erin[2].includes('alice'), erin[2].includes('contractors')], [true, true, true, true], 'the rule that decided, and who approved');
+    const standing = id => row(id).locator('td:nth-child(2) .chip').first().textContent();
+    assert.equal(new Set([await standing('bob-stone'), await standing('carol-diaz'), await standing('grace-lin')]).size, 3, 'waiting, admitted and no longer admitted read differently');
+    assert.equal(await page.locator('[data-view="users"] .notice-warn').count(), 2, 'the applications and the account that is no longer admitted are announced');
+    assert.equal(await items('olivia'), await items('carol-diaz') + 1, 'an account without credentials of its own has no credential reset in its menu');
+
+    // An account in use that the rules send to review at its next sign-in: it waits too, without being an application.
+    await page.evaluate(() => { const erin = window.__accountFake.state.users.find(user => user.id === 'erin-west'); erin.standing = 'waiting'; erin.approvedBy = null; });
+    await row('bob-stone').locator('.col-actions button').click();
+    const application = page.locator('dialog[open]');
+    const fragment = application.locator('[data-account-identity-fragment]');
+    assert.deepEqual(JSON.parse(await fragment.textContent()), { provider: 'microsoft', subject: '00000000-0000-4000-8000-000000000b0b' }, 'the JSON object for the declared user\'s identities');
+    await fragment.locator('xpath=..').getByRole('button').click();
+    assert.deepEqual(JSON.parse(await page.evaluate(() => navigator.clipboard.readText())), { provider: 'microsoft', subject: '00000000-0000-4000-8000-000000000b0b' }, 'Copy gives the same object');
+    assert.equal(await application.locator('.dialog-foot .btn-danger-quiet').count(), 1, 'an application can be rejected');
+    await application.locator('button[type="submit"]').click();
+    await application.waitFor({ state: 'detached' });
+    assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => call.path), ['/admin/users/bob-stone/approve']);
+    await menu('bob-stone').waitFor();
+
+    assert.equal(await page.locator('.account-nav a[data-section="users"] .count').textContent(), '2', 'the waiting account is counted with the application that is left');
+    assert.equal(await items('erin-west'), await items('carol-diaz') + 1, 'a waiting account in use has Approve in its menu');
+    await menu('erin-west').click();
+    await row('erin-west').locator('[role="menuitem"]').first().click();
+    assert.deepEqual([JSON.parse(await fragment.textContent()), await application.locator('.dialog-foot .btn-danger-quiet').count()], [{ provider: 'github', subject: '10492455' }, 0], 'its declaration; an account in use is not rejected');
+    await application.locator('button[type="submit"]').click();
+    await application.waitFor({ state: 'detached' });
+    assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => call.path), ['/admin/users/bob-stone/approve', '/admin/users/erin-west/approve']);
+
+    // A sign-up's application is today's: it has no identity to assign.
+    await row('frank').locator('.col-actions button').click();
+    await application.waitFor();
+    assert.equal(await fragment.count(), 0);
+  });
+
+  await run('provider sign-in: "Sign-in methods" shows providers, rules and switches as the server gives them and changes nothing; without the route, or for a user, it is not offered', async ({ page, calls, open }) => {
+    await open('sign-in-methods');
+    const section = page.locator('[data-view="sign-in"]');
+    await section.waitFor();
+    const methods = await page.evaluate(() => window.__accountFake.state.signIn);
+    assert.equal(await page.locator('.account-nav a[data-section="sign-in"]').getAttribute('aria-current'), 'page');
+    const blocks = await section.locator('[data-provider]').evaluateAll(nodes => nodes.map(node => ({ name: node.dataset.provider, text: node.textContent, values: [...node.querySelectorAll('dd .mono')].map(value => value.textContent) })));
+    assert.deepEqual(blocks.map(block => block.name), methods.providers.map(provider => provider.name), 'the providers in their order, also one that is off');
+    for (const [index, provider] of methods.providers.entries()) {
+      assert.ok(blocks[index].values.includes(provider.redirect), `${provider.name}: the redirect address, whole`);
+      assert.ok([provider.label, provider.kind, ...provider.settings.flatMap(setting => [setting.name, setting.value])].every(value => blocks[index].text.includes(value)), `${provider.name}: label, kind and public settings`);
+      await section.locator(`[data-provider="${provider.name}"] button`).click();
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), provider.redirect, `${provider.name}: Copy gives the redirect address`);
+    }
+    assert.equal(new Set(await section.locator('[data-provider] > .row .chip').evaluateAll(chips => chips.map(chip => chip.textContent))).size, 2, 'on and off read differently');
+    assert.equal(await section.locator('[data-provider] time').count(), methods.providers.filter(provider => provider.keysFetchedAt !== null).length, 'the time the keys were fetched');
+    const rules = await section.locator('table[data-list="rules"] tbody tr').evaluateAll(rows => rows.map(node => [node.dataset.rowId, [...node.cells].map(cell => cell.textContent)]));
+    assert.deepEqual(rules.slice(0, -1).map(([name]) => name), methods.rules.map(rule => rule.name), 'the rules in their order, then the outcome when none matches');
+    for (const [index, rule] of methods.rules.entries()) {
+      const [, [, provider, matches]] = rules[index];
+      const asked = [...rule.asserted.flatMap(requirement => [requirement.attribute, ...requirement.values]), ...(rule.identity === null ? [] : [rule.identity.subject])];
+      assert.ok(provider.includes(rule.provider) && asked.length > 0 && asked.every(value => matches.includes(value)), `${rule.name}: its provider and what it asks for`);
+    }
+    const outcomes = new Map(rules.map(([name, texts]) => [name, texts[3]]));
+    assert.deepEqual([outcomes.get('acme-staff') === outcomes.get('acme-github'), outcomes.get('contractors') === rules.at(-1)[1][3], new Set(['ex-contractor', 'acme-staff', 'contractors'].map(name => outcomes.get(name))).size], [true, true, 3],
+      'admit, review and deny read differently; the last row has the outcome of "otherwise"');
+    assert.ok((await section.locator('.card-head').first().textContent()).includes(String(methods.sessionDays)), 'the days a provider session lasts');
+    assert.deepEqual([await section.locator('input, select, textarea, form, a, [role="menuitem"]').count(), await section.locator('button').count()], [0, methods.providers.length], 'no control but Copy');
+    assert.equal(calls.filter(call => call.method === 'POST').length, 0, 'nothing is sent');
+
+    // A server without the route: no entry, and the section's address falls back as any section that is not offered.
+    await open('users-default', '#account/sign-in');
+    await page.locator('[data-view="profile"]').waitFor();
+    assert.deepEqual([callsTo(calls, '/admin/sign-in').length > 0, await page.locator('.account-nav a[data-section="sign-in"]').count(), await page.locator('[data-view="sign-in"]').count(), await page.evaluate(() => window.location.hash)], [true, 0, 0, '#account/profile']);
+    assert.equal(await page.locator('[data-account-unverified]').count(), 0, 'a missing route does not question the account');
+    // A user who manages nobody.
+    await open('profile', '#account/sign-in');
+    await page.locator('[data-view="profile"]').waitFor();
+    assert.deepEqual([await page.locator('.account-nav a[data-section="sign-in"]').count(), await page.evaluate(() => window.location.hash)], [0, '#account/profile']);
+  });
+
   await run('390 px: no account view scrolls sideways or clips text; table cells, row actions and dialogs stay within the viewport; Tab follows the reading order', async ({ page, errors }) => {
     const PHONE = { width: 390, height: 844 }, WIDE = { width: 1440, height: 900 };
     // Each scenario is driven into its state by the harness (with ?steps), on its own page: the states with a shown-once
     // value hold navigation away (beforeunload). The last one stays open for the 1440 checks.
     const VIEWS = ['login-default', 'login-locked', 'login-totp', 'login-pending', 'signup-default', 'signup-pending', 'signup-enroll', 'recover-default',
       'settings-profile', 'settings-indexing', 'settings-indexing-managed', 'settings-password', 'settings-totp-replace', 'users-menu', 'users-indexing-override', 'settings-tokens-long-strings', 'users-long-strings',
+      'signin-providers-password', 'signin-providers-only', 'waiting', 'refused', 'users', 'users-application', 'sign-in-methods', 'profile',
       'settings-tokens-secret', 'users-enroll-link'];
     const outside = view => view.evaluate(() => {
       const width = document.scrollingElement.clientWidth;
@@ -1171,6 +1502,16 @@ try {
         const [card, submit] = await Promise.all(['form[data-account-login]', 'form[data-account-login] button[type="submit"]'].map(selector => view.locator(selector).evaluate(node => node.getBoundingClientRect().toJSON())));
         assert.equal(await view.locator('form[data-account-login] input[name="totp"]').isVisible(), true, `${name}: the code field is shown`);
         assert.ok(submit.left >= card.left && submit.right <= card.right && submit.top >= card.top && submit.bottom <= card.bottom, `${name}: "Sign in" stays inside the card`);
+      }
+      if (name === 'sign-in-methods') {
+        // The lines an address is drawn on (the tops of its characters): one that fits the card is not broken, which in a
+        // narrow column left its last letter on a line of its own.
+        const lines = await view.locator('[data-view="sign-in"] dd .mono').evaluateAll(nodes => Object.fromEntries(nodes.map(value => {
+          const tops = new Set();
+          for (let at = 0; at < value.firstChild.length; at++) { const range = document.createRange(); range.setStart(value.firstChild, at); range.setEnd(value.firstChild, at + 1); tops.add(Math.round(range.getBoundingClientRect().top)); }
+          return [value.textContent, tops.size];
+        })));
+        assert.equal(lines['https://login.accounts.example.org'], 1, `${name}: an address that fits the card is on one line`);
       }
       if (name === 'settings-tokens-long-strings') {
         await view.getByText(`Copy the secret for “${LONG_TOKEN_NAME}” now`).waitFor();

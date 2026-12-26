@@ -51,9 +51,42 @@ its own. Both files and `account-client.js` are served next to each other
   `LockSchedule.Password`'s cap and `LockSchedule.Recovery`'s base
   (`shared/service-auth`); no test ties them, a comment at the sentences names
   the constants.
+- **Provider sign-in** (design `docs/drafts/20261226-1330-sso-plan/design.md`
+  §10). Once `GET /policy` has answered with a non-empty `providers`, the
+  module's own card shows one button for each, in the policy's order, with the
+  provider's label, above the password form. With `passwordForm: "folded"` the
+  form, with its code field and its links, is behind "Use a password", and once
+  unfolded or used it stays shown for the rest of the page view (a sign-in in
+  flight, a refusal and the second step keep it shown). A policy without
+  `providers`, or with an empty list, shows the card as before; a host-rendered
+  form gains no buttons. A click sends `POST /sso/{name}/start` with
+  `{returnTo}` (the page's path and query, or `/` when that is longer than 512
+  characters). It is one of the card's requests: the card is disabled while it
+  is in flight, and it waits for a sign-out that has not been answered. On
+  `200` the module navigates to `location` only if that is an `https:` URL or
+  an `http:` URL of the page's own origin, and the card stays disabled until
+  the page unloads. A refusal shows a notice and leaves the card usable: `404`
+  (the policy is read again, and the provider's button goes), `429` (the pause
+  sentence with the wait), anything else, also an address that is not followed
+  (not available).
+- **A returned provider sign-in.** The callback leaves
+  `#account-sso=<outcome>[&provider=<name>][&user=<username>]`. The fragment is
+  captured and removed from the address bar when the module is evaluated, before
+  the host's router runs. It selects a notice and decides nothing: an unknown
+  word is `failed`; the provider is named by the policy's label and only when
+  the policy lists it; the username is shown only when it matches the policy's
+  pattern. Nothing is shown before the policy has answered, and nothing at all
+  when the policy offers no provider. In a signed-out view: `pending` replaces
+  the card by the waiting card (the provider's label and the assigned username;
+  "Use a different account" leads back to the card), and without a provider of
+  the policy or a username it is shown as `failed`; `refused`, `failed`,
+  `rate-limited` and `unavailable` are an alert on the card, `cancelled` a
+  status; `ok` there means that the browser did not keep the session, and the
+  card says that the sign-in did not complete. On a view with the outlet `ok`
+  shows nothing and every other outcome is a toast. An outcome is shown once.
 - **Signed in.** Render `<div data-account-outlet data-account-user-id="<user id>" hidden></div>`
   as a sibling of the host's `<main>`. On an `#account/<section>` route
-  (`profile`, `password`, `two-factor`, `tokens`, `users`) the module hides the
+  (`profile`, `password`, `two-factor`, `tokens`, `users`, `sign-in`) the module hides the
   sibling `<main>` elements (they stay mounted), shows the outlet, and restores
   them and `scrollY` when the route leaves. Host routers must ignore fragments
   starting with `#account`.
@@ -93,6 +126,40 @@ its own. Both files and `account-client.js` are served next to each other
 - `#account-enroll=<code>` is captured and removed from the address bar when the
   module is evaluated, before the host's router runs.
 
+## Provider sign-in for the signed-in account and for administrators
+
+Every addition is read from members that a server without provider sign-in
+leaves out (`providers` and `passwordForm` of the policy, `identities` of the
+profile, `identities`, `standing` and `credentials` of a managed user, the
+`declaration` of an identity); absent they mean none, present they are
+validated like every other member.
+
+- **Profile.** An account with `identities` gets the card "Sign-in identities"
+  (label, the reported name and login, the last check). Password and Two-factor
+  follow `manage.password` and `manage.totp` as before, so an account without
+  credentials of its own has neither.
+- **Users.** A row with an identity shows the provider's label and the reported
+  login (else the name, else the subject) of the identity checked last, the
+  time of that check, and in "Source" the rule that decided (and who approved).
+  The label comes from `GET /admin/sign-in`, else from the policy, else it is
+  the provider's name: an identity of the list carries none. `standing:
+  "denied"` on an account in use reads "No longer admitted" and is announced
+  above the list; `"waiting"` on an account in use reads "Waiting for approval",
+  counts as waiting for approval (the filter, the notice and the count in the
+  navigation) and has "Approve…" in the row's menu. A pending application of a
+  provider sign-in opens the application dialog with its identity, Approve and
+  "Reject application…", and the JSON object to copy into `identities` of a
+  declared user instead (`declarationText`: `provider`, `subject` and the
+  `scope` the server gave, no other member). An account with `credentials:
+  "none"` has no "Reset credentials…".
+- **Sign-in methods** (`#account/sign-in`): offered while `manage.users` is true
+  and `GET /admin/sign-in` has answered; any failure of that read hides the
+  section (a server without the route answers `404`). It shows the providers
+  with their public settings and the redirect address (Copy), the rules in
+  their order, the outcome when no rule matches, the days a provider session
+  lasts and the switches. It has no control that changes anything. The read is
+  the coordinator's resource `signIn`, not owner-checked, as `admin` is.
+
 ## One-time secrets and links
 
 A token secret, an invitation link and a reset link are shown once in a panel
@@ -129,7 +196,7 @@ The coordinator (`createCoordinator` in `account.js`) is the only holder of the
 account client and of the existing-endpoint requests. The signed-in area gets an
 `io` from it and nothing else; its section code never sees a client:
 
-- `io.read(resource, apply, first)` — `account`, `profile`, `policy` or `admin`.
+- `io.read(resource, apply, first)` — `account`, `profile`, `policy`, `admin` or `signIn`.
   Each read takes a per-resource generation and, if it bears on authority, a new
   authority epoch. `apply({ ok, data, cause, kind, verdict })` runs only while
   the area lives and only if the read is newer than the data already applied
@@ -146,7 +213,7 @@ account client and of the existing-endpoint requests. The signed-in area gets an
   no `POST /logout` and a lost area.
 
 Resources `account` and `profile` are owner-checked and confirm authority;
-`admin` is not owner-checked (its success decides nothing). For all three a
+`admin` and `signIn` are not owner-checked (their success decides nothing). For all four a
 transport failure moves a live area to `unverified` (only an area's very first
 load ignores it) and 401 or another owner means `lost`. Reads never rebuild a
 section while the slot is taken or the section has an open dialog, menu, form or
@@ -260,6 +327,13 @@ scenario exists per mockup state (`dev/scenarios.js`):
 nix develop .#chronicle --command node shared/account-web/dev/serve.mjs 8123
 # open http://127.0.0.1:8123/?scenario=settings-tokens-secret&app=manure&theme=dark
 ```
+
+The states of the provider sign-in mock-ups (`docs/drafts/20261226-1330-sso-plan/mockups`)
+are scenarios named like them: `signin-providers-password`, `signin-providers-only`,
+`signin-one-provider`, `waiting`, `refused`, `provider-failed`, `users`,
+`users-application`, `sign-in-methods`, `profile`. The fake serves
+`POST /sso/{name}/start` and `GET /admin/sign-in`; a returned sign-in is its
+fragment after the scenario (`/?scenario=signin-providers-password#account-sso=cancelled&provider=github`).
 
 `?steps=0` loads a scenario's fixture without driving the views into the state.
 `/ui/*` is served from `shared/ui-web/` when it exists, otherwise from the

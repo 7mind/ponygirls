@@ -1,19 +1,20 @@
 // Shared account views: a thin vanilla-JS layer over the DOM-free client in account-client.js.
 // Look and flow: docs/drafts/20261117-2130-dashboard-redesign-spec.md §4; behaviour:
-// docs/drafts/20261117-2040-self-signup-admin-enrollment-design.md §4.9, §5.1, §12.
+// docs/drafts/20261117-2040-self-signup-admin-enrollment-design.md §4.9, §5.1, §12; provider sign-in:
+// docs/drafts/20261226-1330-sso-plan/design.md §10.
 // Host contract (README.md): form[data-account-login] or [data-account-auth] while signed out,
 // [data-account-outlet data-account-user-id] while signed in, [data-account-settings] triggers,
 // events account:invalidate (in), account:changed and account:route (out).
 // Account v1 is deliberately independent of each application's domain protocol.
 import {
   ACCOUNT_API_PATH, ACCOUNT_REQUEST_HEADERS, ACCOUNT_REQUEST_TIMEOUT_MS, AccountApiError, AccountOwnerChangedError, AccountResponseError,
-  actionStart, captureEnrollmentFragment, createAccountClient, enrollmentLink, generateTotpSecret, indexingControls,
-  loadEnrollment, loadSignup, loginInitial, loginReduce, otpauthUri, qrMatrix, recoveryInitial, runAction,
-  submitEnrollment, submitLogin, submitRecovery, submitSignup
+  actionStart, beginSignIn, captureEnrollmentFragment, captureSignInFragment, createAccountClient, declarationText, enrollmentLink,
+  generateTotpSecret, indexingControls, loadEnrollment, loadSignup, loginInitial, loginReduce, otpauthUri, parseSignInFragment, qrMatrix,
+  recoveryInitial, runAction, signInReturnPath, submitEnrollment, submitLogin, submitRecovery, submitSignup
 } from './account-client.js';
 
 const ROUTE_PREFIX = '#account/';
-const SECTIONS = ['profile', 'password', 'two-factor', 'tokens', 'users'];
+const SECTIONS = ['profile', 'password', 'two-factor', 'tokens', 'users', 'sign-in'];
 const AUTH_ROUTES = ['signup', 'recover'];
 const DEFAULT_SECTION = 'profile';
 const FALLBACK_SECTION = 'tokens';
@@ -44,6 +45,15 @@ const APP_NAMES = { chronicle: 'Chronicle', haystack: 'Haystack', manure: 'Manur
 const TOKEN_COLUMNS = { name: 'Name', scopes: 'Permissions', source: 'Source', created: 'Created', id: 'Token ID' };
 const USER_COLUMNS = { user: 'User', status: 'Status', source: 'Source', twoFactor: 'Two-factor', created: 'Created' };
 const USER_FILTERS = [['all', 'All'], ['pending', 'Pending approval'], ['disabled', 'Disabled'], ['admins', 'Admins']];
+const IDENTITY_COLUMNS = { provider: 'Provider', reported: 'Reported name', checked: 'Last check' };
+const RULE_COLUMNS = { rule: 'Rule', provider: 'Provider', matches: 'Matches', outcome: 'Outcome' };
+const RULE_OUTCOMES = { admit: ['ok', 'Admit'], review: ['warn', 'Review'], deny: ['danger', 'Deny'] };
+// The row of the rules table for the outcome when no rule matches; no rule's name has a colon.
+const OTHERWISE_ROW = ':otherwise';
+const PROVIDER_KINDS = { oidc: 'OpenID Connect', github: 'GitHub OAuth' };
+// An administrator approves a sign-up or a provider sign-in that waits for it: a pending application, or an account in
+// use whose latest provider sign-in the rules sent to review.
+const awaitsApproval = user => user.status === 'pending' || (user.status === 'active' && user.standing === 'waiting');
 const PROOF_FIELD = { name: 'currentPassword', label: 'Your current password', type: 'password', hint: 'Required for this change; used for this request only.' };
 const PROOF_REJECTED_TEXT = 'Your password was not accepted.';
 const INDEXING_OVERRIDES = [['inherit', 'No override'], ['enabled', 'Force on'], ['disabled', 'Force off']];
@@ -63,6 +73,7 @@ const ICONS = {
   lock: ['M7 11h10a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z', 'M8 11V8a4 4 0 0 1 8 0v3'],
   link: ['M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1', 'M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1'],
   key: ['M4 15a4 4 0 1 0 8 0a4 4 0 1 0-8 0', 'm11 12 9-9M16 7l3 3M14 9l2 2'],
+  list: ['M8 6h13M8 12h13M8 18h13M3.5 6h.1M3.5 12h.1M3.5 18h.1'],
   user: ['M8 8a4 4 0 1 0 8 0a4 4 0 1 0-8 0', 'M4 21a8 8 0 0 1 16 0'],
   users: ['M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0-7 0', 'M2.5 20a6.5 6.5 0 0 1 13 0', 'M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.2a6.5 6.5 0 0 1 3.5 5.8'],
   shield: ['M12 3 4.5 6v6c0 4.5 3.2 7.8 7.5 9 4.3-1.2 7.5-4.5 7.5-9V6L12 3z'],
@@ -89,6 +100,7 @@ const LOGIN_CODE_HINT = 'Sure the password is right? After repeated failed attem
 const RECOVERY_PAUSE_TEXT = 'After repeated failed attempts, recovery pauses for 15 minutes or longer.';
 const LOGIN_CODE_PATTERN = /^[0-9]{6}$/;
 const LOGIN_CODE_FORMAT_TEXT = 'Enter the 6-digit code.';
+const SIGN_IN_UNAVAILABLE_TEXT = 'Sign-in with a provider is not available right now. Try again later; if it keeps failing, ask an administrator.';
 
 function waitText(retryAfter) {
   if (retryAfter === null) return 'later';
@@ -128,7 +140,7 @@ const maskedSecret = secret => MASK_CHAR.repeat(Math.max(0, secret.length - SECR
 // Resource modes: 'confirms' = owner-checked (success verifies), 'checks' = not owner-checked (success decides
 // nothing); for both a transport failure unverifies (except an area's very first load) and 401 loses. Optional
 // indexing reads report loss but neither supersede a core authority read nor unverify a working account API.
-const RESOURCE_MODES = { account: 'confirms', profile: 'confirms', admin: 'checks', policy: 'none', indexing: 'optional', adminIndexing: 'optional' };
+const RESOURCE_MODES = { account: 'confirms', profile: 'confirms', admin: 'checks', signIn: 'checks', policy: 'none', indexing: 'optional', adminIndexing: 'optional' };
 const DATA_LEVEL_STATUSES = [403, 404];
 
 class AccountStop extends Error {
@@ -221,7 +233,8 @@ function createCoordinator({ fetch, window, onSlotChange }) {
       admin: async () => {
         const [users, enrollments] = await Promise.all([client.adminUsers(), client.enrollments()]);
         return { users, enrollments };
-      }
+      },
+      signIn: () => client.signInMethods()
     };
     const generations = Object.fromEntries(Object.keys(loaders).map(resource => [resource, { started: 0, applied: 0 }]));
     function judge(kind, ok, epoch, mode, first) {
@@ -307,7 +320,9 @@ function createCoordinator({ fetch, window, onSlotChange }) {
       if (taken === null) return { outcome: 'held', cause: null };
       try { return await logout(null, null, () => true); } finally { freeSlot(taken); }
     },
-    authClient: signal => createAccountClient({ fetch: afterLogouts, requestTimeoutMs: ACCOUNT_REQUEST_TIMEOUT_MS, signal })
+    authClient: signal => createAccountClient({ fetch: afterLogouts, requestTimeoutMs: ACCOUNT_REQUEST_TIMEOUT_MS, signal }),
+    // The policy for a notice outside any area (a returned provider sign-in on a host view): it decides nothing.
+    policy: () => createAccountClient({ fetch, requestTimeoutMs: ACCOUNT_REQUEST_TIMEOUT_MS, signal: null }).policy()
   };
 }
 
@@ -316,6 +331,8 @@ export function installAccountUI(environment) {
   let area = null;
   const coordinator = createCoordinator({ fetch: environment.fetch, window, onSlotChange: () => { if (area !== null) area.applyBusy(); } });
   const enrollmentCode = { value: captureEnrollmentFragment({ location: window.location, history: window.history }) };
+  // The fragment of a returned provider sign-in, until the first view that can show its outcome takes it (R83, R84).
+  const signInReturn = { value: captureSignInFragment({ location: window.location, history: window.history }) };
   // Token creation intents per owner survive area teardown while the page stays loaded (README: token creation recovery).
   const uncertainMints = new Map();
   // Shown-once links lost to a forced teardown, per owner, until the owner dismisses the notice.
@@ -367,6 +384,44 @@ export function installAccountUI(environment) {
   const appName = () => APP_NAMES[document.documentElement.dataset.app] ?? null;
   function notice(kind, iconName, title, ...body) {
     return h('div', { class: `notice notice-${kind}` }, icon(iconName), h('div', { class: 'grow' }, title === null ? null : h('div', { class: 'notice-title' }, title), ...body));
+  }
+  // A returned provider sign-in under `policy` (null: none was read): { outcome, label, user }, where `label` is the
+  // policy's label of the provider the fragment names, or null. null when the policy offers no provider: the page of
+  // a server without provider sign-in shows nothing of a fragment.
+  function returnedSignIn(fragment, policy) {
+    const offered = policy === null || policy.providers === undefined ? [] : policy.providers;
+    if (offered.length === 0) return null;
+    const { outcome, provider, user } = parseSignInFragment(fragment, policy);
+    return { outcome, user, label: provider === null ? null : offered.find(entry => entry.name === provider).label };
+  }
+  const signInWith = label => (label === null ? 'Sign-in' : `Sign-in with ${label}`);
+  // The notice of a returned sign-in on the sign-in card: a failure is an alert, the others are statuses. `ok` reaches a
+  // signed-out view only when the browser did not keep the session; `pending` reaches here only without a provider of
+  // the policy or a username to name, and both read as a sign-in that did not complete.
+  function returnNotice({ outcome, label }) {
+    if (outcome === 'refused') return { alert: true, node: notice('danger', 'alert', 'This account is not admitted here', `${label ?? 'The provider'} confirmed who you are, but that account may not sign in to ${appName() ?? 'this service'}. Use a different account, or ask an administrator.`) };
+    if (outcome === 'cancelled') return { alert: false, node: notice('neutral', 'info', null, `${signInWith(label)} was cancelled.`) };
+    if (outcome === 'rate-limited') return { alert: true, node: loginErrorNode({ code: 'rate-limited', retryAfter: null }, '', false) };
+    if (outcome === 'unavailable') return { alert: true, node: notice('danger', 'alert', null, SIGN_IN_UNAVAILABLE_TEXT) };
+    return { alert: true, node: notice('danger', 'alert', null, `${signInWith(label)} did not complete. Try again; if it keeps failing, ask an administrator.`) };
+  }
+  // The same on a signed-in view, where an outcome other than `ok` is a toast and changes nothing else.
+  function returnToast({ outcome, label, user }) {
+    if (outcome === 'refused') return `${signInWith(label)} was refused: that account is not admitted here.`;
+    if (outcome === 'pending') return `${signInWith(label)}: the account${user === null ? '' : ` ${user}`} is waiting for approval by an administrator.`;
+    if (outcome === 'cancelled') return `${signInWith(label)} was cancelled.`;
+    if (outcome === 'rate-limited') return 'Too many attempts. Sign-in is paused.';
+    if (outcome === 'unavailable') return SIGN_IN_UNAVAILABLE_TEXT;
+    return `${signInWith(label)} did not complete.`;
+  }
+  function announceReturn() {
+    const fragment = signInReturn.value;
+    signInReturn.value = null;
+    if (parseSignInFragment(fragment, null).outcome === 'ok') return;
+    void coordinator.policy().then(policy => {
+      const returned = returnedSignIn(fragment, policy);
+      if (returned !== null) toast(returnToast(returned));
+    }, () => {});
   }
   function lostText(value) {
     const what = { token: `The secret of token “${value.name}”`, invite: `The invitation link for “${value.name}”`, reset: `The credential reset link for “${value.name}”` }[value.kind];
@@ -605,7 +660,8 @@ export function installAccountUI(environment) {
   async function submitCredentials(form) {
     const entry = loginForms.get(form) ?? { state: loginInitial(), totp: null, sentCode: false };
     loginForms.set(form, entry);
-    if (entry.state.phase === 'submitting') return;
+    // A card that is busy sends nothing: a password sign-in or the start of a provider sign-in is in flight.
+    if (entry.state.phase === 'submitting' || form.getAttribute('aria-busy') === 'true') return;
     const login = form.elements.namedItem('login'), password = form.elements.namedItem('password');
     if (!(login instanceof window.HTMLInputElement) || !(password instanceof window.HTMLInputElement)) throw new Error('Account login requires login and password inputs');
     const card = ownLoginCards.get(form);
@@ -614,6 +670,7 @@ export function installAccountUI(environment) {
     // A malformed code is refused here and nothing is sent; an empty field sends no code.
     if (totp !== '' && !LOGIN_CODE_PATTERN.test(totp)) { code.setError(LOGIN_CODE_FORMAT_TEXT); code.input.focus(); return; }
     if (code !== null) { code.setError(null); code.input.value = ''; }
+    if (card !== undefined) card.used();
     const credentials = { login: login.value, password: password.value, totp: totp === '' ? null : totp }; password.value = '';
     entry.sentCode = credentials.totp !== null;
     const start = entry.state.phase === 'credentials' ? entry.state : loginInitial();
@@ -646,7 +703,10 @@ export function installAccountUI(environment) {
     const client = coordinator.authClient(controller.signal);
     const page = h('div', { class: 'auth-page' });
     // `codeOffered`: a sign-in of this page view was refused, so the sign-in card shows the optional code field.
-    const state = { mount, page, policy: { phase: 'loading' }, view: null, alive: true, loginLinks: null, codeOffered: false };
+    // `passwordOpen`: the password form was unfolded or used in this page view, so it stays shown (R95).
+    // `returned`: the fragment of a returned provider sign-in, until the card or the waiting card has shown its outcome.
+    const state = { mount, page, policy: { phase: 'loading' }, view: null, alive: true, loginLinks: null, codeOffered: false, passwordOpen: false, returned: signInReturn.value };
+    signInReturn.value = null;
     mount.replaceChildren(page);
     const policyReady = client.policy().then(policy => { state.policy = { phase: 'ready', data: policy }; }, () => { state.policy = { phase: 'absent' }; })
       .then(() => { if (state.alive && state.loginLinks !== null) state.loginLinks(); });
@@ -654,7 +714,8 @@ export function installAccountUI(environment) {
     const show = (view, ...nodes) => { state.view = view; state.loginLinks = null; page.replaceChildren(...nodes); };
     const policy = () => (state.policy.phase === 'ready' ? state.policy.data : null);
 
-    function renderLogin() {
+    // `returned`: the notice of a returned provider sign-in ({ alert, node }), or null.
+    function renderLogin(returned) {
       const name = appName();
       const login = field({ label: 'Username', input: input({ class: 'input input-lg', name: 'login', autocomplete: 'username', required: true, maxlength: 200 }), hint: null, id: nextId('login') });
       const passwordId = nextId('password');
@@ -669,18 +730,28 @@ export function installAccountUI(environment) {
       code.input.setAttribute('aria-describedby', `${codeId}-hint ${codeId}-error`);
       code.node.querySelector('.field-error').setAttribute('role', 'alert');
       const foot = h('p', { class: 'auth-foot', hidden: true });
+      const submit = h('button', { class: 'btn btn-primary btn-lg btn-block', type: 'submit' }, 'Sign in');
       const form = h('form', { class: 'auth-card', 'data-account-login': true, method: 'post', action: `${ACCOUNT_API_PATH}/login`, novalidate: true, 'data-view': 'login' },
         h('div', {}, h('h1', { class: 'auth-title' }, name === null ? 'Sign in' : `Sign in to ${name}`), h('p', { class: 'auth-sub' }, 'Use your account for this service.')),
         h('div', { role: 'alert', 'data-account-login-error': true, hidden: true }),
         login.node,
         passwordField,
-        h('button', { class: 'btn btn-primary btn-lg btn-block', type: 'submit' }, 'Sign in'),
+        submit,
         h('p', { class: 'small muted', role: 'status', 'data-account-login-status': true, hidden: true }),
         foot);
       show('login', form);
+      const parts = loginParts(form);
+      // The status of a provider sign-in (a failure is an alert, in the card's error slot). In the card with the buttons.
+      const status = h('div', { role: 'status', 'data-account-sso-status': true, hidden: true });
+      const clearNotices = () => { parts.error.replaceChildren(); parts.error.hidden = true; status.replaceChildren(); status.hidden = true; };
+      function showNotice({ alert, node }) {
+        clearNotices();
+        const slot = alert ? parts.error : status;
+        slot.append(node); slot.hidden = false;
+      }
       // The optional code field: after a refused sign-in of this page view, under the same condition as the links; it
       // then stays until the page is left.
-      const card = { code: null, offer: () => { state.codeOffered = true; showCode(); } };
+      const card = { code: null, offer: () => { state.codeOffered = true; showCode(); }, used: () => { state.passwordOpen = true; status.replaceChildren(); status.hidden = true; } };
       const showCode = () => {
         if (!state.codeOffered || policy() === null || card.code !== null) return;
         passwordField.after(code.node); card.code = code;
@@ -689,16 +760,79 @@ export function installAccountUI(environment) {
         if (form.getAttribute('aria-busy') === 'true') { code.input.dataset.accountWasDisabled = 'false'; code.input.disabled = true; }
       };
       ownLoginCards.set(form, card);
+      // Provider sign-in (R81, R95): one button for each provider of the policy as it is now, above the password form.
+      // The form is folded behind "Use a password" when the policy says so, unless it was unfolded or used in this page
+      // view. Without a provider the card is as it was.
+      let providerNodes = [];
+      function applyProviders() {
+        const current = policy();
+        const providers = current === null || current.providers === undefined ? [] : current.providers;
+        const folded = providers.length > 0 && current.passwordForm === 'folded' && !state.passwordOpen;
+        for (const node of providerNodes) node.remove();
+        const buttons = providers.map(provider => h('button', { class: 'btn btn-lg btn-block', type: 'button', 'data-account-provider': provider.name, onclick: event => void start(provider, event.currentTarget) }, `Sign in with ${provider.label}`));
+        providerNodes = providers.length === 0 ? [] : [status, h('div', { class: 'stack-sm', 'data-account-providers': true }, ...buttons),
+          folded ? h('p', { class: 'auth-foot' }, h('button', { class: 'link-button', type: 'button', 'aria-expanded': 'false', onclick: unfold }, 'Use a password')) : h('div', { class: 'divider' })];
+        login.node.before(...providerNodes);
+        for (const node of [login.node, passwordField, code.node, submit]) node.hidden = folded;
+        foot.hidden = folded || current === null;
+        // Shown while a request of the card is in flight: disabled with its other controls until that request settles.
+        if (form.getAttribute('aria-busy') === 'true') for (const control of providerNodes.flatMap(node => [...node.querySelectorAll('button')])) { control.dataset.accountWasDisabled = 'false'; control.disabled = true; }
+      }
+      function unfold() { state.passwordOpen = true; applyProviders(); login.input.focus(); }
+      // The start (R82) is one of the card's requests: the card is disabled while it is in flight and stays disabled
+      // once the browser was sent to the provider. A refusal shows a state and leaves the card usable.
+      async function start(provider, button) {
+        if (form.getAttribute('aria-busy') === 'true') return;
+        clearNotices(); setBusy(form, true);
+        const result = await authHeld(() => beginSignIn(client, { name: provider.name, returnTo: signInReturnPath(window.location), origin: window.location.origin }));
+        if (!state.alive || !form.isConnected) return;
+        if (result.phase === 'leaving') { window.location.assign(result.href); return; }
+        const { code: reason, retryAfter } = result.error;
+        // The provider was switched off: the policy says which are left. A failed read leaves the buttons as they were.
+        if (reason === 'gone') {
+          await authHeld(() => client.policy().then(current => { state.policy = { phase: 'ready', data: current }; }, () => {}));
+          if (!state.alive || !form.isConnected) return;
+        }
+        setBusy(form, false);
+        if (reason === 'gone') applyProviders();
+        showNotice({ alert: true, node: reason === 'gone' ? notice('warn', 'alert', null, `${signInWith(provider.label)} is no longer offered here.`)
+          : reason === 'rate-limited' ? loginErrorNode({ code: reason, retryAfter }, '', false)
+            : notice('danger', 'alert', null, `${signInWith(provider.label)} is not available right now. Try again; if it keeps failing, ask an administrator.`) });
+        if (button.isConnected) button.focus();
+      }
       // Links appear only where GET /policy allows them; without the endpoint the card is today's login.
       state.loginLinks = () => {
         const current = policy();
         if (current === null) return;
         passwordRow.append(h('a', { class: 'small', href: `${ROUTE_PREFIX}recover` }, 'Forgot password?'));
         foot.replaceChildren(...(current.signup ? ['New here? ', h('a', { href: `${ROUTE_PREFIX}signup` }, 'Create an account')] : ['Accounts are created by an administrator.']));
-        foot.hidden = false;
         showCode();
+        applyProviders();
       };
       if (state.policy.phase !== 'loading') state.loginLinks();
+      if (returned !== null) showNotice(returned);
+    }
+    // A provider sign-in that waits for an administrator (R84): the card names the provider's label and the assigned
+    // username, and nothing the provider reported.
+    function renderWaiting(label, user) {
+      show('sso-pending', authCard({ 'data-view': 'sso-pending' }, h('span', { class: 'big-icon' }, icon('clock')),
+        h('div', {}, h('h1', { class: 'auth-title' }, 'Waiting for approval'), h('p', { class: 'auth-sub' }, `You signed in with ${label}. Your account here is `, h('strong', { class: 'nowrap' }, user),
+          `. An administrator has to approve it before you can use ${appName() ?? 'this service'}. You do not need to keep this page open.`)),
+        h('ul', { class: 'stack-sm small' },
+          h('li', { class: 'row row-top' }, icon('check'), h('span', {}, `After approval, sign in with ${label} again.`)),
+          h('li', { class: 'row row-top' }, icon('info'), h('span', {}, 'There is no e-mail notification. Ask your administrator if it takes long.'))),
+        h('button', { class: 'btn btn-lg btn-block', type: 'button', onclick: () => renderLogin(null) }, 'Use a different account')));
+    }
+    // The outcome of a returned provider sign-in is shown once, and only under the policy, which names the provider:
+    // until the policy has answered the view shows neither the card nor the outcome.
+    async function renderReturned() {
+      show('login', loadingCard());
+      await policyReady;
+      if (!state.alive || state.view !== 'login' || state.returned === null) return;
+      const returned = returnedSignIn(state.returned, policy());
+      state.returned = null;
+      if (returned !== null && returned.outcome === 'pending' && returned.label !== null && returned.user !== null) { renderWaiting(returned.label, returned.user); return; }
+      renderLogin(returned === null ? null : returnNotice(returned));
     }
 
     async function renderRecovery() {
@@ -872,7 +1006,8 @@ export function installAccountUI(environment) {
         if (enrollmentCode.value !== null) { if (state.view !== 'enrollment') void renderEnrollment(); return; }
         if (name === 'signup') { if (state.view !== 'signup') void renderSignup(); return; }
         if (name === 'recover') { if (state.view !== 'recover') void renderRecovery(); return; }
-        if (state.view !== 'login') renderLogin();
+        if (state.view === 'login' || state.view === 'sso-pending') return;
+        if (state.returned !== null) void renderReturned(); else renderLogin(null);
       },
       dispose() { state.alive = false; controller.abort(); }
     };
@@ -891,7 +1026,7 @@ export function installAccountUI(environment) {
     const dialogs = new Set(), menus = new Set(); // overlays owned by the current section, closed by leave()/dispose()
     const self = {
       alive: true, section: null, hash: null,
-      account: { phase: 'loading' }, profile: { phase: 'loading' }, policy: { phase: 'loading' }, admin: { phase: 'idle' },
+      account: { phase: 'loading' }, profile: { phase: 'loading' }, policy: { phase: 'loading' }, admin: { phase: 'idle' }, signIn: { phase: 'idle' },
       indexing: { phase: 'loading' }, adminIndexing: { phase: 'idle' },
       tokenView: { mode: 'idle', busy: false, formUi: null, secret: null, secretUi: null, highlight: null, showRevoked: false, filter: '', notice: null },
       usersView: { filter: 'all', query: '', mode: 'idle', formUi: null, link: null, linkUi: null, notice: null },
@@ -930,6 +1065,10 @@ export function installAccountUI(environment) {
     const accountData = () => (self.account.phase === 'ready' ? self.account.data : null);
     const indexingData = () => (self.indexing.phase === 'ready' ? self.indexing.data : null);
     const manageUsers = () => profileData()?.manage.users === true;
+    const signInData = () => (self.signIn.phase === 'ready' ? self.signIn.data : null);
+    // A provider's label for the administrator's lists: the configured one (also of a provider that is switched off),
+    // else the policy's, else its name (a provider that configuration no longer has).
+    const providerLabel = name => [...(signInData()?.providers ?? []), ...(policyData()?.providers ?? [])].find(provider => provider.name === name)?.label ?? name;
     const manageIndexing = () => indexingData()?.admin === true && self.adminIndexing.phase !== 'absent';
     const indexedUsers = () => manageIndexing() && self.adminIndexing.phase === 'ready' ? self.adminIndexing.data : [];
     const indexedUser = id => indexedUsers().find(user => user.userId === id);
@@ -975,10 +1114,13 @@ export function installAccountUI(environment) {
       if (section === 'tokens') return true;
       if (section === 'profile') return self.profile.phase !== 'absent' || self.indexing.phase !== 'absent';
       if (section === 'users') return manageUsers() || manageIndexing();
+      // "Sign-in methods" is offered to an administrator once GET /admin/sign-in has answered (R87).
+      if (section === 'sign-in') return manageUsers() && signInData() !== null;
       if (profile === null) return false;
       return { password: profile.manage.password, 'two-factor': profile.manage.totp }[section];
     }
     const pendingCapabilities = section => section !== 'tokens' && (self.profile.phase === 'loading' ||
+      (section === 'sign-in' && manageUsers() && self.signIn.phase === 'loading') ||
       (self.profile.phase === 'absent' && (self.indexing.phase === 'loading' ||
         (section === 'profile' && available(section) && self.account.phase === 'loading'))));
     const fallbackSection = () => (available(DEFAULT_SECTION) ? DEFAULT_SECTION : FALLBACK_SECTION);
@@ -1067,7 +1209,7 @@ export function installAccountUI(environment) {
       return lost;
     }
     function renderSection() {
-      const build = { profile: profileSection, password: passwordSection, 'two-factor': twoFactorSection, tokens: tokensSection, users: usersSection }[self.section];
+      const build = { profile: profileSection, password: passwordSection, 'two-factor': twoFactorSection, tokens: tokensSection, users: usersSection, 'sign-in': signInSection }[self.section];
       self.placeholder = pendingCapabilities(self.section);
       self.indexingUi = null;
       holder.replaceChildren(self.placeholder ? loadingSection() : build());
@@ -1087,7 +1229,7 @@ export function installAccountUI(environment) {
         ? h('a', { href: ROUTE_PREFIX + section, 'data-section': section, 'aria-current': self.section === section ? 'page' : null }, icon(iconName), label, count)
         : null);
       const activeTokens = account === null ? null : account.tokens.filter(token => !token.revoked).length;
-      const pending = self.admin.phase === 'ready' ? self.admin.data.users.filter(user => user.status === 'pending').length : 0;
+      const pending = self.admin.phase === 'ready' ? self.admin.data.users.filter(awaitsApproval).length : 0;
       // Unavailable sections are null: append() skips them (replaceChildren would insert the text "null").
       nav.replaceChildren();
       append(nav, [
@@ -1096,7 +1238,8 @@ export function installAccountUI(environment) {
         link('profile', 'user', 'Profile', null), link('password', 'lock', 'Password', null), link('two-factor', 'shield', 'Two-factor', null),
         link('tokens', 'key', 'Access tokens', activeTokens === null ? null : h('span', { class: 'count' }, String(activeTokens))),
         available('users') ? h('span', { class: 'eyebrow' }, 'Administration') : null,
-        link('users', 'users', 'Users', pending > 0 ? h('span', { class: 'count count-attn', title: `${pending} waiting for approval` }, String(pending)) : null)]);
+        link('users', 'users', 'Users', pending > 0 ? h('span', { class: 'count count-attn', title: `${pending} waiting for approval` }, String(pending)) : null),
+        link('sign-in', 'list', 'Sign-in methods', null)]);
     }
 
     function loadAccount() { void io.read('account', applyAccount, true); }
@@ -1108,6 +1251,7 @@ export function installAccountUI(environment) {
         else if (self.profile.phase !== 'ready') self.profile = result.kind === 'refused' && result.cause.status === 404 ? { phase: 'absent' } : { phase: 'failed', error: result.cause };
         renderNav();
         if (manageUsers() && self.admin.phase === 'idle') loadAdmin();
+        if (manageUsers() && self.signIn.phase === 'idle') loadSignIn();
         requestRender('section');
       }, first);
     }
@@ -1127,6 +1271,16 @@ export function installAccountUI(environment) {
           const status = result.cause instanceof AccountApiError ? result.cause.status : null;
           self.admin = { phase: status === 404 ? 'absent' : status === 403 ? 'forbidden' : 'unavailable' };
         }
+        renderNav(); requestRender('lists');
+      }, false);
+    }
+
+    // The read-only view of sign-in configuration. Any failure hides its section (404: a server without the route);
+    // the labels of the Users rows then come from the policy.
+    function loadSignIn() {
+      self.signIn = { phase: 'loading' };
+      void io.read('signIn', result => {
+        self.signIn = result.ok ? { phase: 'ready', data: result.data } : { phase: 'absent' };
         renderNav(); requestRender('lists');
       }, false);
     }
@@ -1206,6 +1360,9 @@ export function installAccountUI(environment) {
         section.append(indexing); return section;
       }
       const declarative = profile?.source === 'declarative';
+      const identities = profile?.identities ?? [];
+      // An account of this service that has an identity was made by a provider sign-in: it has no password to sign in with.
+      const providerMade = profile !== null && !declarative && identities.length > 0;
       const admin = profile?.admin ?? indexingData()?.admin;
       const email = profile?.manage.email
         ? field({ label: 'E-mail', input: input({ name: 'email', type: 'email', autocomplete: 'email', value: profile.email ?? '' }), hint: 'For administrators to reach you. Not verified, not used for sign-in or recovery.', id: nextId('email') })
@@ -1213,10 +1370,11 @@ export function installAccountUI(environment) {
       const save = entry(h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save e-mail'), true);
       if (email !== null) email.input.addEventListener('input', () => { entry(save, email.input.value.trim() === (profile.email ?? '')); });
       const form = h('form', { class: 'card-body account-form', novalidate: true },
-        field({ label: 'Username', input: input({ value: user.login, readonly: true }), hint: 'Your sign-in name. It never changes.', id: nextId('username') }).node,
+        field({ label: 'Username', input: input({ value: user.login, readonly: true }), hint: providerMade ? 'Your name in this service. It never changes.' : 'Your sign-in name. It never changes.', id: nextId('username') }).node,
         email === null ? null : email.node,
         profile === null && admin === undefined ? null : h('dl', { class: 'dl dl-fixed' },
-          profile === null ? null : [h('dt', {}, 'Account type'), h('dd', {}, declarative ? 'Declared in server configuration' : 'Created in this service (sign-up or invitation)')],
+          profile === null ? null : [h('dt', {}, 'Account type'), h('dd', {}, declarative ? 'Declared in server configuration'
+            : providerMade ? `Created at the first sign-in with ${identities.length === 1 ? identities[0].label : 'a provider'}` : 'Created in this service (sign-up or invitation)')],
           admin === undefined ? null : [h('dt', {}, 'Role'), h('dd', {}, admin ? h('span', { class: 'chip chip-accent' }, 'Administrator') : 'User')]),
         email === null ? null : h('div', { class: 'form-actions' }, save));
       form.addEventListener('submit', async event => {
@@ -1231,7 +1389,21 @@ export function installAccountUI(environment) {
       });
       return h('section', { class: 'account-section', 'data-view': 'profile' }, sectionHeader('Profile', 'How this service identifies you.'),
         declarative ? notice('neutral', 'info', 'This account is managed in server configuration', 'Username, password and two-factor settings are changed by the operator, not here. You can still manage your access tokens.') : null,
-        h('div', { class: 'card' }, form), indexing);
+        h('div', { class: 'card' }, form), identities.length === 0 ? null : identitiesCard(identities), indexing);
+    }
+    // What a provider reported about a person, for display: the distinct values that are there.
+    const reported = values => [...new Set(values.filter(value => value !== null && value !== ''))].join(', ');
+    function identitiesCard(identities) {
+      const titleId = nextId('identities-title');
+      return h('section', { class: 'card', 'aria-labelledby': titleId },
+        h('div', { class: 'card-head' }, h('h2', { id: titleId }, 'Sign-in identities'), h('span', { class: 'xs muted' }, 'checked at every sign-in')),
+        h('div', {}, h('table', { class: 'table table-inset table-static', 'aria-label': 'Sign-in identities', 'data-list': 'identities' },
+          h('colgroup', {}, h('col', { class: 'col-u-status' }), h('col', {}), h('col', { class: 'col-u-status' })),
+          h('thead', {}, h('tr', {}, ...Object.values(IDENTITY_COLUMNS).map(label => h('th', {}, label)))),
+          h('tbody', {}, ...identities.map(identity => h('tr', { 'data-row-id': identity.provider },
+            h('td', {}, h('span', { class: 'cell-title' }, identity.label)),
+            h('td', { 'data-label': IDENTITY_COLUMNS.reported }, reported([identity.name, identity.login]) || '—'),
+            h('td', { 'data-label': IDENTITY_COLUMNS.checked }, recentDate(identity.checkedAt))))))));
     }
     function indexingCard() {
       const slot = h('div', { hidden: true });
@@ -1651,7 +1823,13 @@ export function installAccountUI(environment) {
       const nameOf = user => user.login ?? user.id;
       // A shown-once link must be acknowledged before another one can replace it (in-flight writes: entry()).
       const linkActionsBlocked = () => view.mode !== 'idle';
-      const matches = { all: () => true, pending: user => user.status === 'pending', disabled: user => user.status === 'disabled', admins: user => user.admin };
+      const matches = { all: () => true, pending: awaitsApproval, disabled: user => user.status === 'disabled', admins: user => user.admin };
+      // The identity a row shows and its standing is judged by: the one of the latest provider check.
+      const checkedTime = identity => { const time = identity.checkedAt === null ? NaN : Date.parse(identity.checkedAt); return Number.isNaN(time) ? -Infinity : time; };
+      const latestIdentity = user => (user.identities ?? []).reduce((latest, identity) => (latest === null || checkedTime(identity) > checkedTime(latest) ? identity : latest), null);
+      const ruleText = identity => (identity.rule === null ? 'No rule matched' : `Rule ${identity.rule}`);
+      // Accounts in use whose latest provider sign-in the rules refused.
+      const notAdmitted = user => user.status === 'active' && user.standing === 'denied';
       function renderSegmented() {
         if (segmented === null) return;
         const count = key => (key === 'all' ? rows().length : users().filter(matches[key]).length);
@@ -1668,6 +1846,9 @@ export function installAccountUI(environment) {
             `They cannot sign in until an administrator approves them.${policy !== null && policy.signup ? ' Sign-up is open; new accounts require approval.' : ''}`),
           h('button', { class: 'btn btn-sm', type: 'button', onclick: () => { view.filter = 'pending'; renderAll(); } }, 'Review')));
         }
+        const refused = users().filter(notAdmitted).length;
+        if (refused > 0 && view.filter === 'all') nodes.push(notice('warn', 'alert', `${refused} account${refused === 1 ? ' is' : 's are'} no longer admitted by the sign-in rules`,
+          refused === 1 ? 'Its latest provider sign-in was refused. Its access tokens keep working until you disable the account.' : 'Their latest provider sign-in was refused. Their access tokens keep working until you disable the accounts.'));
         if (view.mode === 'form') nodes.push(view.formUi.node);
         if (view.mode === 'link') nodes.push(view.linkUi.node);
         const lost = lostLinks.get(owner);
@@ -1685,7 +1866,7 @@ export function installAccountUI(environment) {
         const list = users().map(user => ({ kind: 'user', id: user.id, name: nameOf(user), user }));
         const known = new Set(list.map(row => row.id));
         for (const enrollment of enrollments()) if (enrollment.kind === 'invite' && !known.has(enrollment.username)) list.push({ kind: 'invite', id: enrollment.username, name: enrollment.username, enrollment });
-        const pendingFirst = row => (row.kind === 'user' && row.user.status === 'pending' ? 0 : 1);
+        const pendingFirst = row => (row.kind === 'user' && awaitsApproval(row.user) ? 0 : 1);
         return list.sort((a, b) => pendingFirst(a) - pendingFirst(b) || a.name.localeCompare(b.name));
       }
       function renderRows() {
@@ -1695,7 +1876,8 @@ export function installAccountUI(environment) {
           foot.textContent = ''; return;
         }
         const all = rows(), text = view.query.trim().toLowerCase();
-        const searchable = row => row.kind === 'indexing' ? [row.name, row.indexing.displayName] : row.kind === 'invite' ? [row.name] : [row.name, row.user.email ?? '', row.user.displayName];
+        const searchable = row => row.kind === 'indexing' ? [row.name, row.indexing.displayName] : row.kind === 'invite' ? [row.name]
+          : [row.name, row.user.email ?? '', row.user.displayName, ...(row.user.identities ?? []).flatMap(identity => [identity.login ?? '', identity.name ?? ''])];
         const visible = all.filter(row => !management || (row.kind === 'invite' ? view.filter === 'all' : matches[view.filter](row.user)))
           .filter(row => text === '' || searchable(row).some(value => value.toLowerCase().includes(text)));
         for (const close of [...menus]) close();
@@ -1719,9 +1901,11 @@ export function installAccountUI(environment) {
           h('td', { class: 'col-actions' }, rowMenu(`Actions for ${userId}`, [indexingAction(userId, indexing)])));
       }
       function userRow(user, indexing) {
+        const identity = latestIdentity(user), others = (user.identities ?? []).length - 1;
         const chips = [];
         if (user.status === 'pending') chips.push(chip('warn', 'Pending approval'));
-        if (user.status === 'active') chips.push(user.locked ? chip('danger', 'Locked') : chip('ok', 'Active'));
+        if (user.status === 'active') chips.push(notAdmitted(user) ? chip('warn', 'No longer admitted') : user.standing === 'waiting' ? chip('warn', 'Waiting for approval')
+          : user.locked ? chip('danger', 'Locked') : chip('ok', 'Active'));
         if (user.status === 'disabled') chips.push(chip(null, 'Disabled'));
         if (user.admin) chips.push(chip('accent', 'Admin'));
         if (user.pendingEnrollment === 'reset') {
@@ -1729,11 +1913,20 @@ export function installAccountUI(environment) {
           chips.push(chip('info', 'Reset link sent'));
           if (reset !== null) chips.push(h('span', { class: 'xs muted' }, `expires ${expiryText(reset.expiresAt)}`));
         }
-        const source = user.source === 'declarative' ? 'Configuration' : user.createdVia === 'enrollment' ? `Invited by ${user.createdBy ?? 'an administrator'}` : 'Sign-up';
-        const twoFactor = user.totpRequired === null ? '—' : user.totpRequired ? 'Required' : 'Recovery only';
+        // An account that a provider sign-in made (it has a standing) names what admitted it, or what did not: the rule of
+        // its latest sign-in, and the administrator who approved it.
+        const judged = user.source === 'imperative' && identity !== null && (user.standing ?? null) !== null;
+        const source = user.source === 'declarative' ? ['Configuration']
+          : judged ? (user.standing === 'approved' ? [`Approved by ${user.approvedBy ?? 'an administrator'}`, h('span', { class: 'cell-sub' }, h('span', {}, ruleText(identity)))] : [ruleText(identity)])
+            : [user.createdVia === 'enrollment' ? `Invited by ${user.createdBy ?? 'an administrator'}` : 'Sign-up'];
+        const twoFactor = user.totpRequired === null || user.credentials === 'none' ? '—' : user.totpRequired ? 'Required' : 'Recovery only';
+        const about = identity === null ? [h('span', {}, user.email ?? (user.displayName === nameOf(user) ? '' : user.displayName))]
+          : [h('span', { class: 'chip' }, providerLabel(identity.provider)), h('span', {}, identity.login ?? identity.name ?? identity.subject, others > 0 ? ` +${others}` : null)];
         return h('tr', { class: user.status === 'disabled' ? 'is-revoked' : null, 'data-row-id': user.id },
-          h('td', {}, h('span', { class: 'cell-title' }, nameOf(user)), h('span', { class: 'cell-sub' }, h('span', {}, user.email ?? (user.displayName === nameOf(user) ? '' : user.displayName)))),
-          h('td', { 'data-label': USER_COLUMNS.status }, h('div', { class: 'row row-wrap' }, ...chips)), h('td', { 'data-label': USER_COLUMNS.source }, source), h('td', { 'data-label': USER_COLUMNS.twoFactor }, twoFactor),
+          h('td', {}, h('span', { class: 'cell-title' }, nameOf(user)), h('span', { class: 'cell-sub' }, ...about)),
+          h('td', { 'data-label': USER_COLUMNS.status }, h('div', { class: 'row row-wrap' }, ...chips),
+            identity === null || identity.checkedAt === null ? null : h('span', { class: 'cell-sub' }, h('span', {}, 'checked ', recentDate(identity.checkedAt)))),
+          h('td', { 'data-label': USER_COLUMNS.source }, ...source), h('td', { 'data-label': USER_COLUMNS.twoFactor }, twoFactor),
           h('td', { class: 'col-optional', 'data-label': USER_COLUMNS.created }, recentDate(user.createdAt)),
           h('td', { class: 'col-actions' }, userActions(user, indexing)));
       }
@@ -1753,7 +1946,9 @@ export function installAccountUI(environment) {
         if (user.id === owner) return onlyIndexing(h('span', { class: 'xs muted' }, 'you'));
         if (user.source === 'declarative') return onlyIndexing(h('span', { class: 'xs muted', title: 'Credentials managed in server configuration' }, 'read-only'));
         if (user.status === 'disabled') return onlyIndexing(entry(h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': `Enable ${name}`, onclick: () => confirmEnabled(user, true) }, 'Enable'), false));
-        if (profile.manage.reset) items.push(['key', 'Reset credentials…', () => confirmReset(user), false, linkActionsBlocked()]);
+        if (user.standing === 'waiting') items.push(['check', 'Approve…', () => openApplication(user), false, false]);
+        // An account without credentials of its own has none to reset (the server refuses it).
+        if (profile.manage.reset && user.credentials !== 'none') items.push(['key', 'Reset credentials…', () => confirmReset(user), false, linkActionsBlocked()]);
         // Pending resets can be revoked whenever the account plane is on (AM1), also without invitations.
         const reset = user.pendingEnrollment === 'reset' ? enrollmentFor(user.id, 'reset') : null;
         if (reset !== null) items.push(['link', 'Revoke reset link…', () => confirmRevokeReset(user, reset), false, false]);
@@ -1801,7 +1996,8 @@ export function installAccountUI(environment) {
             }, 'Indexing override saved') });
       }
       function openApplication(user) {
-        const name = nameOf(user);
+        const name = nameOf(user), identity = latestIdentity(user);
+        if (user.credentials === 'none' && identity !== null) { openProviderApplication(user, identity); return; }
         dialog({ write: true, title: `Application of “${name}”`, confirm: 'Approve', danger: false, cancel: 'Cancel', fields: [],
           extra: [{ label: 'Reject application…', class: 'btn btn-danger-quiet', onclick: () => confirmReject(user) }],
           body: [h('p', {}, `Approving lets ${name} sign in immediately with the rights of a regular user. Rejecting removes the application and frees the username.`),
@@ -1811,6 +2007,33 @@ export function installAccountUI(environment) {
               h('dt', {}, 'Two-factor'), h('dd', {}, user.totpRequired ? 'Required at every sign-in' : 'Recovery only (no code at sign-in)')),
             h('p', { class: 'xs' }, 'Both values were entered by the applicant. Confirm who the person is through a channel you trust before approving.')],
           run: async () => afterAction(await act('approve-user', user.id, null, null), `${name} approved`) });
+      }
+      // A provider sign-in that waits for approval: the application of a first sign-in (Approve, Reject), or an account in
+      // use that the rules now send to review (Approve). The identity can be assigned to a declared user instead: the
+      // dialog gives the object for the server configuration.
+      function openProviderApplication(user, identity) {
+        const name = nameOf(user), label = providerLabel(identity.provider), application = user.status === 'pending';
+        const fragment = identity.declaration === undefined ? null : declarationText(identity.declaration);
+        const copyStatus = h('span', { class: 'hint', role: 'status', hidden: true });
+        const copy = h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': 'Copy the configuration fragment', onclick: async () => {
+          if (await copyText(fragment)) toast('Configuration fragment copied');
+          else { copyStatus.textContent = 'Clipboard unavailable. Select the text and copy it manually.'; copyStatus.hidden = false; }
+        } }, icon('copy'), 'Copy');
+        const opened = dialog({ write: true, title: application ? `Application of “${name}”` : `Approve “${name}”?`, confirm: 'Approve', danger: false, cancel: 'Cancel', fields: [],
+          extra: application ? [{ label: 'Reject application…', class: 'btn btn-danger-quiet', onclick: () => confirmReject(user) }] : [],
+          body: [h('p', {}, application ? `Approving lets ${name} sign in immediately with the rights of a regular user. Rejecting removes the application and frees the username.`
+            : `Approving lets ${name} sign in with ${label} again. The account and its access tokens stay as they are.`),
+          h('dl', { class: 'dl' }, h('dt', {}, 'Username'), h('dd', {}, name, ' ', h('span', { class: 'muted' }, '(assigned from the reported name)')),
+            h('dt', {}, 'Identity'), h('dd', {}, `${label} · ${reported([identity.name, identity.login, identity.email]) || identity.subject}`, ' ', h('span', { class: 'muted' }, '(as reported)')),
+            h('dt', {}, 'Signed in'), h('dd', {}, dateNode(identity.checkedAt, DATE_TIME_FORMAT), ' · latest sign-in with this identity'),
+            h('dt', {}, 'Rules'), h('dd', {}, identity.rule === null ? 'No rule matched, so the sign-in waits for review' : `Rule ${identity.rule} sends the sign-in to review`)),
+          h('p', { class: 'xs' }, `${label} confirmed this identity; the name is what it reported. Confirm that this person should have access before approving.`),
+          ...(fragment === null ? [] : [h('div', { class: 'divider' }),
+            h('div', { class: 'stack-sm' }, h('div', { class: 'row row-between' }, h('strong', {}, 'Link to a declared user instead'), copy),
+              h('pre', { class: 'code-block', 'data-account-identity-fragment': true }, fragment),
+              h('p', { class: 'xs' }, 'Add this to “identities” of the user in server configuration.'), copyStatus)])],
+          run: async () => afterAction(await act('approve-user', user.id, null, null), `${name} approved`) });
+        opened.element.classList.add('dialog-wide');
       }
       function confirmReject(user) {
         const name = nameOf(user);
@@ -1928,6 +2151,66 @@ export function installAccountUI(environment) {
       self.usersUi = { renderAll };
       renderAll();
       return section;
+    }
+
+    // ── Sign-in methods (admin, read-only) ───────────────────────────────────────────────────
+    // What GET /admin/sign-in answers, as it is: no control here changes anything (R87).
+    function signInSection() {
+      const data = signInData();
+      const onOff = on => h('span', { class: on ? 'chip chip-accent' : 'chip' }, on ? 'On' : 'Off');
+      const absent = text => ['— ', h('span', { class: 'muted' }, text)];
+      const value = text => h('span', { class: 'mono' }, text);
+      function providerBlock(provider) {
+        const kind = PROVIDER_KINDS[provider.kind];
+        const copyStatus = h('span', { class: 'hint', role: 'status', hidden: true });
+        const copy = h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': `Copy the redirect address of ${provider.name}`, onclick: async () => {
+          if (await copyText(provider.redirect)) toast('Redirect address copied');
+          else { copyStatus.textContent = 'Clipboard unavailable. Select the address and copy it manually.'; copyStatus.hidden = false; }
+        } }, icon('copy'), 'Copy');
+        return h('div', { class: 'card-body stack-sm', 'data-provider': provider.name },
+          h('div', { class: 'row row-between' }, h('strong', { class: 'mono' }, provider.name), onOff(provider.enabled)),
+          h('dl', { class: 'dl dl-collapse' },
+            h('dt', {}, 'Kind'), h('dd', {}, ...(kind === undefined ? [h('span', { class: 'mono' }, provider.kind)] : [`${kind} `, h('span', { class: 'muted' }, `(${provider.kind})`)])),
+            h('dt', {}, 'Label'), h('dd', {}, provider.label),
+            ...provider.settings.flatMap(setting => [h('dt', {}, setting.name), h('dd', {}, ...(setting.value === '' ? absent('not set') : [value(setting.value)]))]),
+            h('dt', {}, 'Redirect address'), h('dd', {}, h('div', { class: 'row row-wrap' }, value(provider.redirect), copy), copyStatus),
+            h('dt', {}, 'Keys last fetched'), h('dd', {}, ...(provider.keysFetchedAt !== null ? [recentDate(provider.keysFetchedAt)]
+              : absent(!provider.enabled ? 'never: the provider is off' : provider.kind === 'oidc' ? 'not fetched yet' : 'not used by this kind')))));
+      }
+      const outcomeChip = outcome => h('span', { class: `chip chip-${RULE_OUTCOMES[outcome][0]}` }, RULE_OUTCOMES[outcome][1]);
+      const mono = text => h('div', { class: 'mono' }, text);
+      const ruleMatches = rule => rule.everyone ? [mono('everyone')]
+        : (rule.identity ?? null) !== null ? [mono(`identity ${rule.identity.subject}${(rule.identity.scope ?? null) === null ? '' : ` in ${rule.identity.scope}`}`)]
+          : rule.asserted.length === 0 ? ['—'] : rule.asserted.map(requirement => mono(`${requirement.attribute} = ${requirement.values.join(' or ')}`));
+      const ruleRow = (rule, index) => h('tr', { 'data-row-id': rule.name },
+        h('td', {}, h('span', { class: 'cell-title' }, h('span', { class: 'num muted' }, String(index + 1)), ' ', h('span', { class: 'sep' }, rule.name))),
+        h('td', { 'data-label': RULE_COLUMNS.provider }, h('span', { class: 'mono' }, rule.provider)),
+        h('td', { 'data-label': RULE_COLUMNS.matches }, ...ruleMatches(rule)), h('td', { 'data-label': RULE_COLUMNS.outcome }, outcomeChip(rule.outcome)));
+      const switchRow = (title, text, on) => h('div', { class: 'card-body row row-between row-top' }, h('div', {}, h('strong', {}, title), h('p', { class: 'small muted' }, text)), onOff(on));
+      const separated = blocks => blocks.flatMap((block, index) => (index === 0 ? [block] : [h('div', { class: 'divider' }), block]));
+      const providersId = nextId('providers-title'), rulesId = nextId('rules-title'), switchesId = nextId('switches-title');
+      const { signup, approval, enrollment, reset } = data.switches;
+      return h('section', { class: 'account-section', 'data-view': 'sign-in' }, sectionHeader('Sign-in methods', 'How people sign in to this service, and whom the rules admit.'),
+        notice('neutral', 'info', 'Set in server configuration', 'This page is read-only. Providers, rules and switches are changed by the operator, not here.'),
+        h('section', { class: 'card', 'aria-labelledby': providersId },
+          h('div', { class: 'card-head' }, h('h2', { id: providersId }, 'Providers'), data.sessionDays === null ? null : h('span', { class: 'xs muted' }, `a provider session ends after ${data.sessionDays} ${data.sessionDays === 1 ? 'day' : 'days'}`)),
+          ...(data.providers.length === 0 ? [h('p', { class: 'card-body small muted' }, 'No provider is configured. People sign in with a username and a password.')] : separated(data.providers.map(providerBlock)))),
+        // The rules exist with provider sign-in: without it the server names no outcome for "no rule matches".
+        data.otherwise === null ? null : h('section', { class: 'card', 'aria-labelledby': rulesId },
+          h('div', { class: 'card-head' }, h('h2', { id: rulesId }, 'Rules'), h('span', { class: 'xs muted' }, 'the first match decides')),
+          h('div', {}, h('table', { class: 'table table-inset table-static', 'aria-label': 'Sign-in rules', 'data-list': 'rules' },
+            h('colgroup', {}, h('col', { class: 'col-r-name' }), h('col', { class: 'col-r-provider' }), h('col', {}), h('col', { class: 'col-r-outcome' })),
+            h('thead', {}, h('tr', {}, ...Object.values(RULE_COLUMNS).map(label => h('th', {}, label)))),
+            h('tbody', {}, ...data.rules.map(ruleRow), h('tr', { 'data-row-id': OTHERWISE_ROW },
+              h('td', {}, h('span', { class: 'cell-title' }, 'When no rule matches')), h('td', { 'data-label': RULE_COLUMNS.provider }, h('span', { class: 'muted' }, 'any')),
+              h('td', { 'data-label': RULE_COLUMNS.matches }, h('span', { class: 'muted' }, 'anything else')), h('td', { 'data-label': RULE_COLUMNS.outcome }, outcomeChip(data.otherwise))))))),
+        h('section', { class: 'card', 'aria-labelledby': switchesId }, h('div', { class: 'card-head' }, h('h2', { id: switchesId }, 'Passwords and local accounts')),
+          ...separated([
+            switchRow('Password sign-in', data.passwordForm === 'folded' ? 'Username and password behind “Use a password” on the sign-in card, for accounts that have a password.'
+              : 'Username and password on the sign-in card, for accounts that have a password.', true),
+            switchRow('Sign-up', approval ? 'People create an account themselves; an administrator approves it.' : 'People create an account themselves; no approval is needed.', signup),
+            switchRow('Invitations', 'Administrators create one-time invitation links under Users.', enrollment),
+            switchRow('Credential resets', 'Administrators create one-time reset links under Users.', reset)])));
     }
 
     // ── Guard for one-time secrets and links ─────────────────────────────────────────────────
@@ -2055,6 +2338,8 @@ export function installAccountUI(environment) {
     if (area !== null && (area.outlet !== outlet || area.owner !== owner)) teardownArea();
     if (blocked !== null && (blocked.outlet !== outlet || blocked.owner !== owner)) blocked = null;
     if (auth === null && authTarget !== null) auth = createAuth(authTarget);
+    // A signed-out view has taken the fragment of a returned provider sign-in; a signed-in view gets a toast (R84).
+    if (signInReturn.value !== null && outlet !== null) announceReturn();
     if (auth !== null) auth.route(name);
     if (outlet === null) { display = null; return; }
     if (auth !== null && auth.mount === outlet) { showOutlet(outlet); return; }
