@@ -3,13 +3,16 @@ package ponygirls.auth.boundary
 import cats.syntax.all.*
 import distage.ModuleDef
 import distage.StandardAxis.World
+import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 import java.nio.charset.{CharacterCodingException, StandardCharsets}
 import java.nio.file.{Files, Path}
 import java.security.MessageDigest
+import java.security.cert.{Certificate, CertificateException, CertificateFactory}
 import ponygirls.auth.{AccountFailure, AccountOrigin, AccountToken, AccountUser, DeclaredDirectory, ImperativeSettings, Password, Secrets, TotpVault}
 import ponygirls.runtime.BoundedSecretFile
 import scala.collection.concurrent.TrieMap
+import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
 /** A runtime credential file of exactly `length` ASCII bytes matching `pattern`, with at most one terminal LF. */
@@ -34,13 +37,51 @@ object ExactCredentialFile {
 sealed trait DigestReader {
   /** SHA-256 digest (64 lower-case hex ASCII, at most one terminal LF). Only digest paths may be relative. */
   def read(path: String): Either[ConfigRefusal, String]
-  protected def text(path: Path, limit: Int): Option[String]
+  protected[boundary] def text(path: Path, limit: Int): Option[String]
   final def passwordHash(path: Path): Either[AccountFailure, String] =
     text(path, Password.HashFileMaxBytes).map(_.stripSuffix("\n")).filter(Password.validHash).toRight(AccountFailure("config"))
   final def vault(path: Path, service: String): Either[AccountFailure, TotpVault] =
     text(path, TotpVault.KeyFileMaxBytes).toRight(AccountFailure("config")).flatMap(TotpVault.parse(_, service))
+
+  protected[boundary] def admits(path: Path): Boolean = true
+  /** Whether a file of provider sign-in may be at `path`: an absolute path, which the policy of `within` admits. It
+    * opens no file. */
+  final def admitsPath(path: Path): Boolean = path.isAbsolute && admits(path)
+  private def signInFile(path: Path, limit: Int): Option[String] = if (admitsPath(path)) text(path, limit) else None
+  /** The secret of a provider's client: 1 to 512 printable ASCII characters without white space and at most one
+    * terminal LF. None for anything else, an absent file included. The path is absolute, as for the two below. */
+  final def clientSecret(path: Path): Option[String] =
+    signInFile(path, DigestReader.ClientSecretMaxBytes).map(_.stripSuffix("\n")).filter(_.matches("[\\x21-\\x7e]{1,512}"))
+  /** Trust anchors for a provider's calls: at most 64 KiB of PEM that holds at least one certificate, as it was read. */
+  final def trustAnchors(path: Path): Option[String] =
+    signInFile(path, DigestReader.TrustAnchorsMaxBytes).filter(pem => TrustAnchors.certificates(pem).nonEmpty)
+  /** A client's assertion as it is at this read: three non-empty base64url segments and at most one terminal LF, in
+    * at most 8192 bytes. Its claims are its caller's to judge. */
+  final def clientAssertion(path: Path): Option[String] =
+    signInFile(path, DigestReader.ClientAssertionMaxBytes).map(_.stripSuffix("\n")).filter(_.matches("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+"))
+  /** This reader for a service whose files of provider sign-in are runtime paths that `policy` admits: its three
+    * readers of them answer none for any other path. What it reads besides is read as this reader reads it. */
+  final def within(policy: KeyFilePolicy): DigestReader = new DigestReader.Confined(this, policy)
 }
+
+/** PEM as trust anchors: its certificates, none when it holds none or holds what is no certificate. */
+object TrustAnchors {
+  def certificates(pem: String): Vector[Certificate] =
+    try CertificateFactory.getInstance("X.509").generateCertificates(new ByteArrayInputStream(pem.getBytes(StandardCharsets.UTF_8))).asScala.toVector
+    catch { case _: CertificateException => Vector.empty }
+}
+
 object DigestReader {
+  private val ClientSecretMaxBytes = 513
+  private val TrustAnchorsMaxBytes = 64 * 1024
+  private val ClientAssertionMaxBytes = 8192
+
+  private final class Confined(underlying: DigestReader, policy: KeyFilePolicy) extends DigestReader {
+    def read(path: String): Either[ConfigRefusal, String] = underlying.read(path)
+    protected[boundary] def text(path: Path, limit: Int): Option[String] = underlying.text(path, limit)
+    override protected[boundary] def admits(path: Path): Boolean = policy.admits(path.toString) && underlying.admits(path)
+  }
+
   private val Length = 64
   private val MaxBytes = Length + 1
   private val Pattern = "[0-9a-f]{64}"
@@ -57,7 +98,7 @@ object DigestReader {
       val file = try Some(Path.of(path).toAbsolutePath) catch { case NonFatal(_) => None }
       file.flatMap(text(_, MaxBytes)).toRight(ConfigRefusal.UnreadableCredentialFile).flatMap(parse)
     }
-    protected def text(path: Path, limit: Int): Option[String] =
+    protected[boundary] def text(path: Path, limit: Int): Option[String] =
       try Some(BoundedSecretFile.read(path, limit)) catch { case NonFatal(_) => None }
   }
 
@@ -72,7 +113,7 @@ object DigestReader {
   private def digestOf(bytes: Array[Byte]): Either[ConfigRefusal, String] =
     decode(bytes, MaxBytes).toRight(ConfigRefusal.UnreadableCredentialFile).flatMap(parse)
   private def entry(bytes: Array[Byte]): Entry = {
-    val limit = math.max(Password.HashFileMaxBytes, TotpVault.KeyFileMaxBytes)
+    val limit = Vector(Password.HashFileMaxBytes, TotpVault.KeyFileMaxBytes, ClientSecretMaxBytes, TrustAnchorsMaxBytes, ClientAssertionMaxBytes).max
     new Entry(digestOf(bytes), Some(bytes.take(limit + 1)))
   }
 
@@ -92,7 +133,7 @@ object DigestReader {
     private val entries = TrieMap.from(input.initial)
     def read(path: String): Either[ConfigRefusal, String] =
       entries.get(Reference(path)).fold(Left(ConfigRefusal.UnreadableCredentialFile))(_.digest)
-    protected def text(path: Path, limit: Int): Option[String] =
+    protected[boundary] def text(path: Path, limit: Int): Option[String] =
       if (!path.isAbsolute) None else entries.get(Reference(path.toString)).flatMap(_.accountBytes).flatMap(decode(_, limit))
     private[boundary] def replace(path: String, bytes: Array[Byte]): Unit = entries.update(Reference(path), entry(bytes))
     private[boundary] def remove(path: String): Unit = { entries.remove(Reference(path)); () }
