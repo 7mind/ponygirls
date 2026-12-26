@@ -5,10 +5,10 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  AccountApiError, AccountOwnerChangedError, AccountResponseError, actionStart, base32Decode, base32Encode,
-  captureEnrollmentFragment, createAccountClient, enrollmentLink, generateTotpSecret, indexingControls, loadEnrollment,
-  loadSignup, loginInitial, otpauthUri, qrMatrix, recoveryInitial, runAction, submitEnrollment,
-  submitLogin, submitRecovery, submitSignup
+  AccountApiError, AccountOwnerChangedError, AccountResponseError, actionStart, base32Decode, base32Encode, beginSignIn,
+  captureEnrollmentFragment, captureSignInFragment, createAccountClient, declarationText, enrollmentLink, generateTotpSecret, indexingControls,
+  loadEnrollment, loadSignup, loginInitial, otpauthUri, parseSignInFragment, qrMatrix, recoveryInitial, runAction, signInReturnPath,
+  submitEnrollment, submitLogin, submitRecovery, submitSignup
 } from '../account-client.js';
 
 const OWNER = { id: 'alice', login: 'alice', displayName: 'alice', actor: 'actor-alice' };
@@ -304,4 +304,91 @@ test('admin flag change and reset prompt for the current password, which is neve
     ['/api/account/v1/admin/users/bob/reset', { currentPassword: 'right password!!' }]
   ]);
   for (const stored of states) assert.ok(!JSON.stringify(stored).includes('password!'));
+});
+
+// Provider sign-in (docs/drafts/20261226-1330-sso-plan/design.md §7.1, §10).
+const MANAGED = { id: 'bob-stone', login: 'bob-stone', displayName: 'bob-stone', type: 'user', source: 'imperative', status: 'pending', admin: false, email: 'bob.stone@example.org', createdAt: '2026-12-26T13:52:00Z', createdVia: 'signup', createdBy: null, approvedBy: null, totpRequired: false, totpState: 'none', locked: false, pendingEnrollment: null };
+const MANAGED_IDENTITY = { provider: 'acme-id', scope: 'https://login.example.org', subject: 'subject-1', login: 'bob.stone@example.org', name: 'Bob Stone', email: null, checkedAt: '2026-12-26T13:52:00Z', outcome: 'review', rule: null, declaration: { provider: 'acme-id', subject: 'subject-1' } };
+const OWN_IDENTITY = { provider: 'acme-id', label: 'Acme ID', login: null, name: 'Bob Stone', checkedAt: '2026-12-26T13:52:00Z' };
+const SIGN_IN_PROVIDER = { name: 'acme-id', kind: 'oidc', enabled: true, label: 'Acme ID', redirect: 'https://memory.example.net/api/account/v1/sso/acme-id/callback', settings: [{ name: 'issuer', value: 'https://login.example.org' }], keysFetchedAt: null };
+const SIGN_IN_RULE = { name: 'staff', provider: 'acme-id', everyone: false, asserted: [{ attribute: 'group', values: ['staff'] }], identity: null, outcome: 'admit' };
+const SIGN_IN_METHODS = { origin: 'https://memory.example.net', sessionDays: 7, otherwise: 'deny', passwordForm: 'shown', providers: [SIGN_IN_PROVIDER], rules: [SIGN_IN_RULE], switches: { signup: true, approval: true, enrollment: true, reset: true } };
+const SIGN_IN_OFF = { origin: null, sessionDays: null, otherwise: null, passwordForm: null, providers: [], rules: [], switches: SIGN_IN_METHODS.switches };
+
+test('provider sign-in: the replies of today and the new members are taken, and each new member malformed makes its reply invalid', async () => {
+  const users = (...identities) => ({ users: [{ ...MANAGED, identities, standing: 'waiting', credentials: 'none' }] });
+  const methods = (provider, rule) => ({ ...SIGN_IN_METHODS, providers: [{ ...SIGN_IN_PROVIDER, ...provider }], rules: [{ ...SIGN_IN_RULE, ...rule }] });
+  const READS = [
+    { read: client => client.policy(), taken: [POLICY, { ...POLICY, providers: [], passwordForm: 'shown' }, { ...POLICY, providers: [{ name: 'acme-id', label: 'Acme ID' }], passwordForm: 'folded' }],
+      refused: [{ ...POLICY, providers: null }, { ...POLICY, providers: [{ name: 'acme-id' }] }, { ...POLICY, providers: [{ name: '', label: 'Acme ID' }] }, { ...POLICY, providers: 'acme-id' }, { ...POLICY, passwordForm: 'hidden' }, { ...POLICY, passwordForm: null }] },
+    { read: client => client.profile(), taken: [PROFILE, { ...PROFILE, identities: [] }, { ...PROFILE, identities: [OWN_IDENTITY, { ...OWN_IDENTITY, login: null, name: null, checkedAt: null }] }],
+      refused: [{ ...PROFILE, identities: null }, { ...PROFILE, identities: [{ ...OWN_IDENTITY, label: '' }] }, { ...PROFILE, identities: [{ ...OWN_IDENTITY, provider: 7 }] }, { ...PROFILE, identities: [{ ...OWN_IDENTITY, checkedAt: 0 }] }, { ...PROFILE, identities: ['acme-id'] }] },
+    { read: client => client.adminUsers(), taken: [{ users: [MANAGED] }, users(), users(MANAGED_IDENTITY), { users: [{ ...MANAGED, identities: [], standing: null, credentials: null }] },
+      users({ ...MANAGED_IDENTITY, scope: null, login: null, name: null, checkedAt: null, outcome: null, declaration: { provider: 'acme-id', scope: 'https://login.example.org', subject: 'subject-1' } }), users({ ...MANAGED_IDENTITY, declaration: undefined })],
+      refused: [{ users: [{ ...MANAGED, standing: 'pending' }] }, { users: [{ ...MANAGED, credentials: 'password' }] }, { users: [{ ...MANAGED, identities: {} }] }, { users: [{ ...MANAGED, createdVia: 'sso' }] },
+        users({ ...MANAGED_IDENTITY, subject: '' }), users({ ...MANAGED_IDENTITY, outcome: 'allow' }), users({ ...MANAGED_IDENTITY, rule: 3 }), users({ ...MANAGED_IDENTITY, declaration: null }),
+        users({ ...MANAGED_IDENTITY, declaration: { provider: 'acme-id' } }), users({ ...MANAGED_IDENTITY, declaration: { provider: 'acme-id', subject: 'subject-1', scope: null } })] },
+    { read: client => client.signInMethods(), taken: [SIGN_IN_METHODS, SIGN_IN_OFF, methods({ enabled: false, keysFetchedAt: '2026-12-26T08:12:00Z', settings: [] }, { everyone: true, asserted: [] }),
+      methods({}, { asserted: [], identity: { subject: 'subject-1' } }), methods({}, { asserted: [], identity: { subject: 'subject-1', scope: 'https://login.example.org' } })],
+      refused: [{ ...SIGN_IN_METHODS, providers: null }, { ...SIGN_IN_METHODS, sessionDays: '7' }, { ...SIGN_IN_METHODS, otherwise: 'allow' }, { ...SIGN_IN_METHODS, passwordForm: 'hidden' }, { ...SIGN_IN_METHODS, switches: { signup: true } },
+        methods({ enabled: 'yes' }, {}), methods({ redirect: null }, {}), methods({ settings: [{ name: 'issuer' }] }, {}), methods({ settings: { issuer: 'https://login.example.org' } }, {}),
+        methods({}, { outcome: 'allow' }), methods({}, { everyone: null }), methods({}, { asserted: [{ attribute: 'group', values: 'staff' }] }), methods({}, { identity: { scope: 'https://login.example.org' } })] }
+  ];
+  for (const [index, { read, taken, refused }] of READS.entries()) {
+    for (const [at, body] of taken.entries()) await assert.doesNotReject(read(fakeFetch(reply(200, body)).client), `read ${index}, reply ${at} is taken`);
+    for (const [at, body] of refused.entries()) await assert.rejects(read(fakeFetch(reply(200, body)).client), AccountResponseError, `read ${index}, malformed reply ${at} is refused`);
+  }
+});
+
+test('provider sign-in: the start posts the return path without an actor, and only an https address or one of the page\'s own origin is a destination', async () => {
+  const ORIGIN = 'http://127.0.0.1:8123';
+  const begin = response => { const fake = fakeFetch(response); return beginSignIn(fake.client, { name: 'acme id', returnTo: '/browse?x=1', origin: ORIGIN }).then(result => ({ result, calls: fake.calls })); };
+  const started = await begin(reply(200, { location: 'https://login.example.org/authorize?state=abc' }));
+  assert.deepEqual(started.calls, [{ url: '/api/account/v1/sso/acme%20id/start', method: 'POST', actor: null, body: { returnTo: '/browse?x=1' } }]);
+  assert.deepEqual(started.result, { phase: 'leaving', href: 'https://login.example.org/authorize?state=abc' });
+  assert.deepEqual((await begin(reply(200, { location: `${ORIGIN}/dummy/authorize?state=abc` }))).result, { phase: 'leaving', href: `${ORIGIN}/dummy/authorize?state=abc` }, 'the development provider of the page\'s own origin');
+  const refused = code => ({ phase: 'refused', error: { code, retryAfter: null } });
+  for (const location of ['javascript:alert(1)', 'data:text/html,<p>x</p>', 'http://login.example.org/authorize', 'http://127.0.0.1:9/authorize', `blob:${ORIGIN}/0b0b0b0b-0000-4000-8000-000000000001`,
+    'file:///etc/hostname', '/dummy/authorize', '//login.example.org/authorize', 'login.example.org']) {
+    assert.deepEqual((await begin(reply(200, { location }))).result, refused('unavailable'), `${location} is not a destination`);
+  }
+  assert.deepEqual((await begin(reply(200, { location: '' }))).result, refused('unavailable'), 'an answer without a location');
+  assert.deepEqual((await begin(failure(404, 'not-found'))).result, refused('gone'));
+  assert.deepEqual((await begin(failure(429, 'rate-limited', { 'Retry-After': '120' }))).result, { phase: 'refused', error: { code: 'rate-limited', retryAfter: 120 } });
+  for (const response of [failure(503, 'unavailable'), failure(400, 'invalid'), failure(403, 'forbidden'), new TypeError('Failed to fetch')]) assert.deepEqual((await begin(response)).result, refused('unavailable'));
+
+  assert.equal(signInReturnPath({ pathname: '/app/', search: '?view=inbox' }), '/app/?view=inbox');
+  assert.equal(signInReturnPath({ pathname: `/${'a'.repeat(501)}`, search: '?view=inbox' }), '/', 'a path the server would refuse for its length');
+  assert.equal(signInReturnPath({ pathname: `/${'a'.repeat(511)}`, search: '' }).length, 512, 'the longest path the server accepts is sent');
+});
+
+test('provider sign-in: the returned fragment selects one of seven outcomes, names only a provider of the policy and a username of its pattern, and is removed from the address', () => {
+  const policy = { ...POLICY, providers: [{ name: 'acme-id', label: 'Acme ID' }, { name: 'github', label: 'GitHub' }] };
+  const parse = text => parseSignInFragment(`#account-sso=${text}`, policy);
+  // The words of the callback (design R59).
+  for (const word of ['ok', 'pending', 'refused', 'cancelled', 'failed', 'rate-limited', 'unavailable']) assert.deepEqual(parse(`${word}&provider=github&user=bob-stone`), { outcome: word, provider: 'github', user: 'bob-stone' }, word);
+  assert.deepEqual(parse('rate-limited'), { outcome: 'rate-limited', provider: null, user: null });
+  for (const word of ['', 'OK', 'ok ', 'admitted', 'ok%20', '<b>ok</b>', 'toString', 'ok=1']) assert.equal(parse(`${word}&provider=github`).outcome, 'failed', `"${word}" is no outcome`);
+  for (const provider of ['microsoft', 'GitHub', 'github%20', ' github', '', 'Acme ID', '<img src=x onerror=alert(1)>', 'github&provider=acme-id', '__proto__']) {
+    assert.equal(parse(`refused&provider=${provider}`).provider, null, `provider "${provider}" is not one of the policy`);
+  }
+  for (const user of ['Bob', 'bob stone', 'b', '<script>alert(1)</script>', 'bob-stone%0a', 'bob-stone&user=alice', `a${'b'.repeat(32)}`, 'x bob-stone', '']) {
+    assert.equal(parse(`pending&provider=github&user=${user}`).user, null, `user "${user}" is no username`);
+  }
+  assert.equal(parseSignInFragment('#account-sso=pending&user=ok-then-more', { ...policy, username: { pattern: '[a-z]{2}' } }).user, null, 'the pattern is matched whole');
+  assert.equal(parseSignInFragment('#account-sso=pending&user=bob-stone', { ...policy, username: { pattern: '(' } }).user, null, 'a pattern that does not compile matches nothing');
+  assert.deepEqual(parseSignInFragment('#account-sso=pending&provider=github&user=bob-stone', POLICY), { outcome: 'pending', provider: null, user: 'bob-stone' }, 'a policy without providers lists none');
+  assert.deepEqual(parseSignInFragment('#account-sso=pending&provider=github&user=bob-stone', null), { outcome: 'pending', provider: null, user: null }, 'no policy');
+  for (const hash of ['', '#account/users', '#account-enroll=abc', '#account-sso', '#Account-sso=ok']) assert.equal(parseSignInFragment(hash, policy), null, `"${hash}" is no returned sign-in`);
+
+  const replaced = [];
+  const location = { hash: '#account-sso=pending&provider=github&user=bob-stone', pathname: '/app/', search: '?x=1' };
+  assert.equal(captureSignInFragment({ location, history: { replaceState: (...args) => replaced.push(args) } }), location.hash);
+  assert.deepEqual(replaced, [[null, '', '/app/?x=1']]);
+  assert.equal(captureSignInFragment({ location: { ...location, hash: '#account/users' }, history: { replaceState: () => assert.fail('must not rewrite') } }), null);
+});
+
+test('provider sign-in: the declaration to copy holds the members configuration reads, and the scope only where the server gave it', () => {
+  assert.deepEqual(JSON.parse(declarationText({ provider: 'github', subject: '1234567', note: 'not a member of the configuration' })), { provider: 'github', subject: '1234567' });
+  assert.deepEqual(JSON.parse(declarationText({ provider: 'acme-id', subject: 'subject-1', scope: 'https://login.example.org' })), { provider: 'acme-id', scope: 'https://login.example.org', subject: 'subject-1' });
 });
