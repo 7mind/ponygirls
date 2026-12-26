@@ -52,19 +52,24 @@ let
       } // lib.optionalAttrs (user.login != null) {
         login = user.login;
         passwordHashFile = "$CREDENTIALS_DIRECTORY/${passwordCredName userId}";
-      } // accounts.renderAdmin cfg.accounts user)
+      } // accounts.renderAdmin cfg.accounts user // accounts.renderIdentities cfg.accounts user)
       cfg.users;
     cookieSecure = true;
     allowedHosts = lib.unique ([ "127.0.0.1" "localhost" ] ++ lib.optional (cfg.publicUrl != null) cfg.publicUrlHost);
     allowedOrigins = lib.optional (cfg.publicUrl != null) cfg.publicUrl;
     rateLimit = { windowMs = 60000; max = 600; };
-  } // accounts.renderAccounts accounts.accountsJsonKeys.camel cfg.accounts "$CREDENTIALS_DIRECTORY/${accountsKeyCredName}";
+  } // accounts.renderAccounts accounts.accountsJsonKeys.camel cfg.accounts {
+    keyFile = "$CREDENTIALS_DIRECTORY/${accountsKeyCredName}";
+    secretFile = file: "$CREDENTIALS_DIRECTORY/${file.credential}";
+    origin = cfg.publicUrl;
+  };
   credentials = lib.flatten (lib.mapAttrsToList (userId: user: lib.mapAttrsToList
     (tokenId: token: "${credName userId tokenId}:${token.tokenHashFile}") user.tokens
     ++ lib.optional (user.passwordHashFile != null) "${passwordCredName userId}:${user.passwordHashFile}") cfg.users)
     ++ storeCredentials.${cfg.storage}
     ++ lib.optional (cfg.retrieval.embedding != null) "embedding-key:${cfg.retrieval.embedding.credentialFile}"
-    ++ lib.optional cfg.accounts.enable "${accountsKeyCredName}:${cfg.accounts.keyFile}";
+    ++ lib.optional cfg.accounts.enable "${accountsKeyCredName}:${cfg.accounts.keyFile}"
+    ++ map (file: "${file.credential}:${file.path}") (accounts.signInFiles cfg.accounts);
   serverConfig = pkgs.writeText "haystack-server.json" (builtins.toJSON ({
     listenHost = cfg.listenAddress;
     listenPort = cfg.port;
@@ -291,6 +296,11 @@ in
         settings = cfg.accounts;
         users = cfg.users;
         keyFile = cfg.accounts.keyFile;
+        origin = cfg.publicUrl;
+      } ++ accounts.signInAssertions {
+        context = "smind.services.haystack";
+        settings = cfg.accounts;
+        users = cfg.users;
         origin = cfg.publicUrl;
       } ++ [
         { assertion = lib.all (p: lib.hasPrefix "/" p && !(lib.hasPrefix "/nix/store/" p)) (lib.optional (cfg.database != null) cfg.database.passwordFile ++ lib.concatMap (u: map (t: t.tokenHashFile) (builtins.attrValues u.tokens)) (builtins.attrValues cfg.users) ++ lib.optional (cfg.retrieval.embedding != null) cfg.retrieval.embedding.credentialFile); message = "smind.services.haystack: credentials must be absolute runtime paths, never source/store files."; }

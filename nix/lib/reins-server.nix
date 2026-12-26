@@ -6,6 +6,7 @@ let
   users = builtins.attrValues cfg.users;
   files = [ cfg.database.passwordFile ]
     ++ lib.optional (cfg.accounts.enable && cfg.accounts.keyFile != null) cfg.accounts.keyFile
+    ++ map (file: file.path) (accounts.signInFiles cfg.accounts)
     ++ lib.concatMap (user: lib.optional (user.passwordHashFile != null) user.passwordHashFile
       ++ map (token: token.tokenHashFile) (builtins.attrValues user.tokens)) users;
   # NixOS: use one systemd credential per source, never user-controlled IDs as filenames.
@@ -31,8 +32,12 @@ let
       } // lib.optionalAttrs (user.login != null) {
         inherit (user) login;
         passwordHashFile = credential user.passwordHashFile;
-      }) cfg.users;
-    } // accounts.renderAccounts accounts.accountsJsonKeys.camel cfg.accounts (credential cfg.accounts.keyFile);
+      } // accounts.renderIdentities cfg.accounts user) cfg.users;
+    } // accounts.renderAccounts accounts.accountsJsonKeys.camel cfg.accounts {
+      keyFile = credential cfg.accounts.keyFile;
+      secretFile = file: credential file.path;
+      origin = cfg.allowedOrigin;
+    };
   };
   serverConfig = pkgs.writeText "reins-server.conf" (builtins.toJSON settings);
   common = {
@@ -96,6 +101,11 @@ in {
     settings = cfg.accounts;
     users = cfg.users;
     keyFile = cfg.accounts.keyFile;
+    origin = cfg.allowedOrigin;
+  } ++ accounts.signInAssertions {
+    inherit context;
+    settings = cfg.accounts;
+    users = cfg.users;
     origin = cfg.allowedOrigin;
   } ++ [
     { assertion = pkgs.stdenv.hostPlatform.isLinux; message = "${context}: hosting requires Linux systemd."; }
