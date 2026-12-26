@@ -60,7 +60,7 @@ test('the tool is hidden without a journal while Historian is off, and offered w
   const episode = journal.begin('another-session', 'First episode', ['a claim about the gateway']);
   await session.emit('turn_end');
   await eventually(() => session.exposure() === 'direct', 'the tool is offered once the journal has an episode');
-  assert.deepEqual((await session.recall({ action: 'list' })).episodes.map(listing => listing.episodeId), [episode.episodeId]);
+  assert.deepEqual((await session.recall({ action: 'list' })).episodes.map(listing => session.ids.resolve('episode', listing.episodeId)), [episode.episodeId]);
   // A session that starts in a project with a journal is offered it, also while Historian is off.
   await session.shutdown();
   const later = await instance(t, { agentDir, cwd, sessionId: 'later', ports });
@@ -97,17 +97,21 @@ test('a session reads the journal of its own project and nothing of another proj
     { cwd, sessionId: 'in-alpha', episode: own, other: foreign, word: 'ALPHA', texts: 2, absent: 'BETA', journal: mine },
     { cwd: otherCwd, sessionId: 'in-beta', episode: foreign, other: own, word: 'BETA', texts: 3, absent: 'ALPHA', journal: theirs },
   ];
+  let previous;
   for (const { cwd: project, sessionId, episode, other, word, texts, absent, journal } of sessions) {
     const session = await instance(t, { agentDir, cwd: project, sessionId, ports: watchedPorts(steppingClock(0)).ports });
     const outputs = [];
     const call = async params => { const { text, details } = await session.call(params); outputs.push(text); return details; };
-    assert.deepEqual((await call({ action: 'list' })).episodes.map(listing => listing.episodeId), [episode.episodeId]);
+    const listed = await call({ action: 'list' });
+    assert.deepEqual(listed.episodes.map(item => session.ids.resolve('episode', item.episodeId)), [episode.episodeId]);
+    if (previous !== undefined) await assert.rejects(call({ action: 'read', episodeId: previous }), /NOT_FOUND/);
+    previous = listed.episodes[0].episodeId;
     assert.equal((await call({ action: 'read', episodeId: episode.episodeId })).title, `${word} episode`);
     await assert.rejects(session.call({ action: 'read', episodeId: other.episodeId }), /read refused: this project's journal has no episode of that episodeId/);
     assert.equal(existsSync(journal.searchDirectory), false);
     for (const mode of ['words', 'literal']) {
       assert.equal((await call({ action: 'find', mode, query: absent })).total, 0, `${mode}: nothing of the other project is found`);
-      assert.deepEqual((await call({ action: 'find', mode, query: 'shared words' })).hits.map(hit => hit.episodeId), [episode.episodeId]);
+      assert.deepEqual((await call({ action: 'find', mode, query: 'shared words' })).hits.map(hit => hit.episodeId), [previous]);
       assert.equal((await call({ action: 'find', mode, query: word })).total, texts);
     }
     assert.equal(existsSync(journal.searchDirectory), true, 'the index it opened is the one beside its own journal');
@@ -215,7 +219,7 @@ test('an index directory that the engine refuses as not private is such a failur
   const session = await instance(t, { agentDir, cwd, sessionId: 'root', ports: watch.ports });
   for (const mode of ['words', 'literal']) {
     const found = await session.recall({ action: 'find', mode, query: 'gateway' });
-    assert.deepEqual([found.total, found.unindexed, found.hits.map(hit => hit.episodeId)], [1, 1, [episode.episodeId]], mode);
+    assert.deepEqual([found.total, found.unindexed, found.hits.map(hit => session.ids.resolve('episode', hit.episodeId))], [1, 1, [episode.episodeId]], mode);
   }
   assert.equal((await session.recall({ action: 'read', episodeId: episode.episodeId })).claims, 1);
   const status = await session.status();

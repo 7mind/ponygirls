@@ -56,6 +56,13 @@ Panes, badges, key hints and command-line output follow one set of
 [interface conventions](nix/pkg/pi-extensions/ponygirls-pi-ui/CONVENTIONS.md),
 implemented by the shared `@ponygirls/pi-ui` kit.
 
+Pi tools use short decimal strings for local object references. A Pi session UUID appears as `#17`, not `17`
+(which can be a custom session name supplied with `--session-id`). Use the reference exactly as returned.
+Old full IDs still work. References are local to one Pi profile and do not grant access: a fork cannot operate
+on the parent's jobs. The mapping in `<agentDir>/model-ids/references.sqlite` belongs with that profile's
+sessions, not with disposable caches. Keep it when moving or restoring them. Files, external APIs, quoted
+content and protocol identities retain their original IDs.
+
 | Extension | What it does |
 |---|---|
 | `ponygirls-yolo-badge` | Shows an amber **YOLO** warning on the prompt editor’s top-left border unless the yolo launcher marks the process with `SMIND_SANDBOXED=1`. Falls back to an amber `!` if Pi only gives it one to three cells. It’s an indicator, not a sandbox check or permission control. |

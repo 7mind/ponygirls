@@ -27,6 +27,23 @@ async function refusal(tool, params) {
   assert.fail(`not refused: ${JSON.stringify(params)}`);
 }
 
+test('details and text give matching read coordinates for compact and pre-upgrade evidence lines', async t => {
+  const { journal, tool } = fixture(t);
+  const session = crypto.randomUUID();
+  const old = journal.begin(session, 'Queue', ['first', 'nextword']);
+  const { details, text } = await tool.call({ action: 'find', query: 'nextword' });
+  const [hit] = details.hits;
+  const page = await tool.call({ action: 'read', episodeId: hit.episodeId, offset: hit.readOffset });
+  assert.ok(page.details.text.startsWith('Claim 2 of 2'));
+  assert.deepEqual(JSON.parse(text.slice(PREFACE.length)), details);
+  assert.ok(!page.details.text.includes(session));
+  const initial = await tool.call({ action: 'read', episodeId: hit.episodeId });
+  const oldOffset = initial.details.text.replace(/#\d+/g, session).indexOf('Claim 2 of 2');
+  const oldPage = await tool.call({ action: 'read', episodeId: old.episodeId, offset: oldOffset });
+  assert.ok(oldPage.details.text.startsWith('Claim 2 of 2'));
+  assert.ok(oldPage.details.text.includes(session));
+});
+
 test('list gives the episodes by their latest revision, the newest first, in pages', async t => {
   const { journal, tool } = fixture(t);
   const { second, third, revised } = threeEpisodes(journal);

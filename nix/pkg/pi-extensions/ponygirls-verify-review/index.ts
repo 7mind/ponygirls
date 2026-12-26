@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { defineTool, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { profileIds } from "../model-ids.ts";
 import { MAX_ROUNDS, verify, type Receipt, type Thread } from "./src/coordinator.ts";
 import { PiHost } from "./src/host.ts";
 import { parameters, request, supported, TOOL } from "./src/plan.ts";
@@ -54,7 +55,9 @@ export default function verifyReview(pi: ExtensionAPI): void {
       if (!model || !permitted(ctx) || !ctx.tools.some(t => t.name === "bash")) throw new Error("Verify & review is unavailable in this session");
       const input = request(params, ctx.cwd);
       const current = "plan" in input ? { id: randomUUID(), thread: { plan: input.plan, history: [] } } : previous;
-      if (!current || ("followUp" in input && input.followUp !== current.id)) throw new Error("No matching active review; supply a new plan");
+      const ids = profileIds(getAgentDir(), ctx.sessionManager.getSessionId());
+      if (!current || ("followUp" in input && ids.resolve("review", input.followUp) !== current.id)) throw new Error("No matching active review; supply a new plan");
+      const followUp = ids.short("review", current.id);
       const controller = new AbortController();
       const end = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
       live = controller;
@@ -91,7 +94,7 @@ export default function verifyReview(pi: ExtensionAPI): void {
         checkScope();
         last = summary(receipt);
         const details = { ...receipt, reviewerUsage: { tokens, cost },
-          ...(current.thread.history.length < MAX_ROUNDS ? { followUp: current.id } : {}) };
+          ...(current.thread.history.length < MAX_ROUNDS ? { followUp } : {}) };
         return { content: [{ type: "text", text: JSON.stringify(details) }], details, isError: receipt.outcome !== "passed" };
       } finally {
         if (live === controller) {

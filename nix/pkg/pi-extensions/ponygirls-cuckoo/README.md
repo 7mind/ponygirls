@@ -442,6 +442,12 @@ saved comments.
 
 ## Model awareness and reflection recall
 
+In model messages, checkpoint requests and memory records use short decimal references. Each task is its
+own first record. The same record has the same number in memory, search and critic advice. Imported records
+have a separate scope per approved packet: their references cannot address local records. A Pi session UUID
+appears as `#number`. Native UUIDs remain usable on input. Entry IDs, branch checks, approval checks, exact
+snapshot text and digests are unchanged.
+
 At each run start, a structured system-prompt section explains Cuckoo's
 context-growth cadence, the current automatic enablement/policy, and the
 JSON-only inquiry/resumption protocol. It does not start an inquiry. Invalid

@@ -54,6 +54,7 @@ import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import { profileIds, sessionIds } from '../../../nix/pkg/pi-extensions/model-ids.ts';
 
 const USAGE = 'usage: node journal-replay.mjs --sdk PI_SDK_ROOT --search PI_SEARCH_PACKAGE [--extension HISTORIAN_DIRECTORY] [--operation URL --manifest URL --credential FILE] PROJECTS_DIRECTORY';
 const OWN_EXTENSION = new URL('../../../nix/pkg/pi-extensions/ponygirls-historian/', import.meta.url);
@@ -218,19 +219,22 @@ class Tally {
  * The journal's reader as the tool gets it: the store's own three reading methods, run over a connection that can
  * write nothing. The store's constructor is not run; its instance holds the connection under the name `db`.
  */
-function readerOver(database) {
+function readerOver(database, number) {
   const store = Object.create(JournalStore.prototype);
   store.db = database;
-  return { latest: () => store.latest(), episodeRevision: (episodeId, revision) => store.episodeRevision(episodeId, revision), evidenceSource: (ref) => store.evidenceSource(ref) };
+  // Both searches share a private namespace. Compare tool hits with the journal by native identity.
+  const ids = profileIds(scratch, number);
+  return { addresses: { ids, shortSession: sessionIds(scratch).short }, nativeEpisode: id => ids.resolve('episode', id),
+    latest: () => store.latest(), episodeRevision: (episodeId, revision) => store.episodeRevision(episodeId, revision), evidenceSource: (ref) => store.evidenceSource(ref) };
 }
 /** The tool over a reader and a search; a call gives the details of its answer or throws its refusal. */
 function toolOver(journal, search) {
-  const tool = recallTool(() => ({ journal, search }));
+  const tool = recallTool(() => ({ journal, search, ...journal.addresses }));
   return async (params) => (await tool.execute('replay', params, undefined, undefined, undefined)).details;
 }
 /** The tool of a host with an embedding service, over a reader, a search and the search by words and meaning. */
 function hybridToolOver(journal, search, hybrid) {
-  const tool = hybridRecallTool(() => ({ journal, search, hybrid }));
+  const tool = hybridRecallTool(() => ({ journal, search, hybrid, ...journal.addresses }));
   return async (params) => (await tool.execute('replay', params, undefined, undefined, undefined)).details;
 }
 async function outcome(run) {
@@ -290,9 +294,12 @@ function wholeDifferences(indexed, scanned) {
   return [same([...indexed.places].sort(), [...scanned.places].sort()) ? 'order' : 'identity or place'];
 }
 /** Whether the hits that the tool's pages gave are, by episode, revision and claim, those of the whole answer at their offsets. */
-function pagesOfWhole(pages, whole) {
+function pagesOfWhole(pages, whole, nativeEpisode) {
   if (pages.refused !== null || whole.refused !== null) return pages.refused !== null && whole.refused !== null;
-  return pages.total === whole.total && pages.hits.every((hit, at) => { const place = whole.places[pages.offsets[at]]; return place !== undefined && place.startsWith(`${identity(hit)} `); });
+  return pages.total === whole.total && pages.hits.every((hit, at) => {
+    const place = whole.places[pages.offsets[at]];
+    return place !== undefined && place.startsWith(`${identity({ ...hit, episodeId: nativeEpisode(hit.episodeId) })} `);
+  });
 }
 
 const scratch = privateScratch();
@@ -332,7 +339,7 @@ async function replay(index, { path, bytes }) {
   const besideBefore = beside();
   const database = new DatabaseSync(path, { readOnly: true, timeout: BUSY_TIMEOUT_MILLISECONDS });
   opened.push(() => database.close());
-  const reader = readerOver(database);
+  const reader = readerOver(database, number);
   /** What changes when a session commits a revision while the replay runs. */
   const state = () => { const row = database.prepare('SELECT count(*) AS revisions, coalesce(max(seq), 0) AS last FROM revisions').get(); return `${row.revisions} ${row.last}`; };
   const schema = database.prepare('PRAGMA user_version').get().user_version;
@@ -363,12 +370,13 @@ async function replay(index, { path, bytes }) {
   for (const head of latest) {
     for (let revision = 1; revision <= head.revision; revision++) {
       await breath();
-      let pages = 0, failed = false;
+      let pages = 0, failed = false, episodeId = head.episodeId;
       for (let offset = 0; offset !== null;) {
-        const page = await outcome(() => call({ action: 'read', episodeId: head.episodeId, revision, offset }));
+        const page = await outcome(() => call({ action: 'read', episodeId, revision, offset }));
         if (page.value === undefined) { readKinds.add(page.kind); failed = true; break; }
         pages++;
         largestText = Math.max(largestText, page.value.totalChars);
+        episodeId = page.value.episodeId;
         offset = page.value.nextOffset;
       }
       if (!failed) answered++;
@@ -389,7 +397,7 @@ async function replay(index, { path, bytes }) {
       await breath();
       const page = await outcome(() => call({ action: 'list', offset, limit: MAX_PAGE_ITEMS }));
       if (page.value === undefined) { exceptions.add(page.kind); listRefused = true; break; }
-      listed.push(...page.value.episodes.map((episode) => episode.episodeId));
+      listed.push(...page.value.episodes.map((episode) => reader.nativeEpisode(episode.episodeId)));
       offset = page.value.nextOffset;
     }
     const joins = !listRefused && same(listed, reader.latest().map((revision) => revision.episodeId));
@@ -520,7 +528,7 @@ async function replay(index, { path, bytes }) {
       indexed = await pagesAnswer(call, mode, query);
       scanned = await pagesAnswer(scan, mode, query);
       settled = state() === before;
-      ofWhole = pagesOfWhole(indexed, wholeIndexed);
+      ofWhole = pagesOfWhole(indexed, wholeIndexed, reader.nativeEpisode);
       if (settled || attempt === MAX_REPEATS) break;
       repeated++;
     }
@@ -550,7 +558,7 @@ async function replay(index, { path, bytes }) {
       if (read.value === undefined) exceptions.add(read.kind);
       else {
         // The revision of the hit, which may be later than the one that the replay began with.
-        const episode = reader.episodeRevision(hit.episodeId, hit.revision);
+        const episode = reader.episodeRevision(reader.nativeEpisode(hit.episodeId), hit.revision);
         const revision = episode === null || episode.revision === null ? undefined : episode.revision;
         const claim = revision === undefined ? undefined : revision.claims[hit.claim - 1];
         const whole = claim === undefined ? null : `Claim ${hit.claim} of ${revision.claims.length}: ${claim.section} (${claim.basis})\n${claim.text}\n`;
@@ -611,7 +619,7 @@ async function hybridTrial(number, random, reader, search) {
   const latest = reader.latest();
   const own = { asked: 0, hybrid: 0, words: 0, chanceAsked: 0, hybridNext: 0, wordsNext: 0, partial: 0 };
   const times = { hybrid: [], words: [] };
-  const holdsClaimOf = (page, revision) => page.hits.some((hit) => hit.matched === 'claim' && hit.episodeId === revision.episodeId);
+  const holdsClaimOf = (page, revision) => page.hits.some((hit) => hit.matched === 'claim' && reader.nativeEpisode(hit.episodeId) === revision.episodeId);
   for (const [at, revision] of latest.entries()) {
     if (serviceFailure !== null) break;
     if (revision.title.trim() === '' || revision.claims.length === 0) continue;
@@ -640,7 +648,7 @@ async function hybridTrial(number, random, reader, search) {
     known.asked++;
     for (const mode of ['words', 'hybrid']) {
       const { value } = await asked({ action: 'find', mode, query, limit: TRIAL_PAGE });
-      if (value !== null && value.hits.some((hit) => hit.matched === 'claim' && hit.episodeId === revision.episodeId && hit.claim === position + 1 && hit.revision === revision.revision)) known[mode]++;
+      if (value !== null && value.hits.some((hit) => hit.matched === 'claim' && reader.nativeEpisode(hit.episodeId) === revision.episodeId && hit.claim === position + 1 && hit.revision === revision.revision)) known[mode]++;
     }
   }
   rows.known.push(`${number} ${String(known.asked).padStart(7)} ${String(known.words).padStart(6)} ${String(known.hybrid).padStart(7)}  ${refused}`);

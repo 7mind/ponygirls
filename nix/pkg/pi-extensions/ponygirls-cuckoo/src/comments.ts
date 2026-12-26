@@ -123,11 +123,11 @@ const DELIVERY_OPENING = 'The user reviewed saved Cuckoo checkpoint self-reports
 const OTHER_BRANCH = ' (saved on another branch of this session; cuckoo_recall reads it only with scope "session")';
 
 /** `branchRequestIds` names the checkpoints on the receiving branch; comments on others are labelled, since history shows every branch. */
-export function commentDelivery(comments: readonly SavedComment[], branchRequestIds: ReadonlySet<string>): CommentDelivery {
+export function commentDelivery(comments: readonly SavedComment[], branchRequestIds: ReadonlySet<string>, name: (id: string) => string): CommentDelivery {
   if (comments.length === 0 || comments.length > MAX_DELIVERED_COMMENTS) throw new Error('A Cuckoo comment delivery needs 1 to 1000 comments');
   const groups = new Map<string, SavedComment[]>();
   for (const item of comments) groups.set(item.requestId, [...(groups.get(item.requestId) ?? []), item]);
-  const body = [...groups].map(([requestId, items]) => `Checkpoint ${requestId}${branchRequestIds.has(requestId) ? '' : OTHER_BRANCH}\n` + items.map((item, index) =>
+  const body = [...groups].map(([requestId, items]) => `Checkpoint ${name(requestId)}${branchRequestIds.has(requestId) ? '' : OTHER_BRANCH}\n` + items.map((item, index) =>
     `${index + 1}. On ${item.subject}\n   User comment: ${item.text.replace(/\n/g, '\n   ')}`).join('\n')).join('\n\n');
   return { customType: COMMENTS_TYPE, content: `${DELIVERY_OPENING}\n\n${body}`, display: true,
     details: { version: 1, commentIds: comments.map(item => item.commentId) } };

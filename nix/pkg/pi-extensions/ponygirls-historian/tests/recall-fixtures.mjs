@@ -12,6 +12,7 @@ import { JournalHybrid } from '../src/journal-hybrid.ts';
 import { INDEXING_BUDGET_MILLISECONDS, JournalSearch, SEARCH_DIRECTORY_NAME, SYSTEM_SEARCH_PORTS } from '../src/journal-search.ts';
 import { MAX_BATCH_EVENTS } from '../src/model.ts';
 import { NO_JOURNAL, RECALL_TOOL, hybridRecallTool, recallTool } from '../src/recall.ts';
+import { MemoryIdStore, profileIds, sessionIds } from '../../model-ids.ts';
 import { JournalStore } from '../src/store.ts';
 
 /** In the body of every piece of evidence a fixture makes; no answer of the tool may hold it. */
@@ -120,12 +121,23 @@ export function brokenPorts() {
 export function toolOn(t, journal, ports) {
   const search = new JournalSearch(ports, journal.searchDirectory);
   t.after(() => search.close());
-  const tool = recallTool(() => ({ journal: journal.store, search }));
+  const ids = new MemoryIdStore().scope(journal.searchDirectory);
+  const tool = recallTool(() => ({ journal: journal.store, search, ids, shortSession: sessionIds(journal.searchDirectory).short }));
   const call = async params => {
     const result = await tool.execute('call', params, undefined, undefined, undefined);
     return { text: result.content[0].text, details: result.details };
   };
-  return { search, call, details: async params => (await call(params)).details };
+  return { search, ids, call, details: nativeDetails(call, ids) };
+}
+/** Engine assertions compare identities with the journal. `call` itself always returns the unmodified tool response. */
+function nativeDetails(call, ids) {
+  const native = item => ({ ...item, episodeId: ids.resolve('episode', item.episodeId) });
+  return async params => {
+    const { details } = await call(params);
+    if ('episodes' in details) return { ...details, episodes: details.episodes.map(native) };
+    if ('hits' in details) return { ...details, hits: details.hits.map(native) };
+    return native(details);
+  };
 }
 /** The tool for a project without a journal. */
 export function toolWithoutJournal(t, directory, ports) {
@@ -209,6 +221,7 @@ export async function instance(t, { agentDir, cwd, sessionId, ports, semantic })
   };
   return {
     handlers, entries, notices, ctx, command, call, start, shutdown,
+    ids: profileIds(agentDir, journalDirectory(agentDir, cwd)),
     recall: async params => (await call(params)).details,
     exposure: () => tool().exposure,
     /** The tool as it is registered now: what a model reads of it. */
@@ -332,12 +345,13 @@ export function hybridToolOn(t, journal, ports, semantic) {
   const search = new JournalSearch(ports, journal.searchDirectory);
   const hybrid = new JournalHybrid(search, semantic.settings, semantic.ports, ports.now);
   t.after(() => { hybrid.close(); search.close(); });
-  const tool = hybridRecallTool(() => ({ journal: journal.store, search, hybrid }));
+  const ids = new MemoryIdStore().scope(journal.searchDirectory);
+  const tool = hybridRecallTool(() => ({ journal: journal.store, search, hybrid, ids, shortSession: sessionIds(journal.searchDirectory).short }));
   const call = async params => {
     const result = await tool.execute('call', params, undefined, undefined, undefined);
     return { text: result.content[0].text, details: result.details };
   };
-  return { search, hybrid, call, details: async params => (await call(params)).details, status: () => `${search.statusLine()} ${hybrid.statusClause()}` };
+  return { search, hybrid, ids, call, details: nativeDetails(call, ids), status: () => `${search.statusLine()} ${hybrid.statusClause()}` };
 }
 
 export { JOURNAL_INTERPRETATION };

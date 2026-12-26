@@ -30,6 +30,7 @@ import {
   type MemoryReadResult,
 } from './memory-read.ts';
 import { NativeMemoryPort } from './memory-runtime.ts';
+import { references, type References } from './references.ts';
 import {
   DEFAULT_MEMORY_PAGE,
   DEFAULT_MEMORY_READ_CHARS,
@@ -419,6 +420,28 @@ function command(value: unknown): Command {
   }
 }
 
+function resolveCommand(cmd: Command, resolve: (id: string) => string): Command {
+  switch (cmd.action) {
+    case 'task': case 'checkers': return cmd;
+    case 'snapshot': return { ...cmd, taskId: resolve(cmd.taskId), dependsOn: cmd.dependsOn.map(resolve) };
+    case 'claim': case 'correct': {
+      const taskId = resolve(cmd.input.taskId), evidenceIds = cmd.input.evidenceIds.map(resolve);
+      if (cmd.action === 'claim') return { ...cmd, input: { ...cmd.input, taskId, evidenceIds, dependsOn: cmd.input.dependsOn.map(resolve) } };
+      return { ...cmd, input: { ...cmd.input, taskId, evidenceIds, targetIds: cmd.input.targetIds.map(resolve), replacementIds: cmd.input.replacementIds.map(resolve) } };
+    }
+    case 'check': {
+      const { taskId, artifactId, evidenceIds } = cmd.request;
+      return { ...cmd, request: { ...cmd.request, taskId: resolve(taskId), artifactId: resolve(artifactId), evidenceIds: evidenceIds.map(resolve) } };
+    }
+    case 'read': {
+      const { request } = cmd;
+      if ('id' in request) return { ...cmd, request: { ...request, id: resolve(request.id) } };
+      if (request.kind === 'list-records' && request.taskId !== undefined) return { ...cmd, request: { ...request, taskId: resolve(request.taskId) } };
+      return cmd;
+    }
+  }
+}
+
 function reference(stored: StoredMemoryRecord): MemoryRecordReference {
   return {
     id: stored.record.id,
@@ -489,8 +512,8 @@ function listCheckers(
   };
 }
 
-function response(details: MemoryToolDetails): AgentToolResult<MemoryToolDetails> {
-  const text = JSON.stringify(details);
+function response(refs: References, details: MemoryToolDetails): AgentToolResult<MemoryToolDetails> {
+  const text = refs.json(details, refs.local);
   if (Buffer.byteLength(text, 'utf8') > MAX_MEMORY_RESPONSE_BYTES) {
     throw new Error('Memory response metadata exceeds 50000 UTF-8 bytes; no partial result returned');
   }
@@ -506,6 +529,7 @@ function failure(
   error: unknown,
   attemptedAppend: boolean,
   observed: readonly MemoryRecordReference[],
+  resolved: ReadonlyMap<string, string>,
 ): Error {
   let message = 'Memory operation failed';
   try {
@@ -515,6 +539,8 @@ function failure(
   } catch {
     // A malformed thrown value must not defeat bounded error reporting.
   }
+  // Preserve the caller's spelling in diagnostics from the native validators, not arbitrary UUIDs in payloads.
+  for (const [native, ref] of resolved) message = message.replaceAll(native, ref);
   const maxChars = 1024;
   return new Error(JSON.stringify({
     error: 'CUCKOO_MEMORY_ERROR',
@@ -576,6 +602,7 @@ export function createMemoryTool(
     },
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       const observed: MemoryRecordReference[] = [];
+      const resolved = new Map<string, string>();
       let attemptedAppend = false;
       let action: MemoryToolInput['action'] | null = null;
 
@@ -590,9 +617,15 @@ export function createMemoryTool(
 
       try {
         ordinaryWork();
-        const selected = command(params);
+        const parsed = command(params);
         action = params.action;
         ordinaryWork();
+        const refs = references(ctx.sessionManager.getSessionId());
+        const selected = resolveCommand(parsed, ref => {
+          const native = refs.memory(ref);
+          if (native !== ref) resolved.set(native, ref);
+          return native;
+        });
         const callerSignal = signal === undefined ? ctx.signal : signal;
         const scopeSignal = dependencies.scopeSignal(ctx);
         const activeSignal = callerSignal === undefined ? scopeSignal : scopeSignal === undefined ? callerSignal : AbortSignal.any([callerSignal, scopeSignal]);
@@ -607,26 +640,27 @@ export function createMemoryTool(
           },
           append(record) {
             ordinaryWork();
+            const id = refs.shortMemory(record.id), taskId = refs.shortMemory(record.taskId);
             attemptedAppend = true;
             const appended = native.append(record);
-            observed.push(reference(appended));
+            observed.push({ ...reference(appended), id, taskId });
             return appended;
           },
         };
 
         switch (selected.action) {
           case 'read':
-            return response(queryMemory(port.view(), selected.request));
+            return response(refs, queryMemory(port.view(), selected.request));
           case 'checkers':
             ordinaryWork();
-            return response(listCheckers(
+            return response(refs, listCheckers(
               dependencies.registry, selected.cursor, selected.limit,
             ));
           case 'task': {
             const record = makeTask(
               port.view(), selected.label, dependencies.runtime,
             );
-            return response(writeReceipt('task', appendMemory(port, record)));
+            return response(refs, writeReceipt('task', appendMemory(port, record)));
           }
           case 'snapshot': {
             const record = makeSnapshot(
@@ -638,19 +672,19 @@ export function createMemoryTool(
               selected.dependsOn,
               dependencies.runtime,
             );
-            return response(writeReceipt('snapshot', appendMemory(port, record)));
+            return response(refs, writeReceipt('snapshot', appendMemory(port, record)));
           }
           case 'claim': {
             const record = makeClaim(
               port.view(), selected.input, dependencies.runtime,
             );
-            return response(writeReceipt('claim', appendMemory(port, record)));
+            return response(refs, writeReceipt('claim', appendMemory(port, record)));
           }
           case 'correct': {
             const record = makeCorrection(
               port.view(), selected.input, dependencies.runtime,
             );
-            return response(writeReceipt('correct', appendMemory(port, record)));
+            return response(refs, writeReceipt('correct', appendMemory(port, record)));
           }
           case 'check': {
             ordinaryWork();
@@ -668,11 +702,11 @@ export function createMemoryTool(
                 return dependencies.scopeKey(ctx);
               },
             });
-            return response(checkReceipt(result));
+            return response(refs, checkReceipt(result));
           }
         }
       } catch (error) {
-        throw failure(error, attemptedAppend, observed);
+        throw failure(error, attemptedAppend, observed, resolved);
       }
     },
   };

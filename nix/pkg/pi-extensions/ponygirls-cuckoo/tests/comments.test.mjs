@@ -17,7 +17,7 @@ const raw = JSON.stringify({
 const value = answeredCheckpoint('req-1', raw, asked);
 const draft = (target, text) => ({ requestId: 'req-1', target, subject: commentNodes(value).find(node => node.ref.kind === target.kind && node.ref.index === target.index).subject, text });
 const save = (manager, id, target, text, at) => manager.appendCustomEntry(COMMENT_TYPE, commentRecord(draft(target, text), id, at));
-const deliver = (manager, comments) => { const message = commentDelivery(comments, new Set(['req-1'])); return manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details); };
+const deliver = (manager, comments) => { const message = commentDelivery(comments, new Set(['req-1']), id => id); return manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details); };
 
 // Specified Behavioral-Active / Blackbox-Atomic and Blackbox-Group over the real in-memory session tree.
 test('every rule, objective and standing-question answer is a commentable node with a self-contained subject', () => {
@@ -99,12 +99,12 @@ test('the delivery message quotes each commented item and groups by checkpoint',
   save(manager, 'c-1', { kind: 'objective', index: 0 }, 'Test the editor first.\nThen the mouse.', 't');
   save(manager, 'c-2', { kind: 'rule', index: 1 }, 'I did not ask for this.', 't');
   manager.appendCustomEntry(COMMENT_TYPE, commentRecord({ requestId: 'req-2', target: { kind: 'objective', index: 0 }, subject: 'Objective 1: Other', text: 'Different checkpoint.' }, 'c-3', 't'));
-  const message = commentDelivery(savedComments(manager.getEntries()), new Set(['req-1', 'req-2']));
+  const message = commentDelivery(savedComments(manager.getEntries()), new Set(['req-1', 'req-2']), id => id);
   assert.equal(message.customType, COMMENTS_TYPE); assert.equal(message.display, true);
   assert.deepEqual(message.details, { version: 1, commentIds: ['c-1', 'c-2', 'c-3'] });
   assert.match(message.content, /Checkpoint req-1\n1\. On Objective 1: Ship the panel\n   User comment: Test the editor first\.\n   Then the mouse\.\n2\. On Rule \(assistant\): Keep cadence \(scope: This change\)\n   User comment: I did not ask for this\./);
   assert.match(message.content, /Checkpoint req-2\n1\. On Objective 1: Other\n   User comment: Different checkpoint\./);
-  assert.throws(() => commentDelivery([], new Set()), /1 to 1000/);
+  assert.throws(() => commentDelivery([], new Set(), id => id), /1 to 1000/);
 });
 
 test('recall returns the comments attached to a round within the requested scope', () => {
@@ -112,8 +112,8 @@ test('recall returns the comments attached to a round within the requested scope
   const round = manager.appendCustomEntry(REPORT_TYPE, structuredClone(value));
   const base = manager.getLeafId();
   save(manager, 'c-1', { kind: 'objective', index: 0 }, 'On the current branch', 't1');
-  const read = scope => JSON.parse(recallRounds(manager.getEntries(), manager.getBranch(), { action: 'read', scope, entryId: round, offset: 0, limit: 8000 }).text);
-  const list = scope => recallRounds(manager.getEntries(), manager.getBranch(), { action: 'list', scope, before: undefined, limit: 10 }).rounds[0];
+  const read = scope => JSON.parse(recallRounds(manager.getEntries(), manager.getBranch(), { action: 'read', scope, entryId: round, offset: 0, limit: 8000 }, id => id).text);
+  const list = scope => recallRounds(manager.getEntries(), manager.getBranch(), { action: 'list', scope, before: undefined, limit: 10 }, id => id).rounds[0];
   assert.deepEqual(read('branch').comments, [{ target: { kind: 'objective', index: 0 }, subject: 'Objective 1: Ship the panel', text: 'On the current branch', createdAt: 't1' }]);
   assert.deepEqual(read('branch').questions, asked);
   assert.equal(read('branch').report.answers[0].answer, 'Only the decoder tests.');
@@ -123,7 +123,7 @@ test('recall returns the comments attached to a round within the requested scope
   assert.deepEqual(read('branch').comments.map(item => item.text), ['On another branch']);
   assert.deepEqual(read('session').comments.map(item => item.text), ['On the current branch', 'On another branch']);
   assert.equal(list('session').commentCount, 2);
-  const plain = recallRounds([{ type: 'custom', customType: REPORT_TYPE, id: 'p', parentId: null, timestamp: 't', data: checkpoint('plain', '{"objectives":[],"rules":[]}') }], [], { action: 'list', scope: 'session', before: undefined, limit: 10 }).rounds[0];
+  const plain = recallRounds([{ type: 'custom', customType: REPORT_TYPE, id: 'p', parentId: null, timestamp: 't', data: checkpoint('plain', '{"objectives":[],"rules":[]}') }], [], { action: 'list', scope: 'session', before: undefined, limit: 10 }, id => id).rounds[0];
   assert.equal(plain.answerCount, null); assert.equal(plain.commentCount, 0);
 });
 
@@ -134,14 +134,14 @@ test('quoted report text carries no terminal controls into the comment subject, 
   assert.equal(nodes[1].subject, 'Objective 1: Goal]52;c;eA== evil');
   const record = commentRecord({ requestId: 'hostile', target: nodes[1].ref, subject: 'Stored\u001b[2J subject', text: 'Fine' }, 'c-1', 'now');
   assert.equal(record.subject, 'Stored[2J subject', 'the persisted form is sanitized even if a caller passes raw text');
-  assert.doesNotMatch(commentDelivery([record], new Set(['hostile'])).content, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/);
+  assert.doesNotMatch(commentDelivery([record], new Set(['hostile']), id => id).content, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/);
 });
 
 test('a comment on a checkpoint that is not on the current branch is labelled as such for the model', () => {
   const manager = SessionManager.inMemory();
   save(manager, 'c-1', { kind: 'objective', index: 0 }, 'About this branch', 't');
   manager.appendCustomEntry(COMMENT_TYPE, commentRecord({ requestId: 'req-elsewhere', target: { kind: 'objective', index: 0 }, subject: 'Objective 1: Other', text: 'About another branch' }, 'c-2', 't'));
-  const message = commentDelivery(savedComments(manager.getEntries()), new Set(['req-1']));
+  const message = commentDelivery(savedComments(manager.getEntries()), new Set(['req-1']), id => id);
   assert.match(message.content, /Checkpoint req-1\n1\. On Objective 1: Ship the panel/);
   assert.match(message.content, /Checkpoint req-elsewhere \(saved on another branch of this session; cuckoo_recall reads it only with scope "session"\)\n1\. On Objective 1: Other/);
 });

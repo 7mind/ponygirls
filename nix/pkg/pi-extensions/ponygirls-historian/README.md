@@ -344,6 +344,10 @@ external file replacement is not made atomically revocable by that lock.
 
 ## `historian_recall`: the journal for the session's model
 
+The model sees a decimal `episodeId` for this journal. Evidence lines use the same `#number` session references
+as `session_recall`. UUIDs still work; a nonzero offset supplied with an old episode UUID reads the original
+text with full session IDs so the offset still lines up. Use the ID and offset from the same result together.
+
 The tool gives the model of a session the journal of the session's project: the
 project that the session's controller resolved, and no other. It takes no path and
 no project. It makes no request to a language model. One mode of `find`, `hybrid`,
@@ -370,7 +374,7 @@ not.
 
 ```json
 {"action":"list","limit":10,"offset":0}
-{"action":"read","episodeId":"0193…","revision":2,"offset":0}
+{"action":"read","episodeId":"23","revision":2,"offset":0}
 {"action":"find","query":"gateway restart"}
 {"action":"find","mode":"literal","query":"port 8443","limit":5}
 ```

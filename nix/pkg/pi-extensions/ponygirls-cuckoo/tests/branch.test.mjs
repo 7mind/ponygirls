@@ -67,7 +67,7 @@ const objective = (id, title, eta = 'Unknown') => ({ id, objective: title, progr
 const comment = (manager, commentId, requestId) => manager.appendCustomEntry(COMMENT_TYPE,
   { version: 1, commentId, requestId, target: { kind: 'objective', index: 0 }, subject: 'Objective AO1: Ship', text: `Comment ${commentId}`, createdAt: '2026-01-01T00:00:00.000Z' });
 const deliver = manager => {
-  const message = commentDelivery(undeliveredComments(manager.getBranch()), checkpointRequestIds(manager.getBranch()));
+  const message = commentDelivery(undeliveredComments(manager.getBranch()), checkpointRequestIds(manager.getBranch()), id => id);
   return manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
 };
 const questions = (manager, sessionId, text) => manager.appendCustomEntry(QUESTIONS_TYPE, { version: 1, sessionId, questions: [{ id: 'q-one', question: text }], enabled: {} });

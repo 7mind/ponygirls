@@ -1,6 +1,10 @@
 // What a model reads and writes: the parameters of a call and how they are refused, the bounds of time as `recall`
 // reads them, the description, and the text of an answer.
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { RECALL_FIRST_LINE } from '../../ponygirls-recall/src/answer.ts';
 import { queryOf } from '../../ponygirls-recall/src/tool.ts';
@@ -129,6 +133,32 @@ test('a call hands the question its session\'s file and, for the scope "project"
   root = null;
   await assert.rejects(call({ action: 'list' }), /Not answered: the session index is switched off in this session/);
   assert.equal(asked.length, 3, 'neither asked anything');
+});
+
+test('a session reference round-trips through read and filters, without renaming custom IDs or prompt text', async t => {
+  const agentDirectory = mkdtempSync(join(tmpdir(), 'session-ids-'));
+  t.after(() => rmSync(agentDirectory, { recursive: true }));
+  const session = randomUUID(), governing = randomUUID();
+  const asked: Asking[] = [];
+  const listed: Listed = { kind: 'listed', sessions: [{ ...SESSION, session, governing, prompt: session }], total: 1, ownAmong: false, view: 'v', state: WHOLE };
+  const tool = recallTool({ root: () => agentDirectory, agentDirectory, setting: () => 'everything', thread: QUESTION_THREAD,
+    ask: async input => { asked.push(input); return { kind: 'answered', answer: listed }; } });
+  const ctx = { cwd: agentDirectory, sessionManager: { getSessionFile: () => undefined } } as unknown as Parameters<typeof tool.execute>[4];
+  const call = (params: RecallParameters) => tool.execute('id', params, undefined, undefined, ctx);
+  const result = await call({ action: 'list' });
+  const details = result.details as Listed;
+  assert.equal(details.kind, 'listed');
+  const item = details.sessions[0]!;
+  assert.match(item.session, /^#\d+$/);
+  assert.notEqual(item.session, item.governing);
+  const text = result.content[0]!;
+  assert.ok(text.type === 'text' && text.text.includes(item.session) && text.text.includes(session) && !text.text.includes(governing));
+  await call({ action: 'read', session: item.session });
+  await call({ action: 'find', query: 'x', session: item.governing! });
+  await call({ action: 'list', session: item.session.slice(1) });
+  await call({ action: 'read', session });
+  assert.deepEqual(asked.slice(1).map(({ question: q }) => q.kind === 'read' ? q.session : q.filter.session),
+    [session, governing, item.session.slice(1), session]);
 });
 
 test('the tool asks every question under the production bound and by the wall clock', async () => {

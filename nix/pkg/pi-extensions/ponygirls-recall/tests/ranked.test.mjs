@@ -57,7 +57,7 @@ test('the Historian through recall, with the real historian_recall and a scripte
   assert.deepEqual([whole.status, whole.partial, whole.total, whole.hits.length], ['answered', null, null, 3], 'a ranking counts nothing');
   assert.ok(service.requests.length > 0, 'the embedding service was asked');
   const [best] = whole.hits;
-  assert.deepEqual([best.what.includes('"Gateway restart"'), best.excerpt, best.read], [true, 'The HTTPServer was restarted at noon', { tool: HISTORIAN_TOOL, args: { action: 'read', episodeId: gateway.episodeId, revision: 2, offset: 0 } }]);
+  assert.deepEqual([best.what.includes('"Gateway restart"'), best.excerpt, best.read], [true, 'The HTTPServer was restarted at noon', { tool: HISTORIAN_TOOL, args: { action: 'read', episodeId: tool.ids.short('episode', gateway.episodeId), revision: 2, offset: 0 } }]);
   assert.equal(JSON.stringify(whole).includes('SUPERSEDED'), false, 'nothing of a revision that was replaced');
   const answer = answerOf([whole], ANSWER_MAX_CHARS);
   const text = answerText(answer);

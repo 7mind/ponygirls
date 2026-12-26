@@ -391,7 +391,9 @@ are idempotent. Resolutions use compare-and-swap, not replay deduplication: reus
 a saved revision fails even when the text is unchanged. Separate items
 receive separate IDs even if their text matches.
 List summaries and full `get` results include the `kind`, the originating
-`sessionId` and an `isCurrentSession` flag computed for the active session. Origin
+`sessionId` and an `isCurrentSession` flag computed for the active session. The model sees
+UUID sessions as `#number`, as in `session_recall`. Raw session and tool-call IDs stay in
+the stored record and tool details for delivery and deduplication. Origin
 metadata is kept separate from the item's text in model-facing messages; the human
 inbox retains its visual `[this session]` badge. The `question` and `request`
 arguments are plain text, without IDs/status/origin prefixes. Stored text is never

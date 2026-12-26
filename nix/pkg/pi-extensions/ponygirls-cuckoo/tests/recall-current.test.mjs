@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { SessionManager, getAgentDir } from '@earendil-works/pi-coding-agent';
+import { sessionIds } from '../../model-ids.ts';
 import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
 import { eventBus } from './fixtures/event-bus.mjs';
@@ -18,7 +19,8 @@ function fixture() {
   handlers.get('session_start')({}, ctx);
   const call = async params => {
     const result = await tools.get('cuckoo_recall').execute('recall-call', params, undefined, undefined, ctx);
-    assert.deepEqual(JSON.parse(result.content[0].text), result.details);
+    const shown = JSON.parse(result.content[0].text);
+    assert.deepEqual({ ...shown, sessionId: sessionIds(getAgentDir()).resolve(shown.sessionId) }, result.details);
     assert.ok(Buffer.byteLength(result.content[0].text) <= 50000, 'bounded model response');
     assert.equal(result.details.sessionId, manager.getSessionId());
     return result.details;

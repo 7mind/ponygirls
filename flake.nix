@@ -502,6 +502,7 @@
             PI_TELEMETRY = "0";
           } ''
             export HOME=$TMPDIR
+            cp ${./nix/pkg/pi-extensions/model-ids.ts} model-ids.ts
             cp -r ${./nix/pkg/pi-extensions/ponygirls-session-index} ponygirls-session-index
             # The project identity of the inbox, the Historian's redaction and the first line of recall's answers, at
             # the places they have in the bundle.
@@ -709,6 +710,7 @@
           } ''
             export HOME=$TMPDIR
             sdk=${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo
+            cp ${./nix/pkg/pi-extensions/model-ids.ts} model-ids.ts
             cp -r ${./nix/pkg/pi-extensions/ponygirls-cuckoo} cuckoo
             chmod -R u+w cuckoo
             cd cuckoo
@@ -734,6 +736,7 @@
           } ''
             export HOME=$TMPDIR
             sdk=${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo
+            cp ${./nix/pkg/pi-extensions/model-ids.ts} model-ids.ts
             cp -r ${./nix/pkg/pi-extensions/ponygirls-historian} ponygirls-historian
             mkdir -p ponygirls-inbox/src
             cp ${./nix/pkg/pi-extensions/ponygirls-inbox/src/project.ts} ponygirls-inbox/src/project.ts
@@ -783,6 +786,7 @@
             ln -s "$sdk/node_modules/@types" blabber/contract-suite/node_modules/@types
             cd nix/pkg/pi-extensions
             cp -r ${./nix/pkg/pi-extensions/ponygirls-blabber} ponygirls-blabber
+            cp ${./nix/pkg/pi-extensions/model-ids.ts} model-ids.ts
             cp -r ${./nix/pkg/pi-extensions/ponygirls-recall} ponygirls-recall
             cp -r ${./nix/pkg/pi-extensions/ponygirls-historian} ponygirls-historian
             cp -r ${./nix/pkg/pi-extensions/ponygirls-context-archive} ponygirls-context-archive
@@ -843,6 +847,7 @@
             PI_TELEMETRY = "0";
           } ''
             export HOME=$TMPDIR
+            cp ${./nix/pkg/pi-extensions/model-ids.ts} model-ids.ts
             cp -r ${./nix/pkg/pi-extensions/ponygirls-inbox} ponygirls-inbox
             chmod -R u+w ponygirls-inbox
             cd ponygirls-inbox
@@ -955,6 +960,7 @@
             PI_TELEMETRY = "0";
           } ''
             export HOME=$TMPDIR
+            cp "$PI_VERIFY_REVIEW_EXTENSIONS/model-ids.ts" model-ids.ts
             cp -r "$PI_VERIFY_REVIEW_EXTENSIONS/ponygirls-verify-review" extension
             chmod -R u+w extension
             cd extension

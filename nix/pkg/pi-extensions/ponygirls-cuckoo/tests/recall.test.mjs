@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { SessionManager, getAgentDir } from '@earendil-works/pi-coding-agent';
+import { sessionIds } from '../../model-ids.ts';
 import { stream as streamAnthropic } from '@earendil-works/pi-ai/api/anthropic-messages';
 import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
@@ -20,7 +21,8 @@ function fixture() {
   const call = async params => {
     const tool = tools.get('cuckoo_recall'); assert.ok(tool, 'cuckoo_recall must be registered');
     const result = await tool.execute('recall-call', params, undefined, undefined, ctx);
-    assert.deepEqual(JSON.parse(result.content[0].text), result.details);
+    const shown = JSON.parse(result.content[0].text);
+    assert.deepEqual({ ...shown, sessionId: sessionIds(getAgentDir()).resolve(shown.sessionId) }, result.details);
     assert.ok(Buffer.byteLength(result.content[0].text) <= 50000, 'bounded model response');
     assert.equal(result.details.sessionId, manager.getSessionId());
     assert.equal(result.details.notice, RECALL_NOTICE);

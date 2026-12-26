@@ -54,13 +54,14 @@ function page(document: string, offset: number, limit: number): { offset: number
   return { offset, totalChars: document.length, nextOffset: end < document.length ? end : null, text };
 }
 
-function round(entry: ReportEntry, current: ReadonlySet<string>, comments: readonly SavedComment[]): { summary: RoundSummary; value: Checkpoint; comments: SavedComment[] } {
+function round(entry: ReportEntry, current: ReadonlySet<string>, comments: readonly SavedComment[], name: (id: string) => string): { summary: RoundSummary; value: Checkpoint; comments: SavedComment[] } {
   const value = checkpoints([entry])[0];
   const attached = comments.filter(item => item.requestId === value.requestId);
   const data = entry.data as { messageEntryId?: unknown };
   if (data.messageEntryId !== undefined && (typeof data.messageEntryId !== 'string' || data.messageEntryId.length === 0)) throw new Error('Invalid saved Cuckoo source entry ID');
   const messageEntryId = data.messageEntryId === undefined ? null : data.messageEntryId as string;
-  return { value, comments: attached, summary: { entryId: entry.id, requestId: value.requestId, timestamp: entry.timestamp,
+  const requestId = name(value.requestId);
+  return { value: { ...value, requestId }, comments: attached, summary: { entryId: entry.id, requestId, timestamp: entry.timestamp,
     branch: current.has(entry.id) ? 'current' : 'other', version: value.version,
     status: value.report === null ? 'invalid' : 'valid',
     objectiveCount: value.report === null ? null : value.report.objectives.length,
@@ -70,7 +71,7 @@ function round(entry: ReportEntry, current: ReadonlySet<string>, comments: reado
     messageEntryId } };
 }
 
-export function recallRounds(entries: readonly SessionEntry[], branch: readonly SessionEntry[], request: RecallRequest): RecallResult {
+export function recallRounds(entries: readonly SessionEntry[], branch: readonly SessionEntry[], request: RecallRequest, name: (id: string) => string): RecallResult {
   const maxLimit = request.action === 'list' ? MAX_LIST_ITEMS : MAX_READ_CHARS;
   if (!Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > maxLimit) throw new Error(`Cuckoo recall limit must be an integer from 1 to ${maxLimit}`);
   if (request.action === 'current') {
@@ -94,12 +95,12 @@ export function recallRounds(entries: readonly SessionEntry[], branch: readonly 
     const cursor = request.before === undefined ? -1 : newest.findIndex(entry => entry.id === request.before);
     if (request.before !== undefined && cursor === -1) throw new Error('Cuckoo recall cursor not found in the selected scope; list again without before');
     const page = newest.slice(cursor + 1, cursor + 1 + request.limit);
-    return { scope: request.scope, total: selected.length, rounds: page.map(entry => round(entry, current, comments).summary),
+    return { scope: request.scope, total: selected.length, rounds: page.map(entry => round(entry, current, comments, name).summary),
       nextBefore: cursor + 1 + page.length < newest.length ? page[page.length - 1].id : null };
   }
   const entry = selected.find(entry => entry.id === request.entryId);
   if (entry === undefined) throw new Error('Cuckoo round not found in the selected scope; list available rounds first');
-  const { value, summary, comments: attached } = round(entry, current, comments);
+  const { value, summary, comments: attached } = round(entry, current, comments, name);
   const source = summary.messageEntryId === null ? undefined : entries.find(item => item.id === summary.messageEntryId);
   const response = source !== undefined && source.type === 'message' && source.message.role === 'assistant'
     ? { provider: source.message.provider, model: source.message.model, timestamp: source.timestamp, stopReason: source.message.stopReason } : null;

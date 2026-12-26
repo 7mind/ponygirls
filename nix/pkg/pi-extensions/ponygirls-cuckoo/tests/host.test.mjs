@@ -411,7 +411,8 @@ test('real Pi recall preserves branch isolation and reaches pre-compaction round
   const f = await fixture(t);
   f.replies.push({ text: 'Baseline', tokens: 20000 }); await f.session.prompt('Work');
   const root = f.manager.getLeafId();
-  const other = f.manager.appendCustomEntry('cuckoo.report', { version: 4, requestId: 'other', raw: report, error: null });
+  const requestId = crypto.randomUUID();
+  const other = f.manager.appendCustomEntry('cuckoo.report', { version: 4, requestId, raw: report, error: null });
   f.manager.branch(root);
   const current = f.manager.appendCustomEntry('cuckoo.report', { version: 1, requestId: 'legacy', raw: '{"objectives":[]}', error: null });
   const kept = f.manager.appendMessage({ role: 'user', content: 'Keep this after compaction', timestamp: 1 });
@@ -427,6 +428,12 @@ test('real Pi recall preserves branch isolation and reaches pre-compaction round
   const result = id => f.manager.getEntries().find(entry => entry.type === 'message' && entry.message.role === 'toolResult' && entry.message.toolCallId === id).message;
   assert.deepEqual(result('branch-list').details.rounds.map(round => round.entryId), [current]);
   assert.deepEqual(result('session-list').details.rounds.map(round => round.branch), ['current', 'other']);
+  const shown = id => JSON.parse(result(id).content[0].text);
+  assert.match(shown('session-list').sessionId, /^#\d+$/);
+  const key = shown('session-list').rounds[1].requestId;
+  assert.match(key, /^\d+$/);
+  assert.equal(shown('other-explicit').round.requestId, key);
+  assert.equal(JSON.parse(shown('other-explicit').text).requestId, key);
   assert.equal(result('other-denied').isError, true);
   assert.equal(result('other-explicit').details.round.branch, 'other'); assert.equal(JSON.parse(result('other-explicit').details.text).raw, report);
   const reopened = sdk.SessionManager.open(f.manager.getSessionFile());
@@ -460,8 +467,8 @@ test('real Pi memory tool persists exact artifacts and check bindings through re
   const f = await memoryFixture(t);
   const result = id => {
     const entry = f.manager.getEntries().find(item => item.type === 'message' && item.message.role === 'toolResult' && item.message.toolCallId === id);
-    assert.ok(entry); assert.equal(entry.message.isError, false);
-    return entry.message.details;
+    assert.ok(entry); assert.equal(entry.message.isError, false, entry.message.content[0].text);
+    return JSON.parse(entry.message.content[0].text);
   };
   const invoke = async (id, args, prompt) => {
     f.replies.push({ content: [{ type: 'toolCall', id, name: 'cuckoo_memory', arguments: args }], tokens: 20000 }, { text: 'Synthetic operation completed', tokens: 20100 });
@@ -471,7 +478,9 @@ test('real Pi memory tool persists exact artifacts and check bindings through re
   const task = await invoke('memory-task', { action: 'task', label: 'Synthetic task label' }, 'Work on the synthetic task');
   assert.ok(getCurrentTools(f.contexts[0].messages).some(tool => tool.name === 'cuckoo_memory'));
   assert.equal(task.kind, 'write-receipt');
-  const text = '{"count":3}';
+  assert.match(task.record.id, /^\d+$/);
+  assert.equal(task.record.taskId, task.record.id);
+  const text = JSON.stringify({ id: crypto.randomUUID() });
   f.replies.push({ text, tokens: 20200 }); await f.session.prompt('Write the synthetic artifact');
   const source = f.manager.getBranch().findLast(entry => entry.type === 'message' && entry.message.role === 'assistant' && entry.message.content.some(part => part.type === 'text' && part.text === text));
   assert.ok(source);
@@ -488,7 +497,25 @@ test('real Pi memory tool persists exact artifacts and check bindings through re
   const records = readMemory({ sessionId: reopened.getSessionId(), entries: reopened.getEntries(), branch: reopened.getBranch() }, 'branch');
   assert.deepEqual(records.map(item => item.record.kind), ['task', 'snapshot', 'check-start', 'check-result']);
   assert.equal(records[1].record.text, text);
-  assert.equal(records[3].record.startId, checked.start.id);
+  assert.equal(records[3].record.startId, records[2].record.id);
+  const terminal = await invoke('memory-terminal', { action: 'inspect', id: records[3].record.id }, 'Read the terminal by native ID');
+  assert.equal(terminal.startId, checked.start.id);
+  assert.equal(terminal.id, checked.terminal.id);
+  const page = await invoke('memory-page', { action: 'snapshot-text', id: artifact.record.id }, 'Read the exact artifact');
+  assert.equal(page.text, text);
+  const claim = await invoke('memory-claim', { action: 'claim', taskId: task.record.id, category: 'observation',
+    text, evidenceIds: [terminal.id], dependsOn: [artifact.record.id] }, 'Use the check result as evidence');
+  const correction = await invoke('memory-correction', { action: 'correct', taskId: task.record.id,
+    targetIds: [claim.record.id], replacementIds: [], evidenceIds: [terminal.id], reason: 'Withdraw this claim' }, 'Withdraw the claim');
+  const history = await invoke('memory-history', { action: 'inspect', id: claim.record.id }, 'Inspect its provenance');
+  assert.deepEqual([history.text, history.evidenceIds, history.dependsOn, history.supersededBy],
+    [text, [terminal.id], [artifact.record.id], [correction.record.id]]);
+  f.replies.push({ content: [{ type: 'toolCall', id: 'memory-wrong-kind', name: 'cuckoo_memory',
+    arguments: { action: 'snapshot-text', id: task.record.id } }], tokens: 20000 }, { text: 'Rejected', tokens: 20100 });
+  await f.session.prompt('A task has no snapshot body');
+  const refusal = f.manager.getBranch().find(entry => entry.type === 'message' && entry.message.toolCallId === 'memory-wrong-kind').message;
+  assert.equal(refusal.isError, true);
+  assert.ok(!refusal.content[0].text.includes(records[0].record.id), refusal.content[0].text);
   assert.equal(checkpoints(f.manager.getBranch()).length, 0);
   assert.equal(f.replies.length, 0); assert.deepEqual(f.errors, []);
 });
@@ -639,6 +666,7 @@ test('real Pi report comments made while idle are kept in the session file and t
   assert.deepEqual(comments.map(item => [item.requestId, item.target, item.subject, item.text]), [[requestId, { kind: 'objective', index: 0 }, 'Objective AO1: Ship Cuckoo', 'Run the full suite before claiming progress.']]);
   const deliveries = () => f.manager.getBranch().filter(entry => entry.type === 'custom_message' && entry.customType === COMMENTS_TYPE);
   assert.equal(deliveries().length, 1); assert.deepEqual(deliveries()[0].details.commentIds, [comments[0].commentId]);
+  assert.ok(!deliveries()[0].content.includes(requestId));
   assert.ok(f.notifications.some(args => /1 comment saved to checkpoint history; the model is responding to them/.test(args[0])));
   f.replies.push({ text: 'Acknowledged', tokens: 20200 }); await f.session.prompt('Continue the task');
   const request = JSON.stringify(f.contexts.at(-1).messages);

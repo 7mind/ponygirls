@@ -62,7 +62,7 @@ const call = (id, args) => ({ type: 'toolCall', name: RECALL_TOOL, id, arguments
 test('real Pi: a session of a project with a journal declares the tool, and a model\'s calls are answered with the first sentence', { timeout: 20000 }, async t => {
   const f = await fixture(t, (agentDir, cwd) => {
     const journal = journalIn(t, journalDirectory(agentDir, cwd), resolveProject(cwd));
-    return journal.begin('an-earlier-session', 'Gateway restart', ['The HTTPServer was restarted at noon', 'The restart cleared the queue']);
+    return journal.begin(crypto.randomUUID(), 'Gateway restart', ['The HTTPServer was restarted at noon', 'The restart cleared the queue']);
   });
   assert.ok(f.session.getActiveToolNames().includes(RECALL_TOOL));
   f.replies.push([call('words', { action: 'find', query: 'server restarted' }), call('literal', { action: 'find', mode: 'literal', query: 'cleared the queue', limit: 5 }),
@@ -77,10 +77,21 @@ test('real Pi: a session of a project with a journal declares the tool, and a mo
   };
   const words = answer('words');
   assert.deepEqual([words.mode, words.total, words.unindexed], ['words', 1, 0]);
-  assert.deepEqual(words.hits, [{ episodeId: f.prepared.episodeId, title: 'Gateway restart', status: 'ongoing', revision: 1, matched: 'claim', claim: 1,
+  const episodeId = words.hits[0].episodeId;
+  assert.match(episodeId, /^[1-9]\d*$/);
+  assert.deepEqual(words.hits, [{ episodeId, title: 'Gateway restart', status: 'ongoing', revision: 1, matched: 'claim', claim: 1,
     section: 'observation', basis: 'observed', excerpt: 'The HTTPServer was restarted at noon', readOffset: 0 }]);
   assert.deepEqual(answer('literal').hits.map(hit => hit.claim), [2]);
-  assert.deepEqual(answer('list').episodes.map(episode => episode.episodeId), [f.prepared.episodeId]);
+  assert.deepEqual(answer('list').episodes.map(episode => episode.episodeId), [episodeId]);
+  await f.session.reload();
+  f.replies.push([call('short', { action: 'read', episodeId, offset: answer('literal').hits[0].readOffset }),
+    call('legacy', { action: 'read', episodeId: f.prepared.episodeId })], 'Read the episode.');
+  await f.session.prompt('Read both versions.');
+  assert.ok(answer('short').text.startsWith(answer('legacy').text.slice(answer('literal').hits[0].readOffset)));
+  assert.ok(answer('short').text.includes(answer('literal').hits[0].excerpt));
+  assert.ok(!answer('short').text.includes(f.prepared.owner));
+  assert.equal(f.result('short').details.episodeId, episodeId);
+  assert.equal(answer('legacy').episodeId, episodeId);
   const absent = f.result('absent');
   assert.equal(absent.isError, true);
   assert.ok(absent.content[0].text.includes(`${JOURNAL_INTERPRETATION}\nread refused: this project's journal has no episode of that episodeId`), absent.content[0].text);
