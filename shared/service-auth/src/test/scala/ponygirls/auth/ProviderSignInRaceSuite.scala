@@ -76,7 +76,7 @@ final class ProviderSignInRaceSuite extends munit.FunSuite {
     val key = keyDirectory.resolve("totp-key")
     Files.writeString(key, Secrets.generate())
     Some(ImperativeSettings("race", true, false, false, 100, Duration.ofHours(24), "Race", Set.empty, TotpVault.load(key, "race"),
-      Some(ExternalSignIn(URI.create("https://tool.example.org"), Vector(ConfiguredProvider(acme, kind, true, "Acme", fingerprint)),
+      Some(ExternalSignIn(URI.create("https://tool.example.org"), Vector(ConfiguredProvider(acme, kind, true, "Acme", fingerprint, None)),
         Vector(rule("staff", "staff", RuleOutcome.Admit), rule("guests", "guests", RuleOutcome.Review)), RuleOutcome.Deny, Duration.ofDays(7), PasswordForm.Shown, Map.empty))))
   }
   override def beforeAll(): Unit = {

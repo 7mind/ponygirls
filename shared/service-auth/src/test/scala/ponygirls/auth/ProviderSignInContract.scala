@@ -102,7 +102,7 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
     // The configuration, which every unit reads as it is then. A rule that denies stands before the broader ones.
     var master = true
     var configured = true
-    var providers = Vector(ConfiguredProvider(acme, kind, true, "Acme sign-in", fingerprint))
+    var providers = Vector(ConfiguredProvider(acme, kind, true, "Acme sign-in", fingerprint, None))
     var rules = Vector(groupRule("leavers", "leavers", RuleOutcome.Deny), groupRule("staff", "staff", RuleOutcome.Admit), groupRule("guests", "guests", RuleOutcome.Review))
     var otherwise = RuleOutcome.Deny
     var lifetime = Duration.ofDays(7)
