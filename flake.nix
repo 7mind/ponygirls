@@ -599,12 +599,20 @@
             node --test ponygirls-usage-state.test.ts
             touch $out
           '';
+          ponygirls-model-ids = pkgs.runCommand "ponygirls-model-ids-test" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+            cp ${./nix/pkg/pi-extensions/model-ids.ts} model-ids.ts
+            cp ${./nix/pkg/pi-extensions/model-ids.test.ts} model-ids.test.ts
+            node --test model-ids.test.ts
+            touch $out
+          '';
           ponygirls-codex-goals = pkgs.runCommand "ponygirls-codex-goals-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
             PI_GOALS_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
             PI_OFFLINE = "1";
             PI_TELEMETRY = "0";
           } ''
+            export HOME=$TMPDIR
+            cp ${./nix/pkg/pi-extensions/model-ids.ts} model-ids.ts
             cp -r ${./nix/pkg/pi-extensions/ponygirls-codex-goals} ponygirls-codex-goals
             chmod -R u+w ponygirls-codex-goals
             cd ponygirls-codex-goals
@@ -1036,6 +1044,7 @@
               PI_TELEMETRY = "0";
             }) ''
               export HOME=$TMPDIR
+              cp ${./nix/pkg/pi-extensions/model-ids.ts} model-ids.ts
               cp -r ${./nix/pkg/pi-extensions/ponygirls-bg-tasks} ponygirls-bg-tasks
               chmod -R u+w ponygirls-bg-tasks
               cd ponygirls-bg-tasks
