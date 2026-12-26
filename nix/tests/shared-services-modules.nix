@@ -94,7 +94,35 @@ let
   # The system units whose text Haystack's store may change: its own, and the two that follow the system's accounts and
   # tmpfiles rules (the provider adds a system user and its state root's rule).
   systemChanged = lib.filter (name: !(systemClickhouse.systemd.units ? ${name}) || unitText systemClickhouse name != unitText system name) (builtins.attrNames system.systemd.units);
+  # Provider sign-in (accounts.sso) on one service of each composition: Manure's of the system, Blabber's of the stack.
+  signIn = {
+    enable = true;
+    providers.corp.oidc = { issuer = "https://id.example.org"; clientId = "files"; clientSecretFile = "/run/secrets/corp-secret"; };
+    rules = [ { name = "everyone"; provider = "corp"; everyone = true; outcome = "review"; } ];
+  };
+  manureAccounts = sso: systemWith { manure = {
+    users.owner = { type = "human"; login = "owner"; passwordHashFile = "/run/secrets/manure-owner"; admin = true; };
+    accounts = { enable = true; keyFile = "/run/secrets/manure-accounts"; inherit sso; };
+  }; };
+  systemAccounts = manureAccounts { };
+  systemSignIn = manureAccounts signIn;
+  systemSignInOff = manureAccounts (signIn // { enable = false; });
+  differing = config: lib.filter (name: !(config.systemd.units ? ${name}) || unitText config name != unitText systemAccounts name) (builtins.attrNames systemAccounts.systemd.units);
+  blabberAccounts = sso: hm { smind.hm.services.agentic.blabber.accounts = { enable = true; inherit sso; }; };
+  hmAccounts = blabberAccounts { };
+  hmSignIn = blabberAccounts signIn;
+  blabberOwn = [ "ivm-blabber" "ivm-blabber-migrate" "ivm-blabber-setup" ];
 in
+# Provider sign-in. Switched off, no unit of the system differs; switched on, Manure's two units do, each loading the
+# secret (its migration runs the launcher with the service's credentials), and no other.
+assert lib.all (a: !(lib.hasPrefix "smind.services" a.message)) (lib.filter (a: !a.assertion) systemSignIn.assertions);
+assert differing systemSignInOff == [ ] && differing systemSignIn == [ "manure-migrate.service" "manure.service" ];
+assert lib.all (name: lib.hasInfix "LoadCredential=sso-corp-client-secret:/run/secrets/corp-secret\n" (unitText systemSignIn name)) (differing systemSignIn);
+# In the stack, Blabber's units and configuration differ and nothing of another service does.
+assert lib.all (a: a.assertion) hmSignIn.assertions;
+assert removeAttrs hmSignIn.systemd.user.services blabberOwn == removeAttrs hmAccounts.systemd.user.services blabberOwn;
+assert lib.all (name: hmSignIn.systemd.user.services.${name} != hmAccounts.systemd.user.services.${name}) blabberOwn;
+assert lib.all (name: hmJson hmSignIn name == hmJson hmAccounts name) names && hmJson hmSignIn "blabber" != hmJson hmAccounts "blabber";
 assert (hmJson base "blabber").indexing == indexingDefaults;
 assert (hmJson hmBlabberIndexing "blabber").indexing == indexingDefaults // { allowOptOut = true; };
 assert lib.all (name: !(hmJson base name ? indexing)) names;
