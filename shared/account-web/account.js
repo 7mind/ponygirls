@@ -1118,6 +1118,9 @@ export function installAccountUI(environment) {
       const result = await io.read('account', applyAccount, false);
       if (self.authority === 'verifying') { self.authority = self.trusted ? 'verified' : 'unverified'; renderConnection(); }
       if (result.verdict === 'verified') void loadIndexing();
+      // The account is confirmed again (focus, online, account:invalidate, Retry): the sign-in methods that could not be
+      // read are asked for again, with the users.
+      if (result.verdict === 'verified' && manageUsers() && self.signIn.phase === 'failed') loadAdmin();
     }
 
     function available(section) {
@@ -1262,7 +1265,6 @@ export function installAccountUI(environment) {
         else if (self.profile.phase !== 'ready') self.profile = result.kind === 'refused' && result.cause.status === 404 ? { phase: 'absent' } : { phase: 'failed', error: result.cause };
         renderNav();
         if (manageUsers() && self.admin.phase === 'idle') loadAdmin();
-        if (manageUsers() && self.signIn.phase === 'idle') loadSignIn();
         requestRender('section');
       }, first);
     }
@@ -1275,6 +1277,9 @@ export function installAccountUI(environment) {
       }, true);
     }
     function loadAdmin() {
+      // The sign-in methods are read with the users, and first: the users' read then stays the newest read that bears on
+      // authority, so its verdict counts. A read of the methods that failed is repeated wherever this one is.
+      if (manageUsers() && ['idle', 'failed'].includes(self.signIn.phase)) loadSignIn();
       if (self.admin.phase !== 'ready') self.admin = { phase: 'loading' }; // a reload keeps the rows until it answers
       void io.read('admin', result => {
         if (result.ok) self.admin = { phase: 'ready', data: result.data };
@@ -1286,12 +1291,14 @@ export function installAccountUI(environment) {
       }, false);
     }
 
-    // The read-only view of sign-in configuration. Any failure hides its section (404: a server without the route);
-    // the labels of the Users rows then come from the policy.
+    // The read-only view of sign-in configuration, started by loadAdmin. Its section is offered once it has answered:
+    // 404 is a server without the route (not asked again); after another failure the read is repeated. The labels of
+    // the Users rows come from the policy meanwhile.
     function loadSignIn() {
       self.signIn = { phase: 'loading' };
       void io.read('signIn', result => {
-        self.signIn = result.ok ? { phase: 'ready', data: result.data } : { phase: 'absent' };
+        const missing = result.cause instanceof AccountApiError && result.cause.status === 404;
+        self.signIn = result.ok ? { phase: 'ready', data: result.data } : { phase: missing ? 'absent' : 'failed' };
         renderNav(); requestRender('lists');
       }, false);
     }

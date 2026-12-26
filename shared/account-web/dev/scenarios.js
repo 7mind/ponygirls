@@ -66,6 +66,9 @@ export const SCENARIOS = new Map([
   administration('users-application', { hash: '#account/users', steps: async d => { await d.wait('tr[data-row-id="bob-stone"]'); await d.click('Approve bob-stone…'); }, ready: 'dialog[open]' }),
   administration('sign-in-methods', { hash: '#account/sign-in', ready: '[data-view="sign-in"]' }),
   administration('profile', { hash: '#account/profile', fixture: providerMadeProfile, ready: '[data-list="identities"]' }),
+  // The users' read held by the fake until a test releases it (pending[0]); and a read of the sign-in methods that fails.
+  administration('users-read-held', { hash: '#account/users', fixture: f => { withProviderSignIn(f); f.hold = 'GET /admin/users'; } }),
+  administration('sign-in-methods-failing', { hash: '#account/users', fixture: f => { withProviderSignIn(f); f.signInRead = 'error'; }, ready: 'tr[data-row-id="grace-lin"]' }),
   // A server that has the view and no provider sign-in in its configuration.
   administration('sign-in-methods-off', { hash: '#account/sign-in', fixture: f => { f.signIn = { origin: null, sessionDays: null, otherwise: null, passwordForm: null, providers: [], rules: [], switches: { signup: true, approval: false, enrollment: false, reset: true } }; }, ready: '[data-view="sign-in"]' }),
   auth('default', {}),

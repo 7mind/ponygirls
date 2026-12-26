@@ -156,8 +156,14 @@ validated like every other member.
   `scope` the server gave, no other member). An account with `credentials:
   "none"` has no "Reset credentials…".
 - **Sign-in methods** (`#account/sign-in`): offered while `manage.users` is true
-  and `GET /admin/sign-in` has answered; any failure of that read hides the
-  section (a server without the route answers `404`). It shows the providers
+  and `GET /admin/sign-in` has answered. A server without the route answers
+  `404` and is not asked again. After another failure the section is not
+  offered yet and the read is repeated: wherever `/admin/users` is read again
+  (Retry in Users, after an action there), and when the account is confirmed
+  again (window focus, `online`, `account:invalidate`, Retry of the connection
+  notice). The read is always started before that of `/admin/users`, which so
+  stays the newest read that bears on authority: its verdict counts, and a
+  failure of the methods' read alone does not question the account. It shows the providers
   with their public settings and the redirect address (Copy), the rules in
   their order, the outcome when no rule matches, the days a provider session
   lasts and the switches. It has no control that changes anything. The read is
@@ -216,9 +222,10 @@ account client and of the existing-endpoint requests. The signed-in area gets an
   no `POST /logout` and a lost area.
 
 Resources `account` and `profile` are owner-checked and confirm authority;
-`admin` and `signIn` are not owner-checked (their success decides nothing). For all four a
-transport failure moves a live area to `unverified` (only an area's very first
-load ignores it) and 401 or another owner means `lost`. Reads never rebuild a
+`admin` and `signIn` are not owner-checked (their success decides nothing). For `account`,
+`profile` and `admin` a transport failure moves a live area to `unverified` (only an area's very first
+load ignores it) and 401 or another owner means `lost`; `signIn` is always started just before `admin`,
+so its verdict is never that of the newest authority read. Reads never rebuild a
 section while the slot is taken or the section has an open dialog, menu, form or
 card: the re-render waits and is flushed when the slot is freed or the prompt
 closes; list re-renders keep persistent panels (and their focus) in place.

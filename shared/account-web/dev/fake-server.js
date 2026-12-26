@@ -68,13 +68,13 @@ export function baseFixture(app) {
     // failure of GET /); mint 'ok' | 'lost'; logout 'ok' | 'fail'.
     // Provider sign-in: start 'ok' | 'gone' (404, and the policy loses the provider) | 'rate-limited' | 'unavailable';
     // `startLocation` is where an accepted start sends the browser; `signIn` is the reply of GET /admin/sign-in (null:
-    // a server without the route). The policy's `providers` and `passwordForm`, the profile's and the users'
+    // a server without the route), signInRead 'ok' | 'error' (500). The policy's `providers` and `passwordForm`, the profile's and the users'
     // `identities` are members of those fixtures (withProviderSignIn).
     // hold: '<METHOD> <path>': matching requests wait in `pending` (oldest first) until release() / releaseAt(i);
     // each reply is computed when it is released (or when it arrives, with snapshot: true). The hold is cleared
     // when the last pending request is released.
     login: 'ok', recover: 'ok', account: 'ok', mint: 'ok', logout: 'ok', hold: null, snapshot: false, pending: [],
-    start: 'ok', startLocation: FAKE_PROVIDER_LOCATION, signIn: null,
+    start: 'ok', startLocation: FAKE_PROVIDER_LOCATION, signIn: null, signInRead: 'ok',
     enrollment: { code: FAKE_ENROLLMENT_CODE, username: 'carol', kind: 'invite', expiresAt: iso(23 * HOUR_MS) },
     nextToken: 31
   };
@@ -219,7 +219,7 @@ export function createFakeAccountServer(fixture, onCall) {
       }
     }
     if (method === 'GET' && path === '/admin/users') return state.profile === null || !state.profile.admin ? failure(404, 'not-found', {}) : json(200, { users: state.users }, {});
-    if (method === 'GET' && path === '/admin/sign-in') return state.signIn === null || state.profile === null ? failure(404, 'not-found', {}) : !state.profile.admin ? failure(403, 'forbidden', {}) : json(200, state.signIn, {});
+    if (method === 'GET' && path === '/admin/sign-in') return state.signIn === null || state.profile === null ? failure(404, 'not-found', {}) : !state.profile.admin ? failure(403, 'forbidden', {}) : state.signInRead === 'error' ? failure(500, 'unavailable', {}) : json(200, state.signIn, {});
     if (method === 'GET' && path === '/admin/enrollments') return state.profile === null ? failure(404, 'not-found', {}) : json(200, { enrollments: state.enrollments }, {});
     if (method !== 'POST') return failure(404, 'not-found', {});
     if (!actorOk(call)) return failure(409, 'conflict', {});

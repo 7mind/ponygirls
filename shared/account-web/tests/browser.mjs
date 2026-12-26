@@ -1450,6 +1450,34 @@ try {
     assert.deepEqual([await page.locator('.account-nav a[data-section="sign-in"]').count(), await page.evaluate(() => window.location.hash)], [0, '#account/profile']);
   });
 
+  await run('provider sign-in: the sign-in methods are read before the users, whose read stays the one that decides; a failed read of the methods is repeated with the users\' and then offers the section', async ({ page, calls, open }) => {
+    const reads = () => calls.filter(call => call.path === '/admin/sign-in' || call.path === '/admin/users').map(call => call.path);
+    // The users' read is the newest read that bears on authority: when it finds the session ended, the account page ends.
+    await open('users-read-held');
+    await page.waitForFunction(() => window.__accountFake.state.pending.length === 1);
+    assert.deepEqual(reads(), ['/admin/sign-in', '/admin/users']);
+    await fake(page, 'signedIn', false);
+    await release(page);
+    await page.locator('[data-view="account-ended"]').waitFor();
+
+    // A read of the methods that fails otherwise than with 404: no section yet, and the account is not questioned.
+    await open('sign-in-methods-failing');
+    const entry = page.locator('.account-nav a[data-section="sign-in"]');
+    await page.locator('table[data-list="users"] tr[data-row-id="grace-lin"]').waitFor();
+    assert.deepEqual([reads().slice(2), await entry.count(), await page.locator('[data-account-unverified]').count()], [['/admin/sign-in', '/admin/users'], 0, 0]);
+    // Focus re-reads the account; the methods are read again, before the users, and fail again.
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.waitForFunction(() => window.__accountFake.calls.filter(call => call.path === '/admin/users').length === 2);
+    assert.deepEqual(reads().slice(4), ['/admin/sign-in', '/admin/users']);
+    // Once the read answers, the section is offered, without a reload.
+    await fake(page, 'signInRead', 'ok');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await entry.waitFor();
+    assert.deepEqual([reads().slice(6), await page.locator('[data-account-unverified]').count()], [['/admin/sign-in', '/admin/users'], 0]);
+    await entry.click();
+    await page.locator('[data-view="sign-in"] [data-provider]').first().waitFor();
+  });
+
   await run('390 px: no account view scrolls sideways or clips text; table cells, row actions and dialogs stay within the viewport; Tab follows the reading order', async ({ page, errors }) => {
     const PHONE = { width: 390, height: 844 }, WIDE = { width: 1440, height: 900 };
     // Each scenario is driven into its state by the harness (with ?steps), on its own page: the states with a shown-once
