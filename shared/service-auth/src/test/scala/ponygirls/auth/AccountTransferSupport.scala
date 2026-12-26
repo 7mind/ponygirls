@@ -1,8 +1,11 @@
 package ponygirls.auth
 
 import cats.effect.unsafe.implicits.global
+import io.circe.Json
+import java.net.URI
 import java.nio.file.{Files, Path}
 import java.time.{Clock, Duration, Instant, ZoneId, ZoneOffset}
+import ponygirls.auth.sso.*
 
 /** What the cases of an account migration share, for this module's suites and for a service's (sbt `test->test`): a
   * corpus of account rows written through the storage port, and every answer of the port about it that two stores
@@ -54,10 +57,32 @@ object AccountTransferSupport {
   /** The names of two answers a case looks into: the accounts listed while a counter locks one, and a minute later. */
   val LockedListing = "accounts listed while the password counter locks"
   val OpenListing = "accounts listed a minute on"
+  /** The names of the answers of provider sign-in: of the corpus's four identities, and of one the store never saw. */
+  val AdmittedSignIn = "a provider sign-in of the account a rule admitted"
+  val WaitingSignIn = "a provider sign-in of the application"
+  val AssignedSignIn = "a provider sign-in of the identity configuration assigns"
+  val DeniedSignIn = "a provider sign-in of the account the rules deny"
+  val FirstSignIn = "a first provider sign-in under a name that is taken"
   /** A declared sign-in is verified with PBKDF2 at its full cost on every store: derived once. */
   private lazy val Hash: String = ponygirls.auth.Password.hash(Password.toCharArray)
   private def human(id: String): AccountUser = AccountUser(id, "human", id.capitalize, Some(id), Some(Hash), true, AccountOrigin.Declarative)
   private val Agent = AccountUser("bot", "agent", "Bot", None, None, true, AccountOrigin.Declarative)
+
+  /** Provider sign-in as the corpus and its questions configure it: one provider; a rule that denies, before one that
+    * admits and one that sends to review; and an identity that configuration assigns to the declared administrator. */
+  private val Provider = ProviderName.parse("acme").get
+  private val ProviderKind = ProviderKindName.parse("oidc").get
+  private val MemberOf = AttributeName.parse("memberOf").get
+  private val Built = ProviderFingerprint.of(ProviderKind, Json.obj(), Vector.empty)
+  /** An identity of the corpus's provider, as the provider reports and asserts it at a sign-in. */
+  private def identity(subject: String, login: String, groups: String*): ExternalIdentity = ExternalIdentity(IdentityKey(Provider, "tenant-transfer", subject),
+    IdentityDisplay(Some(login), Some(s"$login of Acme"), Some(s"$login@example.org")), Asserted(Map(MemberOf -> groups.toSet)))
+  private val Assigned = identity("subject-alice", "alice.at.acme")
+  private def rule(name: String, outcome: RuleOutcome): AdmissionRule =
+    AdmissionRule(RuleName.parse(name).get, Provider, RuleSubject.Asserting(Vector(Requirement(MemberOf, Set(name)))), outcome)
+  private val SignIn = ExternalSignIn(URI.create("https://transfer.example.org"), Vector(ConfiguredProvider(Provider, ProviderKind, true, "Acme", Built)),
+    Vector(rule("leavers", RuleOutcome.Deny), rule("staff", RuleOutcome.Admit), rule("guests", RuleOutcome.Review)), RuleOutcome.Deny, Duration.ofDays(7), PasswordForm.Shown,
+    Map(Assigned.key -> "alice"))
 
   /** What a corpus was written with and what it gave out: the configuration two stores are asked under, the secrets of
     * the sessions and the tokens by a name of the case, the code of the pending invitation, and when the corpus ended. */
@@ -74,7 +99,7 @@ object AccountTransferSupport {
 
   /** The imperative accounts as the corpus and its questions configure them. */
   private def settings(vault: TotpVault): ImperativeSettings = ImperativeSettings("transfer", signup = true, requireApproval = false, enrollment = true, maxUsers = 10,
-    enrollmentTtl = Duration.ofDays(1), issuer = "Transfer", reservedUsernames = Set.empty, vault = vault)
+    enrollmentTtl = Duration.ofDays(1), issuer = "Transfer", reservedUsernames = Set.empty, vault = vault, sso = Some(SignIn))
   /** What [[signUp]] asks under on a store whose account rows no corpus wrote: the corpus's configuration of the
     * imperative accounts, no declared user, no secret, and the corpus's first instant as its end. */
   def unwritten(vault: TotpVault): Corpus = new Corpus(Vector.empty, DeclaredDirectory(Vector.empty, Set.empty), settings(vault), Map.empty, Map.empty, "", Start)
@@ -82,7 +107,9 @@ object AccountTransferSupport {
   /** The corpus, through the port alone: declared users of whom one is removed again (a tombstone, and her session
     * gone), sessions of which one is signed out, issued tokens of which one is revoked, imperative accounts active
     * (with a second factor that is required, failures on its counter and a password counter beyond its lock), disabled
-    * and pending, a pending invitation, and preferences changed more than once. */
+    * and pending, a pending invitation, preferences changed more than once, and the identities of provider sign-in:
+    * of an account that a rule admitted, of an application, of the declared administrator by configuration, and of
+    * an account that the rules came to deny. */
   def corpus(storage: AccountStorage, vault: TotpVault): Corpus = {
     val clock = new MovableClock(Start)
     def unit[A](work: AccountStore => A): A = { clock.advance(1); storage.transaction(work).unsafeRunSync() }
@@ -117,6 +144,15 @@ object AccountTransferSupport {
     clock.advance(60)
     completed(imperative(settings.copy(requireApproval = true))(_.signup("petra", "petra@example.test", credentials, None)))
     val invitation = completed(imperative(settings)(_.issueInvitation(alice.credential, "newbie"))).code
+    // Provider sign-in, from an instant with a part of a second on: an account and its identity row are bound by an
+    // instant that every store keeps to the microsecond.
+    clock.now = clock.now.plusNanos(123456000)
+    def provided(who: ExternalIdentity): ProviderSignIn = completed(imperative(settings)(_.providerSignIn(who, Built, None, applications = true)))
+    provided(identity("subject-olga", "olga", "staff"))
+    provided(identity("subject-quinn", "quinn", "guests"))
+    provided(Assigned)
+    provided(identity("subject-ruth", "ruth", "staff"))
+    provided(identity("subject-ruth", "ruth", "staff", "leavers"))
     // Failures that stay on the counters: two wrong codes after the right password, then wrong passwords up to the lock.
     (1 to 2).foreach(_ => imperative(settings)(_.login("ivan", Password, Some("000000"), None)))
     (1 to 10).foreach(_ => imperative(settings)(_.login("ivan", Wrong, None, None)))
@@ -196,6 +232,19 @@ object AccountTransferSupport {
       "the session after the directory is installed again" -> read(Ports.browser(_, directory, corpus.sessions("alice"))),
       "a declared sign-in" -> Ports.signIn(storage, corpus.users, "alice", Password).credential.userId,
       "a removed user's sign-in" -> scala.util.Try(Ports.signIn(storage, corpus.users, "carol", Password)).failed.toOption.collect { case failure: AccountFailure => failure.code })
-    (reads :+ refused :+ open) ++ factor ++ declared
+    // Provider sign-in decides on the rows the store holds: the account its identity row binds, the application that
+    // waits, the declared user of configuration, the account the rules deny; and an identity that is new to the store,
+    // which reports a name that is taken.
+    def provided(who: ExternalIdentity): Any = told(imperative(_.providerSignIn(who, Built, None, applications = true))).map {
+      case ProviderSignIn.Established(signedIn, created) => ("established", signedIn.user.id, created)
+      case other => other
+    }
+    val provider = Vector[(String, Any)](
+      AdmittedSignIn -> provided(identity("subject-olga", "olga", "staff")),
+      WaitingSignIn -> provided(identity("subject-quinn", "quinn", "guests")),
+      AssignedSignIn -> provided(Assigned),
+      DeniedSignIn -> provided(identity("subject-ruth", "ruth", "staff", "leavers")),
+      FirstSignIn -> provided(identity("subject-sven", "olga", "staff")))
+    (reads :+ refused :+ open) ++ factor ++ declared ++ provider
   }
 }

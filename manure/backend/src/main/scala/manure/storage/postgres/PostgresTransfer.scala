@@ -103,7 +103,7 @@ private[manure] object PostgresTransfer:
     "artifact_tags","artifact_editing","artifact_values","artifact_edits","search_versions","payload_versions","payload_entries",
     "payload_pieces","payload_orphan_scan").map("manure." + _)
   private val Accounts = Set("account_schema","account_users","account_sessions","account_tokens","imperative_schema",
-    "imperative_users","imperative_enrollments","indexing_preferences").map("ponygirls_" + _)
+    "imperative_users","imperative_enrollments","indexing_preferences","account_identities").map("ponygirls_" + _)
 
   def schemaLock(c: Connection): Unit = Jdbc.exec(c,"SELECT pg_advisory_xact_lock(71393722)")
   private def uploadBudget(c: Connection,a: Artifact,chunkBytes: Int): UploadBudget =

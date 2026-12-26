@@ -41,9 +41,9 @@ final class MemoryAccountRows(clock: Clock) {
     new RepositoryAccountStore(accounts, imperativeUsers, preferences.store, clock, history, rules, effects)
   /** The reads of the rows under the service's rules: the view of a unit that only reads has no call that writes. */
   def reads(rules: AccountRules): AccountReads = new RepositoryAccountReads(accounts, imperativeUsers, clock, rules)
-  /** Whether the rows hold nothing: no fingerprint, session, token, imperative user, enrollment or preference was
-    * ever kept, or all of them are gone. Of the rows as they are when it is asked: under the caller's lock, as every
+  /** Whether the rows hold nothing: no fingerprint, session, token, imperative user, enrollment, identity or
+    * preference was ever kept, or all of them are gone. Of the rows as they are when it is asked: under the caller's lock, as every
     * use of them. */
   def holdsNothing: Boolean = accounts.allUsers.isEmpty && accounts.sessions.isEmpty && accounts.allTokens.isEmpty && imperativeUsers.users.isEmpty &&
-    imperativeUsers.enrollments.isEmpty && preferences.isEmpty
+    imperativeUsers.enrollments.isEmpty && imperativeUsers.identities.isEmpty && preferences.isEmpty
 }

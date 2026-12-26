@@ -1,6 +1,7 @@
 package ponygirls.auth
 
 import java.time.{Duration, Instant}
+import ponygirls.auth.sso.{IdentityKey, RuleOutcome, StoredIdentity}
 
 trait PasswordHasher {
   def hash(chars: Array[Char]): String
@@ -19,6 +20,15 @@ object PasswordHasher {
   * characters, a negative failure counter, a pending administrator, a digest that is not 64 lower-case hexadecimal
   * digits, U+0000 in a text) is a fault: an exception that is no `AccountFailure`, after which the transaction can only
   * roll back.
+  *
+  * The identities of provider sign-in are rows of this store too. An identity is unique by its key. What the store
+  * refuses of one, as such a fault (`RowChecks.identity`): a provider name outside its pattern; a scope or a subject
+  * that is empty, longer than 255 characters, holds a control character or has no UTF-8 form; an account outside the
+  * username pattern; a login, a name or an e-mail address longer than 254 characters; a rule outside the rule-name
+  * pattern; U+0000 in any text. A key is refused so before it is looked up. A row is read with every value or not at
+  * all. An identity row is read for a decision, written and deleted only after `lockDirectory`. The four members have
+  * a body that refuses, so that a view which wraps a store and states nothing of them keeps compiling
+  * (`AccountReads.unstated`); every store of the library states each.
   */
 private[auth] trait ImperativeUserRepository {
   /** Level 1 of the lock order (design D22): the same exclusion as `AccountRepository.lockDirectory`. */
@@ -40,6 +50,13 @@ private[auth] trait ImperativeUserRepository {
   def deleteEnrollment(id: String): Unit
   /** Deletes every row with `expiresAt <= now`. */
   def deleteExpiredEnrollments(now: Instant): Unit
+  /** Every identity row, by `key.digest`. */
+  def identities: Vector[StoredIdentity] = AccountReads.unstated("identities")
+  def identity(key: IdentityKey): Option[StoredIdentity] = AccountReads.unstated("identity")
+  /** Stores the row under its key: inserts it, or replaces the row of that key. */
+  def putIdentity(row: StoredIdentity): Unit = AccountReads.unstated("putIdentity")
+  /** Nothing changes when no row has the key. */
+  def deleteIdentity(key: IdentityKey): Unit = AccountReads.unstated("deleteIdentity")
 }
 
 /** Service-owned sessions, tokens, owner locks and projections, in the caller's transaction.
@@ -62,6 +79,10 @@ trait AccountSessions {
   def live(session: AccountCredential): Boolean
   /** Creates a browser session for the verified `user` and revokes the presented session `replaced` when it is valid. */
   def establish(user: AccountUser, replaced: Option[String]): AccountSession
+  /** `establish`, for a session that is live only before `lifetime` has passed since its creation, by the store's
+    * clock. The owner's sessions that are past their end are removed with it. A wrapper of sessions passes it on; one
+    * that states nothing of it refuses (`AccountReads.unstated`). */
+  def establishEnding(user: AccountUser, replaced: Option[String], lifetime: Duration): AccountSession = AccountReads.unstated("establishEnding")
   def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit
   /** Haystack/Manure: marks issued tokens revoked. Chronicle: nothing (its disabled-owner gate applies). */
   def revokeTokens(userId: String): Unit
@@ -126,14 +147,41 @@ enum TotpState(val text: String) {
   case Ok extends TotpState("ok")
   /** The stored secret cannot be decrypted with the loaded key. */
   case Unavailable extends TotpState("unavailable")
+  /** The account has no authenticator of its own (`ownCredentials` is false): the word a declared user has. */
+  case Absent extends TotpState("none")
 }
-final case class ProfileDetails(email: String, totpRequired: Boolean, totp: TotpState)
-/** `imperative` is empty for a declarative user, whose credentials are owned by configuration. */
-final case class AccountProfile(user: AccountUser, admin: Boolean, imperative: Option[ProfileDetails])
+/** An identity of provider sign-in as a listing gives it. `label`: the configured label of its provider, or the
+  * provider's name when it is no longer configured. `login`, `name`, `email`: what the provider reported at the last
+  * check. `checkedAt`, `outcome`, `rule`: of the last check; none for an identity that configuration assigns to a
+  * declared user and that has not signed in here. */
+final case class ListedIdentity(key: IdentityKey, label: String, login: Option[String], name: Option[String], email: Option[String],
+  checkedAt: Option[Instant], outcome: Option[RuleOutcome], rule: Option[String])
+/** Where an account stands by the last judgement of its identity: admitted; sent to review and approved by an
+  * administrator, or waiting for one; denied. */
+enum SignInStanding(val text: String) {
+  case Admitted extends SignInStanding("admitted")
+  case Approved extends SignInStanding("approved")
+  case Waiting extends SignInStanding("waiting")
+  case Denied extends SignInStanding("denied")
+}
+/** What the users list says of an account's provider sign-in. `identities`: of an imperative account the identity
+  * rows that bind it, of a declared user the identities configuration assigns to it. `standing`: by the identity row
+  * of the latest check; none for an account without one. */
+final case class ListedSignIn(identities: Vector[ListedIdentity], standing: Option[SignInStanding])
+/** `ownCredentials`: whether the account has a password and an authenticator of its own; for one that has none,
+  * `totpRequired` is false and `totp` is `Absent`. */
+final case class ProfileDetails(email: String, totpRequired: Boolean, totp: TotpState, ownCredentials: Boolean)
+/** `imperative` is empty for a declarative user, whose credentials are owned by configuration. `identities`: the
+  * account's identities of provider sign-in, as the users list has them; empty for an account without one. */
+final case class AccountProfile(user: AccountUser, admin: Boolean, imperative: Option[ProfileDetails], identities: Vector[ListedIdentity])
+/** `ownCredentials`: as in `ProfileDetails`; for an account that has none, `locked` is false as well: nothing is
+  * counted on its counters by a way in. */
 final case class ListedDetails(email: String, createdAt: Instant, createdVia: CreatedVia, createdBy: Option[String],
-  approvedBy: Option[String], totpRequired: Boolean, totp: TotpState, locked: Boolean, pendingEnrollment: Option[EnrollmentKind])
+  approvedBy: Option[String], totpRequired: Boolean, totp: TotpState, locked: Boolean, pendingEnrollment: Option[EnrollmentKind], ownCredentials: Boolean)
+/** `signIn`: present for every account of a list exactly while provider sign-in is configured or the store holds an
+  * identity row, and absent otherwise. */
 final case class ListedAccount(id: String, login: Option[String], displayName: String, userType: String, origin: AccountOrigin,
-  status: AccountStatus, admin: Boolean, imperative: Option[ListedDetails])
+  status: AccountStatus, admin: Boolean, imperative: Option[ListedDetails], signIn: Option[ListedSignIn])
 final case class EnrollmentInfo(username: String, kind: EnrollmentKind, expiresAt: Instant)
 final case class ListedEnrollment(id: String, username: String, kind: EnrollmentKind, createdBy: String, createdAt: Instant, expiresAt: Instant)
 /** The code is returned once and stored nowhere. */

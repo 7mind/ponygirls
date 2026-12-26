@@ -234,6 +234,10 @@ abstract class AccountStorageContract(repo: Repo.AxisChoiceDef) extends AccountS
     def sessionOwner(secret: String): Option[String] = { asked.add("sessionOwner"); library.sessionOwner(secret) }
     def live(session: AccountCredential): Boolean = { asked.add("live"); library.live(session) }
     def establish(user: AccountUser, replaced: Option[String]): AccountSession = { asked.add(s"establish:${user.id}"); library.establish(user, replaced) }
+    override def establishEnding(user: AccountUser, replaced: Option[String], lifetime: java.time.Duration): AccountSession = {
+      asked.add(s"establishEnding:${user.id}")
+      library.establishEnding(user, replaced, lifetime)
+    }
     def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = { asked.add(s"revokeSessions:$userId"); library.revokeSessions(userId, keep) }
     def revokeTokens(userId: String): Unit = { asked.add(s"revokeTokens:$userId"); library.revokeTokens(userId) }
     def activated(user: AccountUser): Unit = { asked.add(s"activated:${user.id}"); library.activated(user) }
@@ -739,7 +743,8 @@ private[auth] final class PostgresStorageFixture(using IORuntime) extends Storag
   }
   private def empty(): Unit = committed { c =>
     Using.resource(c.createStatement())(_.execute("""TRUNCATE ponygirls_imperative_users,ponygirls_imperative_enrollments,
-      ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens,ponygirls_indexing_preferences"""))
+      ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens,ponygirls_indexing_preferences,
+      ponygirls_account_identities"""))
     ()
   }
   def withStorage(body: AccountStorage => Unit): Unit = {

@@ -1,6 +1,7 @@
 package ponygirls.auth
 
 import java.sql.Connection
+import java.time.Duration
 
 /** `AccountSessions` over the shared account tables of `AccountSql` (Haystack, Manure), and the shared part of
   * `IdentityHistory`. `ownerKey` maps a public user id to its owner key in those tables (Haystack: the identity;
@@ -35,10 +36,12 @@ final class SharedAccountSessions(c: Connection, ownerKey: String => String, dir
       .flatMap(owner => directory().find(user => ownerKey(user.id) == owner).map(_.id))
   def live(session: AccountCredential): Boolean =
     sql.live(c, keyed(directory()), ownerKey(session.userId), session.tokenId, session.digest)
-  def establish(user: AccountUser, replaced: Option[String]): AccountSession = establishing(user, replaced).session
-  /** `establish` with the session it replaced. */
-  def establishing(user: AccountUser, replaced: Option[String]): AccountLogin = {
-    val login = sql.establish(c, keyed(directory().filterNot(_.id == user.id) :+ user), ownerKey(user.id), replaced)
+  def establish(user: AccountUser, replaced: Option[String]): AccountSession = establishing(user, replaced, None).session
+  override def establishEnding(user: AccountUser, replaced: Option[String], lifetime: Duration): AccountSession = establishing(user, replaced, Some(lifetime)).session
+  /** `establish` with the session it replaced; with a `lifetime`, `establishEnding`. */
+  def establishing(user: AccountUser, replaced: Option[String], lifetime: Option[Duration]): AccountLogin = {
+    val users = keyed(directory().filterNot(_.id == user.id) :+ user)
+    val login = lifetime.fold(sql.establish(c, users, ownerKey(user.id), replaced))(sql.establishEnding(c, users, ownerKey(user.id), replaced, _))
     AccountLogin(login.session.copy(credential = login.session.credential.copy(userId = user.id)), login.replaced)
   }
   def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = sql.revokeSessions(c, ownerKey(userId), keep.map(keyed))
@@ -65,18 +68,20 @@ final class LifecycleRecord private[auth] () {
 }
 
 /** The imperative core's sessions over the library's own of a store (`shared`, with its `establishing`, which also
-  * answers the session a sign-in replaced), recording for the lifecycle what they end and change: the session a
+  * answers the session a sign-in replaced and takes the lifetime of a session that has an end), recording for the lifecycle what they end and change: the session a
   * sign-in replaced, and the account whose sessions or tokens are revoked, that becomes active, whose password,
   * enabled state or administrator flag changed. */
-private[auth] final class RecordingSessions(shared: AccountSessions, establishing: (AccountUser, Option[String]) => AccountLogin, record: LifecycleRecord) extends AccountSessions {
+private[auth] final class RecordingSessions(shared: AccountSessions, establishing: (AccountUser, Option[String], Option[Duration]) => AccountLogin, record: LifecycleRecord)
+  extends AccountSessions {
   def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = shared.lockOwners(declarative, imperative)
   def sessionOwner(secret: String): Option[String] = shared.sessionOwner(secret)
   def live(session: AccountCredential): Boolean = shared.live(session)
-  def establish(user: AccountUser, replaced: Option[String]): AccountSession = {
-    val login = establishing(user, replaced)
+  private def recorded(login: AccountLogin): AccountSession = {
     login.replaced.foreach(previous => record.ended(previous.tokenId))
     login.session
   }
+  def establish(user: AccountUser, replaced: Option[String]): AccountSession = recorded(establishing(user, replaced, None))
+  override def establishEnding(user: AccountUser, replaced: Option[String], lifetime: Duration): AccountSession = recorded(establishing(user, replaced, Some(lifetime)))
   def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = { shared.revokeSessions(userId, keep); record.changed(userId) }
   def revokeTokens(userId: String): Unit = { shared.revokeTokens(userId); record.changed(userId) }
   def activated(user: AccountUser): Unit = { shared.activated(user); record.changed(user.id) }

@@ -3,10 +3,11 @@ package ponygirls.auth.mongodb
 import com.mongodb.client.model.Filters
 import java.time.Instant
 import ponygirls.auth.{AccountFailure, AccountStatus, ImperativeUserRepository, RowChecks, StoredEnrollment, StoredImperativeUser}
+import ponygirls.auth.sso.{IdentityKey, StoredIdentity}
 import ponygirls.mongodb.{Doc, Query}
 
 private[mongodb] final class ImperativeRows(rows: UnitRows) extends ImperativeUserRepository {
-  import MongoAccounts.{Enrollments, ImperativeUsers}
+  import MongoAccounts.{Enrollments, Identities, ImperativeUsers}
   import AccountDocuments.{Digest, ExpiresAt, Username, document}
   import UnitRows.lookup
 
@@ -54,5 +55,20 @@ private[mongodb] final class ImperativeRows(rows: UnitRows) extends ImperativeUs
   }
   def deleteExpiredEnrollments(now: Instant): Unit = rows.call {
     rows.all(Enrollments, Query(Filters.lte(ExpiresAt, Doc.instant(now)))).foreach(row => rows.delete(Enrollments, row.id))
+  }
+
+  override def identities: Vector[StoredIdentity] = rows.call(rows.all(Identities, Query.all).map(AccountDocuments.identity).sortBy(_.key.digest))
+  override def identity(key: IdentityKey): Option[StoredIdentity] = rows.call {
+    RowChecks.identity(key)
+    rows.get(Identities, key.digest).map(AccountDocuments.identity)
+  }
+  override def putIdentity(row: StoredIdentity): Unit = rows.call {
+    RowChecks.identity(row)
+    lookup((row.login ++ row.name ++ row.email).toSeq*)
+    rows.put(Identities, document(row))
+  }
+  override def deleteIdentity(key: IdentityKey): Unit = rows.call {
+    RowChecks.identity(key)
+    if (rows.get(Identities, key.digest).nonEmpty) { rows.delete(Identities, key.digest); () }
   }
 }

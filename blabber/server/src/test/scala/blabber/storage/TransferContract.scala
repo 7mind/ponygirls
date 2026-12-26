@@ -12,6 +12,7 @@ import java.nio.file.{Files, Path}
 import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import ponygirls.auth.{AccountRecord, Secrets}
+import ponygirls.auth.sso.{IdentityKey, ProviderName}
 import ponygirls.retrieval.{ManifestSource,RetrievalUnit}
 import ponygirls.retrieval.postgres.{BlabberLegacyCutoverCorpus as Historical, PostgresManifestLedger, RetrievalTables}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcFailure}
@@ -190,6 +191,9 @@ abstract class TransferContract extends munit.FunSuite {
         decode(repeat('00',12),'hex'),decode(repeat('00',36),'hex'),0,false,false,0,NULL,0,NULL,0,NULL,?,'signup',NULL,NULL,NULL,?,?)""", Start, Start, Start)
       Sql.update(c, "INSERT INTO ponygirls_imperative_enrollments VALUES ('enrollment-test',?,'eve','invite','root',?,?)", digest, Start, Start.plusSeconds(60))
       Sql.update(c, "INSERT INTO ponygirls_indexing_preferences(service,owner_key,user_choice,admin_override,epoch) VALUES ('blabber',?,true,NULL,7)", digest)
+      Sql.update(c, """INSERT INTO ponygirls_account_identities(key,provider,scope,subject,account,login,name,email,outcome,rule,created_at,checked_at)
+        VALUES (?,'acme','tenant-test','subject-test',NULL,'test.login',NULL,NULL,'admit',NULL,?,?)""",
+        IdentityKey(ProviderName.parse("acme").get, "tenant-test", "subject-test").digest, Start, Start.plusSeconds(60))
       new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, SearchIndex.Namespace).on(c).adopt(ManifestData, ManifestSource.Reported, Start)
       assert(next.seq > first.seq)
     }

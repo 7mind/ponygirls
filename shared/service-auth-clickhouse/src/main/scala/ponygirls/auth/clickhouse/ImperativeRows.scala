@@ -2,10 +2,11 @@ package ponygirls.auth.clickhouse
 
 import java.time.Instant
 import ponygirls.auth.{AccountFailure, AccountStatus, ImperativeUserRepository, RowChecks, StoredEnrollment, StoredImperativeUser}
+import ponygirls.auth.sso.{IdentityKey, StoredIdentity}
 
-/** [[ImperativeUserRepository]] over the rows of one unit of work of the engine ([[UnitRows]]): the imperative users
-  * and the pending invitations and resets, as `PostgresImperativeUsers` keeps them in the tables of
-  * `ImperativeAccountSql`. The imperative core runs over it unchanged.
+/** [[ImperativeUserRepository]] over the rows of one unit of work of the engine ([[UnitRows]]): the imperative users,
+  * the pending invitations and resets and the identities of provider sign-in, as `PostgresImperativeUsers` keeps them
+  * in the tables of `ImperativeAccountSql`. The imperative core runs over it unchanged.
   *
   * What the tables keep by a constraint is kept here inside the unit, by a read of the unit's state before the write,
   * and holds against every other unit by the engine, as [[AccountRows]] says: in one process by the queue of units
@@ -13,12 +14,13 @@ import ponygirls.auth.{AccountFailure, AccountStatus, ImperativeUserRepository, 
   * (`conflict-with-writer`; nothing of it exists).
   *  - '''Unique.''' A user by id: `insertUser` refuses a stored id as `username-unavailable` and adopts nothing. An
   *    enrollment by id, by digest and by username: `putEnrollment` replaces the row of its username and refuses, as a
-  *    fault, an id or a digest that another username's row holds.
+  *    fault, an id or a digest that another username's row holds. An identity by its key: `putIdentity` writes the row
+  *    under the key's digest, over the row of that key.
   *  - '''Values.''' The checks of the two tables, by the rules the in-memory rows use ([[RowChecks]]): a user id outside
   *    the username pattern, an e-mail address shorter than 3 or longer than 254 characters, a negative failure
   *    counter, a pending administrator, a digest that is not 64 lower-case hexadecimal digits, U+0000 in a text to
   *    store or to look up. Refused in addition, where PostgreSQL does not: text that UTF-8 cannot encode, and an empty
-  *    enrollment id.
+  *    enrollment id. Of an identity what `RowChecks.identity` refuses, and a display value that UTF-8 cannot encode.
   *  - '''Compare-and-set.''' `updateUser` needs its one stored row and `deleteUser` its one pending row, read in this
   *    unit; without it the unit ends as `unavailable`. The change lands only if nothing committed since that read.
   *  - '''Exclusion.''' `lockDirectory` has nothing to take: see [[AccountRows]].
@@ -28,7 +30,7 @@ import ponygirls.auth.{AccountFailure, AccountStatus, ImperativeUserRepository, 
   * the keys' bytes is that order).
   */
 private[clickhouse] final class ImperativeRows(rows: UnitRows) extends ImperativeUserRepository {
-  import AccountKinds.{Enrollment, ImperativeUser}
+  import AccountKinds.{Enrollment, Identity, ImperativeUser}
   import RowChecks.{checked, refuse, texts}
   import UnitRows.{lookup, wellFormed}
 
@@ -96,5 +98,25 @@ private[clickhouse] final class ImperativeRows(rows: UnitRows) extends Imperativ
   }
   def deleteExpiredEnrollments(now: Instant): Unit = rows.call {
     allEnrollments.filterNot(_.expiresAt.isAfter(now)).foreach(row => rows.delete(Enrollment, row.id))
+  }
+
+  private def storedIdentity(key: String, body: String): StoredIdentity = {
+    val row = AccountCodecs.identity(Identity, body)
+    RowChecks.identity(row.key)
+    keyed(Identity, row, row.key.digest, key)
+  }
+  override def identities: Vector[StoredIdentity] = rows.call(rows.all(Identity, "").map(storedIdentity))
+  override def identity(key: IdentityKey): Option[StoredIdentity] = rows.call {
+    RowChecks.identity(key)
+    rows.get(Identity, key.digest).map(storedIdentity(key.digest, _))
+  }
+  override def putIdentity(row: StoredIdentity): Unit = rows.call {
+    RowChecks.identity(row)
+    wellFormed((row.login ++ row.name ++ row.email).toSeq*)
+    rows.put(Identity, row.key.digest, AccountCodecs.encode(row))
+  }
+  override def deleteIdentity(key: IdentityKey): Unit = rows.call {
+    RowChecks.identity(key)
+    if (rows.get(Identity, key.digest).nonEmpty) rows.delete(Identity, key.digest)
   }
 }

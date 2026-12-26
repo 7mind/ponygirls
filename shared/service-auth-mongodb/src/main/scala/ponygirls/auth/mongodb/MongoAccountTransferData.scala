@@ -8,7 +8,7 @@ import ponygirls.mongodb.{Index, Stored, WriteCost}
 /** A pure inspection and restartable representation for offline transfer staging. It contains credentials;
   * it is not a journal token or a diagnostic. Promotion still uses `MongoAccounts.imported`. */
 object MongoAccountTransferData {
-  import MongoAccounts.{Enrollments, Fingerprints, ImperativeUsers, Preferences, Sessions, Tokens}
+  import MongoAccounts.{Enrollments, Fingerprints, Identities, ImperativeUsers, Preferences, Sessions, Tokens}
 
   def catalogue: Map[String, Vector[Index]] = MongoAccounts.LayoutIndexes
 
@@ -36,6 +36,10 @@ object MongoAccountTransferData {
         RowChecks.hex64(r.ownerKey)
         if (r.service != service || r.row.epoch < 0) invalid
         row(Preferences, PreferenceRows.document(PreferenceRows.prefix(service) + r.ownerKey, r.row))
+      case r: AccountRecord.Identity =>
+        RowChecks.identity(r.row)
+        UnitRows.lookup((r.row.login ++ r.row.name ++ r.row.email).toSeq*)
+        row(Identities, document(r.row))
     } catch { case _: IllegalStateException | _: AccountDocuments.InstantOutsideRange => invalid }
     if (rebuild(service, record.kind, encoded.document) != record) invalid
     encoded
@@ -52,6 +56,7 @@ object MongoAccountTransferData {
       val prefix = PreferenceRows.prefix(service)
       if (!held.id.startsWith(prefix)) invalid
       new AccountRecord.Preference(service, held.id.drop(prefix.length), PreferenceRows.decode(held))
+    case AccountRecord.Identities => new AccountRecord.Identity(AccountDocuments.identity(Stored(Identities, document)))
     case _ => invalid
   }
 }

@@ -1,6 +1,7 @@
 package ponygirls.auth
 
-import java.time.{Clock, Instant, ZoneOffset}
+import java.time.{Clock, Duration, Instant, ZoneOffset}
+import java.time.temporal.ChronoUnit
 import ponygirls.testkit.BackendSpec
 import scala.util.Try
 
@@ -205,7 +206,7 @@ trait AccountRulesContract extends BackendSpec { self: AccountContract =>
     }
   }
 
-  rowsCase("a session's end: a session is live only before its end, by the store's clock and by no other, at every use; one without an end never asks the store's clock; no operation gives a session an end") { withRepository =>
+  rowsCase("a session's end: a session is live only before its end, by the store's clock and by no other, at every use; one without an end never asks the store's clock; a sign-in without a lifetime gives a session no end") { withRepository =>
     withRepository { repository =>
       val now = repository.now
       val (ahead, aheadSession) = storedSession(repository, "ahead", Some(now.plusSeconds(3600)))
@@ -240,6 +241,48 @@ trait AccountRulesContract extends BackendSpec { self: AccountContract =>
       // An installation that changes its scope removes the session past its end with those that are not live.
       accounts.reconcile(users.filterNot(_.id == "bob"))
       assertEquals(Vector(behindSession, aheadSession, endlessSession).map(session => repository.session(session.digest).nonEmpty), Vector(false, true, true))
+    }
+  }
+
+  rowsCase("a session's end from its sign-in: `establish` with a lifetime ends the session that long after the store's clock, whatever the clock of the account logic says, removes the owner's sessions that are past their end and tells the service of each; without a lifetime it asks the store's clock nothing and removes nothing") { withRepository =>
+    withRepository { repository =>
+      val lifetime = Duration.ofHours(7)
+      // The clock of the account logic, a lifetime and more from the store's in either direction, sets nothing.
+      Vector("1999-01-01T00:00:00Z", "2999-01-01T00:00:00Z").map(Instant.parse).foreach { elsewhere =>
+        val accounts = new Accounts(repository, Clock.fixed(elsewhere, ZoneOffset.UTC))
+        val before = repository.now
+        val made = accounts.establish(users, "alice", None, Some(lifetime)).session
+        val after = repository.now
+        val end = repository.session(made.credential.digest).flatMap(_.expiresAt).getOrElse(fail("the session has no end"))
+        assert(!end.isBefore(before.plus(lifetime).truncatedTo(ChronoUnit.MICROS)) && !end.isAfter(after.plus(lifetime)), s"$end is not $lifetime after the store's clock")
+        assertEquals(accounts.browser(users, made.secret), Some(made.credential))
+      }
+      val now = repository.now
+      val (_, behind) = storedSession(repository, "behind", Some(now.minusSeconds(3600)))
+      val (_, ahead) = storedSession(repository, "ahead", Some(now.plusSeconds(3600)))
+      val (_, endless) = storedSession(repository, "endless", None)
+      val bobBehind = StoredSession("session-bob-behind", "bob", Secrets.digest("synthetic-bob-behind"), Secrets.digest(hash), Some(now.minusSeconds(3600)))
+      repository.insertSession(bobBehind)
+      val told = Vector.newBuilder[(String, String)]
+      val effects = new AccountEffects {
+        def installing(): Unit = ()
+        def sessionEnded(owner: String, sessionId: String): Unit = told += owner -> sessionId
+      }
+      val recording = new RecordingAccounts(repository)
+      new Accounts(recording, Clock.systemUTC(), AccountRules.standard, effects).establish(users, "alice", None, Some(lifetime))
+      assertEquals(recording.calls.count(_ == "now"), 1)
+      assertEquals(told.result(), Vector("alice" -> behind.tokenId))
+      assertEquals(Vector(behind, ahead, endless).map(session => repository.session(session.digest).nonEmpty), Vector(false, true, true))
+      assert(repository.session(bobBehind.digest).nonEmpty, "a session of another owner is not this sign-in's to remove")
+      // Without a lifetime: the sign-in of before, which asks the store no time and so removes no session past its end.
+      val (_, late) = storedSession(repository, "late", Some(now.minusSeconds(60)))
+      val silent = new RecordingAccounts(repository)
+      val plain = new Accounts(silent, Clock.systemUTC(), AccountRules.standard, effects).establish(users, "alice", None).session
+      assertEquals(silent.calls.count(_ == "now"), 0)
+      assertEquals((repository.session(plain.credential.digest).map(_.expiresAt), repository.session(late.digest).nonEmpty), (Some(None), true))
+      assertEquals(told.result().size, 1)
+      // A lifetime that is none is refused before anything is read.
+      Vector(Duration.ZERO, Duration.ofSeconds(-1)).foreach(length => rejected("config")(new Accounts(repository).establish(users, "alice", None, Some(length))))
     }
   }
 
@@ -371,5 +414,25 @@ final class MemoryAccountClockSuite extends munit.FunSuite {
     // The rows' clock set back to just before the end: the row was not removed, and the session is live.
     rowsClock.now = end.minusNanos(1)
     assert(accounts.browser(users, secret).nonEmpty)
+  }
+
+  test("in memory a session made with a lifetime is live until the rows' clock has moved by the lifetime, and not from then on; a sign-in at the very end of another session of the owner removes it") {
+    val hash = Password.hash("synthetic-account-password".toCharArray)
+    val users = Vector(AccountUser("alice", "human", "Alice", Some("alice"), Some(hash), true, AccountOrigin.Declarative))
+    val rowsClock = new AccountTransferSupport.MovableClock(Instant.parse("2026-01-01T00:00:00Z"))
+    val repository = new MemoryAccounts(rowsClock)
+    // The account logic's clock stands still, a year before the rows'.
+    val accounts = new Accounts(repository, Clock.fixed(Instant.parse("2025-01-01T00:00:00Z"), ZoneOffset.UTC))
+    accounts.reconcile(users)
+    val first = accounts.establish(users, "alice", None, Some(Duration.ofSeconds(3600))).session
+    assertEquals(repository.session(first.credential.digest).flatMap(_.expiresAt), Some(Instant.parse("2026-01-01T01:00:00Z")))
+    rowsClock.advance(3599)
+    assert(accounts.browser(users, first.secret).nonEmpty, "a second before its end")
+    val second = accounts.establish(users, "alice", None, Some(Duration.ofSeconds(60))).session
+    assert(repository.session(first.credential.digest).nonEmpty, "a session before its end is not removed")
+    rowsClock.advance(1)
+    assertEquals(accounts.browser(users, first.secret), None, "at its end")
+    accounts.establish(users, "alice", None, Some(Duration.ofSeconds(60)))
+    assertEquals((repository.session(first.credential.digest), repository.session(second.credential.digest).nonEmpty), (None, true))
   }
 }

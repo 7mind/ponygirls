@@ -76,7 +76,8 @@ final class PostgresSignInExclusionSuite extends munit.FunSuite {
     ImperativeAccountSql.initialize(c)
     IndexingPreferenceSql.initialize(c)
     Using.resource(c.createStatement())(_.execute("""TRUNCATE ponygirls_imperative_users,ponygirls_imperative_enrollments,
-      ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens,ponygirls_indexing_preferences"""))
+      ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens,ponygirls_indexing_preferences,
+      ponygirls_account_identities"""))
     ()
   }
   /** As `AccountRaceSuite` waits: until `waiters` backends wait for a lock that the backend `holder` holds. */

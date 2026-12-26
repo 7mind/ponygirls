@@ -111,10 +111,11 @@ test('migrate-store carries a store a server on PostgreSQL filled into an empty 
       return {answered,read};
     });
     // The server is stopped. The file may select either store: the command reads both sections.
-    const counts='revisions=3 writes=4 fingerprints=2 sessions=0 tokens=0 imperative-users=0 enrollments=0 preferences=0';
+    const counts='revisions=3 writes=4 fingerprints=2 sessions=0 tokens=0 imperative-users=0 enrollments=0 preferences=0 identities=0';
     assert.deepEqual(await run('migrate-store',onPostgres),{code:0,stdout:'',stderr:[`source ${counts}`,'target begun','copy kind=revisions piece=1 records=3','copy kind=writes piece=2 records=4',
       'copy kind=accounts piece=3 records=2','copy kind=accounts piece=4 records=0','copy kind=accounts piece=5 records=0','copy kind=accounts piece=6 records=0','copy kind=accounts piece=7 records=0',
-      'copy kind=accounts piece=8 records=0',`verify content ${counts}`,'verify answers items=2 revisions=3','verify source unchanged','retire source','complete pieces=8'].map(line=>'haystack migrate-store '+line)});
+      'copy kind=accounts piece=8 records=0','copy kind=accounts piece=9 records=0',`verify content ${counts}`,'verify answers items=2 revisions=3','verify source unchanged','retire source',
+      'complete pieces=9'].map(line=>'haystack migrate-store '+line)});
     // No server starts on PostgreSQL any more: one line, which names the ClickHouse store and the time; check-config judges the file alone.
     const quoted=text=>text.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
     const retired=new RegExp('^haystack failure stage=migrate code=config error=Fault message="the store was migrated to '+quoted(`${clickhouse.url}/${database}`)+

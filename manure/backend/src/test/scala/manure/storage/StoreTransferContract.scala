@@ -12,6 +12,7 @@ import manure.storage.postgres.PostgresTransfer
 import io.circe.Json
 import io.circe.syntax.*
 import ponygirls.auth.{AccountSession,AttemptLimiter}
+import ponygirls.auth.sso.{IdentityKey,ProviderName}
 import ponygirls.retrieval.{EmbeddingManifest,EmbeddingSpace,ManifestSource}
 import ponygirls.retrieval.postgres.{ManureLegacyCutoverCorpus as Historical,RetrievalTables}
 import ponygirls.runtime.JdbcDatabase
@@ -322,6 +323,11 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
       }
       _ <- service.postgresDiagnostics.get.database.transaction { c =>
         PostgresSearch.ledger.on(c).adopt(adopted,ManifestSource.Declared,Instant.parse("2026-01-02T03:04:05Z"))
+        // An identity of provider sign-in, as the account library's table keeps one: the transfer carries the
+        // library's rows through the library, and a target that dropped this one differs from the source by its digest.
+        Jdbc.exec(c,"""INSERT INTO ponygirls_account_identities(key,provider,scope,subject,account,login,name,email,outcome,rule,created_at,checked_at)
+          VALUES (?,'acme','tenant-transfer','subject-transfer',NULL,'transfer.login',NULL,NULL,'admit',NULL,
+          '2026-01-02T03:04:05.678901Z','2026-01-03T04:05:06.789012Z')""",IdentityKey(ProviderName.parse("acme").get,"tenant-transfer","subject-transfer").digest)
         for table <- Vector("enabled_accounts","memberships","source_admission","extra_attributes") do
           assertEquals(Jdbc.rows(c,s"SELECT count(*) FROM pony_retrieval_$table")(_.getLong(1)).head,0L,table)
       }

@@ -1,6 +1,7 @@
 package ponygirls.auth
 
 import java.time.{Duration, Instant}
+import ponygirls.auth.sso.ExternalSignIn
 
 /** Lifecycle of an imperative account. `Pending` is outside the directory and never held authority;
   * `Disabled` is administrative and reversible. Declarative users are listed as `Active` or `Disabled`.
@@ -76,6 +77,10 @@ private[auth] final case class StoredImperativeUser(id: String, status: AccountS
     case FailurePath.Recovery => recoveryFailures
     case FailurePath.Totp => totpFailures
   }
+  /** Whether the account has a password and an authenticator of its own: false for an account that a provider sign-in
+    * made, on whose authenticator every step counts as spent (`ImperativeAccounts.NoAuthenticator`). The library's one
+    * test for it: such an account is never signed in by a password, whatever its hash. */
+  def ownCredentials: Boolean = totpLastStep != ImperativeAccounts.NoAuthenticator
   def withCounter(path: FailurePath, value: FailureCounter): StoredImperativeUser = path match {
     case FailurePath.Password => copy(passwordFailures = value)
     case FailurePath.Recovery => copy(recoveryFailures = value)
@@ -102,6 +107,9 @@ object ImperativePolicy {
   val MinimumEnrollmentTtl: Duration = Duration.ofSeconds(300)
   val MaximumEnrollmentTtl: Duration = Duration.ofSeconds(604800)
   val IssuerMaximumLength = 64
+  /** The stored address of an account whose provider reported none that is valid: of the form of an address, and no
+    * mailbox. */
+  val UnreportedEmail = "unreported@invalid"
 
   /** ASCII lower-casing only: names are compared the way the username pattern spells them. */
   def fold(value: String): String = value.map(c => if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c)
@@ -120,14 +128,21 @@ object ImperativePolicy {
 
 /** Exists only while the master switch `accounts.enable` is on; adapters hold `Option[ImperativeSettings]`.
   * `signup` governs self-registration, `enrollment` governs invitations; credential resets follow the master switch.
+  * `sso`: provider sign-in as configured, present exactly while it is on.
   */
 final case class ImperativeSettings(service: String, signup: Boolean, requireApproval: Boolean, enrollment: Boolean, maxUsers: Int,
-  enrollmentTtl: Duration, issuer: String, reservedUsernames: Set[String], vault: TotpVault) {
+  enrollmentTtl: Duration, issuer: String, reservedUsernames: Set[String], vault: TotpVault, sso: Option[ExternalSignIn]) {
   import ImperativePolicy.*
   if (service.isEmpty || maxUsers < 1 || maxUsers > HardUserCeiling ||
       enrollmentTtl.compareTo(MinimumEnrollmentTtl) < 0 || enrollmentTtl.compareTo(MaximumEnrollmentTtl) > 0 ||
       issuer.isEmpty || issuer.length > IssuerMaximumLength || issuer.exists(c => c.isControl || c == ':') ||
       !reservedUsernames.forall(validUsername)) throw AccountFailure("config")
+}
+object ImperativeSettings {
+  /** Settings without provider sign-in: the construction of before it. */
+  def apply(service: String, signup: Boolean, requireApproval: Boolean, enrollment: Boolean, maxUsers: Int, enrollmentTtl: Duration, issuer: String,
+    reservedUsernames: Set[String], vault: TotpVault): ImperativeSettings =
+    ImperativeSettings(service, signup, requireApproval, enrollment, maxUsers, enrollmentTtl, issuer, reservedUsernames, vault, None)
 }
 
 /** The declarative users of the service configuration and which of them are administrators. */
