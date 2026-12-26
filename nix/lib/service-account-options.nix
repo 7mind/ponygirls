@@ -48,7 +48,7 @@ let
   };
   providerOptions = { name, ... }: {
     options = {
-      enable = mkOption { type = types.bool; default = true; description = "Whether this provider is offered for sign-in. A provider that is switched off stays configured: rules and identities may name it."; };
+      enable = mkOption { type = types.bool; default = true; description = "Whether this provider is offered for sign-in. A provider that is switched off stays configured: rules and identities may name it, its settings are checked as before, and its secret and trust files must still exist when the service starts."; };
       kind = mkOption { type = types.str; default = "oidc"; description = "\"oidc\", \"github\", or a kind that a deployment links into the service; such a kind is configured by settings."; };
       label = mkOption { type = types.str; default = name; description = "The text of the provider's button: 1 to 32 printable characters."; };
       oidc = oidcOptions;
