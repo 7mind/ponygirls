@@ -27,6 +27,21 @@
   probe, so every tool of a sandboxed child returns `SANDBOX_UNAVAILABLE`
   until bwrap is allowed.
 
+## Model-facing IDs
+
+Agent, task-run, message and join references are decimal strings, assigned
+from the Pi profile's `model-ids/references.sqlite` and scoped to the governing
+session and ID kind. Keep that file with the profile when moving a session.
+A reference grants no access: the supervisor still checks visibility, ownership,
+task association and question state. The worker channel, journal, history feed,
+mailbox receipts and filesystem paths retain their native identities. Review and
+candidate names such as `review-1` and `candidate-1` remain local to the run.
+
+No transcript migration is required. The tools accept native UUIDs from older
+turns. A live tree retained across an upgrade by `/reload` may still produce UUIDs
+in its workers, notices or reviewer feedback until restart. If a command was
+accepted but displaying its IDs failed, inspect the tree before repeating it.
+
 ## Supervisor recovery procedure
 
 1. Inspect `list_agents` and capacity feedback before solo fallback. Its

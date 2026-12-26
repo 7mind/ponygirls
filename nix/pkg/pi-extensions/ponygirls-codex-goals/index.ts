@@ -10,7 +10,8 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { defineTool, keyText, SessionManager } from "@earendil-works/pi-coding-agent";
+import { defineTool, getAgentDir, keyText, SessionManager } from "@earendil-works/pi-coding-agent";
+import { profileIds, sessionIds } from "../model-ids.ts";
 import { Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, CustomViewToggle, PONY_ENTER, PONY_ORDER, providePonyEntry } from "@ponygirls/pi-ui";
 
@@ -45,7 +46,7 @@ import {
   type GoalStore,
   type SidecarEnvelope,
 } from "./src/store.ts";
-import { handleCreateGoal, handleGetGoal, handleUpdateGoal } from "./src/tools.ts";
+import { handleCreateGoal, handleGetGoal, handleUpdateGoal, statePayload } from "./src/tools.ts";
 import { GOAL_GLYPH, GOAL_STATUS_KEY, goalBadge, goalOverview, UNSAVED_SESSION_OVERVIEW } from "./src/status.ts";
 import { renderGoalCall, renderGoalResult } from "./src/tool-lines.ts";
 import {
@@ -341,14 +342,17 @@ export default function (pi: ExtensionAPI): void {
           { triggerTurn: true, deliverAs: "followUp" },
         );
       },
-      sendNotice: (content) => {
-        pi.appendEntry(GOAL_NOTICE_TYPE, { text: content, at: clk.nowIso() });
+      sendNotice: (content, metadata) => {
+        pi.appendEntry(GOAL_NOTICE_TYPE, { ...metadata, text: content, at: clk.nowIso() });
       },
       appendCommitMeta: (meta) => {
         pi.appendEntry(COMMIT_META_TYPE, meta);
       },
     };
-    const controller = new GoalController(store, clk, sender);
+    const agentDir = getAgentDir();
+    const controller = new GoalController(store, clk, sender, {
+      ids: profileIds(agentDir, sessionId), sessions: sessionIds(agentDir),
+    });
     controller.everCommitted = ctx.sessionManager.getEntries().some((e) => e.type === "custom" && e.customType === COMMIT_META_TYPE && (e.data as { sessionId?: unknown }).sessionId === sessionId);
     const binding: SessionBinding = {
       sessionId,
@@ -432,7 +436,7 @@ export default function (pi: ExtensionAPI): void {
         pi,
         {
           customType: GOAL_CUSTOM_TYPE,
-          content: renderBudgetWrapup(goal, settled.envelope.revision),
+          content: renderBudgetWrapup(binding.controller.refs.ids, goal, settled.envelope.revision),
           display: true,
           details: {
             schemaVersion: 1,
@@ -488,7 +492,7 @@ export default function (pi: ExtensionAPI): void {
         }
         const outcome = await binding.controller.serialized(() => {
           const envelope = loadEnvelope(binding);
-          const outcome = handleCreateGoal(binding.store, envelope, params as unknown, clk, ctx.sessionManager.getEntries().length);
+          const outcome = handleCreateGoal(binding.store, envelope, params as unknown, clk, ctx.sessionManager.getEntries().length, binding.controller.refs.ids);
           if (!outcome.isError && outcome.state) {
             binding.controller.invalidate("tool:create");
             binding.controller.beginRun(outcome.state.id);
@@ -525,7 +529,7 @@ export default function (pi: ExtensionAPI): void {
           };
         }
         const envelope = loadEnvelope(binding);
-        const outcome = handleGetGoal(envelope);
+        const outcome = handleGetGoal(envelope, binding.controller.refs.ids);
         return {
           content: [{ type: "text" as const, text: outcome.content }],
           details: undefined,
@@ -569,23 +573,14 @@ export default function (pi: ExtensionAPI): void {
               remainingTokens: remaining,
               content: `update_goal rejected: token budget exhausted (used ${g.tokensUsed}${g.tokenBudget !== null ? ` of ${g.tokenBudget}` : ""}). The goal is now budget_limited; this is not completion.`,
               structuredContent: {
-                id: g.id,
-                objective: g.objective,
-                status: g.status,
-                tokenBudget: g.tokenBudget,
-                tokensUsed: g.tokensUsed,
-                timeUsedSeconds: g.timeUsedSeconds,
-                remainingTokens: remaining,
-                revision: settled.envelope.revision,
-                createdAt: g.createdAt,
-                updatedAt: g.updatedAt,
+                ...statePayload(g, settled.envelope.revision, binding.controller.refs.ids),
                 error: "budget exhausted",
               },
               isError: true,
             };
           }
           const envelope = settled.envelope;
-          return handleUpdateGoal(binding.store, envelope, params as unknown, clk);
+          return handleUpdateGoal(binding.store, envelope, params as unknown, clk, binding.controller.refs.ids);
         });
         if (!outcome.isError) {
           binding.controller.invalidate("tool:update");
@@ -869,7 +864,7 @@ export default function (pi: ExtensionAPI): void {
             pi,
             {
               customType: GOAL_CUSTOM_TYPE,
-              content: renderObjectiveUpdate(committed.value.goal!, committed.value.revision),
+              content: renderObjectiveUpdate(binding.controller.refs.ids, committed.value.goal!, committed.value.revision),
               display: true,
               details: {
                 schemaVersion: 1,
@@ -1197,14 +1192,10 @@ export default function (pi: ExtensionAPI): void {
       .serialized(() => {
         const envelope = loadEnvelope(binding);
         if (envelope.dispatch?.phase === "admitted") {
-          const content = renderStaleCancellation({
-            sessionId: binding.sessionId,
-            goalId: envelope.dispatch.goalId,
-            revision: envelope.dispatch.revision,
-            dispatchId: envelope.dispatch.dispatchId,
-            reason: "queued user input",
-          });
-          appendEvidence(binding, GOAL_NOTICE_TYPE, { text: content, at: clk.nowIso() });
+          const { sessionId, goalId, revision, dispatchId } = envelope.dispatch;
+          const meta = { sessionId, goalId, revision, dispatchId };
+          const content = renderStaleCancellation(binding.controller.refs, meta, "queued user input");
+          appendEvidence(binding, GOAL_NOTICE_TYPE, { ...meta, text: content, at: clk.nowIso() });
           const committed = binding.store.commit(envelope.revision, (c) => ({ ...c, dispatch: null }));
           if (committed.ok) binding.controller.invalidate("input");
         } else {
@@ -1239,36 +1230,23 @@ export default function (pi: ExtensionAPI): void {
     }
     const goal = envelope.goal;
     if (!goal || goal.status !== "active" || binding.controller.state.admissionDisabled || binding.controller.state.needsRecovery) return undefined;
-    binding.controller.beginRun(goal.id);
-    if (binding.pendingKickoff) {
-      binding.pendingKickoff = null;
-      return {
-        message: {
-          customType: GOAL_CUSTOM_TYPE,
-          content: renderKickoff(goal, envelope.revision),
-          display: true,
-          details: {
-            schemaVersion: 1,
-            sessionId: binding.sessionId,
-            goalId: goal.id,
-            revision: envelope.revision,
-            purpose: "kickoff",
-          },
-        },
-      };
+    const purpose = binding.pendingKickoff ? "kickoff" : "continuation";
+    let content: string;
+    try {
+      const { ids } = binding.controller.refs;
+      content = purpose === "kickoff" ? renderKickoff(ids, goal, envelope.revision) : renderContinuation(ids, goal, envelope.revision, 1);
+    } catch (error) {
+      binding.controller.disableAdmission();
+      throw error;
     }
+    binding.controller.beginRun(goal.id);
+    binding.pendingKickoff = null;
     return {
       message: {
         customType: GOAL_CUSTOM_TYPE,
-        content: renderContinuation(goal, envelope.revision, 1),
+        content,
         display: true,
-        details: {
-          schemaVersion: 1,
-          sessionId: binding.sessionId,
-          goalId: goal.id,
-          revision: envelope.revision,
-          purpose: "continuation",
-        },
+        details: { schemaVersion: 1, sessionId: binding.sessionId, goalId: goal.id, revision: envelope.revision, purpose },
       },
     };
   });
@@ -1302,8 +1280,16 @@ export default function (pi: ExtensionAPI): void {
         (dispatchId === undefined || envelope.dispatch?.dispatchId === dispatchId);
       if (!valid) {
         ctx.abort();
-        appendEvidence(binding, GOAL_NOTICE_TYPE, { text: renderStaleCancellation({ sessionId: binding.sessionId,
-          goalId: String(details?.goalId), revision: Number(details?.revision), dispatchId: String(dispatchId), reason: "stale delivered goal identity or revision" }), at: clk.nowIso() });
+        // Never allocate current-session references for an instruction belonging to another session.
+        const local = details?.sessionId === binding.sessionId;
+        const meta = {
+          sessionId: binding.sessionId,
+          goalId: local && typeof details.goalId === "string" ? details.goalId : undefined,
+          revision: Number(details?.revision),
+          dispatchId: local && typeof dispatchId === "string" ? dispatchId : undefined,
+        };
+        const text = renderStaleCancellation(binding.controller.refs, meta, "stale delivered goal identity or revision");
+        appendEvidence(binding, GOAL_NOTICE_TYPE, { ...meta, text, at: clk.nowIso() });
         return;
       }
       if (typeof dispatchId === "string") {
@@ -1390,7 +1376,7 @@ export default function (pi: ExtensionAPI): void {
           pi.sendMessage(
             {
               customType: GOAL_CUSTOM_TYPE,
-              content: renderBudgetWrapup(envelope.goal, envelope.revision),
+              content: renderBudgetWrapup(binding.controller.refs.ids, envelope.goal, envelope.revision),
               display: true,
               details: {
                 schemaVersion: 1,
@@ -1478,7 +1464,7 @@ export default function (pi: ExtensionAPI): void {
             pi.sendMessage(
               {
                 customType: GOAL_CUSTOM_TYPE,
-                content: renderBudgetWrapup(limited.value.goal, limited.value.revision),
+                content: renderBudgetWrapup(binding.controller.refs.ids, limited.value.goal, limited.value.revision),
                 display: true,
                 details: {
                   schemaVersion: 1,
@@ -1581,7 +1567,7 @@ export default function (pi: ExtensionAPI): void {
         pi.sendMessage(
           {
             customType: GOAL_CUSTOM_TYPE,
-            content: renderResync(envelope.goal, envelope.revision),
+            content: renderResync(binding.controller.refs.ids, envelope.goal, envelope.revision),
             display: true,
             details: {
               schemaVersion: 1,

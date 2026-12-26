@@ -7,6 +7,7 @@ import test from "node:test";
 import { NoticeDispatcher, SessionFileReceipts, type CompletionMessage, type Timers } from "../src/delivery.ts";
 import { RETRY_BASE_MS, RETRY_MAX_MS, RECEIPT_CHECK_INTERVAL_MS, START_TIMEOUT_MS, type SessionId, type TaskRecord } from "../src/protocol.ts";
 import { defer, eventually, tempDir } from "./fixtures.ts";
+import { MemoryIdStore } from "../../model-ids.ts";
 import { MemoryTaskBackend } from "./memory-backend.ts";
 
 const SID = "unit-session" as SessionId;
@@ -52,8 +53,9 @@ function setup(t: import("node:test").TestContext) {
   const unconfirmed: string[][] = [];
   const errors: unknown[] = [];
   const state = { idle: true, current: true };
+  const ids = new MemoryIdStore().scope(SID);
   const dispatcher = new NoticeDispatcher({
-    sessionId: SID,
+    sessionId: SID, ids,
     receipts: new SessionFileReceipts(sessionFile, SID),
     sink: { submit: (m) => { sent.push(m); } },
     reporter: { unconfirmed: (ids) => { unconfirmed.push(ids); }, error: (e) => { errors.push(e); } },
@@ -71,7 +73,7 @@ function setup(t: import("node:test").TestContext) {
   const persist = (message: CompletionMessage) => append({ type: "custom_message", customType: message.customType, content: message.content, display: true, details: message.details });
   const respond = (stopReason: "stop" | "error" | "aborted") => append({ type: "message", message: { role: "assistant", content: [], stopReason } });
   defer(t, () => dispatcher.dispose());
-  return { backend, timers, sent, unconfirmed, errors, state, dispatcher, persist, respond, sessionFile };
+  return { backend, ids, timers, sent, unconfirmed, errors, state, dispatcher, persist, respond, sessionFile };
 }
 
 async function completed(backend: MemoryTaskBackend, label: string, notify = true): Promise<TaskRecord> {
@@ -103,7 +105,14 @@ test("one in-flight batch at a time; a burst becomes one bounded message", async
   f.dispatcher.terminal();
   await flush();
   assert.equal(f.sent.length, 1);
-  assert.deepEqual(f.sent[0]!.details.events.map((e) => e.taskId), [a.id, b.id]);
+  const message = f.sent[0]!;
+  assert.deepEqual(message.details.events.map((e) => e.taskId), [a.id, b.id]);
+  const references = Array.from(message.content[0]!.text.matchAll(/\{id: "(\d+)"\}/g), (match) => match[1]!);
+  assert.deepEqual(references.map((ref) => f.ids.resolve("background", ref)), [a.id, b.id]);
+  for (const { taskId, logPath } of message.details.events) {
+    assert.ok(message.content[0]!.text.includes(logPath));
+    assert.ok(!message.content[0]!.text.replace(logPath, "").includes(taskId));
+  }
   const c = await completed(f.backend, "c");
   f.dispatcher.terminal();
   await flush();
@@ -251,6 +260,23 @@ test("a notice whose run the user aborted is not re-sent; the next input's succe
   assert.equal(f.sent.length, 0, "not re-sent");
 });
 
+test("a failed reference allocation neither claims a delivery nor loses the pending event", async (t) => {
+  const f = setup(t);
+  const task = await completed(f.backend, "one");
+  const original = f.ids.short;
+  f.ids.short = () => { throw new Error("offline"); };
+  f.dispatcher.attach(f.backend);
+  await flush();
+  assert.equal(f.errors.length, 1);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.dispatcher.localState(task), null);
+  f.ids.short = original;
+  await f.timers.advance(RETRY_BASE_MS);
+  assert.deepEqual(f.sent.map((m) => m.details.events[0]!.eventId), [task.event!.id]);
+  await run(f, "completed", true);
+  assert.equal((await f.backend.get(task.id)).event!.status, "received");
+});
+
 test("a failing drain is retried with backoff without another lifecycle event", async (t) => {
   const f = setup(t);
   const original = f.backend.notices.bind(f.backend);
@@ -329,7 +355,7 @@ test("resume re-sends a pending notice that was persisted but never answered", a
   const f = setup(t);
   const a = await completed(f.backend, "a");
   const { buildCompletionMessage } = await import("../src/delivery.ts");
-  f.persist(buildCompletionMessage(SID, [a], (task) => task.logPath, false));
+  f.persist(buildCompletionMessage(SID, [a], (task) => task.logPath, false, f.ids));
   f.respond("error");
   f.dispatcher.attach(f.backend);
   await flush();

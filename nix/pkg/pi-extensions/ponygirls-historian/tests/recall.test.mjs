@@ -27,6 +27,23 @@ async function refusal(tool, params) {
   assert.fail(`not refused: ${JSON.stringify(params)}`);
 }
 
+test('details and text give matching read coordinates for compact and pre-upgrade evidence lines', async t => {
+  const { journal, tool } = fixture(t);
+  const session = crypto.randomUUID();
+  const old = journal.begin(session, 'Queue', ['first', 'nextword']);
+  const { details, text } = await tool.call({ action: 'find', query: 'nextword' });
+  const [hit] = details.hits;
+  const page = await tool.call({ action: 'read', episodeId: hit.episodeId, offset: hit.readOffset });
+  assert.equal(page.details.text.split('\n')[1], hit.excerpt);
+  assert.deepEqual(JSON.parse(text.slice(PREFACE.length)), details);
+  assert.ok(!page.details.text.includes(session));
+  const initial = await tool.call({ action: 'read', episodeId: hit.episodeId });
+  const oldOffset = initial.details.text.slice(0, hit.readOffset).replace(/#\d+/g, session).length;
+  const oldPage = await tool.call({ action: 'read', episodeId: old.episodeId, offset: oldOffset });
+  assert.equal(oldPage.details.text.split('\n')[1], hit.excerpt);
+  assert.ok(oldPage.details.text.includes(session));
+});
+
 test('list gives the episodes by their latest revision, the newest first, in pages', async t => {
   const { journal, tool } = fixture(t);
   const { second, third, revised } = threeEpisodes(journal);

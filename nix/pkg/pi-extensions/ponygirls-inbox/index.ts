@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { Type } from "typebox";
+import { sessionIds } from "../model-ids.ts";
 import { defineTool, getAgentDir, getMarkdownTheme, CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { FileTogglePreferenceStore, FileProjectTogglePreferenceStore, SharedScopedToggleConfiguration, ScopedSettingsController, journalOf, scopedBooleanField, parseScopedToggleCommand, parseToggleCommand, sessionEnabledData, type ScopedToggleSnapshot, type ToggleDefaults, type TogglePreferenceStore } from "@ponygirls/pi-settings";
 import { Box, Container, Markdown, Text } from "@earendil-works/pi-tui";
@@ -64,6 +65,7 @@ function noteOf(text: string | undefined): string | null {
 }
 
 export interface InboxDependencies {
+  sessionReference(native: string): string;
   databasePath: string;
   preferences: TogglePreferenceStore;
   openStore(path: string): InboxStore;
@@ -608,14 +610,17 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     } };
   });
 
-  const full = (b: Binding, item: InboxItem, activityOffset: number) => {
+  const full = (b: Binding, item: InboxItem, activityOffset: number, sessionId: string) => {
     const end = Math.max(0, item.activity.length - activityOffset);
     const start = Math.max(0, end - ACTIVITY_PAGE_SIZE);
     const shown = { ...item, isCurrentSession: item.sessionId === b.sessionId, blocker: blockerOf(item), activity: item.activity.slice(start, end),
       activityOffset, nextActivityOffset: start === 0 ? null : item.activity.length - start };
     const version = activityOffset === 0 ? deliveryVersionOf(item) : null;
     const delivery = version === null ? undefined : receipt(b.ledger.project, b.sessionId, "full", [version]);
-    return { content: [{ type: "text" as const, text: JSON.stringify(shown, null, 2) }], details: { ...shown, delivery } };
+    // The originating tool call is an internal deduplication key, not an inbox address.
+    const { toolCallId, ...visible } = shown;
+    const text = JSON.stringify({ ...visible, sessionId }, null, 2);
+    return { content: [{ type: "text" as const, text }], details: { ...shown, delivery } };
   };
 
   const tool = defineTool({
@@ -707,17 +712,20 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       }
       if (params.action === "get") {
         if (params.id === undefined) throw new Error("id is required for get");
-        return full(b, storeFor(b).get(b.project, itemIdOf(params.id)), params.offset ?? 0);
+        const item = storeFor(b).get(b.project, itemIdOf(params.id));
+        return full(b, item, params.offset ?? 0, deps.sessionReference(item.sessionId));
       }
       if (params.action === "answer" || params.action === "done" || params.action === "dismiss" || params.action === "follow-up" || params.action === "comment" || params.action === "block") {
         if (params.id === undefined) throw new Error(`id is required for ${params.action}`);
         if (params.revision === undefined) throw new Error(`revision is required for ${params.action}; read the current item with get first`);
         const id = itemIdOf(params.id);
+        // Origin is immutable. A failure to name it must not turn a committed update into an apparent failure.
+        const origin = deps.sessionReference(storeFor(b).get(b.project, id).sessionId);
         if (params.action === "follow-up" || params.action === "comment" || params.action === "block") {
           if (params.comment === undefined) throw new Error(`comment is required for ${params.action}`);
           const saved = storeFor(b).discuss(b.project, id, params.revision, { kind: params.action === "block" ? "block" : "comment", comment: params.comment });
           refreshState(b, false);
-          return full(b, saved, 0);
+          return full(b, saved, 0, origin);
         }
         const { kind } = parseItemId(id);
         if (kind === "answer") throw new Error(`${id} is an answer: the user marks it viewed; it takes no ${params.action}`);
@@ -733,7 +741,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         }
         const saved = storeFor(b).resolve(b.project, id, params.revision, resolution);
         refreshState(b, false);
-        return full(b, saved, 0);
+        return full(b, saved, 0, origin);
       }
       const status = params.status ?? "pending";
       const offset = params.offset ?? 0;
@@ -744,7 +752,8 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         status: item.status, revision: item.revision, sessionId: item.sessionId, isCurrentSession: item.sessionId === b.sessionId,
       }));
       const result = { project: b.project, total: all.length, items, nextOffset: offset + items.length < all.length ? offset + items.length : null };
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: result };
+      const visible = items.map(item => ({ ...item, sessionId: deps.sessionReference(item.sessionId) }));
+      return { content: [{ type: "text", text: JSON.stringify({ ...result, items: visible }, null, 2) }], details: result };
     },
     renderCall(args, theme) {
       const head = theme.fg("toolTitle", theme.bold(`${TOOL_NAME} `)) + plain(String(args.action ?? ""));
@@ -930,6 +939,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
 export default function inboxExtension(pi: ExtensionAPI): void {
   const postgresConfig = process.env.PI_INBOX_POSTGRES_CONFIG;
   registerInbox(pi, {
+    sessionReference: sessionIds(getAgentDir()).short,
     databasePath: join(getAgentDir(), ...DATABASE_PATH),
     preferences: new FileTogglePreferenceStore(join(getAgentDir(), PREFERENCE_FILENAME), true),
     openStore: inboxOpener(postgresConfig), projectFor: resolveProject,

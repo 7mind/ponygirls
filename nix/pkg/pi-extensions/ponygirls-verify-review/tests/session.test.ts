@@ -108,6 +108,7 @@ test("packaged Pi tool: correction, focused review, independent sign-off and exa
       assert.ok(result?.role === "toolResult" && result.content[0]?.type === "text", JSON.stringify(result));
       const receipt = JSON.parse(result.content[0].text);
       assert.equal(receipt.outcome, "revise");
+      assert.match(receipt.followUp, /^[1-9]\d*$/);
       writeFileSync(join(cwd, "source"), "corrected\n");
       return call(TOOL, { risk: "correction", followUp: receipt.followUp });
     }

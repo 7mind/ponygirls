@@ -97,7 +97,7 @@ test('with a service the description and the mode\'s text say the mode; no handl
   assert.deepEqual([semantic.settingsRead, semantic.openings, service.requests], [1, 0, []], 'the settings were read once, and nothing else was done');
 
   const found = await session.recall(hybrid('reboot web daemon'));
-  assert.deepEqual([found.mode, found.pending, found.unindexed, found.hits[0].episodeId, found.hits[0].claim], ['hybrid', 0, 0, gateway.episodeId, 1]);
+  assert.deepEqual([found.mode, found.pending, found.unindexed, session.ids.resolve('episode', found.hits[0].episodeId), found.hits[0].claim], ['hybrid', 0, 0, gateway.episodeId, 1]);
   assert.deepEqual([semantic.openings, service.requests], [1, ['current', 'documents', 'query']]);
   assert.match(await session.status(), / Search by meaning: the last find was ranked with 0 passages pending and 0 episodes unindexed\.$/);
   await session.shutdown();

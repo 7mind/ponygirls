@@ -871,6 +871,13 @@ reviews. If independent delegated review cannot be obtained, state that it was
 
 ## Ungated example
 
+Copy IDs from the tool results as strings. For example, `agentId: "12"` and
+`taskRunId: "13"` name different things; `manage_gate` targets the **run**,
+while `send_message` targets the **agent**. A question's `messageId` goes
+in `reply_to` with its sender as the target. The governor and all descendants
+in the same session use the same numbers, subject to their own permissions.
+Use `list_agents` to look them up again. Old UUIDs still work on input.
+
 ```text
 spawn_agent(task_name="triage", message="Summarize open defects in this repository.", profile="reader")
 list_agents()

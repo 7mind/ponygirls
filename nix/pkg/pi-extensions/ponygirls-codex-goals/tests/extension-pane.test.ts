@@ -8,7 +8,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
 import type { GoalRecord } from "../src/goal.ts";
 import { renderContinuation, renderKickoff } from "../src/prompts.ts";
-import { eventBus } from "./fixtures.ts";
+import { eventBus, goalRefs } from "./fixtures.ts";
 
 interface PaneLike {
   render(width: number): string[];
@@ -172,7 +172,8 @@ const kickoffGoal: GoalRecord = {
 test("goal instructions collapse to one line and expand to pi's full default rendering", async (t) => {
   const f = await load(t);
   const render = f.messageRenderers.get("codex-goal-context")!;
-  const kickoff = renderKickoff(kickoffGoal, 1);
+  const { ids } = goalRefs("s");
+  const kickoff = renderKickoff(ids, kickoffGoal, 1);
   const message = { role: "custom", customType: "codex-goal-context", content: kickoff, display: true, timestamp: 0 };
   const collapsed = render(message, { expanded: false, outputPad: 1 }, plainTheme)!.render(200);
   assert.equal(collapsed.length, 1);
@@ -180,7 +181,7 @@ test("goal instructions collapse to one line and expand to pi's full default ren
   assert.equal(visibleWidth(render(message, { expanded: false, outputPad: 1 }, plainTheme)!.render(30)[0]!), 30);
   assert.equal(render(message, { expanded: true, outputPad: 1 }, plainTheme), undefined, "expanded falls back to the full default text");
 
-  const continuation = { ...message, content: renderContinuation({ ...kickoffGoal, status: "active" }, 5, 3) };
+  const continuation = { ...message, content: renderContinuation(ids, { ...kickoffGoal, status: "active" }, 5, 3) };
   assert.match(render(continuation, { expanded: false, outputPad: 1 }, plainTheme)!.render(200)[0]!, /◎ goal · continuation 3 · active · \d+ lines/);
   const foreign = { ...message, content: "not a goal instruction" };
   assert.equal(render(foreign, { expanded: false, outputPad: 1 }, plainTheme), undefined);

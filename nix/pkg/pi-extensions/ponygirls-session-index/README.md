@@ -186,6 +186,10 @@ starts the reading's process, opens the catalogue or makes a file, also beside a
 
 ## The tool `session_recall`
 
+A UUID session gets a profile-local reference such as `#17` in results and read calls. Supply it unchanged, including
+`#`: a plain `17` is a custom Pi session ID. Original UUIDs still work. These references are for Pi tools, not
+`pi --session-id` or Chronicle; the session files, index and quoted passages keep their original identifiers.
+
 One tool with three actions. It answers from the index and the session files. The modes `words` and `literal`
 match words and exact text, not meaning; the mode `hybrid` ranks the conversation by meaning and by words
 together, where the account has an embedding service (below, Search by meaning).

@@ -110,10 +110,17 @@ test('real Pi composition runs consented vectors and critic without ambient disc
     appendMemory(native, makeSnapshot(native.view(), task.id, purpose, 'Explicit synthetic snapshot', { entryId: source, part: 0, start: 0, end: text.length }, [], memory));
   }
   await session.prompt('/cuckoo vectors approve');
-  script.push({ tool: { type: 'toolCall', id: 'search-approved', name: 'cuckoo_search', arguments: { taskId: task.id, query: 'needle', topK: 1 } } }, { text: 'Vector workflow finished' });
+  script.push({ tool: { type: 'toolCall', id: 'list-tasks', name: 'cuckoo_memory', arguments: { action: 'list-records', recordKind: 'task' } } }, { text: 'Listed' });
+  await session.prompt('Look up the approved task');
+  const shown = id => JSON.parse(manager.getEntries().find(entry => entry.type === 'message' && entry.message.role === 'toolResult' && entry.message.toolCallId === id).message.content[0].text);
+  const taskId = shown('list-tasks').records[0].id;
+  assert.match(taskId, /^\d+$/);
+  script.push({ tool: { type: 'toolCall', id: 'search-approved', name: 'cuckoo_search', arguments: { taskId, query: 'needle', topK: 1 } } }, { text: 'Vector workflow finished' });
   await session.prompt('Search the approved task');
   const search = manager.getEntries().find(entry => entry.type === 'message' && entry.message.role === 'toolResult' && entry.message.toolCallId === 'search-approved');
   assert.ok(search); assert.equal(search.message.isError, false); assert.equal(search.message.details.corpusSize, 2);
+  assert.equal(shown('search-approved').taskId, taskId);
+  assert.match(shown('search-approved').candidates[0].recordId, /^\d+$/);
   assert.equal(posts.filter(post => post.path === '/embeddings').length, 3);
   await session.prompt('/cuckoo feature critic on'); await session.prompt('/cuckoo critic approve');
   const prior = contexts.length;
@@ -124,6 +131,12 @@ test('real Pi composition runs consented vectors and critic without ambient disc
   assert.equal(contexts.length - prior, 3);
   const criticPosts = posts.filter(post => post.path === '/v1/chat/completions'); assert.equal(criticPosts.length, 1);
   assert.ok(!JSON.stringify(criticPosts).includes('PRIMARY_CONTEXT_NOT_APPROVED'));
+  const bundle = JSON.parse(criticPosts[0].body.messages[1].content);
+  assert.equal(bundle.scope.taskId, taskId);
+  assert.match(bundle.scope.sessionId, /^#\d+$/);
+  assert.equal(bundle.records[0].id, shown('search-approved').candidates[0].recordId);
+  const advice = manager.getEntries().find(entry => entry.type === 'custom_message' && entry.customType === CRITIC_ADVICE_TYPE);
+  assert.ok(advice.content.includes(JSON.stringify([bundle.records[0].id])));
   assert.ok(JSON.stringify(contexts.at(-1).messages).includes('Untrusted model-authored advice'));
   assert.equal(manager.getEntries().filter(entry => entry.type === 'custom_message' && entry.customType === CRITIC_ADVICE_TYPE).length, 1);
   assert.equal(script.length, 0); assert.deepEqual(errors, []);

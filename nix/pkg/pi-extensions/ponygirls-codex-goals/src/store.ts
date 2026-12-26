@@ -95,7 +95,7 @@ export function validateEnvelope(raw: unknown, expectedSessionId: SessionId): St
   if (raw.sessionId !== expectedSessionId) {
     return {
       ok: false,
-      error: { code: "session_mismatch", message: `Sidecar session ${String(raw.sessionId)} does not match ${expectedSessionId}.` },
+      error: { code: "session_mismatch", message: "Goal sidecar belongs to another session." },
     };
   }
   if (typeof raw.revision !== "number" || !Number.isSafeInteger(raw.revision) || raw.revision < 0) {

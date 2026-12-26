@@ -98,8 +98,13 @@ test('real Pi exports and approves a packet across native sessions, then revokes
   const metadata = await call('packet-metadata', { action: 'metadata' });
   assert.equal(metadata.isError, false); assert.equal(metadata.details.packets.length, 1);
   assert.ok(getCurrentTools(contexts[0].messages).some(tool => tool.name === 'cuckoo_transfer'));
-  const packetId = metadata.details.packets[0].packetId;
-  const loaded = await call('packet-text', { action: 'text', packetId, recordId: artifact.record.id });
+  const packetId = JSON.parse(metadata.content[0].text).packets[0].packetId;
+  assert.match(packetId, /^\d+$/);
+  const listed = await call('packet-list', { action: 'list', packetId });
+  const snapshot = JSON.parse(listed.content[0].text).records.find(record => record.kind === 'snapshot');
+  assert.match(snapshot.identity.recordId, /^\d+$/);
+  const loaded = await call('packet-text', { action: 'text', packetId, recordId: snapshot.identity.recordId });
+  assert.equal(loaded.details.metadata.identity.recordId, artifact.record.id);
   assert.equal(loaded.isError, false); assert.equal(loaded.details.text, text);
   assert.equal(loaded.details.metadata.authority, 'none'); assert.equal(loaded.details.metadata.current, false);
   assert.equal(readMemory({ sessionId: destination.manager.getSessionId(), entries: destination.manager.getEntries(), branch: destination.manager.getBranch() }, 'branch').length, 0);

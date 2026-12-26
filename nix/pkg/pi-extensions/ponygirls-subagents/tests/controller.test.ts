@@ -436,7 +436,7 @@ test("maxRunnable=1: a child spawns and waits through its tools; the wait yields
   const res = JSON.parse((await waiting).content) as { completed: boolean };
   assert.equal(res.completed, true);
   assert.equal(sup.admissionScheduler.runnableCount, 1, "the parent reacquired the lease before returning");
-  assert.equal(sup.read(parent.agentId, spawned.agentId, "result", 0, 1, null).result?.text, "kid result");
+  assert.equal(sup.read(parent.agentId, kid.agentId, "result", 0, 1, null).result?.text, "kid result");
 });
 
 test("a child owner joins its active descendants before publishing its own outcome", async () => {

@@ -33,7 +33,7 @@ export class MemoryTaskBackend implements TaskBackend {
 
   private must(id: string): TaskRecord {
     const t = this.tasks.get(id);
-    if (!t || t.clearing) throw new BgTaskError("NOT_FOUND", `no task ${id} in this session`);
+    if (!t || t.clearing) throw new BgTaskError("NOT_FOUND", "no such task in this session");
     return t;
   }
 
@@ -112,7 +112,7 @@ export class MemoryTaskBackend implements TaskBackend {
 
   async get(id: TaskId): Promise<TaskRecord> {
     const t = this.tasks.get(id);
-    if (!t) throw new BgTaskError("NOT_FOUND", `no task ${id} in this session`);
+    if (!t) throw new BgTaskError("NOT_FOUND", "no such task in this session");
     return this.view(t);
   }
 
@@ -126,7 +126,7 @@ export class MemoryTaskBackend implements TaskBackend {
 
   async signal(id: TaskId, signal: SignalName): Promise<SignalResult> {
     const t = this.must(id);
-    if (t.state !== "running") throw new BgTaskError("TASK_FINALIZED", `task ${id} already finished`, { ...t });
+    if (t.state !== "running") throw new BgTaskError("TASK_FINALIZED", "task already finished", { ...t });
     this.signals.push({ id, signal });
     return { task: this.view(t), signal, delivered: true };
   }
@@ -147,7 +147,7 @@ export class MemoryTaskBackend implements TaskBackend {
 
   async clear(id: TaskId): Promise<ClearResult> {
     const t = this.must(id);
-    if (t.state === "running") throw new BgTaskError("TASK_UNFINISHED", `task ${id} is ${t.phase}`, { ...t });
+    if (t.state === "running") throw new BgTaskError("TASK_UNFINISHED", `task is ${t.phase}`, { ...t });
     this.tasks.delete(id);
     this.logs.delete(id);
     this.emit(false);

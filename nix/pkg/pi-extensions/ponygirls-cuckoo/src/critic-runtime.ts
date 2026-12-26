@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { references } from './references.ts';
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -85,7 +86,7 @@ interface Candidate {
   readonly bundle: CriticInputBundle;
   readonly inputDigest: TextDigest;
   readonly artifactId: string;
-  readonly automaticKey: string;
+  readonly automaticKeys: ReadonlySet<string>;
 }
 
 interface Child {
@@ -542,10 +543,12 @@ export class CuckooCritic {
       epoch: owner.epoch,
     });
 
+    // Address the records before size, digest and grant checks: the exact authorized bundle goes on the wire.
+    const refs = references(owner.sessionId);
     const bundle: CriticInputBundle = Object.freeze({
       version: 1,
-      scope,
-      records,
+      scope: Object.freeze({ ...scope, sessionId: refs.session(), taskId: refs.shortMemory(scope.taskId) }),
+      records: Object.freeze(records.map(record => Object.freeze({ ...record, id: refs.shortMemory(record.id) }))),
     });
 
     const encoded = JSON.stringify(bundle);
@@ -560,19 +563,19 @@ export class CuckooCritic {
     }
 
     const inputDigest = criticBundleDigest(bundle);
+    const artifactId = bundle.records[0].id;
+    const prompt = reflectionTextDigest(REFLECTION_PROMPT);
     return {
       data,
       selection: selected,
       bundle,
       inputDigest,
-      artifactId: artifact.record.id,
-      automaticKey: automaticKey(
-        scope,
-        artifact.record.id,
-        records,
-        selected.model,
-        reflectionTextDigest(REFLECTION_PROMPT),
-      ),
+      artifactId,
+      // A pre-upgrade start for these native records still consumes the automatic attempt.
+      automaticKeys: new Set([
+        automaticKey(scope, artifact.record.id, records, selected.model, prompt),
+        automaticKey(bundle.scope, artifactId, bundle.records, selected.model, prompt),
+      ]),
     };
   }
 
@@ -707,7 +710,7 @@ export class CuckooCritic {
   private alreadyAttempted(owner: Owner, candidate: Candidate): boolean {
     return this.controller(owner).history().some(envelope =>
       envelope.record.kind === 'start' &&
-      startAutomaticKey(envelope.record) === candidate.automaticKey);
+      candidate.automaticKeys.has(startAutomaticKey(envelope.record)));
   }
 
   private launch(owner: Owner, candidate: Candidate): void {
@@ -962,7 +965,7 @@ export class CuckooCritic {
         display: false,
         details: metadata,
         content: `${ADVICE_NOTICE}\n${JSON.stringify({
-          requestId,
+          requestId: references(owner.sessionId).critic(requestId),
           inputDigest: handoff.start.grant.inputDigest,
           advice: handoff.terminal.advice,
         })}`,

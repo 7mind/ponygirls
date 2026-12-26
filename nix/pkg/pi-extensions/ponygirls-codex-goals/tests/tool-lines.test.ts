@@ -5,6 +5,7 @@ import { type Component, visibleWidth } from "@earendil-works/pi-tui";
 import { GOAL_STATUSES, type GoalRecord, type SessionId } from "../src/goal.ts";
 import type { SidecarEnvelope } from "../src/store.ts";
 import { handleGetGoal } from "../src/tools.ts";
+import { goalRefs } from "./fixtures.ts";
 import {
   collapsedCall,
   collapsedOutcome,
@@ -39,7 +40,7 @@ function envelope(record: GoalRecord | null): SidecarEnvelope {
 
 /** The text get_goal returns to the model for this goal. */
 function stateText(record: GoalRecord | null): string {
-  return handleGetGoal(envelope(record)).content;
+  return handleGetGoal(envelope(record), goalRefs("s").ids).content;
 }
 
 /** A row line as text, with its quotation uncut. */

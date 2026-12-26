@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
 import { Type } from 'typebox';
+import { references } from './src/references.ts';
 import { getAgentDir, type BoundaryResult, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft, type TurnEndEvent } from '@earendil-works/pi-coding-agent';
 import { parseToggleCommand } from '@ponygirls/pi-settings';
 import { PONY_ENTER, PONY_ORDER, homeRelative, providePonyEntry } from '@ponygirls/pi-ui';
@@ -66,7 +67,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
   function pendingDelivery(ctx: ExtensionContext): CommentDelivery | null {
     const pending = branch.undeliveredComments(ctx.sessionManager);
     deliveryFault = null;
-    return pending.length === 0 ? null : commentDelivery(pending, branch.checkpointRequestIds(ctx.sessionManager));
+    return pending.length === 0 ? null : commentDelivery(pending, branch.checkpointRequestIds(ctx.sessionManager), references(ctx.sessionManager.getSessionId()).checkpoint);
   }
   /** Append undelivered comments to the conversation now; only an idle session can take them without a turn boundary. */
   function deliverComments(ctx: ExtensionContext): boolean {
@@ -292,9 +293,11 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
         if (params.before !== undefined) throw new Error('Cuckoo read does not accept before; use offset for pagination');
         request = { action: 'read', scope, entryId: params.entryId, offset: params.offset === undefined ? 0 : params.offset, limit: params.limit === undefined ? DEFAULT_READ_CHARS : params.limit };
       }
-      const result = recallRounds(ctx.sessionManager.getEntries(), ctx.sessionManager.getBranch(), request);
-      const details = { sessionId: ctx.sessionManager.getSessionId(), notice: request.action === 'current' ? CURRENT_NOTICE : RECALL_NOTICE, ...result };
-      const text = JSON.stringify(details);
+      const sessionId = ctx.sessionManager.getSessionId();
+      const refs = references(sessionId);
+      const result = recallRounds(ctx.sessionManager.getEntries(), ctx.sessionManager.getBranch(), request, refs.checkpoint);
+      const details = { sessionId, notice: request.action === 'current' ? CURRENT_NOTICE : RECALL_NOTICE, ...result };
+      const text = JSON.stringify({ ...details, sessionId: refs.session() });
       if (Buffer.byteLength(text, 'utf8') > MAX_RESPONSE_BYTES) throw new Error('Cuckoo recall metadata exceeds the response size limit; no partial result returned');
       return { content: [{ type: 'text', text }], details };
     },

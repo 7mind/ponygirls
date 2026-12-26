@@ -1,9 +1,10 @@
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import { Type, type Static } from 'typebox';
+import { sessionIds } from '../../model-ids.ts';
 import { answerText } from './answer-text.ts';
 import { WALL_CLOCK, ask, type Asking, type Outcome } from './asking.ts';
 import { DATE_FORMS, instantOf, type Instant } from './dates.ts';
-import { DEFAULT_LIMIT, DIRECTIONS, MAX_LIMIT, MODES, QUESTION_BOUND_MILLISECONDS, RANKING_MODE, type Direction, type Filter, type Mode, type Question } from './question.ts';
+import { DEFAULT_LIMIT, DIRECTIONS, MAX_LIMIT, MODES, QUESTION_BOUND_MILLISECONDS, RANKING_MODE, type Answer, type Direction, type Filter, type Mode, type Question, type SessionShown } from './question.ts';
 import type { Setting } from './setting.ts';
 
 export const RECALL_TOOL = 'session_recall';
@@ -53,7 +54,8 @@ const oneOf = <T extends string>(name: string, value: string | null, values: rea
 export function requestOf(params: RecallParameters, asker: { readonly setting: Setting; readonly ownFile: string | null }, agentDirectory: string): Request {
   const action = oneOf<typeof ACTIONS[number] | 'none'>('action', given(params.action), ACTIONS, 'none');
   if (action === 'none') throw new Error(`action must be one of: ${ACTIONS.join(', ')}`);
-  const session = given(params.session);
+  const reference = given(params.session);
+  const session = reference === null ? null : sessionIds(agentDirectory).resolve(reference);
   if (action === 'read') {
     if (session === null || session === '') throw new Error('read needs session: the id of a session, as find and list give it');
     return { question: { kind: 'read', session, place: given(params.place), direction: oneOf<Direction>('direction', given(params.direction), DIRECTIONS, 'around'), ...asker }, scope: null, offset: 0 };
@@ -92,6 +94,18 @@ export interface Asker {
   thread: URL;
 }
 
+/** The aggregate recall tool constructs its read calls from details, not the rendered text. */
+function addressed(answer: Exclude<Answer, { kind: 'refused' }>, short: (native: string) => string) {
+  const show = (s: SessionShown): SessionShown => ({ ...s, session: short(s.session), governing: s.governing === null ? null : short(s.governing) });
+  const hit = <T extends { session: SessionShown }>(h: T): T => ({ ...h, session: show(h.session) });
+  switch (answer.kind) {
+    case 'found': return { ...answer, hits: answer.hits.map(hit) };
+    case 'ranked': return { ...answer, hits: answer.hits.map(hit) };
+    case 'listed': return { ...answer, sessions: answer.sessions.map(show) };
+    case 'read': return { ...answer, session: show(answer.session) };
+  }
+}
+
 export function recallTool(asker: Asker) {
   return defineTool({
     name: RECALL_TOOL, label: 'Recall sessions', description: DESCRIPTION, parameters,
@@ -106,7 +120,8 @@ export function recallTool(asker: Asker) {
       try { request = requestOf(params, { setting: asker.setting(), ownFile: ownFile === undefined ? null : ownFile }, asker.agentDirectory); } catch (error) { return refuse({ kind: 'failed', reason: error instanceof Error ? error.message : String(error) }); }
       const outcome = await asker.ask({ root, question: request.question, projectOf: request.scope === 'project' ? ctx.cwd : null, bound: QUESTION_BOUND_MILLISECONDS, thread: asker.thread, signal, clock: WALL_CLOCK });
       if (outcome.kind !== 'answered' || outcome.answer.kind === 'refused') return refuse(outcome);
-      return { content: [{ type: 'text', text: answerText(outcome, request.offset, QUESTION_BOUND_MILLISECONDS) }], details: outcome.answer };
+      const answer = addressed(outcome.answer, sessionIds(asker.agentDirectory).short);
+      return { content: [{ type: 'text', text: answerText({ ...outcome, answer }, request.offset, QUESTION_BOUND_MILLISECONDS) }], details: answer };
     },
   });
 }

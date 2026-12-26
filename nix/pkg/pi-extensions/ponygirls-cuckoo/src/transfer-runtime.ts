@@ -4,6 +4,8 @@ import type {
   ExtensionContext, AgentToolResult,
 } from '@earendil-works/pi-coding-agent';
 import { CuckooFeatures } from './feature-runtime.ts';
+import { references, type References } from './references.ts';
+import type { ModelIds } from '../../model-ids.ts';
 import { NativeMemoryPort } from './memory-runtime.ts';
 import { readMemory, textDigest } from './memory-core.ts';
 import {
@@ -148,8 +150,8 @@ function parseRead(value: unknown): ParsedRead | null {
   };
 }
 
-function result(details: unknown): AgentToolResult<unknown> {
-  const text = JSON.stringify(details);
+function result(refs: References, records: ModelIds, details: unknown): AgentToolResult<unknown> {
+  const text = refs.json(details, records);
   if (Buffer.byteLength(text, 'utf8') > MAX_MEMORY_RESPONSE_BYTES) {
     throw new Error('Transfer response exceeds its byte bound; no truncation');
   }
@@ -223,6 +225,7 @@ export class CuckooTransfer {
         const token = self.capture(ctx, signal);
         const parsed = parseRead(params);
         self.assertCurrent(ctx, token);
+        const refs = references(ctx.sessionManager.getSessionId());
 
         if (parsed === null) {
           const reader = self.reader(ctx);
@@ -234,7 +237,7 @@ export class CuckooTransfer {
             approval: reader.checkApproval(packet.json),
           }));
           self.assertCurrent(ctx, token);
-          return result({
+          return result(refs, refs.local, {
             version: 1, action: 'metadata', packets, notice: NOTICE,
             limits: {
               retainedPackets: MAX_RETAINED_TRANSFER_PACKETS,
@@ -245,13 +248,16 @@ export class CuckooTransfer {
           });
         }
 
-        const packet = self.packets.get(parsed.packetId);
+        const packet = self.packets.get(refs.local.resolve('packet', parsed.packetId));
         if (packet === undefined) {
           throw new Error('No retained approved packet with that identity');
         }
-        const details = self.reader(ctx).query(packet.json, parsed.request);
+        const records = refs.packet(packet.id);
+        const { request } = parsed;
+        const details = self.reader(ctx).query(packet.json, request.action === 'list' ? request :
+          { ...request, recordId: records.resolve('memory', request.recordId) });
         self.assertCurrent(ctx, token);
-        return result({ packetId: packet.id, ...details });
+        return result(refs, records, { packetId: packet.id, ...details });
       },
     }, ['transfer']);
   }
@@ -479,12 +485,13 @@ export class CuckooTransfer {
     this.assertCurrent(ctx, token);
     if (selected === undefined) return;
 
+    const refs = references(ctx.sessionManager.getSessionId());
     const candidate = createTransfer(
       this.view(ctx),
       {
         tasks: [{
-          taskId,
-          recordIds: selected.split(',').map(id => id.trim()),
+          taskId: refs.memory(taskId),
+          recordIds: selected.split(',').map(id => refs.memory(id.trim())),
         }],
       },
       {

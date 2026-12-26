@@ -3,6 +3,7 @@ import type {
   AgentToolResult, ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
 import { CuckooFeatures } from './feature-runtime.ts';
+import { references, type References } from './references.ts';
 import {
   CuckooTaskConsents, TASK_CONSENT_POLICY,
   TASK_SNAPSHOT_LIMIT, TASK_TEXT_LIMIT_BYTES,
@@ -181,8 +182,8 @@ function stateSignature(data: TaskData): TextDigest {
   return textDigest(JSON.stringify(rows));
 }
 
-function response(details: unknown): AgentToolResult<unknown> {
-  const text = JSON.stringify(details);
+function response(refs: References, details: unknown): AgentToolResult<unknown> {
+  const text = refs.json(details, refs.local);
   if (Buffer.byteLength(text, 'utf8') > MAX_VECTOR_RESPONSE_BYTES) {
     fail('OUTPUT_TOO_LARGE');
   }
@@ -250,7 +251,8 @@ export class CuckooVectors {
         try {
           self.features.requireFeature(ctx, 'vectors');
           const request = parseRequest(params);
-          run = self.begin(ctx, request, signal);
+          const refs = references(ctx.sessionManager.getSessionId());
+          run = self.begin(ctx, { ...request, taskId: refs.memory(request.taskId) }, signal);
           const selected = run;
           const details = await self.serialize(() =>
             self.search(ctx, selected));
@@ -259,7 +261,7 @@ export class CuckooVectors {
           if (stateSignature(final) !== details.states) {
             fail('CURRENT_STATE_CHANGED');
           }
-          return response(details.result);
+          return response(refs, details.result);
         } catch (error: unknown) {
           let code = 'AUTHORITY_OR_ENCODER_UNAVAILABLE';
           if (error instanceof VectorRuntimeError) code = error.code;

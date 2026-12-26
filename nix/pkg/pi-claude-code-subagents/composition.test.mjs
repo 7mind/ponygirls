@@ -15,6 +15,7 @@ const fakeCli = process.env.PI_SUBAGENTS_CLAUDE_FIXTURE;
 for (const value of [sdkRoot, providerPackage, addonPackage, corePackage, fakeCli]) assert.ok(value, "actual production-package paths are mandatory");
 const { createAgentSession, DefaultResourceLoader, initTheme, ModelRegistry, ModelRuntime, SessionManager, SettingsManager } = await import(pathToFileURL(join(sdkRoot, "dist/index.js")));
 const { createAssistantMessageEventStream, InMemoryCredentialStore } = await import(pathToFileURL(join(sdkRoot, "node_modules/@earendil-works/pi-ai/dist/index.js")));
+const { profileIds } = await import(pathToFileURL(join(corePackage, "..", "model-ids.ts")));
 const originalPaths = [join(providerPackage, "src/index.ts"), join(corePackage, "index.ts"), join(addonPackage, "index.ts")];
 const CLAUDE = { provider: "claude-code", id: "claude-opus-5-6", thinkingLevel: "off" };
 const SONNET = { provider: "claude-code", id: "claude-sonnet-5-6", thinkingLevel: "off" };
@@ -132,7 +133,12 @@ async function fixture(t, paths, portableOptions) {
     assert.ok(result.result, JSON.stringify(result));
     return result.result;
   };
-  return { root, agentDir, config, registry, session, loader, settings, errors, notices, requests, call, spawn, terminal };
+  const sessionsOf = child => {
+    const owner = session.sessionManager.getSessionId();
+    const native = profileIds(agentDir, owner).resolve("agent", child.agentId);
+    return join(agentDir, "subagents", owner, "sessions", native);
+  };
+  return { root, agentDir, config, registry, session, loader, settings, errors, notices, requests, call, spawn, terminal, sessionsOf };
 }
 
 for (const paths of [originalPaths, [...originalPaths].reverse()]) {
@@ -190,7 +196,7 @@ test("BG Claude Code worker completes a CLI thinking burst without dropping cont
   const result = await f.terminal(child);
   assert.equal(result.outcome, "succeeded", result.detail);
   assert.equal(result.text, answer);
-  const sessionsDirectory = join(f.agentDir, "subagents", f.session.sessionManager.getSessionId(), "sessions", child.agentId);
+  const sessionsDirectory = f.sessionsOf(child);
   const files = (await readdir(sessionsDirectory)).filter((name) => name.endsWith(".jsonl"));
   assert.equal(files.length, 1);
   const assistants = (await lines(join(sessionsDirectory, files[0]))).filter((entry) => entry.type === "message" && entry.message.role === "assistant");
@@ -244,7 +250,7 @@ test("Effectual-GoodCommunication no addon and loaded-but-unselected addon prese
     const next = await f.call("send_message", { target: child.agentId, mode: "task", message: "Continue after compaction." });
     assert.equal((await f.terminal({ ...child, taskRunId: next.taskRunId })).outcome, "succeeded");
     const status = (await f.call("list_agents", {})).agents.find((agent) => agent.id === child.agentId);
-    const sessionsDirectory = join(f.agentDir, "subagents", f.session.sessionManager.getSessionId(), "sessions", child.agentId);
+    const sessionsDirectory = f.sessionsOf(child);
     const sessionFiles = (await readdir(sessionsDirectory)).filter((name) => name.endsWith(".jsonl"));
     assert.equal(sessionFiles.length, 1);
     const entries = await lines(join(sessionsDirectory, sessionFiles[0]));

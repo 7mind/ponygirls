@@ -8,7 +8,7 @@ import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
 import { eventBus } from './fixtures/event-bus.mjs';
 import { checkpoints, historyText } from '../src/report.ts';
-import { COMMENT_RESPONSE, COMMENT_RESPONSE_TYPE, COMMENT_TYPE, COMMENTS_TYPE, savedComments, undeliveredComments } from '../src/comments.ts';
+import { COMMENT_RESPONSE, COMMENT_RESPONSE_TYPE, COMMENT_TYPE, COMMENTS_TYPE, commentDelivery, savedComments, undeliveredComments } from '../src/comments.ts';
 import { INQUIRY, INQUIRY_TYPE, RESUME_TYPE, STATE_TYPE, stateOnBranch } from '../src/state.ts';
 import { QuestionsPanel } from '../src/questions-view.ts';
 
@@ -31,8 +31,9 @@ function fixtureWith(t, builtIn) {
   let tokens = 20000; let idle = true; let trusted = false; let questions = []; let switches = {}; let questionFault = null; const inputs = []; const selections = [];
   const preferences = { path: 'memory:cuckoo', read: () => ({ enabled: false, policy: { kind: 'relative', value: 15 } }), write() { assert.fail('preference write not expected'); } };
   const questionStore = { place: 'memory:questions', read: () => { if (questionFault !== null) throw questionFault; return { questions, enabled: switches }; }, write: value => { questions = [...value.questions]; switches = { ...value.enabled }; } };
+  const tools = new Map();
   const pi = {
-    registerTool() {}, getActiveTools: () => [], setActiveTools() {}, registerShortcut() {}, events: eventBus(),
+    registerTool(tool) { tools.set(tool.name, tool); }, getActiveTools: () => [], setActiveTools() {}, registerShortcut() {}, events: eventBus(),
     on: (name, fn) => handlers.set(name, fn), registerCommand: (name, command) => commands.set(name, command),
     appendEntry: (type, data) => manager.appendCustomEntry(type, structuredClone(data)),
     // Like Pi: an idle session appends a message sent without triggerTurn at once; a triggered one starts a run.
@@ -94,7 +95,8 @@ function fixtureWith(t, builtIn) {
     return requestId;
   }
   const deliveries = () => manager.getBranch().filter(entry => entry.type === 'custom_message' && entry.customType === COMMENTS_TYPE);
-  return { cwd, manager, ctx, handlers, sent, woken, notifications, views, command, boundary, comment, checkpointed, deliveries,
+  const rounds = async () => JSON.parse((await tools.get('cuckoo_recall').execute('read', { action: 'list', scope: 'session' }, undefined, undefined, ctx)).content[0].text).rounds;
+  return { cwd, manager, ctx, handlers, sent, woken, notifications, views, command, boundary, comment, checkpointed, deliveries, rounds,
     completions: prefix => commands.get('cuckoo').getArgumentCompletions(prefix),
     tokens: value => { tokens = value; }, idle: value => { idle = value; }, trust: value => { trusted = value; },
     questions: () => questions, switches: () => switches, breakQuestions: error => { questionFault = error; }, inputs, selections };
@@ -346,7 +348,8 @@ test('comments made while idle are saved as history entries and appended for the
   assert.equal(f.deliveries().length, 1);
   assert.match(delivery.content, /On Rule AR1 \(user\): Show mockups first.*\n   User comment: I never asked for mockups\./);
   assert.match(delivery.content, /On Objective AO1: Ship Cuckoo\n   User comment: Run the full suite\./);
-  assert.ok(delivery.content.includes(`Checkpoint ${requestId}`));
+  const [round] = await f.rounds();
+  assert.equal(delivery.content, commentDelivery(saved, new Set([requestId]), () => round.requestId).content);
   assert.deepEqual(delivery.details.commentIds, saved.map(item => item.commentId));
   assert.equal(delivery.display, true);
   assert.match(f.notifications.at(-1)[0], /2 comments saved to checkpoint history; the model is responding to them/);
@@ -574,7 +577,14 @@ test('a comment on a checkpoint of another branch, made from history, is deliver
   panel.handleInput(TAB); panel.handleInput('c'); for (const character of 'From history') panel.handleInput(character); panel.handleInput(ENTER);
   panel.handleInput(ESCAPE); await shown;
   assert.equal(f.deliveries().length, 1);
-  assert.ok(f.deliveries()[0].content.includes(`Checkpoint ${requestId} (saved on another branch of this session; cuckoo_recall reads it only with scope "session")`), f.deliveries()[0].content);
+  const [round] = await f.rounds();
+  assert.equal(round.branch, 'other');
+  const saved = savedComments(f.manager.getBranch());
+  assert.equal(saved[0].requestId, requestId);
+  const asHere = commentDelivery(saved, new Set([requestId]), () => round.requestId);
+  const asOther = commentDelivery(saved, new Set(), () => round.requestId);
+  assert.notEqual(asHere.content, asOther.content);
+  assert.equal(f.deliveries()[0].content, asOther.content);
 });
 
 test('session shutdown saves comments still open in the panel', async t => {

@@ -4,6 +4,7 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil
 import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, borderBadge, borderBadgeCompact, providePonyEntry, type BorderBadge } from '@ponygirls/pi-ui';
 import { parseToggleCommand } from '@ponygirls/pi-settings';
 import { HistorianController } from './src/controller.ts';
+import { profileIds, sessionIds } from '../model-ids.ts';
 import { completeHistorianArguments } from './src/complete.ts';
 import { journalListing } from './src/journal-display.ts';
 import { HistorianPane, REFRESH_MS, type HistorianTab } from './src/pane.ts';
@@ -37,10 +38,12 @@ export function registerHistorianWith(pi: ExtensionAPI, searchPorts: SearchPorts
   let hybrid: JournalHybrid | null = null;
   /** Why the host's settings give no embedding service though a settings file is there; null where they give one or there is none. */
   let settingsFault: string | null = null;
+  const agentDir = getAgentDir();
+  const shortSession = sessionIds(agentDir).short;
   const source = () => {
     if (controller === null || search === null) throw new Error('Historian is unavailable for this session');
     const journal = controller.journalReader();
-    return { journal: journal === null ? NO_JOURNAL : journal, search, hybrid };
+    return { journal: journal === null ? NO_JOURNAL : journal, search, hybrid, ids: profileIds(agentDir, controller.directory), shortSession };
   };
   const plainRecall = recallTool(source), rankingRecall = hybridRecallTool(source);
   // Hidden until a session has a journal to offer, as `context_recall` is while a branch has no archives.

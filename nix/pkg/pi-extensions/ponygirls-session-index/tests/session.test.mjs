@@ -264,8 +264,10 @@ test('asked from a session whose own file is indexed: the count says that this s
     { action: 'find', query: 'brass sextant', scope: 'all' }, { action: 'find', query: 'brass sextant', scope: 'all', session: f.manager.getSessionId() },
     { action: 'find', query: 'room say', scope: 'all', session: 'chat' }, { action: 'list', scope: 'all' }]);
   for (const result of [sextant, alone, other, listed]) assert.equal(result.isError, false, result.content[0].text);
+  const ownId = alone.details.hits[0].session.session;
+  assert.match(ownId, /^#\d+$/);
   assert.deepEqual({ sessions: sextant.details.sessions, ownAmong: sextant.details.ownAmong, own: sextant.details.hits.map(hit => [hit.session.session, hit.session.own]).sort() },
-    { sessions: 2, ownAmong: true, own: [['chart-room', false], [f.manager.getSessionId(), true]].sort() });
+    { sessions: 2, ownAmong: true, own: [['chart-room', false], [ownId, true]].sort() });
   assert.equal(countLine(sextant), '2 sessions match, this session among them.');
   assert.equal(countLine(alone), '1 session matches (this session).');
   // A count without this session is the line as it was.

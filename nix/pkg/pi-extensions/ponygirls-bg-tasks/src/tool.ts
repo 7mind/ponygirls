@@ -1,6 +1,7 @@
 /** The `bg_task` agent tool: one discriminated request per call, bounded responses. */
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
+import { UnknownModelId, type ModelIds } from "../../model-ids.ts";
 import type { TaskBackend } from "./backend.ts";
 import {
   BgTaskError, BgTaskParamsSchema, BgTaskRequestSchema, DEFAULT_LIST_LIMIT, LIST_LABEL_DISPLAY_CHARS, MAX_COMMAND_BYTES, MAX_TOOL_RESPONSE_BYTES, decodeCursor, encodeCursor,
@@ -12,6 +13,8 @@ export interface ToolHost {
   /** The current activation's task service; rejects when no persistent session owns one. */
   backend(): Promise<TaskBackend>;
   sessionId(): SessionId;
+  readonly ids: ModelIds;
+  readonly sessions: { short(native: string): string };
   /** Local delivery overlay for a task's completion notice (e.g. "deferred after abort"), if any. */
   noticeState(task: TaskRecord): string | null;
   /** A task's notice must no longer be submitted (muted or cleared). */
@@ -114,8 +117,8 @@ export function livenessLabel(task: Pick<TaskRecord, "state" | "observedAt" | "l
   return `${alive}, observed ${task.observedAt}`;
 }
 
-export function taskLine(task: TaskRecord, local: string | null, now: number): string {
-  const parts = [`${task.id} [${stateLabel(task)}] ${displayValue(shorten(task.label, LIST_LABEL_DISPLAY_CHARS))}`, elapsed(task, now)];
+export function taskLine(task: TaskRecord, local: string | null, now: number, id: string = task.id): string {
+  const parts = [`${id} [${stateLabel(task)}] ${displayValue(shorten(task.label, LIST_LABEL_DISPLAY_CHARS))}`, elapsed(task, now)];
   if (task.exit || isFinalized(task)) parts.push(formatExit(task.exit));
   if (task.reason) parts.push(task.reasonDetail ? `${task.reason}: ${task.reasonDetail}` : task.reason);
   parts.push(noticeLabel(task, local), `${task.logBytes} B`);
@@ -159,7 +162,19 @@ function validate(params: unknown): BgTaskRequest {
   return request;
 }
 
+function resolveTask(ids: ModelIds, reference: string): TaskId {
+  try {
+    return ids.resolve("background", reference) as TaskId;
+  } catch (error) {
+    if (error instanceof UnknownModelId) throw new BgTaskError(error.code, "no such task in this session");
+    throw error;
+  }
+}
+
 export async function runBgTask(host: ToolHost, request: BgTaskRequest, signal: AbortSignal | undefined): Promise<ToolOutput> {
+  // Capture the activation's scope before yielding to the backend or a session change.
+  const ids = host.ids;
+  const sessionId = host.sessionId();
   const now = Date.now();
   if (request.action === "spawn") {
     // Cancellation before admission prevents the launch. Once the request is
@@ -169,34 +184,49 @@ export async function runBgTask(host: ToolHost, request: BgTaskRequest, signal: 
     if (signal?.aborted) throw new BgTaskError("INVALID_REQUEST", "the tool call was aborted before the task was launched");
     const task = await backend.spawn({ label: request.label, command: request.command, cwd: request.cwd, notify: request.notify });
     const logPath = backend.logPath(task);
+    let reference: string;
+    try {
+      reference = ids.short("background", task.id);
+    } catch (error) {
+      throw new BgTaskError("STORAGE_FAILED", `Task launched; do not retry spawn. Could not assign its reference: ${String(error)}. Check list to recover it. Log: ${logPath}`, task);
+    }
     const guidance = request.notify
       ? "A completion notice will arrive when it finishes. Continue independent work, then end your turn when appropriate; do not sleep or poll for it."
       : "No completion notice will be sent (notify: false); inspect it later with list/read.";
     return {
-      text: `Started ${task.id} (${displayValue(task.label)}): ${stateLabel(task)}. Log: ${logPath}. ${guidance}`,
+      text: `Started ${reference} (${displayValue(task.label)}): ${stateLabel(task)}. Log: ${logPath}. ${guidance}`,
       details: { action: "spawn", task: summarize(task, null), logPath },
     };
   }
   const backend = await host.backend();
-  switch (request.action) {
-    case "list": {
-      const cursor = decodeCursor(request.cursor ?? null, host.sessionId());
-      const page = await backend.list(cursor?.upper ?? null, cursor?.after ?? null, request.limit ?? DEFAULT_LIST_LIMIT);
-      const render = (items: TaskRecord[], more: boolean): ToolOutput => {
-        const last = items[items.length - 1];
-        const nextCursor = more && last ? encodeCursor({ sessionId: host.sessionId(), upper: page.upper, after: last.seq }) : null;
-        const lines = items.map((t) => taskLine(t, host.noticeState(t), now));
-        const tail = nextCursor ? `More history: call list with cursor "${nextCursor}".` : "End of retained history.";
-        return {
-          text: [items.length ? `${items.length} task(s), newest first:` : "No retained tasks in this range.", ...lines, tail].join("\n"),
-          details: { action: "list", items: items.map((t) => summarize(t, host.noticeState(t))), nextCursor },
-        };
+  if (request.action === "list") {
+    const sessionRef = host.sessions.short(sessionId);
+    const cursor = decodeCursor(request.cursor ?? null, sessionId, sessionRef);
+    const page = await backend.list(cursor?.upper ?? null, cursor?.after ?? null, request.limit ?? DEFAULT_LIST_LIMIT);
+    // Fit the actual projected lines and native details without re-querying the ID store for each trial.
+    const rows = page.items.map((task) => {
+      const notice = host.noticeState(task);
+      return { line: taskLine(task, notice, now, ids.short("background", task.id)), summary: summarize(task, notice) };
+    });
+    const render = (items: typeof rows, more: boolean): ToolOutput => {
+      const last = items.at(-1);
+      const nextCursor = more && last ? encodeCursor({ upper: page.upper, after: last.summary.seq }, sessionRef) : null;
+      const tail = nextCursor ? `More history: call list with cursor "${nextCursor}".` : "End of retained history.";
+      return {
+        text: [items.length ? `${items.length} task(s), newest first:` : "No retained tasks in this range.", ...items.map((item) => item.line), tail].join("\n"),
+        details: { action: "list", items: items.map((item) => item.summary), nextCursor },
       };
-      const fitted = fitListItems(page.items, (subset) => encodedSize(render(subset, true)), MAX_TOOL_RESPONSE_BYTES);
-      return render(fitted, fitted.length < page.items.length || page.next !== null);
-    }
+    };
+    const fitted = fitListItems(rows, (subset) => encodedSize(render(subset, true)), MAX_TOOL_RESPONSE_BYTES);
+    return render(fitted, fitted.length < rows.length || page.next !== null);
+  }
+  const id = resolveTask(ids, request.id);
+  // A legacy ID needs an ownership check before allocation. Allocate before a mutating operation, not after it.
+  const legacy = id === request.id ? await backend.get(id) : undefined;
+  const reference = legacy ? ids.short("background", legacy.id) : request.id;
+  switch (request.action) {
     case "read": {
-      const window = await backend.read(request.id as TaskId, request.offset, request.limit);
+      const window = await backend.read(id, request.offset, request.limit);
       const lead = request.offset === "tail" ? leadingContinuationBytes(window.bytes) : 0;
       const start = window.offset + lead;
       const bytes = window.bytes.subarray(lead);
@@ -209,7 +239,7 @@ export async function runBgTask(host: ToolHost, request: BgTaskRequest, signal: 
         const eof = finalized && next >= window.size;
         const outcome = outcomeLabel(window.task);
         const live = livenessLabel(window.task);
-        const header = `${window.task.id} [${stateLabel(window.task)}] bytes ${start}–${next} of ${window.size}${eof ? " (end of log)" : `; next offset ${next}`}${outcome ? ` · ${outcome}` : ""}${live ? ` · ${live}` : ""}`;
+        const header = `${reference} [${stateLabel(window.task)}] bytes ${start}–${next} of ${window.size}${eof ? " (end of log)" : `; next offset ${next}`}${outcome ? ` · ${outcome}` : ""}${live ? ` · ${live}` : ""}`;
         return {
           text: `${header}\n${decodeAndSanitize(slice.subarray(0, n))}`,
           details: { action: "read", task: summarize(window.task, host.noticeState(window.task)), offset: start, nextOffset: next, size: window.size, eof },
@@ -224,34 +254,34 @@ export async function runBgTask(host: ToolHost, request: BgTaskRequest, signal: 
       return output;
     }
     case "signal": {
-      const r = await backend.signal(request.id as TaskId, request.signal);
+      const r = await backend.signal(id, request.signal);
       return {
-        text: `${r.delivered ? "Sent" : "Could not deliver"} ${r.signal} to ${r.task.id}'s process group. Its state is observation-based and still ${stateLabel(r.task)}.`,
+        text: `${r.delivered ? "Sent" : "Could not deliver"} ${r.signal} to ${reference}'s process group. Its state is observation-based and still ${stateLabel(r.task)}.`,
         details: { action: "signal", task: summarize(r.task, host.noticeState(r.task)), signal: r.signal, delivered: r.delivered },
       };
     }
     case "terminate": {
-      const task = await backend.terminate(request.id as TaskId);
+      const task = await backend.terminate(id);
       return {
-        text: `${task.id} finished: ${task.state} (${task.reason}), ${formatExit(task.exit)}. Its log is retained until cleared.`,
+        text: `${reference} finished: ${task.state} (${task.reason}), ${formatExit(task.exit)}. Its log is retained until cleared.`,
         details: { action: "terminate", task: summarize(task, host.noticeState(task)) },
       };
     }
     case "notify": {
-      const task = await backend.setNotify(request.id as TaskId, request.enabled);
+      const task = await backend.setNotify(id, request.enabled);
       if (!request.enabled) host.noticeForgotten(task);
       const note = request.enabled ? "on" : "off (a notice already handed to Pi cannot be recalled)";
       return {
-        text: `Completion notices for ${task.id} are ${note}.`,
+        text: `Completion notices for ${reference} are ${note}.`,
         details: { action: "notify", task: summarize(task, host.noticeState(task)) },
       };
     }
     case "clear": {
-      const before = await backend.get(request.id as TaskId);
-      const r = await backend.clear(request.id as TaskId);
+      const before = legacy ?? await backend.get(id);
+      const r = await backend.clear(id);
       host.noticeForgotten(before);
       return {
-        text: `Cleared ${r.id}: its record and terminal log (${r.removedBytes} B) were removed.`,
+        text: `Cleared ${reference}: its record and terminal log (${r.removedBytes} B) were removed.`,
         details: { action: "clear", id: r.id, removedBytes: r.removedBytes },
       };
     }

@@ -222,7 +222,7 @@ test('the real historian_recall in the mode hybrid, with a scripted embedding se
   const whole = readings.at(-1);
   assert.deepEqual([whole.partial, whole.hits.length, whole.total], [null, 3, null], 'a ranking with a next page counts nothing');
   assert.deepEqual(whole.hits[0], { what: 'episode "Gateway restart" (ongoing, revision 2): claim 1, observation (observed)', excerpt: 'The HTTPServer was restarted at noon',
-    read: { tool: HISTORIAN_TOOL, args: { action: 'read', episodeId: gateway.episodeId, revision: 2, offset: 0 } } });
+    read: { tool: HISTORIAN_TOOL, args: { action: 'read', episodeId: tool.ids.short('episode', gateway.episodeId), revision: 2, offset: 0 } } });
   for (const hit of whole.hits.filter(each => each.excerpt !== null)) {
     const page = (await tool.call(hit.read.args)).details;
     assert.ok(page.text.split('\n')[1].includes(hit.excerpt), hit.excerpt);

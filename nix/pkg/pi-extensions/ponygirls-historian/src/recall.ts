@@ -1,6 +1,7 @@
 import { Type, type Static } from 'typebox';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import { JOURNAL_INTERPRETATION } from './chronicle-model.ts';
+import type { ModelIds } from '../../model-ids.ts';
 import type { JournalHybrid } from './journal-hybrid.ts';
 import type { FindMode, JournalSearch } from './journal-search.ts';
 import type { Basis, EpisodeKind, EpisodeStatus, Revision, Section } from './model.ts';
@@ -198,30 +199,55 @@ const NEVER_ABORTED = new AbortController().signal;
  * takes no path and no project. Every answer begins with the sentence that says what a journal is, and so does every
  * refusal that was made after the journal was read.
  */
-export function recallTool(source: () => RecallSource) {
+export function recallTool(source: () => RecallSource & Addresses) {
   return toolOf(RECALL_DESCRIPTION, parameters, FIND_MODES, () => ({ ...source(), hybrid: null }));
 }
 
 /** The tool of a host whose settings name an embedding service: `find` has the mode hybrid, and the texts a model reads say so. */
-export function hybridRecallTool(source: () => HybridRecallSource) {
+export function hybridRecallTool(source: () => HybridRecallSource & Addresses) {
   return toolOf(`${RECALL_DESCRIPTION}${HYBRID_DESCRIPTION}`, hybridParameters, [...FIND_MODES, HYBRID_MODE], source);
 }
 
-function toolOf(description: string, schema: typeof parameters, modes: readonly string[], source: () => HybridRecallSource) {
+interface Addresses { readonly ids: ModelIds; shortSession(native: string): string }
+
+// Find and read must measure the same text, including the length of every earlier evidence line.
+function addressedJournal(journal: JournalReader, shortSession: Addresses['shortSession']): JournalReader {
+  return {
+    latest: () => journal.latest(),
+    episodeRevision: (id, revision) => journal.episodeRevision(id, revision),
+    evidenceSource(ref) {
+      const source = journal.evidenceSource(ref);
+      return { ...source, session: shortSession(source.session) };
+    },
+  };
+}
+
+function addressedAnswer(answer: RecallAnswer | HybridAnswer, ids: ModelIds): RecallAnswer | HybridAnswer {
+  const name = <T extends EpisodeHead>(item: T): T => ({ ...item, episodeId: ids.short('episode', item.episodeId) });
+  if ('episodes' in answer) return { ...answer, episodes: answer.episodes.map(name) };
+  if ('hits' in answer) return { ...answer, hits: answer.hits.map(name) };
+  return name(answer);
+}
+
+function toolOf(description: string, schema: typeof parameters, modes: readonly string[], source: () => HybridRecallSource & Addresses) {
   return defineTool({
     name: RECALL_TOOL, label: 'Recall project journal', description, parameters: schema,
-    // It writes nothing but its own search index, which is derived from the journal.
+    // The journal is read-only. The search index and model references live separately.
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async execute(_id, params, signal) {
       const request = requestOf(params, modes);
-      let answer: RecallAnswer | HybridAnswer;
       try {
-        const read = source();
-        if (request.action !== 'find') answer = recallJournal(read, request);
-        else if (request.mode === HYBRID_MODE) answer = await recallByMeaning(read, request, signal === undefined ? NEVER_ABORTED : signal);
-        else answer = recallJournal(read, request);
+        const data = source();
+        const native = request.action === 'read' ? { ...request, episodeId: data.ids.resolve('episode', request.episodeId) } : request;
+        // Pre-upgrade offsets were measured with full session IDs. Finish those pages in the original coordinates.
+        const legacy = native.action === 'read' && native.offset > 0 && request.action === 'read' && native.episodeId === request.episodeId;
+        const read = legacy ? data : { ...data, journal: addressedJournal(data.journal, data.shortSession) };
+        const answer = native.action === 'find' && native.mode === HYBRID_MODE
+          ? await recallByMeaning(read, native, signal === undefined ? NEVER_ABORTED : signal)
+          : recallJournal(read, native);
+        const details = legacy ? answer : addressedAnswer(answer, data.ids);
+        return { content: [{ type: 'text', text: `${JOURNAL_INTERPRETATION}\n${JSON.stringify(details)}` }], details };
       } catch (error) { throw new Error(`${JOURNAL_INTERPRETATION}\n${error instanceof Error ? error.message : String(error)}`); }
-      return { content: [{ type: 'text', text: `${JOURNAL_INTERPRETATION}\n${JSON.stringify(answer)}` }], details: answer };
     },
   });
 }

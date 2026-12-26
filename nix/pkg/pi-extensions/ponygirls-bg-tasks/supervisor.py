@@ -309,12 +309,12 @@ class Registry:
             for raw in raw_tasks:
                 record = TaskRecord.from_json(raw)
                 if record.id in tasks or record.seq >= next_seq or record.session_id != sid:
-                    raise ValueError(f"inconsistent task {record.id}")
+                    raise ValueError(f"inconsistent task at sequence {record.seq}")
                 tasks[record.id] = record
         except ValueError as e:
             raise DomainError("STORE_CORRUPT", str(e)) from e
         if sid != session_id:
-            raise DomainError("STORE_CORRUPT", f"registry belongs to session {sid}, not {session_id}")
+            raise DomainError("STORE_CORRUPT", "registry belongs to another session")
         return Registry(sid, next_seq, revision, tasks)
 
 
@@ -534,7 +534,7 @@ class FileTaskStore:
             if os.path.isdir(dst):
                 self._delete_dir(dst)
         except OSError as e:
-            raise DomainError("CLEAR_FAILED", f"deleting artifacts of {task_id} failed: {e}") from e
+            raise DomainError("CLEAR_FAILED", f"deleting task artifacts failed: {e}") from e
 
     def _delete_dir(self, path: str) -> None:
         for name in sorted(os.listdir(path)):
@@ -555,15 +555,15 @@ class FileTaskStore:
                 f.seek(offset)
                 return f.read(limit), size
         except FileNotFoundError as e:
-            raise DomainError("ARTIFACT_MISSING", f"terminal log of {task_id} is missing") from e
+            raise DomainError("ARTIFACT_MISSING", "task terminal log is missing") from e
         except OSError as e:
-            raise DomainError("ARTIFACT_UNREADABLE", f"terminal log of {task_id} cannot be read: {e}") from e
+            raise DomainError("ARTIFACT_UNREADABLE", f"task terminal log cannot be read: {e}") from e
 
     def log_size(self, task_id: str) -> int:
         try:
             return os.stat(self._log_path(task_id)).st_size
         except FileNotFoundError as e:
-            raise DomainError("ARTIFACT_MISSING", f"terminal log of {task_id} is missing") from e
+            raise DomainError("ARTIFACT_MISSING", "task terminal log is missing") from e
 
 
 class OwnerLock:
@@ -654,7 +654,7 @@ class TaskRegistry:
         assert self.state is not None
         record = self.state.tasks.get(task_id)
         if record is None:
-            raise DomainError("NOT_FOUND", f"no task {task_id} in this session")
+            raise DomainError("NOT_FOUND", "no such task in this session")
         return record
 
     def admit(self, label: str, command: str, cwd: str, notify: bool, activation: str, task_id: str, log_rel: str) -> TaskRecord:
@@ -715,7 +715,7 @@ class TaskRegistry:
     def clear(self, task_id: str) -> int:
         record = self.get(task_id)
         if not record.finalized():
-            raise DomainError("TASK_UNFINISHED", f"task {task_id} is {record.phase}; terminate it and wait for its outcome before clearing", record)
+            raise DomainError("TASK_UNFINISHED", f"task is {record.phase}; terminate it and wait for its outcome before clearing", record)
         removed = record.log_bytes
         if not record.clearing:
             self.update(task_id, lambda r: setattr(r, "clearing", True))
@@ -1633,7 +1633,7 @@ class Supervisor:
     def _visible(self, task_id: str) -> TaskRecord:
         record = self.registry.get(task_id)
         if record.clearing:
-            raise DomainError("NOT_FOUND", f"task {task_id} is being cleared")
+            raise DomainError("NOT_FOUND", "task is being cleared")
         return record
 
     def _op_read(self, _req_id: int, args: dict) -> dict:
@@ -1657,12 +1657,12 @@ class Supervisor:
             raise DomainError("INVALID_REQUEST", f"unsupported signal {name}; use one of {sorted(SUPPORTED_SIGNALS)}")
         record = self._visible(self._str(args, "id"))
         if record.finalized():
-            raise DomainError("TASK_FINALIZED", f"task {record.id} already finished; its process identity is released", record)
+            raise DomainError("TASK_FINALIZED", "task already finished; its process identity is released", record)
         rt = self._runtime_of(record)
         if rt.launch_failure is not None:
-            raise DomainError("TASK_CLOSING", f"task {record.id}'s launch failed; group signals are sealed (use terminate)", record)
+            raise DomainError("TASK_CLOSING", "task's launch failed; group signals are sealed (use terminate)", record)
         if rt.sealed:
-            raise DomainError("TASK_CLOSING", f"task {record.id}'s root process exited; group signals are sealed (use terminate)", record)
+            raise DomainError("TASK_CLOSING", "task's root process exited; group signals are sealed (use terminate)", record)
         # The leader is unreaped while unsealed, so its PGID cannot have been reused.
         try:
             os.killpg(rt.pgid, SUPPORTED_SIGNALS[name])
@@ -1686,7 +1686,7 @@ class Supervisor:
         rt = self.runtimes.get(record.id)
         if rt is None:
             # Only a launch failure whose terminal commit failed leaves an unfinished record without a process.
-            raise DomainError("STORAGE_FAILED", f"task {record.id} never started and its failure could not be committed: {self.storage_failed}", record)
+            raise DomainError("STORAGE_FAILED", f"task never started and its failure could not be committed: {self.storage_failed}", record)
         return rt
 
     def _request_terminate(self, rt: TaskRuntime) -> None:
@@ -1992,7 +1992,7 @@ class Supervisor:
                 for waiter in rt.waiters:
                     self._reply_err(waiter, DomainError(
                         "TERMINATION_UNCONFIRMED",
-                        f"task {rt.task_id} did not stop within {TERM_GRACE_MS + KILL_WAIT_MS} ms; it remains owned and observed",
+                        f"task did not stop within {TERM_GRACE_MS + KILL_WAIT_MS} ms; it remains owned and observed",
                         record))
                 rt.waiters.clear()
 

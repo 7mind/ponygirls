@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inboxOverview, registerInbox } from "../index.ts";
+import { sessionIds } from "../../model-ids.ts";
 import { SqliteInboxStore } from "../src/store.ts";
 import { SqliteDecisionStore as LegacyStore } from "./fixtures/decisions-store-v1.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -20,7 +21,7 @@ function eventBus() {
 }
 
 /** `exchangeDirectory` is where the session leaves scripts for the user; `files` are the marker files that exist. */
-function fixture(t, { exchangeDirectory = null } = {}) {
+function fixture(t, { exchangeDirectory = null, sessionReference } = {}) {
   const files = new Set();
   const hooks = { beforeClose: null };
   const preferences = { path: "memory:decisions", value: { enabled: true }, failure: null, inherited: false,
@@ -69,7 +70,7 @@ function fixture(t, { exchangeDirectory = null } = {}) {
       setWidget: (...args) => widgets.push(args),
     },
   };
-  registerInbox(pi, { preferences, databasePath: path, deliveryProject: project => project, openStore: (file) => {
+  registerInbox(pi, { preferences, sessionReference: sessionReference ?? sessionIds(dir).short, databasePath: path, deliveryProject: project => project, openStore: (file) => {
     const store = new SqliteInboxStore(file);
     const list = store.list.bind(store);
     const get = store.get.bind(store);
@@ -511,6 +512,33 @@ test("agent resolutions validate required fields and never silently discard an a
   for (const action of ["answer", "dismiss"]) {
     await assert.rejects(f.call({ action, id: "Q1", revision: 1, ...(action === "answer" ? { answer: "yes" } : {}) }, "disabled"), /disabled/i);
   }
+});
+
+test("list and get share the short session reference without changing origin, delivery or question text", async t => {
+  const f = fixture(t);
+  const origin = crypto.randomUUID(), call = crypto.randomUUID();
+  f.ctx.sessionManager.getSessionId = () => origin;
+  f.start();
+  await f.call({ action: "ask", question: origin }, call);
+  const listed = JSON.parse((await f.call({ action: "list" }, "list")).content[0].text).items[0];
+  const result = await f.call({ action: "get", id: listed.id }, "get");
+  const shown = JSON.parse(result.content[0].text);
+  assert.match(shown.sessionId, /^#\d+$/);
+  assert.equal(listed.sessionId, shown.sessionId);
+  assert.equal(shown.question, origin);
+  assert.ok(!result.content[0].text.includes(call));
+  assert.deepEqual([result.details.sessionId, result.details.toolCallId, shown.isCurrentSession], [origin, call, true]);
+});
+
+test("unavailable session references do not hide an inbox mutation behind a failed call", async t => {
+  let offline = true;
+  const f = fixture(t, { sessionReference(id) { if (offline) throw new Error('unavailable'); return id; } });
+  f.start();
+  await f.call({ action: 'ask', question: 'Choose' }, 'origin');
+  await assert.rejects(f.call({ action: 'answer', id: 'Q1', revision: 1, answer: 'yes' }, 'answer'), /unavailable/);
+  offline = false;
+  const current = await f.call({ action: 'get', id: 'Q1' }, 'inspect');
+  assert.equal(current.details.status, 'pending');
 });
 
 test("origin session is persisted and current-session markers follow session switches and resume", async (t) => {
