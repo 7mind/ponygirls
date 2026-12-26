@@ -17,6 +17,7 @@ In this repository the extension is wired via `nix/hm/pi.nix`
 pi --extension /path/to/ponygirls-codex-goals
 ```
 
+For manual use, retain the shared `../model-ids.ts` beside the extension directory.
 Requires a **saved Pi session**. In-memory/ephemeral (`--no-session`)
 sessions are rejected with an actionable message; no silent fallback store.
 
@@ -55,6 +56,14 @@ Exactly three, with the following authority boundaries:
   when fully achieved and verified; block only after the same genuine
   blocker recurs across three consecutive executions. Pause, resume,
   clear, edits, and budget transitions are not in the model schema.
+
+The goal ID in tool text, structured results, and visible instructions is
+the same session-scoped decimal string. A fork gets its own reference even
+when it inherits the same native goal. Stale cancellation text uses separate
+goal and dispatch references and a `#`-prefixed number for a Pi session UUID.
+The sidecar, commit evidence, and message `details` keep the original IDs;
+the controller validates those native identities, not the displayed numbers.
+Existing transcripts are not rewritten.
 
 Pausing is user-only via `/goal pause`, the goal pane, or Escape. Model
 pause attempts are rejected without changing goal state, even at the

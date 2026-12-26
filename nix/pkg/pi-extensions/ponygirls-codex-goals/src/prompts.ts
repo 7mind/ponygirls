@@ -1,6 +1,12 @@
-/** Visible instruction text. Pure rendering; every string returned must be placed verbatim in a display:true custom message. */
+/** Visible instruction text. Place instructions verbatim in display:true custom messages; preserve native IDs in metadata. */
 
+import type { ModelIds } from "../../model-ids.ts";
 import { GOAL_STATUSES, type GoalRecord, type GoalStatus } from "./goal.ts";
+
+export interface GoalReferences {
+  ids: ModelIds;
+  sessions: { short(native: string): string };
+}
 
 export const CUSTOM_TYPE = "codex-goal-context";
 export const NOTICE_TYPE = "codex-goal-notice";
@@ -35,7 +41,7 @@ function budgetLine(record: GoalRecord): string {
   return `Token budget: used ${record.tokensUsed} of ${record.tokenBudget} tokens; remaining ${remaining}. Time used: ${record.timeUsedSeconds.toFixed(1)}s.`;
 }
 
-function header(purpose: InstructionPurpose, record: GoalRecord, revision: number): string {
+function header(ids: ModelIds, purpose: InstructionPurpose, record: GoalRecord, revision: number): string {
   const label =
     purpose === "kickoff"
       ? "Goal kickoff"
@@ -46,7 +52,7 @@ function header(purpose: InstructionPurpose, record: GoalRecord, revision: numbe
           : purpose === "resync"
             ? "Goal resynchronization"
             : "Goal budget exhausted";
-  return `[codex-goal:${purpose} goal=${record.id} rev=${revision} status=${record.status}] ${label}`;
+  return `[codex-goal:${purpose} goal=${ids.short("goal", record.id)} rev=${revision} status=${record.status}] ${label}`;
 }
 
 function corePolicy(record: GoalRecord): string {
@@ -60,9 +66,9 @@ function corePolicy(record: GoalRecord): string {
   ].join("\n");
 }
 
-export function renderKickoff(record: GoalRecord, revision: number): string {
+export function renderKickoff(ids: ModelIds, record: GoalRecord, revision: number): string {
   return [
-    header("kickoff", record, revision),
+    header(ids, "kickoff", record, revision),
     "",
     "A new goal is now active. Work it in this session until it completes, blocks, pauses, or exhausts its budget.",
     "",
@@ -78,12 +84,13 @@ export function renderKickoff(record: GoalRecord, revision: number): string {
 }
 
 export function renderContinuation(
+  ids: ModelIds,
   record: GoalRecord,
   revision: number,
   executionIndex: number,
 ): string {
   return [
-    header("continuation", record, revision),
+    header(ids, "continuation", record, revision),
     "",
     `This is automatic goal execution #${executionIndex} in the same session. The previous execution settled; continue the same objective without restarting completed work.`,
     "",
@@ -103,9 +110,9 @@ export function renderContinuation(
   ].join("\n");
 }
 
-export function renderObjectiveUpdate(record: GoalRecord, revision: number): string {
+export function renderObjectiveUpdate(ids: ModelIds, record: GoalRecord, revision: number): string {
   return [
-    header("objective_update", record, revision),
+    header(ids, "objective_update", record, revision),
     "",
     "The user edited the goal objective. The goal identity, status, budget, and accumulated usage are unchanged. Continue under the revised objective.",
     "",
@@ -120,9 +127,9 @@ export function renderObjectiveUpdate(record: GoalRecord, revision: number): str
   ].join("\n");
 }
 
-export function renderResync(record: GoalRecord, revision: number): string {
+export function renderResync(ids: ModelIds, record: GoalRecord, revision: number): string {
   return [
-    header("resync", record, revision),
+    header(ids, "resync", record, revision),
     "",
     "Context was compacted or the session reloaded. Earlier transcript entries were summarized; the authoritative goal state below is current. Verify with get_goal, then continue without repeating completed work.",
     "",
@@ -137,13 +144,13 @@ export function renderResync(record: GoalRecord, revision: number): string {
   ].join("\n");
 }
 
-export function renderBudgetWrapup(record: GoalRecord, revision: number): string {
+export function renderBudgetWrapup(ids: ModelIds, record: GoalRecord, revision: number): string {
   const overshoot =
     record.tokenBudget !== null && record.tokensUsed > record.tokenBudget
       ? ` Overshoot: ${record.tokensUsed - record.tokenBudget} tokens over cap.`
       : "";
   return [
-    header("budget_wrapup", record, revision),
+    header(ids, "budget_wrapup", record, revision),
     "",
     "The goal's token budget is exhausted. Stop autonomous substantive work now. This is not completion.",
     "",
@@ -159,6 +166,7 @@ export function renderBudgetWrapup(record: GoalRecord, revision: number): string
 }
 
 export function renderInstruction(
+  ids: ModelIds,
   record: GoalRecord,
   purpose: InstructionPurpose,
   revision: number,
@@ -166,29 +174,39 @@ export function renderInstruction(
 ): string {
   switch (purpose) {
     case "kickoff":
-      return renderKickoff(record, revision);
+      return renderKickoff(ids, record, revision);
     case "continuation":
-      return renderContinuation(record, revision, executionIndex);
+      return renderContinuation(ids, record, revision, executionIndex);
     case "objective_update":
-      return renderObjectiveUpdate(record, revision);
+      return renderObjectiveUpdate(ids, record, revision);
     case "resync":
-      return renderResync(record, revision);
+      return renderResync(ids, record, revision);
     case "budget_wrapup":
-      return renderBudgetWrapup(record, revision);
+      return renderBudgetWrapup(ids, record, revision);
   }
 }
 
-export function renderStaleCancellation(meta: {
+export interface CancellationMetadata {
   sessionId: string;
-  goalId: string;
+  goalId?: string;
   revision: number;
-  dispatchId: string;
-  reason: string;
-}): string {
+  dispatchId?: string;
+}
+
+export function renderStaleCancellation(refs: GoalReferences, meta: CancellationMetadata, reason: string): string {
+  // A reference-store outage must not prevent invalidation. The notice metadata still carries the native evidence.
+  let goal = "unknown", dispatch = "unknown", session = "unavailable";
+  try {
+    if (meta.goalId) goal = refs.ids.short("goal", meta.goalId);
+    if (meta.dispatchId) dispatch = refs.ids.short("dispatch", meta.dispatchId);
+    session = refs.sessions.short(meta.sessionId);
+  } catch {
+    goal = dispatch = "unavailable";
+  }
   return [
-    `[codex-goal:stale-cancel goal=${meta.goalId} rev=${meta.revision} dispatch=${meta.dispatchId}] Stale goal instruction cancelled`,
+    `[codex-goal:stale-cancel goal=${goal} rev=${meta.revision} dispatch=${dispatch}] Stale goal instruction cancelled`,
     "",
-    `A previously admitted goal instruction for session ${meta.sessionId} was not delivered before ${meta.reason}. It is preserved in the transcript for audit but must not be acted on.`,
+    `A previously admitted goal instruction for session ${session} was not delivered before ${reason}. It is preserved in the transcript for audit but must not be acted on.`,
     "No model or tool work may proceed on behalf of the cancelled dispatch.",
   ].join("\n");
 }

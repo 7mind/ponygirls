@@ -5,6 +5,7 @@ import { GoalController, type SessionView } from "../src/runtime.ts";
 import { InMemoryGoalStore, FileGoalStore, type SidecarEnvelope } from "../src/store.ts";
 import { handleCreateGoal, handleUpdateGoal } from "../src/tools.ts";
 import type { SessionId } from "../src/goal.ts";
+import { goalRefs } from "./fixtures.ts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,7 +38,7 @@ function view(overrides: Partial<SessionView> = {}): SessionView {
 
 function activeEnvelope(store: InMemoryGoalStore): SidecarEnvelope {
   let env = (store.load() as { ok: true; value: SidecarEnvelope }).value;
-  const created = handleCreateGoal(store, env, { objective: "lifecycle target" }, clocks, 0);
+  const created = handleCreateGoal(store, env, { objective: "lifecycle target" }, clocks, 0, goalRefs(store.sessionId).ids);
   assert.equal(created.isError, false);
   return (store.load() as { ok: true; value: SidecarEnvelope }).value;
 }
@@ -45,7 +46,7 @@ function activeEnvelope(store: InMemoryGoalStore): SidecarEnvelope {
 test("finalized provider error becomes blocked, never usage_limited", () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as unknown[], notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log));
+  const controller = new GoalController(store, clocks, sender(log), goalRefs(store.sessionId));
   activeEnvelope(store);
   // Unclassified 429 prose must not be parsed as a quota classifier.
   controller.observeAgentEnd([
@@ -62,7 +63,7 @@ test("finalized provider error becomes blocked, never usage_limited", () => {
 test("finalized abort classifies as abort (user-interrupt path pauses, preserves usage)", () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as unknown[], notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log));
+  const controller = new GoalController(store, clocks, sender(log), goalRefs(store.sessionId));
   const envelope = activeEnvelope(store);
   controller.provisional.aborted = true;
   controller.observeAgentEnd([{ role: "assistant", stopReason: "aborted" }]);
@@ -75,7 +76,7 @@ test("finalized abort classifies as abort (user-interrupt path pauses, preserves
 test("replacement retains history entries and resets identity/baseline", () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as unknown[], notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log));
+  const controller = new GoalController(store, clocks, sender(log), goalRefs(store.sessionId));
   void controller;
   let env = activeEnvelope(store);
   const firstId = env.goal!.id;
@@ -95,7 +96,7 @@ test("replacement retains history entries and resets identity/baseline", () => {
   assert.equal(complete.ok, true);
   const done = (complete as { ok: true; value: SidecarEnvelope }).value;
   assert.equal(done.goal!.status, "complete");
-  const recreated = handleCreateGoal(store, done, { objective: "next objective" }, clocks, 0);
+  const recreated = handleCreateGoal(store, done, { objective: "next objective" }, clocks, 0, controller.refs.ids);
   assert.equal(recreated.isError, false);
   assert.notEqual(recreated.state!.id, firstId);
   assert.equal(recreated.state!.tokensUsed, 0);
@@ -128,13 +129,14 @@ test("reload reconstructs state without losing the goal or charging downtime", (
   const backing = new Map<string, string>();
   const a = new InMemoryGoalStore("sess" as SessionId, backing);
   const logA = { instructions: [] as unknown[], notices: [] as string[] };
-  const cA = new GoalController(a, { nowIso: () => "2026-10-05T00:00:00.000Z", nowMs: () => 1_000 }, sender(logA));
+  const refs = goalRefs(a.sessionId);
+  const cA = new GoalController(a, { nowIso: () => "2026-10-05T00:00:00.000Z", nowMs: () => 1_000 }, sender(logA), refs);
   void cA;
   activeEnvelope(a);
   // New process, same backing: reconstruct.
   const b = new InMemoryGoalStore("sess" as SessionId, backing);
   const logB = { instructions: [] as unknown[], notices: [] as string[] };
-  const cB = new GoalController(b, { nowIso: () => "2026-10-05T01:00:00.000Z", nowMs: () => 3_601_000 }, sender(logB));
+  const cB = new GoalController(b, { nowIso: () => "2026-10-05T01:00:00.000Z", nowMs: () => 3_601_000 }, sender(logB), refs);
   const loaded = cB.loadState();
   assert.ok(loaded.envelope?.goal);
   assert.equal(loaded.envelope.goal.status, "active");
@@ -151,7 +153,7 @@ test("transcript failure after state commit disables admission explicitly", () =
     sendNotice: () => {},
     appendCommitMeta: () => {},
   };
-  const controller = new GoalController(store, clocks, failing);
+  const controller = new GoalController(store, clocks, failing, goalRefs(store.sessionId));
   const envelope = activeEnvelope(store);
   const admitted = controller.admitDispatch(envelope, view());
   assert.equal(admitted.ok, true);
@@ -207,9 +209,9 @@ test("in-memory session has no sidecar path and is rejected", () => {
 test("tool-safe ordering: completion after exhaustion preserves and reports overshoot", () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as unknown[], notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log));
+  const controller = new GoalController(store, clocks, sender(log), goalRefs(store.sessionId));
   let env = (store.load() as { ok: true; value: SidecarEnvelope }).value;
-  const created = handleCreateGoal(store, env, { objective: "capped", token_budget: 10 }, clocks, 0);
+  const created = handleCreateGoal(store, env, { objective: "capped", token_budget: 10 }, clocks, 0, controller.refs.ids);
   assert.equal(created.isError, false);
   env = (store.load() as { ok: true; value: SidecarEnvelope }).value;
   // Tool-safe checkpoint first: the run already overspent.
@@ -228,7 +230,7 @@ test("tool-safe ordering: completion after exhaustion preserves and reports over
   );
   assert.equal(settled.budgetHit, true);
   assert.equal(settled.envelope.goal?.status, "budget_limited");
-  const done = handleUpdateGoal(store, settled.envelope, { status: "complete" }, clocks);
+  const done = handleUpdateGoal(store, settled.envelope, { status: "complete" }, clocks, controller.refs.ids);
   assert.equal(done.isError, false);
   assert.equal(done.state!.tokensUsed, 13);
   assert.match(done.content, /13 of 10/);

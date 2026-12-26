@@ -5,6 +5,7 @@ import { GoalController, type SessionView } from "../src/runtime.ts";
 import { InMemoryGoalStore, type SidecarEnvelope } from "../src/store.ts";
 import { handleCreateGoal } from "../src/tools.ts";
 import type { GoalId, SessionId } from "../src/goal.ts";
+import { goalRefs } from "./fixtures.ts";
 
 const clocks = { nowIso: () => "2026-10-05T00:00:00.000Z", nowMs: () => 1_000 };
 
@@ -36,7 +37,7 @@ function view(overrides: Partial<SessionView> = {}): SessionView {
 
 function activeEnvelope(store: InMemoryGoalStore): SidecarEnvelope {
   let env = (store.load() as { ok: true; value: SidecarEnvelope }).value;
-  const created = handleCreateGoal(store, env, { objective: "build the feature" }, clocks, 0);
+  const created = handleCreateGoal(store, env, { objective: "build the feature" }, clocks, 0, goalRefs(store.sessionId).ids);
   assert.equal(created.isError, false);
   env = (store.load() as { ok: true; value: SidecarEnvelope }).value;
   assert.ok(env.goal && env.goal.status === "active");
@@ -46,7 +47,7 @@ function activeEnvelope(store: InMemoryGoalStore): SidecarEnvelope {
 test("three successful unfinished runs keep one session and three instruction/answer pairs", async () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as Array<{ content: string; details: Record<string, unknown> }>, notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log));
+  const controller = new GoalController(store, clocks, sender(log), goalRefs(store.sessionId));
   let envelope = activeEnvelope(store);
   const v = view();
   for (let i = 0; i < 3; i++) {
@@ -76,7 +77,7 @@ test("three successful unfinished runs keep one session and three instruction/an
 test("queued user input blocks admission; stale dispatch is cancelled visibly", async () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as never[], notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log as never));
+  const controller = new GoalController(store, clocks, sender(log as never), goalRefs(store.sessionId));
   const envelope = activeEnvelope(store);
   const busy = view({ hasPendingMessages: () => true });
   const check = controller.checkAdmission(busy, envelope);
@@ -93,10 +94,37 @@ test("queued user input blocks admission; stale dispatch is cancelled visibly", 
   assert.equal(after.dispatch, null);
 });
 
+test("if reference allocation fails after admission, the dispatch can still be cancelled with native evidence", () => {
+  const store = new InMemoryGoalStore("sess" as SessionId);
+  const refs = goalRefs(store.sessionId);
+  refs.ids.short = () => { throw new Error("offline"); };
+  const notices: string[] = [];
+  const instructions: string[] = [];
+  const controller = new GoalController(store, clocks, {
+    sendGoalInstruction: (text) => { instructions.push(text); },
+    appendCommitMeta: () => {},
+    sendNotice: (text, meta) => {
+      assert.ok(!text.includes(meta.goalId!) && !text.includes(meta.dispatchId!));
+      notices.push(meta.dispatchId!);
+    },
+  }, refs);
+  const admitted = controller.admitDispatch(activeEnvelope(store), view());
+  assert.ok(admitted.ok);
+  const sent = controller.deliverContinuation(admitted.value, view(), controller.generation);
+  assert.ok(!sent.ok);
+  assert.deepEqual(instructions, []);
+  assert.equal(controller.admissionDisabled, true);
+  controller.cancelStaleDispatch(admitted.value, view(), sent.error);
+  assert.deepEqual(notices, [admitted.value.dispatch!.dispatchId]);
+  const after = store.load();
+  assert.ok(after.ok);
+  assert.equal(after.value.dispatch, null);
+});
+
 test("concurrent finalizers charge once and admit at most one dispatch", async () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as never[], notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log as never));
+  const controller = new GoalController(store, clocks, sender(log as never), goalRefs(store.sessionId));
   let envelope = activeEnvelope(store);
   const entries: SessionView["entries"] = () => [
     { id: "e1", type: "message", message: { role: "assistant", usage: { input: 10, output: 5 } } },
@@ -114,7 +142,7 @@ test("concurrent finalizers charge once and admit at most one dispatch", async (
 test("three empty automatic runs block; nonempty answer counts as activity", () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as never[], notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log as never));
+  const controller = new GoalController(store, clocks, sender(log as never), goalRefs(store.sessionId));
   activeEnvelope(store);
   // Two empties: not yet blocked.
   for (let i = 0; i < 2; i++) {
@@ -137,7 +165,7 @@ test("three empty automatic runs block; nonempty answer counts as activity", () 
 test("tool attempt counts as activity even when the command fails", () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as never[], notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log as never));
+  const controller = new GoalController(store, clocks, sender(log as never), goalRefs(store.sessionId));
   activeEnvelope(store);
   controller.observeToolActivity(false);
   controller.observeAgentEnd([{ role: "assistant", stopReason: "stop" }]);
@@ -147,9 +175,9 @@ test("tool attempt counts as activity even when the command fails", () => {
 test("budget overshoot persists and completion from budget_limited works", () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as never[], notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log as never));
+  const controller = new GoalController(store, clocks, sender(log as never), goalRefs(store.sessionId));
   let env = (store.load() as { ok: true; value: SidecarEnvelope }).value;
-  const created = handleCreateGoal(store, env, { objective: "capped", token_budget: 10 }, clocks, 0);
+  const created = handleCreateGoal(store, env, { objective: "capped", token_budget: 10 }, clocks, 0, controller.refs.ids);
   assert.equal(created.isError, false);
   env = (store.load() as { ok: true; value: SidecarEnvelope }).value;
   const entries: SessionView["entries"] = () => [
@@ -166,7 +194,7 @@ test("budget overshoot persists and completion from budget_limited works", () =>
 test("invalidation bumps generation and blocks delivery", () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as never[], notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log as never));
+  const controller = new GoalController(store, clocks, sender(log as never), goalRefs(store.sessionId));
   const envelope = activeEnvelope(store);
   const admitted = controller.admitDispatch(envelope, view());
   assert.equal(admitted.ok, true);
@@ -184,14 +212,15 @@ test("restart with unresolved dispatch requires resume, no blind replay", () => 
   const backing = new Map<string, string>();
   const a = new InMemoryGoalStore("sess" as SessionId, backing);
   const logA = { instructions: [] as never[], notices: [] as string[] };
-  const cA = new GoalController(a, clocks, sender(logA as never));
+  const refs = goalRefs(a.sessionId);
+  const cA = new GoalController(a, clocks, sender(logA as never), refs);
   const envelope = activeEnvelope(a);
   const admitted = cA.admitDispatch(envelope, view());
   assert.equal(admitted.ok, true);
   // New process, same backing store.
   const b = new InMemoryGoalStore("sess" as SessionId, backing);
   const logB = { instructions: [] as never[], notices: [] as string[] };
-  const cB = new GoalController(b, clocks, sender(logB as never));
+  const cB = new GoalController(b, clocks, sender(logB as never), refs);
   const loaded = cB.loadState();
   assert.equal(cB.state.needsRecovery, true);
   const check = cB.checkAdmission(view(), loaded.envelope);
@@ -202,7 +231,7 @@ test("restart with unresolved dispatch requires resume, no blind replay", () => 
 test("shell nonzero exit is activity, not executor failure", () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as never[], notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log as never));
+  const controller = new GoalController(store, clocks, sender(log as never), goalRefs(store.sessionId));
   activeEnvelope(store);
   controller.observeToolActivity(false);
   controller.observeAgentEnd([{ role: "assistant", stopReason: "stop" }]);
@@ -215,7 +244,7 @@ test("shell nonzero exit is activity, not executor failure", () => {
 test("clear before delivery leaves a tombstone and stale dispatch cannot work", async () => {
   const store = new InMemoryGoalStore("sess" as SessionId);
   const log = { instructions: [] as never[], notices: [] as string[] };
-  const controller = new GoalController(store, clocks, sender(log as never));
+  const controller = new GoalController(store, clocks, sender(log as never), goalRefs(store.sessionId));
   const envelope = activeEnvelope(store);
   const admitted = controller.admitDispatch(envelope, view());
   assert.equal(admitted.ok, true);

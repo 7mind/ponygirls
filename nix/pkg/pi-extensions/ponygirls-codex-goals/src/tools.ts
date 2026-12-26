@@ -1,4 +1,5 @@
 /** Model-tool handlers. Pure logic; Pi ToolDefinition wiring lives in index.ts. */
+import type { ModelIds } from "../../model-ids.ts";
 import {
   completeFromBudgetLimited,
   blockRecord,
@@ -24,12 +25,12 @@ function remainingTokens(record: GoalRecord | null): number | null {
   return Math.max(0, record.tokenBudget - record.tokensUsed);
 }
 
-function statePayload(record: GoalRecord | null, revision: number): Record<string, unknown> {
+export function statePayload(record: GoalRecord | null, revision: number, ids: ModelIds): Record<string, unknown> {
   if (!record) {
     return { status: "none", revision };
   }
   return {
-    id: record.id,
+    id: ids.short("goal", record.id),
     objective: record.objective,
     status: record.status,
     tokenBudget: record.tokenBudget,
@@ -48,7 +49,9 @@ export function handleCreateGoal(
   args: unknown,
   clocks: { nowIso(): string },
   baselineEntryCount: number,
+  ids: ModelIds,
 ): ToolOutcome {
+  const previous = statePayload(envelope.goal, envelope.revision, ids);
   const params = (args ?? {}) as { objective?: unknown; token_budget?: unknown };
   const obj = validateObjective(params.objective);
   if (!obj.ok) {
@@ -57,7 +60,7 @@ export function handleCreateGoal(
       revision: envelope.revision,
       remainingTokens: remainingTokens(envelope.goal),
       content: `create_goal rejected: ${obj.error.message} Create only after an explicit user, system, or developer request; do not infer goal creation from an ordinary task.`,
-      structuredContent: { ...statePayload(envelope.goal, envelope.revision), error: obj.error.message },
+      structuredContent: { ...previous, error: obj.error.message },
       isError: true,
     };
   }
@@ -68,7 +71,7 @@ export function handleCreateGoal(
       revision: envelope.revision,
       remainingTokens: remainingTokens(envelope.goal),
       content: `create_goal rejected: ${budget.error.message} Set a token budget only when requested.`,
-      structuredContent: { ...statePayload(envelope.goal, envelope.revision), error: budget.error.message },
+      structuredContent: { ...previous, error: budget.error.message },
       isError: true,
     };
   }
@@ -84,10 +87,12 @@ export function handleCreateGoal(
       revision: envelope.revision,
       remainingTokens: remainingTokens(envelope.goal),
       content: `create_goal rejected: ${created.error.message}`,
-      structuredContent: { ...statePayload(envelope.goal, envelope.revision), error: created.error.message },
+      structuredContent: { ...previous, error: created.error.message },
       isError: true,
     };
   }
+  // Resolve the presentation before committing: a failed allocation must not hide a successful mutation.
+  const payload = statePayload(created.value, envelope.revision, ids);
   const committed = store.commit(envelope.revision, (current) => ({
     ...current,
     goal: created.value,
@@ -104,7 +109,7 @@ export function handleCreateGoal(
       revision: envelope.revision,
       remainingTokens: remainingTokens(envelope.goal),
       content: `create_goal failed: ${committed.error.message}.${committed.error.code === "indeterminate" ? " The sidecar may already contain the new state; recovery is required." : " The proposed transition was not committed."}`,
-      structuredContent: { ...statePayload(envelope.goal, envelope.revision), error: committed.error.message },
+      structuredContent: { ...previous, error: committed.error.message },
       isError: true,
     };
   }
@@ -113,21 +118,22 @@ export function handleCreateGoal(
     state: record,
     revision: committed.value.revision,
     remainingTokens: remainingTokens(record),
-    content: `Goal created (${record.id}). Objective: ${record.objective}. Status: active.${record.tokenBudget !== null ? ` Budget: ${record.tokenBudget} tokens.` : ""}`,
-    structuredContent: statePayload(record, committed.value.revision),
+    content: `Goal created (${payload.id}). Objective: ${record.objective}. Status: active.${record.tokenBudget !== null ? ` Budget: ${record.tokenBudget} tokens.` : ""}`,
+    structuredContent: { ...payload, revision: committed.value.revision },
     isError: false,
   };
 }
 
-export function handleGetGoal(envelope: SidecarEnvelope): ToolOutcome {
+export function handleGetGoal(envelope: SidecarEnvelope, ids: ModelIds): ToolOutcome {
   const record = envelope.goal;
+  const payload = statePayload(record, envelope.revision, ids);
   if (!record) {
     return {
       state: null,
       revision: envelope.revision,
       remainingTokens: null,
       content: "No current goal. State observations cannot declare completion.",
-      structuredContent: statePayload(null, envelope.revision),
+      structuredContent: payload,
       isError: false,
     };
   }
@@ -135,8 +141,8 @@ export function handleGetGoal(envelope: SidecarEnvelope): ToolOutcome {
     state: record,
     revision: envelope.revision,
     remainingTokens: remainingTokens(record),
-    content: `Goal ${record.id}: status ${record.status}. Objective: ${record.objective}. Used ${record.tokensUsed}${record.tokenBudget !== null ? ` of ${record.tokenBudget}` : ""} tokens in ${record.timeUsedSeconds.toFixed(1)}s.`,
-    structuredContent: statePayload(record, envelope.revision),
+    content: `Goal ${payload.id}: status ${record.status}. Objective: ${record.objective}. Used ${record.tokensUsed}${record.tokenBudget !== null ? ` of ${record.tokenBudget}` : ""} tokens in ${record.timeUsedSeconds.toFixed(1)}s.`,
+    structuredContent: payload,
     isError: false,
   };
 }
@@ -146,7 +152,9 @@ export function handleUpdateGoal(
   envelope: SidecarEnvelope,
   args: unknown,
   clocks: { nowIso(): string },
+  ids: ModelIds,
 ): ToolOutcome {
+  const previous = statePayload(envelope.goal, envelope.revision, ids);
   const params = (args ?? {}) as { status?: unknown };
   if (params.status !== "complete" && params.status !== "blocked") {
     return {
@@ -154,7 +162,7 @@ export function handleUpdateGoal(
       revision: envelope.revision,
       remainingTokens: remainingTokens(envelope.goal),
       content: "update_goal rejected: status must be one of complete, blocked. Pausing is user-only via /goal pause or Escape. Resume, clear, objective edits, and budget transitions are outside the model tool schema.",
-      structuredContent: { ...statePayload(envelope.goal, envelope.revision), error: "invalid status" },
+      structuredContent: { ...previous, error: "invalid status" },
       isError: true,
     };
   }
@@ -165,7 +173,7 @@ export function handleUpdateGoal(
       revision: envelope.revision,
       remainingTokens: null,
       content: "update_goal rejected: no current goal.",
-      structuredContent: { ...statePayload(null, envelope.revision), error: "no goal" },
+      structuredContent: { ...previous, error: "no goal" },
       isError: true,
     };
   }
@@ -180,13 +188,14 @@ export function handleUpdateGoal(
       revision: envelope.revision,
       remainingTokens: remainingTokens(goal),
       content: `update_goal rejected: ${next.error.message}`,
-      structuredContent: { ...statePayload(goal, envelope.revision), error: next.error.message },
+      structuredContent: { ...previous, error: next.error.message },
       isError: true,
     };
   }
+  const payload = statePayload(next.value, envelope.revision, ids);
   const committed = store.commit(envelope.revision, (current) => ({
     ...current,
-    goal: (next as { ok: true; value: GoalRecord }).value,
+    goal: next.value,
     dispatch: null,
   }));
   if (!committed.ok) {
@@ -195,7 +204,7 @@ export function handleUpdateGoal(
       revision: envelope.revision,
       remainingTokens: remainingTokens(goal),
       content: `update_goal failed: ${committed.error.message}.${committed.error.code === "indeterminate" ? " The sidecar may already contain the new state; recovery is required." : " The proposed transition was not committed."}`,
-      structuredContent: { ...statePayload(goal, envelope.revision), error: committed.error.message },
+      structuredContent: { ...previous, error: committed.error.message },
       isError: true,
     };
   }
@@ -213,8 +222,8 @@ export function handleUpdateGoal(
     state: record,
     revision: committed.value.revision,
     remainingTokens: remaining,
-    content: `Goal ${record.id} is now ${record.status}.${consumption}${guidance}`,
-    structuredContent: statePayload(record, committed.value.revision),
+    content: `Goal ${payload.id} is now ${record.status}.${consumption}${guidance}`,
+    structuredContent: { ...payload, revision: committed.value.revision },
     isError: false,
   };
 }

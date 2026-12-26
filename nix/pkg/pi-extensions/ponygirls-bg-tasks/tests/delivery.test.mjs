@@ -497,6 +497,11 @@ test("a task completing during reload is delivered by the replacement runtime", 
   await receipt(f.rt.session, id);
   await f.rt.session.waitForIdle();
   assert.deepEqual([registry(f.rt.session)[id].state, deliveredEvents(f.rt.session).length], ["completed", 1]);
+  const spawn = f.rt.session.sessionManager.getEntries().find((e) => e.type === "message" && e.message.details?.action === "spawn");
+  const reference = spawn.message.content[0].text.match(/\b(\d+)\b/)[1];
+  const [notice] = customEntries(f.rt.session, TYPE);
+  assert.equal(notice.content[0].text.match(/\{id: "(\d+)"\}/)[1], reference);
+  assert.equal(notice.details.events[0].taskId, id);
   assert.deepEqual(f.rt.errors, []);
 });
 

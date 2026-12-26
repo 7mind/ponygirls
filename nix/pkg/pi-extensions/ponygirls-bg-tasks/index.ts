@@ -2,7 +2,8 @@
  * ponygirls-bg-tasks: background shell tasks for Pi — the `bg_task` tool,
  * the `/bg` output inspector, and completion notices.
  */
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { profileIds, sessionIds, type ModelIds } from "../model-ids.ts";
 import { Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, CustomViewToggle, PONY_ENTER, PONY_ORDER, providePonyEntry } from "@ponygirls/pi-ui";
 import { Value } from "typebox/value";
@@ -43,6 +44,7 @@ export interface StatusNotice {
 
 interface Bound extends StatusEpisode {
   activation: Activation;
+  ids: ModelIds;
   dispatcher: NoticeDispatcher;
   ctx: ExtensionContext;
   view: CustomViewToggle;
@@ -200,6 +202,7 @@ const openBgInspector = async (ctx: ExtensionContext, b: Bound, action: "open" |
 
 export default function bgTasks(pi: ExtensionAPI): void {
   const config = readRuntimeConfig(process.env);
+  const agentDir = getAgentDir();
   let bound: Bound | null = null;
 
   const current = (): Bound => {
@@ -211,6 +214,8 @@ export default function bgTasks(pi: ExtensionAPI): void {
     ...createBgTaskTool({
       backend: () => current().activation.backend(),
       sessionId: () => current().activation.sessionId,
+      get ids() { return current().ids; },
+      sessions: sessionIds(agentDir),
       noticeState: (task) => bound?.dispatcher.localState(task) ?? null,
       noticeForgotten: (task) => bound?.dispatcher.forget(task),
     }),
@@ -223,8 +228,9 @@ export default function bgTasks(pi: ExtensionAPI): void {
     const pipeSession = process.platform === "darwin" && process.env.SMIND_SANDBOXED === "1" ? ctx.sessionManager : undefined;
     const activation = new Activation({ sessionId, sessionFile, config, pipeSession });
     const self: { value: Bound | null } = { value: null };
+    const ids = profileIds(agentDir, sessionId);
     const dispatcher = new NoticeDispatcher({
-      sessionId,
+      sessionId, ids,
       receipts: sessionFile ? new SessionFileReceipts(sessionFile, sessionId) : NO_RECEIPTS,
       sink: { submit: (message) => pi.sendMessage(message, { deliverAs: "followUp", triggerTurn: true }) },
       reporter: {
@@ -249,7 +255,7 @@ export default function bgTasks(pi: ExtensionAPI): void {
     const noSessionShown = !sessionFile && ctx.sessionManager.getEntries().some((entry) =>
       entry.type === "custom_message" && entry.customType === STATUS_CUSTOM_TYPE && isNoSessionNotice(messageText(entry.content)));
     self.value = {
-      activation, dispatcher, ctx, view: new CustomViewToggle("fullscreen"), statusTimer: null, statusError: null, statusTurn: false, noSessionShown, tasks: new Map(),
+      activation, dispatcher, ids, ctx, view: new CustomViewToggle("fullscreen"), statusTimer: null, statusError: null, statusTurn: false, noSessionShown, tasks: new Map(),
       // Without a turn pi appends the notice to the transcript: at once when idle, after the current turn otherwise.
       submitNotice: (notice) =>
         pi.sendMessage(

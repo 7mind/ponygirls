@@ -59,6 +59,16 @@ execution):
 | `notify` | `id`, `enabled` | the persisted policy |
 | `clear` | `id` | deletes a finished task's record and log |
 
+Task IDs in tool text and completion messages are decimal **strings**.
+Use the whole string in `id`, not a list position or a prefix from the viewer.
+A reference belongs to this Pi session, survives reload and resume, and
+cannot address a cleared task. Older `bgt-…` IDs and list cursors still work.
+Cursors remain opaque and session-bound; new cursors encode a short Pi
+session reference for UUID sessions. The registry, `details`, receipt IDs,
+and log paths keep their native identifiers. If assigning a reference fails
+after launch, do not repeat `spawn`: use the reported log and recover the
+task with `list` once the profile ID store is available again.
+
 Domain errors fail the tool call (`NOT_FOUND`, `TASK_UNFINISHED`,
 `TASK_CLOSING`, `TASK_FINALIZED`, `LAUNCH_FAILED`, `CURSOR_INVALID`, ...).
 Every response is bounded to 32 KiB including `details`; pages shrink and
