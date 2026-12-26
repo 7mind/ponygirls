@@ -54,6 +54,8 @@ try {
   await group('controlled completion preserves Unicode/midtoken/escaped outside text and changes only the draft', async () => {
     const expression = '猫🦄 AND project:old OR tag:"retained\\:value"', replacement = '"new\\\\path\\\"quoted"', start = expression.indexOf('old'), end = start + 3;
     const { context, page, fixture } = await scene(fixture => { fixture.hintResult = () => new api.ExpressionHintsResult('server-hash', NOW, start, end, [new api.ExpressionHint(api.ExpressionHintKind.Value, 'Exact authorized literal', replacement, replacement.length)], false); });
+    // Paused: of the 200 ms run below the hints' wait (180 ms) ends and the Archive's delayed application of a draft (350 ms) does not, however long the steps take.
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 1000));
     const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }), before = fixture.searchCount;
     await input.fill(expression); await caret(input, start + 1); await page.clock.runFor(200); await page.getByRole('option', { name: /Exact authorized literal/ }).waitFor();
     const query = fixture.calls.filter(call => call.operation instanceof api.Operation_ExpressionHints).at(-1).operation.query; assert.equal(query.caretUtf16, start + 1); assert.equal(query.target instanceof api.ExpressionHintTarget_Archive, true);
