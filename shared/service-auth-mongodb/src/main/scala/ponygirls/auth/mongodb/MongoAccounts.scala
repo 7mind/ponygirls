@@ -16,6 +16,9 @@ object MongoAccounts {
   private[auth] val ImperativeUsers = "ponygirls_imperative_users"
   private[mongodb] val Enrollments = "ponygirls_imperative_enrollments"
   private[mongodb] val Preferences = "ponygirls_indexing_preferences"
+  /** The identities of provider sign-in, `_id` the digest of the identity's key. Added to layout 1 without a new
+    * version: `prepareCollections` creates it on the next start, and nothing older reads it. */
+  private[mongodb] val Identities = "ponygirls_account_identities"
   val LayoutVersion = 1
   private val Version = "version"
 
@@ -25,7 +28,7 @@ object MongoAccounts {
   private val Credentials = Vector(index(AccountDocuments.Digest), index(AccountDocuments.Owner))
   private[mongodb] val LayoutIndexes = Map(Layout -> Vector.empty, Fingerprints -> Vector.empty, Sessions -> Credentials, Tokens -> Credentials,
     ImperativeUsers -> Vector.empty, Enrollments -> Vector(index(AccountDocuments.Digest), index(AccountDocuments.Username), index(AccountDocuments.ExpiresAt)),
-    Preferences -> Vector.empty)
+    Preferences -> Vector.empty, Identities -> Vector.empty)
   private[mongodb] def indexEntries(collection: String): Long = 1L + LayoutIndexes(collection).size
 
   /** Creates the collections and indexes outside a transaction, then checks or records the layout in a unit. */
@@ -47,7 +50,7 @@ object MongoAccounts {
       case Some(_) => throw AccountFailure("config")
     }
 
-  /** Whether this snapshot contains any imperative account, session, token, enrollment, preference or declared
+  /** Whether this snapshot contains any imperative account, session, token, enrollment, preference, identity or declared
     * fingerprint row. The account layout marker alone is not data. */
   def hasData(view: ReadUnit): Boolean =
     LayoutIndexes.keysIterator.filterNot(_ == Layout).exists(name => view.in(name).first(Query.all).nonEmpty)

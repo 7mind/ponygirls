@@ -1,7 +1,7 @@
 package ponygirls.auth
 
 import java.sql.{Connection, PreparedStatement, ResultSet}
-import java.time.{Clock, Instant, OffsetDateTime}
+import java.time.{Clock, Duration, Instant, OffsetDateTime}
 import scala.util.Using
 
 /** Connection-level account persistence. The caller owns admission, transaction,
@@ -114,6 +114,10 @@ sealed class AccountSqlOperations private[auth] (rules: AccountRules, effects: A
     accounts(c).loginReplacing(users, login, password, derived, previous)
   def establish(c: Connection, users: Vector[AccountUser], userId: String, previous: Option[String]): AccountLogin =
     accounts(c).establish(users, userId, previous)
+  /** `establish` for a session that is live only before `lifetime` has passed since its creation, by the database's
+    * clock (`Accounts.establish`). */
+  def establishEnding(c: Connection, users: Vector[AccountUser], userId: String, previous: Option[String], lifetime: Duration): AccountLogin =
+    accounts(c).establish(users, userId, previous, Some(lifetime))
   def lockOwners(c: Connection, declarative: Vector[String], imperative: Vector[String]): Unit = accounts(c).lockOwners(declarative, imperative)
   def revokeSessions(c: Connection, owner: String, keep: Option[AccountCredential]): Unit = accounts(c).revokeSessions(owner, keep)
   def revokeTokens(c: Connection, owner: String): Unit = accounts(c).revokeTokens(owner)

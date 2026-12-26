@@ -1,5 +1,8 @@
 package ponygirls.auth
 
+import java.nio.charset.StandardCharsets.UTF_8
+import ponygirls.auth.sso.{IdentityKey, StoredIdentity}
+
 /** What the tables of `AccountSql` and `ImperativeAccountSql` refuse of a value or of a row, stated in Scala for the
   * stores that have no schema of their own to refuse it: the in-memory rows of this module and the ClickHouse rows of
   * `shared/service-auth-clickhouse`. Each refusal is a fault, as a failed statement is: an exception that is no
@@ -44,5 +47,30 @@ private[auth] object RowChecks {
   def enrollment(row: StoredEnrollment): Unit = {
     text(row.id, row.digest, row.username, row.createdBy)
     hex64(row.digest)
+  }
+
+  private val IdentityName = "[a-z][a-z0-9-]{0,31}"
+  private val IdentityPartMaximum = 255
+  private val IdentityDisplayMaximum = 254
+  private def characters(value: String): Int = value.codePointCount(0, value.length)
+  /** The key of an identity, checked before its digest is a row's key: the digest of a part that has no UTF-8 form
+    * does not exist, and a store that looked a key up unchecked would answer for a key it can never hold. */
+  def identity(key: IdentityKey): Unit = {
+    if (!key.provider.value.matches(IdentityName)) refuse("a provider name outside its pattern")
+    Vector(key.scope, key.subject).foreach { part =>
+      text(part)
+      if (part.isEmpty || characters(part) > IdentityPartMaximum) refuse("the length of an identity's scope or subject")
+      if (part.exists(_.isControl)) refuse("a control character in an identity's scope or subject")
+      if (!UTF_8.newEncoder().canEncode(part)) refuse("an identity's scope or subject that UTF-8 cannot encode")
+    }
+  }
+  /** The checks of the identities' table on a row, and what the table leaves to this code (a control character in a
+    * part of the key); the display values are measured in characters, as the table measures them. */
+  def identity(row: StoredIdentity): Unit = {
+    identity(row.key)
+    text((row.account ++ row.login ++ row.name ++ row.email ++ row.rule).toSeq*)
+    if (!row.account.forall(_.matches(ImperativePolicy.UsernamePattern))) refuse("an identity's account outside the username pattern")
+    if ((row.login ++ row.name ++ row.email).exists(characters(_) > IdentityDisplayMaximum)) refuse("the length of an identity's login, name or e-mail address")
+    if (!row.rule.forall(_.matches(IdentityName))) refuse("an identity's rule outside the rule-name pattern")
   }
 }

@@ -4,6 +4,7 @@ import io.circe.{Decoder, DecodingFailure, HCursor, Json}
 import java.time.Instant
 import java.util.Base64
 import ponygirls.auth.*
+import ponygirls.auth.sso.{IdentityKey, ProviderName, RuleOutcome, StoredIdentity}
 import ponygirls.clickhouse.Columns
 import scala.util.Try
 
@@ -98,6 +99,20 @@ private[clickhouse] object AccountCodecs {
       label <- labelled(c, "kind", EnrollmentKind.values, _.text); createdBy <- field[String](c, "createdBy")
       createdAt <- field[Instant](c, "createdAt"); expiresAt <- field[Instant](c, "expiresAt")
     } yield StoredEnrollment(id, digest, username, label, createdBy, createdAt, expiresAt)
+  }
+
+  def encode(row: StoredIdentity): String = Json.obj("provider" -> Json.fromString(row.key.provider.value), "scope" -> Json.fromString(row.key.scope),
+    "subject" -> Json.fromString(row.key.subject), "account" -> optional(row.account)(Json.fromString), "login" -> optional(row.login)(Json.fromString),
+    "name" -> optional(row.name)(Json.fromString), "email" -> optional(row.email)(Json.fromString), "outcome" -> Json.fromString(row.outcome.text),
+    "rule" -> optional(row.rule)(Json.fromString), "createdAt" -> instant(row.createdAt), "checkedAt" -> instant(row.checkedAt)).noSpaces
+  def identity(kind: String, body: String): StoredIdentity = read(kind, body) { c =>
+    for {
+      provider <- field[String](c, "provider").flatMap(text => ProviderName.parse(text).toRight(DecodingFailure("no provider name", c.history)))
+      scope <- field[String](c, "scope"); subject <- field[String](c, "subject"); account <- field[Option[String]](c, "account")
+      login <- field[Option[String]](c, "login"); name <- field[Option[String]](c, "name"); email <- field[Option[String]](c, "email")
+      outcome <- labelled(c, "outcome", RuleOutcome.values, _.text); rule <- field[Option[String]](c, "rule")
+      createdAt <- field[Instant](c, "createdAt"); checkedAt <- field[Instant](c, "checkedAt")
+    } yield StoredIdentity(IdentityKey(provider, scope, subject), account, login, name, email, outcome, rule, createdAt, checkedAt)
   }
 
   /** A choice as the typed columns of a preference row spell it. */

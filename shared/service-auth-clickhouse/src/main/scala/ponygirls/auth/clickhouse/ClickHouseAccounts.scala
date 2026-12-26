@@ -17,7 +17,7 @@ import ponygirls.clickhouse.{ReadView, WriteView}
   * '''The clock.''' One thing here is judged by the engine's clock (`ReadView.stamp`): the end of a session that has
   * one. Such a session is live only before its end by the stamp of the unit that judges it, the server's clock at the
   * unit's opening read (`AccountRows.now`), as PostgreSQL judges it by the database's clock; a session without an end
-  * never asks, and no operation of the port gives a session one. No account row carries a lease, and tokens do not
+  * never asks; the unit that gives a session an end (`AccountSessions.establishEnding`) sets it from the same stamp. No account row carries a lease, and tokens do not
   * expire by a time. What else depends on time (an enrollment's expiry, the locks of the failure counters, the steps
   * of a second factor) is judged by the clock the imperative core is given with `AccountStore.imperative`, the
   * service's own, on this store as on the others; `clock` here stamps the creation time of an issued token

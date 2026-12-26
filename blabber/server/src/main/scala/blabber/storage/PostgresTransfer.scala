@@ -77,7 +77,7 @@ object PostgresTransfer {
   // an automatically updatable view run the triggers on its base table.
   private val ServiceTables = Vector("rooms", "participants", "messages", "message_recipients", "declared_ids",
     "ponygirls_account_users", "ponygirls_account_sessions", "ponygirls_account_tokens", "ponygirls_imperative_users",
-    "ponygirls_imperative_enrollments", "ponygirls_indexing_preferences")
+    "ponygirls_imperative_enrollments", "ponygirls_indexing_preferences", "ponygirls_account_identities")
 
   private def exists(c: Connection, name: String): Boolean = Sql.rows(c, "SELECT to_regclass(?) IS NOT NULL", name)(_.getBoolean(1)).head
   private def retirement(c: Connection): Option[Retirement] = Option.when(exists(c, RetirementTable)) {

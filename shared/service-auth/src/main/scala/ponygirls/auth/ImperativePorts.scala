@@ -1,6 +1,7 @@
 package ponygirls.auth
 
 import java.time.{Duration, Instant}
+import ponygirls.auth.sso.{IdentityKey, StoredIdentity}
 
 trait PasswordHasher {
   def hash(chars: Array[Char]): String
@@ -19,6 +20,15 @@ object PasswordHasher {
   * characters, a negative failure counter, a pending administrator, a digest that is not 64 lower-case hexadecimal
   * digits, U+0000 in a text) is a fault: an exception that is no `AccountFailure`, after which the transaction can only
   * roll back.
+  *
+  * The identities of provider sign-in are rows of this store too. An identity is unique by its key. What the store
+  * refuses of one, as such a fault (`RowChecks.identity`): a provider name outside its pattern; a scope or a subject
+  * that is empty, longer than 255 characters, holds a control character or has no UTF-8 form; an account outside the
+  * username pattern; a login, a name or an e-mail address longer than 254 characters; a rule outside the rule-name
+  * pattern; U+0000 in any text. A key is refused so before it is looked up. A row is read with every value or not at
+  * all. An identity row is read for a decision, written and deleted only after `lockDirectory`. The four members have
+  * a body that refuses, so that a view which wraps a store and states nothing of them keeps compiling
+  * (`AccountReads.unstated`); every store of the library states each.
   */
 private[auth] trait ImperativeUserRepository {
   /** Level 1 of the lock order (design D22): the same exclusion as `AccountRepository.lockDirectory`. */
@@ -40,6 +50,13 @@ private[auth] trait ImperativeUserRepository {
   def deleteEnrollment(id: String): Unit
   /** Deletes every row with `expiresAt <= now`. */
   def deleteExpiredEnrollments(now: Instant): Unit
+  /** Every identity row, by `key.digest`. */
+  def identities: Vector[StoredIdentity] = AccountReads.unstated("identities")
+  def identity(key: IdentityKey): Option[StoredIdentity] = AccountReads.unstated("identity")
+  /** Stores the row under its key: inserts it, or replaces the row of that key. */
+  def putIdentity(row: StoredIdentity): Unit = AccountReads.unstated("putIdentity")
+  /** Nothing changes when no row has the key. */
+  def deleteIdentity(key: IdentityKey): Unit = AccountReads.unstated("deleteIdentity")
 }
 
 /** Service-owned sessions, tokens, owner locks and projections, in the caller's transaction.
@@ -62,6 +79,10 @@ trait AccountSessions {
   def live(session: AccountCredential): Boolean
   /** Creates a browser session for the verified `user` and revokes the presented session `replaced` when it is valid. */
   def establish(user: AccountUser, replaced: Option[String]): AccountSession
+  /** `establish`, for a session that is live only before `lifetime` has passed since its creation, by the store's
+    * clock. The owner's sessions that are past their end are removed with it. A wrapper of sessions passes it on; one
+    * that states nothing of it refuses (`AccountReads.unstated`). */
+  def establishEnding(user: AccountUser, replaced: Option[String], lifetime: Duration): AccountSession = AccountReads.unstated("establishEnding")
   def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit
   /** Haystack/Manure: marks issued tokens revoked. Chronicle: nothing (its disabled-owner gate applies). */
   def revokeTokens(userId: String): Unit

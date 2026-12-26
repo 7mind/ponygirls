@@ -8,6 +8,7 @@ import java.nio.file.{Files, Path}
 import java.time.{Clock, Duration, Instant, ZoneId, ZoneOffset}
 import java.time.temporal.ChronoUnit
 import scala.collection.mutable
+import ponygirls.auth.sso.{IdentityKey, ProviderName, RuleOutcome, StoredIdentity}
 import scala.util.{Try, Using}
 import zio.{Task, ZIO}
 
@@ -108,6 +109,8 @@ abstract class ImperativeAccountContract(repo: Repo.AxisChoiceDef, sessions: Ses
     def sessionOwner(secret: String): Option[String] = Some(secret).filter(Secrets.canonical).flatMap(value => rows.session(Secrets.digest(value))).map(_.owner)
     def live(session: AccountCredential): Boolean = shared.live(directory(), session.userId, session.tokenId, session.digest)
     def establish(user: AccountUser, replaced: Option[String]): AccountSession = shared.establish(directory().filterNot(_.id == user.id) :+ user, user.id, replaced).session
+    override def establishEnding(user: AccountUser, replaced: Option[String], lifetime: Duration): AccountSession =
+      shared.establish(directory().filterNot(_.id == user.id) :+ user, user.id, replaced, Some(lifetime)).session
     def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = shared.revokeSessions(userId, keep)
     def revokeTokens(userId: String): Unit = shared.revokeTokens(userId)
     def activated(user: AccountUser): Unit = ()
@@ -133,6 +136,10 @@ abstract class ImperativeAccountContract(repo: Repo.AxisChoiceDef, sessions: Ses
     def establish(user: AccountUser, replaced: Option[String]): AccountSession = {
       (Vector(user.id) ++ replaced.flatMap(sessionOwner)).foreach(holding)
       inner.establish(user, replaced)
+    }
+    override def establishEnding(user: AccountUser, replaced: Option[String], lifetime: Duration): AccountSession = {
+      (Vector(user.id) ++ replaced.flatMap(sessionOwner)).foreach(holding)
+      inner.establishEnding(user, replaced, lifetime)
     }
     def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = {
       holding(userId)
@@ -881,6 +888,99 @@ abstract class ImperativeAccountContract(repo: Repo.AxisChoiceDef, sessions: Ses
       fault("U+0000 in a digest to look up")(_.enrollmentByDigest("\u0000" + first.digest.drop(1)))
       fault("U+0000 in the id of an enrollment to delete")(_.deleteEnrollment("enrollment-\u0000"))
       assertEquals(backend.transaction((users, _) => users.enrollments), Vector(first, same, later))
+    }}
+  }
+
+  "23 the identity rows: a row is read by its key and among all with every value, a key is all three of its parts, a write under a stored key replaces that row alone and a delete removes it alone; a unit that fails keeps nothing of them" in { (fixture: ImperativeFixture) =>
+    withinCase { fixture.withBackend { backend =>
+      def write(change: ImperativeUserRepository => Unit): Unit = backend.transaction { (users, _) =>
+        users.lockDirectory()
+        change(users)
+      }
+      def held: Vector[StoredIdentity] = backend.transaction((users, _) => users.identities)
+      def ordered(rows: StoredIdentity*): Vector[StoredIdentity] = rows.toVector.sortBy(_.key.digest)
+      val (acme, other) = (ProviderName.parse("acme").get, ProviderName.parse("acme-2").get)
+      // Every value of the row differs from every other value of it, so that two fields kept under each other's name show.
+      val full = StoredIdentity(IdentityKey(acme, "tenant-one", "subject-one"), Some("ursula"), Some("ursula.k"), Some("Ursula K\u00e4stner"), Some("ursula@example.org"),
+        RuleOutcome.Review, Some("staff"), Instant.parse("2026-02-03T04:05:06.789012Z"), Instant.parse("2026-03-04T05:06:07.890123Z"))
+      val bare = StoredIdentity(IdentityKey(acme, "tenant-one", "subject-two"), None, None, None, None, RuleOutcome.Deny, None, start, start.plusSeconds(1))
+      // The longest parts and display values the rows take, each character outside the basic plane: a length is counted
+      // in characters, as the table counts it.
+      val wide = "\uD835\uDD18"
+      val longest = StoredIdentity(IdentityKey(acme, wide * 255, wide * 255), None, Some(wide * 254), Some(wide * 254), Some(wide * 254), RuleOutcome.Admit, None, start, start)
+      write { users =>
+        Vector(full, bare, longest).foreach(users.putIdentity)
+        // The unit reads what it wrote.
+        assertEquals((users.identity(full.key), users.identities), (Some(full), ordered(full, bare, longest)))
+      }
+      backend.transaction { (users, _) =>
+        assertEquals(Vector(full, bare, longest).map(row => users.identity(row.key)), Vector(full, bare, longest).map(Some(_)))
+        assertEquals(users.identities, ordered(full, bare, longest))
+        assertEquals(users.identity(IdentityKey(acme, "tenant-one", "subject-three")), None)
+      }
+      write(_.deleteIdentity(longest.key))
+      // A key is the provider, the scope and the subject: a row that differs from `full` in one of them is another row.
+      val elsewhere = full.copy(key = full.key.copy(scope = "tenant-two"), account = Some("victor"))
+      val another = full.copy(key = full.key.copy(provider = other), account = Some("wanda"))
+      // The scope and the subject of `full`, joined, are those of this key too.
+      val shifted = full.copy(key = IdentityKey(acme, "tenant-onesubject-", "one"), account = Some("xavier"))
+      write(users => Vector(elsewhere, another, shifted).foreach(users.putIdentity))
+      assertEquals(held, ordered(full, bare, elsewhere, another, shifted))
+      val replaced = full.copy(account = None, login = None, name = Some("Ursula"), email = None, outcome = RuleOutcome.Admit, rule = None,
+        createdAt = start.plusSeconds(5), checkedAt = start.plusSeconds(6))
+      write(_.putIdentity(replaced))
+      assertEquals(held, ordered(replaced, bare, elsewhere, another, shifted))
+      write { users =>
+        users.deleteIdentity(elsewhere.key)
+        users.deleteIdentity(IdentityKey(acme, "tenant-one", "subject-three"))
+      }
+      assertEquals(held, ordered(replaced, bare, another, shifted))
+      // A unit that fails after a write and after a delete leaves the rows as they were.
+      val lost = bare.copy(key = bare.key.copy(subject = "subject-four"))
+      intercept[IllegalArgumentException](write { users =>
+        users.putIdentity(lost)
+        users.putIdentity(bare.copy(outcome = RuleOutcome.Admit))
+        users.deleteIdentity(another.key)
+        throw new IllegalArgumentException("synthetic failure of the unit")
+      })
+      assertEquals(held, ordered(replaced, bare, another, shifted))
+    }}
+  }
+
+  "24 the identity rows: what the rows refuse of an identity is a fault of the store, of a row to write and of a key to look up or delete" in { (fixture: ImperativeFixture) =>
+    withinCase { fixture.withBackend { backend =>
+      def fault(refusal: String)(change: ImperativeUserRepository => Any): Unit = {
+        val failure = Try(backend.transaction { (users, _) => users.lockDirectory(); change(users) }).failed.toOption.getOrElse(fail(s"the store accepted $refusal"))
+        assert(!failure.isInstanceOf[AccountFailure], s"$refusal is a fault of the store, not a rejection")
+      }
+      val acme = ProviderName.parse("acme").get
+      // `kept` is stored as it is; each row below differs from it in one value.
+      val kept = StoredIdentity(IdentityKey(acme, "tenant-one", "subject-one"), Some("ursula"), Some("ursula.k"), Some("Ursula"), Some("ursula@example.org"),
+        RuleOutcome.Review, Some("staff"), start, start)
+      def keyed(scope: String, subject: String): StoredIdentity = kept.copy(key = IdentityKey(acme, scope, subject))
+      backend.transaction { (users, _) => users.lockDirectory(); users.putIdentity(kept) }
+      fault("a provider name outside its pattern")(_.putIdentity(kept.copy(key = kept.key.copy(provider = ProviderName.fromProduct(Tuple1("Acme"))))))
+      fault("an empty scope")(_.putIdentity(keyed("", "subject-two")))
+      fault("an empty subject")(_.putIdentity(keyed("tenant-one", "")))
+      fault("a scope of 256 characters")(_.putIdentity(keyed("s" * 256, "subject-two")))
+      fault("a subject of 256 characters")(_.putIdentity(keyed("tenant-one", "s" * 256)))
+      fault("a control character in a scope")(_.putIdentity(keyed("tenant\u0007one", "subject-two")))
+      fault("a control character in a subject")(_.putIdentity(keyed("tenant-one", "subject\u009ftwo")))
+      fault("U+0000 in a subject")(_.putIdentity(keyed("tenant-one", "subject\u0000two")))
+      fault("an account outside the username pattern")(_.putIdentity(kept.copy(account = Some("Ursula"))))
+      fault("a login of 255 characters")(_.putIdentity(kept.copy(login = Some("l" * 255))))
+      fault("a name of 255 characters")(_.putIdentity(kept.copy(name = Some("n" * 255))))
+      fault("an e-mail address of 255 characters")(_.putIdentity(kept.copy(email = Some("e" * 255))))
+      fault("a rule outside the rule-name pattern")(_.putIdentity(kept.copy(rule = Some("Staff"))))
+      fault("U+0000 in a login")(_.putIdentity(kept.copy(login = Some("ursula\u0000k"))))
+      fault("U+0000 in a name")(_.putIdentity(kept.copy(name = Some("Ursula\u0000"))))
+      fault("U+0000 in an e-mail address")(_.putIdentity(kept.copy(email = Some("ursula\u0000@example.org"))))
+      fault("U+0000 in a rule")(_.putIdentity(kept.copy(rule = Some("sta\u0000ff"))))
+      // A subject that has no UTF-8 form has no digest: it is refused before it is looked up, written or deleted.
+      fault("a subject that UTF-8 cannot encode, to write")(_.putIdentity(keyed("tenant-one", "subject\uD800")))
+      fault("a subject that UTF-8 cannot encode, to look up")(_.identity(IdentityKey(acme, "tenant-one", "subject\uD800")))
+      fault("a control character in a scope to delete")(_.deleteIdentity(IdentityKey(acme, "tenant\u0007one", "subject-one")))
+      assertEquals(backend.transaction((users, _) => users.identities), Vector(kept))
     }}
   }
 }

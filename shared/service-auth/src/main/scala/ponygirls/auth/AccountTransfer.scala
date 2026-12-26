@@ -172,11 +172,12 @@ object AccountExportSql {
     * `ImperativeAccountSql` and `IndexingPreferenceSql`, each at this code's version, and the columns `AccountSql`
     * added to the account tables without a new version (a token's scopes and `managed`, a session's end: a database
     * that an older binary initialised last has account schema 2 and not these columns, and is not current until a
-    * current binary has started on it). Nothing is created or changed. */
+    * current binary has started on it), and the table of the identities of provider sign-in, which
+    * `ImperativeAccountSql` added without a new version. Nothing is created or changed. */
   def current(c: Connection): Boolean = {
     def held(table: String): Boolean = query(c, "SELECT to_regclass(?) IS NOT NULL", text(table))(_.getBoolean(1)).head
     def versions(table: String): Vector[Int] = query(c, s"SELECT version FROM $table ORDER BY version")(_.getInt(1))
-    Vector("ponygirls_account_schema", "ponygirls_imperative_schema", "ponygirls_indexing_preferences").forall(held) &&
+    Vector("ponygirls_account_schema", "ponygirls_imperative_schema", "ponygirls_indexing_preferences", "ponygirls_account_identities").forall(held) &&
       versions("ponygirls_account_schema") == Vector(2) && versions("ponygirls_imperative_schema") == Vector(1) && AccountSql.columnsCurrent(c)
   }
   private def required(value: Option[Instant]): Instant = value.getOrElse(throw AccountFailure("unavailable"))
