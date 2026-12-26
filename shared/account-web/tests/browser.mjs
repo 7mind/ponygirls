@@ -1578,5 +1578,37 @@ try {
     cases++; console.log('PASS account views: Users and Tokens settle with space-taking scrollbars at 100 % and 125 % around their scroll threshold');
   } finally { await Promise.all(layoutBrowsers.map(item => item.close())); }
 
+  // Back from the provider into a page that the browser kept in its back/forward cache. Playwright's default arguments and
+  // the headless shell switch that cache off, so this case has a browser of its own: the full Chromium in its new headless
+  // mode, with the cache left on. The page is not loaded again: the case proves that by a value it left in the page.
+  const cachingBrowser = await chromium.launch({ headless: false, args: ['--headless=new'], ignoreDefaultArgs: ['--disable-back-forward-cache'] });
+  try {
+    const context = await cachingBrowser.newContext({ viewport: { width: 1440, height: 900 } }), page = await context.newPage(), errors = [];
+    page.setDefaultTimeout(STEP_TIMEOUT_MS);
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      const starts = () => page.evaluate(() => window.__accountFake.calls.map(call => `${call.method} ${call.path}`));
+      await page.route('https://login.example.org/**', route => route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>provider</title>' }));
+      await page.goto(`${server.origin}/?scenario=signin-providers-password&steps=0`);
+      await page.waitForFunction(() => document.documentElement.dataset.harnessReady === 'true');
+      await page.evaluate(() => { window.__restored = false; window.addEventListener('pageshow', event => { if (event.persisted) window.__restored = true; }); });
+      await providerButtons(page).nth(1).click();
+      await page.waitForURL(FAKE_PROVIDER_LOCATION);
+      await page.evaluate(() => { window.history.back(); });
+      await page.waitForFunction(() => window.__restored === true);
+      const sent = await starts();
+      assert.deepEqual(sent.filter(call => call.startsWith('POST')), [`POST /sso/${FAKE_PROVIDERS[1].name}/start`], 'the page shown again is the one that sent the start: it came from the cache');
+      assert.deepEqual([await loginCard(page).getAttribute('aria-busy'), (await cardControls(page)).every(disabled => !disabled), await page.locator('[data-account-auth] .notice').count()], ['false', true, 0],
+        'the card is usable again, without a notice');
+      // A second click starts again, and the restored page has sent nothing else.
+      await fake(page, 'hold', `POST /sso/${FAKE_PROVIDERS[0].name}/start`);
+      await providerButtons(page).first().click();
+      await page.locator('form[data-account-login][aria-busy="true"]').waitFor();
+      assert.deepEqual(await starts(), [...sent, `POST /sso/${FAKE_PROVIDERS[0].name}/start`]);
+      assert.deepEqual(errors, []);
+      cases++; console.log('PASS account views: provider sign-in: Back from the provider into a page restored from the back/forward cache gives a usable card, and a second click starts again');
+    } finally { await context.close(); }
+  } finally { await cachingBrowser.close(); }
+
   console.log(`PASS ${cases} account view browser cases`);
 } finally { await browser.close(); await server.close(); }

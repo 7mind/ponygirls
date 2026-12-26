@@ -780,13 +780,24 @@ export function installAccountUI(environment) {
       }
       function unfold() { state.passwordOpen = true; applyProviders(); login.input.focus(); }
       // The start (R82) is one of the card's requests: the card is disabled while it is in flight and stays disabled
-      // once the browser was sent to the provider. A refusal shows a state and leaves the card usable.
+      // once the browser was sent to the provider, until the page unloads. A page that the browser kept and shows again
+      // (Back from the provider, out of the back/forward cache) has its card usable again. A refusal shows a state and
+      // leaves the card usable.
       async function start(provider, button) {
         if (form.getAttribute('aria-busy') === 'true') return;
         clearNotices(); setBusy(form, true);
         const result = await authHeld(() => beginSignIn(client, { name: provider.name, returnTo: signInReturnPath(window.location), origin: window.location.origin }));
         if (!state.alive || !form.isConnected) return;
-        if (result.phase === 'leaving') { window.location.assign(result.href); return; }
+        if (result.phase === 'leaving') {
+          const shownAgain = event => {
+            if (!event.persisted) return;
+            window.removeEventListener('pageshow', shownAgain);
+            if (state.alive && form.isConnected) setBusy(form, false);
+          };
+          window.addEventListener('pageshow', shownAgain);
+          window.location.assign(result.href);
+          return;
+        }
         const { code: reason, retryAfter } = result.error;
         // The provider was switched off: the policy says which are left. A failed read leaves the buttons as they were.
         if (reason === 'gone') {

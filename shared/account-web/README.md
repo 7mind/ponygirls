@@ -65,7 +65,9 @@ its own. Both files and `account-client.js` are served next to each other
   is in flight, and it waits for a sign-out that has not been answered. On
   `200` the module navigates to `location` only if that is an `https:` URL or
   an `http:` URL of the page's own origin, and the card stays disabled until
-  the page unloads. A refusal shows a notice and leaves the card usable: `404`
+  the page unloads. A page that the browser kept in its back/forward cache and
+  shows again (Back from the provider: `pageshow` with `persisted`) has its
+  card usable again, without a notice and without a request. A refusal shows a notice and leaves the card usable: `404`
   (the policy is read again, and the provider's button goes), `429` (the pause
   sentence with the wait), anything else, also an address that is not followed
   (not available).
