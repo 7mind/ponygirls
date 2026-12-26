@@ -182,8 +182,11 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
     calls.clear()
   }
 
-  private def withWorld(fixture: ImperativeFixture, keys: AccountKeys)(body: World => Unit): Task[Unit] =
-    withinCase(fixture.withBackend(backend => body(new World(backend, fixture.library.getOrElse(fail("the fixture gives no public parts of its store")), keys))))
+  /** A case, under the guard of Q266 from its first unit to its last: a password derivation made on a thread that is
+    * running the work of a unit fails the case, whatever it asserts itself. */
+  private def withWorld(fixture: ImperativeFixture, keys: AccountKeys)(body: World => Unit): Task[Unit] = withinCase(UnitsOpen.guarded {
+    fixture.withBackend(backend => body(new World(backend, fixture.library.getOrElse(fail("the fixture gives no public parts of its store")), keys)))
+  })
   private def rejected(reason: AccountRejection): AccountOutcome[Nothing] = Rejected(reason, None)
   private def completed[A](outcome: AccountOutcome[A]): A = outcome match {
     case Completed(value) => value

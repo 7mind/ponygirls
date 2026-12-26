@@ -451,7 +451,7 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
         found <- answers(server.items, written.items)
         _ = expected.zip(found).foreach((first, second) => assertEquals(second, first))
         signedIn <- (source.accounts.read(_.activeImperativeUsers()), server.accounts.read(_.activeImperativeUsers())).tupled
-        _ = assertEquals(signedIn, (1, 1))
+        _ = assertEquals(signedIn, (3, 3))
       } yield ()
     } }
   }
