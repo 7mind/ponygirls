@@ -50,6 +50,31 @@ MongoDB implementation in `shared/service-auth-mongodb`, and a contract suite th
 | `AccountEffects` | What a service changes beside the account rows, told inside the unit of the change and taking effect with it or not at all: `installing`, `sessionEnded` ("The operations and the hook of a service that keeps its own credential boundary") |
 | `AccountRepository`, `ImperativeUserRepository` (`private[auth]`) | The rows beneath the module's own logic (`Accounts`, `ImperativeAccounts`), in the caller's transaction, with the keys that are unique and the refusals that are faults; `lockDirectory` and `lockOwner` exclude as `lockOwners` does, by their effect; a backend implements them inside the package (`ponygirls.auth.clickhouse` does, in a module of its own) |
 
+**The identities of provider sign-in.** An identity is one row under the SHA-256 of its key, which is the provider's
+name in configuration, the issuer scope and the subject (`IdentityKey.digest`). The row holds the imperative account
+it signs in to (none while configuration assigns the identity to a declared user), what the provider reported at the
+last check (login, name, address: for display, never compared), the judgement of the last check (outcome and rule),
+and two instants: `createdAt`, which for a row with an account is the `createdAt` of that account's row, and
+`checkedAt`. `ImperativeUserRepository` has four members for it: `identities`, `identity`, `putIdentity` (insert, or
+replace the row of the key), `deleteIdentity`. Each has a body in the trait that refuses
+(`AccountReads.unstated`), so a view that wraps a store must pass them on; every store of the library states them.
+
+The stores keep it without a new version of any schema or layout: PostgreSQL in the table
+`ponygirls_account_identities`, which `ImperativeAccountSql.initialize` creates (`ponygirls_imperative_schema` stays
+1, `ponygirls_account_schema` stays 2; an older binary neither reads nor needs the table); ClickHouse as the kind
+`account.identity` of the `control` table (layout 2); MongoDB in the collection `ponygirls_account_identities`
+(layout 1), which `prepareCollections` creates at the next start; in memory as a map that `transaction` undoes with
+the other rows. `AccountExportSql.current` is false for a database without the table: a store transfer needs one
+start of this release on the source first.
+
+What every store refuses of a row, as a fault that is no `AccountFailure` (`RowChecks.identity`): a scope or a
+subject that is empty, longer than 255 characters, holds a control character or has no UTF-8 form; an account
+outside the username pattern; a login, a name or an address longer than 254 characters; a rule outside the rule-name
+pattern; U+0000 in any text. A key is checked so before its digest is computed, for a read and a delete too.
+
+An identity row is read for a decision, written and deleted only under the directory's exclusion
+(`lockDirectory`).
+
 `PasswordHasher` and `DeclarativeLogin` are ports too, of a derivation's cost and of the service's declared login, not of
 storage. The windows and the gate (`AttemptLimiter`, `CredentialGate`) live in the process on every backend, and so do
 the derivations (`PasswordDerivations`), which no unit of work makes.
@@ -299,9 +324,19 @@ no default: a service states every rule, or the standard value.
   `SELECT clock_timestamp()` on the unit's connection, the rows' clock in memory, the stamp of the unit on ClickHouse),
   at every use: resolution, `live`, a sign-out, an issue, a revocation, the session a sign-in replaces, and an
   installation that changes its scope removes it with the sessions that are not live. The clock is asked last, once,
-  for a session that has an end, and never for one that has none. No operation gives a session an end or moves one: a
-  session made by a sign-in has none, so no session of the three services has one and none of their units asks the
-  clock. The clock given to the account logic judges nothing here.
+  for a session that has an end, and never for one that has none. One operation gives a session an end, and none
+  moves one: a session that a provider sign-in makes ends `sso.sessionLifetime` after it was made
+  (`AccountSessions.establishEnding`); a session made by any other sign-in has none, and its units ask no clock.
+  The clock given to the account logic judges nothing here.
+
+  `AccountSessions.establishEnding(user, replaced, lifetime)` is `establish` for a session that is live only before
+  `lifetime` has passed since it was made, by the store's clock: `Accounts.establish` asks `AccountRepository.now`
+  once, stores `now + lifetime` (to the microsecond) as the session's end, and removes, under the owner's exclusion it
+  holds, every session of that owner whose end is not after that instant, telling `AccountEffects.sessionEnded` of
+  each. Without a lifetime `establish` is what it was and asks no clock. A lifetime that is not positive is refused
+  (`config`). The trait's body refuses; `SharedAccountSessions`, the sessions of `RepositoryAccountStore` and
+  `RecordingSessions` state it (their `establishing` takes the lifetime as an option); `AccountSql` has
+  `establishEnding` on a connection. A service that wraps the library's sessions passes the call on.
 - **A token that configuration manages** is listed as `configured` with its scopes and its creation time,
   authenticates as an issued one does (refused while it is revoked or its owner's state refuses it), is not revoked by
   its owner (`forbidden`; another owner's is `not-found`), by an installation or by the core, and is not removed with
@@ -462,7 +497,7 @@ migration reads at one snapshot); check on ClickHouse that the rows beside a ses
 owner) agree with it (an import writes them from the row; an export reads the row). The shared tables take no import.
 
 **The snapshot is exactly today's rows.** `AccountRecord` carries what `StoredUser`, `StoredSession`, `StoredToken`,
-`StoredImperativeUser`, `StoredEnrollment` and a preference row hold now: a session's end, a token's scopes in
+`StoredImperativeUser`, `StoredEnrollment`, a preference row and an identity of provider sign-in hold now: a session's end, a token's scopes in
 their order and `managed` among them, in the record's encoding too, so that two rows that differ in one of them are
 two records with two fingerprints. On PostgreSQL the export reads a session and a token by the row store's own
 reader (`PostgresAccounts.session`, `.token`), and `AccountExportSql.current` is false for tables of account schema 2
@@ -474,6 +509,14 @@ Nothing an earlier binary exported is kept anywhere: a record lives in the run t
 that a migration records in its target (counts and digests by kind) is of the record's encoding, so a target in the
 middle of an import that an earlier binary began holds other digests for the same sessions and tokens and is
 refused as another source's; on ClickHouse its account kinds are of layout 1 and refused before that.
+
+`AccountRecord.Kinds` has a seventh kind, `identities`, appended after `preferences` (a kind is named by its index in
+stored positions), and `AccountRecord.Identity` holds every value of an identity row. Every export carries it
+(`RepositoryAccountExport`, `AccountExportSql.on` by ranges of `key`, the ClickHouse rows, MongoDB's native form and
+its read-back); an import stores it after a lookup and refuses a stored key as `Duplicate` and a row the rows refuse
+as `Invalid`. The corpus of `AccountTransferSupport` has four identities (an account, an application, a declared
+user's, one denied) written through `providerSignIn`, and its answers ask a provider sign-in of each on both stores.
+An export of this release is refused by the import of the release before, which does not know the kind.
 
 The contract, `AccountTransferContract` (4 cases on each pair of stores; the fourth: sessions with an end long past,
 far ahead and none, tokens with scopes in an order of their own, managed and not, revoked and not, stored by the
@@ -514,10 +557,11 @@ monitor would answer beside the open unit: the cases of one thread do not show i
 
 ## Session and token guarantees
 
-- Browser sessions have independent random secrets and **no server-side expiry**: no
-  operation gives a session an end. A session row that carries one (written by a
-  migration or an operator, for a service that keeps such rows) is live only before
-  it, by the store's clock.
+- Browser sessions have independent random secrets. A session made by a password
+  sign-in, a sign-up, a redemption or a recovery has **no server-side expiry**; a
+  session made by a provider sign-in ends `sso.sessionLifetime` (7 days unless
+  configured) after it was made. A session row that carries an end is live only
+  before it, by the store's clock.
   Logout deletes the current session; copied cookies then fail. Sessions survive
   service restart, but removal/disable/password replacement invalidates them.
 - Browser-session secrets cannot be API bearer tokens and vice versa. Account
@@ -939,6 +983,356 @@ Recorded, not built (fix 1):
   is refused for up to a minute. Filling it takes that many distinct IPv4 addresses or
   IPv6 /64 networks within a minute; saturating the gate takes far fewer.
 
+## Provider sign-in (`ponygirls.auth.sso`)
+
+A person signs in with an external identity provider: `POST /api/account/v1/sso/{provider}/start` answers the
+provider's address and sets the flow cookie; the provider sends the browser back to
+`GET /api/account/v1/sso/{provider}/callback`; the callback asks the provider who the person is, decides in one unit
+of work of the account storage and answers a redirect to a path of the service's own origin, with the outcome in the
+fragment and, when the person is signed in, the session cookie. Accounts stay per service. E-mail is unverified and
+nothing depends on it: an identity is the provider's name in configuration, the issuer scope and the immutable
+subject, and is never matched by a login, a name or an address. No token of a provider is stored. Design:
+`docs/drafts/20261226-1330-sso-plan/design.md` (S1 to S25, R1 to R97).
+
+It is off unless a service is given the `sso` block. Without the block, and without an identity row in the store,
+every reply of the account protocol is the reply of before, member for member, and none of the three routes exists.
+
+### What a service does
+
+1. **The registry**, once for a command, before the configuration is first loaded:
+   `IdentityProviders.resource: Resource[IO, SignInProviders[CheckedIO]]`. It is the only way a production command
+   has to one, and its graph has no `dummy` kind.
+2. **The settings**, at every load of the configuration: the service loads its imperative settings as before
+   (`ImperativeConfig.settings`, or its own construction) and passes them through
+   `SignInSettings.load(settings, config, identities, declared, allowedOrigins, keyFiles, secrets, providers)`. The
+   service parses its own member names into `SignInConfig` (`ProviderConfig`, `RuleConfig`, `IdentityConfig`) and the
+   `identities` of its declared users into `DeclaredIdentityConfig`; the standard values of absent members are in
+   the companion of `SignInConfig`. It renders a `SignInConfigFault` in its own words, by `member` and `reason`.
+   `SignInSettings.checked(config, identities)` is the part that needs neither a file nor the registry, for a command
+   that only checks a configuration.
+3. **The runtime**: `ImperativeRuntime.resource(clock, hasher, providers)`. The runtime then holds the sign-in
+   dispatcher over the same windows and gate, and `DeclarativeAccountService` and `AccountPlane` serve the three
+   routes. A runtime built by a form without the registry has no dispatcher: `start`, `callback` and
+   `/admin/sign-in` are `404` there, whatever the settings say.
+4. **A service with its own account boundary** (Manure, Chronicle) includes `AccountModule.signIn[CheckedIO]` in the
+   graph that holds its `CredentialLimits[CheckedIO]`, its `java.time.Clock` and the registry as a value, takes
+   `SignInApi` from it (`start`, `complete`, `methods` as `IO`, beside `ImperativeAccountApi`), states the callback's
+   boundary over its own origin rules (below) and writes the answers with `AccountReplies.signInStarted` and
+   `AccountReplies.signInAnswer`. `SignInDispatch.served(settings, provider)` says whether the two routes exist for a
+   path's provider.
+
+`ConfiguredProvider`, `ExternalSignIn` and the rest of `ImperativeSettings.sso` are data: provider instances and
+their caches live in the registry, and the dispatcher takes an instance by the name and the fingerprint of the
+settings its request runs under (`SignInProviders.held`). A request that holds settings older than a reload that
+replaced a provider finds none, and is answered `unavailable`.
+
+### The block, and what the loader refuses
+
+| Member of `SignInConfig` | Meaning |
+|---|---|
+| `origin` | the canonical origin where `start` and `callback` are accepted, and the base of every redirect address (`<origin>/api/account/v1/sso/<name>/callback`); one of the service's allowed origins; absent: the service's one allowed origin |
+| `sessionDays` | 1 to 90 (standard 7): a session of a provider sign-in ends that long after it was made, by the store's clock |
+| `otherwise` | `admit`, `review` or `deny` (standard `deny`): the outcome when no rule matches |
+| `passwordForm` | `shown` or `folded` (standard `shown`): how the page's sign-in card shows its password form; password sign-in is served whatever it says |
+| `providers` | at most 8, in the order of the page's buttons: `name` (a path segment and part of every identity's key: a renamed provider is another provider), `kind`, `enabled`, `label` (1 to 32 printable characters), `settings` (the kind's own) |
+| `rules` | at most 64, in the order of judgement: `name`, `provider`, `outcome`, and exactly one of `everyone`, `asserted` (an attribute to 1 to 32 values) and `identity` (`subject`, and `scope` exactly for a provider that has no one scope) |
+| `DeclaredIdentityConfig` | an identity of a declared user (at most 8 for a user): `provider`, `subject`, and `scope` exactly for a provider that has no one scope. Such a sign-in is the declared user's, and the rules are not judged for it |
+
+`SignInSettings.load` works in this order, and a fault names the member it concerns (`sso.sessionDays`,
+`sso.providers[1].settings.clientId`, `sso.rules[0].asserted.groups`, `users.<id>.identities[0].scope`) with a
+`SignInConfigReason`, never a value:
+
+1. `checked`: the ranges of `sessionDays`, `otherwise` and `passwordForm`; a provider's name and kind well formed,
+   its name given once, its label; at most 8 providers and 64 rules; a rule's name well formed and given once, its
+   provider configured (switched on or not), its outcome, exactly one subject (a rule with none would match everybody
+   of its provider without saying so: `Required` at the rule; a second subject is `Forbidden` at `everyone` or
+   `identity`), its attributes well formed and given once with 1 to 32 values of 1 to 255 characters; a declared
+   identity's provider configured, the identity given to one user once, at most 8 for a user. With no block, a
+   declared identity names a provider that is not configured and is refused.
+2. What needs no provider: the block with the master switch off (`sso`, `Forbidden`); an origin that is not canonical
+   (`Malformed`), not one of the allowed origins (`Unknown`, with the allowed ones) or absent where the service has
+   not exactly one (`Required`); a declared identity whose user is not declared (`users.<id>`, `Required`) or is not
+   a human with a login and a password (`users.<id>.identities`, `Forbidden`).
+3. Every provider is built by the registry, switched on or not, with the reader confined to the paths the service's
+   `KeyFilePolicy` admits (`secrets.within(keyFiles)`): a kind the process does not have (`kind`, `Unknown` with the
+   kinds it has), what the kind refuses of its settings (`settings.<path>`), a file of a secret, of trust anchors or
+   of a client's assertion at a path the policy refuses (`Malformed`), a secret or anchors that cannot be read
+   (`Unreadable`).
+4. What needs the providers: an attribute or a value that a rule's provider cannot assert (`NotAssertable`); the
+   `scope` of an exact identity, of a rule or of a declared user, given for a provider that has one scope
+   (`Forbidden`) or missing for one that has none (`Required`).
+
+So a block that steps 1 and 2 refuse builds no provider, and nothing is returned before every provider is built. What
+remains: a load that step 3 refuses at a later provider, or that step 4 refuses, has already replaced the registry's
+instance of an earlier provider whose settings changed. The settings that stay published still name that provider's
+older fingerprint, so it is `unavailable` until a load succeeds. It fails closed.
+
+A rule matches only what the provider sent. A claim that the issuer is not set up to emit asserts nothing, which
+cannot be told from a person who has none of its values: a rule that denies or reviews by an attribute, standing
+before a broader `admit`, rests on the issuer emitting that claim for everybody.
+
+### The flow
+
+**`start`** (`SignInDispatch.start`; on the shared plane under the boundary of every dispatched `POST`). The request's
+`Origin` must be the sign-in origin, or the plane answers `403` before anything is counted: the flow cookie is set
+for the host the callback is accepted at, and a page of another origin cannot spend a person's attempts. Then: `404`
+unless the provider is configured and switched on (not counted); the client's window, 30 starts a minute (`429`);
+the body, exactly `{returnTo}`, a path of the page's own origin (`ReturnPath`: it starts with `/`, its second
+character is neither `/` nor `\`, it has no `\`, no `#` and no control character, at most 512 characters; anything
+else is `400`); a `Flow` with three fresh secrets (state, nonce, PKCE verifier) that ends in ten minutes; the
+provider's authorization address, asked inside the bound of provider operations (`503` when the bound is full, the
+provider's metadata cannot be had, or the registry no longer holds the provider). The answer is `200 {location}` and
+the flow cookie. `location` is sent only when it is an `https` address or one of the sign-in origin itself (the kind
+`dummy`).
+
+**The flow cookie** carries the attempt: `v1.` and the base64url of a 12-byte nonce and the AES-256-GCM ciphertext
+of `{p, s, n, v, r, e}` (provider, state, nonce, verifier, return path, expiry), under a key derived from the
+accounts key (`HMAC-SHA256(key, "ponygirls-sso-flow-v1")`, so the key of the stored authenticator secrets seals
+nothing a stranger can ask for), bound to the service and the provider by the associated data (`FlowSeal`, from
+`TotpVault.flows`). Its name is the session cookie's of the request's security class with `-sso`
+(`SessionCookies.flow`), so a `__Host-` prefix carries over; its attributes are `Path=/; HttpOnly; SameSite=Lax;
+Max-Age=600`, and `Secure` exactly when the session cookie is (`FlowCookie.serialize`). There is no table of flows.
+
+**`callback`** has a boundary of its own: it is a navigation that the provider's site starts, with which a browser
+sends neither an `Origin` nor a `SameSite=Strict` cookie, and it carries a query. What stands in for the proof of
+same origin is the `state` bound to the sealed flow cookie, which only a browser that made `start` on this origin
+holds. In this order, each refusal answered as the service answers a boundary refusal: the method is `GET`; exactly
+one `Host` and at most one `Sec-Fetch-Site`; the transport rule (an allowed host; an `Origin`, if there is one,
+allowed); the request's authority is that of the sign-in origin and the provider is configured and switched on,
+otherwise `404`; no `Authorization`; no body; at most one session cookie of either name and at most one flow cookie
+of either name; the raw query has at most 8192 bytes and reads as form-encoded pairs in which each of `code`,
+`state`, `error` and `iss` occurs at most once, `code` has at most 4096 characters and `state` the form of
+`Secrets.generate` (`400`). No other parameter is read. `OriginPolicy.callbackTransport` and
+`OriginPolicy.callbackPresented` are the shared plane's statement of it, `CallbackQuery.parse` the query's; no case
+was added to `Refusal`.
+
+Everything after the boundary is a `303` (`SignInDispatch.complete`), with `Cache-Control: no-store` and
+`Referrer-Policy: no-referrer` (the callback's address holds the code; the shared plane puts both headers on its
+boundary refusals too), the flow cookie cleared, and `Location: <path>#account-sso=<outcome>[&provider=<name>][&user=<username>]`.
+`<path>` is the return path that `start` took, percent-encoded where an address needs it, or `/` when no flow was
+opened; nothing of the callback's own request and nothing a provider reported is in it.
+
+| Outcome | When | `provider`, `user` |
+|---|---|---|
+| `ok` | the sign-in gave a session: the session cookie is set (`SameSite=Strict`, as every session cookie) | both |
+| `pending` | the account waits for an administrator | both |
+| `refused` | a rule or `otherwise` denies; the account is disabled; the cap of rows; no free username. One word for the four | `provider` |
+| `cancelled` | the provider answered `error=access_denied` | `provider` |
+| `failed` | no flow cookie, one that does not open for this service and provider or has ended, or a `state` that is not the cookie's (compared in constant time): then nothing is named and the path is `/`. Another `error`; no `code`; an `iss` that is not the provider's issuer; the provider refused the code or its answer failed a check | `provider`, when the flow was the browser's own |
+| `rate-limited` | the client's window of callbacks (30 a minute, of callbacks whose flow was the browser's own); an application that no rule names while the window of new applications is full | — |
+| `unavailable` | the provider was not reached or answered outside its bounds; the bound of provider operations or its deadline; the registry does not hold the provider these settings name; the master switch or the provider gone in the deciding unit; a waiting application whose name was taken; a failure of the store | — |
+
+The order after the boundary: the flow cookie and its `state`; the client's window; `error`; the `iss` parameter against the public
+setting `issuer` of the provider's descriptor (no call is made for another issuer); `IdentityProvider.identify`
+inside the bound of provider operations; the window of new applications; the deciding unit
+(`ImperativeAccounts.providerSignIn` through `transactions.run(Derived.none)`), which gets the presented session
+secret as the session it replaces. A browser does not normally send its `Strict` session cookie with the callback;
+the session it held then stays until its end, a sign-out or a revocation. The page learns who is signed in from its
+ordinary account read, not from the fragment. A flow cookie that is replayed with its `state` before its ten minutes
+are over opens again, since no flow is stored: what ends a replay is that every callback clears the cookie in the
+browser, that a provider takes a code once, and that an ID token's nonce is the flow's.
+
+No provider is asked while a unit of work of the account storage is open, as no password is derived in one
+(`UnitsOpen.providerCalls`, `UnitsOpen.callsOutside` and the guard of a suite hold it for the in-memory transport).
+
+A failure outside every declared refusal (a connection that is lost) is turned into the outcome `unavailable` where
+the effect meets Cats (`DeclarativeAccountService.signInReturn`, `SignInApi.complete`); no flow is known there, so
+that redirect goes to `/`.
+
+### Limits
+
+`CredentialEndpoint.SsoStart` and `SsoCallback` have a window of their own in `AttemptLimiter`: 30 requests a minute
+for a client, each (`SignInRequestsPerAddress`; the other endpoints keep 10): the people of an office behind one
+address sign in within the same minutes, and a request here derives nothing. The callback's window is taken after
+the flow cookie has opened and its `state` matched, not first as the design's R59 has it: a request that is not the
+callback of a start made here is counted in no window, so a page of another site cannot spend a person's callbacks
+from that person's own address; such a request reaches neither a provider nor the store, a flow comes only from
+`start`, which has its window, and a replayed flow is counted before any provider is asked. `CredentialGate.provider` (through
+`CredentialLimits.provider`) is a third bound with places of its own: 4 operations that ask a provider at once and 16
+waiting (`ProviderConcurrency`, `ProviderQueueLength`); one beyond is refused, and an operation that has not ended 20
+seconds after it got its place is cancelled (`ProviderDeadline`). Password sign-in and the derivations of signed-in
+callers keep their gates. The window of new applications is the sign-up's (`CredentialLimits.signup`: 5 a day for a
+client, 20 an hour in all), taken by the callback before its unit and kept only by an application that `otherwise`
+made; with it full the unit runs all the same, signs in whom the rules admit, makes an application that a rule
+names, and answers the one that no rule names `rate-limited` with nothing written. Every creation is bounded by the
+cap of rows (`signup.maxUsers`, at most 1000), which counts accounts that provider sign-ins made too.
+
+### Events
+
+`AccountEvent` has a sixth allowlisted field, `provider` (the provider's configured name), absent from every event
+that is not of a provider sign-in; its five-argument construction states none.
+
+| Kind | When | `target` | `outcome` |
+|---|---|---|---|
+| `account.sso.signed-in` | a session was given | the account | `created` when the sign-in made it |
+| `account.sso.applied` | the account waits for an administrator | the account | `created` when the sign-in made it |
+| `account.sso.refused` | a sign-in that reached the rows was refused | the account, when the identity has one | `denied`, `disabled`, `full`, `no-name` |
+| `account.sso.failed` | the provider took the code and its answer failed a check | none | the check in lower case (`tokenshape`, `algorithm`, `keyunknown`, `signature`, `issuer`, `audience`, `expiry`, `nonce`, `subject`, `tenant`, `profile`) |
+
+What a stranger can cause at will writes no event: `cancelled`, `rate-limited`, a missing or foreign flow, an `iss`
+of the query that is not the issuer's, a code the provider does not take, a provider that is not reached,
+`unavailable`. No event, fault or reply of the library holds a code, a `state`, a nonce, a verifier, a token, a
+client's secret or assertion, the path of a file of one, a claim, or a subject, login, name or address that a
+provider reported; `Flow`, `ProviderRequest`, `SignInStart`, `SignInReturn`, `CallbackQuery` and `ProviderConfig`
+print without them. The library writes no log line of its own.
+
+### The deciding operation
+
+`ImperativeAccounts.providerSignIn(identity, builtFrom, previous, applications)` is the sign-in of an identity that
+a provider vouched for. The caller makes the provider's calls and every check of its answers before the unit of
+work; the operation derives nothing and runs with `Derived.none`. One unit decides and writes. With the master
+switch off, `settings.sso` empty, the identity's provider absent or switched off, or its fingerprint other than
+`builtFrom`: `not-found`, with nothing read or written. Otherwise it takes the directory's exclusion, reads the
+identity row, and then takes the owners' exclusion in one call (the declared user or the account or the new
+username, and the owner of the presented session).
+
+The owner of an identity is the declared user that `sso.declared` assigns it to; else the imperative account its row
+binds; else nobody. A row binds the account it names only if that account has no credentials of its own and was
+created at the instant the row carries (`ImperativeAccounts.binds`): a row that a deleted application left behind
+binds nobody, also after the name was taken again. For every owner but a declared user the admission rules are
+judged on what the provider asserts at this sign-in (`Admission.judge`: the first rule of the list that matches
+decides; `otherwise` when none does).
+
+| Owner | Judgement | Answer |
+|---|---|---|
+| declared user that can hold a session | not judged | `Established`; a waiting application the row bound is deleted |
+| declared user that cannot | not judged | `Refused(Disabled)`, nothing written |
+| account, disabled | any | `Refused(Disabled)` |
+| account | deny | `Refused(Denied)` |
+| account, active | admit, or review with an approval stored | `Established` |
+| account, active | review, never approved | `Waiting` |
+| application | admit | activated and `Established`; `Superseded` (application and identity row deleted) when its name was claimed since |
+| application | review | `Waiting` |
+| nobody | deny | `Refused(Denied)`, nothing written |
+| nobody | admit or review, the cap of rows reached | `Refused(Full)` |
+| nobody | admit or review, no candidate name free | `Refused(NoName)` |
+| nobody | admit | an active account, `Established(created = true)` |
+| nobody | review by a rule, or by `otherwise` with `applications` | an application, `Waiting(created = true)` |
+| nobody | review by `otherwise`, `applications` false | `Deferred`, nothing written |
+
+Every session it makes ends `sso.sessionLifetime` after it was made (`establishEnding`). The identity row is written
+with the reported values, the judgement and `checkedAt` in every case that leaves the identity with an owner. No
+judgement reads or sets the administrator flag; the three failure counters are not touched.
+
+The username of a new account is derived, never asked (`ProviderUsername`): from the login, else the address, else
+the name the provider reported, fitted to the username pattern, `user` when none is usable; then the base and the
+suffixes `-2` to `-20`, the first that no rule of the name space makes unavailable (a reserved name, a declared id
+or login, a retained identity, a row of any status, a pending invitation; invitations past their end are deleted
+first). It is never derived again.
+
+`ProfileDetails` and `ListedDetails` have `ownCredentials`; for an account without credentials of its own
+`totpRequired` is false, `totp` is `TotpState.Absent` (the word `none`) and `locked` is false. `AccountProfile` has
+`identities`, and `ListedAccount` has `signIn: Option[ListedSignIn]` (identities and `standing`), which is present
+for every account of a list exactly while provider sign-in is configured or the store holds an identity row. The
+identities of an imperative account are the rows that bind it; of a declared user, the identities configuration
+assigns it, each with its row's values where a row is stored. A `ListedIdentity` carries the key. The `declaration` of the users list (the object that, put into `identities` of a
+declared user, assigns the identity to that user) is rendered from the settings alone: it is there for an identity
+whose provider is configured, and holds the scope exactly when `ConfiguredProvider.scope`, the provider's one scope as
+its descriptor stated it at the load, is empty.
+
+### An account without credentials of its own
+
+A first provider sign-in makes an ordinary imperative row: `created_via` `signup`, a password hash that no password
+matches (`Password.unmatchable()`: random bytes in the place of the derived key, nothing derived), a sealed random
+authenticator secret, and `totp_last_step = Long.MaxValue` (`ImperativeAccounts.NoAuthenticator`), so that no code is
+ever accepted. `StoredImperativeUser.ownCredentials` (`totpLastStep != NoAuthenticator`) is the library's one test
+for such an account, and every operation that takes the account's own password or code judges by it, whatever the
+row's hash is: the password sign-in answers it as a name without an account (`401`, one derivation that is
+discarded, nothing counted); `redeemReset` answers `not-found` and writes nothing; `changePassword`, `replaceTotp`,
+`setTotpRequired` and the proof of an administrator (`setAdmin`, `issueReset`, the indexing override) end
+`proof-rejected`; `issueReset` refuses it as a target (`403`). `recover` accepts no code and counts on the recovery
+counter. `changeEmail`, `setEnabled`, `setAdmin` by another administrator, `approve` and `reject` work. `approve`
+also takes an active account without credentials of its own that no administrator has approved: it stores the
+approver and changes nothing else. `reject` deletes every identity row that names the application.
+
+### Providers
+
+A provider of sign-in is an `IdentityProvider`, made from a provider's `settings` by an `IdentityProviderKind`. A process
+has the kinds of its graph. `IdentityProviders.production` binds `oidc` and `github`, the real transport and the
+registry; `IdentityProviders.module` includes it and adds, in the mock world (`World.Mock`), the kind `dummy` and the
+in-memory transport. A production command takes its registry from `IdentityProviders.resource`, which builds
+`production` under `World.Real` in a graph of its own: the `dummy` kind is not in that graph, so no configuration and no
+activation selects it. A suite builds `IdentityProviders.module ++ new ModuleDef { make[MemoryHosts].fromValue(…) }`
+under `World.Mock` with `CatsIOInjector`, and replaces `Clock`, `OidcTiming`, `TransportBounds` or `GithubEndpoints`
+with `overriddenBy` where it needs a controlled clock, short bounds or a fixture
+(`src/test/…/sso/ProviderWorld.scala` is that construction).
+
+The registry (`SignInProviderRegistry`, bound as `SignInProviders`) keeps one instance for each provider name.
+`provider(name, kind, settings, secrets)` builds an instance, which reads the secret files, and answers the instance it
+already holds when the fingerprints are equal; otherwise the new one replaces it. So the discovery document and the
+key set of an `oidc` provider outlive a reload that changed nothing. A build that is refused leaves the held instance.
+A fault of `provider` names its member inside the provider's entry of the configuration: `kind` (with the kinds the
+process has) for an unknown kind, `settings` or `settings.<path>` for what the kind refuses (`settings.endpoints.token`,
+`settings.organisations[1].id`). A fault never holds a value.
+
+Calls to a provider go through `ProviderTransport`. `JdkProviderTransport` is the JDK's `HttpClient`: HTTP/1.1, `https`
+only, no user information in a URL, no redirect followed (a `3xx` is the answer), the proxy of the JDK's default
+selector, connect within 5 s, the whole answer with its body within 10 s and 256 KiB (`TransportBounds.Production`).
+It keeps one client for each trust it was asked with (the system's anchors, or the certificates of one `caFile`), the
+eight used last, and closes them with its `Lifecycle`. `MemoryProviderTransport` answers from `MemoryHosts` (an
+authority to a function `ProviderRequest => ProviderResponse`) with the same refusals and the same bound on a body; its
+controls are `requests`, `failNext` and `observe`. Neither logs anything, and a `ProviderRequest` prints without its
+headers and form.
+
+**The kind `oidc`.** Authorization code flow with PKCE (`S256`) and an ID token signed with RS256, verified on `java.security`. The settings
+are the table of the design's section 5.3. An absent member, a `null` and, for `claims`, `asserted` and
+`authorizationParameters`, an empty object mean the same. A member of `claims` that is not given keeps its default;
+`asserted` is merged into the default map by attribute name: an attribute it names takes the place of the preset's of
+that name, and every other attribute of the preset stays, so a rule on a preset's attribute keeps matching when a
+deployment adds another. The bound of 16 attributes is on the merged map, which the descriptor shows. Under a preset `claims.subject` and
+`claims.scope` are refused: a preset states what identifies a person at its issuer.
+
+The discovery document and the key set are kept 24 hours. A token whose `kid` is not in the kept set makes one more
+fetch, at most one in 60 s for a provider. A key is used when it is RSA, for signatures, of at least 2048 bits, and
+its id is carried by no other key; a set of more than 32 keys is refused whole. The checks of a token are made in the
+order of `ProviderCheck`. The access token is not used. A configured attribute that the token leaves unread (another
+type, `null`, more than 256 values, a value over 255 characters, `_claim_names` naming the claim, `hasgroups` for
+`groups`) ends the sign-in as `Rejected(Profile)`; an absent claim and an empty list assert nothing.
+
+The client authenticates with `basic`, `post` or `assertion`. The secret is read at load and is part of the
+fingerprint. The assertion is read from `clientAssertionFile` at every code exchange and never at load: the file
+enters the fingerprint by its path. It is sent only when it is three base64url segments whose payload has an `exp`
+ahead of the clock and an `aud` that is, or holds, `clientAssertionAudience`; otherwise the exchange is `Unavailable`
+and no request is made.
+
+**The kind `github`.** For an OAuth app of github.com. The identity is (`github.com`, the numeric user id). With `organisations` configured it
+asks for the scope `read:org`, refuses a token that was not granted it (`Rejected(Profile)`), and asks
+`GET /user/memberships/orgs/{login}` for each: `200` with `state: active` and the configured numeric id asserts
+`organisation` with the configured login; `404`, and `200` with `state: pending` and the configured id, assert nothing;
+any other answer ends the sign-in as `Unavailable`. `GithubEndpoints` (the two base addresses and the trust) is a value
+of the graph, `GithubEndpoints.Public` in production.
+
+**The kind `dummy`.** `people: [{id, scope, subject, login, name, email, asserted}]`. `authorization` answers the redirect address with the
+first person's id as `code`; `identify` answers the person whose id is the code. It calls nobody.
+
+**The files of provider sign-in (`DigestReader`).** `clientSecret(path)`: 1 to 512 printable ASCII characters without white space and at most one final line feed.
+`trustAnchors(path)`: at most 64 KiB of PEM that holds at least one certificate. `clientAssertion(path)`: three
+non-empty base64url segments and at most one final line feed, within 8192 bytes. Each answers none for anything else.
+A kind receives only the reader, so `SignInSettings.load` gives the registry `secrets.within(keyFiles)`: the three readers and
+`admitsPath` (which opens no file) then refuse a path the policy does not admit. The mock world's reader answers the
+three from its synthetic entries (`Synthetic.withCredential`).
+
+**Known limits of the key cache.** Of two sign-ins that arrive together right after an issuer rotated its key, both
+find the key unknown and one fetches the new set; the other may be refused, and a second attempt succeeds. An issuer
+that sends no `kid` and rotates its only key cannot sign anybody in until the kept key set ends (up to 24 hours);
+the three issuers this was built for all send a `kid`. A refusal of that kind is the outcome `failed`, which the page
+offers to try again.
+
+### Upgrading and going back
+
+- A store gains the identities without a new version of a schema or layout; an older release neither reads nor needs
+  them. A suite or a tool that empties the account tables of a PostgreSQL database by name names
+  `ponygirls_account_identities` too.
+- An older release lists an account that a provider sign-in made as a sign-up account and cannot sign it in. **Once
+  provider sign-in is on, no credential reset is issued from an older release for such an account**: redeemed there,
+  it gives the account a password that this release never accepts and a session without an end that this release
+  does not end. The remedy is to disable the account, which ends its sessions and tokens.
+- Provider sign-in switched off again leaves the accounts as rows without a way in; their sessions run to their end,
+  and an administrator disables an account to end them at once. Switched on again, the identities are where they
+  were. A provider removed while a rule or a declared identity names it is a configuration fault.
+- An older release that is given a configuration with the block either ignores it or refuses to start, by how
+  strictly it reads its configuration: going back, the block is removed first.
+
 ## Account HTTP protocol v1
 
 The account plane is an intentional addition to each service's domain API.
@@ -989,11 +1383,14 @@ transactions. Availability: **M** = `accounts.enable` (master switch), **S** = M
 and `signup.enable`, **E** = M and `enrollment.enable`. With the master switch
 off every new path answers `404 not-found` and `/login` is unchanged.
 
-Unauthenticated (they ignore `X-Account-Actor`):
+Unauthenticated (they ignore `X-Account-Actor`); **X** = M, provider sign-in configured, the dispatcher present and
+the named provider switched on ("Provider sign-in"):
 
 | Method/path | Exists | Input | Output | Failures |
 |---|---|---|---|---|
-| GET `/policy` | M | none | `{signup,approval,enrollment,reset,issuer,username:{pattern},password:{minLength,maxLength},totp:{algorithm,digits,period,secretBytes}}` | — |
+| POST `/sso/{provider}/start` | X | `{returnTo}`, from the sign-in origin | `{location}` plus the flow cookie | 404; 403 `forbidden` (another origin); 429; 400 `invalid` (the body, the return path); 503 |
+| GET `/sso/{provider}/callback` | X | query `code` and `state`, or `error` and `state`; optional `iss`; the flow cookie; its own boundary, which takes a navigation from another site | `303` to `<path>#account-sso=<outcome>[&provider=<name>][&user=<username>]`, the flow cookie cleared, the session cookie for `ok` | 400, 401, 403, 404 as JSON only where the boundary refuses or the route does not exist |
+| GET `/policy` | M | none | `{signup,approval,enrollment,reset,issuer,username:{pattern},password:{minLength,maxLength},totp:{algorithm,digits,period,secretBytes}}`; while provider sign-in is configured also `providers:[{name,label}]` (those switched on, in configuration order) and `passwordForm:"shown"\|"folded"` | — |
 | POST `/signup` | S | `{username,email,password,totpSecret,totpCode,requireTotp}` | approval: `202 {status:"pending"}`, cookie untouched; otherwise `{status:"active",user}` plus session cookie | 400 `invalid`/`weak-password`/`totp-mismatch`; 409 `username-unavailable`; 403 `forbidden` (user cap); 429; 503 |
 | POST `/enrollments/inspect` | M | `{code}` | `{username,kind:"invite"\|"reset",expiresAt}` | 404 (unknown, expired, revoked, or an invitation while E is off); 429 |
 | POST `/enrollments/redeem` | M | `{code,password,totpSecret,totpCode,requireTotp}`, plus `email` exactly for an invitation | `{user}` plus session cookie | 404; 400 as signup; 409 `username-unavailable`; 429; 503 |
@@ -1006,12 +1403,13 @@ naming the session owner: missing or malformed `400 invalid`, another owner
 
 | Method/path | Exists | Input | Output | Who |
 |---|---|---|---|---|
-| GET `/profile` | M | none | `{user,source,admin,email,totp:{required,state:"ok"\|"unavailable"\|"none"},manage:{email,password,totp,users,enrollment,reset}}` | any; declarative: `email:null`, `state:"none"`, `manage.email/password/totp:false` |
+| GET `/profile` | M | none | `{user,source,admin,email,totp:{required,state:"ok"\|"unavailable"\|"none"},manage:{email,password,totp,users,enrollment,reset}}`; for an account that has an identity of provider sign-in also `identities:[{provider,label,login,name,checkedAt}]` | any; declarative: `email:null`, `state:"none"`, `manage.email/password/totp:false`; an account without credentials of its own: `state:"none"`, `manage.password/totp/reset:false` |
 | POST `/profile/email` | M | `{email}` | `{ok:true}` | imperative self |
 | POST `/profile/password` | M | `{currentPassword,newPassword}` | `{ok:true}` plus a replacement session cookie; other sessions deleted | imperative self |
 | POST `/profile/totp` | M | `{currentPassword,totpSecret,totpCode}`, plus `currentTotp` exactly while TOTP is required | `{ok:true}` | imperative self |
 | POST `/profile/totp-required` | M | `{required,totp}` | `{ok:true}`; enabling deletes the other sessions | imperative self |
-| GET `/admin/users` | M | none | `{users:[{id,login,displayName,type,source,status,admin,email,createdAt,createdVia,createdBy,approvedBy,totpRequired,totpState,locked,pendingEnrollment}]}` | admin |
+| GET `/admin/users` | M | none | `{users:[{id,login,displayName,type,source,status,admin,email,createdAt,createdVia,createdBy,approvedBy,totpRequired,totpState,locked,pendingEnrollment}]}`; while provider sign-in is configured or the store holds an identity row, each user also has `identities:[{provider,scope,subject,login,name,email,checkedAt,outcome,rule,declaration}]` (`declaration`: `{provider,subject}` and `scope` for a provider without one scope; absent for a provider that is not configured), `standing` (`"admitted"`, `"approved"`, `"waiting"`, `"denied"` or `null`) and `credentials` (`"own"`, `"none"`, `null` for a declared user) | admin |
+| GET `/admin/sign-in` | M, in a service that has the sign-in dispatcher | none | `{origin,sessionDays,otherwise,passwordForm,providers:[{name,kind,enabled,label,redirect,settings:[{name,value}],keysFetchedAt}],rules:[{name,provider,everyone,asserted:[{attribute,values}],identity,outcome}],switches:{signup,approval,enrollment,reset}}`: read-only, what a provider's descriptor makes public and no secret or path of one; `identity` is `null` or `{subject}` with `scope` for a provider without one scope; without provider sign-in the first four are `null` and the lists empty | admin: `401`, `403` as `/admin/users` |
 | POST `/admin/users/{id}/approve` | M | `{}` | `{ok:true}` | admin; pending target; 409 if the name is now claimed |
 | POST `/admin/users/{id}/reject` | M | `{}` | `{ok:true}`; the application is deleted | admin; pending target |
 | POST `/admin/users/{id}/enabled` | M | `{enabled}` | `{ok:true}` | admin; imperative target other than self |
@@ -1157,7 +1555,7 @@ Limits, all in memory (`AttemptLimiter`, `CredentialGate`): 10 password sign-in
 attempts per minute per client, with the master switch on or off, of which an
 attempt that ends signed in gives its slot back ("Sign-in window"); while the master
 switch is on, 10 requests per minute per client for each of signup, recovery,
-inspection and redemption; 5 successful signups per client and day and 20 per hour
+inspection and redemption, and 30 for each of the start and the callback of provider sign-in; 5 successful signups per client and day and 20 per hour
 in total; 5 failed admin proofs per quarter hour for a declarative admin (imperative
 admins have a persistent counter). A client is its `ClientBucket` (an IPv6 address
 by its /64). Sign-ins, signups and declarative proofs take their slot when they
@@ -1177,7 +1575,7 @@ socket peer.
 A reply with a failure status is a normal value: failure counters and consumed
 TOTP steps are committed before it is sent. The adapter logs `AccountReply.events`
 after commit with the field allowlist `event, actor, target, outcome,
-clientAddress`; events never contain secrets, e-mail addresses, codes or bodies.
+clientAddress, provider` (`provider`: of a provider sign-in alone); events never contain secrets, e-mail addresses, codes or bodies.
 
 ## Verification
 
@@ -1364,6 +1762,22 @@ ClickHouse does in their place, where nothing waits, is in suites of its own mod
 asserts conflict, rollback and lost-commit behavior in its own suites rather than PostgreSQL lock waits. Without
 `ACCOUNT_TEST_JDBC` the PostgreSQL legs of the first three contracts and `AccountRaceSuite` skip, and fail under
 `ACCOUNT_REQUIRE_POSTGRES` (the runners set it); the other PostgreSQL suites fail outright.
+
+Provider sign-in. The flow and the wire are held by: `FlowSealSuite` (the seal of the flow cookie); `SignInSettingsSuite`
+(each refusal of the loader with its member, that a refused block builds no provider, and the key-file policy on the
+three files of a provider); `SignInDispatcherSuite` (the dispatcher over a registry of a mock world, with `oidc`
+against `TestIssuer` on the in-memory transport and the kind `dummy`: the outcomes and their events, what a callback
+that is not the browser's own is answered, the windows, the bound of provider operations and its deadline, a provider
+replaced by a reload, and that every provider call is made with no unit of work open); `CallbackQuerySuite` (the
+callback's query as a text); and the cases of `AccountPlaneContract` on the four stores (the two routes and their
+boundaries, the cookies of both security classes, each outcome's redirect, the additions to `/policy`, `/profile`
+and `/admin/users` with the answers of before beside them, `/admin/sign-in`). That a session of a provider sign-in
+ends at its end is held through the plane where the leg moves the store's clock (the in-memory leg), and on the four
+stores by `AccountRulesContract` and `ProviderSignInContract`. `ProviderTransportContract` runs on the memory transport and on the JDK's client against `TlsHosts` (a loopback
+`HttpsServer` with a certificate that `keytool` makes). `OidcProviderSuite` and `GithubProviderSuite` run over the
+memory transport under a controlled clock, and their first case also over the JDK's client. `SignInProvidersSuite`
+holds the registry and the absence of the `dummy` kind from a production command; `ProviderSettingsSuite` each refusal
+of settings with its member; `FileProviderFilesSuite` and `SyntheticProviderFilesSuite` the three readers.
 
 A service's suites take the in-memory implementations from the main sources (an ordinary dependency on `serviceAuth`).
 `FastPasswordHasher`, a salted SHA-256 in the `Password` text format, stays in the test sources: it is no production
