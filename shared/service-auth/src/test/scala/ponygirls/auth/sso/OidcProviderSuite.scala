@@ -433,6 +433,23 @@ final class OidcProviderSuite extends munit.FunSuite {
     }
   }
 
+  /** What a provider of the microsoft preset with `asserted` as named can assert, and what it asserts for a worker. */
+  private def assertedUnderPreset(named: Json): (Assertable, Either[ProviderRefusal, Asserted]) = atMicrosoft { scene =>
+    val provider = scene.provider(microsoft.deepMerge(Json.obj("asserted" -> named)))
+    provider.descriptor.assertable -> scene.signIn(provider, "one", worker.add("department", text("engines")).add("wids", Json.arr(text("w-1"), text("w-2")))).map(_.asserted)
+  }
+  private val byPreset = Map(attribute("tenant") -> Set(Tenant), attribute("groups") -> Set("g-1"), attribute("roles") -> Set("Editor"))
+
+  test("an attribute added under a preset is asserted beside what the preset asserts") {
+    assertEquals(assertedUnderPreset(Json.obj("dept" -> text("department"))),
+      (Assertable.Attributes(Set("tenant", "groups", "roles", "dept").map(attribute)), Right(Asserted(byPreset + (attribute("dept") -> Set("engines"))))))
+  }
+
+  test("a preset's attribute named again reads the given claim, and the preset's other attributes stay") {
+    assertEquals(assertedUnderPreset(Json.obj("groups" -> text("wids"))),
+      (Assertable.Attributes(Set("tenant", "groups", "roles").map(attribute)), Right(Asserted(byPreset + (attribute("groups") -> Set("w-1", "w-2"))))))
+  }
+
   test("the google preset: the identity is the issuer and sub, the login is the address, and the hosted domain is asserted when the token has one") {
     scene("https://accounts.google.com", Client.Post(Secret), ProviderWorld.files(SecretFile -> Secret)) { scene =>
       val provider = scene.provider(Json.obj("preset" -> text("google"), "clientId" -> text(ClientId), "clientSecretFile" -> text(SecretFile)))
