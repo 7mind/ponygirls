@@ -222,7 +222,10 @@ final class AccountRaceSuite extends munit.FunSuite {
       holder.commit()
       assertEquals(waiting.get(10, TimeUnit.SECONDS), Right(Some(row("first"))))
       Using.resource(connection())(observer => assertEquals(new PostgresImperativeUsers(observer).identities, Vector(row("first"))))
-    } finally executor.shutdownNow()
+    } finally {
+      executor.shutdownNow()
+      resetImperative(DeclaredDirectory(Vector.empty, Set.empty))
+    }
   }
 
   /** The imperative core as a Haystack-style adapter wires it: shared sessions and fingerprint history on the same connection. */

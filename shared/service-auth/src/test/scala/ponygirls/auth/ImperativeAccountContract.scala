@@ -293,7 +293,7 @@ abstract class ImperativeAccountContract(repo: Repo.AxisChoiceDef, sessions: Ses
       Vector("alice", "bob", "carol").foreach(name => assertEquals(world.signup(name, false), Completed(SignupResult.Pending)))
       assertEquals(completed(world(_.listUsers(world.root))).find(_.id == "carol"), Some(ListedAccount("carol", Some("carol"), "carol", "human",
         AccountOrigin.Imperative, AccountStatus.Pending, false, Some(ListedDetails(world.email("carol"), world.now, CreatedVia.Signup, None, None,
-          false, TotpState.Ok, false, None)))))
+          false, TotpState.Ok, false, None, true)), None)))
       assertEquals(world(_.approve(world.root, "alice")), Completed(()))
       val alice = world.row("alice")
       assertEquals((alice.status, alice.approvedBy, alice.approvedAt), (AccountStatus.Active, Some("root"), Some(world.now)))
@@ -522,7 +522,7 @@ abstract class ImperativeAccountContract(repo: Repo.AxisChoiceDef, sessions: Ses
       world.member("bob", false)
       val ops = world.scope(_.declaredSession("Ops")).credential
       assertEquals(world(_.listUsers(world.root.copy(browser = false))), rejected(Forbidden))
-      assertEquals(completed(world(_.profile(world.root))), AccountProfile(world.declared.users.head, true, None))
+      assertEquals(completed(world(_.profile(world.root))), AccountProfile(world.declared.users.head, true, None, Vector.empty))
       Vector(alice, ops).foreach { actor =>
         assertEquals(world(_.listUsers(actor)), rejected(Forbidden))
         assertEquals(world(_.setAdmin(actor, "bob", true, password)), rejected(Forbidden))
@@ -681,7 +681,7 @@ abstract class ImperativeAccountContract(repo: Repo.AxisChoiceDef, sessions: Ses
       assertEquals(world.signup("carol", false), rejected(NotFound))
       assertEquals(world(_.issueInvitation(root, "carol")), rejected(NotFound))
       assert(world.live(completed(world.login("alice", password, None))))
-      assertEquals(completed(world(_.profile(session))).imperative, Some(ProfileDetails(world.email("alice"), false, TotpState.Ok)))
+      assertEquals(completed(world(_.profile(session))).imperative, Some(ProfileDetails(world.email("alice"), false, TotpState.Ok, true)))
       assertEquals(completed(world(_.listUsers(root))).map(_.id), Vector("root", "Ops", "robot", "alice"))
     }
   }

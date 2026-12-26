@@ -62,14 +62,19 @@ private[auth] class PostgresImperativeFixture(database: PostgresImperativeConnec
     Using.resource(c.createStatement())(_.execute("""TRUNCATE ponygirls_imperative_users,ponygirls_imperative_enrollments,
       ponygirls_account_identities,ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens"""))
     c.commit()
-    body(new ImperativeBackend {
+    // The identity rows of a case are removed when it ends: the suites of the account plane, which run on this
+    // database too, empty the tables they know.
+    try body(new ImperativeBackend {
       def transaction[A](work: (ImperativeUserRepository, AccountRepository) => A): A =
         try {
           val result = work(new PostgresImperativeUsers(c), new PostgresAccounts(c))
           c.commit()
           result
         } catch { case failure: Throwable => c.rollback(); throw failure }
-    })
+    }) finally {
+      Using.resource(c.createStatement())(_.execute("TRUNCATE ponygirls_account_identities"))
+      c.commit()
+    }
   }
 }
 

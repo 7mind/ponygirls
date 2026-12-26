@@ -1,8 +1,11 @@
 package ponygirls.auth
 
+import java.security.SecureRandom
 import java.time.{Clock, Instant}
 import java.time.temporal.ChronoUnit
 import java.util.UUID
+import ponygirls.auth.sso.{Admission, ExternalIdentity, ExternalSignIn, Judgement, ProviderFingerprint, ProviderName, ProviderSignIn, ProviderUsername, RuleOutcome,
+  SignInRefusal, StoredIdentity}
 
 /** Accounts created at runtime: signup with approval, enrollment and reset, login with optional TOTP,
   * recovery, self-service and administration. No SQL and no HTTP: the caller owns the transaction, the
@@ -26,6 +29,12 @@ import java.util.UUID
   * service refuses between them (`Derived`: `discarded`, `attempted`); the core asks for a second one only when the
   * hash was replaced. Every other decision is taken here, on the rows of the unit that is not ended so: the lock
   * schedules and their counters, the status, the code and its step, the sessions.
+  *
+  * An account that a provider sign-in made has no credentials of its own (`StoredImperativeUser.ownCredentials`): its
+  * hash matches no password and every step of its authenticator counts as spent. Every operation that takes the
+  * account's own password or code judges by that, whatever the row's hash: the password sign-in answers it as a name
+  * without an account, a reset is neither issued nor redeemed for it, and its own proofs end `proof-rejected`. Its only
+  * way in is `providerSignIn`, whose sessions have an end.
   */
 final class ImperativeAccounts private[auth] (repository: ImperativeUserRepository, settings: Option[ImperativeSettings],
   declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock) {
@@ -195,7 +204,8 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     else {
       acquire(directory = false, None, previous, Vector(name))
       val at = now
-      repository.user(name).filter(_.status != AccountStatus.Disabled) match {
+      // An account without credentials of its own is a name without an account here, whatever its hash.
+      repository.user(name).filter(row => row.status != AccountStatus.Disabled && row.ownCredentials) match {
         case None => unknown
         case Some(row) if LockSchedule.Password.retryAfter(row.passwordFailures, at).nonEmpty =>
           totp.fold[AccountOutcome[SignedIn]](unknown)(code => lockedLogin(active, row, password, code, previous, at))
@@ -297,6 +307,164 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     }
   }
 
+  // ---- provider sign-in ----
+
+  private def label(active: ImperativeSettings, provider: ProviderName): String =
+    active.sso.flatMap(_.providers.find(_.name == provider)).fold(provider.value)(_.label)
+  private def listedIdentity(active: ImperativeSettings, row: StoredIdentity): ListedIdentity =
+    ListedIdentity(row.key, label(active, row.key.provider), row.login, row.name, row.email, Some(row.checkedAt), Some(row.outcome), row.rule)
+  /** The identities that configuration assigns to a declared user, in the order of their keys, each with the values
+    * of its row where one is stored. */
+  private def assigned(active: ImperativeSettings, userId: String, rows: Vector[StoredIdentity]): Vector[ListedIdentity] =
+    active.sso.toVector.flatMap(_.declared.collect { case (key, `userId`) => key }).sortBy(key => (key.provider.value, key.scope, key.subject)).map { key =>
+      rows.find(_.key == key).fold(ListedIdentity(key, label(active, key.provider), None, None, None, None, None, None))(listedIdentity(active, _))
+    }
+  /** Where an account stands by the identity row of the latest check among `rows`. */
+  private def standing(rows: Vector[StoredIdentity], approved: Boolean): Option[SignInStanding] = rows.maxByOption(_.checkedAt).map(_.outcome).map {
+    case RuleOutcome.Admit => SignInStanding.Admitted
+    case RuleOutcome.Review => if (approved) SignInStanding.Approved else SignInStanding.Waiting
+    case RuleOutcome.Deny => SignInStanding.Denied
+  }
+  /** The imperative row that an identity row binds (`ImperativeAccounts.binds`). */
+  private def bound(identity: StoredIdentity): Option[StoredImperativeUser] =
+    identity.account.flatMap(repository.user).filter(ImperativeAccounts.binds(identity, _))
+  /** The identity row of a sign-in that leaves its identity with an owner: what the provider reported, the judgement
+    * and the instant of this check. `createdAt` is what binds the row to an account's. */
+  private def vouched(identity: ExternalIdentity, account: Option[String], judgement: Judgement, createdAt: Instant, at: Instant): Unit =
+    repository.putIdentity(StoredIdentity(identity.key, account, identity.display.login, identity.display.name, identity.display.email, judgement.outcome,
+      judgement.rule.map(_.value), createdAt, at))
+  private def establishEnding(user: AccountUser, previous: Option[String], sso: ExternalSignIn): SignedIn =
+    SignedIn(user, sessions.establishEnding(user, previous, sso.sessionLifetime))
+
+  /** The sign-in of an identity that a provider vouched for. The caller made the provider's calls and every check of
+    * its answers before this unit of work: nothing is derived here (the operation asks nothing of `derived`) and
+    * nothing outside the store is called. One unit decides and writes, on the configuration this unit reads.
+    *
+    * With the master switch off, provider sign-in off, the identity's provider absent or switched off, or built from
+    * something else than `builtFrom` (a reload replaced it while it was asked): `not-found`, and nothing is read or
+    * written. Otherwise, under the directory's exclusion, the owner of the identity is the declared user that
+    * configuration assigns it to; else the imperative account that its row binds (`ImperativeAccounts.binds`); else
+    * nobody. For every owner but a declared user the admission rules are judged, on what the provider asserts now:
+    * nothing of an earlier judgement is used, and no judgement reads or sets the administrator flag. Then the owners'
+    * exclusion is taken in the one call of the operation, and:
+    *
+    *  - a declared user that can hold a session is signed in, and a waiting application that the identity's row bound
+    *    is deleted; one that cannot is `Refused(Disabled)`, and nothing is written;
+    *  - a disabled account is `Refused(Disabled)`; an account that the rules deny is `Refused(Denied)`;
+    *  - an active account is signed in when the rules admit it, or send it to review and an administrator's approval
+    *    is stored on it; sent to review without one it is `Waiting`;
+    *  - a waiting application is activated and signed in when the rules admit it, unless configuration or retained
+    *    data has claimed its name since: then it is deleted with its identity row (`Superseded`), and the next
+    *    sign-in is a first one. Sent to review it stays `Waiting`;
+    *  - for nobody the rules decide whether an account is made: none when they deny (`Refused(Denied)`), when the cap
+    *    of rows is reached (`Refused(Full)`) or no candidate username is free (`Refused(NoName)`); an active account
+    *    with a session when they admit; an application when a rule sends to review, or `otherwise` does and
+    *    `applications` says that the window of such applications has room, and `Deferred` when it has none.
+    *
+    * An account made here has no credentials of its own. Every session made here ends `sessionLifetime` after it was
+    * made, by the store's clock. The identity row is written, with what the provider reported, the judgement and the
+    * instant of this unit, in every case that leaves the identity with an owner; a sign-in that leaves it with nobody
+    * writes none. The three failure counters are neither read nor written, and no lock schedule is judged. */
+  def providerSignIn(identity: ExternalIdentity, builtFrom: ProviderFingerprint, previous: Option[String], applications: Boolean): AccountOutcome[ProviderSignIn] = whenOn { active =>
+    active.sso.filter(_.providers.find(_.name == identity.key.provider).exists(provider => provider.enabled && provider.fingerprint == builtFrom)) match {
+      case None => refuse(NotFound)
+      case Some(sso) =>
+        repository.lockDirectory()
+        val row = repository.identity(identity.key)
+        Completed(sso.declared.get(identity.key) match {
+          case Some(userId) => declaredSignIn(sso, identity, row, userId, previous)
+          case None =>
+            val judgement = Admission.judge(sso.rules, sso.otherwise, identity)
+            row.flatMap(bound) match {
+              case Some(account) => accountSignIn(sso, identity, judgement, account.id, previous)
+              case None => firstSignIn(active, sso, identity, judgement, previous, applications)
+            }
+        })
+    }
+  }
+  /** Configuration decides over a row: the sign-in is the declared user's, and the row names no account afterwards.
+    * The rules are not judged: the declaration is the admission. */
+  private def declaredSignIn(sso: ExternalSignIn, identity: ExternalIdentity, row: Option[StoredIdentity], userId: String, previous: Option[String]): ProviderSignIn = {
+    val application = row.flatMap(bound).filter(_.status == AccountStatus.Pending).map(_.id)
+    acquireOwners(None, previous, Vector(userId) ++ application)
+    val at = now
+    declared.user(userId).filter(user => user.enabled && user.userType == "human" && user.login.nonEmpty && user.passwordHash.nonEmpty) match {
+      case None => ProviderSignIn.Refused(SignInRefusal.Disabled, Some(userId))
+      case Some(user) =>
+        application.flatMap(repository.user).filter(_.status == AccountStatus.Pending).foreach(discard)
+        val signedIn = establishEnding(user, previous, sso)
+        // The instant of a row without an account is kept while the row stays one without an account.
+        vouched(identity, None, Judgement(RuleOutcome.Admit, None), row.filter(_.account.isEmpty).fold(at)(_.createdAt), at)
+        ProviderSignIn.Established(signedIn, created = false)
+    }
+  }
+  private def accountSignIn(sso: ExternalSignIn, identity: ExternalIdentity, judgement: Judgement, id: String, previous: Option[String]): ProviderSignIn = {
+    acquireOwners(None, previous, Vector(id))
+    val at = now
+    // Read again under its owner's exclusion: an operation that takes no directory exclusion may have written it.
+    val account = repository.user(id).getOrElse(throw AccountFailure("unavailable"))
+    def recorded(): Unit = vouched(identity, Some(account.id), judgement, account.createdAt, at)
+    def waiting: ProviderSignIn = ProviderSignIn.Waiting(account.id, created = false, byRule = judgement.rule.nonEmpty)
+    if (account.status == AccountStatus.Disabled) { recorded(); ProviderSignIn.Refused(SignInRefusal.Disabled, Some(account.id)) }
+    else judgement.outcome match {
+      case RuleOutcome.Deny => recorded(); ProviderSignIn.Refused(SignInRefusal.Denied, Some(account.id))
+      case RuleOutcome.Review if account.status == AccountStatus.Pending || account.approvedBy.isEmpty => recorded(); waiting
+      case _ if account.status == AccountStatus.Active =>
+        recorded()
+        ProviderSignIn.Established(establishEnding(accountUser(account), previous, sso), created = false)
+      // A waiting application that a rule admits: the name is judged again, as an approval judges it.
+      case _ if claimed(account.id) =>
+        discard(account)
+        ProviderSignIn.Superseded
+      case _ =>
+        val activated = accountUser(store(account.copy(status = AccountStatus.Active), at))
+        sessions.activated(activated)
+        recorded()
+        ProviderSignIn.Established(establishEnding(activated, previous, sso), created = false)
+    }
+  }
+  /** The username of a first sign-in: the first candidate of what the provider reported that no rule of the name
+    * space makes unavailable, judged as a sign-up judges its name. */
+  private def freeUsername(active: ImperativeSettings, identity: ExternalIdentity, taken: Set[String], at: Instant): Option[String] = {
+    repository.deleteExpiredEnrollments(at)
+    val invited = repository.enrollments.filter(_.kind == EnrollmentKind.Invite).map(_.username).toSet
+    ProviderUsername.candidates(ProviderUsername.base(identity.display)).find(name => !(reserved(active, name) || claimed(name) || taken(name) || invited(name)))
+  }
+  private def firstSignIn(active: ImperativeSettings, sso: ExternalSignIn, identity: ExternalIdentity, judgement: Judgement, previous: Option[String],
+    applications: Boolean): ProviderSignIn = {
+    val at = now
+    def refused(refusal: SignInRefusal): Either[ProviderSignIn, String] = Left(ProviderSignIn.Refused(refusal, None))
+    val decided: Either[ProviderSignIn, String] =
+      if (judgement.outcome == RuleOutcome.Deny) refused(SignInRefusal.Denied)
+      else {
+        val rows = repository.users
+        if (rows.size >= math.min(active.maxUsers, HardUserCeiling)) refused(SignInRefusal.Full)
+        else freeUsername(active, identity, rows.map(_.id).toSet, at) match {
+          case None => refused(SignInRefusal.NoName)
+          // An application that no rule names passes the window of such applications, which the caller keeps.
+          case Some(_) if judgement.outcome == RuleOutcome.Review && judgement.rule.isEmpty && !applications => Left(ProviderSignIn.Deferred)
+          case Some(username) => Right(username)
+        }
+      }
+    acquireOwners(None, previous, decided.toOption.toVector)
+    decided.fold(refusal => refusal, { username =>
+      val status = if (judgement.outcome == RuleOutcome.Admit) AccountStatus.Active else AccountStatus.Pending
+      val email = identity.display.email.filter(validEmail).getOrElse(UnreportedEmail)
+      val secret = new Array[Byte](Totp.SecretBytes)
+      new SecureRandom().nextBytes(secret)
+      val row = try created(active, username, email, Password.unmatchable(), secret, ImperativeAccounts.NoAuthenticator, false, status, CreatedVia.Signup, None, at)
+        finally java.util.Arrays.fill(secret, 0.toByte)
+      repository.insertUser(row)
+      vouched(identity, Some(row.id), judgement, row.createdAt, at)
+      if (status == AccountStatus.Pending) ProviderSignIn.Waiting(row.id, created = true, byRule = judgement.rule.nonEmpty)
+      else {
+        val user = accountUser(row)
+        sessions.activated(user)
+        ProviderSignIn.Established(establishEnding(user, previous, sso), created = true)
+      }
+    })
+  }
+
   // ---- enrollment: invitations follow `enrollment`, resets follow the master switch ----
 
   private def offered(active: ImperativeSettings, row: StoredEnrollment): Boolean = row.kind == EnrollmentKind.Reset || active.enrollment
@@ -362,7 +530,8 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   /** Replaces password and TOTP secret; keeps e-mail, admin flag and issued tokens. */
   private def redeemReset(active: ImperativeSettings, reset: StoredEnrollment, credentials: NewCredentials, hash: String, secret: Array[Byte],
     step: Long, previous: Option[String], at: Instant): AccountOutcome[SignedIn] =
-    repository.user(reset.username).filter(_.status == AccountStatus.Active) match {
+    // A reset of an account without credentials of its own (one that a release before issued) is not redeemed.
+    repository.user(reset.username).filter(row => row.status == AccountStatus.Active && row.ownCredentials) match {
       case None => refuse(NotFound)
       case Some(row) if credentials.password.equalsIgnoreCase(row.email) => refuse(WeakPassword)
       case Some(row) =>
@@ -419,7 +588,10 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   }
 
   def profile(session: AccountCredential): AccountOutcome[AccountProfile] = authenticated(session, directory = false, Vector.empty) { (active, actor, _) =>
-    Completed(AccountProfile(actor.user, actor.admin, actor.row.map(row => ProfileDetails(row.email, row.totpRequired, totpState(active, row)))))
+    val rows = repository.identities
+    val identities = actor.row.fold(assigned(active, actor.user.id, rows))(row => rows.filter(ImperativeAccounts.binds(_, row)).map(listedIdentity(active, _)))
+    Completed(AccountProfile(actor.user, actor.admin, actor.row.map(row => ProfileDetails(row.email, row.ownCredentials && row.totpRequired,
+      if (row.ownCredentials) totpState(active, row) else TotpState.Absent, row.ownCredentials)), identities))
   }
 
   def changeEmail(session: AccountCredential, email: String): AccountOutcome[Unit] = selfService(session) { (_, row, at) =>
@@ -432,7 +604,8 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
 
   /** Deletes every session of the account and answers with a fresh one for the caller. */
   def changePassword(session: AccountCredential, currentPassword: String, newPassword: String): AccountOutcome[SignedIn] = selfService(session) { (_, row, at) =>
-    if (!validPassword(newPassword, row.id, Some(row.email))) refuse(WeakPassword)
+    if (!row.ownCredentials) refuse(ProofRejected)
+    else if (!validPassword(newPassword, row.id, Some(row.email))) refuse(WeakPassword)
     else passwordProof(row, verifyPassword(currentPassword, row.passwordHash), ProofRejected, at) match {
       case Left(rejected) => rejected
       case Right(proven) =>
@@ -448,7 +621,8 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     */
   def replaceTotp(session: AccountCredential, currentPassword: String, totpSecret: String, totpCode: String,
     currentTotp: Option[String]): AccountOutcome[Unit] = selfService(session) { (active, row, at) =>
-    if (row.totpRequired != currentTotp.nonEmpty) refuse(Invalid)
+    if (!row.ownCredentials) refuse(ProofRejected)
+    else if (row.totpRequired != currentTotp.nonEmpty) refuse(Invalid)
     else outcome(for {
       replacement <- secretProof(totpSecret, totpCode, at)
       proven <- passwordProof(row, verifyPassword(currentPassword, row.passwordHash), ProofRejected, at)
@@ -463,7 +637,7 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
 
   /** Both directions need a current code. Turning it on deletes every other session of the account. */
   def setTotpRequired(session: AccountCredential, required: Boolean, totp: String): AccountOutcome[Unit] = selfService(session) { (active, row, at) =>
-    codeProof(active, row, totp, FailurePath.Totp, ProofRejected, at) match {
+    (if (row.ownCredentials) codeProof(active, row, totp, FailurePath.Totp, ProofRejected, at) else Left(refuse(ProofRejected))) match {
       case Left(rejected) => rejected
       case Right(step) =>
         store(row.copy(totpLastStep = step, totpRequired = required), at)
@@ -528,8 +702,10 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
 
   // ---- administration ----
 
-  /** Design §4.6.3: the acting admin's current password, against the configured hash or the admin's own row. */
+  /** Design §4.6.3: the acting admin's current password, against the configured hash or the admin's own row. An
+    * administrator without credentials of its own has no password to prove by, whatever its row's hash. */
   private def freshProof(actor: Actor, currentPassword: String, at: Instant): Checked[Unit] = actor.row match {
+    case Some(row) if !row.ownCredentials => Left(refuse(ProofRejected))
     case Some(row) => passwordProof(row, verifyPassword(currentPassword, row.passwordHash), ProofRejected, at).map(_ => ())
     case None => Either.cond(actor.user.passwordHash.exists(verifyPassword(currentPassword, _)), (), refuse(ProofRejected))
   }
@@ -543,30 +719,55 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
 
   def listUsers(session: AccountCredential): AccountOutcome[Vector[ListedAccount]] = administered(session, directory = true, Vector.empty) { (active, _, at) =>
     val pending = repository.enrollments.map(row => row.username -> row.kind).toMap
+    val identities = repository.identities
+    /** The part of provider sign-in: of every account while it is configured or a row of it is stored, of none otherwise. */
+    def signIn(listed: => ListedSignIn): Option[ListedSignIn] = Option.when(active.sso.nonEmpty || identities.nonEmpty)(listed)
     val configured = declared.users.map(user => ListedAccount(user.id, user.login, user.displayName, user.userType, user.origin,
-      if (user.enabled) AccountStatus.Active else AccountStatus.Disabled, declared.admins(user.id), None))
+      if (user.enabled) AccountStatus.Active else AccountStatus.Disabled, declared.admins(user.id), None, signIn {
+        // A declared user's standing is by the rows written for it: those of its identities that name no account.
+        val own = identities.filter(row => row.account.isEmpty && active.sso.exists(_.declared.get(row.key).contains(user.id)))
+        ListedSignIn(assigned(active, user.id, identities), standing(own, approved = false))
+      }))
     val stored = repository.users.sortBy(_.id).map { row =>
-      val locked = FailurePath.values.exists(path => LockSchedule.of(path).lockedUntil(row.counter(path), at).nonEmpty)
+      val own = row.ownCredentials
+      val locked = own && FailurePath.values.exists(path => LockSchedule.of(path).lockedUntil(row.counter(path), at).nonEmpty)
       ListedAccount(row.id, Some(row.id), row.id, "human", AccountOrigin.Imperative, row.status, row.admin, Some(ListedDetails(row.email,
-        row.createdAt, row.createdVia, row.createdBy, row.approvedBy, row.totpRequired, totpState(active, row), locked, pending.get(row.id))))
+        row.createdAt, row.createdVia, row.createdBy, row.approvedBy, own && row.totpRequired, if (own) totpState(active, row) else TotpState.Absent, locked,
+        pending.get(row.id), own)), signIn {
+        val binding = identities.filter(ImperativeAccounts.binds(_, row))
+        ListedSignIn(binding.map(listedIdentity(active, _)), standing(binding, row.approvedBy.nonEmpty))
+      })
     }
     Completed(configured ++ stored)
   }
 
-  /** Re-checks the namespace: configuration or data may have claimed the name since the signup. */
+  /** Re-checks the namespace: configuration or data may have claimed the name since the signup. It also takes an
+    * active account without credentials of its own that no administrator has approved, which the rules of provider
+    * sign-in send to review: the approval is stored on it and nothing else of it changes. */
   def approve(session: AccountCredential, id: String): AccountOutcome[Unit] = administered(session, directory = true, Vector(id)) { (_, actor, at) =>
-    applicant(id) match {
-      case Left(rejected) => rejected
-      case Right(row) if claimed(row.id) => refuse(UsernameUnavailable)
-      case Right(row) =>
-        sessions.activated(accountUser(store(row.copy(status = AccountStatus.Active, approvedBy = Some(actor.user.id), approvedAt = Some(at)), at)))
+    target(id).toOption.filter(row => row.status == AccountStatus.Active && !row.ownCredentials && row.approvedBy.isEmpty) match {
+      case Some(row) =>
+        store(row.copy(approvedBy = Some(actor.user.id), approvedAt = Some(at)), at)
         Completed(())
+      case None => applicant(id) match {
+        case Left(rejected) => rejected
+        case Right(row) if claimed(row.id) => refuse(UsernameUnavailable)
+        case Right(row) =>
+          sessions.activated(accountUser(store(row.copy(status = AccountStatus.Active, approvedBy = Some(actor.user.id), approvedAt = Some(at)), at)))
+          Completed(())
+      }
     }
   }
 
   /** Deletes the application: it never held authority, so its name is free again. */
   def reject(session: AccountCredential, id: String): AccountOutcome[Unit] = administered(session, directory = true, Vector(id)) { (_, _, _) =>
-    outcome(applicant(id).map(row => repository.deleteUser(row.id)))
+    outcome(applicant(id).map(discard))
+  }
+  /** Deletes an application and, under the directory's exclusion its caller holds, every identity row that names it,
+    * whether the row binds it or not: no row is left behind that names a name which is free again. */
+  private def discard(application: StoredImperativeUser): Unit = {
+    repository.identities.filter(_.account.contains(application.id)).foreach(row => repository.deleteIdentity(row.key))
+    repository.deleteUser(application.id)
   }
 
   /** Disabling deletes the sessions, revokes the tokens and deletes the pending reset; name and data stay. */
@@ -599,13 +800,14 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     }
 
   /** The target's credentials stay valid until the code is redeemed. A self-reset is refused: it would
-    * bypass the current-authenticator requirement of `replaceTotp`.
+    * bypass the current-authenticator requirement of `replaceTotp`. So is the reset of an account without credentials
+    * of its own: redeemed, it would be a way in beside the provider that no rule judges.
     */
   def issueReset(session: AccountCredential, id: String, currentPassword: String): AccountOutcome[IssuedEnrollment] =
     administered(session, directory = true, Vector(id)) { (active, actor, at) =>
       outcome(for {
         _ <- freshProof(actor, currentPassword, at)
-        row <- managed(actor, id).filterOrElse(_.status == AccountStatus.Active, refuse(Forbidden))
+        row <- managed(actor, id).filterOrElse(row => row.status == AccountStatus.Active && row.ownCredentials, refuse(Forbidden))
       } yield issue(active, row.id, EnrollmentKind.Reset, actor.user.id, at))
     }
 
@@ -632,6 +834,14 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
 private[auth] object ImperativeAccounts {
   /** `totp_last_step` of a secret that has accepted no step yet. */
   val NoStep: Long = -1L
+  /** `totp_last_step` of an account without credentials of its own: every step counts as spent, so no code is ever
+    * accepted for it, and the value is how the library knows such an account (`StoredImperativeUser.ownCredentials`). */
+  val NoAuthenticator: Long = Long.MaxValue
+  /** Whether the identity row binds the imperative row: the row it names, when that row has no credentials of its
+    * own and was created at the instant the identity row carries. A row binds the account it was written for and not
+    * a name: one that an application left behind binds nobody, also once the name is taken again. */
+  def binds(identity: StoredIdentity, row: StoredImperativeUser): Boolean =
+    identity.account.contains(row.id) && !row.ownCredentials && row.createdAt == identity.createdAt
   private def accountUser(row: StoredImperativeUser): AccountUser =
     AccountUser(row.id, "human", row.id, Some(row.id), Some(row.passwordHash), row.status == AccountStatus.Active, AccountOrigin.Imperative)
   /** The core's `directory` over the imperative users of `repository`, read once, given whether the imperative

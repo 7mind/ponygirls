@@ -1,7 +1,7 @@
 package ponygirls.auth
 
 import java.time.{Duration, Instant}
-import ponygirls.auth.sso.{IdentityKey, StoredIdentity}
+import ponygirls.auth.sso.{IdentityKey, RuleOutcome, StoredIdentity}
 
 trait PasswordHasher {
   def hash(chars: Array[Char]): String
@@ -147,14 +147,41 @@ enum TotpState(val text: String) {
   case Ok extends TotpState("ok")
   /** The stored secret cannot be decrypted with the loaded key. */
   case Unavailable extends TotpState("unavailable")
+  /** The account has no authenticator of its own (`ownCredentials` is false): the word a declared user has. */
+  case Absent extends TotpState("none")
 }
-final case class ProfileDetails(email: String, totpRequired: Boolean, totp: TotpState)
-/** `imperative` is empty for a declarative user, whose credentials are owned by configuration. */
-final case class AccountProfile(user: AccountUser, admin: Boolean, imperative: Option[ProfileDetails])
+/** An identity of provider sign-in as a listing gives it. `label`: the configured label of its provider, or the
+  * provider's name when it is no longer configured. `login`, `name`, `email`: what the provider reported at the last
+  * check. `checkedAt`, `outcome`, `rule`: of the last check; none for an identity that configuration assigns to a
+  * declared user and that has not signed in here. */
+final case class ListedIdentity(key: IdentityKey, label: String, login: Option[String], name: Option[String], email: Option[String],
+  checkedAt: Option[Instant], outcome: Option[RuleOutcome], rule: Option[String])
+/** Where an account stands by the last judgement of its identity: admitted; sent to review and approved by an
+  * administrator, or waiting for one; denied. */
+enum SignInStanding(val text: String) {
+  case Admitted extends SignInStanding("admitted")
+  case Approved extends SignInStanding("approved")
+  case Waiting extends SignInStanding("waiting")
+  case Denied extends SignInStanding("denied")
+}
+/** What the users list says of an account's provider sign-in. `identities`: of an imperative account the identity
+  * rows that bind it, of a declared user the identities configuration assigns to it. `standing`: by the identity row
+  * of the latest check; none for an account without one. */
+final case class ListedSignIn(identities: Vector[ListedIdentity], standing: Option[SignInStanding])
+/** `ownCredentials`: whether the account has a password and an authenticator of its own; for one that has none,
+  * `totpRequired` is false and `totp` is `Absent`. */
+final case class ProfileDetails(email: String, totpRequired: Boolean, totp: TotpState, ownCredentials: Boolean)
+/** `imperative` is empty for a declarative user, whose credentials are owned by configuration. `identities`: the
+  * account's identities of provider sign-in, as the users list has them; empty for an account without one. */
+final case class AccountProfile(user: AccountUser, admin: Boolean, imperative: Option[ProfileDetails], identities: Vector[ListedIdentity])
+/** `ownCredentials`: as in `ProfileDetails`; for an account that has none, `locked` is false as well: nothing is
+  * counted on its counters by a way in. */
 final case class ListedDetails(email: String, createdAt: Instant, createdVia: CreatedVia, createdBy: Option[String],
-  approvedBy: Option[String], totpRequired: Boolean, totp: TotpState, locked: Boolean, pendingEnrollment: Option[EnrollmentKind])
+  approvedBy: Option[String], totpRequired: Boolean, totp: TotpState, locked: Boolean, pendingEnrollment: Option[EnrollmentKind], ownCredentials: Boolean)
+/** `signIn`: present for every account of a list exactly while provider sign-in is configured or the store holds an
+  * identity row, and absent otherwise. */
 final case class ListedAccount(id: String, login: Option[String], displayName: String, userType: String, origin: AccountOrigin,
-  status: AccountStatus, admin: Boolean, imperative: Option[ListedDetails])
+  status: AccountStatus, admin: Boolean, imperative: Option[ListedDetails], signIn: Option[ListedSignIn])
 final case class EnrollmentInfo(username: String, kind: EnrollmentKind, expiresAt: Instant)
 final case class ListedEnrollment(id: String, username: String, kind: EnrollmentKind, createdBy: String, createdAt: Instant, expiresAt: Instant)
 /** The code is returned once and stored nowhere. */

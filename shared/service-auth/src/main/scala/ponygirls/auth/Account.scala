@@ -102,6 +102,15 @@ object Password {
   def verify(chars: Array[Char], encoded: String): Boolean = decode(encoded).exists { parsed =>
     MessageDigest.isEqual(derive(chars, parsed.salt, parsed.rounds), parsed.hash)
   }
+  /** A hash in the stored format that no known password matches: random salt, and random bytes in the place of the
+    * derived key. Nothing is derived. `validHash` holds of it. */
+  def unmatchable(): String = {
+    val (salt, key) = (new Array[Byte](saltBytes), new Array[Byte](derivedBytes))
+    val random = new SecureRandom()
+    random.nextBytes(salt)
+    random.nextBytes(key)
+    s"pbkdf2-sha256$$$iterations$$${Base64.getEncoder.encodeToString(salt)}$$${Base64.getEncoder.encodeToString(key)}"
+  }
   private val MaxHashLength = 256
   private[auth] val HashFileMaxBytes = MaxHashLength + 1
   def validHash(value: String): Boolean = value.length <= MaxHashLength && decode(value).nonEmpty
