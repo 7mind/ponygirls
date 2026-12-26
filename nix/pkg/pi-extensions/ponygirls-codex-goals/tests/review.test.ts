@@ -7,6 +7,7 @@ import { GoalController, type SessionView } from "../src/runtime.ts";
 import { FileGoalStore, InMemoryGoalStore, type GoalStore, type SidecarEnvelope } from "../src/store.ts";
 import { handleCreateGoal, handleUpdateGoal } from "../src/tools.ts";
 import type { SessionId } from "../src/goal.ts";
+import { goalRefs } from "./fixtures.ts";
 
 const sessionId = "review" as SessionId;
 const clock = { nowIso: () => "2026-10-05T00:00:00.000Z", nowMs: () => 1_000 };
@@ -29,8 +30,9 @@ for (const adapter of ["memory", "file"] as const) {
     const dir = mkdtempSync(join(tmpdir(), "goals-review-"));
     const store = adapter === "file" ? new FileGoalStore(sessionId, join(dir, "review.jsonl")) : new InMemoryGoalStore(sessionId);
     t.after(() => { store.releaseLock(); rmSync(dir, { recursive: true, force: true }); });
-    assert.equal(handleCreateGoal(store, load(store), { objective: "generic objective" }, clock, 0).isError, false);
-    return { store, controller: new GoalController(store, clock, sender) };
+    const refs = goalRefs(sessionId);
+    assert.equal(handleCreateGoal(store, load(store), { objective: "generic objective" }, clock, 0, refs.ids).isError, false);
+    return { store, controller: new GoalController(store, clock, sender, refs), refs };
   }
 
   test(`${adapter}: model pause is rejected without changing the goal or pending dispatch`, (t) => {
@@ -38,7 +40,7 @@ for (const adapter of ["memory", "file"] as const) {
     const admitted = controller.admitDispatch(load(store), view([]));
     assert.ok(admitted.ok);
     const before = load(store);
-    const result = handleUpdateGoal(store, before, { status: "paused" }, clock);
+    const result = handleUpdateGoal(store, before, { status: "paused" }, clock, controller.refs.ids);
     assert.equal(result.isError, true, result.content);
     assert.equal(result.state!.status, "active");
     assert.equal(result.revision, before.revision);
@@ -54,9 +56,9 @@ for (const adapter of ["memory", "file"] as const) {
   });
 
   test(`${adapter}: checkpoints retain active time and fractional remainders until final settlement`, (t) => {
-    const { store } = setup(t);
+    const { store, refs } = setup(t);
     let now = 0;
-    const controller = new GoalController(store, { nowIso: clock.nowIso, nowMs: () => now }, sender);
+    const controller = new GoalController(store, { nowIso: clock.nowIso, nowMs: () => now }, sender, refs);
     controller.beginRun(load(store).goal!.id);
     now = 900;
     controller.checkpointAccounting(load(store), view([]));
@@ -88,18 +90,18 @@ for (const adapter of ["memory", "file"] as const) {
   });
 
   test(`${adapter}: verified completion is allowed after budget exhaustion`, (t) => {
-    const { store } = setup(t);
+    const { store, refs } = setup(t);
     const limited = store.commit(load(store).revision, (e) => ({ ...e, goal: { ...e.goal!, tokenBudget: 10, tokensUsed: 13, status: "budget_limited" } }));
     assert.ok(limited.ok);
-    const result = handleUpdateGoal(store, limited.value, { status: "complete" }, clock);
+    const result = handleUpdateGoal(store, limited.value, { status: "complete" }, clock, refs.ids);
     assert.equal(result.isError, false, result.content);
     assert.equal(result.state!.status, "complete");
     assert.match(result.content, /13 of 10/);
   });
 
   test(`${adapter}: commit-evidence failure disables autonomous admission`, (t) => {
-    const { store } = setup(t);
-    const controller = new GoalController(store, clock, { ...sender, appendCommitMeta() { throw new Error("transcript unavailable"); } });
+    const { store, refs } = setup(t);
+    const controller = new GoalController(store, clock, { ...sender, appendCommitMeta() { throw new Error("transcript unavailable"); } }, refs);
     assert.throws(() => controller.settleAccounting(load(store), view([assistant("new", 7)])), /transcript|evidence/i);
     assert.equal(controller.state.admissionDisabled, true);
     assert.equal(load(store).goal!.tokensUsed, 7);

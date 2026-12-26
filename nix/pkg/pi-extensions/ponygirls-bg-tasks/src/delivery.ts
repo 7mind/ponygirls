@@ -9,6 +9,7 @@
  */
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { Value } from "typebox/value";
+import type { ModelIds } from "../../model-ids.ts";
 import type { TaskBackend } from "./backend.ts";
 import {
   COMPLETION_CUSTOM_TYPE, COMPLETION_SCHEMA_VERSION, CompletionDetailsSchema, MAX_LIST_ITEMS, MAX_NOTICE_BATCH,
@@ -87,11 +88,12 @@ const LOCAL_STATE_LABEL: Record<GuardState, string> = {
 const UNANSWERED_STOP_REASONS: ReadonlySet<unknown> = new Set(["error", "aborted"]);
 
 /** `resent`: the session already holds an earlier, unanswered notice for some of these events. */
-export function completionText(tasks: readonly TaskRecord[], logPath: (task: TaskRecord) => string, resent: boolean): string {
+export function completionText(tasks: readonly TaskRecord[], logPath: (task: TaskRecord) => string, resent: boolean, ids: ModelIds): string {
   const lines = tasks.map((task) => {
+    const id = ids.short("background", task.id);
     const label = displayValue(task.label);
-    const head = `${task.id} (${label})`;
-    const where = `Read its output with bg_task read {id: "${task.id}"}; log ${displayValue(logPath(task))} (kept until explicitly cleared).`;
+    const head = `${id} (${label})`;
+    const where = `Read its output with bg_task read {id: "${id}"}; log ${displayValue(logPath(task))} (kept until explicitly cleared).`;
     if (task.state === "dead") {
       const root = task.exit ? `root ${formatExit(task.exit)} was observed` : "root exit is unknown";
       return `- ${head} is dead: supervision or group completion was interrupted (${task.reason}); ${root}. ${where}`;
@@ -103,14 +105,14 @@ export function completionText(tasks: readonly TaskRecord[], logPath: (task: Tas
   return [`[bg-task] ${head}${repeat}:`, ...lines].join("\n");
 }
 
-export function buildCompletionMessage(sessionId: SessionId, tasks: readonly TaskRecord[], logPath: (task: TaskRecord) => string, resent: boolean): CompletionMessage {
+export function buildCompletionMessage(sessionId: SessionId, tasks: readonly TaskRecord[], logPath: (task: TaskRecord) => string, resent: boolean, ids: ModelIds): CompletionMessage {
   const events: CompletionEvent[] = tasks.map((task) => {
     if (task.state === "running" || !task.event || !task.reason) throw new Error(`task ${task.id} has no terminal event`);
     return { taskId: task.id, eventId: task.event.id, state: task.state, reason: task.reason, logPath: logPath(task) };
   });
   return {
     customType: COMPLETION_CUSTOM_TYPE,
-    content: [{ type: "text", text: completionText(tasks, logPath, resent) }],
+    content: [{ type: "text", text: completionText(tasks, logPath, resent, ids) }],
     display: true,
     details: { schemaVersion: COMPLETION_SCHEMA_VERSION, sessionId, events },
   };
@@ -248,6 +250,7 @@ export function connectBackend(dispatcher: NoticeDispatcher, backend: NoticeBack
 
 export interface DispatcherDeps {
   sessionId: SessionId;
+  ids: ModelIds;
   receipts: ReceiptSource;
   sink: NoticeSink;
   reporter: DeliveryReporter;
@@ -555,6 +558,9 @@ export class NoticeDispatcher {
         return;
       }
     }
+    // Allocate references before claiming the slot: a failed presentation is a failed drain, not a submission.
+    const resent = sendable.some((t) => receipts.present.has(t.event!.id));
+    const message = buildCompletionMessage(this.deps.sessionId, sendable, (t) => backend.logPath(t), resent, this.deps.ids);
     // Fresh ownership check immediately before calling Pi.
     if (this.disposed || !this.deps.host.isCurrent() || this.inflight) return;
     for (const task of sendable) {
@@ -563,9 +569,8 @@ export class NoticeDispatcher {
     }
     this.inflight = {
       ids: new Set(sendable.map((t) => t.event!.id)),
-      binding: this.running ? { kind: "run", generation: this.generation } : { kind: "idle", deadline: now + START_TIMEOUT_MS },
+      binding: this.running ? { kind: "run", generation: this.generation } : { kind: "idle", deadline: this.deps.timers.now() + START_TIMEOUT_MS },
     };
-    const resent = sendable.some((t) => receipts.present.has(t.event!.id));
-    this.deps.sink.submit(buildCompletionMessage(this.deps.sessionId, sendable, (t) => backend.logPath(t), resent));
+    this.deps.sink.submit(message);
   }
 }

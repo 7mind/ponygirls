@@ -15,7 +15,7 @@ import {
   type GoalRecord,
   type SessionId,
 } from "./goal.ts";
-import { renderBudgetWrapup, renderContinuation, renderResync, renderStaleCancellation } from "./prompts.ts";
+import { renderBudgetWrapup, renderContinuation, renderResync, renderStaleCancellation, type CancellationMetadata, type GoalReferences } from "./prompts.ts";
 import { makeDispatchId, type DispatchRecord, type GoalStore, type SidecarEnvelope } from "./store.ts";
 
 export interface ClockPort {
@@ -38,7 +38,7 @@ export interface SessionView {
 
 export interface SenderPort {
   sendGoalInstruction(content: string, details: Record<string, unknown>): void;
-  sendNotice(content: string): void;
+  sendNotice(content: string, metadata: CancellationMetadata): void;
   appendCommitMeta(meta: Record<string, unknown>): void;
 }
 
@@ -84,8 +84,10 @@ export class GoalController {
   store: GoalStore;
   clocks: ClockPort;
   sender: SenderPort;
+  readonly refs: GoalReferences;
 
-  constructor(store: GoalStore, clocks: ClockPort, sender: SenderPort) {
+  constructor(store: GoalStore, clocks: ClockPort, sender: SenderPort, refs: GoalReferences) {
+    this.refs = refs;
     this.store = store;
     this.clocks = clocks;
     this.sender = sender;
@@ -229,8 +231,8 @@ export class GoalController {
       return { ok: false, error: "stale dispatch identity" };
     }
     this.executionCount += 1;
-    const content = renderContinuation(goal, envelope.revision, this.executionCount);
     try {
+      const content = renderContinuation(this.refs.ids, goal, envelope.revision, this.executionCount);
       this.sender.sendGoalInstruction(content, {
         schemaVersion: 1,
         sessionId: view.sessionId,
@@ -239,11 +241,11 @@ export class GoalController {
         purpose: "continuation",
         dispatchId: dispatch.dispatchId,
       });
+      this.lastDispatchContent = { dispatchId: dispatch.dispatchId, content };
     } catch (err) {
       this.admissionDisabled = true;
       return { ok: false, error: `Transcript write failed after state commit: ${(err as Error).message}. Admission disabled pending recovery.` };
     }
-    this.lastDispatchContent = { dispatchId: dispatch.dispatchId, content };
     // Mark running only after delivery is observed via message events
     // (confirmDelivery below); keep admitted until then.
     return { ok: true, dispatchId: dispatch.dispatchId };
@@ -269,15 +271,8 @@ export class GoalController {
     const dispatch = envelope.dispatch;
     if (!dispatch) return;
     // Preserve the attempted instruction in the log; append cancellation.
-    this.sender.sendNotice(
-      renderStaleCancellation({
-        sessionId: view.sessionId,
-        goalId: dispatch.goalId,
-        revision: dispatch.revision,
-        dispatchId: dispatch.dispatchId,
-        reason,
-      }),
-    );
+    const meta = { sessionId: view.sessionId, goalId: dispatch.goalId, revision: dispatch.revision, dispatchId: dispatch.dispatchId };
+    this.sender.sendNotice(renderStaleCancellation(this.refs, meta, reason), meta);
     const committed = this.store.commit(envelope.revision, (current) => ({ ...current, dispatch: null }));
     if (committed.ok) {
       this.invalidate("stale-cancel");
@@ -489,7 +484,7 @@ export class GoalController {
     const goal = envelope.goal;
     if (!goal) return;
     try {
-      this.sender.sendGoalInstruction(renderBudgetWrapup(goal, envelope.revision), {
+      this.sender.sendGoalInstruction(renderBudgetWrapup(this.refs.ids, goal, envelope.revision), {
         schemaVersion: 1,
         sessionId: envelope.sessionId,
         goalId: goal.id,
@@ -505,7 +500,7 @@ export class GoalController {
     const goal = envelope.goal;
     if (!goal || !isActiveRecord(goal)) return;
     try {
-      this.sender.sendGoalInstruction(renderResync(goal, envelope.revision), {
+      this.sender.sendGoalInstruction(renderResync(this.refs.ids, goal, envelope.revision), {
         schemaVersion: 1,
         sessionId: view.sessionId,
         goalId: goal.id,

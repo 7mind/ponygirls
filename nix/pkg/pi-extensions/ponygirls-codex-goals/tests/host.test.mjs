@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { collectPonyEntries } from "@ponygirls/pi-ui";
+import { profileIds, sessionIds } from "../../model-ids.ts";
+import { parseInstructionHeader } from "../src/prompts.ts";
 
 const root = process.env.PI_GOALS_SDK_ROOT;
 assert.ok(root, "Set PI_GOALS_SDK_ROOT to the installed pi-monorepo directory; real-host checks must not silently skip.");
@@ -103,8 +105,18 @@ test("host: slash kickoff and three executions keep full instructions and answer
   // before_agent_start for dispatched custom turns too. Each execution must
   // carry exactly one instruction, never a second stale hook-injected copy.
   assert.equal(instructions.length, 3);
+  const native = f.envelope().goal.id;
+  const ids = profileIds(sdk.getAgentDir(), f.manager.getSessionId());
+  const reference = parseInstructionHeader(instructions[0].content).goalId;
+  assert.match(reference, /^\d+$/);
+  assert.equal(ids.resolve("goal", reference), native);
+  assert.equal(toolExchange(f, "complete").result.content[0].text.match(/\b(\d+)\b/)[1], reference);
   initTheme("dark");
   for (const e of instructions) {
+    assert.equal(e.details.goalId, native);
+    assert.equal(parseInstructionHeader(e.content).goalId, reference);
+    assert.ok(!e.content.includes(native));
+    if (e.details.dispatchId) assert.ok(!e.content.includes(e.details.dispatchId));
     assert.equal(e.display, true);
     assert.match(e.content, /generic host objective/);
     const rendered = new CustomMessageComponent({ role: "custom", ...e }).render(160).join("\n");
@@ -372,7 +384,15 @@ test("host: stale delivered dispatch is logged and aborted before a model reques
   assert.equal(f.calls(), 0);
   assert.equal(f.envelope().goal, null);
   assert.ok(f.manager.getEntries().some((e) => e.type === "custom_message" && e.content === "stale attempted instruction"));
-  assert.ok(f.manager.getEntries().some((e) => e.type === "custom" && e.customType === "codex-goal-notice" && e.data.text.includes("must not be acted on")));
+  const cancellation = f.manager.getEntries().find((e) => e.type === "custom" && e.customType === "codex-goal-notice" && e.data.dispatchId === "stale");
+  assert.ok(cancellation.data.text.includes("must not be acted on"));
+  assert.equal(cancellation.data.goalId, old.goal.id);
+  const ids = profileIds(sdk.getAgentDir(), old.sessionId);
+  const { text } = cancellation.data;
+  assert.equal(ids.resolve("goal", text.match(/goal=(\d+)/)[1]), old.goal.id);
+  assert.equal(ids.resolve("dispatch", text.match(/dispatch=(\d+)/)[1]), "stale");
+  assert.equal(sessionIds(sdk.getAgentDir()).resolve(text.match(/#\d+/)[0]), old.sessionId);
+  assert.ok(!text.includes(old.goal.id) && !text.includes(old.sessionId));
 });
 
 test("host: storage failure aborts a delivered goal instruction before model work", async (t) => {
@@ -425,10 +445,19 @@ test("host: a fresh extension runtime inherits the fork parent's settled sidecar
   assert.equal(parent.calls(), 1);
   const original = parent.envelope();
   assert.equal(original.goal.tokensUsed, 3);
-  const child = await fixture(t, [], { parent: parent.manager.getSessionFile() });
+  const get = [{ type: "toolCall", id: "child-get", name: "get_goal", arguments: {} }];
+  const child = await fixture(t, [get, "read only"], { parent: parent.manager.getSessionFile() });
   assert.notEqual(child.manager.getSessionId(), parent.manager.getSessionId());
   assert.deepEqual({ ...child.envelope().goal, updatedAt: original.goal.updatedAt }, original.goal);
   assert.equal(child.envelope().dispatch, null);
+  const header = parent.manager.getEntries().find((e) => e.type === "custom_message" && e.customType === "codex-goal-context");
+  const parentRef = parseInstructionHeader(header.content).goalId;
+  await child.session.prompt("Read the goal");
+  const childRef = toolExchange(child, "child-get").result.content[0].text.match(/\b(\d+)\b/)[1];
+  assert.notEqual(childRef, parentRef);
+  const childIds = profileIds(sdk.getAgentDir(), child.manager.getSessionId());
+  assert.equal(childIds.resolve("goal", childRef), original.goal.id);
+  assert.throws(() => childIds.resolve("goal", parentRef), { code: "NOT_FOUND" });
   await child.session.prompt("/goal clear");
   assert.deepEqual(parent.envelope().goal, original.goal);
 });

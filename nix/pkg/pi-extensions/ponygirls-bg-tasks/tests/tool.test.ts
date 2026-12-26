@@ -1,18 +1,19 @@
 /** Step 5: the public bg_task tool against the memory backend and the real supervisor. */
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import { MemoryIdStore, sessionIds } from "../../model-ids.ts";
 import type { TaskBackend } from "../src/backend.ts";
 import { BgTaskError, MAX_TOOL_RESPONSE_BYTES, type SessionId } from "../src/protocol.ts";
 import { createBgTaskTool, fitListItems, type ToolHost } from "../src/tool.ts";
-import { eventually, startRealBackend } from "./fixtures.ts";
+import { eventually, startRealBackend, tempDir } from "./fixtures.ts";
 import { MemoryTaskBackend } from "./memory-backend.ts";
 
-type Setup = { backend: TaskBackend; sessionId: SessionId; forgotten: string[] };
+type Setup = { backend: TaskBackend; sessionId: SessionId; forgotten: string[]; store: MemoryIdStore; sessions?: ToolHost["sessions"] };
 const setups: Record<string, (t: TestContext) => Promise<Setup>> = {
-  memory: async () => ({ backend: new MemoryTaskBackend("mem" as SessionId), sessionId: "mem" as SessionId, forgotten: [] }),
+  memory: async () => ({ backend: new MemoryTaskBackend("mem" as SessionId), sessionId: "mem" as SessionId, forgotten: [], store: new MemoryIdStore() }),
   real: async (t) => {
     const r = await startRealBackend(t, "tool-real");
-    return { backend: r.backend, sessionId: r.sessionId, forgotten: [] };
+    return { backend: r.backend, sessionId: r.sessionId, forgotten: [], store: new MemoryIdStore() };
   },
 };
 
@@ -20,6 +21,8 @@ function hostFor(s: Setup): ToolHost {
   return {
     backend: async () => s.backend,
     sessionId: () => s.sessionId,
+    ids: s.store.scope(s.sessionId),
+    sessions: s.sessions ?? { short: (native) => native },
     noticeState: () => null,
     noticeForgotten: (task) => { s.forgotten.push(task.id); },
   };
@@ -47,18 +50,58 @@ async function finished(s: Setup, id: string) {
 }
 
 for (const [name, make] of Object.entries(setups)) {
-  test(`${name}: spawn returns the durable ID, state, log location, and notice policy without waiting`, async (t) => {
+  test(`${name}: spawn returns the task reference, state, log location, and notice policy without waiting`, async (t) => {
     const s = await make(t);
     const r = await call(s, { action: "spawn", label: "build", command: "sleep 30", cwd: "/", notify: true });
     assert.equal(r.details.action, "spawn");
     assert.equal(r.details.task.state, "running");
     assert.ok(r.details.logPath.startsWith("/"));
     assert.equal(r.details.task.notify, true);
-    assert.match(r.content[0]!.text, new RegExp(r.details.task.id));
+    assert.ok(r.content[0]!.text.includes(r.details.logPath));
+    const presentation = r.content[0]!.text.replace(r.details.logPath, "");
+    assert.ok(!presentation.includes(r.details.task.id));
+    const reference = presentation.match(/\b(\d+)\b/)![1]!;
+    assert.equal(s.store.scope(s.sessionId).resolve("background", reference), r.details.task.id);
     assert.match(r.content[0]!.text, /end your turn/i);
     await call(s, { action: "terminate", id: r.details.task.id });
     const muted = await call(s, { action: "spawn", label: "m", command: "exit 0", cwd: "/", notify: false });
     assert.match(muted.content[0]!.text, /no completion notice/i);
+  });
+
+  test(`${name}: every operation uses the same scoped reference; paths, user data and backend IDs stay native`, async (t) => {
+    const s = await make(t);
+    const token = "bgt-aaaabbbbccccdddd";
+    const spawn = await call(s, { action: "spawn", label: token, command: "sleep 30", cwd: "/", notify: true });
+    const native: string = spawn.details.task.id;
+    const id = spawn.content[0]!.text.match(/\b(\d+)\b/)![1]!;
+    const scope = s.store.scope(s.sessionId);
+    assert.equal(scope.resolve("background", id), native);
+    const bad = [s.store.scope("foreign").short("background", native), scope.short("goal", native), `0${id}`, "987654321"];
+    for (const reference of bad) await fails(s, { action: "terminate", id: reference }, "NOT_FOUND");
+    const list = await call(s, { action: "list" });
+    assert.equal(list.details.items[0].state, "running");
+    assert.equal(list.content[0]!.text.split("\n")[1]!.split(" ")[0], id);
+    assert.ok(list.content[0]!.text.includes(token));
+    const read = await call(s, { action: "read", id, offset: "tail", limit: 32 });
+    const signal = await call(s, { action: "signal", id, signal: "SIGCONT" });
+    const mute = await call(s, { action: "notify", id, enabled: false });
+    await assert.rejects(call(s, { action: "clear", id }), (e: unknown) =>
+      e instanceof BgTaskError && e.code === "TASK_UNFINISHED" && e.task?.id === native && !e.message.includes(native));
+    const stop = await call(s, { action: "terminate", id });
+    const legacy = await call(s, { action: "read", id: native, offset: 0, limit: 32 });
+    const clear = await call(s, { action: "clear", id });
+    for (const result of [read, signal, mute, stop, legacy, clear]) {
+      assert.equal(result.details.task?.id ?? result.details.id, native);
+      assert.ok(!result.content[0]!.text.includes(native));
+      assert.match(result.content[0]!.text, new RegExp(`\\b${id}\\b`));
+    }
+    await assert.rejects(call(s, { action: "read", id, offset: 0, limit: 32 }), (e: unknown) =>
+      e instanceof BgTaskError && e.code === "NOT_FOUND" && !e.message.includes(native));
+    const echoed = await call(s, { action: "spawn", label: native, command: `echo ${native}`, cwd: "/", notify: false });
+    await finished(s, echoed.details.task.id);
+    const output = await call(s, { action: "read", id: echoed.details.task.id, offset: 0, limit: 128 });
+    assert.ok(echoed.content[0]!.text.includes(native));
+    assert.ok(output.content[0]!.text.includes(native));
   });
 
   test(`${name}: completed tasks stay enumerable and readable across repeated reads`, async (t) => {
@@ -156,7 +199,8 @@ for (const [name, make] of Object.entries(setups)) {
     const id = (await call(s, { action: "spawn", label: "quiet", command: "sleep 30", cwd: "/", notify: false })).details.task.id;
     try {
       const l = await call(s, { action: "list", cursor: null, limit: 10 });
-      const line = l.content[0]!.text.split("\n").find((x) => x.includes(id));
+      const ref = s.store.scope(s.sessionId).short("background", id);
+      const line = l.content[0]!.text.split("\n").find((x) => x.startsWith(`${ref} [`));
       assert.match(line!, /root alive, observed .*Z/);
       const r1 = await call(s, { action: "read", id, offset: "tail", limit: 100 });
       assert.match(r1.content[0]!.text, /root alive, observed .*Z/);
@@ -217,6 +261,44 @@ test("memory: multibyte and escape-heavy windows split without corruption and fi
   assert.equal(tail.details.eof, false, "a running task's log has no EOF");
 });
 
+test("list cursors accept native history but bind new pages to compact session names, distinct from numeric names", async (t) => {
+  const sessions = sessionIds(tempDir(t, "bg-cursor-"));
+  const setup = (native: string): Setup => {
+    const sessionId = native as SessionId;
+    return { sessionId, sessions, store: new MemoryIdStore(), backend: new MemoryTaskBackend(sessionId), forgotten: [] };
+  };
+  const s = setup(crypto.randomUUID());
+  const first = await s.backend.spawn({ label: "a", cwd: "/", command: "exit 0", notify: false });
+  await s.backend.spawn({ label: "b", cwd: "/", command: "exit 0", notify: false });
+  const page = await call(s, { action: "list", limit: 1 });
+  const cursor = page.details.nextCursor;
+  const decoded = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+  assert.match(decoded.s, /^#\d+$/);
+  assert.equal(sessions.resolve(decoded.s), s.sessionId);
+  const old = Buffer.from(JSON.stringify({ v: 1, s: s.sessionId, u: 2, a: 2 })).toString("base64url");
+  for (const token of [cursor, old]) {
+    const next = await call(s, { action: "list", cursor: token });
+    assert.deepEqual(next.details.items.map((row: { id: string }) => row.id), [first.id]);
+    for (const owner of [crypto.randomUUID(), decoded.s.slice(1), decoded.s]) {
+      await fails(setup(owner), { action: "list", cursor: token }, "CURSOR_INVALID");
+    }
+  }
+});
+
+test("a reference-store failure after launch keeps the actual task and log recoverable", async (t) => {
+  const s = await setups.memory!(t);
+  const host = hostFor(s);
+  const ids = { ...host.ids, short() { throw new Error("offline"); } };
+  const tool = createBgTaskTool({ ...host, ids });
+  const spawn = { action: "spawn" as const, label: "write", command: "sleep 30", cwd: "/", notify: false };
+  const error = await tool.execute("launch", spawn, undefined, undefined, {} as never).catch((e: unknown) => e);
+  assert.ok(error instanceof BgTaskError && error.code === "STORAGE_FAILED");
+  const page = await call(s, { action: "list" });
+  assert.equal(page.details.items.length, 1);
+  assert.equal(page.details.items[0].id, error.task!.id);
+  assert.ok(error.message.includes(s.backend.logPath(error.task!)));
+});
+
 test("list fitting truncates by serialized size and points the cursor at the last returned item", () => {
   const items = Array.from({ length: 10 }, (_, i) => ({ seq: 100 - i, blob: "x".repeat(100) }));
   const fitted = fitListItems(items, (subset) => Buffer.byteLength(JSON.stringify(subset)), 450);
@@ -255,8 +337,9 @@ test("real: a fast command death and a runner launch failure read differently in
   const launchId = (launchErr as BgTaskError).task!.id;
   const list = await call(s, { action: "list", cursor: null, limit: 10 });
   const lines = list.content[0]!.text.split("\n");
-  const fastLine = lines.find((l) => l.includes(fast.details.task.id))!;
-  const launchLine = lines.find((l) => l.includes(launchId))!;
+  const scope = s.store.scope(s.sessionId);
+  const fastLine = lines.find((l) => l.startsWith(`${scope.short("background", fast.details.task.id)} [`))!;
+  const launchLine = lines.find((l) => l.startsWith(`${scope.short("background", launchId)} [`))!;
   assert.match(fastLine, /exit 64 · exit_nonzero/);
   assert.match(fastLine, / 0 B/);
   assert.doesNotMatch(fastLine, /observed /);

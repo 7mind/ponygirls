@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { GoalRecord } from "../src/goal.ts";
+import { goalRefs } from "./fixtures.ts";
 import {
   parseExecutionIndex,
   parseInstructionHeader,
@@ -43,21 +44,23 @@ const goal: GoalRecord = {
 };
 
 test("instruction tags, execution index, and objective read back from every rendered instruction", () => {
+  const { ids } = goalRefs("s");
   const rendered = [
-    renderKickoff(goal, 1),
-    renderContinuation(goal, 2, 7),
-    renderObjectiveUpdate(goal, 3),
-    renderResync(goal, 4),
-    renderBudgetWrapup({ ...goal, status: "budget_limited" }, 5),
+    renderKickoff(ids, goal, 1),
+    renderContinuation(ids, goal, 2, 7),
+    renderObjectiveUpdate(ids, goal, 3),
+    renderResync(ids, goal, 4),
+    renderBudgetWrapup(ids, { ...goal, status: "budget_limited" }, 5),
   ];
+  const goalId = ids.short("goal", goal.id);
   assert.deepEqual(
     rendered.map((content) => parseInstructionHeader(content)),
     [
-      { purpose: "kickoff", goalId: goal.id, revision: 1, status: "active" },
-      { purpose: "continuation", goalId: goal.id, revision: 2, status: "active" },
-      { purpose: "objective_update", goalId: goal.id, revision: 3, status: "active" },
-      { purpose: "resync", goalId: goal.id, revision: 4, status: "active" },
-      { purpose: "budget_wrapup", goalId: goal.id, revision: 5, status: "budget_limited" },
+      { purpose: "kickoff", goalId, revision: 1, status: "active" },
+      { purpose: "continuation", goalId, revision: 2, status: "active" },
+      { purpose: "objective_update", goalId, revision: 3, status: "active" },
+      { purpose: "resync", goalId, revision: 4, status: "active" },
+      { purpose: "budget_wrapup", goalId, revision: 5, status: "budget_limited" },
     ],
   );
   for (const content of rendered) assert.equal(parseObjective(content), goal.objective);
@@ -68,18 +71,19 @@ test("instruction tags, execution index, and objective read back from every rend
 });
 
 test("a collapsed instruction names kind, status, objective, and size", () => {
-  const kickoff = renderKickoff(goal, 1);
+  const { ids } = goalRefs("s");
+  const kickoff = renderKickoff(ids, goal, 1);
   const lines = kickoff.split("\n").length;
   assert.equal(
     instructionSummary(TAGS, kickoff, "ctrl+o"),
     `<customMessageLabel>◎ goal</customMessageLabel><customMessageText> · kickoff · </customMessageText><success>active</success>` +
       `<customMessageText> · “Fix \`\`\`fences\`\`\` and wrap” · ${lines} lines ▸ ctrl+o</customMessageText>`,
   );
-  const continuation = renderContinuation(goal, 2, 3);
+  const continuation = renderContinuation(ids, goal, 2, 3);
   assert.equal(instructionSummary(PLAIN, continuation, "ctrl+o"), `◎ goal · continuation 3 · active · ${continuation.split("\n").length} lines ▸ ctrl+o`);
-  assert.match(instructionSummary(PLAIN, renderObjectiveUpdate(goal, 3), "ctrl+o")!, /^◎ goal · objective update · active · “Fix/);
-  assert.match(instructionSummary(PLAIN, renderResync(goal, 4), "ctrl+o")!, /^◎ goal · resync · active · /);
-  assert.match(instructionSummary(TAGS, renderBudgetWrapup({ ...goal, status: "budget_limited" }, 5), "ctrl+o")!, /✖ goal.* · budget wrap-up · .*<error>budget_limited<\/error>/);
+  assert.match(instructionSummary(PLAIN, renderObjectiveUpdate(ids, goal, 3), "ctrl+o")!, /^◎ goal · objective update · active · “Fix/);
+  assert.match(instructionSummary(PLAIN, renderResync(ids, goal, 4), "ctrl+o")!, /^◎ goal · resync · active · /);
+  assert.match(instructionSummary(TAGS, renderBudgetWrapup(ids, { ...goal, status: "budget_limited" }, 5), "ctrl+o")!, /✖ goal.* · budget wrap-up · .*<error>budget_limited<\/error>/);
   assert.match(instructionSummary(PLAIN, kickoff, "")!, / lines$/);
   assert.equal(instructionSummary(PLAIN, "Some other text", "ctrl+o"), null);
 });

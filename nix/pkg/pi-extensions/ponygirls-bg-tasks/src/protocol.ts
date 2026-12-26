@@ -232,15 +232,16 @@ export type BgTaskParams = Static<typeof BgTaskParamsSchema>;
 
 // ---- cursors ------------------------------------------------------------------
 
-export interface ListCursor { sessionId: SessionId; upper: number; after: number }
+export interface ListCursor { upper: number; after: number }
 
-export function encodeCursor(cursor: ListCursor): string {
-  return Buffer.from(JSON.stringify({ v: 1, s: cursor.sessionId, u: cursor.upper, a: cursor.after })).toString("base64url");
+// v1 stored a native session ID. Keep the formats distinct even for imported names beginning with '#'.
+export function encodeCursor(cursor: ListCursor, sessionRef: string): string {
+  return Buffer.from(JSON.stringify({ v: 2, s: sessionRef, u: cursor.upper, a: cursor.after })).toString("base64url");
 }
 
-const CursorSchema = Type.Object({ v: Type.Literal(1), s: Type.String(), u: Type.Integer({ minimum: 0 }), a: Type.Integer({ minimum: 0 }) }, { additionalProperties: false });
+const CursorSchema = Type.Object({ v: Type.Union([Type.Literal(1), Type.Literal(2)]), s: Type.String(), u: Type.Integer({ minimum: 0 }), a: Type.Integer({ minimum: 0 }) }, { additionalProperties: false });
 
-export function decodeCursor(raw: string | null, sessionId: SessionId): ListCursor | null {
+export function decodeCursor(raw: string | null, sessionId: SessionId, sessionRef: string): ListCursor | null {
   // Models serialize null as text (the flat-primitive schema cannot stop them):
   // no valid cursor equals these, so they all mean the first page.
   if (raw === null || raw === "null" || raw === "" || raw === "undefined") return null;
@@ -251,8 +252,8 @@ export function decodeCursor(raw: string | null, sessionId: SessionId): ListCurs
     throw new BgTaskError("CURSOR_INVALID", "cursor is not a list cursor; pass JSON null (not the string \"null\") for the first page");
   }
   if (!Value.Check(CursorSchema, parsed)) throw new BgTaskError("CURSOR_INVALID", "cursor is not a list cursor; pass JSON null (not the string \"null\") for the first page");
-  if (parsed.s !== sessionId) throw new BgTaskError("CURSOR_INVALID", "cursor belongs to another session");
-  return { sessionId, upper: parsed.u, after: parsed.a };
+  if (parsed.s !== (parsed.v === 1 ? sessionId : sessionRef)) throw new BgTaskError("CURSOR_INVALID", "cursor belongs to another session");
+  return { upper: parsed.u, after: parsed.a };
 }
 
 // ---- completion notices --------------------------------------------------------

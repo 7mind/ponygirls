@@ -7,6 +7,7 @@ import { PLAIN_THEME, type UiTheme } from "@ponygirls/pi-ui";
 import { formatSize, informativeReason, shortTaskId, shownReason } from "../src/present.ts";
 import { MAX_LIST_ITEMS, type CompletionDetails, type SessionId, type TaskId, type TaskRecord } from "../src/protocol.ts";
 import { OneLine, collapsedCall, collapsedResult, completionLine, expandedCall, resultText, statusLine, type TranscriptTheme } from "../src/transcript.ts";
+import { MemoryIdStore } from "../../model-ids.ts";
 import { runBgTask, type ToolHost } from "../src/tool.ts";
 import { BgInspector, renderCompletion, type ViewerDeps } from "../src/ui.ts";
 import { defer, eventually } from "./fixtures.ts";
@@ -564,7 +565,8 @@ test("completion notice: a task ended by terminate reads terminated and settled,
 // `bg_task terminate … → ✖ failed · killed by SIGTERM` for the stop the call itself asked for.
 test("bg_task terminate collapsed: a requested stop reads terminated; a task that had already ended keeps its state", async () => {
   const backend = new MemoryTaskBackend("ui-render" as SessionId);
-  const host: ToolHost = { backend: async () => backend, sessionId: () => "ui-render" as SessionId, noticeState: () => null, noticeForgotten: () => {} };
+  const ids = new MemoryIdStore().scope(backend.sessionId);
+  const host: ToolHost = { ids, sessions: { short: (native) => native }, backend: async () => backend, sessionId: () => backend.sessionId, noticeState: () => null, noticeForgotten: () => {} };
   const terminate = async (id: TaskId, theme: TranscriptTheme): Promise<{ line: string; text: string }> => {
     const output = await runBgTask(host, { action: "terminate", id }, undefined);
     const content = [{ type: "text", text: output.text }];
@@ -573,7 +575,7 @@ test("bg_task terminate collapsed: a requested stop reads terminated; a task tha
   const sleeper = await backend.spawn({ label: "sleeper", command: "sleep 30", cwd: "/", notify: false });
   const stopped = await terminate(sleeper.id, PLAIN_TRANSCRIPT);
   assert.equal(stopped.line, "bg_task terminate mem0… → ■ terminated · killed by SIGTERM");
-  assert.equal(stopped.text, "bgt-mem0001 finished: failed (terminated), killed by SIGTERM. Its log is retained until cleared.", "expanded, the tool's own text is unchanged");
+  assert.equal(stopped.text, `${ids.short("background", sleeper.id)} finished: failed (terminated), killed by SIGTERM. Its log is retained until cleared.`, "expanded, the tool's own text includes the model reference");
   assert.match(tags((await terminate(sleeper.id, TAG)).line), /<toolOutput> → <\/><muted>■ terminated<\/><toolOutput> · killed by SIGTERM<\/>$/);
 
   const tests = await finishedTask(backend, "tests", "echo FAIL; exit 3");
