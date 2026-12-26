@@ -198,6 +198,8 @@ final class OidcProviderSuite extends munit.FunSuite {
       "two segments" -> (token(_, _.split('.').take(2).mkString("."))),
       "four segments" -> (token(_, _ + ".AAAA")),
       "a payload that is a list" -> (token(_, signed => Vector(signed.split('.')(0), TestIssuer.segment(Json.arr()), signed.split('.')(2)).mkString("."))),
+      "a header that is a list" -> (token(_, signed => (TestIssuer.segment(Json.arr()) +: signed.split('.').toVector.drop(1)).mkString("."))),
+      "a signature that is no base64url" -> (token(_, signed => (signed.split('.').toVector.take(2) :+ "AA+A").mkString("."))),
       "a header that is no base64url" -> (token(_, "+" + _)),
       "longer than 16 KiB" -> (set("padding", text("p" * (16 * 1024)))))
   }
