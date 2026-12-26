@@ -34,13 +34,13 @@ test('details and text give matching read coordinates for compact and pre-upgrad
   const { details, text } = await tool.call({ action: 'find', query: 'nextword' });
   const [hit] = details.hits;
   const page = await tool.call({ action: 'read', episodeId: hit.episodeId, offset: hit.readOffset });
-  assert.ok(page.details.text.startsWith('Claim 2 of 2'));
+  assert.equal(page.details.text.split('\n')[1], hit.excerpt);
   assert.deepEqual(JSON.parse(text.slice(PREFACE.length)), details);
   assert.ok(!page.details.text.includes(session));
   const initial = await tool.call({ action: 'read', episodeId: hit.episodeId });
-  const oldOffset = initial.details.text.replace(/#\d+/g, session).indexOf('Claim 2 of 2');
+  const oldOffset = initial.details.text.slice(0, hit.readOffset).replace(/#\d+/g, session).length;
   const oldPage = await tool.call({ action: 'read', episodeId: old.episodeId, offset: oldOffset });
-  assert.ok(oldPage.details.text.startsWith('Claim 2 of 2'));
+  assert.equal(oldPage.details.text.split('\n')[1], hit.excerpt);
   assert.ok(oldPage.details.text.includes(session));
 });
 

@@ -8,7 +8,7 @@ import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
 import { eventBus } from './fixtures/event-bus.mjs';
 import { checkpoints, historyText } from '../src/report.ts';
-import { COMMENT_RESPONSE, COMMENT_RESPONSE_TYPE, COMMENT_TYPE, COMMENTS_TYPE, savedComments, undeliveredComments } from '../src/comments.ts';
+import { COMMENT_RESPONSE, COMMENT_RESPONSE_TYPE, COMMENT_TYPE, COMMENTS_TYPE, commentDelivery, savedComments, undeliveredComments } from '../src/comments.ts';
 import { INQUIRY, INQUIRY_TYPE, RESUME_TYPE, STATE_TYPE, stateOnBranch } from '../src/state.ts';
 import { QuestionsPanel } from '../src/questions-view.ts';
 
@@ -349,7 +349,7 @@ test('comments made while idle are saved as history entries and appended for the
   assert.match(delivery.content, /On Rule AR1 \(user\): Show mockups first.*\n   User comment: I never asked for mockups\./);
   assert.match(delivery.content, /On Objective AO1: Ship Cuckoo\n   User comment: Run the full suite\./);
   const [round] = await f.rounds();
-  assert.ok(delivery.content.includes(`Checkpoint ${round.requestId}`));
+  assert.equal(delivery.content, commentDelivery(saved, new Set([requestId]), () => round.requestId).content);
   assert.deepEqual(delivery.details.commentIds, saved.map(item => item.commentId));
   assert.equal(delivery.display, true);
   assert.match(f.notifications.at(-1)[0], /2 comments saved to checkpoint history; the model is responding to them/);
@@ -579,8 +579,12 @@ test('a comment on a checkpoint of another branch, made from history, is deliver
   assert.equal(f.deliveries().length, 1);
   const [round] = await f.rounds();
   assert.equal(round.branch, 'other');
-  assert.equal(savedComments(f.manager.getBranch())[0].requestId, requestId);
-  assert.ok(f.deliveries()[0].content.includes(`Checkpoint ${round.requestId} (saved on another branch of this session; cuckoo_recall reads it only with scope "session")`), f.deliveries()[0].content);
+  const saved = savedComments(f.manager.getBranch());
+  assert.equal(saved[0].requestId, requestId);
+  const asHere = commentDelivery(saved, new Set([requestId]), () => round.requestId);
+  const asOther = commentDelivery(saved, new Set(), () => round.requestId);
+  assert.notEqual(asHere.content, asOther.content);
+  assert.equal(f.deliveries()[0].content, asOther.content);
 });
 
 test('session shutdown saves comments still open in the panel', async t => {

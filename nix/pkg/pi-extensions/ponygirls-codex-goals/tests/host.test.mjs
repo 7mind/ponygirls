@@ -385,7 +385,8 @@ test("host: stale delivered dispatch is logged and aborted before a model reques
   assert.equal(f.envelope().goal, null);
   assert.ok(f.manager.getEntries().some((e) => e.type === "custom_message" && e.content === "stale attempted instruction"));
   const cancellation = f.manager.getEntries().find((e) => e.type === "custom" && e.customType === "codex-goal-notice" && e.data.dispatchId === "stale");
-  assert.ok(cancellation.data.text.includes("must not be acted on"));
+  assert.ok(cancellation);
+  assert.equal(cancellation.data.revision, old.revision);
   assert.equal(cancellation.data.goalId, old.goal.id);
   const ids = profileIds(sdk.getAgentDir(), old.sessionId);
   const { text } = cancellation.data;

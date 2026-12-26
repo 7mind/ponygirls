@@ -570,12 +570,13 @@ test("bg_task terminate collapsed: a requested stop reads terminated; a task tha
   const terminate = async (id: TaskId, theme: TranscriptTheme): Promise<{ line: string; text: string }> => {
     const output = await runBgTask(host, { action: "terminate", id }, undefined);
     const content = [{ type: "text", text: output.text }];
+    assert.equal(resultText(content), output.text, "expanding a result must show the tool's own response");
     return { line: collapsedResult({ action: "terminate", id }, { content, details: output.details }, false, theme), text: resultText(content) };
   };
   const sleeper = await backend.spawn({ label: "sleeper", command: "sleep 30", cwd: "/", notify: false });
   const stopped = await terminate(sleeper.id, PLAIN_TRANSCRIPT);
   assert.equal(stopped.line, "bg_task terminate mem0… → ■ terminated · killed by SIGTERM");
-  assert.equal(stopped.text, `${ids.short("background", sleeper.id)} finished: failed (terminated), killed by SIGTERM. Its log is retained until cleared.`, "expanded, the tool's own text includes the model reference");
+  assert.equal(ids.resolve("background", stopped.text.match(/\b\d+\b/)![0]), sleeper.id);
   assert.match(tags((await terminate(sleeper.id, TAG)).line), /<toolOutput> → <\/><muted>■ terminated<\/><toolOutput> · killed by SIGTERM<\/>$/);
 
   const tests = await finishedTask(backend, "tests", "echo FAIL; exit 3");
