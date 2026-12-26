@@ -10,6 +10,11 @@
 export const ACCOUNT_API_PATH = '/api/account/v1';
 export const ACCOUNT_REQUEST_TIMEOUT_MS = 15_000;
 export const ENROLLMENT_FRAGMENT_PREFIX = '#account-enroll=';
+// Provider sign-in (docs/drafts/20261226-1330-sso-plan/design.md §7.1, §10): the callback returns the browser with
+// `#account-sso=<outcome>[&provider=<name>][&user=<username>]`.
+export const SIGN_IN_FRAGMENT_PREFIX = '#account-sso=';
+const SIGN_IN_OUTCOMES = Object.freeze(['ok', 'pending', 'refused', 'cancelled', 'failed', 'rate-limited', 'unavailable']);
+const RETURN_PATH_MAX = 512;
 export const TOTP_PARAMETERS = Object.freeze({ algorithm: 'SHA1', digits: 6, period: 30, secretBytes: 20 });
 // Sent with every account request: a custom header proves same origin where browsers send neither Origin nor
 // Sec-Fetch-Site (plain-HTTP origins), because a cross-origin page cannot add it without a CORS preflight.
@@ -46,20 +51,37 @@ const isTextOrNull = value => value === null || typeof value === 'string';
 const isBoolean = value => typeof value === 'boolean';
 const isOneOf = (...values) => value => values.includes(value);
 const isInteger = value => Number.isInteger(value);
+const isOptional = check => value => value === undefined || check(value);
+const isNullOr = check => value => value === null || check(value);
+const isListOf = check => value => Array.isArray(value) && value.every(check);
 
 function hasShape(value, shape) {
   return isObject(value) && Object.entries(shape).every(([key, check]) => check(value[key]));
 }
 const validUser = user => hasShape(user, { id: isNonEmptyText, login: isText, displayName: isText, actor: isNonEmptyText });
 const validEnrollment = value => hasShape(value, { id: isNonEmptyText, username: isNonEmptyText, kind: isOneOf('invite', 'reset'), createdBy: isNonEmptyText, createdAt: isNonEmptyText, expiresAt: isNonEmptyText });
+// Provider sign-in adds members that a server without it, or an older one, leaves out: `providers` and `passwordForm`
+// of the policy, `identities` of the profile, `identities`, `standing` and `credentials` of a managed user, and the
+// `declaration` of a managed identity. Absent they mean none (and the password form shown); present they are checked.
+const isPasswordForm = isOneOf('shown', 'folded');
+const isRuleOutcome = isOneOf('admit', 'review', 'deny');
+const validProvider = value => hasShape(value, { name: isNonEmptyText, label: isNonEmptyText });
+const validOwnIdentity = value => hasShape(value, { provider: isNonEmptyText, label: isNonEmptyText, login: isTextOrNull, name: isTextOrNull, checkedAt: isTextOrNull });
+const validDeclaration = value => hasShape(value, { provider: isNonEmptyText, subject: isNonEmptyText, scope: isOptional(isText) });
+const validManagedIdentity = value => hasShape(value, {
+  provider: isNonEmptyText, scope: isTextOrNull, subject: isNonEmptyText, login: isTextOrNull, name: isTextOrNull, email: isTextOrNull,
+  checkedAt: isTextOrNull, outcome: isNullOr(isRuleOutcome), rule: isTextOrNull, declaration: isOptional(validDeclaration)
+});
 const validPolicy = value => hasShape(value, {
   signup: isBoolean, approval: isBoolean, enrollment: isBoolean, reset: isBoolean, issuer: isNonEmptyText,
+  providers: isOptional(isListOf(validProvider)), passwordForm: isOptional(isPasswordForm),
   username: username => hasShape(username, { pattern: isNonEmptyText }),
   password: password => hasShape(password, { minLength: isInteger, maxLength: isInteger }),
   totp: totp => hasShape(totp, { algorithm: isOneOf(TOTP_PARAMETERS.algorithm), digits: isOneOf(TOTP_PARAMETERS.digits), period: isOneOf(TOTP_PARAMETERS.period), secretBytes: isOneOf(TOTP_PARAMETERS.secretBytes) })
 });
 const validProfile = value => hasShape(value, {
   user: validUser, source: isOneOf('declarative', 'imperative'), admin: isBoolean, email: isTextOrNull,
+  identities: isOptional(isListOf(validOwnIdentity)),
   totp: totp => hasShape(totp, { required: isBoolean, state: isOneOf('ok', 'unavailable', 'none') }),
   manage: manage => hasShape(manage, { email: isBoolean, password: isBoolean, totp: isBoolean, users: isBoolean, enrollment: isBoolean, reset: isBoolean })
 });
@@ -68,7 +90,24 @@ const validManagedUser = value => hasShape(value, {
   status: isOneOf('active', 'disabled', STATUS_PENDING), admin: isBoolean, email: isTextOrNull, createdAt: isTextOrNull,
   createdVia: value => value === null || ['signup', 'enrollment'].includes(value), createdBy: isTextOrNull, approvedBy: isTextOrNull,
   totpRequired: value => value === null || isBoolean(value), totpState: isNonEmptyText, locked: isBoolean,
-  pendingEnrollment: value => value === null || ['invite', 'reset'].includes(value)
+  pendingEnrollment: value => value === null || ['invite', 'reset'].includes(value),
+  identities: isOptional(isListOf(validManagedIdentity)), standing: isOptional(isNullOr(isOneOf('admitted', 'approved', 'waiting', 'denied'))),
+  credentials: isOptional(isNullOr(isOneOf('own', 'none')))
+});
+// GET /admin/sign-in. A rule has one of three subjects: `everyone`, a non-empty `asserted`, or `identity` (null or
+// absent for the other two).
+const validSignInMethods = value => hasShape(value, {
+  origin: isTextOrNull, sessionDays: isNullOr(isInteger), otherwise: isNullOr(isRuleOutcome), passwordForm: isNullOr(isPasswordForm),
+  providers: isListOf(provider => hasShape(provider, {
+    name: isNonEmptyText, kind: isNonEmptyText, enabled: isBoolean, label: isNonEmptyText, redirect: isNonEmptyText,
+    settings: isListOf(setting => hasShape(setting, { name: isNonEmptyText, value: isText })), keysFetchedAt: isTextOrNull
+  })),
+  rules: isListOf(rule => hasShape(rule, {
+    name: isNonEmptyText, provider: isNonEmptyText, everyone: isBoolean, outcome: isRuleOutcome,
+    asserted: isListOf(requirement => hasShape(requirement, { attribute: isNonEmptyText, values: isListOf(isText) })),
+    identity: isOptional(isNullOr(identity => hasShape(identity, { subject: isNonEmptyText, scope: isOptional(isTextOrNull) })))
+  })),
+  switches: switches => hasShape(switches, { signup: isBoolean, approval: isBoolean, enrollment: isBoolean, reset: isBoolean })
 });
 const isIndexingChoice = isOneOf('inherit', 'enabled', 'disabled');
 const indexingStateShape = { userId: isNonEmptyText, defaultEnabled: isBoolean, enabled: isBoolean, choice: isIndexingChoice, override: isIndexingChoice };
@@ -138,6 +177,9 @@ export function createAccountClient({ fetch, requestTimeoutMs, signal }) {
     // `email` is null for a reset code (the member must then be absent) and required for an invitation.
     redeemEnrollment: ({ code, email, password, totpSecret, totpCode, requireTotp }) => post('/enrollments/redeem', withOptional({ code, password, totpSecret, totpCode, requireTotp }, 'email', email), value => hasShape(value, { user: validUser })),
     recover: ({ username, totp, password }) => post('/recover', { username, totp, password }, value => hasShape(value, { user: validUser })),
+    // Answers { location }: where the browser goes to sign in with the provider `name`. The answer sets the flow cookie.
+    startSignIn: (name, returnTo) => post(`/sso/${encodeURIComponent(name)}/start`, { returnTo }, value => hasShape(value, { location: isNonEmptyText })),
+    signInMethods: () => get('/admin/sign-in', validSignInMethods),
     profile: () => get('/profile', validProfile),
     indexing: owner => get('/indexing', validIndexing).then(value => ownIndexing(value, owner)),
     setIndexing: (owner, actor, { choice }) => mutateIndexing(actor, '/indexing', { choice }, validIndexing).then(value => ownIndexing(value, owner)),
@@ -350,6 +392,70 @@ export function captureEnrollmentFragment({ location, history }) {
   return code;
 }
 export const enrollmentLink = (origin, code) => `${origin}/${ENROLLMENT_FRAGMENT_PREFIX}${code}`;
+
+// ---------------------------------------------------------------------------------------------
+// Provider sign-in: the start, and the outcome the callback returns in the fragment (design §10: R82, R83)
+
+// The form of a `returnTo` the server takes (design R53): it starts with `/`, its second character is neither `/` nor
+// `\`, it has no `\`, no `#` and no control character, and at most 512 code points.
+const isReturnPath = path => path.startsWith('/') && !['/', '\\'].includes(path.charAt(1)) && !/[\\#\p{Cc}]/u.test(path) && [...path].length <= RETURN_PATH_MAX;
+// The path the callback returns the browser to: this page's path and query, or `/` when the server would refuse them.
+export function signInReturnPath({ pathname, search }) {
+  const path = pathname + search;
+  return isReturnPath(path) ? path : '/';
+}
+// Where an answer of `start` may send the browser: an https URL, or an http URL of the page's own origin (a
+// development origin). null for everything else: another scheme, another plain-HTTP origin, a relative reference.
+export function signInDestination(location, origin) {
+  let url;
+  try { url = new URL(location); } catch { return null; }
+  return url.protocol === 'https:' || (url.protocol === 'http:' && url.origin === origin) ? url.href : null;
+}
+// Resolves to { phase: 'leaving', href } or { phase: 'refused', error: { code: gone | rate-limited | unavailable, retryAfter } }.
+// `gone`: the server no longer has the provider (404).
+export async function beginSignIn(client, { name, returnTo, origin }) {
+  const refused = (code, retryAfter) => ({ phase: 'refused', error: { code, retryAfter } });
+  const outcome = await attempt(() => client.startSignIn(name, returnTo));
+  if (!outcome.ok) {
+    const { code, retryAfter } = outcome.failure;
+    return code === 'not-found' ? refused('gone', null) : code === 'rate-limited' ? refused(code, retryAfter) : refused('unavailable', null);
+  }
+  const href = signInDestination(outcome.value.location, origin);
+  return href === null ? refused('unavailable', null) : { phase: 'leaving', href };
+}
+
+// Reads the fragment of a returned sign-in and removes it from the address bar. Returns the fragment, or null when the
+// hash is none; parseSignInFragment reads it once the policy is known.
+export function captureSignInFragment({ location, history }) {
+  const hash = location.hash;
+  if (!hash.startsWith(SIGN_IN_FRAGMENT_PREFIX)) return null;
+  history.replaceState(null, '', location.pathname + location.search);
+  return hash;
+}
+// { outcome, provider, user } of a returned sign-in, or null when the hash is none. The fragment is text that anybody
+// can put into a link; it selects a notice and decides nothing. `outcome`: one of SIGN_IN_OUTCOMES, `failed` for any
+// other word. `provider`: the name, only when `policy` (a validated policy, or null) lists it, so that the page shows
+// the policy's label and never text of the fragment. `user`: only a whole match of the policy's username pattern. A
+// member given twice is not taken.
+export function parseSignInFragment(hash, policy) {
+  if (!hash.startsWith(SIGN_IN_FRAGMENT_PREFIX)) return null;
+  const [word, ...pairs] = hash.slice(SIGN_IN_FRAGMENT_PREFIX.length).split('&');
+  const member = name => {
+    const values = pairs.filter(pair => pair.startsWith(`${name}=`)).map(pair => pair.slice(name.length + 1));
+    return values.length === 1 ? values[0] : null;
+  };
+  const provider = member('provider'), user = member('user');
+  const listed = policy !== null && policy.providers !== undefined && policy.providers.some(entry => entry.name === provider);
+  return { outcome: SIGN_IN_OUTCOMES.includes(word) ? word : 'failed', provider: listed ? provider : null, user: user !== null && policy !== null && isUsername(policy, user) ? user : null };
+}
+function isUsername(policy, text) {
+  try { return new RegExp(`^(?:${policy.username.pattern})$`).test(text); } catch { return false; }
+}
+// The JSON object that, put into `identities` of a declared user in server configuration, assigns the identity to
+// that user: the members configuration reads and no other.
+export function declarationText({ provider, subject, scope }) {
+  return JSON.stringify(scope === undefined ? { provider, subject } : { provider, scope, subject }, null, 2);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Recovery

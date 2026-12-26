@@ -2,7 +2,7 @@
 // <surface>-<state> so that captures match the mockup shots (account-<surface>-<state>-<width>.png).
 // `fixture(f)` adjusts the fake server, `hash` is the initial fragment, `steps(d)` drives the real views
 // into the state through the DOM (skipped with ?steps=0), `ready` is the CSS selector that marks the state.
-import { FAKE_ENROLLMENT_CODE, FAKE_PASSWORD, FAKE_TAKEN_USERNAME, FAKE_WRONG_CODE } from './fake-server.js';
+import { FAKE_ENROLLMENT_CODE, FAKE_PASSWORD, FAKE_TAKEN_USERNAME, FAKE_WRONG_CODE, withProviderSignIn } from './fake-server.js';
 
 const signedOut = f => { f.signedIn = false; };
 const LOGIN = 'form[data-account-login]';
@@ -40,7 +40,37 @@ function longStrings(f) {
   f.tokens[6].name = 'R'.repeat(120);
 }
 
+// Provider sign-in: one scenario for each state of its mock-ups (docs/drafts/20261226-1330-sso-plan/mockups), named
+// like the mock-up. A returned sign-in is the fragment the callback leaves; the profile is that of an account a
+// provider sign-in made.
+const signInCard = (name, spec) => [name, { signedIn: false, hash: '', steps: async () => {}, ready: '[data-account-providers]', ...spec, fixture: f => { signedOut(f); withProviderSignIn(f); (spec.fixture ?? (() => {}))(f); } }];
+const administration = (name, spec) => [name, { signedIn: true, steps: async () => {}, fixture: withProviderSignIn, ...spec }];
+function providerMadeProfile(f) {
+  withProviderSignIn(f);
+  Object.assign(f.user, { id: 'carol-diaz', login: 'carol-diaz', displayName: 'carol-diaz', actor: 'actor-carol-diaz' });
+  Object.assign(f.profile, { admin: false, email: 'carol.diaz@example.org', totp: { required: false, state: 'none' }, manage: { email: true, password: false, totp: false, users: false, enrollment: false, reset: false },
+    identities: [{ provider: 'microsoft', label: 'Microsoft', login: 'carol.diaz@example.org', name: 'Carol Diaz', checkedAt: new Date(Date.now() - 6 * 3_600_000).toISOString() }] });
+  f.tokens = f.tokens.slice(2, 3);
+}
+
 export const SCENARIOS = new Map([
+  signInCard('signin-providers-password', {}),
+  signInCard('signin-providers-only', { fixture: f => { f.policy.passwordForm = 'folded'; } }),
+  signInCard('signin-one-provider', { fixture: f => { f.policy.providers = f.policy.providers.slice(0, 1); } }),
+  // The folded card with the policy read held by the fake until a test releases it (pending[0]).
+  signInCard('signin-providers-only-policy-held', { ready: LOGIN, fixture: f => { f.policy.passwordForm = 'folded'; f.hold = 'GET /policy'; } }),
+  signInCard('waiting', { hash: '#account-sso=pending&provider=microsoft&user=bob-stone', ready: '[data-view="sso-pending"]' }),
+  signInCard('refused', { hash: '#account-sso=refused&provider=microsoft', ready: '[data-account-login-error]:not([hidden])' }),
+  signInCard('provider-failed', { hash: '#account-sso=failed&provider=microsoft', ready: '[data-account-login-error]:not([hidden])' }),
+  administration('users', { hash: '#account/users', ready: 'tr[data-row-id="grace-lin"]' }),
+  administration('users-application', { hash: '#account/users', steps: async d => { await d.wait('tr[data-row-id="bob-stone"]'); await d.click('Approve bob-stone…'); }, ready: 'dialog[open]' }),
+  administration('sign-in-methods', { hash: '#account/sign-in', ready: '[data-view="sign-in"]' }),
+  administration('profile', { hash: '#account/profile', fixture: providerMadeProfile, ready: '[data-list="identities"]' }),
+  // The users' read held by the fake until a test releases it (pending[0]); and a read of the sign-in methods that fails.
+  administration('users-read-held', { hash: '#account/users', fixture: f => { withProviderSignIn(f); f.hold = 'GET /admin/users'; } }),
+  administration('sign-in-methods-failing', { hash: '#account/users', fixture: f => { withProviderSignIn(f); f.signInRead = 'error'; }, ready: 'tr[data-row-id="grace-lin"]' }),
+  // A server that has the view and no provider sign-in in its configuration.
+  administration('sign-in-methods-off', { hash: '#account/sign-in', fixture: f => { f.signIn = { origin: null, sessionDays: null, otherwise: null, passwordForm: null, providers: [], rules: [], switches: { signup: true, approval: false, enrollment: false, reset: true } }; }, ready: '[data-view="sign-in"]' }),
   auth('default', {}),
   auth('error', { fixture: f => { f.login = 'rejected'; }, steps: d => signIn(d, 'alice'), ready: '[data-account-login-error]:not([hidden])' }),
   auth('pending', { fixture: f => { f.login = 'pending'; }, steps: d => signIn(d, 'bob'), ready: '[data-account-login-error]:not([hidden])' }),

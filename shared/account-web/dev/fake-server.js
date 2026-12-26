@@ -14,15 +14,19 @@ export const FAKE_TOKEN_SECRET = 'chrpat-Zk3vQ9hT2mXa7LrN5pWcB8sDyE1uG4jH6oKt9f2
 const MIN_PASSWORD = 12;
 const RATE_LIMIT_SECONDS = 840;
 
+const RETURN_PATH_MAX = 512;
+// Where the fake's `start` sends the browser unless a test sets `startLocation`.
+export const FAKE_PROVIDER_LOCATION = 'https://login.example.org/authorize?client_id=harness';
+
 const iso = offsetMs => new Date(Date.now() + offsetMs).toISOString();
 const tokenId = n => `00000000-0000-4000-8000-${String(300000 + n).padStart(12, '0')}`;
+const managed = (id, fields) => ({ id, login: id, displayName: id, type: 'user', source: 'imperative', status: 'active', admin: false, email: `${id}@example.org`, createdAt: iso(-30 * DAY_MS), createdVia: 'signup', createdBy: null, approvedBy: 'dmitri', totpRequired: true, totpState: 'ok', locked: false, pendingEnrollment: null, ...fields });
 
 export function baseFixture(app) {
   const scopes = app === 'chronicle' ? ['Ingest', 'Read', 'Raw'] : ['api'];
   const scope = (chronicle, other) => (app === 'chronicle' ? chronicle : other);
   const user = { id: 'alice', login: 'alice', displayName: 'alice', actor: 'actor-alice' };
   const token = (n, name, source, granted, daysAgo, revoked) => ({ id: tokenId(n), name, source, createdAt: source === 'configured' ? null : iso(-daysAgo * DAY_MS), revoked, scopes: granted });
-  const managed = (id, fields) => ({ id, login: id, displayName: id, type: 'user', source: 'imperative', status: 'active', admin: false, email: `${id}@example.org`, createdAt: iso(-30 * DAY_MS), createdVia: 'signup', createdBy: null, approvedBy: 'dmitri', totpRequired: true, totpState: 'ok', locked: false, pendingEnrollment: null, ...fields });
   return {
     app, signedIn: true, user, scopes,
     policy: { signup: true, approval: true, enrollment: true, reset: true, issuer: `${app.charAt(0).toUpperCase()}${app.slice(1)} (${app}.example.org)`, username: { pattern: '^[a-z][a-z0-9_-]{2,31}$' }, password: { minLength: MIN_PASSWORD, maxLength: 1024 }, totp: { algorithm: 'SHA1', digits: 6, period: 30, secretBytes: 20 } },
@@ -62,14 +66,61 @@ export function baseFixture(app) {
     // FAKE_LOCKED_CODE; every recorded call keeps its body, so whether it carried `totp` is visible);
     // recover 'ok' | 'rejected' | 'weak' | 'rate-limited'; account 'ok' | 'loading' | 'error' | 'down' (network
     // failure of GET /); mint 'ok' | 'lost'; logout 'ok' | 'fail'.
+    // Provider sign-in: start 'ok' | 'gone' (404, and the policy loses the provider) | 'rate-limited' | 'unavailable';
+    // `startLocation` is where an accepted start sends the browser; `signIn` is the reply of GET /admin/sign-in (null:
+    // a server without the route), signInRead 'ok' | 'error' (500). The policy's `providers` and `passwordForm`, the profile's and the users'
+    // `identities` are members of those fixtures (withProviderSignIn).
     // hold: '<METHOD> <path>': matching requests wait in `pending` (oldest first) until release() / releaseAt(i);
     // each reply is computed when it is released (or when it arrives, with snapshot: true). The hold is cleared
     // when the last pending request is released.
     login: 'ok', recover: 'ok', account: 'ok', mint: 'ok', logout: 'ok', hold: null, snapshot: false, pending: [],
+    start: 'ok', startLocation: FAKE_PROVIDER_LOCATION, signIn: null, signInRead: 'ok',
     enrollment: { code: FAKE_ENROLLMENT_CODE, username: 'carol', kind: 'invite', expiresAt: iso(23 * HOUR_MS) },
     nextToken: 31
   };
 }
+
+// The fixture of the provider sign-in mock-ups (docs/drafts/20261226-1330-sso-plan/mockups): two providers that are
+// on and one that is off, four rules, accounts that provider sign-ins made in each standing, and a declared user with
+// an identity. People, hosts and identifiers are invented.
+export const FAKE_PROVIDERS = [{ name: 'microsoft', label: 'Microsoft' }, { name: 'github', label: 'GitHub' }];
+export function withProviderSignIn(f) {
+  const origin = `https://${f.app}.example.org`;
+  const redirect = name => `${origin}/api/account/v1/sso/${name}/callback`;
+  const identity = (provider, subject, fields) => ({ provider, scope: provider === 'github' ? 'github.com' : '00000000-0000-4000-8000-000000000042', subject, login: null, name: null, email: null, checkedAt: iso(-6 * HOUR_MS), outcome: 'admit', rule: null, declaration: { provider, subject }, ...fields });
+  const made = (id, standing, own, fields) => managed(id, { email: own.email ?? 'unreported@invalid', approvedBy: null, totpRequired: false, totpState: 'none', identities: [own], standing, credentials: 'none', ...fields });
+  f.policy.providers = FAKE_PROVIDERS.map(provider => ({ ...provider }));
+  f.policy.passwordForm = 'shown';
+  for (const user of f.users) Object.assign(user, { identities: [], standing: null, credentials: user.source === 'declarative' ? null : 'own' });
+  const kept = id => f.users.find(user => user.id === id);
+  f.users = [
+    made('bob-stone', 'waiting', identity('microsoft', '00000000-0000-4000-8000-000000000b0b', { login: 'bob.stone@example.org', name: 'Bob Stone', email: 'bob.stone@example.org', checkedAt: iso(-0.5 * HOUR_MS), outcome: 'review' }), { status: 'pending', createdAt: iso(-0.5 * HOUR_MS) }),
+    kept('frank'), kept('alice'),
+    made('carol-diaz', 'admitted', identity('microsoft', '00000000-0000-4000-8000-00000000ca01', { login: 'carol.diaz@example.org', name: 'Carol Diaz', email: 'carol.diaz@example.org', rule: 'acme-staff' }), { createdAt: iso(-24 * DAY_MS) }),
+    { ...kept('dmitri'), identities: [identity('microsoft', '00000000-0000-4000-8000-0000000000d1', { login: 'dmitri.k@example.org', name: 'Dmitri K.', checkedAt: iso(-3 * DAY_MS), outcome: null })] },
+    made('erin-west', 'approved', identity('github', '10492455', { login: 'erin-west', checkedAt: iso(-4 * DAY_MS), outcome: 'review', rule: 'contractors' }), { approvedBy: 'alice', createdAt: iso(-26 * DAY_MS) }),
+    made('grace-lin', 'denied', identity('github', '10492817', { login: 'grace-lin', checkedAt: iso(-2 * DAY_MS), outcome: 'deny', rule: 'ex-contractor' }), { createdAt: iso(-44 * DAY_MS) }),
+    kept('heidi'), kept('olivia')];
+  f.enrollments = [];
+  f.signIn = {
+    origin, sessionDays: 7, otherwise: 'review', passwordForm: 'shown',
+    providers: [
+      { name: 'microsoft', kind: 'oidc', enabled: true, label: 'Microsoft', redirect: redirect('microsoft'), keysFetchedAt: iso(-6 * HOUR_MS),
+        settings: [{ name: 'preset', value: 'microsoft' }, { name: 'tenant', value: '00000000-0000-4000-8000-000000000042' }, { name: 'clientId', value: '00000000-0000-4000-8000-000000001001' }, { name: 'clientAuthentication', value: 'secret' }] },
+      { name: 'github', kind: 'github', enabled: true, label: 'GitHub', redirect: redirect('github'), keysFetchedAt: null,
+        settings: [{ name: 'clientId', value: 'Iv1.0000000000000001' }, { name: 'organisations', value: 'acme, acme-contractors' }] },
+      { name: 'acme-id', kind: 'oidc', enabled: false, label: 'Acme ID', redirect: redirect('acme-id'), keysFetchedAt: null,
+        settings: [{ name: 'issuer', value: 'https://login.accounts.example.org' }, { name: 'clientId', value: '' }, { name: 'clientAuthentication', value: 'secret' }] }],
+    rules: [
+      { name: 'ex-contractor', provider: 'github', everyone: false, asserted: [], identity: { subject: '10492817' }, outcome: 'deny' },
+      { name: 'acme-staff', provider: 'microsoft', everyone: false, asserted: [{ attribute: 'group', values: ['00000000-0000-4000-8000-00000000a11c'] }], identity: null, outcome: 'admit' },
+      { name: 'acme-github', provider: 'github', everyone: false, asserted: [{ attribute: 'organisation', values: ['acme'] }], identity: null, outcome: 'admit' },
+      { name: 'contractors', provider: 'github', everyone: false, asserted: [{ attribute: 'organisation', values: ['acme-contractors'] }], identity: null, outcome: 'review' }],
+    switches: { signup: f.policy.signup, approval: f.policy.approval, enrollment: f.policy.enrollment, reset: f.policy.reset }
+  };
+}
+// R53 of the design: a path of the page's own origin.
+const validReturnPath = path => typeof path === 'string' && [...path].length <= RETURN_PATH_MAX && path.startsWith('/') && !['/', '\\'].includes(path.charAt(1)) && !/[\\#\p{Cc}]/u.test(path);
 
 const json = (status, body, headers) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers } });
 const failure = (status, code, headers) => json(status, { error: { code, message: 'sanitized' } }, headers);
@@ -111,6 +162,17 @@ export function createFakeAccountServer(fixture, onCall) {
       if (state.login === 'totp' && body.totp === undefined) return failure(401, 'totp-required', {});
       if (state.login === 'totp' && body.totp === FAKE_WRONG_CODE) return failure(401, 'unauthorized', {});
       return json(200, { user: state.user }, {});
+    }
+    const start = /^\/sso\/([^/]+)\/start$/.exec(path);
+    if (start !== null && method === 'POST') {
+      const name = decodeURIComponent(start[1]);
+      const offered = state.policy === null || state.policy.providers === undefined ? [] : state.policy.providers;
+      if (!offered.some(provider => provider.name === name)) return failure(404, 'not-found', {});
+      if (Object.keys(body).length !== 1 || !validReturnPath(body.returnTo)) return failure(400, 'invalid', {});
+      if (state.start === 'gone') { state.policy.providers = offered.filter(provider => provider.name !== name); return failure(404, 'not-found', {}); }
+      if (state.start === 'rate-limited') return rateLimited();
+      if (state.start === 'unavailable') return failure(503, 'unavailable', {});
+      return json(200, { location: state.startLocation }, {});
     }
     if (path === '/policy' && method === 'GET') return state.policy === null ? failure(404, 'not-found', {}) : json(200, state.policy, {});
     if (path === '/signup' && method === 'POST') {
@@ -157,6 +219,7 @@ export function createFakeAccountServer(fixture, onCall) {
       }
     }
     if (method === 'GET' && path === '/admin/users') return state.profile === null || !state.profile.admin ? failure(404, 'not-found', {}) : json(200, { users: state.users }, {});
+    if (method === 'GET' && path === '/admin/sign-in') return state.signIn === null || state.profile === null ? failure(404, 'not-found', {}) : !state.profile.admin ? failure(403, 'forbidden', {}) : state.signInRead === 'error' ? failure(500, 'unavailable', {}) : json(200, state.signIn, {});
     if (method === 'GET' && path === '/admin/enrollments') return state.profile === null ? failure(404, 'not-found', {}) : json(200, { enrollments: state.enrollments }, {});
     if (method !== 'POST') return failure(404, 'not-found', {});
     if (!actorOk(call)) return failure(409, 'conflict', {});
@@ -203,11 +266,11 @@ export function createFakeAccountServer(fixture, onCall) {
       const id = decodeURIComponent(admin[1]), target = state.users.find(user => user.id === id);
       if (target === undefined) return failure(404, 'not-found', {});
       switch (admin[2]) {
-        case 'approve': target.status = 'active'; target.approvedBy = state.user.id; return ok();
+        case 'approve': target.status = 'active'; target.approvedBy = state.user.id; if (target.standing === 'waiting') target.standing = 'approved'; return ok();
         case 'reject': state.users = state.users.filter(user => user !== target); return ok();
         case 'enabled': target.status = body.enabled ? 'active' : 'disabled'; return ok();
         case 'admin': if (body.currentPassword !== FAKE_PASSWORD) return failure(403, 'proof-rejected', {}); target.admin = body.admin; return ok();
-        case 'reset': if (body.currentPassword !== FAKE_PASSWORD) return failure(403, 'proof-rejected', {}); target.pendingEnrollment = 'reset'; return issued('reset', id);
+        case 'reset': if (target.credentials === 'none') return failure(403, 'forbidden', {}); if (body.currentPassword !== FAKE_PASSWORD) return failure(403, 'proof-rejected', {}); target.pendingEnrollment = 'reset'; return issued('reset', id);
         default: return failure(404, 'not-found', {});
       }
     }

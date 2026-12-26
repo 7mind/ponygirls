@@ -38,6 +38,9 @@
 .is-revoked .cell-sub { text-decoration: none; }
 .col-t-name { width: 26%; } .col-t-scope { width: 180px; } .col-t-source { width: 160px; } .col-t-date { width: 130px; } .col-t-act { width: 104px; }
 .col-u-status { width: 190px; } .col-u-src { width: 160px; } .col-u-totp { width: 130px; } .col-u-date { width: 130px; } .col-u-act { width: 116px; }
+/* Sign-in methods: what a rule asks for is read whole, so its cells wrap instead of cutting their text. */
+.col-r-name { width: 26%; } .col-r-provider { width: 160px; } .col-r-outcome { width: 104px; }
+.account [data-list="rules"] td { white-space: normal; }
 /* An optional column gives way where the table is narrower than the md breakpoint; the stacked rows show it again. */
 @media (720px < width <= 1100px) { .account .col-optional { display: none; } }
 
@@ -108,4 +111,7 @@
   .account .table tbody tr:hover { background: var(--bg-hover); }
   .account .table tbody tr[aria-selected="true"] { background: var(--accent-soft); }
   .account .row-actions { opacity: 1; }
+  /* A list of names and values gives each value the whole line: an address that fits the card is not broken inside a word. */
+  .account .dl-collapse { grid-template-columns: minmax(0, 1fr); gap: var(--space-1); }
+  .account .dl-collapse dd + dt { margin-top: var(--space-2); }
 }
