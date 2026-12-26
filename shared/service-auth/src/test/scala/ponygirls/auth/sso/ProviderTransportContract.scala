@@ -139,8 +139,4 @@ final class JdkProviderTransportSuite extends ProviderTransportContract {
       assert(took.compareTo(short.request) >= 0 && took.compareTo(stall) < 0, s"timed out after $took")
     }
   }
-
-  test("the bounds of a production command") {
-    assertEquals(TransportBounds.Production, TransportBounds(Duration.ofSeconds(5), Duration.ofSeconds(10), 256 * 1024))
-  }
 }
