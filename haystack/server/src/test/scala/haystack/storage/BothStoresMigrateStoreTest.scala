@@ -224,7 +224,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     val (answered, cookie, issued, source) = filled(at, onPostgres, first)
     assertEquals(answered.map(_._1), Vector(200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 409, 404, 400))
     val before = physical(at)
-    assertEquals(before.filterNot(_._1 == "schema_migrations").map(_._2), Vector(6L, 10L, 13L, 1L, 2L, 1L, 1L, 0L, 0L, 0L))
+    assertEquals(before.filterNot(_._1 == "schema_migrations").map(_._2), Vector(6L, 10L, 13L, 1L, 2L, 1L, 1L, 0L, 0L, 0L, 0L))
     at.database.transaction(Historical.scopedStore).unsafeRunSync()
     val notCurrent = failure("source", "source-not-current", "TransferRefused", "the source is not laid out as this binary reads it: run migrate on it with this binary first")
     assertEquals(command(at, "migrate-store", onPostgres), (1, List(notCurrent), ""))
@@ -365,7 +365,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(command(at, "migrate", configuration(at, "postgresql", None, port)), (0, Nil, ""))
     val source = PostgresStorage(at.database, TransferSupport.policy, None, TransferSupport.indexing)
     val written = (source.initializeProjection *> TransferSupport.corpus(source.items)).unsafeRunSync()
-    val (revisions, items, none) = (written.count(_.answer.isRight), written.filter(_.answer.isRight).map(_.operation.key).distinct.size, Vector(0, 0, 0, 0, 0, 0))
+    val (revisions, items, none) = (written.count(_.answer.isRight), written.filter(_.answer.isRight).map(_.operation.key).distinct.size, Vector(0, 0, 0, 0, 0, 0, 0))
     val whole = lines(revisions, written.size, items, none)
     /** A run of the command whose ClickHouse is reached through a proxy that makes the request `paused` matches wait:
       * `meanwhile` runs while it waits, with the child, and then the request travels. The child's exit code and lines. */
@@ -433,7 +433,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(command(at, "migrate", onPostgres), (0, Nil, ""))
     val source = PostgresStorage(at.database, TransferSupport.policy, None, TransferSupport.indexing)
     val written = (source.initializeProjection *> TransferSupport.corpus(source.items)).unsafeRunSync()
-    val (revisions, items, none) = (written.count(_.answer.isRight), written.filter(_.answer.isRight).map(_.operation.key).distinct.size, Vector(0, 0, 0, 0, 0, 0))
+    val (revisions, items, none) = (written.count(_.answer.isRight), written.filter(_.answer.isRight).map(_.operation.key).distinct.size, Vector(0, 0, 0, 0, 0, 0, 0))
     // The pieces of the copy: one of revisions, one of recorded writes, one for each kind of account rows.
     val pieces = 2 + none.size
     val ended = Using.resource(new FaultProxy(at.clickhouse.server.uri)) { proxy =>
