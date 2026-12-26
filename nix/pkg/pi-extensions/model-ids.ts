@@ -109,3 +109,20 @@ class ProfileIdStore implements IdStore {
 export function profileIds(agentDirectory: string, owner: string): ModelIds {
   return scope(new ProfileIdStore(agentDirectory), owner);
 }
+
+export const isUuid = (id: string): boolean => /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id);
+
+/** Pi accepts numeric custom session IDs but reserves '#'. Preserve nonstandard imported names by escaping it. */
+export function sessionIds(agentDirectory: string) {
+  const ids = profileIds(agentDirectory, "pi-sessions");
+  return {
+    short(native: string): string {
+      if (isUuid(native)) return `#${ids.short("session", native)}`;
+      return native.startsWith("#") ? `#${native}` : native;
+    },
+    resolve(reference: string): string {
+      if (/^#\d+$/.test(reference)) return ids.resolve("session", reference.slice(1));
+      return reference.startsWith("##") ? reference.slice(1) : reference;
+    },
+  };
+}

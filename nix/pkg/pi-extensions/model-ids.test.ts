@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { MemoryIdStore, profileIds, type ModelIds } from "./model-ids.ts";
+import { MemoryIdStore, profileIds, sessionIds, type ModelIds } from "./model-ids.ts";
 
 function contract(name: string, open: (t: TestContext) => (owner: string) => ModelIds) {
   test(`${name}: addresses are stable, sequential across kinds and scoped to their owner`, async t => {
@@ -48,6 +48,20 @@ function profile(t: TestContext): string {
 contract("SQLite", t => {
   const dir = profile(t);
   return owner => profileIds(dir, owner);
+});
+
+test("session handles cannot shadow custom numeric session IDs", t => {
+  const dir = profile(t);
+  const native = randomUUID();
+  const sessions = sessionIds(dir);
+  const id = sessions.short(native);
+  assert.match(id, /^#\d+$/);
+  assert.equal(sessionIds(dir).resolve(id), native);
+  for (const custom of [id.slice(1), id, "#historical", "another"]) {
+    assert.notEqual(sessions.short(custom), id);
+    assert.equal(sessions.resolve(sessions.short(custom)), custom);
+  }
+  assert.equal(sessions.resolve(native), native);
 });
 
 test("concurrent processes agree on shared references and never alias unrelated runs", async t => {
