@@ -5,6 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileRunStore, InMemoryRunStore, type JournalKind, type JournalRecord } from "../src/store.ts";
 import { approve, blocked, gateSpec, mkSup, revise, terminals, tick } from "./ctl-worker.ts";
+import { parseNotices } from "../src/render.ts";
+import type { Supervisor } from "../src/supervisor.ts";
+
+function notifiedRuns(sup: Supervisor): string[] {
+  return parseNotices(sup.noticesSince(0, 100).lines.join("\n")).flatMap(notice =>
+    notice.kind === "ended" ? [sup.refs.resolve("run", notice.taskRunId)] : []);
+}
 
 class OneShotFailingStore extends InMemoryRunStore {
   failKind: JournalKind | null = null;
@@ -52,7 +59,7 @@ for (const kind of ["generation.settled", "task.terminal"] as const) {
     const result = await sup.wait("governor", 0, 80, targets, "all_settled");
     assert.equal(result.reason, "settled");
     assert.equal(terminals(sup, child.taskRunId).length, 1);
-    assert.equal(sup.noticesSince(0, 100).lines.filter((line) => line.includes(child.taskRunId)).length, 1);
+    assert.equal(notifiedRuns(sup).filter(id => id === child.taskRunId).length, 1);
   });
 }
 
@@ -209,9 +216,9 @@ test("a task queued before owner settlement stays queued while descendants are j
   parentWorker.settle("succeeded", "second result");
   await tick();
   assert.deepEqual(terminals(sup, next.taskRunId!), ["succeeded"]);
-  const notices = sup.noticesSince(0, 100).lines;
-  assert.equal(notices.filter((line) => line.includes(parent.taskRunId)).length, 1);
-  assert.equal(notices.filter((line) => line.includes(next.taskRunId!)).length, 1);
+  const notices = notifiedRuns(sup);
+  assert.equal(notices.filter(id => id === parent.taskRunId).length, 1);
+  assert.equal(notices.filter(id => id === next.taskRunId).length, 1);
 });
 
 // Behavioral-Blackbox-Group: reviewer interruption deliberately does not settle its main task.
@@ -258,7 +265,7 @@ test("recovery terminalizes a gated owner lost while joining descendants before 
     assert.equal(result.reason, "settled");
     assert.deepEqual(terminals(after.sup, main.taskRunId), ["interrupted"]);
     assert.equal(after.sup.gateController.inspect(main.taskRunId)!.terminal, "interrupted");
-    assert.equal(after.sup.noticesSince(0, 100).lines.filter((line) => line.includes(main.taskRunId)).length, 1);
+    assert.equal(notifiedRuns(after.sup).filter(id => id === main.taskRunId).length, 1);
     assert.equal(after.workers.length, 0, "recovery must not infer a candidate or launch a reviewer");
   } finally {
     await after.sup.shutdown();

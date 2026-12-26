@@ -73,6 +73,8 @@ import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction } from ".
 import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, releaseAllocationIntent, type AllocationIntent, parseAllocationIntent, parsePendingWorkspace, pendingWorkspace, publicationCheck, releasePendingWorkspace, unlockPublishedWorkspace, type PendingWorkspace } from "./pending-workspace.ts";
 import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from "./cache-window.ts";
+import { MemoryIdStore } from "../../model-ids.ts";
+import { AgentReferences, type ReadArgs } from "./references.ts";
 
 export type CallerId = AgentId | "governor" | "user";
 
@@ -380,6 +382,8 @@ interface WaiterReg {
 
 export interface SupervisorOptions {
   rootId: string;
+  /** Profile-backed in the extension; standalone supervisors use an isolated in-memory namespace. */
+  refs?: AgentReferences;
   rootDir: string;
   store?: RunStore;
   policy: SupervisorPolicy;
@@ -543,6 +547,7 @@ export class Supervisor implements GateHost {
   private readonly parentUsageRuns = new Set<string>();
   readonly rootId: string;
   readonly rootDir: string;
+  readonly refs: AgentReferences;
   private store: RunStore;
   private lock: RootLock;
   private policy!: SupervisorPolicy;
@@ -619,6 +624,7 @@ export class Supervisor implements GateHost {
   constructor(options: SupervisorOptions) {
     this.rootId = options.rootId;
     this.rootDir = options.rootDir;
+    this.refs = options.refs ?? new AgentReferences(new MemoryIdStore().scope(options.rootId));
     mkdirSync(this.rootDir, { recursive: true });
     this.store = options.store ?? new InMemoryRunStore(options.rootId);
     this.lock = new RootLock(this.rootDir);
@@ -959,7 +965,7 @@ export class Supervisor implements GateHost {
                 gate.linkedFrom !== null || gate.reviewerIds.length === 0 || gate.reviewerIds.length !== gate.spec.reviewers.length ||
                 new Set(gate.reviewerIds).size !== gate.reviewerIds.length || rt.queue.some((q) => q.id === taskRunId) ||
                 gate.reviewerIds.some((id) => !reviewerLinks.some((link) => link.reviewerId === id && link.taskRunId === taskRunId && link.mainAgentId === to))) {
-              throw err("RECOVERY_CORRUPT", `mailbox task ${taskRunId} lacks its protected gate panel`);
+              throw err("RECOVERY_CORRUPT", "mailbox task lacks its protected gate panel");
             }
           }
           const message: MailboxMessage = {
@@ -1660,7 +1666,7 @@ export class Supervisor implements GateHost {
     if (!prior) return null;
     const b = prior.body as { agentId?: string; path?: string; taskRunId?: string; profile?: string; digest?: string };
     const rt = typeof b.agentId === "string" ? this.agents.get(b.agentId) : undefined;
-    if (prior.kind !== "agent.spawned" || b.digest !== digest || !rt) throw err("DUPLICATE_REQUEST", `conflicting reuse of requestId ${requestId}`);
+    if (prior.kind !== "agent.spawned" || b.digest !== digest || !rt) throw err("DUPLICATE_REQUEST", "conflicting reuse of requestId");
     const prev = rt.record;
     return { agentId: prev.id, path: b.path ?? "", taskRunId: b.taskRunId ?? "", generation: 1, profile: b.profile ?? "", isolation: prev.grants.isolation, workdir: prev.allocation.workdir, status: prev.observed, ...modelView(rt) };
   }
@@ -1673,7 +1679,7 @@ export class Supervisor implements GateHost {
       if (committed) return { result: committed };
       const reservation = this.pendingSpawns.get(requestId);
       if (reservation) {
-        if (digest !== reservation.digest) throw err("DUPLICATE_REQUEST", `conflicting reuse of requestId ${requestId}`);
+        if (digest !== reservation.digest) throw err("DUPLICATE_REQUEST", "conflicting reuse of requestId");
         return { result: reservation.replay() };
       }
       // Admission hold: no new agents while held (billing uncommitted,
@@ -1684,7 +1690,7 @@ export class Supervisor implements GateHost {
       if (!params.taskName || !params.message) throw err("INVALID", "spawn requires taskName and message");
       if (params.profile !== "reader" && params.profile !== "writer") throw err("INVALID", "profile must be reader/writer");
       const parentRt = isGovernor(caller) ? null : this.agents.get(caller);
-      if (!isGovernor(caller) && !parentRt) throw err("NOT_FOUND", `caller ${caller} unknown`);
+      if (!isGovernor(caller) && !parentRt) throw err("NOT_FOUND", "caller unknown");
       if (!isGovernor(caller) && this.gate.isReviewer(caller)) throw err("FORBIDDEN", "managed reviewer cannot delegate");
       if (parentRt && parentRt.record.desiredLifecycle === "closed") throw err("CLOSED", "caller is closed");
       if (params.gate && params.review) throw err("INVALID", "pass gate or review, not both");
@@ -1759,13 +1765,14 @@ export class Supervisor implements GateHost {
       if (!charged.ok) {
         const reusable = [...this.agents.values()].filter((rt) => (isGovernor(caller) || (rt.record.id !== caller && this.isDescendant(caller, rt.record.id))) && this.canReuseSettled(rt));
         const switchable = reusable.filter((rt) => this.hasCurrentCheckpoint(rt));
+        const labels = (agents: AgentRuntime[]) => agents.map(rt => this.refs.short("agent", rt.record.id)).join(", ");
         const switchAdvice = switchable.length > 0
-          ? `Explicit model switching requires root allowlist approval; checkpoint-ready ids: ${switchable.map((rt) => rt.record.id).join(", ")}.`
+          ? `Explicit model switching requires root allowlist approval; checkpoint-ready ids: ${labels(switchable)}.`
           : "No checkpoint-ready model switch is available; retain workers/history and resolve checkpoint recovery before switching.";
         const recovery = gateSpec
           ? "The requested gate/review requires fresh managed reviewer identities; ordinary settled-agent reuse cannot replace this panel. Review delegation unavailable; do not bypass the requested review."
           : reusable.length > 0
-            ? `Reuse a settled open agent with send_message mode=task using the same retained model (ids: ${reusable.map((rt) => rt.record.id).join(", ")}). ${switchAdvice}`
+            ? `Reuse a settled open agent with send_message mode=task using the same retained model (ids: ${labels(reusable)}). ${switchAdvice}`
             : "Delegation unavailable now: no safely reusable settled open agent; wait for owned work to settle and inspect list_agents, otherwise report delegation unavailable before solo fallback.";
         throw err(charged.code, `${charged.message}. ${recovery} close_agent releases open-agent capacity after subtree cleanup; the governor may close any descendant, including nested agents. Closed identities cannot resume; history, worktrees, and cumulative usage remain. Closing does not resolve uncertain or background-owned effects.`, { capacity: "open_agents", ...this.scheduler.snapshot(), reusableAgentIds: gateSpec ? [] : reusable.map((rt) => rt.record.id), modelSwitchAgentIds: gateSpec ? [] : switchable.map((rt) => rt.record.id) });
       }
@@ -1835,6 +1842,8 @@ export class Supervisor implements GateHost {
         const publishSpawn = async (read: WorkspaceReadResult): Promise<SpawnResult> => {
           const { instructions, childContext } = preparation.prepare(read);
           const taskRunId = randomUUID();
+          // Allocate both labels before admitting the child, even if its first prompt has to wait.
+          this.refs.promptIds(agentId, taskRunId);
           const record: AgentRecord = {
             id: agentId,
             path,
@@ -2271,7 +2280,7 @@ export class Supervisor implements GateHost {
       return { ok: false, code: "STORE_FAILED", message: "journal holds uncommitted fault receipts; explicit recovery required" };
     }
     const rt = this.agents.get(agentId);
-    if (!rt) return { ok: false, code: "NOT_FOUND", message: `agent ${agentId} unknown` };
+    if (!rt) return { ok: false, code: "NOT_FOUND", message: "agent unknown" };
     if (rt.record.desiredLifecycle === "closed") return { ok: false, code: "CLOSED", message: "agent is closed" };
     const run = rt.activeRun;
     if (!run) return { ok: false, code: "STALE_GENERATION", message: "no admitted execution" };
@@ -2342,16 +2351,16 @@ export class Supervisor implements GateHost {
     while (parentId !== null && parentId !== undefined) {
       const ancestor = this.agents.get(parentId);
       if (!ancestor) {
-        return { ok: false, code: "POLICY_DENIED", message: `live owner ${parentId} unknown; authority for ${tool} cannot be verified` };
+        return { ok: false, code: "POLICY_DENIED", message: `live owner unknown; authority for ${tool} cannot be verified` };
       }
       if (ancestor.record.desiredLifecycle === "closed") {
-        return { ok: false, code: "POLICY_DENIED", message: `live owner ${parentId} is closed; authority for ${tool} retired` };
+        return { ok: false, code: "POLICY_DENIED", message: `live owner is closed; authority for ${tool} retired` };
       }
       const held = native
         ? ancestor.record.grants.tools.includes(tool)
         : (ancestor.record.grants.externalTools ?? []).includes(tool);
       if (!held) {
-        return { ok: false, code: "POLICY_DENIED", message: `live owner ${parentId} no longer grants ${tool}` };
+        return { ok: false, code: "POLICY_DENIED", message: `live owner no longer grants ${tool}` };
       }
       parentId = ancestor.record.parentId;
     }
@@ -3033,6 +3042,9 @@ export class Supervisor implements GateHost {
     );
     return {
       taskText,
+      ...(taskText !== null && rt.record.currentTaskRunId !== null ? {
+        promptIds: this.refs.accepted(() => this.refs.promptIds(rt.record.id, rt.record.currentTaskRunId!)),
+      } : {}),
       profile: rt.record.profile,
       // What the broker decides host or sandboxed execution by (sandboxOf); the worker words its tools by it.
       isolation: rt.record.grants.isolation,
@@ -3098,11 +3110,11 @@ export class Supervisor implements GateHost {
       record.residency = "unloaded";
       throw postLaunchHold;
     }
-    const init = this.initPayload(rt, taskText, this.workdirOf(rt));
-    rt.pendingRestore = null;
-    // The run is active from the moment the worker may prompt.
-    rt.activeRun = { taskRunId: record.currentTaskRunId!, generation: record.executionGeneration, interruptRequested: false };
     try {
+      const init = this.initPayload(rt, taskText, this.workdirOf(rt));
+      rt.pendingRestore = null;
+      // The run is active from the moment the worker may prompt.
+      rt.activeRun = { taskRunId: record.currentTaskRunId!, generation: record.executionGeneration, interruptRequested: false };
       const res = await this.initializeWorker(worker, init, { taskRunId: record.currentTaskRunId ?? undefined, generation: record.executionGeneration });
       if (!res || res.ok !== true) throw err("INVALID", `worker initialize rejected: ${res?.message ?? "unknown"}`);
       rt.thinkingLevel = observedThinkingLevel(res.thinkingLevel);
@@ -3626,30 +3638,34 @@ export class Supervisor implements GateHost {
       if (typeof v !== "string" || !v) throw err("INVALID", `${k} must be a nonempty string`);
       return v;
     };
+    const target = () => this.refs.resolve("agent", str("target"));
     switch (tool) {
       case "send_message":
         if (args["gate"] !== undefined) throw err("FORBIDDEN", "gated follow-ups require the governing session");
-        return this.sendMessage(caller, str("target"), str("mode") as MessageMode, str("message"), {
+        return this.refs.sent(await this.sendMessage(caller, target(), str("mode") as MessageMode, str("message"), {
           requestReply: args["request_reply"] === true ? true : undefined,
-          replyTo: typeof args["reply_to"] === "string" ? args["reply_to"] : undefined,
+          replyTo: args["reply_to"] === undefined ? undefined : this.refs.resolve("message", str("reply_to")),
           model: args["model"] as SpawnParams["model"],
-        }, requestId);
+        }, requestId));
       case "list_agents":
-        return this.listWithCapacity(caller);
+        return this.refs.list(this.listWithCapacity(caller));
       case "read_agent":
-        if (args["view"] === "result" || args["view"] === "reviews") {
-          const read = args["view"] === "reviews" ? this.readReviews.bind(this) : this.readResult.bind(this);
-          return read(caller, str("target"), typeof args["task_run_id"] === "string" ? args["task_run_id"] : null, { offset: typeof args["offset"] === "number" ? args["offset"] : 0, length: typeof args["length"] === "number" ? args["length"] : null }, typeof args["cursor"] === "number" ? args["cursor"] : 0);
-        }
-        return this.read(caller, str("target"), str("view") as "status" | "result" | "reviews" | "events", typeof args["cursor"] === "number" ? args["cursor"] : 0, typeof args["limit"] === "number" ? args["limit"] : 20, typeof args["task_run_id"] === "string" ? args["task_run_id"] : null);
+        return this.refs.read(this, caller, {
+          target: str("target"), view: str("view") as ReadArgs["view"],
+          task_run_id: args["task_run_id"] === undefined ? undefined : str("task_run_id"),
+          offset: typeof args["offset"] === "number" ? args["offset"] : undefined,
+          length: typeof args["length"] === "number" ? args["length"] : undefined,
+          cursor: typeof args["cursor"] === "number" ? args["cursor"] : undefined,
+          limit: typeof args["limit"] === "number" ? args["limit"] : undefined,
+        });
       case "wait_agent":
-        return this.childWait(rt, args);
+        return this.refs.wait(await this.childWait(rt, args));
       case "spawn_agent":
         // Not offered to children; an argument sent anyway is refused, not dropped.
         if (args["workspace_path"] !== undefined) throw err("FORBIDDEN", "only the governing session assigns a prepared workspace");
         if (args["repo_path"] !== undefined) throw err("FORBIDDEN", "only the governing session selects a source repository with repo_path");
         if (args["gate"] !== undefined || args["review"] !== undefined) throw err("FORBIDDEN", "only the governing session configures reviews");
-        return this.spawn(caller, {
+        return this.refs.spawned(await this.spawn(caller, {
           taskName: str("task_name"),
           message: str("message"),
           profile: str("profile") as "reader" | "writer",
@@ -3659,12 +3675,16 @@ export class Supervisor implements GateHost {
           resultLimit: typeof args["result_limit"] === "number" ? args["result_limit"] : null,
           skills: parseSelection(args, "skills"),
           contextFiles: parseSelection(args, "context_files"),
-        }, requestId);
-      case "interrupt_agent":
-        return this.interrupt(caller, str("target"), requestId);
-      case "close_agent":
-        await this.close(caller, str("target"), requestId);
-        return { closed: args["target"] };
+        }, requestId));
+      case "interrupt_agent": {
+        const { accepted, previous } = await this.interrupt(caller, target(), requestId);
+        return { accepted, previous: this.refs.accepted(() => this.refs.status(previous)) };
+      }
+      case "close_agent": {
+        const id = target();
+        await this.close(caller, id, requestId);
+        return { closed: this.refs.accepted(() => this.refs.short("agent", id)) };
+      }
       default:
         throw err("UNKNOWN_OPERATION", `no control tool ${tool}`);
     }
@@ -3677,7 +3697,7 @@ export class Supervisor implements GateHost {
   private async childWait(rt: AgentRuntime, args: Record<string, unknown>): Promise<WaitResult> {
     this.broker.assertQuiescent(rt.record.id);
     this.externalDispatcher.assertQuiescent(rt.record.id);
-    const targets = Array.isArray(args["targets"]) ? (args["targets"] as Array<{ agentId: string; taskRunId: string | null }>) : null;
+    const targets = Array.isArray(args["targets"]) ? this.refs.targets(args["targets"]) : null;
     const condition = (typeof args["condition"] === "string" ? args["condition"] : "activity") as WaitCondition;
     const pending = this.wait(rt.record.id, typeof args["cursor"] === "number" ? args["cursor"] : 0, typeof args["timeout_ms"] === "number" ? args["timeout_ms"] : WAIT_DEFAULT_MS, targets, condition);
     rt.record.detail = "waiting (runnable slot released)";
@@ -3813,7 +3833,7 @@ export class Supervisor implements GateHost {
     };
     // Releasing capacity synchronously pumps queued tasks, including this
     // owner's next task. Install its completion barrier before that pump.
-    if (rt.afterDescendants) throw err("CONFLICT", `agent ${record.id} settled a generation while still joining descendants`);
+    if (rt.afterDescendants) throw err("CONFLICT", "agent settled a generation while still joining descendants");
     rt.afterDescendants = continuation;
     this.releaseRunnable(rt);
     // A child owner cancels and joins active descendants before publishing
@@ -4246,14 +4266,14 @@ export class Supervisor implements GateHost {
       const to = this.resolveTarget(caller, target);
       this.checkRoute(caller, from, to);
       if (opts.replyTo !== undefined) {
-        return this.answerQuestion(caller, from, opts.replyTo, text, requestId);
+        return this.answerQuestion(caller, from, to, opts.replyTo, text, requestId);
       }
       const digest = payloadDigest({ caller, to, mode, text, opts });
       const prior = this.store.loadCommand(requestId);
       if (prior) {
         const b = prior.body as { messageId?: string; digest?: string; taskRunId?: string | null };
         if (prior.kind === "mailbox.accepted" && b.digest === digest && typeof b.messageId === "string") return { messageId: b.messageId, taskRunId: b.taskRunId ?? null };
-        throw err("DUPLICATE_REQUEST", `conflicting reuse of requestId ${requestId}`);
+        throw err("DUPLICATE_REQUEST", "conflicting reuse of requestId");
       }
       const rt = to === "governor" ? null : this.agents.get(to)!;
       if (to === "governor" && mode !== "note") throw err("INVALID", "messages to the governing session are notes (optionally questions)");
@@ -4413,7 +4433,7 @@ export class Supervisor implements GateHost {
     if (gate === null || gate.agentId !== rt.record.id || gate.terminal !== null || gate.spec.mode !== "gate" ||
         gate.reviewerIds.length === 0 || gate.reviewerIds.length !== gate.spec.reviewers.length ||
         gate.reviewerIds.some((id) => !this.scheduler.isAgentOpen(id) || this.gate.managedTaskFor(id) !== task.id)) {
-      throw err("RECOVERY_CORRUPT", `queued task ${task.id} lacks its protected gate panel`);
+      throw err("RECOVERY_CORRUPT", "queued task lacks its protected gate panel");
     }
   }
 
@@ -4472,13 +4492,13 @@ export class Supervisor implements GateHost {
       });
   }
 
-  private answerQuestion(caller: CallerId, from: AgentId | "governor", replyTo: MessageId, text: string, requestId: string): { messageId: MessageId; taskRunId: null } {
+  private answerQuestion(caller: CallerId, from: AgentId | "governor", to: AgentId | "governor", replyTo: MessageId, text: string, requestId: string): { messageId: MessageId; taskRunId: null } {
     const question = this.questions.get(replyTo);
-    if (!question || question.answered || question.cancelled) throw err("NOT_FOUND", `question ${replyTo} not open`);
+    if (!question || question.answered || question.cancelled || question.from !== to) throw err("NOT_FOUND", "question not open for this target");
     if (question.to !== from && !isGovernor(caller)) {
       throw err("FORBIDDEN", "only the addressed recipient (or governor) may answer");
     }
-    if (this.store.loadCommand(requestId)) throw err("DUPLICATE_REQUEST", `requestId ${requestId} already used`);
+    if (this.store.loadCommand(requestId)) throw err("DUPLICATE_REQUEST", "requestId already used");
     question.answered = true;
     const messageId = randomUUID();
     const message: MailboxMessage = {
@@ -4624,10 +4644,21 @@ export class Supervisor implements GateHost {
     return { agents: this.list(caller), capacity: this.capacity(), storageFailure: this.storageFailure };
   }
 
-  read(caller: CallerId, target: AgentId, view: "status" | "result" | "reviews" | "events", cursor: number, limit: number, taskRunId: TaskRunId | null): ReadResult {
+  private visibleAgent(caller: CallerId, target: AgentId, run: TaskRunId | null): AgentRuntime {
     const rt = this.agents.get(target);
-    if (!rt) throw err("NOT_FOUND", `agent ${target} unknown`);
+    if (!rt) throw err("NOT_FOUND", "unknown agent");
     if (!this.visibleTo(caller, rt.record)) throw err("FORBIDDEN", "agent not visible to caller");
+    if (run != null && run !== rt.record.currentTaskRunId) {
+      const gate = this.gate.inspect(run);
+      const belongs = rt.queue.some(queued => queued.id === run) || this.terminalRuns.get(run)?.agentId === target ||
+        this.pendingSettle.get(run)?.agentId === target || gate?.agentId === target || gate?.reviewerIds.includes(target);
+      if (!belongs) throw err("NOT_FOUND", "task run does not belong to the target agent");
+    }
+    return rt;
+  }
+
+  read(caller: CallerId, target: AgentId, view: "status" | "result" | "reviews" | "events", cursor: number, limit: number, taskRunId: TaskRunId | null): ReadResult {
+    const rt = this.visibleAgent(caller, target, taskRunId);
     if (view === "status") return { status: this.viewOf(rt), result: null, events: [], cursor };
     if (view === "result") return this.readResult(caller, target, taskRunId, { offset: 0, length: RESULT_TEXT_MAX }, cursor);
     if (view === "reviews") return this.readReviews(caller, target, taskRunId, { offset: 0, length: RESULT_TEXT_MAX }, cursor);
@@ -4651,21 +4682,26 @@ export class Supervisor implements GateHost {
    */
   noticesSince(cursor: number, limit: number): { lines: string[]; cursor: number } {
     const lines: string[] = [];
+    const pathOf = (id: string) => {
+      const rt = this.agents.get(id);
+      return rt ? this.refs.path(rt.record.path) : this.refs.short("agent", id);
+    };
     let last = cursor;
     for (const r of this.store.readSince(cursor, Number.MAX_SAFE_INTEGER).records) {
       let line: string | null = null;
       if (r.kind === "task.terminal") {
-        const path = this.agents.get(r.body["agentId"] as AgentId)?.record.path ?? String(r.body["agentId"]);
+        const path = pathOf(String(r.body["agentId"]));
         const detail = typeof r.body["detail"] === "string" ? r.body["detail"].trim() : "";
-        line = `${path} task ${String(r.body["taskRunId"])} ended ${String(r.body["outcome"])}${detail === "" ? "" : `: ${detail}`}`;
+        line = `${path} task ${this.refs.short("run", String(r.body["taskRunId"]))} ended ${String(r.body["outcome"])}${detail === "" ? "" : `: ${detail}`}`;
       } else if (r.kind === "agent.quarantined" && typeof r.body["reason"] === "string") {
-        const path = this.agents.get(r.body["agentId"] as AgentId)?.record.path ?? String(r.body["agentId"]);
+        const path = pathOf(String(r.body["agentId"]));
         line = `${path} quarantined: ${r.body["reason"]}`;
       } else if (r.kind === "recovery.event" && r.body["phase"] === "controller_error" && typeof r.body["error"] === "string") {
         line = `controller failure: ${r.body["error"]}`;
       } else if (r.kind === "mailbox.accepted" && r.body["to"] === "governor" && typeof r.body["text"] === "string") {
-        const from = this.agents.get(r.body["from"] as AgentId)?.record.path ?? String(r.body["from"]);
-        line = `${r.body["requestReply"] === true ? `question ${String(r.body["messageId"])}` : "message"} from ${from} (${String(r.body["from"])}): ${(r.body["text"] as string).slice(0, 2000)}`;
+        const from = String(r.body["from"]);
+        const label = r.body["requestReply"] === true ? `question ${this.refs.short("message", String(r.body["messageId"]))}` : "message";
+        line = `${label} from ${pathOf(from)} (${this.refs.short("agent", from)}): ${r.body["text"].slice(0, 2000)}`;
       }
       if (line === null) {
         last = r.seq;
@@ -4685,9 +4721,7 @@ export class Supervisor implements GateHost {
    * `cursor` is echoed, as read() does.
    */
   readResult(caller: CallerId, target: AgentId, taskRunId: TaskRunId | null, page: ResultPage, cursor: number): ReadResult {
-    const rt = this.agents.get(target);
-    if (!rt) throw err("NOT_FOUND", `agent ${target} unknown`);
-    if (!this.visibleTo(caller, rt.record)) throw err("FORBIDDEN", "agent not visible to caller");
+    const rt = this.visibleAgent(caller, target, taskRunId);
     const status = this.viewOf(rt);
     const run = taskRunId !== null && taskRunId !== rt.lastResult?.taskRunId ? this.resultFromJournal(target, taskRunId) : rt.lastResult;
     if (!run) return { status, result: null, events: [], cursor };
@@ -4698,9 +4732,7 @@ export class Supervisor implements GateHost {
 
   /** A stable, paged concatenation of every review, separate from the main deliverable. */
   readReviews(caller: CallerId, target: AgentId, taskRunId: TaskRunId | null, page: ResultPage, cursor: number): ReadResult {
-    const rt = this.agents.get(target);
-    if (!rt) throw err("NOT_FOUND", `agent ${target} unknown`);
-    if (!this.visibleTo(caller, rt.record)) throw err("FORBIDDEN", "agent not visible to caller");
+    const rt = this.visibleAgent(caller, target, taskRunId);
     const status = this.viewOf(rt);
     const runId = taskRunId ?? rt.record.currentTaskRunId;
     const state = runId === null ? null : this.gate.inspect(runId);
@@ -4740,7 +4772,7 @@ export class Supervisor implements GateHost {
       if (r.kind === "generation.settled" && typeof r.body["text"] === "string") retained = retainedFromRecord(r.body);
       if (r.kind === "task.terminal") terminal = r.body;
     }
-    if (!terminal && !retained?.text) throw err("NOT_FOUND", `no result for task run ${taskRunId} of ${agentId}`);
+    if (!terminal && !retained?.text) throw err("NOT_FOUND", "no result for this task run of the target agent");
     return { taskRunId, outcome: (terminal?.["outcome"] as string | undefined) ?? null, detail: (terminal?.["detail"] as string | undefined) ?? "", ...(retained ?? { text: "", stored: null, fullLength: null }) };
   }
 
@@ -4814,16 +4846,9 @@ export class Supervisor implements GateHost {
     if (targets && targets.length === 0) targets = null;
     const joinTaskRunIds: TaskRunId[] = [];
     for (const t of targets ?? []) {
-      const rt = this.agents.get(t.agentId);
-      if (!rt) throw err("NOT_FOUND", `wait target ${t.agentId} unknown`);
-      if (!this.visibleTo(caller, rt.record)) throw err("FORBIDDEN", `wait target ${t.agentId} not visible to caller`);
+      const rt = this.visibleAgent(caller, t.agentId, t.taskRunId);
       const id = t.taskRunId ?? rt.record.currentTaskRunId;
-      if (id !== null) {
-        const gate = this.gate.inspect(id);
-        const belongs = id === rt.record.currentTaskRunId || rt.queue.some((queued) => queued.id === id) || this.terminalRuns.get(id)?.agentId === rt.record.id || this.pendingSettle.get(id)?.agentId === rt.record.id || (gate !== null && (gate.agentId === rt.record.id || gate.reviewerIds.includes(rt.record.id)));
-        if (!belongs) throw err("NOT_FOUND", `task run ${id} does not belong to agent ${t.agentId}`);
-        joinTaskRunIds.push(id);
-      }
+      if (id !== null) joinTaskRunIds.push(id);
     }
     if (!targets && condition !== "activity") {
       // No explicit targets: join every unfinished run the caller can see.
@@ -4950,10 +4975,10 @@ export class Supervisor implements GateHost {
   async interrupt(caller: CallerId, target: AgentId, requestId: string): Promise<{ accepted: true; previous: AgentView }> {
     return this.serialized(async () => {
       const rt = this.agents.get(target);
-      if (!rt) throw err("NOT_FOUND", `agent ${target} unknown`);
+      if (!rt) throw err("NOT_FOUND", "unknown agent");
       this.checkControl(caller, rt.record);
       const previous = this.viewOf(rt);
-      if (this.store.loadCommand(requestId)) throw err("DUPLICATE_REQUEST", `requestId ${requestId} already used`);
+      if (this.store.loadCommand(requestId)) throw err("DUPLICATE_REQUEST", "requestId already used");
       const accepted = this.publish("command.accepted", { requestId, action: "interrupt", agentId: target });
       this.store.recordCommand(requestId, accepted);
       // Interrupt the target run, its linked gate, and active descendants.
@@ -5010,7 +5035,7 @@ export class Supervisor implements GateHost {
     // Section 1 (serialized): validate, dedup, accept, interrupt the subtree.
     await this.serialized(async () => {
       const rt = this.agents.get(target);
-      if (!rt) throw err("NOT_FOUND", `agent ${target} unknown`);
+      if (!rt) throw err("NOT_FOUND", "unknown agent");
       this.checkControl(caller, rt.record);
       if (this.gate.isReviewer(target)) {
         const gateId = this.gate.managedTaskFor(target);
@@ -5020,7 +5045,7 @@ export class Supervisor implements GateHost {
           throw err("CONFLICT", "reviewer belongs to a queued gated task; interrupt or close the writer first");
         }
       }
-      if (this.store.loadCommand(requestId)) throw err("DUPLICATE_REQUEST", `requestId ${requestId} already used`);
+      if (this.store.loadCommand(requestId)) throw err("DUPLICATE_REQUEST", "requestId already used");
       const accepted = this.publish("command.accepted", { requestId, action: "close", agentId: target });
       this.store.recordCommand(requestId, accepted);
       // The subtree plus the protected reviewers of its gated tasks (siblings
@@ -5252,7 +5277,7 @@ export class Supervisor implements GateHost {
         const delivered = await worker.request("deliver", { mode: "note", text: message.text, messageId: message.id }, {}) as { ok?: boolean; inserted?: boolean };
         if (delivered?.ok !== true || delivered.inserted !== true) throw err("INVALID", "mailbox reconstruction did not confirm insertion");
       } catch (error) {
-        throw err("RECOVERY_OWNER_UNCONFIRMED", `mailbox reconstruction unconfirmed for ${message.id}: ${error instanceof Error ? error.message : String(error)}`);
+        throw err("RECOVERY_OWNER_UNCONFIRMED", `mailbox reconstruction unconfirmed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
     return reconstructed;
@@ -5640,9 +5665,9 @@ export class Supervisor implements GateHost {
   ): Promise<{ taskRunId: TaskRunId }> {
     return this.serialized(async () => {
       const state = this.gate.inspect(action.taskRunId);
-      if (!state) throw err("NOT_FOUND", `no gated task ${action.taskRunId}`);
+      if (!state) throw err("NOT_FOUND", "no such gated task");
       const main = this.agents.get(state.agentId);
-      if (!main) throw err("NOT_FOUND", `gated agent ${state.agentId} unknown`);
+      if (!main) throw err("NOT_FOUND", "unknown gated agent");
       if (main.record.desiredLifecycle === "closed") throw err("CLOSED", "gated agent is permanently closed");
       // The task's governor is whoever owns the main agent; the main actor
       // and its reviewer never control their own validation.
@@ -5791,8 +5816,8 @@ export class Supervisor implements GateHost {
   /** Fresh in-memory reviewer conversation per evaluation, same identity. */
   startReviewerExecution(reviewerId: AgentId, input: ReviewInput): void {
     const rt = this.agents.get(reviewerId);
-    if (!rt) throw err("NOT_FOUND", `reviewer ${reviewerId} unknown`);
-    if (rt.record.desiredLifecycle === "closed") throw err("CLOSED", `reviewer ${reviewerId} is permanently closed`);
+    if (!rt) throw err("NOT_FOUND", "unknown reviewer");
+    if (rt.record.desiredLifecycle === "closed") throw err("CLOSED", "reviewer is permanently closed");
     // A crashed gate is rerun with fresh context, never resumed mid-evaluation.
     const old = rt.worker;
     rt.worker = null;
@@ -5956,7 +5981,7 @@ export class Supervisor implements GateHost {
   /** Repair runs as a new execution generation in the same task run. */
   startRepairExecution(mainAgentId: AgentId, taskRunId: TaskRunId, criticism: string): void {
     const rt = this.agents.get(mainAgentId);
-    if (!rt) throw err("NOT_FOUND", `main agent ${mainAgentId} unknown`);
+    if (!rt) throw err("NOT_FOUND", "unknown main agent");
     if (rt.record.currentTaskRunId !== taskRunId) throw err("STALE_GENERATION", "repair targets a superseded task run");
     if (rt.activeRun) throw err("CONFLICT", "main execution still active");
     rt.record.taskPhase = "repair_queued";
@@ -6036,7 +6061,7 @@ export class Supervisor implements GateHost {
     const checkHold = this.admissionHoldError();
     if (checkHold) throw checkHold;
     const rt = this.agents.get(agentId);
-    if (!rt) throw err("NOT_FOUND", `agent ${agentId} unknown`);
+    if (!rt) throw err("NOT_FOUND", "unknown agent");
     const alloc = this.effectiveAllocation(rt.record);
     const writable = alloc.writableRoot;
     if (!writable) throw err("INVALID", "checks require a writer workspace");
@@ -6071,7 +6096,7 @@ export class Supervisor implements GateHost {
     if (target !== "parent") return target;
     if (isGovernor(caller)) throw err("INVALID", "governor has no parent address");
     const rt = this.agents.get(caller);
-    if (!rt) throw err("NOT_FOUND", `caller ${caller} unknown`);
+    if (!rt) throw err("NOT_FOUND", "unknown caller");
     return rt.record.parentId ?? "governor";
   }
 
@@ -6083,14 +6108,14 @@ export class Supervisor implements GateHost {
       return;
     }
     const toRt = this.agents.get(to);
-    if (!toRt) throw err("NOT_FOUND", `target ${to} unknown`);
+    if (!toRt) throw err("NOT_FOUND", "unknown target agent");
     // The protected reviewer is not messageable and messages no one.
     if (this.gate.isReviewer(to)) throw err("FORBIDDEN", "managed reviewer is not messageable");
     if (from !== "governor" && this.gate.isReviewer(from)) throw err("FORBIDDEN", "managed reviewer decides only through submit_gate_decision");
     if (isGovernor(caller)) return;
     if (from === to) throw err("FORBIDDEN", "cannot message self");
     const fromRt = this.agents.get(from as AgentId);
-    if (!fromRt) throw err("NOT_FOUND", `sender ${from} unknown`);
+    if (!fromRt) throw err("NOT_FOUND", "unknown sender");
     const isParent = fromRt.record.parentId === to;
     if (!isParent && !this.isDescendant(from as AgentId, to)) {
       throw err("FORBIDDEN", "sibling contact goes through the shared owner");
@@ -6140,6 +6165,8 @@ export class Supervisor implements GateHost {
       agentId: (r.body["agentId"] as AgentId | undefined) ?? null,
       taskRunId: (r.body["taskRunId"] as TaskRunId | undefined) ?? null,
       summary: summarize(r.kind, r.body),
+      // A wait can settle inside journal publication. Defer number lookup until the tool renders it.
+      ...(r.kind === "mailbox.accepted" ? { route: { from: String(r.body["from"]), to: String(r.body["to"]) } } : {}),
       at: r.at,
     };
   }
@@ -6286,22 +6313,22 @@ function pendingIntentOf(rt: AgentRuntime): string {
 }
 
 function summarize(kind: JournalKind, body: Record<string, unknown>): string {
-  const agent = body["agentId"] ? ` ${String(body["agentId"]).slice(0, 8)}` : "";
+  // agentId is already a separate field on every event.
   switch (kind) {
     case "agent.spawned":
-      return `spawned${agent} ${String(body["path"] ?? "")}`;
+      return `spawned ${String(body["path"] ?? "")}`;
     case "generation.started":
-      return `gen ${String(body["generation"] ?? "")} started${agent}`;
+      return `gen ${String(body["generation"] ?? "")} started`;
     case "generation.settled":
-      return `gen ${String(body["generation"] ?? "")} ${String(body["outcome"] ?? "")}${agent}`;
+      return `gen ${String(body["generation"] ?? "")} ${String(body["outcome"] ?? "")}`;
     case "task.terminal":
-      return `task ${String(body["outcome"] ?? "")}${agent}`;
+      return `task ${String(body["outcome"] ?? "")}`;
     case "mailbox.accepted":
-      return `${body["requestReply"] === true ? "question" : body["replyTo"] ? "reply" : `message ${String(body["mode"] ?? "")}`} ${String(body["from"] ?? "").slice(0, 8)}→${String(body["to"] ?? "").slice(0, 8)}`;
+      return body["requestReply"] === true ? "question" : body["replyTo"] ? "reply" : `message ${String(body["mode"] ?? "")}`;
     case "tool.intent":
-      return `tool ${String(body["tool"] ?? "")}${agent}`;
+      return `tool ${String(body["tool"] ?? "")}`;
     case "agent.closed":
-      return `closed${agent}`;
+      return "closed";
     default:
       return kind;
   }

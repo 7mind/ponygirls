@@ -13,6 +13,8 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, ScopedSettingsView, borderBadge, borderBadgeCompact, completeArgument, providePonyEntry } from "@ponygirls/pi-ui";
 import { CAPACITY_SESSION_SETTING, CAPACITY_SETTINGS_TITLE, CapacityPreferences, capacityPreferenceFiles, capacitySettingsController, resolveCapacityLimits } from "./src/capacity-settings.ts";
 import { FileJournalArchive, FileRunStore } from "./src/store.ts";
+import { profileIds } from "../model-ids.ts";
+import { AgentReferences, type ReadArgs } from "./src/references.ts";
 import { ProfileGates } from "./src/gate-stats.ts";
 import { STATS_ARG, statsCount } from "./src/gate-stats-view.ts";
 import { hostChildContext, type ChildContextContributor } from "../child-context/contract.ts";
@@ -124,6 +126,7 @@ interface SessionBinding {
   sessionId: string;
   rootDir: string;
   supervisor: Supervisor;
+  refs: AgentReferences;
   /** Latest governing tool context (live getters, revoked on reload/replacement). */
   governingBaseCtx: object | null;
   /** Binding active until session shutdown (revokes external dispatch). */
@@ -241,8 +244,12 @@ export default function (pi: ExtensionAPI): void {
   }
 
   function noticeSink(ctx: ExtensionContext): NoticeSink {
+    const sessionId = ctx.sessionManager.getSessionId();
     return {
-      submit: (message) => pi.enqueueMessage(message, { triggerTurn: true, deliverAs: "steer" }),
+      submit: (message) => {
+        if (currentBinding?.sessionId !== sessionId || ctx.sessionManager.getSessionId() !== sessionId) throw new Error("STALE_GENERATION: governing session changed");
+        pi.enqueueMessage(message, { triggerTurn: true, deliverAs: "steer" });
+      },
       error: (error) => ctx.ui.notify(`subagents: notice delivery failed: ${String(error)}`, "error"),
     };
   }
@@ -252,6 +259,9 @@ export default function (pi: ExtensionAPI): void {
       throw new Error("UPGRADE_RESTART_REQUIRED: retained subagent runtime predates the history bridge; restart Pi before using the upgraded extension");
     }
     if (binding.retiring) throw new Error("NOT_RUNNING: detached supervisor retirement is still in progress");
+    // A pre-upgrade live supervisor keeps its workers and may still issue UUIDs until restart.
+    // Its governing calls receive native IDs just like this version's.
+    binding.refs ??= new AgentReferences(profileIds(parentAgentDir(), binding.sessionId));
     if (binding.handoffTimer) clearTimeout(binding.handoffTimer);
     binding.handoffTimer = null;
     const finishHandoff = binding.finishHandoff;
@@ -367,7 +377,10 @@ export default function (pi: ExtensionAPI): void {
     const sdkRoot = process.env["PI_SUBAGENTS_SDK_ROOT"];
     if (!sdkRoot) throw new Error("SANDBOX_UNAVAILABLE: PI_SUBAGENTS_SDK_ROOT is not set; workers cannot load the pi SDK");
     const store = new FileRunStore(rootDir, sessionId);
+    // Where Pi itself reads settings.json and the compaction extension its defaults file.
+    const agentDir = parentAgentDir();
     const binding: SessionBinding = {
+      refs: new AgentReferences(profileIds(agentDir, sessionId)),
       sessionId, rootDir, supervisor: null as unknown as Supervisor, model: null, modelRegistry: ctx.modelRegistry, backends, cwd: ctx.cwd, instructions: null,
       lastCacheRequest: null,
       workerCacheRetention: () => undefined,
@@ -384,10 +397,9 @@ export default function (pi: ExtensionAPI): void {
         store.durableSeq(),
       ),
     };
-    // Where Pi itself reads settings.json and the compaction extension its defaults file.
-    const agentDir = parentAgentDir();
     binding.supervisor = new Supervisor({
       rootId: sessionId,
+      refs: binding.refs,
       rootDir,
       store,
       policy,
@@ -513,7 +525,8 @@ export default function (pi: ExtensionAPI): void {
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
           const p = params as { task_name: string; message: string; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
-          const spawned = await governing(ctx).supervisor.spawn(caller, {
+          const { supervisor, refs } = governing(ctx);
+          const spawned = await supervisor.spawn(caller, {
             taskName: p.task_name,
             message: p.message,
             profile: p.profile,
@@ -530,7 +543,7 @@ export default function (pi: ExtensionAPI): void {
             review: p.review ?? null,
           }, `tool:${toolCallId}`, _signal);
           if (p.gate || p.review) declareGateControls();
-          return ok(spawned);
+          return ok(refs.spawned(spawned));
         } catch (e) {
           return failed(e);
         }
@@ -557,9 +570,12 @@ export default function (pi: ExtensionAPI): void {
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
           const p = params as { target: string; message: string; mode: "note" | "steer" | "task"; request_reply?: boolean; reply_to?: string; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput };
-          const sent = await governing(ctx).supervisor.sendMessage(caller, p.target, p.mode, p.message, { requestReply: p.request_reply, replyTo: p.reply_to, model: p.model, gate: p.gate }, `tool:${toolCallId}`);
+          const { supervisor, refs } = governing(ctx);
+          const sent = await supervisor.sendMessage(caller, refs.resolve("agent", p.target), p.mode, p.message, {
+            requestReply: p.request_reply, replyTo: p.reply_to === undefined ? undefined : refs.resolve("message", p.reply_to), model: p.model, gate: p.gate,
+          }, `tool:${toolCallId}`);
           if (p.gate) declareGateControls();
-          return ok(sent);
+          return ok(refs.sent(sent));
         } catch (e) {
           return failed(e);
         }
@@ -575,7 +591,8 @@ export default function (pi: ExtensionAPI): void {
       parameters: Type.Object({}),
       async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
         try {
-          return ok(governing(ctx).supervisor.listWithCapacity(caller));
+          const { supervisor, refs } = governing(ctx);
+          return ok(refs.list(supervisor.listWithCapacity(caller)));
         } catch (e) {
           return failed(e);
         }
@@ -591,13 +608,8 @@ export default function (pi: ExtensionAPI): void {
       parameters: readParameters<TSchema>(Type),
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         try {
-          const p = params as { target: string; view: "status" | "result" | "reviews" | "events"; task_run_id?: string; cursor?: number; limit?: number; offset?: number; length?: number };
-          if (p.view === "result" || p.view === "reviews") {
-            const supervisor = governing(ctx).supervisor;
-            const read = p.view === "reviews" ? supervisor.readReviews.bind(supervisor) : supervisor.readResult.bind(supervisor);
-            return ok(read(caller, p.target, p.task_run_id ?? null, { offset: p.offset ?? 0, length: p.length ?? null }, p.cursor ?? 0));
-          }
-          return ok(governing(ctx).supervisor.read(caller, p.target, p.view, p.cursor ?? 0, p.limit ?? 20, p.task_run_id ?? null));
+          const { supervisor, refs } = governing(ctx);
+          return ok(refs.read(supervisor, caller, params as ReadArgs));
         } catch (e) {
           return failed(e);
         }
@@ -615,12 +627,12 @@ export default function (pi: ExtensionAPI): void {
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         try {
           const p = params as { cursor?: number; timeout_ms?: number; targets?: Array<{ agentId: string; taskRunId: string | null }>; condition?: "activity" | "any_settled" | "all_settled" };
-          const supervisor = governing(ctx).supervisor;
+          const { supervisor, refs } = governing(ctx);
           if (signal?.aborted) return ok({ completed: false, reason: "cancelled" });
           const onAbort = (): void => supervisor.cancelCallerWaits(caller);
           signal?.addEventListener("abort", onAbort, { once: true });
           try {
-            return ok(await supervisor.wait(caller, p.cursor ?? 0, p.timeout_ms ?? 30_000, p.targets ?? null, p.condition ?? "activity"));
+            return ok(refs.wait(await supervisor.wait(caller, p.cursor ?? 0, p.timeout_ms ?? 30_000, refs.targets(p.targets), p.condition ?? "activity")));
           } finally {
             signal?.removeEventListener("abort", onAbort);
           }
@@ -640,7 +652,9 @@ export default function (pi: ExtensionAPI): void {
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
-          return ok(await governing(ctx).supervisor.interrupt(caller, (params as { target: string }).target, `tool:${toolCallId}`));
+          const { supervisor, refs } = governing(ctx);
+          const { accepted, previous } = await supervisor.interrupt(caller, refs.resolve("agent", params.target), `tool:${toolCallId}`);
+          return ok({ accepted, previous: refs.accepted(() => refs.status(previous)) });
         } catch (e) {
           return failed(e);
         }
@@ -657,10 +671,10 @@ export default function (pi: ExtensionAPI): void {
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
-          const target = (params as { target: string }).target;
-          const supervisor = governing(ctx).supervisor;
+          const { supervisor, refs } = governing(ctx);
+          const target = refs.resolve("agent", params.target);
           await supervisor.close(caller, target, `tool:${toolCallId}`);
-          return ok({ closed: target, capacity: supervisor.capacity() });
+          return ok({ closed: refs.accepted(() => refs.short("agent", target)), capacity: supervisor.capacity() });
         } catch (e) {
           return failed(e);
         }
@@ -691,19 +705,23 @@ export default function (pi: ExtensionAPI): void {
             review_id?: string; candidate_id?: string; reason?: string; max_rounds?: number | null;
             gate?: GateSpecInput;
           };
-          const supervisor = governing(ctx).supervisor;
-          const commandId = `tool:${toolCallId}`;
+          const { supervisor, refs } = governing(ctx);
+          const taskRunId = refs.resolve("run", p.target);
+          const apply = async (action: Parameters<Supervisor["manageGate"]>[1]) => {
+            const run = await supervisor.manageGate(caller, action, `tool:${toolCallId}`);
+            return ok({ taskRunId: refs.accepted(() => refs.short("run", run.taskRunId)) });
+          };
           const need = (v: string | undefined, what: string): string => {
             if (!v) throw new Error(`INVALID: ${p.action} requires ${what}`);
             return v;
           };
-          if (p.action === "resume_review") return ok(await supervisor.manageGate(caller, { kind: "resume_review", taskRunId: p.target, reviewId: need(p.review_id, "review_id") }, commandId));
+          if (p.action === "resume_review") return await apply({ kind: "resume_review", taskRunId, reviewId: need(p.review_id, "review_id") });
           if (p.action === "retry_review") {
-            return ok(await supervisor.manageGate(caller, { kind: "retry_review", taskRunId: p.target, candidateId: need(p.candidate_id, "candidate_id"), gate: p.gate ?? null }, commandId));
+            return await apply({ kind: "retry_review", taskRunId, candidateId: need(p.candidate_id, "candidate_id"), gate: p.gate ?? null });
           }
-          if (p.action === "bypass") return ok(await supervisor.manageGate(caller, { kind: "bypass", taskRunId: p.target, candidateId: need(p.candidate_id, "candidate_id"), reason: need(p.reason, "reason") }, commandId));
+          if (p.action === "bypass") return await apply({ kind: "bypass", taskRunId, candidateId: need(p.candidate_id, "candidate_id"), reason: need(p.reason, "reason") });
           if (p.max_rounds === undefined) throw new Error("INVALID: set_limits requires max_rounds (a positive integer or null)");
-          return ok(await supervisor.manageGate(caller, { kind: "set_limits", taskRunId: p.target, maxRounds: p.max_rounds }, commandId));
+          return await apply({ kind: "set_limits", taskRunId, maxRounds: p.max_rounds });
         } catch (e) {
           return failed(e);
         }

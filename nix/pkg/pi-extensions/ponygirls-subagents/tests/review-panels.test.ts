@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
+import { profileIds } from "../../model-ids.ts";
+import { AgentReferences } from "../src/references.ts";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { normalizeGateSpec } from "../src/gate.ts";
@@ -177,7 +179,7 @@ for (const storage of ["memory", "file"] as const) {
       const decisions = rs.map((_, i) => ({ ...revise("candidate-1"), blockers: [{ id: "F1", target: "answer", problem: `${i}:${problem}`, requiredChange: "fix", evidenceRefs: ["candidate-1:answer"] }] }));
       for (const i of [1, 0]) await h.byAgent(rs[i]!.id)[0]!.decide(decisions[i]!);
       await until(() => terminals(h.sup, g.taskRunId).length === 1);
-      const expected = rs.map((r, i) => `## Round 1 · reviewer ${i + 1} · ${r.model} · ${r.id}\nCandidate candidate-1\n${JSON.stringify(decisions[i], null, 2)}`).join("\n\n");
+      const expected = rs.map((r, i) => `## Round 1 · reviewer ${i + 1} · ${r.model} · ${h.sup.refs.short("agent", r.id)}\nCandidate candidate-1\n${JSON.stringify(decisions[i], null, 2)}`).join("\n\n");
       const readAll = (): string => {
         let offset = 0;
         let text = "";
@@ -451,7 +453,7 @@ test("a gate shows a revision's answer text in the reviews view and does not sen
 
 test("the reviews view of a new supervisor on the same store on disk equals the view before the shutdown, with the kept fields", async () => {
   const dir = mkdtempSync(join(tmpdir(), "subagents-kept-"));
-  const open = () => mkSup({ dir, store: new FileRunStore(join(dir, "store"), "root-1"), policy: (p) => { p.allowedModels = null; } });
+  const open = () => mkSup({ dir, refs: new AgentReferences(profileIds(dir, "root-1")), store: new FileRunStore(join(dir, "store"), "root-1"), policy: (p) => { p.allowedModels = null; } });
   let h = open();
   try {
     const g = await settleWithKeptFields(h, "gate");

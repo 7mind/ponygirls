@@ -17,6 +17,7 @@ import type { ModelIdentity } from "../../model-generations.ts";
 import { err } from "./errors.ts";
 import { BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS, MAX_COMMAND_BYTES } from "./tools.ts";
 import type { RunStore } from "./store.ts";
+import type { AgentReferences } from "./references.ts";
 import type { SupervisorPolicy } from "./policy.ts";
 import type { AgentId, TaskPhase, TaskRunId } from "./types.ts";
 
@@ -179,6 +180,7 @@ interface GateTaskState {
 
 /** Supervisor services consumed by the gate (implemented in supervisor.ts). */
 export interface GateHost {
+  refs: Pick<AgentReferences, "short">;
   activePolicy: SupervisorPolicy;
   runStore: RunStore;
   assertLatestModel(model: ModelIdentity): void;
@@ -438,7 +440,7 @@ export class GateController {
   }
 
   prepareRegistration(agentId: AgentId, taskRunId: TaskRunId, spec: NormalizedGateSpec, taskText: string, reviewerIds: AgentId[]): { body: Record<string, unknown>; install: () => void } {
-    if (this.tasks.has(taskRunId)) throw err("CONFLICT", `gate already registered for ${taskRunId}`);
+    if (this.tasks.has(taskRunId)) throw err("CONFLICT", "gate already registered for this task run");
     if (reviewerIds.length === 0 || reviewerIds.length !== spec.reviewers.length || new Set(reviewerIds).size !== reviewerIds.length) {
       throw err("INVALID", "reviewer identities do not match the panel");
     }
@@ -564,7 +566,7 @@ export class GateController {
   ): string {
     const candidate = task.candidate!;
     const lines = [
-      `You are reviewer ${reviewerIndex + 1} for task ${task.taskRunId}.`,
+      `You are reviewer ${reviewerIndex + 1} for task ${this.host.refs.short("run", task.taskRunId)}.`,
       task.spec.mode === "review" ? "This is a one-shot advisory review. Your verdict is returned to the caller; it cannot gate or trigger repairs." : "This is a validation gate; all reviewers must approve the same candidate.",
       ``,
       `Rubric (frozen revision ${task.spec.rubricRevision}):`,
@@ -732,7 +734,7 @@ export class GateController {
     const feedback = this.orderedFeedback(task, null);
     return { count: feedback.length, text: feedback.map((f) => {
       const model = task.spec.reviewers[f.reviewerIndex]!.model;
-      return `## Round ${f.round} · reviewer ${f.reviewerIndex + 1} · ${model.provider}/${model.id} · ${f.reviewerId}\nCandidate ${f.candidateId}\n${f.verdict ? JSON.stringify(f.verdict, null, 2) : `Review failed: ${f.error}`}`;
+      return `## Round ${f.round} · reviewer ${f.reviewerIndex + 1} · ${model.provider}/${model.id} · ${this.host.refs.short("agent", f.reviewerId)}\nCandidate ${f.candidateId}\n${f.verdict ? JSON.stringify(f.verdict, null, 2) : `Review failed: ${f.error}`}`;
     }).join("\n\n") };
   }
 
@@ -910,7 +912,7 @@ export class GateController {
   resumeReview(taskRunId: TaskRunId, reviewId: string, commandId: string): void {
     this.dedupCommand(commandId, "resume_review", taskRunId);
     const task = this.tasks.get(taskRunId);
-    if (!task || task.terminal) throw err("NOT_FOUND", `no nonterminal gated task ${taskRunId}`);
+    if (!task || task.terminal) throw err("NOT_FOUND", "no such nonterminal gated task");
     if (!task.review || task.review.reviewId !== reviewId || task.review.status !== "interrupted" || task.repairCommandId === `repair:${reviewId}`) {
       throw err("NOT_FOUND", `no interrupted review ${reviewId} to resume`);
     }
@@ -930,9 +932,9 @@ export class GateController {
   retryReview(priorTaskRunId: TaskRunId, candidateId: string, spec: NormalizedGateSpec, commandId: string): TaskRunId {
     this.dedupCommand(commandId, "retry_review", priorTaskRunId);
     const prior = this.tasks.get(priorTaskRunId);
-    if (!prior || !prior.terminal) throw err("NOT_FOUND", `no terminal run ${priorTaskRunId}`);
+    if (!prior || !prior.terminal) throw err("NOT_FOUND", "no such terminal run");
     if (!prior.candidate || prior.candidate.candidateId !== candidateId) {
-      throw err("NOT_FOUND", `candidate ${candidateId} not recorded for ${priorTaskRunId}`);
+      throw err("NOT_FOUND", `candidate ${candidateId} not recorded for this run`);
     }
     if (!this.host.quiescent(prior.agentId)) throw err("CONFLICT", "actor/workspace not quiescent");
     if (!this.host.workspaceMatches(prior.agentId, prior.candidate)) {
@@ -991,7 +993,7 @@ export class GateController {
     if (!this.host.activePolicy.gateBypassAllowed) throw err("FORBIDDEN", "root policy forbids gate bypass");
     if (!reason) throw err("INVALID", "bypass requires a reason");
     const prior = this.tasks.get(priorTaskRunId);
-    if (!prior || !prior.terminal) throw err("NOT_FOUND", `no terminal run ${priorTaskRunId}`);
+    if (!prior || !prior.terminal) throw err("NOT_FOUND", "no such terminal run");
     if (!prior.candidate || prior.candidate.candidateId !== candidateId) throw err("NOT_FOUND", `candidate ${candidateId} not recorded`);
     if (!this.host.quiescent(prior.agentId)) throw err("CONFLICT", "actor/workspace not quiescent");
     if (!this.host.workspaceMatches(prior.agentId, prior.candidate)) {
@@ -1034,7 +1036,7 @@ export class GateController {
   setLimits(taskRunId: TaskRunId, maxRounds: number | null, commandId: string): void {
     this.dedupCommand(commandId, "set_limits", taskRunId);
     const task = this.tasks.get(taskRunId);
-    if (!task || task.terminal) throw err("NOT_FOUND", `no nonterminal gated task ${taskRunId}`);
+    if (!task || task.terminal) throw err("NOT_FOUND", "no such nonterminal gated task");
     if (maxRounds !== null && (!Number.isInteger(maxRounds) || maxRounds <= 0)) {
       throw err("INVALID", "maxRounds must be a positive integer or null");
     }

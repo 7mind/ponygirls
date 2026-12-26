@@ -128,6 +128,7 @@ export function mkSup(opts: {
   factory?: WorkerFactory;
   store?: RunStore;
   rootId?: string;
+  refs?: SupervisorOptions["refs"];
   governingRegistry?: () => GoverningRegistry | null;
   parentModels?: ParentModels;
   dir?: string;
@@ -145,6 +146,7 @@ export function mkSup(opts: {
   const executors = { sandbox: new DummyToolExecutor(), host: new DummyToolExecutor() };
   const sup = new Supervisor({
     rootId: opts.rootId ?? "root-1",
+    refs: opts.refs,
     governor: opts.governor ?? testGovernor,
     rootDir: dir,
     store: opts.store ?? new InMemoryRunStore("root-1"),
@@ -163,7 +165,12 @@ export function mkSup(opts: {
       return w;
     }),
   });
-  return { sup, dir, workers, byAgent: (agentId) => workers.filter((w) => w.agentId === agentId), executors };
+  // Controller tests drive workers by native IDs and by the references returned to their owner model.
+  const byAgent = (reference: string) => {
+    const id = sup.refs.resolve("agent", reference);
+    return workers.filter(w => w.agentId === id);
+  };
+  return { sup, dir, workers, byAgent, executors };
 }
 
 export const tick = (ms = 20): Promise<void> => new Promise((r) => setTimeout(r, ms));

@@ -326,6 +326,8 @@ export function parseRetainedFragments(value: unknown): RetainedFragment[] {
 export interface InitializePayload {
   /** First task to prompt, or null to load the session without inference. */
   taskText: string | null;
+  /** Optional presentation labels for the initial prompt only. Never used as channel or generation identity. */
+  promptIds?: { agentId: string; taskRunId: string };
   profile: "reader" | "writer";
   /**
    * The agent's isolation (its record's grants.isolation), which decides whether the supervisor runs its tool jobs
@@ -387,6 +389,12 @@ export function validateInitializePayload(raw: unknown): { ok: true; value: Init
   }
   if (typeof p["taskText"] === "string" && Buffer.byteLength(p["taskText"], "utf8") > MAX_TEXT_BYTES) {
     return { ok: false, error: err("PAYLOAD_TOO_LARGE", "initialize.taskText exceeds 64KiB") };
+  }
+  if (p["promptIds"] !== undefined) {
+    const labels = p["promptIds"] as Record<string, unknown> | null;
+    if (![labels?.agentId, labels?.taskRunId].every(id => typeof id === "string" && /^[1-9]\d*$/.test(id))) {
+      return { ok: false, error: err("INVALID", "initialize.promptIds must contain decimal agent and task-run IDs") };
+    }
   }
   if (!Array.isArray(p["tools"]) || !(p["tools"] as unknown[]).every(isNonEmptyString)) {
     return { ok: false, error: err("INVALID", "initialize.tools must be an array of tool names") };

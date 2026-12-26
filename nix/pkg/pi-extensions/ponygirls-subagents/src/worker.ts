@@ -1833,7 +1833,8 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
     return;
   }
   emitWorkerEvent({ kind: "started", detail: {} });
-  await runPrompt(`${taskHeader(state.binding!.agentId, init.taskRunId)}${init.taskText}`);
+  const header = init.promptIds ? taskHeader(init.promptIds.agentId, init.promptIds.taskRunId) : taskHeader(state.binding!.agentId, init.taskRunId);
+  await runPrompt(`${header}${init.taskText}`);
 }
 
 /** Prompt the current generation; a prompt that throws still settles it. */
