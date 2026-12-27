@@ -23,7 +23,8 @@ import ponygirls.mongodb.MongoFailure
 import ponygirls.retrieval.{CandidatePolicy, RetrievalError}
 import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
 import ponygirls.auth.boundary.DigestReader
-import ponygirls.runtime.{CatsIOInjector, ProductionLauncher, ServerCommand, StartFailure}
+import ponygirls.auth.sso.{IdentityProviders, SignInProviders}
+import ponygirls.runtime.{CatsIOInjector, CheckedIO, ProductionLauncher, ServerCommand, StartFailure}
 import scala.concurrent.duration.*
 
 final class Services(val http: Http, val sweeper: SweepApi)
@@ -45,8 +46,9 @@ final class Main(digests: DigestReader) extends ServerCommand {
             .flatMap(report => IO.println(report.line))
         }).adaptError { case error: ProvisioningException => unprovisioned(error) }
       }.as(ExitCode.Success)
-    case List(command, path) if Commands.contains(command) =>
-      stage("config", IO.blocking { val config = Config.load(Path.of(path)); (config, BlabberAuth.withDigests(config.auth, digests), Option.when(command == "serve")(listener(config))) }).flatMap { (config, auth, address) =>
+    // The identity providers of the command, once: every load of the configuration builds its providers in them.
+    case List(command, path) if Commands.contains(command) => IdentityProviders.resource.use { providers =>
+      stage("config", IO.blocking { val config = Config.load(Path.of(path)); (config, BlabberAuth.withDigests(config.auth, digests, providers), Option.when(command == "serve")(listener(config))) }).flatMap { (config, auth, address) =>
         // The page's files are read once, here: check-config refuses what serve would refuse; migrate serves no page.
         if (command == "migrate-store") StoreCommands.migrate(config, new Standing(() => auth))
         else (if (command == "migrate") IO.pure(None) else stage("web-root", WebRoot.load(config.webRoot))).flatMap { pages =>
@@ -54,12 +56,13 @@ final class Main(digests: DigestReader) extends ServerCommand {
         else withLayout(config, auth, address.nonEmpty, adjustEngine) { (published, store, laid) =>
           address.fold(IO.unit) { listen =>
             val collection = store.collection.fold(IO.never[Nothing])(_.run(delay, notice, line => IO(System.err.println(line))))
-            val reload = IO.blocking(BlabberAuth.withDigests(Config.load(Path.of(path)).auth, digests))
+            val reload = IO.blocking(BlabberAuth.withDigests(Config.load(Path.of(path)).auth, digests, providers))
             val ready = IO(unobserved.settle(None)) *> IO.println(s"$Service: ready")
-            GracefulShutdown.resource.use(stop => serve(config, reload, auth, published, pages, laid.opened, store.fault, collection, listen, ready).race(stop).void)
+            GracefulShutdown.resource.use(stop => serve(config, reload, auth, published, pages, laid.opened, store.fault, collection, listen, ready, providers).race(stop).void)
           }
         }
         }
+      }
       }.as(ExitCode.Success)
     case _ => IO.println("usage: blabber-server serve CONFIG.json | migrate CONFIG.json | migrate-store CONFIG.json | check-config CONFIG.json | collect-store CONFIG.json\n" + StoreCollection.Help).as(ExitCode.Error)
   })(failure(_, unobserved))
@@ -142,10 +145,21 @@ object Main extends ProductionLauncher[Main]("blabber", Set("serve")) {
       indexStart(config, store).layout.flatMap(laid => use(published, store, laid))
     }).adaptError { case error: ProvisioningException => unprovisioned(error) }
   }
-  /** The host owns shutdown and readiness reporting; this scope owns the index, runtime, listener and workers. */
+  /** The host owns shutdown and readiness reporting; this scope owns the index, runtime, listener and workers. A
+    * server of this form has no identity providers: it serves no provider sign-in. */
   private[blabber] def serve(config: Config, reload: IO[BlabberAuth], auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot],
     opened: Resource[IO, Indexed], fault: IO[Nothing], collection: IO[Nothing], address: (Host, Port), ready: IO[Unit]): IO[Unit] =
-    (opened, ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2)).tupled
+    served(config, reload, auth, published, pages, opened, fault, collection, address, ready, ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2))
+  /** `providers`: the registry that `auth` and every `reload` were loaded with; provider sign-in is served from it. */
+  private[blabber] def serve(config: Config, reload: IO[BlabberAuth], auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot],
+    opened: Resource[IO, Indexed], fault: IO[Nothing], collection: IO[Nothing], address: (Host, Port), ready: IO[Unit],
+    providers: SignInProviders[CheckedIO]): IO[Unit] =
+    served(config, reload, auth, published, pages, opened, fault, collection, address, ready,
+      ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2, providers))
+  private def served(config: Config, reload: IO[BlabberAuth], auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot],
+    opened: Resource[IO, Indexed], fault: IO[Nothing], collection: IO[Nothing], address: (Host, Port), ready: IO[Unit],
+    runtime: Resource[IO, ImperativeRuntime]): IO[Unit] =
+    (opened, runtime).tupled
       .use((index, runtime) => serveOwned(config, reload, auth, published, pages, index, fault, collection, runtime, address, ready))
   /** The indexer of a serving process, which its chat service and the projection at start share: the configured
     * projection, and for the projection at start the production bounds of one call of the index

@@ -162,7 +162,8 @@ final class PostgresModelsMountSuite extends ChatSuite {
     ws <- Resource.eval(WebSocketBuilder2[IO])
     http = new Http(accounts.callers, accounts.origins, accounts.accounts, services.chat, services.search, hub, connections, new WebRoot(None, accounts.origins),
       Some(models), Http.maxRequestBytes(limits), log)
-    routes = new Routes(services, http, hub, accounts, clock, lines, connections, readsFail, sessions, ws, index.storage)
+    registry <- Routes.providers
+    routes = new Routes(services, http, hub, accounts, clock, lines, connections, readsFail, sessions, ws, index.storage, registry)
     // As `Main` runs it beside its other loops: started once the server is composed, cancelled before its pool closes.
     _ <- Resource.make(models.loop.getOrElse(IO.never).start)(_.cancel)
   } yield new Server(index, services, models, routes, reads)

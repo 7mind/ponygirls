@@ -71,6 +71,7 @@ final class MongoStoreFailureHttpSuite extends StoreFailureHttpContract(MongoFai
 final class MongoHttpSuite extends HttpContract(identity, MongoLeg)
 final class MongoAccountsSuite extends AccountsContract(MongoAccountsWorld)
 final class MongoStandingSuite extends StandingContract(MongoLeg)
+final class MongoProviderSignInSuite extends ProviderSignInContract(MongoLeg)
 final class MongoDeclaredIdsSuite extends DeclaredIdsContract(MongoLeg)
 final class MongoChatIdentitiesSuite extends ChatIdentitiesContract(MongoLeg)
 final class MongoLiveSuite extends LiveContract(MongoAdapter)

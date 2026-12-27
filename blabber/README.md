@@ -77,7 +77,8 @@ in {
   `database.limits.{startWaitMs,requestConnections,backgroundConnections}` are rendered only when set (the pool split
   set together, at most `maxConnections - 2`). Accounts: `operator.{login,enabled,admin,passwordHashFile}`,
   `users.<id>` (the stack's declared accounts; ids `[a-z0-9][a-z0-9._-]{0,31}`), `agentTokenFile`, `reinstatedIds`,
-  `accounts.*` (imperative accounts, off). Then `othersDirect`, `indexing.*`, `retrieval.{maxChunkBytes,embedding,
+  `accounts.*` (imperative accounts, off; `accounts.sso.*` renders `auth.accounts.sso` and `users.<id>.identities` the
+  identities of a declared user, both only while `accounts.sso.enable`, "Provider sign-in"). Then `othersDirect`, `indexing.*`, `retrieval.{maxChunkBytes,embedding,
   maxConcurrent,maxQueued,batchSize,leaseSeconds,pollIntervalMs}`, `limits.*`, `live.*`, `presenceWindowMs`,
   `retention.{defaultDays,sweepIntervalMs}`, `authReloadMs`, `maxConnections`, `legacyHosts`, `legacyOrigins`,
   `insecureHttpOrigins`, `webRoot` (an absolute path or null), `listenAddress` (loopback only) and `port` (47333, not
@@ -410,7 +411,10 @@ are named by absolute paths. A refusal names the member, never its value.
     flag: an administrator is a person with a login, and has the power only on a browser session), `enabled`,
     `tokens[{id, hashFile}]` (configured tokens; a hash file holds the SHA-256 hex digest of the token's 43 characters,
     `head -c 43 token | sha256sum`, and is a regular file: a symbolic link to one is followed, a FIFO or a device is
-    refused without being opened). At least one user; a user has a token or a login.
+    refused without being opened). At least one user; a user has a token or a login. Optional: `identities`
+    (`[{provider, subject}]`, at most 8, with `scope` exactly for a provider whose identities are not of one scope):
+    the provider identities that sign this user in, for a `human` with a login and a password hash, read only with
+    `accounts.sso` ("Provider sign-in").
   - `reinstatedIds`: declared ids that return to the principal they named before ("Accounts", the binding of declared
     ids).
   - `cookieSecure`, `allowedHosts`, `allowedOrigins`, `insecureHttpOrigins`: the shared origin policy (canonical
@@ -420,7 +424,8 @@ are named by absolute paths. A refusal names the member, never its value.
     master switch, `false` in the example), `keyFile` (an absolute path outside the Nix store, or `null`), `signup`
     (`enabled`, `requireApproval`, `maxUsers` 1 to 1000), `enrollment` (`enabled`, `ttlSeconds` 300 to 604800), `issuer`
     (or `null`), `reservedUsernames`. With the switch on, a key file, an issuer and an enabled declared administrator
-    are required.
+    are required. Optional: `sso`, sign-in with external identity providers ("Provider sign-in"); without the member
+    there is none, and the configuration is read as before it existed.
 - `authReloadMs` (100 to 60000): how often the configuration file is read again for its `auth` block ("Accounts");
   the other members take effect at the next start.
 - `administrators.othersDirect`: whether an administrator on a browser session may ask `history` for direct messages
@@ -2064,6 +2069,54 @@ storage composition (`storage.BlabberStorage`, "Behaviour of the server").
   `pending-approval`, its password counter cleared and the step used, and no session; the shared README, "The lock's
   answer"); sign-up still answers a taken name
   `username-unavailable` (409), which tells that the account exists ("Enumeration posture").
+- **Provider sign-in** (`auth.accounts.sso`; the shared module's README, "Provider sign-in", has the flow, the kinds
+  and their settings, the rules and what the loader refuses). The block, which needs `accounts.enabled`:
+
+  ```json
+  "sso": {
+    "origin": "https://chat.example.org",
+    "sessionDays": 7,
+    "otherwise": "deny",
+    "passwordForm": "shown",
+    "providers": [
+      { "name": "github", "kind": "github", "enabled": true, "label": "GitHub",
+        "settings": { "clientId": "0123456789abcdef0123", "clientSecretFile": "/run/credentials/github-client-secret",
+                      "organisations": [ { "login": "acme", "id": 1234567 } ] } }
+    ],
+    "rules": [
+      { "name": "acme", "provider": "github", "asserted": { "organisation": ["acme"] }, "outcome": "review" },
+      { "name": "one-contractor", "provider": "github", "identity": { "subject": "7654321" }, "outcome": "admit" }
+    ]
+  }
+  ```
+
+  `providers` and `rules` are required (either may be empty). Optional: `origin` (one of `allowedOrigins`; without it
+  the one allowed origin, and with several allowed origins it is required), `sessionDays` (1 to 90, 7 without it),
+  `otherwise` (`admit`, `review` or `deny`; `deny` without it), `passwordForm` (`shown` or `folded`; `shown` without
+  it). A provider has exactly `name`, `kind` (`oidc` or `github`), `enabled`, `label` and `settings`, which are the
+  kind's own; a provider that is switched off stays configured, and its files are read. A rule has `name`,
+  `provider`, `outcome` and exactly one of `everyone` (`true`), `asserted` (an attribute to one value or a list of
+  values) and `identity` (`subject`, and `scope` for a provider whose identities are not of one scope). No other
+  member is accepted anywhere in the block. A client secret and a file of trust anchors are absolute paths outside
+  the Nix store, read at every load of the configuration; a refusal names the member under `auth.accounts.sso` (or
+  `auth.users.<id>.identities`) and never a value, at `check-config` as at `serve`.
+
+  The routes are the account plane's: `POST /api/account/v1/sso/<name>/start` (from the page, at the origin of the
+  block), `GET /api/account/v1/sso/<name>/callback` (the browser's return from the provider: a navigation that
+  another site started, with a query, which no layer of Blabber refuses before the plane) and
+  `GET /api/account/v1/admin/sign-in` (an administrator's view of the block, without secrets). **The redirect address
+  to register with a provider is `<origin>/api/account/v1/sso/<name>/callback`**; `/admin/sign-in` shows it for each
+  provider. An account that a provider sign-in makes is an imperative account (it counts against `signup.maxUsers`),
+  a person as every other for the chat. Its sessions end `sessionDays` after the sign-in, by the store's clock: from
+  then on every route answers `unauthorized`, the chat store's own judgement of the caller included.
+
+  The server builds its identity providers once for a command and gives them to every load of the configuration, so
+  the reload (every `authReloadMs`) reads the block and its files again: a rotated client secret or a changed setting
+  takes effect at the next reload, and a provider whose settings and secret are unchanged stays the instance it was,
+  with the keys it fetched. A reload that the loader refuses is published as refused, as any other. Nothing asks a
+  provider at start or at a reload: a provider that cannot be reached shows at a sign-in (a `503` of the start, the outcome
+  `unavailable` of the callback), so the server needs outbound access to its providers only while people sign in. The `dummy` kind exists in the suites
+  only; a production command refuses it as an unknown kind.
 - **Start and reload.** `serve` installs the configuration (`install`: the shared check against imperative accounts,
   Blabber's declared ids, the reconciliation, one transaction), then every `authReloadMs` reads the configuration file
   again (after its symbolic links it must be a regular file, opened without following a link and read to a bound: a
