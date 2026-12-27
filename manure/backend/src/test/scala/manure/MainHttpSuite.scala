@@ -176,14 +176,13 @@ final class MainHttpMemorySuite extends MainHttpContract(persistent = false,mode
     def posting(path: String,body: String): Request[IO] =
       request(Method.POST,path,"Origin" -> Listening).withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
     def cookies(response: Response[IO]): List[String] = response.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value.takeWhile(_ != ';'))
-    val world = ponygirls.auth.sso.ProviderWorld.mock(ponygirls.auth.sso.MemoryHosts(Map.empty),new distage.ModuleDef {})
-    try MemoryLeg.deployment.use { deployment => for
+    AccountFixture.mockProviders { registry => MemoryLeg.deployment.use { deployment => for
       key <- IO.blocking(Files.writeString(deployment.config.dataDir.getParent.resolve("accounts.key"),ponygirls.auth.Secrets.generate()))
       cfg <- configure(deployment.config,deployment.ownerToken)(base => memory(base).mapObject(_.add("accounts",
         Json.obj("enabled" -> Json.True,"key_file" -> text(key.toString),"sso" -> sso))).hcursor.downField("users").withFocus(_.mapArray(_.map(user =>
           if user.hcursor.get[String]("id").contains("loginonly") then user.mapObject(_.add("admin",Json.True)) else user))).top.get)
       config <- IO.blocking(Config.load(cfg.path))
-      _ <- Main.resourcesWithProviders(config,world.providers).use { services =>
+      _ <- Main.resourcesWithProviders(config,registry).use { services =>
         val app = services.http.app
         def json(response: Response[IO]): IO[Json] = response.as[String].map(CurrentWire.parse)
         for
@@ -207,8 +206,7 @@ final class MainHttpMemorySuite extends MainHttpContract(persistent = false,mode
           }
         yield ()
       }
-    yield () }.unsafeRunSync()
-    finally world.close()
+    yield () }.unsafeRunSync() }
   }
 
   test("Main opens memory with a declared embedding space and serves a semantic query through its embedding client") {

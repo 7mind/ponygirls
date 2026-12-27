@@ -10,7 +10,7 @@ import org.typelevel.ci.CIString
 import manure.{api => wire}
 import ponygirls.auth.{AccountJson,CredentialGate,FastPasswordHasher,GateOccupancy,ImperativeAccountApi,IndexingPolicy,Password,Secrets,Totp}
 import ponygirls.auth.boundary.{DigestReader,ProviderConfig,RuleConfig,SignInConfig}
-import ponygirls.auth.sso.{MemoryHosts,ProviderWorld,SignInProviders}
+import ponygirls.auth.sso.SignInProviders
 import ponygirls.runtime.CheckedIO
 import io.circe.Json
 import java.nio.file.{Files,Path}
@@ -981,9 +981,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     val on = imperative(f)(c)
     on.copy(accounts=on.accounts.map(_.copy(sso=Some(block(origin)))))
   /** A registry of a mock world: the kinds of a production command and the kind `dummy`. */
-  private def providers(body: SignInProviders[CheckedIO] => Unit): Unit =
-    val world = ProviderWorld.mock(MemoryHosts(Map.empty),new distage.ModuleDef {})
-    try body(world.providers) finally world.close()
+  private def providers(body: SignInProviders[CheckedIO] => Unit): Unit = AccountFixture.mockProviders(body)
   /** The adapter of a service whose accounts were loaded over `registry`, as a start loads them, and whose graph has
     * that registry. */
   private def signInApp(f: BackendFixture,registry: SignInProviders[CheckedIO],adjust: Config => Config): Http =

@@ -403,18 +403,20 @@ final class CheckConfigSuite extends FunSuite:
       val line=String.join("\n",lines)
       assert(line.contains("stage=wiring") && line.contains("accounts.sso.providers[0].kind"),"the start's failure does not name the kind's member")
 
-      val world=ponygirls.auth.sso.ProviderWorld.mock(ponygirls.auth.sso.MemoryHosts(Map.empty),new distage.ModuleDef {})
-      try
+      AccountFixture.mockProviders { registry =>
         val loaded=Config.load(path)
         val (atRunTime,inTheStore)=("/run/credentials/client-secret","/nix/./store/client-secret")
-        val reader=ponygirls.auth.sso.ProviderWorld.files(hash.toString -> Files.readString(hash),key.toString -> Files.readString(key),
+        // A reader of the mock world that holds the four files, each at its path as written.
+        val reader=new ponygirls.auth.boundary.DigestReader.Dummy(Vector(hash.toString -> Files.readString(hash),key.toString -> Files.readString(key),
           atRunTime -> "the-client-secret-of-the-case",inTheStore -> "the-client-secret-of-the-case")
+          .foldLeft(new ponygirls.auth.boundary.DigestReader.Synthetic("unused-digest",ponygirls.auth.Secrets.digest("unused")))((input,file) =>
+            input.withCredential(Path.of(file._1),file._2)))
         def start(secretFile: String): Auth = new Auth(loaded.users,loaded.accounts.map(_.copy(sso=Some(ponygirls.auth.boundary.SignInConfig(None,7,"deny","shown",
           Vector(ponygirls.auth.boundary.ProviderConfig("hub","github",true,"Hub",Json.obj("clientId" -> Json.fromString("0123456789abcdef0123"),
-            "clientSecretFile" -> Json.fromString(secretFile)))),Vector.empty)))),reader,world.providers,loaded.origins)
+            "clientSecretFile" -> Json.fromString(secretFile)))),Vector.empty)))),reader,registry,loaded.origins)
         assertEquals(start(atRunTime).imperative.flatMap(_.sso).map(_.providers.map(_.name.value)),Some(Vector("hub")))
         assert(intercept[SignInConfigurationFailure](start(inTheStore)).detail.startsWith("accounts.sso.providers[0].settings.clientSecretFile: "))
-      finally world.close()
+      }
     finally
       Files.deleteIfExists(path);Files.deleteIfExists(hash);Files.deleteIfExists(key);Files.deleteIfExists(directory)
   }
