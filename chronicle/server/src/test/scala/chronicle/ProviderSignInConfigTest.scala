@@ -32,7 +32,7 @@ class ProviderSignInConfigTest extends munit.FunSuite {
   private def oidc(secret: String): ProviderConfig = ProviderConfig("example","oidc",true,"Example",Json.obj("issuer"->Json.fromString("https://login.example.org"),
     "clientId"->Json.fromString("chronicle"),"clientSecretFile"->Json.fromString(secret)))
 
-  test("the block and a user's identities are read by their names and loaded for the one origin: a value of asserted as one text or a list, an absent member as its standard value") {
+  test("the block and a user's identities are read by their names and loaded for the one origin: a value of asserted as one text or a list, an absent member is not required") {
     val stated=accounts("""{"sessionDays":3,"otherwise":"review","passwordForm":"folded",
       "providers":[{"name":"acme","kind":"dummy","enabled":true,"label":"Acme","settings":{"people":[{"id":"p","scope":"example.org","subject":"s-1","asserted":{"team":["red","blue"]}}]}},
                    {"name":"spare","kind":"dummy","enabled":false,"label":"Spare","settings":{"people":[{"id":"q","scope":"example.org","subject":"s-9"}]}}],
