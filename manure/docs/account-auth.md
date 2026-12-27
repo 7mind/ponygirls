@@ -162,7 +162,7 @@ imperative account. Losing the key makes TOTP `unavailable` for existing account
 (recovery and mandatory-TOTP login stop working) until an admin issues a reset;
 password login without mandatory TOTP keeps working. Key rotation is not provided.
 
-**Self-signup and path-mode hosting.** In `path` content mode artifacts are served from the dashboard origin. Script in an uploaded artifact runs with the viewer's browser session and can call the account API as that viewer. For an administrator this includes approving or rejecting applicants, issuing invitations, enabling or disabling users and reading the user list; it does not include changing an admin flag or issuing a credential reset, which require the administrator's current password, nor changing the viewer's own password or TOTP secret. Enabling self-signup in path mode is permitted. Approving an applicant then means trusting every artifact that user uploads. Keep `signup.requireApproval` enabled, approve only trusted people, and prefer `subdomain` content mode whenever uploaders are not fully trusted.
+**Self-signup and path-mode hosting.** In `path` content mode artifacts are served from the dashboard origin. Script in an uploaded artifact runs with the viewer's browser session and can call the account API as that viewer. For an administrator this includes approving or rejecting applicants, issuing invitations, enabling or disabling users and reading the user list; it does not include changing an admin flag or issuing a credential reset, which require the administrator's current password, nor changing the viewer's own password or TOTP secret. Enabling self-signup in path mode is permitted. Approving an applicant then means trusting every artifact that user uploads. Keep `signup.requireApproval` enabled, approve only trusted people, and prefer `subdomain` content mode whenever uploaders are not fully trusted. With provider sign-in on, such a script can also start and complete a sign-in for a signed-out viewer whose session at the provider needs no interaction, and it then acts with that person's session; a deployment that serves content it does not fully trust should use `subdomain` content mode, or not switch provider sign-in on for this service.
 
 Per-account [indexing preferences](../../docs/indexing-preferences.md) share that
 path-mode boundary. An artifact script can change the viewer’s own indexing
@@ -174,7 +174,7 @@ additionally requires the acting administrator’s current password.
 
 Sign-in with an external identity provider (OpenID Connect, GitHub) is part of
 imperative accounts and is off by default: with no `sso` block inside `accounts`
-nothing below is reachable and a configuration is read and served as before. The
+`start` and `callback` below are `404` and a configuration is read as before. The
 protocol, the providers' settings, the rules and the limits are the shared ones
 in `shared/service-auth/README.md` ("Provider sign-in"); what is Manure's own is
 the spelling of the block, its boundary and its cookies.
