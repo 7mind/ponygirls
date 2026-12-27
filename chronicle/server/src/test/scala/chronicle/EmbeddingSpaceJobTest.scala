@@ -1,6 +1,6 @@
 package chronicle
 
-import cats.effect.{Deferred,IO}
+import cats.effect.{Deferred,IO,Resource}
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import io.circe.Json
@@ -155,15 +155,50 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
     val heldUntil=changed.now.plusSeconds(600)
     changed.plant(backfill)(_.copy(until=Some(heldUntil)))
     val fresh=changed.archive.ingest("a",Fixtures.snapshot())
+    // Whether the backfill waits is read from what the worker does with it, not from a time: a publication takes as
+    // long as the store needs (on ClickHouse 4.9 to 5.1 s from the release at a host load of 17 to 26, of which the
+    // embedding lane's idle second and 2.9 to 3.3 s in publishProblems). Once the backfill is released the embedding
+    // lane is its only taker: a claim that this lane begins then and that answers nothing while the backfill was
+    // never taken, or the backfill handed to the annotation lane, is the wait. So is a lane that asks for an
+    // annotation permit while another has asked and not given it back: the annotation lane is the only one to ask,
+    // one request after the other, and a lane that waits there claims nothing and hands nothing over. A worker that
+    // does none of these and publishes nothing (no embedding lane runs) gives no event: `silent` ends the case then,
+    // because munit's bound does not stop a body that blocks its thread. It is half the case's bound, and no measure
+    // of the wait: the events above are.
+    val silent=FiniteDuration(munitTimeout.toMillis/2,MILLISECONDS)
+    val released=new java.util.concurrent.atomic.AtomicBoolean(false)
+    val taken=new java.util.concurrent.atomic.AtomicBoolean(false)
     (for {
       annotationStarted <- Deferred[IO,Unit]
-      backfillPublished <- Deferred[IO,Unit]
+      backfillEnded <- Deferred[IO,Either[String,Unit]]
       archive=new ForwardingArchive(changed.archive) {
+        override def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = {
+          val due=released.get && scope==ClaimScope.ForStage(IndexLane.Embedding)
+          val claimed=super.claim(profiles,scope,lease,large)
+          if(claimed.exists(_.jobId==backfill)) taken.set(true)
+          else if(due && claimed.isEmpty && !taken.get) backfillEnded.complete(Left("the embedding lane asked for a job after the release and was given none")).unsafeRunSync()
+          claimed
+        }
+        override def handoff(c: Claim,next: IndexLane): Boolean = {
+          if(c.jobId==backfill && next==IndexLane.Annotation) backfillEnded.complete(Left("the embedding lane handed it to the annotation lane")).unsafeRunSync()
+          super.handoff(c,next)
+        }
         override def publishProblems(c: Claim,p: ProblemRows): Boolean = {
           val published=super.publishProblems(c,p)
-          if(published && c.jobId==backfill) backfillPublished.complete(()).unsafeRunSync()
+          if(published && c.jobId==backfill) backfillEnded.complete(Right(())).unsafeRunSync()
           published
         }
+      }
+      permits <- ModelAdmission.make(config.indexing)
+      admission=new ModelAdmission {
+        private def alone(what: String,asked: java.util.concurrent.atomic.AtomicInteger,permit: Resource[IO,Unit]): Resource[IO,Unit] =
+          Resource.make(IO(asked.incrementAndGet()).flatMap(asking => if(asking>1) backfillEnded.complete(Left(s"a second lane asked for $what while the first held it")).void else IO.unit))(_ => IO(asked.decrementAndGet()).void).flatMap(_ => permit)
+        private val (sessions,requests)=(new java.util.concurrent.atomic.AtomicInteger,new java.util.concurrent.atomic.AtomicInteger)
+        def annotationSession: Resource[IO,Unit] = alone("the annotation session",sessions,permits.annotationSession)
+        def largeJob: Resource[IO,Boolean] = permits.largeJob
+        def largeJobOwned: Resource[IO,Unit] = permits.largeJobOwned
+        def request(purpose: ModelWorkload): Resource[IO,Unit] =
+          if(purpose==ModelWorkload.IndexAnnotation) alone("an annotation request",requests,permits.request(purpose)) else permits.request(purpose)
       }
       model=new ScriptedAnnotator {
         def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
@@ -176,14 +211,18 @@ abstract class EmbeddingSpaceJobContract(adapter: StoreAdapter) extends munit.Fu
           text.map(_ => List(1.0).padTo(config.embedding.dimensions,0.0))
         }
       }
-      _ <- ModelFixtures.worker(archive,model,embedder,config,new WorkerLog().logger).run.background.use { _ =>
-        annotationStarted.get.timeoutTo(5.seconds,IO.raiseError(new AssertionError("fresh work did not reach annotation"))) *>
-          IO(changed.plant(backfill)(_.copy(until=None))) *>
-          backfillPublished.get.timeoutTo(5.seconds,IO.raiseError(new AssertionError("backfill waited behind the only annotation slot"))) *>
-          IO {
-            assertEquals(changed.job(backfill).state,JobState.Complete)
-            assertEquals(changed.evidence(backfill).reservations,0)
-            assertEquals(changed.archive.session("a",fresh.sessionId).indexedRevision,None)
+      worker=WorkerFixture(archive,model,embedder,config,IndexProfileCatalog.current(config),admission,new WorkerLog().logger,ModelFixtures.failureBackoff,ModelFixtures.snapshots)
+      _ <- worker.run.background.use { _ =>
+        IO.race(backfillEnded.get,annotationStarted.get).flatMap {
+          case Left(ended) => IO.pure(ended)
+          case Right(()) => IO { changed.plant(backfill)(_.copy(until=None)); released.set(true) } *> backfillEnded.get
+        }.timeoutTo(silent,IO.raiseError(new AssertionError(s"the backfill was neither published nor seen to wait in $silent"))).flatMap {
+            case Left(waited) => IO.raiseError(new AssertionError(s"backfill waited behind the only annotation slot: $waited"))
+            case Right(()) => IO {
+              assertEquals(changed.job(backfill).state,JobState.Complete)
+              assertEquals(changed.evidence(backfill).reservations,0)
+              assertEquals(changed.archive.session("a",fresh.sessionId).indexedRevision,None)
+            }
           }
       }
     } yield ()).unsafeRunSync()
