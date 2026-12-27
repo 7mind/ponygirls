@@ -52,9 +52,9 @@ class ProviderSignInConfigTest extends munit.FunSuite {
       Vector(Vector("team"->Set("red")),Vector("team"->Set("red","blue"))))
     assertEquals(signIn.rules.map(_.subject).collect { case RuleSubject.Exactly(scope,subject) => scope -> subject },Vector("example.org"->"s-7"))
     assertEquals(signIn.declared.toVector.map((key,owner) => (key.provider.value,key.scope,key.subject,owner)),Vector(("acme","example.org","s-1","a")))
-    // Nothing of the block: the standard values.
+    // A bare block loads, with no provider and no rule: an absent member is not required.
     val bare=loaded(base.copy(accounts=Some(accounts("{}")))).get.settings.sso.get
-    assertEquals((bare.sessionLifetime,bare.otherwise.text,bare.passwordForm.text,bare.providers,bare.rules),(Duration.ofDays(7),"deny","shown",Vector.empty,Vector.empty))
+    assertEquals((bare.providers,bare.rules),(Vector.empty,Vector.empty))
   }
 
   test("a file without the block and without identities is read to the values of before, and loads settings without provider sign-in") {

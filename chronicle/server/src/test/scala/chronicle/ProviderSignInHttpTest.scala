@@ -186,6 +186,7 @@ class ProviderSignInHttpTest extends munit.FunSuite {
     fixture(signIn(Vector(provider("acme",person("code-1","subject-1","dana"))),Vector(everyone("acme","admit")))).use { f => for {
       begun <- f.began("acme","code-1")
       (flow,path)=begun
+      session <- f.login("a").map(_.cookie(f.session))
       state=SignInFixtures.parameter(path,"state").get
       refusals <- List(
         "another host" -> f.callback(path,List(flow),from="elsewhere.example.org").map(_ -> Status.Forbidden),
@@ -194,6 +195,7 @@ class ProviderSignInHttpTest extends munit.FunSuite {
         "a body" -> f.callback(path,List(flow),List("Content-Type"->"application/json"),"{}").map(_ -> Status.BadRequest),
         "a state given twice" -> f.callback(path+s"&state=$state",List(flow)).map(_ -> Status.BadRequest),
         "two flow cookies" -> f.callback(path,List(flow,flow)).map(_ -> Status.Forbidden),
+        "two session cookies" -> f.callback(path,List(flow,session,session)).map(_ -> Status.Forbidden),
         "a provider that is not configured" -> f.callback(path.replace("/sso/acme/","/sso/nobody/"),List(flow)).map(_ -> Status.NotFound)
       ).traverse((name,sent) => sent.map(name -> _))
       _ <- IO(refusals.foreach { case (name,(reply,status)) =>
