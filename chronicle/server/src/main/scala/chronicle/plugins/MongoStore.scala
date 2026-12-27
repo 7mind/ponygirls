@@ -4,6 +4,8 @@ import chronicle.*
 import chronicle.storage.mongodb.{MongoReleaseLaunch, MongoSelectedStore}
 import distage.*
 import java.time.Clock
+import ponygirls.auth.sso.SignInProviders
+import ponygirls.runtime.CheckedIO
 import ponygirls.storage.Store
 
 /** Registered for the MongoDB axis, which the public selector admits (`storage/mongodb/MongoRelease.scala`): the launcher of the
@@ -25,8 +27,8 @@ private[chronicle] object MongoStore extends ModuleDef {
   }.tagged(SearchDoor.Shared)
   make[AccessEpochs].from((selected: MongoSelectedStore) => selected.storage: AccessEpochs)
   make[RunAuthorization].from((selected: MongoSelectedStore) => selected.storage: RunAuthorization)
-  make[Auth].from { (selected: MongoSelectedStore, config: Config, jobs: JobBudget, clock: Clock) =>
-    Auth.over(selected.storage.accounts, selected.storage.mutations, config, jobs, clock)
+  make[Auth].from { (selected: MongoSelectedStore, config: Config, jobs: JobBudget, clock: Clock, providers: SignInProviders[CheckedIO]) =>
+    Auth.over(selected.storage.accounts, selected.storage.mutations, config, jobs, clock, PasswordHashes.Files, providers)
   }
   make[ActivityIndex].from { (selected: MongoSelectedStore, config: Config, clock: Clock) =>
     selected.storage.activity(ActivityClaimOrderView.of(config), clock): ActivityIndex

@@ -89,6 +89,7 @@ private[chronicle] final class SearchUnitsAccountViews(check: () => Unit) {
     def sessionOwner(secret: String): Option[String] = view.sessionOwner(secret)
     def live(session: AccountCredential): Boolean = view.live(session)
     def establish(user: AccountUser,replaced: Option[String]): AccountSession = view.establish(user,replaced)
+    override def establishEnding(user: AccountUser,replaced: Option[String],lifetime: java.time.Duration): AccountSession = view.establishEnding(user,replaced,lifetime)
     def revokeSessions(userId: String,keep: Option[AccountCredential]): Unit = view.revokeSessions(userId,keep)
     def revokeTokens(userId: String): Unit = view.revokeTokens(userId)
     def activated(user: AccountUser): Unit = view.activated(user)

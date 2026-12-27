@@ -409,6 +409,7 @@ object MemoryAccountUnits {
     def sessionOwner(secret: String): Option[String] = { asked(); sessions.sessionOwner(secret) }
     def live(session: AccountCredential): Boolean = { asked(); sessions.live(session) }
     def establish(user: AccountUser,replaced: Option[String]): AccountSession = { asked(); sessions.establish(user,replaced) }
+    override def establishEnding(user: AccountUser,replaced: Option[String],lifetime: java.time.Duration): AccountSession = { asked(); sessions.establishEnding(user,replaced,lifetime) }
     def revokeSessions(userId: String,keep: Option[AccountCredential]): Unit = { asked(); sessions.revokeSessions(userId,keep) }
     def revokeTokens(userId: String): Unit = { asked(); sessions.revokeTokens(userId) }
     def activated(user: AccountUser): Unit = { asked(); sessions.activated(user) }

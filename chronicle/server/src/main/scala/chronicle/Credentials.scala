@@ -3,6 +3,8 @@ import chronicle.api.*
 import cats.effect.IO
 import ponygirls.auth.{AccountCredential,AccountFailure,AccountJson,AccountOrigin,AccountSession,AccountSessions,AccountToken,AccountUser,DeclaredDirectory,Derived,IdentityHistory,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,IndexingAccountTransactions,IndexingPreferences,IndexingService}
 import ponygirls.auth.boundary.ConfiguredTokens
+import ponygirls.auth.sso.SignInProviders
+import ponygirls.runtime.CheckedIO
 
 /** Chronicle's sessions for the shared imperative-account core in one unit ([[AccountUnit]]): Chronicle's part of each
   * call, and the library's own sessions of the unit (`AccountStore.sessions`), to which the call passes on. The
@@ -33,6 +35,12 @@ private final class ChronicleSessions(unit: AccountUnit,holdActor: Boolean,direc
   def establish(user: AccountUser,replaced: Option[String]): AccountSession = {
     if(!unit.enabled(user.id)) throw AccountFailure("unavailable")
     library.establish(user,replaced)
+  }
+  /** As `establish`, for the session of a provider sign-in: its end is the library's, by the store's clock, and
+    * nothing here moves it. */
+  override def establishEnding(user: AccountUser,replaced: Option[String],lifetime: java.time.Duration): AccountSession = {
+    if(!unit.enabled(user.id)) throw AccountFailure("unavailable")
+    library.establishEnding(user,replaced,lifetime)
   }
   // A start takes the users' rows before the sessions' rows; so does every removal here.
   def revokeSessions(userId: String,keep: Option[AccountCredential]): Unit = {
@@ -87,9 +95,13 @@ private object ChronicleSessions {
   *
   * A sign-in is none of this: it is logic of its own (the admission, the lockout, the derivation that nothing reaches
   * past its gate) and stays `Auth`'s, over the same units. Every refusal's code and text is `Auth`'s of before the
-  * accounts had a port. */
-final class Credentials private[chronicle] (units: AccountUnits,config: Config,clock: java.time.Clock,passwords: PasswordHashes) {
-  def this(units: AccountUnits,config: Config,clock: java.time.Clock) = this(units,config,clock,PasswordHashes.Files)
+  * accounts had a port.
+  *
+  * `providers`: the registry in which provider sign-in's configuration is loaded (ImperativeAccess.load), for the
+  * credentials of an `Auth`; none for credentials that judge sessions and make none, whose settings are without
+  * provider sign-in. */
+final class Credentials private[chronicle] (units: AccountUnits,config: Config,clock: java.time.Clock,passwords: PasswordHashes,providers: Option[SignInProviders[CheckedIO]]) {
+  def this(units: AccountUnits,config: Config,clock: java.time.Clock) = this(units,config,clock,PasswordHashes.Files,None)
   import Credentials.allScopes
   /** The declared users as this process has them, with their configured password hashes: read once, with the
     * imperative settings while the master switch is on and at the first use otherwise, and static until restart like
@@ -98,7 +110,7 @@ final class Credentials private[chronicle] (units: AccountUnits,config: Config,c
     * so a process whose declaration is older than the last start refuses that user's sessions until it stops. */
   lazy val declared: DeclaredDirectory = DeclaredUsers.directoryOf(DeclaredUsers.load(config,passwords))
   /** Present exactly while the master switch is on. */
-  val accounts: Option[ImperativeAccess] = ImperativeAccess.load(config,declared)
+  val accounts: Option[ImperativeAccess] = providers.fold(ImperativeAccess.load(config,declared))(ImperativeAccess.load(config,declared,_))
   /** The merged directory of a unit: the declared users and, while the master switch is on, the active imperative
     * accounts. One read. */
   private[chronicle] def directory(unit: AccountReading): Vector[AccountUser] = unit.accounts.directory(accounts.map(_.settings),declared)

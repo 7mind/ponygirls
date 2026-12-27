@@ -5,6 +5,8 @@ import chronicle.*
 import chronicle.storage.memory.{MemoryManifestSearch,MemoryStorage}
 import distage.*
 import java.time.Clock
+import ponygirls.auth.sso.SignInProviders
+import ponygirls.runtime.CheckedIO
 import ponygirls.storage.Store
 
 private[chronicle] object MemoryStore extends ModuleDef {
@@ -30,8 +32,8 @@ private[chronicle] object MemoryStore extends ModuleDef {
     new ManifestArchiveDoor(ManifestArchiveRanks.memory(store,settings,clock),store.archiveIndex.producerSessions)
   }.tagged(SearchDoor.Shared)
   make[AccessEpochs].from((store: MemoryStorage) => store.epochs)
-  make[Auth].from((store: MemoryStorage) => store.auth)
-  make[RunAuthorization].from((store: MemoryStorage) => store.runAuthorization)
+  make[Auth].from((store: MemoryStorage,config: Config,jobs: JobBudget,providers: SignInProviders[CheckedIO]) => store.authFor(config,jobs,providers))
+  make[RunAuthorization].from((store: MemoryStorage,auth: Auth) => store.authorize(auth,store.epochs))
   make[ActivityIndex].from((store: MemoryStorage) => store.activity)
   make[CollectorProgressStore].from((store: MemoryStorage) => store.collectors)
   make[StorageMaintenance].from((store: MemoryStorage) => store.maintenance)

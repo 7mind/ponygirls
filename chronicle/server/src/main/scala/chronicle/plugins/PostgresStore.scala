@@ -7,7 +7,9 @@ import distage.*
 import izumi.distage.model.definition.Lifecycle
 import java.sql.Connection
 import java.util.concurrent.atomic.AtomicReference
+import ponygirls.auth.sso.SignInProviders
 import ponygirls.retrieval.AdoptedManifest
+import ponygirls.runtime.CheckedIO
 import ponygirls.runtime.DatabaseWait
 import ponygirls.runtime.StartFailure.stage
 import ponygirls.storage.Store
@@ -29,7 +31,7 @@ private[chronicle] object PostgresStore extends ModuleDef {
       line => IO(logger.log(izumi.logstage.api.Log.Level.Warn)(izumi.logstage.api.Log.Message.raw(line))))
   }
   make[ModelsMount].from { (models: ServingModels) => ModelsMount.Mounted(models): ModelsMount }
-  make[Auth].from { (db: Database,config: Config,jobs: JobBudget,clock: java.time.Clock) => new Auth(db,config,jobs,clock) }
+  make[Auth].from { (db: Database,config: Config,jobs: JobBudget,clock: java.time.Clock,providers: SignInProviders[CheckedIO]) => new Auth(db,config,jobs,clock,providers) }
   make[RevisionLayoutPolicy].fromValue(RevisionLayoutPolicy.production)
   make[PostgresArchive]
   make[SessionArchive].from[PostgresArchive]

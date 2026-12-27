@@ -7,6 +7,7 @@ import java.util.UUID
 
 final class CredentialsClickHouseTest extends CredentialsContract(ClickHouseAdapter)
 final class OwnerMutationsClickHouseTest extends OwnerMutationsContract(ClickHouseAdapter)
+final class ProviderSignInClickHouseTest extends ProviderSignInContract(ClickHouseAdapter)
 final class IndexingReadPolicyClickHouseTest extends IndexingReadPolicyContract(ClickHouseAdapter)
 final class OwnerProfilesClickHouseTest extends OwnerProfileContract(ClickHouseAdapter)
 final class OwnerOperationBoundClickHouseTest extends OwnerOperationBoundContract(ClickHouseAdapter)

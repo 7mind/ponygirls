@@ -3,6 +3,8 @@ package chronicle.plugins
 import chronicle.*
 import chronicle.storage.clickhouse.ClickHouseSelectedStore
 import distage.*
+import ponygirls.auth.sso.SignInProviders
+import ponygirls.runtime.CheckedIO
 import ponygirls.storage.Store
 
 /** Registered for the ClickHouse axis, which the public selector admits (storage/clickhouse/ClickHouseRelease.scala). */
@@ -25,7 +27,7 @@ private[chronicle] object ClickHouseStore extends ModuleDef {
     store.archiveIndex(settings, clock)
   }.tagged(SearchDoor.Shared)
   make[AccessEpochs].from((store: ClickHouseSelectedStore) => store.epochs)
-  make[Auth].from((store: ClickHouseSelectedStore, jobs: JobBudget, clock: java.time.Clock) => store.auth(jobs, clock))
+  make[Auth].from((store: ClickHouseSelectedStore, jobs: JobBudget, clock: java.time.Clock, providers: SignInProviders[CheckedIO]) => store.auth(jobs, clock, providers))
   make[RunAuthorization].from((store: ClickHouseSelectedStore, auth: Auth) => store.authorization(auth))
   make[ClickHouseSelectedStore.Activity].from((store: ClickHouseSelectedStore, clock: java.time.Clock) => store.activity(clock))
   make[ActivityIndex].from((activity: ClickHouseSelectedStore.Activity) => activity.index)

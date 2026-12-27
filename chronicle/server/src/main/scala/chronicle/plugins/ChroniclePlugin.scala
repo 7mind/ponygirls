@@ -4,12 +4,18 @@ import chronicle.api.IndexingSettings
 import distage.*
 import izumi.distage.plugins.PluginDef
 import cats.effect.IO
+import izumi.distage.model.definition.Lifecycle
+import ponygirls.auth.sso.{IdentityProviders,SignInProviders}
+import ponygirls.runtime.CheckedIO
 
 object ChroniclePlugin extends PluginDef {
   make[logstage.IzLogger].fromValue(logstage.IzLogger())
   include(BackgroundLog)
   make[IndexProfileCatalog].from { (config: Config) => IndexProfileCatalog.current(config) }
   include(PasswordModule)
+  // The identity providers of provider sign-in, for the life of the process: the kinds of production alone, so no
+  // configuration selects the `dummy` kind. Every store's `Auth` builds the configured providers in it.
+  make[SignInProviders[CheckedIO]].fromResource(Lifecycle.makePair(IdentityProviders.resource.allocated))
   make[JobBudget].from { (clock: java.time.Clock) => new JobBudget(JobLimits.production,clock) }
   make[SemanticLegBudget].fromValue(SemanticLegBudget.production)
   make[LexicalRanking].fromValue(LexicalRanking.production)

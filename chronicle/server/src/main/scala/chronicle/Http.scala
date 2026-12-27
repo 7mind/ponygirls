@@ -11,7 +11,9 @@ import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
 import java.util.UUID
 import ponygirls.auth.{AccountJson,AccountFailure,PersistentCookie,AccountEvent,AccountRejection,AccountReply,AccountRequest,ClientAddress,IndexingAccountEndpoint,ImperativeAccountApi}
+import ponygirls.auth.boundary.{CallbackQuery,FlowCookie}
 import ponygirls.auth.http4s.AccountReplies
+import ponygirls.auth.sso.{SignInDispatch,SignInReturn,SignInStart}
 import ponygirls.runtime.CheckedIO
 import ponygirls.retrieval.{ModelsPlane,ModelsPlaneSettings}
 import java.nio.file.{Files,Path}
@@ -45,11 +47,14 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     Check(r.cookies.count(_.name==config.sessionCookieName)<=1,"forbidden","ambiguous browser credentials")
     Check(count("Authorization")==0,"forbidden","browser session required")
     origin(r,mutating)
-    val configured=java.net.URI.create(config.allowedOrigin)
-    val host=scala.util.Try(java.net.URI.create("//"+header(r,"Host").get)).toOption
-    def port(uri: java.net.URI): Int = if(uri.getPort>=0) uri.getPort else if(configured.getScheme=="https") 443 else 80
-    Check(host.exists(uri => uri.getHost!=null && uri.getRawUserInfo==null && Option(uri.getRawPath).forall(_.isEmpty) && uri.getRawQuery==null && uri.getRawFragment==null && uri.getHost.equalsIgnoreCase(configured.getHost) && port(uri)==port(configured)),"forbidden","Host not allowed")
+    Check(hostOf(r,java.net.URI.create(config.allowedOrigin)),"forbidden","Host not allowed")
     if(mutating) Check(count("Content-Type")==1 && r.contentType.exists(_.mediaType==MediaType.application.json),"invalid","Content-Type application/json required")
+  }
+  /** Whether the request's one `Host` is the authority of `origin`: its host, and its port or the scheme's. */
+  private def hostOf(r: Request[IO],origin: java.net.URI): Boolean = {
+    val host=scala.util.Try(java.net.URI.create("//"+header(r,"Host").get)).toOption
+    def port(uri: java.net.URI): Int = if(uri.getPort>=0) uri.getPort else if(origin.getScheme=="https") 443 else 80
+    host.exists(uri => uri.getHost!=null && uri.getRawUserInfo==null && Option(uri.getRawPath).forall(_.isEmpty) && uri.getRawQuery==null && uri.getRawFragment==null && uri.getHost.equalsIgnoreCase(origin.getHost) && port(uri)==port(origin))
   }
   private def profileSwitchBoundary(r: Request[IO],mutating: Boolean): Unit = {
     accountBoundary(r,mutating)
@@ -109,6 +114,51 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     // Every 503 of these endpoints carries Retry-After, also one raised outside the dispatcher (the session lookup).
     answered.map(AccountReplies.unavailableRetryAfter)
   }
+  // Provider sign-in (the shared account library's dispatcher, `plane.signIn`), under Chronicle's own boundaries.
+  private val flowCookieName=config.sessionCookieName+FlowCookie.Suffix
+  private def flowCookie(value: Option[String]): Header.Raw = Header.Raw(CIString("Set-Cookie"),FlowCookie.serialize(flowCookieName,value,config.secureCookies))
+  private def sessionHeader(secret: String): Header.Raw = Header.Raw(CIString("Set-Cookie"),sessionCookie(secret,PersistentCookie.maxAgeSeconds).renderString)
+  /** `POST /sso/{provider}/start`: the boundary of an account `POST`; `not-found` unless the provider is configured and
+    * switched on, before the body is read; the body; then the request's `Origin` is the sign-in origin, or the start is
+    * refused before the dispatcher counts it or seals a flow (the flow cookie is set for the host at which the
+    * callback is accepted). No session is asked. The flow cookie is added beside what the reply sets. */
+  private def signInStart(r: Request[IO],plane: AccountPlane,access: ImperativeAccess,provider: String): IO[Response[IO]] = handleAccount {
+    IO { accountBoundary(r,true); SignInDispatch.served(Some(access.settings),provider).getOrElse(throw DomainError("not-found","no such sign-in")) }.flatMap { served =>
+      accountBody(r).flatMap { body =>
+        Check(r.headers.headers.filter(_.name==CIString("Origin")).map(_.value)==List(served.signIn.origin.toString),"forbidden","Origin not allowed")
+        plane.signIn.start(Some(access.settings),SignInStart(provider,Some(body),clientAddress(r))).flatMap { started =>
+          IO.uncancelable(_ => AccountReplies.signInStarted(started,json,event => IO(audit(event)),sessionHeader,IO.unit,value => flowCookie(Some(value))))
+        }
+      }
+    }
+  }.map(AccountReplies.unavailableRetryAfter)
+  /** `GET /sso/{provider}/callback`: a navigation that the provider's site started, so it is asked no proof of same
+    * origin, no `Origin`, no custom header and no session; what stands in for them is the `state` bound to the sealed
+    * flow cookie, which the dispatcher judges. The account boundary's rules without its query rule and its `Origin`
+    * proof, in this order: exactly one `Host`, at most one `Origin`, `Cookie` and `Sec-Fetch-Site`; the `Host` of the
+    * configured origin and an `Origin`, if any, equal to it; `not-found` unless the provider is configured and switched
+    * on and the request's authority is the sign-in origin's; no `Authorization`; no body; at most one session cookie
+    * and one flow cookie; the query (`CallbackQuery.parse`). Everything after that is the dispatcher's redirect, which
+    * clears the flow cookie beside the session cookie it sets; a refusal of the boundary leaves the flow cookie.
+    * Every answer carries `Cache-Control: no-store` (`json`) and `Referrer-Policy: no-referrer`: the address holds
+    * the code. Chronicle keeps nothing open for a session, so a replaced session ends nothing here. */
+  private def signInReturn(r: Request[IO],plane: AccountPlane,access: ImperativeAccess,provider: String): IO[Response[IO]] = handleAccount {
+    def count(name: String): Int = r.headers.headers.count(_.name==CIString(name))
+    IO {
+      Check(count("Origin")<=1 && count("Host")==1 && count("Cookie")<=1 && count("Sec-Fetch-Site")<=1,"forbidden","ambiguous browser credentials")
+      origin(r,false)
+      Check(hostOf(r,java.net.URI.create(config.allowedOrigin)),"forbidden","Host not allowed")
+      Check(SignInDispatch.served(Some(access.settings),provider).exists(served => hostOf(r,served.signIn.origin)),"not-found","no such sign-in")
+      Check(count("Authorization")==0,"forbidden","browser session required")
+    } *> r.body.take(1).compile.last.timeout(30.seconds).flatMap { first => IO {
+      Check(first.isEmpty && !r.contentLength.exists(_>0),"invalid","GET must not have a body")
+      Check(r.cookies.count(_.name==config.sessionCookieName)<=1 && r.cookies.count(_.name==flowCookieName)<=1,"forbidden","ambiguous browser credentials")
+      val query=CallbackQuery.parse(r.uri.query.renderString)
+      SignInReturn(provider,query.code,query.state,query.error,query.issuer,r.cookies.find(_.name==flowCookieName).map(_.content),presentedSession(r),clientAddress(r))
+    }}.flatMap(presented => plane.signIn.complete(Some(access.settings),auth.imperative(access),presented)).flatMap { answer =>
+      IO.uncancelable(_ => AccountReplies.signInAnswer(answer,json,event => IO(audit(event)),sessionHeader,IO.unit,flowCookie(None)))
+    }
+  }.map(_.putHeaders(Header.Raw(CIString("Referrer-Policy"),"no-referrer")))
   private def signInResponse(refused: => Response[IO])(result: Either[java.time.Duration,Response[IO]]): Response[IO] =
     result.fold(wait => retryAfter(refused,Http.retryAfterSeconds(wait)),identity)
   private def accountLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = handleAccount {
@@ -146,6 +196,12 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       // After the five existing account endpoints, add just the four indexing routes regardless of signup.
       case r if relativeAccountPath(r).exists(path => IndexingAccountEndpoint.route(r.method.name,path).nonEmpty) =>
         accountOperation(r,plane,strictRead=true)(plane.api.handleIndexing(config.indexingPolicy,plane.declared,auth.indexing(plane),_))
+      // Provider sign-in's three routes exist, as every route of the imperative accounts, while the master switch is on.
+      case r @ POST -> Root / "api" / "account" / "v1" / "sso" / provider / "start" if plane.access.nonEmpty => signInStart(r,plane,plane.access.get,provider)
+      case r @ GET -> Root / "api" / "account" / "v1" / "sso" / provider / "callback" if plane.access.nonEmpty => signInReturn(r,plane,plane.access.get,provider)
+      case r @ GET -> Root / "api" / "account" / "v1" / "admin" / "sign-in" if plane.access.nonEmpty =>
+        val access=plane.access.get
+        accountOperation(r,plane)(plane.signIn.methods(Some(access.settings),auth.imperative(access),_))
       case r if plane.access.nonEmpty && relativeAccountPath(r).nonEmpty =>
         val access=plane.access.get
         accountOperation(r,plane)(plane.api.handle(Some(access.settings),access.declared,auth.imperative(access),_))
