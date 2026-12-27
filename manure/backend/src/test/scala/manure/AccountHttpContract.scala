@@ -1017,6 +1017,15 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
   private def cookiesSet(r: Response[IO]): List[String] = setCookies(r).map(_.takeWhile(_ != '='))
   private def sessionOf(r: Response[IO],name: String = "manure-dev"): Option[String] = setCookies(r).find(_.startsWith(name + "=")).map(value)
 
+  private val Https = "https://127.0.0.1:47329"
+  /** A request as the trusted proxy hands on one that it received over HTTPS. */
+  private def secure(r: Request[IO]): Request[IO] =
+    val proxy = Request.Connection(SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(47329).get),
+      SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(50000).get),false)
+    r.withAttribute(Request.Keys.ConnectionInfo,proxy).putHeaders(Header.Raw(CIString("X-Forwarded-Proto"),"https"))
+  /** Provider sign-in in a service of the one origin [[Https]], whose session cookie is `__Host-manure`. */
+  private def overHttps(f: BackendFixture): Config => Config = c => signingIn(f)(c).copy(loopbackDev=false,apiOrigin=ApiOrigin.parse(Https))
+
   test("provider sign-in from the start to the service's own routes: the callback arrives as a navigation of another site and sets the session beside the cleared flow cookie; the account it made is read, issues a token that the API takes, revokes it and signs out") {
     signInCase { (f,registry) =>
       val h = signInApp(f,registry,signingIn(f))
@@ -1164,13 +1173,58 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     }
   }
 
-  test("on an HTTPS origin the flow cookie is __Host-manure-sso with Secure, set by the start and cleared by the callback beside the session cookie of that class") {
-    val Https = "https://127.0.0.1:47329"
-    val proxy = Request.Connection(SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(47329).get),
-      SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(50000).get),false)
-    def secure(r: Request[IO]): Request[IO] = r.withAttribute(Request.Keys.ConnectionInfo,proxy).putHeaders(Header.Raw(CIString("X-Forwarded-Proto"),"https"))
+  test("a callback that ends signed in ends the session its browser presented under the cookie of the request's class, and no session presented under the other class's name") {
     signInCase { (f,registry) =>
-      val h = signInApp(f,registry,c => signingIn(f)(c).copy(loopbackDev=false,apiOrigin=ApiOrigin.parse(Https)))
+      val h = signInApp(f,registry,overHttps(f))
+      /** The secret of the session that a sign-in's answer set. */
+      def secretOf(r: Response[IO]): String = sessionOf(r,"__Host-manure").getOrElse(fail("no session cookie of the secure class")).stripPrefix("__Host-manure=")
+      def start: IO[Started] = h.app.run(secure(startRequest("people","127.0.0.1:47329",Https))).flatMap { begun =>
+        begun.as[String].map(body => Started(value(setCookies(begun).head),
+          CurrentWire.parse(body).hcursor.get[String]("location").toOption.get.split("state=",2)(1).takeWhile(_ != '&')))
+      }
+      def reads(secret: String): IO[(Int,Option[String])] = answer(h,secure(withCookie(request(Method.GET,Root),"__Host-manure=" + secret))).map { (status,body,_) =>
+        (status,Option.when(status == 200)(CurrentWire.parse(body).hcursor.downField("user").get[String]("id").toOption).flatten)
+      }
+      for
+        own <- start.flatMap(begun => h.app.run(secure(returning("people",begun,"stan")))).map(secretOf)
+        other <- h.app.run(secure(json(request(Method.POST,Root + "/login",None,Some(Https)),"""{"login":"loginonly","password":"fixture-password"}"""))).map(secretOf)
+        before <- (reads(own),reads(other)).tupled
+        again <- start
+        // A browser at the HTTPS origin also sends the cookie that a plain-HTTP origin of the same host set. Here it
+        // holds another live session: the one the answer replaces is the one of the cookie the answer sets.
+        done <- h.app.run(secure(withCookie(navigation(s"$SignIn/people/callback?code=stan&state=${again.state}"),
+          s"${again.flow}; __Host-manure=$own; manure-http=$other")))
+        made = secretOf(done)
+        after <- (reads(own),reads(other),reads(made)).tupled
+        _ <- IO {
+          assertEquals(before,((200,Some("stan")),(200,Some("loginonly"))))
+          assertEquals(sentTo(done),List("/#account-sso=ok&provider=people&user=stan"))
+          assert(made != own,"the callback set the presented session again")
+          assertEquals(after,((401,None),(200,Some("loginonly")),(200,Some("stan"))))
+        }
+      yield ()
+    }
+  }
+
+  test("a callback that the rules refuse leaves the session its browser presented, and sets or clears no session cookie") {
+    signInCase { (f,registry) =>
+      val h = signInApp(f,registry,signingIn(f))
+      for
+        cookie <- started(h,"people").flatMap(start => h.app.run(returning("people",start,"stan"))).map(sessionOf(_).getOrElse(fail("no session")))
+        start <- started(h,"people")
+        refused <- h.app.run(withCookie(navigation(s"$SignIn/people/callback?code=lee&state=${start.state}"),s"${start.flow}; $cookie"))
+        read <- answer(h,withCookie(request(Method.GET,Root),cookie))
+        _ <- IO {
+          assertEquals((sentTo(refused),cookiesSet(refused)),(List("/#account-sso=refused&provider=people"),List("manure-dev-sso")))
+          assertEquals((read._1,CurrentWire.parse(read._2).hcursor.downField("user").get[String]("id").toOption),(200,Some("stan")))
+        }
+      yield ()
+    }
+  }
+
+  test("on an HTTPS origin the flow cookie is __Host-manure-sso with Secure, set by the start and cleared by the callback beside the session cookie of that class") {
+    signInCase { (f,registry) =>
+      val h = signInApp(f,registry,overHttps(f))
       for
         begun <- h.app.run(secure(startRequest("people","127.0.0.1:47329",Https)))
         location <- begun.as[String].map(body => CurrentWire.parse(body).hcursor.get[String]("location").toOption.get)
