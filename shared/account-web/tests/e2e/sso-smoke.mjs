@@ -1,6 +1,7 @@
 // One provider sign-in without a browser against a service's executable, with its controls:
 //
 //   node sso-smoke.mjs <service> <absolute path of the executable>
+//   node sso-smoke.mjs <service> <absolute path of the executable> --system-anchors <issuer>     (see the end)
 //
 // It starts the e2e issuer (sso-issuer.mjs) and the service, configured with the issuer as an `oidc` provider whose
 // trust anchors come from the issuer's file, and makes the requests a browser makes: `start` from the page, the
@@ -13,9 +14,17 @@
 //   2. The service fetched discovery, the key set and the token from the issuer: the issuer answered each with 200,
 //      and refused no request. The issuer speaks TLS only, with a certificate that no system store holds.
 //   3. The same sign-in with a token signed by a key that is not in the key set (same key id) ends in `failed`
-//      without a session, after the issuer answered the exchange with 200: the service verified the signature.
+//      without a session, after the issuer answered the exchange with 200, and a sign-in after it is `ok` again: a
+//      token that differs only in its signing key is rejected. The wire has one word for every rejection, so the
+//      run does not show which check rejected it.
 //   4. The service started without the anchors file answers `start` with 503 and no request reaches the issuer:
 //      what let 1 to 3 through TLS was the file.
+//
+// With `--system-anchors <issuer>` nothing of the above runs. The service is configured with that public issuer and
+// no anchors file, and only `start` is made. It passes when `start` answers a `location` at the authorization
+// endpoint that the issuer's discovery document names (this script reads the document itself to know it): the service
+// has the endpoint from nowhere else, so it fetched the document over TLS with the anchors the executable has without
+// a file. That the service refuses a certificate outside those anchors is control 4 above, not this mode.
 //
 // How a service is started is in sso-smoke-<service>.mjs: `ready` (a path that answers 200 once it serves) and
 // `launch({ directory, port, origin, block })`, which writes the configuration with `block` as `accounts.sso` and
@@ -24,7 +33,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { closeSync, openSync } from 'node:fs';
+import { closeSync, openSync, rmSync } from 'node:fs';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -46,6 +55,9 @@ const FRAGMENT = '#account-sso=';
 const REQUEST_TIMEOUT_MS = 30_000;
 const START_TIMEOUT_MS = 60_000;
 const STOP_TIMEOUT_MS = 10_000;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+const DISCOVERY_PATH = '/.well-known/openid-configuration';
+const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 const POLL_MS = 100;
 const SERVICE_LOG_LINES = 200;
 // What the page sends with every account request (account-client.js ACCOUNT_REQUEST_HEADERS).
@@ -55,6 +67,8 @@ const NAVIGATION_FROM_ELSEWHERE = { Accept: 'text/html', 'Sec-Fetch-Site': 'cros
 
 const say = text => console.log(`smoke: ${text}`);
 
+// The port is free when probed, not when the service binds it. It stays: the redirect address is registered with the
+// issuer before the service starts, and a service that loses the port stops while starting, which fails the run aloud.
 async function freePort() {
   const listener = createServer();
   listener.listen(0, '127.0.0.1');
@@ -65,12 +79,13 @@ async function freePort() {
   return port;
 }
 
-// One request, never following a redirect: { status, headers, cookies: the Set-Cookie lines, body }.
+// One request, never following a redirect: { status, headers, cookies: the Set-Cookie lines, body }. `anchors`: the
+// PEM an https server is trusted by, or null for Node's own.
 async function exchange(url, { method, headers, body, anchors }) {
   const target = new URL(url);
   const options = { method, headers: { ...headers }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), agent: false };
   if (body !== null) options.headers['Content-Length'] = Buffer.byteLength(body);
-  const request = target.protocol === 'https:' ? https.request(target, { ...options, ca: anchors }) : http.request(target, options);
+  const request = target.protocol === 'https:' ? https.request(target, anchors === null ? options : { ...options, ca: anchors }) : http.request(target, options);
   request.end(body ?? undefined);
   const [response] = await once(request, 'response');
   const chunks = [];
@@ -101,12 +116,15 @@ class Jar {
   names() { return [...this.#cookies.keys()]; }
 }
 
+// `start` as the page sends it.
+const start = origin => exchange(`${origin}${ACCOUNT_ROOT}/sso/${PROVIDER}/start`, { method: 'POST', anchors: null,
+  headers: { ...PAGE_HEADERS, ...PAGE_FETCH, Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ returnTo: '/' }) });
+
 // A sign-in as one fresh browser makes it. Answers { word, user, jar, seen: the issuer's requests during it }.
 async function signIn({ origin, issuer, anchors }) {
   const jar = new Jar();
   const from = issuer.requests.length;
-  const started = await exchange(`${origin}${ACCOUNT_ROOT}/sso/${PROVIDER}/start`, { method: 'POST', anchors: null,
-    headers: { ...PAGE_HEADERS, ...PAGE_FETCH, Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ returnTo: '/' }) });
+  const started = await start(origin);
   assert.equal(started.status, 200, `start answered ${started.status} ${started.body}`);
   jar.store(started.cookies);
   const { location } = JSON.parse(started.body);
@@ -136,16 +154,19 @@ const served = (seen, method, pathname) => seen.filter(request => request.method
 const refusals = seen => seen.filter(request => request.refusal !== null).map(request => `${request.method} ${request.path}: ${request.refusal}`);
 const show = seen => seen.map(request => `${request.method} ${request.path} ${request.status}`).join(', ') || 'none';
 
-// Runs `work({ origin })` against the service started with `block`, and stops it on every way out.
-async function withService({ service, executable, directory, name, port, block }, work) {
+// Runs `work({ origin })` against the service started with `block`, and stops it on every way out. While it runs the
+// process is in `children`, for the way out by a signal.
+async function withService({ service, executable, directory, name, port, block, children }, work) {
   const origin = `http://127.0.0.1:${port}`;
   const { args, env } = await service.launch({ directory, port, origin, block });
   const logFile = path.join(directory, `${name}.log`);
   const sink = openSync(logFile, 'w');
   const child = spawn(executable, args, { env, cwd: directory, stdio: ['ignore', sink, sink] });
   closeSync(sink);
-  const exited = once(child, 'exit');
-  const stopped = () => child.exitCode !== null || child.signalCode !== null;
+  // An executable that cannot be started gives `error` and never `exit`.
+  const exited = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve); });
+  const stopped = () => child.pid === undefined || child.exitCode !== null || child.signalCode !== null;
+  children.add(child);
   try {
     await once(child, 'spawn');
     const deadline = Date.now() + START_TIMEOUT_MS;
@@ -174,29 +195,22 @@ async function withService({ service, executable, directory, name, port, block }
       await exited;
       clearTimeout(timer);
     }
+    children.delete(child);
   }
 }
 
-async function main() {
-  const [serviceName, executablePath] = process.argv.slice(2);
-  assert.ok(SERVICES.includes(serviceName) && executablePath !== undefined && path.isAbsolute(executablePath), `Usage: sso-smoke.mjs <${SERVICES.join('|')}> <absolute executable>`);
-  const service = await import(`./sso-smoke-${serviceName}.mjs`);
-  const executable = await realpath(executablePath);
-  say(`${serviceName}: ${executable}`);
+const provider = settings => ({ name: PROVIDER, kind: 'oidc', enabled: true, label: 'People', settings });
 
-  const directory = await mkdtemp(path.join(tmpdir(), 'sso-smoke-'));
+async function signInWithControls({ service, executable, directory, children, secretFile, secret }) {
   let issuer = null;
   try {
-    const secretFile = path.join(directory, 'client-secret');
-    const secret = randomBytes(24).toString('base64url');
-    await writeFile(secretFile, secret, { mode: 0o600 });
     const run = async (anchored, name, port, work) => {
       const settings = { issuer: issuer.origin, clientId: CLIENT_ID, clientSecretFile: secretFile, asserted: { team: 'team' } };
       if (anchored) settings.caFile = issuer.anchors;
-      const block = { otherwise: 'deny', providers: [{ name: PROVIDER, kind: 'oidc', enabled: true, label: 'People', settings }],
-        rules: [{ name: 'team', provider: PROVIDER, asserted: { team: [TEAM] }, outcome: 'admit' }] };
-      return withService({ service, executable, directory, name, port, block }, work);
+      const block = { otherwise: 'deny', providers: [provider(settings)], rules: [{ name: 'team', provider: PROVIDER, asserted: { team: [TEAM] }, outcome: 'admit' }] };
+      return withService({ service, executable, directory, name, port, block, children }, work);
     };
+
     // The service's port is fixed first: the issuer registers the redirect address, as a provider does.
     const port = await freePort();
     const redirect = `http://127.0.0.1:${port}${ACCOUNT_ROOT}/sso/${PROVIDER}/callback`;
@@ -240,17 +254,69 @@ async function main() {
 
     await run(false, 'without-anchors', await freePort(), async ({ origin }) => {
       const from = issuer.requests.length;
-      const started = await exchange(`${origin}${ACCOUNT_ROOT}/sso/${PROVIDER}/start`, { method: 'POST', anchors: null,
-        headers: { ...PAGE_HEADERS, ...PAGE_FETCH, Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ returnTo: '/' }) });
+      const started = await start(origin);
+      assert.equal(started.status, 503, 'start of a service that cannot trust the issuer');
+      // The issuer learns of the broken handshake on its own socket, in no order with the service's answer.
+      const deadline = Date.now() + HANDSHAKE_TIMEOUT_MS;
+      while (issuer.handshakeFailures.length === 0) {
+        assert.ok(Date.now() < deadline, `the issuer saw no handshake broken off within ${HANDSHAKE_TIMEOUT_MS} ms: the service did not reach it`);
+        await pause(POLL_MS);
+      }
       const seen = issuer.requests.slice(from);
       say(`control, the service without the anchors file: start answered ${started.status}; the issuer saw: ${show(seen)}; handshakes broken off: ${issuer.handshakeFailures.length}`);
-      assert.equal(started.status, 503, 'start of a service that cannot trust the issuer');
       assert.deepEqual(seen, [], 'no request reaches an issuer that the service does not trust');
-      assert.ok(issuer.handshakeFailures.length > 0, 'the service reached the issuer and broke the handshake off');
     });
-    say('passed');
   } finally {
     if (issuer !== null) await issuer.stop();
+  }
+}
+
+async function startWithSystemAnchors({ service, executable, directory, children, secretFile }, issuer) {
+  const document = await exchange(issuer + DISCOVERY_PATH, { method: 'GET', headers: { Accept: 'application/json' }, body: null, anchors: null });
+  assert.equal(document.status, 200, `this script's own read of ${issuer}${DISCOVERY_PATH} answered ${document.status}`);
+  const endpoint = JSON.parse(document.body).authorization_endpoint;
+  assert.ok(typeof endpoint === 'string' && endpoint.startsWith('https://'), 'the discovery document names an authorization endpoint');
+  say(`the discovery document of ${issuer} names the authorization endpoint ${endpoint}`);
+  const block = { otherwise: 'deny', providers: [provider({ issuer, clientId: CLIENT_ID, clientSecretFile: secretFile })], rules: [] };
+  await withService({ service, executable, directory, name: 'system-anchors', port: await freePort(), block, children }, async ({ origin }) => {
+    const started = await start(origin);
+    say(`the service without an anchors file: start answered ${started.status}`);
+    assert.equal(started.status, 200, `start answered ${started.status} ${started.body}`);
+    const { location } = JSON.parse(started.body);
+    say(`start sends the browser to ${new URL(location).origin}${new URL(location).pathname}`);
+    assert.ok(location.startsWith(`${endpoint}?`), `start sends the browser to ${location}, not to the authorization endpoint`);
+  });
+}
+
+async function main() {
+  const [serviceName, executablePath, ...mode] = process.argv.slice(2);
+  assert.ok(SERVICES.includes(serviceName) && executablePath !== undefined && path.isAbsolute(executablePath) &&
+    (mode.length === 0 || (mode.length === 2 && mode[0] === '--system-anchors')), `Usage: sso-smoke.mjs <${SERVICES.join('|')}> <absolute executable> [--system-anchors <issuer>]`);
+  const service = await import(`./sso-smoke-${serviceName}.mjs`);
+  const executable = await realpath(executablePath);
+  say(`${serviceName}: ${executable}`);
+
+  // A signal ends the run as a failure does: the service stopped, the directory with the run's keys and secret removed.
+  const children = new Set();
+  let directory = null;
+  for (const signal of SIGNALS) {
+    process.once(signal, () => {
+      for (const child of children) child.kill('SIGKILL');
+      if (directory !== null) rmSync(directory, { recursive: true, force: true });
+      say(`stopped by ${signal}`);
+      process.exit(1);
+    });
+  }
+  directory = await mkdtemp(path.join(tmpdir(), 'sso-smoke-'));
+  try {
+    const secretFile = path.join(directory, 'client-secret');
+    const secret = randomBytes(24).toString('base64url');
+    await writeFile(secretFile, secret, { mode: 0o600 });
+    const scene = { service, executable, directory, children, secretFile, secret };
+    if (mode.length === 0) await signInWithControls(scene);
+    else await startWithSystemAnchors(scene, mode[1]);
+    say('passed');
+  } finally {
     await rm(directory, { recursive: true, force: true });
   }
 }
