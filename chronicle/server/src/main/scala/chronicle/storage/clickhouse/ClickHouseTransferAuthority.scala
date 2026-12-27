@@ -396,6 +396,9 @@ private[clickhouse] final class ClickHouseTransferAuthority(deployment: ClickHou
     case _ => throw TransferFailure(Refusal.InvalidBytes,Some(o.parent.kind))
   }
   def checkProducts(unit: ReadView, at: ExportWitness.Target, after: Option[Bytes], bounds: Bounds): Option[Bytes] = {
+    // No kind of the manifest carries the identities of provider sign-in, and a page of the accounts keeps the records
+    // of its own kind alone: a store that holds one is refused before a page of it is read.
+    if (after.isEmpty) check(prefixes.nativeCount(unit,at.head,ponygirls.auth.clickhouse.AccountKinds.Identity) == 0L,Refusal.SourceLayout)
     val (i,key) = after.fold(0 -> Option.empty[String]) { p =>
       val s = new String(p.toArray,UTF_8); val cut = s.indexOf(':'); s.take(cut).toInt -> Option.when(s.length > cut+1)(s.drop(cut+1))
     }

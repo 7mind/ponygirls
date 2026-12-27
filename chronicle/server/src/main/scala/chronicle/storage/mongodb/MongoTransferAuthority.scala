@@ -216,7 +216,11 @@ private[mongodb] final class MongoTransferAuthority(declared: Map[String, Declar
     def mutations(last: Option[String]): Option[Bytes] =
       validateMutationIds(unit, last).map(id => utf8("mutation:" + id)).orElse(members(None))
     after.map(b => new String(b.toArray, UTF_8)) match {
-      case None => mutations(None)
+      case None =>
+        // No kind of the manifest carries the identities of provider sign-in, and a page of the accounts ends at the
+        // next kind's position: a store that holds one is refused before a page of it is read.
+        if (unit.in(Catalogue.Identities).first(Query.all).nonEmpty) throw TransferFailure(Refusal.SourceLayout)
+        mutations(None)
       case Some(s) if s.startsWith("mutation:") => mutations(Some(s.stripPrefix("mutation:")))
       case Some(s) if s.startsWith("member:") => members(Some(s.stripPrefix("member:")))
       case _ => throw TransferFailure(Refusal.InvalidCursor)

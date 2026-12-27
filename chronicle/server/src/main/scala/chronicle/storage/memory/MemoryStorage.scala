@@ -2,6 +2,8 @@ package chronicle.storage.memory
 
 import chronicle.*
 import java.time.Clock
+import ponygirls.auth.sso.SignInProviders
+import ponygirls.runtime.CheckedIO
 
 /** Owns one Chronicle archive in the process. Its ports share sources, publications, jobs, authority and epochs;
   * the request archive and the worker archive are two handles to the same state. Start `lifecycle` before serving.
@@ -49,6 +51,9 @@ final class MemoryStorage private[chronicle] (state: MemoryArchive,config: Confi
   private[chronicle] def rawsWithWindow(windowBytes: Int): RawStore = state.raws(windowBytes)
   private[chronicle] def uploadsFor(settings: Config,policy: UploadPolicy): UploadStore = state.uploads(settings,policy)
   private[chronicle] def authFor(declared: Config,budget: JobBudget): Auth = Auth.over(accounts,mutations,declared,budget,clock,passwords)
+  /** [[authFor]] with the registry of the process's identity providers: the `Auth` of a process that serves. */
+  private[chronicle] def authFor(declared: Config,budget: JobBudget,providers: SignInProviders[CheckedIO]): Auth =
+    Auth.over(accounts,mutations,declared,budget,clock,passwords,providers)
   private[chronicle] def authorize(withAuth: Auth,readingEpochs: AccessEpochs): RunAuthorization =
     new MemoryRunAuthorization(state,withAuth,readingEpochs)
   private[chronicle] def activityFor(profiles: IndexProfileCatalog,view: ActivityClaimOrderView,observed: Clock): ActivityIndex =

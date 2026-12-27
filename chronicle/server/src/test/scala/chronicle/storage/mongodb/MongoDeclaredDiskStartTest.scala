@@ -291,6 +291,20 @@ final class MongoDeclaredDiskStartTest extends munit.FunSuite {
     }
     intercept[ByteFailure.Binding](f.store().read(MongoFilePlacement.binding))
   }
+  test("an installed file archive that the release before laid out is served again, and its start makes the collection that release had not") {
+    timed("the release before, on a file root") { f => DiskByteFixture.unbound { root =>
+      val identities = "ponygirls_account_identities"
+      val target = onDisk(f, root)
+      val witness = launch(target, root, resolution(target)).unsafeRunSync()
+      dropped(f, identities)
+      val names = f.collections
+      assertEquals(standing(target), Standing.Joined)
+      assertEquals(f.collections, names, "observation makes nothing")
+      assertEquals(launch(target, root, resolution(target)).unsafeRunSync(), witness)
+      assertEquals(f.collections, names + identities)
+    }}
+  }
+
   refusal("an installed file archive whose extent catalogue is incomplete", Standing.Unsafe(Reason.Incomplete)) { (f, root) =>
     install(f, root)
     dropped(f, MongoExtentRows.Objects.name)

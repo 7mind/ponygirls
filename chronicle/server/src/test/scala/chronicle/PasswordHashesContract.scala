@@ -9,7 +9,8 @@ import izumi.distage.model.exceptions.runtime.ProvisioningException
 import izumi.distage.testkit.model.TestConfig
 import java.nio.file.{Files, Path}
 import ponygirls.auth.{AccountFailure, AccountJson, Secrets}
-import ponygirls.runtime.RuntimeFailure
+import ponygirls.auth.sso.{IdentityProviders, SignInProviders}
+import ponygirls.runtime.{CheckedIO, RuntimeFailure}
 import ponygirls.storage.Store
 import ponygirls.testkit.{BackendSpec, CatsFixture}
 import zio.ZIO
@@ -48,7 +49,11 @@ abstract class PasswordHashesContract extends BackendSpec {
   override protected def config: TestConfig = {
     val base = super.config
     base.copy(activation = base.activation ++ Store.activation(Store.Memory) ++ PasswordInput.activation(input),
-      moduleOverrides = base.moduleOverrides ++ StoreModules.production ++ new ModuleDef {
+      // The process's identity providers are a Cats resource in the production graph, which this graph, under another
+      // effect, cannot acquire itself: it is given them as it is given its fixture.
+      moduleOverrides = base.moduleOverrides ++ StoreModules.production.overriddenBy(new ModuleDef {
+        make[SignInProviders[CheckedIO]].fromResource((cats: CatsFixture) => cats.managed(IdentityProviders.resource))
+      }) ++ new ModuleDef {
         make[PasswordFixture].fromResource((cats: CatsFixture) => cats.managed(fixture))
         make[Config].from((f: PasswordFixture) => f.config)
         make[PasswordHashes.Supplied].from((f: PasswordFixture) => f.supplied)

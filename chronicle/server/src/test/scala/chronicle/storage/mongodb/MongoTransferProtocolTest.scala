@@ -548,6 +548,19 @@ final class MongoTransferProtocolTest extends ServerSuite {
     }.unsafeRunSync()
   }
 
+  database.test("readback of a target that holds an identity of provider sign-in is refused, and of the same target without one is taken") { db =>
+    fixture(db) { (source, target, admission, manifest) =>
+      val r = admission.reservation
+      for {
+        _ <- target.reserve(admission)
+        _ <- copyAndFill(source, target, r)
+        _ <- target.exporting(Single)(ReadbackWitness.scan(manifest, _, Single))
+        _ <- native(db)(_.getCollection(Catalogue.Identities).insertOne(new org.bson.Document("_id", "0" * 64)))
+        _ <- expect(target.exporting(Single)(ReadbackWitness.scan(manifest, _, Single)), Refusal.SourceLayout)
+      } yield ()
+    }.unsafeRunSync()
+  }
+
   database.test("disable over verified wins on both standings after reopen") { db =>
     fixture(db) { (source, target, admission, manifest) =>
       val r = admission.reservation

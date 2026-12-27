@@ -236,7 +236,8 @@ private[mongodb] object MongoDeclaredBootstrap {
     * root) or neither; a missing or damaged binding of an installed disk archive is `Placement`, never made again. */
   private def laid(unit: ReadUnit, observed: MongoInventory.Database, disk: Boolean): Standing = {
     def holds(code: String)(check: => Unit): Boolean = try { check; true } catch { case error: DomainError if error.code == code => false }
-    val complete = holds(MongoSearchStartup.BareLayoutRequired)(Catalogue.requireBare(observed))
+    // The joined start that follows a Bare, Reserved or Joined standing makes what a release added to the catalogue.
+    val complete = holds(MongoSearchStartup.BareLayoutRequired)(Catalogue.requireLaid(observed))
     def placed: Standing = {
       val root = if (disk) MongoFilePlacement.binding(unit) else None
       MongoFilePlacement.requirePlacement(unit, root)

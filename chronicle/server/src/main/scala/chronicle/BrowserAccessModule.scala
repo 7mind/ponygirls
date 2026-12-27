@@ -4,7 +4,8 @@ import cats.effect.IO
 import chronicle.api.LoginRequest
 import distage.{Lifecycle,ModuleDef,TagKK}
 import java.time.Clock
-import ponygirls.auth.{AccountCredential,AccountModule,AccountProblem,AccountReply,AccountRequest,AccountUser,AttemptLimiter,CredentialGate,ImperativeAccountApi,LoginAttempt,PasswordDerivations}
+import ponygirls.auth.{AccountCredential,AccountModule,AccountProblem,AccountReply,AccountRequest,AccountUser,AttemptLimiter,CredentialGate,ImperativeAccountApi,LoginAttempt,PasswordDerivations,SignInApi}
+import ponygirls.auth.sso.SignInProviders
 import ponygirls.runtime.CheckedIO
 
 private[chronicle] object BrowserAccessModule extends ModuleDef {
@@ -19,6 +20,10 @@ private[chronicle] object BrowserAccessModule extends ModuleDef {
   make[CredentialGate].fromResource(Lifecycle.makePair(CredentialGate.resource.allocated))
   make[PasswordDerivations].fromValue(Auth.derivations)
   make[ImperativeAccountApi]
+  // Provider sign-in: the shared dispatcher over the registry in which `Auth` built the configured providers.
+  include(AccountModule.signIn[CheckedIO])
+  make[SignInProviders[CheckedIO]].from((auth: Auth) => auth.providers)
+  make[SignInApi]
   make[BrowserCredentials[CheckedIO]].from[ChronicleBrowserCredentials]
 
   /** A transaction has already committed or rolled back before a refusal crosses this boundary. */

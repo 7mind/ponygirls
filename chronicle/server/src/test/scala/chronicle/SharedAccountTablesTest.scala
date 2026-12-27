@@ -21,13 +21,18 @@ import ponygirls.auth.AccountSql
 final class SharedAccountTablesTest extends munit.FunSuite {
   import OwnedDatabase.{connected,service}
   private val tables=List("ponygirls_account_schema","ponygirls_account_sessions","ponygirls_account_tokens","ponygirls_account_users")
+  /** Which relations are the shared account tables: the four of `tables`, by name. Their common prefix selected
+    * exactly them until provider sign-in; `ponygirls_account_identities` has the prefix too and is a table of the
+    * imperative accounts (ImperativeAccountSql.initialize makes it, AccountSql.initialize does not), one of the
+    * service's other tables here as `ponygirls_imperative_users` is. */
+  private val named=tables.map(table => s"'$table'").mkString("c.relname IN(",",",")")
   /** The key of the start lock (PostgresLifecycle.start). */
   private val startLock=71393721L
   private def created[A](run: Config => A): A = OwnedDatabase.created("shared_accounts")(run)
   /** What the catalog says of the shared account tables: every column, constraint and index by its definition, and the
     * rows of the account schema's ledger. */
   private def defined(c: Connection): List[String] = {
-    val shared="c.relnamespace=current_schema()::regnamespace AND c.relkind='r' AND c.relname LIKE 'ponygirls\\_account\\_%'"
+    val shared=s"c.relnamespace=current_schema()::regnamespace AND c.relkind='r' AND $named"
     Sql.rows(c,s"""SELECT c.relname||' column '||a.attnum||' '||a.attname||' '||format_type(a.atttypid,a.atttypmod)||CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END
         ||coalesce(' DEFAULT '||pg_get_expr(d.adbin,d.adrelid),'')
       FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum WHERE $shared
@@ -39,7 +44,7 @@ final class SharedAccountTablesTest extends munit.FunSuite {
   }
   /** The shared tables that exist, each with what identifies its storage (a table made again or written again has another). */
   private def stored(c: Connection): List[(String,Long,Long)] =
-    Sql.rows(c,"SELECT c.relname,c.oid::bigint,pg_relation_filenode(c.oid)::bigint FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='r' AND c.relname LIKE 'ponygirls\\_account\\_%' ORDER BY 1")(r => (r.getString(1),r.getLong(2),r.getLong(3)))
+    Sql.rows(c,s"SELECT c.relname,c.oid::bigint,pg_relation_filenode(c.oid)::bigint FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='r' AND $named ORDER BY 1")(r => (r.getString(1),r.getLong(2),r.getLong(3)))
   private def counts(c: Connection): Map[String,Int] =
     tables.filterNot(_=="ponygirls_account_schema").map(table => table -> Sql.one(c,s"SELECT count(*) FROM $table")(_.getInt(1)).get).toMap
   private val empty=Map("ponygirls_account_sessions"->0,"ponygirls_account_tokens"->0,"ponygirls_account_users"->0)
@@ -47,7 +52,7 @@ final class SharedAccountTablesTest extends munit.FunSuite {
   private val installed=empty+("ponygirls_account_users"->3)
   /** Every other table of the service, each with its identity: a start that leaves them makes none again. */
   private def others(c: Connection): List[(String,Long)] =
-    Sql.rows(c,"SELECT c.relname,c.oid::bigint FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='r' AND c.relname NOT LIKE 'ponygirls\\_account\\_%' ORDER BY 1")(r => (r.getString(1),r.getLong(2)))
+    Sql.rows(c,s"SELECT c.relname,c.oid::bigint FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='r' AND NOT $named ORDER BY 1")(r => (r.getString(1),r.getLong(2)))
   /** The library's definition: what its initialiser makes in a database that has nothing else. */
   private lazy val library: List[String] = created { config => connected(config) { c =>
     c.setAutoCommit(false); AccountSql.initialize(c); c.commit()

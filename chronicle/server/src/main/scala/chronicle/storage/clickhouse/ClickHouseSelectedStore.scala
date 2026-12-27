@@ -10,9 +10,11 @@ import chronicle.storage.transfer.{Manifest, Refusal}
 import java.time.Clock
 import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
+import ponygirls.auth.sso.SignInProviders
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseWait, EngineConfig, ReadView}
 import ponygirls.retrieval.{AdoptedManifest, Adoption, EmbeddingManifest}
 import ponygirls.retrieval.clickhouse.ClickHouseManifestLedger
+import ponygirls.runtime.CheckedIO
 import ponygirls.runtime.StartFailure.stage
 
 /** Ports derived from a single admitted archive. In particular no graph binding opens a client or a file root. */
@@ -28,7 +30,8 @@ private[chronicle] final class ClickHouseSelectedStore private (private[clickhou
   def epochs: AccessEpochs = native
   def raw(policy: RawStream.Policy): RawStore = native.rawStore(policy.epochWindowBytes)
   def uploads(policy: UploadPolicy): UploadStore = native.uploadStore(policy)
-  def auth(jobs: JobBudget, clock: Clock): Auth = Auth.over(native.accounts, native.mutations, config, jobs, clock)
+  def auth(jobs: JobBudget, clock: Clock, providers: SignInProviders[CheckedIO]): Auth =
+    Auth.over(native.accounts, native.mutations, config, jobs, clock, PasswordHashes.Files, providers)
   def authorization(auth: Auth): RunAuthorization = native.authorization(auth)
   def collectors: CollectorProgressStore = new ClickHouseCollectorProgress(native)
   def maintenance: StorageMaintenance = native.maintenance
