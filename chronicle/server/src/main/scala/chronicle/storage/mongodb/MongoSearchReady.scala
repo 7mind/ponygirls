@@ -150,6 +150,8 @@ private[chronicle] object MongoSearchReady {
   private def reserve(settings: Settings, store: MongoStore, path: Path, resolved: MongoSearchStartup.Resolved,
       access: DiskAccess): DiskPlan = {
     store.read(MongoSearchStartup.requireBareOn)
+    // The start of an archive that is laid out: as the joined start it leads to (LifecyclePorts.startJoined).
+    Catalogue.ensureAdded(store.direct)
     val observed = inventory(settings)
     Catalogue.requireBare(observed)
     val archive = observed.runtime.flatMap(_.uuid).getOrElse(MongoFilePlacement.invalidSelection())

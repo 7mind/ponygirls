@@ -388,7 +388,9 @@ is refused as `WrongRetirement`. A cleanup that is still pending is finished by 
 **Refusals and remedies.** `NotReady`: this release does not carry the target. `Placement`: the source keeps bytes
 outside the database; leave it. `Deployment` and `AccountKey`: the configuration differs in policy, embedding, users,
 tokens or account key from the saved one; restore the original configuration. `SourceLayout`: start this release once
-(`migrate`) before the first freeze; or the scratch holds something that is not this transfer's. `SourceChanged`: the UUID
+(`migrate`) before the first freeze; or the scratch holds something that is not this transfer's; or the source holds
+an identity of provider sign-in (a row of `ponygirls_account_identities`), which no transfer of this release carries: it
+is refused before anything is exported, and so is the readback of a target that holds one. `SourceChanged`: the UUID
 is consumed or the source is in another state; read the mode against the state. `SourceBusy`, `Interrupted`: retry.
 `LiveWork`: drain jobs and uploads. `TargetOccupied`, `TargetChanged`, `WrongReservation`: the target is not the empty
 database this transfer reserved (a replacement keeps the name, not the identity). `resume` and `cancel` open the target
