@@ -1,6 +1,9 @@
 // An OpenID Connect issuer for end-to-end runs of provider sign-in (shared/service-auth/README.md, "Provider sign-in"):
-// the authorization-code flow with PKCE over HTTPS, an RS256 ID token, and no page. The authorization endpoint signs
-// in the person its caller selected. It runs in the caller's process and is steered through the returned object.
+// the authorization-code flow with PKCE over HTTPS and an RS256 ID token. The authorization endpoint signs in the
+// person its caller selected, with no question. It answers with the redirect to the client at once
+// (`authorization: 'redirect'`), or with a page whose one link goes there (`authorization: 'page'`): a browser that
+// follows the link makes the return a navigation that the issuer's site started, as a provider with a sign-in page
+// does. It runs in the caller's process and is steered through the returned object.
 //
 // It refuses what an issuer refuses, so that a service that does a step wrongly fails the run: a client it does not
 // know or that authenticates wrongly, a redirect address other than the registered one, a request without `openid`,
@@ -30,6 +33,10 @@ const CERTIFICATE_DAYS = '2';
 const TOKEN_SECONDS = 300;
 const BODY_LIMIT = 64 * 1024;
 const CLIENT_METHODS = ['basic', 'post'];
+const AUTHORIZATION_ANSWERS = ['redirect', 'page'];
+// The link of the authorization page.
+export const ISSUER_CONTINUE = 'a[data-issuer-continue]';
+const attribute = text => text.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
 
 const base64url = value => Buffer.from(value).toString('base64url');
 const sameText = (left, right) => {
@@ -56,9 +63,11 @@ async function certificate(directory, host, address) {
 }
 
 // `clients`: [{ id, secret, authentication: 'basic' | 'post', redirect }], the registrations. `host` is the name in
-// the issuer's URL and in the certificate; `address` is where it listens.
-export async function startIssuer({ directory, host, address, clients }) {
+// the issuer's URL and in the certificate; `address` is where it listens; `authorization` is how the authorization
+// endpoint answers: 'redirect' or 'page'.
+export async function startIssuer({ directory, host, address, clients, authorization }) {
   assert.ok(path.isAbsolute(directory), 'directory is absolute');
+  assert.ok(AUTHORIZATION_ANSWERS.includes(authorization), `unknown authorization answer ${authorization}`);
   for (const client of clients) assert.ok(CLIENT_METHODS.includes(client.authentication), `unknown client authentication ${client.authentication}`);
   const tls = await certificate(directory, host, address);
   const signing = { published: generateKeyPairSync('rsa', { modulusLength: RSA_BITS }), unpublished: generateKeyPairSync('rsa', { modulusLength: RSA_BITS }) };
@@ -110,7 +119,9 @@ export async function startIssuer({ directory, host, address, clients }) {
       codes.set(code, { client: client.id, redirect, challenge, nonce, person: selected, signer, used: false });
       back.searchParams.set('code', code);
     }
-    return { status: 302, headers: { Location: back.href }, body: '' };
+    if (authorization === 'redirect') return { status: 302, headers: { Location: back.href }, body: '' };
+    return { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+      body: `<!doctype html><title>e2e issuer</title><a data-issuer-continue href="${attribute(back.href)}">Continue</a>` };
   };
 
   const token = (request, form) => {
