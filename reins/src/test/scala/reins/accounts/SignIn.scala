@@ -32,6 +32,41 @@ private object SignIn {
   val DeclaredIdentity: String = """auth.users = [{ id = fixture-admin, userType = human, displayName = Fixture, tokens = [], enabled = true, admin = true,
     identities = [{ provider = people, subject = subject-of-dana }] }]"""
 
+  /** The example of `reins/accounts.md`, with `secret` for both of its secret files. */
+  def documented(secret: String): String = s"""
+    sessionDays = 7
+    otherwise = "deny"
+    passwordForm = "shown"
+    providers = [
+      { name = "work", kind = "oidc", enabled = true, label = "Work account",
+        settings { issuer = "https://login.example.org", clientId = "reins",
+                   clientSecretFile = "$secret" } },
+      { name = "github", kind = "github", enabled = true, label = "GitHub",
+        settings { clientId = "0123456789abcdef0123", clientSecretFile = "$secret",
+                   organisations = [{ login = "acme", id = 1234567 }] } }
+    ]
+    rules = [
+      { name = "acme", provider = "github", asserted { organisation = ["acme"] }, outcome = "review" },
+      { name = "one-contractor", provider = "work", identity { subject = "7654321" }, outcome = "admit" }
+    ]"""
+  /** The members and shapes that the Nix module renders and `documented` does not have: the origin, the empty objects
+    * and the empty list of options left alone, a list of texts, a nested object, a provider switched off, `everyone`. */
+  def rendered(origin: String, secret: String): String = s"""
+    origin = "$origin"
+    sessionDays = 30
+    otherwise = "review"
+    passwordForm = "folded"
+    providers = [
+      { name = "work", kind = "oidc", enabled = false, label = "Work account",
+        settings { issuer = "https://login.example.org", clientId = "reins", clientAuthentication = "post", clientSecretFile = "$secret",
+                   endpoints { authorization = "https://login.example.org/authorize", token = "https://login.example.org/token",
+                               jwks = "https://login.example.org/keys" },
+                   scopes = ["openid", "email"], authorizationParameters {}, claims {}, asserted {} } },
+      { name = "github", kind = "github", enabled = true, label = "GitHub",
+        settings { clientId = "0123456789abcdef0123", clientSecretFile = "$secret", organisations = [] } }
+    ]
+    rules = [{ name = "all-at-work", provider = "work", everyone = true, outcome = "deny" }]"""
+
   def decode(hocon: String): AccountsConfig = summon[DIConfigReader[AccountsConfig]]
     .decodeConfig(ConfigFactory.parseString(hocon).withFallback(ConfigFactory.parseResources("common-reference.conf")).resolve().getConfig("auth")).get
   /** `base` with provider sign-in as `block` states it. */

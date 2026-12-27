@@ -9,10 +9,11 @@ import io.circe.Json
 import izumi.distage.testkit.model.TestConfig
 import izumi.distage.testkit.scalatest.Spec2
 import java.net.URI
+import java.nio.file.Files
 import java.time.Instant
 import org.http4s.{Header, Headers, Method, Request, Response, SameSite, Status, Uri}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountEventKind, AccountJson, AccountSql, ImperativeAccountSql, IndexingAccountEndpoint, Totp}
+import ponygirls.auth.{AccountEventKind, AccountJson, AccountSql, ImperativeAccountSql, IndexingAccountEndpoint, Secrets, Totp}
 import ponygirls.auth.http4s.AccountPlane
 import scala.util.Using
 import zio.{Task, ZIO}
@@ -354,6 +355,57 @@ final class AccountsMemorySpec extends AccountsContract {
           assert(member.contains("auth.accounts.sso.colour"))
           assert(unknownKind.contains("auth.accounts.sso.providers[0].kind") && !unknownKind.contains(kind))
           assert(unknownProvider.contains("auth.accounts.sso.rules[0].provider") && !unknownProvider.contains(provider))
+        }
+      } yield ())
+    }
+
+    "be read from HOCON with its numbers, lists and objects, as an administrator is then shown it" in { () =>
+      val secrets = Resource.make(IO.blocking(Files.createTempDirectory("reins-sso-")))(dir => IO.blocking {
+        Files.deleteIfExists(dir.resolve("client-secret"))
+        Files.delete(dir)
+      }).evalMap(dir => IO.blocking(Files.writeString(dir.resolve("client-secret"), Secrets.generate()).toString))
+      def shown(block: String): IO[Json] = loaded(block).use { accounts =>
+        val c = new Client(accounts)
+        c.login.flatMap(admin => c.json(c.get("/admin/sign-in", admin.cookie), Status.Ok))
+      }
+      def setting(methods: Json, provider: String, name: String): Vector[String] = for {
+        found <- methods.hcursor.downField("providers").values.toVector.flatten if found.hcursor.get[String]("name").contains(provider)
+        entry <- found.hcursor.downField("settings").values.toVector.flatten if entry.hcursor.get[String]("name").contains(name)
+      } yield entry.hcursor.get[String]("value").toOption.get
+      def rule(methods: Json, name: String): Json =
+        methods.hcursor.downField("rules").values.toVector.flatten.filter(_.hcursor.get[String]("name").contains(name)).head
+      fromCats(secrets.use { secret =>
+        for {
+          documented <- shown(SignIn.documented(secret))
+          rendered <- shown(SignIn.rendered(demo.allowedOrigin, secret))
+          // Settings that are an empty object reach the kind, which misses its first member.
+          bare <- refusal(loaded("""providers = [{ name = "bare", kind = "github", enabled = true, label = "Bare", settings {} }]"""))
+          _ <- IO {
+            assert(bare.contains("auth.accounts.sso.providers[0].settings.clientId"))
+            assert(documented.hcursor.get[Int]("sessionDays").contains(7) && rendered.hcursor.get[Int]("sessionDays").contains(30))
+            assert(setting(documented, "github", "organisations") == Vector("acme") && setting(rendered, "github", "organisations") == Vector(""))
+            assert(rule(documented, "acme").hcursor.downField("asserted").downArray.get[Vector[String]]("values").contains(Vector("acme")))
+            assert(rule(documented, "one-contractor").hcursor.downField("identity").get[String]("subject").contains("7654321"))
+            assert(setting(rendered, "work", "scopes") == Vector("openid email") && setting(rendered, "work", "asserted") == Vector(""))
+            assert(rule(rendered, "all-at-work").hcursor.get[Boolean]("everyone").contains(true))
+            assert(rule(documented, "acme").hcursor.get[Boolean]("everyone").contains(false))
+          }
+        } yield ()
+      })
+    }
+
+    "refuse a provider's file in the Nix store, however the path is written, apart from a file that is missing" in { () =>
+      def withSecret(path: String): IO[String] = refusal(loaded(SignIn.documented(path)))
+      val stored = "/nix/store/00000000000000000000000000000000-credentials/client-secret"
+      val detour = "/run/../nix/store/00000000000000000000000000000000-credentials/client-secret"
+      val missing = "/run/reins-no-such-directory/client-secret"
+      fromCats(for {
+        direct <- withSecret(stored)
+        indirect <- withSecret(detour)
+        absent <- withSecret(missing)
+        _ <- IO {
+          assert(direct.contains("auth.accounts.sso.providers[0].settings.clientSecretFile") && direct == indirect && direct != absent)
+          assert(Vector(direct -> stored, indirect -> detour, absent -> missing).forall((message, path) => !message.contains(path)))
         }
       } yield ())
     }
