@@ -1015,6 +1015,8 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
   private def returning(provider: String,start: Started,id: String,host: String = "127.0.0.1:47329"): Request[IO] =
     withCookie(navigation(s"$SignIn/$provider/callback?code=$id&state=${start.state}",host),start.flow)
   private def sentTo(r: Response[IO]): List[String] = headerValues(r,"Location")
+  /** The names of the cookies an answer sets: a failure's text holds no value of one. */
+  private def cookiesSet(r: Response[IO]): List[String] = setCookies(r).map(_.takeWhile(_ != '='))
   private def sessionOf(r: Response[IO],name: String = "manure-dev"): Option[String] = setCookies(r).find(_.startsWith(name + "=")).map(value)
 
   test("provider sign-in from the start to the service's own routes: the callback arrives as a navigation of another site and sets the session beside the cleared flow cookie; the account it made is read, issues a token that the API takes, revokes it and signs out") {
@@ -1038,8 +1040,9 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
           assertEquals(setCookies(begun._3).map(_.dropWhile(_ != ';')),List("; Path=/; HttpOnly; SameSite=Lax; Max-Age=600"),"the flow cookie of a start")
           assert(setCookies(begun._3).head.startsWith("manure-dev-sso="),"the flow cookie is named after the session cookie of the request's class")
           assertEquals((done.status.code,sentTo(done)),(303,List("/#account-sso=ok&provider=people&user=stan")))
-          assertEquals(setCookies(done).toSet,Set(cookie + Renewed,"manure-dev-sso=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),"the callback's cookies")
-          assertEquals(setCookies(done).size,2)
+          assert(setCookies(done).toSet == Set(cookie + Renewed,"manure-dev-sso=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+            "the callback did not set the session cookie beside the cleared flow cookie")
+          assertEquals(cookiesSet(done).size,2)
           assertEquals((read._1,CurrentWire.parse(read._2).hcursor.downField("user").get[String]("id").toOption),(200,Some("stan")))
           assertEquals((issued._1,who._1,revoked._1,after._1,out._1,gone._1),(200,200,200,401,200,401))
           assertEquals(CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(who._2)).result.asInstanceOf[wire.Result.Identity].principal.userId,"stan")
@@ -1066,8 +1069,8 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
         approved <- answer(h,actor(withCookie(json(request(Method.POST,Root + "/admin/users/gail/approve",None,Some(Origin)),"{}"),admin),"loginonly"))
         again <- started(h,"people").flatMap(start => h.app.run(returning("people",start,"gail")))
         _ <- IO {
-          assertEquals((sentTo(gail),sessionOf(gail)),(List("/#account-sso=pending&provider=people&user=gail"),None))
-          assertEquals((sentTo(lee),sessionOf(lee)),(List("/#account-sso=refused&provider=people"),None))
+          assertEquals((sentTo(gail),sessionOf(gail).nonEmpty),(List("/#account-sso=pending&provider=people&user=gail"),false))
+          assertEquals((sentTo(lee),sessionOf(lee).nonEmpty),(List("/#account-sso=refused&provider=people"),false))
           assert(sessionOf(stan).nonEmpty,"the admitted person got no session")
           assertEquals(listed.get("gail"),Some((Some("pending"),Some("waiting"),Some("none"))))
           assertEquals(listed.get("stan"),Some((Some("active"),Some("admitted"),Some("none"))))
@@ -1086,7 +1089,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       val first = signInApp(f,registry,twoOrigins(f,None))
       val second = signInApp(f,registry,twoOrigins(f,Some(Second)))
       def refusedStart(h: Http,host: String,origin: String): IO[(Int,String,List[String])] =
-        answer(h,startRequest("people",host,origin)).map((status,body,response) => (status,body,setCookies(response)))
+        answer(h,startRequest("people",host,origin)).map((status,body,response) => (status,body,cookiesSet(response)))
       val forbidden = (403,failure("forbidden"),List.empty[String])
       for
         // More refused starts than a client's window holds: had one of them been counted, the start after them would wait.
@@ -1101,10 +1104,10 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
         landed <- second.app.run(returning("people",other,"stan","second.example.org:47329"))
         _ <- IO {
           assertEquals(elsewhere.distinct,Vector(forbidden))
-          assertEquals((astray._1,astray._2,setCookies(astray._3)),(404,failure("not-found"),Nil))
+          assertEquals((astray._1,astray._2,cookiesSet(astray._3)),(404,failure("not-found"),Nil))
           assertEquals((sentTo(home),sessionOf(home,"manure-http").nonEmpty),(List("/#account-sso=ok&provider=people&user=stan"),true))
           assertEquals(swapped,forbidden)
-          assertEquals((strayed._1,strayed._2,setCookies(strayed._3)),(404,failure("not-found"),Nil))
+          assertEquals((strayed._1,strayed._2,cookiesSet(strayed._3)),(404,failure("not-found"),Nil))
           assertEquals((sentTo(landed),sessionOf(landed,"manure-http").nonEmpty),(List("/#account-sso=ok&provider=people&user=stan"),true))
         }
       yield ()
@@ -1120,7 +1123,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       /** The status and the body of an answer that set no cookie, sent the browser nowhere and keeps the address to
         * itself. */
       def refused(service: Http,r: Request[IO]): IO[(Int,String)] = answer(service,r).map { (status,body,response) =>
-        assertEquals((headerValues(response,"Cache-Control"),headerValues(response,"Referrer-Policy"),setCookies(response),sentTo(response)),
+        assertEquals((headerValues(response,"Cache-Control"),headerValues(response,"Referrer-Policy"),cookiesSet(response),sentTo(response)),
           (List("no-store"),List("no-referrer"),Nil,Nil),s"the answer $status")
         (status,body)
       }
@@ -1130,8 +1133,8 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
         start <- started(h,"people")
         own = returning("people",start,"stan")
         state = "state=" + start.state
-        queries = Vector(s"code=stan&code=stan&$state",s"code=stan&$state&$state",s"code=stan&$state&error=a&error=b",s"code=stan&$state&iss=a&iss=b",
-          s"code=${"c" * 4097}&$state","code=stan&state=not-a-state")
+        queries = Vector("code twice" -> s"code=stan&code=stan&$state","state twice" -> s"code=stan&$state&$state","error twice" -> s"code=stan&$state&error=a&error=b",
+          "iss twice" -> s"code=stan&$state&iss=a&iss=b","a code beyond its bound" -> s"code=${"c" * 4097}&$state","a state of another form" -> "code=stan&state=not-a-state")
         _ <- Vector(
           "a second Sec-Fetch-Site" -> (more(own,"Sec-Fetch-Site","same-origin"),invalid),
           "the Origin of another site" -> (more(own,"Origin","https://elsewhere.example.org"),(403,failure("forbidden"))),
@@ -1145,7 +1148,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
           "a segment that is no provider's name" -> (returning("People",start,"stan"),notFound)).traverse_ { case (name,(asked,expected)) =>
             refused(h,asked).map(seen => assertEquals(seen,expected,name))
           }
-        _ <- queries.traverse_(query => refused(h,withCookie(navigation(s"$SignIn/people/callback?$query"),start.flow)).map(seen => assertEquals(seen,invalid,query.take(40))))
+        _ <- queries.traverse_((name,query) => refused(h,withCookie(navigation(s"$SignIn/people/callback?$query"),start.flow)).map(seen => assertEquals(seen,invalid,name)))
         // On a content host there is no account plane, and the routes of content answer; without the block there is
         // no such route.
         hosted <- refused(content,returning("people",start,"stan","0123456789abcdef0123456789abcdef.localhost:47329")).map(_._1)
@@ -1179,8 +1182,8 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
           assertEquals(flow.map(cookie => (cookie.startsWith("__Host-manure-sso="),cookie.dropWhile(_ != ';'))),List((true,"; Path=/; HttpOnly; SameSite=Lax; Max-Age=600; Secure")))
           assert(location.startsWith(s"$Https$SignIn/people/callback?"),"the redirect address is of the sign-in origin")
           val session = sessionOf(done,"__Host-manure").getOrElse(fail("no session cookie of the secure class"))
-          assertEquals(setCookies(done).toSet,Set(session + "; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=34560000",
-            "__Host-manure-sso=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"))
+          assert(setCookies(done).toSet == Set(session + "; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=34560000",
+            "__Host-manure-sso=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"),"the callback did not set the session cookie of the secure class beside the cleared flow cookie")
         }
       yield ()
     }
