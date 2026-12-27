@@ -84,7 +84,8 @@ private[haystack] object Refused {
     * configuration's (the configured providers, the allowed origins). */
   def fault(refused: SignInConfigFault): Fault = {
     val member = if (refused.member.startsWith("users.")) "auth." + refused.member else "auth.accounts." + refused.member
-    val own = member.endsWith(".kind") || member.contains(".settings")
+    // By the loader's own member, before the prefix: a declared user's id may hold any of these words.
+    val own = refused.member.matches("""sso\.providers\[\d+\]\.(kind|settings(\..*)?)""")
     Fault("config", member + ": " + (refused.reason match {
       case SignInConfigReason.Required => "required"
       case SignInConfigReason.Forbidden => "not allowed here"

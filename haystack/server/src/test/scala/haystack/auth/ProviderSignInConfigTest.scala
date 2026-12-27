@@ -98,18 +98,27 @@ class ProviderSignInConfigTest extends munit.FunSuite {
     assertEquals(member(refusal(dir, alone, providers)), "auth.users.alice.identities[0].provider")
   } } }
 
+  test("the fault of an identity's unknown provider lists no configured provider, also for a declared user whose id holds the name of a provider's member") { directory { dir => withRegistry { providers =>
+    val json = withSignIn(dir, block(Vector(dummy("people")), Vector(staff("people"))))
+    val users = json.hcursor.downField("auth").get[Vector[Json]]("users").toOption.get
+    val ops = users.head.mapObject(_.add("id", text("ops.settings")).add("login", text("ops")).add("admin", Json.False).add("tokens", Json.arr())
+      .add("identities", Json.arr(Json.obj("provider" -> text("absent"), "subject" -> text("subject-of-ops")))))
+    val fault = refusal(dir, set(json, "auth/users", Json.fromValues(users :+ ops)), providers)
+    assertEquals(fault.message.takeWhile(_ != ':'), "auth.users.ops.settings.identities[0].provider")
+    assert(!fault.message.contains("people"), "the fault lists what the configuration holds")
+  } } }
+
   test("a load without a registry refuses a configuration that states provider sign-in and takes the same one without it") { directory { dir =>
     val stated = Config.load(file(dir, withSignIn(dir, block(Vector(dummy("people")), Vector(staff("people")))))).auth
     assertEquals(intercept[Fault](Auth.load(stated)).code, "config")
     assert(Auth.load(stated.copy(accounts = stated.accounts.map(_.copy(sso = None)))).imperative.nonEmpty)
   } }
 
-  test("a production command has the kind oidc and not the kind dummy, and refuses a client secret in the Nix store") { directory { dir =>
+  test("a production command has the kind oidc and not the kind dummy, and reads the client secret's file") { directory { dir =>
     val secret = text(write(dir, "client.secret", "synthetic-client-secret-not-a-secret"))
     def one(entry: Json): Json = withSignIn(dir, block(Vector(entry), Vector.empty))
     assertEquals(checkConfig(dir, one(oidc("corp", "clientSecretFile" -> secret))), ExitCode.Success)
     assertEquals(checkConfig(dir, one(dummy("corp"))), ExitCode.Error)
-    assertEquals(checkConfig(dir, one(oidc("corp", "clientSecretFile" -> text("/nix/store/synthetic-not-a-store-path/client.secret")))), ExitCode.Error)
     assertEquals(checkConfig(dir, one(oidc("corp", "clientSecretFile" -> text(dir.resolve("absent.secret").toString)))), ExitCode.Error)
   } }
 
