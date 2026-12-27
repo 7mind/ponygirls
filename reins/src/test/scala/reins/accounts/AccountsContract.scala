@@ -106,6 +106,12 @@ abstract class AccountsContract extends Spec2[zio.IO] {
       make[AccountsConfig].tagged(Repo.Prod).fromResource(lifecycle(OwnedPostgres.cluster(demo)))
       make[Running].tagged(Repo.Prod).fromResource((settings: AccountsConfig) => managed(audit => Accounts.postgres(settings, audit)))
       make[Accounts].from((scene: Running) => scene.accounts)
+      make[SignIn.Scene].tagged(Repo.Dummy).fromResource(
+        managed(audit => SignIn.registry.flatMap(Accounts.memory(SignIn.on(demo, SignIn.Block), audit, _))).map(new SignIn.Scene(_)))
+      make[SignIn.Scene].tagged(Repo.Prod).fromResource((settings: AccountsConfig) => managed { audit =>
+        val declared = SignIn.on(settings, SignIn.Block).copy(identities = SignIn.decode(SignIn.DeclaredIdentity).identities)
+        SignIn.registry.flatMap(Accounts.postgres(declared, audit, _))
+      }.map(new SignIn.Scene(_)))
     })
 
   "The shared account boundary" should {
@@ -259,6 +265,52 @@ abstract class AccountsContract extends Spec2[zio.IO] {
       })
     }
   }
+
+  "Provider sign-in" should {
+    "sign an admitted person in at the callback and serve that account at the browser door" in { (scene: SignIn.Scene) =>
+      val c = new Client(scene.running.accounts)
+      val visit = new SignIn.Visit(c)
+      fromCats(for {
+        admin <- c.login
+        session <- visit.arrive("stan").flatMap(visit.session)
+        access <- c.admitted(c.browser(session), Use.Browser)
+        _ <- IO(assert(access.actor == session.owner && session.owner != admin.owner))
+        _ <- c.reply(c.get("/admin/users", session.cookie), Status.Forbidden)
+        events <- scene.running.events
+        _ <- IO(assert(events.contains(AccountEventKind.SsoSignedIn.text)))
+      } yield ())
+    }
+
+    "leave a person for review without a session and waiting in the users list" in { (scene: SignIn.Scene) =>
+      val c = new Client(scene.running.accounts)
+      val visit = new SignIn.Visit(c)
+      fromCats(for {
+        outcome <- visit.arrive("gail")
+        _ <- IO(assert(outcome.word == "pending" && outcome.cookie.isEmpty))
+        admin <- c.login
+        listed <- c.json(c.get("/admin/users", admin.cookie), Status.Ok)
+        standing = listed.hcursor.downField("users").values.toVector.flatten.filter(
+          _.hcursor.downField("identities").values.exists(_.exists(_.hcursor.get[String]("subject").contains("subject-of-gail"))))
+          .map(_.hcursor.get[String]("standing").toOption)
+        _ <- IO(assert(standing == Vector(Some("waiting"))))
+      } yield ())
+    }
+
+    "let the provider's return past the same-origin rule, and nothing else" in { (scene: SignIn.Scene) =>
+      val c = new Client(scene.running.accounts)
+      val visit = new SignIn.Visit(c)
+      fromCats(for {
+        back <- visit.returning("ruth")
+        elsewhere = Vector("", "/policy", "/admin/sign-in", "/sso/people/start", "/sso/people/callback/again", "/sso/callback")
+        _ <- elsewhere.traverse_(path => c.reply(back.withUri(back.uri.withPath(Uri.Path.unsafeFromString(AccountPlane.AccountRoot + path))), Status.Forbidden))
+        _ <- c.reply(back.withMethod(Method.POST).putHeaders(c.origin), Status.Forbidden)
+        _ <- c.reply(back.putHeaders(header("Host", URI.create(scene.running.accounts.origin).getHost + ":5911")), Status.Forbidden)
+        _ <- c.reply(c.get("/policy"), Status.Ok)
+        session <- c.reply(back, Status.SeeOther).map(visit.outcome).flatMap(visit.session)
+        _ <- c.admitted(c.browser(session), Use.Browser)
+      } yield ())
+    }
+  }
 }
 
 final class AccountsMemorySpec extends AccountsContract {
@@ -281,6 +333,34 @@ final class AccountsMemorySpec extends AccountsContract {
         remote <- Accounts.memory(local.copy(allowedOrigin = "http://remote.invalid:8723"), _ => IO.unit).use_.attempt
         _ <- IO(assert(remote.left.toOption.exists(_.isInstanceOf[IllegalArgumentException])))
       } yield ())
+    }
+  }
+
+  "A block of provider sign-in" should {
+    def refusal(start: Resource[IO, Accounts]): IO[String] = start.use_.attempt.map {
+      case Left(refused: IllegalArgumentException) => refused.getMessage
+      case other => fail(s"not refused as a configuration fault: $other")
+    }
+    def loaded(block: String): Resource[IO, Accounts] = SignIn.registry.flatMap(Accounts.memory(SignIn.on(demo, block), _ => IO.unit, _))
+
+    "be refused with the member at fault and without its value" in { () =>
+      val kind = "carrier-pigeon"
+      val provider = "strangers"
+      fromCats(for {
+        member <- refusal(loaded(SignIn.Block + "\n colour = red"))
+        unknownKind <- refusal(loaded(SignIn.Block.replace("kind = dummy", s"kind = $kind")))
+        unknownProvider <- refusal(loaded(SignIn.Block.replace("name = staff, provider = people", s"name = staff, provider = $provider")))
+        _ <- IO {
+          assert(member.contains("auth.accounts.sso.colour"))
+          assert(unknownKind.contains("auth.accounts.sso.providers[0].kind") && !unknownKind.contains(kind))
+          assert(unknownProvider.contains("auth.accounts.sso.rules[0].provider") && !unknownProvider.contains(provider))
+        }
+      } yield ())
+    }
+
+    "have no dummy kind in the registry that the service builds for itself" in { () =>
+      fromCats(refusal(Accounts.memory(SignIn.on(demo, SignIn.Block), _ => IO.unit)).map(message =>
+        assert(message.contains("auth.accounts.sso.providers[0].kind"))))
     }
   }
 }
@@ -341,6 +421,17 @@ final class AccountsPostgresSpec extends AccountsContract {
         _ <- c.denied(c.request(Method.GET, "/api/v1/browser", c.origin, bearer(token)), Use.Browser, Status.Unauthorized)
         _ <- c.reply(c.post(s"/tokens/${OwnedPostgres.configuredId}/revoke", empty, admin.cookie, admin.binding), Status.Forbidden)
         _ <- bridge.current.map(value => assert(value))
+      } yield ())
+    }
+
+    "sign a declared user in by the identity that its configuration gives" in { (scene: SignIn.Scene) =>
+      val c = new Client(scene.running.accounts)
+      val visit = new SignIn.Visit(c)
+      fromCats(for {
+        admin <- c.login
+        session <- visit.arrive("dana").flatMap(visit.session)
+        _ <- IO(assert(session.owner == admin.owner))
+        _ <- c.reply(c.get("/admin/users", session.cookie), Status.Ok)
       } yield ())
     }
 
