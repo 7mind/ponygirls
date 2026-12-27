@@ -59,6 +59,7 @@ final class PoolWiringSuite extends FunSuite:
           make[Option[EmbeddingService]].fromValue(Some(embedding))
           make[Semaphore[IO]].fromValue(gate)
           make[CredentialGate].fromValue(credentials)
+          make[ponygirls.auth.sso.SignInProviders[ponygirls.runtime.CheckedIO]].fromValue(AccountFixture.noProviders)
         },ponygirls.storage.Store.activation(ponygirls.storage.Store.Postgres) ++ ponygirls.storage.Files.activation(ponygirls.storage.Files.Filesystem)).use { services => for
           // The graph without its start: the index is opened as a start of this configuration opens it.
           _ <- IO(services.postgresDiagnostics.get.search.open(BackendFixture.profile(config)))
@@ -103,6 +104,7 @@ final class PoolWiringSuite extends FunSuite:
           make[Option[EmbeddingService]].fromValue(None)
           make[Semaphore[IO]].fromValue(gate)
           make[CredentialGate].fromValue(credentials)
+          make[ponygirls.auth.sso.SignInProviders[ponygirls.runtime.CheckedIO]].fromValue(AccountFixture.noProviders)
         },ponygirls.storage.Store.activation(ponygirls.storage.Store.Postgres) ++ ponygirls.storage.Files.activation(ponygirls.storage.Files.Filesystem)).use { services =>
           /** The status, the body and the Retry-After of an answer. */
           def answered(r: Request[IO]): IO[(Status,String,Option[String])] = services.http.app.run(r).flatMap(response =>

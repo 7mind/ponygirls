@@ -3,7 +3,8 @@ package manure
 import cats.effect.IO
 import cats.syntax.all.*
 import distage.{Id,ModuleDef,TagKK}
-import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountReply,AccountRequest,AccountSession,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,ImperativeAccountApi,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,IndexingAccountTransactions,IndexingPolicy,IndexingPreferences,LoginAttempt,PasswordDerivations,PasswordHasher,SignedIn}
+import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountReply,AccountRequest,AccountSession,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,ImperativeAccountApi,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,IndexingAccountTransactions,IndexingPolicy,IndexingPreferences,LoginAttempt,PasswordDerivations,PasswordHasher,SignInApi,SignedIn}
+import ponygirls.auth.sso.{SignInAnswer,SignInReturn,SignInStart,SignInStarted}
 import ponygirls.runtime.CheckedIO
 import ponygirls.storage.StorageFailure
 
@@ -26,6 +27,9 @@ private[manure] object AccountModule extends ModuleDef:
   make[AttemptLimiter].from((limit: LoginWindow,clock: java.time.Clock) => new AttemptLimiter(AttemptLimiter.Capacity,limit.perMinute,clock))
   include(ponygirls.auth.AccountModule.checkedCredentials)
   make[ImperativeAccountApi]
+  // The dispatcher of provider sign-in, over the limits above, the clock above and the registry the graph is given.
+  include(ponygirls.auth.AccountModule.signIn[CheckedIO])
+  make[SignInApi]
   make[AccountDispatcher[CheckedIO]].from[SharedAccountDispatcher]
   make[Accounts]
   make[AccountPlane]
@@ -75,8 +79,12 @@ private[manure] sealed trait AccountDispatcher[F[+_,+_]]:
   def login(attempt: LoginAttempt,settings: ImperativeSettings,declared: DeclaredDirectory,core: AccountCore,
     fallback: (String,String,Option[String]) => F[AccountProblem,(AccountUser,AccountSession)],request: AccountRequest): F[AccountProblem,AccountReply]
   def gated[A](work: F[AccountProblem,A]): F[AccountProblem,Option[A]]
+  def signInStart(settings: Option[ImperativeSettings],request: SignInStart): F[AccountProblem,SignInStarted]
+  /** Its unit of work is one of `core`'s. A refusal is never its answer: the answer is the outcome then. */
+  def signInReturn(settings: Option[ImperativeSettings],core: AccountCore,request: SignInReturn): F[Nothing,SignInAnswer]
+  def signInMethods(settings: Option[ImperativeSettings],core: AccountCore,request: AccountRequest): F[AccountProblem,AccountReply]
 
-private final class SharedAccountDispatcher(metadata: Metadata,api: ImperativeAccountApi,gate: CredentialGate) extends AccountDispatcher[CheckedIO]:
+private final class SharedAccountDispatcher(metadata: Metadata,api: ImperativeAccountApi,signIn: SignInApi,gate: CredentialGate) extends AccountDispatcher[CheckedIO]:
   private def transactions(core: AccountCore): ImperativeTransactions = new ImperativeTransactions:
     def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] = metadata.transaction(tx => work(core(tx,derived)))
   def handle(settings: Option[ImperativeSettings],declared: DeclaredDirectory,core: AccountCore,request: AccountRequest): CheckedIO[AccountProblem,AccountReply] =
@@ -91,6 +99,12 @@ private final class SharedAccountDispatcher(metadata: Metadata,api: ImperativeAc
     val login: DeclarativeLogin = (name,password,previous) => fallback(name,password,previous).rethrow.map((user,session) => SignedIn(user,session))
     AccountIO.checked(api.login(attempt,settings,declared,transactions(core),login,request))
   def gated[A](work: CheckedIO[AccountProblem,A]): CheckedIO[AccountProblem,Option[A]] = AccountIO.checked(gate.run(work.rethrow))
+  def signInStart(settings: Option[ImperativeSettings],request: SignInStart): CheckedIO[AccountProblem,SignInStarted] =
+    AccountIO.checked(signIn.start(settings,request))
+  def signInReturn(settings: Option[ImperativeSettings],core: AccountCore,request: SignInReturn): CheckedIO[Nothing,SignInAnswer] =
+    signIn.complete(settings,transactions(core),request).map(Right(_))
+  def signInMethods(settings: Option[ImperativeSettings],core: AccountCore,request: AccountRequest): CheckedIO[AccountProblem,AccountReply] =
+    AccountIO.checked(signIn.methods(settings,transactions(core),request))
 
 /** Cats-facing edges of startup and HTTP; restore the original failure objects on the caller's fiber. */
 final class Accounts(private[manure] val service: AccountService[CheckedIO]):

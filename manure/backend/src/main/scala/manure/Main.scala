@@ -11,6 +11,7 @@ import manure.storage.clickhouse.StoreCollection
 import manure.storage.{ConfinedDirectory,RootLease,RootLocked,TransferFailure}
 import ponygirls.auth.CredentialGate
 import ponygirls.auth.boundary.DigestReader
+import ponygirls.auth.sso.{IdentityProviders,SignInProviders}
 import ponygirls.clickhouse.EngineConfig
 import ponygirls.runtime.{CatsIOInjector,CheckedIO,ProductionLauncher,ServerCommand,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage}
@@ -69,6 +70,8 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
     // These configuration refusals name only fixed keys and adapters, never values.
     case f: TransferFailure => (f.code,f.detail)
     case f: FilesConfigurationFailure => ("configuration",f.detail)
+    // A fault of the block of provider sign-in: the code of a configuration that is refused, and the member's name.
+    case f: SignInConfigurationFailure => ("bad-envelope",f.detail)
     case DomainError(EmbeddingIdentity.Refused,_) => (EmbeddingIdentity.Refused,EmbeddingIdentity.RefusedMessage)
     case d: DomainError => (d.code,d.code)
     // The embedding service's side of a start (`model-identity-unknown`, `config`): the fixed code, never the detail.
@@ -132,10 +135,15 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
     * brought up without a profile, and the manifest's ledger is neither read nor written. `lines` is given what the
     * start writes beside its failure, and afterwards each transition of the embedding service's binding. */
   private[manure] def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,RuntimeServices] =
-    buildResources(config,recover,provider,embedding(config,watch,lines),lines,identity,None)
+    buildResources(config,recover,provider,embedding(config,watch,lines),lines,identity,None,None)
+  /** `serve`'s resources over `providers` in the place of the registry of identity providers that a command builds
+    * for itself, which has the kinds of production alone: a suite's registry, which may have the kind `dummy`. */
+  private[manure] def resourcesWithProviders(config: Config,providers: SignInProviders[CheckedIO]): Resource[IO,RuntimeServices] =
+    buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),embedding(config,SearchEmbedding.Watch.production,standardError),
+      standardError,identity,None,Some(providers))
   private def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],
     embeddings: => Resource[IO,Option[EmbeddingService]],lines: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig,
-    localDigests: Option[DigestReader]): Resource[IO,RuntimeServices] = for
+    localDigests: Option[DigestReader],localProviders: Option[SignInProviders[CheckedIO]]): Resource[IO,RuntimeServices] = for
     storeFiles <- Resource.eval(Option.when(config.files == PayloadFiles.InStore)(
       stage("config",IO(config.validate()) *> StoreModules.storeFiles(config,activation(config)))).sequence)
     selected = activation(config)
@@ -149,6 +157,8 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
     models <- if recover then embeddings.adaptError(staged("embedding")) else Resource.pure[IO,Option[EmbeddingService]](None)
     gate <- Resource.eval(Semaphore[IO](1L))
     credentials <- CredentialGate.resource
+    // The registry of identity providers, once for the command: the kinds of production, over the real transport.
+    providers <- localProviders.fold(IdentityProviders.resource)(Resource.pure[IO,SignInProviders[CheckedIO]])
     world = if localDigests.isDefined then World.Mock else World.Real
     graph <- Resource.make(IO.pure(CatsIOInjector().produceGet[RuntimeServices](new ModuleDef {
       include(ManurePlugin)
@@ -163,6 +173,7 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
       make[Option[EmbeddingService]].fromValue(models)
       make[Semaphore[IO]].fromValue(gate)
       make[CredentialGate].fromValue(credentials)
+      make[SignInProviders[CheckedIO]].fromValue(providers)
     },selected ++ Activation(World -> world))))(_ => IO.unit)
     // distage Lifecycle remains scoped inside the outer resource ownership graph.
     services <- Resource.make(stage("wiring",graph.acquire))(graph.release).evalMap(inner => stage("wiring",graph.extract(inner).fold(identity,IO.pure)))
@@ -243,7 +254,7 @@ object Main extends ProductionLauncher[Main]("manure",Set("serve","--config")):
     ready: (String,Int) => IO[Unit],collectionDelay: IO[Unit],collectionLog: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig,
     localDigests: Option[DigestReader]): IO[Unit] =
     stage("assets",requireAssetDirectories(config)) *>
-      buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),embeddings,standardError,clickHouseLimits,localDigests).use { services =>
+      buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),embeddings,standardError,clickHouseLimits,localDigests,None).use { services =>
     val sweeper = (IO.sleep(config.sweepInterval) *> services.artifacts.sweep().void.handleErrorWith(_ => IO.unit)).foreverM
     val indexer = services.worker.run
     // The loop that writes the models' readings: none for a lexical-only server. It is cancelled with the two above,

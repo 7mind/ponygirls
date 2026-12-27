@@ -3,9 +3,11 @@ package manure
 import java.nio.file.Path
 import ponygirls.runtime.{BoundedSecretFile,RuntimeFailure}
 import java.security.{MessageDigest, SecureRandom}
-import izumi.functional.bio.{Error2,F,Monad2}
+import izumi.functional.bio.{Error2,F}
 import ponygirls.storage.StorageFailure
-import ponygirls.auth.boundary.{ConfigRefusal,ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
+import ponygirls.auth.boundary.{ConfigRefusal,ConfiguredTokens,DeclaredIdentityConfig,DeclaredTokenConfig,DeclaredUserConfig,DigestReader,IdentityConfig,KeyFilePolicy,SignInSettings}
+import ponygirls.auth.sso.{SignInAnswer,SignInDispatch,SignInProviderRegistry,SignInProviders,SignInReturn,SignInStart,SignInStarted}
+import ponygirls.runtime.CheckedIO
 import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReads,AccountReply,AccountRequest,AccountSession,AccountStore,AccountToken,AccountUser,DeclaredDirectory,Derived,IdentityHistory,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccounts,ImperativeSettings,LoginAttempt,Secrets}
 
 object SecretCodec:
@@ -32,8 +34,11 @@ object SecretCodec:
     Require(canonical(text), "bad-envelope"); text
 
 final case class TokenRef(id: String, hashFile: Path)
+/** An identity of the provider `provider` that signs a declared user in. */
+final case class UserIdentity(provider: String, identity: IdentityConfig)
 final case class UserConfig(id: String, userType: String, tokens: Vector[TokenRef], displayName: String,
-  enabled: Boolean = true, login: Option[String] = None, passwordHashFile: Option[Path] = None, admin: Boolean = false)
+  enabled: Boolean = true, login: Option[String] = None, passwordHashFile: Option[Path] = None, admin: Boolean = false,
+  identities: Vector[UserIdentity] = Vector.empty)
 object UserConfig:
   def validate(users: Vector[UserConfig]): Unit =
     Require(users.nonEmpty && users.map(_.id).distinct.size == users.size, "bad-envelope")
@@ -51,6 +56,9 @@ object UserConfigs:
   /** The users as the shared module's declared-user configuration. */
   def declared(users: Vector[UserConfig]): Vector[DeclaredUserConfig] = users.map(u => DeclaredUserConfig(u.id,u.userType,u.displayName,
     u.tokens.map(t => DeclaredTokenConfig(t.id,t.hashFile.toString)),u.login,u.passwordHashFile.map(_.toString),u.enabled,u.admin))
+  /** The users' identities as the loader of provider sign-in takes them, each user's in the order of its list. */
+  def identities(users: Vector[UserConfig]): Vector[DeclaredIdentityConfig] =
+    users.flatMap(u => u.identities.map(i => DeclaredIdentityConfig(u.id,i.provider,i.identity)))
 
 /** Synchronous checks against the files and the account rows of the current unit. */
 private[manure] trait AccountDirectory:
@@ -67,20 +75,37 @@ private[manure] trait AccountDirectory:
 /** Reads provisioned hashes for each authentication and grant authorization (the shared per-check configured tokens).
   * Runtime file revocation/rotation therefore cannot leave cached grants live.
   * Plain tokens never enter object identity, logs, exception messages or storage.
+  *
+  * `providers` is the registry of the kinds of identity providers the process has, and `origins` the service's
+  * origins, the API origin first: provider sign-in is loaded from the `sso` block over them at acquisition, and
+  * what the loader refuses fails the acquisition ([[SignInConfigurationFailure]]). The shorter constructions have
+  * neither a kind nor an origin, so they refuse a configuration with the block.
   */
-final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig],digests: DigestReader) extends AccountDirectory:
+final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig],digests: DigestReader,
+  providers: SignInProviders[CheckedIO],origins: Vector[ApiOrigin]) extends AccountDirectory:
+  def this(users: Vector[UserConfig],accounts: Option[AccountsConfig],digests: DigestReader) =
+    this(users,accounts,digests,new SignInProviderRegistry[CheckedIO](Set.empty),Vector.empty)
   def this(users: Vector[UserConfig],accounts: Option[AccountsConfig]) = this(users,accounts,DigestReader.Bounded)
   /** Declarative users only, imperative accounts switched off. */
   def this(users: Vector[UserConfig]) = this(users,None)
   UserConfig.validate(users)
   users.foreach(_.passwordHashFile.foreach(path => digests.passwordHash(path).fold(throw _,_ => ())))
-  /** Present exactly while the master switch is on; acquisition reads the key file, like the hash files above. */
-  val imperative: Option[ImperativeSettings] = accounts.filter(_.enabled).map { a =>
-    val key = a.keyFile.getOrElse(throw DomainError("bad-envelope"))
-    ImperativeSettings(Auth.Service,a.signup.enabled,a.signup.requireApproval,a.enrollment.enabled,a.signup.maxUsers,
-      java.time.Duration.ofSeconds(a.enrollment.ttlSeconds),a.issuer,a.reservedUsernames.toSet,digests.vault(key,Auth.Service).fold(throw _,v => v))
-  }
   private val admins = users.filter(_.admin).map(_.id).toSet
+  /** Present exactly while the master switch is on; acquisition reads the key file, like the hash files above, and
+    * with the `sso` block the files of the providers' secrets, through the same reader and only at run-time paths
+    * outside the Nix store. The sign-in origin is the API origin unless the block names another of the origins. */
+  val imperative: Option[ImperativeSettings] =
+    val passwords = accounts.filter(_.enabled).map { a =>
+      val key = a.keyFile.getOrElse(throw DomainError("bad-envelope"))
+      ImperativeSettings(Auth.Service,a.signup.enabled,a.signup.requireApproval,a.enrollment.enabled,a.signup.maxUsers,
+        java.time.Duration.ofSeconds(a.enrollment.ttlSeconds),a.issuer,a.reservedUsernames.toSet,digests.vault(key,Auth.Service).fold(throw _,v => v))
+    }
+    val block = accounts.flatMap(_.sso).map(sso => sso.copy(origin=sso.origin.orElse(origins.headOption.map(_.value))))
+    val identities = UserConfigs.identities(users)
+    // Without the block and without an identity the loader has nothing to judge: the hash files are not read for it.
+    if block.isEmpty && identities.isEmpty then passwords
+    else SignInSettings.load(passwords,block,identities,declared,origins.map(_.value),KeyFilePolicy.NormalizedPath,digests,providers)
+      .fold(fault => throw SignInFaults.failure(fault,users),loaded => loaded)
   // Startup validation includes duplicate digest ambiguity.
   private val initial = users.flatMap(u => u.tokens.map(t => SecretCodec.readHash(t.hashFile,digests)))
   Require(initial.distinct.size == initial.size, "bad-envelope")
@@ -392,6 +417,13 @@ private[manure] trait AccountEndpoints[F[+_,+_]]:
   def handleIndexing(policy: IndexingPolicy,request: AccountRequest): F[AccountProblem,AccountReply]
   def login(attempt: LoginAttempt,settings: ImperativeSettings,request: AccountRequest): F[AccountProblem,AccountReply]
   def declaredLogin(attempt: LoginAttempt,login: String,password: String,previous: Option[String]): F[AccountProblem,Option[(AccountUser,AccountSession)]]
+  /** The three operations of provider sign-in (`POST /sso/{provider}/start`, `GET /sso/{provider}/callback`,
+    * `GET /admin/sign-in`). `origin` is the sign-in origin as the listener serves it, of which the redirect address
+    * registered with a provider is made; none while provider sign-in is off. The callback always has an answer: what
+    * fails in it is the outcome `unavailable`. */
+  def signInStart(origin: Option[ApiOrigin],request: SignInStart): F[AccountProblem,SignInStarted]
+  def signInReturn(origin: Option[ApiOrigin],request: SignInReturn): F[Nothing,SignInAnswer]
+  def signInMethods(origin: Option[ApiOrigin],request: AccountRequest): F[AccountProblem,AccountReply]
 
 /** The account endpoints added for imperative accounts (shared `ImperativeAccountApi`), each unit of an operation in one
   * root-protected metadata transaction that commits whatever the operation returns (design D27). No password is
@@ -402,10 +434,20 @@ private[manure] trait AccountEndpoints[F[+_,+_]]:
   * makes the derivations of signed-in callers in its second bound (owner decision Q280). The service
   * boundary, cookie serialization and event logging stay in `Http`.
   */
-private[manure] final class AccountEndpointsImpl[F[+_,+_]: Monad2](auth: AccountDirectory,accounts: AccountService[F],
+private[manure] final class AccountEndpointsImpl[F[+_,+_]: Error2](auth: AccountDirectory,accounts: AccountService[F],
   api: AccountDispatcher[F],instants: java.time.Clock,snapshot: F[DomainError | AccountFailure,DeclaredDirectory]) extends AccountEndpoints[F]:
   private def core(declared: DeclaredDirectory): AccountCore = (tx,derived) =>
     tx.accounts.imperative(auth.imperative,declared,derived,instants)
+  /** The settings as the dispatcher of provider sign-in takes them: with the sign-in origin as the listener serves
+    * it. The units of the core run under the settings as they were loaded, as every unit of the accounts does. */
+  private def served(origin: Option[ApiOrigin]): Option[ImperativeSettings] = auth.imperative.map { active =>
+    active.copy(sso = for signIn <- active.sso; at <- origin yield signIn.copy(origin = java.net.URI.create(at.value)))
+  }
+  def signInStart(origin: Option[ApiOrigin],request: SignInStart): F[AccountProblem,SignInStarted] = api.signInStart(served(origin),request)
+  def signInReturn(origin: Option[ApiOrigin],request: SignInReturn): F[Nothing,SignInAnswer] =
+    snapshot.flatMap(declared => api.signInReturn(served(origin),core(declared),request)).catchAll(_ => F.pure(SignInDispatch.unavailable))
+  def signInMethods(origin: Option[ApiOrigin],request: AccountRequest): F[AccountProblem,AccountReply] =
+    snapshot.flatMap(declared => api.signInMethods(served(origin),core(declared),request))
   def handle(request: AccountRequest): F[AccountProblem,AccountReply] =
     snapshot.flatMap(declared => api.handle(auth.imperative,declared,core(declared),request))
   def handleIndexing(policy: IndexingPolicy,request: AccountRequest): F[AccountProblem,AccountReply] =

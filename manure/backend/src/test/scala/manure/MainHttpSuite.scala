@@ -156,6 +156,59 @@ final class MainHttpMemorySuite extends MainHttpContract(persistent = false,mode
   import MainHttpFixture.*
   protected def settings: Resource[IO,Settings] = MemoryLeg.deployment.evalMap(d => configure(d.config,d.ownerToken)(memory))
 
+  /** The graph `serve` builds, over a registry of a mock world, which has the kind `dummy` (it asks nobody: its start
+    * sends the browser to the service's own callback with its first person's id as the code). No listener: the
+    * requests are given to the service's routes, which are told the port a listener would have been given. */
+  test("Main's graph serves provider sign-in from the block as the configuration spells it, over the registry it is given and at the origin its listener serves: the policy, the start, the callback, the account read and the sign-in methods") {
+    import org.http4s.{Header,Method,Request,Response,Uri}
+    import org.typelevel.ci.CIString
+    val Port = 47411
+    val Listening = s"http://127.0.0.1:$Port"
+    val Account = "/api/account/v1"
+    def text(value: String): Json = Json.fromString(value)
+    val sso = Json.obj("session_days" -> Json.fromInt(3),"password_form" -> text("folded"),
+      "providers" -> Json.arr(Json.obj("name" -> text("people"),"kind" -> text("dummy"),"label" -> text("People"),"settings" -> Json.obj("people" -> Json.arr(
+        Json.obj("id" -> text("mona"),"scope" -> text("people.example.org"),"subject" -> text("subject-of-mona"),"login" -> text("mona"),
+          "asserted" -> Json.obj("team" -> text("staff"))))))),
+      "rules" -> Json.arr(Json.obj("name" -> text("staff"),"provider" -> text("people"),"asserted" -> Json.obj("team" -> text("staff")),"outcome" -> text("admit"))))
+    def request(method: Method,path: String,headers: (String,String)*): Request[IO] =
+      Request[IO](method,Uri.unsafeFromString(path)).putHeaders((("Host" -> s"127.0.0.1:$Port") +: headers).map((name,value) => Header.Raw(CIString(name),value))*)
+    def posting(path: String,body: String): Request[IO] =
+      request(Method.POST,path,"Origin" -> Listening).withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
+    def cookies(response: Response[IO]): List[String] = response.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value.takeWhile(_ != ';'))
+    AccountFixture.mockProviders { registry => MemoryLeg.deployment.use { deployment => for
+      key <- IO.blocking(Files.writeString(deployment.config.dataDir.getParent.resolve("accounts.key"),ponygirls.auth.Secrets.generate()))
+      cfg <- configure(deployment.config,deployment.ownerToken)(base => memory(base).mapObject(_.add("accounts",
+        Json.obj("enabled" -> Json.True,"key_file" -> text(key.toString),"sso" -> sso))).hcursor.downField("users").withFocus(_.mapArray(_.map(user =>
+          if user.hcursor.get[String]("id").contains("loginonly") then user.mapObject(_.add("admin",Json.True)) else user))).top.get)
+      config <- IO.blocking(Config.load(cfg.path))
+      _ <- Main.resourcesWithProviders(config,registry).use { services =>
+        val app = services.http.app
+        def json(response: Response[IO]): IO[Json] = response.as[String].map(CurrentWire.parse)
+        for
+          _ <- IO(services.http.setBoundPort(Port))
+          policy <- app.run(request(Method.GET,Account + "/policy")).flatMap(json)
+          start <- app.run(posting(Account + "/sso/people/start","{\"returnTo\":\"/\"}"))
+          location <- json(start).map(_.hcursor.get[String]("location").toOption.get)
+          back <- app.run(request(Method.GET,location.stripPrefix(Listening),"Sec-Fetch-Site" -> "cross-site","Cookie" -> cookies(start).mkString("; ")))
+          session = cookies(back).find(_.startsWith("manure-dev=")).getOrElse(fail("the callback set no session cookie"))
+          read <- app.run(request(Method.GET,Account,"Cookie" -> session))
+          account <- json(read)
+          admin <- app.run(posting(Account + "/login","{\"login\":\"loginonly\",\"password\":\"fixture-password\"}"))
+          methods <- app.run(request(Method.GET,Account + "/admin/sign-in","Cookie" -> cookies(admin).mkString("; "))).flatMap(json)
+          _ <- IO {
+            assertEquals((policy.hcursor.get[String]("passwordForm").toOption,policy.hcursor.downField("providers").downArray.get[String]("label").toOption),
+              (Some("folded"),Some("People")))
+            assert(location.startsWith(s"$Listening$Account/sso/people/callback?"),"the provider's address is not of the origin the listener serves")
+            assertEquals((back.status.code,read.status.code,account.hcursor.downField("user").get[String]("id").toOption),(303,200,Some("mona")))
+            assertEquals((methods.hcursor.get[Int]("sessionDays").toOption,methods.hcursor.downField("providers").downArray.get[String]("redirect").toOption),
+              (Some(3),Some(s"$Listening$Account/sso/people/callback")))
+          }
+        yield ()
+      }
+    yield () }.unsafeRunSync() }
+  }
+
   test("Main opens memory with a declared embedding space and serves a semantic query through its embedding client") {
     val space = EmbeddingSpace("main-smoke","test",8,true,"query: ","passage: ","cosine")
     ControlledEmbedding.serving(EmbeddingManifest(space,None)).use { service =>
