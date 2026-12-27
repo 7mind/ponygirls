@@ -123,6 +123,24 @@ final class CheckConfigSuite extends FunSuite:
       val accounts = Json.obj("enabled" -> Json.True,"key_file" -> Json.fromString(fifo.toString),
         "signup" -> Json.obj("enabled" -> Json.True,"require_approval" -> Json.True,"max_users" -> Json.fromInt(100)))
       assert(run(config.mapObject(_.add("users",Json.arr(admin)).add("accounts",accounts)),0).contains("MANURE_CONFIG_OK"))
+      // The block of provider sign-in: every file it names is the FIFO, which a check that opened one would hang on.
+      def provider(name: String,kind: String,settings: (String,Json)*): Json =
+        Json.obj("name" -> Json.fromString(name),"kind" -> Json.fromString(kind),"settings" -> Json.obj(settings*))
+      def signIn(days: Int,kind: String): Json = config.mapObject(_.add("users",Json.arr(admin.mapObject(_.add("identities",
+        Json.arr(Json.obj("provider" -> Json.fromString("hub"),"subject" -> Json.fromString("1234567"))))))).add("accounts",accounts.mapObject(_.add("sso",
+        Json.obj("session_days" -> Json.fromInt(days),"providers" -> Json.arr(
+          provider("issuer",kind,"issuer" -> Json.fromString("https://issuer.example.org"),"clientId" -> Json.fromString("manure"),
+            "clientSecretFile" -> Json.fromString(fifo.toString),"caFile" -> Json.fromString(fifo.toString)),
+          provider("asserting","oidc","issuer" -> Json.fromString("https://asserting.example.org"),"clientId" -> Json.fromString("manure"),
+            "clientAssertionFile" -> Json.fromString(fifo.toString)),
+          provider("hub","github","clientId" -> Json.fromString("0123456789abcdef0123"),"clientSecretFile" -> Json.fromString(fifo.toString))),
+          "rules" -> Json.arr(Json.obj("name" -> Json.fromString("everybody"),"provider" -> Json.fromString("issuer"),"everyone" -> Json.True,
+            "outcome" -> Json.fromString("review"))))))))
+      assert(run(signIn(14,"oidc"),0).contains("MANURE_CONFIG_OK"))
+      // A kind is the start's to judge: the check has no registry of kinds.
+      assert(run(signIn(14,"a-kind-of-another-build"),0).contains("MANURE_CONFIG_OK"))
+      val days=run(signIn(0,"oidc"),1)
+      assert(days.contains("stage=config") && days.contains("accounts.sso.session_days"),"the fault does not name the member as the configuration spells it")
       val duplicate=config.mapObject(_.add("allowed_api_origins",Json.arr(Json.fromString("https://api.example.test:8443"))))
       assert(!run(duplicate,1).contains("MANURE_CONFIG_OK"))
       val listener=config.mapObject(_.add("listen_address",Json.fromString("not a listen host")))
@@ -306,4 +324,97 @@ final class CheckConfigSuite extends FunSuite:
       ).foreach(json => assertEquals(load(json),None,clue(json.noSpaces)))
     finally
       Files.deleteIfExists(path);Files.deleteIfExists(directory)
+  }
+
+  test("the block of provider sign-in: what needs neither a file nor the kinds is refused where the configuration is read, by the member as this configuration spells it and without a value; what needs them is left to the start") {
+    val base=CurrentWire.parse("""{
+      "data_dir": "/var/lib/manure", "api_origin": "https://artifacts.example.org", "content_mode": "path",
+      "users": [{"id": "operator", "type": "human", "login": "operator", "passwordHashFile": "/run/secrets/operator", "admin": true},
+                {"id": "the second user's id", "type": "human", "login": "second", "passwordHashFile": "/run/secrets/second",
+                 "identities": [{"provider": "hub", "subject": "subject-7654321"}]}],
+      "database": {"jdbcUrl": "jdbc:postgresql://127.0.0.1:1/x", "user": "manure", "passwordFile": "/run/secrets/db",
+        "limits": {"maxConnections": 1, "maxQueued": 1, "queueTimeoutMs": 5000, "connectTimeoutMs": 5000,
+          "statementTimeoutMs": 5000, "lockTimeoutMs": 5000, "idleTransactionTimeoutMs": 5000, "socketTimeoutMs": 5000}},
+      "accounts": {"enabled": true, "key_file": "/run/secrets/accounts-key", "sso": {
+        "origin": "https://not-this-service.example.org",
+        "providers": [{"name": "issuer", "kind": "oidc", "settings": {"clientSecretFile": "/nix/store/a-secret"}},
+                      {"name": "hub", "kind": "a-kind-of-another-build"}],
+        "rules": [{"name": "team", "provider": "issuer", "asserted": {"noSuchClaim": "staff"}, "outcome": "admit"}]}}
+    }""")
+    def block(edit: io.circe.JsonObject => io.circe.JsonObject): Json = base.hcursor.downField("accounts").downField("sso").withFocus(_.mapObject(edit)).top.get
+    def first(list: String,edit: io.circe.JsonObject => io.circe.JsonObject): Json =
+      base.hcursor.downField("accounts").downField("sso").downField(list).downArray.withFocus(_.mapObject(edit)).top.get
+    def secondUser(edit: io.circe.JsonObject => io.circe.JsonObject): Json = base.hcursor.downField("users").downN(1).withFocus(_.mapObject(edit)).top.get
+    def identity(members: (String,String)*): Json = Json.obj(members.map((name,value) => name -> Json.fromString(value))*)
+    val rule=base.hcursor.downField("accounts").downField("sso").downField("rules").downArray.focus.get
+    // What the start judges is in the block as it stands: a kind this build may not have, settings their kind will
+    // refuse, a secret in the Nix store, an attribute no provider asserts, an origin that is not the service's.
+    assertEquals(Config.decode(base).accounts.flatMap(_.sso).map(_.providers.map(_.kind)),Some(Vector("oidc","a-kind-of-another-build")))
+    Vector(
+      "a member the block does not have" -> block(_.add("sessionDays",Json.fromInt(7))),
+      "a member a provider does not have" -> first("providers",_.add("secret",Json.fromString("a"))),
+      "a member a rule does not have" -> first("rules",_.add("admin",Json.True)),
+      "a member an identity does not have" -> secondUser(_.add("identities",Json.arr(identity("provider" -> "hub","subject" -> "s","login" -> "second")))),
+      "providers that are no list" -> block(_.add("providers",Json.obj())),
+      "days that are no number" -> block(_.add("session_days",Json.True)),
+      "a provider without a kind" -> first("providers",_.remove("kind")),
+      "settings that are no object" -> first("providers",_.add("settings",Json.arr())),
+      "values of an attribute that are no texts" -> first("rules",_.add("asserted",Json.obj("team" -> Json.fromInt(1))))
+    ).foreach((name,json) => assertEquals(scala.util.Try(Config.decode(json)).failed.toOption.collect { case refused: DomainError => refused.code },Some("bad-envelope"),name))
+    Vector(
+      "accounts.sso.session_days" -> block(_.add("session_days",Json.fromInt(91))),
+      "accounts.sso.otherwise" -> block(_.add("otherwise",Json.fromString("allow"))),
+      "accounts.sso.password_form" -> block(_.add("password_form",Json.fromString("hidden"))),
+      "accounts.sso.providers[0].name" -> first("providers",_.add("name",Json.fromString("Issuer"))),
+      "accounts.sso.providers[1].name" -> block(sso => sso.add("providers",Json.fromValues(sso("providers").get.asArray.get.map(_.mapObject(_.add("name",Json.fromString("issuer"))))))),
+      "accounts.sso.rules[0].provider" -> first("rules",_.add("provider",Json.fromString("nobody"))),
+      "accounts.sso.rules[0]" -> first("rules",_.remove("asserted")),
+      "accounts.sso.rules[0].everyone" -> first("rules",_.add("everyone",Json.True)),
+      "accounts.sso.rules[1].name" -> block(_.add("rules",Json.arr(rule,rule))),
+      "users[1].identities[0].provider" -> secondUser(_.add("identities",Json.arr(identity("provider" -> "nobody","subject" -> "subject-7654321")))),
+      "users[1].identities[1]" -> secondUser(_.add("identities",Json.arr(identity("provider" -> "hub","subject" -> "subject-7654321"),identity("provider" -> "hub","subject" -> "subject-7654321")))),
+      "users[1].identities[0].provider" -> base.hcursor.downField("accounts").withFocus(_.mapObject(_.remove("sso"))).top.get
+    ).foreach { (member,json) =>
+      val detail=scala.util.Try(Config.decode(json)).failed.toOption.collect { case refused: SignInConfigurationFailure => refused.detail }.getOrElse(fail(s"$member: not refused as a fault of the block"))
+      assert(detail.startsWith(member + ": "),s"$member: the fault names another member")
+      Vector("the second user's id","subject-7654321","nobody","Issuer","hidden","allow").foreach(value => assert(!detail.contains(value),s"$member: the fault holds a value of the configuration"))
+    }
+  }
+
+  test("a kind that this build does not have passes check-config and refuses the start, by its member; a secret file whose path leads into the Nix store refuses it too, and the same file at a run-time path does not") {
+    val directory=Files.createTempDirectory("manure-sign-in-start-")
+    val path=directory.resolve("config.json")
+    val hash=Files.writeString(directory.resolve("operator.hash"),ponygirls.auth.Password.hash("an invented password".toCharArray)+"\n")
+    val key=Files.writeString(directory.resolve("accounts.key"),ponygirls.auth.Secrets.generate())
+    def sso(kind: String): Json = Json.obj("providers" -> Json.arr(Json.obj("name" -> Json.fromString("people"),"kind" -> Json.fromString(kind))))
+    val config=Json.obj("storage" -> Json.fromString("memory"),"files" -> Json.fromString("store"),"api_origin" -> Json.fromString("http://127.0.0.1:0"),
+      "port" -> Json.fromInt(0),"loopback_dev" -> Json.True,"content_mode" -> Json.fromString("path"),
+      "dashboard_dir" -> Json.Null,"unlock_shell_dir" -> Json.Null,"viewer_dir" -> Json.Null,
+      "users" -> Json.arr(Json.obj("id" -> Json.fromString("operator"),"type" -> Json.fromString("human"),"login" -> Json.fromString("operator"),
+        "passwordHashFile" -> Json.fromString(hash.toString),"admin" -> Json.True)),
+      "accounts" -> Json.obj("enabled" -> Json.True,"key_file" -> Json.fromString(key.toString),"sso" -> sso("dummy")))
+    try
+      Files.writeString(path,config.noSpaces)
+      // What check-config runs. The kind `dummy` is of the mock world: a command of production has no such kind.
+      assertEquals(Config.load(path).accounts.flatMap(_.sso).map(_.providers.map(_.kind)),Some(Vector("dummy")))
+      val lines=new java.util.concurrent.ConcurrentLinkedQueue[String]
+      val exit=Main.runWithError(List("serve",path.toString),line => cats.effect.IO(lines.add(line)).void).unsafeRunSync()
+      assertEquals(exit,cats.effect.ExitCode.Error)
+      val line=String.join("\n",lines)
+      assert(line.contains("stage=wiring") && line.contains("accounts.sso.providers[0].kind"),"the start's failure does not name the kind's member")
+
+      val world=ponygirls.auth.sso.ProviderWorld.mock(ponygirls.auth.sso.MemoryHosts(Map.empty),new distage.ModuleDef {})
+      try
+        val loaded=Config.load(path)
+        val (atRunTime,inTheStore)=("/run/credentials/client-secret","/nix/./store/client-secret")
+        val reader=ponygirls.auth.sso.ProviderWorld.files(hash.toString -> Files.readString(hash),key.toString -> Files.readString(key),
+          atRunTime -> "the-client-secret-of-the-case",inTheStore -> "the-client-secret-of-the-case")
+        def start(secretFile: String): Auth = new Auth(loaded.users,loaded.accounts.map(_.copy(sso=Some(ponygirls.auth.boundary.SignInConfig(None,7,"deny","shown",
+          Vector(ponygirls.auth.boundary.ProviderConfig("hub","github",true,"Hub",Json.obj("clientId" -> Json.fromString("0123456789abcdef0123"),
+            "clientSecretFile" -> Json.fromString(secretFile)))),Vector.empty)))),reader,world.providers,loaded.origins)
+        assertEquals(start(atRunTime).imperative.flatMap(_.sso).map(_.providers.map(_.name.value)),Some(Vector("hub")))
+        assert(intercept[SignInConfigurationFailure](start(inTheStore)).detail.startsWith("accounts.sso.providers[0].settings.clientSecretFile: "))
+      finally world.close()
+    finally
+      Files.deleteIfExists(path);Files.deleteIfExists(hash);Files.deleteIfExists(key);Files.deleteIfExists(directory)
   }
