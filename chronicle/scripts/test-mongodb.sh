@@ -130,15 +130,20 @@ end_by() {
   exit "$code"
 }
 
+# The fixture's bound on one group's whole run, compilation included. On 2026-12-27, in the build sandbox under a
+# host load of 55 to 66, the slowest group's suites took 3286 s after about 300 s of compilation and the fixture's
+# standard hour cut the lane with no failing case (1860 s outside the sandbox); about twice that.
+group_bound=--child-timeout-seconds=7200
+
 # Becomes the run of the fixture for group $1. Called in the background, so this is the forked child, which has
 # `signalled` as it was at the fork: where a signal was recorded by then, it starts nothing.
 start_run() {
   if [[ -n $signalled ]]; then trap - EXIT; exit 0; fi
   if (( $1 == 0 )); then
-    exec python3 -c "$in_session" python3 nix/tests/with-owned-mongodb.py bash -c "$group_command" group "$CHRONICLE_MONGODB_TEST_GROUP_SERVERS" 0 "$groups" \
+    exec python3 -c "$in_session" python3 nix/tests/with-owned-mongodb.py "$group_bound" bash -c "$group_command" group "$CHRONICLE_MONGODB_TEST_GROUP_SERVERS" 0 "$groups" \
       bash scripts/backend-sbt.sh 'chronicleServer/MongoSuites/testFull' {hold}>&- {held}<&-
   else
-    exec python3 -c "$in_session" python3 nix/tests/with-owned-mongodb.py bash -c "$group_command" group "$CHRONICLE_MONGODB_TEST_GROUP_SERVERS" "$1" "$groups" \
+    exec python3 -c "$in_session" python3 nix/tests/with-owned-mongodb.py "$group_bound" bash -c "$group_command" group "$CHRONICLE_MONGODB_TEST_GROUP_SERVERS" "$1" "$groups" \
       <&"$held" {hold}>&- {held}<&-
   fi
 }
