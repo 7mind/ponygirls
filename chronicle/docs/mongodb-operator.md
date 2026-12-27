@@ -155,6 +155,8 @@ sign-in), without a new layout number.
   it declares and look at no other. It reads and writes nothing of the collection; what provider sign-in wrote stays
   there, and accounts that a provider sign-in made are listed as sign-up accounts that cannot sign in.
 
+The last two points were established by reading the code of both releases, not by a run.
+
 ## Roles, commands, hosting
 
 - One serving process a database. A second `serve` on the same database is neither supported nor detected (read,
