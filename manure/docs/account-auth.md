@@ -214,7 +214,8 @@ the spelling of the block, its boundary and its cookies.
 - `origin` is the origin at which sign-in starts and returns, and the base of
   every redirect address. It must be `api_origin` or one of
   `allowed_api_origins`, in exactly the configured text, and canonical
-  (lower-case host, no default port, no path). Absent: `api_origin`.
+  (lower-case host, no default port, no path, no trailing slash). Absent:
+  `api_origin`, which must then be canonical itself.
 - The redirect address to register with a provider is
   `<origin>/api/account/v1/sso/<name>/callback`. `GET /admin/sign-in` shows it
   for every provider.
