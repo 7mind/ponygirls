@@ -6,13 +6,15 @@ import java.nio.file.Path
 import java.sql.Connection
 import java.time.Clock
 import org.http4s.{Header, Method, Request, Response, Status}
+import org.http4s.dsl.io.{->, /, Root}
 import org.typelevel.ci.CIString
 import ponygirls.auth.{AccountFailure, AccountJson, AccountLifecycle, AccountRefusal, AccountRefused, AccountSql, AccountStorage, BearerSecretPasswords,
   CallerReads, CallerRefusal, CallerRefused, Captured, ClientAddress, ConnectionTransactions, DeclarativeAccountService, DeclaredInstallation,
   ImperativeAccountSql, ImperativeRuntime, IndexingAccountEndpoint, IndexingPolicy, IndexingService, MemoryAccountStorage, PasswordHasher, SharedAccountStorage}
 import ponygirls.auth.boundary.{BoundaryRefused, CookieValue, CredentialAccept, Refusal, SecureAttribute, SessionCookie, SessionCookies}
 import ponygirls.auth.http4s.{AccountPlane, AccountPlaneSettings, ActorRule, CallerRoute, RequestAmbiguity, RouteCredential, ServiceCallerSettings, ServiceCallers}
-import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
+import ponygirls.auth.sso.{IdentityProviders, SignInProviders}
+import ponygirls.runtime.{CheckedIO, JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -28,22 +30,29 @@ enum Use { case Browser, Bridge, Network }
 final case class Access(actor: String, current: IO[Boolean])
 
 object Accounts {
-  def memory(config: AccountsConfig, audit: String => IO[Unit]): Resource[IO, Accounts] = for {
-    snapshot <- Resource.eval(Snapshot.memory(config))
+  // The registry of a production command has no `dummy` kind, in either mode.
+  def memory(config: AccountsConfig, audit: String => IO[Unit]): Resource[IO, Accounts] =
+    IdentityProviders.resource.flatMap(memory(config, audit, _))
+  def postgres(config: AccountsConfig, audit: String => IO[Unit]): Resource[IO, Accounts] =
+    IdentityProviders.resource.flatMap(postgres(config, audit, _))
+
+  /** `providers`: the provider kinds a block of provider sign-in may name. */
+  def memory(config: AccountsConfig, audit: String => IO[Unit], providers: SignInProviders[CheckedIO]): Resource[IO, Accounts] = for {
+    snapshot <- Resource.eval(Snapshot.memory(config, providers))
     clock = Clock.systemUTC()
-    adapter <- open(snapshot, new MemoryAccountStorage(clock), clock, audit)
+    adapter <- open(snapshot, new MemoryAccountStorage(clock), clock, audit, providers)
   } yield adapter
 
   private val DatabaseLimits = JdbcLimits(maxConnections = 4, maxQueued = 64, queueTimeout = 5.seconds, connectTimeout = 5.seconds,
     statementTimeout = 10.seconds, lockTimeout = 5.seconds, idleTransactionTimeout = 15.seconds, socketTimeout = 20.seconds)
 
-  def postgres(config: AccountsConfig, audit: String => IO[Unit]): Resource[IO, Accounts] = for {
-    snapshot <- Resource.eval(Snapshot.postgres(config))
+  def postgres(config: AccountsConfig, audit: String => IO[Unit], providers: SignInProviders[CheckedIO]): Resource[IO, Accounts] = for {
+    snapshot <- Resource.eval(Snapshot.postgres(config, providers))
     jdbc = JdbcConfig(config.jdbcUrl, config.databaseUser, Path.of(config.databasePasswordFile), DatabaseLimits)
     database <- JdbcDatabase.service(jdbc, JdbcPoolSizing.compatible(DatabaseLimits))
     _ <- Resource.eval(database.transaction(initialize).flatMap(IO.fromEither))
     storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (_, fingerprints) => fingerprints)
-    adapter <- open(snapshot, storage, Clock.systemUTC(), audit)
+    adapter <- open(snapshot, storage, Clock.systemUTC(), audit, providers)
   } yield adapter
 
   // Take the same transaction lock as AccountSql.initialize and ImperativeAccountSql.initialize before testing first use.
@@ -68,8 +77,9 @@ object Accounts {
     }
   }
 
-  private def open(snapshot: Snapshot, storage: AccountStorage, clock: Clock, audit: String => IO[Unit]): Resource[IO, Accounts] = for {
-    runtime <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2)
+  private def open(snapshot: Snapshot, storage: AccountStorage, clock: Clock, audit: String => IO[Unit],
+      providers: SignInProviders[CheckedIO]): Resource[IO, Accounts] = for {
+    runtime <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2, providers)
     // The shared constructor requires a service even with indexing off. No indexing endpoint reaches this service.
     service = new DeclarativeAccountService[Snapshot](storage, () => snapshot, runtime, IndexingService.Blabber,
       IndexingPolicy(defaultEnabled = false, allowOptIn = false, allowOptOut = false), BearerSecretPasswords.Refused,
@@ -137,16 +147,22 @@ object Accounts {
         peer => secure && (peer == "127.0.0.1" || peer == "::1")),
       admitted = _ => (), delivered = (response, _) => response, bodyTimeout = BodyTimeout, retryAfterOn503 = true))
 
-    private def pinned(request: Request[IO]): Boolean =
+    private def pinnedHost(request: Request[IO]): Boolean =
       values(request, "Host") == List(snapshot.origin.getRawAuthority) && request.uri.authority.isEmpty && request.uri.scheme.isEmpty &&
-        request.uri.fragment.isEmpty && (values(request, "Sec-Fetch-Site") match {
-          case Nil | List("same-origin") => true
-          case _ => false
-        })
+        request.uri.fragment.isEmpty
+    private def pinned(request: Request[IO]): Boolean = pinnedHost(request) && (values(request, "Sec-Fetch-Site") match {
+      case Nil | List("same-origin") => true
+      case _ => false
+    })
+    // A provider sends the browser back by a navigation from its own site. The plane's boundary of the callback judges it.
+    private def callback(request: Request[IO]): Boolean = request match {
+      case Method.GET -> Root / "api" / "account" / "v1" / "sso" / _ / "callback" => true
+      case _ => false
+    }
 
     override def account(request: Request[IO]): IO[Response[IO]] = {
       def reject(reason: String): IO[Response[IO]] = IO.pure(respond(status(reason), AccountJson.failure(reason)))
-      if (!pinned(request)) reject("forbidden")
+      if (!(if (callback(request)) pinnedHost(request) else pinned(request))) reject("forbidden")
       else if (IndexingPaths(request.uri.path.renderString)) reject("not-found")
       // A same-origin GET can omit Origin; the shared plane verifies its Fetch Metadata or demo header proof.
       else if (request.method != Method.GET && values(request, "Origin") != List(origin)) reject("forbidden")
