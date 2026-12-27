@@ -40,6 +40,7 @@ function stageInbox(root) {
   mkdirSync(dirname(path));
   cpSync(join(sibling, "src"), join(root, "inbox", "src"), { recursive: true });
   cpSync(join(sibling, "index.ts"), path);
+  cpSync(resolve(sibling, "../model-ids.ts"), join(root, "model-ids.ts"));
   const scope = join(root, "node_modules", "@ponygirls");
   mkdirSync(scope, { recursive: true });
   for (const name of ["pi-settings", "pi-ui"]) {
