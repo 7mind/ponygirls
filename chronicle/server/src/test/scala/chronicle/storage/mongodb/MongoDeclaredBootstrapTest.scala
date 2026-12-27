@@ -164,6 +164,32 @@ final class MongoDeclaredBootstrapTest extends munit.FunSuite {
         .partialFilterExpression(Doc("notAChronicleField" -> Doc("$exists" -> org.bson.BsonBoolean.TRUE))))
     }
   }
+  // The collection of provider sign-in's identities, which the account library added to its layout without a new
+  // number: an archive that the release before laid out has every collection but this one.
+  private val Identities = "ponygirls_account_identities"
+  refusal("laid out with an account collection of the release before missing", Standing.Unsafe(Reason.Incomplete)) { (f, _) =>
+    declaredStart(f)
+    dropped(f, "ponygirls_account_sessions")
+  }
+
+  test("an archive that the release before laid out and installed is served: observing makes nothing, and the joined start makes the collection that release had not") {
+    timed("the release before") { f =>
+      val target = settings(f)
+      val witness = begin(target, resolution(target)).unsafeRunSync()
+      assert(f.collections(Identities), "this release's start makes the collection")
+      dropped(f, Identities)
+      val before = image(f)
+      assertEquals(observe(target), Standing.Joined)
+      assertEquals(image(f), before, "observation makes nothing")
+      val keep = resolution(target)
+      val served = MongoDeclaredBootstrap.launch(target, keep, declared = true, _ => ()).use(ready => IO.pure(ready.witness)).unsafeRunSync()
+      assertEquals(served, witness)
+      assertEquals(f.collections, before._1.keySet + Identities, "the start made that collection and no other")
+      assertEquals(f.db.rows(Identities), Vector.empty[BsonDocument])
+      assertEquals(MongoSearchReady.reopen(target, resolution(target)).use(ready => IO.pure(ready.witness)).unsafeRunSync(), witness)
+    }
+  }
+
   refusal("reserved by a transfer", Standing.Transfer(Some(MongoTransferJournal.Mode.Reserved))) { (f, _) =>
     MongoTransferProtocolTest.reserveOnly(f.db).unsafeRunSync(); ()
   }

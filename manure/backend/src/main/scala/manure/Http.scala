@@ -11,6 +11,7 @@ import java.nio.file.{Files, Path}
 import java.util.UUID
 import scala.concurrent.duration.*
 import ponygirls.auth.{AccountEvent,AccountFailure,AccountJson,AccountReply,AccountScopes,ClientAddress,ImperativeAccountApi,IndexingAccountEndpoint,PersistentCookie}
+import ponygirls.auth.boundary.{CallbackQuery,FlowCookie,PresentedCallback}
 import ponygirls.auth.http4s.AccountReplies
 import ponygirls.runtime.CheckedIO
 
@@ -107,6 +108,11 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
     Cookies.sessionName(config.loopbackDev,ctx.insecure) + "=" + (if clear then "" else value) +
       "; Path=/; HttpOnly; SameSite=Strict" + (if !config.loopbackDev && !ctx.insecure then "; Secure" else "") +
       "; Max-Age=" + (if clear then "0" else PersistentCookie.maxAgeSeconds.toString)
+  private def secureCookie(ctx: Context): Boolean = !config.loopbackDev && !ctx.insecure
+  /** The flow cookie of provider sign-in, set to `value` or cleared: the session cookie's name of the request's
+    * security class with `-sso`, so a `__Host-` prefix carries over, and `Secure` exactly when the session cookie is. */
+  private def flowCookie(ctx: Context,value: Option[String]): Header.Raw =
+    raw("Set-Cookie",FlowCookie.serialize(Cookies.sessionName(config.loopbackDev,ctx.insecure) + FlowCookie.Suffix,value,secureCookie(ctx)))
   private def contentCookie(ctx: Context,id: String,value: String,expiry: Double,clear: Boolean): String =
     Cookies.grantName(config.loopbackDev,ctx.insecure,id,config.contentMode == "path") + "=" + (if clear then "" else value) +
       "; Path=" + ctx.mount + "/; HttpOnly; SameSite=Lax" + (if !config.loopbackDev && !ctx.insecure then "; Secure" else "") +
@@ -143,6 +149,10 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
       Require(length <= cap, "too-large")
     }
   } *> req.body.take(cap.toLong+1).compile.to(Array).flatTap(bytes => IO(Require(bytes.length <= cap, "too-large")))
+  /** A request that brings no body, as a navigation does; one that brings any is `bad-envelope`. */
+  private def bodiless(req: Request[IO]): IO[Unit] =
+    IO(Require(header(req,"Transfer-Encoding").isEmpty && header(req,"Content-Length").forall(_.matches("0+")), "bad-envelope")) *>
+      req.body.take(1).compile.last.flatMap(first => IO(Require(first.isEmpty, "bad-envelope")))
   private def readJson(req: Request[IO]): IO[io.circe.Json] =
     IO(Require(header(req,"Content-Type").exists(_.split(";",2)(0).trim == "application/json"), "bad-envelope")) *>
       body(req,config.limits.maxRequestBodyBytes).map(b => CurrentWire.parse(Exact.string(b)))
@@ -194,6 +204,13 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
     val forwarded = req.headers.headers.filter(_.name == CIString("X-Forwarded-For")).map(_.value).toVector
     ClientAddress.resolve(peer(req),forwarded,p => com.comcast.ip4s.IpAddress.fromString(p).nonEmpty && config.trustedProxies.exists(_.contains(p)))
   private val accountPrefix = "/api/account/v1"
+  /** The two routes of provider sign-in that name a provider, decided on the raw path like the sign-in route. A
+    * segment that is no provider's name is a provider that is not configured. */
+  private val signInStartPath = (java.util.regex.Pattern.quote(accountPrefix) + "/sso/([^/]+)/start").r
+  private val signInReturnPath = (java.util.regex.Pattern.quote(accountPrefix) + "/sso/([^/]+)/callback").r
+  private def signInReturnRoute(req: Request[IO]): Option[String] = Option.when(req.method == Method.GET)(req.uri.path.renderString).collect {
+    case signInReturnPath(provider) => provider
+  }
   private final class AccountHead(req: Request[IO],ctx: Context) extends Head(req,ctx) with AccountInput[CheckedIO]:
     def method: String = req.method.name
     def path: String = req.uri.path.renderString.stripPrefix(accountPrefix)
@@ -210,6 +227,23 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
       Require(!trailing && !id.contains('/'), "bad-envelope")
       id
     })
+    def served(configured: ApiOrigin): ApiOrigin = effective(configured)
+    /** The second part of the boundary of the callback of provider sign-in, in this order: no `Authorization`; no
+      * body; at most one session cookie and at most one flow cookie of each of the names the service has for its
+      * security classes; the query (`CallbackQuery.parse`: at most once each of `code`, `state`, `error` and `iss`,
+      * bounded, `state` of the form of a secret; nothing else of it is read). Presented are the flow cookie and the
+      * session cookie of the request's own class. */
+    def callback: CheckedIO[DomainError | AccountFailure,PresentedCallback] = accountInput(
+      IO(Require(header(req,"Authorization").isEmpty, "ambiguous-credentials")) *> bodiless(req) *> IO {
+        val cookies = header(req,"Cookie")
+        Vector(true,false).map(Cookies.sessionName(config.loopbackDev,_)).distinct.foreach { name =>
+          Cookies.credential(cookies,name)
+          Cookies.credential(cookies,name + FlowCookie.Suffix)
+        }
+        val name = Cookies.sessionName(config.loopbackDev,ctx.insecure)
+        PresentedCallback(CallbackQuery.parse(req.uri.query.renderString),Cookies.credential(cookies,name + FlowCookie.Suffix),
+          Cookies.credential(cookies,name),secureCookie(ctx))
+      })
   /** A security event after commit, one JSON line, with the allowlisted fields only. */
   private def audit(event: AccountEvent): IO[Unit] =
     IO.println("MANURE_ACCOUNT_EVENT " + io.circe.Json.fromFields(event.fields.map((k,v) => k -> io.circe.Json.fromString(v))).noSpaces)
@@ -223,7 +257,31 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
         .putHeaders(raw("Set-Cookie",sessionCookie(ctx,signed.session.secret,false))))
       case SignInResult.Busy => IO.pure(accountFailure(DomainError("unavailable")).putHeaders(retryAfter(ImperativeAccountApi.UnavailableRetryAfterSeconds)))
     answer.map(Right(_))
-  private def account(req: Request[IO],ctx: Context): IO[Response[IO]] = IO {
+  private def respond(status: Status,body: io.circe.Json): Response[IO] = json(body,status.code)
+  private def setSession(ctx: Context)(secret: String): Header.Raw = raw("Set-Cookie",sessionCookie(ctx,secret,false))
+  /** `GET /sso/{provider}/callback` of provider sign-in, under a boundary of its own: the account plane's refuses a
+    * query and, of a request that brings an `Origin`, any that is not the request's own, and this is a navigation
+    * that the provider's site started, with a query, without an `Origin` and without the session cookie, which is
+    * `SameSite=Strict`. In this order, each refusal as the plane answers it: the context is of a management origin
+    * (one `Host`, of the service, with its transport rule: [[context]]) and not of a content host; at most one
+    * `Sec-Fetch-Site`, whatever it says; an `Origin`, if there is one, is the request's own; `not-found` unless the
+    * provider is configured and switched on and the request arrived at the sign-in origin; no `Authorization`; no
+    * body; the cookies; the query ([[AccountHead.callback]]).
+    *
+    * A request that passed is answered by a `303` whatever came of it, written by the account library's writer: the
+    * flow cookie cleared, the events, and for a new session its cookie beside the cleared one. A request that the
+    * boundary refused keeps its flow cookie: it was not the person's callback. Every answer of the route keeps its
+    * address, which holds the code, out of caches and of the next request's `Referer`: the redirect by its writer,
+    * and every answer of the service by [[secure]]. */
+  private def signInReturn(req: Request[IO],ctx: Context,provider: String): IO[Response[IO]] = IO {
+    Require(!ctx.content, "not-found")
+    header(req,"Sec-Fetch-Site")
+    Require(originHeader(req).forall(_ == ctx.origin.value), "forbidden")
+  } *> accounts.signInReturn(new AccountHead(req,ctx),provider).rethrow.flatMap { answer =>
+    AccountReplies.signInAnswer(answer,respond,audit,setSession(ctx),IO.unit,flowCookie(ctx,None))
+  }
+  private def account(req: Request[IO],ctx: Context): IO[Response[IO]] = signInReturnRoute(req).fold(dispatched(req,ctx))(signInReturn(req,ctx,_))
+  private def dispatched(req: Request[IO],ctx: Context): IO[Response[IO]] = IO {
     Require(!ctx.content, "not-found")
     Require(!req.uri.renderString.contains("?"), "bad-envelope")
     val offered = originHeader(req)
@@ -247,7 +305,13 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
       accounts.issue(r).rethrow.map((value,secret) => renewed(json(AccountJson.issued(value)),secret))
     else if req.method == Method.POST && r.path.startsWith("/tokens/") && r.path.endsWith("/revoke") then
       accounts.revoke(r).rethrow.map(renewed(ok,_))
-    else accounts.other(r).rethrow.flatMap(accountReply(ctx,_))
+    else if req.method == Method.GET && r.path == "/admin/sign-in" then accounts.signInMethods(r).rethrow.flatMap(accountReply(ctx,_))
+    else Option.when(req.method == Method.POST)(req.uri.path.renderString).collect { case signInStartPath(provider) => provider } match
+      // The reply as every dispatched reply is written and, for a start that was accepted, the flow cookie.
+      case Some(provider) => accounts.signInStart(r,provider).rethrow.flatMap { started =>
+        AccountReplies.signInStarted(started,respond,audit,setSession(ctx),IO.unit,value => flowCookie(ctx,Some(value)))
+      }
+      case None => accounts.other(r).rethrow.flatMap(accountReply(ctx,_))
   }
   /** The answer to a refusal of the models' plane, in Manure's own codes, as the failure every management path
     * answers ([[failure]], under the nil request id: such a request has none): a path or a method the plane does not

@@ -60,6 +60,16 @@ let
   }).config.smind.services.chronicle.embedding;
   forwarded = withEmbedding systemEmbedding;
   forwardedBlock = ''{"credentialFile":"/fixture/embedding-key","dimensions":768,"documentPrefix":"document: ","endpoint":"http://127.0.0.1:8001/v1/embeddings","maxResponseBytes":4194304,"model":"embedding-model","queryPrefix":"query: ","revision":"test-v1","sendDimensions":false,"timeoutSeconds":60}'';
+  # `settings.accounts` is the server's own block, provider sign-in in it: the module has no option of it and writes it
+  # as given, and the shared account assertions hold for a block with it as for one without.
+  accountsBlock = { enabled = true; keyFile = "/fixture/accounts-key"; };
+  signInBlock = { origin = "https://archive.example.net"; providers = [ { name = "corp"; kind = "oidc"; enabled = true; label = "Acme"; settings = { issuer = "https://id.example.org"; clientId = "archive"; clientSecretFile = "/fixture/corp-secret"; }; } ]; rules = [ ]; };
+  withAccounts = accounts: evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.settings = {
+    inherit accounts;
+    users = [ { id = "alice"; login = "alice"; enabled = true; admin = true; passwordHashFile = "/fixture/chronicle/credentials/alice.pbkdf2"; identities = [ { provider = "corp"; subject = "alice"; } ]; } ];
+  }; });
+  accountsOnly = withAccounts accountsBlock;
+  signedIn = withAccounts (accountsBlock // { sso = signInBlock; });
   badName = evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.passwords."../escape" = { passwordFile = "/fixture/password"; revisionFile = "/fixture/revision"; }; });
   scripts = {
     setup = services.custom-archive-setup.Service.ExecStart;
@@ -111,6 +121,10 @@ let
 in
 assert disabled.systemd.user.services == { } && disabled.systemd.user.timers == { };
 assert lib.all (a: a.assertion) cfg.assertions;
+assert lib.all (a: a.assertion) accountsOnly.assertions && lib.all (a: a.assertion) signedIn.assertions;
+assert signedIn.lib.ponygirls.chronicleServer.serverConfig.value.accounts == accountsBlock // { sso = signInBlock; };
+assert builtins.removeAttrs signedIn.lib.ponygirls.chronicleServer.serverConfig.value [ "accounts" ] == builtins.removeAttrs accountsOnly.lib.ponygirls.chronicleServer.serverConfig.value [ "accounts" ];
+assert lib.any (a: !a.assertion) (withAccounts { enabled = false; signup.enabled = true; sso = signInBlock; }).assertions;
 assert lib.any (a: !a.assertion) invalid.assertions;
 assert lib.any (a: !a.assertion) storeRoot.assertions;
 assert lib.any (a: !a.assertion) invalidSettings.assertions;

@@ -82,6 +82,27 @@ let
     legacyOrigins = [ "https://chat.example" "http://chat.example:8080" ];
     insecureHttpOrigins = [ "http://chat.example:8080" ];
   };
+  # Provider sign-in: an issuer with a secret and trust anchors, an OAuth app, and an issuer, switched off, whose
+  # client is authenticated by an assertion that the platform rotates (a file the server reads at an exchange, not at
+  # its start: check-config below is given the rendering with no such file).
+  signInUsers.alice = { type = "human"; login = "alice"; passwordHashFile = "/run/secrets/blabber-alice.pbkdf2"; identities = [ { provider = "github"; subject = "1234567"; } ]; };
+  signInAccounts = {
+    enable = true;
+    sso = {
+      enable = true;
+      providers = {
+        corp.oidc = { issuer = "https://id.example.org"; clientId = "chat"; clientSecretFile = "/run/secrets/corp-secret"; caFile = "/run/secrets/corp-ca"; };
+        github = { kind = "github"; github = { clientId = "0123456789abcdef0123"; clientSecretFile = "/run/secrets/github-secret"; }; };
+        workload = { enable = false; oidc = { issuer = "https://workload.example.org"; clientId = "chat"; clientAuthentication = "assertion"; clientAssertionFile = "/run/platform/assertion"; clientAssertionAudience = "api://exchange"; }; };
+      };
+      rules = [ { name = "everyone"; provider = "corp"; everyone = true; outcome = "review"; } ];
+    };
+  };
+  signIn = change: withBlabber (lib.recursiveUpdate { accounts = signInAccounts; users = signInUsers; } change);
+  signInOn = signIn { };
+  signInOff = signIn { accounts.sso.enable = false; };
+  withoutSignIn = withBlabber { accounts.enable = true; users = lib.mapAttrs (_: user: builtins.removeAttrs user [ "identities" ]) signInUsers; };
+  signInSettings = config: lib.listToAttrs (map (provider: lib.nameValuePair provider.name provider.settings) (rendered config).auth.accounts.sso.providers);
   explicitKey = withBlabber { accounts = { enable = true; keyFile = "/run/secrets/blabber-accounts.key"; }; };
   http = withStack { host.scheme = lib.mkForce "http"; } { };
   # A plain listener behind an edge that terminates TLS for the public origin.
@@ -148,6 +169,9 @@ let
     { name = "operator.passwordHashFile"; set = path: { operator.passwordHashFile = path; }; }
     { name = "agentTokenFile"; set = path: { agentTokenFile = path; }; }
     { name = "accounts.keyFile"; set = path: { accounts.keyFile = path; }; }
+    { name = "accounts.sso.providers.corp.oidc.clientSecretFile"; set = path: { accounts = lib.recursiveUpdate signInAccounts { sso.providers.corp.oidc.clientSecretFile = path; }; }; }
+    { name = "accounts.sso.providers.corp.oidc.caFile"; set = path: { accounts = lib.recursiveUpdate signInAccounts { sso.providers.corp.oidc.caFile = path; }; }; }
+    { name = "accounts.sso.providers.github.github.clientSecretFile"; set = path: { accounts = lib.recursiveUpdate signInAccounts { sso.providers.github.github.clientSecretFile = path; }; }; }
     { name = "retrieval.embedding.credentialFile"; set = path: { retrieval.embedding = embedding // { credentialFile = path; }; }; }
     { name = "users.bob.tokens.laptop.tokenHashFile"; set = path: { users.bob = { type = "agent"; tokens.laptop.tokenHashFile = path; }; }; }
     { name = "users.bob.passwordHashFile"; set = path: { users.bob = { type = "human"; login = "bob"; passwordHashFile = path; }; }; }
@@ -168,6 +192,7 @@ let
     edge = rendered edge;
     local = rendered local;
     pooled = rendered pooled;
+    signInOn = rendered signInOn;
   });
 in
 # The default rendering: the example's production values, the stack's listener and origin, the operator alone.
@@ -283,6 +308,31 @@ assert (rendered full).auth.accounts == {
   issuer = "Blabber (services.example.test)"; reservedUsernames = [ "root" ];
 };
 assert (rendered explicitKey).auth.accounts.keyFile == "/run/secrets/blabber-accounts.key";
+# Provider sign-in. Switched off, with everything of it stated, the configuration and the setup are those of the same
+# child without its options; switched on, the block is written with the stack's origin and the files by their paths.
+assert failures signInOn == [ ] && failures signInOff == [ ];
+assert rendered signInOff == rendered withoutSignIn && blabberSetup signInOff == blabberSetup withoutSignIn;
+assert !((rendered withoutSignIn).auth.accounts ? sso) && lib.all (account: !(account ? identities)) (rendered withoutSignIn).auth.users;
+assert (rendered signInOn).auth.accounts.sso.origin == builtins.head (rendered signInOn).auth.allowedOrigins;
+assert (signInSettings signInOn).corp.clientSecretFile == "/run/secrets/corp-secret" && (signInSettings signInOn).corp.caFile == "/run/secrets/corp-ca"
+  && (signInSettings signInOn).github.clientSecretFile == "/run/secrets/github-secret" && (signInSettings signInOn).workload.clientAssertionFile == "/run/platform/assertion";
+assert (user "alice" signInOn).identities == signInUsers.alice.identities && !((user "operator" signInOn) ? identities);
+assert builtins.removeAttrs (rendered signInOn).auth.accounts [ "sso" ] == (rendered withoutSignIn).auth.accounts;
+# Setup checks, before each start, the files that the server reads at its start: not the client's assertion.
+assert lib.all (check: lib.hasInfix check (blabberSetup signInOn)) [
+  "--check accounts.sso.providers.corp.oidc.clientSecretFile /run/secrets/corp-secret"
+  "--check accounts.sso.providers.corp.oidc.caFile /run/secrets/corp-ca"
+  "--check accounts.sso.providers.github.github.clientSecretFile /run/secrets/github-secret"
+] && !(lib.hasInfix "/run/platform/assertion" (blabberSetup signInOn));
+assert refused "accounts.sso.enable" (signIn { accounts.enable = false; });
+assert refused "providers.workload.oidc.clientAssertionFile" (signIn { accounts.sso.providers.workload.oidc.clientAssertionFile = "/nix/store/assertion"; });
+assert refused "providers.workload.oidc.clientAuthentication" (signIn { accounts.sso.providers.workload.oidc.clientSecretFile = "/run/secrets/workload-secret"; });
+assert refused "providers.github.oidc" (signIn { accounts.sso.providers.github.oidc.clientId = "chat"; });
+assert refused "providers.corp.settings" (signIn { accounts.sso.providers.corp.settings.people = [ ]; });
+assert refused "accounts.sso.rules" (signIn { accounts.sso.rules = [ { name = "absent"; provider = "absent"; everyone = true; outcome = "deny"; } ]; });
+assert refused "accounts.sso.rules" (signIn { accounts.sso.rules = [ { name = "both"; provider = "corp"; everyone = true; identity.subject = "7654321"; outcome = "admit"; } ]; });
+assert refused "users.alice.identities" (signIn { users.alice.identities = [ { provider = "absent"; subject = "1234567"; } ]; });
+assert refused "users.ci.identities" (signIn { users.ci = { type = "agent"; tokens.default.tokenHashFile = "/run/secrets/blabber-ci.sha256"; identities = [ { provider = "github"; subject = "42"; } ]; }; });
 assert (rendered full).administrators.othersDirect == false;
 assert (rendered full).indexing == { defaultEnabled = true; allowOptIn = false; allowOptOut = true; };
 assert (rendered full).retrieval.embedding == embedding;
@@ -386,7 +436,7 @@ assert lib.all typeRefused [
 ];
 # A required value is required: without a database the child does not evaluate.
 assert typeRefused (rendered (evaluate { blabber = { enable = true; package = pkgs.hello; }; }));
-pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 pkgs.openssl ]; } ''
   # The port check before serve: an occupied port is refused with a message that names the pilot; a free one passes.
   python3 - ${lib.escapeShellArg (units main).ivm-blabber.Service.ExecStartPre} <<'PY'
   import shlex, socket, subprocess, sys
@@ -403,10 +453,14 @@ pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ];
   if free.returncode != 0:
       sys.exit(f"the port check refused a free port: {free.returncode} {free.stderr}")
   PY
-  python3 - ${blabberPackage}/bin/blabber-server ${checked} <<'PY'
-  import base64, hashlib, json, os, pathlib, subprocess, sys
+  # Trust anchors for the issuer of the rendering with provider sign-in: a certificate of this run.
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$TMPDIR/anchor.key" -out "$TMPDIR/anchor.pem" \
+    -subj /CN=id.example.org -days 2 2>/dev/null
+  python3 - ${blabberPackage}/bin/blabber-server ${checked} "$TMPDIR/anchor.pem" <<'PY'
+  import base64, copy, hashlib, json, os, pathlib, subprocess, sys
 
   server, rendered = sys.argv[1], json.loads(pathlib.Path(sys.argv[2]).read_text())
+  anchors = pathlib.Path(sys.argv[3]).read_text()
   fixture = pathlib.Path(os.environ["TMPDIR"]) / "fixture"
   fixture.mkdir()
 
@@ -427,6 +481,10 @@ pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ];
           return "synthetic-database-password\n"
       if key == "credentialFile":
           return ""
+      if key == "clientSecretFile":
+          return f"synthetic-client-secret-{index}\n"
+      if key == "caFile":
+          return anchors
       raise AssertionError(key)
 
   replaced = []
@@ -440,7 +498,7 @@ pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ];
                   root = fixture / f"{name}-web"
                   root.mkdir(exist_ok=True)
                   result[key] = str(root)
-              elif key in ("passwordFile", "passwordHashFile", "hashFile", "keyFile", "credentialFile") and item is not None:
+              elif key in ("passwordFile", "passwordHashFile", "hashFile", "keyFile", "credentialFile", "clientSecretFile", "caFile") and item is not None:
                   assert isinstance(item, str) and item.startswith("/"), (name, key)
                   path = fixture / f"{name}-{len(replaced)}"
                   path.write_text(content(key, len(replaced)))
@@ -466,7 +524,7 @@ pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ];
       print(f"check-config accepted the rendered configuration {name}")
   # Every kind of credential member was exercised, and a member the server does not know is refused, so the
   # acceptances above are the parser's verdict on these files and not an unchecked exit status.
-  for key in ("passwordFile", "passwordHashFile", "hashFile", "keyFile", "credentialFile"):
+  for key in ("passwordFile", "passwordHashFile", "hashFile", "keyFile", "credentialFile", "clientSecretFile", "caFile"):
       if key not in replaced:
           sys.exit(f"no rendered configuration names a {key}")
   extra = relocate(rendered["main"], "extra")
@@ -474,6 +532,19 @@ pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ];
   result = check("extra", extra)
   if result.returncode != 1 or "invalid configuration: (unknown member)" not in result.stderr:
       sys.exit(f"check-config accepted an unknown member: {result.returncode} {result.stdout}{result.stderr}")
+  # The block of provider sign-in is judged, not passed over: the accepted rendering with one member wrong in each of
+  # two ways, a rule of a provider that is not configured and a provider's secret file that holds no secret.
+  sound = relocate(rendered["signInOn"], "signInWrong")
+  absent = copy.deepcopy(sound)
+  absent["auth"]["accounts"]["sso"]["rules"][0]["provider"] = "absent"
+  empty = copy.deepcopy(sound)
+  secret = fixture / "empty-secret"
+  secret.write_text("")
+  empty["auth"]["accounts"]["sso"]["providers"][0]["settings"]["clientSecretFile"] = str(secret)
+  for name, config, member in (("absent", absent, "auth.accounts.sso.rules[0].provider"), ("empty", empty, "auth.accounts.sso.providers[0].settings.clientSecretFile")):
+      result = check(name, config)
+      if result.returncode != 1 or f"invalid configuration: {member} " not in result.stderr:
+          sys.exit(f"check-config accepted provider sign-in with a wrong {member}: {result.returncode} {result.stdout}{result.stderr}")
   PY
   touch "$out"
 ''

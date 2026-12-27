@@ -5,6 +5,7 @@ import distage.StandardAxis.Repo
 import izumi.distage.testkit.model.TestConfig
 import java.sql.{Connection, DriverManager}
 import org.scalatest.Assertions.{assert, assume}
+import ponygirls.auth.sso.{IdentityKey, ProviderName, RuleOutcome, StoredIdentity}
 import scala.util.Using
 import zio.{Task, ZIO}
 
@@ -59,15 +60,80 @@ private[auth] class PostgresImperativeFixture(database: PostgresImperativeConnec
   def withBackend(body: ImperativeBackend => Unit): Unit = {
     val c = database.connection()
     Using.resource(c.createStatement())(_.execute("""TRUNCATE ponygirls_imperative_users,ponygirls_imperative_enrollments,
-      ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens"""))
+      ponygirls_account_identities,ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens"""))
     c.commit()
-    body(new ImperativeBackend {
+    // The identity rows of a case are removed when it ends: the suites of the account plane, which run on this
+    // database too, empty the tables they know.
+    try body(new ImperativeBackend {
       def transaction[A](work: (ImperativeUserRepository, AccountRepository) => A): A =
         try {
           val result = work(new PostgresImperativeUsers(c), new PostgresAccounts(c))
           c.commit()
           result
         } catch { case failure: Throwable => c.rollback(); throw failure }
-    })
+    }) finally {
+      Using.resource(c.createStatement())(_.execute("TRUNCATE ponygirls_account_identities"))
+      c.commit()
+    }
+  }
+}
+
+/** PostgreSQL only: the identities' table on a database that the release before it made and used. */
+final class PostgresIdentityTableSuite extends munit.FunSuite {
+  private def exec(c: Connection, sql: String): Unit = Using.resource(c.createStatement()) { statement => statement.execute(sql); () }
+  private def versions(c: Connection): Vector[Int] = ImperativeStatements.query(c, "SELECT version FROM ponygirls_imperative_schema")(_.getInt(1))
+
+  test("on a database with the imperative tables and rows of the release before, the initialiser run twice adds the identities' table and keeps the version; the rows there are read as before, an identity is written and read, and only then is the database one an export reads") {
+    val jdbc = sys.env.get("ACCOUNT_TEST_JDBC")
+    if (jdbc.isEmpty) {
+      assert(!sys.env.contains("ACCOUNT_REQUIRE_POSTGRES"), "PostgreSQL required")
+      assume(false, "PostgreSQL explicitly skipped: use shared/service-auth/scripts/test-postgres.sh")
+    }
+    Using.resource(DriverManager.getConnection(jdbc.get, "account_test", "synthetic-test-password")) { c =>
+      c.setAutoCommit(false)
+      try {
+        // A schema of this case's own, in which the imperative tables are made by the statements of the release before
+        // (`ImperativeAccountSql.scala` at ae05891f5), with a row in each.
+        exec(c, "CREATE SCHEMA identity_table_older")
+        exec(c, "SET LOCAL search_path TO identity_table_older")
+        AccountSql.initialize(c)
+        IndexingPreferenceSql.initialize(c)
+        exec(c, "CREATE TABLE ponygirls_imperative_schema(version integer PRIMARY KEY CHECK(version>0))")
+        exec(c, "INSERT INTO ponygirls_imperative_schema(version) VALUES(1)")
+        exec(c, """CREATE TABLE ponygirls_imperative_users(
+          id text PRIMARY KEY CHECK(id ~ '^[a-z][a-z0-9_-]{2,31}$'),
+          status text NOT NULL CHECK(status IN ('pending','active','disabled')),
+          email text NOT NULL CHECK(length(email) BETWEEN 3 AND 254),
+          password_hash text NOT NULL,
+          totp_key_id text NOT NULL, totp_nonce bytea NOT NULL, totp_secret bytea NOT NULL,
+          totp_last_step bigint NOT NULL, totp_required boolean NOT NULL, admin boolean NOT NULL,
+          password_failures integer NOT NULL CHECK(password_failures>=0), password_failed_at timestamptz,
+          totp_failures integer NOT NULL CHECK(totp_failures>=0), totp_failed_at timestamptz,
+          recovery_failures integer NOT NULL CHECK(recovery_failures>=0), recovery_failed_at timestamptz,
+          created_at timestamptz NOT NULL, created_via text NOT NULL CHECK(created_via IN ('signup','enrollment')), created_by text,
+          approved_by text, approved_at timestamptz, credentials_at timestamptz NOT NULL, updated_at timestamptz NOT NULL,
+          CHECK(status<>'pending' OR NOT admin))""")
+        exec(c, """CREATE TABLE ponygirls_imperative_enrollments(
+          id text PRIMARY KEY, digest text NOT NULL UNIQUE CHECK(digest ~ '^[0-9a-f]{64}$'), username text NOT NULL UNIQUE,
+          kind text NOT NULL CHECK(kind IN ('invite','reset')), created_by text NOT NULL, created_at timestamptz NOT NULL,
+          expires_at timestamptz NOT NULL)""")
+        exec(c, """INSERT INTO ponygirls_imperative_users VALUES('olga','active','olga@example.org','synthetic-hash','key','\x00'::bytea,'\x01'::bytea,7,false,true,
+          0,NULL,0,NULL,0,NULL,'2026-01-01T00:00:00Z','signup',NULL,NULL,NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')""")
+        exec(c, s"""INSERT INTO ponygirls_imperative_enrollments VALUES('enrollment-older','${Secrets.digest("synthetic older code")}','peter','invite','olga',
+          '2026-01-01T00:00:00Z','2026-01-02T00:00:00Z')""")
+        assert(!AccountExportSql.current(c), "a database without the identities' table is not one an export reads")
+        ImperativeAccountSql.initialize(c)
+        ImperativeAccountSql.initialize(c)
+        assertEquals(versions(c), Vector(1))
+        assert(AccountExportSql.current(c))
+        val users = new PostgresImperativeUsers(c)
+        assertEquals(users.users.map(row => (row.id, row.status, row.email, row.totpLastStep, row.admin)), Vector(("olga", AccountStatus.Active, "olga@example.org", 7L, true)))
+        assertEquals(users.enrollments.map(row => (row.id, row.username)), Vector(("enrollment-older", "peter")))
+        val identity = StoredIdentity(IdentityKey(ProviderName.parse("acme").get, "tenant-older", "subject-older"), Some("olga"), None, Some("Olga"), None, RuleOutcome.Admit,
+          Some("staff"), java.time.Instant.parse("2026-01-01T00:00:00Z"), java.time.Instant.parse("2026-02-01T00:00:00Z"))
+        users.putIdentity(identity)
+        assertEquals((users.identity(identity.key), users.identities), (Some(identity), Vector(identity)))
+      } finally c.rollback()
+    }
   }
 }

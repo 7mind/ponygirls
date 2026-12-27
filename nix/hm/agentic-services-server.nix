@@ -59,6 +59,9 @@ let
   accountsKeyFile = service: if cfg.${service}.accounts.keyFile == null
     then "${credentials}/${service}-accounts.key"
     else cfg.${service}.accounts.keyFile;
+  # All units share one Unix account: a file of provider sign-in is named by its path, as the key file is.
+  signInFiles = service: { secretFile = file: file.path; origin = cfg.urls.${service}; };
+  accountsFiles = service: { keyFile = accountsKeyFile service; } // signInFiles service;
   provisionAccountsKey = service: stores.${service}.enable && cfg.${service}.accounts.enable && cfg.${service}.accounts.keyFile == null;
   blabber = cfg.blabber;
   # Blabber's operator is a person without a token (design 4.10); agent exists only with an agent token file.
@@ -70,6 +73,7 @@ let
       passwordHashFile = if blabber.operator.passwordHashFile == null
         then "${credentials}/blabber-operator.pbkdf2"
         else blabber.operator.passwordHashFile;
+      identities = [ ];
       tokens = { };
     };
   } // lib.optionalAttrs (blabber.agentTokenFile != null) {
@@ -80,6 +84,7 @@ let
       login = null;
       passwordHashFile = null;
       admin = false;
+      identities = [ ];
       tokens.default.tokenHashFile = "${credentials}/blabber-agent.sha256";
     };
   } // blabber.users;
@@ -91,6 +96,7 @@ let
       login = null;
       passwordHashFile = null;
       admin = false;
+      identities = [ ];
       tokens.default.tokenHashFile = "${credentials}/${service}-agent.sha256";
     };
     operator = {
@@ -100,6 +106,7 @@ let
       passwordHashFile = if cfg.${service}.operator.passwordHashFile == null
         then "${credentials}/${service}-operator.pbkdf2"
         else cfg.${service}.operator.passwordHashFile;
+      identities = [ ];
       tokens.default.tokenHashFile = "${credentials}/${service}-operator.sha256";
     };
   } // cfg.${service}.users);
@@ -114,7 +121,7 @@ let
     displayName = if user.displayName == "" then userId else user.displayName;
   } // lib.optionalAttrs (user.login != null) {
     inherit (user) login passwordHashFile;
-  } // accounts.renderAdmin cfg.${service}.accounts user) serviceUsers.${service};
+  } // accounts.renderAdmin cfg.${service}.accounts user // accounts.renderIdentities cfg.${service}.accounts user) serviceUsers.${service};
   haystackAuth = json.generate "agentic-services-haystack-auth.json" ({
     inherit (cfg.haystack) activityProjectId;
     users = renderUsers "haystack";
@@ -134,7 +141,7 @@ let
       windowMs = 60000;
       max = 600;
     };
-  } // accounts.renderAccounts accounts.accountsJsonKeys.camel cfg.haystack.accounts (accountsKeyFile "haystack"));
+  } // accounts.renderAccounts accounts.accountsJsonKeys.camel cfg.haystack.accounts (accountsFiles "haystack"));
   haystackConfig = json.generate "agentic-services-haystack.json" ({
     listenHost = cfg.haystack.listenAddress;
     listenPort = cfg.haystack.port;
@@ -173,7 +180,7 @@ let
   } // lib.optionalAttrs (cfg.manure.rootBindingMode != "strict") {
     root_binding.mode = cfg.manure.rootBindingMode;
   } // indexingPolicy.render cfg.manure.indexing
-    // accounts.renderAccounts accounts.accountsJsonKeys.snake cfg.manure.accounts (accountsKeyFile "manure"));
+    // accounts.renderAccounts accounts.accountsJsonKeys.snake cfg.manure.accounts (accountsFiles "manure"));
   blabberPublic =
     let match = builtins.match blabberRules.originPattern endpoints.urls.blabber;
     in if !(blabberRules.origin.admits endpoints.urls.blabber) then throw blabberRules.origin.message else {
@@ -209,7 +216,7 @@ let
           id = tokenId;
           hashFile = token.tokenHashFile;
         }) user.tokens;
-      }) blabberUsers;
+      } // accounts.renderIdentities blabber.accounts user) blabberUsers;
       inherit (blabber) reinstatedIds;
       # The browser's policy follows the public origin, which an edge terminating TLS may serve over HTTPS while this
       # listener speaks plain HTTP (as Manure renders its api_origin from urls.manure).
@@ -229,6 +236,8 @@ let
           inherit (blabber.accounts.enrollment) ttlSeconds;
         };
         inherit (blabber.accounts) issuer reservedUsernames;
+      } // lib.optionalAttrs blabber.accounts.sso.enable {
+        sso = accounts.renderSignIn accounts.accountsJsonKeys.camel blabber.accounts (signInFiles "blabber");
       };
     };
     administrators.othersDirect = blabber.othersDirect;
@@ -240,6 +249,7 @@ let
   # can hold it up.
   blabberCredentialChecks = [ { name = "database.passwordFile"; path = blabber.database.passwordFile; } ]
     ++ lib.optional (blabber.accounts.enable && blabber.accounts.keyFile != null) { name = "accounts.keyFile"; path = blabber.accounts.keyFile; }
+    ++ map (file: { name = file.option; inherit (file) path; }) (accounts.signInFiles blabber.accounts)
     ++ lib.optional (blabber.retrieval.embedding != null) { name = "retrieval.embedding.credentialFile"; path = blabber.retrieval.embedding.credentialFile; }
     ++ lib.concatLists (lib.mapAttrsToList (id: user:
       lib.optional (user.passwordHashFile != null) { name = "users.${id}.passwordHashFile"; path = user.passwordHashFile; }

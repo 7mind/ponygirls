@@ -233,6 +233,108 @@ Configuration lives inside the hot-reloaded `auth` object; users gain `admin`:
   deletes their sessions and irreversibly revokes their API tokens (its
   reconciliation is not scoped); rows and data remain.
 
+## Provider sign-in (`accounts.sso`)
+
+A person signs in with an external identity provider (OpenID Connect, GitHub).
+The flow, the admission rules, the outcomes, the limits and the events are the
+shared protocol: `shared/service-auth/README.md`, "Provider sign-in". Haystack
+adds its configuration members, three routes of the account plane and its
+fault texts. Without `accounts.sso` there is no provider sign-in: `start` and
+`callback` answer `404 not-found`, and every reply of before is as before.
+`GET /admin/sign-in` answers whenever `accounts.enabled` is on (`401` without
+a session; an administrator reads empty lists).
+
+```json
+"users": [{"id": "operator", "type": "human", "login": "operator", "passwordHashFile": "…", "tokens": [], "admin": true,
+           "identities": [{"provider": "github", "subject": "1234567"}]}],
+"accounts": {
+  "enabled": true, "keyFile": "$CREDENTIALS_DIRECTORY/accounts-key", "issuer": "Haystack (memory.example.org)",
+  "sso": {
+    "origin": "https://memory.example.org",
+    "sessionDays": 7,
+    "otherwise": "deny",
+    "passwordForm": "shown",
+    "providers": [
+      {"name": "corp", "kind": "oidc", "enabled": true, "label": "Corp",
+       "settings": {"issuer": "https://issuer.example.org", "clientId": "haystack",
+                    "clientSecretFile": "$CREDENTIALS_DIRECTORY/sso-corp-client-secret",
+                    "asserted": {"groups": "groups"}}},
+      {"name": "github", "kind": "github", "enabled": true, "label": "GitHub",
+       "settings": {"clientId": "0123456789abcdef0123", "clientSecretFile": "$CREDENTIALS_DIRECTORY/sso-github-client-secret",
+                    "organisations": [{"login": "acme", "id": 1234567}]}}
+    ],
+    "rules": [
+      {"name": "staff", "provider": "corp", "asserted": {"groups": ["staff"]}, "outcome": "admit"},
+      {"name": "acme", "provider": "github", "asserted": {"organisation": "acme"}, "outcome": "review"},
+      {"name": "one-contractor", "provider": "github", "identity": {"subject": "7654321"}, "outcome": "admit"}
+    ]
+  }
+}
+```
+
+- `sso` requires `accounts.enabled`. `origin` is one of `allowedOrigins`, by
+  exact text: where the sign-in starts and returns, and the base of the
+  redirect address. It may be left out when `allowedOrigins` has one element.
+  `sessionDays` (1–90, default 7) is how long a session made by a provider
+  sign-in lasts. `otherwise` (`admit`, `review`, `deny`; default `deny`)
+  decides for an identity no rule matches. `passwordForm` (`shown`, `folded`;
+  default `shown`) tells the account page whether to fold the password form
+  behind the providers' buttons.
+- `providers` (at most 8, in the order of the buttons): `name`
+  (`[a-z][a-z0-9-]{0,31}`; it is part of every identity's key, so a renamed
+  provider is another provider), `kind` (`oidc` or `github`), `enabled`,
+  `label` (1–32 printable characters) and `settings` are all required.
+  `settings` is the kind's own and is described with the kinds in the shared
+  README. A provider that is switched off is still loaded: its settings are
+  checked and its files must exist.
+- `rules` (at most 64, judged in order, the first match decides): `name`,
+  `provider`, `outcome` (`admit`, `review`, `deny`) and exactly one of
+  `asserted` (an attribute to one value or a list of values, of which the
+  provider must assert one), `identity` (`subject`, and `scope` for a provider
+  whose identities are not of one scope) and `everyone: true`.
+- `users[].identities` (at most 8 for a user) assigns provider identities to a
+  declared human user with `login` and `passwordHashFile`: such an identity
+  signs that user in and no rule is judged for it. Each is `provider`,
+  `subject` and, for a provider without one scope, `scope`; the users list of
+  an administrator shows the object to paste for an identity that signed in.
+  Identities without the `sso` block are a configuration fault.
+- A member that `sso`, a provider, a rule or an identity does not have is a
+  configuration fault, as is every refusal of the shared loader. The fault's
+  line names the member and why, never a value:
+  `message="auth.accounts.sso.rules[1].provider: unknown"`. For an unknown
+  `kind` and for a member of `settings` it lists what the server knows.
+- Files. `clientSecretFile`, `caFile` and `clientAssertionFile` in `settings`
+  are absolute paths outside `/nix/store`; `$CREDENTIALS_DIRECTORY/` is expanded
+  in these three as in the server's own file members. The client secret and
+  the trust anchors are read at every load of the configuration, so a rotated
+  secret takes effect at the next reload (`authReloadMs`) without a restart; a
+  client assertion is read at each sign-in. A reload that cannot read a secret
+  fails closed like any refused reload: requests that need the configuration
+  answer `503 unavailable` until it is repaired.
+- Routes, under `/api/account/v1` (shapes and failures in the shared README):
+  `POST /sso/{provider}/start` (from the page at `origin`; answers
+  `{location}` and sets the flow cookie `__Host-haystack-sso`, or
+  `haystack-dev-sso` on an opted-in plain-HTTP origin),
+  `GET /sso/{provider}/callback` (the provider sends the browser here; answers
+  `303` to a path of the origin with `#account-sso=<outcome>` and, for `ok`,
+  the session cookie) and `GET /admin/sign-in` (administrators: the configured
+  providers and rules, without secrets or file paths).
+- The redirect address to register at the provider is
+  `<origin>/api/account/v1/sso/<name>/callback`, for the example above
+  `https://memory.example.org/api/account/v1/sso/corp/callback`.
+  `GET /admin/sign-in` shows it for each provider.
+- An account made by a provider sign-in is an imperative account without a
+  password: it counts against `signup.maxUsers` and holds the item authority
+  of every user. Its sessions end after `sessionDays`; the rules are judged
+  again at every sign-in. Disabling the account ends its sessions and tokens
+  at once.
+- `check-config`, `migrate`, `migrate-store` and `revert-store` load the block
+  as `serve` does, files included. No command has a provider kind for tests.
+- Rolling back: a binary before this feature ignores `sso` and `identities`
+  and serves without provider sign-in; accounts it made stay as rows without a
+  way in. See the shared README for the rule on credential resets issued by
+  an older binary.
+
 ## 4. Cache, referrer, logging privacy
 
 - Every dynamic/auth response (API, MCP, whoami, errors): header

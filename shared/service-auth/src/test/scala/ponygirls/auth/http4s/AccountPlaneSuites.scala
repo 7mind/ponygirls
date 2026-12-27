@@ -8,10 +8,14 @@ import scala.util.Using
 /** The writes of imperative user rows are the calls of the in-memory rows that changed one, counted by the rows
   * themselves (`MemoryImperativeUsers.userWrites`). */
 final class MemoryAccountPlaneSuite extends AccountPlaneContract {
+  /** The clock of the store of the case that runs: it stands at the suites' fixed instant until a case moves it. */
+  private val storeClock = new java.util.concurrent.atomic.AtomicReference(new MovedClock)
   protected def withStorage(body: (AccountStorage, () => Long) => Unit): Unit = {
-    val storage = new MemoryAccountStorage(FrozenTime.clock)
+    storeClock.set(new MovedClock)
+    val storage = new MemoryAccountStorage(storeClock.get)
     body(storage, () => storage.imperativeUserWrites)
   }
+  override protected def advanceStoreClock: Option[java.time.Duration => Unit] = Some(by => storeClock.get.advance(by))
 }
 
 /** The shared PostgreSQL tables through `SharedAccountStorage`: one connection for the suite, every transaction committed,
@@ -59,7 +63,7 @@ final class PostgresAccountPlaneSuite extends AccountPlaneContract {
   }
   private def empty(c: Connection): Unit = {
     Using.resource(c.createStatement())(_.execute("""TRUNCATE ponygirls_imperative_users,ponygirls_imperative_enrollments,
-      ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens,ponygirls_indexing_preferences"""))
+      ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens,ponygirls_indexing_preferences,ponygirls_account_identities"""))
     c.commit()
   }
   protected def withStorage(body: (AccountStorage, () => Long) => Unit): Unit = {

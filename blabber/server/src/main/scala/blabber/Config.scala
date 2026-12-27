@@ -7,7 +7,8 @@ import blabber.retrieval.{MessageProjection, ProjectionPolicy}
 import io.circe.{Decoder, HCursor, Json}
 import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
 import ponygirls.auth.{ImperativePolicy, IndexingPolicy}
-import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
+import ponygirls.auth.boundary.{DeclaredIdentityConfig, DeclaredTokenConfig, DeclaredUserConfig, IdentityConfig, ImperativeAccountsConfig, ProviderConfig,
+  RuleConfig, SignInConfig}
 import ponygirls.clickhouse.{ClickHouseWait, Endpoint}
 import ponygirls.losslessjson.LosslessJson
 import ponygirls.mongodb.{MongoEndpoint, MongoLogin}
@@ -80,7 +81,9 @@ final case class Config(
 /** Every member is required and no other member is accepted. The optional ones: those the shared database runtime
   * defines (`database.limits.startWaitMs`, `requestConnections`, `backgroundConnections`); `storage`, without which
   * the store is PostgreSQL; the sections of the stores that are not selected, validated when present; `passwordFile` and `startWaitMs` in
-  * `clickhouse`; `login` and `startWaitMs` in `mongodb`. An object
+  * `clickhouse`; `login` and `startWaitMs` in `mongodb`; `auth.accounts.sso` (provider sign-in: without it there is none), in it
+  * `origin`, `sessionDays`, `otherwise` and `passwordForm`, in a rule its one subject (`everyone`, `asserted` or `identity`), and
+  * `identities` of a user with the `scope` of an identity. An object
   * `retrieval.embedding` has the members of one of its two kinds ([[EmbeddingConfig]]): those that state the identity,
   * or `manifestUrl`, never both and never neither. Credential files are named by absolute paths. A failure names the
   * member, never a value. */
@@ -162,12 +165,18 @@ object Config {
     }
     def millis(key: String, min: Int, max: Int): FiniteDuration = int(key, min, max).millis
     def optionalInt(key: String, min: Int, max: Int): Option[Int] = Option.when(keys(key))(int(key, min, max))
+    /** A member as it is written, for a reader of its own (the settings of a provider's kind). */
+    def json(key: String): Json = get[Json](key)
+    /** The members of the member `key`, an object, each a string or a list of strings: the name with its strings. */
+    def stringLists(key: String): Vector[(String, Vector[String])] =
+      cursor.downField(key).focus.flatMap(_.asObject).fold(fail(path + key))(_.toVector.map((name, value) =>
+        name -> value.asString.map(Vector(_)).orElse(value.as[Vector[String]].toOption).getOrElse(fail(path + key))))
     /** Whether the object has the member, whatever its value. */
     def has(key: String): Boolean = keys(key)
     def section(key: String, required: Set[String], optional: Set[String]): Section =
       new Section(cursor.downField(key).success.getOrElse(fail(path + key)), path + key + ".", required, optional)
-    def sections(key: String, required: Set[String]): Vector[Section] =
-      get[Vector[Json]](key).zipWithIndex.map((raw, index) => new Section(raw.hcursor, s"$path$key[$index].", required, Set.empty))
+    def sections(key: String, required: Set[String], optional: Set[String] = Set.empty): Vector[Section] =
+      get[Vector[Json]](key).zipWithIndex.map((raw, index) => new Section(raw.hcursor, s"$path$key[$index].", required, optional))
   }
 
   /** The sizes of the shared client's requests and answers, by bounded integer arithmetic (F9): the envelope and each
@@ -300,19 +309,39 @@ object Config {
 
     // Design 4.2: Haystack's shape and key style, with Blabber's `reinstatedIds`; every member required (null where a value may be absent).
     val au = root.section("auth", Set("users", "reinstatedIds", "cookieSecure", "allowedHosts", "allowedOrigins", "insecureHttpOrigins", "accounts"), Set.empty)
-    val users = au.sections("users", Set("id", "type", "displayName", "login", "passwordHashFile", "admin", "enabled", "tokens")).map { u =>
+    val declared = au.sections("users", Set("id", "type", "displayName", "login", "passwordHashFile", "admin", "enabled", "tokens"), Set("identities"))
+    val users = declared.map { u =>
       DeclaredUserConfig(u.string("id"), u.string("type"), u.string("displayName"), u.sections("tokens", Set("id", "hashFile"))
         .map(t => DeclaredTokenConfig(t.string("id"), t.absolutePath("hashFile"))), u.optionalString("login"), u.optionalAbsolutePath("passwordHashFile"),
         u.boolean("enabled"), u.boolean("admin"))
     }
-    val ac = au.section("accounts", Set("enabled", "keyFile", "signup", "enrollment", "issuer", "reservedUsernames"), Set.empty)
+    def identity(i: Section): IdentityConfig = IdentityConfig(Option.when(i.has("scope"))(i.string("scope")), i.string("subject"))
+    // Provider sign-in (`auth.accounts.sso`, and `identities` of a user): read here as written, judged by the shared
+    // loader where the accounts are loaded (`BlabberAuth`). Without the members a configuration is read as before.
+    val identities = declared.flatMap(u => if (u.has("identities")) u.sections("identities", Set("provider", "subject"), Set("scope"))
+      .map(i => DeclaredIdentityConfig(u.string("id"), i.string("provider"), identity(i))) else Vector.empty)
+    val ac = au.section("accounts", Set("enabled", "keyFile", "signup", "enrollment", "issuer", "reservedUsernames"), Set("sso"))
+    val sso = Option.when(ac.has("sso")) {
+      val s = ac.section("sso", Set("providers", "rules"), Set("origin", "sessionDays", "otherwise", "passwordForm"))
+      val providers = s.sections("providers", Set("name", "kind", "enabled", "label", "settings"))
+        .map(p => ProviderConfig(p.string("name"), p.string("kind"), p.boolean("enabled"), p.string("label"), p.json("settings")))
+      val rules = s.sections("rules", Set("name", "provider", "outcome"), Set("everyone", "asserted", "identity")).map { r =>
+        RuleConfig(r.string("name"), r.string("provider"), r.has("everyone") && r.boolean("everyone"),
+          if (r.has("asserted")) r.stringLists("asserted") else Vector.empty,
+          Option.when(r.has("identity"))(identity(r.section("identity", Set("subject"), Set("scope")))), r.string("outcome"))
+      }
+      // The ranges are the shared loader's: here a number is only required to be one.
+      SignInConfig(Option.when(s.has("origin"))(s.string("origin")), s.optionalInt("sessionDays", Int.MinValue, Int.MaxValue).getOrElse(SignInConfig.StandardSessionDays),
+        if (s.has("otherwise")) s.string("otherwise") else SignInConfig.StandardOtherwise,
+        if (s.has("passwordForm")) s.string("passwordForm") else SignInConfig.StandardPasswordForm, providers, rules)
+    }
     val su = ac.section("signup", Set("enabled", "requireApproval", "maxUsers"), Set.empty)
     val en = ac.section("enrollment", Set("enabled", "ttlSeconds"), Set.empty)
     val accounts = ImperativeAccountsConfig(ac.boolean("enabled"), ac.optionalAbsolutePath("keyFile"), su.boolean("enabled"), su.boolean("requireApproval"),
       su.int("maxUsers", 1, ImperativePolicy.HardUserCeiling), en.boolean("enabled"), en.int("ttlSeconds", MinEnrollmentTtlSeconds, MaxEnrollmentTtlSeconds).toLong,
       ac.optionalString("issuer"), ac.strings("reservedUsernames"))
     val auth = AuthConfig(users, au.strings("reinstatedIds"), au.boolean("cookieSecure"), au.strings("allowedHosts"), au.strings("allowedOrigins"),
-      au.strings("insecureHttpOrigins"), accounts)
+      au.strings("insecureHttpOrigins"), accounts, sso, identities)
 
     val m = root.section("limits", Set("bodyBytes", "recipients", "participantsPerRoom", "postsPerMinute", "duplicateWindowMs", "pullMaxWaitMs",
       "pullMaxLimit", "historyMaxLimit"), Set.empty)

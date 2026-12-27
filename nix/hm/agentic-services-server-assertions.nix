@@ -66,6 +66,7 @@ let
     ++ lib.optional (blabber.operator.passwordHashFile != null) { name = "operator.passwordHashFile"; path = blabber.operator.passwordHashFile; }
     ++ lib.optional (blabber.agentTokenFile != null) { name = "agentTokenFile"; path = blabber.agentTokenFile; }
     ++ lib.optional (blabber.accounts.keyFile != null) { name = "accounts.keyFile"; path = blabber.accounts.keyFile; }
+    ++ map (file: { name = file.option; inherit (file) path; }) (accounts.signInFiles blabber.accounts)
     ++ lib.optional (blabber.retrieval.embedding != null) { name = "retrieval.embedding.credentialFile"; path = blabber.retrieval.embedding.credentialFile; }
     ++ lib.concatLists (lib.mapAttrsToList (id: user:
       lib.optional (user.passwordHashFile != null) { name = "users.${id}.passwordHashFile"; path = user.passwordHashFile; }
@@ -113,6 +114,12 @@ let
       settings = blabber.accounts;
       users = serviceUsers.blabber;
       keyFile = accountsKeyFile "blabber";
+      origin = cfg.urls.blabber;
+    }
+    ++ accounts.signInAssertions {
+      context = "smind.hm.services.agentic.blabber";
+      settings = blabber.accounts;
+      users = serviceUsers.blabber;
       origin = cfg.urls.blabber;
     }
     ++ lib.concatMap (credential: map (refusal:
@@ -203,5 +210,10 @@ in
     settings = cfg.${name}.accounts;
     users = serviceUsers.${name};
     keyFile = accountsKeyFile name;
+    origin = cfg.urls.${name};
+  } ++ accounts.signInAssertions {
+    context = "smind.hm.services.agentic.${name}";
+    settings = cfg.${name}.accounts;
+    users = serviceUsers.${name};
     origin = cfg.urls.${name};
   }) [ "haystack" "manure" ]

@@ -2,13 +2,18 @@ package blabber.auth
 
 import blabber.domain.{ConfigFault, Syntax}
 import ponygirls.auth.{AccountFailure, AccountSnapshot, AccountUser, DeclaredDirectory, ImperativeSettings}
-import ponygirls.auth.boundary.{ConfigRefusal, ConfiguredTokens, DeclaredIdRules, DeclaredUserConfig, DeclaredUsers, DigestRead, DigestReader,
-  ImperativeAccountsConfig, ImperativeConfig, KeyFilePolicy, OriginPolicy}
+import ponygirls.auth.boundary.{ConfigRefusal, ConfiguredTokens, DeclaredIdRules, DeclaredIdentityConfig, DeclaredUserConfig, DeclaredUsers, DigestRead,
+  DigestReader, ImperativeAccountsConfig, ImperativeConfig, KeyFilePolicy, OriginPolicy, SignInConfig, SignInSettings}
+import ponygirls.auth.sso.{SignInConfigFault, SignInConfigReason, SignInProviders}
+import ponygirls.runtime.CheckedIO
 
 /** `auth` of the configuration (design 4.2): Haystack's shape and key style for the shared account module, and Blabber's
-  * `reinstatedIds`, the declared ids the operator states return to the principal they named before (design 4.3). */
+  * `reinstatedIds`, the declared ids the operator states return to the principal they named before (design 4.3).
+  * `sso`: `auth.accounts.sso`, provider sign-in as the file states it, or none. `identities`: the `identities` of the
+  * users, each with its user's id, in the order of the file. */
 final case class AuthConfig(users: Vector[DeclaredUserConfig], reinstatedIds: Vector[String], cookieSecure: Boolean, allowedHosts: Vector[String],
-  allowedOrigins: Vector[String], insecureHttpOrigins: Vector[String], accounts: ImperativeAccountsConfig)
+  allowedOrigins: Vector[String], insecureHttpOrigins: Vector[String], accounts: ImperativeAccountsConfig, sso: Option[SignInConfig] = None,
+  identities: Vector[DeclaredIdentityConfig] = Vector.empty)
 
 /** One loaded configuration of the accounts: what every account decision and every caller is judged against while it is
   * the published one. The declared users come from the shared loader with Blabber's id rule (`DeclaredIdRules.Blabber`),
@@ -52,10 +57,31 @@ object BlabberAuth {
     case ConfigRefusal.AccountsAdmin => fail("auth.accounts", "requires an enabled declared administrator")
   }
   private def configured[A](result: Either[ConfigRefusal, A]): A = result.fold(refused, identity)
+  /** A refusal of the shared loader of provider sign-in: its member as the file spells it, under `auth.accounts` for
+    * the block and under `auth` for a user's identities, and a fixed text for the reason. The names an unknown one
+    * was looked for among (the configured providers, the kinds of the process, the allowed origins) are told. */
+  private def refused(fault: SignInConfigFault): Nothing =
+    fail((if (fault.member.startsWith("users.")) "auth." else "auth.accounts.") + fault.member, fault.reason match {
+      case SignInConfigReason.Required => "required"
+      case SignInConfigReason.Forbidden => "not allowed here"
+      case SignInConfigReason.Malformed => "malformed"
+      case SignInConfigReason.OutOfRange => "out of range"
+      case SignInConfigReason.Duplicate => "given twice"
+      case SignInConfigReason.Unreadable => "unreadable or invalid file"
+      case SignInConfigReason.NotAssertable => "the provider does not assert it"
+      case SignInConfigReason.Unknown(known) => "unknown; known: " + known.mkString(", ")
+    })
 
   def load(config: AuthConfig): BlabberAuth = withDigests(config, DigestReader.Bounded)
 
-  private[blabber] def withDigests(config: AuthConfig, digests: DigestReader): BlabberAuth = {
+  /** A process without identity providers (the developer's local server): provider sign-in cannot be configured. */
+  private[blabber] def withDigests(config: AuthConfig, digests: DigestReader): BlabberAuth = loaded(config, digests, None)
+  /** `providers`: the registry of the process, which builds the providers of `auth.accounts.sso` at every load: a
+    * provider whose settings and secret are unchanged stays the instance it was. */
+  private[blabber] def withDigests(config: AuthConfig, digests: DigestReader, providers: SignInProviders[CheckedIO]): BlabberAuth =
+    loaded(config, digests, Some(providers))
+
+  private def loaded(config: AuthConfig, digests: DigestReader, providers: Option[SignInProviders[CheckedIO]]): BlabberAuth = {
     configured(DeclaredUsers.identities(config.users))
     config.users.foreach { user =>
       if (user.displayName.isEmpty || !Syntax.plainText(user.displayName, MaxDisplayNameChars)) fail("auth.users.displayName", "1 to 64 characters without control characters")
@@ -66,8 +92,16 @@ object BlabberAuth {
     // The shared directory refuses an administrator that is not a person with a login.
     val declared = try configured(DeclaredUsers.load(config.users, DeclaredIdRules.Blabber, DigestRead.Snapshot, digests))
       catch { case _: AccountFailure => fail("auth.users.admin", "an administrator is a person of type human with a login") }
-    val imperative = try configured(ImperativeConfig.settings(ServiceName, Some(config.accounts), declared.directory, KeyFilePolicy.NormalizedPath, digests))
+    val settings = try configured(ImperativeConfig.settings(ServiceName, Some(config.accounts), declared.directory, KeyFilePolicy.NormalizedPath, digests))
       catch { case _: AccountFailure => fail("auth.accounts", "invalid imperative account settings or key file") }
+    val imperative = providers match {
+      case Some(registry) => SignInSettings.load(settings, config.sso, config.identities, declared.directory, config.allowedOrigins,
+        KeyFilePolicy.NormalizedPath, digests, registry).fold(refused, identity)
+      case None =>
+        if (config.sso.nonEmpty) fail("auth.accounts.sso", "this process has no identity providers")
+        if (config.identities.nonEmpty) fail("auth.users.identities", "this process has no identity providers")
+        settings
+    }
     new BlabberAuth(config, declared.users, declared.directory, imperative, declared.tokens, policy)
   }
 }

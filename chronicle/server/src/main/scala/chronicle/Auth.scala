@@ -7,7 +7,9 @@ import cats.effect.{IO,Resource}
 import distage.ModuleDef
 import ponygirls.runtime.CheckedIO
 import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountFailure,AccountOutcome,AccountRejection,AccountReply,AccountRequest,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,FailurePath,IndexingAccountTransactions,ImperativeAccountApi,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordDerivations,PasswordHasher,SignedIn,TotpVault}
-import ponygirls.auth.{AccountEffects,AccountInstallation,AccountRules,AccountSql,AccountSqlOperations,BearerForm,OwnerTokens,TokenIds}
+import ponygirls.auth.{AccountEffects,AccountInstallation,AccountRules,AccountSql,AccountSqlOperations,BearerForm,OwnerTokens,SignInApi,TokenIds}
+import ponygirls.auth.boundary.{DigestReader,KeyFilePolicy,SignInSettings}
+import ponygirls.auth.sso.{SignInProviderRegistry,SignInProviders}
 
 /** Outcome of a password login. A rejection of an imperative account is a value: the transaction that counted
   * the failed attempt commits before the caller answers or raises it. */
@@ -26,17 +28,36 @@ object ImperativeAccess {
       ImperativeSettings(AccountsConfig.service,accounts.signup.enabled,accounts.signup.requireApproval,accounts.enrollment.enabled,accounts.signup.maxUsers,
         java.time.Duration.ofSeconds(accounts.enrollment.ttlSeconds.toLong),issuer,accounts.reservedUsernames.toSet,TotpVault.load(Path.of(keyFile),AccountsConfig.service))
     } catch { case AccountFailure(_) => throw DomainError("config","invalid accounts settings or key file") }
-  /** Reads the key file and the password-hash files. */
+  /** Reads the key file and the password-hash files. Without provider sign-in, as the form below. */
   def load(config: Config): Option[ImperativeAccess] = load(config,DeclaredUsers.directoryOf(DeclaredUsers.declared(config)))
+  /** The settings without provider sign-in, whatever the configuration says of it: for a holder that judges sessions
+    * and makes none (a store's own [[Credentials]]). */
   private[chronicle] def load(config: Config,declared: => DeclaredDirectory): Option[ImperativeAccess] =
     config.accounts.filter(_.enabled).map(accounts => new ImperativeAccess(settings(config,accounts),declared))
+  /** The settings with provider sign-in as the configuration states it, through the shared loader
+    * (`SignInSettings.load`), which builds every provider in `providers`, the registry of the process. The one origin
+    * is `allowedOrigin`; a provider's secret, trust and assertion files are read through the bounded reader under the
+    * rule of the accounts' key file (an absolute path outside the Nix store). A fault is `config` with its member
+    * ([[SignInFault]]), as a fault of the key file is. A configuration without the block and without a user's
+    * identities is read as by the form above, and `declared` as late. */
+  private[chronicle] def load(config: Config,declared: => DeclaredDirectory,providers: SignInProviders[CheckedIO]): Option[ImperativeAccess] = {
+    val block=config.accounts.flatMap(_.sso)
+    val identities=config.declaredIdentities
+    if(block.isEmpty && identities.isEmpty) load(config,declared)
+    else {
+      val directory=declared
+      val active=config.accounts.filter(_.enabled).map(accounts => settings(config,accounts))
+      SignInSettings.load(active,block,identities,directory,Vector(config.allowedOrigin),KeyFilePolicy.NormalizedPath,DigestReader.Bounded,providers)
+        .fold(fault => throw SignInFault.refusal(fault),_.map(loaded => new ImperativeAccess(loaded,directory)))
+    }
+  }
 }
 /** Imperative accounts (when enabled) and indexing administration share the credential admission; every password sign-in,
   * in both modes and on both routes, takes a slot of `limiter`'s per-client window and verifies in `gate` (fix 1). The
   * dispatcher makes the password derivations of its operations between their transactions (`Auth.derivations`), those of
   * signed-in callers in the second bound of the same `gate` (owner decision Q280), which this wiring gets with it. */
 final class AccountPlane private (val access: Option[ImperativeAccess],val declared: DeclaredDirectory,val limiter: AttemptLimiter,val gate: CredentialGate,
-    val api: ImperativeAccountApi,private[chronicle] val browser: BrowserAccess[CheckedIO])
+    val api: ImperativeAccountApi,val signIn: SignInApi,private[chronicle] val browser: BrowserAccess[CheckedIO])
 object AccountPlane {
   /** Read the process's declaration here when `Auth` has not read it yet, so both judge by one declaration. */
   def resource(auth: Auth): Resource[IO,AccountPlane] = Resource.eval(IO.blocking(auth.declared)).flatMap { directory =>
@@ -121,16 +142,22 @@ final case class Receipted(result: Result,replayed: Boolean,actor: Option[UUID])
   * other units; such an `Auth` refuses what PostgreSQL alone has, a credential judged on a connection.
   *
   * `jobs`: the budget of job operations by tokens (JobOperations). `clock`: the clock of Chronicle's wiring, which the
-  * imperative core's second-factor and lock checks and the account plane's sign-in window read. */
-final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgres: Option[PostgresAccountUnits], config: Config, val jobs: JobBudget, val clock: java.time.Clock, passwords: PasswordHashes) {
-  private def this(postgres: PostgresAccountUnits,config: Config,jobs: JobBudget,clock: java.time.Clock) = this(postgres,new PostgresOwnerMutations(postgres),Some(postgres),config,jobs,clock,PasswordHashes.Files)
+  * imperative core's second-factor and lock checks and the account plane's sign-in window read. `providers`: the
+  * registry of the identity providers of the process, in which the configuration's providers are built when this
+  * `Auth` is made and from which the account plane's sign-in dispatcher takes them; a construction that names none
+  * has none ([[Auth.unprovided]]). */
+final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgres: Option[PostgresAccountUnits], config: Config, val jobs: JobBudget, val clock: java.time.Clock, passwords: PasswordHashes,
+    private[chronicle] val providers: SignInProviders[CheckedIO]) {
+  private def this(postgres: PostgresAccountUnits,config: Config,jobs: JobBudget,clock: java.time.Clock,providers: SignInProviders[CheckedIO]) =
+    this(postgres,new PostgresOwnerMutations(postgres),Some(postgres),config,jobs,clock,PasswordHashes.Files,providers)
   /** On PostgreSQL: the account units of `db` (PostgresAccountUnits) and the owner's mutations over them
     * (PostgresOwnerMutations). */
-  def this(db: Database, config: Config, jobs: JobBudget, clock: java.time.Clock) = this(new PostgresAccountUnits(db),config,jobs,clock)
+  def this(db: Database, config: Config, jobs: JobBudget, clock: java.time.Clock, providers: SignInProviders[CheckedIO]) = this(new PostgresAccountUnits(db),config,jobs,clock,providers)
+  def this(db: Database, config: Config, jobs: JobBudget, clock: java.time.Clock) = this(db,config,jobs,clock,Auth.unprovided)
   def this(db: Database,config: Config) = this(db,config,new JobBudget(JobLimits.production,java.time.Clock.systemUTC()),java.time.Clock.systemUTC())
   /** The credentials, over the account units alone: the resolutions, the re-check, the renewal, the sign-outs, the
     * token list, the account view and the imperative core. */
-  private val credentials = new Credentials(units,config,clock,passwords)
+  private val credentials = new Credentials(units,config,clock,passwords,Some(providers))
   /** The account unit of the transaction a caller runs on `c` (PostgresAccountUnits.joined): for the PostgreSQL code
     * that judges a credential inside a transaction of its own. */
   private def joined(c: Connection): AccountUnit = postgres.getOrElse(Auth.postgresOnly("a credential judged on a connection")).joined(c)
@@ -439,7 +466,14 @@ object Auth {
   private[chronicle] def over(units: AccountUnits,mutations: OwnerMutations,config: Config,jobs: JobBudget,clock: java.time.Clock): Auth =
     over(units,mutations,config,jobs,clock,PasswordHashes.Files)
   private[chronicle] def over(units: AccountUnits,mutations: OwnerMutations,config: Config,jobs: JobBudget,clock: java.time.Clock,passwords: PasswordHashes): Auth =
-    new Auth(units,mutations,None,config,jobs,clock,passwords)
+    over(units,mutations,config,jobs,clock,passwords,unprovided)
+  /** [[over]] with the registry of the process's identity providers: the form of a process that serves. */
+  private[chronicle] def over(units: AccountUnits,mutations: OwnerMutations,config: Config,jobs: JobBudget,clock: java.time.Clock,passwords: PasswordHashes,
+      providers: SignInProviders[CheckedIO]): Auth = new Auth(units,mutations,None,config,jobs,clock,passwords,providers)
+  /** The providers of an `Auth` that is given none: a registry of no kind. A configuration that names a provider is
+    * then refused where the `Auth` is made (`config`, the provider's `kind`), so no such `Auth` serves a configuration
+    * with provider sign-in without it. */
+  private def unprovided: SignInProviders[CheckedIO] = new SignInProviderRegistry[CheckedIO](Set.empty)
   /** The refusal of an `Auth` that was built over ports alone, for what only PostgreSQL has: a fault of the wiring,
     * never a reply. */
   private def postgresOnly(what: String): Nothing =

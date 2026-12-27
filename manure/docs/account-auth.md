@@ -150,9 +150,10 @@ browser session cookie (an `Authorization` header is `400 invalid`), exist only
 in the management context and never on content hosts or `/view/<id>/` mounts.
 
 Security events are written to standard output after commit, one line each:
-`MANURE_ACCOUNT_EVENT {"event":...,"actor":...,"target":...,"outcome":...,"clientAddress":...}`
-with exactly these optional fields; never a secret, e-mail address, code or
-request body. `clientAddress` is personal data in logs.
+`MANURE_ACCOUNT_EVENT {"event":...,"actor":...,"target":...,"outcome":...,"clientAddress":...,"provider":...}`
+with exactly these optional fields (`provider`, the configured name of an
+identity provider, on the events of provider sign-in alone); never a secret,
+e-mail address, code or request body. `clientAddress` is personal data in logs.
 
 Operations. Back up the key file separately from the database. Database dumps
 contain password hashes, e-mail addresses (also of pending applicants) and the
@@ -161,7 +162,7 @@ imperative account. Losing the key makes TOTP `unavailable` for existing account
 (recovery and mandatory-TOTP login stop working) until an admin issues a reset;
 password login without mandatory TOTP keeps working. Key rotation is not provided.
 
-**Self-signup and path-mode hosting.** In `path` content mode artifacts are served from the dashboard origin. Script in an uploaded artifact runs with the viewer's browser session and can call the account API as that viewer. For an administrator this includes approving or rejecting applicants, issuing invitations, enabling or disabling users and reading the user list; it does not include changing an admin flag or issuing a credential reset, which require the administrator's current password, nor changing the viewer's own password or TOTP secret. Enabling self-signup in path mode is permitted. Approving an applicant then means trusting every artifact that user uploads. Keep `signup.requireApproval` enabled, approve only trusted people, and prefer `subdomain` content mode whenever uploaders are not fully trusted.
+**Self-signup and path-mode hosting.** In `path` content mode artifacts are served from the dashboard origin. Script in an uploaded artifact runs with the viewer's browser session and can call the account API as that viewer. For an administrator this includes approving or rejecting applicants, issuing invitations, enabling or disabling users and reading the user list; it does not include changing an admin flag or issuing a credential reset, which require the administrator's current password, nor changing the viewer's own password or TOTP secret. Enabling self-signup in path mode is permitted. Approving an applicant then means trusting every artifact that user uploads. Keep `signup.requireApproval` enabled, approve only trusted people, and prefer `subdomain` content mode whenever uploaders are not fully trusted. With provider sign-in on, such a script can also start and complete a sign-in for a signed-out viewer whose session at the provider needs no interaction, and it then acts with that person's session; a deployment that serves content it does not fully trust should use `subdomain` content mode, or not switch provider sign-in on for this service.
 
 Per-account [indexing preferences](../../docs/indexing-preferences.md) share that
 path-mode boundary. An artifact script can change the viewer’s own indexing
@@ -169,11 +170,144 @@ choice when policy allows it, and can read indexing settings of other accounts
 if the viewer is an administrator. Forcing or clearing an administrator override
 additionally requires the acting administrator’s current password.
 
+## Provider sign-in
+
+Sign-in with an external identity provider (OpenID Connect, GitHub) is part of
+imperative accounts and is off by default: with no `sso` block inside `accounts`
+`start` and `callback` below are `404` and a configuration is read as before. The
+protocol, the providers' settings, the rules and the limits are the shared ones
+in `shared/service-auth/README.md` ("Provider sign-in"); what is Manure's own is
+the spelling of the block, its boundary and its cookies.
+
+```json
+"users": [{"id": "operator", "type": "human", "login": "operator", "passwordHashFile": "...", "admin": true,
+           "identities": [{"provider": "github", "subject": "1234567"}]}],
+"accounts": {"enabled": true, "key_file": "...",
+  "sso": {"origin": "https://artifacts.example.org", "session_days": 7, "otherwise": "deny", "password_form": "shown",
+    "providers": [
+      {"name": "issuer", "kind": "oidc", "enabled": true, "label": "Example",
+       "settings": {"issuer": "https://issuer.example.org", "clientId": "manure",
+                    "clientSecretFile": "/run/credentials/manure.service/sso-issuer-client-secret"}},
+      {"name": "github", "kind": "github", "label": "GitHub",
+       "settings": {"clientId": "0123456789abcdef0123", "clientSecretFile": "/run/credentials/manure.service/sso-github-client-secret",
+                    "organisations": [{"login": "acme", "id": 1234567}]}}],
+    "rules": [
+      {"name": "staff", "provider": "issuer", "asserted": {"groups": ["staff"]}, "outcome": "admit"},
+      {"name": "acme", "provider": "github", "asserted": {"organisation": "acme"}, "outcome": "review"}]}}
+```
+
+- The block's own members are snake_case and form closed key sets, as the rest
+  of `accounts`: `origin`, `session_days` (1–90, default 7), `otherwise`
+  (`admit`, `review`, `deny`; default `deny`), `password_form` (`shown`,
+  `folded`; default `shown`), `providers` (at most 8, in the order of the
+  buttons) and `rules` (at most 64, in the order of judgement). A provider has
+  `name` and `kind`, and optionally `enabled` (default true), `label` (default:
+  its name) and `settings`. A rule has `name`, `provider`, `outcome` and exactly
+  one of `asserted` (an attribute to one value or a list of values), `identity`
+  (`{subject}`, with `scope` for a provider that has no one scope) and
+  `everyone: true`.
+- What is inside a provider's `settings` belongs to its kind and is spelled as
+  the shared README has it (camelCase), on every service.
+- `identities` is a per-user key (camelCase, as the other per-user keys): the
+  provider identities that sign a declared human user in, at most 8, each
+  `{provider, subject}` with `scope` for a provider that has no one scope.
+- `origin` is the origin at which sign-in starts and returns, and the base of
+  every redirect address. It must be `api_origin` or one of
+  `allowed_api_origins`, in exactly the configured text, and canonical
+  (lower-case host, no default port, no path, no trailing slash). Absent:
+  `api_origin`, which must then be canonical itself.
+- The redirect address to register with a provider is
+  `<origin>/api/account/v1/sso/<name>/callback`. `GET /admin/sign-in` shows it
+  for every provider.
+
+**What `check-config` judges.** `check-config` reads the configuration and
+opens no file it names; it has no registry of provider kinds either. It refuses
+an unknown member of the block, of a provider, of a rule or of an identity and a
+member of another shape (`bad-envelope`, as for any member), and what needs
+neither a file nor a kind: a value out of its range (`session_days`,
+`otherwise`, `password_form`), a malformed or repeated provider or rule name, a
+label that is not 1 to 32 printable characters, more than 8 providers or 64
+rules, a rule that names a provider the block does not have or that has not
+exactly one of its three subjects, an identity of a user that names such a
+provider, and an identity given twice. These faults name the member as this
+configuration spells it and never a value, for example
+`manure failure stage=config code=bad-envelope … message="accounts.sso.session_days: out of range"`;
+a user is named by its place in the list (`users[1].identities[0].provider`),
+not by its id.
+
+It does not judge what needs a file or the kinds: a kind this build does not
+have, settings that their kind refuses, an attribute or a value a provider
+cannot assert, a `scope` given or missing against the provider's own, an
+`origin` that is not one of the service's, the block with `accounts.enabled`
+false, an identity of a user that is not a human with `login` and
+`passwordHashFile`, and a secret or trust file that is absent, malformed or at
+a path inside the Nix store. Each of these refuses the start (`serve`,
+`migrate`) with the same kind of line at `stage=wiring`. The files of a
+provider's secret and of its trust anchors are read once, at the start, through
+the reader that reads the key file, and only at absolute run-time paths whose
+normalised form is outside `/nix/store`; a client's assertion file is read at
+each sign-in. A provider that is switched off is checked and read like the
+others. Manure has no configuration reload: a rotated client secret takes
+effect at the next start.
+
+**Routes.** All three exist only in the management context, never on a content
+host or a `/view/<id>/` mount.
+
+| Method and path | Request | Answer |
+|---|---|---|
+| POST `/api/account/v1/sso/{provider}/start` | `{returnTo}`; the boundary of an account `POST`; no session | `200 {location}` and the flow cookie |
+| GET `/api/account/v1/sso/{provider}/callback` | the provider's query (`code` and `state`, or `error` and `state`; optionally `iss`); the flow cookie | `303` to `returnTo` with `#account-sso=<outcome>`; on `ok` the session cookie |
+| GET `/api/account/v1/admin/sign-in` | an administrator's session | the configured origin, providers with their redirect addresses, and rules; no secret and no path of one |
+
+`start` is accepted at the sign-in origin alone: the request's `Origin` must be
+that origin, also where the service has several management origins, and a start
+from another of them is `403 forbidden` before it is counted in any window. It
+is `404 not-found` for a provider that is not configured or is switched off,
+before its body is read.
+
+`callback` is a navigation that the provider's site starts, so it has a
+boundary of its own, which is the one exception to the rules of "HTTP boundary"
+below: it carries a query, and it needs neither an `Origin`, nor a proof of the
+same origin, nor `X-Account-Request`, nor a session. What stands in their place
+is the `state` of the query, which must equal the one sealed in the flow cookie
+that only a browser that made `start` at this origin holds. In this order: one
+`Host` of the service under the transport rules of every route; at most one
+`Sec-Fetch-Site`; an `Origin`, if present, equal to the request's own origin
+(`403`); `404` unless the provider is configured and switched on and the request
+arrived at the sign-in origin; no `Authorization`; no body; at most one session
+cookie and one flow cookie of each name; a query of at most 8192 bytes with
+each of `code`, `state`, `error` and `iss` at most once (`400 invalid`). A
+request that passes is always answered `303`, whatever came of the sign-in; the
+outcome's word is in the fragment (`ok`, `pending`, `refused`, `cancelled`,
+`failed`, `rate-limited`, `unavailable`). A request that the boundary refuses
+is answered as the plane answers a refusal and leaves the flow cookie as it is.
+Every answer of the route, a refusal included, carries
+`Cache-Control: no-store` and `Referrer-Policy: no-referrer`: its address holds
+the code.
+
+The flow cookie is the session cookie's name of the request's security class
+with `-sso` (`__Host-manure-sso`, `manure-http-sso`, `manure-dev-sso`):
+host-only, `HttpOnly`, `SameSite=Lax`, `Path=/`, `Max-Age=600`, `Secure`
+exactly when the session cookie is. `start` sets it and the `303` of a callback
+clears it. A session made by a provider sign-in ends `session_days` after it was
+made; its cookie is the ordinary session cookie.
+
+An account that a provider sign-in made is an imperative account: its id is a
+username derived from what the provider reported, it counts against
+`signup.max_users`, and its sessions and issued tokens are stored under the same
+digest-mapped owner keys as every other account's. It has no password and no
+second factor of its own. The four `account.sso.*` events are written as the
+other security events are.
+
+With `accounts.enabled` true and no `sso` block, `GET /admin/sign-in` answers an
+administrator with empty lists; `start` and `callback` are `404`.
+
 ## HTTP boundary
 
 Only the validated management/API context exposes `/api/account/v1`. These routes
 never dispatch through artifact content hosts or `/view/<id>/` mounts. Every
-account route rejects query strings, duplicate JSON keys/credentials/headers,
+account route but the callback of provider sign-in (above) rejects query
+strings; every route rejects duplicate JSON keys/credentials/headers,
 invalid UTF-8 and ambiguous bearer-plus-cookie credentials. JSON bodies are
 limited to 16 KiB (or the smaller configured request limit), depth 8, and strict
 endpoint fields. Mutations/login require exact matched API Origin; GET accepts

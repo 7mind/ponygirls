@@ -848,10 +848,10 @@ object PostgresAdapter extends StoreAdapter {
   }
   /** The tables in which a unit of the account units writes a row that [[empty]] leaves, each with the key of its
     * rows: the projection of the directory with the owners' targets (before the users they refer to), and the shared
-    * account library's fingerprints, imperative accounts, invitations and indexing preferences. The library's
+    * account library's fingerprints, imperative accounts, identities of provider sign-in, invitations and indexing preferences. The library's
     * sessions and tokens are emptied; the security epoch only grows. */
   private val accountTables=List("ch_owner_targets" -> "owner","ch_users" -> "id","ponygirls_account_users" -> "id","ponygirls_imperative_enrollments" -> "id",
-    "ponygirls_imperative_users" -> "id","ponygirls_indexing_preferences" -> "service||' '||owner_key")
+    "ponygirls_imperative_users" -> "id","ponygirls_account_identities" -> "key","ponygirls_indexing_preferences" -> "service||' '||owner_key")
   /** The rows the database held in [[accountTables]] at one moment, by their keys: a JSON array for each table. */
   final class AccountsHeld private[PostgresAdapter] (private[PostgresAdapter] val keys: List[String])
   /** What the database holds in [[accountTables]] now: read once for a case, before it does anything to the

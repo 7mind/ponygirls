@@ -9,6 +9,10 @@ import org.http4s.{Header,Method,Request,Response,Uri}
 import org.typelevel.ci.CIString
 import manure.{api => wire}
 import ponygirls.auth.{AccountJson,CredentialGate,FastPasswordHasher,GateOccupancy,ImperativeAccountApi,IndexingPolicy,Password,Secrets,Totp}
+import ponygirls.auth.boundary.{DigestReader,ProviderConfig,RuleConfig,SignInConfig}
+import ponygirls.auth.sso.SignInProviders
+import ponygirls.runtime.CheckedIO
+import io.circe.Json
 import java.nio.file.{Files,Path}
 import java.util.UUID
 import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method as JavaMethod,Proxy}
@@ -958,6 +962,303 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     }
   }}
 
+  // ---- Provider sign-in. The providers are of the kind `dummy` of a mock world, which asks nobody: its start sends
+  // the browser to the service's own callback with the first person's id as the code, and a callback with another
+  // person's id as the code signs that person in. The people are invented. ----
+
+  private val SignIn = Root + "/sso"
+  private def text(value: String): Json = Json.fromString(value)
+  private def person(id: String,team: String): Json = Json.obj("id" -> text(id),"scope" -> text("people.example.org"),"subject" -> text("subject-of-" + id),
+    "login" -> text(id),"name" -> text("Person " + id),"asserted" -> Json.obj("team" -> Json.arr(text(team))))
+  /** `people`: stan is admitted by a rule, gail is for review by a rule, lee is named by no rule; `off` is switched off. */
+  private def block(origin: Option[String]): SignInConfig = SignInConfig(origin,7,"deny","shown",Vector(
+      ProviderConfig("people","dummy",true,"People",Json.obj("people" -> Json.arr(person("stan","staff"),person("gail","guests"),person("lee","leavers")))),
+      ProviderConfig("off","dummy",false,"Switched off",Json.obj("people" -> Json.arr(person("nobody","staff"))))),
+    Vector(RuleConfig("staff","people",false,Vector("team" -> Vector("staff")),None,"admit"),
+      RuleConfig("guests","people",false,Vector("team" -> Vector("guests")),None,"review")))
+  /** Imperative accounts with the block of provider sign-in. */
+  private def signingIn(f: BackendFixture,origin: Option[String] = None): Config => Config = c =>
+    val on = imperative(f)(c)
+    on.copy(accounts=on.accounts.map(_.copy(sso=Some(block(origin)))))
+  /** A registry of a mock world: the kinds of a production command and the kind `dummy`. */
+  private def providers(body: SignInProviders[CheckedIO] => Unit): Unit = AccountFixture.mockProviders(body)
+  /** The adapter of a service whose accounts were loaded over `registry`, as a start loads them, and whose graph has
+    * that registry. */
+  private def signInApp(f: BackendFixture,registry: SignInProviders[CheckedIO],adjust: Config => Config): Http =
+    val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329))
+    val auth = new Auth(config.users,config.accounts,DigestReader.Bounded,registry,config.origins)
+    val search = SearchFixture.query(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
+    AccountFixture.http(config,f.artifacts,BackendFixture.catalogue(f.artifacts,config.limits,f.clock),auth,f.clock,search,AccountFixture.accounts(f.metadata,auth),
+      f.metadata,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),BackendFixture.unmeasured,registry)
+  private def signInCase(body: (BackendFixture,SignInProviders[CheckedIO]) => IO[Unit]): Unit = providers(registry => run(f => body(f,registry)))
+  /** An accepted start: the flow cookie as a browser returns it, and the state the provider is to return. */
+  private final case class Started(flow: String,state: String)
+  private def startRequest(provider: String,host: String,origin: String): Request[IO] =
+    json(Request[IO](Method.POST,Uri.unsafeFromString(s"$SignIn/$provider/start")).putHeaders(Header.Raw(CIString("Host"),host),Header.Raw(CIString("Origin"),origin)),
+      """{"returnTo":"/"}""")
+  /** A start at the origin `origin` of the host `host`, which must be accepted and send the browser to that origin's
+    * own callback. */
+  private def started(h: Http,provider: String,host: String = "127.0.0.1:47329",origin: String = Origin): IO[Started] =
+    answer(h,startRequest(provider,host,origin)).map { (status,body,response) =>
+      assertEquals(status,200,"the start")
+      val location = CurrentWire.parse(body).hcursor.get[String]("location").toOption.get
+      assert(location.startsWith(s"$origin$SignIn/$provider/callback?"),"the kind dummy sends the browser to the provider's own callback at the sign-in origin")
+      Started(value(setCookies(response).head),location.split("state=",2)(1).takeWhile(_ != '&'))
+    }
+  /** What a browser sends with a navigation that another site started: no `Origin`, no session cookie, nothing that
+    * proves the same origin. */
+  private def navigation(path: String,host: String = "127.0.0.1:47329"): Request[IO] =
+    Request[IO](Method.GET,Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"),host),Header.Raw(CIString("Sec-Fetch-Site"),"cross-site"))
+  /** The callback that signs the person `id` in, as the provider's site sends the browser to it. */
+  private def returning(provider: String,start: Started,id: String,host: String = "127.0.0.1:47329"): Request[IO] =
+    withCookie(navigation(s"$SignIn/$provider/callback?code=$id&state=${start.state}",host),start.flow)
+  private def sentTo(r: Response[IO]): List[String] = headerValues(r,"Location")
+  /** The names of the cookies an answer sets: a failure's text holds no value of one. */
+  private def cookiesSet(r: Response[IO]): List[String] = setCookies(r).map(_.takeWhile(_ != '='))
+  private def sessionOf(r: Response[IO],name: String = "manure-dev"): Option[String] = setCookies(r).find(_.startsWith(name + "=")).map(value)
+
+  private val Https = "https://127.0.0.1:47329"
+  /** A request as the trusted proxy hands on one that it received over HTTPS. */
+  private def secure(r: Request[IO]): Request[IO] =
+    val proxy = Request.Connection(SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(47329).get),
+      SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(50000).get),false)
+    r.withAttribute(Request.Keys.ConnectionInfo,proxy).putHeaders(Header.Raw(CIString("X-Forwarded-Proto"),"https"))
+  /** Provider sign-in in a service of the one origin [[Https]], whose session cookie is `__Host-manure`. */
+  private def overHttps(f: BackendFixture): Config => Config = c => signingIn(f)(c).copy(loopbackDev=false,apiOrigin=ApiOrigin.parse(Https))
+
+  test("provider sign-in from the start to the service's own routes: the callback arrives as a navigation of another site and sets the session beside the cleared flow cookie; the account it made is read, issues a token that the API takes, revokes it and signs out") {
+    signInCase { (f,registry) =>
+      val h = signInApp(f,registry,signingIn(f))
+      for
+        begun <- answer(h,startRequest("people","127.0.0.1:47329",Origin))
+        start <- started(h,"people")
+        done <- h.app.run(returning("people",start,"stan"))
+        cookie = sessionOf(done).getOrElse(fail("the callback set no session cookie"))
+        read <- answer(h,withCookie(request(Method.GET,Root),cookie))
+        issued <- answer(h,actor(withCookie(json(request(Method.POST,Root + "/tokens",None,Some(Origin)),"""{"name":"made","scopes":["api"]}"""),cookie),"stan"))
+        token = CurrentWire.parse(issued._2).hcursor
+        secret = token.get[String]("secret").toOption.get
+        who <- answer(h,command(wire.Command.Whoami(),Some(secret)))
+        revoked <- answer(h,actor(withCookie(json(request(Method.POST,s"$Root/tokens/${token.downField("token").get[String]("id").toOption.get}/revoke",None,Some(Origin)),"{}"),cookie),"stan"))
+        after <- answer(h,command(wire.Command.Whoami(),Some(secret)))
+        out <- answer(h,actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),cookie),"stan"))
+        gone <- answer(h,withCookie(request(Method.GET,Root),cookie))
+        _ <- IO {
+          assertEquals(setCookies(begun._3).map(_.dropWhile(_ != ';')),List("; Path=/; HttpOnly; SameSite=Lax; Max-Age=600"),"the flow cookie of a start")
+          assert(setCookies(begun._3).head.startsWith("manure-dev-sso="),"the flow cookie is named after the session cookie of the request's class")
+          assertEquals((done.status.code,sentTo(done)),(303,List("/#account-sso=ok&provider=people&user=stan")))
+          assert(setCookies(done).toSet == Set(cookie + Renewed,"manure-dev-sso=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+            "the callback did not set the session cookie beside the cleared flow cookie")
+          assertEquals(cookiesSet(done).size,2)
+          assertEquals((read._1,CurrentWire.parse(read._2).hcursor.downField("user").get[String]("id").toOption),(200,Some("stan")))
+          assertEquals((issued._1,who._1,revoked._1,after._1,out._1,gone._1),(200,200,200,401,200,401))
+          assertEquals(CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(who._2)).result.asInstanceOf[wire.Result.Identity].principal.userId,"stan")
+        }
+      yield ()
+    }
+  }
+
+  test("a provider sign-in for review gives no session and leaves an application that the users list shows as waiting; an admitted person's account is listed as admitted, and a person no rule names leaves nothing") {
+    signInCase { (f,registry) =>
+      val h = signInApp(f,registry,signingIn(f))
+      def standings(cookie: String): IO[Map[String,(Option[String],Option[String],Option[String])]] =
+        answer(h,withCookie(request(Method.GET,Root + "/admin/users"),cookie)).map { (status,body,_) =>
+          assertEquals(status,200)
+          CurrentWire.parse(body).hcursor.downField("users").values.toVector.flatten.map(_.hcursor).map(user =>
+            user.get[String]("id").toOption.get -> (user.get[String]("status").toOption,user.get[String]("standing").toOption,user.get[String]("credentials").toOption)).toMap
+        }
+      for
+        gail <- started(h,"people").flatMap(start => h.app.run(returning("people",start,"gail")))
+        stan <- started(h,"people").flatMap(start => h.app.run(returning("people",start,"stan")))
+        lee <- started(h,"people").flatMap(start => h.app.run(returning("people",start,"lee")))
+        admin <- signedIn(h,"loginonly")
+        listed <- standings(admin)
+        approved <- answer(h,actor(withCookie(json(request(Method.POST,Root + "/admin/users/gail/approve",None,Some(Origin)),"{}"),admin),"loginonly"))
+        again <- started(h,"people").flatMap(start => h.app.run(returning("people",start,"gail")))
+        _ <- IO {
+          assertEquals((sentTo(gail),sessionOf(gail).nonEmpty),(List("/#account-sso=pending&provider=people&user=gail"),false))
+          assertEquals((sentTo(lee),sessionOf(lee).nonEmpty),(List("/#account-sso=refused&provider=people"),false))
+          assert(sessionOf(stan).nonEmpty,"the admitted person got no session")
+          assertEquals(listed.get("gail"),Some((Some("pending"),Some("waiting"),Some("none"))))
+          assertEquals(listed.get("stan"),Some((Some("active"),Some("admitted"),Some("none"))))
+          assertEquals(listed.get("lee"),None)
+          assertEquals((approved._1,sentTo(again),sessionOf(again).nonEmpty),(200,List("/#account-sso=ok&provider=people&user=gail"),true))
+        }
+      yield ()
+    }
+  }
+
+  test("a start is accepted at the sign-in origin alone: from another origin of the service it is forbidden before it counts against the client's window, and the callback at that origin is not found") {
+    val Second = "http://second.example.org:47329"
+    def twoOrigins(f: BackendFixture,signInOrigin: Option[String]): Config => Config =
+      c => signingIn(f,signInOrigin)(c).copy(loopbackDev=false,allowInsecureHttp=true,allowedApiOrigins=Vector(ApiOrigin.parse(Second)))
+    signInCase { (f,registry) =>
+      val first = signInApp(f,registry,twoOrigins(f,None))
+      val second = signInApp(f,registry,twoOrigins(f,Some(Second)))
+      def refusedStart(h: Http,host: String,origin: String): IO[(Int,String,List[String])] =
+        answer(h,startRequest("people",host,origin)).map((status,body,response) => (status,body,cookiesSet(response)))
+      val forbidden = (403,failure("forbidden"),List.empty[String])
+      for
+        // More refused starts than a client's window holds: had one of them been counted, the start after them would wait.
+        elsewhere <- (1 to 31).toVector.traverse(_ => refusedStart(first,"second.example.org:47329",Second))
+        start <- started(first,"people")
+        astray <- answer(first,returning("people",start,"stan","second.example.org:47329"))
+        home <- first.app.run(returning("people",start,"stan"))
+        // The same two requests against a service whose block names the other origin: what was accepted is refused.
+        swapped <- refusedStart(second,"127.0.0.1:47329",Origin)
+        other <- started(second,"people","second.example.org:47329",Second)
+        strayed <- answer(second,returning("people",other,"stan"))
+        landed <- second.app.run(returning("people",other,"stan","second.example.org:47329"))
+        _ <- IO {
+          assertEquals(elsewhere.distinct,Vector(forbidden))
+          assertEquals((astray._1,astray._2,cookiesSet(astray._3)),(404,failure("not-found"),Nil))
+          assertEquals((sentTo(home),sessionOf(home,"manure-http").nonEmpty),(List("/#account-sso=ok&provider=people&user=stan"),true))
+          assertEquals(swapped,forbidden)
+          assertEquals((strayed._1,strayed._2,cookiesSet(strayed._3)),(404,failure("not-found"),Nil))
+          assertEquals((sentTo(landed),sessionOf(landed,"manure-http").nonEmpty),(List("/#account-sso=ok&provider=people&user=stan"),true))
+        }
+      yield ()
+    }
+  }
+
+  test("the callback's boundary: it asks for no Origin, no proof of the same origin and no session; what it refuses it answers without a cookie, and every answer of the route keeps its address from caches and referrers; a refused request leaves the flow to its person") {
+    signInCase { (f,registry) =>
+      val h = signInApp(f,registry,signingIn(f))
+      val content = signInApp(f,registry,c => signingIn(f)(c).copy(contentMode="subdomain",contentSuffix="localhost"))
+      val without = app(f,imperative(f))
+      def more(r: Request[IO],name: String,header: String): Request[IO] = r.withHeaders(org.http4s.Headers(r.headers.headers :+ Header.Raw(CIString(name),header)))
+      /** The status and the body of an answer that set no cookie, sent the browser nowhere and keeps the address to
+        * itself. */
+      def refused(service: Http,r: Request[IO]): IO[(Int,String)] = answer(service,r).map { (status,body,response) =>
+        assertEquals((headerValues(response,"Cache-Control"),headerValues(response,"Referrer-Policy"),cookiesSet(response),sentTo(response)),
+          (List("no-store"),List("no-referrer"),Nil,Nil),s"the answer $status")
+        (status,body)
+      }
+      val invalid = (400,failure("invalid"))
+      val notFound = (404,failure("not-found"))
+      for
+        start <- started(h,"people")
+        own = returning("people",start,"stan")
+        state = "state=" + start.state
+        queries = Vector("code twice" -> s"code=stan&code=stan&$state","state twice" -> s"code=stan&$state&$state","error twice" -> s"code=stan&$state&error=a&error=b",
+          "iss twice" -> s"code=stan&$state&iss=a&iss=b","a code beyond its bound" -> s"code=${"c" * 4097}&$state","a state of another form" -> "code=stan&state=not-a-state")
+        _ <- Vector(
+          "a second Sec-Fetch-Site" -> (more(own,"Sec-Fetch-Site","same-origin"),invalid),
+          "the Origin of another site" -> (more(own,"Origin","https://elsewhere.example.org"),(403,failure("forbidden"))),
+          "a bearer credential" -> (more(own,"Authorization","Bearer " + f.token),invalid),
+          "a body" -> (json(own,"{}"),invalid),
+          "two session cookies" -> (withCookie(navigation(own.uri.renderString),s"${start.flow}; manure-dev=${Secrets.generate()}; manure-dev=${Secrets.generate()}"),invalid),
+          "two flow cookies" -> (withCookie(navigation(own.uri.renderString),s"${start.flow}; ${start.flow}"),invalid),
+          "a host that is not the service's" -> (returning("people",start,"stan","elsewhere.example.org:47329"),invalid),
+          "a provider that is switched off" -> (returning("off",start,"nobody"),notFound),
+          "a provider that is not configured" -> (returning("nobody",start,"stan"),notFound),
+          "a segment that is no provider's name" -> (returning("People",start,"stan"),notFound)).traverse_ { case (name,(asked,expected)) =>
+            refused(h,asked).map(seen => assertEquals(seen,expected,name))
+          }
+        _ <- queries.traverse_((name,query) => refused(h,withCookie(navigation(s"$SignIn/people/callback?$query"),start.flow)).map(seen => assertEquals(seen,invalid,name)))
+        // On a content host there is no account plane, and the routes of content answer; without the block there is
+        // no such route.
+        hosted <- refused(content,returning("people",start,"stan","0123456789abcdef0123456789abcdef.localhost:47329")).map(_._1)
+        absent <- refused(without,returning("people",start,"stan"))
+        // A POST is not the callback: it is a request of the plane, which takes no query.
+        posted <- refused(h,more(json(request(Method.POST,own.uri.renderString,None,Some(Origin)),"{}"),"Cookie",start.flow))
+        // None of these was the person's callback: the flow is still theirs.
+        done <- h.app.run(own)
+        _ <- IO {
+          assertEquals((hosted,absent,posted),(404,notFound,invalid))
+          assertEquals((done.status.code,sentTo(done),headerValues(done,"Cache-Control"),headerValues(done,"Referrer-Policy"),sessionOf(done).nonEmpty),
+            (303,List("/#account-sso=ok&provider=people&user=stan"),List("no-store"),List("no-referrer"),true))
+        }
+      yield ()
+    }
+  }
+
+  test("a callback that ends signed in ends the session its browser presented under the cookie of the request's class, and no session presented under the other class's name") {
+    signInCase { (f,registry) =>
+      val h = signInApp(f,registry,overHttps(f))
+      /** The secret of the session that a sign-in's answer set. */
+      def secretOf(r: Response[IO]): String = sessionOf(r,"__Host-manure").getOrElse(fail("no session cookie of the secure class")).stripPrefix("__Host-manure=")
+      def start: IO[Started] = h.app.run(secure(startRequest("people","127.0.0.1:47329",Https))).flatMap { begun =>
+        begun.as[String].map(body => Started(value(setCookies(begun).head),
+          CurrentWire.parse(body).hcursor.get[String]("location").toOption.get.split("state=",2)(1).takeWhile(_ != '&')))
+      }
+      def reads(secret: String): IO[(Int,Option[String])] = answer(h,secure(withCookie(request(Method.GET,Root),"__Host-manure=" + secret))).map { (status,body,_) =>
+        (status,Option.when(status == 200)(CurrentWire.parse(body).hcursor.downField("user").get[String]("id").toOption).flatten)
+      }
+      for
+        own <- start.flatMap(begun => h.app.run(secure(returning("people",begun,"stan")))).map(secretOf)
+        other <- h.app.run(secure(json(request(Method.POST,Root + "/login",None,Some(Https)),"""{"login":"loginonly","password":"fixture-password"}"""))).map(secretOf)
+        before <- (reads(own),reads(other)).tupled
+        again <- start
+        // A browser at the HTTPS origin also sends the cookie that a plain-HTTP origin of the same host set. Here it
+        // holds another live session: the one the answer replaces is the one of the cookie the answer sets.
+        done <- h.app.run(secure(withCookie(navigation(s"$SignIn/people/callback?code=stan&state=${again.state}"),
+          s"${again.flow}; __Host-manure=$own; manure-http=$other")))
+        made = secretOf(done)
+        after <- (reads(own),reads(other),reads(made)).tupled
+        _ <- IO {
+          assertEquals(before,((200,Some("stan")),(200,Some("loginonly"))))
+          assertEquals(sentTo(done),List("/#account-sso=ok&provider=people&user=stan"))
+          assert(made != own,"the callback set the presented session again")
+          assertEquals(after,((401,None),(200,Some("loginonly")),(200,Some("stan"))))
+        }
+      yield ()
+    }
+  }
+
+  test("a callback that the rules refuse leaves the session its browser presented, and sets or clears no session cookie") {
+    signInCase { (f,registry) =>
+      val h = signInApp(f,registry,signingIn(f))
+      for
+        cookie <- started(h,"people").flatMap(start => h.app.run(returning("people",start,"stan"))).map(sessionOf(_).getOrElse(fail("no session")))
+        start <- started(h,"people")
+        refused <- h.app.run(withCookie(navigation(s"$SignIn/people/callback?code=lee&state=${start.state}"),s"${start.flow}; $cookie"))
+        read <- answer(h,withCookie(request(Method.GET,Root),cookie))
+        _ <- IO {
+          assertEquals((sentTo(refused),cookiesSet(refused)),(List("/#account-sso=refused&provider=people"),List("manure-dev-sso")))
+          assertEquals((read._1,CurrentWire.parse(read._2).hcursor.downField("user").get[String]("id").toOption),(200,Some("stan")))
+        }
+      yield ()
+    }
+  }
+
+  test("on an HTTPS origin the flow cookie is __Host-manure-sso with Secure, set by the start and cleared by the callback beside the session cookie of that class") {
+    signInCase { (f,registry) =>
+      val h = signInApp(f,registry,overHttps(f))
+      for
+        begun <- h.app.run(secure(startRequest("people","127.0.0.1:47329",Https)))
+        location <- begun.as[String].map(body => CurrentWire.parse(body).hcursor.get[String]("location").toOption.get)
+        flow = setCookies(begun)
+        done <- h.app.run(secure(withCookie(navigation(location.stripPrefix(Https)),value(flow.head))))
+        _ <- IO {
+          assertEquals(flow.map(cookie => (cookie.startsWith("__Host-manure-sso="),cookie.dropWhile(_ != ';'))),List((true,"; Path=/; HttpOnly; SameSite=Lax; Max-Age=600; Secure")))
+          assert(location.startsWith(s"$Https$SignIn/people/callback?"),"the redirect address is of the sign-in origin")
+          val session = sessionOf(done,"__Host-manure").getOrElse(fail("no session cookie of the secure class"))
+          assert(setCookies(done).toSet == Set(session + "; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=34560000",
+            "__Host-manure-sso=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"),"the callback did not set the session cookie of the secure class beside the cleared flow cookie")
+        }
+      yield ()
+    }
+  }
+
+  test("the sign-in methods are read by an administrator, with each provider's redirect address at the sign-in origin, and by nobody else") {
+    signInCase { (f,registry) =>
+      val h = signInApp(f,registry,signingIn(f))
+      for
+        stan <- started(h,"people").flatMap(start => h.app.run(returning("people",start,"stan"))).map(sessionOf(_).get)
+        admin <- signedIn(h,"loginonly")
+        out <- answer(h,request(Method.GET,Root + "/admin/sign-in"))
+        member <- answer(h,withCookie(request(Method.GET,Root + "/admin/sign-in"),stan))
+        read <- answer(h,withCookie(request(Method.GET,Root + "/admin/sign-in"),admin))
+        _ <- IO {
+          assertEquals((out._1,member._1,read._1),(401,403,200))
+          assertEquals(CurrentWire.parse(read._2).hcursor.downField("providers").values.toVector.flatten.map(_.hcursor.get[String]("redirect").toOption),
+            Vector(Some(s"$Origin$SignIn/people/callback"),Some(s"$Origin$SignIn/off/callback")))
+        }
+      yield ()
+    }
+  }
+
 final class AccountHttpMemorySuite extends AccountHttpContract(MemoryLeg)
 
 /** PostgreSQL only, beyond the contract: these cases need the JDBC statement recorder, which sees the statements a
@@ -1206,8 +1507,10 @@ final class AccountHttpPostgresSuite extends AccountHttpContract(PostgresLeg):
           // holds no derivation and does not reconcile, owner decision Q304) and is rolled back; the one that commits sends
           // 7: those, the read of the fingerprints before the read of the imperative users, the owner lock, the read of
           // the owner's fingerprint and the session's INSERT.
+          // The profile sends 13: one of them is the read of the account's identity rows (the identities of provider
+          // sign-in), which it makes whether or not provider sign-in is configured.
           assertEquals((Vector(declaredLogin,read,issue,revoke,whoamiBearer,whoamiCookie,indexing,indexingSet,logout),Vector(onDeclaredLogin,profile,onRead)),
-            (Vector((200,10),(200,7),(200,17),(200,20),(200,10),(200,12),(200,13),(200,17),(200,20)),Vector((200,10),(200,12),(200,7))))
+            (Vector((200,10),(200,7),(200,17),(200,20),(200,10),(200,12),(200,13),(200,17),(200,20)),Vector((200,10),(200,13),(200,7))))
         }
       yield ()
     }}

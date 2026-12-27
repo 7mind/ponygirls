@@ -115,7 +115,7 @@ let
           id = tokenId;
           credential = credName userId tokenId;
         }) user.tokens;
-      } // accounts.renderAdmin cfg.accounts user)
+      } // accounts.renderAdmin cfg.accounts user // accounts.renderIdentities cfg.accounts user)
       cfg.users;
     storage_quota_bytes = cfg.storageQuotaBytes;
     chunk_bytes = cfg.chunkBytes;
@@ -140,7 +140,11 @@ let
     root_binding.mode = cfg.rootBindingMode;
   } // lib.optionalAttrs (cfg.contentSuffix != null) { content_suffix = cfg.contentSuffix; }
     // indexingPolicy.render cfg.indexing
-    // accounts.renderAccounts accounts.accountsJsonKeys.snake cfg.accounts "/run/credentials/manure.service/${accountsKeyCredName}";
+    // accounts.renderAccounts accounts.accountsJsonKeys.snake cfg.accounts {
+      keyFile = "/run/credentials/manure.service/${accountsKeyCredName}";
+      secretFile = file: "/run/credentials/manure.service/${file.credential}";
+      origin = cfg.apiOrigin;
+    };
 
   templateJson = pkgs.writeText "manure-config.template.json" (builtins.toJSON serverTemplate);
 
@@ -198,6 +202,12 @@ let
         config["embedding"]["credentialFile"] = os.path.join(cred_dir,"embedding-key")
     if "accounts" in config:
         config["accounts"]["key_file"] = os.path.join(cred_dir, "${accountsKeyCredName}")
+        # The files of provider sign-in that the unit loads as credentials, each named by its credential.
+        for provider in config["accounts"].get("sso", {}).get("providers", []):
+            if provider["kind"] in ("oidc", "github"):
+                for member in ("clientSecretFile", "caFile"):
+                    if member in provider["settings"]:
+                        provider["settings"][member] = os.path.join(cred_dir, os.path.basename(provider["settings"][member]))
     with open(out, "w", encoding="utf-8") as fh:
         os.chmod(out, 0o600)
         json.dump(config, fh)
@@ -452,6 +462,11 @@ in
       users = cfg.users;
       keyFile = cfg.accounts.keyFile;
       origin = cfg.apiOrigin;
+    } ++ accounts.signInAssertions {
+      context = "smind.services.manure";
+      settings = cfg.accounts;
+      users = cfg.users;
+      origin = cfg.apiOrigin;
     } ++ [
       {
         assertion = cfg.rootBindingMode == "strict" || cfg.migrationReceiptDirectory == null;
@@ -589,7 +604,8 @@ in
             user.tokens
             ++ lib.optional (user.passwordHashFile != null) "${passwordCredName userId}:${user.passwordHashFile}")
           cfg.users) ++ [ "database-password:${cfg.database.passwordFile}" ] ++ lib.optional (cfg.embedding != null) "embedding-key:${cfg.embedding.credentialFile}"
-          ++ lib.optional cfg.accounts.enable "${accountsKeyCredName}:${cfg.accounts.keyFile}";
+          ++ lib.optional cfg.accounts.enable "${accountsKeyCredName}:${cfg.accounts.keyFile}"
+          ++ map (file: "${file.credential}:${file.path}") (accounts.signInFiles cfg.accounts);
         TimeoutStopSec = 60;
         UMask = "0077";
       };

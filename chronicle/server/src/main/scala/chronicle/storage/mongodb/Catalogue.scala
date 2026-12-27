@@ -45,11 +45,26 @@ private[mongodb] object Catalogue {
     Check(MongoExternalFileRows.collections.forall(c => names(c.name)), "migration-required", "MongoDB file extent catalogue is incomplete")
   }
 
+  /** The account library's collection of the identities of provider sign-in, whose name the library keeps to itself. */
+  val Identities = "ponygirls_account_identities"
+  /** The collections that the account library added to the bare catalogue of layout 1 after archives had been laid
+    * out under it, each with its indexes: the identities of provider sign-in. An archive that an earlier release laid
+    * out lacks them and holds nothing that would be in them; a bare start makes them with the account collections, and
+    * a joined start, which runs no bare start on an archive that is laid out, makes them itself ([[ensureAdded]]). */
+  private val added: Map[String, Vector[Index]] = MongoAccountTransferData.catalogue.filter((name, _) => name == Identities)
+  require(added.nonEmpty, "the account catalogue does not name the collection of the identities")
+  /** Makes the added collections that are missing. For a start of an archive that is laid out, before its strict check. */
+  def ensureAdded(direct: Direct): Unit = added.foreach((name, indexes) => direct.ensure(name, indexes))
+
   /** Compare physical facts without ensuring anything. A layout row alone is not a complete bare catalogue. */
-  def requireBare(observed: MongoInventory.Database): Unit = {
+  def requireBare(observed: MongoInventory.Database): Unit = requireBare(observed, Set.empty)
+  /** [[requireBare]] for an observation that makes nothing and that a joined start may follow: an added collection
+    * that is absent is not asked for, since that start makes it; one that exists is judged as every other. */
+  def requireLaid(observed: MongoInventory.Database): Unit = requireBare(observed, added.keySet.filterNot(name => observed.objects.exists(_.name == name)))
+  private def requireBare(observed: MongoInventory.Database, absent: Set[String]): Unit = {
     def keys(document: BsonDocument) = document.entrySet().asScala.toVector
     val codecs = MongoClientSettings.getDefaultCodecRegistry
-    val bare = all.map(c => c.name -> c.indexes).toMap ++ MongoAccountTransferData.catalogue
+    val bare = all.map(c => c.name -> c.indexes).toMap ++ MongoAccountTransferData.catalogue -- absent
     val objects = observed.objects.iterator.map(obj => obj.name -> obj).toMap
     val idKeys = Doc("_id" -> Doc.int(1))
     def matches(listed: BsonDocument, name: String, key: BsonDocument, unique: Boolean): Boolean = {

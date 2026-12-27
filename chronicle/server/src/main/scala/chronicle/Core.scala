@@ -7,6 +7,8 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import ponygirls.auth.{IndexingPolicy, Secrets}
+import ponygirls.auth.boundary.{DeclaredIdentityConfig, IdentityConfig, ProviderConfig, RuleConfig, SignInConfig, SignInSettings}
+import ponygirls.auth.sso.{SignInConfigFault, SignInConfigReason}
 import ponygirls.retrieval.{EmbeddingManifest, HttpEmbeddingService, RetrievalError}
 import ponygirls.runtime.{BoundedSecretFile, DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
 import ponygirls.storage.Store
@@ -31,17 +33,47 @@ object Wire {
   def canonical(j: Json): String = j.deepDropNullValues.noSpacesSortKeys
   def secret(): String = Secrets.generate()
 }
-final case class UserConfig(id: String, login: String, passwordHashFile: String, enabled: Boolean, admin: Boolean)
+/** An identity of a provider that signs a configured user in (`users[].identities`): `scope` exactly for a provider
+  * that has no one scope. */
+final case class UserIdentityConfig(provider: String, scope: Option[String], subject: String)
+final case class UserConfig(id: String, login: String, passwordHashFile: String, enabled: Boolean, admin: Boolean, identities: Vector[UserIdentityConfig])
+object UserConfig {
+  /** A user without identities of a provider: the construction of before them. */
+  def apply(id: String, login: String, passwordHashFile: String, enabled: Boolean, admin: Boolean): UserConfig = UserConfig(id,login,passwordHashFile,enabled,admin,Vector.empty)
+}
 final case class SignupConfig(enabled: Boolean, requireApproval: Boolean, maxUsers: Int)
 final case class EnrollmentConfig(enabled: Boolean, ttlSeconds: Int)
 /** Imperative accounts (self-signup, admin enrollment). `enabled` is the master switch: it is never derived from the
-  * creation flags, and turning it off suspends the accounts without revoking anything. */
-final case class AccountsConfig(enabled: Boolean, keyFile: Option[String], signup: SignupConfig, enrollment: EnrollmentConfig, issuer: Option[String], reservedUsernames: List[String])
+  * creation flags, and turning it off suspends the accounts without revoking anything. `sso`: provider sign-in as
+  * the file states it (the shared account library's block), judged by `SignInSettings`; absent: off. */
+final case class AccountsConfig(enabled: Boolean, keyFile: Option[String], signup: SignupConfig, enrollment: EnrollmentConfig, issuer: Option[String], reservedUsernames: List[String], sso: Option[SignInConfig])
 object AccountsConfig {
+  /** Accounts without provider sign-in: the construction of before it. */
+  def apply(enabled: Boolean, keyFile: Option[String], signup: SignupConfig, enrollment: EnrollmentConfig, issuer: Option[String], reservedUsernames: List[String]): AccountsConfig =
+    AccountsConfig(enabled,keyFile,signup,enrollment,issuer,reservedUsernames,None)
   val service = "chronicle"
   val defaultRequireApproval = true
   val defaultMaxUsers = 100
   val defaultEnrollmentTtlSeconds = 86400
+}
+/** A fault of provider sign-in's configuration (`SignInSettings`) as this server reports it, where it reports a fault
+  * of its `accounts` block: `config`, with the member as the file spells it and why. Never a value: what a fault knows
+  * of the configuration beside the member (the names it would have taken) is not printed. */
+object SignInFault {
+  def refusal(fault: SignInConfigFault): DomainError = {
+    val member=if(fault.member=="sso" || fault.member.startsWith("sso.")) "accounts."+fault.member else fault.member
+    val why=fault.reason match {
+      case SignInConfigReason.Required => "is required"
+      case SignInConfigReason.Forbidden => "is not allowed here"
+      case SignInConfigReason.Malformed => "is malformed"
+      case SignInConfigReason.OutOfRange => "is out of range"
+      case SignInConfigReason.Duplicate => "is given twice"
+      case SignInConfigReason.Unreadable => "cannot be read"
+      case SignInConfigReason.NotAssertable => "is not something its provider asserts"
+      case SignInConfigReason.Unknown(_) => "is unknown"
+    }
+    DomainError("config",s"$member $why")
+  }
 }
 object TokenPolicy { val maximumPerOwner = 100 }
 /** The rule of a declared directory, for the users of a configuration and of a declaration, each as its id and its
@@ -235,6 +267,10 @@ object IndexingCapacity {
 }
 final case class Config(listenHost: String, listenPort: Int, allowedOrigin: String, secureCookies: Boolean, jdbcUrl: String, databaseUser: String, databasePasswordFile: String, users: List[UserConfig], maxBodyBytes: Int, maxFiles: Int, maxFileBytes: Long, maxMessages: Int, sessionTtlSeconds: Int, annotation: ModelConfig, embedding: EmbeddingConfig, allowInsecureHttp: Boolean, staticTokens: List[StaticTokenConfig],indexing: IndexingCapacity,databaseLimits: JdbcLimits,accounts: Option[AccountsConfig],maxRawReadBytes: Long,maxIndexingBudgetBytes: Long,maxSmallJobBudgetBytes: Option[Long],maxRecordBytes: Long,databaseStartWaitMs: Long,databaseRequestConnections: Option[Int],databaseBackgroundConnections: Option[Int],indexingPolicy: IndexingPolicy,search: SearchDoor.Settings,nativeStore: Option[NativeStoreSettings]) {
   def accountsEnabled: Boolean = accounts.exists(_.enabled)
+  /** The identities that the file assigns to its users, as the loader of provider sign-in takes them: each user's in
+    * the order of its list. */
+  def declaredIdentities: Vector[DeclaredIdentityConfig] =
+    users.toVector.flatMap(user => user.identities.map(identity => DeclaredIdentityConfig(user.id,identity.provider,IdentityConfig(identity.scope,identity.subject))))
   /** The browser session cookie's name, the only one read and written. With `secureCookies` (an `https:` origin) it has the
     * `__Host-` prefix, which browsers accept only from this exact host over HTTPS with `Secure`, `Path=/` and no `Domain`, so
     * no other origin of the site and no plain-HTTP response can plant it; the plain-HTTP modes cannot carry the prefix. */
@@ -268,11 +304,15 @@ final case class Config(listenHost: String, listenPort: Int, allowedOrigin: Stri
     DeclaredDirectoryRule(users.map(user => user.id -> user.login))
     accounts.foreach { a =>
       Check(a.enabled || !(a.signup.enabled || a.enrollment.enabled),"config","accounts.signup and accounts.enrollment require accounts.enabled")
+      Check(a.enabled || a.sso.isEmpty,"config","accounts.sso requires accounts.enabled")
       if(a.enabled) {
         Check(a.keyFile.map(Path.of(_)).exists(path => path.isAbsolute && !path.normalize().startsWith(Path.of("/nix/store"))),"config","accounts require a runtime key file")
         Check(users.exists(u => u.enabled && u.admin),"config","accounts require an enabled administrator")
       }
     }
+    // What provider sign-in's block states that needs neither a file nor a provider; the rest is judged where the
+    // accounts' key file is read (ImperativeAccess.load).
+    SignInSettings.checked(accounts.flatMap(_.sso),declaredIdentities).left.foreach(fault => throw SignInFault.refusal(fault))
     Check(staticTokens.map(_.id).distinct.size==staticTokens.size,"config","duplicate static token IDs")
     Check(staticTokens.groupBy(_.userId).values.forall(_.size<=TokenPolicy.maximumPerOwner),"config","static token owner limit")
     staticTokens.foreach { t =>
@@ -329,13 +369,52 @@ object Config {
     if(cursor.downField(field).focus.isEmpty) Right(None) else cursor.get[A](field).map(Some(_))
   private def optional[A: Decoder](cursor: io.circe.HCursor,field: String,omitted: A): Decoder.Result[A] = present[A](cursor,field).map(_.getOrElse(omitted))
   private val omittedAdmin = false
+  given Decoder[UserIdentityConfig] = Decoder.instance { cursor => for {
+    provider <- cursor.get[String]("provider")
+    scope <- present[String](cursor,"scope")
+    subject <- cursor.get[String]("subject")
+  } yield UserIdentityConfig(provider,scope,subject) }
+  // Provider sign-in (`accounts.sso`). A provider states its five members; the block's own and a rule's subject are
+  // optional, with the standard values of the loader. A value of `asserted` is one text or a list of texts.
+  private given Decoder[IdentityConfig] = Decoder.instance { cursor => for {
+    scope <- present[String](cursor,"scope")
+    subject <- cursor.get[String]("subject")
+  } yield IdentityConfig(scope,subject) }
+  private given Decoder[ProviderConfig] = Decoder.instance { cursor => for {
+    name <- cursor.get[String]("name")
+    kind <- cursor.get[String]("kind")
+    enabled <- cursor.get[Boolean]("enabled")
+    label <- cursor.get[String]("label")
+    settings <- cursor.get[Json]("settings")
+  } yield ProviderConfig(name,kind,enabled,label,settings) }
+  private val assertedValues: Decoder[Vector[String]] = Decoder[String].map(Vector(_)).or(Decoder[Vector[String]])
+  private given Decoder[RuleConfig] = Decoder.instance { cursor => for {
+    name <- cursor.get[String]("name")
+    provider <- cursor.get[String]("provider")
+    everyone <- optional(cursor,"everyone",false)
+    attributes <- optional(cursor,"asserted",io.circe.JsonObject.empty)
+    asserted <- attributes.toVector.foldLeft[Decoder.Result[Vector[(String,Vector[String])]]](Right(Vector.empty)) { case (read,(attribute,values)) =>
+      for { earlier <- read; texts <- values.as(using assertedValues) } yield earlier :+ (attribute -> texts)
+    }
+    identity <- present[IdentityConfig](cursor,"identity")
+    outcome <- cursor.get[String]("outcome")
+  } yield RuleConfig(name,provider,everyone,asserted,identity,outcome) }
+  private given Decoder[SignInConfig] = Decoder.instance { cursor => for {
+    origin <- present[String](cursor,"origin")
+    sessionDays <- optional(cursor,"sessionDays",SignInConfig.StandardSessionDays)
+    otherwise <- optional(cursor,"otherwise",SignInConfig.StandardOtherwise)
+    passwordForm <- optional(cursor,"passwordForm",SignInConfig.StandardPasswordForm)
+    providers <- optional(cursor,"providers",Vector.empty[ProviderConfig])
+    rules <- optional(cursor,"rules",Vector.empty[RuleConfig])
+  } yield SignInConfig(origin,sessionDays,otherwise,passwordForm,providers,rules) }
   given Decoder[UserConfig] = Decoder.instance { cursor => for {
     id <- cursor.get[String]("id")
     login <- cursor.get[String]("login")
     passwordHashFile <- cursor.get[String]("passwordHashFile")
     enabled <- cursor.get[Boolean]("enabled")
     admin <- optional(cursor,"admin",omittedAdmin)
-  } yield UserConfig(id,login,passwordHashFile,enabled,admin) }
+    identities <- optional(cursor,"identities",Vector.empty[UserIdentityConfig])
+  } yield UserConfig(id,login,passwordHashFile,enabled,admin,identities) }
   private val omittedCreation = false
   given Decoder[SignupConfig] = Decoder.instance { cursor => for {
     enabled <- optional(cursor,"enabled",omittedCreation)
@@ -354,7 +433,8 @@ object Config {
     enrollment <- optional(cursor,"enrollment",EnrollmentConfig(omittedCreation,AccountsConfig.defaultEnrollmentTtlSeconds))
     issuer <- present[String](cursor,"issuer")
     reservedUsernames <- optional(cursor,"reservedUsernames",List.empty[String])
-  } yield AccountsConfig(enabled,keyFile,signup,enrollment,issuer,reservedUsernames) }
+    sso <- present[SignInConfig](cursor,"sso")
+  } yield AccountsConfig(enabled,keyFile,signup,enrollment,issuer,reservedUsernames,sso) }
   given Decoder[StaticTokenConfig] = Decoder.instance { cursor => for {
     id <- cursor.get[UUID]("id")
     owner <- cursor.get[String]("userId")

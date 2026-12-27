@@ -14,6 +14,7 @@ final class PostgresTransferExportTest extends munit.FunSuite {
   private val InventedRoot = "a caller cannot retire a real Frozen archive with a self-consistent Verified for an invented root"
   private val Decision = "a dependency rewrite or a winning cancellation between rescan and decision cannot retire"
   private val ClosureFault = "the search closure refuses a surplus native position before touching a pristine target"
+  private val IdentityRow = "a source that holds an identity of provider sign-in is refused before a pristine target is touched; the same source without one is sealed"
   private val VerifiedResume = "reopened PostgreSQL bytes and standalone life reach Verified; only the real re-sealed retirement completes"
   // Q619, seconds; columns are the owned PostgreSQL runs' starting loads.
   //                        28.06     28.33 (successful body)     31.52      17.91     limit (3x max, next 15s)
@@ -22,7 +23,8 @@ final class PostgresTransferExportTest extends munit.FunSuite {
   // ClosureFault           12.562    12.017 (12.015)             11.756     11.066     45s
   // VerifiedResume         82.438*   85.668* (85.664)            86.813     81.323    270s
   // * JUnit rejected the default 30s limit. † Deliberate 1ms probe of the per-case limit.
-  private val limits = Map(InventedRoot -> 45.seconds,Decision -> 90.seconds,ClosureFault -> 45.seconds,VerifiedResume -> 270.seconds)
+  // IdentityRow: two sources, each as ClosureFault's one; its bound is twice that case's.
+  private val limits = Map(InventedRoot -> 45.seconds,Decision -> 90.seconds,ClosureFault -> 45.seconds,IdentityRow -> 90.seconds,VerifiedResume -> 270.seconds)
   @volatile private var running = Option.empty[String]
   override def munitTimeout: Duration = running.flatMap(limits.get).getOrElse(super.munitTimeout)
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
@@ -128,6 +130,27 @@ final class PostgresTransferExportTest extends munit.FunSuite {
         assertEquals(run(pair.linkedRecords),0)
         val SourceStanding.Frozen(frozen) = run(src.standing): @unchecked
         assertEquals(frozen.request,req)
+      }
+    }}
+  }
+
+  test(IdentityRow) {
+    owned { f => DiskByteFixture.fresh { base =>
+      f.db.initialize(); val src = source(f,current(f.db),base)
+      run(src.freeze(request()))
+      run(src.exporting(wide)(ExportView.scan(_,wide)))
+    }}
+    owned { f => DiskByteFixture.fresh { base =>
+      f.db.initialize()
+      assertEquals(f.db.transaction(c => Sql.exec(c,"""INSERT INTO ponygirls_account_identities(key,provider,scope,subject,outcome,created_at,checked_at)
+        VALUES(repeat('0',64),'acme','example.org','subject-1','admit',clock_timestamp(),clock_timestamp())""")),1)
+      memory(f,base) { (src,pair,req,archive) =>
+        val target = pair.target
+        val before = run(target.standing(Some(req.id)))
+        assert(before.isInstanceOf[TargetStanding.Empty])
+        refuses(Refusal.SourceLayout)(runner(src,target,archive,req,_ => IO.unit).run)
+        assertEquals(run(target.standing(Some(req.id))),before)
+        assertEquals(run(pair.linkedRecords),0)
       }
     }}
   }

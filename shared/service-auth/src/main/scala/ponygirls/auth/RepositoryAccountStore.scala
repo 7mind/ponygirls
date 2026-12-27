@@ -1,6 +1,6 @@
 package ponygirls.auth
 
-import java.time.Clock
+import java.time.{Clock, Duration}
 
 /** [[AccountReads]] of one unit of work for a store that keeps the module's rows behind [[AccountRepository]] and
   * [[ImperativeUserRepository]] and has no statements of its own for the account logic: the module's logic (`Accounts`,
@@ -70,10 +70,11 @@ private[auth] final class RepositoryAccountStore(rows: AccountRepository, impera
       Some(secret).filter(Secrets.canonical).flatMap(value => rows.session(Secrets.digest(value))).map(_.owner)
         .flatMap(owner => directory().find(user => ownerKey(user.id) == owner).map(_.id))
     def live(session: AccountCredential): Boolean = accounts.live(keyed(directory()), ownerKey(session.userId), session.tokenId, session.digest)
-    def establish(user: AccountUser, replaced: Option[String]): AccountSession = establishing(user, replaced).session
-    /** `establish` with the session it replaced. */
-    def establishing(user: AccountUser, replaced: Option[String]): AccountLogin = {
-      val login = accounts.establish(keyed(directory().filterNot(_.id == user.id) :+ user), ownerKey(user.id), replaced)
+    def establish(user: AccountUser, replaced: Option[String]): AccountSession = establishing(user, replaced, None).session
+    override def establishEnding(user: AccountUser, replaced: Option[String], lifetime: Duration): AccountSession = establishing(user, replaced, Some(lifetime)).session
+    /** `establish` with the session it replaced; with a `lifetime`, `establishEnding`. */
+    def establishing(user: AccountUser, replaced: Option[String], lifetime: Option[Duration]): AccountLogin = {
+      val login = accounts.establish(keyed(directory().filterNot(_.id == user.id) :+ user), ownerKey(user.id), replaced, lifetime)
       AccountLogin(login.session.copy(credential = login.session.credential.copy(userId = user.id)), login.replaced)
     }
     def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = accounts.revokeSessions(ownerKey(userId), keep.map(keyed))

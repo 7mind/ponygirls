@@ -3,7 +3,7 @@ package ponygirls.auth.boundary
 import cats.syntax.all.*
 import java.net.URI
 import java.util.Locale
-import ponygirls.auth.{PersistentCookie, Secrets}
+import ponygirls.auth.{AccountFailure, PersistentCookie, Secrets}
 
 /** The request headers the boundary reads. `host` and `fetchSite` are single values the caller selected (absent: an
   * empty host, no fetch site); the other headers are every value in arrival order. */
@@ -50,6 +50,75 @@ enum SecureAttribute { case Last, BeforeMaxAge }
   * how their values are read. */
 final case class SessionCookies(secure: String, plain: String, value: CookieValue) {
   def name(secureCookie: Boolean): String = if (secureCookie) secure else plain
+  /** The name of the flow cookie of provider sign-in: the session cookie's of that security class with `-sso`, so a
+    * `__Host-` prefix carries over. */
+  def flow(secureCookie: Boolean): String = name(secureCookie) + FlowCookie.Suffix
+}
+
+/** The cookie that carries one attempt of provider sign-in from its start to its callback. `SameSite=Lax`: the
+  * callback is a navigation that the provider's site starts, with which a browser sends no `Strict` cookie. */
+object FlowCookie {
+  val Suffix = "-sso"
+  /** As long as a flow lasts. */
+  val MaxAgeSeconds = 600L
+  /** A host-only, HttpOnly, SameSite=Lax cookie for the sealed flow `value`; `None` clears it. */
+  def serialize(name: String, value: Option[String], secure: Boolean): String =
+    (Vector(s"$name=${value.getOrElse("")}", "Path=/", "HttpOnly", "SameSite=Lax", s"Max-Age=${if (value.isDefined) MaxAgeSeconds else 0}") ++
+      (if (secure) Vector("Secure") else Vector.empty)).mkString("; ")
+}
+
+/** What the query of a callback of provider sign-in presents: `code`, `state`, `error` and `iss`, each when the query
+  * has it. No other parameter is read. */
+final case class CallbackQuery(code: Option[String], state: Option[String], error: Option[String], issuer: Option[String]) {
+  override def toString: String = s"CallbackQuery(<${code.size} code, ${state.size} state redacted>,$error,<${issuer.size} iss>)"
+}
+object CallbackQuery {
+  val MaximumBytes = 8192
+  /** A provider's code can exceed a thousand characters. */
+  val MaximumCodeLength = 4096
+  private def invalid: Nothing = throw AccountFailure("invalid")
+  private def decoded(text: String): String = {
+    val bytes = new java.io.ByteArrayOutputStream
+    var index = 0
+    while (index < text.length) {
+      text.charAt(index) match {
+        case '%' =>
+          if (index + 2 >= text.length) invalid
+          val (high, low) = (Character.digit(text.charAt(index + 1), 16), Character.digit(text.charAt(index + 2), 16))
+          if (high < 0 || low < 0) invalid
+          bytes.write(high * 16 + low)
+          index += 3
+        case '+' => bytes.write(' '); index += 1
+        case char if char > 0x20 && char < 0x7f => bytes.write(char); index += 1
+        case _ => invalid
+      }
+    }
+    try java.nio.charset.StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toByteArray)).toString
+    catch { case _: java.nio.charset.CharacterCodingException => invalid }
+  }
+  /** The raw query of the request (what follows `?`; empty without one) as form-encoded pairs: at most 8192 bytes;
+    * each of `code`, `state`, `error` and `iss` at most once; `code` of at most 4096 characters; `state` of exactly the
+    * form of `Secrets.generate`. Anything else is `AccountFailure("invalid")`. */
+  def parse(raw: String): CallbackQuery = {
+    if (raw.length > MaximumBytes) invalid
+    val pairs = raw.split("&", -1).toVector.filter(_.nonEmpty).map { pair =>
+      val at = pair.indexOf('=')
+      if (at < 0) decoded(pair) -> "" else decoded(pair.take(at)) -> decoded(pair.drop(at + 1))
+    }
+    def one(name: String): Option[String] = pairs.collect { case (`name`, value) => value } match {
+      case Vector() => None
+      case Vector(value) => Some(value)
+      case _ => invalid
+    }
+    val query = CallbackQuery(one("code"), one("state"), one("error"), one("iss"))
+    if (query.code.exists(_.length > MaximumCodeLength) || query.state.exists(!Secrets.canonical(_))) invalid
+    query
+  }
+}
+/** What a callback of provider sign-in presents besides its query: the flow cookie and the session cookie of the
+  * request's security class, and that class. */
+final case class PresentedCallback(query: CallbackQuery, flow: Option[String], session: Option[String], secureCookie: Boolean) {
+  override def toString: String = s"PresentedCallback($query,<${flow.size} flow, ${session.size} session redacted>,$secureCookie)"
 }
 
 object SessionCookie {
@@ -164,6 +233,32 @@ final class OriginPolicy private (allowedHosts: Vector[String], allowedOrigins: 
     SessionCookie.select(headers.cookie, cookies.secure, cookies.value)
     SessionCookie.select(headers.cookie, cookies.plain, cookies.value)
     ()
+  }
+  /**
+   * The callback of provider sign-in, the first part of its boundary. It is by nature a navigation that another site
+   * started, so it asks no proof of same origin and no `Origin`: what stands in for the proof is the `state` bound to
+   * the sealed flow cookie, which only a browser that made `start` on this origin holds, and which the dispatcher
+   * judges. In this order: the transport rule (an allowed host; an `Origin`, if there is one, allowed); the request's
+   * authority is that of the sign-in origin (`signInOrigin`; none: provider sign-in or the named provider does not
+   * exist), otherwise `AccountFailure("not-found")`; no bearer credential.
+   */
+  def callbackTransport(headers: PresentedHeaders, signInOrigin: Option[URI]): Unit = {
+    validateTransport(headers)
+    val request = RequestAuthority.parse(headers.host)
+    val served = signInOrigin.exists { origin =>
+      val port = if (request.getPort >= 0) request.getPort else if (origin.getScheme == "https") 443 else 80
+      origin.getHost.equalsIgnoreCase(request.getHost) && CanonicalOrigin.port(origin) == port
+    }
+    if (!served) throw AccountFailure("not-found")
+    if (headers.authorization.nonEmpty) refuse(Refusal.BrowserSessionRequired)
+  }
+  /** The second part, once the request is known to have no body: at most one session cookie of either name and at most
+    * one flow cookie of either name; then the query (`CallbackQuery.parse`, `AccountFailure("invalid")`). */
+  def callbackPresented(headers: PresentedHeaders, cookies: SessionCookies, rawQuery: String): PresentedCallback = {
+    val secure = secureCookie(headers)
+    val sessions = Vector(true, false).map(of => of -> SessionCookie.select(headers.cookie, cookies.name(of), cookies.value)).toMap
+    val flows = Vector(true, false).map(of => of -> SessionCookie.select(headers.cookie, cookies.flow(of), CookieValue.Exact)).toMap
+    PresentedCallback(CallbackQuery.parse(rawQuery), flows(secure), sessions(secure), secure)
   }
 }
 object OriginPolicy {

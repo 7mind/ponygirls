@@ -5,14 +5,21 @@ import java.net.URI
 import ponygirls.auth.{AccountRefused,AccountSnapshot,AccountUser,AccountToken,DeclaredDirectory,ImperativeSettings,PersistentCookie,Secrets}
 import ponygirls.auth.boundary
 import ponygirls.auth.boundary.{BoundaryRefused,CanonicalOrigin,ConfigRefused,ConfigRefusal,CookieValue,CredentialAccept,CredentialSelection,DeclaredIdRules,DeclaredUsers,
-  DigestRead,DigestReader,ExactCredentialFile,ImperativeConfig,KeyFilePolicy,OriginPolicy,PresentedHeaders,Refusal,RequestAuthority,SecureAttribute,SessionCookie,SessionCookies}
+  DigestRead,DigestReader,ExactCredentialFile,ImperativeConfig,KeyFilePolicy,OriginPolicy,PresentedHeaders,Refusal,RequestAuthority,SecureAttribute,SessionCookie,SessionCookies,
+  DeclaredIdentityConfig,IdentityConfig,SignInConfig,SignInSettings}
+import ponygirls.auth.sso.{SignInConfigFault,SignInConfigReason,SignInProviders}
+import ponygirls.runtime.CheckedIO
 
 final case class TokenConfig(id: String, hashFile: String)
+/** One element of a user's `identities`: an identity of the provider `provider` that signs this declared user in. */
+final case class UserIdentityConfig(provider: String, scope: Option[String], subject: String)
 final case class UserConfig(id: String, userType: String, displayName: String, tokens: Vector[TokenConfig],
-  login: Option[String] = None, passwordHashFile: Option[String] = None, enabled: Boolean = true, admin: Boolean = false)
-/** `auth.accounts` (design §6.1): imperative accounts. Absent means the master switch is off. */
+  login: Option[String] = None, passwordHashFile: Option[String] = None, enabled: Boolean = true, admin: Boolean = false,
+  identities: Vector[UserIdentityConfig] = Vector.empty)
+/** `auth.accounts` (design §6.1): imperative accounts. Absent means the master switch is off. `sso`: provider sign-in
+  * as the file states it; absent means it is off. */
 final case class AccountsConfig(enabled: Boolean, keyFile: Option[String], signup: SignupConfig, enrollment: EnrollmentConfig,
-  issuer: Option[String], reservedUsernames: Vector[String])
+  issuer: Option[String], reservedUsernames: Vector[String], sso: Option[SignInConfig] = None)
 final case class SignupConfig(enabled: Boolean, requireApproval: Boolean, maxUsers: Int)
 final case class EnrollmentConfig(enabled: Boolean, ttlSeconds: Long)
 final case class RateLimit(windowMs: Long, max: Int) {
@@ -69,6 +76,28 @@ private[haystack] object Refused {
     case ConfigRefusal.AccountsIssuer => "accounts.issuer required"
     case ConfigRefusal.AccountsAdmin => "accounts require an enabled declarative admin"
   })
+  /** What a process that has no providers of sign-in says of a configuration that states provider sign-in. */
+  val SignInUnavailable: Fault = Fault("config", "auth.accounts.sso: not available in this process")
+  /** A refusal of the loader of provider sign-in: the member as the file spells it under `auth`, and why. No value
+    * of the configuration is in it: what a member may be is listed only where the list is the program's own (the
+    * kinds of providers this process has, the members and the words a kind's settings take), never where it is the
+    * configuration's (the configured providers, the allowed origins). */
+  def fault(refused: SignInConfigFault): Fault = {
+    val member = if (refused.member.startsWith("users.")) "auth." + refused.member else "auth.accounts." + refused.member
+    // By the loader's own member, before the prefix: a declared user's id may hold any of these words.
+    val own = refused.member.matches("""sso\.providers\[\d+\]\.(kind|settings(\..*)?)""")
+    Fault("config", member + ": " + (refused.reason match {
+      case SignInConfigReason.Required => "required"
+      case SignInConfigReason.Forbidden => "not allowed here"
+      case SignInConfigReason.Malformed => "malformed"
+      case SignInConfigReason.OutOfRange => "out of range"
+      case SignInConfigReason.Duplicate => "given twice"
+      case SignInConfigReason.Unreadable => "unreadable file"
+      case SignInConfigReason.NotAssertable => "not asserted by the provider"
+      case SignInConfigReason.Unknown(known) if own => "unknown; known: " + known.mkString(", ")
+      case SignInConfigReason.Unknown(_) => "unknown"
+    }))
+  }
   /** The `Fault` of a shared refusal; any other error unchanged. */
   def asFault(error: Throwable): Throwable = error match {
     case BoundaryRefused(refusal) => fault(refusal)
@@ -118,7 +147,12 @@ object Auth {
       a.enrollment.enabled, a.enrollment.ttlSeconds, a.issuer, a.reservedUsernames)
   def load(config: AuthConfig): Auth = withDigests(config, DigestReader.Bounded)
 
-  private[haystack] def withDigests(config: AuthConfig, digests: DigestReader): Auth = {
+  /** Without the providers of sign-in: a configuration that states provider sign-in is refused. */
+  private[haystack] def withDigests(config: AuthConfig, digests: DigestReader): Auth = loaded(config, digests, None)
+  /** `providers`: the registry of the command, which builds the providers of `auth.accounts.sso` and keeps them from
+    * one load to the next. */
+  private[haystack] def withDigests(config: AuthConfig, digests: DigestReader, providers: SignInProviders[CheckedIO]): Auth = loaded(config, digests, Some(providers))
+  private def loaded(config: AuthConfig, digests: DigestReader, providers: Option[SignInProviders[CheckedIO]]): Auth = {
     QualifiedId.encodeComponent(config.activityProjectId)
     val users = config.users.map(declaredUser)
     // The origin checks run between the user-id checks and the remaining user checks, as before the move.
@@ -126,7 +160,14 @@ object Auth {
     Refused.configured(config.originPolicy.checked)
     val declared = Refused.configured(DeclaredUsers.load(users, DeclaredIdRules.Haystack, DigestRead.Snapshot, digests))
     val imperative = Refused.configured(ImperativeConfig.settings(ServiceName, config.accounts.map(accounts), declared.directory, KeyFilePolicy.LiteralStorePrefix, digests))
-    new Auth(config, declared.users, declared.directory, imperative, declared.tokens)
+    val signIn = config.accounts.flatMap(_.sso)
+    val identities = config.users.flatMap(user => user.identities.map(identity => DeclaredIdentityConfig(user.id, identity.provider, IdentityConfig(identity.scope, identity.subject))))
+    val settings = providers match {
+      case Some(registry) => SignInSettings.load(imperative, signIn, identities, declared.directory, config.allowedOrigins, KeyFilePolicy.LiteralStorePrefix, digests, registry)
+        .fold(refused => throw Refused.fault(refused), identity)
+      case None => if (signIn.nonEmpty || identities.nonEmpty) throw Refused.SignInUnavailable else imperative
+    }
+    new Auth(config, declared.users, declared.directory, settings, declared.tokens)
   }
 }
 

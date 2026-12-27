@@ -8,6 +8,7 @@ import java.time.{Clock, Duration, Instant, ZoneId, ZoneOffset}
 import cats.effect.std.CountDownLatch
 import cats.syntax.all.*
 import java.util.concurrent.atomic.AtomicInteger
+import ponygirls.auth.sso.{IdentityKey, StoredIdentity}
 
 /** The dispatcher over the in-memory imperative store and the shared session store, with an injected clock. */
 final class ImperativeAccountApiSuite extends munit.FunSuite {
@@ -94,6 +95,10 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       def putEnrollment(row: StoredEnrollment): Unit = Fixture.this.users.putEnrollment(row)
       def deleteEnrollment(id: String): Unit = Fixture.this.users.deleteEnrollment(id)
       def deleteExpiredEnrollments(now: Instant): Unit = Fixture.this.users.deleteExpiredEnrollments(now)
+      override def identities: Vector[StoredIdentity] = Fixture.this.users.identities
+      override def identity(key: IdentityKey): Option[StoredIdentity] = Fixture.this.users.identity(key)
+      override def putIdentity(row: StoredIdentity): Unit = Fixture.this.users.putIdentity(row)
+      override def deleteIdentity(key: IdentityKey): Unit = Fixture.this.users.deleteIdentity(key)
     }
     def row(name: String): StoredImperativeUser = users.user(name).getOrElse(fail(s"no row for $name"))
     def accounts: Vector[StoredImperativeUser] = users.users

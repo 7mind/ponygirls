@@ -54,6 +54,7 @@ object ManurePlugin extends PluginDef:
   make[Auth]
   make[Vector[UserConfig]].from((config: Config) => config.users)
   make[Option[AccountsConfig]].from((config: Config) => config.accounts)
+  make[Vector[ApiOrigin]].from((config: Config) => config.origins)
   make[PasswordHasher].fromValue(PasswordHasher.Pbkdf2)
   // The embedding service is acquired by Main for the life of the server (`serve` only) and bound here to the manifest
   // a start decides on; the one client of queries and of the worker is the binding's. The ledger of the manifests is

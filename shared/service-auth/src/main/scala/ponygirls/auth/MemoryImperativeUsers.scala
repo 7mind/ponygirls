@@ -1,12 +1,14 @@
 package ponygirls.auth
 
 import java.time.{Clock, Instant}
+import ponygirls.auth.sso.{IdentityKey, StoredIdentity}
 
 /** The hand-written in-memory [[ImperativeUserRepository]]: the rows of `ImperativeAccountSql`'s tables (imperative
-  * users, pending enrollments), read and written as `PostgresImperativeUsers` reads and writes them. It refuses what
+  * users, pending enrollments, the identities of provider sign-in), read and written as `PostgresImperativeUsers` reads and writes them. It refuses what
   * the tables refuse: a user id outside the username pattern, an e-mail address shorter than 3 or longer than 254
   * characters, a negative failure counter, a pending administrator, an enrollment whose id or digest another name's
-  * enrollment holds, a digest that is not 64 lower-case hexadecimal digits, and U+0000 in any text it is given.
+  * enrollment holds, a digest that is not 64 lower-case hexadecimal digits, and U+0000 in any text it is given; of an
+  * identity, what `RowChecks.identity` refuses.
   * Tests and local experiments only: nothing survives the process.
   *
   * Not safe for use by two threads at once: its owner runs one transaction at a time, and undoes a failed one with
@@ -27,6 +29,8 @@ final class MemoryImperativeUsers extends ImperativeUserRepository {
   import RowChecks.{checked, refuse, text, texts}
   private var userRows = Map.empty[String, StoredImperativeUser]
   private var enrollmentRows = Map.empty[String, StoredEnrollment]
+  /** By `key.digest`. */
+  private var identityRows = Map.empty[String, StoredIdentity]
   private var written = 0L
   /** The inserts, updates and deletes of user rows made so far. A transaction that is undone leaves its writes counted:
     * what was written is counted, not what was kept. For the module's suites, which compare the writes of two attempts. */
@@ -34,8 +38,8 @@ final class MemoryImperativeUsers extends ImperativeUserRepository {
 
   /** Runs `work` as one transaction: its writes to this store are undone when it throws. */
   def transaction[A](work: => A): A = {
-    val (users, enrollments) = (userRows, enrollmentRows)
-    try work catch { case failure: Throwable => userRows = users; enrollmentRows = enrollments; throw failure }
+    val (users, enrollments, identities) = (userRows, enrollmentRows, identityRows)
+    try work catch { case failure: Throwable => userRows = users; enrollmentRows = enrollments; identityRows = identities; throw failure }
   }
   /** The imperative core over this store, for code outside this package: what `ImperativeAccountSql.accounts` is on a
     * connection. `sessions` and `history` are the service's ports in the same transaction; `derived` holds the password
@@ -77,4 +81,8 @@ final class MemoryImperativeUsers extends ImperativeUserRepository {
   }
   def deleteEnrollment(id: String): Unit = { text(id); enrollmentRows -= id }
   def deleteExpiredEnrollments(now: Instant): Unit = enrollmentRows = enrollmentRows.filter(_._2.expiresAt.isAfter(now))
+  override def identities: Vector[StoredIdentity] = identityRows.toVector.sortBy(_._1).map(_._2)
+  override def identity(key: IdentityKey): Option[StoredIdentity] = { RowChecks.identity(key); identityRows.get(key.digest) }
+  override def putIdentity(row: StoredIdentity): Unit = { RowChecks.identity(row); identityRows += row.key.digest -> row }
+  override def deleteIdentity(key: IdentityKey): Unit = { RowChecks.identity(key); identityRows -= key.digest }
 }

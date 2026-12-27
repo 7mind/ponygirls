@@ -6,12 +6,13 @@ import java.security.MessageDigest
 import java.sql.Connection
 import java.time.Instant
 import java.util.Base64
+import ponygirls.auth.sso.StoredIdentity
 
 /** One stored row of the account library, as a store gives it to a migration and takes it from one: a fingerprint of
   * the declared directory (a tombstone among them), a browser session (with its end, when it has one), a token (issued
   * or managed by configuration, revoked ones among them, with its scopes in their order), an
-  * imperative user with its failure counters and its sealed second factor, a pending enrollment, or an indexing
-  * preference of one service's account. It holds exactly what the stored row holds, digests and password hashes among
+  * imperative user with its failure counters and its sealed second factor, a pending enrollment, an indexing
+  * preference of one service's account, or an identity of provider sign-in. It holds exactly what the stored row holds, digests and password hashes among
   * it, and nothing a store derives from a row.
   *
   * Opaque outside the library: a caller learns a record's `kind`, for a count, and its `fingerprint`, the SHA-256 of an
@@ -39,7 +40,9 @@ object AccountRecord {
   val ImperativeUsers = "imperative-users"
   val Enrollments = "enrollments"
   val Preferences = "preferences"
-  val Kinds: Vector[String] = Vector(Fingerprints, Sessions, Tokens, ImperativeUsers, Enrollments, Preferences)
+  /** Appended after the kinds of before: a kind is named by its index in stored positions. */
+  val Identities = "identities"
+  val Kinds: Vector[String] = Vector(Fingerprints, Sessions, Tokens, ImperativeUsers, Enrollments, Preferences, Identities)
 
   private def text(value: String): Json = Json.fromString(value)
   private def time(value: Instant): Json = Json.fromString(value.toString)
@@ -72,6 +75,11 @@ object AccountRecord {
   private[auth] final class Preference(val service: IndexingService, val ownerKey: String, val row: IndexingPreference) extends AccountRecord(Preferences) {
     private[auth] def parts: List[Json] = List(text(service.key), text(ownerKey), text(row.choice.toString), text(row.overrideChoice.toString), Json.fromLong(row.epoch))
   }
+  /** An identity of provider sign-in: every value of its row, the three parts of its key among them. */
+  private[auth] final class Identity(val row: StoredIdentity) extends AccountRecord(Identities) {
+    private[auth] def parts: List[Json] = List(text(row.key.provider.value), text(row.key.scope), text(row.key.subject), optional(row.account)(text), optional(row.login)(text),
+      optional(row.name)(text), optional(row.email)(text), text(row.outcome.text), optional(row.rule)(text), time(row.createdAt), time(row.checkedAt))
+  }
 }
 
 /** Some records of an account export in the export's own order, and where to go on: `next` is the position after the
@@ -92,7 +100,7 @@ trait AccountExport {
 enum AccountImportRefusal {
   /** A record whose key the store holds: a fingerprint of the id, a session of the digest or the id, a token of the id
     * or the digest, an imperative user of the id, an enrollment of the id, the digest or the name, a preference of the
-    * service and the account. */
+    * service and the account, an identity of the key. */
   case Duplicate
   /** A record the rows refuse: what the tables' checks refuse (`RowChecks`), a text a store cannot keep. */
   case Invalid
@@ -117,7 +125,8 @@ private[auth] object RepositoryAccountExport {
     rows.allUsers.sortBy(_.id).map(new AccountRecord.Fingerprint(_)) ++ rows.sessions.sortBy(_.digest).map(new AccountRecord.Session(_)) ++
       rows.allTokens.sortBy(_.id).map(new AccountRecord.Token(_)) ++ imperativeUsers.users.sortBy(_.id).map(new AccountRecord.Imperative(_)) ++
       imperativeUsers.enrollments.sortBy(_.id).map(new AccountRecord.Enrollment(_)) ++
-      preferences.all(service).map((ownerKey, row) => new AccountRecord.Preference(service, ownerKey, row))
+      preferences.all(service).map((ownerKey, row) => new AccountRecord.Preference(service, ownerKey, row)) ++
+      imperativeUsers.identities.map(new AccountRecord.Identity(_))
   /** An export of records read at one state: a position is the number of records before it. */
   def of(records: Vector[AccountRecord]): AccountExport = (after: Option[String], limit: Int) => {
     require(limit >= 1, "invalid piece size")
@@ -131,7 +140,7 @@ private[auth] object RepositoryAccountExport {
   * through the calls those stores have for a new row: what they keep unique they keep here (a session by digest and by
   * id, a token by id and by digest), what they check of a row they check, and a row is stored as given (a revoked
   * token revoked, a counter with its failures and their time, a tombstone disabled). Where a store's call would
-  * replace a row (a fingerprint, an enrollment of the same name, a preference), the row is looked up first: an import
+  * replace a row (a fingerprint, an enrollment of the same name, a preference, an identity), the row is looked up first: an import
   * replaces nothing. A refusal is an [[AccountImportRefused]]; the caller's unit must then end without a commit. */
 private[auth] final class RepositoryAccountImport(rows: AccountRepository, imperativeUsers: ImperativeUserRepository, preferences: StoredPreferences) {
   private def duplicate(): Nothing = throw AccountImportRefused(AccountImportRefusal.Duplicate)
@@ -157,6 +166,10 @@ private[auth] final class RepositoryAccountImport(rows: AccountRepository, imper
       if (preferences.get(record.service, record.ownerKey).nonEmpty) duplicate()
       preferences.put(record.service, record.ownerKey, record.row)
     }
+    case record: AccountRecord.Identity => stored {
+      if (imperativeUsers.identity(record.row.key).nonEmpty) duplicate()
+      imperativeUsers.putIdentity(record.row)
+    }
   }
 }
 
@@ -172,11 +185,12 @@ object AccountExportSql {
     * `ImperativeAccountSql` and `IndexingPreferenceSql`, each at this code's version, and the columns `AccountSql`
     * added to the account tables without a new version (a token's scopes and `managed`, a session's end: a database
     * that an older binary initialised last has account schema 2 and not these columns, and is not current until a
-    * current binary has started on it). Nothing is created or changed. */
+    * current binary has started on it), and the table of the identities of provider sign-in, which
+    * `ImperativeAccountSql` added without a new version. Nothing is created or changed. */
   def current(c: Connection): Boolean = {
     def held(table: String): Boolean = query(c, "SELECT to_regclass(?) IS NOT NULL", text(table))(_.getBoolean(1)).head
     def versions(table: String): Vector[Int] = query(c, s"SELECT version FROM $table ORDER BY version")(_.getInt(1))
-    Vector("ponygirls_account_schema", "ponygirls_imperative_schema", "ponygirls_indexing_preferences").forall(held) &&
+    Vector("ponygirls_account_schema", "ponygirls_imperative_schema", "ponygirls_indexing_preferences", "ponygirls_account_identities").forall(held) &&
       versions("ponygirls_account_schema") == Vector(2) && versions("ponygirls_imperative_schema") == Vector(1) && AccountSql.columnsCurrent(c)
   }
   private def required(value: Option[Instant]): Instant = value.getOrElse(throw AccountFailure("unavailable"))
@@ -210,6 +224,7 @@ object AccountExportSql {
         required(instant(r, "credentials_at")), required(instant(r, "updated_at")))))
       case AccountRecord.Enrollments => range("ponygirls_imperative_enrollments", "id")(r => new AccountRecord.Enrollment(StoredEnrollment(r.getString("id"), r.getString("digest"),
         r.getString("username"), decoded(EnrollmentKind.values, _.text, r.getString("kind")), r.getString("created_by"), required(instant(r, "created_at")), required(instant(r, "expires_at")))))
+      case AccountRecord.Identities => range("ponygirls_account_identities", "key")(r => new AccountRecord.Identity(PostgresImperativeUsers.identity(r)))
       case _ => range("ponygirls_indexing_preferences", "owner_key", "service = ?", Seq(text(service.key))) { r =>
         def choice(column: String): IndexingChoice = r.getObject(column, classOf[java.lang.Boolean]) match {
           case null => IndexingChoice.Inherit

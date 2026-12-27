@@ -20,12 +20,12 @@ private[clickhouse] final class StoredPreferenceRows(rows: UnitRows) extends Sto
 /** The export and the import of the account rows in a unit of work of the engine that the caller runs: the
   * counterparts of `AccountExportSql` on a connection and of `MemoryAccountStorage.exported` and `imported`. */
 private[clickhouse] object AccountTransferRows {
-  import AccountKinds.{Enrollment, ImperativeUser, Session, Token, User}
+  import AccountKinds.{Enrollment, Identity, ImperativeUser, Session, Token, User}
   private val Preference = AccountKinds.IndexingPreference
   /** The kinds an export reads, in the order of `AccountRecord.Kinds`: the row a record is, by the key it has there.
     * The rows beside it (a session by its id and under its owner, a token likewise) hold nothing more: an import
     * writes them again from the record. */
-  private val Primary = Vector(User, Session, Token, ImperativeUser, Enrollment, Preference)
+  private val Primary = Vector(User, Session, Token, ImperativeUser, Enrollment, Preference, Identity)
 
   /** The account rows of the view's state, with the indexing preferences of `service`. A piece is one bounded read: a
     * range of the kind's keys after a position, in the order of the keys' bytes. A position names the kind and the
@@ -47,6 +47,10 @@ private[clickhouse] object AccountTransferRows {
         case Token => val held = AccountCodecs.token(stored, row.body); new AccountRecord.Token(under(held, held.digest, row.key))
         case ImperativeUser => val held = AccountCodecs.imperativeUser(stored, row.body); new AccountRecord.Imperative(under(held, held.id, row.key))
         case Enrollment => val held = AccountCodecs.enrollment(stored, row.body); new AccountRecord.Enrollment(under(held, held.id, row.key))
+        case Identity =>
+          val held = AccountCodecs.identity(stored, row.body)
+          RowChecks.identity(held.key)
+          new AccountRecord.Identity(under(held, held.key.digest, row.key))
         case _ => new AccountRecord.Preference(service, row.key.drop(prefix.length), AccountCodecs.preference(stored, row.columns))
       }
       row.key -> record

@@ -151,7 +151,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     * many rows, and the place and the inserting transaction of every one. An insert, an update or a delete changes it. */
   private def physical(at: Stores): Vector[(String, Long, String)] = at.database.transaction { c =>
     Vector("items", "item_revisions", "write_requests", "store_metadata", "schema_migrations", "ponygirls_account_users", "ponygirls_account_sessions", "ponygirls_account_tokens",
-        "ponygirls_imperative_users", "ponygirls_imperative_enrollments", "ponygirls_indexing_preferences").map(table =>
+        "ponygirls_imperative_users", "ponygirls_imperative_enrollments", "ponygirls_indexing_preferences", "ponygirls_account_identities").map(table =>
       Sql.rows(c, s"SELECT count(*),coalesce(string_agg(ctid::text||'/'||xmin::text,',' ORDER BY ctid),'') FROM $table")(r => (table, r.getLong(1), r.getString(2))).head)
   }.unsafeRunSync()
 
@@ -224,14 +224,14 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     val (answered, cookie, issued, source) = filled(at, onPostgres, first)
     assertEquals(answered.map(_._1), Vector(200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 409, 404, 400))
     val before = physical(at)
-    assertEquals(before.filterNot(_._1 == "schema_migrations").map(_._2), Vector(6L, 10L, 13L, 1L, 2L, 1L, 1L, 0L, 0L, 0L))
+    assertEquals(before.filterNot(_._1 == "schema_migrations").map(_._2), Vector(6L, 10L, 13L, 1L, 2L, 1L, 1L, 0L, 0L, 0L, 0L))
     at.database.transaction(Historical.scopedStore).unsafeRunSync()
     val notCurrent = failure("source", "source-not-current", "TransferRefused", "the source is not laid out as this binary reads it: run migrate on it with this binary first")
     assertEquals(command(at, "migrate-store", onPostgres), (1, List(notCurrent), ""))
     assertEquals(command(at, "migrate", onPostgres), (0, Nil, ""))
     // The server is stopped; the file selects PostgreSQL still, and the command reads both sections whatever it selects.
     // The account rows: the fingerprints of the two declared users, the session, the issued token.
-    assertEquals(command(at, "migrate-store", onPostgres), (0, lines(10, 13, 6, Vector(2, 1, 1, 0, 0, 0)), ""))
+    assertEquals(command(at, "migrate-store", onPostgres), (0, lines(10, 13, 6, Vector(2, 1, 1, 0, 0, 0, 0)), ""))
     // One thing was written to PostgreSQL, the row of its ledger that retires it: every row version of what is carried is the one that was there.
     val after = physical(at)
     onlyRetired(before, after)
@@ -337,7 +337,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(command(at, "migrate", onClickHouse), (1, List(Unfinished), ""))
     assertEquals(command(at, "serve", onClickHouse), (1, List(Unfinished), ""))
     val revisions = written.count(_.answer.isRight)
-    val none = Vector(0, 0, 0, 0, 0, 0)
+    val none = Vector(0, 0, 0, 0, 0, 0, 0)
     // A database of its own with a migration of something else in progress.
     val elsewhere = new TestDatabase(OwnedServer.required)
     try {
@@ -365,7 +365,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(command(at, "migrate", configuration(at, "postgresql", None, port)), (0, Nil, ""))
     val source = PostgresStorage(at.database, TransferSupport.policy, None, TransferSupport.indexing)
     val written = (source.initializeProjection *> TransferSupport.corpus(source.items)).unsafeRunSync()
-    val (revisions, items, none) = (written.count(_.answer.isRight), written.filter(_.answer.isRight).map(_.operation.key).distinct.size, Vector(0, 0, 0, 0, 0, 0))
+    val (revisions, items, none) = (written.count(_.answer.isRight), written.filter(_.answer.isRight).map(_.operation.key).distinct.size, Vector(0, 0, 0, 0, 0, 0, 0))
     val whole = lines(revisions, written.size, items, none)
     /** A run of the command whose ClickHouse is reached through a proxy that makes the request `paused` matches wait:
       * `meanwhile` runs while it waits, with the child, and then the request travels. The child's exit code and lines. */
@@ -433,7 +433,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(command(at, "migrate", onPostgres), (0, Nil, ""))
     val source = PostgresStorage(at.database, TransferSupport.policy, None, TransferSupport.indexing)
     val written = (source.initializeProjection *> TransferSupport.corpus(source.items)).unsafeRunSync()
-    val (revisions, items, none) = (written.count(_.answer.isRight), written.filter(_.answer.isRight).map(_.operation.key).distinct.size, Vector(0, 0, 0, 0, 0, 0))
+    val (revisions, items, none) = (written.count(_.answer.isRight), written.filter(_.answer.isRight).map(_.operation.key).distinct.size, Vector(0, 0, 0, 0, 0, 0, 0))
     // The pieces of the copy: one of revisions, one of recorded writes, one for each kind of account rows.
     val pieces = 2 + none.size
     val ended = Using.resource(new FaultProxy(at.clickhouse.server.uri)) { proxy =>
@@ -478,7 +478,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     (source, written.count(_.answer.isRight), written.size, written.filter(_.answer.isRight).map(_.operation.key).distinct.size)
   }
   private val Dies = new IllegalStateException("the run of the case dies here")
-  private val NoAccounts = Vector(0, 0, 0, 0, 0, 0)
+  private val NoAccounts = Vector(0, 0, 0, 0, 0, 0, 0)
   private val Complete = failure("target", "target-complete", "StoreMigrationRefused", "the target holds a completed migration: nothing was done")
   private val TargetRetired = failure("target", "target-retired", "StoreMigrationRefused",
     "the target was left for the store it was migrated from and takes no migration: if that store is still retired, finish going back with revert-store; empty the target store before a new migration")

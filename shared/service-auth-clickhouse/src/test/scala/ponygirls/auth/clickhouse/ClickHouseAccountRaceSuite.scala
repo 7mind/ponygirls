@@ -7,6 +7,7 @@ import java.nio.file.Files
 import java.time.{Clock, Duration, Instant, ZoneOffset}
 import java.util.concurrent.CountDownLatch
 import ponygirls.auth.*
+import ponygirls.auth.sso.{IdentityKey, ProviderName, RuleOutcome, StoredIdentity}
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, Row, TestDatabase, WriteView}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
@@ -168,6 +169,8 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
     val user = StoredImperativeUser("ivy", AccountStatus.Active, "ivy@example.test", FastPasswordHasher.hash(ImperativePassword.toCharArray),
       SealedTotp("key", new Array[Byte](12), new Array[Byte](36)), 0L, false, false, FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear, At,
       CreatedVia.Signup, None, None, None, At, At)
+    val identity = StoredIdentity(IdentityKey(ProviderName.parse("acme").get, "tenant-synthetic", "subject-synthetic"), Some("ivy"), None, None, None, RuleOutcome.Admit,
+      None, At, At)
     Vector(
       Unique("a token under one digest", _.accounts.insertToken(token), _.accounts.insertToken(token.copy(id = "issued-other", owner = "bob")), Again.Fault),
       Unique("a token under one id", _.accounts.insertToken(token), _.accounts.insertToken(token.copy(digest = other, owner = "bob")), Again.Fault),
@@ -178,7 +181,9 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
       Unique("an enrollment under one id", _.imperative.putEnrollment(enrollment), _.imperative.putEnrollment(enrollment.copy(digest = other, username = "joe")), Again.Fault),
       Unique("an enrollment of one name", _.imperative.putEnrollment(enrollment),
         _.imperative.putEnrollment(enrollment.copy(id = "enrollment-other", digest = other, kind = EnrollmentKind.Reset)), Again.TakesEffect),
-      Unique("a user under one name", _.imperative.insertUser(user), _.imperative.insertUser(user.copy(email = "other@example.test")), Again.Refused("username-unavailable")))
+      Unique("a user under one name", _.imperative.insertUser(user), _.imperative.insertUser(user.copy(email = "other@example.test")), Again.Refused("username-unavailable")),
+      Unique("an identity under one key", _.imperative.putIdentity(identity), _.imperative.putIdentity(identity.copy(account = Some("joe"), outcome = RuleOutcome.Review)),
+        Again.TakesEffect))
   }
   private def write(engine: ClickHouseEngine, change: Stores => Unit)(gate: Held): IO[Unit] = engine.write { view =>
     gate.pass()

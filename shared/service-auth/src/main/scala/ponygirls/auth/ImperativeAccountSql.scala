@@ -2,6 +2,7 @@ package ponygirls.auth
 
 import java.sql.{Connection, PreparedStatement, ResultSet, SQLException, Types}
 import java.time.{Clock, Instant, OffsetDateTime, ZoneOffset}
+import ponygirls.auth.sso.{IdentityKey, ProviderName, RuleOutcome, StoredIdentity}
 import scala.util.Using
 
 /** Connection-level facade of imperative accounts for the service adapters. The caller owns the transaction,
@@ -12,7 +13,9 @@ object ImperativeAccountSql {
   /** The key `AccountSql.initialize` locks: the two initializers serialise with each other. */
   private val InitializationLock = 71393723
 
-  /** Idempotent and additive; `ponygirls_account_schema` is not touched, so older binaries keep starting (design D15). */
+  /** Idempotent and additive; `ponygirls_account_schema` is not touched, so older binaries keep starting (design D15).
+    * The identities of provider sign-in are a table of their own, added without a new version: an older binary does
+    * not read it and keeps starting, and the statement takes no lock on a table that a serving unit uses. */
   def initialize(c: Connection): Unit = {
     ImperativeStatements.update(c, "SELECT pg_advisory_xact_lock(?)", SqlValue.Integer(InitializationLock))
     ImperativeStatements.update(c, "CREATE TABLE IF NOT EXISTS ponygirls_imperative_schema(version integer PRIMARY KEY CHECK(version>0))")
@@ -35,6 +38,16 @@ object ImperativeAccountSql {
       id text PRIMARY KEY, digest text NOT NULL UNIQUE CHECK(digest ~ '^[0-9a-f]{64}$'), username text NOT NULL UNIQUE,
       kind text NOT NULL CHECK(kind IN ('invite','reset')), created_by text NOT NULL, created_at timestamptz NOT NULL,
       expires_at timestamptz NOT NULL)""")
+    ImperativeStatements.update(c, """CREATE TABLE IF NOT EXISTS ponygirls_account_identities(
+      key text PRIMARY KEY CHECK(key ~ '^[0-9a-f]{64}$'),
+      provider text NOT NULL CHECK(provider ~ '^[a-z][a-z0-9-]{0,31}$'),
+      scope text NOT NULL CHECK(length(scope) BETWEEN 1 AND 255),
+      subject text NOT NULL CHECK(length(subject) BETWEEN 1 AND 255),
+      account text CHECK(account ~ '^[a-z][a-z0-9_-]{2,31}$'),
+      login text CHECK(length(login) <= 254), name text CHECK(length(name) <= 254), email text CHECK(length(email) <= 254),
+      outcome text NOT NULL CHECK(outcome IN ('admit','review','deny')),
+      rule text CHECK(rule ~ '^[a-z][a-z0-9-]{0,31}$'),
+      created_at timestamptz NOT NULL, checked_at timestamptz NOT NULL)""")
     ImperativeStatements.update(c, "INSERT INTO ponygirls_imperative_schema(version) VALUES(?) ON CONFLICT DO NOTHING", SqlValue.Integer(SchemaVersion))
   }
 
@@ -180,4 +193,38 @@ private[auth] final class PostgresImperativeUsers(c: Connection) extends Imperat
   }
   def deleteEnrollment(id: String): Unit = update(c, "DELETE FROM ponygirls_imperative_enrollments WHERE id=?", text(id))
   def deleteExpiredEnrollments(now: Instant): Unit = update(c, "DELETE FROM ponygirls_imperative_enrollments WHERE expires_at<=?", time(now))
+
+  override def identities: Vector[StoredIdentity] = query(c, "SELECT * FROM ponygirls_account_identities ORDER BY key")(PostgresImperativeUsers.identity)
+  override def identity(key: IdentityKey): Option[StoredIdentity] = {
+    RowChecks.identity(key)
+    query(c, "SELECT * FROM ponygirls_account_identities WHERE key=?", text(key.digest))(PostgresImperativeUsers.identity).headOption
+  }
+  override def putIdentity(row: StoredIdentity): Unit = {
+    RowChecks.identity(row)
+    update(c, """INSERT INTO ponygirls_account_identities(key,provider,scope,subject,account,login,name,email,outcome,rule,created_at,checked_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET account=excluded.account,login=excluded.login,name=excluded.name,
+      email=excluded.email,outcome=excluded.outcome,rule=excluded.rule,created_at=excluded.created_at,checked_at=excluded.checked_at""",
+      text(row.key.digest), text(row.key.provider.value), text(row.key.scope), text(row.key.subject), SqlValue.Text(row.account), SqlValue.Text(row.login),
+      SqlValue.Text(row.name), SqlValue.Text(row.email), text(row.outcome.text), SqlValue.Text(row.rule), time(row.createdAt), time(row.checkedAt))
+    ()
+  }
+  override def deleteIdentity(key: IdentityKey): Unit = {
+    RowChecks.identity(key)
+    update(c, "DELETE FROM ponygirls_account_identities WHERE key=?", text(key.digest))
+    ()
+  }
+}
+private[auth] object PostgresImperativeUsers {
+  /** A row of the identities' table as this code reads it, for every reader of the table (the repository, the export
+    * of a migration): every column, by name. A row whose parts are not those of its key is a fault, never a row of
+    * another identity. */
+  def identity(r: ResultSet): StoredIdentity = {
+    def unreadable: Nothing = throw AccountFailure("unavailable")
+    val key = IdentityKey(ProviderName.parse(r.getString("provider")).getOrElse(unreadable), r.getString("scope"), r.getString("subject"))
+    RowChecks.identity(key)
+    if (key.digest != r.getString("key")) RowChecks.refuse("an identity under another key")
+    StoredIdentity(key, Option(r.getString("account")), Option(r.getString("login")), Option(r.getString("name")), Option(r.getString("email")),
+      RuleOutcome.values.find(_.text == r.getString("outcome")).getOrElse(unreadable), Option(r.getString("rule")),
+      ImperativeStatements.instant(r, "created_at").getOrElse(unreadable), ImperativeStatements.instant(r, "checked_at").getOrElse(unreadable))
+  }
 }

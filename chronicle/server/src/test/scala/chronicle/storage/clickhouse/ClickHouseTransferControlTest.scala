@@ -182,6 +182,22 @@ final class ClickHouseTransferControlTest extends ClickHouseTransferFixture {
       var pos = reader.checkProducts(v,bad,None,batches); while (pos.nonEmpty) pos = reader.checkProducts(v,bad,pos,batches)
     }))
   }}
+  test("a store that holds an identity of provider sign-in is refused at the first step of the authority's check; without one that step is taken") { ClickHouseFixture { f =>
+    val declared = new chronicle.ArchiveDeclaration {
+      def users = deployment.users.map(_.copy(enabled = true)); def accountsEnabled = true
+      def profiles = deployment.profiles; def tokens = deployment.tokens
+    }
+    val engine = f.engine(); val store = f.storage(engine); store.start(declared,_ => ())
+    val t = target(f); val auth = ClickHouseTransferAuthority.deployment(declared)
+    val source = new FrozenMemory(t.id,Vector.empty,declarationHash = auth.identity)
+    def witness: ExportWitness.Target = { val h = t.physical.current().get; ExportWitness.Target(source.reservation,NativeHead(t.id,h.sequence,utf8(h.id))) }
+    val reader = new ClickHouseTransferAuthority(auth,Engines.config(f.db,Engines.Units),batches)
+    val without = witness
+    run(engine.read(v => reader.checkProducts(v,without,None,batches)))
+    store.writing(_.put(ponygirls.clickhouse.Row(ponygirls.auth.clickhouse.AccountKinds.Identity,"0"*64,"{}",ponygirls.clickhouse.Columns.empty)))
+    val held = witness
+    refused(Refusal.SourceLayout,None)(run(engine.read(v => reader.checkProducts(v,held,None,batches))))
+  }}
   test("a supplied group larger than the frozen census refuses in the family validation step with a closed owner link") { ClickHouseFixture { f =>
     val family = new TestReceiptFamily(false,Some(2),batches.bytes); val t = targetWith(f,family)
     val source = new FrozenMemory(t.id,receipts(2,2)); val r = source.reservation

@@ -4,6 +4,8 @@ import io.circe.Json
 import izumi.functional.bio.{Error2,F}
 import java.time.Duration
 import ponygirls.auth.{AccountFailure,AccountIssued,AccountJson,AccountReply,AccountRequest,AccountScopes,AccountView,CookieEffect,CredentialLimits,LoginAttempt,SignedIn}
+import ponygirls.auth.boundary.PresentedCallback
+import ponygirls.auth.sso.{SignInAnswer,SignInDispatch,SignInReturn,SignInStart,SignInStarted}
 
 private[manure] trait AccountInput[F[+_,+_]] extends RequestHead[F]:
   def method: String
@@ -13,6 +15,11 @@ private[manure] trait AccountInput[F[+_,+_]] extends RequestHead[F]:
   def body: F[DomainError | AccountFailure,Json]
   def optionalBody: F[DomainError | AccountFailure,Option[Json]]
   def tokenId: F[DomainError,String]
+  /** `configured`, an origin of the configuration, as the listener serves it: [[origin]] is of that form. */
+  def served(configured: ApiOrigin): ApiOrigin
+  /** What a callback of provider sign-in presents, for a request that passed the first part of that boundary: the
+    * rest of the boundary refuses here. */
+  def callback: F[DomainError | AccountFailure,PresentedCallback]
 
 private[manure] enum SignInResult:
   case Dispatched(reply: AccountReply)
@@ -33,6 +40,12 @@ private[manure] trait AccountRequests[F[+_,+_]]:
   def logout(r: AccountInput[F]): F[AccountProblem,Unit]
   def issue(r: AccountInput[F]): F[AccountProblem,(AccountIssued,RequestSecret)]
   def revoke(r: AccountInput[F]): F[AccountProblem,RequestSecret]
+  /** `POST /sso/{provider}/start`, for a request that passed the boundary of an account `POST`. */
+  def signInStart(r: AccountInput[F],provider: String): F[AccountProblem,SignInStarted]
+  /** `GET /sso/{provider}/callback`, for a request that passed the first part of the callback's boundary. */
+  def signInReturn(r: AccountInput[F],provider: String): F[AccountProblem,SignInAnswer]
+  /** `GET /admin/sign-in`. */
+  def signInMethods(r: AccountInput[F]): F[AccountProblem,AccountReply]
 
 private[manure] object AccountRequests:
   final class Impl[F[+_,+_]: Error2](access: RequestAccess[F],accounts: AccountService[F],endpoints: AccountEndpoints[F],
@@ -73,6 +86,40 @@ private[manure] object AccountRequests:
       operation(r).flatMap(endpoints.handleIndexing(config.indexingPolicy,_))
     def other(r: AccountInput[F]): F[AccountProblem,AccountReply] =
       if directory.imperative.nonEmpty then operation(r).flatMap(endpoints.handle)
+      else access.browser(r) *> F.fail(DomainError("not-found"))
+
+    /** The sign-in origin as the listener serves it; none while provider sign-in is off. It is the origin of the
+      * configuration that the loaded settings name, and the loader takes no other. */
+    private def signInOrigin(r: AccountInput[F]): Option[ApiOrigin] = for
+      signIn <- directory.imperative.flatMap(_.sso)
+      configured <- config.origins.find(_.value == signIn.origin.toString)
+    yield r.served(configured)
+    /** No session is needed and none is read. In this order: no bearer credential; `not-found` unless the provider
+      * is configured and switched on, before the body is read; the body; then the request's `Origin` is the sign-in
+      * origin, or the start is `forbidden` before the dispatcher is asked, which does not see the origin and counts
+      * the start in the client's window: the flow cookie is set for the host at which the callback is accepted, and a
+      * start from another of the service's origins would leave it where the callback never arrives. */
+    def signInStart(r: AccountInput[F],provider: String): F[AccountProblem,SignInStarted] = for
+      _ <- r.cookieOnly
+      origin <- F.fromOption(DomainError("not-found"))(signInOrigin(r).filter(_ => SignInDispatch.served(directory.imperative,provider).nonEmpty))
+      body <- r.body
+      _ <- r.checkOrigin(origin.value,optional = false)
+      started <- endpoints.signInStart(Some(origin),SignInStart(provider,Some(body),r.client))
+    yield started
+    /** The callback is a navigation that another site started: it brings no `Origin`, no proof of the same origin
+      * and no session, and none is asked for. What stands in their place is the `state` of the query, which must be
+      * the one sealed in the flow cookie that only a browser that made `start` at this origin holds; the dispatcher
+      * judges it. Here: `not-found` unless the provider is configured and switched on and the request arrived at
+      * the sign-in origin; then the rest of the boundary ([[AccountInput.callback]]). */
+    def signInReturn(r: AccountInput[F],provider: String): F[AccountProblem,SignInAnswer] = for
+      origin <- F.fromOption(DomainError("not-found"))(signInOrigin(r).filter(at => at == r.origin && SignInDispatch.served(directory.imperative,provider).nonEmpty))
+      presented <- r.callback
+      query = presented.query
+      answer <- endpoints.signInReturn(Some(origin),SignInReturn(provider,query.code,query.state,query.error,query.issuer,presented.flow,presented.session,r.client))
+    yield answer
+    /** As every dispatched request of the plane: with the master switch off there is no such path. */
+    def signInMethods(r: AccountInput[F]): F[AccountProblem,AccountReply] =
+      if directory.imperative.nonEmpty then operation(r).flatMap(endpoints.signInMethods(signInOrigin(r),_))
       else access.browser(r) *> F.fail(DomainError("not-found"))
 
     /** The read authenticates the cookie in its own transaction. A bearer is looked up and then refused. */

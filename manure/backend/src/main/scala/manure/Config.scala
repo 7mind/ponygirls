@@ -4,6 +4,8 @@ import io.circe.{Json, HCursor}
 import java.net.{InetAddress, URI}
 import java.nio.file.Path
 import ponygirls.auth.IndexingPolicy
+import ponygirls.auth.boundary.{DeclaredIdentityConfig,IdentityConfig,ProviderConfig,RuleConfig,SignInConfig,SignInSettings}
+import ponygirls.auth.sso.{SignInConfigFault,SignInConfigReason}
 import ponygirls.clickhouse.Endpoint
 import ponygirls.mongodb.{MongoEndpoint, MongoLogin}
 import ponygirls.retrieval.{EmbeddingManifest, EmbeddingSpace, EmbeddingTransport, HttpEmbeddingService}
@@ -82,10 +84,12 @@ final case class EmbeddingSettings(transport: EmbeddingTransport,identity: Embed
 final case class AccountSignupConfig(enabled: Boolean, requireApproval: Boolean, maxUsers: Int)
 final case class AccountEnrollmentConfig(enabled: Boolean, ttlSeconds: Long)
 /** The `accounts` block (design §6.1–§6.3). `enabled` is the master switch; it is never derived from the
-  * creation flags. The key file is only named here; service acquisition reads it (`Auth`).
+  * creation flags. The key file is only named here; service acquisition reads it (`Auth`). `sso` is the block of
+  * provider sign-in as it was read, absent while that is off: what of it needs neither a file nor the providers is
+  * judged where the configuration is read ([[SignInFaults.check]]), the rest by service acquisition.
   */
 final case class AccountsConfig(enabled: Boolean, keyFile: Option[Path], signup: AccountSignupConfig,
-  enrollment: AccountEnrollmentConfig, issuer: String, reservedUsernames: Vector[String]):
+  enrollment: AccountEnrollmentConfig, issuer: String, reservedUsernames: Vector[String], sso: Option[SignInConfig] = None):
   def validate(users: Vector[UserConfig]): Unit =
     import ponygirls.auth.ImperativePolicy.*
     Require(enabled || !signup.enabled && !enrollment.enabled, "bad-envelope")
@@ -103,6 +107,44 @@ object AccountsConfig:
   def defaultIssuer(origin: ApiOrigin): String = service + " (" + origin.host + ")"
   val defaultSignup: AccountSignupConfig = AccountSignupConfig(false,true,defaultMaxUsers)
   val defaultEnrollment: AccountEnrollmentConfig = AccountEnrollmentConfig(false,defaultEnrollmentTtlSeconds)
+
+/** A fault of the `sso` block or of a user's `identities`: `detail` names the member as this configuration spells it
+  * and says why, in fixed words. It holds no value of the configuration. */
+private[manure] final class SignInConfigurationFailure(val detail: String) extends RuntimeException(detail)
+
+/** What the loader of provider sign-in refuses (`SignInSettings`), in Manure's words. The loader names a member as the
+  * account library spells it; here it is named as Manure's configuration has it: the block is `accounts.sso`, with
+  * `session_days` and `password_form`, and a user is an element of the list `users`, named by its place and never by
+  * its id, which is a value of the configuration. What is inside a provider's `settings` is the kind's own and is
+  * spelled as the kind spells it. */
+private[manure] object SignInFaults:
+  private val block = Map("sso.sessionDays" -> "accounts.sso.session_days","sso.passwordForm" -> "accounts.sso.password_form")
+  /** What follows a user's id in a member of the loader. */
+  private val ofUser = "(?:\\.identities(?:\\[[0-9]+\\](?:\\.(?:provider|scope|subject))?)?)?"
+  private val kindOfProvider = "accounts\\.sso\\.providers\\[[0-9]+\\]\\.kind"
+  private def member(library: String,users: Vector[UserConfig]): String =
+    if library == "sso" || library.startsWith("sso.") then block.getOrElse(library,"accounts." + library)
+    else users.zipWithIndex.collectFirst {
+      case (user,index) if library.startsWith("users." + user.id) && library.drop(6 + user.id.length).matches(ofUser) =>
+        s"users[$index]" + library.drop(6 + user.id.length)
+    }.getOrElse("users")
+  private def reason(member: String,reason: SignInConfigReason): String = reason match
+    case SignInConfigReason.Required => "required"
+    case SignInConfigReason.Forbidden => "not accepted here"
+    case SignInConfigReason.Malformed => "malformed"
+    case SignInConfigReason.OutOfRange => "out of range"
+    case SignInConfigReason.Duplicate => "given twice"
+    case SignInConfigReason.Unreadable => "cannot be read"
+    case SignInConfigReason.NotAssertable => "the provider cannot assert it"
+    // What is known is named for a kind alone: the kinds are the process's, every other list holds configured values.
+    case SignInConfigReason.Unknown(known) => if member.matches(kindOfProvider) then "unknown; this server has " + known.mkString(", ") else "unknown"
+  def failure(fault: SignInConfigFault,users: Vector[UserConfig]): SignInConfigurationFailure =
+    val named = member(fault.member,users)
+    new SignInConfigurationFailure(named + ": " + reason(named,fault.reason))
+  /** What needs neither a file nor the providers (`SignInSettings.checked`): shapes, ranges, names, and the references
+    * between the members of the block and the users' identities. */
+  def check(sso: Option[SignInConfig],users: Vector[UserConfig]): Unit =
+    SignInSettings.checked(sso,UserConfigs.identities(users)).left.foreach(fault => throw failure(fault,users))
 
 /** The store selected by `storage`. PostgreSQL uses the existing `database` section; memory has no section. */
 enum StoreConfig:
@@ -178,6 +220,7 @@ final case class Config(
     Require(contentMode != "path" || !apiOrigin.host.takeWhile(_ != '.').matches("[0-9a-f]{32}"), "bad-envelope")
     UserConfig.validate(users)
     accounts.foreach(_.validate(users))
+    SignInFaults.check(accounts.flatMap(_.sso),users)
     Require(migrationManifestMaxBytes > 0 && migrationManifestMaxBytes <= 536870912 && migrationManifestMaxEntries > 0, "bad-envelope")
     Require(rootBinding == RootBindingMode.Strict || rootAuthority.isEmpty && migrationReceiptDir.isEmpty,"root-binding-policy")
     rootAuthority.foreach { settings =>
@@ -219,8 +262,39 @@ object Config:
       Require(value.isObject && s.keys.exists(_.forall(keys)), "bad-envelope")
       read(s)
     }
+  /** A closed-key-set list of objects, absent meaning none. */
+  private def objects[A](c: HCursor,key: String,keys: Set[String])(read: HCursor => A): Vector[A] =
+    default(c,key,Vector.empty[Json]).map { value =>
+      val o = value.hcursor
+      Require(value.isObject && o.keys.exists(_.forall(keys)), "bad-envelope")
+      read(o)
+    }
+  /** An object of any keys, absent or null meaning an empty one. */
+  private def members(c: HCursor,key: String): io.circe.JsonObject =
+    c.get[Option[Json]](key).getOrElse(throw DomainError("bad-envelope")).fold(io.circe.JsonObject.empty)(_.asObject.getOrElse(throw DomainError("bad-envelope")))
+  private def identity(c: HCursor): IdentityConfig = IdentityConfig(c.get[Option[String]]("scope").getOrElse(throw DomainError("bad-envelope")),field(c,"subject"))
+  /** A rule's attributes, each with its values: one text, or a list of texts. */
+  private def asserted(c: HCursor): Vector[(String,Vector[String])] = members(c,"asserted").toVector.map { (attribute,values) =>
+    attribute -> values.asString.map(Vector(_)).orElse(values.as[Vector[String]].toOption).getOrElse(throw DomainError("bad-envelope"))
+  }
+  /** The block of provider sign-in. A provider's `enabled` absent is true, its `label` absent is its name and its
+    * `settings` absent are none; they are the kind's, and are handed on as they are. */
+  private def signIn(a: HCursor): Option[SignInConfig] =
+    section(a,"sso",Set("origin","session_days","otherwise","password_form","providers","rules"),Option.empty[SignInConfig]) { s =>
+      Some(SignInConfig(s.get[Option[String]]("origin").getOrElse(throw DomainError("bad-envelope")),
+        default(s,"session_days",SignInConfig.StandardSessionDays),default(s,"otherwise",SignInConfig.StandardOtherwise),
+        default(s,"password_form",SignInConfig.StandardPasswordForm),
+        objects(s,"providers",Set("name","kind","enabled","label","settings")) { p =>
+          val name = field[String](p,"name")
+          ProviderConfig(name,field(p,"kind"),default(p,"enabled",true),default(p,"label",name),Json.fromJsonObject(members(p,"settings")))
+        },
+        objects(s,"rules",Set("name","provider","outcome","asserted","identity","everyone")) { r =>
+          RuleConfig(field(r,"name"),field(r,"provider"),default(r,"everyone",false),asserted(r),
+            section(r,"identity",Set("scope","subject"),Option.empty[IdentityConfig])(i => Some(identity(i))),field(r,"outcome"))
+        }))
+    }
   private def accounts(c: HCursor,origin: ApiOrigin): Option[AccountsConfig] =
-    section(c,"accounts",Set("enabled","key_file","signup","enrollment","issuer","reserved_usernames"),Option.empty[AccountsConfig]) { a =>
+    section(c,"accounts",Set("enabled","key_file","signup","enrollment","issuer","reserved_usernames","sso"),Option.empty[AccountsConfig]) { a =>
       Some(AccountsConfig(field(a,"enabled"),a.get[Option[String]]("key_file").getOrElse(throw DomainError("bad-envelope")).map(Path.of(_)),
         section(a,"signup",Set("enabled","require_approval","max_users"),AccountsConfig.defaultSignup) { s =>
           AccountSignupConfig(default(s,"enabled",false),default(s,"require_approval",true),default(s,"max_users",AccountsConfig.defaultSignup.maxUsers))
@@ -228,7 +302,7 @@ object Config:
         section(a,"enrollment",Set("enabled","ttl_s"),AccountsConfig.defaultEnrollment) { e =>
           AccountEnrollmentConfig(default(e,"enabled",false),default(e,"ttl_s",AccountsConfig.defaultEnrollment.ttlSeconds))
         },
-        default(a,"issuer",AccountsConfig.defaultIssuer(origin)),default(a,"reserved_usernames",Vector.empty[String])))
+        default(a,"issuer",AccountsConfig.defaultIssuer(origin)),default(a,"reserved_usernames",Vector.empty[String]),signIn(a)))
     }
   /** The required legacy fields have inert values when another store is selected and no `database` was supplied. */
   private val unusedDatabase = JdbcConfig("jdbc:postgresql://localhost:1/unused", "unused", Path.of("/dev/null"),
@@ -288,13 +362,14 @@ object Config:
         .foreach(member => throw FilesConfigurationFailure.DirectoryOnly(member))
     val users = field[Vector[Json]](c,"users").map { j =>
       val u = j.hcursor
-      Require(u.keys.exists(_.forall(Set("id","type","tokens","displayName","enabled","login","passwordHashFile","admin"))), "bad-envelope")
+      Require(u.keys.exists(_.forall(Set("id","type","tokens","displayName","enabled","login","passwordHashFile","admin","identities"))), "bad-envelope")
       UserConfig(field(u,"id"),field(u,"type"),default(u,"tokens",Vector.empty[Json]).map { token =>
         val t = token.hcursor; TokenRef(field(t,"id"),Path.of(field[String](t,"hashFile")))
       },default(u,"displayName",""),default(u,"enabled",true),
         u.get[Option[String]]("login").getOrElse(throw DomainError("bad-envelope")),
         u.get[Option[String]]("passwordHashFile").getOrElse(throw DomainError("bad-envelope")).map(Path.of(_)),
-        default(u,"admin",false))
+        default(u,"admin",false),
+        objects(u,"identities",Set("provider","scope","subject"))(i => UserIdentity(field(i,"provider"),identity(i))))
     }
     val l = Limits(default(c,"storage_quota_bytes",21474836480L),default(c,"chunk_bytes",1048576),
       default(c,"max_file_bytes",536870912L),default(c,"max_artifact_bytes",2147483648L),default(c,"max_files_per_artifact",10000),

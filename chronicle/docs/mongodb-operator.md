@@ -140,6 +140,23 @@ exact scans and an explicit positive deadline (no legacy or approximate reader).
   finish, or cancel and thaw, on the originating binary first.
 - There are no Models readings on MongoDB (the dashboard's Models view is absent).
 
+## After an upgrade to the release with provider sign-in
+
+That release adds one collection to the archive's layout, `ponygirls_account_identities` (the identities of provider
+sign-in), without a new layout number.
+
+- **`serve` first.** The first `serve` of the release on an archive that an earlier release laid out makes the
+  collection, empty, before its catalogue check. Until then the strict commands on a disk-placed archive
+  (`search-verify`, `search-verify-held`, `search-fill`) refuse `bare-layout-required`; on in-store bytes they check
+  no catalogue and run as before.
+- **A transfer that the release before began is finished by that release.** A target that it reserved and prepared
+  lacks the collection, and this release's `resume` refuses it as `TargetChanged`.
+- **Back to the release before.** It serves an archive that has the collection: its checks ask for every collection
+  it declares and look at no other. It reads and writes nothing of the collection; what provider sign-in wrote stays
+  there, and accounts that a provider sign-in made are listed as sign-up accounts that cannot sign in.
+
+The last two points were established by reading the code of both releases, not by a run.
+
 ## Roles, commands, hosting
 
 - One serving process a database. A second `serve` on the same database is neither supported nor detected (read,

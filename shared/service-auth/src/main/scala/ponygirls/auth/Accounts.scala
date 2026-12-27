@@ -1,6 +1,6 @@
 package ponygirls.auth
 
-import java.time.{Clock, Instant}
+import java.time.{Clock, Duration, Instant}
 import java.time.temporal.ChronoUnit
 import java.util.UUID
 import ponygirls.auth.boundary.ConfiguredTokens
@@ -345,7 +345,15 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock, 
   /** Creates a browser session for a user whose credentials the caller has already verified and,
     * atomically, revokes the presented previous session when it is valid.
     */
-  def establish(users: Vector[AccountUser], userId: String, previous: Option[String]): AccountLogin = {
+  def establish(users: Vector[AccountUser], userId: String, previous: Option[String]): AccountLogin = establish(users, userId, previous, None)
+  /** `establish` for a session with or without an end. Without a `lifetime` the session has no end and the store's
+    * clock is not asked. With one, which is positive (`config` otherwise), the store's clock is asked once: the
+    * session's end is that instant and the lifetime, to the microsecond, so that the clock that sets the end is the
+    * one that judges it; and after the insert, under the owner's exclusion this call holds, every session of the
+    * owner whose end is not after that instant is removed, the service told of each (`AccountEffects.sessionEnded`).
+    */
+  def establish(users: Vector[AccountUser], userId: String, previous: Option[String], lifetime: Option[Duration]): AccountLogin = {
+    check(lifetime.forall(length => !length.isNegative && !length.isZero), "config")
     val all = directory(users)
     val user = all.get(userId).filter(user => eligible(user) && user.passwordHash.nonEmpty).getOrElse(throw AccountFailure("unauthorized"))
     // The previous session's owner is locked whether or not that session is valid yet: it can become
@@ -356,8 +364,10 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock, 
     val secret = Secrets.generate()
     val digest = Secrets.digest(secret)
     val id = "session-" + UUID.randomUUID().toString
-    // A session made by a sign-in has no end: no operation gives a session one.
-    repository.insertSession(StoredSession(id, user.id, digest, Secrets.digest(user.passwordHash.get), None))
+    val made = lifetime.map(length => repository.now -> length)
+    repository.insertSession(StoredSession(id, user.id, digest, Secrets.digest(user.passwordHash.get),
+      made.map((at, length) => at.plus(length).truncatedTo(ChronoUnit.MICROS))))
+    made.foreach((at, _) => repository.ownerSessions(user.id).filter(_.expiresAt.exists(!_.isAfter(at))).foreach(row => end(row.owner, row.id, row.digest)))
     val replaced = previous.flatMap(secret => browser(users, secret))
     check(replaced.forall(prior => priorOwner.exists(_.id == prior.userId)), "unavailable")
     replaced.foreach(prior => end(prior.userId, prior.tokenId, prior.digest))

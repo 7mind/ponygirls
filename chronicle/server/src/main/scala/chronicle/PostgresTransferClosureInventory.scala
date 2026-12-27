@@ -25,7 +25,7 @@ private[chronicle] object PostgresTransferClosureInventory {
   private val layout = Vector(
     Authority -> """ch_users ch_groups ch_members ch_invites ch_mutations ch_security_epoch
       ponygirls_account_users ponygirls_account_sessions ponygirls_account_tokens ponygirls_imperative_users
-      ponygirls_imperative_enrollments ponygirls_indexing_preferences""",
+      ponygirls_imperative_enrollments ponygirls_indexing_preferences ponygirls_account_identities""",
     Registry -> """ch_embedding_spaces ch_index_profiles ch_owner_targets ch_embedding_manifests
       ch_embedding_space_changes""",
     Archive -> """ch_sources ch_revisions ch_messages ch_epochs ch_epoch_messages ch_epoch_raw ch_epoch_records

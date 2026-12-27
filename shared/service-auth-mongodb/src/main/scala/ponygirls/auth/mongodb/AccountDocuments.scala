@@ -3,6 +3,7 @@ package ponygirls.auth.mongodb
 import java.time.Instant
 import org.bson.{BsonDocument, BsonValue}
 import ponygirls.auth.*
+import ponygirls.auth.sso.{IdentityKey, ProviderName, RuleOutcome, StoredIdentity}
 import ponygirls.mongodb.{Doc, MongoFailure, Stored}
 
 private[mongodb] object AccountDocuments {
@@ -62,4 +63,19 @@ private[mongodb] object AccountDocuments {
     "kind" -> text(row.kind.text), "createdBy" -> text(row.createdBy), "createdAt" -> instant(row.createdAt), ExpiresAt -> instant(row.expiresAt))
   def enrollment(row: Stored): StoredEnrollment = StoredEnrollment(row.id, row.text(Digest), row.text(Username),
     label(row, "kind", EnrollmentKind.values, _.text), row.text("createdBy"), row.instant("createdAt"), row.instant(ExpiresAt))
+
+  /** `_id` is the digest of the identity's key. */
+  def document(row: StoredIdentity): BsonDocument = Doc("_id" -> text(row.key.digest), "provider" -> text(row.key.provider.value),
+    "scope" -> text(row.key.scope), "subject" -> text(row.key.subject), "account" -> optional(row.account)(text), "login" -> optional(row.login)(text),
+    "name" -> optional(row.name)(text), "email" -> optional(row.email)(text), "outcome" -> text(row.outcome.text), "rule" -> optional(row.rule)(text),
+    "createdAt" -> instant(row.createdAt), "checkedAt" -> instant(row.checkedAt))
+  /** A document whose parts are not those of its `_id` is a fault, never a row of another identity. */
+  def identity(row: Stored): StoredIdentity = {
+    val provider = ProviderName.parse(row.text("provider")).getOrElse(throw MongoFailure.stored(row.collection, "provider"))
+    val key = IdentityKey(provider, row.text("scope"), row.text("subject"))
+    RowChecks.identity(key)
+    if (key.digest != row.id) throw MongoFailure.stored(row.collection, "_id")
+    StoredIdentity(key, row.textOption("account"), row.textOption("login"), row.textOption("name"), row.textOption("email"),
+      label(row, "outcome", RuleOutcome.values, _.text), row.textOption("rule"), row.instant("createdAt"), row.instant("checkedAt"))
+  }
 }

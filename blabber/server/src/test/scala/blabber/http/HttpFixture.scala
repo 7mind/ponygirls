@@ -17,7 +17,8 @@ import org.typelevel.ci.CIString
 import ponygirls.auth.{ImperativeRuntime, IndexingPolicy, PasswordHasher, Totp, UnitsOpen}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{CheckedIO, JdbcDatabase}
-import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
+import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, DigestReader, ImperativeAccountsConfig}
+import ponygirls.auth.sso.{IdentityProviders, MemoryHosts, SignInProviders}
 import scala.concurrent.duration.*
 
 /** The synthetic accounts of the HTTP suites, declared in the configuration as an operator declares them: Alice and Bob,
@@ -131,7 +132,8 @@ object Backend {
   * accounts (as in production); without it a socket learns of them only by its own checks. `app` serves through a
   * WebSocket builder of its own; a listener passes its own to [[Http.app]]. */
 final class Routes(val world: World, val http: Http, val hub: LiveHub, val accounts: AccountLayer, val clock: TestClock, val lines: Ref[IO, Vector[String]],
-  val connections: Connections, val readsFail: Ref[IO, Boolean], sessions: Ref[IO, Map[String, Session]], ws: WebSocketBuilder2[IO], val storage: BlabberStorage) {
+  val connections: Connections, val readsFail: Ref[IO, Boolean], sessions: Ref[IO, Map[String, Session]], ws: WebSocketBuilder2[IO], val storage: BlabberStorage,
+  providers: SignInProviders[CheckedIO]) {
   val app: HttpApp[IO] = http.app(ws)
   def send(request: Request[IO]): IO[Reply] =
     app.run(request).flatMap(response => response.bodyText.compile.string.map(Reply(response.status.code, _, response.headers)))
@@ -208,8 +210,9 @@ final class Routes(val world: World, val http: Http, val hub: LiveHub, val accou
   /** A sign-out of `session` on the account plane. */
   def signOut(session: Session): IO[Reply] = account(Method.POST, "/logout", Some(session.cookie), Some(Json.obj()), Routes.ActorHeader -> session.actor)
 
-  /** Installs and publishes `config` as a reload does, and tells what it changed. */
-  def reload(config: AuthConfig): IO[Either[Throwable, BlabberAuth]] = accounts.reload(IO(BlabberAuth.load(config)))
+  /** Installs and publishes `config` as a reload does, loaded with the identity providers of the routes, and tells
+    * what it changed. */
+  def reload(config: AuthConfig): IO[Either[Throwable, BlabberAuth]] = accounts.reload(IO(BlabberAuth.withDigests(config, DigestReader.Bounded, providers)))
 
   def attach(token: String, session: String, nick: String, room: String = "deploy-sync", topic: Option[String] = None, accept: api.Accept = api.Accept.Room): IO[Reply] =
     call("attach", token, api.AttachRequest.codecJson, api.AttachRequest(room, session, Routes.agent(session), nick, "", accept, topic))
@@ -227,6 +230,14 @@ object Routes {
 
   /** The interval a test of the live socket injects; the production heartbeat is asserted on its own. */
   val Heartbeat: FiniteDuration = 7.seconds
+
+  /** The identity providers of a mock world: the kinds of a production command and the kind `dummy`, which asks
+    * nobody. A server has its registry for as long as its command runs (`Main`); the routes of a test for as long as
+    * they are used. */
+  val providers: Resource[IO, SignInProviders[CheckedIO]] =
+    ponygirls.runtime.CatsIOInjector().produceGet[SignInProviders[CheckedIO]](
+      IdentityProviders.module ++ new distage.ModuleDef { make[MemoryHosts].fromValue(MemoryHosts(Map.empty)) },
+      distage.Activation(distage.StandardAxis.World -> distage.StandardAxis.World.Mock)).toCats[IO]
 
   /** `store`: the chat store the routes get, over the backend's (a test store around it, or the backend's own:
     * `identity`). `backend`: the storage composition under the routes. */
@@ -253,7 +264,9 @@ object Routes {
     // with the installation of declared ids in the storage's unit, then the installation.
     published = new PublishedAuth(Accounts.auth)
     storage <- backend.create(clock, new blabber.auth.Standing(() => published.current))
-    accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2).evalMap { runtime =>
+    // As `Main`: the runtime of the accounts holds the identity providers that every reload is loaded with.
+    registry <- providers
+    accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2, registry).evalMap { runtime =>
       // The units of work of the account storage are counted for the guard of the password derivations (owner decision
       // Q266; `ChatSuite`), on whichever store the backend chose and under whichever chat store the routes get.
       AccountLayer.create(UnitsOpen.counted(storage.accounts), storage.declared, published, runtime,
@@ -272,7 +285,7 @@ object Routes {
     _ <- Resource.eval(IO.whenA(told)(accounts.attach(hub)))
     ws <- Resource.eval(WebSocketBuilder2[IO])
   } yield (new Routes(world, new Http(accounts.callers, accounts.origins, accounts.accounts, world.chat, world.search, hub, connections,
-    new WebRoot(pages, accounts.origins), None, Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws, storage), built)
+    new WebRoot(pages, accounts.origins), None, Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws, storage, registry), built)
   def create(limits: Limits, store: ChatStore => ChatStore, live: LiveLimits): Resource[IO, Routes] = create(limits, store, live, Backend.memory, told = true)
   def create(limits: Limits, store: ChatStore => ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)
   def create(limits: Limits): Resource[IO, Routes] = create(limits, identity)

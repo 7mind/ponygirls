@@ -102,7 +102,7 @@ enum AccountInstallation {
   * then id, and the others removed when one more token of the owner is revoked; an owner holds at most 100 tokens that are not revoked, issued and managed together
   * (an issue beyond it is `invalid`); a token that configuration manages is not revoked (`forbidden`) and is neither
   * revoked for its owner's state nor removed with the revoked ones; a session is live only before its end, by the
-  * store's clock, and no operation gives a session an end. */
+  * store's clock, and only the session of a provider sign-in is given an end (`establish` with a lifetime). */
 final case class AccountRules(scopes: Vector[String] => Boolean, tokenIds: TokenIds, ownerTokens: OwnerTokens, bearerForm: BearerForm,
   installation: AccountInstallation)
 object AccountRules {

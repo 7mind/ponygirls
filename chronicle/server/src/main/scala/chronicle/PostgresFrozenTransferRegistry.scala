@@ -154,6 +154,15 @@ private[chronicle] object PostgresFrozenTransferRegistry {
   import PostgresFrozenTransferRead.*
 
   private val Preferences = "ponygirls_indexing_preferences"
+  private val Identities = "ponygirls_account_identities"
+  /** The manifest has no kind for the identities of provider sign-in, and a page of the accounts keeps to the
+    * positions of its own kind ([[PostgresFrozenTransferRegistry.account]]): a source that holds an identity would
+    * lose it without a word. Such a source is refused, `SourceLayout`, in the closure check of a seal, which is before
+    * any page is read. By a row of the table, whatever it holds. */
+  def refuseIdentities(fence: PostgresTransferFence, frozen: Frozen, root: Option[PostgresTransferPreparation.RootBorrow]): IO[Unit] =
+    PostgresTransferClosureRead.checked(fence,frozen,root) { s =>
+      if (Sql.one(s.connection,s"SELECT EXISTS(SELECT 1 FROM ONLY ${s.table(Identities)})")(_.getBoolean(1)).contains(true)) throw TransferFailure(Refusal.SourceLayout)
+    }
   private val AccountLayout = Vector("ponygirls_account_schema","ponygirls_imperative_schema",Preferences)
   // In addition to the owner key: the library's fixed service selector, two booleans, bigint and row framing.
   private val PreferenceFixedCharge = 128L

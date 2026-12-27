@@ -4,6 +4,7 @@ import haystack.auth.*
 import haystack.domain.Fault
 import haystack.retrieval.ProjectionPolicy
 import ponygirls.auth.IndexingPolicy
+import ponygirls.auth.boundary.{IdentityConfig,ProviderConfig,RuleConfig,SignInConfig}
 import ponygirls.clickhouse.{ClickHouseWait,Endpoint}
 import ponygirls.mongodb.{MongoEndpoint,MongoLimits,MongoLogin}
 import ponygirls.storage.Store
@@ -69,6 +70,17 @@ object Config {
   private val DefaultRequireApproval=true
   private val DefaultMaxUsers=100
   private val DefaultEnrollmentTtlSeconds=86400L
+  /** The members of `auth.accounts.sso` and of its elements. A member one of them does not have is refused: a
+    * misspelt optional one would otherwise be a rule that matches more people than was written. What `settings` of
+    * a provider may hold is its kind's to say. */
+  private val SignInMembers=Set("origin","sessionDays","otherwise","passwordForm","providers","rules")
+  private val ProviderMembers=Set("name","kind","enabled","label","settings")
+  private val RuleMembers=Set("name","provider","outcome","everyone","asserted","identity")
+  private val RuleIdentityMembers=Set("scope","subject")
+  private val UserIdentityMembers=RuleIdentityMembers+"provider"
+  /** The members of a provider's `settings` that name a file: the credentials directory's prefix is expanded in
+    * them as in the server's own members, because the kind that reads them takes a path as it is. */
+  private val SettingsFiles=Vector("clientSecretFile","caFile","clientAssertionFile")
   private[haystack] def fail():Nothing=throw Fault("config","invalid service configuration")
   private def expand(raw:String):String={
     val prefix="$CREDENTIALS_DIRECTORY/"
@@ -90,7 +102,10 @@ object Config {
         case None=>None
         case Some(_)=>Some(get[A](u,key))
       }
-      UserConfig(get[String](u,"id"),get[String](u,"type"),get[String](u,"displayName"),get[Vector[Json]](u,"tokens").map{ raw=>val t=raw.hcursor;TokenConfig(get[String](t,"id"),expand(get[String](t,"hashFile")))},optional[String]("login"),optional[String]("passwordHashFile").map(expand),optional[Boolean]("enabled").getOrElse(true),optional[Boolean]("admin").getOrElse(false))
+      UserConfig(get[String](u,"id"),get[String](u,"type"),get[String](u,"displayName"),get[Vector[Json]](u,"tokens").map{ raw=>val t=raw.hcursor;TokenConfig(get[String](t,"id"),expand(get[String](t,"hashFile")))},optional[String]("login"),optional[String]("passwordHashFile").map(expand),optional[Boolean]("enabled").getOrElse(true),optional[Boolean]("admin").getOrElse(false),
+        optional[Vector[Json]]("identities").getOrElse(Vector.empty).map{ raw=>val i=raw.hcursor
+          if(!i.keys.exists(_.forall(UserIdentityMembers)))fail()
+          UserIdentityConfig(get[String](i,"provider"),i.downField("scope").focus.map(_=>get[String](i,"scope")),get[String](i,"subject"))})
     }
     val rate=get[Option[Json]](a,"rateLimit").map {raw=>val r=raw.hcursor;RateLimit(number[Long](r,"windowMs"),number[Int](r,"max"))}
     def member[A:io.circe.Decoder](cursor:HCursor,key:String):Option[A]=cursor.downField(key).focus.map(_=>get[A](cursor,key))
@@ -102,7 +117,30 @@ object Config {
       val enrollment=member[Json](x,"enrollment").map(_.hcursor).fold(EnrollmentConfig(false,DefaultEnrollmentTtlSeconds)) { e=>
         EnrollmentConfig(get[Boolean](e,"enabled"),numeric[Long](e,"ttlSeconds").getOrElse(DefaultEnrollmentTtlSeconds))
       }
-      AccountsConfig(get[Boolean](x,"enabled"),member[String](x,"keyFile").map(expand),signup,enrollment,member[String](x,"issuer"),member[Vector[String]](x,"reservedUsernames").getOrElse(Vector.empty))
+      def only(cursor:HCursor,members:Set[String]):Unit=if(!cursor.keys.exists(_.forall(members)))fail()
+      val sso=member[Json](x,"sso").map { raw=>val s=raw.hcursor
+        only(s,SignInMembers)
+        val providers=member[Vector[Json]](s,"providers").getOrElse(Vector.empty).map { raw=>val p=raw.hcursor
+          only(p,ProviderMembers)
+          val settings=get[Json](p,"settings").mapObject(stated=>SettingsFiles.foldLeft(stated)((members,file)=>
+            members(file).flatMap(_.asString).fold(members)(path=>members.add(file,Json.fromString(expand(path))))))
+          ProviderConfig(get[String](p,"name"),get[String](p,"kind"),get[Boolean](p,"enabled"),get[String](p,"label"),settings)
+        }
+        val rules=member[Vector[Json]](s,"rules").getOrElse(Vector.empty).map { raw=>val r=raw.hcursor
+          only(r,RuleMembers)
+          // An attribute's value is one text or a list of texts.
+          val asserted=member[Json](r,"asserted").fold(Vector.empty[(String,Vector[String])])(_.asObject.getOrElse(fail()).toVector.map((attribute,values)=>
+            attribute->values.asString.map(Vector(_)).orElse(values.as[Vector[String]].toOption).getOrElse(fail())))
+          val identity=member[Json](r,"identity").map { raw=>val i=raw.hcursor
+            only(i,RuleIdentityMembers)
+            IdentityConfig(member[String](i,"scope"),get[String](i,"subject"))
+          }
+          RuleConfig(get[String](r,"name"),get[String](r,"provider"),member[Boolean](r,"everyone").getOrElse(false),asserted,identity,get[String](r,"outcome"))
+        }
+        SignInConfig(member[String](s,"origin"),numeric[Int](s,"sessionDays").getOrElse(SignInConfig.StandardSessionDays),member[String](s,"otherwise").getOrElse(SignInConfig.StandardOtherwise),
+          member[String](s,"passwordForm").getOrElse(SignInConfig.StandardPasswordForm),providers,rules)
+      }
+      AccountsConfig(get[Boolean](x,"enabled"),member[String](x,"keyFile").map(expand),signup,enrollment,member[String](x,"issuer"),member[Vector[String]](x,"reservedUsernames").getOrElse(Vector.empty),sso)
     }
     val auth=AuthConfig(get[String](a,"activityProjectId"),users,get[Boolean](a,"cookieSecure"),get[Vector[String]](a,"allowedHosts"),get[Vector[String]](a,"allowedOrigins"),get[Vector[String]](a,"insecureHttpOrigins"),rate,accounts)
     def postgresqlSection(d:HCursor):PostgresqlConfig={

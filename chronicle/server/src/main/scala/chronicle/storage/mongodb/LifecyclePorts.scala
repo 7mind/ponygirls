@@ -49,6 +49,8 @@ private[mongodb] trait LifecyclePorts(installation: UnitSeam) extends ArchiveLif
       placed(unit)
       val _ = MongoSearchStartup.installed(unit, root)
     }
+    // The archive is laid out: what an earlier release's bare start could not make is made before the strict check.
+    direct(Catalogue.ensureAdded)
     direct(_ => verifyBare())
     direct(Catalogue.ensureJoined)
     direct(_ => prepareRetrieval())

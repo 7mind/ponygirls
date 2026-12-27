@@ -4,6 +4,7 @@ import java.nio.file.Files
 import java.sql.{Connection, DriverManager}
 import java.time.{Clock, Duration, Instant, ZoneOffset}
 import java.util.concurrent.{Callable, Executors, TimeUnit}
+import ponygirls.auth.sso.{IdentityKey, ProviderName, RuleOutcome, StoredIdentity}
 import scala.util.Using
 import scala.concurrent.duration.*
 
@@ -195,10 +196,38 @@ final class AccountRaceSuite extends munit.FunSuite {
     AccountSql.initialize(setup)
     ImperativeAccountSql.initialize(setup)
     Using.resource(setup.createStatement())(_.execute("""TRUNCATE ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens,
-      ponygirls_imperative_users,ponygirls_imperative_enrollments"""))
+      ponygirls_imperative_users,ponygirls_imperative_enrollments,ponygirls_account_identities"""))
     AccountSql.reconcile(setup, declared.users)
     setup.commit()
   }
+  test("two units that write one identity under the directory's exclusion: the one behind waits, and reads the row the first one left") {
+    resetImperative(DeclaredDirectory(Vector.empty, Set.empty))
+    val key = IdentityKey(ProviderName.parse("acme").get, "tenant-race", "subject-race")
+    def row(account: String): StoredIdentity = StoredIdentity(key, Some(account), None, None, None, RuleOutcome.Admit, None, Instant.parse("2026-01-01T00:00:00Z"),
+      Instant.parse("2026-01-01T00:00:00Z"))
+    /** What a unit does that decides by the row: under the exclusion it reads the row, and writes its own when it finds none. */
+    def claim(c: Connection, account: String): Option[StoredIdentity] = {
+      val users = new PostgresImperativeUsers(c)
+      users.lockDirectory()
+      val found = users.identity(key)
+      if (found.isEmpty) users.putIdentity(row(account))
+      found
+    }
+    val executor = Executors.newSingleThreadExecutor()
+    try Using.resource(connection()) { holder =>
+      val pid = scalar(holder, "SELECT pg_backend_pid()")
+      assertEquals(claim(holder, "first"), None)
+      val waiting = executor.submit(committed(c => claim(c, "second")))
+      awaitBlockedBy(pid, 1)
+      holder.commit()
+      assertEquals(waiting.get(10, TimeUnit.SECONDS), Right(Some(row("first"))))
+      Using.resource(connection())(observer => assertEquals(new PostgresImperativeUsers(observer).identities, Vector(row("first"))))
+    } finally {
+      executor.shutdownNow()
+      resetImperative(DeclaredDirectory(Vector.empty, Set.empty))
+    }
+  }
+
   /** The imperative core as a Haystack-style adapter wires it: shared sessions and fingerprint history on the same connection. */
   private def imperative(c: Connection, declared: DeclaredDirectory, at: Instant): ImperativeAccounts = {
     val sessions = new SharedAccountSessions(c, owner => owner, () => ImperativeAccountSql.directory(c, settings, declared))
@@ -483,6 +512,7 @@ final class AccountRaceSuite extends munit.FunSuite {
     def sessionOwner(secret: String): Option[String] = library.sessionOwner(secret)
     def live(session: AccountCredential): Boolean = library.live(session)
     def establish(user: AccountUser, replaced: Option[String]): AccountSession = library.establish(user, replaced)
+    override def establishEnding(user: AccountUser, replaced: Option[String], lifetime: Duration): AccountSession = library.establishEnding(user, replaced, lifetime)
     def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = library.revokeSessions(userId, keep)
     def revokeTokens(userId: String): Unit = library.revokeTokens(userId)
     def activated(user: AccountUser): Unit = library.activated(user)
