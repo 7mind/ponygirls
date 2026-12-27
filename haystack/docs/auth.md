@@ -239,8 +239,10 @@ A person signs in with an external identity provider (OpenID Connect, GitHub).
 The flow, the admission rules, the outcomes, the limits and the events are the
 shared protocol: `shared/service-auth/README.md`, "Provider sign-in". Haystack
 adds its configuration members, three routes of the account plane and its
-fault texts. Without `accounts.sso` nothing of this exists and every reply is
-as before.
+fault texts. Without `accounts.sso` there is no provider sign-in: `start` and
+`callback` answer `404 not-found`, and every reply of before is as before.
+`GET /admin/sign-in` answers whenever `accounts.enabled` is on (`401` without
+a session; an administrator reads empty lists).
 
 ```json
 "users": [{"id": "operator", "type": "human", "login": "operator", "passwordHashFile": "…", "tokens": [], "admin": true,
