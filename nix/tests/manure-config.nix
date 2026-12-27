@@ -12,11 +12,11 @@ let native=manurePackage.nativeArtifact;
     reported=endpoint//{manifestUrl="http://127.0.0.1:8081/v1/embeddings/manifest";};
   };
   # The stack's legacy binding, without flake inputs (every package of the fixtures is given).
-  stack=manure:(pkgs.lib.evalModules {
+  stack=manure: (pkgs.lib.evalModules {
     specialArgs={inherit pkgs;};
     modules=[(import ../hm/agentic-services-server.nix {inputs={};}) ./user-services-stub.nix ./agentic-services-legacy-config.nix {smind.hm.services.agentic.manure=manure;}];
   }).config.lib.ponygirls.agenticServices.manureConfig;
-  rendered=embedding:stack {inherit embedding;};
+  rendered=embedding: stack {inherit embedding;};
   # Provider sign-in on: an issuer with a secret and trust anchors, an OAuth app, a rule, and a user with an identity.
   signInOn=stack {
     embedding=kinds.declared;
