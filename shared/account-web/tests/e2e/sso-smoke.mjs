@@ -214,7 +214,7 @@ async function signInWithControls({ service, executable, directory, children, se
     // The service's port is fixed first: the issuer registers the redirect address, as a provider does.
     const port = await freePort();
     const redirect = `http://127.0.0.1:${port}${ACCOUNT_ROOT}/sso/${PROVIDER}/callback`;
-    issuer = await startIssuer({ directory, host: 'localhost', address: '127.0.0.1', clients: [{ id: CLIENT_ID, secret, authentication: 'basic', redirect }] });
+    issuer = await startIssuer({ directory, host: 'localhost', address: '127.0.0.1', clients: [{ id: CLIENT_ID, secret, authentication: 'basic', redirect }], authorization: 'redirect' });
     issuer.person(SUBJECT, { preferred_username: LOGIN, name: 'Rider One', email: 'rider@example.org', team: TEAM });
     say(`the issuer answers at ${issuer.origin}; its anchors are in a file made for this run`);
     const anchors = await readFile(issuer.anchors);

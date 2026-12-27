@@ -1,9 +1,11 @@
 // Provider sign-in end to end through a service's real dashboard and real server, over the e2e issuer
 // (sso-issuer.mjs), which is another site for the browser: `localhost` beside the service's `127.0.0.1`.
 //
-//   a. a person a rule admits clicks the provider's button and is in the signed-in view. The session cookie of that
-//      sign-in is set on the `303` of a navigation that another site started; the case records, request by request,
-//      which cookies the browser sent and stored (`observed` in the result);
+//   a. a person a rule admits clicks the provider's button and is in the signed-in view. The person returns by a
+//      link on the issuer's page, so the return is a navigation that another site started: the callback carries the
+//      flow cookie and no other, the session cookie set on its `303` is stored, the document that follows carries no
+//      session cookie and is served, and the page's account read carries it. The case records these exchanges
+//      (`observed` in the result);
 //   b. a person a rule sends to review sees the waiting card, an administrator approves the application in Users, and
 //      the person signs in;
 //   c. a person no rule admits is back at the sign-in card with a refusal and no session;
@@ -18,7 +20,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
-import { startIssuer } from './sso-issuer.mjs';
+import { ISSUER_CONTINUE, startIssuer } from './sso-issuer.mjs';
 
 const ACCOUNT_ROOT = '/api/account/v1';
 const PROVIDER = 'people';
@@ -48,7 +50,7 @@ export async function startFlowIssuer({ directory, serviceOrigin }) {
   const secret = randomBytes(24).toString('base64url');
   await writeFile(secretFile, secret, { mode: 0o600 });
   const redirect = `${serviceOrigin}${ACCOUNT_ROOT}/sso/${PROVIDER}/callback`;
-  const issuer = await startIssuer({ directory, host: 'localhost', address: '127.0.0.1', clients: [{ id: CLIENT_ID, secret, authentication: 'basic', redirect }] });
+  const issuer = await startIssuer({ directory, host: 'localhost', address: '127.0.0.1', clients: [{ id: CLIENT_ID, secret, authentication: 'basic', redirect }], authorization: 'page' });
   const block = {
     otherwise: 'deny',
     providers: [{ name: PROVIDER, kind: 'oidc', enabled: true, label: 'People',
@@ -135,6 +137,8 @@ export async function runSignInFlow({ baseUrl, issuer, admin, browserType, launc
     const from = record.exchanges.length;
     issuer.select(person.subject);
     await record.page.locator(`button[data-account-provider="${PROVIDER}"]`).click();
+    // The issuer's page: the person goes on from there.
+    await record.page.locator(ISSUER_CONTINUE).click();
     await arrived.waitFor();
     const exchanges = await Promise.all(record.exchanges.slice(from));
     const returned = exchanges.filter(exchange => exchange.url.origin === baseUrl && exchange.url.pathname === `${ACCOUNT_ROOT}/sso/${PROVIDER}/callback`);
@@ -190,6 +194,7 @@ export async function runSignInFlow({ baseUrl, issuer, admin, browserType, launc
       assert.equal(stored.length, 1, 'the browser stored the session cookie that the callback\'s 303 set');
       const documents = own.slice(at + 1).filter(exchange => exchange.kind === 'document');
       assert.ok(documents.length > 0 && documents[0].status === 200, 'the document that follows the redirect is served');
+      assert.ok(!documents[0].sent.includes(session[0]), `the document of a return that another site started carries the session cookie (sent: ${documents[0].sent.join(', ')})`);
       const reads = own.slice(at + 1).filter(exchange => isRead(exchange, session[0]));
       assert.equal(reads[0].status, 200, 'the account read with the session cookie is answered');
       assert.equal((await reads[0].response.json()).user.id, amberAccount, 'the account read answers the account of the sign-in');
@@ -239,6 +244,7 @@ export async function runSignInFlow({ baseUrl, issuer, admin, browserType, launc
     await step('d. a person whose attribute the issuer withdrew is refused, and Users marks the account', async () => {
       const before = (await openUsers(operator)).find(user => user.id === amberAccount);
       assert.equal(before.standing, 'admitted');
+      assert.equal(await userRow(operator.page, amberAccount).locator('.chip-warn').count(), 0, 'no warning in the row of an admitted account');
       issuer.person(ADMITTED.subject, claims({ ...ADMITTED, team: null }));
       const elsewhere = await device(`${ADMITTED.login} (another browser)`);
       const result = await signInWithProvider(elsewhere, ADMITTED, loginCard(elsewhere.page).locator('[role="alert"]:visible').first());
