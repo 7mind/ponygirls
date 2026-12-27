@@ -1206,8 +1206,10 @@ final class AccountHttpPostgresSuite extends AccountHttpContract(PostgresLeg):
           // holds no derivation and does not reconcile, owner decision Q304) and is rolled back; the one that commits sends
           // 7: those, the read of the fingerprints before the read of the imperative users, the owner lock, the read of
           // the owner's fingerprint and the session's INSERT.
+          // The profile sends 13: one of them is the read of the account's identity rows (the identities of provider
+          // sign-in), which it makes whether or not provider sign-in is configured.
           assertEquals((Vector(declaredLogin,read,issue,revoke,whoamiBearer,whoamiCookie,indexing,indexingSet,logout),Vector(onDeclaredLogin,profile,onRead)),
-            (Vector((200,10),(200,7),(200,17),(200,20),(200,10),(200,12),(200,13),(200,17),(200,20)),Vector((200,10),(200,12),(200,7))))
+            (Vector((200,10),(200,7),(200,17),(200,20),(200,10),(200,12),(200,13),(200,17),(200,20)),Vector((200,10),(200,13),(200,7))))
         }
       yield ()
     }}
