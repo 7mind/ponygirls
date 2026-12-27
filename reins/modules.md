@@ -70,6 +70,8 @@ Choose **one** instance. Import `inputs.ponygirls.nixosModules.reins` for NixOS:
 
 For user services import `inputs.ponygirls.homeManagerModules.reinsServer` and use `smind.hm.services.reins` with the same settings. Strongly prefer a dedicated hosting UID, separate from Pi operators: processes sharing a UID can read each other's files. The HM service reads files directly. NixOS runs both units as the `reins` system user and loads credentials into `reins.service` only.
 
+[Provider sign-in](accounts.md#provider-sign-in) is `accounts.sso` (`enable`, `providers.<name>`, `rules`, and `users.<id>.identities`): the modules render the block and pass each provider's `clientSecretFile` and `caFile` as they pass `accounts.keyFile`.
+
 Provision [the account database, role, credentials and trusted TLS proxy](accounts.md) separately. Use quoted, normalized absolute runtime paths, never Nix path literals, secrets or hashes. Use plain path components (letters, digits, `._+@=,-`). The HTTP listener is always `127.0.0.1`; preserve WebSocket upgrades, Host and Origin. No database provider, proxy or firewall rule is enabled. Stop the service before changing the declared directory or its credentials; restart to reconcile. The demo is manual only.
 
 Inspect `systemctl status reins.service reins-tsnet.service` (add `--user` for HM; omit the second name without the gateway). The [gateway](tsnet/README.md) keeps the control socket and node credentials under `/run/reins` and `/var/lib/reins/nodes` on NixOS, or under the HM account's `xdg.stateHome/reins` directory. Protect these paths and disconnect nodes before deprovisioning. Tailnet transport never replaces login or MFA.

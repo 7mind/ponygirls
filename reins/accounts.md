@@ -37,6 +37,52 @@ Keep secrets in service-private runtime files outside the Nix store. Use the sha
 
 Users can issue and revoke their own `api` tokens. Alternatively declare a token with `tokens = [{id = "laptop", hashFile = "/run/secrets/reins-laptop-digest"}]`. Its file contains the lowercase hex SHA-256 digest of the canonical token, not the bearer secret. Only configuration can revoke it. Give the bridge the secret, never the digest. Account audit events contain the event kind only. Reins does not offer indexing preferences.
 
+## Provider sign-in
+
+People can sign in with an external identity provider (OpenID Connect, GitHub) when `auth.accounts` has an `sso` block. Without the block nothing changes. It needs `accounts.enabled`, and it is read once: restart to apply a change of the block or of a client secret.
+
+```hocon
+auth {
+  users = [{
+    id = "operator"
+    # ... as above; a human with login and passwordHashFile
+    identities = [{ provider = "github", subject = "1234567" }]
+  }]
+  accounts {
+    # ... as above
+    sso {
+      sessionDays = 7        # 1 to 90
+      otherwise = "deny"     # for an identity that no rule matches: admit, review or deny
+      passwordForm = "shown" # or "folded"
+      providers = [
+        { name = "work", kind = "oidc", enabled = true, label = "Work account",
+          settings { issuer = "https://login.example.org", clientId = "reins",
+                     clientSecretFile = "/run/secrets/reins-work-client-secret" } },
+        { name = "github", kind = "github", enabled = true, label = "GitHub",
+          settings { clientId = "0123456789abcdef0123", clientSecretFile = "/run/secrets/reins-github-client-secret",
+                     organisations = [{ login = "acme", id = 1234567 }] } }
+      ]
+      rules = [
+        { name = "acme", provider = "github", asserted { organisation = ["acme"] }, outcome = "review" },
+        { name = "one-contractor", provider = "work", identity { subject = "7654321" }, outcome = "admit" }
+      ]
+    }
+  }
+}
+```
+
+The members and their meaning are those of the shared library's [provider sign-in](../shared/service-auth/README.md#provider-sign-in-ponygirlsauthsso); `settings` belongs to the provider's kind and is described there. `sessionDays`, `otherwise` and `passwordForm` may be left out and then have the values shown; `origin` is left out here and is then `allowedOrigin`. A rule has exactly one of `asserted`, `identity` and `everyone = true`. `identities` of a declared user sign that user in without any rule; give `scope` only for a provider that has no one scope. The demo takes the block too, without declared users.
+
+Register this redirect address with each provider, with the provider's `name` in it:
+
+```
+https://reins.example.org/api/account/v1/sso/<name>/callback
+```
+
+The routes are `POST /api/account/v1/sso/<name>/start`, `GET /api/account/v1/sso/<name>/callback` and, for administrators, `GET /api/account/v1/admin/sign-in`. The callback is the one account request that Reins accepts from another site (`Sec-Fetch-Site: cross-site`, no `Origin`): the proxy must pass it with its query and the exact Host. Its proof is the flow cookie that `start` set in the same browser.
+
+Client secrets and trust anchors are absolute runtime files outside the Nix store, read at start; a provider with `enabled = false` is still checked, so its files must exist. A block that Reins refuses stops the start with the member at fault and the reason, for example `invalid auth.accounts.sso.rules[0].provider: is unknown; known: work, github`. A member that the block does not have is refused, not ignored. An account that a provider sign-in makes counts against `signup.maxUsers`.
+
 ## Transport
 
 Expose production only through a trusted loopback TLS proxy. Preserve the exact canonical Host, Origin and the client's Authorization or Cookie as appropriate. Strip incoming forwarding and identity headers and set `X-Forwarded-For` to the actual peer for rate limiting. Do not grant cross-origin access. Browser sockets and network changes require the exact Origin and a session cookie; bridges require a bearer with no Origin or cookies. A tailnet connection grants no account rights.
