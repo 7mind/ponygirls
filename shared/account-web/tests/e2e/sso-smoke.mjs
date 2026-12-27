@@ -26,7 +26,7 @@
 // has the endpoint from nowhere else, so it fetched the document over TLS with the anchors the executable has without
 // a file. That the service refuses a certificate outside those anchors is control 4 above, not this mode.
 //
-// How a service is started is in sso-smoke-<service>.mjs: `ready` (a path that answers 200 once it serves) and
+// How a service is started is in sso-smoke-<service>.mjs: `ready` (a path that answers the page 200 once it serves) and
 // `launch({ directory, port, origin, block })`, which writes the configuration with `block` as `accounts.sso` and
 // returns `{ args, env }`.
 import assert from 'node:assert/strict';
@@ -43,7 +43,7 @@ import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { startIssuer } from './sso-issuer.mjs';
 
-const SERVICES = ['reins'];
+const SERVICES = ['reins', 'haystack', 'blabber', 'manure'];
 const ACCOUNT_ROOT = '/api/account/v1';
 const PROVIDER = 'people';
 const CLIENT_ID = 'smoke';
@@ -173,7 +173,7 @@ async function withService({ service, executable, directory, name, port, block, 
     for (;;) {
       assert.ok(!stopped(), `the service stopped while starting: ${child.exitCode ?? child.signalCode}`);
       assert.ok(Date.now() < deadline, `the service did not answer ${service.ready} within ${START_TIMEOUT_MS} ms`);
-      const answer = await exchange(origin + service.ready, { method: 'GET', headers: {}, body: null, anchors: null }).catch(error => {
+      const answer = await exchange(origin + service.ready, { method: 'GET', headers: { ...PAGE_HEADERS, ...PAGE_FETCH }, body: null, anchors: null }).catch(error => {
         if (error.code !== 'ECONNREFUSED') throw error;
         return null;
       });
