@@ -43,7 +43,7 @@ import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { startIssuer } from './sso-issuer.mjs';
 
-const SERVICES = ['reins', 'haystack', 'blabber', 'manure'];
+const SERVICES = ['reins', 'haystack', 'blabber', 'manure', 'chronicle'];
 const ACCOUNT_ROOT = '/api/account/v1';
 const PROVIDER = 'people';
 const CLIENT_ID = 'smoke';
