@@ -83,8 +83,8 @@ let
     insecureHttpOrigins = [ "http://chat.example:8080" ];
   };
   # Provider sign-in: an issuer with a secret and trust anchors, an OAuth app, and an issuer, switched off, whose
-  # client is authenticated by an assertion that the platform rotates. No rendering of it is handed to check-config
-  # below: the server of this package does not read the block.
+  # client is authenticated by an assertion that the platform rotates (a file the server reads at an exchange, not at
+  # its start: check-config below is given the rendering with no such file).
   signInUsers.alice = { type = "human"; login = "alice"; passwordHashFile = "/run/secrets/blabber-alice.pbkdf2"; identities = [ { provider = "github"; subject = "1234567"; } ]; };
   signInAccounts = {
     enable = true;
@@ -192,6 +192,7 @@ let
     edge = rendered edge;
     local = rendered local;
     pooled = rendered pooled;
+    signInOn = rendered signInOn;
   });
 in
 # The default rendering: the example's production values, the stack's listener and origin, the operator alone.
@@ -435,7 +436,7 @@ assert lib.all typeRefused [
 ];
 # A required value is required: without a database the child does not evaluate.
 assert typeRefused (rendered (evaluate { blabber = { enable = true; package = pkgs.hello; }; }));
-pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 pkgs.openssl ]; } ''
   # The port check before serve: an occupied port is refused with a message that names the pilot; a free one passes.
   python3 - ${lib.escapeShellArg (units main).ivm-blabber.Service.ExecStartPre} <<'PY'
   import shlex, socket, subprocess, sys
@@ -452,10 +453,14 @@ pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ];
   if free.returncode != 0:
       sys.exit(f"the port check refused a free port: {free.returncode} {free.stderr}")
   PY
-  python3 - ${blabberPackage}/bin/blabber-server ${checked} <<'PY'
-  import base64, hashlib, json, os, pathlib, subprocess, sys
+  # Trust anchors for the issuer of the rendering with provider sign-in: a certificate of this run.
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$TMPDIR/anchor.key" -out "$TMPDIR/anchor.pem" \
+    -subj /CN=id.example.org -days 2 2>/dev/null
+  python3 - ${blabberPackage}/bin/blabber-server ${checked} "$TMPDIR/anchor.pem" <<'PY'
+  import base64, copy, hashlib, json, os, pathlib, subprocess, sys
 
   server, rendered = sys.argv[1], json.loads(pathlib.Path(sys.argv[2]).read_text())
+  anchors = pathlib.Path(sys.argv[3]).read_text()
   fixture = pathlib.Path(os.environ["TMPDIR"]) / "fixture"
   fixture.mkdir()
 
@@ -476,6 +481,10 @@ pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ];
           return "synthetic-database-password\n"
       if key == "credentialFile":
           return ""
+      if key == "clientSecretFile":
+          return f"synthetic-client-secret-{index}\n"
+      if key == "caFile":
+          return anchors
       raise AssertionError(key)
 
   replaced = []
@@ -489,7 +498,7 @@ pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ];
                   root = fixture / f"{name}-web"
                   root.mkdir(exist_ok=True)
                   result[key] = str(root)
-              elif key in ("passwordFile", "passwordHashFile", "hashFile", "keyFile", "credentialFile") and item is not None:
+              elif key in ("passwordFile", "passwordHashFile", "hashFile", "keyFile", "credentialFile", "clientSecretFile", "caFile") and item is not None:
                   assert isinstance(item, str) and item.startswith("/"), (name, key)
                   path = fixture / f"{name}-{len(replaced)}"
                   path.write_text(content(key, len(replaced)))
@@ -515,7 +524,7 @@ pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ];
       print(f"check-config accepted the rendered configuration {name}")
   # Every kind of credential member was exercised, and a member the server does not know is refused, so the
   # acceptances above are the parser's verdict on these files and not an unchecked exit status.
-  for key in ("passwordFile", "passwordHashFile", "hashFile", "keyFile", "credentialFile"):
+  for key in ("passwordFile", "passwordHashFile", "hashFile", "keyFile", "credentialFile", "clientSecretFile", "caFile"):
       if key not in replaced:
           sys.exit(f"no rendered configuration names a {key}")
   extra = relocate(rendered["main"], "extra")
@@ -523,6 +532,19 @@ pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ];
   result = check("extra", extra)
   if result.returncode != 1 or "invalid configuration: (unknown member)" not in result.stderr:
       sys.exit(f"check-config accepted an unknown member: {result.returncode} {result.stdout}{result.stderr}")
+  # The block of provider sign-in is judged, not passed over: the accepted rendering with one member wrong in each of
+  # two ways, a rule of a provider that is not configured and a provider's secret file that holds no secret.
+  sound = relocate(rendered["signInOn"], "signInWrong")
+  absent = copy.deepcopy(sound)
+  absent["auth"]["accounts"]["sso"]["rules"][0]["provider"] = "absent"
+  empty = copy.deepcopy(sound)
+  secret = fixture / "empty-secret"
+  secret.write_text("")
+  empty["auth"]["accounts"]["sso"]["providers"][0]["settings"]["clientSecretFile"] = str(secret)
+  for name, config, member in (("absent", absent, "auth.accounts.sso.rules[0].provider"), ("empty", empty, "auth.accounts.sso.providers[0].settings.clientSecretFile")):
+      result = check(name, config)
+      if result.returncode != 1 or f"invalid configuration: {member} " not in result.stderr:
+          sys.exit(f"check-config accepted provider sign-in with a wrong {member}: {result.returncode} {result.stdout}{result.stderr}")
   PY
   touch "$out"
 ''
