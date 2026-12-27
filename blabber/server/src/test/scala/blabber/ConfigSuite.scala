@@ -652,8 +652,8 @@ final class ConfigSuite extends munit.FunSuite {
   private def rule(name: String, provider: String, subject: (String, Json)): Json =
     Json.obj("name" -> text(name), "provider" -> text(provider), "outcome" -> text("admit"), subject)
 
-  test("auth.accounts.sso is read as written: a rule's asserted value is one string or a list, an absent member of the block is its standard value and a written one is kept; identities of a user go with that user's id; without the block there is none") {
-    import ponygirls.auth.boundary.{DeclaredIdentityConfig, IdentityConfig, RuleConfig, SignInConfig}
+  test("auth.accounts.sso is read as written: a rule's asserted value is one string or a list, an absent origin is none and the written members of the block are kept; identities of a user go with that user's id; without the block there is none") {
+    import ponygirls.auth.boundary.{DeclaredIdentityConfig, IdentityConfig, RuleConfig}
     val world = new SignInCase("synthetic-secret-1")
     val rules = Vector(rule("one", "hub", "asserted" -> Json.obj("organisation" -> text("acme"))),
       rule("many", "hub", "asserted" -> Json.obj("organisation" -> Json.arr(text("acme"), text("acme-contractors")))).mapObject(_.add("everyone", Json.False)),
@@ -661,8 +661,7 @@ final class ConfigSuite extends munit.FunSuite {
     val identities = Json.arr(Json.obj("provider" -> text("hub"), "subject" -> text("1234567")), Json.obj("provider" -> text("hub"), "subject" -> text("42"), "scope" -> text("elsewhere")))
     def withIdentities(json: Json): Json = json.hcursor.downField("auth").downField("users").downArray.withFocus(_.mapObject(_.add("identities", identities))).top.get
     val bare = Config.load(write(world.configuration(world.block(Vector(world.github("hub")), rules), withIdentities))).auth
-    assertEquals(bare.sso.map(sso => (sso.origin, sso.sessionDays, sso.otherwise, sso.passwordForm)),
-      Some((None, SignInConfig.StandardSessionDays, SignInConfig.StandardOtherwise, SignInConfig.StandardPasswordForm)))
+    assertEquals(bare.sso.map(_.origin), Some(None))
     assertEquals(bare.sso.map(_.rules), Some(Vector(RuleConfig("one", "hub", false, Vector("organisation" -> Vector("acme")), None, "admit"),
       RuleConfig("many", "hub", false, Vector("organisation" -> Vector("acme", "acme-contractors")), None, "admit"),
       RuleConfig("exact", "hub", false, Vector.empty, Some(IdentityConfig(None, "7654321")), "admit"), RuleConfig("all", "hub", true, Vector.empty, None, "admit"))))

@@ -2099,7 +2099,9 @@ storage composition (`storage.BlabberStorage`, "Behaviour of the server").
   values) and `identity` (`subject`, and `scope` for a provider whose identities are not of one scope). No other
   member is accepted anywhere in the block. A client secret and a file of trust anchors are absolute paths outside
   the Nix store, read at every load of the configuration; a refusal names the member under `auth.accounts.sso` (or
-  `auth.users.<id>.identities`) and never a value, at `check-config` as at `serve`.
+  `auth.users.<id>.identities`) and never the refused value, at `check-config` as at `serve`; where a name is not
+  among those known, the refusal lists the known ones (the kinds of the process, the configured providers, or the
+  allowed origins).
 
   The routes are the account plane's: `POST /api/account/v1/sso/<name>/start` (from the page, at the origin of the
   block), `GET /api/account/v1/sso/<name>/callback` (the browser's return from the provider: a navigation that

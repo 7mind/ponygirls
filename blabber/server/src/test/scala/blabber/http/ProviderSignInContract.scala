@@ -100,16 +100,21 @@ abstract class ProviderSignInContract(leg: StorageLeg) extends ChatSuite {
     } yield ()
   }
 
-  check("without the block the three routes of provider sign-in do not exist, and a block whose provider is switched off serves no start for it") { routes =>
-    def start: IO[Int] = routes.account(Method.POST, "/sso/people/start", None, Some(Json.obj("returnTo" -> text("/")))).map(_.status)
+  check("the three routes of provider sign-in without the block, with it and with its provider switched off: start and callback exist only for a provider that is switched on, and the administrator's sign-in methods ask for a session in all three") { routes =>
+    val start: IO[Int] = routes.account(Method.POST, "/sso/people/start", None, Some(Json.obj("returnTo" -> text("/")))).map(_.status)
+    // A return from the provider's site that no start preceded: no flow cookie.
+    val callback: IO[Int] = routes.send(Request[IO](Method.GET, Uri.unsafeFromString(s"/api/account/v1/sso/people/callback?code=stan&state=${ponygirls.auth.Secrets.generate()}"))
+      .putHeaders(Header.Raw(CIString("Host"), Accounts.Host), Header.Raw(CIString("Sec-Fetch-Site"), "cross-site"))).map(_.status)
+    val methods: IO[Int] = routes.account(Method.GET, "/admin/sign-in", None, None).map(_.status)
+    val answers: IO[(Int, Int, Int)] = (start, callback, methods).tupled
     for {
       _ <- reloaded(routes, Accounts.imperative(Accounts.config(Accounts.users)))
-      absent <- start
+      absent <- answers
       _ <- reloaded(routes, configured)
-      present <- start
+      present <- answers
       _ <- reloaded(routes, configured.copy(sso = Some(signIn.copy(providers = signIn.providers.map(_.copy(enabled = false))))))
-      off <- start
-    } yield assertEquals((absent, present, off), (404, 200, 404))
+      off <- answers
+    } yield assertEquals((absent, present, off), ((404, 404, 401), (200, 303, 401), (404, 404, 401)))
   }
 
   if (leg.movesStoreClock) check("a session of a provider sign-in ends after sso.sessionDays by the store's clock: the routes of the chat refuse it from then on, while a password session of the same hour goes on") { routes =>
