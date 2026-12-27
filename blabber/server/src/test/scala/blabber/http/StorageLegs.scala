@@ -15,6 +15,9 @@ trait StorageLeg {
     * in-memory composition and PostgreSQL release such an id, a store that records each named account once keeps
     * it. */
   def keepsIdentities: Boolean = false
+  /** Whether the storage's accounts tell the time by the routes' clock, which a case moves ([[TestClock]]). Only the
+    * in-memory composition does: a store on a server tells its own time. */
+  def movesStoreClock: Boolean = false
   def backend: Resource[IO, Backend]
   /** A backend on which no second unit of work of the store can begin while one is open. In memory that is the
     * composition as it is (its one lock); on PostgreSQL a pool of one connection, where a unit that asked for a
@@ -23,6 +26,7 @@ trait StorageLeg {
 }
 object MemoryLeg extends StorageLeg {
   val label = "memory"
+  override val movesStoreClock = true
   val backend: Resource[IO, Backend] = Resource.pure(Backend.memory)
   val exclusive: Resource[IO, Backend] = backend
 }

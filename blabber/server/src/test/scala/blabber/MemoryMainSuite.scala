@@ -66,6 +66,46 @@ final class MemoryMainSuite extends munit.FunSuite {
     } finally server.close()
   }
 
+  test("a server serves provider sign-in from the identity providers of its command and reloads the block with them: a start for a configured provider answers the provider's address with this server's callback as the redirect address, and after the file switches the provider off the start is gone while the accounts are still served") {
+    val deadline = System.nanoTime() + ChatSuite.Bound.toNanos
+    def left: FiniteDuration = (deadline - System.nanoTime()).max(0L).nanos
+    val dir = temp.directory("blabber-memory-main")
+    val port = freePort()
+    val origin = s"http://127.0.0.1:$port"
+    def text(value: String): Json = Json.fromString(value)
+    val secret = Files.writeString(dir.resolve("hub.secret"), "synthetic-client-secret\n").toString
+    val key = Files.writeString(dir.resolve("accounts.key"), ponygirls.auth.Secrets.generate() + "\n").toString
+    def signIn(enabled: Boolean)(config: Json): Json = config.hcursor.downField("auth").withFocus(_.mapObject(auth => auth.add("cookieSecure", Json.False)
+      .add("allowedOrigins", Json.arr(text(origin))).add("insecureHttpOrigins", Json.arr(text(origin)))
+      .add("accounts", auth("accounts").get.mapObject(_.add("enabled", Json.True).add("keyFile", text(key)).add("issuer", text("Blabber")).add("sso", Json.obj(
+        "providers" -> Json.arr(Json.obj("name" -> text("hub"), "kind" -> text("github"), "enabled" -> Json.fromBoolean(enabled), "label" -> text("Hub"),
+          "settings" -> Json.obj("clientId" -> text("0123456789abcdef0123"), "clientSecretFile" -> text(secret)))),
+        "rules" -> Json.arr())))))).top.get
+    def account(method: String, path: String, body: Option[Json]): (Int, Json) = {
+      val request = HttpRequest.newBuilder(URI.create(s"$origin/api/account/v1$path")).timeout(JavaDuration.ofSeconds(30)).header("Origin", origin)
+      val sent = body.fold(request.GET())(json => request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json.noSpaces))).build()
+      val answer = client.send(sent, HttpResponse.BodyHandlers.ofString())
+      answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$method $path answered ${answer.statusCode} without JSON"), identity)
+    }
+    def start: (Int, Json) = account("POST", "/sso/hub/start", Some(Json.obj("returnTo" -> text("/"))))
+    val path = configuration(dir, port, signIn(enabled = true))
+    val server = MainChild.start(dir, "serve", path)
+    try {
+      while (server.alive && !server.output.linesIterator.contains("blabber: ready") && System.nanoTime() < deadline) Thread.sleep(50)
+      assert(server.alive && server.output.linesIterator.contains("blabber: ready"), "the server did not come to its ready line: " + server.errors.mkString(" | "))
+      val (status, started) = start
+      assertEquals(status, 200)
+      val location = started.hcursor.get[String]("location").fold(_ => fail("a start without a location"), org.http4s.Uri.unsafeFromString)
+      assertEquals((location.scheme.map(_.value), location.params.get("redirect_uri")), (Some("https"), Some(s"$origin/api/account/v1/sso/hub/callback")))
+      // The reload reads the file again (authReloadMs of the example: a second).
+      configuration(dir, port, signIn(enabled = false))
+      while (start._1 == 200 && System.nanoTime() < deadline) Thread.sleep(100)
+      assertEquals((start._1, account("GET", "/policy", None)._1), (404, 200))
+      server.terminate()
+      assertEquals(server.exited(left), Some(0))
+    } finally server.close()
+  }
+
   /** The member `retrieval.embedding` that declares the identity of the controlled service's model. */
   private def declared(dir: Path, operationUrl: String): Json = {
     val space = ManifestServer.manifest("checkpoint-1", ManifestServer.NativeDimensions).space

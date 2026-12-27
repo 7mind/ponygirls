@@ -623,6 +623,108 @@ final class ConfigSuite extends munit.FunSuite {
     }
   }
 
+  // ---- provider sign-in: `auth.accounts.sso` and `identities` of a user ----
+
+  private def text(value: String): Json = Json.fromString(value)
+  /** The example with imperative accounts on (a key file and an issuer), the operator's password hash and CI's digest
+    * in files of the case, and `sso` as the block `auth.accounts.sso`. `secret`: the content of the file that
+    * [[github]] names. `change`: of the whole configuration. */
+  private final class SignInCase(secret: String) {
+    private val credentials = blabber.support.Credentials.create(temp)
+    val secretFile: String = credentials.file("github.secret", secret + "\n")
+    def github(name: String): Json = Json.obj("name" -> text(name), "kind" -> text("github"), "enabled" -> Json.True, "label" -> text("GitHub"),
+      "settings" -> Json.obj("clientId" -> text("0123456789abcdef0123"), "clientSecretFile" -> text(secretFile),
+        "organisations" -> Json.arr(Json.obj("login" -> text("acme"), "id" -> Json.fromInt(1234567)))))
+    def block(providers: Vector[Json], rules: Vector[Json]): Json = Json.obj("providers" -> Json.fromValues(providers), "rules" -> Json.fromValues(rules))
+    def configuration(sso: Json, change: Json => Json = identity): Json = {
+      val users = exampleJson.hcursor.downField("auth").downField("users")
+      val credentialed = users.downArray.downField("passwordHashFile").set(text(credentials.file("operator.pbkdf2", ponygirls.auth.Password.hash("synthetic operator password".toCharArray) + "\n"))).up.up
+        .downN(1).downField("tokens").downArray.downField("hashFile").set(text(credentials.file("ci.sha256", credentials.digestHex(credentials.token()) + "\n"))).top.get
+      change(credentialed.hcursor.downField("auth").downField("accounts").withFocus(_.mapObject(_.add("enabled", Json.True)
+        .add("keyFile", text(credentials.file("accounts.key", ponygirls.auth.Secrets.generate() + "\n"))).add("issuer", text("Blabber")).add("sso", sso))).top.get)
+    }
+    def checked(sso: Json, change: Json => Json = identity): (cats.effect.ExitCode, String) = startFailure("check-config", write(configuration(sso, change)).toString)
+  }
+  private def refusedWith(member: String): (cats.effect.ExitCode, String) => Unit = (code, line) => {
+    assertEquals(code, cats.effect.ExitCode.Error)
+    assert(line.startsWith(s"blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: $member ("), line)
+  }
+  private def rule(name: String, provider: String, subject: (String, Json)): Json =
+    Json.obj("name" -> text(name), "provider" -> text(provider), "outcome" -> text("admit"), subject)
+
+  test("auth.accounts.sso is read as written: a rule's asserted value is one string or a list, an absent member of the block is its standard value and a written one is kept; identities of a user go with that user's id; without the block there is none") {
+    import ponygirls.auth.boundary.{DeclaredIdentityConfig, IdentityConfig, RuleConfig, SignInConfig}
+    val world = new SignInCase("synthetic-secret-1")
+    val rules = Vector(rule("one", "hub", "asserted" -> Json.obj("organisation" -> text("acme"))),
+      rule("many", "hub", "asserted" -> Json.obj("organisation" -> Json.arr(text("acme"), text("acme-contractors")))).mapObject(_.add("everyone", Json.False)),
+      rule("exact", "hub", "identity" -> Json.obj("subject" -> text("7654321"))), rule("all", "hub", "everyone" -> Json.True))
+    val identities = Json.arr(Json.obj("provider" -> text("hub"), "subject" -> text("1234567")), Json.obj("provider" -> text("hub"), "subject" -> text("42"), "scope" -> text("elsewhere")))
+    def withIdentities(json: Json): Json = json.hcursor.downField("auth").downField("users").downArray.withFocus(_.mapObject(_.add("identities", identities))).top.get
+    val bare = Config.load(write(world.configuration(world.block(Vector(world.github("hub")), rules), withIdentities))).auth
+    assertEquals(bare.sso.map(sso => (sso.origin, sso.sessionDays, sso.otherwise, sso.passwordForm)),
+      Some((None, SignInConfig.StandardSessionDays, SignInConfig.StandardOtherwise, SignInConfig.StandardPasswordForm)))
+    assertEquals(bare.sso.map(_.rules), Some(Vector(RuleConfig("one", "hub", false, Vector("organisation" -> Vector("acme")), None, "admit"),
+      RuleConfig("many", "hub", false, Vector("organisation" -> Vector("acme", "acme-contractors")), None, "admit"),
+      RuleConfig("exact", "hub", false, Vector.empty, Some(IdentityConfig(None, "7654321")), "admit"), RuleConfig("all", "hub", true, Vector.empty, None, "admit"))))
+    assertEquals(bare.sso.map(_.providers.map(provider => (provider.name, provider.kind, provider.enabled, provider.label, provider.settings))),
+      Some(Vector(("hub", "github", true, "GitHub", world.github("hub").hcursor.downField("settings").focus.get))))
+    assertEquals(bare.identities, Vector(DeclaredIdentityConfig("operator", "hub", IdentityConfig(None, "1234567")),
+      DeclaredIdentityConfig("operator", "hub", IdentityConfig(Some("elsewhere"), "42"))))
+    val stated = world.block(Vector(world.github("hub")), Vector.empty).mapObject(_.add("origin", text("https://chat.example:8448")).add("sessionDays", Json.fromInt(30))
+      .add("otherwise", text("review")).add("passwordForm", text("folded")))
+    assertEquals(Config.load(write(world.configuration(stated))).auth.sso.map(sso => (sso.origin, sso.sessionDays, sso.otherwise, sso.passwordForm)),
+      Some((Some("https://chat.example:8448"), 30, "review", "folded")))
+    val without = Config.load(example).auth
+    assertEquals((without.sso, without.identities), (None, Vector.empty))
+  }
+
+  test("auth.accounts.sso: a member the server does not know, a missing one and a wrong type are refused where the configuration is read, by the member's name") {
+    val world = new SignInCase("synthetic-secret-2")
+    val sound = world.block(Vector(world.github("hub")), Vector(rule("one", "hub", "everyone" -> Json.True)))
+    def at(change: Json => Json): String = refused(world.configuration(change(sound)))
+    def inFirst(list: String)(change: io.circe.JsonObject => io.circe.JsonObject): Json => Json =
+      _.hcursor.downField(list).downArray.withFocus(_.mapObject(change)).top.get
+    assertEquals(Config.load(write(world.configuration(sound))).auth.sso.map(_.rules.size), Some(1), "the control: the block the cases change is read")
+    assertEquals(at(_.mapObject(_.add("sessionMinutes", Json.fromInt(5)))), "invalid configuration: auth.accounts.sso.(unknown member)")
+    assertEquals(at(inFirst("providers")(_.add("secret", text("inline")))), "invalid configuration: auth.accounts.sso.providers[0].(unknown member)")
+    assertEquals(at(inFirst("rules")(_.add("otherwise", text("admit")))), "invalid configuration: auth.accounts.sso.rules[0].(unknown member)")
+    assertEquals(at(inFirst("rules")(_.remove("everyone").add("identity", Json.obj("subject" -> text("1"), "login" -> text("one"))))),
+      "invalid configuration: auth.accounts.sso.rules[0].identity.(unknown member)")
+    assertEquals(at(_.mapObject(_.remove("rules"))), "invalid configuration: auth.accounts.sso.rules")
+    assertEquals(at(inFirst("providers")(_.remove("enabled"))), "invalid configuration: auth.accounts.sso.providers[0].enabled")
+    assertEquals(at(_.mapObject(_.add("sessionDays", text("7")))), "invalid configuration: auth.accounts.sso.sessionDays")
+    assertEquals(at(inFirst("rules")(_.remove("everyone").add("asserted", Json.obj("organisation" -> Json.fromInt(7))))), "invalid configuration: auth.accounts.sso.rules[0].asserted")
+    assertEquals(refused(world.configuration(sound, _.hcursor.downField("auth").downField("users").downArray
+      .withFocus(_.mapObject(_.add("identities", Json.arr(Json.obj("provider" -> text("hub"), "subject" -> text("1"), "name" -> text("One")))))).top.get)),
+      "invalid configuration: auth.users[0].identities[0].(unknown member)")
+  }
+
+  test("check-config judges auth.accounts.sso as serve does, with the kinds of a production command: a sound block passes; a kind the process does not have (dummy among them), a rule of a provider that is not configured, an identity of one, a secret file in the Nix store and a block without imperative accounts are refused by member, and no line shows the secret") {
+    val secret = "synthetic-client-secret-3"
+    val world = new SignInCase(secret)
+    val sound = world.block(Vector(world.github("hub")), Vector(rule("staff", "hub", "asserted" -> Json.obj("organisation" -> text("acme")))))
+    assertEquals(world.checked(sound), (cats.effect.ExitCode.Success, ""))
+    def provider(change: io.circe.JsonObject => io.circe.JsonObject): Json = sound.hcursor.downField("providers").downArray.withFocus(_.mapObject(change)).top.get
+    val lines = Vector(
+      "auth.accounts.sso.providers[0].kind" -> world.checked(provider(_.add("kind", text("dummy")).add("settings", Json.obj("people" -> Json.arr(Json.obj("id" -> text("stan"), "scope" -> text("people.test"), "subject" -> text("s"))))))),
+      "auth.accounts.sso.rules[0].provider" -> world.checked(world.block(Vector(world.github("hub")), Vector(rule("staff", "elsewhere", "everyone" -> Json.True)))),
+      "auth.accounts.sso.rules[0].asserted.organisation" ->
+        world.checked(world.block(Vector(world.github("hub")), Vector(rule("staff", "hub", "asserted" -> Json.obj("organisation" -> text("another")))))),
+      "auth.users.operator.identities[0].provider" -> world.checked(sound, _.hcursor.downField("auth").downField("users").downArray
+        .withFocus(_.mapObject(_.add("identities", Json.arr(Json.obj("provider" -> text("elsewhere"), "subject" -> text("1")))))).top.get),
+      "auth.accounts.sso.providers[0].settings.clientSecretFile" ->
+        world.checked(provider(_.add("settings", Json.obj("clientId" -> text("0123456789abcdef0123"), "clientSecretFile" -> text("/nix/store/synthetic-secret"))))),
+      "auth.accounts.sso.providers[0].settings.clientId" -> world.checked(provider(_.add("settings", Json.obj("clientSecretFile" -> text(world.secretFile))))),
+      "auth.accounts.sso" -> world.checked(sound, _.hcursor.downField("auth").downField("accounts").withFocus(_.mapObject(_.add("enabled", Json.False)
+        .add("keyFile", Json.Null).add("issuer", Json.Null))).top.get))
+    // The refusal of a kind names the kinds the process has: those of a production command.
+    assert(Vector("oidc", "github").forall(lines.head._2._2.contains), lines.head._2._2)
+    lines.foreach { case (member, (code, line)) =>
+      refusedWith(member)(code, line)
+      assert(!line.contains(secret), "a refusal shows the client secret")
+    }
+  }
+
   test("check-config reads the web root as serve does: a symbolic link inside it is refused, named relative to it") {
     val credentials = blabber.support.Credentials.create(temp)
     val password = credentials.file("operator.pbkdf2", ponygirls.auth.Password.hash("synthetic operator password".toCharArray) + "\n")
