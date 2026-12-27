@@ -702,7 +702,9 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
         // for the core take the library's exclusion beside the owner's mutex and read the projection row before a session
         // is written. Before that move the numbers were (1,3),(2,11),(2,5),(0,0),(1,1),(2,4),(2,5),(2,7),(2,7),(2,11),(2,5).
         // Active sign-up sets one admission fact per search namespace in its existing write transaction.
-        assertEquals((all:+wrong).map((_,seen) => work(seen)),List((2,7),(2,18),(2,10),(0,0),(1,3),(2,9),(2,10),(2,14),(2,10),(2,14),(2,7)))
+        // Since the identities of provider sign-in, the profile and the user list each read the identities' rows
+        // (one SELECT of ponygirls_account_identities), with or without the feature: 9 became 10 and 14 became 15.
+        assertEquals((all:+wrong).map((_,seen) => work(seen)),List((2,7),(2,18),(2,10),(0,0),(1,3),(2,10),(2,10),(2,15),(2,10),(2,14),(2,7)))
       }
     } yield () }.unsafeRunSync()
   }
