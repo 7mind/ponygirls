@@ -45,11 +45,13 @@ private[mongodb] object Catalogue {
     Check(MongoExternalFileRows.collections.forall(c => names(c.name)), "migration-required", "MongoDB file extent catalogue is incomplete")
   }
 
+  /** The account library's collection of the identities of provider sign-in, whose name the library keeps to itself. */
+  val Identities = "ponygirls_account_identities"
   /** The collections that the account library added to the bare catalogue of layout 1 after archives had been laid
     * out under it, each with its indexes: the identities of provider sign-in. An archive that an earlier release laid
     * out lacks them and holds nothing that would be in them; a bare start makes them with the account collections, and
     * a joined start, which runs no bare start on an archive that is laid out, makes them itself ([[ensureAdded]]). */
-  private val added: Map[String, Vector[Index]] = MongoAccountTransferData.catalogue.filter((name, _) => name == "ponygirls_account_identities")
+  private val added: Map[String, Vector[Index]] = MongoAccountTransferData.catalogue.filter((name, _) => name == Identities)
   require(added.nonEmpty, "the account catalogue does not name the collection of the identities")
   /** Makes the added collections that are missing. For a start of an archive that is laid out, before its strict check. */
   def ensureAdded(direct: Direct): Unit = added.foreach((name, indexes) => direct.ensure(name, indexes))

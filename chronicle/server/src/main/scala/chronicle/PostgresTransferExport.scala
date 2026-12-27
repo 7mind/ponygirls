@@ -80,7 +80,7 @@ private[chronicle] final class PostgresTransferExport(fence: PostgresTransferFen
         val witness: ExportWitness = ExportWitness.Source(frozen)
         def requireUnchanged: IO[Unit] = live(borrowed.fold(current)(_.requireUnchanged))
         def validateClosure: IO[Unit] = live {
-          IO(copyable.set(None)) *> PostgresTransferClosureInventory.checkCatalog(fence,frozen,root) *> open.flatMap { p =>
+          IO(copyable.set(None)) *> PostgresTransferClosureInventory.checkCatalog(fence,frozen,root) *> PostgresFrozenTransferRegistry.refuseIdentities(fence,frozen,root) *> open.flatMap { p =>
             p.prepareForSeal(recordBounds,compareBounds) *>
               PostgresTransferClosureLinks.check(fence,frozen,root,p,bounds) *>
               PostgresTransferClosureBytes.check(fence,frozen,p,root,bounds) *>
