@@ -64,6 +64,8 @@ abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
     def start(config: Config,watch: SearchEmbedding.Watch): Resource[IO,Started] = deployment.watching(config,watch,line => written.update(_ :+ line))
     /** The lines written since the last call, in their order. */
     def lines: IO[Vector[String]] = written.getAndSet(Vector.empty)
+    /** The lines written since the last call of `lines`, left to be read by it. */
+    def unread: IO[Vector[String]] = written.get
     def upload(s: Started,suffix: String): IO[Artifact] =
       s.artifacts.init(producer,InitUpload(s"$keyword $suffix",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
         .flatMap(draft => s.artifacts.finish(producer,draft.artifact.id))
@@ -300,6 +302,7 @@ abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
         _ <- vectorModes.traverse_(mode => sc.search(s,mode).attempt.map(unavailable))
         _ <- absent.serve(same)
         _ <- eventually("the binding verifies its manifest once the service answers")(sc.state(s).map(_.exists(_.isInstanceOf[IdentityState.Verified])))
+        _ <- eventually("the binding's log tells that its manifest verified again")(sc.unread.map(_.nonEmpty))
         _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Restored(same.id)))))
         // What was published under the saved manifest is found, and the unfinished job is still to do.
         _ <- vectorModes.traverse_(mode => sc.search(s,mode).map(expect(_,ids,Some(same.id),1L)))
@@ -372,6 +375,7 @@ abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
           case Some(IdentityState.Changed(reported,_)) => reported == other
           case _ => false
         })
+        _ <- eventually("the binding's log tells of the other manifest")(sc.unread.map(_.nonEmpty))
         _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Changed(first.id,other)))))
         // Held: neither a query nor an indexing attempt reaches the service now.
         two <- sc.upload(s,"two")
@@ -412,6 +416,7 @@ abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
         case Some(IdentityState.Changed(reported,_)) => reported == other
         case _ => false
       })
+      _ <- eventually("the binding's log tells of the other manifest")(sc.unread.map(_.nonEmpty))
       _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Changed(first.id,other)))))
       counted <- (service.queries,service.documents).tupled
       two <- sc.upload(s,"two")
@@ -428,6 +433,7 @@ abstract class EmbeddingIdentityContract(leg: StoreLeg) extends FunSuite:
       _ <- sc.search(s,wire.SearchMode.Lexical).map(expect(_,Set(one.id,two.id),None,0L))
       _ <- service.serve(first)
       _ <- eventually("the binding's watch finds the bound manifest reported again")(sc.state(s).map(_.exists(_.isInstanceOf[IdentityState.Verified])))
+      _ <- eventually("the binding's log tells that its manifest verified again")(sc.unread.map(_.nonEmpty))
       _ <- sc.lines.map(assertEquals(_,Vector(line(ManifestEvent.Restored(first.id)))))
       // The publication made before the hold is the one found: nothing embedded under the bound manifest was lost.
       kept <- vectorModes.traverse(mode => sc.search(s,mode))
