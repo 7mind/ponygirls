@@ -155,22 +155,22 @@ final class PostgresExportRowsTest extends ContractSuite {
       own = (statements: Vector[String]) => statements.dropWhile(!_.startsWith("SET TRANSACTION"))
       _ = assertEquals(own(small).head, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
       _ = assertEquals(own(small).count(_.startsWith("SET TRANSACTION")), 1)
-      // Opening, thirteen statements: the snapshot, the layout (two statements of Haystack's tables, six of the account
-      // tables': their three schemas, two versions, and the catalog's read of the columns added to the account tables
-      // without a new version; two reads of the retrieval adapter: the relations of its inventory, then its recorded
+      // Opening, fourteen statements: the snapshot, the layout (two statements of Haystack's tables, seven of the account
+      // tables': their three schemas and the table of the identities of provider sign-in, two versions, and the
+      // catalog's read of the columns added to the account tables without a new version; two reads of the retrieval adapter: the relations of its inventory, then its recorded
       // ledger, by which the layout is chosen), the project, the store's name. Then two statements for each piece of revisions (the
       // revisions with their items; the items' keys of the range), one for each piece of recorded writes and one for
       // each piece of account rows (a kind without a row is one piece; nine preferences are three).
-      opening = 13
-      _ = assertEquals((few, own(small).size), ((1, 1, 6), opening + 2 * 1 + 1 + 6))
-      _ = assertEquals((many, own(large).size), ((30, 30, 8), opening + 2 * 30 + 30 + 8))
+      opening = 14
+      _ = assertEquals((few, own(small).size), ((1, 1, 7), opening + 2 * 1 + 1 + 7))
+      _ = assertEquals((many, own(large).size), ((30, 30, 9), opening + 2 * 30 + 30 + 9))
       // The same texts, whatever the store holds. A kind's first piece has no position and the later ones have one;
       // a range of items has a lower end after the first piece and an upper end before the last: eight texts for
       // the items and the recorded writes, of which a store of several pieces sends seven and a store of one piece
       // the eighth; one text for each kind of account rows, and one more for a kind of several pieces.
       pieces = (statements: Vector[String]) => own(statements).drop(opening).distinct
-      _ = assertEquals(pieces(large).size, 7 + 6 + 1, pieces(large))
-      _ = assertEquals((pieces(large) ++ pieces(small)).distinct.size, 8 + 6 + 1, pieces(small))
+      _ = assertEquals(pieces(large).size, 7 + 7 + 1, pieces(large))
+      _ = assertEquals((pieces(large) ++ pieces(small)).distinct.size, 8 + 7 + 1, pieces(small))
       _ = assert((pieces(large) ++ pieces(small)).forall(_.contains(" LIMIT ?")), pieces(large))
       _ = assert(own(large).tail.forall(_.startsWith("SELECT")), own(large))
     } yield () })

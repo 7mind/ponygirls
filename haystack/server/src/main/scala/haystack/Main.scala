@@ -11,6 +11,7 @@ import ponygirls.retrieval.postgres.MissingTemporaryPrivilege
 import haystack.auth.{Auth,AuthConfig,AccountService,ImperativeRuntime}
 import ponygirls.auth.{AccountFailure,PasswordHasher}
 import ponygirls.auth.boundary.DigestReader
+import ponygirls.auth.sso.{IdentityProviders,SignInProviders}
 import haystack.storage.{ItemRepository,StoreMigrationRefused,TransferRefused}
 import haystack.storage.postgres.MigrationRefused
 import haystack.storage.clickhouse.StoreCollection
@@ -34,11 +35,11 @@ final class Main(digests: DigestReader) extends ServerCommand {
   private val unobserved=new StartFailure.Unobserved(error=>System.err.println(StartFailure.line("haystack","background",StartFailure.classify(error,known),None)))
   def reportFailure(error:Throwable):Unit=unobserved.report(error)
   def execute(args:List[String]):IO[ExitCode]=executeWith(args,IO.sleep(StoreCollection.Interval),identity)
-  private def executeWith(args:List[String],delay:IO[Unit],adjustEngine:EngineConfig=>EngineConfig):IO[ExitCode]=unobserved.around(args match{
+  private def executeWith(args:List[String],delay:IO[Unit],adjustEngine:EngineConfig=>EngineConfig):IO[ExitCode]=unobserved.around(IdentityProviders.resource.use(providers=>args match{
     case List(command,path) if Set("serve","migrate","check-config").contains(command)=>
-      stage("config",IO.blocking { val file=Path.of(path);val c=Config.load(file);Auth.withDigests(c.auth,digests);val address=Option.when(command!="migrate")(listener(c));(file,c,address) }).flatMap { (file,config,address)=>
+      stage("config",IO.blocking { val file=Path.of(path);val c=Config.load(file);Auth.withDigests(c.auth,digests,providers);val address=Option.when(command!="migrate")(listener(c));(file,c,address) }).flatMap { (file,config,address)=>
         if(command=="check-config")IO.unit
-        else withStore(config,address.nonEmpty,adjustEngine)(store=>address.fold(IO.unit)(serve(config,file,store,_,delay,unobserved,digests)))
+        else withStore(config,address.nonEmpty,adjustEngine)(store=>address.fold(IO.unit)(serve(config,file,store,_,delay,unobserved,digests,providers)))
       }.as(ExitCode.Success)
     case List(StoreCollection.Stage,path)=>
       stage("config",IO.blocking { val config=Config.load(Path.of(path)); StoreModules.requireCollection(config); config }).flatMap { config=>
@@ -48,11 +49,11 @@ final class Main(digests: DigestReader) extends ServerCommand {
           }
         }
       }.as(ExitCode.Success)
-    case List("migrate-store",path)=>stage("config",IO.blocking(StoreCommands.bothStores(path,digests))).flatMap(StoreCommands.migrateStore).as(ExitCode.Success)
-    case List("revert-store",path)=>stage("config",IO.blocking(StoreCommands.bothStores(path,digests))).flatMap(StoreCommands.revertStore(_,_,_,withoutTarget=false)).as(ExitCode.Success)
-    case List("revert-store",path,RevertStoreWithoutTarget)=>stage("config",IO.blocking(StoreCommands.bothStores(path,digests))).flatMap(StoreCommands.revertStore(_,_,_,withoutTarget=true)).as(ExitCode.Success)
+    case List("migrate-store",path)=>stage("config",IO.blocking(StoreCommands.bothStores(path,digests,providers))).flatMap(StoreCommands.migrateStore).as(ExitCode.Success)
+    case List("revert-store",path)=>stage("config",IO.blocking(StoreCommands.bothStores(path,digests,providers))).flatMap(StoreCommands.revertStore(_,_,_,withoutTarget=false)).as(ExitCode.Success)
+    case List("revert-store",path,RevertStoreWithoutTarget)=>stage("config",IO.blocking(StoreCommands.bothStores(path,digests,providers))).flatMap(StoreCommands.revertStore(_,_,_,withoutTarget=true)).as(ExitCode.Success)
     case _=>IO.println("usage: haystack-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json | migrate-store CONFIG.json | revert-store CONFIG.json ["+RevertStoreWithoutTarget+"] | collect-store CONFIG.json\n"+StoreCollection.Help).as(ExitCode.Error)
-  })(failure(_,unobserved))
+  }))(failure(_,unobserved))
 }
 
 object Main extends ProductionLauncher[Main]("haystack",Set("serve")) {
@@ -76,7 +77,9 @@ object Main extends ProductionLauncher[Main]("haystack",Set("serve")) {
     * tool writes (`Migrations`: a scheme, a host, a port and a database's name in 400 characters of a URL's
     * alphabet, which leaves no place for a user, a password or a query), the time is the database's own, and the
     * origin only when it is of the letters an origin is made of (the target adapter); a row of any other form is
-    * told as an unknown migration, with no value. Nothing a request or a document holds reaches a message. The
+    * told as an unknown migration, with no value. A fault of provider sign-in names the member of the file it
+    * concerns: the place of a list's element, the id of a declared user, the name of an attribute and the name of a
+    * member of a provider's settings as the file has them, and never what a member holds (`Refused.fault`). Nothing a request or a document holds reaches a message. The
     * ClickHouse engine's own failures and its start wait's are named by the engine's module. A refusal of the index
     * or of the embedding client (`RetrievalError`) is named by its code, as a refusal of the accounts is, never by its
     * text, which may hold a value: a start that the index refuses says `conflict`, `invalid` or `config`. */
@@ -110,9 +113,9 @@ object Main extends ProductionLauncher[Main]("haystack",Set("serve")) {
         stage("migrate",store.storage(stated(config.retrieval)).migrate(config.auth.activityProjectId)) *> use(store)
       }
     }
-  private def serve(config:Config,file:Path,store:Opened,address:(Host,Port),delay:IO[Unit],unobserved:StartFailure.Unobserved,digests:DigestReader):IO[Unit]=GracefulShutdown.resource.use { stop=>
+  private def serve(config:Config,file:Path,store:Opened,address:(Host,Port),delay:IO[Unit],unobserved:StartFailure.Unobserved,digests:DigestReader,providers:SignInProviders[CheckedIO]):IO[Unit]=GracefulShutdown.resource.use { stop=>
     val ready=IO(unobserved.settle(None)) *> IO.println("haystack: ready")
-    serveOwned(config,()=>Config.load(file).auth,Auth.withDigests(_,digests),store,address,delay,DeclaredEmbeddings.production,ready).race(stop).void
+    serveOwned(config,()=>Config.load(file).auth,Auth.withDigests(_,digests,providers),Some(providers),store,address,delay,DeclaredEmbeddings.production,ready).race(stop).void
   }
   /** The enclosing process owns signals and cancellation. A supplied declared service and digest reader are
     * confined to a fresh in-memory store on loopback. Auth reloads take snapshots from the same reader. */
@@ -125,7 +128,7 @@ object Main extends ProductionLauncher[Main]("haystack",Set("serve")) {
         case _=>Config.fail()
       }
     }).flatMap { address=>
-      withStore(config,true,identity)(store=>serveOwned(config,()=>config.auth,Auth.withDigests(_,digests),store,address,IO.never,_=>declared,ready))
+      withStore(config,true,identity)(store=>serveOwned(config,()=>config.auth,Auth.withDigests(_,digests),None,store,address,IO.never,_=>declared,ready))
     }
   /** What the storage that serves records in the unit of work that opens its index: the start's decision on its
     * embedding manifest, nothing for a lexical-only server. That unit is the stage `projection`'s; what the record
@@ -134,11 +137,14 @@ object Main extends ProductionLauncher[Main]("haystack",Set("serve")) {
   private def recording(start:Option[EmbeddingStart]):ManifestLedger=>Unit=start.fold[ManifestLedger=>Unit](_=>()) { decided=>ledger=>
     try decided.record(ledger) catch { case refused:RetrievalError=>throw StageFailure("embedding",None,refused) }
   }
-  private def serveOwned(config:Config,readAuth:()=>AuthConfig,loadAuth:AuthConfig=>Auth,store:Opened,address:(Host,Port),delay:IO[Unit],
+  /** `providers`: the command's registry of sign-in providers, with which `loadAuth` loads every configuration; the
+    * account runtime serves provider sign-in from it. Without one the runtime has no routes of provider sign-in. */
+  private def serveOwned(config:Config,readAuth:()=>AuthConfig,loadAuth:AuthConfig=>Auth,providers:Option[SignInProviders[CheckedIO]],store:Opened,address:(Host,Port),delay:IO[Unit],
     declared:EmbeddingEndpoint=>Resource[IO,EmbeddingService],ready:IO[Unit]):IO[Unit]={
     // Before the index is opened: the manifest it is built with is kept, adopted or bound unverified (stage `embedding`).
     val start=EmbeddingStart(config.retrieval,store.storage(stated(config.retrieval)).saved,EmbeddingStart.Timing.production,IO.realTimeInstant,line=>IO.println("haystack: "+line),declared).adaptError(staged("embedding"))
-    (start,ImperativeRuntime.resource(Clock.systemUTC(),PasswordHasher.Pbkdf2)).tupled.use { (embedding,imperative)=>
+    val runtime=providers.fold(ImperativeRuntime.resource(Clock.systemUTC(),PasswordHasher.Pbkdf2))(ImperativeRuntime.resource(Clock.systemUTC(),PasswordHasher.Pbkdf2,_))
+    (start,runtime).tupled.use { (embedding,imperative)=>
       val profile=embedding.map(_.profile)
       val storage=store.storage(profile)
       // What the store keeps for the Models view under the profile; none on a store that keeps no readings.
