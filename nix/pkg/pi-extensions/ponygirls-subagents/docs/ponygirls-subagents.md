@@ -424,9 +424,10 @@ For each evaluation the supervisor initializes a separate Git repository
 under the session's `review-copies/<reviewer-id>` with the source common
 object directory as an alternate. It checks out the **frozen** commit detached,
 without a remote, inherited config, hooks or content filters. Changes to refs,
-configuration, the stash or the work tree stay in the copy. Read expanded
-filtered files such as LFS content in the original. Ignored files aren't
-copied. The same reviewer gets a fresh checkout at the same path next round.
+configuration, the stash or the work tree stay in the copy. A disposable
+local Git identity enables stashes and test commits. Read expanded filtered
+files such as LFS content in the original. Ignored outputs and submodule
+contents are not copied. The same reviewer gets a fresh checkout at the same path next round.
 
 - A moving or unknown HEAD, staged, unstaged or untracked non-ignored changes
   at freeze, inaccessible objects or an unsuccessful checkout (120 s total)
@@ -436,14 +437,16 @@ copied. The same reviewer gets a fresh checkout at the same path next round.
   `bash` uses the writer's isolation and timeouts (120 s default, 600 s max).
   The sandbox has no network; only the copy and normal scratch are writable.
   The original remains read-only. The alternate must already be readable in
-  the sandbox. **Host shells are not confined.** Never modify the original;
+  the sandbox. The writer cannot write the source Git administration from
+  its sandbox to commit changes, so changed sandbox worktrees normally
+  receive read-only review. **Host shells are not confined.** Never modify the original;
   the approval-time fingerprint check remains the safeguard. Observations
   from reviewer commands go in finding text, not controller evidence refs.
 - Evaluation teardown stops foreground commands as for a writer, then removes
   the copy. A detached host process is not covered. An unconfirmed stop ends
   the run as `gate_error` without erasing a submitted verdict. Reopening
-  removes abandoned copies; a reviewer command without a confirmed outcome
-  is not resumed.
+  removes abandoned copies; any unremovable leftovers are reported and
+  never reused. A reviewer command without a confirmed outcome is not resumed.
 - Budget a checkout per enabled reviewer per round. On bigvm0 on 28 Dec,
   with three concurrent builds, a 313,843-file alternate-based checkout took
   31 s and several GB; deletion took 8.5 s. This measurement used user Git

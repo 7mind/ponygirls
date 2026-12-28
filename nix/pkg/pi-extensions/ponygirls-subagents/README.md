@@ -1201,9 +1201,11 @@ review={model:{provider:"openai", id:"gpt-5"}, thinkingLevel:"high", run:true,
 Each evaluation gets `bash`, `write` and `edit` in a fresh, disposable
 checkout of the frozen commit. It has its own Git metadata, no remote and
 borrows objects through an alternate. Filtered files such as LFS pointers are
-as stored in Git. Ask the writer to commit: staged, unstaged or untracked
+as stored in Git. Ask a host writer to commit: staged, unstaged or untracked
 changes (not ignored files), an unknown commit, unavailable Git objects or
 checkout failure including the 120-second deadline mean **read-only review**.
+Sandboxed writers cannot write the source Git administration to commit their
+changes, so expect read-only review of changed sandbox worktrees.
 The prompt and `read_agent view=reviews` give the reason.
 
 Budget disk and time per running reviewer per round. On bigvm0 on 28 Dec,

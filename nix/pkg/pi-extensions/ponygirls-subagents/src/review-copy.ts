@@ -47,6 +47,9 @@ export class GitCheckout implements Checkout {
       });
     };
     await run("init", "--template=", `--object-format=${head.length === 64 ? "sha256" : "sha1"}`);
+    // Stashes and test commits need a local identity even without host configuration.
+    await run("config", "--local", "user.name", "Disposable reviewer");
+    await run("config", "--local", "user.email", "reviewer@example.invalid");
     writeFileSync(join(path, ".git", "objects", "info", "alternates"), `${objects}\n`, { flag: "wx" });
     await run("checkout", "--detach", "--no-recurse-submodules", head);
   }
@@ -164,7 +167,7 @@ export interface ReviewCopyReport {
 
 export function reviewCopyPrompt(prompt: string, copy: ReviewCopy, original: string): string {
   const paragraph = copy.copied
-    ? `Your shell (default ${BASH_DEFAULT_TIMEOUT_MS / 1000}s, maximum ${BASH_MAX_TIMEOUT_MS / 1000}s), write and edit tools are for the disposable checkout ${JSON.stringify(copy.path)}. Its changes are discarded and never part of the candidate. Files using filters are as stored in Git; read expanded files in the original ${JSON.stringify(original)}, which you must not modify. Cite only the candidate and controller checks as instructed; describe your runs as your observations in the finding text.`
+    ? `Your shell (default ${BASH_DEFAULT_TIMEOUT_MS / 1000}s, maximum ${BASH_MAX_TIMEOUT_MS / 1000}s), write and edit tools are for the disposable checkout ${JSON.stringify(copy.path)}. Its changes are discarded and never part of the candidate. Filtered files are as stored in Git; ignored outputs and submodule contents are absent. Read expanded files and any missing outputs in the original ${JSON.stringify(original)}, which you must not modify. Cite only the candidate and controller checks as instructed; describe your runs as your observations in the finding text.`
     : `Read-only review without a shell: ${copy.reason}.`;
   const prefix = `${paragraph}\n\n`;
   if (Buffer.byteLength(prefix + prompt) <= MAX_TEXT_BYTES) return prefix + prompt;

@@ -341,7 +341,7 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>, 
 }
 
 function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
-  const run = T.Optional(T.Boolean({ description: "For Git writers with bash, give this reviewer write/edit/bash in a disposable checkout per round (time and disk cost); dirty or unavailable copies fall back to read-only. Host shells are not confined." }));
+  const run = T.Optional(T.Boolean({ description: "For Git writers with bash, give this reviewer write/edit/bash in a disposable checkout per round (314k files with filters took about half a minute and several GB; filters are disabled here). Dirty or unavailable copies fall back to read-only; host shells are not confined." }));
   const model = T.Object({ provider: T.String(), id: T.String() }, { description: "Reviewer model (must be allowlisted)" });
   return {
     model: T.Optional(model),

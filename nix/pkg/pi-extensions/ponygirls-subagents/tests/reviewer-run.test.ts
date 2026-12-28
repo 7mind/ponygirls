@@ -87,11 +87,14 @@ test("detached reviewer Git uses the frozen object, independent metadata and no 
   assert.equal(git(copy, "remote"), "");
   git(copy, "switch", "-c", "reviewer-only");
   writeFileSync(join(copy, "tracked"), "mine");
-  git(copy, "stash", "push");
+  const localGit = (...args: string[]) => execFileSync("git", ["-c", "user.useConfigOnly=true", ...args], {
+    cwd: copy, env: { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }, timeout: 5000, stdio: "pipe",
+  });
+  localGit("stash", "push");
   assert.ok(git(copy, "stash", "list"));
   assert.equal(git(repo, "stash", "list"), "");
   assert.equal(git(repo, "branch", "--list", "reviewer-only"), "");
-  git(copy, "commit", "--allow-empty", "-qm", "private");
+  localGit("commit", "--allow-empty", "-qm", "private");
   assert.throws(() => git(repo, "cat-file", "-e", git(copy, "rev-parse", "HEAD")));
   assert.throws(() => git(copy, "push", "origin", "HEAD"));
   assert.equal(readFileSync(join(wt.worktreePath, "tracked"), "utf8"), "first\n");

@@ -67,7 +67,7 @@ In this harness:
   with shell authority, set `run: true` beside a reviewer's model for bash and
   edits in a disposable checkout per round (one 314k-file measurement with LFS
   filters: about half a minute and several GB; filters are disabled here).
-  Ask the writer to commit: dirty or unknown candidates and failed or timed-out
+  Ask a host writer to commit: dirty or unknown candidates and failed or timed-out
   checkouts fall back to read-only review. Host shells are not confined; forbid
   touching the original and do not rely on stopping detached processes.
 - Each managed review is a fresh conversation. "The same reviewers check"
