@@ -202,10 +202,8 @@ manure upload demo.cast --access internal --expires-in 7d --json
 You can also use `upload_artifact` with the same access and expiry. Briefly
 explain what the recording shows and give the user a link as a plain line:
 
-- **Internal:** Use the returned content URL. A signed-in person's browser is
-  led through the dashboard to the page; a signed-out person signs in first.
-  (On a server without a dashboard nothing hands a grant over: there an
-  internal artifact cannot be opened in a browser.)
+- **Internal:** Use the returned content URL. A signed-out person signs in
+  first.
 - **Public or external:** Use the returned content URL. For external access,
   deliver the unlock password separately via an approved channel, not in chat
   or in the URL.
