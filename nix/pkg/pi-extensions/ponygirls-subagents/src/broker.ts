@@ -13,6 +13,7 @@
  */
 
 import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import type { WorkspaceFileGroup } from "../../child-context/contract.ts";
 import { MAX_INSTRUCTION_BYTES, parseInstructionSet } from "./instructions.ts";
@@ -22,7 +23,8 @@ import { isUuid } from "../../model-ids.ts";
 import { err } from "./errors.ts";
 import { resolveExe } from "./sandbox.ts";
 import { authorizeTool, pathWithin } from "./policy.ts";
-import { BACKGROUND_LIMITS, TaskRunner, type BackgroundLimits } from "./background.ts";
+import { DigestSession } from "./worker-digest.ts";
+import { BACKGROUND_LIMITS, TaskRunner, type BackgroundLimits, type TaskEvidence } from "./background.ts";
 import { BG_TASK, SHELL_TOOL, TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs, type BackgroundArgs } from "./tools.ts";
 import { checkoutDirectories, directoryIdentity, type WorkspaceAncestor, type WorkspaceCorridor, type WorkspaceReaderInput } from "../../child-context/filesystem.ts";
 import type { SandboxView, ToolExecutor, ToolJobResult, ToolJobSpec } from "./sandbox.ts";
@@ -85,6 +87,8 @@ export interface BackgroundTask {
   id: string;
   operationId: string;
   runner: TaskRunner;
+  digest?: DigestSession;
+  ready: Promise<void>;
   committed: Promise<void>;
 }
 
@@ -107,6 +111,7 @@ export class ToolBroker {
   private readonly taskCharges = new Map<OperationId, AgentId>();
   private readonly limits: BackgroundLimits;
   private readonly rootDir: string | undefined;
+  private readonly agentDir: string | undefined;
   /**
    * Fault receipts the journal refused, keyed by operation (latest wins).
    * A dead journal must never silently swallow a valid cancelled state:
@@ -158,9 +163,10 @@ export class ToolBroker {
      * preserving standalone behavior.
      */
     sharedIds?: Set<OperationId>,
-    background?: { rootDir: string; limits?: Partial<BackgroundLimits> },
+    background?: { rootDir: string; limits?: Partial<BackgroundLimits>; agentDir?: string },
   ) {
     this.rootDir = background?.rootDir;
+    this.agentDir = background?.agentDir;
     this.limits = { ...BACKGROUND_LIMITS, ...background?.limits };
     for (const [name, value] of Object.entries(this.limits)) {
       if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) throw err("INVALID", `invalid background limit ${name}`);
@@ -202,7 +208,7 @@ export class ToolBroker {
     return { ...view, readOnlyRoots: [...(view.readOnlyRoots ?? []), group.directory] };
   }
 
-  async spawnBackground(caller: BrokerCaller, operationId: string, id: string, args: Extract<BackgroundArgs, { action: "spawn" }>): Promise<BackgroundTask> {
+  async spawnBackground(caller: BrokerCaller, operationId: string, id: string, args: Extract<BackgroundArgs, { action: "spawn" }>, canDigest?: () => boolean): Promise<BackgroundTask> {
     this.flushReceipts();
     if (this.disposed || !this.rootDir) throw err("NOT_RUNNING", "background task owner unavailable");
     if (this.hasPendingReceipts()) throw err("STORE_FAILED", "uncommitted tool receipts");
@@ -212,14 +218,16 @@ export class ToolBroker {
     if (this.sharedIds.has(operationId) || group?.tasks.has(id)) throw err("DUPLICATE_REQUEST", "background operation already admitted");
     const timeoutMs = args.timeoutMs ?? this.limits.lifetimeMs;
     if (timeoutMs > this.limits.lifetimeMs) throw err("INVALID", `timeout_ms exceeds lifetimeMs (${this.limits.lifetimeMs})`);
-    if (group && [...group.tasks.values()].some(task => task.runner.evidence?.state === "uncertain")) {
+    if (group && [...group.tasks.values()].some(task => task.runner.evidence?.state === "uncertain" || task.digest?.uncertain)) {
       throw err("UNCERTAIN_OPERATION", "task stop unconfirmed");
     }
     const owned = [...this.taskCharges.values()].filter(owner => owner === agentId).length;
     if (owned >= this.limits.perAgent) throw err("CAPACITY_EXCEEDED", `perAgent (${this.limits.perAgent}) running tasks`);
     if (this.taskCharges.size >= this.limits.total) throw err("CAPACITY_EXCEEDED", `total (${this.limits.total}) running tasks`);
     this.sharedIds.add(operationId);
-    this.store.append("tool.intent", { operationId, agentId, taskRunId, generation, tool: BG_TASK, backgroundId: id, label: args.label });
+    const digest = args.digest === undefined ? undefined : new DigestSession(args.digest);
+    this.store.append("tool.intent", { operationId, agentId, taskRunId, generation, tool: BG_TASK, backgroundId: id, label: args.label,
+      ...(digest ? { digest: digest.name } : {}) });
     let spec: ToolJobSpec;
     try {
       if (!group) {
@@ -228,28 +236,38 @@ export class ToolBroker {
       }
       spec = this.jobSpec(this.taskView(caller), caller.writableRoot, operationId, ["bash", "-c", args.command], caller.workdir, null, timeoutMs);
     } catch (e) {
-      this.store.append("tool.outcome", { operationId, backgroundId: id, status: "error", error: String(e).slice(0, 500) });
+      this.store.append("tool.outcome", { operationId, backgroundId: id, status: "error", error: String(e).slice(0, 500),
+        ...(digest ? { digest: { name: digest.name, status: "not_run" } } : {}) });
       throw e;
     }
     const runner = new TaskRunner(args.label, join(group.directory, `${id}.log`), caller.workdir, this.limits);
     // One writer of the outcome, even when cancellation, timeout, and normal completion compete.
-    const committed = runner.done.then(evidence => {
-      const status = evidence.state === "completed" ? "ok" : evidence.state === "uncertain" ? "uncertain" : "error";
-      const body = { operationId, backgroundId: id, status, ...runner.summary() };
+    const commit = (evidence: TaskEvidence) => {
+      const status = evidence.state === "uncertain" || digest?.uncertain ? "uncertain" : evidence.state === "completed" ? "ok" : "error";
+      const body = { operationId, backgroundId: id, status, ...runner.summary(),
+        ...(digest ? { digest: { name: digest.name, status: digest.result!.status } } : {}) };
       try { this.store.append("tool.outcome", body); }
       catch (e) {
         this.retainReceipt(operationId, { ...body, phase: "background-commit-failed", error: String(e).slice(0, 500) });
         throw e;
       }
-    });
+    };
+    const executor = this.executorFor(spec);
+    const committed = digest ? runner.done.then(async evidence => {
+      if (this.disposed || this.hasPendingReceipts() || this.store.writeFailure() || (canDigest && !canDigest())) digest.cancel();
+      await digest.start(runner.endedCommand, spec, executor, caller.writableRoot ?? caller.workdir, this.agentDir ?? join(homedir(), ".pi", "agent"), this.limits);
+      commit(evidence);
+    }) : runner.done.then(commit);
+    const ready = digest ? Promise.race([committed, digest.earlyReply]) : committed;
     // Completion may precede the next wait or teardown. Both still observe the original rejection.
-    void committed.catch(() => {});
-    const task = { id, operationId, runner, committed };
+    void ready.catch(() => {});
+    const task = { id, operationId, runner, digest, ready, committed };
     group.tasks.set(id, task);
     // Generation retirement revokes lookup, not a still-unconfirmed executor's capacity charge.
     this.taskCharges.set(operationId, agentId);
-    void runner.stopConfirmed.then(() => this.taskCharges.delete(operationId));
-    runner.start(this.executorFor(spec), spec);
+    const stopped = digest ? Promise.all([runner.stopConfirmed, digest.stopConfirmed]) : runner.stopConfirmed;
+    void stopped.then(() => this.taskCharges.delete(operationId));
+    runner.start(executor, spec);
     if (!await runner.launched) {
       await committed;
       throw err("INVALID", runner.evidence?.error ?? "task failed to launch");
@@ -263,7 +281,10 @@ export class ToolBroker {
     const group = this.groups.get(agentId);
     if (!group) return true;
     const tasks = [...group.tasks.values()];
-    for (const task of tasks) task.runner.stop("terminate");
+    for (const task of tasks) {
+      task.digest?.cancel();
+      task.runner.stop("terminate");
+    }
     const commits = await Promise.allSettled(tasks.map(task => task.committed));
     for (const commit of commits) if (commit.status === "rejected") throw commit.reason;
     return !this.unconfirmedBackground(agentId);
@@ -272,7 +293,7 @@ export class ToolBroker {
   unconfirmedBackground(agentId: AgentId): boolean {
     const group = this.groups.get(agentId);
     if (!group) return false;
-    for (const { runner } of group.tasks.values()) if (!runner.evidence || runner.evidence.state === "uncertain") return true;
+    for (const { runner, digest } of group.tasks.values()) if (!runner.evidence || runner.evidence.state === "uncertain" || digest?.uncertain) return true;
     return false;
   }
 
