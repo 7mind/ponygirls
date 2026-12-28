@@ -1,6 +1,7 @@
 /** The governor and its workers share one session's references. Translate only
  * subagent identity fields, never free text, filesystem paths or external tool data. */
 import { isUuid, type ModelIds } from "../../model-ids.ts";
+import { omittedStatement } from "./structured-result.ts";
 import { TOOL_RESULT_MAX } from "./tools.ts";
 import { err } from "./errors.ts";
 import type { AgentView, CallerId, ReadResult, SpawnResult, Supervisor } from "./supervisor.ts";
@@ -63,8 +64,10 @@ export class AgentReferences {
 
   status(value: AgentView): AgentView {
     const q = value.openQuestion;
+    const statement = value.agentStatement;
     return {
       ...value,
+      ...(statement?.taskRunId ? { agentStatement: { ...statement, taskRunId: this.short("run", statement.taskRunId) } } : {}),
       id: this.short("agent", value.id), path: this.path(value.path), parentId: this.short("agent", value.parentId),
       currentTaskRunId: this.short("run", value.currentTaskRunId), managedGateFor: this.short("run", value.managedGateFor),
       gateTaskRunId: this.short("run", value.gateTaskRunId),
@@ -75,13 +78,15 @@ export class AgentReferences {
   list(value: ReturnType<Supervisor["listWithCapacity"]>) {
     const reply = { ...value, agents: value.agents.map(agent => this.status(agent)) };
     // Never cut an otherwise complete JSON reply to make room for observations.
-    if (reply.agents.some(agent => agent.lastFacts)) {
+    if (reply.agents.some(agent => agent.lastFacts || agent.agentStatement)) {
       let excess = JSON.stringify(reply).length - TOOL_RESULT_MAX;
-      for (let i = reply.agents.length - 1; i >= 0 && excess > 0; i--) {
-        const agent = reply.agents[i]!;
-        if (!agent.lastFacts) continue;
-        excess -= JSON.stringify({ lastFacts: agent.lastFacts }).length - 1;
-        delete agent.lastFacts;
+      for (const key of ["lastFacts", "agentStatement"] as const) {
+        for (let i = reply.agents.length - 1; i >= 0 && excess > 0; i--) {
+          const agent = reply.agents[i]!;
+          if (!agent[key]) continue;
+          excess -= JSON.stringify({ [key]: agent[key] }).length - 1;
+          delete agent[key];
+        }
       }
     }
     return reply;
@@ -105,6 +110,10 @@ export class AgentReferences {
       ...rest, status: this.status(status), events: events.map(event => this.event(event)),
       result: result && { ...result, taskRunId: this.short("run", result.taskRunId) },
     };
+    const statement = reply.status.agentStatement;
+    if (statement && "open" in statement && JSON.stringify(reply).length > TOOL_RESULT_MAX) {
+      reply.status.agentStatement = omittedStatement(statement);
+    }
     const facts = reply.status.lastFacts;
     if (facts) {
       while (facts.outsideScope?.length && JSON.stringify(reply).length > TOOL_RESULT_MAX) {

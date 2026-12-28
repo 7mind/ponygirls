@@ -12,6 +12,7 @@
  * worker loads pi's at runtime), so this module stays dependency-free.
  */
 
+import { MAX_NOTES, MAX_OPEN_ITEMS, MAX_OPEN_TEXT, MAX_STATEMENT_BYTES, OPEN_KINDS } from "./structured-result.ts";
 import { MAX_SCOPE_PATTERNS, MAX_SCOPE_PATTERN_BYTES, pathMatcher } from "./scope.ts";
 import { isDigestSpec } from "../../task-digest/index.ts";
 import { err } from "./errors.ts";
@@ -22,13 +23,14 @@ export const FILE_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const WRITE_TOOLS = ["write", "edit"] as const;
 export const SHELL_TOOL = "bash";
 export const BG_TASK = "bg_task";
+export const SUBMIT_RESULT = "submit_result";
 export const GATE_DECISION_TOOL = "submit_gate_decision";
 /** Control tools every non-reviewer child holds (parent contact, own subtree). */
 export const CHILD_CONTROL_TOOLS = ["send_message", "wait_agent", "list_agents", "read_agent"] as const;
 /** Control tools a child holds only when it may delegate. */
 export const DELEGATION_TOOLS = ["spawn_agent", "interrupt_agent", "close_agent"] as const;
 
-export const CHILD_TOOL_NAMES: ReadonlySet<string> = new Set([...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL, BG_TASK, ...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS, GATE_DECISION_TOOL]);
+export const CHILD_TOOL_NAMES: ReadonlySet<string> = new Set([...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL, BG_TASK, ...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS, GATE_DECISION_TOOL, SUBMIT_RESULT]);
 
 /** Characters of a settled generation's final text kept as its result unless the agent was spawned with a larger result_limit. */
 export const RESULT_TEXT_MAX = 8000;
@@ -75,6 +77,7 @@ export interface TypeBuilder<S> {
  */
 export const DELEGATION_GUIDELINES: Readonly<Record<"spawn_agent" | "send_message", readonly string[]>> = {
   spawn_agent: [
+    "For campaign units, ask for result: \"record\" and read the agent's ready and open fields before its final text.",
     "A child gets no delegated tools unless you name sets in tools or the policy sets defaults. If a brief needs an external system, name its set in the brief and at spawn.",
     "A subagent reads external systems only through the tools in its grant (externalTools in list_agents). When its task depends on external state it cannot read (merge request targets, pipelines, issues, remote refs), read that state yourself immediately before delegating and give each value with its source and observation time.",
     "A subagent does not inherit your instructions: it loads no AGENTS.md or other instruction file, gets none of your system prompt additions, and does not see your conversation. All it has of them is its brief (a managed reviewer: its rubric) and the skills and context files you pass. When you delegate, put into the brief the parts of your instructions that apply to the task, each quoted with its source (an instruction file, the system prompt, the user in this session, your own brief). Leave out what does not apply; pass a whole file with context_files only when most of it applies to the child.",
@@ -85,8 +88,8 @@ export const DELEGATION_GUIDELINES: Readonly<Record<"spawn_agent" | "send_messag
   ],
 };
 
-/** The delegation guidelines of a child tool (none for tools that do not delegate). */
 export function childToolGuidelines(name: string): string[] {
+  if (name === SUBMIT_RESULT) return ["When the work of the task is done, call submit_result once. Do this before writing your final text."];
   return name === "spawn_agent" || name === "send_message" ? [...DELEGATION_GUIDELINES[name]] : [];
 }
 
@@ -210,6 +213,18 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
           timeout: T.Optional(T.Number({ description: "Timeout in seconds (default 120, maximum 600)" })),
         }),
       };
+    case SUBMIT_RESULT:
+      return {
+        description: `Give your own assessment of this task (at most ${MAX_STATEMENT_BYTES} UTF-8 bytes of JSON). Set ready to true if the deliverable is complete as asked, and list outstanding items in open.`,
+        parameters: T.Object({
+          ready: T.Boolean(),
+          open: T.Array(T.Object({
+            kind: T.Union(OPEN_KINDS.map(kind => T.Literal(kind))),
+            text: T.String({ maxLength: MAX_OPEN_TEXT }),
+          }, { additionalProperties: false }), { maxItems: MAX_OPEN_ITEMS }),
+          notes: T.Optional(T.String({ maxLength: MAX_NOTES })),
+        }, { additionalProperties: false }),
+      };
     case "submit_gate_decision": {
       const finding = T.Object({
         id: T.String(),
@@ -297,6 +312,7 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>, 
     })),
     repo_id: T.Optional(T.String({ description: "Registered repository id (sandbox only; required for sandboxed writers)" })),
     base_commit: T.Optional(T.String({ description: "Commit a worktree/sandbox writer starts from (default HEAD; required when the checkout is dirty)" })),
+    result: T.Optional(T.Union([T.Literal("record")], { description: "Ask the agent to submit its own readiness, open items and optional notes before the final text of each task run." })),
     result_limit: T.Optional(T.Integer({ description: `Characters of the child's final text kept as each task run's result (default ${RESULT_TEXT_MAX}, at most ${RESULT_TEXT_HARD_MAX}; outside that range is refused); read a long result page by page with read_agent offset` })),
     tools: T.Optional(T.Array(T.String(), { description: toolSetsDescription })),
     scope: T.Optional(T.Array(T.String({ minLength: 1 }), { maxItems: MAX_SCOPE_PATTERNS, description: `Git writers only: report changes outside these workspace-relative find globs (up to ${MAX_SCOPE_PATTERN_BYTES} bytes each). [] reports every change; omitted disables reporting. Does not limit writes.` })),

@@ -67,6 +67,7 @@ export type JournalKind =
   | "generation.settled"
   | "task.terminal"
   | "task.facts"
+  | "task.statement"
   | "task.queued"
   | "task.phase"
   | "tool.intent"

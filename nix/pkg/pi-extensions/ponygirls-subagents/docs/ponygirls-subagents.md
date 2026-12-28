@@ -454,6 +454,42 @@ shared flag, changed and outside counts, failed task count and any overlap
 or incompleteness flags. Status alone also shows the outside paths. Whole
 paths, then summaries, can be omitted to fit the 24,000-character reply limit.
 
+## Worker statements
+
+`spawn_agent(result="record", …)` asks a reader or writer to call
+`submit_result` once when done, before its final text, for each task run.
+The setting survives reload and reuse. `send_message` refuses `result`;
+managed reviewers never get the tool. Without this setting (including
+older journals), no statement is expected or shown.
+
+```json
+{"ready":false,"open":[{"kind":"question","text":"Should imports preserve blank rows?"}],"notes":"Export is complete."}
+```
+
+- `ready` is the agent's own assessment that the deliverable is complete
+  as asked. `open` holds up to 16 items: `kind` is `question`, `blocker`,
+  `deviation` or `unverified`; `text` is at most 500 Unicode code points.
+  Optional `notes` allows 2,000 code points. Empty strings are allowed.
+- The record must fit in 8,000 UTF-8 bytes of compact JSON. Invalid calls
+  (including unknown fields) give a reason; the agent can correct and retry.
+  Each accepted call immediately appends `task.statement` for that agent,
+  run and generation. The latest accepted statement wins. A repair keeps
+  the candidate's statement and generation visible until it submits its
+  own. A new task run, even a linked retry, never inherits a statement.
+- `read_agent` shows `status.agentStatement` with its `taskRunId` and,
+  for a submission, `generation`. `view=status` selects the current run;
+  `view=result` matches the text returned, which may be an earlier run.
+  `task_run_id` selects a run explicitly in either view. Read `ready` and
+  `open` before the text. Later result pages (`offset > 0`) show `ready`
+  and `openCount` instead. If the full record cannot fit beside the status
+  or first page, the summary carries `omittedForSize: true`.
+- `list_agents` shows just `ready` and `openCount` in `agentStatement`.
+  To fit the reply budget it drops facts first, then whole statement
+  summaries, from the end. Use `read_agent` for individual details.
+- Until submission, `agentStatement.state` is `pending`, then `missing`
+  if the run ends without a statement. Neither the statement nor its
+  absence affects settlement, dispatch, approvals or gate decisions.
+
 ## Results
 
 A task run's result is the final assistant text of its last generation.
