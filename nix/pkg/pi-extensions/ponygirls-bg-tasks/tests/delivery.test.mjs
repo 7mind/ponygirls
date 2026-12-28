@@ -661,7 +661,8 @@ test("the provider sees a bounded digest catalog scoped to the session cwd", asy
   const dir = tempDir(t, "bg-catalog-");
   const root = join(dir, ".pi/digests");
   mkdirSync(root, { recursive: true });
-  for (let i = 0; i < 20; i++) writeFileSync(join(root, `tool-${i}`), `#!/bin/sh\n# local-${i} ${"x".repeat(500)}\n# hidden\n`);
+  const localCount = 20;
+  for (let i = 0; i < localCount; i++) writeFileSync(join(root, `tool-${i}`), `#!/bin/sh\n# local-${i} ${"x".repeat(500)}\n# hidden\n`);
   const f = await setup(t, () => text("ready"), { dir });
   const g = await setup(t, () => text("ready"));
   const parameter = async ({ rt, model }) => {
@@ -671,10 +672,14 @@ test("the provider sees a bounded digest catalog scoped to the session cwd", asy
   const local = await parameter(f);
   assert.match(local, /tool-0.*local-0/);
   assert.doesNotMatch(local, /hidden|x{121}/);
-  assert.equal(local.match(/local-/g).length, 16);
+  const shown = local.match(/local-/g).length;
+  assert.equal(shown, 16);
   const other = await parameter(g);
   assert.doesNotMatch(other, /local-/);
   assert.match(other, /bazel: .+/);
+  const sharedCount = other.match(/^[a-z0-9][a-z0-9_-]*:/gm).length;
+  assert.equal(Number(/^(\d+) /m.exec(local)?.[1]), localCount + sharedCount - shown);
+  assert.doesNotMatch(other, /^\d+ /m);
 });
 
 test("a task-created project digester runs in task cwd once across unanswered reload, without changing evidence", async t => {

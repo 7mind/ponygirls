@@ -7,7 +7,7 @@ import test from "node:test";
 import { DIGEST_TIMEOUT_MS } from "../../task-digest/index.ts";
 import { FileNoticeOutput, OUTPUT_DEADLINE_MS } from "../src/notice-output.ts";
 import { NoticeDispatcher, SessionFileReceipts, type CompletionMessage, type Timers } from "../src/delivery.ts";
-import { RETRY_BASE_MS, RETRY_MAX_MS, RECEIPT_CHECK_INTERVAL_MS, START_TIMEOUT_MS, type SessionId, type TaskRecord } from "../src/protocol.ts";
+import { MAX_NOTICE_BATCH, RETRY_BASE_MS, RETRY_MAX_MS, RECEIPT_CHECK_INTERVAL_MS, START_TIMEOUT_MS, type SessionId, type TaskRecord } from "../src/protocol.ts";
 import { defer, eventually, tempDir } from "./fixtures.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
 import { MemoryNoticeOutput } from "./memory-notice-output.ts";
@@ -612,4 +612,76 @@ test("a multibyte tail cannot include the incomplete line before its final 4 KiB
   writeFileSync(path, `split\n${last}`);
   const body = await output.produce(task, path, new AbortController().signal);
   assert.equal(body.slice(body.indexOf("\n") + 1), last);
+});
+
+test("an earlier-created task ending ten seconds later cannot extend an existing preparation deadline", async t => {
+  const f = setup(t);
+  const older = await f.backend.spawn({ label: "older", command: "sleep 30", cwd: "/", notify: true });
+  const newer = await completed(f.backend, "newer");
+  for (const task of [older, newer]) f.output.responses.set(task.id, new Promise(() => {}));
+  f.dispatcher.attach(f.backend);
+  await flush();
+  await f.timers.advance(DIGEST_TIMEOUT_MS);
+  assert.equal(f.sent.length, 0);
+  f.backend.finish(older.id, 0);
+  f.dispatcher.terminal();
+  await flush();
+  assert.deepEqual(f.output.calls.map(c => c.task.id), [newer.id, older.id]);
+  await f.timers.advance(OUTPUT_DEADLINE_MS - DIGEST_TIMEOUT_MS);
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(f.sent[0].details.events.map(e => e.taskId), [newer.id]);
+  assert.ok(f.sent[0].content[0].text.includes(f.backend.logPath(newer)));
+  assert.ok(!f.sent[0].content[0].text.includes(f.backend.logPath(older)));
+  assert.ok(f.sent[0].content[1].text.includes(f.ids.short("background", newer.id)));
+  await run(f, "completed", true);
+  assert.equal(f.sent.length, 0);
+  await f.timers.advance(DIGEST_TIMEOUT_MS);
+  assert.deepEqual(f.sent.map(m => m.details.events.map(e => e.taskId)), [[older.id]]);
+  assert.ok(f.sent[0].content[0].text.includes(f.backend.logPath(older)));
+  assert.ok(f.sent[0].content[1].text.includes(f.ids.short("background", older.id)));
+  await run(f, "completed", true);
+  await f.timers.advance(RETRY_MAX_MS);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.output.calls.length, 2);
+});
+
+test("ready tasks retain their order across a skipped cohort and the skipped tasks follow once", async t => {
+  const f = setup(t);
+  const tasks = await Promise.all(Array.from({ length: MAX_NOTICE_BATCH + 1 }, (_, i) =>
+    f.backend.spawn({ label: `item-${i}`, command: "sleep 30", cwd: "/", notify: true })));
+  const outer = [tasks[0], tasks.at(-1)!];
+  const middle = tasks.slice(1, -1);
+  const first = Promise.withResolvers<void>();
+  const skipped = Promise.withResolvers<void>();
+  for (const task of outer) {
+    f.output.responses.set(task.id, first.promise.then(() => task.label));
+    f.backend.finish(task.id, 0);
+  }
+  f.dispatcher.attach(f.backend);
+  await flush();
+  for (const task of middle) {
+    f.output.responses.set(task.id, skipped.promise.then(() => task.label));
+    f.backend.finish(task.id, 0);
+  }
+  f.dispatcher.terminal();
+  await flush();
+  first.resolve();
+  await flush();
+  const checkBatch = (expected: TaskRecord[]) => {
+    assert.equal(f.sent.length, 1);
+    const { content, details } = f.sent[0];
+    assert.deepEqual(details.events.map(e => e.taskId), expected.map(t => t.id));
+    for (const part of content) assert.deepEqual(part.text.match(/item-\d+/g), expected.map(t => t.label));
+  };
+  checkBatch(outer);
+  await run(f, "completed", true);
+  assert.equal(f.sent.length, 0);
+  skipped.resolve();
+  await flush();
+  checkBatch(middle);
+  await run(f, "completed", true);
+  f.dispatcher.terminal();
+  await flush();
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.output.calls.length, tasks.length);
 });

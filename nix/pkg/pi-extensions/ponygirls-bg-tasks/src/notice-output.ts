@@ -3,7 +3,7 @@ import { open, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { digestOf, DIGEST_TIMEOUT_MS, HostExecutor, type Directories } from "../../task-digest/index.ts";
 import type { Timers } from "./delivery.ts";
-import type { TaskRecord } from "./protocol.ts";
+import { MAX_NOTICE_BATCH, type TaskRecord } from "./protocol.ts";
 import { displayValue, sanitizeTerminalText, shorten } from "./terminal-text.ts";
 
 const TAIL_BYTES = 4 * 1024;
@@ -90,6 +90,7 @@ interface Preparation {
 }
 
 interface Choice { body: string; fresh: boolean }
+interface ReadyBlock { task: TaskRecord; text: string }
 
 async function bounded<T>(work: () => Promise<T>, controller: AbortController, timers: Timers, ms: number): Promise<T> {
   const { signal } = controller;
@@ -173,21 +174,23 @@ export class NoticeOutputs {
     for (const id of this.pending.keys()) if (!ids.has(id)) this.forget(id);
   }
 
-  blocks(tasks: TaskRecord[], reference: (task: TaskRecord) => string, logPath: (task: TaskRecord) => string, ready: () => void): string[] {
-    const added = tasks.filter(task => !this.pending.has(task.event!.id)).map(task => ({
+  blocks(tasks: TaskRecord[], reference: (task: TaskRecord) => string, logPath: (task: TaskRecord) => string, ready: () => void): ReadyBlock[] {
+    // Limit new preparation as before, but an older cohort may now sit beyond that window.
+    const added = tasks.slice(0, MAX_NOTICE_BATCH).filter(task => !this.pending.has(task.event!.id)).map(task => ({
       task, logPath: logPath(task), heading: `\n\n--- Task ${reference(task)} output · `, controller: new AbortController(),
     }));
     if (added.length) {
       for (const entry of added) this.pending.set(entry.task.event!.id, entry);
       void prepare(this.output, added, this.timers).then(ready);
     }
-    const blocks: string[] = [];
+    const blocks: ReadyBlock[] = [];
     let bytes = 0;
     for (const task of tasks) {
-      const block = this.pending.get(task.event!.id)!.block;
-      if (block === undefined || bytes + Buffer.byteLength(block) > BATCH_BYTES) break;
+      const block = this.pending.get(task.event!.id)?.block;
+      if (block === undefined) continue;
+      if (blocks.length === MAX_NOTICE_BATCH || bytes + Buffer.byteLength(block) > BATCH_BYTES) break;
       bytes += Buffer.byteLength(block);
-      blocks.push(block);
+      blocks.push({ task, text: block });
     }
     return blocks;
   }
