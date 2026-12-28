@@ -444,6 +444,7 @@ export default function (pi: ExtensionAPI): void {
       refs: binding.refs,
       rootDir,
       store,
+      onPassedPolicy: () => loadPolicy().policy,
       policy,
       schedulerLimits,
       governor: () => ({ model: binding.model, cwd: binding.cwd, instructions: binding.instructions }),

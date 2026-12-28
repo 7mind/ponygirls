@@ -93,3 +93,222 @@ test("the hook has the check timeout floor and ceiling, no digest or empty comma
   assert.ok(!valid({ ...hook, timeoutMs: 1, digest: "junit" } as OnPassedSpec));
   assert.ok(!valid({ command: " ", timeoutMs: 1 }));
 });
+
+const ok = { exitCode: 0, stdout: "", stderr: "", signal: null, truncated: false, timedOut: false };
+const long = { ...hook, timeoutMs: 600_001 };
+const checks = [{ id: "verify", command: "verify" }];
+
+async function start(t: TestContext, spec: GateSpecInput, notify: Notify, sandbox = false) {
+  const h = fixture(t, true);
+  const spawned = await h.sup.spawn("governor", { ...writer, gate: spec, notify,
+    ...(sandbox ? { isolation: "sandbox", repoId: "repo" } : {}) }, "start");
+  const { agentId, taskRunId } = spawned;
+  const main = h.byAgent(agentId)[0]!;
+  const freeze = async () => { main.settle(); await drain(); };
+  const pass = async () => { await freeze(); await h.decide(taskRunId, approve); };
+  const result = () => h.sup.read("governor", agentId, "status", 0, 1, taskRunId).status.onPassed;
+  const terminal = () => h.records().find(r => r.kind === "task.terminal" && r.body.taskRunId === taskRunId)!.body;
+  const executor = sandbox ? h.executors.sandbox : h.executors.host;
+  return { ...h, ...spawned, main, executor, freeze, pass, result, terminal };
+}
+
+for (const sandbox of [false, true]) test(`handover follows unanimous rechecks in the ${sandbox ? "sandbox" : "host"} check view`, async t => {
+  const reviewer = { model: gate.model };
+  const h = await start(t, { reviewers: [reviewer, reviewer], prompt: "review", thinkingLevel: "high", checks,
+    onPassed: sandbox ? long : hook }, "failure", sandbox);
+  const git = (...args: string[]) => h.git("-C", h.workdir, ...args);
+  writeFileSync(join(h.workdir, "new"), "contents");
+  git("add", "new");
+  git("commit", "-qm", "candidate");
+  const head = git("rev-parse", "HEAD");
+  await h.freeze();
+  const panel = h.sup.gateController.inspect(h.taskRunId)!.reviewerIds;
+  await h.byAgent(panel[0]!)[0]!.decide(approve("candidate-1"));
+  await drain();
+  assert.equal(h.executor.specs.length, 1);
+  await h.byAgent(panel[1]!)[0]!.decide(approve("candidate-1"));
+  await drain();
+  const specs = h.executor.specs;
+  assert.deepEqual(specs.map(s => s.argv.at(-1)), ["verify", "verify", "handover"]);
+  const job = specs[2]!;
+  assert.equal(job.cwd, h.workdir);
+  assert.equal(!!job.task, sandbox);
+  assert.equal(job.timeoutMs, sandbox ? long.timeoutMs : specs[0]!.timeoutMs);
+  assert.deepEqual(job.view, specs[1]!.view);
+  if (sandbox) {
+    assert.equal(job.view!.network, false);
+    assert.equal(job.view!.writableRoot, null);
+    assert.ok(job.view!.readOnlyRoots!.includes(h.workdir));
+  }
+  assert.equal(job.env.PI_GATE_TASK_RUN_ID, h.taskRunId);
+  assert.equal(job.env.PI_GATE_CANDIDATE_ID, "candidate-1");
+  assert.equal(job.env.PI_GATE_AGENT_NAME, "unit");
+  assert.equal(job.env.PI_GATE_BASE_COMMIT, h.base);
+  assert.equal(job.env.PI_GATE_HEAD_COMMIT, head);
+  assert.notEqual(specs[0]!.env.PI_GATE_TASK_RUN_ID, h.taskRunId);
+  assert.equal(h.result()?.status, "succeeded");
+  assert.equal(h.terminal().outcome, "passed");
+  const records = h.records();
+  const intents = records.filter(r => r.kind === "gate.on_passed_intent");
+  assert.equal(intents.length, 1);
+  assert.ok(intents[0]!.seq < records.filter(r => r.kind === "tool.intent").at(-1)!.seq);
+});
+
+for (const stage of ["first", "recheck", "blocked"]) test(`no handover after ${stage} failure`, async t => {
+  const h = await start(t, { ...gate, checks }, "failure");
+  h.executor.handler = () => ({ ...ok, exitCode: h.executor.specs.length === (stage === "first" ? 1 : 2) ? 1 : 0 });
+  await h.freeze();
+  await h.decide(h.taskRunId, stage === "blocked" ? blocked : approve);
+  assert.deepEqual(terminals(h.sup, h.taskRunId), [stage === "blocked" ? "gate_blocked" : "gate_error"]);
+  assert.equal(h.executor.specs.length, stage === "recheck" ? 2 : 1);
+  assert.ok(!h.records().some(r => r.kind === "gate.on_passed_intent"));
+});
+
+for (const problem of ["untracked", "staged", "changed", "moved", "revoked"]) test(`${problem} at freeze or launch refuses effects, not approval`, async t => {
+  const h = await start(t, { ...gate, checks }, "none");
+  const file = join(h.workdir, "extra");
+  if (problem === "untracked" || problem === "staged") writeFileSync(file, "extra");
+  if (problem === "staged") h.git("add", "extra");
+  h.executor.handler = () => {
+    if (h.executor.specs.length === 2) {
+      if (problem === "changed") writeFileSync(file, "extra");
+      if (problem === "moved") h.git("commit", "--allow-empty", "-qm", "drift");
+      if (problem === "revoked") h.sup.activePolicy.gateOnPassedAllowed = false;
+    }
+    return ok;
+  };
+  await h.pass();
+  assert.equal(h.executor.specs.length, 2);
+  assert.equal(h.result()?.status, "not_started");
+  assert.ok(h.result()!.output.length > 0);
+  assert.equal(h.terminal().outcome, "passed");
+  assert.equal(h.notices().length, 1);
+});
+
+for (const outcome of ["failed", "timed_out", "not_started"]) test(`${outcome} leaves the gate passed but immediately wakes despite failure-only notices`, async t => {
+  const h = await start(t, gate, "failure");
+  await h.sup.spawn("governor", { taskName: "busy", profile: "reader", message: "wait" }, "busy");
+  h.executor.handler = () => {
+    if (outcome === "not_started") throw new Error("fixture launch failed");
+    return { ...ok, exitCode: outcome === "failed" ? 7 : 0, timedOut: outcome === "timed_out", stdout: "first\n" + "\0".repeat(4000) };
+  };
+  await h.pass();
+  assert.equal(h.terminal().outcome, "passed");
+  const result = h.result()!;
+  assert.deepEqual(h.terminal().onPassed, result);
+  assert.equal(result.status, outcome);
+  assert.ok(result.output.length <= 2000);
+  if (outcome !== "not_started") assert.ok(result.output.startsWith("first"));
+  const reviews = h.sup.readReviews("governor", h.agentId, h.taskRunId, { offset: 0, length: null }, 0);
+  assert.ok(reviews.result!.text.includes(JSON.stringify(result)));
+  assert.ok(JSON.stringify(reviews).length <= 24000);
+  assert.equal(h.notices().length, 1);
+  assert.ok(h.notices().some(n => n.kind === "ended" && h.sup.refs.resolve("run", n.taskRunId) === h.taskRunId));
+});
+
+test("queued work waits until the hook commits, and a linked retry gets its own handover", async t => {
+  const h = await start(t, gate, "none");
+  const release = Promise.withResolvers<typeof ok>();
+  h.executor.handler = () => release.promise;
+  await h.pass();
+  assert.equal(h.executor.specs.length, 1);
+  const queued = await h.sup.sendMessage("governor", h.agentId, "task", "next", {}, "followup");
+  assert.equal(h.main.taskRunId, h.taskRunId);
+  assert.deepEqual(terminals(h.sup, h.taskRunId), []);
+  release.resolve(ok);
+  await drain();
+  assert.equal(h.main.taskRunId, queued.taskRunId);
+  assert.equal(h.notices().length, 0);
+  h.main.settle();
+  await drain();
+  const retry = await h.sup.manageGate("governor", { kind: "retry_review", taskRunId: h.taskRunId, candidateId: "candidate-1", gate: null }, "retry");
+  await drain();
+  await h.decide(retry.taskRunId, approve);
+  assert.deepEqual(h.executor.specs.map(job => job.env.PI_GATE_TASK_RUN_ID), [h.taskRunId, retry.taskRunId]);
+  assert.deepEqual(terminals(h.sup, retry.taskRunId), ["passed"]);
+});
+
+for (const action of ["interrupt", "close", "shutdown", "recover"]) {
+  for (const command of [hook, long]) test(`${action} fences a ${command === long ? "streamed" : "short"} hook and preserves the pass`, async t => {
+    const h = await start(t, { ...gate, onPassed: command }, "none");
+    const release = Promise.withResolvers<typeof ok>();
+    h.executor.handler = () => release.promise;
+    await h.pass();
+    const spec = h.executor.specs[0]!;
+    assert.deepEqual(terminals(h.sup, h.taskRunId), []);
+    if (action === "recover") await h.sup.recover();
+    if (action === "shutdown") await h.stop();
+    if (action === "close") await h.sup.close("governor", h.agentId, "close");
+    if (action === "interrupt") {
+      const next = await h.sup.sendMessage("governor", h.agentId, "task", "next", {}, "queue");
+      await h.sup.interrupt("governor", h.agentId, "stop");
+      await drain();
+      assert.equal(h.main.taskRunId, next.taskRunId);
+      assert.deepEqual(terminals(h.sup, next.taskRunId!), []);
+    }
+    assert.ok(h.executor.cancelled.includes(spec.operationId));
+    release.resolve(ok);
+    await drain();
+    assert.deepEqual(terminals(h.sup, h.taskRunId), ["passed"]);
+    assert.equal(h.result()?.status, action === "recover" ? "uncertain" : "interrupted");
+    if (action === "shutdown") {
+      const reopened = h.open(h.sup.runStore);
+      await drain();
+      assert.equal(reopened.notices().length, 1);
+    } else {
+      assert.equal(h.notices().length, 1);
+      await assert.rejects(h.sup.manageGate("governor", { kind: "resume_review", taskRunId: h.taskRunId, reviewId: "review-1" }, "resume"), /NOT_FOUND|CLOSED/);
+    }
+    assert.equal(h.executor.specs.length, 1);
+  });
+}
+
+for (const cut of ["gate.on_passed_intent", "tool.intent", "tool.outcome", "task.terminal"]) test(`replay after ${cut} cannot repeat a command or lose its failure`, async t => {
+  const h = await start(t, { ...gate, onPassed: long }, "none");
+  h.executor.handler = () => ({ ...ok, exitCode: 3 });
+  await h.pass();
+  const snapshot = new InMemoryRunStore("root-1");
+  const records = h.records();
+  const end = records.findLast(r => r.kind === cut)!;
+  assert.ok(end);
+  for (const r of records.slice(0, end.seq)) snapshot.append(r.kind, r.body);
+  const restored = h.open(snapshot);
+  await restored.sup.recover();
+  const status = restored.sup.read("governor", h.agentId, "status", 0, 1, h.taskRunId).status;
+  assert.equal(status.onPassed?.status, cut === "task.terminal" ? "failed" : "uncertain");
+  assert.deepEqual(terminals(restored.sup, h.taskRunId), ["passed"]);
+  await assert.rejects(restored.sup.manageGate("governor", { kind: "resume_review", taskRunId: h.taskRunId, reviewId: "review-1" }, "resume"), /NOT_FOUND|RECOVERY_OWNER_UNCONFIRMED/);
+  await drain();
+  assert.equal(restored.executors.host.specs.length, 0);
+  assert.equal(restored.notices().filter(n => n.kind === "ended").length, 1);
+  await restored.stop();
+  const again = h.open(snapshot);
+  await drain();
+  assert.deepEqual(again.notices(), []);
+  assert.equal(again.executors.host.specs.length, 0);
+});
+
+test("a streamed timeout is due only at its deadline and wakes a silent writer", async t => {
+  const h = await start(t, { ...gate, onPassed: long }, "none");
+  h.executor.handler = () => new Promise(() => {});
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  await h.pass();
+  t.mock.timers.tick(long.timeoutMs - 1);
+  await drain();
+  assert.deepEqual(terminals(h.sup, h.taskRunId), []);
+  t.mock.timers.tick(1);
+  await drain();
+  assert.equal(h.result()?.status, "timed_out");
+  assert.equal(h.terminal().outcome, "passed");
+  assert.equal(h.notices().length, 1);
+});
+
+test("unconfirmed hook stop quarantines instead of turning a pass into gate_error", async t => {
+  const h = await start(t, { ...gate, onPassed: long }, "none");
+  h.executor.handler = () => ({ ...ok, stopConfirmed: false });
+  await h.pass();
+  assert.equal(h.result()?.status, "uncertain");
+  assert.equal(h.terminal().outcome, "passed");
+  assert.deepEqual(h.notices().map(n => n.kind), ["quarantined", "ended"]);
+  await assert.rejects(h.sup.sendMessage("governor", h.agentId, "task", "again", {}, "again"), /RECOVERY_OWNER_UNCONFIRMED/);
+});

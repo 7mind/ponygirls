@@ -77,6 +77,7 @@ export type JournalKind =
   | "usage_late.pending"
   | "policy.changed"
   | "gate.registered"
+  | "gate.on_passed_intent"
   | "gate.round_admitted"
   | "gate.candidate"
   | "gate.evidence"

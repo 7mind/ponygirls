@@ -78,6 +78,7 @@ export interface ToolRequest {
 }
 
 export interface OwnedJob {
+  unconfirmed?: () => void;
   backend: keyof ToolExecutors;
   operationId: OperationId;
   agentId: AgentId;
@@ -404,6 +405,7 @@ export class ToolBroker {
       }
       const status = confirmed ? "cancelled" : "uncertain";
       try {
+        if (!confirmed) job.unconfirmed?.();
         this.store.append("tool.outcome", { operationId: job.operationId, status });
       } catch (e) {
         this.retainReceipt(job.operationId, {
@@ -430,6 +432,7 @@ export class ToolBroker {
 
   /** A controller operation, not a worker task. Its sole receipt covers the helper too. */
   async runStreamedCheck(opts: {
+    onPassedEnv?: Record<string, string>;
     agentId: AgentId;
     taskRunId: string;
     generation: number;
@@ -450,6 +453,7 @@ export class ToolBroker {
     if (this.checks.has(agentId)) throw err("CONFLICT", "another controller check is running");
     const operationId = randomUUID();
     const spec = this.jobSpec(sandbox, null, operationId, ["bash", "-c", opts.command], cwd, null, opts.timeoutMs);
+    if (opts.onPassedEnv) spec.env = { ...spec.env, ...opts.onPassedEnv };
     const executor = this.executorFor(spec);
     const directory = mkdtempSync(join(this.rootDir, "gate-check-"));
     const logPath = join(directory, "output.log");
@@ -508,6 +512,8 @@ export class ToolBroker {
    * stops a check from modifying sources.
    */
   async runControllerCheck(opts: {
+    onPassedEnv?: Record<string, string>;
+    unconfirmed?: () => void;
     agentId: AgentId;
     taskRunId: string | null;
     generation: number;
@@ -524,6 +530,7 @@ export class ToolBroker {
     }
     const operationId = randomUUID();
     const job: OwnedJob = { backend: opts.sandbox === null ? "host" : "sandbox", operationId, agentId: opts.agentId, tool: "gate-check", startedAt: new Date().toISOString(), done: false };
+    if (opts.unconfirmed) job.unconfirmed = opts.unconfirmed;
     this.jobs.set(operationId, job);
     this.sharedIds.add(operationId);
     this.store.append("tool.intent", {
@@ -532,9 +539,11 @@ export class ToolBroker {
       taskRunId: opts.taskRunId,
       generation: opts.generation,
       tool: "gate-check",
+      ...(opts.onPassedEnv ? { onPassed: true } : {}),
     });
     try {
       const spec = this.jobSpec(opts.sandbox, null, operationId, ["bash", "-c", opts.command], opts.cwd, null, opts.timeoutMs);
+      if (opts.onPassedEnv) spec.env = { ...spec.env, ...opts.onPassedEnv };
       const result = await this.executorFor(spec).exec(spec);
       // Same atomic outcome ownership as execute(): a cancellation that
       // owned this job first (cancelled outcome already journaled) must
@@ -542,7 +551,9 @@ export class ToolBroker {
       // result returns cancel-marked, never clean success.
       if (job.done) return { ...result, exitCode: -1, stderr: `${result.stderr}\n[cancelled]` };
       job.done = true;
-      this.store.append("tool.outcome", { operationId, status: result.exitCode === 0 ? "ok" : "error", exitCode: result.exitCode });
+      const uncertain = opts.onPassedEnv && result.stopConfirmed === false;
+      if (uncertain) opts.unconfirmed?.();
+      this.store.append("tool.outcome", { operationId, status: uncertain ? "uncertain" : result.exitCode === 0 ? "ok" : "error", exitCode: result.exitCode });
       return result;
     } catch (e) {
       // Single outcome ownership (same as execute()): a cancellation that
