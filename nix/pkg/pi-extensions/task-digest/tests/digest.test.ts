@@ -19,7 +19,7 @@ function fixture(t: TestContext) {
     label: "a task", startedAt: 123, endedAt: 456, directories, allowPath: () => false,
     node: "/caller/node", env: { EXTRA: "caller", BG_EXIT: "stale" },
   };
-  return { request, ...directories, executor: new MemoryExecutor(success) };
+  return { request, ...directories, executor: new MemoryExecutor(success, new AbortController().signal) };
 }
 
 test("tail drops split lines, terminal controls and excess lines but keeps unterminated EOF", async t => {
@@ -126,7 +126,7 @@ test("errors, empty output, timeout and failed exit preserve the tail and limit 
   for (const response of [new Error("private"), { ...success, stdout: " \n" }, { ...success, elapsedMs: 10001 },
     { ...success, code: null }, { ...success, code: 1, stderr: "one\ntwo\nprivate" },
     { ...success, code: 2, stderr: "é".repeat(1000) }]) {
-    const result = await digestOf(request, new MemoryExecutor(response));
+    const result = await digestOf(request, new MemoryExecutor(response, new AbortController().signal));
     assert.equal(result.text, "raw tail");
     assert.equal(result.source, "tail");
     assert(result.note?.includes("sample"));
@@ -139,7 +139,7 @@ test("errors, empty output, timeout and failed exit preserve the tail and limit 
 test("successful overflow cuts UTF-8 before the marker instead of falling back", async t => {
   const { request, shipped } = fixture(t);
   writeFileSync(join(shipped, "sample"), "");
-  const result = await digestOf(request, new MemoryExecutor({ ...success, stdout: "a" + "é".repeat(10000) }));
+  const result = await digestOf(request, new MemoryExecutor({ ...success, stdout: "a" + "é".repeat(10000) }, new AbortController().signal));
   assert.equal(result.source, "digester");
   assert.match(result.text, /^aé+\n\[.*\]$/);
   assert(Buffer.byteLength(result.text) <= 12288);
