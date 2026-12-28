@@ -48,7 +48,8 @@ export class ProcessWorkspaceObserver implements WorkspaceObserver {
   async observe(input: ObservationInput, signal: AbortSignal): Promise<WorkspaceFacts> {
     signal.throwIfAborted();
     const request = JSON.stringify(input);
-    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.git.baseCommit) || Buffer.byteLength(request) > MAX_OBSERVATION_BYTES) {
+    // Empty PATH would search the writer's current directory for git.
+    if (!this.path || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.git.baseCommit) || Buffer.byteLength(request) > MAX_OBSERVATION_BYTES) {
       throw new Error("unavailable workspace");
     }
     const helper = fileURLToPath(new URL("./observe-workspace.ts", import.meta.url));

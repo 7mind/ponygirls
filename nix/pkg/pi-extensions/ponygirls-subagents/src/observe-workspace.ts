@@ -1,7 +1,7 @@
 /** Dedicated process: neither Git nor a glob match can block the supervisor. */
 import { spawnSync } from "node:child_process";
 import { isUtf8 } from "node:buffer";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { GIT_HARDENING, parsePorcelainZ } from "./workspace.ts";
 import { pathMatcher } from "./scope.ts";
@@ -29,7 +29,10 @@ function verifyTree(workTree: string, gitDir: string): void {
   try {
     const st = fstatSync(fd);
     if (!st.isFile() || st.size > MAX_POINTER_BYTES) throw new Error("invalid gitfile");
-    const target = /^gitdir: (.+)$/.exec(readFileSync(fd, "utf8").trimEnd());
+    const bytes = Buffer.alloc(MAX_POINTER_BYTES + 1);
+    const n = readSync(fd, bytes);
+    if (n !== st.size || !isUtf8(bytes.subarray(0, n))) throw new Error("changed gitfile");
+    const target = /^gitdir: (.+)$/.exec(bytes.toString("utf8", 0, n).trimEnd());
     if (!target || realpathSync(resolve(workTree, target[1]!)) !== dir) throw new Error("changed gitfile");
   } finally { closeSync(fd); }
 }

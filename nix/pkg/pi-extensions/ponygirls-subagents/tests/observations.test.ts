@@ -4,7 +4,7 @@ import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
 import { MAX_RECORDED_TASKS, RunTaskSummaries } from "../src/run-tasks.ts";
 import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { resolveExe } from "../src/sandbox.ts";
 import { InMemoryWorkspaceObserver, OBSERVATION_DEADLINE_MS, ProcessWorkspaceObserver, type WorkspaceFacts, type TaskFacts } from "../src/observations.ts";
 import { testDir } from "./test-dirs.ts";
@@ -111,6 +111,15 @@ function observed(sup: Supervisor, run: string): TaskFacts | undefined {
   assert.ok(records.length <= 1);
   return records[0]?.body as unknown as TaskFacts | undefined;
 }
+
+test("a relative Git search path never runs a writer-supplied executable", async () => {
+  const { repo, base } = checkout();
+  writeFileSync(join(repo, "git"), "#!/bin/sh\n: > invoked\nexit 1\n", { mode: 0o755 });
+  const observer = new ProcessWorkspaceObserver(".:bin");
+  const input = { git: { workTree: repo, gitDir: join(repo, ".git"), baseCommit: base }, shared: true };
+  await assert.rejects(observer.observe(input, AbortSignal.timeout(OBSERVATION_DEADLINE_MS)));
+  assert.equal(existsSync(join(repo, "invoked")), false);
+});
 
 function controlled(t: TestContext, gitWorkspace: boolean) {
   const workspace = new DummyWorkspaceManager();
