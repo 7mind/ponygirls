@@ -78,7 +78,7 @@ import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, rel
 import { candidateCommit, type CandidateCommit, GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from "./cache-window.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
-import { hookDetail, noExit, type OnPassedResult } from "./on-passed.ts";
+import { hookDetail, hookNotice, noExit, type OnPassedResult } from "./on-passed.ts";
 import { NOTICE_BODY_MAX, type NoticePage } from "./notice-delivery.ts";
 import { factsView, ProcessWorkspaceObserver, RunObservations, type FactsView, type TaskFacts, type WorkspaceObserver } from "./observations.ts";
 import { validateScope } from "./scope.ts";
@@ -5070,7 +5070,8 @@ export class Supervisor implements GateHost {
     switch (r.kind) {
       case "task.terminal": {
         const path = pathOf(String(r.body["agentId"]));
-        const detail = typeof r.body["detail"] === "string" ? r.body["detail"].trim() : "";
+        const hook = r.body.onPassed as OnPassedResult | undefined;
+        const detail = hook ? hookNotice(hook) : typeof r.body["detail"] === "string" ? r.body["detail"].trim() : "";
         return `${path} task ${this.refs.short("run", String(r.body["taskRunId"]))} ended ${String(r.body["outcome"])}${detail === "" ? "" : `: ${detail}`}`;
       }
       case "agent.quarantined": return `${pathOf(String(r.body["agentId"]))} quarantined: ${r.body["reason"]}`;

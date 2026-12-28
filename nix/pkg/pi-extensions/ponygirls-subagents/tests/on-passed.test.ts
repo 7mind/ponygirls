@@ -52,7 +52,7 @@ function fixture(t: TestContext, enable: boolean) {
       }
       await drain();
     };
-    return { ...h, stop, notices, records, decide, pump };
+    return { ...h, stop, notices, messages, records, decide, pump };
   };
   return { ...open(new InMemoryRunStore("root-1")), repo, git, base, open };
 }
@@ -379,4 +379,25 @@ test("a tight status reply keeps exit evidence and the full head remains in page
     offset = reply.result!.nextOffset;
   }
   assert.ok(whole.includes(JSON.stringify(result)));
+});
+
+
+test("hostile handover output stays in evidence, never in live or replayed steering messages", async t => {
+  const h = await start(t, gate, "none");
+  const sentinel = "untrusted-output-519a";
+  h.executor.handler = () => ({ ...ok, exitCode: 8, stdout: sentinel, stderr: sentinel });
+  await h.pass();
+  assert.ok(h.result()!.output.includes(sentinel));
+  const snapshot = new InMemoryRunStore("root-1");
+  for (const { kind, body } of h.records()) {
+    snapshot.append(kind, body);
+    if (kind === "task.terminal") break;
+  }
+  const replay = h.open(snapshot);
+  await drain();
+  assert.ok(replay.sup.read("governor", h.agentId, "status", 0, 1, h.taskRunId).status.onPassed!.output.includes(sentinel));
+  for (const delivery of [h, replay]) {
+    assert.equal(delivery.messages.length, 1);
+    assert.ok(!JSON.stringify(delivery.messages).includes(sentinel));
+  }
 });

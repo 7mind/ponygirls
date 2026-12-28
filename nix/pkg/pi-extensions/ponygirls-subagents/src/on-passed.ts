@@ -25,8 +25,13 @@ export function hookResult(result: GateCheckResult): OnPassedResult {
   return { status, exitCode, signal, timedOut, output: result.output.slice(0, HOOK_OUTPUT_MAX) };
 }
 
+/** Steering notices must not turn a command's output into controller instructions. */
+export function hookNotice({ status, exitCode, signal }: Pick<OnPassedResult, "status" | "exitCode" | "signal">): string {
+  const outcome = status === "succeeded" || status === "failed" ? status : `failed (${status.replace("_", " ")})`;
+  return `onPassed ${outcome}, exit=${exitCode}${signal ? ` signal=${signal}` : ""}`;
+}
+
 export function hookDetail(candidateId: string, result: OnPassedResult): string {
-  const status = result.status === "succeeded" ? "succeeded" : `failed (${result.status.replace("_", " ")})`;
   const preview = sanitizeDisplay(result.output.replace(/\s+/g, " ").trim(), DETAIL_PREVIEW_MAX);
-  return `approved candidate ${candidateId}; onPassed ${status}, exit=${result.exitCode}${result.signal ? ` signal=${result.signal}` : ""}${preview ? `: ${preview}` : ""}`;
+  return `approved candidate ${candidateId}; ${hookNotice(result)}${preview ? `: ${preview}` : ""}`;
 }
