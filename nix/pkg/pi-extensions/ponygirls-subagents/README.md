@@ -879,8 +879,12 @@ setting. Nested delegation changes only the governing session's notices.
 - `failure`: use for a gated unit whose pass needs no decision. Hold `passed`
   and `succeeded` (including advisory review regardless of feedback); report
   every other outcome immediately. Held ends arrive in order with the next
-  notice or when the tree has no running or queued work, whichever comes first.
+  notice or when the tree is idle, whichever comes first.
 - `none`: never report this run's end, even at idle. Use `wait_agent` to join.
+
+The tree is idle when no run is in progress and no queued task can start
+without manual action. Queues on quarantined agents, behind explicitly
+interrupted reviews or blocked by an admission hold do not delay delivery.
 
 Messages and questions to the governor, quarantines and controller failures
 still wake it. The journal, waits, status and results still include quiet ends.

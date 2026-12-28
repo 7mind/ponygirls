@@ -518,11 +518,14 @@ change messages, the owner's waits, `list_agents` or `read_agent`.
   use `wait_agent` if you need to join. It can still make other held ends due.
 
 Held ends go out in journal order, in pages of up to 20 lines, with the
-next notice or when no ordinary task is running or queued anywhere in the
-tree. Parked starts, waits, descendant joins, reviews, repairs and undispatched
-tasks count, even without runnable leases; managed reviewers share the main
-run. Work held for manual resume and explicitly interrupted reviews do not
-keep the tree busy. Governor-bound messages and questions, quarantines,
+next notice or when the tree is idle. Parked starts, waits, descendant joins,
+reviews and repairs count as work in progress, even without runnable leases;
+managed reviewers share the main run. Work held for manual resume and
+explicitly interrupted reviews do not keep the tree busy. Queued tasks count
+only if they can start without manual action. This excludes queues on
+quarantined agents, tasks behind an interrupted review and tasks blocked
+by an admission hold (such as uncommitted billing or a pending receipt).
+Governor-bound messages and questions, quarantines,
 controller errors and volatile storage alerts are immediate and release
 held ends. The volatile alert itself never advances the journal cursor.
 
