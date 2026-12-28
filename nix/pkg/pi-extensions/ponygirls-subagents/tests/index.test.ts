@@ -22,6 +22,9 @@ import { parseNotices } from "../src/render.ts";
 import { GateController } from "../src/gate.ts";
 import { DEFAULT_LIMITS, type CapacitySnapshot } from "../src/scheduler.ts";
 import { WorkerHandle } from "../src/worker-launch.ts";
+import { validateInitializePayload } from "../src/protocol.ts";
+import { nativeToolDefinition } from "../src/worker.ts";
+import { mkSup } from "./ctl-worker.ts";
 
 type Submission = { message: unknown; options: Parameters<ExtensionAPI["enqueueMessage"]>[1] };
 type ToolExecute = (id: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: unknown) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
@@ -385,18 +388,31 @@ test("a reload handoff that is never reattached retires its supervisor lease", a
 test("spawn schema stays bounded and stable across equivalent catalogs, including long names and defaults", async t => {
   const dir = mkdtempSync(join(tmpdir(), "subagents-tool-catalog-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const describe = async (names: string[]) => {
+  const describe = async (names: string[], defaultToolSets: string[]) => {
     const toolSets = Object.fromEntries(names.map(name => [name, ["*"]]));
-    writeFileSync(join(dir, "subagents-policy.json"), JSON.stringify({ toolSets, defaultToolSets: names }));
+    writeFileSync(join(dir, "subagents-policy.json"), JSON.stringify({ toolSets, defaultToolSets, nesting: true, maxDepth: 2 }));
     const ext = await loadExtension(dir);
-    const description = ext.schemas.get("spawn_agent")!.properties!["tools"]!.description!;
-    assert.ok(description.length <= MAX_TOOL_SET_DESCRIPTION_CHARS);
-    return description;
+    const selection = ext.schemas.get("spawn_agent")!.properties!["tools"]!;
+    assert.ok(selection.description!.length <= MAX_TOOL_SET_DESCRIPTION_CHARS);
+    return selection;
   };
   const names = ["a".repeat(5000), ...Array.from({ length: 500 }, (_, i) => `tool-${i}`)];
-  const initial = await describe(names);
-  assert.equal(await describe(names.reverse()), initial);
-  assert.notEqual(await describe([]), initial);
+  const initial = await describe(names, names);
+  names.reverse();
+  assert.deepEqual(await describe(names, names), initial);
+  const baseline = await describe(["docs", "issues"], ["docs"]);
+  assert.notEqual((await describe(["docs", "issues"], ["issues"])).description, baseline.description);
+  const renamed = await describe(["docs", "commits"], ["docs"]);
+  assert.notEqual(renamed.description, baseline.description);
+
+  const { loadPolicy } = await import("../index.ts");
+  const { sup, byAgent } = mkSup({ policy: p => Object.assign(p, loadPolicy().policy) });
+  t.after(() => sup.shutdown());
+  const child = await sup.spawn("governor", { taskName: "parent", message: "work", profile: "reader" }, "parent");
+  const init = validateInitializePayload(byAgent(child.agentId)[0]!.init);
+  assert.ok(init.ok && init.value.tools.includes("spawn_agent"));
+  const nested = nativeToolDefinition<TSchema>(Type, init.value, "spawn_agent").parameters as Schema;
+  assert.deepEqual(nested.properties!["tools"], renamed);
 });
 
 test("incoming policy fingerprint replaces a supervisor retained under an earlier tool contract", async t => {
