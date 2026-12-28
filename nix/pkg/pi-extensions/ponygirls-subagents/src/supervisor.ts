@@ -911,10 +911,15 @@ export class Supervisor implements GateHost {
           settledRuns.set(b["taskRunId"] as string, { agentId: b["agentId"] as string, outcome: (b["outcome"] as string) ?? "failed", error: (b["error"] as string) ?? "" });
           break;
         }
+        case "tool.intent":
+        case "tool.outcome":
+          this.broker.runTasks.record(r);
+          break;
         case "task.terminal": {
           const agentId = b["agentId"] as string;
           const taskRunId = b["taskRunId"] as string;
           const outcome = (b["outcome"] as string) ?? "failed";
+          this.broker.runTasks.take(taskRunId);
           if (taskRunId) this.terminalRuns.set(taskRunId, { agentId, outcome });
           const rt = this.agents.get(agentId);
           if (rt && taskRunId) {

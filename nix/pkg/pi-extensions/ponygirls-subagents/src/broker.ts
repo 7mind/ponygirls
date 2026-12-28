@@ -26,6 +26,7 @@ import { BACKGROUND_LIMITS, TaskRunner, validateBackgroundLimit, type Background
 import { BG_TASK, SHELL_TOOL, TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs, type BackgroundArgs } from "./tools.ts";
 import { checkoutDirectories, directoryIdentity, type WorkspaceAncestor, type WorkspaceCorridor, type WorkspaceReaderInput } from "../../child-context/filesystem.ts";
 import type { SandboxView, ToolExecutor, ToolJobResult, ToolJobSpec } from "./sandbox.ts";
+import { RunTaskSummaries } from "./run-tasks.ts";
 import type { RunStore } from "./store.ts";
 import type { AgentId, GrantSet, OperationId } from "./types.ts";
 
@@ -103,6 +104,7 @@ export class ToolBroker {
   private store: RunStore;
   private jobs = new Map<OperationId, OwnedJob>();
   private sharedIds: Set<OperationId>;
+  readonly runTasks = new RunTaskSummaries();
   private readonly groups = new Map<AgentId, TaskGroup>();
   private readonly taskCharges = new Map<OperationId, AgentId>();
   private readonly limits: BackgroundLimits;
@@ -217,7 +219,7 @@ export class ToolBroker {
     if (owned >= this.limits.perAgent) throw err("CAPACITY_EXCEEDED", `perAgent (${this.limits.perAgent}) running tasks`);
     if (this.taskCharges.size >= this.limits.total) throw err("CAPACITY_EXCEEDED", `total (${this.limits.total}) running tasks`);
     this.sharedIds.add(operationId);
-    this.store.append("tool.intent", { operationId, agentId, taskRunId, generation, tool: BG_TASK, backgroundId: id, label: args.label });
+    this.runTasks.record(this.store.append("tool.intent", { operationId, agentId, taskRunId, generation, tool: BG_TASK, backgroundId: id, label: args.label }));
     let spec: ToolJobSpec;
     try {
       if (!group) {
@@ -226,7 +228,7 @@ export class ToolBroker {
       }
       spec = this.jobSpec(this.taskView(caller), caller.writableRoot, operationId, ["bash", "-c", args.command], caller.workdir, null, timeoutMs);
     } catch (e) {
-      this.store.append("tool.outcome", { operationId, backgroundId: id, status: "error", error: String(e).slice(0, 500) });
+      this.runTasks.record(this.store.append("tool.outcome", { operationId, backgroundId: id, status: "error", error: String(e).slice(0, 500) }));
       throw e;
     }
     const runner = new TaskRunner(args.label, join(group.directory, `${id}.log`), caller.workdir, this.limits);
@@ -234,7 +236,7 @@ export class ToolBroker {
     const committed = runner.done.then(evidence => {
       const status = evidence.state === "completed" ? "ok" : evidence.state === "uncertain" ? "uncertain" : "error";
       const body = { operationId, backgroundId: id, status, ...runner.summary() };
-      try { this.store.append("tool.outcome", body); }
+      try { this.runTasks.record(this.store.append("tool.outcome", body)); }
       catch (e) {
         this.retainReceipt(operationId, { ...body, phase: "background-commit-failed", error: String(e).slice(0, 500) });
         throw e;
