@@ -8,7 +8,7 @@ import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { BwrapToolExecutor, HostToolExecutor, resolveExe, type ToolJobResult } from "../src/sandbox.ts";
 import { FileRunStore } from "../src/store.ts";
 import { GitWorkspaceManager } from "../src/workspace.ts";
-import { approve, blocked, gateSpec, mkSup, terminals } from "./ctl-worker.ts";
+import { approve, blocked, gateSpec, mkSup, revise, terminals } from "./ctl-worker.ts";
 import { testGovernor, until } from "./fake-worker.ts";
 import { testDir } from "./test-dirs.ts";
 
@@ -245,7 +245,9 @@ for (const stage of ["command", "helper"]) test(`unconfirmed ${stage} stop bars 
   h.writer.settle();
   await until(() => terminals(h.sup, h.taskRunId).length > 0);
   assert.deepEqual(terminals(h.sup, h.taskRunId), ["gate_error"]);
-  assert.match(String(h.records().find(r => r.kind === "task.terminal")!.body.detail), /stop unconfirmed/);
+  const reason = h.records().find(r => r.kind === "agent.quarantined" && r.body.agentId === h.agentId)!.body.reason;
+  assert.ok(typeof reason === "string" && reason.trim().length > 0);
+  assert.equal(h.records().find(r => r.kind === "task.terminal")!.body.detail, reason);
   assert.equal(h.executors.host.specs.length, stage === "helper" ? 2 : 1);
   assert.equal(h.review(), undefined);
   assert.deepEqual(h.records().filter(r => r.kind === "tool.outcome").map(r => r.body.status), ["uncertain"]);
@@ -381,4 +383,33 @@ test("failure and silence in real digest programs keep a signalled check's tail 
     assert.ok(result.status === "failed" && result.note.length > 0);
     assert.ok(h.review()!.includes(`${result.note}\nactual-tail`));
   }
+});
+
+for (const action of ["recover", "shutdown"]) test(`${action} interrupts a repaired candidate during streamed admission, not the previous panel`, async t => {
+  const h = await candidate(t, [digest]);
+  const host = h.executors.host;
+  h.writer.settle();
+  await until(() => !!h.review());
+  await h.byAgent(h.reviewerId)[0]!.decide(revise("candidate-1"));
+  await until(() => h.writer.delivered.some(d => d.mode === "repair"));
+  host.handler = spec => action === "shutdown" && spec.argv[2] === "true" ? ok : new Promise(() => {});
+  h.writer.settle();
+  await until(() => host.specs.length === (action === "recover" ? 3 : 4));
+  const active = host.specs.at(-1)!;
+  if (action === "recover") await h.sup.recover();
+  else await h.sup.shutdown();
+  assert.ok(active.task!.signal.aborted);
+  const receipt = h.records().find(r => r.kind === "tool.outcome" && r.body.operationId === active.operationId)!;
+  assert.equal(receipt.body.status, "cancelled");
+  assert.deepEqual(terminals(h.sup, h.taskRunId), ["interrupted"]);
+  assert.ok(receipt.seq < h.records().find(r => r.kind === "task.terminal" && r.body.taskRunId === h.taskRunId)!.seq);
+  assert.equal(h.byAgent(h.reviewerId).length, 1);
+  const owner = action === "recover" ? h : h.open();
+  if (owner !== h) {
+    t.after(() => owner.sup.shutdown());
+    await owner.sup.recover();
+  }
+  assert.deepEqual(terminals(owner.sup, h.taskRunId), ["interrupted"]);
+  assert.equal(owner.sup.gateController.inspect(h.taskRunId)!.review, null);
+  assert.ok(owner.sup.quiescent(h.agentId));
 });

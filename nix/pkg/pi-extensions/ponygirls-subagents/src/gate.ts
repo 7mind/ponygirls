@@ -892,6 +892,14 @@ export class GateController {
     for (const reviewerId of task.reviewerIds) void this.host.cancelReviewer(reviewerId);
   }
 
+  /** A stopped admission has no panel to resume. After repair, review still names the previous round. */
+  suspendCheck(taskRunId: TaskRunId): void {
+    const task = this.tasks.get(taskRunId);
+    if (!task || task.terminal || !task.candidate) return;
+    if (task.review?.reviewId === `review-${task.roundsAdmitted}` && task.review.candidateId === task.candidate.candidateId) return;
+    this.terminate(task, "interrupted", "gated task interrupted during check admission");
+  }
+
   /**
    * Interrupt the gated work of an agent. A running main generation settles
    * itself as interrupted; a task paused in review or repair stops here.

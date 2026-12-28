@@ -6297,7 +6297,7 @@ export class Supervisor implements GateHost {
       // Recovery can be waiting on an earlier agent when this job finishes.
       // Do not advance to review or apply an in-flight approval under that hold.
       if (this.suspended) {
-        if (!this.gate.inspect(expectedTaskRunId)?.review) this.gate.interruptForAgent(agentId, false);
+        this.gate.suspendCheck(expectedTaskRunId);
         return { ...result, cancelled: true };
       }
       return result;
