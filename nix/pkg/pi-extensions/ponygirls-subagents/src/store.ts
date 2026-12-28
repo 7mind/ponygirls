@@ -85,6 +85,7 @@ export type JournalKind =
   | "gate.repair_command"
   | "gate.limits"
   | "gate.review_session"
+  | "gate.review_copy"
   | "history.source"
   | "checkpoint.published"
   | "checkpoint.superseded"

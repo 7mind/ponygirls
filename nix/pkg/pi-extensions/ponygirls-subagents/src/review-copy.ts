@@ -3,6 +3,8 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSy
 import { rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { err } from "./errors.ts";
+import { MAX_TEXT_BYTES } from "./protocol.ts";
+import { BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS } from "./tools.ts";
 import { pathWithin } from "./policy.ts";
 import { resolveExe } from "./sandbox.ts";
 import type { GitTree } from "./types.ts";
@@ -118,4 +120,29 @@ export class ReviewCopies {
       clearTimeout(timer);
     }
   }
+}
+
+export interface ReviewCopyReport {
+  round: number;
+  reviewerIndex: number;
+  reviewerId: string;
+  candidateId: string;
+  copied: boolean;
+  reason?: string;
+}
+
+export function reviewCopyPrompt(prompt: string, copy: ReviewCopy, original: string): string {
+  const paragraph = copy.copied
+    ? `Your shell (default ${BASH_DEFAULT_TIMEOUT_MS / 1000}s, maximum ${BASH_MAX_TIMEOUT_MS / 1000}s), write and edit tools are for the disposable checkout ${JSON.stringify(copy.path)}. Its changes are discarded and never part of the candidate. Files using filters are as stored in Git; read expanded files in the original ${JSON.stringify(original)}, which you must not modify. Cite only the candidate and controller checks as instructed; describe your runs as your observations in the finding text.`
+    : `Read-only review without a shell: ${copy.reason}.`;
+  const prefix = `${paragraph}\n\n`;
+  if (Buffer.byteLength(prefix + prompt) <= MAX_TEXT_BYTES) return prefix + prompt;
+  // Preserve the verdict contract at the end of the prompt as well as the rubric at the start.
+  const cut = "\n[review prompt shortened]\n";
+  const half = Math.floor((MAX_TEXT_BYTES - Buffer.byteLength(prefix + cut)) / 2);
+  const bytes = Buffer.from(prompt);
+  let first = half, last = bytes.length - half;
+  while ((bytes[first]! & 0xc0) === 0x80) first--;
+  while ((bytes[last]! & 0xc0) === 0x80) last++;
+  return prefix + bytes.toString("utf8", 0, first) + cut + bytes.toString("utf8", last);
 }

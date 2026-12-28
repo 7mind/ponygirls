@@ -38,8 +38,9 @@ import { snapshotGoverningHandles } from "./governing-runtime.ts";
 import type { DelegatedCall } from "./delegated-call.ts";
 import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./process-identity.ts";
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
-import { BwrapToolExecutor, HostToolExecutor, sandboxRuntimePath } from "./sandbox.ts";
+import { BwrapToolExecutor, HostToolExecutor, installedInView, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
+import { ReviewCopies, GitCheckout, reviewCopyPrompt, type Checkout, type ReviewCopy, type ReviewCopyReport } from "./review-copy.ts";
 import { renderHistory, renderUnits, type UnitRow } from "./campaign-views.ts";
 import { omittedStatement, parseStatement, statementView, type RunStatement, type StatementView } from "./structured-result.ts";
 import { SUBMIT_RESULT, backgroundArgs, listArgs, toolSetDescription, TOOL_RESULT_MAX, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
@@ -304,7 +305,14 @@ interface PreparedTicket {
 
 type BackgroundWake = "ended" | "timeout" | "cache_window" | "steer" | "interrupt";
 
+interface ReviewPreparation {
+  controller: AbortController;
+  result: Promise<ReviewCopy>;
+  access?: { path: string; grants: GrantSet };
+}
+
 interface ActiveRun {
+  review?: ReviewPreparation;
   started?: boolean;
   settling?: boolean;
   backgroundWait?: { id: string; wake(reason: BackgroundWake): void };
@@ -346,6 +354,7 @@ interface AgentRuntime {
   pendingRepair: string | null;
   /** Reviewer evaluation parked for lack of capacity. */
   pendingReview: ReviewInput | null;
+  reviewDrain?: Promise<void>;
   /** Spawn startup parked for lack of a runnable lease (task text to launch). */
   parkedStartup: string | null;
   /** Validated restore for the next worker launch (bytes already placed). */
@@ -433,6 +442,7 @@ export interface SupervisorOptions {
   executors?: ToolExecutors;
   workspace?: WorkspaceManager;
   workspaceObserver?: WorkspaceObserver;
+  reviewCheckout?: Checkout;
   workerPath?: string;
   sdkRoot?: string | null;
   deterministic?: boolean;
@@ -585,6 +595,7 @@ export class Supervisor implements GateHost {
   private broker!: ToolBroker;
   private workspace!: WorkspaceManager;
   private observations!: RunObservations;
+  private reviewCopies!: ReviewCopies;
   private agents = new Map<AgentId, AgentRuntime>();
   private messages = new Map<MessageId, MailboxMessage>();
   private questions = new Map<MessageId, PendingQuestion>();
@@ -729,6 +740,8 @@ export class Supervisor implements GateHost {
         },
       );
       this.workspace = options.workspace ?? new GitWorkspaceManager();
+      this.reviewCopies = new ReviewCopies(this.rootDir, options.reviewCheckout ?? new GitCheckout());
+      this.reviewCopies.sweep();
       this.observations = new RunObservations(options.workspaceObserver ?? new ProcessWorkspaceObserver(hostEnv));
       this.epoch = randomUUID();
       this.gate = new GateController(this);
@@ -768,6 +781,7 @@ export class Supervisor implements GateHost {
       reviewerId: AgentId | null;
       reviewerIds: AgentId[];
       feedback: ReviewFeedback[];
+      copies?: ReviewCopyReport[];
       evidence: Array<GateCheckEvidence & { round: number }>;
     }
     const gates = new Map<TaskRunId, GateDraft>();
@@ -1183,6 +1197,12 @@ export class Supervisor implements GateHost {
           }
           break;
         }
+        case "gate.review_copy": {
+          const draft = gates.get(b["taskRunId"] as string);
+          if (!draft) throw err("RECOVERY_CORRUPT", "review copy without gate");
+          (draft.copies ??= []).push(b as unknown as ReviewCopyReport);
+          break;
+        }
         case "gate.evidence": {
           const draft = gates.get(b["taskRunId"] as string);
           if (draft) {
@@ -1228,6 +1248,7 @@ export class Supervisor implements GateHost {
         reviewerId: draft.reviewerId,
         reviewerIds: draft.reviewerIds,
         feedback: draft.feedback,
+        ...(draft.copies ? { copies: draft.copies } : {}),
         evidence: draft.evidence,
         fingerprintHistory: history,
         stagnationWarning: stagnation,
@@ -1430,6 +1451,8 @@ export class Supervisor implements GateHost {
       for (const rt of this.agents.values()) {
         attempt(() => { rt.leaseWaitCancel?.(); rt.leaseWaitCancel = null; });
         rt.activeRun?.backgroundWait?.wake("interrupt");
+        const drain = this.stopReviewCopy(rt);
+        if (drain) await drain;
         try { await this.broker.cancelJobs(rt.record.id); } catch (e) { failures.push(e); }
         this.broker.retireBackground(rt.record.id);
         attempt(() => this.externalDispatcher.fenceAgentNow(rt.record.id, "root shutdown; effect unconfirmed"));
@@ -2577,14 +2600,16 @@ export class Supervisor implements GateHost {
   private brokerCaller(rt: AgentRuntime): BrokerCaller {
     const record = rt.record;
     const alloc = this.effectiveAllocation(record);
+    const access = rt.activeRun?.review?.access;
     return {
+      ...(access ? { reviewCopy: true } : {}),
       agentId: record.id,
       taskRunId: rt.activeRun?.taskRunId ?? null,
       generation: rt.activeRun?.generation ?? null,
-      grants: record.grants,
-      workdir: alloc.workdir,
-      checkoutRoot: alloc.git?.workTree,
-      writableRoot: alloc.writableRoot,
+      grants: access?.grants ?? record.grants,
+      workdir: access?.path ?? alloc.workdir,
+      checkoutRoot: access?.path ?? alloc.git?.workTree,
+      writableRoot: access?.path ?? alloc.writableRoot,
       sandbox: this.sandboxOf({ ...record, allocation: alloc }, alloc.readRoots, this.reviewerCandidateOf(record)),
     };
   }
@@ -3124,8 +3149,8 @@ export class Supervisor implements GateHost {
 
   /** The exact tool allowlist a child's worker registers (the supervisor re-checks every call). */
   private childTools(rt: AgentRuntime, grants: GrantSet, currentExternal?: ReadonlySet<string>): string[] {
-    // Reviewers hold only read tools + gate decision (never external).
-    if (this.gate.isReviewer(rt.record.id)) return [...FILE_TOOLS, GATE_DECISION_TOOL];
+    // Only the active evaluation can hold a writable checkout, never the reviewer identity.
+    if (this.gate.isReviewer(rt.record.id)) return [...(rt.activeRun?.review?.access?.grants.tools ?? FILE_TOOLS), GATE_DECISION_TOOL];
     const tools: string[] = [...FILE_TOOLS];
     if (rt.record.profile === "writer" && rt.record.allocation.writableRoot) tools.push(...WRITE_TOOLS);
     if (grants.shell) tools.push(SHELL_TOOL);
@@ -3171,7 +3196,7 @@ export class Supervisor implements GateHost {
       executionGeneration: rt.record.executionGeneration,
       workdir,
       readRoots: rt.record.allocation.readRoots,
-      writable: rt.record.profile === "writer",
+      writable: rt.record.profile === "writer" || !!rt.activeRun?.review?.access,
       tools,
       resultLimit: rt.record.resultLimit,
       externalTools: externalDefs,
@@ -3187,6 +3212,7 @@ export class Supervisor implements GateHost {
   }
 
   private workdirOf(rt: AgentRuntime): string {
+    if (rt.activeRun?.review?.access) return rt.activeRun.review.access.path;
     const allocation = this.effectiveAllocation(rt.record);
     rt.workerTree = allocation.git?.workTree;
     return allocation.workdir;
@@ -3640,7 +3666,8 @@ export class Supervisor implements GateHost {
     }
     // Reviewers never receive external tools (defense in depth: exposure
     // already strips them, but a wildcard must not bypass here).
-    if (this.gate.isReviewer(record.id) && !(FILE_TOOLS as readonly string[]).includes(payload.tool) && payload.tool !== GATE_DECISION_TOOL) {
+    if (this.gate.isReviewer(record.id) && !(FILE_TOOLS as readonly string[]).includes(payload.tool) && payload.tool !== GATE_DECISION_TOOL &&
+        !rt.activeRun.review?.access?.grants.tools.includes(payload.tool)) {
       return { content: `POLICY_DENIED: tool ${payload.tool} is not available to a reviewer`, isError: true };
     }
     try {
@@ -5387,6 +5414,11 @@ export class Supervisor implements GateHost {
     // checks here; legacy jobs retain their late-result fence below.
     const stopping = this.broker.stopStreamedCheck(record.id);
     if (stopping) await stopping;
+    for (const id of [record.id, ...this.gate.reviewersOf(record.id)]) {
+      const member = this.agents.get(id);
+      const drain = member && this.stopReviewCopy(member);
+      if (drain) await drain;
+    }
     // A gated task in review/repair stops with its reviewer; a running or
     // joining main settles itself as interrupted.
     this.gate.interruptForAgent(record.id, rt.activeRun !== null || rt.afterDescendants !== null);
@@ -5808,6 +5840,8 @@ export class Supervisor implements GateHost {
         // failed recovery stays suspended and never schedules replacements.
         attempt(() => this.externalDispatcher.fenceAgentNow(rt.record.id, "recovery: retire live external scopes; effect unconfirmed"));
         rt.activeRun?.backgroundWait?.wake("interrupt");
+        const drain = this.stopReviewCopy(rt);
+        if (drain) await drain;
         try { await this.broker.cancelJobs(rt.record.id); } catch (e) { failures.push(e); }
         this.broker.retireBackground(rt.record.id);
         attempt(() => this.purgePreparedTickets(rt.record.id));
@@ -6134,7 +6168,8 @@ export class Supervisor implements GateHost {
     if (rt.record.currentTaskRunId !== null && !this.terminalRuns.has(rt.record.currentTaskRunId)) return false;
     if (rt.queue.some((q) => q.gated && !q.dispatched)) return false;
     for (const reviewerId of this.gate.reviewersOf(agentId)) {
-      if (this.agents.get(reviewerId)?.activeRun) return false;
+      const reviewer = this.agents.get(reviewerId);
+      if (reviewer?.activeRun || reviewer?.reviewDrain) return false;
     }
     return true;
   }
@@ -6236,6 +6271,63 @@ export class Supervisor implements GateHost {
     }
   }
 
+  private async prepareReview(rt: AgentRuntime, run: ActiveRun, input: ReviewInput): Promise<string> {
+    const task = this.gate.inspect(run.taskRunId)!;
+    const reviewerIndex = task.reviewerIds.indexOf(rt.record.id);
+    const main = this.agents.get(task.agentId)!;
+    const grants = this.grantsForReload(main, []);
+    const allocation = this.effectiveAllocation(main.record);
+    const git = allocation.git;
+    const controller = new AbortController();
+    const readable = (objects: string) => {
+      const view = this.sandboxOf(main.record, allocation.readRoots);
+      return !view || installedInView(objects, { ...view, writableRoot: allocation.writableRoot, network: false, runtimeRoots: [] });
+    };
+    const authorized = git && main.record.profile === "writer" && main.record.grants.shell && grants.ok && grants.grants.shell &&
+      grants.grants.isolation === rt.record.grants.isolation && [...WRITE_TOOLS, SHELL_TOOL].every(tool => main.record.grants.tools.includes(tool));
+    const prep: ReviewPreparation = {
+      controller,
+      result: authorized && git ? this.reviewCopies.prepare(rt.record.id, git, task.candidate?.commit, readable, controller.signal)
+        : Promise.resolve({ copied: false, reason: "writer shell or workspace unavailable" }),
+    };
+    run.review = prep;
+    const copy = await prep.result;
+    if (rt.activeRun !== run || run.settling || run.interruptRequested || this.suspended || this.disposed || task.terminal) return input.prompt;
+    const report: ReviewCopyReport = {
+      reviewerId: rt.record.id, reviewerIndex, round: task.roundsAdmitted, candidateId: input.candidateId,
+      copied: copy.copied, ...(copy.copied ? {} : { reason: copy.reason }),
+    };
+    this.store.append("gate.review_copy", { agentId: task.agentId, taskRunId: run.taskRunId, ...report });
+    (task.copies ??= []).push(report);
+    if (copy.copied) {
+      prep.access = { path: copy.path, grants: { ...rt.record.grants, tools: [...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL], shell: true } };
+    }
+    return reviewCopyPrompt(input.prompt, copy, git?.workTree ?? allocation.workdir);
+  }
+
+  /** A replacement evaluation cannot inherit an old checkout or race its teardown. */
+  private stopReviewCopy(rt: AgentRuntime): Promise<void> | undefined {
+    if (rt.reviewDrain) return rt.reviewDrain;
+    const run = rt.activeRun;
+    if (!run?.review) return undefined;
+    const preparation = run.review;
+    run.settling = true;
+    preparation.controller.abort();
+    const retire = async () => {
+      try {
+        await this.broker.cancelJobs(rt.record.id, true);
+      } finally {
+        const copy = await preparation.result;
+        if (copy.copied) await this.reviewCopies.remove(rt.record.id);
+      }
+    };
+    rt.reviewDrain = retire().catch(() => this.gate.reviewStopFailed(run.taskRunId)).finally(() => {
+      delete run.review;
+      delete rt.reviewDrain;
+    });
+    return rt.reviewDrain;
+  }
+
   private launchReview(rt: AgentRuntime, input: ReviewInput): void {
     // Admission hold applies to reviewer launches from every path (direct
     // start, capacity wake, parked retry): while held, park without new
@@ -6271,14 +6363,20 @@ export class Supervisor implements GateHost {
     void (async () => {
       try {
         mkdirSync(rt.record.allocation.tmpDir, { recursive: true });
+        const task = this.gate.inspect(input.taskRunId)!;
+        const requested = task.spec.reviewers[task.reviewerIds.indexOf(rt.record.id)]?.run;
+        const prompt = requested ? await this.prepareReview(rt, run, input) : input.prompt;
+        if (requested && (rt.activeRun !== run || run.settling || run.interruptRequested || this.disposed || this.suspended || task.terminal)) return;
         const worker = await this.launchWorker(rt);
         // Re-check AFTER the launch await at the actual send boundary: a
         // shutdown or recover that landed mid-launch holds the root now, so
         // the fresh worker must not be prompted. Park visibly without model
         // cost — but only while this run still owns the runtime; a newer
         // run or worker owns its own boundary and must not be disturbed.
+        if (requested && (rt.activeRun !== run || rt.worker !== worker || run.settling || run.interruptRequested || task.terminal)) return;
         const postLaunchHold = this.admissionHoldError();
         if (postLaunchHold !== null) {
+          if (requested) await this.stopReviewCopy(rt);
           if (rt.activeRun === run && rt.worker === worker) {
             rt.pendingReview = input;
             rt.record.observed = "queued";
@@ -6294,7 +6392,7 @@ export class Supervisor implements GateHost {
           }
           return;
         }
-        const res = await this.initializeWorker(worker, { ...this.initPayload(rt, input.prompt, this.workdirOf(rt)), restore: null }, { taskRunId: run.taskRunId, generation });
+        const res = await this.initializeWorker(worker, { ...this.initPayload(rt, prompt, this.workdirOf(rt)), restore: null }, { taskRunId: run.taskRunId, generation });
         if (!res || res.ok !== true) throw new Error(`reviewer initialize rejected: ${res?.message ?? "unknown"}`);
         const thinkingLevel = observedThinkingLevel(res.thinkingLevel);
         this.registerHistory(rt, res.sessionId, res.sessionFile, "review", input.taskRunId, null, 0);
@@ -6332,6 +6430,7 @@ export class Supervisor implements GateHost {
   /** A reviewer execution ended: a missing committed decision is a gate error. */
   private reviewerSettled(rt: AgentRuntime, why: string, usage: UsageDetail | undefined): void {
     if (!rt.activeRun) return;
+    this.stopReviewCopy(rt);
     const run = rt.activeRun;
     rt.activeRun = null;
     rt.streaming = null;
@@ -6372,6 +6471,8 @@ export class Supervisor implements GateHost {
       rt.record.residency = "unloaded";
     } catch (e) {
       this.reportFailure(e);
+    } finally {
+      if (rt.reviewDrain) await rt.reviewDrain;
     }
   }
 
@@ -6629,7 +6730,7 @@ export class Supervisor implements GateHost {
       depth: r.depth,
       profile: r.profile,
       isolation: r.grants.isolation,
-      workdir: r.allocation.workdir,
+      workdir: rt.activeRun?.review?.access?.path ?? r.allocation.workdir,
       externalTools: [...(r.grants.externalTools ?? [])],
       ...((view === "status" || view === "list") && rt.lastResult?.facts ? { lastFacts: factsView(rt.lastResult.facts, view === "status") } : {}),
       ...(agentStatement ? { agentStatement } : {}),

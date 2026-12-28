@@ -18,6 +18,7 @@ import { err } from "./errors.ts";
 import { isDigestSpec } from "../../task-digest/index.ts";
 import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } from "./tools.ts";
 import type { StreamedCheckResult } from "./broker.ts";
+import type { ReviewCopyReport } from "./review-copy.ts";
 import type { RunStore } from "./store.ts";
 import type { AgentReferences } from "./references.ts";
 import type { SupervisorPolicy } from "./policy.ts";
@@ -199,6 +200,7 @@ interface PanelReview {
 }
 
 interface GateTaskState {
+  copies?: ReviewCopyReport[];
   agentId: AgentId;
   taskRunId: TaskRunId;
   taskText: string;
@@ -786,14 +788,22 @@ export class GateController {
     return task.feedback.filter((f) => round === null || f.round === round).sort((a, b) => a.round - b.round || a.reviewerIndex - b.reviewerIndex);
   }
 
+  reviewStopFailed(taskRunId: TaskRunId): void {
+    const task = this.tasks.get(taskRunId);
+    if (task && !task.terminal) this.terminateQuietly(task, "gate_error", "reviewer command stop or copy cleanup unconfirmed");
+  }
+
   report(taskRunId: TaskRunId): { text: string; count: number } {
     const task = this.tasks.get(taskRunId);
     if (!task) return { text: "", count: 0 };
     const feedback = this.orderedFeedback(task, null);
-    return { count: feedback.length, text: feedback.map((f) => {
+    const copies = (task.copies ?? []).map(c =>
+      `Round ${c.round} · reviewer ${c.reviewerIndex + 1} · ${c.candidateId}: ${c.copied ? "disposable checkout" : `read-only: ${c.reason}`}`);
+    const reports = feedback.map((f) => {
       const model = task.spec.reviewers[f.reviewerIndex]!.model;
       return `## Round ${f.round} · reviewer ${f.reviewerIndex + 1} · ${model.provider}/${model.id} · ${this.host.refs.short("agent", f.reviewerId)}\nCandidate ${f.candidateId}\n${f.verdict ? JSON.stringify(f.verdict, null, 2) : `Review failed: ${f.error}`}`;
-    }).join("\n\n") };
+    });
+    return { count: feedback.length, text: [...copies, ...reports].join("\n\n") };
   }
 
   private applying(task: GateTaskState, review: PanelReview, application: number): boolean {
@@ -1159,6 +1169,7 @@ export class GateController {
    * nothing is re-admitted or re-applied.
    */
   importTask(restored: {
+    copies?: ReviewCopyReport[];
     agentId: AgentId;
     taskRunId: TaskRunId;
     taskText: string;
