@@ -32,7 +32,7 @@ import { checkoutDirectories, directoryChain } from "../../child-context/filesys
 import { ChildContextReceipts, parseContextStart, planChildContext } from "./child-context.ts";
 import { EMPTY_INSTRUCTIONS, instructionHash, parseSelection } from "./instructions.ts";
 import { ISOLATION_LEVELS } from "./types.ts";
-import { ALL_TOOLS_SET, intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, validateSchedulerLimits, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
+import { ALL_TOOLS_SET, LEGACY_CHECK_CEILING_MS, intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, validateSchedulerLimits, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
 import { GoverningToolDispatcher, type GoverningRegistry } from "./external-dispatcher.ts";
 import { snapshotGoverningHandles } from "./governing-runtime.ts";
 import type { DelegatedCall } from "./delegated-call.ts";
@@ -40,7 +40,7 @@ import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./pro
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
 import { BwrapToolExecutor, HostToolExecutor, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
-import { BASH_MAX_TIMEOUT_MS, backgroundArgs, toolSetDescription, TOOL_RESULT_MAX, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
+import { backgroundArgs, toolSetDescription, TOOL_RESULT_MAX, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
 import type {
   AgentId,
   AgentRecord,
@@ -6279,7 +6279,7 @@ export class Supervisor implements GateHost {
     if (this.gate.inspect(expectedTaskRunId)?.terminal) throw err("STALE_GENERATION", "check targets a terminal gated run");
     const invalid = checkTimeoutError(check.id, check.timeoutMs, this.policy);
     if (invalid) throw invalid;
-    if (check.timeoutMs > BASH_MAX_TIMEOUT_MS || check.digest !== undefined) {
+    if (check.timeoutMs > LEGACY_CHECK_CEILING_MS || check.digest !== undefined) {
       const result = await this.broker.runStreamedCheck({
         agentId, taskRunId: expectedTaskRunId, generation: rt.record.executionGeneration,
         sandbox: this.sandboxOf({ ...rt.record, allocation: alloc }, [writable], [writable]),

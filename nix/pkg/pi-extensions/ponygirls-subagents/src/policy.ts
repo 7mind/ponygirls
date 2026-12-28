@@ -25,7 +25,6 @@
  */
 
 import { backgroundTaskPolicy, type BackgroundTaskPolicy } from "./background.ts";
-import { BASH_MAX_TIMEOUT_MS } from "./tools.ts";
 import { err } from "./errors.ts";
 import { DEFAULT_LIMITS, type SchedulerLimits } from "./scheduler.ts";
 import { ISOLATION_LEVELS, type AgentProfile, type GrantSet, type Isolation, type RepoGrant } from "./types.ts";
@@ -53,6 +52,7 @@ export const RESERVED_CHILD_TOOLS = [
   "manage_gate",
 ] as const;
 
+export const LEGACY_CHECK_CEILING_MS = 600_000;
 export const ALL_TOOLS_SET = "all";
 export type ToolSets = Record<string, string[]>;
 
@@ -137,7 +137,7 @@ export function defaultSupervisorPolicy(): SupervisorPolicy {
     latestModelsOnly: true,
     gateBypassAllowed: false,
     gateMaxRoundsCeiling: 3,
-    gateCheckTimeoutCeilingMs: BASH_MAX_TIMEOUT_MS,
+    gateCheckTimeoutCeilingMs: LEGACY_CHECK_CEILING_MS,
     toolNetwork: false,
     allowedTools: [],
     toolSets: {},

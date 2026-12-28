@@ -27,14 +27,14 @@ import { requestPromptCachePreference } from "../prompt-cache-preference.ts";
 import type { GateSpecInput, ReviewSpecInput } from "./src/gate.ts";
 import { instructionsFromPromptOptions, parseSelection } from "./src/instructions.ts";
 import { backgroundTaskPolicy } from "./src/background.ts";
-import { SCHEDULER_LIMIT_KEYS, defaultSupervisorPolicy, validateAllowedTools, validateDefaultToolSets, validateToolSets, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
+import { SCHEDULER_LIMIT_KEYS, LEGACY_CHECK_CEILING_MS, defaultSupervisorPolicy, validateAllowedTools, validateDefaultToolSets, validateToolSets, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
 import { DEFAULT_LIMITS, type SchedulerLimits } from "./src/scheduler.ts";
 import { BackendRegistry, registerBackendHost } from "./src/backends.ts";
 import { GoverningModels } from "./src/parent-models.ts";
 import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
-import { BASH_MAX_TIMEOUT_MS, MAX_TIMER_MS, DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, toolSetDescription, waitParameters } from "./src/tools.ts";
+import { MAX_TIMER_MS, DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, toolSetDescription, waitParameters } from "./src/tools.ts";
 import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, BADGE_GLYPH, agentPaneRows, agentsBadge, agentsOverview, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
@@ -239,7 +239,7 @@ export default function (pi: ExtensionAPI): void {
     registered = e instanceof Error ? e : new Error(String(e));
     registered.message += ". Correct subagents-policy.json, then reload Pi with /reload.";
   }
-  const checkCeiling = registered instanceof Error ? BASH_MAX_TIMEOUT_MS : registered.policy.gateCheckTimeoutCeilingMs;
+  const checkCeiling = registered instanceof Error ? LEGACY_CHECK_CEILING_MS : registered.policy.gateCheckTimeoutCeilingMs;
   const fingerprint = registered instanceof Error ? null : policyFingerprint(registered);
   const capacityPreferences = new CapacityPreferences(agentBaseDir(), capacityPreferenceFiles, record => pi.appendEntry(CAPACITY_SESSION_SETTING, record));
   let settingsView = new ScopedSettingsView("fullscreen");
