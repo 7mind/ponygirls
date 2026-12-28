@@ -9,6 +9,7 @@ import { MemoryIdStore } from "../../model-ids.ts";
 import { AgentReferences } from "../src/references.ts";
 import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
 import { MAX_TEXT_BYTES } from "../src/protocol.ts";
+import { resolveExe } from "../src/sandbox.ts";
 import { BASH_MAX_TIMEOUT_MS, REVIEW_FILE_SCRIPTS, TOOL_RESULT_MAX } from "../src/tools.ts";
 import { captureCandidateCommit, GitWorkspaceManager } from "../src/workspace.ts";
 import { approve, gateSpec, mkSup, revise, terminals } from "./ctl-worker.ts";
@@ -87,7 +88,7 @@ test("detached reviewer Git uses the frozen object, independent metadata and no 
   assert.equal(git(copy, "remote"), "");
   git(copy, "switch", "-c", "reviewer-only");
   writeFileSync(join(copy, "tracked"), "mine");
-  const localGit = (...args: string[]) => execFileSync("git", ["-c", "user.useConfigOnly=true", ...args], {
+  const localGit = (...args: string[]) => execFileSync(resolveExe("git"), ["-c", "user.useConfigOnly=true", ...args], {
     cwd: copy, env: { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }, timeout: 5000, stdio: "pipe",
   });
   localGit("stash", "push");
