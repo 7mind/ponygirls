@@ -144,6 +144,7 @@ export interface CandidateRecord {
 
 export interface GateFinding {
   id: string;
+  returns?: string;
   target: string;
   problem: string;
   requiredChange: string;
@@ -344,6 +345,7 @@ export function validateGateDecision(
   assignedCandidateId: string,
   manifestPaths: Set<string>,
   checkIds: Set<string>,
+  previousBlockers?: ReadonlySet<string>,
 ): { ok: true; decision: GateDecisionInput } | { ok: false; error: ReturnType<typeof err> } {
   if (typeof raw !== "object" || raw === null) {
     return { ok: false, error: err("GATE_PROTOCOL_ERROR", "decision must be an object") };
@@ -368,6 +370,9 @@ export function validateGateDecision(
     for (const f of list) {
       if (typeof f !== "object" || f === null) return { ok: false, error: err("GATE_PROTOCOL_ERROR", `${what} entries must be objects`) };
       const finding = f as Record<string, unknown>;
+      if (Object.hasOwn(finding, "returns") && (what !== "blockers" || typeof finding.returns !== "string" || !previousBlockers?.has(finding.returns))) {
+        return { ok: false, error: err("GATE_PROTOCOL_ERROR", "returns must reference your own blocker from the previous round of this recheck") };
+      }
       for (const field of ["id", "target", "problem", "requiredChange"] as const) {
         if (typeof finding[field] !== "string" || (finding[field] as string).length === 0) {
           return { ok: false, error: err("GATE_PROTOCOL_ERROR", `finding.${field} must be nonempty`) };
@@ -420,6 +425,9 @@ export function validateGateDecision(
       ok: true,
       decision: { schemaVersion: 1, candidateId: assignedCandidateId, decision: "revise", blockers: blockers.findings as [GateFinding, ...GateFinding[]], advisories: advisories.findings, ...answer.kept },
     };
+  }
+  if (Array.isArray(d.blockers) && d.blockers.some(f => f && Object.hasOwn(f, "returns"))) {
+    return { ok: false, error: err("GATE_PROTOCOL_ERROR", "only a revise blocker may carry returns") };
   }
   if (typeof d["reason"] !== "string" || !d["reason"]) {
     return { ok: false, error: err("GATE_PROTOCOL_ERROR", "blocked requires a nonempty reason") };
@@ -747,7 +755,9 @@ export class GateController {
     if (member.status !== "running" || member.decisionUsed || member.settled) {
       return { ok: false, error: err("DUPLICATE_REQUEST", "one decision submission per review execution") };
     }
-    const checked = validateGateDecision(rawArgs, task.candidate.candidateId, new Set(task.candidate.fingerprint.files.map((f) => f.path)), new Set(task.spec.checks.map((c) => c.id)));
+    const previous = member.evaluation?.form === "retained" ? task.feedback.find(f => f.round === task.roundsAdmitted - 1 && f.reviewerId === reviewerId)?.verdict : null;
+    const previousBlockers = previous?.decision === "revise" ? new Set(previous.blockers.map(b => b.id)) : undefined;
+    const checked = validateGateDecision(rawArgs, task.candidate.candidateId, new Set(task.candidate.fingerprint.files.map((f) => f.path)), new Set(task.spec.checks.map((c) => c.id)), previousBlockers);
     this.recordFeedback(task, member, checked.ok ? checked.decision : null, checked.ok ? null : checked.error.message, snapshot);
     return checked.ok ? { ok: true } : { ok: false, error: checked.error };
   }
@@ -843,6 +853,29 @@ export class GateController {
     }).join("\n\n") };
   }
 
+  /** Link raw reviewer IDs, never the panel-prefixed IDs used in repair prompts. */
+  private secondReturn(task: GateTaskState): string | null {
+    const round = task.roundsAdmitted;
+    if (round < 3) return null;
+    for (const current of this.orderedFeedback(task, round)) {
+      if (current.evaluation?.form !== "retained" || current.verdict?.decision !== "revise") continue;
+      const previous = task.feedback.find(f => f.round === round - 1 && f.reviewerId === current.reviewerId);
+      if (previous?.evaluation?.form !== "retained" || previous.verdict?.decision !== "revise") continue;
+      const initial = task.feedback.find(f => f.round === round - 2 && f.reviewerId === current.reviewerId)?.verdict;
+      if (initial?.decision !== "revise") continue;
+      const middle = new Map(previous.verdict.blockers.map(b => [b.id, b]));
+      const roots = new Set(initial.blockers.map(b => b.id));
+      for (const b of current.verdict.blockers) {
+        if (!b.returns) continue;
+        const link = middle.get(b.returns);
+        if (!link?.returns || !roots.has(link.returns)) continue;
+        const chain = [link.returns, link.id, b.id].map((id, i) => `round ${round - 2 + i}: ${id}`).join(" → ");
+        return `reviewer ${current.reviewerIndex + 1} (${this.host.refs.short("agent", current.reviewerId)}) returned a blocker twice: ${chain}`;
+      }
+    }
+    return null;
+  }
+
   private applying(task: GateTaskState, review: PanelReview, application: number): boolean {
     return !task.terminal && task.review === review && review.status === "decided" && review.application === application;
   }
@@ -871,6 +904,11 @@ export class GateController {
       return;
     }
     // revise
+    const chain = this.secondReturn(task);
+    if (chain) {
+      this.terminate(task, "review_limit_reached", chain);
+      return;
+    }
     task.previousFindings = [...decision.blockers, ...decision.advisories];
     if (task.spec.maxRounds !== null && task.roundsAdmitted >= task.spec.maxRounds) {
       this.terminate(task, "review_limit_reached", `valid revise at round ${task.roundsAdmitted}; no repair dispatched`);
@@ -883,7 +921,7 @@ export class GateController {
     task.repairReserved = true;
     const criticism = [
       `${REPAIR_PREFIX} ${task.candidate.candidateId} (round ${task.roundsAdmitted}):`,
-      ...decision.blockers.map((b) => `- [${b.id}] ${b.target}: ${b.problem} Required: ${b.requiredChange} (evidence: ${b.evidenceRefs.join(", ")})`),
+      ...decision.blockers.map((b) => `- [${b.id}]${b.returns ? ` (returns ${b.returns})` : ""} ${b.target}: ${b.problem} Required: ${b.requiredChange} (evidence: ${b.evidenceRefs.join(", ")})`),
       ...(decision.advisories.length > 0
         ? [`Advisories (do not block):`, ...decision.advisories.map((a) => `- [${a.id}] ${a.target}: ${a.problem}`)]
         : []),

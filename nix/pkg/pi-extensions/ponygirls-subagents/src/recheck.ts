@@ -56,6 +56,7 @@ export function recheckPrompt(before: WorkspaceFingerprint, after: WorkspaceFing
   ].map(s => ({ ...s, limit: Math.min(s.limit, s.rows.length) }));
   const fixed = [
     "Check each of your blockers against the corrections and read what the corrections changed. This is not a new full pass. Only a correction or a returning blocker can justify a blocker; report other observations as advisories.",
+    'If your correction request remains unresolved, mark the blocker with returns: "<your prior blocker id>". The second consecutive return stops the gate.',
     "Your previous blockers (id and target):", ...blockers.map(finding),
   ];
   for (;;) {

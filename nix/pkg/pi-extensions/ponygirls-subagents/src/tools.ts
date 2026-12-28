@@ -127,7 +127,7 @@ function hostPlace(isolation: Isolation): { own: string; workdir: string } | nul
  * nothing confines them (sandbox.ts HostToolExecutor), so a host child is never told of a sandbox, a view or a
  * private home: a child that believed in them deleted files in the user's home directory.
  */
-export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Isolation, toolSetsDescription?: string): ToolSpec<S> {
+export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Isolation, toolSetsDescription?: string, recheck?: boolean): ToolSpec<S> {
   const host = hostPlace(isolation);
   const reads = host === null ? "inside your workspace view" : "on the host";
   switch (name) {
@@ -230,21 +230,23 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
         }, { additionalProperties: false }),
       };
     case "submit_gate_decision": {
-      const finding = T.Object({
+      const finding = {
         id: T.String(),
         target: T.String(),
         problem: T.String(),
         requiredChange: T.String(),
         evidenceRefs: T.Array(T.String()),
-      });
+      };
+      const advisory = T.Object(finding);
+      const blocker = recheck ? T.Object({ ...finding, returns: T.Optional(T.String({ description: "ID of your own unresolved blocker from the preceding round; a second return ends the gate." })) }) : advisory;
       return {
         description: "Submit your single structured review decision. approve: advisories only. revise: at least one blocker. blocked: reason plus missingPrerequisites. Exactly one submission per review.",
         parameters: T.Object({
           schemaVersion: T.Integer({ description: "Always 1" }),
           candidateId: T.String({ description: "The candidate id named in the review prompt" }),
           decision: T.Union([T.Literal("approve"), T.Literal("revise"), T.Literal("blocked")]),
-          blockers: T.Optional(T.Array(finding)),
-          advisories: T.Optional(T.Array(finding)),
+          blockers: T.Optional(T.Array(blocker)),
+          advisories: T.Optional(T.Array(advisory)),
           reason: T.Optional(T.String()),
           missingPrerequisites: T.Optional(T.Array(T.String())),
         }),

@@ -343,3 +343,98 @@ test("scripted SDK workers carry a verdict pin over IPC and continue the same se
   assert.equal(sessions[0]!.sessionFile, sessions[1]!.sessionFile);
   assert.equal(handles.length, 2);
 });
+
+function revision(round: number, id: string, previous?: string) {
+  return { ...revise(`candidate-${round}`), blockers: [{ ...finding(id), ...(previous ? { returns: previous } : {}) }] };
+}
+
+for (const limit of [3, 5, null]) test(`second consecutive return stops the gate before another repair at limit ${limit}`, async t => {
+  const h = await first(t, { ...retained, maxRounds: limit });
+  await h.one.decide(revision(1, "origin"));
+  await repair(h.writer, 2);
+  const two = await h.reviewer(h.reviewerId, 1);
+  assert.equal((await two.decide(revision(2, "unresolved", "origin"))).isError, false);
+  await until(() => h.writer.generation === 3);
+  const criticism = h.writer.delivered.at(-1)!.text;
+  assert.ok(criticism.includes("origin") && criticism.includes("unresolved"));
+  h.writer.settle();
+  const three = await h.reviewer(h.reviewerId, 2);
+  await three.decide(revision(3, "again", "unresolved"));
+  await until(() => !!h.task.terminal);
+  assert.equal(h.task.terminal, "review_limit_reached");
+  assert.equal(h.task.feedback.length, 3);
+  assert.equal(h.writer.delivered.length, 2);
+  const end = h.records().find(r => r.kind === "task.terminal")!;
+  assert.ok(end.seq > h.records().findLast(r => r.kind === "gate.decision")!.seq);
+  const detail = String(end.body.detail);
+  assert.ok(detail.includes("origin") && detail.indexOf("origin") < detail.indexOf("unresolved") && detail.indexOf("unresolved") < detail.indexOf("again"));
+});
+
+test("returning a new round-two finding in round three does not count as a second return", async t => {
+  const h = await first(t, { ...retained, maxRounds: 5 });
+  await h.one.decide(revision(1, "origin"));
+  await repair(h.writer, 2);
+  const two = await h.reviewer(h.reviewerId, 1);
+  await two.decide({ ...revision(2, "other"), blockers: [...revision(2, "repeat", "origin").blockers, finding("other")] });
+  await repair(h.writer, 3);
+  const three = await h.reviewer(h.reviewerId, 2);
+  await three.decide(revision(3, "new", "other"));
+  await repair(h.writer, 4);
+  await (await h.reviewer(h.reviewerId, 3)).decide(approve("candidate-4"));
+  await until(() => h.task.terminal === "passed");
+});
+
+for (const variant of ["ordinary", "first", "fresh", "advisory id", "peer id", "unknown", "advisory field"]) {
+  test(`invalid returns (${variant}) is a protocol failure, not a missing verdict retry`, async t => {
+    const h = await first(t, { reviewers: [variant === "ordinary" ? gateSpec() : retained, gateSpec()] });
+    const peer = h.task.reviewerIds[1]!;
+    let worker = h.one;
+    const round = variant === "first" ? 1 : 2;
+    if (round === 2) {
+      if (variant === "fresh") h.control.tokens = 800;
+      await h.one.decide({ ...revision(1, "own"), advisories: [finding("notice")] });
+      await (await h.reviewer(peer, 0)).decide(revision(1, "foreign"));
+      await repair(h.writer, 2);
+      worker = await h.reviewer(h.reviewerId, 1);
+    }
+    const ref = variant === "advisory id" ? "notice" : variant === "peer id" ? "foreign" : variant === "unknown" ? "missing" : "own";
+    const verdict = variant === "advisory field" ? { ...approve("candidate-2"), advisories: [{ ...finding("other"), returns: ref }] }
+      : revision(round, "repeated", ref);
+    const reply = await worker.decide(verdict);
+    assert.ok(reply.isError && reply.content.includes("GATE_PROTOCOL_ERROR"));
+    assert.equal(h.task.terminal, null);
+    await (await h.reviewer(peer, round - 1)).decide(approve(`candidate-${round}`));
+    await until(() => h.task.terminal === "gate_error");
+    assert.equal(h.byId(h.reviewerId).length, round);
+    assert.equal(h.records().filter(r => r.kind === "gate.review_failed").length, 1);
+  });
+}
+
+test("restart between rounds preserves the reviewer's conversation and return chain", async t => {
+  const h = await first(t, { ...retained, maxRounds: null });
+  await h.one.decide(revision(1, "old"));
+  await repair(h.writer, 2);
+  const second = await h.reviewer(h.reviewerId, 1);
+  await second.decide(revision(2, "middle", "old"));
+  await until(() => h.writer.generation === 3);
+  const records = h.records();
+  const cut = records.find(r => r.kind === "gate.repair_command" && r.body.reviewId === "review-2")!;
+  const snapshot = new InMemoryRunStore("root-1");
+  for (const r of records) if (r.seq < cut.seq) snapshot.append(r.kind, r.body);
+  await h.sup.shutdown();
+  const reopened = h.open(snapshot);
+  await reopened.sup.recover();
+  await reopened.sup.manageGate("governor", { kind: "resume_review", taskRunId: h.taskRunId, reviewId: "review-2" }, "resume");
+  await until(() => reopened.byId(h.agentId)[0]?.generation === 3);
+  reopened.byId(h.agentId)[0]!.settle();
+  const three = await reopened.reviewer(h.reviewerId, 0);
+  assert.equal(three.sessionFile, second.sessionFile);
+  assert.ok(three.delivered[0]!.text.includes("middle"));
+  await three.decide(revision(3, "last", "middle"));
+  await until(() => terminals(reopened.sup, h.taskRunId).length === 1);
+  assert.deepEqual(terminals(reopened.sup, h.taskRunId), ["review_limit_reached"]);
+  assert.equal(reopened.records().filter(r => r.kind === "gate.repair_command").length, 2);
+  const reviews = reopened.sup.transcript("governor", h.reviewerId).reviews;
+  assert.equal(reviews.length, 3);
+  assert.ok(reviews[2]!.startByte! > reviews[1]!.startByte! && reviews[1]!.startByte! > reviews[0]!.startByte!);
+});
