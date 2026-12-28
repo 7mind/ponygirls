@@ -2,7 +2,7 @@ import { isUtf8 } from "node:buffer";
 import { closeSync, constants, openSync, readSync, writeSync } from "node:fs";
 import defaults from "./background-defaults.json" with { type: "json" };
 import { err } from "./errors.ts";
-import { TASK_STOP_BOUND_MS, type ToolExecutor, type ToolJobResult, type ToolJobSpec } from "./sandbox.ts";
+import { TASK_STOP_BOUND_MS, type ToolExecutor, type ToolJobResult, type ToolJobSpec, type TaskStream } from "./sandbox.ts";
 
 export interface BackgroundLimits {
   perAgent: number;
@@ -115,11 +115,11 @@ export class TaskRunner {
     this.limits = limits;
   }
 
-  start(executor: ToolExecutor, spec: ToolJobSpec): void {
+  start(executor: ToolExecutor, spec: ToolJobSpec, observe?: TaskStream["output"]): void {
     try {
       this.fd = openSync(this.logPath, "wx", 0o600);
       this.lifetime = setTimeout(() => this.stop("timeout"), spec.timeoutMs);
-      const task = {
+      const task: TaskStream = {
         signal: this.controller.signal,
         launched: () => { this.started = true; this.launch.resolve(true); },
         draining: () => {
@@ -127,7 +127,10 @@ export class TaskRunner {
           clearTimeout(this.lifetime);
           clearTimeout(this.stopDeadline);
         },
-        output: (bytes: Buffer) => this.capture(bytes),
+        output: (bytes, source) => {
+          this.capture(bytes);
+          observe?.(bytes, source);
+        },
       };
       void executor.exec({ ...spec, task }).then(result => this.finish(result, result.stderr), e => this.finish(null, String(e)));
     } catch (e) {
