@@ -421,7 +421,7 @@ export default function (pi: ExtensionAPI): void {
       policySchedulerOverrides: schedulerOverrides, retiring: null, historyAbort: new AbortController(),
       // Start at the journal end: history from an earlier attachment is not redelivered.
       notices: new NoticeDelivery(
-        { noticesSince: (cursor, limit) => binding.supervisor.noticesSince(cursor, limit) },
+        { noticesSince: (cursor, limit, flushHeld) => binding.supervisor.noticesSince(cursor, limit, flushHeld) },
         noticeSink(ctx),
         store.durableSeq(),
       ),

@@ -1,0 +1,278 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { NoticeDelivery, type NoticeMessage, type NoticeSink } from "../src/notice-delivery.ts";
+import { parseNotices } from "../src/render.ts";
+import { FileRunStore } from "../src/store.ts";
+import type { SpawnParams, SpawnResult } from "../src/supervisor.ts";
+import type { Notify } from "../src/types.ts";
+import { approve, blocked, gateSpec, mkSup, terminals, tick } from "./ctl-worker.ts";
+import { testDir } from "./test-dirs.ts";
+
+class Sink implements NoticeSink {
+  readonly messages: NoticeMessage[] = [];
+  readonly errors: unknown[] = [];
+  rejectPage = 0;
+  submit(message: NoticeMessage): void {
+    if (this.messages.length + 1 === this.rejectPage) throw new Error("ingress rejected");
+    this.messages.push(message);
+  }
+  error(error: unknown): void { this.errors.push(error); }
+}
+
+function fixture(t: TestContext, options: Parameters<typeof mkSup>[0]) {
+  const sink = new Sink();
+  let pump: NoticeDelivery;
+  const { sup, byAgent, executors } = mkSup({ ...options, onChange: () => { options.onChange?.(); pump.changed(); } });
+  pump = new NoticeDelivery(sup, sink, sup.runStore.durableSeq());
+  pump.changed();
+  const stop = async () => { pump.dispose(); await sup.shutdown(); };
+  t.after(stop);
+  const spawn = (taskName: string, notify?: Notify, extra?: Partial<SpawnParams>) =>
+    sup.spawn("governor", { taskName, profile: "reader", message: "work", notify, ...extra }, `spawn-${taskName}`);
+  const pages = () => sink.messages.map(message => parseNotices(message.content[0]!.text));
+  const runs = () => pages().map(page => page.map(n => n.kind === "ended" ? sup.refs.resolve("run", n.taskRunId) : n.kind));
+  const settle = async (agent: { agentId: string }, status?: string) => {
+    byAgent(agent.agentId).at(-1)!.settle(status);
+    await tick();
+  };
+  return { sup, byAgent, executors, pump, sink, spawn, pages, runs, settle, stop };
+}
+
+test("explicit outcome is the same command as omission, not a held or duplicated run", async t => {
+  const { sup, spawn, settle, runs } = fixture(t, {});
+  const a = await spawn("a");
+  assert.equal((await spawn("a", "outcome")).taskRunId, a.taskRunId);
+  const b = await spawn("b", "outcome");
+  await assert.rejects(spawn("b", "failure"), /DUPLICATE_REQUEST/);
+  const queued = await sup.sendMessage("governor", a.agentId, "task", "again", { notify: "outcome" }, "again");
+  assert.deepEqual(await sup.sendMessage("governor", a.agentId, "task", "again", {}, "again"), queued);
+  await settle(a);
+  await settle(b);
+  assert.deepEqual(runs(), [[a.taskRunId], [b.taskRunId]]);
+});
+
+for (const order of ["abl", "bal", "alb", "bla", "lab", "lba"]) {
+  test(`held successes and a loud end in order ${order} drain once at each wake`, async t => {
+    const { spawn, settle, runs } = fixture(t, {});
+    const agents = new Map<string, SpawnResult>();
+    for (const name of "abl") agents.set(name, await spawn(name, name === "l" ? "outcome" : "failure"));
+    const expected: string[][] = [], batch: string[] = [];
+    for (const name of order) {
+      const agent = agents.get(name)!;
+      await settle(agent);
+      batch.push(agent.taskRunId);
+      if (name === "l" || name === order.at(-1)) expected.push(batch.splice(0));
+      assert.deepEqual(runs(), expected);
+    }
+  });
+}
+
+test("a pass waits, a block, failure and interruption wake even with other work running", async t => {
+  const { sup, spawn, settle, byAgent, runs } = fixture(t, {});
+  await spawn("busy");
+  const gated = async (name: string, verdict: typeof approve) => {
+    const agent = await spawn(name, "failure", { gate: gateSpec(2) });
+    await settle(agent);
+    const reviewer = sup.gateController.inspect(agent.taskRunId)!.reviewerId!;
+    await byAgent(reviewer)[0]!.decide(verdict("candidate-1"));
+    await tick();
+    return agent.taskRunId;
+  };
+  const pass = await gated("pass", approve);
+  assert.deepEqual(terminals(sup, pass), ["passed"]);
+  assert.deepEqual(runs(), []);
+  const block = await gated("block", blocked);
+  assert.deepEqual(terminals(sup, block), ["gate_blocked"]);
+  assert.deepEqual(runs(), [[pass, block]]);
+  for (const status of ["failed", "interrupted", "uncertain"]) {
+    const agent = await spawn(status, "failure");
+    await settle(agent, status);
+    assert.deepEqual(runs().at(-1), [agent.taskRunId]);
+  }
+});
+
+test("none hides even failures at idle without hiding the outcome from either join, status or result", async t => {
+  const { sup, spawn, settle, runs } = fixture(t, {});
+  const agent = await spawn("quiet", "none");
+  const tree = sup.wait("governor", 0, 1000, null, "all_settled");
+  const target = sup.wait("governor", 0, 1000, [agent], "any_settled");
+  await settle(agent, "failed");
+  for (const joined of await Promise.all([tree, target])) {
+    assert.equal(joined.reason, "settled");
+    assert.ok(joined.events.some(e => e.taskRunId === agent.taskRunId && e.kind === "task.terminal"));
+  }
+  assert.equal(sup.list("governor")[0]!.taskOutcome, "failed");
+  assert.equal(sup.read("governor", agent.agentId, "result", 0, 20, agent.taskRunId).result!.outcome, "failed");
+  assert.deepEqual(runs(), []);
+});
+
+test("parked startup and follow-up queue defer idle until a final silent end", async t => {
+  const { sup, spawn, settle, runs } = fixture(t, { limits: { maxRunnable: 1 } });
+  const a = await spawn("first", "failure");
+  const b = await spawn("second", "failure");
+  await sup.sendMessage("governor", b.agentId, "task", "last", { notify: "none" }, "last");
+  await settle(a);
+  await settle(b);
+  assert.deepEqual(runs(), []);
+  await settle(b);
+  assert.deepEqual(runs(), [[a.taskRunId, b.taskRunId]]);
+});
+
+test("a review prevents idle until explicitly interrupted, with no reviewer end to wait for", async t => {
+  const { sup, spawn, settle, runs } = fixture(t, {});
+  const main = await spawn("main", "none", { gate: gateSpec(2) });
+  const quiet = await spawn("quiet", "failure");
+  await settle(main);
+  await settle(quiet);
+  assert.deepEqual(runs(), []);
+  await sup.interrupt("governor", sup.gateController.inspect(main.taskRunId)!.reviewerId!, "stop-review");
+  await tick();
+  assert.deepEqual(runs(), [[quiet.taskRunId]]);
+});
+
+test("a silent agent's question releases held runs on reattachment; rejection cannot consume them", async t => {
+  const { sup, spawn, settle, runs, pages, pump, sink, byAgent } = fixture(t, {});
+  const asker = await spawn("asker", "none");
+  const done = await spawn("done", "failure");
+  await settle(done);
+  pump.detach();
+  const question = await byAgent(asker.agentId)[0]!.question();
+  assert.equal(question.isError, false);
+  sink.rejectPage = 1;
+  pump.attach(sink);
+  await tick();
+  assert.ok(sink.errors.length > 0);
+  assert.deepEqual(runs(), []);
+  assert.ok(!sup.runStore.readSince(0, 100).records.some(r => r.kind === "notice.delivered"));
+  pump.detach();
+  sink.rejectPage = 0;
+  pump.attach(sink);
+  await tick();
+  assert.deepEqual(runs(), [[done.taskRunId, "message"]]);
+  assert.ok(pages()[0]!.some(n => n.kind === "message" && n.question));
+  await settle(asker);
+  assert.equal(runs().length, 1);
+});
+
+test("a child controls its own descendants' notices, not its parent's, and can still join", async t => {
+  const { sup, spawn, settle, runs, byAgent } = fixture(t, { policy: p => { p.nesting = true; p.maxDepth = 2; } });
+  const parent = await spawn("parent");
+  const worker = byAgent(parent.agentId)[0]!;
+  const child = JSON.parse((await worker.call("spawn_agent", { task_name: "child", message: "work", profile: "reader", notify: "none" })).content);
+  const upwards = await byAgent(child.agentId)[0]!.call("send_message", { target: "parent", mode: "task", message: "work", notify: "none" });
+  assert.equal(upwards.isError, true);
+  const first = sup.refs.resolve("run", child.taskRunId);
+  const join = sup.wait(parent.agentId, 0, 1000, null, "all_settled");
+  const queued = await worker.call("send_message", { target: child.agentId, message: "again", mode: "task", notify: "outcome" });
+  assert.equal(queued.isError, false);
+  await settle(child);
+  assert.deepEqual((await join).joinTaskRunIds, [first]);
+  assert.deepEqual(runs(), []);
+  await settle(child);
+  assert.deepEqual(runs(), [[sup.refs.resolve("run", JSON.parse(queued.content).taskRunId)]]);
+  await worker.call("send_message", { target: child.agentId, message: "third", mode: "task" });
+  await settle(child);
+  assert.equal(runs().length, 1);
+});
+
+test("fresh replay releases unsubmitted holds from spawn and task override once, not again on second replay", async t => {
+  const dir = testDir("held-ends-");
+  const open = () => fixture(t, { dir, store: new FileRunStore(dir, "root-1") });
+  const before = open();
+  await before.spawn("busy", "none");
+  const a = await before.spawn("a", "failure");
+  const b = await before.spawn("b", "none");
+  const next = await before.sup.sendMessage("governor", b.agentId, "task", "later", { notify: "failure" }, "later");
+  await before.settle(a);
+  await before.settle(b);
+  await before.settle(b);
+  assert.deepEqual(before.runs(), []);
+  await before.stop();
+  const after = open();
+  await after.sup.recover();
+  await tick();
+  assert.deepEqual(after.runs(), [[a.taskRunId, next.taskRunId]]);
+  await after.stop();
+  const again = open();
+  await tick();
+  assert.deepEqual(again.runs(), []);
+});
+
+test("a rejected second page retries only the unaccepted held suffix and its triggering message", async t => {
+  const { sup, spawn, settle, pump, sink, runs } = fixture(t, {});
+  const sender = await spawn("sender", "none");
+  const work = await spawn("work", "failure");
+  const ids = [work.taskRunId];
+  for (let i = 0; i < 21; i++) {
+    const queued = await sup.sendMessage("governor", work.agentId, "task", "next", {}, `next-${i}`);
+    ids.push(queued.taskRunId!);
+  }
+  for (const _id of ids) await settle(work);
+  assert.deepEqual(runs(), []);
+  sink.rejectPage = 2;
+  await sup.sendMessage(sender.agentId, "parent", "note", "update", {}, "note");
+  await tick();
+  pump.detach();
+  assert.deepEqual(runs(), [ids.slice(0, 20)]);
+  assert.ok(sink.errors.length > 0);
+  sink.rejectPage = 0;
+  pump.attach(sink);
+  await tick();
+  assert.deepEqual(runs(), [ids.slice(0, 20), [...ids.slice(20), "message"]]);
+  const cursor = sink.messages.at(-1)!.details.cursor;
+  const wait = sup.wait("governor", cursor, 1000, null, "activity");
+  sup.cancelCallerWaits("governor");
+  assert.deepEqual((await wait).events, [], "a receipt is not worker activity");
+});
+
+test("a volatile alert flushes holds despite unfinished work and keeps its journal cursor", async t => {
+  const { sup, spawn, settle, pump, sink, runs } = fixture(t, {});
+  await spawn("busy");
+  const done = await spawn("done", "failure");
+  await settle(done);
+  const cursor = sup.runStore.durableSeq();
+  pump.storageFailed("fixture disk failure");
+  await tick();
+  assert.equal(sink.messages[0]!.details.volatile, true);
+  assert.equal(sink.messages[0]!.details.cursor, cursor);
+  assert.deepEqual(runs().slice(1), [[done.taskRunId]]);
+});
+
+test("a controller error releases holds without waiting for the busy agent", async t => {
+  let fail = false;
+  const { sup, spawn, settle, runs } = fixture(t, { onChange() {
+    if (fail) { fail = false; throw new Error("observer failed"); }
+  } });
+  await spawn("busy", "none");
+  const done = await spawn("quiet", "failure");
+  await settle(done);
+  fail = true;
+  sup.setSchedulerLimits({ ...sup.capacity().limits, maxRunnable: 2 });
+  await tick();
+  assert.deepEqual(runs(), [[done.taskRunId, "controller_failure"]]);
+});
+
+test("a quarantined silent writer releases holds without its terminal notice", async t => {
+  const { sup, spawn, settle, executors, byAgent, runs } = fixture(t, {});
+  const writer = await spawn("writer", "none", { profile: "writer", isolation: "none" });
+  const done = await spawn("quiet", "failure");
+  await settle(done);
+  executors.host.handler = () => new Promise(() => {});
+  void byAgent(writer.agentId)[0]!.call("bash", { command: "effect" });
+  await tick();
+  const recovery = await sup.recover();
+  assert.ok(recovery.quarantined.includes(writer.agentId));
+  assert.deepEqual(runs(), [[done.taskRunId, "quarantined"]]);
+});
+
+test("a recovery-held manual queue cannot indefinitely postpone an idle notification", async t => {
+  const { sup, spawn, settle, runs } = fixture(t, {});
+  const busy = await spawn("busy", "none");
+  const next = await sup.sendMessage("governor", busy.agentId, "task", "next", {}, "next");
+  const done = await spawn("quiet", "failure");
+  await settle(done);
+  assert.deepEqual(runs(), []);
+  const recovery = await sup.recover();
+  assert.deepEqual(recovery.requeued, [next.taskRunId]);
+  assert.deepEqual(runs(), [[done.taskRunId]]);
+});

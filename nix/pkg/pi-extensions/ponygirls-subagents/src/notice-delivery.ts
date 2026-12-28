@@ -6,8 +6,14 @@ const NOTICE_TEXT_MAX = 48_000;
 const NOTICE_RETRY_DELAY_MS = 100;
 const NOTICE_MAX_ATTEMPTS = 3;
 
+export interface NoticePage {
+  lines: string[];
+  cursor: number;
+  accepted?(): void;
+}
+
 export interface NoticeSource {
-  noticesSince(cursor: number, limit: number): { lines: string[]; cursor: number };
+  noticesSince(cursor: number, limit: number, flushHeld?: boolean): NoticePage;
 }
 
 export interface NoticeMessage {
@@ -33,6 +39,7 @@ export class NoticeDelivery {
   private readonly source: NoticeSource;
   private sink: NoticeSink;
   private attached = true;
+  private flushHeld = false;
   private pendingFailure: string | null = null;
   private deliveredFailure: string | null = null;
 
@@ -66,10 +73,11 @@ export class NoticeDelivery {
               display: true,
               details: { schemaVersion: 1, cursor: this.cursor, volatile: true },
             });
+            this.flushHeld = true;
             this.deliveredFailure = failure;
             this.pendingFailure = null;
           }
-          const { lines, cursor } = this.source.noticesSince(this.cursor, NOTICE_BATCH);
+          const { lines, cursor, accepted } = this.source.noticesSince(this.cursor, NOTICE_BATCH, this.flushHeld);
           if (lines.length > 0) {
             this.sink.submit({
               customType: CUSTOM_NOTICE,
@@ -79,6 +87,8 @@ export class NoticeDelivery {
             });
           }
           this.cursor = cursor;
+          if (lines.length > 0) accepted?.();
+          else this.flushHeld = false;
           this.failures = 0;
           if (lines.length === 0) break;
         }
