@@ -25,6 +25,7 @@ import { Supervisor, TOOL_RESULT_MAX, type AgentView, type CallerId } from "./sr
 import type { PromptCacheRequest } from "./src/cache-window.ts";
 import { requestPromptCachePreference } from "../prompt-cache-preference.ts";
 import type { GateSpecInput, ReviewSpecInput } from "./src/gate.ts";
+import { err } from "./src/errors.ts";
 import { instructionsFromPromptOptions, parseSelection } from "./src/instructions.ts";
 import { backgroundTaskPolicy } from "./src/background.ts";
 import { SCHEDULER_LIMIT_KEYS, defaultSupervisorPolicy, validateAllowedTools, validateDefaultToolSets, validateToolSets, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
@@ -553,12 +554,13 @@ export default function (pi: ExtensionAPI): void {
       renderResult: (result, options, theme, context) => renderSpawnResult(result, options, theme, context),
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
-          const p = params as { task_name: string; message: string; tools?: string[]; scope?: string[]; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
+          const p = params as { task_name: string; message: string; tools?: string[]; scope?: string[]; result?: "record"; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
           const { supervisor, refs } = governing(ctx);
           const spawned = await supervisor.spawn(caller, {
             taskName: p.task_name,
             tools: p.tools,
             scope: p.scope,
+            result: p.result,
             message: p.message,
             profile: p.profile,
             isolation: p.isolation,
@@ -600,6 +602,7 @@ export default function (pi: ExtensionAPI): void {
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
+          if (Object.hasOwn(params, "result")) throw err("INVALID", "result is set only at spawn");
           const p = params as { target: string; message: string; mode: "note" | "steer" | "task"; request_reply?: boolean; reply_to?: string; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput };
           const { supervisor, refs } = governing(ctx);
           const sent = await supervisor.sendMessage(caller, refs.resolve("agent", p.target), p.mode, p.message, {

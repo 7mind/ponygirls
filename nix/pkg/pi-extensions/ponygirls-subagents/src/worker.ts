@@ -31,7 +31,8 @@ import type { Api, AssistantMessage, AssistantMessageEventStream, CredentialStor
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { EventBus, Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
 import { registerStatsCollector } from "../../ponygirls-model-stats-collector.ts";
-import { BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, RESULT_TEXT_MAX, childToolGuidelines, childToolSpec, type TypeBuilder } from "./tools.ts";
+import { parseStatement } from "./structured-result.ts";
+import { SUBMIT_RESULT, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, RESULT_TEXT_MAX, childToolGuidelines, childToolSpec, type TypeBuilder } from "./tools.ts";
 import { instructionHash, parseInstructionSet } from "./instructions.ts";
 import { MAX_PAYLOAD_BYTES, parseRetainedFragments, type RetainedFragment } from "./protocol.ts";
 import { PROTOCOL_VERSION, VERIFIED_SDK_VERSION, type ContextFile, type InstructionSet } from "./types.ts";
@@ -749,7 +750,7 @@ export function shouldSkipPreparation(stopReason: string | null | undefined): bo
   return stopReason === "length";
 }
 /** Control tools are bounded by the supervisor (wait timeouts, lease queues), not by a worker timer. */
-const SUPERVISOR_BOUNDED_TOOLS: ReadonlySet<string> = new Set([...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS]);
+const SUPERVISOR_BOUNDED_TOOLS: ReadonlySet<string> = new Set([...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS, SUBMIT_RESULT]);
 
 export function toolRequestTimer(tool: string, params: unknown, expire: () => void): ReturnType<typeof setTimeout> | undefined {
   if (SUPERVISOR_BOUNDED_TOOLS.has(tool) || (tool === BG_TASK && (params as { action?: string } | null)?.action === "wait")) return undefined;
@@ -1651,9 +1652,13 @@ async function resolveModel(sdk: SdkModules, init: InitializePayload, agentDir: 
  * as the supervisor runs them for this agent, which the worker knows only from `isolation` in its initialize
  * payload; omitted is as "none" (see InitializePayload).
  */
-export function nativeToolDefinition<S>(T: TypeBuilder<S>, init: Pick<InitializePayload, "isolation" | "toolSetsDescription">, name: string): { name: string; label: string; description: string; promptGuidelines: string[]; parameters: S; executionMode: "sequential" } {
+export function nativeToolDefinition<S>(T: TypeBuilder<S>, init: Pick<InitializePayload, "isolation" | "toolSetsDescription">, name: string): { name: string; label: string; description: string; promptGuidelines: string[]; parameters: S; executionMode: "sequential"; prepareArguments?: (args: unknown) => unknown } {
   const spec = childToolSpec(T, name, init.isolation ?? "none", init.toolSetsDescription);
-  return { name, label: name, description: spec.description, promptGuidelines: childToolGuidelines(name), parameters: spec.parameters, executionMode: "sequential" };
+  return {
+    name, label: name, description: spec.description, promptGuidelines: childToolGuidelines(name), parameters: spec.parameters, executionMode: "sequential",
+    // Reject malformed statements before SDK schema validation can coerce their fields.
+    ...(name === SUBMIT_RESULT ? { prepareArguments: parseStatement } : {}),
+  };
 }
 
 async function handleInitialize(env: IpcEnvelope): Promise<void> {

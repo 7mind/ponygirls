@@ -714,10 +714,11 @@ are reused in memory. An unreadable session is excluded with a warning.
 Children see pi's built-in tool names and argument shapes, all executed by
 the supervisor broker: `read`, `grep`, `find`, `ls` (everyone), `write`,
 `edit`, `bash` (writers, in their writer workspace; sandboxed `bash` has no
-network and a read-only runtime `PATH`). Every child also has
+network and a read-only runtime `PATH`). Every ordinary child also has
 `send_message` (to `parent` or its subtree; `request_reply` asks a question
 that preempts the parent's settlement waits), `wait_agent` (releases its
-runnable slot while waiting), `list_agents`, and `read_agent`. Reviewers
+runnable slot while waiting), `list_agents`, and `read_agent`. Readers and
+writers spawned with `result: "record"` also get `submit_result`. Reviewers
 hold only the read tools plus `submit_gate_decision`.
 
 ### Writer background tasks
@@ -1040,6 +1041,15 @@ read such external state immediately before relaying it, including when
 answering a child's question, and to state its source and observation
 time; an earlier result, such as the response that created a merge
 request, is relayed only as history with its age.
+
+For campaign units, pass `result: "record"` to `spawn_agent`. Before the
+final text of each task, the child is asked to call `submit_result` with
+`ready`, `open` and optional `notes`. Read `status.agentStatement` in
+`read_agent view=status` (current run) or on the first `view=result` page
+(the run whose text you are reading). `list_agents` summarizes readiness
+and the open count. A missing statement never changes an outcome or a gate
+verdict. See [worker statements](docs/ponygirls-subagents.md#worker-statements)
+for limits, replay and what fits in a reply.
 
 A result is the child's final text, the first 8,000 characters by default.
 `result_limit` on `spawn_agent` keeps up to 524,288 characters per task run
