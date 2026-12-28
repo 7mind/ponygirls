@@ -107,6 +107,7 @@ export interface UsageTotals {
 export interface ChildContextStart { contributorId: string; data: string | null; verifyInstallation: boolean }
 
 export interface AgentRecord {
+  scope?: string[];
   id: AgentId;
   /** Canonical task path, e.g. "/root/builder". Immutable; never reused. */
   path: string;

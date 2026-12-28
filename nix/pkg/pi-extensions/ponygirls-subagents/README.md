@@ -133,6 +133,43 @@ governing session. The extension never creates, resets, or removes that
 directory; if you remove it, the agent's later tasks fail with
 `WORKSPACE_UNAVAILABLE`.
 
+## Writer scope and observed facts
+
+```text
+spawn_agent(task_name="fix-parser", profile="writer", scope=["src/parser/**", "tests/parser.test.ts"], message="Fix the parser.")
+read_agent(target="<id>", view="status")
+```
+
+`scope` reports changes outside a writer's expected paths. **It never blocks
+writes or affects the gate.** It requires a writable Git workspace and stays
+with the agent across task runs and reloads. Use up to 64 relative `find`
+globs of 1–256 UTF-8 bytes each, without `..` or NUL. A pattern containing
+`/` matches from the worktree root (not necessarily the working directory);
+otherwise it matches basenames anywhere. `[]` reports every changed path.
+Omitting `scope` omits outside-scope reporting.
+
+`list_agents` and `read_agent view=status` show `lastFacts` for the latest
+ended run, even during a follow-up. A Git writer's facts start as
+`pending: true`; neither settlement nor dispatch waits for them. Look for
+`head` (12 hex digits), `clean`, `changed`, `shared`, `outside` (count when
+scoped) and `tasksFailed`. Status also gives `outsideScope` (up to 20 sorted,
+escaped paths) and `outsideOmitted`. Long replies can omit paths or summaries.
+`unavailable` states why Git couldn't be observed, including `sandboxed`:
+there is no host fallback. `tasksIncomplete` means the failure count is unknown.
+
+The supervisor appends `task.facts` **after** `task.terminal`. It records the
+allocation `base`, observed `head`, `dirty` status-entry count, `changed`
+(distinct paths committed since base or dirty/untracked), `shared` and optional
+outside paths/count in `workspace`. `tasks` lists the first 64 background jobs
+(id, label, state, exitCode, signal, durationMs); `tasksOmitted` counts the
+rest. `tasksFailed` counts non-completed jobs across the run's generations.
+
+These are observations, not proof of authorship, correctness or a clean handoff.
+`shared: true` means isolation `none`; other people can change that tree too.
+`overlapped: true` warns that a later run or generation started before collection
+finished and its changes may be included. The head identifies a commit, not a
+verdict. See [limits and recovery](docs/ponygirls-subagents.md#observations-after-settlement).
+
 ## Skills and context files
 
 By default the child receives only explicitly selected skills and context
