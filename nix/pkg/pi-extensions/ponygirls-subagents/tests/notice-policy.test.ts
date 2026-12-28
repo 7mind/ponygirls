@@ -306,3 +306,14 @@ test("a notice awaiting delivery during reload also carries holds that arrive be
   await tick();
   assert.deepEqual(runs(), [[loud.taskRunId, quiet.taskRunId]]);
 });
+
+test("a held line beyond the message text bound is paged, not acknowledged behind a display cut", async t => {
+  const { sup, spawn, settle, pump, sink, runs } = fixture(t, {});
+  const agent = await spawn("quiet", "failure");
+  pump.detach();
+  for (let i = 0; i < 16; i++) sup.runStore.append("agent.quarantined", { agentId: agent.agentId, reason: "x".repeat(3000) });
+  await settle(agent);
+  pump.attach(sink);
+  await tick();
+  assert.deepEqual(runs().flat(), [...Array(16).fill("quarantined"), agent.taskRunId]);
+});

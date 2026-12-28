@@ -3,6 +3,8 @@ import { sanitizeDisplay } from "./display.ts";
 export const CUSTOM_NOTICE = "pi-subagents-notice";
 const NOTICE_BATCH = 20;
 const NOTICE_TEXT_MAX = 48_000;
+const NOTICE_HEADER = "[subagents]\n";
+export const NOTICE_BODY_MAX = NOTICE_TEXT_MAX - NOTICE_HEADER.length;
 const NOTICE_RETRY_DELAY_MS = 100;
 const NOTICE_MAX_ATTEMPTS = 3;
 
@@ -83,7 +85,7 @@ export class NoticeDelivery {
           if (lines.length > 0) {
             this.sink.submit({
               customType: CUSTOM_NOTICE,
-              content: [{ type: "text", text: sanitizeDisplay(`[subagents]\n${lines.join("\n")}`, NOTICE_TEXT_MAX) }],
+              content: [{ type: "text", text: sanitizeDisplay(NOTICE_HEADER + lines.join("\n"), NOTICE_TEXT_MAX) }],
               display: true,
               details: { schemaVersion: 1, cursor },
             });

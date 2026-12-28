@@ -76,7 +76,7 @@ import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, rel
 import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from "./cache-window.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
-import type { NoticePage } from "./notice-delivery.ts";
+import { NOTICE_BODY_MAX, type NoticePage } from "./notice-delivery.ts";
 import { factsView, ProcessWorkspaceObserver, RunObservations, type FactsView, type TaskFacts, type WorkspaceObserver } from "./observations.ts";
 import { validateScope } from "./scope.ts";
 import { AgentReferences, type ReadArgs } from "./references.ts";
@@ -4954,29 +4954,37 @@ export class Supervisor implements GateHost {
     }
   }
 
-  /** The scan cursor may pass held lines. Only successful submission retires them. */
-  noticesSince(cursor: number, limit: number, flushHeld?: boolean): NoticePage {
-    const { records } = this.store.readSince(cursor, Number.MAX_SAFE_INTEGER);
-    const lines: string[] = [];
-    let last = cursor;
-    let through = 0;
-    const release = this.heldEnds.size > 0 && (flushHeld || this.noticesIdle() || records.some(r => this.wakesGovernor(r)));
+  private *noticeRecords(cursor: number, records: JournalRecord[], release: boolean): Iterable<JournalRecord> {
     if (release) {
       // Held history predating the attachment/cursor precedes new journal lines.
       for (const [seq, r] of this.heldEnds) {
-        if (seq > cursor || lines.length >= limit) break;
-        lines.push(this.noticeLine(r));
-        through = seq;
+        if (seq > cursor) break;
+        yield r;
       }
     }
-    for (const r of records) {
+    yield* records;
+  }
+
+  /** The scan cursor may pass held lines. Only successful submission retires them. */
+  noticesSince(cursor: number, limit: number, flushHeld?: boolean): NoticePage {
+    const { records } = this.store.readSince(cursor, Number.MAX_SAFE_INTEGER);
+    const release = this.heldEnds.size > 0 && (flushHeld || this.noticesIdle() || records.some(r => this.wakesGovernor(r)));
+    const lines: string[] = [];
+    let last = cursor;
+    let through = 0;
+    let remaining = NOTICE_BODY_MAX;
+    for (const r of this.noticeRecords(cursor, records, release)) {
       const held = release && this.heldEnds.has(r.seq);
       if (held || this.wakesGovernor(r)) {
         if (lines.length >= limit) break;
-        lines.push(this.noticeLine(r));
+        const line = this.noticeLine(r);
+        // Never acknowledge a held end behind the pump's display cut.
+        if (release && lines.length > 0 && line.length > remaining) break;
+        lines.push(line);
+        remaining -= line.length + 1;
         if (held) through = r.seq;
       }
-      last = r.seq;
+      last = Math.max(last, r.seq);
     }
     if (through === 0) return { lines, cursor: last };
     return { lines, cursor: last, accepted: () => {
