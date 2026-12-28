@@ -69,7 +69,8 @@ function streamedOutput(e: GateCheckEvidence, check: StreamedCheckResult["stream
   const detail = `${signal ? ` signal=${signal}` : ""}${timedOut ? " timedOut=true" : ""}`;
   const text = digest?.status === "ran" ? digest.text
     : digest ? `${digest.note}\n${check.tail}` : sandbox ? check.tail : e.output + (e.outputRemainder ?? "");
-  const log = sandbox ? "Full log not readable from this sandbox." : `Log${logCut ? " (truncated)" : ""}: ${logPath}`;
+  const label = logCut ? "Log (truncated)" : "Log";
+  const log = sandbox ? `${label}: not readable from this sandbox.` : `${label}: ${logPath}`;
   return `- ${e.id}: exit=${e.exitCode}${detail}\n${text}\n${log}`;
 }
 
