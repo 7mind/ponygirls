@@ -271,9 +271,12 @@ it. See [examples](../README.md#writer-background-tasks).
   the supervisor binds just that generation's log directory read-only in
   its sandbox tool views. Logs are retained with the session. Use `read`,
   `grep` or `bg_task read` (byte `offset`, `limit` up to 8192, continue at
-  `nextOffset`). The supervisor drains stdout and stderr in arrival order,
+  `nextOffset`). Pages stop before a split UTF-8 character, except that a
+  limit smaller than the first character returns that whole character to
+  make progress. The supervisor drains stdout and stderr in arrival order,
   keeping at most 16 MiB per log. Later bytes are dropped (`logCut:true`)
-  but still feed the tail (last 2 KiB, at most 30 lines). This bounds
+  but still feed the tail (last 2 KiB, at most 30 lines; a shorter suffix
+  if needed to fit the JSON reply). This bounds
   captured output, not unrelated writes by a host command. Exit code or
   signal, timeout, termination and duration are independent of log text.
 - On settlement (before gate capture), worker loss, interrupt, close,

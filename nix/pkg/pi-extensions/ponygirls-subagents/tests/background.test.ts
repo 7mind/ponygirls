@@ -288,10 +288,57 @@ test("wait deadlines distinguish requested timeout, latest prompt cache window a
   assert.equal((await call(w, wait(id))).state, "completed");
 });
 
+test("read resumes at a UTF-8 boundary even for a limit smaller than the first character", async t => {
+  const { writer } = fixture(t, {});
+  const w = await writer("unicode");
+  const { id } = await call(w, { ...spawn, command: "printf 'aλb🌺'" });
+  await call(w, wait(id));
+  const first = await call(w, { action: "read", id, offset: 0, limit: 2 });
+  assert.equal(first.text, "a");
+  assert.equal(first.nextOffset, 1);
+  let text = first.text, offset = first.nextOffset;
+  for (const next of [3, 4, 8]) {
+    const page = await call(w, { action: "read", id, offset, limit: 1 });
+    text += page.text;
+    assert.equal(page.nextOffset, next);
+    offset = page.nextOffset;
+  }
+  assert.equal(text, "aλb🌺");
+});
+
+test("paging a growing log leaves a partial pipe character for the next read", async t => {
+  const host = new DummyToolExecutor();
+  host.handler = () => new Promise(() => {});
+  const { writer } = fixture(t, { executors: { host, sandbox: new DummyToolExecutor() } });
+  const w = await writer("growing");
+  const { id } = await call(w, spawn);
+  const stream = host.specs[0]!.task!;
+  const bytes = Buffer.from("aλb");
+  stream.output(bytes.subarray(0, 2));
+  const first = await call(w, { action: "read", id, offset: 0 });
+  assert.equal(first.text, "a");
+  stream.output(bytes.subarray(2));
+  const next = await call(w, { action: "read", id, offset: first.nextOffset });
+  assert.equal(next.text, "λb");
+});
+
+test("wait and terminate preserve exit evidence and the true suffix of an oversized escaped tail", async t => {
+  const { writer } = fixture(t, { backgroundLimits: { tailBytes: 40_000 } });
+  const w = await writer("escaped");
+  const { id } = await call(w, { ...spawn, command: "printf '\\001%.0s' {1..40000}; printf '🌺END'; exit 7" });
+  for (const args of [wait(id), { action: "terminate", id }]) {
+    const result = await call(w, args);
+    assert.equal(result.exitCode, 7);
+    assert.equal(result.state, "failed");
+    assert.equal(result.replyCut, true);
+    assert.match(result.tail, /^\x01+🌺END$/);
+  }
+});
+
 test("read/list keep byte offsets, bounded JSON, and cut evidence even when escaped output exceeds a page", async t => {
   const { writer } = fixture(t, { backgroundLimits: { logBytes: 8192, tailBytes: 5 } });
   const w = await writer("output");
-  const { id } = await call(w, { ...spawn, command: "printf 'λ'; printf '\\001%.0s' {1..9000}; printf 'THE-END'" });
+  const { id } = await call(w, { ...spawn, command: "printf '\\001%.0s' {1..2047}; printf 'λ'; printf '\\001%.0s' {1..9000}; printf 'THE-END'" });
   const ended = await call(w, wait(id));
   assert.equal(ended.logBytes, 8192);
   assert.equal(ended.logCut, true);
@@ -304,7 +351,7 @@ test("read/list keep byte offsets, bounded JSON, and cut evidence even when esca
     assert.ok(page.nextOffset > offset);
     offset = page.nextOffset;
   }
-  assert.equal(text, "λ" + "\x01".repeat(8190));
+  assert.equal(text, "\x01".repeat(2047) + "λ" + "\x01".repeat(6143));
   const next = await call(w, { ...spawn, command: "true" });
   const list = await call(w, { action: "list", limit: 1 });
   assert.equal(list.tasks[0].id, next.id);

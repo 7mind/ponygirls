@@ -3689,11 +3689,11 @@ export class Supervisor implements GateHost {
     if (args.action === "terminate") {
       task.runner.stop("terminate");
       await task.committed;
-      return JSON.stringify({ id, ...task.runner.result() });
+      return taskReply(task, id);
     }
     const reason = await this.waitBackground(rt, run, task, args.timeoutMs ?? WAIT_DEFAULT_MS);
     if (task.runner.evidence) await task.committed;
-    return JSON.stringify({ id, reason, ...task.runner.result() });
+    return taskReply(task, id, reason);
   }
 
   private waitBackground(rt: AgentRuntime, run: ActiveRun, task: BackgroundTask, asked: number): Promise<BackgroundWake> {
@@ -6344,6 +6344,27 @@ function assertGateFits(spec: NormalizedGateSpec, writer: boolean): void {
 
 /** Tool results returned to a child are bounded; a cut is always marked. */
 export const TOOL_RESULT_MAX = 24_000;
+
+/** Budget after JSON escaping. Keep all evidence, dropping whole characters from the front of the tail only. */
+function taskReply(task: BackgroundTask, id: string, reason?: BackgroundWake): string {
+  const { tail, ...evidence } = task.runner.result();
+  const encode = (text: string | undefined) => JSON.stringify({ id, reason, ...evidence, tail: text, ...(text !== tail ? { replyCut: true } : {}) });
+  if (tail === undefined || tail.length < TOOL_RESULT_MAX) {
+    const json = encode(tail);
+    if (json.length <= TOOL_RESULT_MAX) return json;
+  }
+  if (tail === undefined || encode("").length > TOOL_RESULT_MAX) throw err("PAYLOAD_TOO_LARGE", "task metadata exceeds reply limit");
+  const chars = Array.from(tail.slice(-TOOL_RESULT_MAX));
+  const suffix = (length: number) => encode(chars.slice(chars.length - length).join(""));
+  let low = 0, high = chars.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (suffix(mid).length <= TOOL_RESULT_MAX) low = mid;
+    else high = mid - 1;
+  }
+  return suffix(low);
+}
+
 /** Headroom for the tool.prepare response envelope around prepared args. */
 const PREPARE_RESPONSE_HEADROOM_BYTES = 8 * 1024;
 function boundedText(text: string): string {

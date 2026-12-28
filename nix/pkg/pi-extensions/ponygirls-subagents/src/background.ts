@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { closeSync, constants, openSync, readSync, writeSync } from "node:fs";
 import { err } from "./errors.ts";
 import { TASK_STOP_BOUND_MS, type ToolExecutor, type ToolJobResult, type ToolJobSpec } from "./sandbox.ts";
@@ -31,6 +32,20 @@ function endedText(task: EndedTask): string {
   return task.tail;
 }
 
+const UTF8_MAX_BYTES = 4;
+const continuation = (byte: number) => (byte & 0xc0) === 0x80;
+
+/** Leave a split code point for the next page, unless it is the first: then return one whole character. */
+function pageLength(bytes: Buffer, limit: number): number {
+  if (bytes.length <= limit) return bytes.length;
+  if (!continuation(bytes[limit]!)) return limit;
+  let start = limit, end = limit + 1;
+  while (start > 0 && continuation(bytes[start]!)) start--;
+  while (end < bytes.length && continuation(bytes[end]!)) end++;
+  if (!isUtf8(bytes.subarray(start, end))) return limit;
+  return start === 0 ? end : start;
+}
+
 function tailText(bytes: Buffer, limits: BackgroundLimits): string {
   const lines = bytes.toString("utf8").split("\n");
   const count = limits.tailLines + (lines.at(-1) === "" ? 1 : 0);
@@ -38,7 +53,7 @@ function tailText(bytes: Buffer, limits: BackgroundLimits): string {
   // A partial or malformed UTF-8 sequence can expand to a three-byte replacement character.
   const encoded = Buffer.from(text);
   let start = Math.max(0, encoded.length - limits.tailBytes);
-  while (start < encoded.length && (encoded[start]! & 0xc0) === 0x80) start++;
+  while (start < encoded.length && continuation(encoded[start]!)) start++;
   return encoded.toString("utf8", start);
 }
 
@@ -151,12 +166,20 @@ export class TaskRunner {
 
   read(offset: number, limit: number) {
     if (offset > this.size) throw err("INVALID", "offset beyond log end");
-    const bytes = Buffer.alloc(Math.min(limit, this.size - offset));
+    const bytes = Buffer.alloc(Math.min(limit + UTF8_MAX_BYTES - 1, this.size - offset));
     const fd = openSync(this.logPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       if (readSync(fd, bytes, 0, bytes.length, offset) !== bytes.length) throw err("INVALID", "log no longer complete");
     } finally { closeSync(fd); }
-    const nextOffset = offset + bytes.length;
-    return { ...this.summary(), text: bytes.toString("utf8"), offset, nextOffset, eof: nextOffset === this.size };
+    // A live log may still be waiting for the rest of a character from the next pipe chunk.
+    let available = bytes.length;
+    if (available && !this.ended && !this.cut && offset + available === this.size) {
+      let start = available - 1;
+      while (start > 0 && continuation(bytes[start]!)) start--;
+      if (new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.subarray(start), { stream: true }) === "") available = start;
+    }
+    const length = pageLength(bytes.subarray(0, available), limit);
+    const nextOffset = offset + length;
+    return { ...this.summary(), text: bytes.toString("utf8", 0, length), offset, nextOffset, eof: offset + bytes.length === this.size && length === available };
   }
 }
