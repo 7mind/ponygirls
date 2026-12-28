@@ -413,6 +413,41 @@ contain only the footer. Reopening with the same profile reproduces history
 and the journaled unit fields. Live execution state, question deadlines,
 pending observations, storage health and capacity are not durable snapshots.
 
+## Retained reviews
+
+`retain:true` belongs beside `model` on a gate or on an individual member of
+`reviewers`, never on a whole panel or an advisory `review`. Leave it off
+for independent readings. Round one gets the full rubric and task. Later
+rounds check that member’s own findings and the corrections, not the whole
+candidate anew. The recheck carries the current response, fingerprint and
+check evidence, up to 50 paths added, changed or removed from the previous
+fingerprint, the reviewer's blocker IDs and targets, up to ten of its
+advisories and ten peer blockers. Omitted entries are counted. A correction
+can introduce a new blocker; other new observations are advisories.
+
+Each evaluation releases its worker and leases. The journal pins the native
+conversation at `submit_gate_decision`. A new worker verifies the pin before
+continuing. The only addition to prior history is one accepted result for
+the original decision call: the old worker stopped before receiving it.
+No earlier entry is edited. After the provider's cache window the context
+is cached again at full price; long repairs can erode the saving.
+
+- A missing or mismatched file, refused restore, model or thinking change,
+  unknown context size, more than half the window used, or required recheck
+  content exceeding 64 KiB gives a fresh full review. `resume_review` starts
+  interrupted members fresh. `retry_review` starts a new task run: even
+  reused reviewers start fresh, then retain only within the new run.
+- If a restored evaluation ends without a verdict, that member alone gets
+  one fresh attempt in the same round. A malformed verdict is not a missing
+  verdict. `read_agent view=reviews` reports retention or the reason for a
+  fresh start, including a failed restored attempt.
+- In a recheck only, a revision blocker may set `returns` to one of that
+  reviewer's own preceding-round blocker IDs, without the panel prefix.
+  The repair names that ID. A second consecutive link (A, B returns A,
+  C returns B) stops the loop with `review_limit_reached` and the chain
+  instead of a repair, regardless of `maxRounds`. The governor decides
+  what to do next.
+
 ## Gate checks
 
 Each writer check has its own `timeoutMs` (integer milliseconds from 1 through
@@ -1076,7 +1111,7 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   worktree writer's changes are inspected with `git -C <workdir> diff`.
 - **Transcripts show what the session file holds.** Text being generated
   streams into the view; thinking and tool calls appear when their message
-  completes. Gate reviews appear inside the gated agent's transcript (each
-  review is a fresh session file, never resumed). The `/agents` screen was
+  completes. Gate reviews appear inside the gated agent's transcript, one
+  frame per evaluation even for a shared file. The `/agents` screen was
   exercised in a real terminal (tmux) in pi's fullscreen and regular modes
   at 160×45, 150×50, 120×32, and 100×30.

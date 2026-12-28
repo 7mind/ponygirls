@@ -1,3 +1,4 @@
+import type { ReviewPin } from "./review-session.ts";
 import { parseBackendWorker, type BackendWorkerDescriptor } from "./backend-contract.ts";
 /**
  * ponygirls-subagents — private supervisor/worker IPC protocol.
@@ -355,13 +356,14 @@ export interface InitializePayload {
   /** Preserved schemas for external proxies (subset of tools; empty when none). */
   externalTools?: ExternalToolDefinition[];
   toolSetsDescription?: string;
+  retainReview?: true;
   /**
    * Native-session restore: the supervisor wrote validated checkpoint bytes
    * to sessionFile before launch (single owner: no worker was running).
    * The worker opens it and selects leafEntryId through the native
-   * branch API; unknown leaves refuse resume rather than patching history.
+   * branch API. Retained reviewers instead reopen their pinned file at its leaf.
    */
-  restore?: { sessionFile: string; leafEntryId: string | null } | null;
+  restore?: { sessionFile: string; leafEntryId: string | null; reviewPin?: ReviewPin } | null;
   /** The parent's compaction settings for this worker's model; omitted: the worker's own settings decide. */
   compaction?: WorkerCompaction;
   /**
@@ -372,6 +374,7 @@ export interface InitializePayload {
 }
 
 export interface InitializeResponse {
+  contextWindow?: number;
   installedInstructionHash?: string;
   ok?: boolean;
   sessionId?: string;
