@@ -760,6 +760,10 @@ export class Supervisor implements GateHost {
 
     for (const r of records) {
       const b = r.body as Record<string, unknown>;
+      const checkReceipt = r.kind === "tool.outcome" || (r.kind === "recovery.event" && b["phase"] === "gate-check-commit-failed");
+      if (checkReceipt && (b["status"] === "ok" || b["status"] === "error" || b["status"] === "cancelled")) {
+        streamedChecks.delete(b["operationId"] as string);
+      }
       switch (r.kind) {
         case "root.init":
         case "recovery.event":
@@ -923,8 +927,6 @@ export class Supervisor implements GateHost {
         case "tool.outcome":
           if (r.kind === "tool.intent" && b["tool"] === "gate-check" && b["streamed"] === true) {
             streamedChecks.set(b["operationId"] as string, b["taskRunId"] as string);
-          } else if (r.kind === "tool.outcome" && b["status"] !== "uncertain") {
-            streamedChecks.delete(b["operationId"] as string);
           }
           this.broker.runTasks.record(r);
           break;

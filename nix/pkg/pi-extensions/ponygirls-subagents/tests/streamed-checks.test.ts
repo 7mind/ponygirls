@@ -24,9 +24,9 @@ async function candidate(t: TestContext, checks: GateCheckSpec[], sandbox = fals
   const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { timeout: 5000 });
   git("init", "-q");
   git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base", "--allow-empty");
-  const open = () => mkSup({ dir, store: new FileRunStore(dir, "root-1"), workspace: new GitWorkspaceManager(),
+  const open = (ceiling?: number) => mkSup({ dir, store: new FileRunStore(dir, "root-1"), workspace: new GitWorkspaceManager(),
     governor: () => ({ ...testGovernor(), cwd: repo }), policy: p => {
-      p.gateCheckTimeoutCeilingMs = 7200000;
+      p.gateCheckTimeoutCeilingMs = ceiling ?? 7200000;
       p.backgroundTasks = { perAgent: 1, total: 1, maxLifetimeMs: 100000, logMaxBytes: 64 };
       p.repos = [{ repoId: "repo", checkoutPath: repo, readRoots: [repo], allowWriters: true }];
     } });
@@ -425,4 +425,48 @@ for (const action of ["recover", "shutdown"]) test(`${action} interrupts a repai
   assert.deepEqual(terminals(owner.sup, h.taskRunId), ["interrupted"]);
   assert.equal(owner.sup.gateController.inspect(h.taskRunId)!.review, null);
   assert.ok(owner.sup.quiescent(h.agentId));
+});
+
+test("a flushed check receipt confirms the stop on replay after a transient outcome write failure", async t => {
+  const h = await candidate(t, [long]);
+  const store = h.sup.runStore;
+  const append = store.append.bind(store);
+  store.append = (kind, body) => {
+    if (kind === "tool.outcome") {
+      store.append = append;
+      throw new Error("transient outcome failure");
+    }
+    return append(kind, body);
+  };
+  h.writer.settle();
+  await until(() => h.sup.toolBroker.hasPendingReceipts());
+  await h.sup.recover();
+  const op = h.records().find(r => r.kind === "tool.intent")!.body.operationId;
+  assert.ok(h.records().some(r => r.kind === "recovery.event" && r.body.operationId === op && r.body.status === "ok"));
+  await h.sup.shutdown();
+  const reopened = h.open();
+  t.after(() => reopened.sup.shutdown());
+  await reopened.sup.recover();
+  assert.deepEqual(terminals(reopened.sup, h.taskRunId), []);
+  await reopened.sup.manageGate("governor", { kind: "resume_review", taskRunId: h.taskRunId, reviewId: "review-1" }, "resume");
+  await until(() => !!reopened.byAgent(h.reviewerId)[0]?.initText);
+});
+
+test("a tighter policy on reopen prevents restarting an over-ceiling approval check", async t => {
+  const h = await candidate(t, [long]);
+  h.writer.settle();
+  await until(() => !!h.review());
+  h.executors.host.handler = () => new Promise(() => {});
+  await h.byAgent(h.reviewerId)[0]!.decide(approve("candidate-1"));
+  await until(() => h.executors.host.specs.length === 2);
+  await h.sup.shutdown();
+  assert.ok(h.executors.host.specs[1]!.task!.signal.aborted);
+  assert.deepEqual(terminals(h.sup, h.taskRunId), []);
+  const reopened = h.open(600000);
+  t.after(() => reopened.sup.shutdown());
+  await reopened.sup.recover();
+  await reopened.sup.manageGate("governor", { kind: "resume_review", taskRunId: h.taskRunId, reviewId: "review-1" }, "resume");
+  await until(() => terminals(reopened.sup, h.taskRunId).length === 1);
+  assert.deepEqual(terminals(reopened.sup, h.taskRunId), ["gate_error"]);
+  assert.equal(reopened.executors.host.specs.length, 0);
 });
