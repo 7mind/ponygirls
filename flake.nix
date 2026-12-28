@@ -1063,6 +1063,7 @@
             }) ''
               export HOME=$TMPDIR
               cp ${./nix/pkg/pi-extensions/model-ids.ts} model-ids.ts
+              cp -r ${./nix/pkg/pi-extensions/task-digest} task-digest
               cp -r ${./nix/pkg/pi-extensions/ponygirls-bg-tasks} ponygirls-bg-tasks
               chmod -R u+w ponygirls-bg-tasks
               cd ponygirls-bg-tasks

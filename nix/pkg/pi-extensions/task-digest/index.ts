@@ -55,6 +55,10 @@ const HEADER_BYTES = 4096;
 const TRUNCATED = "\n[digest truncated]";
 export const DIGEST_TIMEOUT_MS = 10000;
 
+export function isDigestSpec(value: string): boolean {
+  return value.includes("/") ? !value.includes("\0") : NAME.test(value);
+}
+
 function clean(text: string): string {
   return stripVTControlCharacters(text
     .replace(/\r\n?/g, "\n")

@@ -369,7 +369,7 @@ export class SupervisorBackend implements TaskBackend {
   }
 
   async spawn(request: Omit<SpawnRequest, "action">): Promise<TaskRecord> {
-    const r = await this.request("spawn", { label: request.label, command: request.command, cwd: request.cwd, notify: request.notify }, TaskReplySchema);
+    const r = await this.request("spawn", { label: request.label, command: request.command, cwd: request.cwd, notify: request.notify, digest: request.digest }, TaskReplySchema);
     return r.task as TaskRecord;
   }
 

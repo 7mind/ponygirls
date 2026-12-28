@@ -19,6 +19,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import secrets
 import selectors
 import signal
@@ -54,6 +55,7 @@ FINAL_FLUSH_MS = 1000
 LOCK_RETRY_MS = 50
 MAX_LABEL_CHARS = 200
 MAX_COMMAND_BYTES = 65536
+MAX_DIGEST_CHARS = 4096
 MAX_REQUEST_LINE_BYTES = 1 << 20
 PTY_ROWS = 40
 PTY_COLS = 120
@@ -228,6 +230,7 @@ class TaskRecord:
     interrupted_activation: Optional[str]
     clearing: bool
     cleanup_unconfirmed: bool
+    digest: Optional[str] = None
 
     def finalized(self) -> bool:
         return self.state in TERMINAL_STATES
@@ -240,6 +243,7 @@ class TaskRecord:
             "state": self.state, "phase": self.phase, "revision": self.revision,
             "exit": self.exit.to_json() if self.exit else None, "reason": self.reason,
             "reasonDetail": self.reason_detail, "logPath": self.log_path, "logBytes": self.log_bytes,
+            **({"digest": self.digest} if self.digest is not None else {}),
             "notify": self.notify, "event": self.event.to_json() if self.event else None,
             "pid": self.pid, "pgid": self.pgid, "interruptedActivation": self.interrupted_activation,
             "clearing": self.clearing, "cleanupUnconfirmed": self.cleanup_unconfirmed,
@@ -258,6 +262,7 @@ class TaskRecord:
             revision=_req(obj, "revision", (int,)), exit=ExitEvidence.from_json(_req(obj, "exit", (dict,), True)),
             reason=_req(obj, "reason", (str,), True), reason_detail=_req(obj, "reasonDetail", (str,), True),
             log_path=_req(obj, "logPath", (str,)), log_bytes=_req(obj, "logBytes", (int,)),
+            digest=_req(obj, "digest", (str,)) if "digest" in obj else None,
             notify=_req(obj, "notify", (bool,)), event=NoticeEvent.from_json(_req(obj, "event", (dict,), True)),
             pid=_req(obj, "pid", (int,), True), pgid=_req(obj, "pgid", (int,), True),
             interrupted_activation=_req(obj, "interruptedActivation", (str,), True),
@@ -657,7 +662,8 @@ class TaskRegistry:
             raise DomainError("NOT_FOUND", "no such task in this session")
         return record
 
-    def admit(self, label: str, command: str, cwd: str, notify: bool, activation: str, task_id: str, log_rel: str) -> TaskRecord:
+    def admit(self, label: str, command: str, cwd: str, notify: bool, activation: str, task_id: str, log_rel: str,
+              digest: Optional[str] = None) -> TaskRecord:
         assert self.state is not None
         created = now_iso(self.clock)
         holder = {}
@@ -667,7 +673,7 @@ class TaskRegistry:
                 id=task_id, seq=reg.next_seq, session_id=reg.session_id, label=label, command=command, cwd=cwd,
                 created_at=created, started_at=None, ended_at=None, activation=activation, state=STATE_RUNNING,
                 phase="starting", revision=1, exit=None, reason=None, reason_detail=None, log_path=log_rel,
-                log_bytes=0, notify=notify, event=None, pid=None, pgid=None, interrupted_activation=None,
+                log_bytes=0, notify=notify, digest=digest, event=None, pid=None, pgid=None, interrupted_activation=None,
                 clearing=False, cleanup_unconfirmed=False)
             reg.next_seq += 1
             reg.tasks[task_id] = record
@@ -1412,7 +1418,12 @@ class Supervisor:
         return {}
 
     def _op_spawn(self, req_id: int, args: dict) -> Optional[dict]:
-        self._keys(args, ("label", "command", "cwd", "notify"))
+        fields = ("label", "command", "cwd", "notify")
+        self._keys(args, fields + ("digest",) if "digest" in args else fields)
+        digest = self._str(args, "digest") if "digest" in args else None
+        if digest is not None and (len(digest) > MAX_DIGEST_CHARS or "\x00" in digest or
+                                   ("/" not in digest and not re.fullmatch("[a-z0-9][a-z0-9_-]*", digest))):
+            raise DomainError("INVALID_REQUEST", "invalid digest name or path")
         label = self._str(args, "label")
         command = self._str(args, "command")
         cwd = self._str(args, "cwd")
@@ -1430,9 +1441,9 @@ class Supervisor:
         if self._unconfirmed_group():
             raise DomainError("SESSION_CLOSING_GROUP", "a finished task's process group could not be confirmed settled; new launches are paused")
         if self._closing_groups():
-            self.deferred_spawns.append((req_id, (label, command, cwd, notify)))
+            self.deferred_spawns.append((req_id, (label, command, cwd, notify, digest)))
             return None
-        return self._spawn(req_id, label, command, cwd, notify)
+        return self._spawn(req_id, label, command, cwd, notify, digest)
 
     def _unconfirmed_group(self) -> bool:
         return any(rt.sealed and not rt.group_settled and rt.stage == STAGE_UNCONFIRMED for rt in self.runtimes.values())
@@ -1440,7 +1451,7 @@ class Supervisor:
     def _closing_groups(self) -> bool:
         return any(rt.sealed and not rt.group_settled for rt in self.runtimes.values())
 
-    def _spawn(self, req_id: int, label: str, command: str, cwd: str, notify: bool) -> Optional[dict]:
+    def _spawn(self, req_id: int, label: str, command: str, cwd: str, notify: bool, digest: Optional[str]) -> Optional[dict]:
         task_id = "bgt-" + secrets.token_hex(8)
         try:
             log = self.store.create_log(task_id)
@@ -1448,7 +1459,7 @@ class Supervisor:
             self.storage_failed = e.message
             raise
         try:
-            record = self.registry.admit(label, command, cwd, notify, self.activation, task_id, self.log_rel(task_id))
+            record = self.registry.admit(label, command, cwd, notify, self.activation, task_id, self.log_rel(task_id), digest)
         except StorageError as e:
             log.close()
             self.storage_failed = e.message
@@ -1830,13 +1841,13 @@ class Supervisor:
             self._maybe_finalize(rt)
         if self.deferred_spawns and (not self._closing_groups() or self._unconfirmed_group()):
             pending, self.deferred_spawns = self.deferred_spawns, []
-            for req_id, (label, command, cwd, notify) in pending:
+            for req_id, (label, command, cwd, notify, digest) in pending:
                 try:
                     if self._unconfirmed_group():
                         raise DomainError("SESSION_CLOSING_GROUP", "a finished task's process group could not be confirmed settled; new launches are paused")
                     if self.shutting_down is not None:
                         raise DomainError("SHUTTING_DOWN", "the supervisor is shutting down")
-                    result = self._spawn(req_id, label, command, cwd, notify)
+                    result = self._spawn(req_id, label, command, cwd, notify, digest)
                     if result is not None:
                         self._reply_ok(req_id, result)
                 except DomainError as e:
