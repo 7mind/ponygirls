@@ -337,14 +337,17 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>, 
   });
 }
 
-function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
+function reviewProperties<S>(T: TypeBuilder<S>, gate: boolean): Record<string, S> {
+  const retain: Record<string, S> = gate ? { retain: T.Optional(T.Boolean({ description: "Continue this gate reviewer’s conversation to check corrections, not a new independent pass. Falls back to a fresh review if interrupted, unavailable, changed or over half context." })) } : {};
   const model = T.Object({ provider: T.String(), id: T.String() }, { description: "Reviewer model (must be allowlisted)" });
   return {
     model: T.Optional(model),
+    ...retain,
     thinkingLevel: T.Optional(T.String({ description: "Shared thinking level; required here or for every reviewer" })),
     prompt: T.Optional(T.String({ description: "Shared frozen rubric; required here or for every reviewer" })),
     reviewers: T.Optional(T.Array(T.Object({
       model,
+      ...retain,
       thinkingLevel: T.Optional(T.String()),
       prompt: T.Optional(T.String({ description: "Independent rubric, replacing the shared prompt for this reviewer" })),
     }), { minItems: 1, description: "Reviewer panel, instead of model. All evaluate the same candidate independently; feedback is concatenated in this order" })),
@@ -365,13 +368,13 @@ function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
  */
 /** One-shot advisory reviews: no gate, checks, rounds, or automatic repair. */
 export function reviewParameters<S>(T: TypeBuilder<S>): S {
-  return T.Object(reviewProperties(T));
+  return T.Object(reviewProperties(T, false));
 }
 
 /** A validation gate specification (spawn_agent and manage_gate retry_review). */
 export function gateParameters<S>(T: TypeBuilder<S>, ceiling: number): S {
   return T.Object({
-    ...reviewProperties(T),
+    ...reviewProperties(T, true),
     maxRounds: T.Optional(T.Union([T.Integer({ minimum: 1 }), T.Null()], { description: "Review rounds (default 3; null: unlimited if policy allows)" })),
     checks: T.Optional(T.Array(T.Object({
       id: T.String({ description: "Unique id; the reviewer cites its output as <id>:output" }),

@@ -80,6 +80,7 @@ function streamedOutput(e: GateCheckEvidence, check: StreamedCheckResult["stream
 }
 
 export interface ReviewerSpecInput {
+  retain?: boolean;
   model: { provider: string; id: string };
   thinkingLevel?: string;
   prompt?: string;
@@ -93,12 +94,14 @@ export interface ReviewSpecInput {
 }
 
 export interface GateSpecInput extends ReviewSpecInput {
+  retain?: boolean;
   maxRounds?: number | null;
   checks?: GateCheckSpec[];
   promisedOutputs?: string[];
 }
 
 export interface NormalizedReviewerSpec {
+  retain?: true;
   model: { provider: string; id: string };
   thinkingLevel: string;
   prompt: string;
@@ -254,12 +257,16 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
     return { ok: false, error: err("INVALID", "review does not accept gate rounds, checks, or promised outputs") };
   }
   if (input.model !== undefined && input.reviewers !== undefined) return { ok: false, error: err("INVALID", "pass model or reviewers, not both") };
-  const slots = input.reviewers === undefined ? [{ model: input.model, thinkingLevel: input.thinkingLevel, prompt: input.prompt }] : input.reviewers;
+  if (input.retain !== undefined && input.reviewers !== undefined) return { ok: false, error: err("INVALID", "set retain on individual reviewers, not the panel") };
+  const slots = input.reviewers === undefined ? [{ model: input.model, thinkingLevel: input.thinkingLevel, prompt: input.prompt, retain: input.retain }] : input.reviewers;
   if (!Array.isArray(slots) || slots.length === 0) return { ok: false, error: err("INVALID", "reviewers must be a nonempty array") };
   const reviewers: NormalizedReviewerSpec[] = [];
   for (const slot of slots) {
     if (!slot || !slot.model || typeof slot.model.provider !== "string" || !slot.model.provider || typeof slot.model.id !== "string" || !slot.model.id) {
       return { ok: false, error: err("INVALID", "reviewer.model must carry nonempty provider/id") };
+    }
+    if (slot.retain !== undefined && (mode === "review" || typeof slot.retain !== "boolean")) {
+      return { ok: false, error: err("INVALID", "retain must be a boolean on a gate reviewer, not an advisory review") };
     }
     const thinkingLevel = slot.thinkingLevel ?? input.thinkingLevel;
     const prompt = slot.prompt ?? input.prompt;
@@ -269,7 +276,7 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
     if (policy.allowedModels !== null && !policy.allowedModels.some((m) => m.provider === model.provider && m.id === model.id)) {
       return { ok: false, error: err("POLICY_DENIED", `reviewer model ${model.provider}/${model.id} not in root allowlist`) };
     }
-    reviewers.push({ model: { ...model }, thinkingLevel, prompt });
+    reviewers.push({ model: { ...model }, thinkingLevel, prompt, ...(slot.retain ? { retain: true } : {}) });
   }
   let maxRounds: number | null = mode === "review" ? 1 : DEFAULT_GATE_MAX_ROUNDS;
   if (input.maxRounds === null) {
