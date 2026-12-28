@@ -8,6 +8,7 @@ import { normalizeGateSpec, type GateSpecInput, type OnPassedSpec } from "../src
 import { NoticeDelivery, type NoticeMessage } from "../src/notice-delivery.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { parseNotices } from "../src/render.ts";
+import { TASK_STOP_BOUND_MS } from "../src/sandbox.ts";
 import { InMemoryRunStore, type RunStore } from "../src/store.ts";
 import { TOOL_RESULT_MAX } from "../src/tools.ts";
 import type { Notify } from "../src/types.ts";
@@ -234,6 +235,10 @@ for (const action of ["interrupt", "close", "shutdown", "recover"]) {
     const h = await start(t, { ...gate, onPassed: command }, "none");
     const release = Promise.withResolvers<typeof ok>();
     h.executor.handler = () => release.promise;
+    if (command === hook) {
+      const cancel = h.executor.cancel.bind(h.executor);
+      h.executor.cancel = async id => { await cancel(id); release.resolve(ok); };
+    }
     await h.pass();
     const spec = h.executor.specs[0]!;
     assert.deepEqual(terminals(h.sup, h.taskRunId), []);
@@ -400,4 +405,76 @@ test("hostile handover output stays in evidence, never in live or replayed steer
     assert.equal(delivery.messages.length, 1);
     assert.ok(!JSON.stringify(delivery.messages).includes(sentinel));
   }
+});
+
+
+test("a proven pre-launch refusal keeps the writer reusable on replay and a linked pass can try again", async t => {
+  const h = await start(t, gate, "none");
+  h.executor.failProbe = true;
+  await h.pass();
+  assert.equal(h.executor.specs.length, 0);
+  assert.equal(h.result()?.status, "not_started");
+  assert.ok(h.sup.quiescent(h.agentId));
+  await h.stop();
+  const reopened = h.open(h.sup.runStore);
+  await reopened.sup.recover();
+  assert.ok(reopened.sup.quiescent(h.agentId));
+  const { taskRunId } = await reopened.sup.manageGate("governor", { kind: "retry_review", taskRunId: h.taskRunId, candidateId: "candidate-1", gate: null }, "retry");
+  await drain();
+  await reopened.decide(taskRunId, approve);
+  assert.deepEqual(terminals(reopened.sup, taskRunId), ["passed"]);
+  assert.deepEqual(reopened.executors.host.specs.map(job => job.env.PI_GATE_TASK_RUN_ID), [taskRunId]);
+});
+
+for (const finish of ["deadline", "unconfirmed", "confirmed"]) test(`short hook cancellation waits for stop evidence: ${finish}`, async t => {
+  const h = await start(t, gate, "none");
+  const release = Promise.withResolvers<typeof ok & { stopConfirmed: boolean }>();
+  h.executor.handler = () => release.promise;
+  await h.pass();
+  const spec = h.executor.specs[0]!;
+  const next = await h.sup.sendMessage("governor", h.agentId, "task", "next", {}, "queue");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stopped = h.sup.interrupt("governor", h.agentId, "stop");
+  await drain();
+  assert.ok(h.executor.cancelled.includes(spec.operationId));
+  t.mock.timers.tick(TASK_STOP_BOUND_MS - 1);
+  await drain();
+  assert.deepEqual(terminals(h.sup, h.taskRunId), []);
+  assert.equal(h.main.taskRunId, h.taskRunId);
+  if (finish === "deadline") t.mock.timers.tick(1);
+  else release.resolve({ ...ok, stopConfirmed: finish === "confirmed" });
+  await stopped;
+  release.resolve({ ...ok, stopConfirmed: true });
+  await drain();
+  assert.equal(h.result()?.status, "interrupted");
+  assert.deepEqual(terminals(h.sup, h.taskRunId), ["passed"]);
+  assert.equal(h.notices().filter(n => n.kind === "ended").length, 1);
+  const receipts = h.records().filter(r => r.kind === "tool.outcome" && r.body.operationId === spec.operationId);
+  assert.deepEqual(receipts.map(r => r.body.status), [finish === "confirmed" ? "cancelled" : "uncertain"]);
+  if (finish === "confirmed") {
+    assert.equal(h.main.taskRunId, next.taskRunId);
+    return;
+  }
+  assert.equal(h.main.taskRunId, h.taskRunId);
+  const terminal = h.records().find(r => r.kind === "task.terminal" && r.body.taskRunId === h.taskRunId)!;
+  assert.ok(h.records().some(r => r.kind === "agent.quarantined" && r.seq < terminal.seq));
+  assert.ok(receipts[0]!.seq < terminal.seq);
+  await h.stop();
+  const reopened = h.open(h.sup.runStore);
+  await reopened.sup.recover();
+  await assert.rejects(reopened.sup.sendMessage("governor", h.agentId, "task", "again", {}, "again"), /RECOVERY_OWNER_UNCONFIRMED/);
+});
+
+test("an orphaned short hook intent still quarantines the writer on replay", async t => {
+  const h = await start(t, gate, "none");
+  await h.pass();
+  const snapshot = new InMemoryRunStore("root-1");
+  for (const { kind, body } of h.records()) {
+    snapshot.append(kind, body);
+    if (kind === "tool.intent" && body.onPassed === true) break;
+  }
+  const reopened = h.open(snapshot);
+  await reopened.sup.recover();
+  assert.equal(reopened.sup.read("governor", h.agentId, "status", 0, 1, h.taskRunId).status.onPassed?.status, "uncertain");
+  await assert.rejects(reopened.sup.manageGate("governor", { kind: "retry_review", taskRunId: h.taskRunId, candidateId: "candidate-1", gate: null }, "retry"), /RECOVERY_OWNER_UNCONFIRMED/);
 });

@@ -21,7 +21,7 @@ import type { ContextFile } from "./types.ts";
 import { randomUUID } from "node:crypto";
 import { isUuid } from "../../model-ids.ts";
 import { err } from "./errors.ts";
-import { resolveExe } from "./sandbox.ts";
+import { resolveExe, TASK_STOP_BOUND_MS } from "./sandbox.ts";
 import { authorizeTool, pathWithin } from "./policy.ts";
 import { DigestSession, type DigestResult } from "./worker-digest.ts";
 import { BACKGROUND_LIMITS, TaskRunner, validateBackgroundLimit, type BackgroundLimits, type TaskEvidence } from "./background.ts";
@@ -78,6 +78,7 @@ export interface ToolRequest {
 }
 
 export interface OwnedJob {
+  stopEvidence?: Promise<boolean>;
   unconfirmed?: () => void;
   backend: keyof ToolExecutors;
   operationId: OperationId;
@@ -382,6 +383,20 @@ export class ToolBroker {
     }
   }
 
+  private async cancelHandover(job: OwnedJob, evidence: Promise<boolean>): Promise<boolean> {
+    const executor = this.executors[job.backend];
+    if (!executor.cancel) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // Neither a signal attempt nor the executor's cancellation deadline
+      // establishes exit. Require the job's own positive stop receipt too.
+      return await Promise.race([
+        Promise.all([executor.cancel(job.operationId), evidence]).then(([, stopped]) => stopped),
+        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), TASK_STOP_BOUND_MS); }),
+      ]);
+    } finally { clearTimeout(timer); }
+  }
+
   /** Cancel owned tool jobs (best effort) and mark them done-uncertain. */
   async cancelJobs(agentId: AgentId): Promise<string[]> {
     this.flushReceipts();
@@ -395,12 +410,17 @@ export class ToolBroker {
     for (const job of active) job.done = true;
     for (const job of active) {
       let confirmed = this.executors[job.backend].cancel !== undefined;
-      for (const executor of [this.executors.sandbox, this.executors.host]) {
-        try {
-          await executor.cancel?.(job.operationId);
-        } catch (e) {
-          confirmed = false;
-          failures.push(e);
+      if (job.stopEvidence) {
+        try { confirmed = await this.cancelHandover(job, job.stopEvidence); }
+        catch (e) { confirmed = false; failures.push(e); }
+      } else {
+        for (const executor of [this.executors.sandbox, this.executors.host]) {
+          try {
+            await executor.cancel?.(job.operationId);
+          } catch (e) {
+            confirmed = false;
+            failures.push(e);
+          }
         }
       }
       const status = confirmed ? "cancelled" : "uncertain";
@@ -530,7 +550,17 @@ export class ToolBroker {
     }
     const operationId = randomUUID();
     const job: OwnedJob = { backend: opts.sandbox === null ? "host" : "sandbox", operationId, agentId: opts.agentId, tool: "gate-check", startedAt: new Date().toISOString(), done: false };
-    if (opts.unconfirmed) job.unconfirmed = opts.unconfirmed;
+    const prepare = () => this.jobSpec(opts.sandbox, null, operationId, ["bash", "-c", opts.command], opts.cwd, null, opts.timeoutMs);
+    // Resolution failure before a handover has an executor cannot leave an orphan.
+    const prepared = opts.onPassedEnv ? prepare() : undefined;
+    const stop = prepared ? Promise.withResolvers<boolean>() : undefined;
+    let launched = false;
+    if (prepared && stop) {
+      prepared.env = { ...prepared.env, ...opts.onPassedEnv };
+      prepared.confirmStop = { launched: () => { launched = true; } };
+      job.stopEvidence = stop.promise;
+      job.unconfirmed = opts.unconfirmed;
+    }
     this.jobs.set(operationId, job);
     this.sharedIds.add(operationId);
     this.store.append("tool.intent", {
@@ -542,16 +572,16 @@ export class ToolBroker {
       ...(opts.onPassedEnv ? { onPassed: true } : {}),
     });
     try {
-      const spec = this.jobSpec(opts.sandbox, null, operationId, ["bash", "-c", opts.command], opts.cwd, null, opts.timeoutMs);
-      if (opts.onPassedEnv) spec.env = { ...spec.env, ...opts.onPassedEnv };
+      const spec = prepared ?? prepare();
       const result = await this.executorFor(spec).exec(spec);
+      stop?.resolve(result.stopConfirmed === true);
       // Same atomic outcome ownership as execute(): a cancellation that
       // owned this job first (cancelled outcome already journaled) must
       // not be followed by an ordinary-confirmed second record. The late
       // result returns cancel-marked, never clean success.
       if (job.done) return { ...result, exitCode: -1, stderr: `${result.stderr}\n[cancelled]` };
       job.done = true;
-      const uncertain = opts.onPassedEnv && result.stopConfirmed === false;
+      const uncertain = prepared && result.stopConfirmed !== true;
       if (uncertain) opts.unconfirmed?.();
       this.store.append("tool.outcome", { operationId, status: uncertain ? "uncertain" : result.exitCode === 0 ? "ok" : "error", exitCode: result.exitCode });
       return result;
@@ -564,13 +594,19 @@ export class ToolBroker {
       // receipt is retained instead of journaled out of order: it stays
       // visible via hasPendingReceipts until delivered, never dropped and
       // never a second ordinary-confirmed outcome.
+      stop?.resolve(!launched);
       if (!job.done) {
         job.done = true;
         const error = (e as Error).message;
+        const status = prepared && !launched ? "error" : "uncertain";
         if (!this.disposed) {
-          this.store.append("tool.outcome", { operationId, status: "uncertain", error });
+          this.store.append("tool.outcome", { operationId, status, error });
         } else {
-          this.retainReceipt(operationId, { phase: "gate-check-commit-failed", operationId, status: "uncertain", error });
+          this.retainReceipt(operationId, { phase: "gate-check-commit-failed", operationId, status, error });
+        }
+        if (prepared && launched) {
+          opts.unconfirmed?.();
+          return { operationId, stopConfirmed: false, exitCode: null, signal: null, stdout: "", stderr: error, timedOut: false, truncated: false };
         }
       }
       throw e;

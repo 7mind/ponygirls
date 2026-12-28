@@ -73,6 +73,8 @@ export interface TaskStream {
 
 export interface ToolJobSpec {
   task?: TaskStream;
+  /** Capped-output handovers need launch and stop evidence even on the short path. */
+  confirmStop?: { launched(): void };
   operationId: string;
   /** Executable resolved by the supervisor (absolute path). */
   argv: string[];
@@ -113,7 +115,7 @@ export interface ToolExecutor {
   readonly backend: string;
   probe(): { ok: true } | { ok: false; error: ReturnType<typeof err> };
   exec(spec: ToolJobSpec): Promise<ToolJobResult>;
-  /** Best-effort cancellation of a running job; resolves when reaped. */
+  /** Best effort only. A resolved cancellation is not proof of process exit. */
   cancel?(operationId: string): Promise<void>;
 }
 
@@ -250,7 +252,7 @@ function signalJob(child: ChildProcess, signal: NodeJS.Signals, processGroup: bo
   }
 }
 
-/** Terminate a running job (SIGTERM, then SIGKILL after a grace period); resolves when reaped. */
+/** Terminate a running job. The SIGKILL deadline does not prove that the job exited. */
 async function cancelJob(running: Map<string, ChildProcess>, operationId: string, processGroup: boolean): Promise<void> {
   const child = running.get(operationId);
   if (!child) return;
@@ -401,9 +403,10 @@ function runJob(
       cwd: spawnOpts.cwd,
       env: spawnOpts.env,
       detached: processGroup,
-      stdio: [spec.stdin === null ? "ignore" : "pipe", "pipe", "pipe", ...(spec.trackAccess ? ["pipe" as const] : [])],
+      stdio: [spec.stdin === null ? "ignore" : "pipe", "pipe", "pipe", ...(spec.trackAccess || (spec.confirmStop && !processGroup) ? ["pipe" as const] : [])],
     });
     running.set(spec.operationId, child);
+    if (child.pid !== undefined) spec.confirmStop?.launched();
     if (spec.stdin !== null) {
       // A job that exits without reading its input must not fail the broker.
       child.stdin?.on("error", () => {});
@@ -429,16 +432,26 @@ function runJob(
     };
     child.stdout?.on("data", (d: Buffer) => onData(d, "out"));
     child.stderr?.on("data", (d: Buffer) => onData(d, "err"));
+    let stopDeadline: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
       timedOut = true;
       signalJob(child, "SIGKILL", processGroup);
+      if (spec.confirmStop) stopDeadline = setTimeout(() => finish(null, null, "stop unconfirmed"), TASK_STOP_BOUND_MS);
     }, spec.timeoutMs);
     if (processGroup) child.on("exit", () => signalJob(child, "SIGKILL", true));
     const finish = (exitCode: number | null, signal: string | null, extraErr: string): void => {
       clearTimeout(timer);
+      clearTimeout(stopDeadline);
       running.delete(spec.operationId);
+      const stopped = spec.confirmStop && (child.pid === undefined || (extraErr === "" &&
+        (processGroup ? groupStopped(child.pid) : namespaceStopped(access.toString("utf8")))));
+      if (stopped === false) {
+        for (const pipe of child.stdio) pipe?.destroy();
+        child.unref();
+      }
       resolve({
         operationId: spec.operationId,
+        ...(spec.confirmStop ? { stopConfirmed: stopped } : {}),
         ...(exitCode === 0 && access.length && access.length <= 65536 ? { accessDirectory: decodeAccessDirectory(access) } : {}),
         exitCode,
         signal,
@@ -541,7 +554,7 @@ export class BwrapToolExecutor implements ToolExecutor {
       else if (statSync(root).isDirectory()) args.push("--tmpfs", root);
       else args.push("--ro-bind", "/dev/null", root);
     }
-    if (spec.task) args.push("--info-fd", "3");
+    if (spec.task || spec.confirmStop) args.push("--info-fd", "3");
     args.push("--chdir", spec.cwd, "--");
     // --die-with-parent and the PID namespace end the whole job with the launcher.
     return runJob(this.bwrapPath, [...args, ...spec.argv], { cwd: undefined, env: undefined }, spec, false, this.running);
@@ -610,9 +623,13 @@ export class DummyToolExecutor implements ToolExecutor {
       }, { once: true }));
       return Promise.race([aborted, Promise.resolve(this.handler(spec)).then(result => ({ operationId: spec.operationId, stopConfirmed: true, ...result }))]);
     }
-    if (this.handler) return { operationId: spec.operationId, ...(await this.handler(spec)) };
+    const result = this.handler?.(spec);
+    spec.confirmStop?.launched();
+    const confirmation = spec.confirmStop ? { stopConfirmed: true } : {};
+    if (result) return { operationId: spec.operationId, ...confirmation, ...await result };
     return {
       operationId: spec.operationId,
+      ...confirmation,
       exitCode: 0,
       signal: null,
       stdout: `dummy:${spec.argv.join(" ")}`,
