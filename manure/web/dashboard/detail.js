@@ -55,7 +55,7 @@ export function createDetail(ctx, catalogue) {
   var revealGeneration = 0;
   var passwordRead = null;
   var openGeneration = 0;
-  // The page an open address asked for (openAt): taken by the artifact page shown next, for that artifact alone.
+  // The page an open address asked for (openAt), until the artifact page that is shown next takes it.
   var continuation = null;
   var currentDetailId = null;
   var currentDetailInfo = null;
@@ -252,7 +252,7 @@ export function createDetail(ctx, catalogue) {
     folder = routeFolder();
     // Opened by an Open link: the request leaves the address at once, so neither Reload nor Back repeats it.
     var opening = routeParams().has(OPEN_PARAM);
-    var next = continuation !== null && continuation.id === id ? continuation.next : null;
+    var next = continuation;
     continuation = null;
     if (opening) { window.history.replaceState(null, "", routeHash(id)); }
     setText("detail-name", "Loading artifact…");
@@ -484,7 +484,7 @@ export function createDetail(ctx, catalogue) {
   // An open address (common.js) becomes this artifact's page, which opens as an Open link's page does and continues to
   // the page `next` of the content.
   function openAt(id, next) {
-    continuation = { id: id, next: next };
+    continuation = next;
     window.history.replaceState(null, "", window.location.pathname + "#/artifact/" + id + "?" + OPEN_PARAM);
   }
   // This tab was opened to show the artifact's content: internal content gets a single-use grant that this tab
