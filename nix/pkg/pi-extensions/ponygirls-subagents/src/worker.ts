@@ -31,7 +31,7 @@ import type { Api, AssistantMessage, AssistantMessageEventStream, CredentialStor
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { EventBus, Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
 import { registerStatsCollector } from "../../ponygirls-model-stats-collector.ts";
-import { CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, RESULT_TEXT_MAX, childToolGuidelines, childToolSpec, type TypeBuilder } from "./tools.ts";
+import { BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, RESULT_TEXT_MAX, childToolGuidelines, childToolSpec, type TypeBuilder } from "./tools.ts";
 import { instructionHash, parseInstructionSet } from "./instructions.ts";
 import { MAX_PAYLOAD_BYTES, parseRetainedFragments, type RetainedFragment } from "./protocol.ts";
 import { PROTOCOL_VERSION, VERIFIED_SDK_VERSION, type ContextFile, type InstructionSet } from "./types.ts";
@@ -749,7 +749,7 @@ export function shouldSkipPreparation(stopReason: string | null | undefined): bo
   return stopReason === "length";
 }
 /** Control tools are bounded by the supervisor (wait timeouts, lease queues), not by a worker timer. */
-const SUPERVISOR_BOUNDED_TOOLS: ReadonlySet<string> = new Set([...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS]);
+const SUPERVISOR_BOUNDED_TOOLS: ReadonlySet<string> = new Set([BG_TASK, ...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS]);
 
 /**
  * Ask the supervisor to prepare (parent prepareArguments + public schema

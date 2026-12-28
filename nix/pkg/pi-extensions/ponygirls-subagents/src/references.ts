@@ -5,7 +5,7 @@ import { err } from "./errors.ts";
 import type { AgentView, CallerId, ReadResult, SpawnResult, Supervisor } from "./supervisor.ts";
 import type { JournalEventView, WaitResult } from "./types.ts";
 
-type Kind = "agent" | "run" | "message" | "join";
+type Kind = "background" | "agent" | "run" | "message" | "join";
 type Target = { agentId: string; taskRunId: string | null };
 export type ReadArgs = {
   target: string; view: "status" | "result" | "reviews" | "events"; task_run_id?: string;

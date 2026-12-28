@@ -39,6 +39,7 @@ export const PINNED_BUILTINS_EXTRA = ["powershell"] as const;
 
 /** Child control/delegation and gate tools: never delegable via allowedTools. */
 export const RESERVED_CHILD_TOOLS = [
+  "bg_task",
   "send_message",
   "wait_agent",
   "list_agents",
