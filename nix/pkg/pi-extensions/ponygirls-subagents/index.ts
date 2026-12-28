@@ -35,7 +35,7 @@ import { GoverningModels } from "./src/parent-models.ts";
 import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
-import { MAX_TIMER_MS, DELEGATION_GUIDELINES, gateParameters, notifyParameter, readParameters, reviewParameters, spawnParameters, toolSetDescription, waitParameters } from "./src/tools.ts";
+import { MAX_TIMER_MS, DELEGATION_GUIDELINES, LIST_GUIDELINE, listArgs, listParameters, gateParameters, notifyParameter, readParameters, reviewParameters, spawnParameters, toolSetDescription, waitParameters } from "./src/tools.ts";
 import type { InstructionSet, Isolation, Notify, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, BADGE_GLYPH, agentPaneRows, agentsBadge, agentsOverview, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
@@ -636,12 +636,19 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "list_agents",
       label: "List subagents",
-      description: "Return the subagent tree (agents: id, path, profile, model, requestedThinkingLevel, effective thinkingLevel (unresolved until confirmed), the external tools (MCP etc) it may call, observed state, pending intent, current task-run id, generation, outcome, usage, and any open question a child asked you) and capacity: runnable/resident/open use against the configured limits (maxRunnable, maxResidentWorkers, maxOpenAgents), shared by the whole tree.",
-      parameters: Type.Object({}),
-      async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+      description: "Return the subagent tree (agents: id, path, profile, model, requestedThinkingLevel, effective thinkingLevel (unresolved until confirmed), the external tools (MCP etc) it may call, observed state, pending intent, current task-run id, generation, outcome, usage, and any open question a child asked you) and capacity: runnable/resident/open use against the configured limits (maxRunnable, maxResidentWorkers, maxOpenAgents), shared by the whole tree, or request compact units or history.",
+      promptGuidelines: [LIST_GUIDELINE],
+      parameters: listParameters<TSchema>(Type),
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         try {
           const { supervisor, refs } = governing(ctx);
-          return ok(refs.list(supervisor.listWithCapacity(caller)));
+          const args = params as Record<string, unknown>;
+          if (typeof supervisor.listAgents !== "function") {
+            if (listArgs(args)) throw new Error("UPGRADE_RESTART_REQUIRED: restart Pi for compact list views");
+            return ok(refs.list(supervisor.listWithCapacity(caller)));
+          }
+          const reply = supervisor.listAgents(caller, args);
+          return typeof reply === "string" ? { content: [{ type: "text" as const, text: reply }], details: {} } : ok(reply);
         } catch (e) {
           return failed(e);
         }

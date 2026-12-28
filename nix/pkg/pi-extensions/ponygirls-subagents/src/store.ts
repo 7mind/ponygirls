@@ -782,7 +782,8 @@ export class InMemoryRunStore implements RunStore {
   }
 
   readSince(cursor: number, limit: number): { records: JournalRecord[]; cursor: number } {
-    const out = this.records.filter((r) => r.seq > cursor).slice(0, Math.max(0, limit));
+    const start = Math.max(0, Math.min(cursor, this.records.length));
+    const out = this.records.slice(start, start + Math.max(0, limit));
     return { records: out, cursor: out.length > 0 ? out[out.length - 1]!.seq : cursor };
   }
 

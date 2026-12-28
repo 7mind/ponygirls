@@ -89,7 +89,10 @@ export const DELEGATION_GUIDELINES: Readonly<Record<"spawn_agent" | "send_messag
   ],
 };
 
+export const LIST_GUIDELINE = 'Use list_agents view="units" for campaign status and view="history" to continue the journal from its cursor instead of typing a ledger.';
+
 export function childToolGuidelines(name: string): string[] {
+  if (name === "list_agents") return [LIST_GUIDELINE];
   if (name === SUBMIT_RESULT) return ["When the work of the task is done, call submit_result once. Do this before writing your final text."];
   return name === "spawn_agent" || name === "send_message" ? [...DELEGATION_GUIDELINES[name]] : [];
 }
@@ -266,7 +269,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
         parameters: waitParameters(T),
       };
     case "list_agents":
-      return { description: "List the agents visible to you (your parent and your subtree), including model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed), and the shared runnable/resident/open capacity.", parameters: T.Object({}) };
+      return { description: "List the agents visible to you (your parent and your subtree), including model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed), and the shared runnable/resident/open capacity, or request compact units or history.", parameters: listParameters(T) };
     case "read_agent":
       return { description: "Read status, a result, all reviewer feedback (view=reviews after task settlement), or bounded events. Status includes model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed). Result/review text is paged with offset and nextOffset.", parameters: readParameters(T) };
     case "spawn_agent":
@@ -391,6 +394,33 @@ export function waitParameters<S>(T: TypeBuilder<S>): S {
     targets: T.Optional(T.Array(T.Object({ agentId: T.String(), taskRunId: T.Union([T.String(), T.Null()]) }))),
     condition: T.Optional(T.Union([T.Literal("activity"), T.Literal("any_settled"), T.Literal("all_settled")])),
   });
+}
+
+const HISTORY_LIMIT = 100;
+const HISTORY_DEFAULT = 20;
+
+export function listParameters<S>(T: TypeBuilder<S>): S {
+  return T.Object({
+    view: T.Optional(T.Union([T.Literal("units"), T.Literal("history")], { description: "Omit for the full JSON tree, or choose plain-text units (current status) or history (journal events with a continuation cursor)." })),
+    cursor: T.Optional(T.Integer({ minimum: 0, description: "History starts after this sequence, or at the beginning if omitted." })),
+    limit: T.Optional(T.Integer({ minimum: 1, maximum: HISTORY_LIMIT, description: `Show at most this many history events (default ${HISTORY_DEFAULT}).` })),
+  });
+}
+
+export type ListArgs = { view: "units" } | { view: "history"; cursor: number; limit: number };
+
+export function listArgs(args: Record<string, unknown>): ListArgs | null {
+  if (args.view !== "history" && (args.cursor !== undefined || args.limit !== undefined)) {
+    throw err("INVALID", "cursor and limit require view=history");
+  }
+  if (args.view === undefined) return null;
+  if (args.view === "units") return { view: "units" };
+  if (args.view !== "history") throw err("INVALID", "view must be units or history");
+  const cursor = args.cursor === undefined ? 0 : args.cursor;
+  const limit = args.limit === undefined ? HISTORY_DEFAULT : args.limit;
+  if (typeof cursor !== "number" || !Number.isSafeInteger(cursor) || cursor < 0) throw err("INVALID", "cursor must be a nonnegative integer");
+  if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > HISTORY_LIMIT) throw err("INVALID", `limit must be an integer from 1 to ${HISTORY_LIMIT}`);
+  return { view: "history", cursor, limit };
 }
 
 export function readParameters<S>(T: TypeBuilder<S>): S {
