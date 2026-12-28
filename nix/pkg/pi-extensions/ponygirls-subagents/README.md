@@ -1122,8 +1122,10 @@ spawn_agent(task_name="parser", message="Implement empty-input handling per SPEC
         promisedOutputs:["src/parser.test.ts"]})
 ```
 
-`checks` (writers only) run in the writer's workspace before every review
-and again on unanimous approval. A non-zero recheck prevents a pass.
+`checks` (writers only) run in the writer's workspace before every review.
+Every check must exit zero in that round **and** on the approval recheck.
+A failed check before review rules out approval; the controller skips the
+recheck rather than letting a later success override the failure.
 `promisedOutputs` (writers only) name files the deliverable must contain;
 they are part of the reviewed candidate.
 
@@ -1216,8 +1218,18 @@ blocked verdict whose `advisories` do not pass the check that an approval's
 advisories pass (that check's message, for example `advisories must be an
 array`, `finding.id must be nonempty` or `evidence ref … does not resolve to
 the candidate view`). The round limit counts
-**candidates**, not individual reviewers. Checks run once before the panel and
-are rechecked once on unanimous approval.
+**candidates**, not individual reviewers. Only unanimous approval of an
+unchanged candidate whose checks all passed triggers a recheck.
+
+When a check fails, reviewers can request a revision so the writer can
+repair the candidate in another round. If they instead all approve, the
+gate ends with `gate_error` (`GATE_INVALID_APPROVAL`), naming up to five
+failed checks. The refusal is terminal, so request repairs in a new gated
+follow-up task for the writer. To investigate a flaky check, the governing
+session can use `manage_gate retry_review` to run the checks afresh on the
+same candidate.
+Where policy allows, an explicit `manage_gate bypass` records acceptance
+of the risk, not a pass.
 
 A resumed panel retains completed feedback and reruns only interrupted members.
 Recovery never infers a missing verdict or automatically reapplies a completed

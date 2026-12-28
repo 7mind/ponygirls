@@ -378,7 +378,7 @@ export function gateParameters<S>(T: TypeBuilder<S>, ceiling: number): S {
       command: T.String({ description: "bash command run in the writer's workspace" }),
       timeoutMs: T.Optional(T.Integer({ minimum: 1, maximum: ceiling, description: `Maximum ${ceiling} ms. Default ${BASH_DEFAULT_TIMEOUT_MS} ms${ceiling < BASH_DEFAULT_TIMEOUT_MS ? " exceeds policy; specify a timeout" : ""}.` })),
       digest: T.Optional(T.String({ description: "Show reviewers a digest of the check log (bg_task name or path), or the tail and reason on failure." })),
-    }), { description: "Writers only: commands the controller runs before every review and rechecks on approval; a non-zero recheck forbids approval" })),
+    }), { description: "Writers only: commands run before review. All must exit zero for approval, then pass again on recheck." })),
     promisedOutputs: T.Optional(T.Array(T.String(), { description: "Writers only: workspace-relative files the deliverable must contain; part of the reviewed candidate" })),
   });
 }

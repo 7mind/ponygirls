@@ -425,8 +425,21 @@ A check at or below 600000 without `digest` uses the ordinary controller job:
 exit code and the first 4000 characters of stdout then marked stderr reach
 reviewers, without a log. A longer timeout or an explicit `digest` selects
 the task runner **for that check**. Checks run serially per gate, outside
-both worker task quotas, before the panel and again on unanimous approval.
-Rechecks must exit zero for a pass.
+both worker task quotas, before the panel. Only exit code zero counts as
+success. A non-zero or absent exit code in that round forbids approval:
+no successful recheck can rescue it, so no recheck starts. If the panel
+unanimously approves an unchanged candidate whose checks all passed,
+the controller reruns them; each recheck must also exit zero.
+
+A reviewer can request a revision to let the writer repair the failure
+in a new round. Unanimous approval despite a failed check, or a failing
+recheck, ends the run with `gate_error` (`GATE_INVALID_APPROVAL`). After
+this terminal refusal, request repairs in a new gated follow-up task for
+the writer. The governing session can use `manage_gate retry_review` to run
+checks afresh on the unchanged candidate and distinguish a flaky check from
+a repeatable failure. If policy permits, `manage_gate bypass` with a reason records
+explicit acceptance and the failed evidence, not approval. Resuming an
+interrupted panel retains the round's original evidence.
 
 - Streamed checks use the same workspace and authority as ordinary checks.
   The private session log keeps the first `backgroundTasks.logMaxBytes`
