@@ -704,8 +704,10 @@ Tasks stop at the end of the writer's turn (generation), on interruption,
 close, recovery or supervisor shutdown. Compatible `/reload` keeps the same
 owner and tasks; a policy-changing reload or expired handoff stops them.
 On the host, stay in the original process group: processes that leave it
-escape cleanup. After a supervisor crash host processes can remain alive;
-unconfirmed effects make the lost run uncertain and quarantine the writer.
+escape cleanup. Host processes can also survive a supervisor crash. An
+unconfirmed stop makes the run uncertain and quarantines the writer even
+at an ordinary turn end. The supervisor keeps counting the task against
+capacity until it observes confirmation.
 See [task lifetime and recovery](docs/ponygirls-subagents.md#writer-background-tasks).
 
 ### Delegated governing-session tools (MCP etc)

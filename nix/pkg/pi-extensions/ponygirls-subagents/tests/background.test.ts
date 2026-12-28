@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { readProcessIdentity, verifyOwnership } from "../src/process-identity.ts";
 import { PROTOCOL_VERSION } from "../src/types.ts";
-import { DummyToolExecutor } from "../src/sandbox.ts";
+import { DummyToolExecutor, type ToolJobResult } from "../src/sandbox.ts";
 import { InMemoryRunStore } from "../src/store.ts";
 import { Supervisor, TOOL_RESULT_MAX, type SupervisorOptions } from "../src/supervisor.ts";
 import { toolRequestTimer } from "../src/worker.ts";
@@ -157,6 +157,35 @@ test("an unconfirmed stop makes settlement uncertain and prohibits replacement",
   await until(() => terminals(sup, w.taskRunId).length === 1);
   assert.deepEqual(terminals(sup, w.taskRunId), ["uncertain"]);
   await assert.rejects(sup.sendMessage("governor", w.agentId, "task", "again", {}, "next"), /RECOVERY_OWNER_UNCONFIRMED/);
+});
+
+test("an unconfirmed executor remains charged after settlement until its late confirmation", async t => {
+  const host = new DummyToolExecutor();
+  const late = Promise.withResolvers<ToolJobResult>();
+  host.exec = async spec => {
+    host.specs.push(spec);
+    spec.task!.launched();
+    return { ...await late.promise, operationId: spec.operationId };
+  };
+  const { sup, writer } = fixture(t, { backgroundLimits: { total: 1 }, executors: { host, sandbox: new DummyToolExecutor() } });
+  const first = await writer("hung"), second = await writer("other");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  await call(first, spawn);
+  const spec = host.specs[0]!;
+  first.settle();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.ok(spec.task!.signal.aborted);
+  t.mock.timers.tick(5_000);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(terminals(sup, first.taskRunId), ["uncertain"]);
+  assert.match((await second.call("bg_task", spawn)).content, /CAPACITY_EXCEEDED: total/);
+  assert.equal(host.specs.length, 1);
+  late.resolve({ operationId: spec.operationId, exitCode: null, signal: "SIGKILL", stopConfirmed: true, timedOut: false, truncated: false, stdout: "", stderr: "" });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await call(second, spawn);
+  assert.equal(host.specs.length, 2);
+  const outcomes = sup.runStore.readSince(0, 100).records.filter(r => r.kind === "tool.outcome" && r.body.operationId === spec.operationId);
+  assert.deepEqual(outcomes.map(r => r.body.status), ["uncertain"]);
 });
 
 test("recovery stops an owned live process before quarantine for an unaccounted effect", async t => {

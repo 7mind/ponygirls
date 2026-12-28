@@ -104,6 +104,7 @@ export class ToolBroker {
   private jobs = new Map<OperationId, OwnedJob>();
   private sharedIds: Set<OperationId>;
   private readonly groups = new Map<AgentId, TaskGroup>();
+  private readonly taskCharges = new Map<OperationId, AgentId>();
   private readonly limits: BackgroundLimits;
   private readonly rootDir: string | undefined;
   /**
@@ -211,15 +212,12 @@ export class ToolBroker {
     if (this.sharedIds.has(operationId) || group?.tasks.has(id)) throw err("DUPLICATE_REQUEST", "background operation already admitted");
     const timeoutMs = args.timeoutMs ?? this.limits.lifetimeMs;
     if (timeoutMs > this.limits.lifetimeMs) throw err("INVALID", `timeout_ms exceeds lifetimeMs (${this.limits.lifetimeMs})`);
-    let total = 0, owned = 0;
-    for (const [owner, active] of this.groups) for (const { runner } of active.tasks.values()) {
-      if (runner.evidence?.state === "uncertain" && owner === agentId) throw err("UNCERTAIN_OPERATION", "task stop unconfirmed");
-      if (runner.evidence && runner.evidence.state !== "uncertain") continue;
-      total++;
-      if (owner === agentId) owned++;
+    if (group && [...group.tasks.values()].some(task => task.runner.evidence?.state === "uncertain")) {
+      throw err("UNCERTAIN_OPERATION", "task stop unconfirmed");
     }
+    const owned = [...this.taskCharges.values()].filter(owner => owner === agentId).length;
     if (owned >= this.limits.perAgent) throw err("CAPACITY_EXCEEDED", `perAgent (${this.limits.perAgent}) running tasks`);
-    if (total >= this.limits.total) throw err("CAPACITY_EXCEEDED", `total (${this.limits.total}) running tasks`);
+    if (this.taskCharges.size >= this.limits.total) throw err("CAPACITY_EXCEEDED", `total (${this.limits.total}) running tasks`);
     this.sharedIds.add(operationId);
     this.store.append("tool.intent", { operationId, agentId, taskRunId, generation, tool: BG_TASK, backgroundId: id, label: args.label });
     let spec: ToolJobSpec;
@@ -248,6 +246,9 @@ export class ToolBroker {
     void committed.catch(() => {});
     const task = { id, operationId, runner, committed };
     group.tasks.set(id, task);
+    // Generation retirement revokes lookup, not a still-unconfirmed executor's capacity charge.
+    this.taskCharges.set(operationId, agentId);
+    void runner.stopConfirmed.then(() => this.taskCharges.delete(operationId));
     runner.start(this.executorFor(spec), spec);
     if (!await runner.launched) {
       await committed;

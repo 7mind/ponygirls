@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { BACKGROUND_LIMITS, TaskRunner } from "../src/background.ts";
 import { readProcessIdentity, verifyOwnership } from "../src/process-identity.ts";
-import { DummyToolExecutor, HostToolExecutor, resolveExe, TASK_STOP_BOUND_MS, type ToolJobSpec } from "../src/sandbox.ts";
+import { DummyToolExecutor, HostToolExecutor, resolveExe, type ToolJobSpec } from "../src/sandbox.ts";
 import { testDir } from "./test-dirs.ts";
 
 function job(command: string): ToolJobSpec {
@@ -68,8 +68,7 @@ test("production lifetime and stop bound do not mistake a missing executor close
   assert.equal(signal.aborted, false);
   t.mock.timers.tick(1);
   assert.equal(signal.aborted, true);
-  assert.equal(TASK_STOP_BOUND_MS, 5000);
-  t.mock.timers.tick(TASK_STOP_BOUND_MS - 1);
+  t.mock.timers.tick(4_999);
   assert.equal(runner.evidence, null);
   t.mock.timers.tick(1);
   assert.equal((await runner.done).state, "uncertain");

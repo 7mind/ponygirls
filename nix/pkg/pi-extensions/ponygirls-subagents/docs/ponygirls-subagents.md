@@ -285,7 +285,11 @@ it. See [examples](../README.md#writer-background-tasks).
   handoff or quit stops them before releasing journal ownership. Confirmation
   requires executor close and no live group members (sandbox: death of the
   PID namespace). A host child leaving the process group escapes tracking;
-  do not daemonize. A stop unconfirmed after five seconds is uncertain.
+  do not daemonize. A stop unconfirmed after five seconds makes even an
+  otherwise successful generation `uncertain` and quarantines the writer.
+  The supervisor still charges that execution to the running-task limit.
+  Late confirmation frees capacity but does not rewrite the outcome or
+  remove quarantine.
 - Only launch intent and the observed outcome are journaled, not a command
   to replay. A supervisor crash may leave host processes alive. An intent
   without confirmed outcome makes the lost generation `uncertain` and

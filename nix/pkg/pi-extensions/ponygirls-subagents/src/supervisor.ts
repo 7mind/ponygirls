@@ -3861,8 +3861,11 @@ export class Supervisor implements GateHost {
         rt.quarantined = "background task stop unconfirmed; replacement execution prohibited here";
         this.publish("agent.quarantined", { agentId: rt.record.id, reason: rt.quarantined });
       }
-      this.finishGeneration(rt, confirmed ? status : "uncertain", final, error, usage);
-      this.broker.retireBackground(rt.record.id);
+      try {
+        this.finishGeneration(rt, confirmed ? status : "uncertain", final, error, usage);
+      } finally {
+        if (rt.activeRun !== run) this.broker.retireBackground(rt.record.id);
+      }
     });
   }
 

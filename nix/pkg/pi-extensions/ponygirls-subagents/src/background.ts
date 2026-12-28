@@ -63,6 +63,8 @@ export class TaskRunner {
   private started = false;
   private readonly launch = Promise.withResolvers<boolean>();
   private readonly completion = Promise.withResolvers<TaskEvidence>();
+  private readonly stopped = Promise.withResolvers<void>();
+  readonly stopConfirmed = this.stopped.promise;
   readonly launched = this.launch.promise;
   readonly done = this.completion.promise;
   readonly startedAt = Date.now();
@@ -120,6 +122,9 @@ export class TaskRunner {
   }
 
   private finish(result: ToolJobResult | null, error: string): void {
+    // Late confirmation frees capacity, but never replaces the outcome already reported to the journal.
+    const confirmed = result === null ? !this.started && !this.controller.signal.aborted : result.stopConfirmed === true;
+    if (confirmed) this.stopped.resolve();
     if (this.ended) return;
     clearTimeout(this.lifetime);
     clearTimeout(this.stopDeadline);
@@ -131,7 +136,6 @@ export class TaskRunner {
     const timedOut = result?.timedOut === true || this.controller.signal.reason === "timeout";
     const terminated = this.controller.signal.reason === "terminate";
     const failure = this.fault ?? error;
-    const confirmed = result === null ? !this.started && !this.controller.signal.aborted : result.stopConfirmed === true;
     const evidence: TaskEvidence = {
       state: !confirmed ? "uncertain" : timedOut ? "timed_out" : terminated ? "terminated"
         : !failure && result?.exitCode === 0 ? "completed" : "failed",
