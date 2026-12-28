@@ -4838,6 +4838,7 @@ export class Supervisor implements GateHost {
         if (!CHILD_TOOL_NAMES.has(name)) return "Governing session only";
         if (name === GATE_DECISION_TOOL) return "Gate reviewers only";
         if (reviewer) return "Gate reviewer has read-only access";
+        if (name === SUBMIT_RESULT) return "Result record not requested at spawn";
         if (name === SHELL_TOOL || name === BG_TASK) return r.profile === "reader" ? "Reader has no shell grant" : "No shell grant";
         if ((WRITE_TOOLS as readonly string[]).includes(name)) return r.profile === "reader" ? "Reader workspace" : "No writable workspace";
         if ((DELEGATION_TOOLS as readonly string[]).includes(name)) return "No delegation grant at this depth";
