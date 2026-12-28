@@ -17,6 +17,7 @@ import type { ModelIdentity } from "../../model-generations.ts";
 import { err } from "./errors.ts";
 import { isDigestSpec } from "../../task-digest/index.ts";
 import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } from "./tools.ts";
+import type { StreamedCheckResult } from "./broker.ts";
 import type { RunStore } from "./store.ts";
 import type { AgentReferences } from "./references.ts";
 import type { SupervisorPolicy } from "./policy.ts";
@@ -40,6 +41,36 @@ export interface NormalizedGateCheck {
   command: string;
   digest?: string;
   timeoutMs: number;
+}
+
+export interface GateCheckResult {
+  exitCode: number | null;
+  output: string;
+  cancelled?: boolean;
+  streamed?: StreamedCheckResult["streamed"];
+}
+
+export interface GateCheckEvidence extends Omit<GateCheckResult, "cancelled"> {
+  id: string;
+  outputRemainder?: string;
+}
+
+const RECORDED_CHECK_CHARS = 2000;
+
+function recordedCheck(e: GateCheckEvidence): GateCheckEvidence {
+  const output = e.output.slice(0, RECORDED_CHECK_CHARS);
+  if (!e.streamed) return { id: e.id, exitCode: e.exitCode, output };
+  const remainder = !e.streamed.sandbox && !e.streamed.digest ? e.output.slice(RECORDED_CHECK_CHARS) : "";
+  return { ...e, output, ...(remainder ? { outputRemainder: remainder } : {}) };
+}
+
+function streamedOutput(e: GateCheckEvidence, check: StreamedCheckResult["streamed"]): string {
+  const { signal, timedOut, digest, sandbox, logCut, logPath } = check;
+  const detail = `${signal ? ` signal=${signal}` : ""}${timedOut ? " timedOut=true" : ""}`;
+  const text = digest?.status === "ran" ? digest.text
+    : digest ? `${digest.note}\n${check.tail}` : sandbox ? check.tail : e.output + (e.outputRemainder ?? "");
+  const log = sandbox ? "Full log not readable from this sandbox." : `Log${logCut ? " (truncated)" : ""}: ${logPath}`;
+  return `- ${e.id}: exit=${e.exitCode}${detail}\n${text}\n${log}`;
 }
 
 export interface ReviewerSpecInput {
@@ -175,7 +206,7 @@ interface GateTaskState {
   terminal: GateTerminalOutcome | null;
   linkedFrom: TaskRunId | null;
   /** Bounded trusted-check evidence per round (controller-executed). */
-  evidence: Array<{ round: number; id: string; exitCode: number | null; output: string }>;
+  evidence: Array<GateCheckEvidence & { round: number }>;
   /** Fingerprint summaries per round; repeats raise stagnation warnings. */
   fingerprintHistory: string[];
   stagnationWarning: string | null;
@@ -193,7 +224,7 @@ export interface GateHost {
   cancelReviewer(reviewerId: AgentId): Promise<void>;
   fingerprintWorkspace(agentId: AgentId, promisedOutputs: string[]): WorkspaceFingerprint;
   /** Check execution carries the EXPECTED task run: admission verifies identity/nonterminal before intent/execution. */
-  runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck): Promise<{ exitCode: number | null; output: string }>;
+  runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck): Promise<GateCheckResult>;
   settleGatedTask(agentId: AgentId, taskRunId: TaskRunId, outcome: string, detail: string): void;
   /** A linked retry/bypass run becomes the agent's current task run. */
   beginLinkedRun(agentId: AgentId, taskRunId: TaskRunId): void;
@@ -535,28 +566,29 @@ export class GateController {
   private async runChecksAndReview(task: GateTaskState): Promise<void> {
     try {
       if (task.terminal) return;
-      const evidence: Array<{ id: string; exitCode: number | null; output: string }> = [];
+      const evidence: GateCheckEvidence[] = [];
       for (const check of task.spec.checks) {
         // Revalidate termination between awaits so an obsolete check never executes on (or phases) a newer run.
         if (task.terminal) return;
         try {
           const res = await this.host.runCheck(task.agentId, task.taskRunId, check);
-          evidence.push({ id: check.id, exitCode: res.exitCode, output: res.output.slice(0, 4000) });
+          if (res.cancelled) return;
+          if (res.streamed) evidence.push({ id: check.id, exitCode: res.exitCode, output: res.output, streamed: res.streamed });
+          else evidence.push({ id: check.id, exitCode: res.exitCode, output: res.output.slice(0, 4000) });
         } catch (e) {
           evidence.push({ id: check.id, exitCode: null, output: `check failed to run: ${(e as Error).message}` });
         }
       }
       // Retained per round (bounded): bypass and inspectors reference the
       // failed/unperformed check evidence of terminal runs.
+      const recorded = evidence.map(recordedCheck);
       this.host.runStore.append("gate.evidence", {
         agentId: task.agentId,
         taskRunId: task.taskRunId,
         round: task.roundsAdmitted,
-        evidence: evidence.map((e) => ({ id: e.id, exitCode: e.exitCode, output: e.output.slice(0, 2000) })),
+        evidence: recorded,
       });
-      for (const e of evidence) {
-        task.evidence.push({ round: task.roundsAdmitted, id: e.id, exitCode: e.exitCode, output: e.output.slice(0, 2000) });
-      }
+      for (const e of recorded) task.evidence.push({ round: task.roundsAdmitted, ...e });
       // Historical retention must never discard a check from the current candidate.
       while (task.evidence.length > Math.max(CHECK_EVIDENCE_HISTORY_MAX, evidence.length)) task.evidence.shift();
       if (task.terminal) return;
@@ -572,7 +604,7 @@ export class GateController {
 
   private buildReviewPrompt(
     task: GateTaskState,
-    evidence: Array<{ id: string; exitCode: number | null; output: string }>,
+    evidence: GateCheckEvidence[],
     hasFailures: boolean,
     reviewerIndex: number,
   ): string {
@@ -594,7 +626,8 @@ export class GateController {
     if (evidence.length > 0) {
       lines.push(`Trusted check evidence (controller-executed; model assertions are not evidence):`);
       for (const e of evidence) {
-        lines.push(`- ${e.id}: exit=${e.exitCode}\n${e.output}`);
+        if (e.streamed) lines.push(streamedOutput(e, e.streamed));
+        else lines.push(`- ${e.id}: exit=${e.exitCode}\n${e.output}`);
       }
       lines.push(``);
     }
@@ -625,7 +658,7 @@ export class GateController {
     };
   }
 
-  private startMembers(task: GateTaskState, reviewerIds: AgentId[], evidence: Array<{ id: string; exitCode: number | null; output: string }>): void {
+  private startMembers(task: GateTaskState, reviewerIds: AgentId[], evidence: GateCheckEvidence[]): void {
     const review = task.review!;
     for (const member of review.members) {
       if (task.terminal || task.review !== review || review.status !== "running") return;
@@ -765,6 +798,7 @@ export class GateController {
       }
       const evidenceOk = await this.verifyRequiredEvidence(task, review, application);
       if (!this.applying(task, review, application)) return;
+      if (evidenceOk === null) return;
       if (!evidenceOk.ok) {
         this.terminate(task, "gate_error", `GATE_INVALID_APPROVAL: ${evidenceOk.message}`);
         return;
@@ -811,7 +845,7 @@ export class GateController {
     this.host.startRepairExecution(task.agentId, task.taskRunId, criticism);
   }
 
-  private async verifyRequiredEvidence(task: GateTaskState, review: PanelReview, application: number): Promise<{ ok: true } | { ok: false; message: string }> {
+  private async verifyRequiredEvidence(task: GateTaskState, review: PanelReview, application: number): Promise<{ ok: true } | { ok: false; message: string } | null> {
     // Approval-time rechecks carry the same binding policy as admission checks.
     // Reachability note: post-H1, a newer run cannot start during live review,
     // so rechecks normally still target the reviewed run; terminal/interrupt
@@ -820,6 +854,7 @@ export class GateController {
       if (!this.applying(task, review, application)) return { ok: false, message: "review interrupted during approval recheck" };
       try {
         const res = await this.host.runCheck(task.agentId, task.taskRunId, check);
+        if (res.cancelled) return null;
         if (res.exitCode !== 0) {
           return { ok: false, message: `required check ${check.id} failed (exit ${res.exitCode})` };
         }
@@ -1165,7 +1200,7 @@ export function fingerprintSummary(f: WorkspaceFingerprint): string {
   return `${f.files.length} files @${f.baseCommit?.slice(0, 12) ?? "none"} #${digest}`;
 }
 
-function bypassDetail(reason: string, evidence: Array<{ round: number; id: string; exitCode: number | null; output: string }>): string {
+function bypassDetail(reason: string, evidence: Array<GateCheckEvidence & { round: number }>): string {
   const failed = evidence.filter((e) => e.exitCode !== 0).slice(-5);
   const lines = [`bypass: ${reason}`];
   for (const e of failed) {
