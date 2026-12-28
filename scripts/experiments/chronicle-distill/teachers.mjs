@@ -92,7 +92,8 @@ async function main() {
   const review = grading.has(split);
   const models = review ? JUDGES : MODELS;
   const scripts = new Map([['pilot', './corpus.py'], ['paired', './corpus.py'],
-    ['train', './training.py'], ['contrast', './contrast.py'], ['scenes', './scenes.py'], ['exam', './scenes.py']]);
+    ['train', './training.py'], ['contrast', './contrast.py'], ['scenes', './scenes.py'],
+    ['exam', './scenes.py'], ['grounded', './scenes.py']]);
   const reference = split === 'exam' && arm === 'reference';
   if (review) scripts.set(split, './judge.py');
   if (!models.has(arm) || !out || !scripts.has(split) || process.argv.length !== (review ? 6 : 5)) {
@@ -103,7 +104,7 @@ async function main() {
   const args = review ? [file, source, '--requests', arm, ...grading.get(split)] : [file, '--requests'];
   if (split === 'paired') args.push('--paired');
   if (reference) args.push('--cases', out);
-  else if (split === 'exam') args.push('--exam');
+  else if (split === 'exam' || split === 'grounded') args.push(`--${split}`);
   const raw = execFileSync('python3', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
   const requests = raw.trimEnd().split('\n').map(line => JSON.parse(line));
   if (!requests.length || requests.length > 512 || requests.some(r => Object.keys(r).sort().join() !== 'key,payload,system' ||

@@ -33,6 +33,12 @@ terminal braille display;sound check routing;invoicing dispute queue;reservoir s
 harvest weight voucher;software localization glossary;wildlife collar tracking;theater seat map;patch review dashboard;differential backup inventory;batch latency monitor;stereo microscope capture
 labyrinth path finder;vessel docking log;seismic trace viewer;address verification form;lease conflict resolver;call center audio bridge;graph query diagnostics;fabric dye batch ledger
 '''
+GROUNDED = '''
+elevator brake inspection;rain radar mosaic;audio subtitle synchronization;stadium turnstile counters;air freight pallet scales;document signature scanner;irrigation pump telemetry;planetarium projection logs
+warehouse robot charging;railcar bearing alarms;dam inspection photographs;weather buoy uplink;print shop color matching;data center cooling valves;open source mirror validation;ceramic tile defect detector
+parking pass imports;archaeology dig specimen ledger;stage curtain limit switch;hotel keycard expiry;water treatment chlorine checks;roadworks traffic light cycle;fiction manuscript revision merge;rice mill sorting log
+library conveyor routing;municipal permit appeal;assembly line torque readings;spatial database extent calculation;hiking trail beacon reception;concert ticket refunds;wave tank measurements;photo booth queue simulator
+'''
 LANGUAGES = ('English', 'English', 'Russian', 'English', 'Chinese', 'English', 'English', 'English')
 CONDITIONS = ('measured regression against a target', 'wrong direction of a requested change',
               'verification blocked; proposed fix not deployed', 'partial success, explicit exception',
@@ -53,30 +59,32 @@ tag: one topical tag of 1-24 characters. Keep numbers and status consistent; inv
 
 
 def subjects(exam):
-    return [s.strip() for s in (EXAM if exam else TRAIN).strip().replace('\n', ';').split(';')]
+    return [s.strip() for s in exam.strip().replace('\n', ';').split(';')]
 
 
-def prompts(exam):
-    for i, subject in enumerate(subjects(exam)):
+def prompts(bank_text):
+    for i, subject in enumerate(subjects(bank_text)):
         language = LANGUAGES[(i + i // 8) % len(LANGUAGES)]
         situation = CONDITIONS[(i + 3 * (i // 8)) % len(CONDITIONS)]
-        if exam:
+        if bank_text != TRAIN:
             request = f'Write a believable work conversation for a field engineer. Domain: {subject}. Language: {language}. Include {situation}. Vary terse CLI output, prose and plausible machine records.'
         else:
             request = f'Generate an example about {subject} in {language}. Include {situation}. Use everyday language, developer jargon or compact logs, as appropriate.'
         yield dict(key=digest(compact([COMMON, request])), system=COMMON, payload=request)
 
 
-def bank(directory, exam):
-    records = load_run(directory, list(prompts(exam)))
+def bank(directory, bank_text):
+    records = load_run(directory, list(prompts(bank_text)))
     cards = []
     for i, row in enumerate(records):
         require('error' not in row, f'unavailable scene {i}')
         card = json.loads(row['text'], object_pairs_hook=unique)
         require(set(card) == set(FIELDS), f'invalid scene fields {i}')
         for k, v in card.items():
-            require(isinstance(v, str) and v.strip() and not any(c in v for c in '\n\r|\0')
+            require(isinstance(v, str) and v.strip() and not any(c in v for c in '\r|\0')
                     and len(v.encode()) <= 1024 and len(v) <= (64 if k == 'tag' else 1000), f'invalid scene {i}:{k}')
+            # A terminal LF in a tool trace is source data, not a second utterance.
+            require('\n' not in (v.removesuffix('\n') if k == 'trace' else v), f'multiline scene {i}:{k}')
         cards.append(card)
     return cards
 
@@ -102,9 +110,9 @@ SNAPSHOTS = (
 )
 
 
-def exam_rows(cards):
-    for i, (a, frame) in enumerate(zip(cards, SNAPSHOTS, strict=True)):
-        other = cards[(i + 11) % len(cards)]
+def exam_rows(cards, snapshots, distance):
+    for i, (a, frame) in enumerate(zip(cards, snapshots, strict=True)):
+        other = cards[(i + distance) % len(cards)]
         notice, panel, goal, trace, result = (a[k] for k in ('notice', 'panel', 'request', 'trace', 'conclusion'))
         panel = frame + ' ' + panel
         role = 'sutd'[i % 4]
@@ -125,7 +133,14 @@ def exam_rows(cards):
 
 
 def exam_cases(root):
-    return list(examples(exam_rows(bank(root / 'exam-astra', True))))
+    first = root / 'exam-astra'
+    second = root / 'grounded-astra'
+    require(first.is_dir() != second.is_dir(), 'need exactly one exam bank')
+    if first.is_dir():
+        rows = exam_rows(bank(first, EXAM), SNAPSHOTS, 11)
+    else:
+        rows = exam_rows(bank(second, GROUNDED), SNAPSHOTS[7:] + SNAPSHOTS[:7], 13)
+    return list(examples(rows))
 
 
 def frozen(root):
@@ -137,13 +152,16 @@ def frozen(root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--requests', action='store_true')
-    parser.add_argument('--exam', action='store_true')
+    kind = parser.add_mutually_exclusive_group()
+    kind.add_argument('--exam', action='store_const', dest='bank', const=EXAM)
+    kind.add_argument('--grounded', action='store_const', dest='bank', const=GROUNDED)
+    parser.set_defaults(bank=TRAIN)
     parser.add_argument('--cases', type=Path)
     args = parser.parse_args()
     if args.cases:
         rows = frozen(args.cases) if args.requests else exam_cases(args.cases)
     elif args.requests:
-        rows = prompts(args.exam)
+        rows = prompts(args.bank)
     else:
         parser.error('choose --requests or --cases')
     for record in rows:

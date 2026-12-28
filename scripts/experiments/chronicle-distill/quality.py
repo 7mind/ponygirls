@@ -88,6 +88,8 @@ def grade(root):
     profile = json.loads((root / 'exam-candidate' / 'profile.json').read_text())
     require(profile == json.loads((root / 'development' / 'profile.json').read_text()), 'changed candidate')
     identity = ':'.join([profile['tagger']['base'], profile['tagger']['adapter'], profile['summary']['adapter']])
+    if 'renderer' in profile:
+        identity += ':' + profile['renderer']
     require(json.loads((root / 'exam-candidate' / 'run.json').read_text())['id'] == identity, 'exam identity')
     prior = {}
     for name, earlier in development().items():

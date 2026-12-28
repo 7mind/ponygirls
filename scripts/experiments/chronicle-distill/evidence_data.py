@@ -7,7 +7,7 @@ from pathlib import Path
 from contrast import augment
 from corpus import compact, examples, holdout, paired, pilot
 from mixed import labeled, training_pairs
-from scenes import bank, exam_cases
+from scenes import TRAIN, bank, exam_cases
 from score import require
 
 
@@ -56,7 +56,7 @@ def assemble(root, labels, positives):
     _, prior = augment(base, positives, True)
     rows = []
     seen_idle = set()
-    for spec, metadata in training_rows(bank(root / 'scenes-sol', False)):
+    for spec, metadata in training_rows(bank(root / 'scenes-sol', TRAIN)):
         if not metadata:
             if spec in seen_idle:
                 continue

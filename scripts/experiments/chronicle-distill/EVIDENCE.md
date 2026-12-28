@@ -52,7 +52,7 @@ Use the chosen paths as `tagger` and `summary`. Generate complete development an
 python3 annotate.py "$model" "$tagger" "$root/development" --summary "$summary"
 ```
 
-## One locked assessment
+## First locked assessment
 
 ```bash
 python3 annotate.py "$model" "$tagger" "$root/exam-candidate" --summary "$summary" --exam "$root"
@@ -65,3 +65,24 @@ python3 quality.py "$root"
 ```
 
 The input digest identifies the canonical case, not identical inference prompts. The paired adapter and hosted reference use the compact generative protocol; the new adapter uses the separate tag and synopsis prompts. Compare complete outcomes, not weight size or decode cost in isolation. Kimi and GLM see the synthetic source and reordered summary sets only. Each must return readable verdicts on at least 95% of windows and distinguish a faithful answer from two defective ones in at least six of eight calibration triples. Disagreement and unreadable verdicts do not count as joint successes. The judges are not ground truth and do not assess tags. A silent omission means that no scalar from a gold task, including its continuations, was selected in an otherwise valid response. Invalid windows are failures separately; `unavailable` also counts work-bearing windows with any loss. A failed exam stays in the record and is not fresh evidence for further model selection.
+
+## Independent follow-up: attributed excerpts
+
+The first assessment passed the segmentation target but failed the joint target. In particular a generated summary confused how many files were processed with how many failed. `--grounded` leaves both adapters fixed. It replaces free paraphrase with up to 480 Unicode scalars of extractive notes: the opening goal, the latest selected statement and, on follow-up or a terse conclusion, the latest relevant response or tool result. Role prefixes distinguish a request from an outcome; ellipses indicate omitted text. On continuation, the original task’s evidence is included without interleaved runtime notices. A new task clears that history. The synopsis adapter still generates metadata. Only tags whose normalized terms are present in the selected material survive. Some spans have no tags. No repair is attempted on a length stop.
+
+Use a new private `next` directory and the same pinned `model`, `tagger`, `summary` and previous `root`. Freeze the second bank before inference. It has 32 different topics with the same five kinds of windows, a different client snapshot rotation and different subject pairings. Check whole-input separation from the earlier sets. Compare the same adapters without and with the new renderer and the hosted reference. Apply the same gate to all 160 windows without dropping cases or rerunning a judgment.
+
+```bash
+timeout 1200 node teachers.mjs astra "$next" grounded
+python3 scenes.py --cases "$next" > "$next/locked.jsonl"
+python3 annotate.py "$model" "$tagger" "$next/development" --summary "$summary" --grounded
+python3 annotate.py "$model" "$tagger" "$next/exam-prior" --summary "$summary" --exam "$next"
+python3 annotate.py "$model" "$tagger" "$next/exam-candidate" --summary "$summary" --exam "$next" --grounded
+timeout 1800 node teachers.mjs reference "$next" exam
+for judge in kimi glm; do
+  timeout 1800 node teachers.mjs "$judge" "$next" judge-exam "$next"
+done
+python3 quality.py "$next"
+```
+
+The extractive notes do not adjudicate contradictory statements or compress a single short message. Measure note length and missed evidence alongside factuality. First and last excerpts can omit important details from the middle. Neither this run nor the first is acceptance for real transcripts.

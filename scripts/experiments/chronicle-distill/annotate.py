@@ -12,6 +12,7 @@ from context import tokens
 from corpus import compact, digest
 from evidence import SUMMARY_PROMPT, TAG_PROMPT, decisions, plan, tag_input, units
 from evidence_data import development
+from extract import MAX_NOTE, grounded
 from fit import base, tag_scores, verbalizers
 from quality import screen
 from scenes import frozen
@@ -117,9 +118,10 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('--summary', type=Path, help='omit for structural development screening only')
     parser.add_argument('--exam', type=Path, help='frozen evaluation root')
+    parser.add_argument('--grounded', action='store_true', help='use attributed excerpts and source-supported tags')
     args = parser.parse_args()
-    if args.exam and not args.summary:
-        parser.error('no tag-only screening on the exam')
+    if (args.exam or args.grounded) and not args.summary:
+        parser.error('complete annotations require the synopsis adapter')
     sets = {'exam': frozen(args.exam)} if args.exam else development()
     args.out.mkdir(mode=0o700)
     tok, model = base(args.model)
@@ -133,6 +135,8 @@ def main():
         require(summary['mode'] == 'summary' and summary['input'] == tagger['input'], 'incompatible synopsis adapter')
         tuned.load_adapter(args.summary, adapter_name='synopsis', local_files_only=True, strict_adapter_check='error')
         meta.update(summary=summary, summaryPrompt=digest(SUMMARY_PROMPT), limit=MAX_SUMMARY_TOKENS)
+        if args.grounded:
+            meta.update(noteLimit=MAX_NOTE, renderer='extract-v1')
     save(args.out / 'profile.json', meta)
     for split, cases in sets.items():
         dest = args.out if args.exam else args.out / split
@@ -141,12 +145,18 @@ def main():
         start = time.monotonic()
         tuned.set_adapter('spans', inference_mode=True)
         tuned.eval()
-        results = classify(model, tok, [json.loads(c['payload']) for c in cases], tagger['mode'] == 'preview')
+        sources = [json.loads(c['payload']) for c in cases]
+        results = classify(model, tok, sources, tagger['mode'] == 'preview')
         if args.summary:
             tuned.set_adapter('synopsis', inference_mode=True)
             tuned.eval()
             jobs = summarize(tuned, tok, results)
             identity = ':'.join([args.model.name, tagger['adapter'], summary['adapter']])
+            if args.grounded:
+                identity += ':' + meta['renderer']
+                for source, row in zip(sources, results, strict=True):
+                    if 'error' not in row:
+                        grounded(source, units(source), row['labels'], row['parts'])
             publish(dest, cases, results, identity, dict(**meta, jobs=jobs), start)
         else:
             metrics = screen(cases, [r['parts'] for r in results])

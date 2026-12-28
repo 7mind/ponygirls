@@ -7,7 +7,7 @@ import random
 
 from corpus import compact, examples
 from evidence_data import body, development
-from scenes import bank, exam_cases
+from scenes import TRAIN, bank, exam_cases
 from score import require
 
 
@@ -47,7 +47,7 @@ def contrasts(cards):
 
 
 def extension(root, seed):
-    items = list(examples(('transitions', s) for s in contrasts(bank(root / 'scenes-sol', False))))
+    items = list(examples(('transitions', s) for s in contrasts(bank(root / 'scenes-sol', TRAIN))))
     train = [json.loads(line)['case'] for line in (root / 'fit.jsonl').read_text().splitlines()]
     seen = {body(x) for x in train}
     for cases in [*development().values(), exam_cases(root)]:
