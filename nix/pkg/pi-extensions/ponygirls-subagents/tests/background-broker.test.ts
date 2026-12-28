@@ -145,8 +145,26 @@ test("one helper job reuses the captured shell view, not a bind inferred from th
 test("a sandbox already showing the installed extension runs the fixed helper in place", async () => {
   const executor = new DummyToolExecutor();
   const { caller, launch } = setup(executor, true);
-  caller.sandbox!.readRoots.push(fileURLToPath(new URL("../../", import.meta.url)));
+  const extension = dirname(fileURLToPath(new URL("../../task-digest", import.meta.url)));
+  caller.sandbox!.readRoots.push(dirname(extension), extension);
+  caller.sandbox!.hidePaths.push(extension);
   const task = await launch("true", "bazel");
   await task.committed;
   assert.ok(executor.specs[1]!.argv.includes(fileURLToPath(new URL("../src/digest-helper.ts", import.meta.url))));
+});
+
+for (const rebound of [false, true]) test(`bwrap ancestor read root does not defeat an extension hide (rebind: ${rebound})`, async t => {
+  const exec = new BwrapToolExecutor();
+  if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
+  const { caller, launch, broker } = setup(exec, true);
+  const helper = fileURLToPath(new URL("../src/digest-helper.ts", import.meta.url));
+  const installed = dirname(dirname(dirname(helper)));
+  caller.sandbox!.readRoots.push(dirname(installed));
+  caller.sandbox!.hidePaths.push(installed);
+  if (rebound) caller.sandbox!.readRoots.push(installed);
+  const visibility = await broker.execute(caller, { tool: "bash", args: { command: `test -r "${helper}"` } });
+  assert.equal(visibility.exitCode, rebound ? 0 : 1, visibility.stderr);
+  const task = await launch("echo 'INFO: Build completed successfully, 1 total action'", "bazel");
+  await task.committed;
+  assert.equal(task.digest?.result?.status, "ran", JSON.stringify(task.digest?.result));
 });

@@ -164,8 +164,11 @@ export function installedInView(path: string, view: SandboxView): boolean {
   const covers = (root: string) => isUnder(path, root);
   if ((view.writableRoot && covers(view.writableRoot)) || covers(view.tmpDir) || view.readOnlyRoots?.some(covers)) return true;
   if (view.storageRoots?.some(covers)) return false;
-  if (view.readRoots.some(covers)) return true;
-  return !view.hidePaths.some(covers) && (SYSTEM_RUNTIME_ROOTS.some(covers) || view.runtimeRoots.some(covers));
+  const exposed = [...SYSTEM_RUNTIME_ROOTS, ...view.runtimeRoots, ...view.readRoots];
+  const hides = view.hidePaths.filter(hide => exposed.some(root => isUnder(hide, root)));
+  if (!hides.some(covers)) return exposed.some(covers);
+  // Only a read root itself hidden by a mask is bound again after all soft hides.
+  return view.readRoots.some(root => covers(root) && hides.some(hide => isUnder(root, hide)));
 }
 
 export function resolveRuntimeRoots(explicit: string[]): string[] {
