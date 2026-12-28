@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync, watch } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
@@ -20,6 +21,13 @@ function job(command: string, sandbox: boolean): ToolJobSpec {
   };
 }
 
+// A read/write FIFO keeps Bash's bounded read pending without a helper process.
+function waitingJob(command: string): ToolJobSpec {
+  const spec = job(`exec 3<>hold; ${command}`, false);
+  execFileSync("mkfifo", ["hold"], { cwd: spec.cwd, timeout: 1000 });
+  return spec;
+}
+
 for (const sandbox of [false, true]) test(`short handover confirms normal ${sandbox ? "bubblewrap" : "host"} exit`, { timeout }, async t => {
   const executor = sandbox ? new BwrapToolExecutor() : new HostToolExecutor();
   if (!executor.probe().ok) { t.skip("bubblewrap unavailable"); return; }
@@ -31,7 +39,7 @@ for (const sandbox of [false, true]) test(`short handover confirms normal ${sand
 
 test("host handover ignoring SIGTERM can confirm its exit after escalation", { timeout }, async t => {
   const executor = new HostToolExecutor();
-  const spec = job(`trap '' TERM; : > ready; exec "${resolveExe("sleep")}" 10`, false);
+  const spec = waitingJob("trap '' TERM; : > ready; read -t 10 -u 3");
   spec.timeoutMs = CANCEL_GRACE_MS + TASK_STOP_BOUND_MS;
   const ready = Promise.withResolvers<void>();
   const watcher = watch(spec.cwd, (_, name) => { if (name === "ready") ready.resolve(); });
@@ -53,7 +61,7 @@ test("host handover ignoring SIGTERM can confirm its exit after escalation", { t
 });
 
 for (const survives of [true, false]) test(`a host group member ${survives ? "surviving the bound prevents confirmation" : "exiting during polling permits confirmation"}`, { timeout }, async t => {
-  const spec = job(`"${resolveExe("sleep")}" 10 >/dev/null 2>&1 & echo $$ $! > group; exit 0`, false);
+  const spec = waitingJob("read -t 10 -u 3 >/dev/null 2>&1 & echo $$ $! > group; exit 0");
   let member = 0, group = 0;
   let identity: ProcessIdentity | null = null;
   const checked = Promise.withResolvers<void>();
