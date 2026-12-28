@@ -179,7 +179,17 @@ test("gate rounds, checks, terminal outcome, distinct worker facts and statement
   t.after(() => h.sup.shutdown());
   const { sup, byAgent } = h;
   const missing = await sup.spawn("governor", { ...reader("reader"), result: "record" }, "reader");
-  byAgent(missing.agentId)[0]!.settle();
+  const actor = byAgent(missing.agentId)[0]!;
+  const ask = await actor.question("private question");
+  assert.equal(ask.isError, false, ask.content);
+  const replyTo = sup.refs.resolve("message", JSON.parse(ask.content).messageId);
+  await sup.sendMessage("governor", missing.agentId, "note", "private answer", { replyTo }, "answer");
+  actor.settle();
+  await until(() => sup.quiescent(missing.agentId));
+  const next = await sup.sendMessage("governor", missing.agentId, "task", "private follow-up", {}, "followup");
+  await until(() => actor.taskRunId === next.taskRunId);
+  actor.settle();
+  await until(() => sup.quiescent(missing.agentId));
   const sandbox = await sup.spawn("governor", { ...writer, taskName: "sandbox", isolation: "sandbox", repoId: "repo" }, "sandbox");
   byAgent(sandbox.agentId)[0]!.settle();
   await until(() => unit(sup, "sandbox").unavailable === "sandboxed");
@@ -215,6 +225,9 @@ test("gate rounds, checks, terminal outcome, distinct worker facts and statement
   const units = list(sup, "units");
   const history = list(sup, "history", { limit: 100 });
   assert.doesNotMatch([...units.lines, ...history.lines].join("\n"), /private|\/root|\x1b/);
+  const mail = history.lines.filter(line => line.split(" ")[3]!.startsWith("mailbox."));
+  assert.deepEqual(mail.map(line => [line.split(" ")[2], fields(line).question ?? fields(line).task]),
+    [["reader", "asked"], ["reader", "answered"], ["reader", "accepted"]]);
   const events = history.lines.filter(line => line.split(" ")[2] === "unit");
   const ofKind = (kind: string) => events.filter(line => line.split(" ")[3] === kind).map(fields);
   assert.equal(ofKind("agent.spawned")[0]!.scope, "true");
@@ -242,6 +255,29 @@ test("gate rounds, checks, terminal outcome, distinct worker facts and statement
   h = open();
   assert.deepEqual(list(h.sup, "history", { limit: 100 }).lines, history.lines);
   assert.deepEqual(list(h.sup, "units").lines, units.lines);
+});
+
+test("a restored panel without a recorded mode is a gate in units, registration and terminal history", async t => {
+  const h = mkSup({});
+  const run = await h.sup.spawn("governor", { ...reader("legacy"), gate: gateSpec() }, "spawn");
+  h.workers[0]!.settle();
+  await until(() => !!h.workers[1]?.init);
+  await h.workers[1]!.decide(approve("candidate-1"));
+  await until(() => terminals(h.sup, run.taskRunId).length === 1);
+  await h.sup.shutdown();
+  const store = new InMemoryRunStore("root-1");
+  for (const { kind, body } of h.sup.runStore.readSince(0, 100).records) {
+    if (kind === "gate.registered") {
+      const { mode, ...spec } = body.spec as Record<string, unknown>;
+      store.append(kind, { ...body, spec });
+    } else store.append(kind, body);
+  }
+  const { sup } = mkSup({ store });
+  t.after(() => sup.shutdown());
+  assert.equal(unit(sup, "legacy").mode, "gate");
+  const history = list(sup, "history").lines;
+  assert.equal(fields(history.find(line => line.includes("gate.registered"))!).mode, "gate");
+  assert.equal(fields(history.find(line => line.includes("task.terminal"))!).gate, "ended");
 });
 
 class TracedStore extends InMemoryRunStore {

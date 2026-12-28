@@ -1,6 +1,6 @@
 import { sanitizeDisplay } from "./display.ts";
 import { err } from "./errors.ts";
-import type { GateController } from "./gate.ts";
+import type { GateController, NormalizedGateSpec } from "./gate.ts";
 import type { TaskFacts } from "./observations.ts";
 import type { AgentReferences } from "./references.ts";
 import type { CapacitySnapshot } from "./scheduler.ts";
@@ -51,6 +51,10 @@ function statementFields(statement: StatementView | WorkerStatement): string[] {
 
 type Gate = ReturnType<GateController["inspect"]>;
 
+function gateMode(spec: Partial<NormalizedGateSpec>): NormalizedGateSpec["mode"] {
+  return spec.mode ?? "gate";
+}
+
 export interface UnitRow {
   record: AgentRecord;
   quarantined: boolean;
@@ -67,7 +71,7 @@ function unitFields({ record, quarantined, gate, lastResult, statement, asksGove
   if (quarantined) fields.push("quarantined");
   if (record.taskOutcome !== null) fields.push(`outcome=${token(record.taskOutcome)}`);
   if (gate && gate.agentId === record.id) {
-    fields.push(`mode=${gate.spec.mode}`);
+    fields.push(`mode=${gateMode(gate.spec)}`);
     if (gate.roundsAdmitted && gate.terminal !== "gate_bypassed") {
       fields.push(`round=${gate.roundsAdmitted}`);
       const feedback = gate.feedback.filter(f => f.round === gate.roundsAdmitted).sort((a, b) => a.reviewerIndex - b.reviewerIndex);
@@ -137,9 +141,9 @@ function eventFields({ kind, body }: JournalRecord, source: HistorySource): stri
     case "mailbox.answered": return ["question=answered"];
     case "task.terminal": {
       const gate = source.gate.inspect(body.taskRunId as string);
-      return [`outcome=${token(body.outcome as string)}`, ...(gate ? [`${gate.spec.mode}=ended`] : [])];
+      return [`outcome=${token(body.outcome as string)}`, ...(gate ? [`${gateMode(gate.spec)}=ended`] : [])];
     }
-    case "gate.registered": return [`mode=${(body.spec as { mode?: string }).mode ?? "gate"}`, `linked=${!!body.linkedFrom}`];
+    case "gate.registered": return [`mode=${gateMode(body.spec as Partial<NormalizedGateSpec>)}`, `linked=${!!body.linkedFrom}`];
     case "gate.round_admitted": return [`round=${body.round}`, `candidate=${token(body.candidateId as string)}`];
     case "gate.evidence": {
       const checks = body.evidence as { exitCode: number | null }[];
