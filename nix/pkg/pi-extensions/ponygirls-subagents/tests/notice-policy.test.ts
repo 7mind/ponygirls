@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import { setImmediate as drain } from "node:timers/promises";
 import { NoticeDelivery, type NoticeMessage, type NoticeSink } from "../src/notice-delivery.ts";
 import { parseNotices } from "../src/render.ts";
 import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
 import type { SpawnParams, SpawnResult } from "../src/supervisor.ts";
 import type { Notify } from "../src/types.ts";
-import { approve, blocked, gateSpec, mkSup, terminals, tick } from "./ctl-worker.ts";
+import { approve, blocked, gateSpec, mkSup, terminals } from "./ctl-worker.ts";
 import { testDir } from "./test-dirs.ts";
 
 class Sink implements NoticeSink {
@@ -33,7 +34,7 @@ function fixture(t: TestContext, options: Parameters<typeof mkSup>[0]) {
   const runs = () => pages().map(page => page.map(n => n.kind === "ended" ? sup.refs.resolve("run", n.taskRunId) : n.kind));
   const settle = async (agent: { agentId: string }, status?: string) => {
     byAgent(agent.agentId).at(-1)!.settle(status);
-    await tick();
+    await drain();
   };
   return { sup, byAgent, executors, pump, sink, spawn, pages, runs, settle, stop };
 }
@@ -75,7 +76,7 @@ test("a pass waits, a block, failure and interruption wake even with other work 
     await settle(agent);
     const reviewer = sup.gateController.inspect(agent.taskRunId)!.reviewerId!;
     await byAgent(reviewer)[0]!.decide(verdict("candidate-1"));
-    await tick();
+    await drain();
     return agent.taskRunId;
   };
   const pass = await gated("pass", approve);
@@ -126,7 +127,7 @@ test("a review prevents idle until explicitly interrupted, with no reviewer end 
   await settle(quiet);
   assert.deepEqual(runs(), []);
   await sup.interrupt("governor", sup.gateController.inspect(main.taskRunId)!.reviewerId!, "stop-review");
-  await tick();
+  await drain();
   assert.deepEqual(runs(), [[quiet.taskRunId]]);
 });
 
@@ -138,16 +139,17 @@ test("a silent agent's question releases held runs on reattachment; rejection ca
   pump.detach();
   const question = await byAgent(asker.agentId)[0]!.question();
   assert.equal(question.isError, false);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   sink.rejectPage = 1;
   pump.attach(sink);
-  await tick();
+  await drain();
   assert.ok(sink.errors.length > 0);
   assert.deepEqual(runs(), []);
   assert.ok(!sup.runStore.readSince(0, 100).records.some(r => r.kind === "notice.delivered"));
   pump.detach();
   sink.rejectPage = 0;
   pump.attach(sink);
-  await tick();
+  await drain();
   assert.deepEqual(runs(), [[done.taskRunId, "message"]]);
   assert.ok(pages()[0]!.some(n => n.kind === "message" && n.question));
   await settle(asker);
@@ -191,11 +193,11 @@ test("fresh replay releases unsubmitted holds from spawn and task override once,
   await before.stop();
   const after = open();
   await after.sup.recover();
-  await tick();
+  await drain();
   assert.deepEqual(after.runs(), [[a.taskRunId, next.taskRunId]]);
   await after.stop();
   const again = open();
-  await tick();
+  await drain();
   assert.deepEqual(again.runs(), []);
 });
 
@@ -210,15 +212,16 @@ test("a rejected second page retries only the unaccepted held suffix and its tri
   }
   for (const _id of ids) await settle(work);
   assert.deepEqual(runs(), []);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   sink.rejectPage = 2;
   await sup.sendMessage(sender.agentId, "parent", "note", "update", {}, "note");
-  await tick();
+  await drain();
   pump.detach();
   assert.deepEqual(runs(), [ids.slice(0, 20)]);
   assert.ok(sink.errors.length > 0);
   sink.rejectPage = 0;
   pump.attach(sink);
-  await tick();
+  await drain();
   assert.deepEqual(runs(), [ids.slice(0, 20), [...ids.slice(20), "message"]]);
   const cursor = sink.messages.at(-1)!.details.cursor;
   const wait = sup.wait("governor", cursor, 1000, null, "activity");
@@ -233,7 +236,7 @@ test("a volatile alert flushes holds despite unfinished work and keeps its journ
   await settle(done);
   const cursor = sup.runStore.durableSeq();
   pump.storageFailed("fixture disk failure");
-  await tick();
+  await drain();
   assert.equal(sink.messages[0]!.details.volatile, true);
   assert.equal(sink.messages[0]!.details.cursor, cursor);
   assert.deepEqual(runs().slice(1), [[done.taskRunId]]);
@@ -249,7 +252,7 @@ test("a controller error releases holds without waiting for the busy agent", asy
   await settle(done);
   fail = true;
   sup.setSchedulerLimits({ ...sup.capacity().limits, maxRunnable: 2 });
-  await tick();
+  await drain();
   assert.deepEqual(runs(), [[done.taskRunId, "controller_failure"]]);
 });
 
@@ -260,7 +263,7 @@ test("a quarantined silent writer releases holds without its terminal notice", a
   await settle(done);
   executors.host.handler = () => new Promise(() => {});
   void byAgent(writer.agentId)[0]!.call("bash", { command: "effect" });
-  await tick();
+  await drain();
   const recovery = await sup.recover();
   assert.ok(recovery.quarantined.includes(writer.agentId));
   assert.deepEqual(runs(), [[done.taskRunId, "quarantined"]]);
@@ -290,7 +293,7 @@ test("replaying an already reconciled manual queue still flushes an unacknowledg
   await before.stop();
   const after = fixture(t, { store });
   assert.equal(after.sup.needsRecovery, false);
-  await tick();
+  await drain();
   assert.deepEqual(after.runs(), [[done.taskRunId]]);
 });
 
@@ -303,7 +306,7 @@ test("a notice awaiting delivery during reload also carries holds that arrive be
   await settle(loud);
   await settle(quiet);
   pump.attach(sink);
-  await tick();
+  await drain();
   assert.deepEqual(runs(), [[loud.taskRunId, quiet.taskRunId]]);
 });
 
@@ -314,7 +317,7 @@ test("a held line beyond the message text bound is paged, not acknowledged behin
   for (let i = 0; i < 16; i++) sup.runStore.append("agent.quarantined", { agentId: agent.agentId, reason: "x".repeat(3000) });
   await settle(agent);
   pump.attach(sink);
-  await tick();
+  await drain();
   assert.deepEqual(runs().flat(), [...Array(16).fill("quarantined"), agent.taskRunId]);
 });
 
@@ -328,7 +331,7 @@ test("OSC sequences in separate notes cannot swallow a held end during reload", 
   await settle(quiet);
   await note("after");
   pump.attach(sink);
-  await tick();
+  await drain();
   assert.deepEqual(runs(), [["message", quiet.taskRunId, "message"]]);
   await settle(sender);
   assert.equal(runs().length, 1);
