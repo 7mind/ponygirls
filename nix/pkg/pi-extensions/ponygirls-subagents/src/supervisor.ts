@@ -75,11 +75,13 @@ import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, rel
 import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from "./cache-window.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
+import { validateScope } from "./scope.ts";
 import { AgentReferences, type ReadArgs } from "./references.ts";
 
 export type CallerId = AgentId | "governor" | "user";
 
 export interface SpawnParams {
+  scope?: string[];
   tools?: string[];
   taskName: string;
   message: string;
@@ -805,6 +807,7 @@ export class Supervisor implements GateHost {
             createdEntryId: (b["requestId"] as string) ?? "",
             nativeSessionPath: null,
             grants: replayGrants,
+            ...(b["scope"] === undefined ? {} : { scope: validateScope(b["scope"]) }),
             // Journals written before prepared workspaces carry no flag: extension-made.
             allocation: { ...(b["allocation"] as WorkspaceAllocation), external: (b["allocation"] as { external?: unknown } | undefined)?.external === true },
             ...(b["childContext"] === undefined ? {} : { childContext: parseContextStart(b["childContext"]) }),
@@ -1699,6 +1702,8 @@ export class Supervisor implements GateHost {
       // Validate everything before charging capacity or creating anything.
       if (!params.taskName || !params.message) throw err("INVALID", "spawn requires taskName and message");
       if (params.profile !== "reader" && params.profile !== "writer") throw err("INVALID", "profile must be reader/writer");
+      const scope = params.scope === undefined ? undefined : validateScope(params.scope);
+      if (scope !== undefined && params.profile !== "writer") throw err("INVALID", "scope requires a writer");
       const parentRt = isGovernor(caller) ? null : this.agents.get(caller);
       if (!isGovernor(caller) && !parentRt) throw err("NOT_FOUND", "caller unknown");
       if (!isGovernor(caller) && this.gate.isReviewer(caller)) throw err("FORBIDDEN", "managed reviewer cannot delegate");
@@ -1766,6 +1771,7 @@ export class Supervisor implements GateHost {
       if (prepared === null && isolation === "worktree" && params.profile === "writer" && !checkout) {
         throw err("WORKSPACE_UNAVAILABLE", `worktree isolation needs a git checkout with a commit at ${ownerWorkdir}`);
       }
+      if (scope !== undefined && isolation === "none" && !checkout) throw err("INVALID", "scope requires a writable Git workspace");
       if (gateSpec && params.profile === "writer" && isolation === "none" && !checkout) {
         throw err("INVALID", `a gated writer needs a git checkout to fingerprint; ${ownerWorkdir} is not one`);
       }
@@ -1865,6 +1871,7 @@ export class Supervisor implements GateHost {
             createdEntryId: requestId,
             nativeSessionPath: null,
             grants: granted.grants,
+            ...(scope !== undefined ? { scope } : {}),
             allocation,
             ...(childContext ? { childContext } : {}),
             instructions,
@@ -1898,6 +1905,7 @@ export class Supervisor implements GateHost {
             requestId,
             digest,
             grants: granted.grants,
+            ...(scope !== undefined ? { scope } : {}),
             allocation,
             ...(childContext ? { childContext } : {}),
             instructions,
@@ -3754,6 +3762,7 @@ export class Supervisor implements GateHost {
         return this.refs.spawned(await this.spawn(caller, {
           taskName: str("task_name"),
           tools: args["tools"] as SpawnParams["tools"],
+          scope: args["scope"] as SpawnParams["scope"],
           message: str("message"),
           profile: str("profile") as "reader" | "writer",
           isolation: args["isolation"] === undefined ? undefined : str("isolation") as Isolation,

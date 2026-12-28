@@ -12,6 +12,7 @@
  * worker loads pi's at runtime), so this module stays dependency-free.
  */
 
+import { MAX_SCOPE_PATTERNS, MAX_SCOPE_PATTERN_BYTES, pathMatcher } from "./scope.ts";
 import { err } from "./errors.ts";
 import type { SupervisorPolicy } from "./policy.ts";
 import type { Isolation } from "./types.ts";
@@ -294,6 +295,7 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>, 
     base_commit: T.Optional(T.String({ description: "Commit a worktree/sandbox writer starts from (default HEAD; required when the checkout is dirty)" })),
     result_limit: T.Optional(T.Integer({ description: `Characters of the child's final text kept as each task run's result (default ${RESULT_TEXT_MAX}, at most ${RESULT_TEXT_HARD_MAX}; outside that range is refused); read a long result page by page with read_agent offset` })),
     tools: T.Optional(T.Array(T.String(), { description: toolSetsDescription })),
+    scope: T.Optional(T.Array(T.String({ minLength: 1 }), { maxItems: MAX_SCOPE_PATTERNS, description: `Git writers only: report changes outside these workspace-relative find globs (up to ${MAX_SCOPE_PATTERN_BYTES} bytes each). [] reports every change; omitted disables reporting. Does not limit writes.` })),
     skills: T.Optional(T.Array(T.String(), { description: "Names of your skills to pass to the child (omitted: none)" })),
     all_skills: T.Optional(T.Boolean({ description: "Pass every skill you have (instead of listing skills)" })),
     context_files: T.Optional(T.Array(T.String(), { description: "Paths of your context files (AGENTS.md and the like, as shown in your project context) to pass to the child (omitted: none)" })),
@@ -522,15 +524,7 @@ if(process.platform==='linux')report(initial,'/proc/self/fd/'+fd,st);else if(st.
 let rootAccess;const useDir=(p)=>{if(!track)return p;try{const st=fs.statSync(p,{bigint:true}),initial=observe(p,st);process.chdir(p);rootAccess={initial,st};return '.'}catch{return p}};
 const entries=(d)=>{const es=fs.readdirSync(d,{withFileTypes:true});if(rootAccess&&d==='.'){report(rootAccess.initial,'.',rootAccess.st);rootAccess=undefined}return es};
 const fail=(m)=>{process.stderr.write(m+'\\n');process.exit(1)};
-const globSrc=(g)=>{let r='';for(let i=0;i<g.length;i++){const c=g[i];
-if(c==='*'){if(g[i+1]==='*'){i++;if(g[i+1]==='/'){i++;r+='(?:.*/)?'}else r+='.*'}else r+='[^/]*'}
-else if(c==='?')r+='[^/]';
-else if(c==='['){const j=g.indexOf(']',i+2);if(j<0){r+='\\\\[';continue}let cls=g.slice(i+1,j);if(cls[0]==='!')cls='^'+cls.slice(1);r+='['+cls.replace(/\\\\/g,'\\\\\\\\')+']';i=j}
-else if(c==='{'){let depth=0,j=i;for(;j<g.length;j++){if(g[j]==='{')depth++;else if(g[j]==='}'&&--depth===0)break}if(j>=g.length){r+='\\\\{';continue}
-const parts=[];let cur='',d=0;for(const ch of g.slice(i+1,j)){if(ch===','&&d===0){parts.push(cur);cur='';continue}if(ch==='{')d++;if(ch==='}')d--;cur+=ch}parts.push(cur);r+='(?:'+parts.map(globSrc).join('|')+')';i=j}
-else r+=c.replace(/[.+^\${}()|[\\]\\\\]/g,'\\\\$&')}return r};
-const globRe=(g)=>new RegExp('^'+globSrc(g)+'$');
-const matcher=(g)=>{const re=globRe(g);return g.includes('/')?(rel)=>re.test(rel):(rel)=>re.test(path.basename(rel))};
+const matcher=(g)=>(${pathMatcher.toString()})(g,path.basename);
 const walk=function*(root){const st=[root];while(st.length){const d=st.pop();let es;try{es=entries(d)}catch{continue}es.sort((x,y)=>x.name<y.name?1:-1);for(const e of es){const p=path.join(d,e.name);if(e.isDirectory()){if(e.name==='.git'||e.name==='node_modules')continue;yield {p,dir:true};st.push(p)}else yield {p,dir:false}}}};
 `;
 
