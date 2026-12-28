@@ -106,7 +106,7 @@ test("R5 supervisor totals exact after worker settlement (no double count)", asy
   (built.sup as unknown as { opts: { governingRegistry?: () => unknown } }).opts.governingRegistry = () => ({
     isActive: () => true, listHandles: () => [cg], getHandle: () => cg, baseCtx: () => ({}),
   });
-  const g = await built.sup.spawn("governor", { taskName: "t", message: "m", profile: "reader" }, "use-2");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "t", message: "m", profile: "reader" }, "use-2");
   await tick();
   await built.byAgent(g.agentId)[0].call(CG, { q: "a" });
   await built.byAgent(g.agentId)[0].call(CG, { q: "b" });
@@ -127,7 +127,7 @@ test("R5 late completion during new task attributes originating IDs", async () =
   (built.sup as unknown as { opts: { governingRegistry?: () => unknown } }).opts.governingRegistry = () => ({
     isActive: () => true, listHandles: () => [slow], getHandle: () => slow, baseCtx: () => ({}),
   });
-  const g = await built.sup.spawn("governor", { taskName: "l", message: "m", profile: "reader" }, "late-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "l", message: "m", profile: "reader" }, "late-1");
   await tick();
   const gen1 = g.taskRunId;
   const pending = built.byAgent(g.agentId)[0].call(CG, { q: "x" });
@@ -167,7 +167,7 @@ test("R5 replay does not re-account or re-execute (duplicate fenced after restar
   const store1 = new FileRunStore(dir, "root-use");
   const first = mkReplay({ dir, store: store1, policy: (p) => { p.allowedTools = [CG]; } });
   setReg(first.sup as unknown as { opts: { governingRegistry?: unknown } });
-  const g = await first.sup.spawn("governor", { taskName: "rp", message: "m", profile: "reader" }, "rp-1");
+  const g = await first.sup.spawn("governor", { tools: ["all"], taskName: "rp", message: "m", profile: "reader" }, "rp-1");
   await tick();
   const r1 = await first.byAgent(g.agentId)[0].call(CG, { q: "x" });
   assert.equal(r1.isError, false);
@@ -187,7 +187,7 @@ test("R5 replay does not re-account or re-execute (duplicate fenced after restar
   const disp = (second.sup as unknown as { governingDispatcher: import("../src/external-dispatcher.ts").GoverningToolDispatcher }).governingDispatcher;
   // A live agent retries a journaled operation id: duplicate-fence without
   // re-executing (live auth passes; the seen-ID check fires first).
-  const g2 = await second.sup.spawn("governor", { taskName: "rp2", message: "m", profile: "reader" }, "rp-2");
+  const g2 = await second.sup.spawn("governor", { tools: ["all"], taskName: "rp2", message: "m", profile: "reader" }, "rp-2");
   await tick();
   await assert.rejects(
     disp.execute(
@@ -227,7 +227,7 @@ test("R5 store fault between outcome and usage.reported still totals on restart 
   const store1 = new FlakyStore("root-fault");
   const first = mkFault({ dir, store: store1, policy: (p) => { p.allowedTools = ["mcp__codegraph__codegraph_explore"]; } });
   (first.sup as unknown as { opts: { governingRegistry?: unknown } }).opts.governingRegistry = regFault;
-  const g = await first.sup.spawn("governor", { taskName: "f", message: "m", profile: "reader" }, "fault-1");
+  const g = await first.sup.spawn("governor", { tools: ["all"], taskName: "f", message: "m", profile: "reader" }, "fault-1");
   const { tick: tickFault } = await import("./ctl-worker.ts");
   await tickFault();
   // The tool itself succeeded; only the accounting commit faulted. The

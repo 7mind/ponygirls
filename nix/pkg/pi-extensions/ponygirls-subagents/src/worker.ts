@@ -1651,8 +1651,8 @@ async function resolveModel(sdk: SdkModules, init: InitializePayload, agentDir: 
  * as the supervisor runs them for this agent, which the worker knows only from `isolation` in its initialize
  * payload; omitted is as "none" (see InitializePayload).
  */
-export function nativeToolDefinition<S>(T: TypeBuilder<S>, init: Pick<InitializePayload, "isolation">, name: string): { name: string; label: string; description: string; promptGuidelines: string[]; parameters: S; executionMode: "sequential" } {
-  const spec = childToolSpec(T, name, init.isolation ?? "none");
+export function nativeToolDefinition<S>(T: TypeBuilder<S>, init: Pick<InitializePayload, "isolation" | "toolSetsDescription">, name: string): { name: string; label: string; description: string; promptGuidelines: string[]; parameters: S; executionMode: "sequential" } {
+  const spec = childToolSpec(T, name, init.isolation ?? "none", init.toolSetsDescription);
   return { name, label: name, description: spec.description, promptGuidelines: childToolGuidelines(name), parameters: spec.parameters, executionMode: "sequential" };
 }
 

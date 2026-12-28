@@ -55,8 +55,8 @@ let
   skills = lib.mapAttrs'
     (file: _: lib.nameValuePair (lib.removeSuffix skillFileSuffix file) (builtins.readFile (./haystack/skills + "/${file}")))
     skillFiles;
-  # The tools that only read. Pi declares them to the model without `tool_search`, and pi.nix grants the same three
-  # to subagents by default; `put` stays behind `tool_search`, and the governing session stays the writer.
+  # Pi declares these read tools without `tool_search`; pi.nix approves the same three for delegation
+  # through the opt-in haystack-read set. `put` stays behind `tool_search` for the governing session.
   readTools = [ "get" "search" "retrieve" ];
 
   runtimeToken = import ../lib/runtime-token.nix { inherit pkgs; };

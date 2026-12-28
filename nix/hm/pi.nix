@@ -414,6 +414,9 @@ let
     allowedModels = cfg.pi.subagentsAllowedModels;
     latestModelsOnly = cfg.pi.subagentsLatestModelsOnly;
     allowedTools = cfg.pi.subagentsAllowedTools;
+    toolSets = cfg.pi.subagentsToolSets;
+    defaultToolSets = cfg.pi.subagentsDefaultToolSets;
+    backgroundTasks = cfg.pi.subagentsBackgroundTasks;
     worktreeRoot = cfg.pi.subagentsWorktreeRoot;
     maxDepth = cfg.pi.subagentsMaxDepth;
     nesting = cfg.pi.subagentsNesting;
@@ -429,6 +432,8 @@ let
   # Must match DEFAULT_LIMITS in ponygirls-subagents/src/scheduler.ts.
   subagentsLimitDefaults = { maxRunnable = 16; maxResidentWorkers = 24; maxOpenAgents = 48; };
 
+  backgroundTaskDefaults = builtins.fromJSON (builtins.readFile ../pkg/pi-extensions/ponygirls-subagents/src/background-defaults.json);
+
   # The managed subagents-policy.json is complete, so emit it as soon as any
   # subagents option diverges from the extension defaults; otherwise leave a
   # hand-maintained file (or none) alone.
@@ -437,6 +442,9 @@ let
     || cfg.pi.subagentsAllowedModels != [ ]
     || !cfg.pi.subagentsLatestModelsOnly
     || cfg.pi.subagentsAllowedTools != [ ]
+    || cfg.pi.subagentsToolSets != { }
+    || cfg.pi.subagentsDefaultToolSets != [ ]
+    || cfg.pi.subagentsBackgroundTasks != backgroundTaskDefaults
     || cfg.pi.subagentsWorktreeRoot != null
     || cfg.pi.subagentsMaxDepth != 1
     || cfg.pi.subagentsNesting
@@ -824,24 +832,59 @@ in
       default = [ ];
       example = [ "mcp__codegraph__codegraph_explore" ];
       description = ''
-        Generic tools Pi subagents may call besides the fixed reader/writer
-        proxy set, written as `allowedTools` into `subagents-policy.json`.
+        Ceiling on tools delegable to host subagents through named sets,
+        written as `allowedTools` into `subagents-policy.json`. No delegated
+        tool is offered by default (see {option}`smind.hm.dev.llm.pi.subagentsDefaultToolSets`).
         Each entry is an exact tool name or full-name pattern with `*`
         wildcard matching (e.g. `mcp__codegraph__*`); the runtime feature
         implements the glob. Empty grants no generic tools.
-        The default (least privilege) grants `ast_grep_search`, the
+        The default approves `ast_grep_search`, the
         read-only structural search tool this module loads, and, when a
         `codegraph` server exists in {option}`programs.mcp.servers`,
         `mcp__codegraph__codegraph_explore`, and, when the Haystack client
         ({option}`smind.hm.dev.llm.haystack.enable`) is enabled, its read tools
         `mcp__haystack__get`, `mcp__haystack__search` and
-        `mcp__haystack__retrieve`. Set `[ ]` explicitly to grant
+        `mcp__haystack__retrieve` when its server is registered. Set `[ ]` explicitly to grant
         nothing, or a list of your own, such as `[ "mcp__codegraph__*" ]`,
         to replace the default. A non-empty list, the default included,
         manages `subagents-policy.json` declaratively (see
         {option}`smind.hm.dev.llm.pi.subagentsAllowAllModels` for when a
         hand-maintained file is left alone).
       '';
+    };
+
+    smind.hm.dev.llm.pi.subagentsToolSets = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.listOf lib.types.nonEmptyStr);
+      default = { };
+      description = ''
+        Named lists of full-name patterns selected with `spawn_agent` `tools`.
+        Modules can contribute patterns to the same set. Names match
+        `[a-z0-9][a-z0-9-]*`; `all` is built in. With a nonempty allowlist
+        the shipped sets are `ast-grep`, `codegraph` (server configured),
+        and `haystack-read` (client enabled and server registered). A set
+        never adds to the allowlist and may grant nothing.
+      '';
+    };
+
+    smind.hm.dev.llm.pi.subagentsDefaultToolSets = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = ''
+        Tool sets for ordinary host children when `spawn_agent` omits `tools`.
+        Use `[ "all" ]` for the previous behavior. An explicit empty `tools`
+        list still selects none. A child cannot exceed its owner's grant.
+      '';
+    };
+
+    smind.hm.dev.llm.pi.subagentsBackgroundTasks = lib.mapAttrs (name: description: lib.mkOption {
+      type = lib.types.ints.between 1 2147483647;
+      default = backgroundTaskDefaults.${name};
+      inherit description;
+    }) {
+      perAgent = "Maximum running background tasks per writer; must not exceed total.";
+      total = "Maximum running background tasks across this supervisor.";
+      maxLifetimeMs = "Maximum lifetime of a writer's background task, in milliseconds.";
+      logMaxBytes = "Maximum bytes kept in each writer background task log.";
     };
 
     smind.hm.dev.llm.pi.subagentsWorktreeRoot = lib.mkOption {
@@ -1018,25 +1061,18 @@ in
   };
 
   config = lib.mkMerge [
-    # Least-privilege generic-tool default: grant codegraph explore only when
-    # a `codegraph` MCP server is configured, the read-only
-    # ast_grep_search tool of the ponygirls-ast-grep extension loaded below,
-    # and the three tools of Haystack that only read only when the Haystack
-    # client is enabled and its server is in the registry (haystack.nix
-    # declares the same three to the model; `put` is not granted).
-    # Reads only `programs.mcp.servers` (never yolo/codegraph-bootstrap state)
-    # and, for Haystack, the client's enable option, so that a registry entry
-    # of that name registered by hand grants nothing by itself; sets only
-    # this option via mkDefault, so explicit `[]` disables it,
-    # an explicit list replaces it, and no unrelated option is enabled.
-    {
-      smind.hm.dev.llm.pi.subagentsAllowedTools = lib.mkDefault (
-        lib.optional (config.programs.mcp.servers ? codegraph) "mcp__codegraph__codegraph_explore"
-        ++ [ "ast_grep_search" ]
-        ++ lib.optionals ((config.smind.hm.dev.llm.haystack.enable or false) && (config.programs.mcp.servers ? haystack))
-          [ "mcp__haystack__get" "mcp__haystack__search" "mcp__haystack__retrieve" ]
-      );
-    }
+    # Keep named sets and the replaceable allowlist in sync without deriving
+    # the allowlist from user-defined sets. Only the extension matches globs.
+    (let
+      groups = lib.optional (config.programs.mcp.servers ? codegraph)
+        (lib.nameValuePair "codegraph" [ "mcp__codegraph__codegraph_explore" ])
+        ++ [ (lib.nameValuePair "ast-grep" [ "ast_grep_search" ]) ]
+        ++ lib.optional ((cfg.haystack.enable or false) && (config.programs.mcp.servers ? haystack))
+          (lib.nameValuePair "haystack-read" [ "mcp__haystack__get" "mcp__haystack__search" "mcp__haystack__retrieve" ]);
+    in {
+      smind.hm.dev.llm.pi.subagentsAllowedTools = lib.mkDefault (lib.concatMap (group: group.value) groups);
+      smind.hm.dev.llm.pi.subagentsToolSets = lib.mkIf (cfg.pi.subagentsAllowedTools != [ ]) (builtins.listToAttrs groups);
+    })
     # The embedding service of the local search engine. The file and the two refusals follow the option alone,
     # whatever else of this module is enabled. RO store symlink: change it in programs.pi.search.embedding.
     (lib.mkIf (searchEmbedding != null) {
@@ -1324,6 +1360,19 @@ in
         {
           assertion = cfg.pi.subagentsWorktreeRoot == null || (cfg.pi.subagentsWorktreeRoot != "" && lib.hasPrefix "/" cfg.pi.subagentsWorktreeRoot);
           message = "smind.hm.dev.llm.pi.subagentsWorktreeRoot must be null or an absolute path.";
+        }
+        {
+          assertion = lib.all (name: name != "all" && builtins.match "[a-z0-9][a-z0-9-]*" name != null
+            && cfg.pi.subagentsToolSets.${name} != [ ]) (builtins.attrNames cfg.pi.subagentsToolSets);
+          message = "smind.hm.dev.llm.pi.subagentsToolSets needs nonempty lists and names matching [a-z0-9][a-z0-9-]* other than all.";
+        }
+        {
+          assertion = lib.all (name: name == "all" || cfg.pi.subagentsToolSets ? ${name}) cfg.pi.subagentsDefaultToolSets;
+          message = "smind.hm.dev.llm.pi.subagentsDefaultToolSets may only name configured sets or all.";
+        }
+        {
+          assertion = cfg.pi.subagentsBackgroundTasks.perAgent <= cfg.pi.subagentsBackgroundTasks.total;
+          message = "smind.hm.dev.llm.pi.subagentsBackgroundTasks.perAgent must not exceed total.";
         }
         {
           assertion = cfg.pi.subagentsMaxRunnable <= cfg.pi.subagentsMaxResidentWorkers

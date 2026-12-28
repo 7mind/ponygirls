@@ -26,14 +26,15 @@ import type { PromptCacheRequest } from "./src/cache-window.ts";
 import { requestPromptCachePreference } from "../prompt-cache-preference.ts";
 import type { GateSpecInput, ReviewSpecInput } from "./src/gate.ts";
 import { instructionsFromPromptOptions, parseSelection } from "./src/instructions.ts";
-import { SCHEDULER_LIMIT_KEYS, defaultSupervisorPolicy, validateAllowedTools, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
+import { backgroundTaskPolicy } from "./src/background.ts";
+import { SCHEDULER_LIMIT_KEYS, defaultSupervisorPolicy, validateAllowedTools, validateDefaultToolSets, validateToolSets, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
 import { DEFAULT_LIMITS, type SchedulerLimits } from "./src/scheduler.ts";
 import { BackendRegistry, registerBackendHost } from "./src/backends.ts";
 import { GoverningModels } from "./src/parent-models.ts";
 import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
-import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
+import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, toolSetDescription, waitParameters } from "./src/tools.ts";
 import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, BADGE_GLYPH, agentPaneRows, agentsBadge, agentsOverview, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
@@ -116,10 +117,17 @@ export function loadPolicy(): LoadedPolicy {
   // a present value must be an absolute path (relative/empty/NUL rejected
   // visibly, never a silent home fallback).
   policy.worktreeRoot = validateWorktreeRoot(raw.worktreeRoot);
+  policy.toolSets = validateToolSets(raw.toolSets);
+  policy.defaultToolSets = validateDefaultToolSets(raw.defaultToolSets, policy.toolSets);
+  policy.backgroundTasks = backgroundTaskPolicy(raw.backgroundTasks);
   const schedulerLimits = validateSchedulerLimits(raw);
   const schedulerOverrides = Object.fromEntries(SCHEDULER_LIMIT_KEYS.filter(key => raw[key] !== undefined).map(key => [key, schedulerLimits[key]]));
   policy.revision += 1;
   return { policy, schedulerLimits, schedulerOverrides };
+}
+
+function policyFingerprint({ policy, schedulerLimits }: LoadedPolicy): string {
+  return JSON.stringify({ policy, schedulerLimits });
 }
 
 interface SessionBinding {
@@ -216,6 +224,15 @@ export default function (pi: ExtensionAPI): void {
   const bindings = new Map<string, SessionBinding>();
   const gates = new ProfileGates(new FileJournalArchive(join(agentBaseDir(), "subagents")));
   const durableBindings = processRuntime().bindings;
+  // Registration precedes session_start. Keep policy errors visible through the usual session and tool paths.
+  let registered: LoadedPolicy | Error;
+  try {
+    registered = loadPolicy();
+  } catch (e) {
+    registered = e instanceof Error ? e : new Error(String(e));
+    registered.message += ". Correct subagents-policy.json, then reload Pi with /reload.";
+  }
+  const fingerprint = registered instanceof Error ? null : policyFingerprint(registered);
   const capacityPreferences = new CapacityPreferences(agentBaseDir(), capacityPreferenceFiles, record => pi.appendEntry(CAPACITY_SESSION_SETTING, record));
   let settingsView = new ScopedSettingsView("fullscreen");
   let currentBinding: SessionBinding | null = null;
@@ -346,6 +363,15 @@ export default function (pi: ExtensionAPI): void {
     binding.handoffTimer.unref?.();
   }
 
+  function retainedBinding(rootDir: string): SessionBinding | undefined {
+    const binding = durableBindings.get(rootDir);
+    // The old extension checked its own policy at shutdown. Recheck with the incoming contract before attach.
+    if (binding && binding.historyAbort instanceof AbortController && binding.policyFingerprint !== fingerprint) {
+      retireDetachedBinding(binding);
+    }
+    return binding;
+  }
+
   /** The session's supervisor; throws (no fallback) when the root store cannot be opened. */
   function bindingFor(ctx: ExtensionContext): SessionBinding {
     const sessionId = ctx.sessionManager.getSessionId();
@@ -357,7 +383,10 @@ export default function (pi: ExtensionAPI): void {
       return existing;
     }
     const rootDir = join(agentBaseDir(), "subagents", sessionId);
-    const durable = durableBindings.get(rootDir);
+    const durable = retainedBinding(rootDir);
+    if (registered instanceof Error) throw registered;
+    const loaded = loadPolicy();
+    if (policyFingerprint(loaded) !== fingerprint) throw new Error("POLICY_DENIED: subagent policy changed after registration; reload Pi");
     if (durable) {
       attach(durable, ctx);
       if (typeof durable.supervisor.setSchedulerLimits !== "function") return durable;
@@ -372,7 +401,7 @@ export default function (pi: ExtensionAPI): void {
       durable.supervisor.setSchedulerLimits(schedulerLimits);
       return durable;
     }
-    const { policy, schedulerLimits: policyLimits, schedulerOverrides } = loadPolicy();
+    const { policy, schedulerOverrides } = loaded;
     const schedulerLimits = resolveCapacityLimits(capacityPreferences.snapshot(ctx, schedulerOverrides), "effective");
     const sdkRoot = process.env["PI_SUBAGENTS_SDK_ROOT"];
     if (!sdkRoot) throw new Error("SANDBOX_UNAVAILABLE: PI_SUBAGENTS_SDK_ROOT is not set; workers cannot load the pi SDK");
@@ -388,7 +417,7 @@ export default function (pi: ExtensionAPI): void {
       ui: ctx.ui, statusTimer: null, currentCtx: ctx, pane: new CustomViewToggle(), governingBaseCtx: null, governingActive: true, providerActive: true,
       prepareDelegatedCall: (call) => prepareThroughEventBus(pi.events, call),
       onSupervisorChange: () => {}, handoffTimer: null, finishHandoff: null,
-      childContext: () => undefined, policyFingerprint: JSON.stringify({ policy, schedulerLimits: policyLimits }),
+      childContext: () => undefined, policyFingerprint: policyFingerprint(loaded),
       policySchedulerOverrides: schedulerOverrides, retiring: null, historyAbort: new AbortController(),
       // Start at the journal end: history from an earlier attachment is not redelivered.
       notices: new NoticeDelivery(
@@ -518,16 +547,17 @@ export default function (pi: ExtensionAPI): void {
         workspace_path: Type.Optional(Type.String({
           description: "Absolute path of a git work tree you prepared for this child (its top-level directory, with a commit), used instead of a worktree made for it; isolation worktree only, without base_commit. It stays yours: nothing creates, resets, or removes it",
         })),
-      }),
+      }, registered instanceof Error ? "Subagent policy unavailable" : toolSetDescription(registered.policy)),
       executionMode: "sequential",
       renderCall: (args, theme, context) => renderSpawnCall(args, theme, context),
       renderResult: (result, options, theme, context) => renderSpawnResult(result, options, theme, context),
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
-          const p = params as { task_name: string; message: string; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
+          const p = params as { task_name: string; message: string; tools?: string[]; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
           const { supervisor, refs } = governing(ctx);
           const spawned = await supervisor.spawn(caller, {
             taskName: p.task_name,
+            tools: p.tools,
             message: p.message,
             profile: p.profile,
             isolation: p.isolation,
@@ -929,7 +959,7 @@ export default function (pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     try {
       const sessionId = ctx.sessionManager.getSessionId();
-      const retiring = sessionId ? durableBindings.get(join(agentBaseDir(), "subagents", sessionId))?.retiring : null;
+      const retiring = sessionId ? retainedBinding(join(agentBaseDir(), "subagents", sessionId))?.retiring : null;
       if (retiring) await retiring;
       const binding = bindingFor(ctx);
       binding.model = currentModel(ctx);
@@ -998,9 +1028,9 @@ export default function (pi: ExtensionAPI): void {
     let preserve = event.reason === "reload";
     if (preserve) {
       try {
-        const { policy, schedulerLimits, schedulerOverrides } = loadPolicy();
-        preserve = JSON.stringify({ policy, schedulerLimits }) === binding.policyFingerprint;
-        if (preserve) binding.policySchedulerOverrides = schedulerOverrides;
+        const loaded = loadPolicy();
+        preserve = policyFingerprint(loaded) === binding.policyFingerprint;
+        if (preserve) binding.policySchedulerOverrides = loaded.schedulerOverrides;
       } catch {
         preserve = false;
       }

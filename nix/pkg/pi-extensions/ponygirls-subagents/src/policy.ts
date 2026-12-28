@@ -24,6 +24,7 @@
  * name; it is accepted only inside a root this policy lists.
  */
 
+import { backgroundTaskPolicy, type BackgroundTaskPolicy } from "./background.ts";
 import { err } from "./errors.ts";
 import { DEFAULT_LIMITS, type SchedulerLimits } from "./scheduler.ts";
 import { ISOLATION_LEVELS, type AgentProfile, type GrantSet, type Isolation, type RepoGrant } from "./types.ts";
@@ -50,6 +51,9 @@ export const RESERVED_CHILD_TOOLS = [
   "submit_gate_decision",
   "manage_gate",
 ] as const;
+
+export const ALL_TOOLS_SET = "all";
+export type ToolSets = Record<string, string[]>;
 
 export interface SupervisorPolicy {
   revision: number;
@@ -80,6 +84,9 @@ export interface SupervisorPolicy {
    * against the governing session's current callable tools at each edge.
    */
   allowedTools: string[];
+  toolSets: ToolSets;
+  defaultToolSets: string[];
+  backgroundTasks: BackgroundTaskPolicy;
   /**
    * Pooled writer-worktree root (absolute host path) or null for the
    * default `<agentBaseDir>/subagents/<sessionId>/worktrees` layout.
@@ -108,6 +115,7 @@ export interface RegisteredRepo {
 }
 
 export interface GrantRequest {
+  tools?: string[];
   profile: AgentProfile;
   isolation: Isolation;
   repoId: string | null;
@@ -129,6 +137,9 @@ export function defaultSupervisorPolicy(): SupervisorPolicy {
     gateMaxRoundsCeiling: 3,
     toolNetwork: false,
     allowedTools: [],
+    toolSets: {},
+    defaultToolSets: [],
+    backgroundTasks: backgroundTaskPolicy(undefined),
     worktreeRoot: null,
     workspaceOwnerCheckoutAllowed: false,
   };
@@ -150,13 +161,45 @@ export function isReservedToolName(name: string): boolean {
  * is literal (no plus/minus grammar).
  */
 export function validateAllowedTools(raw: unknown): string[] {
-  if (!Array.isArray(raw)) throw err("INVALID", "allowedTools must be an array of full tool-name patterns");
+  return validatePatterns(raw, "allowedTools");
+}
+
+function validatePatterns(raw: unknown, field: string): string[] {
+  if (!Array.isArray(raw)) throw err("INVALID", `${field} must be an array of full tool-name patterns`);
   return (raw as unknown[]).map((entry, i) => {
     if (typeof entry !== "string" || entry.length === 0) {
-      throw err("INVALID", `allowedTools[${i}] must be a nonempty full tool-name pattern`);
+      throw err("INVALID", `${field}[${i}] must be a nonempty full tool-name pattern`);
     }
     return entry;
   });
+}
+
+export function validateToolSets(raw: unknown): ToolSets {
+  if (raw === undefined) return {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw err("INVALID", "toolSets must be an object");
+  return Object.fromEntries(Object.entries(raw).map(([name, value]) => {
+    if (name === ALL_TOOLS_SET || !/^[a-z0-9][a-z0-9-]*$/.test(name)) throw err("INVALID", `invalid or reserved toolSets name: ${name}`);
+    const patterns = validatePatterns(value, `toolSets.${name}`);
+    if (!patterns.length) throw err("INVALID", `toolSets.${name} must not be empty`);
+    return [name, patterns];
+  }));
+}
+
+function toolSetSelection(raw: unknown, sets: ToolSets, field: string): string[] | ReturnType<typeof err> {
+  if (!Array.isArray(raw)) return err("INVALID", `${field} must be an array of tool set names`);
+  for (const name of raw) {
+    if (typeof name !== "string" || (name !== ALL_TOOLS_SET && !Object.hasOwn(sets, name))) {
+      return err("INVALID", `${field}: unknown tool set ${JSON.stringify(name)}; available: ${[ALL_TOOLS_SET, ...Object.keys(sets).sort()].join(", ")}`);
+    }
+  }
+  return raw;
+}
+
+export function validateDefaultToolSets(raw: unknown, sets: ToolSets): string[] {
+  if (raw === undefined) return [];
+  const selection = toolSetSelection(raw, sets, "defaultToolSets");
+  if (!Array.isArray(selection)) throw selection;
+  return selection;
 }
 
 /**
@@ -323,11 +366,17 @@ export function intersectGrants(
   // External delegation: sandbox never gains parent external capabilities;
   // host children intersect owner delegable names with current root-concrete.
   // Reviewers are stripped at exposure (childTools) and execution time.
+  const selected = toolSetSelection(request.tools === undefined ? policy.defaultToolSets : request.tools, policy.toolSets, "tools");
+  if (!Array.isArray(selected)) return { ok: false, error: selected };
   let externalTools: string[] = [];
-  if (request.isolation !== "sandbox") {
-    const rootConcrete = rootExternalConcrete.filter((t) => !isReservedToolName(t));
+  if (request.isolation === "sandbox") {
+    if (request.tools !== undefined && selected.length) return { ok: false, error: err("INVALID", "sandbox children cannot receive tool sets") };
+  } else {
+    const rootConcrete = selected.includes(ALL_TOOLS_SET)
+      ? rootExternalConcrete.filter(t => !isReservedToolName(t))
+      : resolveAllowedConcrete(rootExternalConcrete, selected.flatMap(name => policy.toolSets[name]!));
     const ownerExternal = owner ? (owner.externalTools ?? []) : rootConcrete;
-    externalTools = ownerExternal.filter((t) => rootConcrete.includes(t) && !isReservedToolName(t));
+    externalTools = ownerExternal.filter(t => rootConcrete.includes(t));
   }
   return {
     ok: true,
