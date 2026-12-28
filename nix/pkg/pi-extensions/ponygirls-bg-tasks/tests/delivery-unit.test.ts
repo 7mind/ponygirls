@@ -5,7 +5,7 @@ import { appendFileSync, closeSync, ftruncateSync, openSync, writeFileSync, writ
 import { join } from "node:path";
 import test from "node:test";
 import { DIGEST_TIMEOUT_MS } from "../../task-digest/index.ts";
-import { OUTPUT_DEADLINE_MS } from "../src/notice-output.ts";
+import { FileNoticeOutput, OUTPUT_DEADLINE_MS } from "../src/notice-output.ts";
 import { NoticeDispatcher, SessionFileReceipts, type CompletionMessage, type Timers } from "../src/delivery.ts";
 import { RETRY_BASE_MS, RETRY_MAX_MS, RECEIPT_CHECK_INTERVAL_MS, START_TIMEOUT_MS, type SessionId, type TaskRecord } from "../src/protocol.ts";
 import { defer, eventually, tempDir } from "./fixtures.ts";
@@ -502,7 +502,6 @@ async function flushReal(): Promise<void> {
   await flush();
 }
 
-
 test("one hanging digester cannot consume another deadline or discard its siblings", async t => {
   const f = setup(t);
   const tasks = await Promise.all(["first", "hung", "last"].map(label => completed(f.backend, label)));
@@ -592,4 +591,25 @@ test("cache publication failure still submits the evidence and never repeats the
   await f.timers.advance(RETRY_BASE_MS);
   assert.equal(f.sent[0].content[1].text, first);
   assert.equal(f.output.calls.length, 1);
+});
+
+test("an interrupted sidecar claim prevents a second execution even from a fresh reader", async t => {
+  const dir = tempDir(t, "bg-claim-");
+  const path = join(dir, "terminal.log");
+  const roots = { project: null, user: null, shipped: dir };
+  const first = new FileNoticeOutput(roots);
+  assert.equal(await first.claim(path), null);
+  const replacement = new FileNoticeOutput(roots);
+  assert.match((await replacement.claim(path))!, /unavailable/);
+});
+
+test("a multibyte tail cannot include the incomplete line before its final 4 KiB", async t => {
+  const dir = tempDir(t, "bg-bytes-");
+  const path = join(dir, "terminal.log");
+  const output = new FileNoticeOutput({ project: null, user: null, shipped: dir });
+  const task = await completed(new MemoryTaskBackend(SID), "bounded");
+  const last = "é".repeat(2048);
+  writeFileSync(path, `split\n${last}`);
+  const body = await output.produce(task, path, new AbortController().signal);
+  assert.equal(body.slice(body.indexOf("\n") + 1), last);
 });
