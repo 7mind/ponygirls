@@ -26,7 +26,7 @@ import { historyPath, nativeHistoryId, openRegisteredHistoryFile, publicHistoryS
 import type { Api, CacheRetention, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { BackendSlot, type BackendRegistry } from "./backends.ts";
 import { parseParentModel, parseProviderRequestAuth, type ParentModels } from "./parent-models.ts";
-import { GateController, checkTimeoutError, type GateCheckEvidence, type GateCheckResult, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
+import { GateController, checkTimeoutError, type GateCheckEvidence, type GateCheckResult, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type RecheckFailure, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
 import type { ChildContextContributor, ChildContextSnapshot, WorkspaceFileGroup, WorkspaceReadResult } from "../../child-context/contract.ts";
 import { checkoutDirectories, directoryChain } from "../../child-context/filesystem.ts";
 import { ChildContextReceipts, parseContextStart, planChildContext } from "./child-context.ts";
@@ -769,6 +769,7 @@ export class Supervisor implements GateHost {
       reviewerId: AgentId | null;
       reviewerIds: AgentId[];
       feedback: ReviewFeedback[];
+      recheckFailures?: RecheckFailure[];
       evidence: Array<GateCheckEvidence & { round: number }>;
     }
     const gates = new Map<TaskRunId, GateDraft>();
@@ -1164,6 +1165,11 @@ export class Supervisor implements GateHost {
           }
           break;
         }
+        case "gate.recheck_failed": {
+          const draft = gates.get(b["taskRunId"] as string);
+          if (draft) (draft.recheckFailures ??= []).push({ round: b["round"] as number, reviewerId: b["reviewerId"] as string, reason: b["reason"] as string });
+          break;
+        }
         case "gate.decision":
         case "gate.review_failed": {
           const draft = gates.get(b["taskRunId"] as string);
@@ -1233,6 +1239,7 @@ export class Supervisor implements GateHost {
         reviewerId: draft.reviewerId,
         reviewerIds: draft.reviewerIds,
         feedback: draft.feedback,
+        ...(draft.recheckFailures ? { recheckFailures: draft.recheckFailures } : {}),
         evidence: draft.evidence,
         fingerprintHistory: history,
         stagnationWarning: stagnation,
@@ -6407,8 +6414,7 @@ export class Supervisor implements GateHost {
     let retry: ReviewInput | undefined;
     if (!decided && this.gate.inspectFor(rt.record.id) === "undecided") {
       if (input?.retention?.restore && !run.interruptRequested && !this.suspended && rt.record.desiredLifecycle === "open") {
-        const reason = `${run.started ? "restored evaluation ended without verdict" : "restore refused"}: ${why.slice(0, 300)}`;
-        retry = { ...input, retention: this.gate.freshAttempt(rt.record.id, run.taskRunId, input.retention.round, reason) };
+        retry = { ...input, retention: this.gate.freshAttempt(rt.record.id, run.taskRunId, input.retention.round, run.started === true, why) };
       } else this.gate.executionFailed(rt.record.id, why);
     }
     rt.record.observed = "settled";

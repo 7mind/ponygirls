@@ -172,6 +172,8 @@ export type GateTerminalOutcome =
   | "candidate_superseded"
   | "gate_bypassed";
 
+export interface RecheckFailure { round: number; reviewerId: AgentId; reason: string }
+
 export interface ReviewFeedback {
   evaluation?: Evaluation;
   snapshot?: ReviewSnapshot;
@@ -215,6 +217,7 @@ interface GateTaskState {
   previousFingerprint?: WorkspaceFingerprint;
   review: PanelReview | null;
   feedback: ReviewFeedback[];
+  recheckFailures?: RecheckFailure[];
   previousFindings: GateFinding[];
   lastResponse: string;
   repairReserved: boolean;
@@ -737,13 +740,20 @@ export class GateController {
     this.finishPanel(task, review);
   }
 
-  freshAttempt(reviewerId: AgentId, taskRunId: TaskRunId, round: number, reason: string): NonNullable<ReviewInput["retention"]> {
+  freshAttempt(reviewerId: AgentId, taskRunId: TaskRunId, round: number, started: boolean, why: string): NonNullable<ReviewInput["retention"]> {
     const task = this.tasks.get(taskRunId);
     const member = task?.review?.members.find(m => m.reviewerId === reviewerId);
     if (!task || task.terminal || task.roundsAdmitted !== round || member?.status !== "running" || member.evaluation?.form !== "retained") {
       throw err("STALE_GENERATION", "retained attempt is no longer active");
     }
-    member.evaluation = { form: "fresh", reason };
+    const reason = why.slice(0, 300);
+    // The replacement itself may be interrupted before it can record feedback.
+    if (started) {
+      const failure = { round, reviewerId, reason };
+      this.host.runStore.append("gate.recheck_failed", { agentId: task.agentId, taskRunId, ...failure });
+      (task.recheckFailures ??= []).push(failure);
+    }
+    member.evaluation = { form: "fresh", reason: started ? "retry after failed recheck" : `restore refused: ${reason}` };
     return { round, evaluation: member.evaluation };
   }
 
@@ -850,11 +860,15 @@ export class GateController {
     const task = this.tasks.get(taskRunId);
     if (!task) return { text: "", count: 0 };
     const feedback = this.orderedFeedback(task, null);
-    return { count: feedback.length, text: feedback.map((f) => {
+    const reports = feedback.map((f) => {
       const model = task.spec.reviewers[f.reviewerIndex]!.model;
       const form = !f.evaluation ? "" : f.evaluation.form === "retained" ? " · retained" : ` · fresh (${f.evaluation.reason})`;
       return `## Round ${f.round} · reviewer ${f.reviewerIndex + 1} · ${model.provider}/${model.id} · ${this.host.refs.short("agent", f.reviewerId)}${form}\nCandidate ${f.candidateId}\n${f.verdict ? JSON.stringify(f.verdict, null, 2) : `Review failed: ${f.error}`}`;
-    }).join("\n\n") };
+    });
+    for (const f of task.recheckFailures ?? []) {
+      reports.push(`Round ${f.round} · reviewer ${this.host.refs.short("agent", f.reviewerId)} · restored evaluation ended without a verdict; retried fresh: ${quoteReviewField(f.reason)}`);
+    }
+    return { count: feedback.length, text: reports.join("\n\n") };
   }
 
   /** Link raw reviewer IDs, never the panel-prefixed IDs used in repair prompts. */
@@ -1266,6 +1280,7 @@ export class GateController {
     reviewerId: AgentId | null;
     reviewerIds: AgentId[];
     feedback: ReviewFeedback[];
+    recheckFailures?: RecheckFailure[];
     evidence: GateTaskState["evidence"];
     fingerprintHistory: string[];
     stagnationWarning: string | null;

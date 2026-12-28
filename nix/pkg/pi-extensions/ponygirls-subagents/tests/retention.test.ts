@@ -235,9 +235,9 @@ for (const failure of ["worker", "provider"]) test(`a restored ${failure} failur
   assert.equal(second.length, 1);
   const evaluation = second[0]!.evaluation;
   assert.ok(evaluation?.form === "fresh" && evaluation.reason);
-  if (failure === "provider") assert.ok(evaluation.reason.includes("fixture-provider-failure"));
   const report = h.sup.readReviews("governor", h.agentId, h.taskRunId, { offset: 0, length: null }, 0).result!;
   assert.ok(report.text.includes(evaluation.reason));
+  if (failure === "provider") assert.ok(report.text.includes("fixture-provider-failure"));
   assert.equal(report.reviewCount, 2);
   const sessions = h.sup.transcript("governor", h.agentId).reviews;
   assert.equal(sessions.length, 3);
@@ -471,4 +471,33 @@ test("multiline data cannot forge a fingerprint or evidence row in a recheck", a
     assert.ok(prompt.includes(JSON.stringify(value)), value);
   }
   assert.ok(Buffer.byteLength(prompt) <= MAX_TEXT_BYTES);
+});
+
+for (const restart of [false, true]) test(`failed restored attempt remains in reviews when its replacement is interrupted (restart: ${restart})`, async t => {
+  const h = await first(t, retained);
+  await h.one.decide(revise("candidate-1"));
+  await repair(h.writer, 2);
+  const restored = await h.reviewer(h.reviewerId, 1);
+  const reason = "provider-refused-restore-42";
+  restored.fire("settled", { status: "failed", error: reason, usage });
+  const fresh = await h.reviewer(h.reviewerId, 2);
+  assert.equal(fresh.init!.restore, null);
+  if (restart) await h.sup.shutdown();
+  else await h.sup.interrupt("governor", h.reviewerId, "stop");
+  const owner = restart ? h.open() : h;
+  if (restart) await owner.sup.recover();
+  await owner.sup.manageGate("governor", { kind: "resume_review", taskRunId: h.taskRunId, reviewId: "review-2" }, "resume");
+  const resumed = await owner.reviewer(h.reviewerId, restart ? 0 : 3);
+  assert.equal(resumed.init!.restore, null);
+  await resumed.decide(approve("candidate-2"));
+  await until(() => terminals(owner.sup, h.taskRunId).length === 1);
+  const report = owner.sup.readReviews("governor", h.agentId, h.taskRunId, { offset: 0, length: null }, 0).result!;
+  assert.equal(report.reviewCount, 2);
+  assert.equal(report.outcome, "passed");
+  assert.ok(report.text.includes(reason));
+  const task = owner.sup.gateController.inspect(h.taskRunId)!;
+  assert.equal(task.roundsAdmitted, 2);
+  assert.equal(task.feedback.filter(f => f.round === 2).length, 1);
+  const evaluation = task.feedback[1]!.evaluation;
+  assert.ok(evaluation?.form === "fresh" && report.text.includes(evaluation.reason));
 });
