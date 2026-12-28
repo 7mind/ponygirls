@@ -1,0 +1,67 @@
+import type { GateFinding, ReviewFeedback, WorkspaceFingerprint } from "./gate.ts";
+import { MAX_TEXT_BYTES } from "./protocol.ts";
+import type { ReviewPin } from "./review-session.ts";
+
+export type Evaluation = { form: "fresh"; reason: string } | { form: "retained" };
+export interface ReviewSnapshot {
+  pin?: ReviewPin;
+  tokens: number | null;
+  window: number | null;
+}
+export interface ReviewInput {
+  taskRunId: string;
+  reviewId: string;
+  candidateId: string;
+  prompt: string;
+  retention?: { round: number; evaluation: Evaluation; restore?: { pin: ReviewPin; prompt: string } };
+}
+
+const MAX_CHANGED_PATHS = 50;
+const MAX_FINDINGS = 10;
+const MAX_TARGET_CHARS = 256;
+
+function changes(before: WorkspaceFingerprint, after: WorkspaceFingerprint): string[] {
+  const old = new Map(before.files.map(f => [f.path, f]));
+  const current = new Map(after.files.map(f => [f.path, f]));
+  const delta: string[] = [];
+  for (const path of [...new Set([...old.keys(), ...current.keys()])].sort()) {
+    const a = old.get(path), b = current.get(path);
+    if (!a) delta.push(`added ${path}`);
+    else if (!b) delta.push(`removed ${path}`);
+    else if (a.kind !== b.kind || a.mode !== b.mode || a.hash !== b.hash) delta.push(`changed ${path}`);
+  }
+  return delta;
+}
+
+function finding(f: GateFinding): string {
+  const target = f.target.length <= MAX_TARGET_CHARS ? f.target : `${f.target.slice(0, MAX_TARGET_CHARS).toWellFormed()}…`;
+  return `${JSON.stringify(f.id)} ${target}`;
+}
+
+/** Reserve the verdict, evidence and all copyable blocker IDs before spending space on optional lists. */
+export function recheckPrompt(before: WorkspaceFingerprint, after: WorkspaceFingerprint, feedback: ReviewFeedback[],
+  own: ReviewFeedback, render: (section: string) => string): string | null {
+  const verdict = own.verdict!;
+  const blockers = verdict.decision === "revise" ? verdict.blockers : [];
+  const sections = [
+    { label: "Fingerprint changes", rows: changes(before, after), limit: MAX_CHANGED_PATHS },
+    { label: "Your previous advisories", rows: (verdict.advisories ?? []).map(finding), limit: MAX_FINDINGS },
+    { label: "Other reviewers’ previous blockers", rows: feedback.flatMap(f => f !== own && f.verdict?.decision === "revise"
+      ? f.verdict.blockers.map(b => `reviewer ${f.reviewerIndex + 1}: ${finding(b)}: ${b.problem} => ${b.requiredChange}`) : []), limit: MAX_FINDINGS },
+  ].map(s => ({ ...s, limit: Math.min(s.limit, s.rows.length) }));
+  const fixed = [
+    "Check each of your blockers against the corrections and read what the corrections changed. This is not a new full pass. Only a correction or a returning blocker can justify a blocker; report other observations as advisories.",
+    "Your previous blockers (id and target):", ...blockers.map(finding),
+  ];
+  for (;;) {
+    const lines = [...fixed];
+    for (const { label, rows, limit } of sections) {
+      if (rows.length) lines.push(`${label}${limit < rows.length ? ` (${rows.length - limit} omitted)` : ""}:`, ...rows.slice(0, limit));
+    }
+    const prompt = render(lines.join("\n"));
+    if (Buffer.byteLength(prompt) <= MAX_TEXT_BYTES) return prompt;
+    const trim = sections.findLast(s => s.limit > 0);
+    if (!trim) return null;
+    trim.limit--;
+  }
+}

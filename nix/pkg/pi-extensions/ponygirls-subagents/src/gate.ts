@@ -18,6 +18,7 @@ import { err } from "./errors.ts";
 import { isDigestSpec } from "../../task-digest/index.ts";
 import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } from "./tools.ts";
 import type { StreamedCheckResult } from "./broker.ts";
+import { recheckPrompt, type Evaluation, type ReviewInput, type ReviewSnapshot } from "./recheck.ts";
 import type { RunStore } from "./store.ts";
 import type { AgentReferences } from "./references.ts";
 import type { SupervisorPolicy } from "./policy.ts";
@@ -170,6 +171,8 @@ export type GateTerminalOutcome =
   | "gate_bypassed";
 
 export interface ReviewFeedback {
+  evaluation?: Evaluation;
+  snapshot?: ReviewSnapshot;
   round: number;
   reviewerIndex: number;
   reviewerId: AgentId;
@@ -180,6 +183,7 @@ export interface ReviewFeedback {
 }
 
 interface ReviewMember {
+  evaluation?: Evaluation;
   reviewerId: AgentId;
   reviewerIndex: number;
   status: "running" | "interrupted" | "decided" | "failed";
@@ -206,6 +210,7 @@ interface GateTaskState {
   reviewerId: AgentId | null;
   reviewerIds: AgentId[];
   candidate: CandidateRecord | null;
+  previousFingerprint?: WorkspaceFingerprint;
   review: PanelReview | null;
   feedback: ReviewFeedback[];
   previousFindings: GateFinding[];
@@ -227,7 +232,7 @@ export interface GateHost {
   activePolicy: SupervisorPolicy;
   runStore: RunStore;
   assertLatestModel(model: ModelIdentity): void;
-  startReviewerExecution(reviewerId: AgentId, input: { taskRunId: TaskRunId; reviewId: string; candidateId: string; prompt: string }): void;
+  startReviewerExecution(reviewerId: AgentId, input: ReviewInput): void;
   startRepairExecution(mainAgentId: AgentId, taskRunId: TaskRunId, criticism: string): void;
   createReviewerPanel(mainAgentId: AgentId, taskRunId: TaskRunId, spec: NormalizedGateSpec): AgentId[];
   cancelReviewer(reviewerId: AgentId): Promise<void>;
@@ -548,6 +553,7 @@ export class GateController {
         fingerprint,
         createdAt: this.host.nowIso(),
       };
+      if (task.candidate && task.spec.reviewers.some(r => r.retain)) task.previousFingerprint = task.candidate.fingerprint;
       task.candidate = candidate;
       task.lastResponse = resultText.slice(0, 4000);
       task.repairReserved = false;
@@ -607,7 +613,7 @@ export class GateController {
       if (task.terminal) return;
       task.review = this.newReview(task);
       this.host.setTaskPhase(task.agentId, task.taskRunId, "reviewing");
-      this.startMembers(task, task.reviewerIds, evidence);
+      this.startMembers(task, task.reviewerIds, evidence, false);
     } catch (e) {
       // Admission failures end the run explicitly; they never escape as
       // unhandled rejections.
@@ -620,9 +626,10 @@ export class GateController {
     evidence: GateCheckEvidence[],
     hasFailures: boolean,
     reviewerIndex: number,
+    corrections?: string,
   ): string {
     const candidate = task.candidate!;
-    const lines = [
+    const lines = corrections === undefined ? [
       `You are reviewer ${reviewerIndex + 1} for task ${this.host.refs.short("run", task.taskRunId)}.`,
       task.spec.mode === "review" ? "This is a one-shot advisory review. Your verdict is returned to the caller; it cannot gate or trigger repairs." : "This is a validation gate; all reviewers must approve the same candidate.",
       ``,
@@ -632,10 +639,12 @@ export class GateController {
       `Original task:`,
       task.taskText,
       ``,
+    ] : [corrections, ``];
+    lines.push(
       `Candidate ${candidate.candidateId} (base ${candidate.baseCommit ?? "text-only"}, fingerprint ${fingerprintSummary(candidate.fingerprint)}):`,
       task.lastResponse,
       ``,
-    ];
+    );
     if (evidence.length > 0) {
       lines.push(`Trusted check evidence (controller-executed; model assertions are not evidence):`);
       for (const e of evidence) {
@@ -644,7 +653,7 @@ export class GateController {
       }
       lines.push(``);
     }
-    if (task.previousFindings.length > 0) {
+    if (corrections === undefined && task.previousFindings.length > 0) {
       lines.push(`Previous findings and the main agent's bounded response:`);
       for (const f of task.previousFindings.slice(-10)) {
         lines.push(`- ${f.id} ${f.target}: ${f.problem} => ${f.requiredChange}`);
@@ -671,13 +680,33 @@ export class GateController {
     };
   }
 
-  private startMembers(task: GateTaskState, reviewerIds: AgentId[], evidence: GateCheckEvidence[]): void {
+  private retentionPlan(task: GateTaskState, member: ReviewMember, resumed: boolean, evidence: GateCheckEvidence[]): NonNullable<ReviewInput["retention"]> {
+    const round = task.roundsAdmitted;
+    const fresh = (reason: string) => ({ round, evaluation: { form: "fresh" as const, reason } });
+    if (resumed) return fresh("resumed after interruption");
+    if (round === 1) return fresh("first round");
+    const previous = this.orderedFeedback(task, round - 1);
+    const own = previous.find(f => f.reviewerId === member.reviewerId);
+    if (!own?.verdict || !own.snapshot?.pin || !task.previousFingerprint) return fresh("previous conversation unavailable");
+    const { tokens, window, pin } = own.snapshot;
+    if (tokens === null || window === null || window <= 0) return fresh("context size unknown");
+    if (tokens > window / 2) return fresh("context over half the window");
+    const prompt = recheckPrompt(task.previousFingerprint, task.candidate!.fingerprint, previous, own,
+      section => this.buildReviewPrompt(task, evidence, evidence.some(checkFailed), member.reviewerIndex, section));
+    if (prompt === null) return fresh("required recheck content exceeds prompt limit");
+    return { round, evaluation: { form: "retained" }, restore: { pin, prompt } };
+  }
+
+  private startMembers(task: GateTaskState, reviewerIds: AgentId[], evidence: GateCheckEvidence[], resumed: boolean): void {
     const review = task.review!;
     for (const member of review.members) {
       if (task.terminal || task.review !== review || review.status !== "running") return;
       if (member.settled || !reviewerIds.includes(member.reviewerId)) continue;
       try {
+        const retention = task.spec.reviewers[member.reviewerIndex]!.retain ? this.retentionPlan(task, member, resumed, evidence) : undefined;
+        if (retention) member.evaluation = retention.evaluation;
         this.host.startReviewerExecution(member.reviewerId, {
+          ...(retention ? { retention } : {}),
           taskRunId: task.taskRunId,
           reviewId: task.reviewerIds.length === 1 ? review.reviewId : `${review.reviewId}/reviewer-${member.reviewerIndex + 1}`,
           candidateId: review.candidateId,
@@ -690,8 +719,18 @@ export class GateController {
     this.finishPanel(task, review);
   }
 
+  freshAttempt(reviewerId: AgentId, taskRunId: TaskRunId, round: number, reason: string): NonNullable<ReviewInput["retention"]> {
+    const task = this.tasks.get(taskRunId);
+    const member = task?.review?.members.find(m => m.reviewerId === reviewerId);
+    if (!task || task.terminal || task.roundsAdmitted !== round || member?.status !== "running" || member.evaluation?.form !== "retained") {
+      throw err("STALE_GENERATION", "retained attempt is no longer active");
+    }
+    member.evaluation = { form: "fresh", reason };
+    return { round, evaluation: member.evaluation };
+  }
+
   /** Reviewer channel only; one independently attributed verdict per panel member. */
-  submitDecision(reviewerId: AgentId, rawArgs: unknown): { ok: true } | { ok: false; error: ReturnType<typeof err> } {
+  submitDecision(reviewerId: AgentId, rawArgs: unknown, snapshot?: ReviewSnapshot): { ok: true } | { ok: false; error: ReturnType<typeof err> } {
     const taskRunId = this.reviewerToTask.get(reviewerId);
     if (!taskRunId) return { ok: false, error: err("FORBIDDEN", "submit_gate_decision is reviewer-only") };
     const task = this.tasks.get(taskRunId);
@@ -703,7 +742,7 @@ export class GateController {
       return { ok: false, error: err("DUPLICATE_REQUEST", "one decision submission per review execution") };
     }
     const checked = validateGateDecision(rawArgs, task.candidate.candidateId, new Set(task.candidate.fingerprint.files.map((f) => f.path)), new Set(task.spec.checks.map((c) => c.id)));
-    this.recordFeedback(task, member, checked.ok ? checked.decision : null, checked.ok ? null : checked.error.message);
+    this.recordFeedback(task, member, checked.ok ? checked.decision : null, checked.ok ? null : checked.error.message, snapshot);
     return checked.ok ? { ok: true } : { ok: false, error: checked.error };
   }
 
@@ -716,11 +755,12 @@ export class GateController {
     this.recordFeedback(task, member, null, `reviewer execution failed: ${diagnostics.slice(0, 1000)}`);
   }
 
-  private recordFeedback(task: GateTaskState, member: ReviewMember, verdict: GateDecisionInput | null, error: string | null): void {
+  private recordFeedback(task: GateTaskState, member: ReviewMember, verdict: GateDecisionInput | null, error: string | null, snapshot?: ReviewSnapshot): void {
     const review = task.review!;
     const feedback: ReviewFeedback = {
       round: task.roundsAdmitted, reviewerIndex: member.reviewerIndex, reviewerId: member.reviewerId,
       reviewId: review.reviewId, candidateId: review.candidateId, verdict, error,
+      ...(member.evaluation ? { evaluation: member.evaluation, ...(snapshot ? { snapshot } : {}) } : {}),
     };
     this.host.runStore.append(verdict ? "gate.decision" : "gate.review_failed", {
       agentId: task.agentId, taskRunId: task.taskRunId, ...feedback,
@@ -792,7 +832,8 @@ export class GateController {
     const feedback = this.orderedFeedback(task, null);
     return { count: feedback.length, text: feedback.map((f) => {
       const model = task.spec.reviewers[f.reviewerIndex]!.model;
-      return `## Round ${f.round} · reviewer ${f.reviewerIndex + 1} · ${model.provider}/${model.id} · ${this.host.refs.short("agent", f.reviewerId)}\nCandidate ${f.candidateId}\n${f.verdict ? JSON.stringify(f.verdict, null, 2) : `Review failed: ${f.error}`}`;
+      const form = !f.evaluation ? "" : f.evaluation.form === "retained" ? " · retained" : ` · fresh (${f.evaluation.reason})`;
+      return `## Round ${f.round} · reviewer ${f.reviewerIndex + 1} · ${model.provider}/${model.id} · ${this.host.refs.short("agent", f.reviewerId)}${form}\nCandidate ${f.candidateId}\n${f.verdict ? JSON.stringify(f.verdict, null, 2) : `Review failed: ${f.error}`}`;
     }).join("\n\n") };
   }
 
@@ -1004,7 +1045,7 @@ export class GateController {
     task.review.decisionUsed = false;
     for (const member of pending) member.status = "running";
     this.host.setTaskPhase(task.agentId, taskRunId, "reviewing");
-    this.startMembers(task, pending.map((m) => m.reviewerId), task.evidence.filter((e) => e.round === task.roundsAdmitted));
+    this.startMembers(task, pending.map((m) => m.reviewerId), task.evidence.filter((e) => e.round === task.roundsAdmitted), true);
   }
 
   /** Review again using the specification already validated against current policy. */
@@ -1165,6 +1206,7 @@ export class GateController {
     spec: NormalizedGateSpec;
     roundsAdmitted: number;
     candidate: CandidateRecord | null;
+    previousFingerprint?: WorkspaceFingerprint;
     previousFindings: GateFinding[];
     lastResponse: string;
     repairCommandId: string | null;
