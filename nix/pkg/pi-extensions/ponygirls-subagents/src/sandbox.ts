@@ -159,6 +159,15 @@ function isUnder(path: string, root: string): boolean {
   return path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
 
+/** Placement hint for fixed extension code only. Never authorize a user path with this lexical test. */
+export function installedInView(path: string, view: SandboxView): boolean {
+  const covers = (root: string) => isUnder(path, root);
+  if ((view.writableRoot && covers(view.writableRoot)) || covers(view.tmpDir) || view.readOnlyRoots?.some(covers)) return true;
+  if (view.storageRoots?.some(covers)) return false;
+  if (view.readRoots.some(covers)) return true;
+  return !view.hidePaths.some(covers) && (SYSTEM_RUNTIME_ROOTS.some(covers) || view.runtimeRoots.some(covers));
+}
+
 export function resolveRuntimeRoots(explicit: string[]): string[] {
   // Resolve Nix runtime closures through known package paths only.
   // Never scan /nix/store (flat, millions of entries).

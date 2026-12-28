@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { ToolBroker, type BrokerCaller } from "../src/broker.ts";
 import { BwrapToolExecutor, DummyToolExecutor, HostToolExecutor, resolveExe, type ToolExecutor } from "../src/sandbox.ts";
@@ -139,4 +140,13 @@ test("one helper job reuses the captured shell view, not a bind inferred from th
   assert.equal(helper!.env.CHECK, "restricted");
   assert.ok(!JSON.stringify(helper!.view).includes(path));
   assert.equal(unused.specs.length, 0);
+});
+
+test("a sandbox already showing the installed extension runs the fixed helper in place", async () => {
+  const executor = new DummyToolExecutor();
+  const { caller, launch } = setup(executor, true);
+  caller.sandbox!.readRoots.push(fileURLToPath(new URL("../../", import.meta.url)));
+  const task = await launch("true", "bazel");
+  await task.committed;
+  assert.ok(executor.specs[1]!.argv.includes(fileURLToPath(new URL("../src/digest-helper.ts", import.meta.url))));
 });

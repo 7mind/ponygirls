@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DIGEST_TIMEOUT_MS } from "../../task-digest/index.ts";
 import type { BackgroundLimits, EndedTask } from "./background.ts";
-import { TASK_STOP_BOUND_MS, type TaskStream, type ToolExecutor, type ToolJobResult, type ToolJobSpec } from "./sandbox.ts";
+import { installedInView, TASK_STOP_BOUND_MS, type TaskStream, type ToolExecutor, type ToolJobResult, type ToolJobSpec } from "./sandbox.ts";
 
 export interface DigestInput {
   digester: string;
@@ -36,7 +36,8 @@ function helperPath(spec: ToolJobSpec, directory: string): string {
   const installed = fileURLToPath(new URL("../../", import.meta.url));
   // The packaged extension is already visible through the system runtime. A development or test
   // checkout need not be: stage only these fixed files under the existing read-only log bind.
-  if (!spec.view || installed.startsWith("/nix/store/")) return join(installed, HELPER);
+  const view = spec.view;
+  if (!view || DIGEST_FILES.every(file => installedInView(join(installed, file), view))) return join(installed, HELPER);
   const root = mkdtempSync(join(directory, "digest-"));
   for (const file of DIGEST_FILES) {
     const destination = join(root, file);
