@@ -338,13 +338,16 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>, 
 }
 
 function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
+  const run = T.Optional(T.Boolean({ description: "For Git writers with bash, give this reviewer write/edit/bash in a disposable checkout per round (time and disk cost); dirty or unavailable copies fall back to read-only. Host shells are not confined." }));
   const model = T.Object({ provider: T.String(), id: T.String() }, { description: "Reviewer model (must be allowlisted)" });
   return {
     model: T.Optional(model),
+    run,
     thinkingLevel: T.Optional(T.String({ description: "Shared thinking level; required here or for every reviewer" })),
     prompt: T.Optional(T.String({ description: "Shared frozen rubric; required here or for every reviewer" })),
     reviewers: T.Optional(T.Array(T.Object({
       model,
+      run,
       thinkingLevel: T.Optional(T.String()),
       prompt: T.Optional(T.String({ description: "Independent rubric, replacing the shared prompt for this reviewer" })),
     }), { minItems: 1, description: "Reviewer panel, instead of model. All evaluate the same candidate independently; feedback is concatenated in this order" })),

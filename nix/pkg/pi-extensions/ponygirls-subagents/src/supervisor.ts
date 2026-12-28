@@ -75,7 +75,7 @@ import type { Tool as AiTool, ToolCall as AiToolCall } from "@earendil-works/pi-
 import type { InitializeResponse, IpcEnvelope, ProviderAdmissionPayload, ProviderAdmissionResponse, WorkerCompaction, WorkerEvent } from "./protocol.ts";
 import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction } from "./protocol.ts";
 import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, releaseAllocationIntent, type AllocationIntent, parseAllocationIntent, parsePendingWorkspace, pendingWorkspace, publicationCheck, releasePendingWorkspace, unlockPublishedWorkspace, type PendingWorkspace } from "./pending-workspace.ts";
-import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
+import { captureCandidateCommit, GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from "./cache-window.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
 import { NOTICE_BODY_MAX, type NoticePage } from "./notice-delivery.ts";
@@ -1837,7 +1837,7 @@ export class Supervisor implements GateHost {
       this.assertLatestModel(model);
       if (this.opts.parentModels !== undefined) { if (this.opts.backends === undefined || this.opts.backends().select(model) === null) this.opts.parentModels.describe(model); }
       const gateSpec = params.gate ? this.gate.validateSpec(params.gate) : params.review ? this.gate.validateSpec(params.review, "review") : null;
-      if (gateSpec) assertGateFits(gateSpec, params.profile === "writer");
+      if (gateSpec) assertGateFits(gateSpec, params.profile === "writer", granted.grants);
       const path = PathRegistry.childPath(parentRt ? parentRt.record.path : "/root", params.taskName);
       if (this.paths.isTaken(path)) throw err("CONFLICT", `task path ${path} already used`);
       const reg = params.repoId ? this.policy.repos.find((r) => r.repoId === params.repoId) : undefined;
@@ -4673,6 +4673,7 @@ export class Supervisor implements GateHost {
     if (hold !== null) throw hold;
     if (allocation.external) this.assertPreparedWorkspace(allocation);
     const spec = this.gate.validateSpec(input);
+    assertGateFits(spec, true, rt.record.grants);
     const charged = this.scheduler.reserveAgentCreation(spec.reviewers.length);
     if (!charged.ok) {
       throw err(charged.code, `${charged.message}. A gated follow-up needs open-agent slots for the entire reviewer panel. Close an unneeded subtree to reclaim slots.`, { capacity: "open_agents", ...this.scheduler.snapshot() });
@@ -6075,7 +6076,7 @@ export class Supervisor implements GateHost {
           return { taskRunId: action.taskRunId };
         case "retry_review": {
           const spec = this.gate.validateSpec(action.gate ?? state.spec);
-          assertGateFits(spec, main.record.allocation.writableRoot !== null);
+          assertGateFits(spec, main.record.allocation.writableRoot !== null && main.record.allocation.git !== null, main.record.grants);
           return { taskRunId: this.gate.retryReview(action.taskRunId, action.candidateId, spec, commandId) };
         }
         case "bypass":
@@ -6424,15 +6425,15 @@ export class Supervisor implements GateHost {
     this.deliverRun(rt, run, { mode: "repair", text: criticism });
   }
 
-  fingerprintWorkspace(agentId: AgentId, promisedOutputs: string[]): WorkspaceFingerprint {
+  fingerprintWorkspace(agentId: AgentId, promisedOutputs: string[], captureCommit?: boolean): WorkspaceFingerprint & Pick<CandidateRecord, "commit"> {
     const rt = this.agents.get(agentId);
     const git = (rt ? this.effectiveAllocation(rt.record) : null)?.git ?? null;
     if (!git) {
       const text = rt?.lastText?.text ?? "";
       return { baseCommit: null, textOnly: true, textHash: createHash("sha256").update(text, "utf8").digest("hex"), files: [] };
     }
-    const fp = fingerprintWorktree({ worktreePath: git.workTree, gitDir: git.gitDir }, git.baseCommit, promisedOutputs);
-    return { baseCommit: fp.baseCommit, textOnly: false, textHash: null, files: fp.files };
+    const fingerprint = () => fingerprintWorktree({ worktreePath: git.workTree, gitDir: git.gitDir }, git.baseCommit, promisedOutputs);
+    return captureCommit ? captureCandidateCommit(git, fingerprint) : fingerprint();
   }
 
   workspaceMatches(agentId: AgentId, candidate: CandidateRecord): boolean {
@@ -6656,7 +6657,11 @@ export class Supervisor implements GateHost {
 }
 
 /** Checks run in, and promised outputs belong to, a writer workspace; text-only candidates have neither. */
-function assertGateFits(spec: NormalizedGateSpec, writer: boolean): void {
+function assertGateFits(spec: NormalizedGateSpec, writer: boolean, grants: GrantSet): void {
+  if (spec.reviewers.some(r => r.run)) {
+    if (!writer) throw err("INVALID", "reviewer.run requires a Git writer workspace");
+    if (!grants.shell || !grants.tools.includes(SHELL_TOOL)) throw err("POLICY_DENIED", "reviewer.run requires a writer with shell authority");
+  }
   if (!writer && (spec.checks.length > 0 || spec.promisedOutputs.length > 0)) {
     throw err("INVALID", "gate checks and promised outputs need a writer workspace");
   }

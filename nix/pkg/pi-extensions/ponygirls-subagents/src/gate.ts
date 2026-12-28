@@ -80,12 +80,14 @@ function streamedOutput(e: GateCheckEvidence, check: StreamedCheckResult["stream
 }
 
 export interface ReviewerSpecInput {
+  run?: boolean;
   model: { provider: string; id: string };
   thinkingLevel?: string;
   prompt?: string;
 }
 
 export interface ReviewSpecInput {
+  run?: boolean;
   model?: { provider: string; id: string };
   thinkingLevel?: string;
   prompt?: string;
@@ -99,6 +101,7 @@ export interface GateSpecInput extends ReviewSpecInput {
 }
 
 export interface NormalizedReviewerSpec {
+  run?: true;
   model: { provider: string; id: string };
   thinkingLevel: string;
   prompt: string;
@@ -128,6 +131,7 @@ export interface WorkspaceFingerprint {
 }
 
 export interface CandidateRecord {
+  commit?: import("./workspace.ts").CandidateCommit;
   candidateId: string;
   taskRunId: TaskRunId;
   generation: number;
@@ -228,7 +232,7 @@ export interface GateHost {
   startRepairExecution(mainAgentId: AgentId, taskRunId: TaskRunId, criticism: string): void;
   createReviewerPanel(mainAgentId: AgentId, taskRunId: TaskRunId, spec: NormalizedGateSpec): AgentId[];
   cancelReviewer(reviewerId: AgentId): Promise<void>;
-  fingerprintWorkspace(agentId: AgentId, promisedOutputs: string[]): WorkspaceFingerprint;
+  fingerprintWorkspace(agentId: AgentId, promisedOutputs: string[], captureCommit?: boolean): WorkspaceFingerprint & Pick<CandidateRecord, "commit">;
   /** Check execution carries the EXPECTED task run: admission verifies identity/nonterminal before intent/execution. */
   runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck): Promise<GateCheckResult>;
   settleGatedTask(agentId: AgentId, taskRunId: TaskRunId, outcome: string, detail: string): void;
@@ -254,7 +258,8 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
     return { ok: false, error: err("INVALID", "review does not accept gate rounds, checks, or promised outputs") };
   }
   if (input.model !== undefined && input.reviewers !== undefined) return { ok: false, error: err("INVALID", "pass model or reviewers, not both") };
-  const slots = input.reviewers === undefined ? [{ model: input.model, thinkingLevel: input.thinkingLevel, prompt: input.prompt }] : input.reviewers;
+  if (input.reviewers !== undefined && input.run !== undefined && input.run !== false) return { ok: false, error: err("INVALID", "set run on each reviewer, not the panel") };
+  const slots = input.reviewers === undefined ? [{ model: input.model, thinkingLevel: input.thinkingLevel, prompt: input.prompt, run: input.run }] : input.reviewers;
   if (!Array.isArray(slots) || slots.length === 0) return { ok: false, error: err("INVALID", "reviewers must be a nonempty array") };
   const reviewers: NormalizedReviewerSpec[] = [];
   for (const slot of slots) {
@@ -269,7 +274,8 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
     if (policy.allowedModels !== null && !policy.allowedModels.some((m) => m.provider === model.provider && m.id === model.id)) {
       return { ok: false, error: err("POLICY_DENIED", `reviewer model ${model.provider}/${model.id} not in root allowlist`) };
     }
-    reviewers.push({ model: { ...model }, thinkingLevel, prompt });
+    if (slot.run !== undefined && typeof slot.run !== "boolean") return { ok: false, error: err("INVALID", "reviewer.run must be boolean") };
+    reviewers.push({ model: { ...model }, thinkingLevel, prompt, ...(slot.run ? { run: true } : {}) });
   }
   let maxRounds: number | null = mode === "review" ? 1 : DEFAULT_GATE_MAX_ROUNDS;
   if (input.maxRounds === null) {
@@ -530,12 +536,13 @@ export class GateController {
     if (!task || task.terminal || task.agentId !== agentId) return;
     try {
       // Freeze the candidate: fingerprint the paused workspace now.
-      const fingerprint = this.host.fingerprintWorkspace(agentId, task.spec.promisedOutputs);
+      const { commit, ...fingerprint } = this.host.fingerprintWorkspace(agentId, task.spec.promisedOutputs, task.spec.reviewers.some(r => r.run));
       const candidate: CandidateRecord = {
         candidateId: `candidate-${task.roundsAdmitted + 1}`,
         taskRunId,
         generation,
         baseCommit: fingerprint.baseCommit,
+        ...(commit ? { commit } : {}),
         rubricRevision: task.spec.rubricRevision,
         resultRef: `task:${taskRunId}:gen:${generation}`,
         fingerprint,

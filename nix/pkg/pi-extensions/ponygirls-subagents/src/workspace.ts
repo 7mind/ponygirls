@@ -367,6 +367,22 @@ export class DummyWorkspaceManager implements WorkspaceManager {
   }
 }
 
+export interface CandidateCommit {
+  head: string;
+  clean: boolean;
+}
+
+/** A moving HEAD or failed probe gives no commit, but does not invalidate the fingerprint. */
+export function captureCandidateCommit<T extends object>(tree: { workTree: string; gitDir: string }, fingerprint: () => T): T & { commit?: CandidateCommit } {
+  const head = () => worktreeGit(tree.workTree, tree.gitDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  const before = head();
+  const result = fingerprint();
+  const status = worktreeGit(tree.workTree, tree.gitDir, ["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"]);
+  const after = head();
+  if (!before.ok || !after.ok || before.out !== after.out || !status.ok) return result;
+  return { ...result, commit: { head: before.out.trim(), clean: status.out.length === 0 } };
+}
+
 /**
  * Metadata-only candidate fingerprint: path, change kind, mode, content hash
  * for the review scope (allocation base..HEAD committed adds/edits/deletes,
