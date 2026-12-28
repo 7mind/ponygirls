@@ -72,12 +72,12 @@ export function openRequest(search) {
   return Array.from(params.keys()).length === 2 && next !== null && ID_RE.test(id) && next.startsWith("/") ? { id: id, next: next } : { invalid: true };
 }
 // The address of the page `next` under a content link, without a query or a fragment that `next` holds; null unless
-// it is of the content link's origin.
+// it is of the content link's origin and under its path.
 export function contentPage(content, next) {
   try {
-    var page = new URL(content.replace(/\/$/, "") + next);
+    var link = new URL(content.replace(/\/$/, "") + "/"), page = new URL(content.replace(/\/$/, "") + next);
     page.search = ""; page.hash = "";
-    return page.origin === new URL(content).origin ? page.href : null;
+    return page.origin === link.origin && page.pathname.startsWith(link.pathname) ? page.href : null;
   } catch (_error) { return null; }
 }
 

@@ -98,4 +98,7 @@ test('the page of a content link is under that link, without a query or a fragme
     assert.equal(new URL(contentPage(host + '/', next)).origin, host, next);
   }
   for (const next of ['@evil.example/', '.evil.example/', ':8443/']) { assert.equal(contentPage(host + '/', next), null, next); }
+  for (const next of ['/../x', '/../../x', '/%2e%2e/x', '/..']) {
+    for (const mount of ['https://manure.example.org/view/' + artifact, 'https://manure.example.org/view/' + artifact + '/']) { assert.equal(contentPage(mount, next), null, next); }
+  }
 });
