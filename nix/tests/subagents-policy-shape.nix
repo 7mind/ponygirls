@@ -5,11 +5,15 @@
 let
   system = pkgs.stdenv.hostPlatform.system;
   mkPolicy = import ../lib/subagents-policy.nix;
+  taskLimits = { perAgent = 1; total = 3; maxLifetimeMs = 30000; logMaxBytes = 8192; };
   listed = mkPolicy {
     allowAllModels = false;
     allowedModels = [ { provider = "meta"; id = "muse-spark-1.3"; } ];
     latestModelsOnly = false;
     allowedTools = [ "mcp__codegraph__codegraph_explore" ];
+    toolSets.codegraph = [ "mcp__codegraph__*" ];
+    defaultToolSets = [ "codegraph" ];
+    backgroundTasks = taskLimits;
     worktreeRoot = "/srv/nvme/subagents-worktrees";
     maxDepth = 2;
     nesting = true;
@@ -29,6 +33,9 @@ let
     allowedModels = [ { provider = "zai"; id = "glm-5.3"; } ];
     latestModelsOnly = true;
     allowedTools = [ ];
+    toolSets = { };
+    defaultToolSets = [ ];
+    backgroundTasks = taskLimits;
     worktreeRoot = null;
     maxDepth = 1;
     nesting = false;
@@ -67,7 +74,8 @@ let
   # config — so the conditional default cannot enable unrelated
   # options or recurse into the HM config.
   evalAllowedTools = evalAllowedToolsWith [ ];
-  evalAllowedToolsWith = clientModules: mcpServers: piExtra: (nixpkgs.lib.evalModules {
+  evalAllowedToolsWith = clientModules: mcpServers: piExtra: (evalTools clientModules mcpServers piExtra).subagentsAllowedTools;
+  evalTools = clientModules: mcpServers: piExtra: (nixpkgs.lib.evalModules {
     specialArgs = { pkgs = import nixpkgs { inherit system; }; };
     modules = clientModules ++ [
       ../hm/pi.nix
@@ -78,7 +86,7 @@ let
         config.smind.hm.dev.llm.pi = piExtra;
       })
     ];
-  }).config.smind.hm.dev.llm.pi.subagentsAllowedTools;
+  }).config.smind.hm.dev.llm.pi;
   absentDefault = evalAllowedTools { } { };
   presentDefault = evalAllowedTools { codegraph = { command = "/bin/false"; }; } { };
   disabledOverride = evalAllowedTools { codegraph = { command = "/bin/false"; }; } { subagentsAllowedTools = [ ]; };
@@ -97,6 +105,8 @@ let
   enabledWithoutServer = evalAllowedToolsWith [ (haystackClient true) ] { } { };
   haystackDisabledOverride = evalAllowedToolsWith [ (haystackClient true) ] haystackServer { subagentsAllowedTools = [ ]; };
   haystackOwnOverride = evalAllowedToolsWith [ (haystackClient true) ] haystackServer { subagentsAllowedTools = [ "mcp__haystack__get" ]; };
+  withServers = evalTools [ (haystackClient true) ] ({ codegraph.command = "/bin/false"; } // haystackServer);
+  shipped = (withServers { }).subagentsToolSets;
   # HM-level wiring for subagentsWorktreeRoot: relative or empty values
   # trip the absolute-path assertion. Same narrow leaf stubs as above;
   # the standalone pi module never references yolo options (only
@@ -138,6 +148,15 @@ let
   # model and tool settings differ from the extension's); misordered
   # limits trip the ordering assertion.
   limitsDefault = evalWorktree { };
+  customPolicy = evalPiWithModules [ {
+    smind.hm.dev.llm.pi.subagentsToolSets.corp = [ "service_read" ];
+  } ] {
+    subagentsToolSets = { corp = [ "service_list" ]; other = [ "service_*" ]; };
+    subagentsDefaultToolSets = [ "corp" ];
+    subagentsBackgroundTasks = taskLimits;
+  } { };
+  unmanaged = { subagentsAllowAllModels = false; subagentsAllowedTools = [ ]; };
+  manages = extra: (evalWorktree (unmanaged // extra)).home.file ? "/home/alice/.pi/agent/subagents-policy.json";
   latestModelsOptOut = evalWorktree { subagentsAllowAllModels = false; subagentsLatestModelsOnly = false; };
   contextJunkieDefaults = { enabled = false; mainNested = false; nested = false; worktree = false; parent = false; global = false; };
   contextJunkieFile = cfg: builtins.fromJSON cfg.home.file."/home/alice/.pi/agent/context-junkie-defaults.json".text;
@@ -195,6 +214,9 @@ assert listed == {
   allowedModels = [ { provider = "meta"; id = "muse-spark-1.3"; } ];
   latestModelsOnly = false;
   allowedTools = [ "mcp__codegraph__codegraph_explore" ];
+  toolSets.codegraph = [ "mcp__codegraph__*" ];
+  defaultToolSets = [ "codegraph" ];
+  backgroundTasks = taskLimits;
   worktreeRoot = "/srv/nvme/subagents-worktrees";
   gateBypassAllowed = true;
   gateMaxRoundsCeiling = null;
@@ -210,6 +232,9 @@ assert open == {
   allowedModels = null;
   latestModelsOnly = true;
   allowedTools = [ ];
+  toolSets = { };
+  defaultToolSets = [ ];
+  backgroundTasks = taskLimits;
   worktreeRoot = null;
   gateBypassAllowed = false;
   gateMaxRoundsCeiling = 3;
@@ -246,6 +271,15 @@ assert latestModelsOptOut.home.file ? "/home/alice/.pi/agent/subagents-policy.js
 # only when the tool list is explicitly empty as well.
 assert (evalWorktree { subagentsAllowAllModels = false; }).home.file ? "/home/alice/.pi/agent/subagents-policy.json";
 assert !((evalWorktree { subagentsAllowAllModels = false; subagentsAllowedTools = [ ]; }).home.file ? "/home/alice/.pi/agent/subagents-policy.json");
+assert shipped.codegraph ++ shipped.ast-grep ++ shipped.haystack-read == bothDefault;
+assert (withServers { subagentsAllowedTools = [ "service_*" ]; }).subagentsToolSets == shipped;
+assert (withServers { subagentsAllowedTools = [ ]; }).subagentsToolSets == { };
+assert !((evalTools [ ] haystackServer { }).subagentsToolSets ? haystack-read);
+assert manages { subagentsToolSets.own = [ "service_*" ]; };
+assert manages { subagentsDefaultToolSets = [ "all" ]; };
+assert manages { subagentsBackgroundTasks.logMaxBytes = 8192; };
+assert builtins.all (a: a.assertion) customPolicy.assertions;
+assert builtins.any (a: !a.assertion) (evalWorktree { subagentsBackgroundTasks = { perAgent = 3; total = 2; }; }).assertions;
 assert builtins.any (a: !a.assertion && builtins.match ".*subagentsWorktreeRoot.*" a.message != null) worktreeInvalidAssertions;
 assert builtins.any (a: !a.assertion && builtins.match ".*subagentsWorktreeRoot.*" a.message != null) worktreeEmptyAssertions;
 assert limitsDefault.programs.pi.settings.httpIdleTimeoutMs == 900000;
@@ -286,5 +320,9 @@ assert failedLimitAssertion limitsMisordered.assertions;
 pkgs.runCommandLocal "subagents-policy-shape-test" { } ''
   ${pkgs.jq}/bin/jq -e '.allowedModels == null and .latestModelsOnly == true and .allowedTools == ["ast_grep_search"] and .maxRunnable == 16 and .maxResidentWorkers == 24 and .maxOpenAgents == 48' ${limitsDefault.home.file."/home/alice/.pi/agent/subagents-policy.json".source}
   ${pkgs.jq}/bin/jq -e '.allowedModels == [] and .latestModelsOnly == false' ${latestModelsOptOut.home.file."/home/alice/.pi/agent/subagents-policy.json".source}
+  ${pkgs.jq}/bin/jq -e --argjson limits '${builtins.toJSON taskLimits}' '
+    (.toolSets.corp | sort) == ["service_list", "service_read"] and .toolSets.other == ["service_*"] and
+    .toolSets["ast-grep"] == .allowedTools and .defaultToolSets == ["corp"] and .backgroundTasks == $limits
+  ' ${customPolicy.home.file."/home/alice/.pi/agent/subagents-policy.json".source}
   touch $out
 ''
