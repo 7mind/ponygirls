@@ -127,7 +127,7 @@ function hostPlace(isolation: Isolation): { own: string; workdir: string } | nul
  * nothing confines them (sandbox.ts HostToolExecutor), so a host child is never told of a sandbox, a view or a
  * private home: a child that believed in them deleted files in the user's home directory.
  */
-export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Isolation, toolSetsDescription?: string, reviewCopy?: boolean): ToolSpec<S> {
+export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Isolation, toolSetsDescription?: string, recheck?: boolean, reviewCopy?: boolean): ToolSpec<S> {
   const host = hostPlace(isolation);
   const rooted = host === null || reviewCopy;
   const reads = host === null ? "inside your workspace view" : "on the host";
@@ -233,21 +233,23 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
         }, { additionalProperties: false }),
       };
     case "submit_gate_decision": {
-      const finding = T.Object({
+      const finding = {
         id: T.String(),
         target: T.String(),
         problem: T.String(),
         requiredChange: T.String(),
         evidenceRefs: T.Array(T.String()),
-      });
+      };
+      const advisory = T.Object(finding);
+      const blocker = recheck ? T.Object({ ...finding, returns: T.Optional(T.String({ description: "ID of your own unresolved blocker from the preceding round; a second return ends the gate." })) }) : advisory;
       return {
         description: "Submit your single structured review decision. approve: advisories only. revise: at least one blocker. blocked: reason plus missingPrerequisites. Exactly one submission per review.",
         parameters: T.Object({
           schemaVersion: T.Integer({ description: "Always 1" }),
           candidateId: T.String({ description: "The candidate id named in the review prompt" }),
           decision: T.Union([T.Literal("approve"), T.Literal("revise"), T.Literal("blocked")]),
-          blockers: T.Optional(T.Array(finding)),
-          advisories: T.Optional(T.Array(finding)),
+          blockers: T.Optional(T.Array(blocker)),
+          advisories: T.Optional(T.Array(advisory)),
           reason: T.Optional(T.String()),
           missingPrerequisites: T.Optional(T.Array(T.String())),
         }),
@@ -340,17 +342,20 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>, 
   });
 }
 
-function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
+function reviewProperties<S>(T: TypeBuilder<S>, gate: boolean): Record<string, S> {
   const run = T.Optional(T.Boolean({ description: "For Git writers with bash, give this reviewer write/edit/bash in a disposable checkout per round (314k files with filters took about half a minute and several GB; filters are disabled here). Dirty or unavailable copies fall back to read-only; host shells are not confined." }));
+  const retain: Record<string, S> = gate ? { retain: T.Optional(T.Boolean({ description: "Continue this reviewer’s conversation to check corrections. Omit or retry_review for independent review. Fresh on interruption, failed restore, model/thinking change, unknown or over-half context, oversized recheck or missing restored verdict. Expired caches refill at full price. Two consecutive blocker returns stop repairs." })) } : {};
   const model = T.Object({ provider: T.String(), id: T.String() }, { description: "Reviewer model (must be allowlisted)" });
   return {
     model: T.Optional(model),
     run,
+    ...retain,
     thinkingLevel: T.Optional(T.String({ description: "Shared thinking level; required here or for every reviewer" })),
     prompt: T.Optional(T.String({ description: "Shared frozen rubric; required here or for every reviewer" })),
     reviewers: T.Optional(T.Array(T.Object({
       model,
       run,
+      ...retain,
       thinkingLevel: T.Optional(T.String()),
       prompt: T.Optional(T.String({ description: "Independent rubric, replacing the shared prompt for this reviewer" })),
     }), { minItems: 1, description: "Reviewer panel, instead of model. All evaluate the same candidate independently; feedback is concatenated in this order" })),
@@ -371,13 +376,13 @@ function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
  */
 /** One-shot advisory reviews: no gate, checks, rounds, or automatic repair. */
 export function reviewParameters<S>(T: TypeBuilder<S>): S {
-  return T.Object(reviewProperties(T));
+  return T.Object(reviewProperties(T, false));
 }
 
 /** A validation gate specification (spawn_agent and manage_gate retry_review). */
 export function gateParameters<S>(T: TypeBuilder<S>, ceiling: number): S {
   return T.Object({
-    ...reviewProperties(T),
+    ...reviewProperties(T, true),
     maxRounds: T.Optional(T.Union([T.Integer({ minimum: 1 }), T.Null()], { description: "Review rounds (default 3; null: unlimited if policy allows)" })),
     checks: T.Optional(T.Array(T.Object({
       id: T.String({ description: "Unique id; the reviewer cites its output as <id>:output" }),

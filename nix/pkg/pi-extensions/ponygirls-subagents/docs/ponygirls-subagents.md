@@ -427,7 +427,9 @@ without a remote, inherited config, hooks or content filters. Changes to refs,
 configuration, the stash or the work tree stay in the copy. A disposable
 local Git identity enables stashes and test commits. Read expanded filtered
 files such as LFS content in the original. Ignored outputs and submodule
-contents are not copied. The same reviewer gets a fresh checkout at the same path next round.
+contents are not copied. Even with `retain: true`, only the conversation
+continues: each round and each fresh attempt after a failed recheck gets a
+new checkout at the same path, subject to the same read-only fallbacks.
 
 - A moving or unknown HEAD, staged, unstaged or untracked non-ignored changes
   at freeze, inaccessible objects or an unsuccessful checkout (120 s total)
@@ -452,6 +454,41 @@ contents are not copied. The same reviewer gets a fresh checkout at the same pat
   31 s and several GB; deletion took 8.5 s. This measurement used user Git
   configuration and included LFS hard links (1.4 GB under `.git`); this
   implementation disables those filters to avoid writable links to the source.
+
+## Retained reviews
+
+`retain:true` belongs beside `model` on a gate or on an individual member of
+`reviewers`, never on a whole panel or an advisory `review`. Leave it off
+for independent readings. Round one gets the full rubric and task. Later
+rounds check that member’s own findings and the corrections, not the whole
+candidate anew. The recheck carries the current response, fingerprint and
+check evidence, up to 50 paths added, changed or removed from the previous
+fingerprint, the reviewer's blocker IDs and targets, up to ten of its
+advisories and ten peer blockers. Omitted entries are counted. A correction
+can introduce a new blocker; other new observations are advisories.
+
+Each evaluation releases its worker and leases. The journal pins the native
+conversation at `submit_gate_decision`. A new worker verifies the pin before
+continuing. The only addition to prior history is one accepted result for
+the original decision call: the old worker stopped before receiving it.
+No earlier entry is edited. After the provider's cache window the context
+is cached again at full price; long repairs can erode the saving.
+
+- A missing or mismatched file, refused restore, model or thinking change,
+  unknown context size, more than half the window used, or required recheck
+  content exceeding 64 KiB gives a fresh full review. `resume_review` starts
+  interrupted members fresh. `retry_review` starts a new task run: even
+  reused reviewers start fresh, then retain only within the new run.
+- If a restored evaluation ends without a verdict, that member alone gets
+  one fresh attempt in the same round. A malformed verdict is not a missing
+  verdict. `read_agent view=reviews` reports retention or the reason for a
+  fresh start, including a failed restored attempt.
+- In a recheck only, a revision blocker may set `returns` to one of that
+  reviewer's own preceding-round blocker IDs, without the panel prefix.
+  The repair names that ID. A second consecutive link (A, B returns A,
+  C returns B) stops the loop with `review_limit_reached` and the chain
+  instead of a repair, regardless of `maxRounds`. The governor decides
+  what to do next.
 
 ## Gate checks
 
@@ -1065,7 +1102,7 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   worktree writer's changes are inspected with `git -C <workdir> diff`.
 - **Transcripts show what the session file holds.** Text being generated
   streams into the view; thinking and tool calls appear when their message
-  completes. Gate reviews appear inside the gated agent's transcript (each
-  review is a fresh session file, never resumed). The `/agents` screen was
+  completes. Gate reviews appear inside the gated agent's transcript, one
+  frame per evaluation even for a shared file. The `/agents` screen was
   exercised in a real terminal (tmux) in pi's fullscreen and regular modes
   at 160×45, 150×50, 120×32, and 100×30.

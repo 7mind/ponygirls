@@ -70,8 +70,14 @@ In this harness:
   Ask a host writer to commit: dirty or unknown candidates and failed or timed-out
   checkouts fall back to read-only review. Host shells are not confined; forbid
   touching the original and do not rely on stopping detached processes.
-- Each managed review is a fresh conversation. "The same reviewers check"
-  needs an ordinary agent given a new task; a closed agent cannot resume.
+- Gate reviewer `retain:true` continues one conversation to check corrections,
+  not for independent review (omit it or use `retry_review` for that). Restore
+  adds only the accepted tool result missing when the worker stopped. Expect
+  fresh review after interruption, unavailable history, model/thinking change,
+  unknown or over-half context, oversized recheck or missing restored verdict.
+  After the cache window the context is cached again at full price. A blocker
+  can name its previous id in `returns`; a second consecutive return stops
+  repairs with `review_limit_reached`.
 - A gate passes only when every reviewer approves, and a "revise" with rounds
   left starts the writer's repair without passing you. To apply the bar
   yourself use `review` (advisory, no repair); in a gate the bar must be in
