@@ -12,16 +12,18 @@
  * between effect and confirmation stays `uncertain` — never replayed.
  */
 
-import { readFileSync, realpathSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative } from "node:path";
 import type { WorkspaceFileGroup } from "../../child-context/contract.ts";
 import { MAX_INSTRUCTION_BYTES, parseInstructionSet } from "./instructions.ts";
 import type { ContextFile } from "./types.ts";
 import { randomUUID } from "node:crypto";
+import { isUuid } from "../../model-ids.ts";
 import { err } from "./errors.ts";
 import { resolveExe } from "./sandbox.ts";
 import { authorizeTool, pathWithin } from "./policy.ts";
-import { TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs } from "./tools.ts";
+import { BACKGROUND_LIMITS, TaskRunner, type BackgroundLimits } from "./background.ts";
+import { BG_TASK, SHELL_TOOL, TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs, type BackgroundArgs } from "./tools.ts";
 import { checkoutDirectories, directoryIdentity, type WorkspaceAncestor, type WorkspaceCorridor, type WorkspaceReaderInput } from "../../child-context/filesystem.ts";
 import type { SandboxView, ToolExecutor, ToolJobResult, ToolJobSpec } from "./sandbox.ts";
 import type { RunStore } from "./store.ts";
@@ -79,6 +81,20 @@ export interface OwnedJob {
   done: boolean;
 }
 
+export interface BackgroundTask {
+  id: string;
+  operationId: string;
+  runner: TaskRunner;
+  committed: Promise<void>;
+}
+
+interface TaskGroup {
+  taskRunId: string;
+  generation: number;
+  directory: string;
+  tasks: Map<string, BackgroundTask>;
+}
+
 const TOOL_TIMEOUT_MS = 120_000;
 const TOOL_MAX_OUTPUT = 256 * 1024;
 
@@ -87,6 +103,9 @@ export class ToolBroker {
   private store: RunStore;
   private jobs = new Map<OperationId, OwnedJob>();
   private sharedIds: Set<OperationId>;
+  private readonly groups = new Map<AgentId, TaskGroup>();
+  private readonly limits: BackgroundLimits;
+  private readonly rootDir: string | undefined;
   /**
    * Fault receipts the journal refused, keyed by operation (latest wins).
    * A dead journal must never silently swallow a valid cancelled state:
@@ -138,13 +157,119 @@ export class ToolBroker {
      * preserving standalone behavior.
      */
     sharedIds?: Set<OperationId>,
+    background?: { rootDir: string; limits?: Partial<BackgroundLimits> },
   ) {
+    this.rootDir = background?.rootDir;
+    this.limits = { ...BACKGROUND_LIMITS, ...background?.limits };
+    for (const [name, value] of Object.entries(this.limits)) {
+      if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) throw err("INVALID", `invalid background limit ${name}`);
+    }
     this.executors = executors;
     this.store = store;
     this.runtimeRoots = runtimeRoots;
     this.sandboxEnv = sandboxEnv;
     this.hostEnv = hostEnv;
     this.sharedIds = sharedIds ?? new Set<OperationId>();
+  }
+
+  private group(caller: BrokerCaller): TaskGroup | undefined {
+    const auth = authorizeTool(caller.grants, SHELL_TOOL);
+    if (!auth.ok) throw auth.error;
+    if (!caller.grants.shell) throw err("POLICY_DENIED", "shell authority not granted");
+    const group = this.groups.get(caller.agentId);
+    if (!caller.taskRunId || caller.generation == null || (group && (group.taskRunId !== caller.taskRunId || group.generation !== caller.generation))) {
+      throw err("STALE_GENERATION", "background tasks require a current generation");
+    }
+    return group;
+  }
+
+  backgroundTasks(caller: BrokerCaller): BackgroundTask[] {
+    const group = this.group(caller);
+    return group ? [...group.tasks.values()] : [];
+  }
+
+  backgroundTask(caller: BrokerCaller, id: string): BackgroundTask {
+    const task = this.group(caller)?.tasks.get(id);
+    if (!task) throw err("NOT_FOUND", "unknown background task in this generation");
+    return task;
+  }
+
+  private taskView(caller: BrokerCaller): CallerSandbox | null {
+    const view = caller.sandbox;
+    const group = this.groups.get(caller.agentId);
+    if (!view || !group || group.taskRunId !== caller.taskRunId || group.generation !== caller.generation) return view;
+    return { ...view, readOnlyRoots: [...(view.readOnlyRoots ?? []), group.directory] };
+  }
+
+  async spawnBackground(caller: BrokerCaller, operationId: string, id: string, args: Extract<BackgroundArgs, { action: "spawn" }>): Promise<BackgroundTask> {
+    this.flushReceipts();
+    if (this.disposed || !this.rootDir) throw err("NOT_RUNNING", "background task owner unavailable");
+    if (this.hasPendingReceipts()) throw err("STORE_FAILED", "uncommitted tool receipts");
+    const { agentId, taskRunId, generation } = caller;
+    let group = this.group(caller);
+    if (!isUuid(id) || !operationId) throw err("INVALID", "invalid background identifiers");
+    if (this.sharedIds.has(operationId) || group?.tasks.has(id)) throw err("DUPLICATE_REQUEST", "background operation already admitted");
+    const timeoutMs = args.timeoutMs ?? this.limits.lifetimeMs;
+    if (timeoutMs > this.limits.lifetimeMs) throw err("INVALID", `timeout_ms exceeds lifetimeMs (${this.limits.lifetimeMs})`);
+    let total = 0, owned = 0;
+    for (const [owner, active] of this.groups) for (const { runner } of active.tasks.values()) {
+      if (runner.evidence?.state === "uncertain" && owner === agentId) throw err("UNCERTAIN_OPERATION", "task stop unconfirmed");
+      if (runner.evidence && runner.evidence.state !== "uncertain") continue;
+      total++;
+      if (owner === agentId) owned++;
+    }
+    if (owned >= this.limits.perAgent) throw err("CAPACITY_EXCEEDED", `perAgent (${this.limits.perAgent}) running tasks`);
+    if (total >= this.limits.total) throw err("CAPACITY_EXCEEDED", `total (${this.limits.total}) running tasks`);
+    this.sharedIds.add(operationId);
+    this.store.append("tool.intent", { operationId, agentId, taskRunId, generation, tool: BG_TASK, backgroundId: id, label: args.label });
+    let spec: ToolJobSpec;
+    try {
+      if (!group) {
+        group = { taskRunId: taskRunId!, generation: generation!, directory: mkdtempSync(join(this.rootDir, "background-")), tasks: new Map() };
+        this.groups.set(agentId, group);
+      }
+      spec = this.jobSpec(this.taskView(caller), caller.writableRoot, operationId, ["bash", "-c", args.command], caller.workdir, null, timeoutMs);
+    } catch (e) {
+      this.store.append("tool.outcome", { operationId, backgroundId: id, status: "error", error: String(e).slice(0, 500) });
+      throw e;
+    }
+    const runner = new TaskRunner(args.label, join(group.directory, `${id}.log`), caller.workdir, this.limits);
+    // One writer of the outcome, even when cancellation, timeout, and normal completion compete.
+    const committed = runner.done.then(evidence => {
+      const status = evidence.state === "completed" ? "ok" : evidence.state === "uncertain" ? "uncertain" : "error";
+      const body = { operationId, backgroundId: id, status, ...runner.summary() };
+      try { this.store.append("tool.outcome", body); }
+      catch (e) {
+        this.retainReceipt(operationId, { ...body, phase: "background-commit-failed", error: String(e).slice(0, 500) });
+        throw e;
+      }
+    });
+    // Completion may precede the next wait or teardown. Both still observe the original rejection.
+    void committed.catch(() => {});
+    const task = { id, operationId, runner, committed };
+    group.tasks.set(id, task);
+    runner.start(this.executorFor(spec), spec);
+    if (!await runner.launched) {
+      await committed;
+      throw err("INVALID", runner.evidence?.error ?? "task failed to launch");
+    }
+    return task;
+  }
+
+  hasBackground(agentId: AgentId): boolean { return this.groups.has(agentId); }
+
+  async stopBackground(agentId: AgentId): Promise<boolean> {
+    const group = this.groups.get(agentId);
+    if (!group) return true;
+    const tasks = [...group.tasks.values()];
+    for (const task of tasks) task.runner.stop("terminate");
+    const commits = await Promise.allSettled(tasks.map(task => task.committed));
+    for (const commit of commits) if (commit.status === "rejected") throw commit.reason;
+    return tasks.every(task => task.runner.evidence?.state !== "uncertain");
+  }
+
+  retireBackground(agentId: AgentId): void {
+    this.groups.delete(agentId);
   }
 
   /** Active (unfinished) owned jobs for an agent. */
@@ -191,6 +316,7 @@ export class ToolBroker {
     this.flushReceipts();
     const active = [...this.jobs.values()].filter(j => j.agentId === agentId && !j.done);
     const failures: unknown[] = [];
+    const stopping = this.groups.has(agentId) ? this.stopBackground(agentId).catch((error: unknown) => { failures.push(error); }) : null;
     const lookups = this.cancelWorkspaceReads(agentId).catch((error: unknown) => { failures.push(error); });
     // Own the entire batch before awaiting: cancelling the first backend
     // can settle any of these jobs. None may publish ordinary success.
@@ -221,6 +347,7 @@ export class ToolBroker {
     // Persistence is not a prerequisite for stopping the remaining jobs.
     // Preserve the original error/code rather than reporting clean cleanup.
     await lookups;
+    if (stopping) await stopping;
     if (failures.length > 0) throw failures[0];
     return active.map((j) => j.operationId);
   }
@@ -473,16 +600,16 @@ export class ToolBroker {
       case "grep":
       case "find":
       case "ls":
-        spec = this.jobSpec(caller.sandbox, caller.writableRoot, operationId, [process.execPath, "-e", TOOL_SCRIPTS[tool]!], caller.workdir, JSON.stringify(args), TOOL_TIMEOUT_MS);
+        spec = this.jobSpec(this.taskView(caller), caller.writableRoot, operationId, [process.execPath, "-e", TOOL_SCRIPTS[tool]!], caller.workdir, JSON.stringify(args), TOOL_TIMEOUT_MS);
         break;
       case "write":
       case "edit":
         if (!caller.writableRoot) throw err("POLICY_DENIED", `${tool} requires a writer workspace`);
-        spec = this.jobSpec(caller.sandbox, caller.writableRoot, operationId, [process.execPath, "-e", TOOL_SCRIPTS[tool]!], caller.workdir, JSON.stringify(args), TOOL_TIMEOUT_MS);
+        spec = this.jobSpec(this.taskView(caller), caller.writableRoot, operationId, [process.execPath, "-e", TOOL_SCRIPTS[tool]!], caller.workdir, JSON.stringify(args), TOOL_TIMEOUT_MS);
         break;
       case "bash":
         if (!caller.grants.shell) throw err("POLICY_DENIED", "shell authority not granted");
-        spec = this.jobSpec(caller.sandbox, caller.writableRoot, operationId, ["bash", "-c", args["command"] as string], caller.workdir, null, bashTimeoutMs(args));
+        spec = this.jobSpec(this.taskView(caller), caller.writableRoot, operationId, ["bash", "-c", args["command"] as string], caller.workdir, null, bashTimeoutMs(args));
         break;
       default:
         throw err("POLICY_DENIED", `no implementation for tool ${tool}`);
