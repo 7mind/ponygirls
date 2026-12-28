@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { COPY_TIMEOUT_MS, GitCheckout, InMemoryCheckout, ReviewCopies } from "../src/review-copy.ts";
 import { captureCandidateCommit, GitWorkspaceManager } from "../src/workspace.ts";
 import { gateSpec, mkSup } from "./ctl-worker.ts";
 import { testGovernor } from "./fake-worker.ts";
@@ -57,4 +59,60 @@ test("candidate commit probe rejects moving HEAD and distinguishes staged change
     return { files: [] };
   });
   assert.deepEqual(result, { files: [] });
+});
+
+test("detached reviewer Git uses the frozen object, independent metadata and no checkout filter", async () => {
+  const repo = repository();
+  writeFileSync(join(repo, ".gitattributes"), "tracked filter=example\n");
+  git(repo, "add", ".gitattributes");
+  git(repo, "commit", "-qm", "attributes");
+  const workspace = new GitWorkspaceManager();
+  const wt = workspace.allocateWriter("test", repo, "HEAD", testDir("run-writer-"));
+  const source = workspace.describeCheckout(wt.worktreePath)!;
+  git(repo, "config", "filter.example.smudge", "echo unsafe");
+  git(wt.worktreePath, "commit", "--allow-empty", "-qm", "later");
+  const id = randomUUID();
+  const copies = new ReviewCopies(testDir("run-root-"), new GitCheckout());
+  const result = await copies.prepare(id, source, { head: source.head, clean: true }, () => true, new AbortController().signal);
+  assert.ok(result.copied);
+  const copy = result.path;
+  assert.equal(git(copy, "rev-parse", "HEAD"), source.head);
+  assert.equal(readFileSync(join(copy, "tracked"), "utf8"), "first\n");
+  assert.equal(readFileSync(join(copy, ".git/objects/info/alternates"), "utf8").trim(), join(repo, ".git/objects"));
+  assert.equal(git(copy, "remote"), "");
+  git(copy, "switch", "-c", "reviewer-only");
+  writeFileSync(join(copy, "tracked"), "mine");
+  git(copy, "stash", "push");
+  assert.ok(git(copy, "stash", "list"));
+  assert.equal(git(repo, "stash", "list"), "");
+  assert.equal(git(repo, "branch", "--list", "reviewer-only"), "");
+  git(copy, "commit", "--allow-empty", "-qm", "private");
+  assert.throws(() => git(repo, "cat-file", "-e", git(copy, "rev-parse", "HEAD")));
+  assert.throws(() => git(copy, "push", "origin", "HEAD"));
+  assert.equal(readFileSync(join(wt.worktreePath, "tracked"), "utf8"), "first\n");
+  await copies.remove(id);
+  assert.ok(!existsSync(copy));
+});
+
+test("checkout deadline aborts and joins before removing a partial copy", async t => {
+  const source = new GitWorkspaceManager().describeCheckout(repository())!;
+  const checkout = new InMemoryCheckout();
+  let path = "";
+  let aborted = false;
+  checkout.handler = (dir, _objects, _head, signal) => new Promise(resolve => {
+    path = dir;
+    signal.addEventListener("abort", () => { aborted = true; resolve(); });
+  });
+  const copies = new ReviewCopies(testDir("run-timeout-"), checkout);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = copies.prepare(randomUUID(), source, { head: source.head, clean: true }, () => true, new AbortController().signal);
+  t.mock.timers.tick(COPY_TIMEOUT_MS - 1);
+  assert.ok(existsSync(path));
+  assert.equal(aborted, false);
+  t.mock.timers.tick(1);
+  const result = await pending;
+  assert.equal(aborted, true);
+  assert.ok(!result.copied);
+  assert.match(result.reason, /timed out/);
+  assert.ok(!existsSync(path));
 });
