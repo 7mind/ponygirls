@@ -946,7 +946,13 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
         // The account plane: an account path under an origin of the service. Under a content host it is no route of
         // the plane, and is answered by the routes' envelope.
         val plane = accountPath(req) && !ctx.content
-        val action = IO.defer(ctx.contentId match
+        // A browser puts the header field `Service-Worker` on every request for the script of a service worker, when a
+        // page registers one and at each check for an update, and a page cannot take it off. A request that carries
+        // the field is refused, on every host and path and before a route is chosen, so the service serves no worker:
+        // a page of an artifact could otherwise install one, which then answers in the service's place at that
+        // artifact's address (CONTRACT §7.3; what remains, §5.6).
+        val forWorker = req.headers.headers.exists(_.name == CIString("Service-Worker"))
+        val action = if forWorker then IO.raiseError(DomainError("forbidden")) else IO.defer(ctx.contentId match
           case Some(id) => contentNavigation(req,ctx,id)
           case None => movedView(req) match
             case Some((id,rest)) => IO.pure(Response[IO](Status.PermanentRedirect).putHeaders(

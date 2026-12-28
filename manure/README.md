@@ -31,6 +31,9 @@ summary, not a second contract. Where they disagree, `CONTRACT.md` wins.
 - Dirs with `index.html` (preferred) or `index.htm` serve as static
   sites unchanged; without an index, browse immediate files/subdirectories
   (including empty directories), with a local Markdown preview of `README.md`.
+  A site cannot install a service worker: the server refuses a worker's script
+  (CONTRACT §7.3), so a site's offline copy, and a site that needs its service
+  worker to function, do not work here. Its dedicated and shared workers work.
 - All **registered users** (human/agent `type` is attribution only)
   **share all artifacts**: anyone authenticated lists, inspects, and
   deletes anything (only in-progress-upload mutation is owner-checked).
@@ -183,6 +186,24 @@ the rest of the path and the query unchanged, for every id and without a
 lookup (other methods stay `404`; CONTRACT §7.3.2). A path-mode API hostname
 must not start with a 32-lowercase-hex artifact-ID label: such ambiguous
 configurations are rejected so existing subdomain URLs keep their meaning.
+
+A browser may hold a service worker that an artifact's script installed while
+path mode served it, under a version of the server that did not yet refuse a
+worker's script (CONTRACT §7.3). It keeps that worker across the switch, and
+asks it before the server about every navigation to an address under the
+worker's `/view/<id>/`. What the worker answers itself is a page of the API
+origin, with the session at hand, and the server is not asked: neither the
+`308` nor a refusal reaches that browser there, until its data for the site is
+cleared. If path mode held trusted content only, as it demands, this is a
+stale page at an old address in some browsers. A deployment that cannot vouch
+for what was uploaded in path mode should, when it leaves path mode, move the
+dashboard and the API to a host name that never served artifacts: on the old
+name a leftover worker finds no session and no API, and can only show a page
+of its own under that name. A worker left on a host of `allowed_api_origins`
+is in that position without a move: after the switch that host is none of the
+service's, every request to it is answered `bad-host`, and the worker stays,
+with neither API nor dashboard on that name. The server removes no worker
+from a browser; clearing the site's data in the browsers concerned does.
 
 Directory entry URLs redirect to `/view/<id>/` (and nested directories to
 trailing-slash URLs), so **relative** assets such as `assets/site.css` work.
@@ -908,7 +929,8 @@ No host/DNS/deployment change is implied here — operator configuration only.
   `Origin-Agent-Cluster` is a performance hint, not a boundary.
 - Edge contract (exact): the proxy terminates TLS and forwards **the
   original `Host` intact, including any explicit port** (`proxy_set_header Host $http_host`, or an identity-preserving map of it — never normalized `$host`, which drops the port) with
-  `X-Forwarded-Proto`. Secure ⇔ socket peer ∈ `trusted_proxies`
+  `X-Forwarded-Proto`, and the request header `Service-Worker` unchanged (the
+  server refuses a service worker's script by it, CONTRACT §5.8). Secure ⇔ socket peer ∈ `trusted_proxies`
   (default loopback) **and** `X-Forwarded-Proto: https`; direct
   plaintext on HTTPS endpoints with `loopback_dev=false` → 403 `tls-required` (unless the request targets an explicitly configured HTTP endpoint as described above).
   `X-Forwarded-Host`, `Forwarded:` and client-IP headers other than
@@ -932,10 +954,12 @@ No host/DNS/deployment change is implied here — operator configuration only.
   (to the dashboard's Open link or `/?open=…` address in subdomain mode) obtains the grant and shows the artifact. Any
   site can send a browser there. In subdomain mode it cannot read what opens, and the artifact's script reaches its own
   artifact only, with a grant bound to the viewer (in an editable artifact its edits carry the viewer's user id); in path
-  mode the script reaches the viewer's whole session. Two residuals of subdomain mode (CONTRACT §5.6): an artifact's
-  script can capture a grant for its own artifact with a service worker on its own origin and use it elsewhere for up
-  to 24 h (not fixed); and a signed-out person who follows a link and signs in, by password or now also by a provider,
-  lands on the artifact with no further click, where a page can imitate a sign-in.
+  mode the script reaches the viewer's whole session. An artifact's script cannot install a service worker: the server
+  refuses a worker's script (CONTRACT §7.3). Two residuals (CONTRACT §5.6): a service worker that a browser already
+  holds from an earlier version of the server stays until that browser's data for the site is cleared, and on an
+  artifact's own host it can still capture a grant for its own artifact and use it elsewhere for up to 24 h; and a
+  signed-out person who follows a link and signs in, by password or now also by a provider, lands on the artifact with
+  no further click, where a page can imitate a sign-in.
 - Sharing, plainly: every registered user sees and deletes every
   artifact; external passwords revoke by rotation (also kills grant
   cookies); TTL expiry cuts auth immediately, sweeper deletes later.

@@ -495,6 +495,8 @@ Any `/api/*` (or other unknown `/__manure/*`) on a content host → 404
 `not-found` JSON. Tests assert this from a browser and over HTTP.
 In subdomain mode the API origin answers `GET /view/<hex32>...` with a
 redirect to the artifact's own host (§7.3.2); it serves nothing there.
+A request that carries the header field `Service-Worker` is refused on
+every host (§7.3).
 
 ### 5.3 Reserved namespace (no collision with uploads)
 
@@ -562,7 +564,10 @@ performance hint, NOT the boundary (§0).
   form-action 'self'` (uploaded JS may run under its own origin, but it
   cannot frame anything or submit off-origin; no `sandbox` directive so
   plain static sites keep working — isolation comes from the separate
-  origin, not CSP sandbox).
+  origin, not CSP sandbox),
+  `Cache-Control: no-store` (the refusal of a service worker's script,
+  §7.3, relies on it: a script that a cache may keep could be given to
+  a registration without the server being asked).
 - Correct MIME via stdlib `mimetypes` (+ `text/html; charset=utf-8` for
   `.html`/`.htm`); unknown → `application/octet-stream`.
 - No `Access-Control-Allow-Origin` on either origin by default.
@@ -585,17 +590,41 @@ performance hint, NOT the boundary (§0).
   the default `<id>.artifacts.7mind.io` is same-site-isolated but not
   separate-site. Tests assert no `Domain` attribute on any manure
   cookie; the separate-domain recommendation is documented, not assumed.
-- A script of an artifact can capture a grant for ITS OWN artifact. A
-  content response carries no `script-src`, so an artifact's script can
-  register a service worker for its own origin. The worker sees the
-  navigations to that origin, among them the dashboard's form
-  `POST /__manure/grant` with the one-time value, the next time a
-  browser opens that artifact. Its author can redeem the value outside
-  the browser within `one_time_grant_ttl_s` (a client that is no browser
-  writes any `Origin`) and hold the grant for `grant_ttl_s` while the
-  viewer's credential is live. This gives the reading and, where the
-  artifact is editable, the writing of that one artifact as that viewer.
-  It does not reach another artifact, the session or the API. Not fixed.
+- An artifact's script cannot install a service worker. A content
+  response carries no `script-src`, so a script of an artifact may ask
+  the browser to register one; the browser then asks for the worker's
+  script with the header field `Service-Worker`, the service refuses
+  every request that carries it (§7.3), and a registration whose script
+  is refused fails: on an artifact's host and under the path-mode mount.
+- A service worker that a browser already holds stays. One that was
+  installed for an artifact's address under a version of the service
+  without the refusal is kept by that browser until its data for the
+  site is cleared; the refusal fails the worker's updates and removes
+  nothing. On an artifact's own host such a worker sees the navigations
+  to that origin, among them the dashboard's form `POST /__manure/grant`
+  with the one-time value, each time that browser opens the artifact.
+  Its author can redeem the value outside the browser within
+  `one_time_grant_ttl_s` (a client that is no browser writes any
+  `Origin`) and hold the grant for `grant_ttl_s` while the viewer's
+  credential is live. This gives the reading and, where the artifact is
+  editable, the writing of that one artifact as that viewer. It does
+  not reach another artifact, the session or the API, and once the
+  artifact is deleted nothing is left to capture: no grant is made or
+  redeemed for an artifact that is gone. In path mode such a worker
+  answers at the addresses under its `/view/<hex32>/` on the API origin,
+  with the session at hand as every script there has it (§0.1),
+  whatever became of the artifact and of its author's account, and
+  still does after a move to subdomain mode (§7.3.2). What an operator
+  can do: have the site's data cleared in the browsers concerned; and a
+  deployment that cannot vouch for what was uploaded in path mode moves
+  the dashboard and the API, when it leaves that mode, to a host name
+  that never served artifacts.
+- The refusal of service workers rests on the browser's header. The
+  Service Workers specification requires the field on every request for
+  a worker's script; only Chromium was observed to send it. A browser
+  that does not send it is not protected, nor is a deployment whose
+  edge removes it (§5.8). It rests as well on content responses staying
+  `no-store` (§5.5).
 - Opening needs no click. A signed-in browser that is sent to an
   internal artifact's address, or to the dashboard's open address or
   Open link, obtains the grant and shows the artifact (§7.3.2). Any site
@@ -702,6 +731,8 @@ closed. No URL alone opts in. Redirect and credential-forwarding rules remain.
   asserted by N2 with hostile-header cases: spoofed `X-Forwarded-Proto`
   from an untrusted peer still yields `tls-required`; spoofed
   `X-Forwarded-Host` never routes.
+- The edge MUST forward the request header `Service-Worker` unchanged:
+  the refusal of a service worker's script (§7.3) is decided on it.
 
 ## 6. Data model and storage
 
@@ -1031,6 +1062,16 @@ uses the decoded path against the manifest (exact match).
   INLINE with `Range`/206/416 semantics identical to the API route
   (same `<p>` decoding). Public anon ok.
 - Unknown `/__manure/*`, all `/api/*` → 404 `not-found` JSON.
+- Any request that has a header field named `Service-Worker`, whatever
+  the field's value → 403 `forbidden`: on every host of the service (an
+  artifact's host, the path-mode mount and the API origin alike), for
+  every path and method. A browser puts the field on every request for
+  the script of a service worker, so the service serves none and no
+  page can install one (§5.6). The refusal follows the checks of host
+  and transport (`bad-host`, `tls-required`) and precedes every route:
+  no credential, artifact or body is read for it and no cookie is set.
+  Under `/api/account/v1` on the API origin the failure has the account
+  plane's shape.
 
 ### 7.3.1 Formatted file viewer amendment
 
@@ -1152,6 +1193,16 @@ credential: no artifact is looked up, no credential is read, no cookie
 is set, and it is `no-store`. The artifact's host judges the rest. Every
 other method and every other path is answered as before (404).
 
+A request that carries the header field `Service-Worker` is refused
+here as everywhere (§7.3), before the redirect. A browser that holds a
+service worker from path hosting, installed for an artifact's
+`/view/<hex32>/`, asks that worker before the server about every
+navigation to an address under it. What the worker answers itself is a
+page of the API origin, with the session at hand, and the server is not
+asked: neither the redirect nor a refusal reaches that browser there.
+This lasts until that browser's data for the API origin is cleared
+(§5.6).
+
 ### 7.4 Error codes (stable codes)
 
 Error codes (stable; HTTP in parentheses): `bad-envelope` (400),
@@ -1160,7 +1211,8 @@ Error codes (stable; HTTP in parentheses): `bad-envelope` (400),
 (400), `ambiguous-credentials` (400), `unauthorized` (401),
 `password-required`/`password-invalid` (401), `grant-required` (401),
 `grant-invalid`/`grant-expired` (403), `session-not-owned` (403),
-`forbidden` = CSRF/origin (403), `tls-required` (403),
+`forbidden` = CSRF/origin, or a request that carries `Service-Worker`
+(§7.3) (403), `tls-required` (403),
 `not-found` (404), `dashboard-disabled` (404), `chunk-conflict`
 (409), `state-conflict` (409), `hash-mismatch` (409),
 `incomplete-upload` (409), `expired` (410 authed / 404 anon+content),
