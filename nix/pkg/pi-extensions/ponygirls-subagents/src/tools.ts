@@ -47,6 +47,7 @@ export const BASH_DEFAULT_TIMEOUT_MS = 120_000;
 const READ_DEFAULT_LINES = 2000;
 const READ_MAX_BYTES = 50 * 1024;
 export const BASH_MAX_TIMEOUT_MS = 600_000;
+export const MAX_DIGEST_SPEC_BYTES = 4096;
 export const MAX_COMMAND_BYTES = 32 * 1024;
 
 /** Structural subset of TypeBox's `Type` used here (schemas stay opaque). */
@@ -365,15 +366,16 @@ export function reviewParameters<S>(T: TypeBuilder<S>): S {
 }
 
 /** A validation gate specification (spawn_agent and manage_gate retry_review). */
-export function gateParameters<S>(T: TypeBuilder<S>): S {
+export function gateParameters<S>(T: TypeBuilder<S>, ceiling: number): S {
   return T.Object({
     ...reviewProperties(T),
     maxRounds: T.Optional(T.Union([T.Integer({ minimum: 1 }), T.Null()], { description: "Review rounds (default 3; null: unlimited if policy allows)" })),
     checks: T.Optional(T.Array(T.Object({
       id: T.String({ description: "Unique id; the reviewer cites its output as <id>:output" }),
       command: T.String({ description: "bash command run in the writer's workspace" }),
-      timeoutMs: T.Optional(T.Integer({ minimum: 1, maximum: BASH_MAX_TIMEOUT_MS, description: `Default ${BASH_DEFAULT_TIMEOUT_MS}` })),
-    }), { description: "Writers only: commands the controller runs before every review; a non-zero exit forbids approval" })),
+      timeoutMs: T.Optional(T.Integer({ minimum: 1, maximum: ceiling, description: `Maximum ${ceiling} ms. Default ${BASH_DEFAULT_TIMEOUT_MS} ms${ceiling < BASH_DEFAULT_TIMEOUT_MS ? " exceeds policy; specify a timeout" : ""}.` })),
+      digest: T.Optional(T.String({ description: "Show reviewers a digest of the check log (bg_task name or path), or the tail and reason on failure." })),
+    }), { description: "Writers only: commands the controller runs before every review and rechecks on approval; a non-zero recheck forbids approval" })),
     promisedOutputs: T.Optional(T.Array(T.String(), { description: "Writers only: workspace-relative files the deliverable must contain; part of the reviewed candidate" })),
   });
 }
@@ -491,7 +493,7 @@ export type BackgroundArgs =
   | { action: "read"; id: string; offset: number; limit: number };
 
 const MAX_LABEL_BYTES = 128;
-const MAX_TIMER_MS = 2_147_483_647;
+export const MAX_TIMER_MS = 2_147_483_647;
 const LIST_PAGE = 20;
 const LOG_PAGE_BYTES = 8192;
 

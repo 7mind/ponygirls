@@ -26,13 +26,13 @@ import { historyPath, nativeHistoryId, openRegisteredHistoryFile, publicHistoryS
 import type { Api, CacheRetention, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { BackendSlot, type BackendRegistry } from "./backends.ts";
 import { parseParentModel, parseProviderRequestAuth, type ParentModels } from "./parent-models.ts";
-import { GateController, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
+import { GateController, checkTimeoutError, type GateCheckEvidence, type GateCheckResult, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
 import type { ChildContextContributor, ChildContextSnapshot, WorkspaceFileGroup, WorkspaceReadResult } from "../../child-context/contract.ts";
 import { checkoutDirectories, directoryChain } from "../../child-context/filesystem.ts";
 import { ChildContextReceipts, parseContextStart, planChildContext } from "./child-context.ts";
 import { EMPTY_INSTRUCTIONS, instructionHash, parseSelection } from "./instructions.ts";
 import { ISOLATION_LEVELS } from "./types.ts";
-import { ALL_TOOLS_SET, intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, validateSchedulerLimits, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
+import { ALL_TOOLS_SET, LEGACY_CHECK_CEILING_MS, intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, validateSchedulerLimits, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
 import { GoverningToolDispatcher, type GoverningRegistry } from "./external-dispatcher.ts";
 import { snapshotGoverningHandles } from "./governing-runtime.ts";
 import type { DelegatedCall } from "./delegated-call.ts";
@@ -750,6 +750,7 @@ export class Supervisor implements GateHost {
     let spawned = 0;
     const started = new Map<TaskRunId, { agentId: AgentId; generation: number; workerPid: number | null; workerBoot: ProcessIdentity | null }>();
     const settledGen = new Set<string>();
+    const streamedChecks = new Map<string, TaskRunId>();
     const reviewerLinks: Array<{ reviewerId: AgentId; taskRunId: TaskRunId; mainAgentId: AgentId | null }> = [];
     const settledRuns = new Map<TaskRunId, { agentId: AgentId; outcome: string; error: string }>();
     interface GateDraft {
@@ -766,7 +767,7 @@ export class Supervisor implements GateHost {
       reviewerId: AgentId | null;
       reviewerIds: AgentId[];
       feedback: ReviewFeedback[];
-      evidence: Array<{ round: number; id: string; exitCode: number | null; output: string }>;
+      evidence: Array<GateCheckEvidence & { round: number }>;
     }
     const gates = new Map<TaskRunId, GateDraft>();
     const allocating = new Map<AgentId, AllocationIntent>();
@@ -775,6 +776,10 @@ export class Supervisor implements GateHost {
 
     for (const r of records) {
       const b = r.body as Record<string, unknown>;
+      const checkReceipt = r.kind === "tool.outcome" || (r.kind === "recovery.event" && b["phase"] === "gate-check-commit-failed");
+      if (checkReceipt && (b["status"] === "ok" || b["status"] === "error" || b["status"] === "cancelled")) {
+        streamedChecks.delete(b["operationId"] as string);
+      }
       switch (r.kind) {
         case "root.init":
         case "recovery.event":
@@ -945,6 +950,9 @@ export class Supervisor implements GateHost {
         }
         case "tool.intent":
         case "tool.outcome":
+          if (r.kind === "tool.intent" && b["tool"] === "gate-check" && b["streamed"] === true) {
+            streamedChecks.set(b["operationId"] as string, b["taskRunId"] as string);
+          }
           this.broker.runTasks.record(r);
           break;
         case "task.statement": {
@@ -1177,8 +1185,8 @@ export class Supervisor implements GateHost {
         case "gate.evidence": {
           const draft = gates.get(b["taskRunId"] as string);
           if (draft) {
-            for (const row of (b["evidence"] as Array<{ id: string; exitCode: number | null; output: string }>) ?? []) {
-              draft.evidence.push({ round: (b["round"] as number) ?? draft.rounds, id: row.id, exitCode: row.exitCode, output: row.output });
+            for (const row of (b["evidence"] as GateCheckEvidence[]) ?? []) {
+              draft.evidence.push({ ...row, round: (b["round"] as number) ?? draft.rounds });
             }
           }
           break;
@@ -1277,6 +1285,17 @@ export class Supervisor implements GateHost {
       if (gate !== null && !gate.terminal && gate.linkedFrom !== null && gate.candidate === null) {
         this.pendingSettle.set(taskRunId, { agentId: draft.agentId, outcome: "interrupted", error: "PROCESS_LOST: linked review stopped before candidate publication" });
       }
+    }
+    // Checks run after the writer generation settled: lost-generation reconciliation
+    // cannot catch an orphaned check/helper. Never infer a resumable panel over one.
+    for (const taskRunId of streamedChecks.values()) {
+      const task = this.gate.inspect(taskRunId);
+      if (!task) continue;
+      const rt = this.agents.get(task.agentId)!;
+      rt.quarantined = CHECK_STOP_UNCONFIRMED;
+      if (task.terminal) continue;
+      this.gate.cancelTask(taskRunId, "gate_error");
+      this.pendingSettle.set(taskRunId, { agentId: task.agentId, outcome: "gate_error", error: CHECK_STOP_UNCONFIRMED });
     }
     for (const rt of this.agents.values()) {
       // A clean reopen may not call recover(). Until resumed, even ordinary
@@ -5327,6 +5346,10 @@ export class Supervisor implements GateHost {
     rt.leaseWaitCancel?.();
     // An owner joining descendants settles (interrupted) once they stop.
     if (rt.afterDescendants) rt.joinInterrupted = true;
+    // Gate settlement pumps the next queued generation. Join only streamed
+    // checks here; legacy jobs retain their late-result fence below.
+    const stopping = this.broker.stopStreamedCheck(record.id);
+    if (stopping) await stopping;
     // A gated task in review/repair stops with its reviewer; a running or
     // joining main settles itself as interrupted.
     this.gate.interruptForAgent(record.id, rt.activeRun !== null || rt.afterDescendants !== null);
@@ -6008,6 +6031,7 @@ export class Supervisor implements GateHost {
       // The task's governor is whoever owns the main agent; the main actor
       // and its reviewer never control their own validation.
       if (!isGovernor(caller) && caller !== main.record.parentId) throw err("FORBIDDEN", "only the task's governor manages its gate");
+      if (main.quarantined === CHECK_STOP_UNCONFIRMED) throw err("RECOVERY_OWNER_UNCONFIRMED", main.quarantined);
       if (state.spec.mode === "review" && action.kind !== "resume_review") throw err("INVALID", "review-only dispatch has no gate limits, retry, or bypass");
       switch (action.kind) {
         case "resume_review":
@@ -6069,7 +6093,7 @@ export class Supervisor implements GateHost {
 
   quiescent(agentId: AgentId): boolean {
     const rt = this.agents.get(agentId);
-    if (!rt || rt.activeRun || rt.pendingRepair || this.broker.activeJobs(agentId).length > 0 || this.externalDispatcher.activeJobs(agentId).length > 0) return false;
+    if (!rt || rt.quarantined === CHECK_STOP_UNCONFIRMED || rt.activeRun || rt.pendingRepair || this.broker.activeJobs(agentId).length > 0 || this.externalDispatcher.activeJobs(agentId).length > 0) return false;
     if (rt.record.currentTaskRunId !== null && !this.terminalRuns.has(rt.record.currentTaskRunId)) return false;
     if (rt.queue.some((q) => q.gated && !q.dispatched)) return false;
     for (const reviewerId of this.gate.reviewersOf(agentId)) {
@@ -6388,7 +6412,7 @@ export class Supervisor implements GateHost {
     return current.files.every((f) => prev.get(f.path) === `${f.mode}\0${f.hash}`);
   }
 
-  async runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck): Promise<{ exitCode: number | null; output: string }> {
+  async runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck): Promise<GateCheckResult> {
     // NEW native check effects are not CONTROL-route exempt: while the
     // admission hold is active no next declared check may start, even with
     // a valid binding. The gate loop reports this denial as visible paused
@@ -6408,6 +6432,31 @@ export class Supervisor implements GateHost {
     if (rt.record.currentTaskRunId !== expectedTaskRunId) throw err("STALE_GENERATION", "check targets a superseded task run");
     if (this.terminalRuns.has(expectedTaskRunId)) throw err("STALE_GENERATION", "check targets a terminal task run");
     if (this.gate.inspect(expectedTaskRunId)?.terminal) throw err("STALE_GENERATION", "check targets a terminal gated run");
+    const invalid = checkTimeoutError(check.id, check.timeoutMs, this.policy);
+    if (invalid) throw invalid;
+    if (check.timeoutMs > LEGACY_CHECK_CEILING_MS || check.digest !== undefined) {
+      const result = await this.broker.runStreamedCheck({
+        agentId, taskRunId: expectedTaskRunId, generation: rt.record.executionGeneration,
+        sandbox: this.sandboxOf({ ...rt.record, allocation: alloc }, [writable], [writable]),
+        cwd: alloc.workdir, checkoutRoot: alloc.git?.workTree ?? writable,
+        id: check.id, command: check.command, timeoutMs: check.timeoutMs, digest: check.digest,
+        canDigest: () => !this.admissionHoldError() && !rt.quarantined && rt.record.desiredLifecycle === "open" &&
+          rt.record.currentTaskRunId === expectedTaskRunId && !this.terminalRuns.has(expectedTaskRunId),
+        unconfirmed: () => {
+          rt.quarantined = CHECK_STOP_UNCONFIRMED;
+          this.publish("agent.quarantined", { agentId, reason: rt.quarantined });
+          this.gate.cancelTask(expectedTaskRunId, "gate_error");
+          this.settleGatedTask(agentId, expectedTaskRunId, "gate_error", CHECK_STOP_UNCONFIRMED);
+        },
+      });
+      // Recovery can be waiting on an earlier agent when this job finishes.
+      // Do not advance to review or apply an in-flight approval under that hold.
+      if (this.suspended) {
+        this.gate.suspendCheck(expectedTaskRunId);
+        return { ...result, cancelled: true };
+      }
+      return result;
+    }
     const result = await this.broker.runControllerCheck({
       agentId,
       taskRunId: expectedTaskRunId,
@@ -6587,6 +6636,8 @@ function digestingSummary(task: BackgroundTask) {
   const { label, logPath, logBytes, logCut } = task.runner.summary();
   return { label, logPath, logBytes, logCut, state: "running", phase: "digesting" };
 }
+
+const CHECK_STOP_UNCONFIRMED = "gate check or digester stop unconfirmed; replacement execution prohibited here";
 
 function backgroundSummary(task: BackgroundTask) {
   if (isDigesting(task)) return digestingSummary(task);

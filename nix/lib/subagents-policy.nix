@@ -5,7 +5,7 @@
 # every field the extension's loadPolicy reads (maxDepth, nesting, repos,
 # allowedModels, latestModelsOnly, allowedTools, toolSets, defaultToolSets,
 # backgroundTasks, worktreeRoot, gateBypassAllowed,
-# gateMaxRoundsCeiling, workspaceOwnerCheckoutAllowed,
+# gateMaxRoundsCeiling, gateCheckTimeoutCeilingMs, workspaceOwnerCheckoutAllowed,
 # maxRunnable, maxResidentWorkers, maxOpenAgents), so a
 # managed file can never half-clobber a hand-maintained partial one.
 # Defaults here mirror the extension's deny-by-default policy.
@@ -22,6 +22,7 @@
 , repos
 , gateBypassAllowed
 , gateMaxRoundsCeiling
+, gateCheckTimeoutCeilingMs
 , workspaceOwnerCheckoutAllowed
 , maxRunnable
 , maxResidentWorkers
@@ -50,7 +51,7 @@
   inherit allowedTools toolSets defaultToolSets backgroundTasks;
   worktreeRoot = worktreeRoot;
   gateBypassAllowed = gateBypassAllowed;
-  gateMaxRoundsCeiling = gateMaxRoundsCeiling;
+  inherit gateMaxRoundsCeiling gateCheckTimeoutCeilingMs;
   workspaceOwnerCheckoutAllowed = workspaceOwnerCheckoutAllowed;
   maxRunnable = maxRunnable;
   maxResidentWorkers = maxResidentWorkers;

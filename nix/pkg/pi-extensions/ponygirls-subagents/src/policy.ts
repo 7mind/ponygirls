@@ -53,6 +53,7 @@ export const RESERVED_CHILD_TOOLS = [
   "manage_gate",
 ] as const;
 
+export const LEGACY_CHECK_CEILING_MS = 600_000;
 export const ALL_TOOLS_SET = "all";
 export type ToolSets = Record<string, string[]>;
 
@@ -75,6 +76,7 @@ export interface SupervisorPolicy {
   gateBypassAllowed: boolean;
   /** Round ceiling; null permits unlimited agreement rounds. */
   gateMaxRoundsCeiling: number | null;
+  gateCheckTimeoutCeilingMs: number;
   /** Tool-job network default (deny unless an explicit grant allows). */
   toolNetwork: boolean;
   /**
@@ -136,6 +138,7 @@ export function defaultSupervisorPolicy(): SupervisorPolicy {
     latestModelsOnly: true,
     gateBypassAllowed: false,
     gateMaxRoundsCeiling: 3,
+    gateCheckTimeoutCeilingMs: LEGACY_CHECK_CEILING_MS,
     toolNetwork: false,
     allowedTools: [],
     toolSets: {},
