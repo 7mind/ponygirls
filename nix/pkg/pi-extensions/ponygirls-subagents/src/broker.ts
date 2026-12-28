@@ -21,7 +21,7 @@ import type { ContextFile } from "./types.ts";
 import { randomUUID } from "node:crypto";
 import { isUuid } from "../../model-ids.ts";
 import { err } from "./errors.ts";
-import { resolveExe, TASK_STOP_BOUND_MS } from "./sandbox.ts";
+import { CANCEL_GRACE_MS, resolveExe, TASK_STOP_BOUND_MS } from "./sandbox.ts";
 import { authorizeTool, pathWithin } from "./policy.ts";
 import { DigestSession, type DigestResult } from "./worker-digest.ts";
 import { BACKGROUND_LIMITS, TaskRunner, validateBackgroundLimit, type BackgroundLimits, type TaskEvidence } from "./background.ts";
@@ -393,7 +393,7 @@ export class ToolBroker {
       // establishes exit. Require the job's own positive stop receipt too.
       return await Promise.race([
         Promise.all([executor.cancel(job.operationId), evidence]).then(([, stopped]) => stopped),
-        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), TASK_STOP_BOUND_MS); }),
+        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), CANCEL_GRACE_MS + TASK_STOP_BOUND_MS); }),
       ]);
     } finally { clearTimeout(timer); }
   }

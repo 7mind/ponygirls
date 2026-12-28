@@ -124,7 +124,7 @@ const SYSTEM_RUNTIME_ROOTS = ["/nix/store", "/usr", "/bin", "/sbin", "/lib", "/l
 /** Identity files plus the FHS alternatives links many /usr/bin tools resolve through. */
 const IDENTITY_FILES = ["/etc/passwd", "/etc/group", "/etc/alternatives"];
 const PROBE_TIMEOUT_MS = 15_000;
-const CANCEL_GRACE_MS = 5000;
+export const CANCEL_GRACE_MS = 5000;
 
 /** Resolve an executable through PATH to its real absolute path (no shell). */
 export function resolveExe(exe: string, pathEnv?: string): string {
@@ -433,19 +433,33 @@ function runJob(
     child.stdout?.on("data", (d: Buffer) => onData(d, "out"));
     child.stderr?.on("data", (d: Buffer) => onData(d, "err"));
     let stopDeadline: ReturnType<typeof setTimeout> | undefined;
+    let poll: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+    const bound = () => {
+      if (spec.confirmStop && !done) stopDeadline ??= setTimeout(() => {
+        finish(child.exitCode, child.signalCode, "stop unconfirmed", false);
+      }, TASK_STOP_BOUND_MS);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
       signalJob(child, "SIGKILL", processGroup);
-      if (spec.confirmStop) stopDeadline = setTimeout(() => finish(null, null, "stop unconfirmed"), TASK_STOP_BOUND_MS);
+      bound();
     }, spec.timeoutMs);
-    if (processGroup) child.on("exit", () => signalJob(child, "SIGKILL", true));
-    const finish = (exitCode: number | null, signal: string | null, extraErr: string): void => {
+    child.once("exit", () => {
+      if (processGroup) signalJob(child, "SIGKILL", true);
+      if (spec.confirmStop) {
+        clearTimeout(timer);
+        bound();
+      }
+    });
+    const finish = (exitCode: number | null, signal: string | null, extraErr: string, stopped: boolean): void => {
+      if (done) return;
+      done = true;
       clearTimeout(timer);
       clearTimeout(stopDeadline);
+      clearTimeout(poll);
       running.delete(spec.operationId);
-      const stopped = spec.confirmStop && (child.pid === undefined || (extraErr === "" &&
-        (processGroup ? groupStopped(child.pid) : namespaceStopped(access.toString("utf8")))));
-      if (stopped === false) {
+      if (spec.confirmStop && !stopped) {
         for (const pipe of child.stdio) pipe?.destroy();
         child.unref();
       }
@@ -461,8 +475,22 @@ function runJob(
         timedOut,
       });
     };
-    child.on("error", (e) => finish(null, null, `\nspawn error: ${(e as Error).message}`));
-    child.on("close", (code, signal) => finish(code, signal, ""));
+    child.on("error", e => {
+      if (spec.confirmStop && child.pid !== undefined) bound();
+      else finish(null, null, `\nspawn error: ${e.message}`, true);
+    });
+    child.once("close", (code, signal) => {
+      if (done) return;
+      if (!spec.confirmStop || child.pid === undefined) return finish(code, signal, "", true);
+      const pid = child.pid;
+      // The leader can close before the kernel has reaped its group or namespace.
+      const confirm = () => {
+        if (processGroup ? groupStopped(pid) : namespaceStopped(access.toString("utf8"))) finish(code, signal, "", true);
+        else poll = setTimeout(confirm, GROUP_POLL_MS);
+      };
+      bound();
+      confirm();
+    });
   });
 }
 

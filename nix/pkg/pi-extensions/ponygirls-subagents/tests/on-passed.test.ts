@@ -8,7 +8,7 @@ import { normalizeGateSpec, type GateSpecInput, type OnPassedSpec } from "../src
 import { NoticeDelivery, type NoticeMessage } from "../src/notice-delivery.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { parseNotices } from "../src/render.ts";
-import { TASK_STOP_BOUND_MS } from "../src/sandbox.ts";
+import { CANCEL_GRACE_MS, TASK_STOP_BOUND_MS, type ToolJobResult } from "../src/sandbox.ts";
 import { InMemoryRunStore, type RunStore } from "../src/store.ts";
 import { TOOL_RESULT_MAX } from "../src/tools.ts";
 import type { Notify } from "../src/types.ts";
@@ -428,21 +428,31 @@ test("a proven pre-launch refusal keeps the writer reusable on replay and a link
 
 for (const finish of ["deadline", "unconfirmed", "confirmed"]) test(`short hook cancellation waits for stop evidence: ${finish}`, async t => {
   const h = await start(t, gate, "none");
-  const release = Promise.withResolvers<typeof ok & { stopConfirmed: boolean }>();
+  const release = Promise.withResolvers<Omit<ToolJobResult, "operationId">>();
   h.executor.handler = () => release.promise;
   await h.pass();
   const spec = h.executor.specs[0]!;
   const next = await h.sup.sendMessage("governor", h.agentId, "task", "next", {}, "queue");
   t.mock.timers.enable({ apis: ["setTimeout"] });
+  // Model an ignored SIGTERM: the executor resolves cancel only on escalation.
+  let escalated = false;
+  h.executor.cancel = async id => {
+    h.executor.cancelled.push(id);
+    await new Promise<void>(resolve => setTimeout(resolve, CANCEL_GRACE_MS));
+    escalated = true;
+  };
   const stopped = h.sup.interrupt("governor", h.agentId, "stop");
   await drain();
   assert.ok(h.executor.cancelled.includes(spec.operationId));
+  t.mock.timers.tick(CANCEL_GRACE_MS);
+  await drain();
+  assert.ok(escalated);
   t.mock.timers.tick(TASK_STOP_BOUND_MS - 1);
   await drain();
   assert.deepEqual(terminals(h.sup, h.taskRunId), []);
   assert.equal(h.main.taskRunId, h.taskRunId);
   if (finish === "deadline") t.mock.timers.tick(1);
-  else release.resolve({ ...ok, stopConfirmed: finish === "confirmed" });
+  else release.resolve({ ...ok, exitCode: null, signal: "SIGKILL", stopConfirmed: finish === "confirmed" });
   await stopped;
   release.resolve({ ...ok, stopConfirmed: true });
   await drain();
@@ -452,6 +462,7 @@ for (const finish of ["deadline", "unconfirmed", "confirmed"]) test(`short hook 
   const receipts = h.records().filter(r => r.kind === "tool.outcome" && r.body.operationId === spec.operationId);
   assert.deepEqual(receipts.map(r => r.body.status), [finish === "confirmed" ? "cancelled" : "uncertain"]);
   if (finish === "confirmed") {
+    assert.ok(!h.records().some(r => r.kind === "agent.quarantined"));
     assert.equal(h.main.taskRunId, next.taskRunId);
     return;
   }
