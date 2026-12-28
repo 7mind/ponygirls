@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from itertools import accumulate
 from pathlib import Path
 
-from corpus import compact, digest, examples, holdout, pilot
+from corpus import compact, digest, evaluation_options, examples, paired
 
 
 def require(condition, reason):
@@ -119,11 +119,30 @@ def report(cases, results):
     return dict(total=len(cases), valid=len(cases) - invalid.total(), invalid=invalid, **counts, misses=misses)
 
 
+def pair_scores(cases, results):
+    counts = Counter()
+    for i in range(0, len(cases), 2):
+        left, right = cases[i:i + 2]
+        if left['group'] == 'Transfer':
+            require(right['group'] == 'Transfer', 'unpaired transfer row')
+            continue
+        require(left['group'] == right['group'] and all(k == 'context' for k, _, _ in left['gold'])
+                and any(k != 'context' for k, _, _ in right['gold']), 'invalid contrast pair')
+        noise = assess(left, results[i]).get('exact', False)
+        work = assess(right, results[i + 1]).get('exact', False)
+        counts.update(pairs=1, both=noise and work, background=noise, work=work)
+    return counts
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directories", type=Path, nargs="+")
-    parser.add_argument("--holdout", action="store_true")
+    evaluation_options(parser)
     args = parser.parse_args()
-    cases = list(examples(holdout() if args.holdout else pilot()))
+    cases = list(examples(args.evaluation()))
     for directory in args.directories:
-        print(compact({"arm": directory.name, **report(cases, load_run(directory, cases))}))
+        results = load_run(directory, cases)
+        scores = report(cases, results)
+        if args.evaluation is paired:
+            scores['contrast'] = pair_scores(cases, results)
+        print(compact({'arm': directory.name, **scores}))

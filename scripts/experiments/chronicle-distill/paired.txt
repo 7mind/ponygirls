@@ -1,0 +1,105 @@
+# Session decorations
+s-Window manager: zoom level 125%, sidebar hidden.
+s+At 125% zoom the sidebar hides the checkout total. Support says this is reproducible.
+u-[Companion app attached screenshot metadata: landscape, 480 x 320]
+u+In the companion app's landscape screenshot, the 480 x 320 preview is stretched.
+d-Workbench snapshot: folder /demo/cedar; highlighted symbol Delta.
+d+Delta in /demo/cedar must represent the signed change, not the absolute difference.
+t-Notification service: inbox 0, unread 0, badge disabled.
+t+Alert audit: inbox 0 and unread 0 even after 27 notifications; badge shows 27.
+a-[Activity indicator: stopped; waiting for the next turn]
+a+The activity indicator stopped before the download ended. That is the symptom being reported.
+s-Welcome to the interactive shell. Last login: 17:20.
+s+The welcome screen printed the wrong user's last login at 17:20. Investigate the mix-up.
+d-Language selector: Norwegian; spellcheck off.
+d+The Norwegian dictionary was selected, but the spellchecker still accepts only English.
+u-[Session telemetry: browser disconnected at 12:07]
+u+Did the browser disconnect at 12:07 before or after the order was accepted?
+t-Console initial state: build log view collapsed; scroll lock on.
+t+Regression result: enabling scroll lock collapsed the build log view. Expected it to stay expanded.
+s-Client theme loaded: foreground ivory, background navy.
+s+Accessibility finding: ivory text on the navy theme is fine, but the inactive tab text disappears.
+# Commands and machine records
+d-Utility list: unzip(path), checksum(path), submit(job).
+d+submit(job) must check the checksum before unzipping the archive. The current order is reversed.
+s-Quick reference: Alt-P lists panes, Alt-J moves down.
+s+An Alt-P keypress moves down like Alt-J instead of listing panes. Restore the mapping.
+t-{"terminal":{"ready":true,"line":37,"column":9}}
+t+{"parser":{"accepted":false,"line":37,"column":9,"error":"missing quote"}}
+u-[Client help overlay: use :pin to keep this panel open]
+u+Using :pin closes the panel. Keep it open until explicitly unpinned.
+s-Agent tool manifest: search_notes supports a title and optional owner filter.
+s+The search_notes owner filter is mandatory for guests. Allowing an empty owner caused the incorrect matches.
+t-[background check] Message channel connected. Round trip: 38 ms.
+t+[latency trial] Message channel connected. Round trip: 38 ms, above the 25 ms target.
+a-[Automatic status] Restarting display service; no input required.
+a+Restarting the display service did not fix the scan lines. The cable is the next suspect.
+d-Preloaded snippets: for-loop, until-loop, empty class.
+d+The until-loop snippet puts the condition before the body, but the language requires it after the body.
+s-Application menu: Merge, Extract, Flatten, Lock.
+s+Remove Flatten from the menu when the selected layer is locked. Leave Extract available.
+t-<status component="assistant-ui" state="idle" />
+t+<result component="assistant-ui" state="failed" reason="duplicate tab" />
+# Multilingual notices
+s-Строка состояния: сеть доступна, режим сна отключён.
+s+Сеть доступна, но соединение пропадает сразу после выхода из режима сна.
+d-Памятка терминала: F9 открывает поиск.
+d+Клавиша F9 открывает поиск только в английской раскладке. Исправь привязку.
+u-[Приложено редактором: выбран файл «Сводка», курсор в начале]
+u+Почему при открытии файла «Сводка» курсор оказывается в начале вместо последней позиции?
+t-Процесс интерфейса готов. Ожидание нового сеанса.
+t+Процесс сборки завершён, но файл отчёта не создан. Проверка не проводилась.
+s-系统提示：已进入全屏模式。
+s+进入全屏模式后，视频字幕被截断。请保留完整字幕。
+d-工具说明：导出按钮位于右上角。
+d+导出按钮在右上角，但点击后只导出了第一页。
+u-【客户端附加信息：当前页码为 42】
+u+跳转到第 42 页时，目录却标记了第 41 页。
+a-État de la fenêtre : onglet principal actif.
+a+L’onglet principal reste actif après la sélection du deuxième. Le problème est confirmé.
+t-Estado del cliente: sesión renovada automáticamente.
+t+La sesión se renovó, pero el pedido quedó sin guardar. La prueba falló.
+s-接続通知：端末を再接続しました。
+s+端末の再接続後に最後の二行が消えます。原因を確認してください。
+# Work inside noise
+u-[UI snapshot: page source open]|.-[scroll offset 229]
+u+The page source includes a stale price.|.-[scroll offset 229]
+d-Welcome panel initialized.|.-Default action: expand all nodes.
+d-Welcome panel initialized.|.+Expanding all nodes causes a recursion failure on cycles.
+s-Focus ring: active.|.-Workspace is online.|.-Panel refreshed.
+s-Focus ring: active.|.+The focus ring is invisible on selected rows.|.-Panel refreshed.
+t-System tray: connected.|.-Auto-update indicator: none.|.-Notification queue empty.
+t-System tray: connected.|.+Update refused: the package's platform is wrong.|.-Notification queue empty.
+a-[Auto status: input requested]|.-[Agent asleep]
+a+The form still requests a signature even after approval.|.-[Agent asleep]
+d-コンソールを開きました。|.-画面サイズ：80 列。
+d-コンソールを開きました。|.+80 列の画面で合計金額が見えない。
+s-Интерфейс запущен.|.-Подключена локальная папка.|.-Ожидание ввода.
+s-Интерфейс запущен.|.+Запись в локальную папку не удалась из-за нехватки места.|.-Ожидание ввода.
+pInspect why alerts for bridge 14 arrive late.|t-Client monitor: network active.|.-Last automatic ping: 8 seconds ago.
+pInspect why alerts for bridge 14 arrive late.|t-Client monitor: network active.|.=The alert waited in the relay for 8 seconds.
+s-Panel attached.|u-[Automatically recorded: dark mode selected]|.-[cursor hidden]
+s-Panel attached.|u+The diagram labels become transparent in dark mode.|.-[cursor hidden]
+d-Side panel synchronized.|.-[Automatic tip: use the bell to mute messages]|s-Client inactive.
+d-Side panel synchronized.|.+The mute switch affects all channels instead of the selected one.|s-Client inactive.
+# Transfer
+u+Determine which epoch the journal uses.|t=Recorded start: 2001-01-01.|a=Not the Unix epoch; it uses the start of 2001.
+d+Verify both printers on level 4.|s-Viewer detached.|t=East: passed. West: jammed before testing.|a=Only the east printer is verified.
+s+Implementation ticket: absent contrast values must be left absent, not converted to zero.|t=Diff shows null now passes through unchanged.
+u+Count paid subscriptions.|a=The count is 71.|t=Only 69 payments settled.|a=Correction: two were pending; the paid count is 69.
+u+Check the 12-hour clock in the scheduler.|u+Independent job: find receipts with no currency.|s-Window switched.|u+Return to the scheduler and verify midnight.
+pAssess the test run on platform R.|t=Two retries passed.|u=Did the original run pass?|a=No; it stopped after 14 failures.
+pIdentify missing rows in the ridership survey.|s-Console ready.|d+New task: replace the old shipyard sign.|s-Editor idle.|a=Only the mockup is ready.
+u+Запусти проверку на пустом списке.|t=Входной файл не найден.|a=Проверка не была запущена; результат неизвестен.
+u+统计今日退货数量。|s-助手面板已更新。|t=共有九件退货，其中两件等待审核。|u=只统计已批准的。|a=已批准七件。
+d+Show where the microphone noise starts.|a=It starts exactly 4.1 s into the recording.|s-Interface minimized.|d+Separate task: explain why the PDF is sideways.
+t+series[12] = NaN; the earlier 11 readings are finite.|t=series[13] = 4.7; the loss lasts one step only.
+u+The exact string “Workspace is online” appears twice in notices. Remove the second copy.|a=The client and gateway both emit it; no change has been deployed.
+s-Assistant shell attached.|d+Is the new fuel estimate binding?|s-Workspace active.|a=No. The budget committee rejected it, and the original estimate still applies.
+pFind the last readable tape.|s-Status available.|t=Tape 12 is readable, tape 13 is not.|d-Editor notification: autosaved.|u=Repeat with the spare drive.
+u+Replace 12 by 24 in the draft.|.-[auto: input captured]|.=Leave the signed version unchanged.
+d-<client ready="yes"/>|.+Ownership of row-level validation belongs to the loader.|.-<toolbar visible="yes"/>
+a+The proposed plan closes the gate every 20 minutes.|.-[screen reader turned on]|.=It remains a proposal, not a decision.
+u+Audit the purchase limits.|.-[notification: pane resized]|.+Next unrelated job: find the first missing line in the poem.
+s-Clock tick: 15:04.|.-Channel 9 attached.|.+Subtask: explain why the response contains duplicate revision fields.|.-Clock tick: 15:05.
+u+What did the file comparison establish?|t=header: identical|t=body: not read|a=Only the headers were compared. No conclusion on the body.

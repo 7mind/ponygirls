@@ -13,7 +13,8 @@ import transformers
 from torch.nn.utils.rnn import pad_sequence
 
 from context import tokens
-from corpus import compact, digest, examples, holdout, pilot
+from contrast import augment
+from corpus import compact, digest, evaluation_options, examples, pilot
 from mixed import training_pairs
 from score import require
 
@@ -47,7 +48,10 @@ def batch(ids, fill):
 
 
 def train(model, tok, args):
-    teacher, pairs = training_pairs(args.labels, args.recipe)
+    teacher, pairs = training_pairs(args.labels, 'mixed' if args.positives else args.recipe)
+    supplement = None
+    if args.positives:
+        supplement, pairs = augment(pairs, args.positives, args.recipe == 'paired')
     selected, manifest = [], []
     for case, target, origin in pairs:
         prefix = tokens(tok, case['system'], case['payload'])
@@ -65,7 +69,8 @@ def train(model, tok, args):
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=RATE, weight_decay=0.01)
     rng = random.Random(SEED)
-    save(args.out / 'pairs.json', dict(count=len(selected), teacher=teacher, recipe=args.recipe, used=manifest))
+    save(args.out / 'pairs.json', dict(count=len(selected), teacher=teacher, supplement=supplement,
+                                      recipe=args.recipe, used=manifest))
     start = time.monotonic()
     for epoch in range(EPOCHS):
         rng.shuffle(selected)
@@ -101,7 +106,7 @@ def evaluate(model, tok, args):
         model = peft.PeftModel.from_pretrained(model, args.adapter, local_files_only=True).merge_and_unload(safe_merge=True)
         identity += ':' + sha
     model.eval()
-    cases = list(examples(holdout() if args.holdout else pilot()))
+    cases = list(examples(args.evaluation()))
     inputs = prompts(tok, cases)
     raw = ''.join(compact({k: x[k] for k in ('key', 'system', 'payload')}) + '\n' for x in cases)
     save(args.out / 'run.json', dict(input=digest(raw), id=identity, count=len(cases), maxNew=OUTPUT_LIMIT,
@@ -141,11 +146,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--labels', type=Path, help='train instead of generating')
     mode.add_argument('--adapter', type=Path, help='evaluate a saved adapter')
-    parser.add_argument('--recipe', choices=('original', 'separate', 'mixed'), default='original')
-    parser.add_argument('--holdout', action='store_true', help='evaluate the fresh windows instead of the pilot')
+    parser.add_argument('--recipe', choices=('original', 'separate', 'mixed', 'ordinary', 'paired'), default='original')
+    parser.add_argument('--positives', type=Path, help='teacher metadata for the contrast pairs')
+    evaluation_options(parser)
     args = parser.parse_args()
-    if args.holdout and args.labels:
-        parser.error('holdout is for evaluation only')
+    if args.evaluation is not pilot and args.labels:
+        parser.error('evaluation windows cannot be used for training')
+    if (args.recipe in ('ordinary', 'paired')) != bool(args.positives):
+        parser.error('--positives is required only for ordinary and paired training')
     if not args.labels and args.recipe != 'original':
         parser.error('a training recipe needs --labels')
     require(args.model.name in TEXT_PARAMETERS, 'unknown model directory')

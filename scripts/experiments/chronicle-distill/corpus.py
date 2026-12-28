@@ -90,6 +90,10 @@ def holdout():
     yield from authored("holdout.txt")
 
 
+def paired():
+    yield from authored("paired.txt")
+
+
 def pilot():
     yield from authored("pilot.txt")
     for spec in stress():
@@ -109,12 +113,19 @@ def examples(rows):
         yield dict(key=key, system=PROMPT, payload=payload, group=group, gold=gold)
 
 
+def evaluation_options(parser):
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument('--holdout', dest='evaluation', action='store_const', const=holdout)
+    split.add_argument('--paired', dest='evaluation', action='store_const', const=paired)
+    parser.set_defaults(evaluation=pilot)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--requests", action="store_true")
-    parser.add_argument("--holdout", action="store_true")
+    evaluation_options(parser)
     args = parser.parse_args()
-    for example in examples(holdout() if args.holdout else pilot()):
+    for example in examples(args.evaluation()):
         if args.requests:
             example = {k: example[k] for k in ("key", "system", "payload")}
         print(compact(example))

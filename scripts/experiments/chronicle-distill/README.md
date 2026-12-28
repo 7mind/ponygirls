@@ -93,3 +93,37 @@ python3 score.py "$first/tuned-4" "$second"/pilot-{separate,mixed}
 Use the actual first adapter and evaluation directory names if different. `pairs.json` records which answers came from the teacher, the corrections and the authored additions. Treat the synthetic cases as development data for any later tuning.
 
 For the same independent review of the three student runs, use `timeout 1800 node teachers.mjs "$judge" "$second" judge-students "$second"` with each of `kimi` and `glm`, then `python3 judge.py "$second" --students --results "$second"`. These are additional live judgments, not training labels. Compare only valid, commonly graded windows when attributing differences to summary quality rather than partition validity.
+
+## Contrast pairs: similar words, different jobs
+
+This experiment changes **supervision**, not the loss or decoder. Use `first` and `second` as above and `third` for a new private directory. Freeze `corpus.py --paired` before training. `paired.txt` has 40 consecutive (background, task) pairs with the same role sequences, then 20 independent `Transfer` windows. Primary measure: **both** halves structurally exact, including task starts. Also report each half, transfer, all invalid answers, lost work and both earlier sets. Do not select solely on the number of background messages rejected.
+
+`contrast.py` requests Sol metadata once per synthetic work seed, never once per layout. Each seed is used in five layouts. The generator assigns the boundaries. A structurally incorrect teacher answer gets the authored work text and topic as metadata, marked `positive-authored` in `pairs.json`; transport errors stop the experiment. Both new recipes start from the same pretrained weights, reuse the mixed recipe’s 480 training examples, then add identical work and either ordinary idle messages or hard lookalikes. The shuffle sees the same example order. Neither evaluation answers nor new reviewer votes enter training.
+
+```bash
+set -eu
+umask 077
+model="$models/Qwen3.5-4B"
+# Live: synthetic work records only.
+timeout 720 node teachers.mjs sol "$third" contrast
+timeout 1200 python3 student.py "$model" "$third/paired-mixed" --adapter "$second/adapter-mixed" --paired
+for arm in ordinary paired; do
+  a="$third/adapter-$arm"
+  timeout 1800 python3 student.py "$model" "$a" --labels "$first/train-astra" --recipe "$arm" --positives "$third/contrast-sol"
+  timeout 1200 python3 student.py "$model" "$third/paired-$arm" --adapter "$a" --paired
+  timeout 1200 python3 student.py "$model" "$third/fresh-$arm" --adapter "$a" --holdout
+  timeout 1800 python3 student.py "$model" "$third/pilot-$arm" --adapter "$a"
+done
+# Separate live diagnostic: hosted 27B, same paired inputs, not the local quantized model.
+timeout 1800 node teachers.mjs reference "$third" paired
+python3 score.py --paired "$third"/paired-{mixed,ordinary,paired,reference}
+python3 score.py --holdout "$second/fresh-mixed" "$third"/fresh-{ordinary,paired}
+python3 score.py "$second/pilot-mixed" "$third"/pilot-{ordinary,paired}
+# Live: anonymous summary checks with controls.
+for judge in kimi glm; do
+  timeout 1800 node teachers.mjs "$judge" "$third" judge-paired "$third"
+done
+python3 judge.py "$third" --paired --results "$third"
+```
+
+The 20 transfer cases measure behavior outside the paired task, not end-to-end search. Comparing either expanded recipe to the old mixed adapter also changes the optimizer step count. Only the matched ordinary/paired comparison holds the amount of supervision fixed.
