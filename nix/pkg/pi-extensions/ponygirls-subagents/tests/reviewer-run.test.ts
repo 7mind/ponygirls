@@ -499,7 +499,9 @@ test("uncertain stop fences the panel and joins the peer command before settleme
   const jobs = [first, peer].map(w => w.call("bash", { command: "work" }));
   assert.equal((await first.decide(approve("candidate-1"))).isError, false);
   await peerCancelling.promise;
+  const reviews = () => h.sup.read("governor", a.agentId, "reviews", 0, 1, a.taskRunId);
   try {
+    assert.throws(reviews, { code: "CONFLICT" });
     assert.equal((await peer.decide(approve("candidate-1"))).isError, true);
     assert.deepEqual(terminals(h.sup, a.taskRunId), []);
     assert.equal(main.taskRunId, a.taskRunId);
@@ -511,6 +513,7 @@ test("uncertain stop fences the panel and joins the peer command before settleme
   await until(() => main.taskRunId === next.taskRunId);
   assert.deepEqual(terminals(h.sup, a.taskRunId), ["gate_error"]);
   assert.ok(!existsSync(String(peer.init!.workdir)));
+  assert.equal(reviews().result!.outcome, "gate_error");
   assert.equal(h.sup.gateController.inspect(a.taskRunId)!.feedback.length, 1);
 });
 
