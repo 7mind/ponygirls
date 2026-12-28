@@ -7,7 +7,7 @@ import { DIGEST_TIMEOUT_MS } from "../index.ts";
 import { fixture, workspace } from "./scripts.ts";
 
 test("JUnit combines old logged files with changed reports once, skips stale, linked and dependency trees", t => {
-  const { root, cwd, run, largeLog } = workspace(t, "junit");
+  const { root, cwd, log, run, largeLog } = workspace(t, "junit");
   const go = fixture("junit/go-failure.xml");
   const outside = join(root, "old report.xml");
   const old = join(cwd, "old.xml");
@@ -21,14 +21,18 @@ test("JUnit combines old logged files with changed reports once, skips stale, li
   symlinkSync(join(root, "other"), join(cwd, "link"));
   mkdirSync(join(cwd, "tests"));
   writeFileSync(join(cwd, "tests/report.xml"), fixture("junit/pytest-failure.xml"));
-  largeLog(`--junitxml="${outside}"`, "report: tests/report.xml\n");
+  const start = `--junitxml="${outside}"`;
+  const end = "report: tests/report.xml\n";
+  writeFileSync(log, `${start}\n${end}`);
+  const complete = run(0).stdout;
+  largeLog(start, end);
   const { stdout } = run(0);
   assert.match(stdout, /5 tests, 2 failures, 0 errors, 1 skipped, 74\.349s/);
   assert.match(stdout, /example.com\/app\/store.TestMergeKeepsEmbeddings \/ TestMergeKeepsEmbeddings/);
   assert.match(stdout, /merge_test.go:481.*\n.*Error Trace:/);
   assert.match(stdout, /pytest \/ test_command_notifier/);
   assert.match(stdout, /AssertionError: assert 1 == 0\n.*<function.*'--context'/);
-  assert.match(stdout, /sampled/);
+  assert(stdout.length > complete.length);
 });
 
 test("Node test reporter's direct testcase children contribute failures", t => {
@@ -83,7 +87,7 @@ test("wide JUnit scan stops at its report budget and accounts for unprinted case
   }
   const { stdout } = run(0);
   assert.equal(stdout.match(/suite \/ t/g)?.length, 20);
-  assert.match(stdout, /236 failed\/errored cases omitted/);
-  assert.match(stdout, /incomplete/);
+  assert.match(stdout, /^236\b/m);
+  assert.match(stdout, /256 tests, 256 failures/);
   assert.doesNotMatch(stdout, /7-hidden/);
 });

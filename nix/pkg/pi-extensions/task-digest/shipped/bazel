@@ -13,12 +13,16 @@ const TARGET_LIMIT = 256;
 const LINE_BYTES = 4096;
 const OUTCOME = /^(?:INFO: Build completed(?: successfully)?(?:,|$)|ERROR: Build did NOT complete successfully)/;
 const NO_TESTS = /^ERROR: No test targets were found/;
+const TRAILER = /^ERROR: (?:Build failed\. Not running target|Couldn't start the build\. Unable to run tests)/;
 const PROCESSES = /^INFO: [\d,]+ process(?:es)?:/;
-const START = /^(?:INFO: (?:Invocation ID:|Analyzed |Found |Elapsed time:)|Loading:|Analyzing:|FAIL: |ERROR: )/;
+const START = /^(?:INFO: (?:Invocation ID:|Analyzed |Found )|Loading:|Analyzing:|FAIL: )/;
+const TEST_OUTPUT_END = "=".repeat(80);
 const TARGET = /^((?:@@?[^/\s]*)?\/\/\S+)\s+(?:\(cached\)\s+)?(.+)$/;
 
 class Invocation {
+  hasId = false;
   outcome = "";
+  noTests = "";
   processes = "";
   executed = "";
   failures = new Map();
@@ -30,7 +34,11 @@ class Invocation {
 
   accept(line) {
     if (/^(?:INFO|ERROR|WARNING|FAIL|FAILED):/.test(line)) this.capturing = false;
-    if (OUTCOME.test(line) || NO_TESTS.test(line)) {
+    if (line.startsWith("INFO: Invocation ID:")) {
+      this.hasId = true;
+    } else if (NO_TESTS.test(line) && this.outcome.startsWith("ERROR: Build")) {
+      this.noTests = line;
+    } else if (OUTCOME.test(line) || NO_TESTS.test(line)) {
       this.outcome = line;
     } else if (PROCESSES.test(line)) {
       this.processes = line;
@@ -77,7 +85,7 @@ class Invocation {
 
   print(out, scan) {
     const reports = new Reports(scan);
-    for (const header of [this.outcome, this.processes, this.executed]) if (header) out.line(header);
+    for (const header of [this.outcome, this.noTests, this.processes, this.executed]) if (header) out.line(header);
     if (this.outcome.startsWith("ERROR: Build")) {
       for (const block of this.blocks) out.line(block.trimEnd());
     }
@@ -96,12 +104,14 @@ class Invocation {
 
 const scan = new Scan();
 let current = new Invocation();
+let possibleNext = null;
 const earlier = [];
 let omitted = 0;
 let testOutput = false;
 for (const raw of scan.lines()) {
   if (raw === null) {
     testOutput = false;
+    possibleNext = null;
     current.capturing = false;
     current.pending = null;
     continue;
@@ -109,15 +119,24 @@ for (const raw of scan.lines()) {
   const line = clip(raw.replace(/^\(\d\d:\d\d:\d\d\) /, ""), LINE_BYTES);
   if (/^=+ Test output for /.test(line)) { testOutput = true; continue; }
   if (testOutput) {
-    if (/^=+$/.test(line)) testOutput = false;
+    if (line === TEST_OUTPUT_END) testOutput = false;
     continue;
   }
-  if (line.startsWith("ERROR: Build failed. Not running target")) continue;
-  // Bazel emits a successful build outcome *before* complaining that no tests matched.
-  if (current.outcome && !NO_TESTS.test(line) && (START.test(line) || PROCESSES.test(line) || OUTCOME.test(line))) {
+  const summary = line.startsWith("INFO: Elapsed time:") || PROCESSES.test(line) || OUTCOME.test(line);
+  if (current.outcome && (START.test(line) || summary)) {
     if (earlier.length < PRIOR_LIMIT) earlier.push(current.outcome);
     else omitted++;
+    current = summary && possibleNext ? possibleNext : new Invocation();
+    possibleNext = null;
+  } else if (line.startsWith("INFO: Invocation ID:") && (current.hasId || current.blocks.length || current.failures.size)) {
+    scan.limited = true;
     current = new Invocation();
+  } else if (current.outcome) {
+    // An ERROR can be a trailer of this build or the first diagnostic of an
+    // unmarked second build. Only a second summary confirms the latter.
+    if (NO_TESTS.test(line) || TRAILER.test(line)) possibleNext = null;
+    else if (line.startsWith("ERROR: ")) possibleNext ??= new Invocation();
+    if (possibleNext) possibleNext.accept(line);
   }
   current.accept(line);
 }

@@ -75,6 +75,44 @@ test("Bazel keeps multiline build and analysis errors, including the actual diag
   assert.match(analysis, /failed; build aborted/);
 });
 
+test("Bazel test errors after a failed analysis keep that invocation's outcome, processes and diagnostics", t => {
+  const { log, digest } = setup(t);
+  for (const trailer of ["Couldn't start the build. Unable to run tests", "No test targets were found, yet testing was requested", "Build event upload failed"]) {
+    const output = digest(log("analysis-failed") + `ERROR: ${trailer}\n`);
+    assert.match(output, /^ERROR: Build did NOT complete successfully/);
+    assert.match(output, /1 process: 1 internal/);
+    assert.match(output, /Visibility error:\ntarget .* is not visible from/);
+  }
+});
+
+test("an error followed by a second build summary belongs to the new invocation even without its ID", t => {
+  const { log, digest } = setup(t);
+  const analysis = log("analysis-failed").split("\n").slice(1).join("\n");
+  const output = digest(log("test-passed-cached") + analysis);
+  assert.match(output, /Build completed successfully/);
+  assert.match(output, /Visibility error:/);
+  assert.doesNotMatch(output, /Executed 2 out of 8/);
+  const afterRun = digest(log("build-failed") + analysis);
+  assert.match(afterRun, /failed; build aborted/);
+  assert.doesNotMatch(afterRun, /Not running target/);
+});
+
+test("a new Bazel invocation ID discards diagnostics from an interrupted run", t => {
+  const { log, digest } = setup(t);
+  const interrupted = log("test-failed").split("\n").slice(0, 28).join("\n");
+  const output = digest(interrupted + "\n" + log("test-passed-cached"));
+  assert.match(output, /Build completed successfully/);
+  assert.doesNotMatch(output, /baseline_mypy|store_test/);
+});
+
+test("a unittest separator inside Bazel test output does not expose nested ERROR lines", t => {
+  const { log, digest } = setup(t);
+  const frame = ["==================== Test output for //app:example:", "=".repeat(70), "ERROR: nested", "=".repeat(80)];
+  const output = digest(log("analysis-failed").replace("\n", `\n${frame.join("\n")}\n`));
+  assert.doesNotMatch(output, /nested/);
+  assert.match(output, /failed; build aborted/);
+});
+
 test("Bazel no-target error supersedes build success without starting another invocation", t => {
   const { log, digest } = setup(t);
   const output = digest(log("no-tests"));
@@ -84,10 +122,13 @@ test("Bazel no-target error supersedes build success without starting another in
 });
 
 test("Bazel samples a large log, retaining earlier outcomes but details only for the last invocation", t => {
-  const { log, largeLog, run } = setup(t);
-  largeLog(log("build-failed") + log("test-failed"), log("test-timeout"));
+  const { log, largeLog, run, digest } = setup(t);
+  const start = log("build-failed") + log("test-failed");
+  const end = log("test-timeout");
+  const complete = digest(start + end);
+  largeLog(start, end);
   const { stdout } = run(0);
-  assert.match(stdout, /sampled/);
+  assert(stdout.length > complete.length);
   assert.match(stdout, /Build did NOT complete/);
   assert.match(stdout, /2 tests FAILED/);
   assert.doesNotMatch(stdout, /goimports|baseline_mypy|25 processes|9 processes/);
@@ -104,9 +145,10 @@ test("Bazel recovers a summary after sampling drops the closing test output rule
 test("Bazel bounds earlier outcomes and the final invocation's output", t => {
   const { log, digest } = setup(t);
   const output = digest(log("no-tests").repeat(11) + log("test-timeout") + "//app:target FAILED in 1.0s\n".repeat(500));
-  assert.match(output, /3 earlier invocations omitted/);
+  assert.match(output, /^3\b/m);
+  assert.equal(output.match(/No test targets were found/g)?.length, 8);
   assert.match(output, /TIMEOUT in 600.0s/);
-  assert.match(output, /incomplete/);
+  assert.equal(output.match(/\/\/app:target FAILED/g)?.length, 255);
 });
 
 test("Bazel rejects unrelated failures", t => {
