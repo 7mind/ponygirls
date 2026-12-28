@@ -48,6 +48,7 @@ export class ProcessWorkspaceObserver implements WorkspaceObserver {
     this.env.PATH = (host.PATH ?? "/usr/bin:/bin").split(":").filter(isAbsolute).join(":");
     this.env.GIT_TERMINAL_PROMPT = "0";
     this.env.GIT_NO_LAZY_FETCH = "1";
+    this.env.GIT_NO_REPLACE_OBJECTS = "1";
     // Preserve Git's configuration sources, not options for launching the Node helper.
     delete this.env.NODE_OPTIONS;
   }

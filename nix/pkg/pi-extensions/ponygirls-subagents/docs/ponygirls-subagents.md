@@ -329,7 +329,8 @@ track other writers. Neither a changed path nor an observed commit proves
 who made the change, that it is correct or that a check passed.
 
 - `workspace.base` is the recorded allocation commit, not the previous run's
-  head. `head` is the observed HEAD commit. `shared` is true for isolation
+  head. `head` is the observed HEAD commit. The observer ignores Git
+  replacement refs so those IDs refer to the original objects. `shared` is true for isolation
   `none`. Caller-prepared workspaces may also have preexisting changes.
 - `dirty` counts Git porcelain entries (all untracked files, no rename
   detection). `changed` counts distinct paths in those entries or the
@@ -346,7 +347,9 @@ who made the change, that it is correct or that a check passed.
 - The host helper uses the recorded Git directory and tree, with a five-second
   deadline including startup, 1 MiB per Git stream and 64 KiB for the helper
   reply. On failure (including malformed UTF-8), timeout, shutdown or sandbox
-  isolation, `workspace.unavailable` replaces the Git fields. Close retains
+  isolation, `workspace.unavailable` replaces the Git fields. When many runs
+  end at once, some observations may reach the deadline and report unavailable.
+  Close retains
   the workspace and does not cancel collection. Shutdown cancels outstanding
   observations without joining. An older journal or a crash can leave no
   facts record; replay does not resample the workspace.

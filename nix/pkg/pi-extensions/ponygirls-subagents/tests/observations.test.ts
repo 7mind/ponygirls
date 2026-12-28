@@ -124,6 +124,21 @@ test("an untracked path ignored only by the user's Git configuration is not dirt
   assert.deepEqual(facts.outsideScope, []);
 });
 
+test("a replacement ref for the allocation commit cannot conceal a committed outside-scope change", async () => {
+  const { dir, repo, base } = checkout();
+  const wt = new GitWorkspaceManager().allocateWriter("repo", repo, base, join(dir, "writers"));
+  writeFileSync(join(wt.worktreePath, "outside"), "not in scope");
+  git(wt.worktreePath, "add", "outside");
+  git(wt.worktreePath, "commit", "-qm", "change");
+  const head = git(wt.worktreePath, "rev-parse", "HEAD");
+  git(wt.worktreePath, "replace", base, head);
+  assert.equal(git(wt.worktreePath, "diff", "--name-only", base, head, "--"), "");
+  const observer = new ProcessWorkspaceObserver({ PATH: dirname(resolveExe("git")) });
+  const facts = await observer.observe({ git: { workTree: wt.worktreePath, gitDir: wt.gitDir, baseCommit: base }, shared: false, scope: ["inside"] },
+    AbortSignal.timeout(OBSERVATION_DEADLINE_MS));
+  assert.deepEqual(facts, { base, head, shared: false, dirty: 0, changed: 1, outsideScope: ["outside"], outsideOmitted: 0 });
+});
+
 function observed(sup: Supervisor, run: string): TaskFacts | undefined {
   const records = sup.runStore.readSince(0, 1000).records.filter(r => r.kind === "task.facts" && r.body.taskRunId === run);
   assert.ok(records.length <= 1);
