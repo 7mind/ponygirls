@@ -26,7 +26,8 @@ import type { AgentId, TaskPhase, TaskRunId } from "./types.ts";
 
 export const DEFAULT_GATE_MAX_ROUNDS = 3;
 const CHECK_EVIDENCE_HISTORY_MAX = 30;
-const CHAIN_ID_PREVIEW = 512;
+const GATE_DETAIL_CHARS = 2000;
+const CHAIN_ID_PREVIEW = 80; // Even six-character JSON escapes leave room for all three locators.
 /** First words of a repair request the gate sends its main agent (transcripts label it by them). */
 export const REPAIR_PREFIX = "Reviewer requires changes to candidate";
 export const GATE_SCHEMA_VERSION = 1;
@@ -904,11 +905,15 @@ export class GateController {
         if (!b.returns) continue;
         const link = middle.get(b.returns);
         if (!link?.returns || !roots.has(link.returns)) continue;
-        const chain = [link.returns, link.id, b.id].map((id, i) => {
+        const prefix = `reviewer ${current.reviewerIndex + 1} (${this.host.refs.short("agent", current.reviewerId)}) returned a blocker twice: `;
+        const ids = [link.returns, link.id, b.id];
+        const full = prefix + ids.map((id, i) => `round ${round - 2 + i}: ${quoteReviewField(id)}`).join(" → ");
+        if (full.length <= GATE_DETAIL_CHARS) return full;
+        const indices = [initial.blockers.findIndex(f => f.id === link.returns), previous.verdict.blockers.indexOf(link), current.verdict.blockers.indexOf(b)];
+        return prefix + ids.map((id, i) => {
           const label = id.length > CHAIN_ID_PREVIEW ? `${id.slice(0, CHAIN_ID_PREVIEW).toWellFormed()}…` : id;
-          return `round ${round - 2 + i}: ${label}`;
+          return `round ${round - 2 + i} blockers[${indices[i]}]: ${quoteReviewField(label)}`;
         }).join(" → ");
-        return `reviewer ${current.reviewerIndex + 1} (${this.host.refs.short("agent", current.reviewerId)}) returned a blocker twice: ${chain}`;
       }
     }
     return null;
@@ -1373,5 +1378,5 @@ function bypassDetail(reason: string, evidence: Array<GateCheckEvidence & { roun
   for (const e of failed) {
     lines.push(`unperformed/failed check ${e.id} (round ${e.round}, exit ${e.exitCode}): ${e.output.slice(0, 300)}`);
   }
-  return lines.join("\n").slice(0, 2000);
+  return lines.join("\n").slice(0, GATE_DETAIL_CHARS);
 }

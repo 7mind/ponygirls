@@ -534,3 +534,36 @@ test("a reserved repair restores a return beyond the journal preview in panel or
   assert.equal(restored[0]!.text.length, live.length);
   assert.equal(restored[0]!.text, live);
 });
+
+for (const length of [512, 3000]) test(`panel return identifies the second of two blockers with a common ${length}-character prefix`, async t => {
+  const h = await first(t, { reviewers: [gateSpec(), retained], maxRounds: null });
+  const peer = h.task.reviewerIds[1]!;
+  const prefix = "x".repeat(length), firstId = `${prefix}A`, secondId = `${prefix}B`;
+  await (await h.reviewer(peer, 0)).decide({ ...revision(1, firstId), blockers: [finding(firstId), finding(secondId)] });
+  await h.one.decide(approve("candidate-1"));
+  await repair(h.writer, 2);
+  await (await h.reviewer(peer, 1)).decide(revision(2, "intermediate", secondId));
+  await (await h.reviewer(h.reviewerId, 1)).decide(approve("candidate-2"));
+  await repair(h.writer, 3);
+  await (await h.reviewer(peer, 2)).decide(revision(3, "last-blocker", "intermediate"));
+  assert.equal(h.task.terminal, null);
+  await (await h.reviewer(h.reviewerId, 2)).decide(approve("candidate-3"));
+  await until(() => h.task.terminal === "review_limit_reached");
+  const detail = h.sup.read("governor", h.agentId, "result", 0, 1, h.taskRunId).result!.detail;
+  assert.ok(detail.includes(h.sup.refs.short("agent", peer)) && detail.includes("last-blocker"));
+  if (length === 512) assert.ok(detail.includes(secondId) && !detail.includes(firstId));
+  else assert.ok(detail.includes("blockers[1]") && detail.includes("blockers[0]"));
+  assert.equal(h.writer.delivered.length, 2);
+  const snapshot = new InMemoryRunStore("root-1");
+  for (const r of h.records()) snapshot.append(r.kind, r.body);
+  const retry = { kind: "retry_review", taskRunId: h.taskRunId, candidateId: "candidate-3", gate: null } as const;
+  await h.sup.manageGate("governor", retry, "retry");
+  const live = (await h.reviewer(peer, 3)).initText!;
+  assert.ok(live.includes("reviewer-2/last-blocker") && !live.includes("reviewer-2/intermediate"));
+  await h.sup.shutdown();
+  const reopened = h.open(snapshot);
+  await reopened.sup.recover();
+  await reopened.sup.manageGate("governor", retry, "retry-after-replay");
+  const replayed = (await reopened.reviewer(peer, 0)).initText!;
+  assert.ok(replayed.includes("reviewer-2/last-blocker") && !replayed.includes("reviewer-2/intermediate"));
+});
