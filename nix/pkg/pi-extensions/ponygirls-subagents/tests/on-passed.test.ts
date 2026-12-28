@@ -9,6 +9,7 @@ import { NoticeDelivery, type NoticeMessage } from "../src/notice-delivery.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { parseNotices } from "../src/render.ts";
 import { InMemoryRunStore, type RunStore } from "../src/store.ts";
+import { TOOL_RESULT_MAX } from "../src/tools.ts";
 import type { Notify } from "../src/types.ts";
 import { GitWorkspaceManager } from "../src/workspace.ts";
 import { approve, blocked, gateSpec, mkSup, terminals } from "./ctl-worker.ts";
@@ -201,7 +202,7 @@ for (const outcome of ["failed", "timed_out", "not_started"]) test(`${outcome} l
   if (outcome !== "not_started") assert.ok(result.output.startsWith("first"));
   const reviews = h.sup.readReviews("governor", h.agentId, h.taskRunId, { offset: 0, length: null }, 0);
   assert.ok(reviews.result!.text.includes(JSON.stringify(result)));
-  assert.ok(JSON.stringify(reviews).length <= 24000);
+  assert.ok(JSON.stringify(reviews).length <= TOOL_RESULT_MAX);
   assert.equal(h.notices().length, 1);
   assert.ok(h.notices().some(n => n.kind === "ended" && h.sup.refs.resolve("run", n.taskRunId) === h.taskRunId));
 });
@@ -340,4 +341,42 @@ test("a linked review adding a hook freezes the already verified workspace, not 
   await h.decide(retry.taskRunId, approve);
   assert.deepEqual(h.executor.specs.map(job => job.env.PI_GATE_TASK_RUN_ID), [retry.taskRunId]);
   assert.equal(h.executor.specs[0]!.env.PI_GATE_HEAD_COMMIT, h.base);
+});
+
+test("timeout overrides zero only for the handover, even if a check shares its label", async t => {
+  const h = await start(t, { ...gate, checks: [{ id: "onPassed", command: "verify" }], onPassed: { ...hook, timeoutMs: 600_000 } }, "none");
+  h.executor.handler = () => ({ ...ok, timedOut: true });
+  await h.pass();
+  assert.deepEqual(h.executor.specs.map(job => job.argv.at(-1)), ["verify", "verify", "handover"]);
+  assert.ok(h.executor.specs.every(job => !job.task));
+  assert.deepEqual(h.sup.gateController.inspect(h.taskRunId)!.evidence, [{ round: 1, id: "onPassed", exitCode: 0, output: "" }]);
+  assert.equal(h.result()?.status, "timed_out");
+  assert.equal(h.terminal().outcome, "passed");
+  assert.equal(h.notices().length, 1);
+});
+
+test("a tight status reply keeps exit evidence and the full head remains in paged reviews", async t => {
+  const h = await start(t, gate, "none");
+  h.executor.handler = () => ({ ...ok, stdout: "\0".repeat(4000), exitCode: 11 });
+  await h.pass();
+  const result = h.result()!;
+  assert.equal(result.output.length, 2000);
+  const snapshot = new InMemoryRunStore("root-1");
+  for (const { kind, body } of h.records()) {
+    if (kind === "agent.spawned" && body.agentId === h.agentId) snapshot.append(kind, { ...body, allocation: { ...(body.allocation as object), workdir: "x".repeat(18000) } });
+    else snapshot.append(kind, body);
+  }
+  const { sup } = h.open(snapshot);
+  const status = sup.refs.read(sup, "governor", { target: h.agentId, view: "status" });
+  assert.equal(status.status.onPassed?.exitCode, 11);
+  assert.equal(status.status.onPassed?.omittedForSize, true);
+  assert.ok(JSON.stringify(status).length <= TOOL_RESULT_MAX);
+  let offset: number | null = 0, whole = "";
+  while (offset !== null) {
+    const reply = sup.refs.read(sup, "governor", { target: h.agentId, view: "reviews", offset });
+    assert.ok(JSON.stringify(reply).length <= TOOL_RESULT_MAX);
+    whole += reply.result!.text;
+    offset = reply.result!.nextOffset;
+  }
+  assert.ok(whole.includes(JSON.stringify(result)));
 });

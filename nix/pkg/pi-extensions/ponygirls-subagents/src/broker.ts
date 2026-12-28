@@ -483,7 +483,7 @@ export class ToolBroker {
       } finally {
         if (uncertain) opts.unconfirmed();
       }
-      const stderr = prefixes.stderr.text();
+      const stderr = prefixes.stderr.text() || (opts.onPassedEnv ? evidence.error ?? "" : "");
       const output = prefixes.stdout.text() + (stderr ? `\n[stderr]\n${stderr}` : "");
       return {
         exitCode: evidence.exitCode, output: output.slice(0, CHECK_OUTPUT_CHARS), cancelled,

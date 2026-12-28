@@ -142,7 +142,7 @@ export interface SpawnResult extends ModelView {
 export interface AgentView extends ModelView {
   lastFacts?: FactsView;
   agentStatement?: StatementView;
-  onPassed?: OnPassedResult;
+  onPassed?: OnPassedResult & { omittedForSize?: true };
   /** Volatile root health; observed agent state may predate this failure. */
   storageFailure?: StoreFailure;
   id: AgentId;
@@ -5419,10 +5419,12 @@ export class Supervisor implements GateHost {
     rt.leaseWaitCancel?.();
     // An owner joining descendants settles (interrupted) once they stop.
     if (rt.afterDescendants) rt.joinInterrupted = true;
-    // Gate settlement pumps the next queued generation. Join only streamed
-    // checks here; legacy jobs retain their late-result fence below.
+    // A hook can have started while pending spawns were being cancelled.
     this.gate.fenceOnPassed(record.id);
-    const stopping = this.broker.stopStreamedCheck(record.id);
+    const stoppingHook = taskRunId !== null && this.gate.inspect(taskRunId)?.onPassed === "stopping";
+    // Gate settlement pumps the next queued generation. Join only streamed
+    // checks here; a hook stays fenced until cancelJobs has stopped it below.
+    const stopping = stoppingHook ? undefined : this.broker.stopStreamedCheck(record.id);
     if (stopping) await stopping;
     // A gated task in review/repair stops with its reviewer; a running or
     // joining main settles itself as interrupted.
@@ -5441,9 +5443,11 @@ export class Supervisor implements GateHost {
     try {
       await this.broker.cancelJobs(record.id);
       await this.externalDispatcher.cancelJobs(record.id);
-    } finally { this.gate.finishStoppedHook(taskRunId, "interrupted"); }
+    } finally {
+      if (stoppingHook) this.gate.finishStoppedHook(taskRunId, "interrupted");
+    }
     this.purgePreparedTickets(record.id);
-    if (rt.worker && rt.activeRun && rt.activeRun.taskRunId === taskRunId) {
+    if (!stoppingHook && rt.worker && rt.activeRun) {
       try {
         await rt.worker.request("interrupt", {}, { taskRunId: rt.activeRun.taskRunId, generation: rt.activeRun.generation, timeoutMs: INTERRUPT_TIMEOUT_MS });
       } catch {
@@ -6509,6 +6513,12 @@ export class Supervisor implements GateHost {
   }
 
   private onPassedEnvironment(rt: AgentRuntime, candidate: CandidateRecord, check: NormalizedGateCheck): Record<string, string> {
+    const task = this.gate.inspect(candidate.taskRunId);
+    if (!task || task.candidate !== candidate || task.onPassed !== "running" || task.agentId !== rt.record.id ||
+        candidate.taskRunId !== rt.record.currentTaskRunId || task.spec.onPassed?.command !== check.command ||
+        task.spec.onPassed.timeoutMs !== check.timeoutMs || check.digest !== undefined) {
+      throw err("STALE_GENERATION", "onPassed needs the reserved command and candidate");
+    }
     const current = this.opts.onPassedPolicy ? this.opts.onPassedPolicy() : this.policy;
     if (this.policy.gateOnPassedAllowed !== true || current.gateOnPassedAllowed !== true) throw err("POLICY_DENIED", "onPassed requires gateOnPassedAllowed");
     const invalid = checkTimeoutError(check.id, check.timeoutMs, current);
@@ -6705,7 +6715,7 @@ export class Supervisor implements GateHost {
   private viewOf(rt: AgentRuntime, view?: "status" | "list" | "result" | "page", taskRunId?: TaskRunId | null): AgentView {
     const r = rt.record;
     const run = taskRunId ?? r.currentTaskRunId;
-    const onPassed = view === "status" && run && this.terminalRuns.has(run) ? this.gate.inspect(run)?.onPassed : undefined;
+    const onPassed = view === "status" && run && this.terminalRuns.get(run)?.agentId === r.id ? this.gate.inspect(run)?.onPassed : undefined;
     const agentStatement = view && run !== null && r.result === "record"
       ? statementView(run, this.statementFor(rt, run), this.terminalRuns.has(run), view === "status" || view === "result" ? "full" : view)
       : undefined;
