@@ -153,7 +153,10 @@ Renderers are bundled locally; source is not sent to a rendering service.
 Viewers provide original-file download links. CLI/MCP fetch remains byte-exact;
 non-HTML requests and byte ranges are not replaced with viewer HTML.
 Directory paths with `index.html` (preferred) or `index.htm` serve static sites
-unchanged. Without an index, browse immediate children and empty/nested directories;
+unchanged. A site that needs a service worker (an offline copy, requests routed
+through a worker) does not work as an artifact: the server serves no script as a
+service worker's; dedicated and shared workers work.
+Without an index, browse immediate children and empty/nested directories;
 An immediate regular `readme.md` (case-insensitive) renders below the listing
 using the local Markdown viewer when enabled. Preference: `README.md`, then
 `readme.md`, then lexicographic order for other case variants.

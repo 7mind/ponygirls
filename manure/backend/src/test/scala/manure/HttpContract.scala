@@ -51,13 +51,13 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       response <- http.app.run(request)
       bytes <- response.body.compile.to(Array)
     yield (response,bytes,transactions.get())
-  private def counted(f: BackendFixture,afterCommit: Int => IO[Unit] = _ => IO.unit): IO[Counted] = Semaphore[IO](1L).map { exclusion =>
+  private def counted(f: BackendFixture,afterCommit: Int => IO[Unit] = _ => IO.unit,adjust: Config => Config = c => c): IO[Counted] = Semaphore[IO](1L).map { exclusion =>
     val transactions = new AtomicInteger
     val metadata = new Metadata:
       def transaction[A](body: MetadataTxn => A): IO[A] =
         IO(transactions.incrementAndGet()).flatMap(n => f.metadata.transaction(body).flatTap(_ => afterCommit(n)))
       def read[A](body: MetadataReads => A): IO[A] = transaction(body)
-    new Counted(adapter(f,metadata,TestArtifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c,FastPasswordHasher),transactions)
+    new Counted(adapter(f,metadata,TestArtifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),adjust,FastPasswordHasher),transactions)
   }
   private val commandRequestId = UUID.fromString("01234567-89ab-4def-8123-456789abcdef")
   private def command(c: wire.Command,token: Option[String],origin: Option[String] = None): Request[IO] =
@@ -2700,6 +2700,173 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       _ <- IO(assertEquals((mounted.status.code,headerOf(mounted,"Location")),(200,Option.empty[String])))
     yield ()
   }.unsafeRunSync() }
+
+  // ---- No script is served as a service worker's: a request with the header field `Service-Worker` (CONTRACT §7.3). ----
+
+  private val WorkerField = "Service-Worker"
+  private val WorkerScript = Exact.utf8("/* a worker that does nothing */\n")
+  /** A ready directory artifact with `index.html` ([[LinkedPage]]), `sw.js` and `nested/w.js` (each [[WorkerScript]]). */
+  private def scripted(f: BackendFixture,visibility: Visibility): IO[Initialized] =
+    val files = Vector("index.html" -> LinkedPage,"sw.js" -> WorkerScript,"nested/w.js" -> WorkerScript)
+    for
+      a <- f.artifacts.init(f.identity,InitUpload("scripted",ArtifactKind.Directory,visibility,files.map((path,bytes) =>
+        ManifestEntry(path,false,bytes.length,SecretCodec.sha256(bytes))),None,Vector.empty,None,None))
+      _ <- files.traverse_((path,bytes) => f.artifacts.putChunk(f.identity,a.artifact.id,path,0,bytes,SecretCodec.sha256(bytes)))
+      _ <- f.artifacts.finish(f.identity,a.artifact.id)
+    yield a
+  /** `asked` as a browser asks for the script of a service worker, when a page registers one and at each check for an
+    * update. */
+  private def forWorker(asked: Request[IO],value: String = "script"): Request[IO] = asked.putHeaders(Header.Raw(CIString(WorkerField),value))
+  private val NoWorker = refused(403,wire.ErrorCode.Forbidden)
+  /** `answer` under the name of its request, on one line: a comparison of many requests then names each that differs. */
+  private def named(name: String,answer: Any): String = name + ": " + answer
+  /** What `http` answers each of `asked` ([[refusalOf]]), [[named]]. */
+  private def answersOf(http: Http,asked: Vector[(String,Request[IO])]): IO[Vector[String]] =
+    asked.traverse((name,request) => http.app.run(request).flatMap(refusalOf).map(named(name,_)))
+  /** Status, `Location`, and whether the body is [[LinkedPage]]. */
+  private def pageOf(response: org.http4s.Response[IO]): IO[(Int,Option[String],Boolean)] =
+    response.body.compile.to(Array).map(body => (response.status.code,headerOf(response,"Location"),body.toVector == LinkedPage.toVector))
+  /** Status, whether the body is [[WorkerScript]], and `Cache-Control`. */
+  private def scriptOf(response: org.http4s.Response[IO]): IO[(Int,Boolean,Option[String])] =
+    response.body.compile.to(Array).map(body => (response.status.code,body.toVector == WorkerScript.toVector,headerOf(response,"Cache-Control")))
+
+  test("a request with the field Service-Worker is refused at every route of an artifact's own host, 403 forbidden; the script asked for without the field is served, and not to be stored") { leg.resource.use { f =>
+    for
+      viewer <- IO.blocking {
+        val directory = Files.createDirectory(f.rootPath.resolveSibling("viewer-scripts"))
+        Vector("viewer.js","editable.js").foreach(name => Files.writeString(directory.resolve(name),"// " + name + "\n"))
+        directory
+      }
+      sub = linked(f,_.copy(viewerDir=Some(viewer)))
+      a <- scripted(f,Visibility.Public)
+      id = a.artifact.id
+      // K1: a file, a nested file, the root, and the reserved routes that answer a script.
+      paths = Vector("/sw.js","/nested/w.js","/","/__manure/raw/sw.js","/__manure/files/sw.js/content","/__manure/viewer/viewer.js","/__manure/editable.js")
+      refusals <- answersOf(sub,paths.map(path => path -> onHost(id,forWorker(request(Method.GET,path)))))
+      _ <- IO(assertEquals(refusals,paths.map(named(_,NoWorker))))
+      plain <- paths.traverse(path => sub.app.run(onHost(id,request(Method.GET,path))).flatMap(r => r.body.compile.drain.as(named(path,r.status.code))))
+      _ <- IO(assertEquals(plain,paths.map(named(_,200)),"without the field"))
+      served <- sub.app.run(onHost(id,request(Method.GET,"/sw.js"))).flatMap(scriptOf)
+      _ <- IO(assertEquals(served,(200,true,Option("no-store"))))
+    yield ()
+  }.unsafeRunSync() }
+
+  test("a request with the field Service-Worker is refused before the artifact is looked up or authorised: the same for an internal artifact with a grant that holds and without one, an external artifact and an id without an artifact") { leg.resource.use { f =>
+    val sub = linked(f)
+    for
+      internal <- scripted(f,Visibility.Internal)
+      external <- scripted(f,Visibility.External)
+      id = internal.artifact.id
+      held <- f.artifacts.createGrant(f.identity,id).flatMap(f.artifacts.redeem(id,_)).map(_._1)
+      // K2: each with what it is answered without the field. The unlock page is a `200` that is not the artifact's page.
+      asked = Vector(
+        ("an internal artifact with a grant that holds",onHost(id,withCookie(request(Method.GET,"/"),"mgrant-dev=" + held)),(200,Option.empty[String],true)),
+        ("an internal artifact without a grant, as a document navigation",onHost(id,navigated(request(Method.GET,"/"))),(303,Option(openAddress(id,"/")),false)),
+        ("an internal artifact without a grant",onHost(id,request(Method.GET,"/")),(401,Option.empty[String],false)),
+        ("an external artifact without a grant",onHost(external.artifact.id,request(Method.GET,"/")),(200,Option.empty[String],false)),
+        ("an id without an artifact",onHost("0"*32,request(Method.GET,"/")),(404,Option.empty[String],false)))
+      refusals <- answersOf(sub,asked.map((name,request,_) => name -> forWorker(request)))
+      _ <- IO(assertEquals(refusals,asked.map((name,_,_) => named(name,NoWorker))))
+      plain <- asked.traverse((name,request,_) => sub.app.run(request).flatMap(pageOf).map(named(name,_)))
+      _ <- IO(assertEquals(plain,asked.map((name,_,today) => named(name,today)),"without the field"))
+    yield ()
+  }.unsafeRunSync() }
+
+  test("a request with the field Service-Worker is refused whatever the field's value, however its name is written and however often it comes") { leg.resource.use { f =>
+    val sub = linked(f)
+    val field = (name: String) => Header.Raw(CIString(name),"script")
+    for
+      a <- scripted(f,Visibility.Public)
+      asked = onHost(a.artifact.id,request(Method.GET,"/sw.js"))
+      // K3: the value is not read. Then the name as an HTTP/2 edge forwards it, and two fields of the name.
+      fields = Vector(
+        "the value script" -> forWorker(asked,"script"),"the value other" -> forWorker(asked,"other"),"the empty value" -> forWorker(asked,""),
+        "the name in lower case" -> asked.putHeaders(field(WorkerField.toLowerCase(java.util.Locale.ROOT))),
+        "the field twice" -> asked.withHeaders(asked.headers ++ org.http4s.Headers(field(WorkerField),field(WorkerField))))
+      refusals <- answersOf(sub,fields)
+      _ <- IO(assertEquals(refusals,fields.map((name,_) => named(name,NoWorker))))
+    yield ()
+  }.unsafeRunSync() }
+
+  test("a request with the field Service-Worker is refused under the mount of path mode; the script asked for without the field is served, and not to be stored") { run { (f,h) => for
+    a <- scripted(f,Visibility.Public)
+    base = s"/view/${a.artifact.id}"
+    // K4.
+    paths = Vector("/sw.js","/","/__manure/raw/sw.js")
+    refusals <- answersOf(h,paths.map(path => path -> forWorker(request(Method.GET,base + path))))
+    _ <- IO(assertEquals(refusals,paths.map(named(_,NoWorker))))
+    served <- h.app.run(request(Method.GET,base + "/sw.js")).flatMap(scriptOf)
+    _ <- IO(assertEquals(served,(200,true,Option("no-store"))))
+  yield () }}
+
+  test("a request with the field Service-Worker is refused on a management host before a credential is read, in both modes: the API's route with a session, a token, a token that is none and two credentials, the dashboard's assets, a path that is no route and the account plane, each without a cookie and in no unit of work") { leg.resource.use { f =>
+    Vector[(String,Config => Config)]("path mode" -> (c => c),"subdomain mode" -> (_.copy(contentMode="subdomain",contentSuffix="localhost"))).traverse_ { (mode,adjust) => for
+      c <- counted(f,adjust = adjust)
+      session <- browserCookie(c.http)
+      whoami = (token: Option[String]) => command(wire.Command.Whoami(),token,Some(Api))
+      // K5: the routes' envelope, then the account plane's failure.
+      asked = Vector(
+        "a session" -> withCookie(whoami(None),session),
+        "a token" -> whoami(Some(f.token)),
+        "a token that is none" -> whoami(Some("not-a-token")),
+        "a session and a token" -> withCookie(whoami(Some(f.token)),session),
+        "a script of the dashboard" -> request(Method.GET,"/app.js"),
+        "the dashboard's page" -> request(Method.GET,"/"),
+        "a path that is no route" -> request(Method.GET,"/nope"))
+      refusals <- asked.traverse((name,request) => c.run(forWorker(request)).map((response,body,units) =>
+        named(name,((response.status.code,failureCode(body),headerOf(response,"Location"),cookiesSet(response).map(unvalued)),units))))
+      _ <- IO(assertEquals(refusals,asked.map((name,_) => named(name,(NoWorker,0))),mode))
+      (plane,body,units) <- c.run(forWorker(withCookie(request(Method.GET,"/api/account/v1"),session)))
+      _ <- IO(assertEquals((plane.status.code,CurrentWire.parse(Exact.string(body)).hcursor.downField("error").get[String]("code").toOption,cookiesSet(plane).map(unvalued),units),
+        (403,Option("forbidden"),Vector.empty[String],0),mode))
+      // Without the field the session is read and renewed.
+      (renewed,_,read) <- c.run(withCookie(whoami(None),session))
+      _ <- IO(assertEquals((renewed.status.code,cookiesSet(renewed).map(_.takeWhile(_ != ';')) == Vector(session),read > 0),(200,true,true),mode))
+    yield () }
+  }.unsafeRunSync() }
+
+  test("a request with the field Service-Worker to an address of the old form is refused on the API origin in subdomain mode, before the redirect, for an id with an artifact and one without") { leg.resource.use { f =>
+    val sub = linked(f)
+    for
+      a <- scripted(f,Visibility.Public)
+      // K6.
+      ids = Vector("an id with an artifact" -> a.artifact.id,"an id without an artifact" -> "0"*32)
+      refusals <- answersOf(sub,ids.map((name,id) => name -> forWorker(request(Method.GET,s"/view/$id/sw.js"))))
+      _ <- IO(assertEquals(refusals,ids.map((name,_) => named(name,NoWorker))))
+      moved <- ids.traverse((name,id) => sub.app.run(request(Method.GET,s"/view/$id/sw.js")).map(r => named(name,r.status.code)))
+      _ <- IO(assertEquals(moved,ids.map((name,_) => named(name,308)),"without the field"))
+    yield ()
+  }.unsafeRunSync() }
+
+  test("a request without the field Service-Worker is served whatever its Sec-Fetch-Dest: a script asked for as a dedicated or a shared worker's, as a page's script and as a service worker's import") { leg.resource.use { f =>
+    val sub = linked(f)
+    val mounted = app(f)
+    for
+      a <- scripted(f,Visibility.Public)
+      id = a.artifact.id
+      // K7.
+      asked = Vector("worker","sharedworker","script","serviceworker").flatMap { destination =>
+        Vector((destination + " on the artifact's host",sub,onHost(id,request(Method.GET,"/sw.js"))),(destination + " under the mount",mounted,request(Method.GET,s"/view/$id/sw.js")))
+          .map((name,http,asked) => (name,http,asked.putHeaders(Header.Raw(CIString("Sec-Fetch-Dest"),destination))))
+      }
+      served <- asked.traverse((name,http,asked) => http.app.run(asked).flatMap(scriptOf).map(answer => named(name,(answer._1,answer._2))))
+      _ <- IO(assertEquals(served,asked.map((name,_,_) => named(name,(200,true)))))
+    yield ()
+  }.unsafeRunSync() }
+
+  test("a request with the field Service-Worker is answered by the checks of host and transport first, as the same request without the field: bad-host on a host that is none of the service's, tls-required over a transport that the configuration refuses") { run { (f,h) =>
+    val secured = app(f,_.copy(loopbackDev=false,apiOrigin=ApiOrigin.parse("https://127.0.0.1:47329")))
+    // K8, beside the note's seven: its 4.1 has the refusal after the checks that every request passes.
+    val asked = Vector(
+      ("a host that is none of the service's",h,request(Method.GET,"/sw.js").putHeaders(Header.Raw(CIString("Host"),"elsewhere.example.org")),refused(400,wire.ErrorCode.BadHost)),
+      ("a transport that the configuration refuses",secured,request(Method.GET,"/sw.js"),refused(403,wire.ErrorCode.TlsRequired)))
+    for
+      answers <- asked.traverse((name,http,request,_) => http.app.run(forWorker(request)).flatMap(refusalOf).map(named(name,_)))
+      _ <- IO(assertEquals(answers,asked.map((name,_,_,checked) => named(name,checked))))
+      plain <- asked.traverse((name,http,request,_) => http.app.run(request).flatMap(refusalOf).map(named(name,_)))
+      _ <- IO(assertEquals(plain,asked.map((name,_,_,checked) => named(name,checked)),"without the field"))
+    yield ()
+  }}
 
 final class HttpMemorySuite extends HttpContract(MemoryLeg)
 final class HttpPostgresSuite extends HttpContract(PostgresLeg)

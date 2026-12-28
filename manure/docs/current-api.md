@@ -231,6 +231,13 @@ These are current routes, not retained legacy management APIs:
   browser navigation cannot submit application/json; they are not alternate
   JSON management DTOs. Only `application/x-www-form-urlencoded` is admitted.
 * No JSON `GET /__manure/manifest` alternate: use ContentCommand.GetManifest.
+* A request that has a header field named `Service-Worker`, whatever the field's
+  value, is answered `403` with `Forbidden`: on every host, for every path and
+  method, after the checks of host and transport and before any route, so no
+  credential, artifact or body is read for it. A browser puts the field on its
+  requests for the script of a service worker; none is served, and no page can
+  install one (CONTRACT §7.3). Under `/api/account/v1` on the API origin the
+  failure has the account protocol's shape.
 
 Every content route above receives the path-mode prefix when selected.
 Strict single-pass segment decoding, reserved namespaces, symlink containment,
