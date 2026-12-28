@@ -399,3 +399,29 @@ test("repair of a gated follow-up cannot reload into a fresh conversation", asyn
   assert.match(h.sup.read("governor", writer.agentId, "result", 0, 1, taskRunId).result!.detail, /repair reload failed.*requires a validated checkpoint/);
   assert.equal(h.byAgent(writer.agentId).length, 1);
 });
+
+test("retry_review cannot displace a parked gated follow-up", async t => {
+  const repo = repository();
+  const h = mkSup({ limits: { maxRunnable: 1 }, workspace: new GitWorkspaceManager(), governor: () => ({ ...testGovernor(), cwd: repo }) });
+  t.after(async () => {
+    await h.sup.shutdown();
+    rmSync(h.dir, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  });
+  const first = await h.sup.spawn("governor", { ...writerParams, ...gated }, "first");
+  const writer = h.byAgent(first.agentId)[0]!;
+  const reviewer = h.sup.list("governor").find(v => v.managedGateFor === first.taskRunId)!;
+  writer.settle();
+  await until(() => !!h.byAgent(reviewer.id)[0]?.initText);
+  await h.byAgent(reviewer.id)[0]!.decide(approve("candidate-1"));
+  await until(() => h.sup.quiescent(first.agentId));
+  const holder = await h.sup.spawn("governor", { ...writerParams, taskName: "holder", profile: "reader" }, "holder");
+  const queued = await h.sup.sendMessage("governor", first.agentId, "task", "parked", gated, "parked");
+  assert.equal(writer.taskRunId, first.taskRunId);
+  await assert.rejects(h.sup.manageGate("governor", {
+    kind: "retry_review", taskRunId: first.taskRunId, candidateId: "candidate-1", gate: null,
+  }, "retry"), /CONFLICT/);
+  h.byAgent(holder.agentId)[0]!.settle();
+  await until(() => writer.taskRunId === queued.taskRunId);
+  assert.deepEqual(terminals(h.sup, first.taskRunId), ["passed"]);
+});
