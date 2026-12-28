@@ -221,6 +221,14 @@ With `none` even the last end stays silent: join it with `wait_agent`.
 `send_message` in task mode can override the setting for one run. Questions
 still arrive immediately.
 
+For a routine handover, `gate.onPassed` can name a command to run once on
+an unchanged, clean Git commit after approval and rechecks. It is off unless
+`gateOnPassedAllowed` enables it; then it runs without a governing turn.
+Get the repository owner's explicit permission before using it to push or
+open a review request. A failed or uncertain command leaves the pass intact,
+wakes you even with `notify="none"` and is never retried automatically.
+Check `read_agent` status or reviews before requesting another run.
+
 - Clerical output is scripted or delegated: briefs from a template, status
   from the harness's records, descriptions and evidence tables by a child that
   returns a path. Yours: decisions and classification against the bar.

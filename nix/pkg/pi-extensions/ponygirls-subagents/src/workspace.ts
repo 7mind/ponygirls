@@ -19,6 +19,8 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { isUtf8 } from "node:buffer";
+import type { GitTree } from "./types.ts";
 import { err } from "./errors.ts";
 
 export interface WorktreeAllocation {
@@ -139,6 +141,61 @@ function git(checkoutPath: string, args: string[]): { ok: true; out: string } | 
 /** Git against an agent worktree, pinned to its recorded git dir. */
 function worktreeGit(worktreePath: string, gitDir: string, args: string[]): { ok: true; out: string } | { ok: false; message: string } {
   return runGit(["--git-dir", gitDir, "--work-tree", worktreePath, ...args], worktreePath);
+}
+
+const MAX_POINTER_BYTES = 8192;
+
+function readPointer(path: string): string {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_POINTER_BYTES) throw new Error("invalid gitfile");
+    const bytes = Buffer.alloc(MAX_POINTER_BYTES + 1);
+    const n = readSync(fd, bytes);
+    if (n !== st.size || !isUtf8(bytes.subarray(0, n))) throw new Error("changed gitfile");
+    return bytes.toString("utf8", 0, n).trimEnd();
+  } finally { closeSync(fd); }
+}
+
+export function verifyTree({ git: { workTree, gitDir }, recordedTree, managed }: { git: GitTree; recordedTree?: string; managed: boolean }): void {
+  if (!isAbsolute(workTree) || !isAbsolute(gitDir) || lstatSync(workTree).isSymbolicLink() || lstatSync(gitDir).isSymbolicLink()) {
+    throw new Error("invalid workspace");
+  }
+  const real = realpathSync(workTree);
+  if (recordedTree && recordedTree !== workTree) {
+    // A vanished alias is harmless, but a replacement at that path must not be trusted.
+    try {
+      if (realpathSync(recordedTree) !== real) throw new Error("workspace mismatch");
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw e;
+    }
+  }
+  const pointer = join(workTree, ".git");
+  const dir = realpathSync(gitDir);
+  if (!managed && lstatSync(pointer).isDirectory() && realpathSync(pointer) === dir) return;
+  const target = /^gitdir: (.+)$/.exec(readPointer(pointer));
+  if (!target || realpathSync(resolve(workTree, target[1]!)) !== dir) throw new Error("changed gitfile");
+  if (managed || existsSync(join(dir, "commondir"))) {
+    const backlink = readPointer(join(dir, "gitdir"));
+    if (!backlink || realpathSync(resolve(dir, backlink)) !== join(real, ".git")) throw new Error("workspace backlink mismatch");
+  }
+}
+
+export interface CandidateCommit {
+  head: string;
+  clean: boolean;
+}
+
+/** Sample on both sides of fingerprinting; an unverified tree has no publishable commit. */
+export function candidateCommit(git: GitTree): CandidateCommit | undefined {
+  try { verifyTree({ git, managed: false }); }
+  catch { return undefined; }
+  const status = worktreeGit(git.workTree, git.gitDir, ["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=none"]);
+  if (!status.ok) return undefined;
+  const head = worktreeGit(git.workTree, git.gitDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (!head.ok || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head.out.trim())) return undefined;
+  return { head: head.out.trim(), clean: status.out.length === 0 };
 }
 
 const STAGING_REASON = "ponygirls-subagents pending ";
@@ -365,22 +422,6 @@ export class DummyWorkspaceManager implements WorkspaceManager {
     void maxBytes;
     return { baseCommit: allocation.baseCommit, changedFiles: [], diff: "", truncated: false };
   }
-}
-
-export interface CandidateCommit {
-  head: string;
-  clean: boolean;
-}
-
-/** A moving HEAD or failed probe gives no commit, but does not invalidate the fingerprint. */
-export function captureCandidateCommit<T extends object>(tree: { workTree: string; gitDir: string }, fingerprint: () => T): T & { commit?: CandidateCommit } {
-  const head = () => worktreeGit(tree.workTree, tree.gitDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
-  const before = head();
-  const result = fingerprint();
-  const status = worktreeGit(tree.workTree, tree.gitDir, ["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"]);
-  const after = head();
-  if (!before.ok || !after.ok || before.out !== after.out || !status.ok) return result;
-  return { ...result, commit: { head: before.out.trim(), clean: status.out.length === 0 } };
 }
 
 /**

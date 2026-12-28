@@ -12,7 +12,7 @@ import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
 import { MAX_TEXT_BYTES } from "../src/protocol.ts";
 import { resolveExe } from "../src/sandbox.ts";
 import { BASH_MAX_TIMEOUT_MS, REVIEW_FILE_SCRIPTS, TOOL_RESULT_MAX } from "../src/tools.ts";
-import { captureCandidateCommit, GitWorkspaceManager } from "../src/workspace.ts";
+import { candidateCommit, GitWorkspaceManager } from "../src/workspace.ts";
 import { approve, gateSpec, mkSup, revise, terminals } from "./ctl-worker.ts";
 import { testGovernor, until } from "./fake-worker.ts";
 import { testDir } from "./test-dirs.ts";
@@ -53,19 +53,15 @@ test("run is refused before gate admission without Git, a writer or its shell, i
   await assert.rejects(h.sup.sendMessage("governor", a.agentId, "task", "again", { gate: running }, "again"), /shell/);
 });
 
-test("candidate commit probe rejects moving HEAD and distinguishes staged changes from ignored files", () => {
+test("shared candidate probe distinguishes staged changes from ignored files", () => {
   const repo = repository();
   const tree = new GitWorkspaceManager().describeCheckout(repo)!;
+  const workspace = { ...tree, baseCommit: tree.head };
   writeFileSync(join(repo, "ignored"), "ignored");
-  assert.deepEqual(captureCandidateCommit(tree, () => ({})).commit, { head: tree.head, clean: true });
+  assert.deepEqual(candidateCommit(workspace), { head: tree.head, clean: true });
   writeFileSync(join(repo, "tracked"), "second");
   git(repo, "add", "tracked");
-  assert.deepEqual(captureCandidateCommit(tree, () => ({})).commit, { head: tree.head, clean: false });
-  const result = captureCandidateCommit(tree, () => {
-    git(repo, "commit", "-qm", "changed");
-    return { files: [] };
-  });
-  assert.deepEqual(result, { files: [] });
+  assert.deepEqual(candidateCommit(workspace), { head: tree.head, clean: false });
 });
 
 test("detached reviewer Git uses the frozen object, independent metadata and no checkout filter", async () => {
@@ -317,17 +313,45 @@ for (const reason of ["dirty", "untracked", "failure", "timeout"] as const) test
   assert.equal(report(reopened.sup), live);
 });
 
-test("adding run at retry cannot substitute a later clean commit for an unknown candidate HEAD", async t => {
+test("adding run at retry captures the reverified candidate commit", async t => {
   const h = fixture(t);
   const a = await h.sup.spawn("governor", { ...writer, gate: gateSpec() }, "work");
   h.workers[0]!.settle();
   const original = await reviewer(h, a.taskRunId, 0, 1);
   await original.decide(approve("candidate-1"));
   await until(() => terminals(h.sup, a.taskRunId).length > 0);
+  assert.equal(h.sup.gateController.inspect(a.taskRunId)!.candidate!.commit, undefined);
+  git(h.repo, "commit", "--allow-empty", "-qm", "unchanged content");
+  const head = git(h.repo, "rev-parse", "HEAD");
   const retry = await h.sup.manageGate("governor", { kind: "retry_review", taskRunId: a.taskRunId, candidateId: "candidate-1", gate: running }, "retry");
   const w = await reviewer(h, retry.taskRunId, 0, 1);
+  assert.ok(w.initTools.includes("bash"));
+  assert.deepEqual(h.sup.gateController.inspect(retry.taskRunId)!.candidate!.commit, { head, clean: true });
+  assert.equal(git(String(w.init!.workdir), "rev-parse", "HEAD"), head);
+});
+
+test("a moving HEAD during the shared freeze denies both the review copy and handover command", async t => {
+  const h = fixture(t);
+  h.sup.activePolicy.gateOnPassedAllowed = true;
+  const gate = { ...running, onPassed: { command: "handover" } };
+  const a = await h.sup.spawn("governor", { ...writer, gate }, "work");
+  const fingerprint = h.sup.fingerprintWorkspace.bind(h.sup);
+  h.sup.fingerprintWorkspace = (id, paths) => {
+    const result = fingerprint(id, paths);
+    h.sup.fingerprintWorkspace = fingerprint;
+    git(h.repo, "commit", "--allow-empty", "-qm", "during fingerprint");
+    return result;
+  };
+  h.workers[0]!.settle();
+  const w = await reviewer(h, a.taskRunId, 0, 1);
+  assert.equal(h.sup.gateController.inspect(a.taskRunId)!.candidate!.commit, undefined);
   assert.ok(!w.initTools.includes("bash"));
   assert.match(String(records(h)[0]!.reason), /unknown/);
+  await w.decide(approve("candidate-1"));
+  await until(() => terminals(h.sup, a.taskRunId).length === 1);
+  assert.deepEqual(terminals(h.sup, a.taskRunId), ["passed"]);
+  assert.equal(h.sup.read("governor", a.agentId, "status", 0, 1, null).status.onPassed!.status, "not_started");
+  assert.equal(h.executors.host.specs.length, 0);
 });
 
 for (const end of ["exit", "failure", "interrupt", "close", "shutdown", "recover"] as const) test(`${end} retires the review copy`, async t => {
@@ -553,3 +577,59 @@ test("reviewer bash keeps the exit status and truncation marker inside the tool 
     assert.ok(content.slice(retained, -exit.length).trim().length > 0, "missing truncation marker");
   }
 });
+
+for (const action of ["interrupt", "close", "shutdown"]) {
+  for (const phase of ["review", "handover"]) test(`${action} while ${phase} drains with run and onPassed settles exactly once`, async t => {
+    const h = fixture(t);
+    h.sup.activePolicy.gateOnPassedAllowed = true;
+    const gate = { ...running, onPassed: { command: "handover" } };
+    const a = await h.sup.spawn("governor", { ...writer, gate }, "main");
+    h.workers[0]!.settle();
+    const w = await reviewer(h, a.taskRunId, 0, 1);
+    const path = String(w.init!.workdir);
+    const head = git(path, "rev-parse", "HEAD");
+    assert.deepEqual(h.sup.gateController.inspect(a.taskRunId)!.candidate!.commit, { head, clean: true });
+    const host = h.executors.host;
+    const release = Promise.withResolvers<void>();
+    const cancelling = Promise.withResolvers<void>();
+    host.handler = async () => {
+      await release.promise;
+      return { exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "" };
+    };
+    host.cancel = async () => {
+      cancelling.resolve();
+      await release.promise;
+    };
+    const job = phase === "review" ? w.call("bash", { command: "review" }) : null;
+    await w.decide(approve("candidate-1"));
+    if (phase === "review") await cancelling.promise;
+    else {
+      await until(() => host.specs.length === 1);
+      assert.equal(host.specs[0]!.env.PI_GATE_HEAD_COMMIT, head);
+      assert.ok(!existsSync(path));
+    }
+    const stop = action === "shutdown" ? h.sup.shutdown() : action === "close" ? h.sup.close("governor", a.agentId, "stop") : h.sup.interrupt("governor", a.agentId, "stop");
+    if (phase === "handover") await cancelling.promise;
+    else await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(terminals(h.sup, a.taskRunId), []);
+    release.resolve();
+    await job;
+    await stop;
+    assert.ok(!existsSync(path));
+    if (phase === "review" && action === "shutdown") {
+      // Shutdown does not apply an approval. The fully reported panel requires explicit resumption.
+      assert.deepEqual(terminals(h.sup, a.taskRunId), []);
+      const reopened = h.open();
+      t.after(() => reopened.sup.shutdown());
+      reopened.sup.activePolicy.gateOnPassedAllowed = true;
+      await reopened.sup.manageGate("governor", { kind: "resume_review", taskRunId: a.taskRunId, reviewId: "review-1" }, "resume");
+      await until(() => terminals(reopened.sup, a.taskRunId).length > 0);
+      assert.deepEqual(terminals(reopened.sup, a.taskRunId), ["passed"]);
+      assert.deepEqual(reopened.executors.host.specs.map(spec => spec.env.PI_GATE_HEAD_COMMIT), [head]);
+    } else {
+      assert.deepEqual(terminals(h.sup, a.taskRunId), [phase === "review" ? "interrupted" : "passed"]);
+      if (phase === "handover") assert.equal(h.sup.read("governor", a.agentId, "status", 0, 1, null).status.onPassed!.status, "interrupted");
+    }
+    assert.deepEqual(host.specs.map(spec => spec.argv.at(-1)), [phase]);
+  });
+}

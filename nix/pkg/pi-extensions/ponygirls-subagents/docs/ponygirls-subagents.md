@@ -539,6 +539,57 @@ interrupted panel retains the round's original evidence.
   the gate as `gate_error` and quarantines the writer against reuse. Inspect
   the log, workspace and outstanding processes before starting a replacement.
 
+### Post-pass command
+
+Only the governing session can set `gate.onPassed` on a Git writer, at
+spawn, on a gated follow-up or in a replacement `retry_review` specification.
+An advisory `review` never runs it. The policy key `gateOnPassedAllowed`
+(Home Manager `smind.hm.dev.llm.pi.subagentsGateOnPassedAllowed`) is false
+by default. Enabling it authorizes an unattended command after a pass,
+without a governing turn. **Get the repository owner's explicit permission
+before using it to push or open a review request.**
+
+Use `{command: "./record-approval", timeoutMs: 120000}` for a routine
+handover. No `digest` is accepted. `timeoutMs` is optional, with the same
+default and ceiling as a check. The controller runs Bash in the check's
+working directory, with its authority and environment (read-only worktree
+and no network in a sandbox, the user's authority on the host). Above
+600000 ms it uses the streamed check path. It adds these variables only
+for this command:
+
+- `PI_GATE_TASK_RUN_ID` (native run ID), `PI_GATE_CANDIDATE_ID`;
+- `PI_GATE_BASE_COMMIT`, `PI_GATE_HEAD_COMMIT` (the reviewed commit);
+- `PI_GATE_AGENT_NAME` (the last component of the canonical agent path).
+
+Initial checks and approval rechecks must all pass, and all reviewers must
+approve. The controller then records `gate.on_passed_intent`, keeping the
+writer paused until settlement. It does not start the command if policy
+has been withdrawn, the candidate was not a clean commit at freeze, or
+HEAD, cleanliness or the reviewed fingerprint cannot be verified at launch.
+Staged, unstaged and untracked changes count; ignored files do not make
+Git status dirty. The hook should use the supplied commit, not assume a
+shared checkout cannot change after launch.
+
+Once intent is durable the run ends `passed` regardless of command result.
+`task.terminal.onPassed` records the status, exit code, signal, timeout and
+up to 2000 characters of output. The end detail summarizes it. Read
+`status.onPassed` in `read_agent view=status`; if `omittedForSize` is set,
+the paged `view=reviews` report still includes the recorded output.
+Steering notices carry the outcome and exit evidence, not the command's
+output. Interrupt, close and orderly shutdown stop the job and record
+`interrupted` if cancellation wins. Even on the short path, a signal attempt
+or cancellation deadline is not proof of exit. An unconfirmed stop quarantines
+the writer; a confirmed pre-launch failure does not. Recovery treats intent without
+a terminal result as `uncertain`, never reruns it and does not restore a
+resumable review over it. A linked retry is a separate run, not a way to
+recover a missing receipt; it can execute the hook again.
+
+Any result other than success (exit zero without a timeout, signal or
+uncertainty) wakes the governor even under `notify="none"`. Failed commands
+are never retried automatically. Their notices use the same acknowledgment
+as held ends, including at-least-once handoff across restart. A successful
+command follows the ordinary notice setting.
+
 ## Observations after settlement
 
 For a Git writer, `spawn_agent scope` is an optional list of up to 64
@@ -724,6 +775,7 @@ owner or another ancestor can override it for a single descendant task with
 Linked retries and bypasses are new runs with the spawn setting. This controls
 only governing-session notices, including for nested agents. It does not
 change messages, the owner's waits, `list_agents` or `read_agent`.
+Except for the mandatory wake on a failed [post-pass command](#post-pass-command):
 
 - `outcome` (default and old journals) reports every task end immediately.
 - `failure` holds only `passed` and `succeeded`, including advisory reviews
@@ -779,7 +831,7 @@ does request inference independently of that pipeline.
 
 Ownership acceptance is neither model-run completion nor fsync. The pending SDK
 queue is in-process. Fresh attachments normally skip old history. The exception
-is held ends: replay uses `agent.spawned` and task `mailbox.accepted` settings
+is unacknowledged held ends and failed post-pass commands: replay uses `agent.spawned` and task `mailbox.accepted` settings
 and rebuilds the outstanding `task.terminal` lines. Only after Pi accepts a
 page containing held ends does the supervisor journal `notice.delivered` through
 its last held sequence. Handoff of these lines is exactly once across orderly

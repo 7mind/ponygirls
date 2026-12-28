@@ -19,6 +19,8 @@ import { isDigestSpec } from "../../task-digest/index.ts";
 import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } from "./tools.ts";
 import type { StreamedCheckResult } from "./broker.ts";
 import type { ReviewCopyReport } from "./review-copy.ts";
+import { hookDetail, hookResult, noExit, type OnPassedResult } from "./on-passed.ts";
+import type { CandidateCommit } from "./workspace.ts";
 import { fitsReviewPrompt, quoteReviewField, recheckPrompt, type Evaluation, type ReviewInput, type ReviewSnapshot } from "./recheck.ts";
 import type { RunStore } from "./store.ts";
 import type { AgentReferences } from "./references.ts";
@@ -51,6 +53,9 @@ export interface GateCheckResult {
   exitCode: number | null;
   output: string;
   cancelled?: boolean;
+  signal?: string | null;
+  timedOut?: boolean;
+  unconfirmed?: boolean;
   streamed?: StreamedCheckResult["streamed"];
 }
 
@@ -99,7 +104,13 @@ export interface ReviewSpecInput {
   reviewers?: ReviewerSpecInput[];
 }
 
+export interface OnPassedSpec {
+  command: string;
+  timeoutMs?: number;
+}
+
 export interface GateSpecInput extends ReviewSpecInput {
+  onPassed?: OnPassedSpec;
   retain?: boolean;
   maxRounds?: number | null;
   checks?: GateCheckSpec[];
@@ -115,6 +126,7 @@ export interface NormalizedReviewerSpec {
 }
 
 export interface NormalizedGateSpec {
+  onPassed?: Required<OnPassedSpec>;
   mode: "gate" | "review";
   reviewers: NormalizedReviewerSpec[];
   maxRounds: number | null;
@@ -137,8 +149,12 @@ export interface WorkspaceFingerprint {
   files: Array<{ path: string; kind: string; mode: string; hash: string }>;
 }
 
+function needsCommit(spec: NormalizedGateSpec): boolean {
+  return spec.onPassed !== undefined || spec.reviewers.some(r => r.run);
+}
+
 export interface CandidateRecord {
-  commit?: import("./workspace.ts").CandidateCommit;
+  commit?: CandidateCommit;
   candidateId: string;
   taskRunId: TaskRunId;
   generation: number;
@@ -235,6 +251,7 @@ interface PanelReview {
 
 interface GateTaskState {
   copies?: ReviewCopyReport[];
+  onPassed?: "running" | "stopping" | OnPassedResult;
   agentId: AgentId;
   taskRunId: TaskRunId;
   taskText: string;
@@ -310,9 +327,11 @@ export interface GateHost {
   startRepairExecution(mainAgentId: AgentId, taskRunId: TaskRunId, criticism: string): void;
   createReviewerPanel(mainAgentId: AgentId, taskRunId: TaskRunId, spec: NormalizedGateSpec): AgentId[];
   cancelReviewer(reviewerId: AgentId): Promise<void>;
-  fingerprintWorkspace(agentId: AgentId, promisedOutputs: string[], captureCommit?: boolean): WorkspaceFingerprint & Pick<CandidateRecord, "commit">;
+  fingerprintWorkspace(agentId: AgentId, promisedOutputs: string[]): WorkspaceFingerprint;
   /** Check execution carries the EXPECTED task run: admission verifies identity/nonterminal before intent/execution. */
-  runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck): Promise<GateCheckResult>;
+  runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck, passing?: CandidateRecord): Promise<GateCheckResult>;
+  candidateCommit(agentId: AgentId): CandidateCommit | undefined;
+  gateSuspended(): boolean;
   settleGatedTask(agentId: AgentId, taskRunId: TaskRunId, outcome: string, detail: string): void;
   /** A linked retry/bypass run becomes the agent's current task run. */
   beginLinkedRun(agentId: AgentId, taskRunId: TaskRunId): void;
@@ -332,6 +351,21 @@ export function checkTimeoutError(id: string, timeoutMs: number, policy: Supervi
 
 export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy, mode: "gate" | "review" = "gate"): { ok: true; spec: NormalizedGateSpec } | { ok: false; error: ReturnType<typeof err> } {
   if (!input || typeof input !== "object") return { ok: false, error: err("INVALID", "review configuration must be an object") };
+  let onPassed: Required<OnPassedSpec> | undefined;
+  if (input.onPassed !== undefined) {
+    if (mode !== "gate") return { ok: false, error: err("INVALID", "review does not accept onPassed") };
+    if (policy.gateOnPassedAllowed !== true) return { ok: false, error: err("POLICY_DENIED", "onPassed requires gateOnPassedAllowed") };
+    const hook = input.onPassed;
+    if (!hook || typeof hook !== "object" || Array.isArray(hook) || Object.keys(hook).some(k => k !== "command" && k !== "timeoutMs") ||
+        typeof hook.command !== "string" || !hook.command.trim() || hook.command.includes("\0")) {
+      return { ok: false, error: err("INVALID", "onPassed requires a command and accepts only an optional timeoutMs") };
+    }
+    if (Buffer.byteLength(hook.command, "utf8") > MAX_COMMAND_BYTES) return { ok: false, error: err("PAYLOAD_TOO_LARGE", `onPassed command exceeds ${MAX_COMMAND_BYTES} bytes`) };
+    const timeoutMs = hook.timeoutMs === undefined ? BASH_DEFAULT_TIMEOUT_MS : hook.timeoutMs;
+    const invalid = checkTimeoutError("onPassed", timeoutMs, policy);
+    if (invalid) return { ok: false, error: invalid };
+    onPassed = { command: hook.command, timeoutMs };
+  }
   if (mode === "review" && (input.maxRounds !== undefined || input.checks !== undefined || input.promisedOutputs !== undefined)) {
     return { ok: false, error: err("INVALID", "review does not accept gate rounds, checks, or promised outputs") };
   }
@@ -400,6 +434,7 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
       reviewers,
       maxRounds,
       checks,
+      ...(onPassed ? { onPassed } : {}),
       promisedOutputs,
       // Conversation reuse changes neither the rubric nor its first-round prompt.
       rubricRevision: `rubric-${hashString(JSON.stringify({ mode, reviewers: reviewers.map(({ retain, ...spec }) => spec) }))}`,
@@ -620,19 +655,28 @@ export class GateController {
     };
   }
 
+  private frozenCommit(agentId: AgentId, before: CandidateCommit | undefined): CandidateCommit | undefined {
+    if (!before) return undefined;
+    const after = this.host.candidateCommit(agentId);
+    if (!after || after.head !== before.head) return undefined;
+    return { head: before.head, clean: before.clean && after.clean };
+  }
+
   /** Called by the supervisor when an eligible gated main execution settles. */
   candidateSettled(agentId: AgentId, taskRunId: TaskRunId, generation: number, resultText: string): void {
     const task = this.tasks.get(taskRunId);
     if (!task || task.terminal || task.agentId !== agentId) return;
     try {
       // Freeze the candidate: fingerprint the paused workspace now.
-      const { commit, ...fingerprint } = this.host.fingerprintWorkspace(agentId, task.spec.promisedOutputs, task.spec.reviewers.some(r => r.run));
+      const before = needsCommit(task.spec) ? this.host.candidateCommit(agentId) : undefined;
+      const fingerprint = this.host.fingerprintWorkspace(agentId, task.spec.promisedOutputs);
+      const commit = this.frozenCommit(agentId, before);
       const candidate: CandidateRecord = {
+        ...(commit ? { commit } : {}),
         candidateId: `candidate-${task.roundsAdmitted + 1}`,
         taskRunId,
         generation,
         baseCommit: fingerprint.baseCommit,
-        ...(commit ? { commit } : {}),
         rubricRevision: task.spec.rubricRevision,
         resultRef: `task:${taskRunId}:gen:${generation}`,
         fingerprint,
@@ -1005,7 +1049,26 @@ export class GateController {
         this.terminate(task, "gate_error", `GATE_INVALID_APPROVAL: ${evidenceOk.message}`);
         return;
       }
-      this.terminate(task, "passed", `approved candidate ${task.candidate.candidateId}`);
+      const hook = task.spec.onPassed;
+      if (!hook) {
+        this.terminate(task, "passed", `approved candidate ${task.candidate.candidateId}`);
+        return;
+      }
+      if (task.onPassed || this.host.gateSuspended()) return;
+      // This is the verdict boundary, before any handover effect. Keep the
+      // reviewing phase locked until the command or its cancellation settles.
+      const { taskRunId, agentId, candidate } = task;
+      this.host.runStore.append("gate.on_passed_intent", { taskRunId, agentId, candidateId: candidate.candidateId });
+      task.onPassed = "running";
+      let result: OnPassedResult;
+      try {
+        result = hookResult(await this.host.runCheck(agentId, taskRunId, { id: "onPassed", command: hook.command, timeoutMs: hook.timeoutMs }, candidate));
+      } catch (error) {
+        result = noExit("not_started", error instanceof Error ? error.message : String(error));
+      }
+      if (!this.applying(task, review, application) || task.onPassed !== "running") return;
+      task.onPassed = result;
+      this.terminate(task, "passed", hookDetail(candidate.candidateId, result));
       return;
     }
     if (decision.decision === "blocked") {
@@ -1075,6 +1138,19 @@ export class GateController {
       }
     }
     return { ok: true };
+  }
+
+  /** The broker claims the job for cancellation only if its exit has not won. */
+  fenceOnPassed(taskRunId: TaskRunId): void {
+    const task = this.tasks.get(taskRunId);
+    if (task?.onPassed === "running") task.onPassed = "stopping";
+  }
+
+  finishStoppedHook(taskRunId: TaskRunId | null, status: "interrupted" | "uncertain"): void {
+    const task = taskRunId === null ? null : this.tasks.get(taskRunId);
+    if (!task || task.terminal || task.onPassed !== "stopping") return;
+    task.onPassed = noExit(status, status === "interrupted" ? "command interrupted" : "recovery during command");
+    this.terminate(task, "passed", hookDetail(task.candidate!.candidateId, task.onPassed));
   }
 
   /** terminate() from an async path: a failing store must not become an unhandled rejection. */
@@ -1204,10 +1280,12 @@ export class GateController {
       throw err("NOT_FOUND", `candidate ${candidateId} not recorded for this run`);
     }
     if (!this.host.quiescent(prior.agentId)) throw err("CONFLICT", "actor/workspace not quiescent");
+    const before = needsCommit(spec) ? this.host.candidateCommit(prior.agentId) : undefined;
     if (!this.host.workspaceMatches(prior.agentId, prior.candidate)) {
       throw err("CONFLICT", "candidate no longer matches current workspace; submit current work as a new task");
     }
     const taskRunId = randomUUID();
+    const commit = this.frozenCommit(prior.agentId, before);
     const sameReviewers = JSON.stringify(spec.reviewers) === JSON.stringify(prior.spec.reviewers);
     const reviewerIds = sameReviewers ? [...prior.reviewerIds] : this.host.createReviewerPanel(prior.agentId, taskRunId, spec);
     this.host.runStore.append("gate.registered", {
@@ -1244,7 +1322,8 @@ export class GateController {
     this.host.beginLinkedRun(prior.agentId, taskRunId);
     // Assign the verified content as the new run's candidate without rerunning main work.
     const task = this.tasks.get(taskRunId)!;
-    task.candidate = { ...prior.candidate, taskRunId };
+    const { commit: _previousCommit, ...candidate } = prior.candidate;
+    task.candidate = { ...candidate, taskRunId, ...(commit ? { commit } : {}) };
     task.lastResponse = prior.lastResponse;
     task.previousFindings = [...prior.previousFindings];
     task.roundsAdmitted = 1;
@@ -1348,6 +1427,7 @@ export class GateController {
    */
   importTask(restored: {
     copies?: ReviewCopyReport[];
+    onPassed?: OnPassedResult;
     agentId: AgentId;
     taskRunId: TaskRunId;
     taskText: string;
