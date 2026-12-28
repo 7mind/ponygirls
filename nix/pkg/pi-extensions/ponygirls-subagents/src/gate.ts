@@ -18,7 +18,7 @@ import { err } from "./errors.ts";
 import { isDigestSpec } from "../../task-digest/index.ts";
 import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } from "./tools.ts";
 import type { StreamedCheckResult } from "./broker.ts";
-import { fitsReviewPrompt, recheckPrompt, type Evaluation, type ReviewInput, type ReviewSnapshot } from "./recheck.ts";
+import { fitsReviewPrompt, quoteReviewField, recheckPrompt, type Evaluation, type ReviewInput, type ReviewSnapshot } from "./recheck.ts";
 import type { RunStore } from "./store.ts";
 import type { AgentReferences } from "./references.ts";
 import type { SupervisorPolicy } from "./policy.ts";
@@ -71,14 +71,14 @@ function recordedCheck(e: GateCheckEvidence): GateCheckEvidence {
   return { ...e, output, ...(remainder ? { outputRemainder: remainder } : {}) };
 }
 
-function streamedOutput(e: GateCheckEvidence, check: StreamedCheckResult["streamed"]): string {
+function streamedOutput(e: GateCheckEvidence, check: StreamedCheckResult["streamed"], field: (value: string) => string): string {
   const { signal, timedOut, digest, sandbox, logCut, logPath } = check;
-  const detail = `${signal ? ` signal=${signal}` : ""}${timedOut ? " timedOut=true" : ""}`;
+  const detail = `${signal ? ` signal=${field(signal)}` : ""}${timedOut ? " timedOut=true" : ""}`;
   const text = digest?.status === "ran" ? digest.text
     : digest ? `${digest.note}\n${check.tail}` : sandbox ? check.tail : e.output + (e.outputRemainder ?? "");
   const label = logCut ? "Log (truncated)" : "Log";
-  const log = sandbox ? `${label}: not readable from this sandbox.` : `${label}: ${logPath}`;
-  return `- ${e.id}: exit=${e.exitCode}${detail}\n${text}\n${log}`;
+  const log = sandbox ? `${label}: not readable from this sandbox.` : `${label}: ${field(logPath)}`;
+  return `- ${field(e.id)}: exit=${e.exitCode}${detail}\n${field(text ?? "")}\n${log}`;
 }
 
 export interface ReviewerSpecInput {
@@ -639,6 +639,8 @@ export class GateController {
     corrections?: string,
   ): string {
     const candidate = task.candidate!;
+    const field = corrections === undefined ? (value: string) => value : quoteReviewField;
+    const example = corrections === undefined ? (value: string) => `"${value}"` : quoteReviewField;
     const lines = corrections === undefined ? [
       `You are reviewer ${reviewerIndex + 1} for task ${this.host.refs.short("run", task.taskRunId)}.`,
       task.spec.mode === "review" ? "This is a one-shot advisory review. Your verdict is returned to the caller; it cannot gate or trigger repairs." : "This is a validation gate; all reviewers must approve the same candidate.",
@@ -651,15 +653,15 @@ export class GateController {
       ``,
     ] : [corrections, ``];
     lines.push(
-      `Candidate ${candidate.candidateId} (base ${candidate.baseCommit ?? "text-only"}, fingerprint ${fingerprintSummary(candidate.fingerprint)}):`,
-      task.lastResponse,
+      `Candidate ${candidate.candidateId} (base ${field(candidate.baseCommit ?? "text-only")}, fingerprint ${field(fingerprintSummary(candidate.fingerprint))}):`,
+      field(task.lastResponse),
       ``,
     );
     if (evidence.length > 0) {
       lines.push(`Trusted check evidence (controller-executed; model assertions are not evidence):`);
       for (const e of evidence) {
-        if (e.streamed) lines.push(streamedOutput(e, e.streamed));
-        else lines.push(`- ${e.id}: exit=${e.exitCode}\n${e.output}`);
+        if (e.streamed) lines.push(streamedOutput(e, e.streamed, field));
+        else lines.push(`- ${field(e.id)}: exit=${e.exitCode}\n${field(e.output)}`);
       }
       lines.push(``);
     }
@@ -679,7 +681,7 @@ export class GateController {
     const files = candidate.fingerprint.files.map((f) => `${candidate.candidateId}:${f.path}`).slice(0, 20);
     lines.push(
       `Return your verdict ONLY through submit_gate_decision with schemaVersion 1, candidateId "${candidate.candidateId}", and one of: approve (advisories only); revise (at least one blocker); blocked (reason + missingPrerequisites). Advisory improvements alone must not force another round.`,
-      `Every finding's evidenceRefs entries must be exactly one of: "${candidate.candidateId}:answer" (the recorded answer text)${files.length > 0 ? `, a changed file such as ${files.map((f) => `"${f}"`).join(", ")}` : ""}${task.spec.checks.length > 0 ? `, or a check output such as "${task.spec.checks[0]!.id}:output"` : ""}.`,
+      `Every finding's evidenceRefs entries must be exactly one of: "${candidate.candidateId}:answer" (the recorded answer text)${files.length > 0 ? `, a changed file such as ${files.map(example).join(", ")}` : ""}${task.spec.checks.length > 0 ? `, or a check output such as ${example(`${task.spec.checks[0]!.id}:output`)}` : ""}.`,
     );
     // Oversized findings that forced a fresh start must not also prevent that start.
     if (findingsEnd > findingsStart && task.spec.reviewers[reviewerIndex]!.retain && !fitsReviewPrompt(lines.join("\n"))) {
