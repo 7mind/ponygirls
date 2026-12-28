@@ -496,8 +496,11 @@ Once intent is durable the run ends `passed` regardless of command result.
 up to 2000 characters of output. The end detail summarizes it. Read
 `status.onPassed` in `read_agent view=status`; if `omittedForSize` is set,
 the paged `view=reviews` report still includes the recorded output.
-Interrupt, close and orderly shutdown stop the job and record `interrupted`.
-An unconfirmed stop quarantines the writer. Recovery treats intent without
+Steering notices carry the outcome and exit evidence, not the command's
+output. Interrupt, close and orderly shutdown stop the job and record
+`interrupted` if cancellation wins. Even on the short path, a signal attempt
+or cancellation deadline is not proof of exit. An unconfirmed stop quarantines
+the writer; a confirmed pre-launch failure does not. Recovery treats intent without
 a terminal result as `uncertain`, never reruns it and does not restore a
 resumable review over it. A linked retry is a separate run, not a way to
 recover a missing receipt; it can execute the hook again.
