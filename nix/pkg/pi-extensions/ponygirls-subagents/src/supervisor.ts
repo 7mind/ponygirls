@@ -2489,6 +2489,7 @@ export class Supervisor implements GateHost {
       generation: rt.activeRun?.generation ?? null,
       grants: record.grants,
       workdir: alloc.workdir,
+      checkoutRoot: alloc.git?.workTree,
       writableRoot: alloc.writableRoot,
       sandbox: this.sandboxOf({ ...record, allocation: alloc }, alloc.readRoots, this.reviewerCandidateOf(record)),
     };

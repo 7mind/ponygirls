@@ -38,6 +38,8 @@ export interface BrokerCaller {
   grants: GrantSet;
   /** Directory tool jobs start in; relative paths resolve here. */
   workdir: string;
+  /** Effective Git root, which can differ from both cwd and writableRoot for in-place writers. */
+  checkoutRoot?: string;
   /** Tree write/edit may modify, or null (readers). */
   writableRoot: string | null;
   /** View inputs of a sandboxed caller; null runs its jobs on the host. */
@@ -253,7 +255,7 @@ export class ToolBroker {
     const executor = this.executorFor(spec);
     const committed = digest ? runner.done.then(async evidence => {
       if (this.disposed || this.hasPendingReceipts() || this.store.writeFailure() || (canDigest && !canDigest())) digest.cancel();
-      await digest.start(runner.endedCommand, spec, executor, caller.writableRoot ?? caller.workdir, this.agentDir ?? join(homedir(), ".pi", "agent"), this.limits);
+      await digest.start(runner.endedCommand, spec, executor, caller.checkoutRoot ?? caller.writableRoot ?? caller.workdir, this.agentDir ?? join(homedir(), ".pi", "agent"), this.limits);
       commit(evidence);
     }) : runner.done.then(commit);
     const ready = digest ? Promise.race([committed, digest.earlyReply]) : committed;

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -522,6 +523,24 @@ function digestFixture(t: TestContext, options: Partial<SupervisorOptions>) {
 }
 
 const digestCommand = { ...spawn, command: "printf 'first and last'; exit 7", digest: "report" };
+
+test("an in-place writer resolves digest names at the Git root but paths at its nested cwd", async t => {
+  const root = testDir("sa-digest-checkout-"), cwd = join(root, "nested");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, timeout: 5000 });
+  git("init", "-q");
+  git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "base", "--allow-empty");
+  for (const [dir, marker] of [[root, "root"], [cwd, "nested"]] as const) {
+    const path = join(dir, ".pi", "digests");
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, "report"), `#!${resolveExe("bash")}\nprintf '%s:%s' ${marker} "$BG_CWD"`, { mode: 0o700 });
+  }
+  const { writer } = fixture(t, { governor: () => ({ ...testGovernor(), cwd }) });
+  const w = await writer("nested");
+  for (const [digest, marker] of [["report", "root"], ["./.pi/digests/report", "nested"]] as const) {
+    const { id } = await call(w, { ...digestCommand, digest });
+    assert.equal((await call(w, wait(id))).digest.text, `${marker}:${cwd}`);
+  }
+});
 
 test("one digest at the running cap is reused by wait and terminate, never run by list or read", async t => {
   const { sup, writer, program, cwd } = digestFixture(t, { backgroundLimits: { perAgent: 1, total: 1, logBytes: 5 } });
