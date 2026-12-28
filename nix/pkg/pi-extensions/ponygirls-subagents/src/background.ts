@@ -1,5 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import { closeSync, constants, openSync, readSync, writeSync } from "node:fs";
+import defaults from "./background-defaults.json" with { type: "json" };
 import { err } from "./errors.ts";
 import { TASK_STOP_BOUND_MS, type ToolExecutor, type ToolJobResult, type ToolJobSpec } from "./sandbox.ts";
 
@@ -12,9 +13,32 @@ export interface BackgroundLimits {
   tailLines: number;
 }
 
-export const BACKGROUND_LIMITS: BackgroundLimits = {
-  perAgent: 4, total: 16, lifetimeMs: 2 * 60 * 60_000, logBytes: 16 * 1024 * 1024, tailBytes: 2048, tailLines: 30,
-};
+export type BackgroundTaskPolicy = typeof defaults;
+const MAX_BACKGROUND_LIMIT = 2_147_483_647;
+
+export function validateBackgroundLimit(name: string, value: unknown): void {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0 || value > MAX_BACKGROUND_LIMIT) {
+    throw err("INVALID", `invalid background limit ${name}: expected an integer from 1 to ${MAX_BACKGROUND_LIMIT}`);
+  }
+}
+
+export function backgroundTaskPolicy(raw: unknown): BackgroundTaskPolicy {
+  if (raw === undefined) return { ...defaults };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw err("INVALID", "backgroundTasks must be an object");
+  for (const [name, value] of Object.entries(raw)) {
+    if (!Object.hasOwn(defaults, name)) throw err("INVALID", `unknown backgroundTasks.${name}`);
+    validateBackgroundLimit(name, value);
+  }
+  const limits = { ...defaults, ...raw };
+  if (limits.perAgent > limits.total) throw err("INVALID", "backgroundTasks.perAgent must not exceed total");
+  return limits;
+}
+
+export function backgroundLimits(policy: BackgroundTaskPolicy): BackgroundLimits {
+  return { perAgent: policy.perAgent, total: policy.total, lifetimeMs: policy.maxLifetimeMs, logBytes: policy.logMaxBytes, tailBytes: 2048, tailLines: 30 };
+}
+
+export const BACKGROUND_LIMITS = backgroundLimits(defaults);
 
 export interface TaskEvidence {
   state: "completed" | "failed" | "terminated" | "timed_out" | "uncertain";

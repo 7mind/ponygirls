@@ -33,6 +33,15 @@ function limitsFrom(t: TestContext, policy: unknown): SchedulerLimits {
   return withPolicyFile(t, policy, () => loadPolicy().schedulerLimits);
 }
 
+test("background task limits reject invalid, unknown and misordered overrides at policy load", t => {
+  for (const backgroundTasks of [null, [], "4", { perAgent: 0 }, { total: 2.5 }, { logBytes: 1 }, { logMaxBytes: "42" },
+    { maxLifetimeMs: 2 ** 31 }, { perAgent: 3, total: 2 }, { total: 1 }, { perAgent: 100 }]) {
+    assert.throws(() => withPolicyFile(t, { backgroundTasks }, loadPolicy), /INVALID.*background/);
+  }
+  const { policy } = withPolicyFile(t, { backgroundTasks: { perAgent: 1, total: 1, logMaxBytes: 7 } }, loadPolicy);
+  assert.deepEqual(policy.backgroundTasks, { ...withPolicyFile(t, null, loadPolicy).policy.backgroundTasks, perAgent: 1, total: 1, logMaxBytes: 7 });
+});
+
 // -- policy parsing ---------------------------------------------------------------
 
 test("absent policy file and absent keys keep the default limits", (t) => {

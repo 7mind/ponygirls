@@ -19,7 +19,7 @@ import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { newerModelIn, type ModelIdentity } from "../../model-generations.ts";
-import type { BackgroundLimits } from "./background.ts";
+import { backgroundLimits, type BackgroundLimits } from "./background.ts";
 import { normalizeArgs, ToolBroker, type BackgroundTask, type BrokerCaller, type CallerSandbox, type ToolExecutors } from "./broker.ts";
 import { err, type SubagentsError } from "./errors.ts";
 import { historyPath, nativeHistoryId, openRegisteredHistoryFile, publicHistorySource, readRegisteredHistoryPage, reconstructedHistoryPrefix, type HistoryFeed, type RegisteredHistorySource } from "./history.ts";
@@ -673,7 +673,7 @@ export class Supervisor implements GateHost {
       const runtimePath = sandboxRuntimePath(process.env["PATH"] ?? "", homedir());
       const hostEnv: Record<string, string> = {};
       for (const [k, v] of Object.entries(process.env)) if (v !== undefined) hostEnv[k] = v;
-      this.broker = new ToolBroker(executors, this.store, runtimePath, { PATH: [...runtimePath, "/usr/bin", "/bin"].join(":") }, hostEnv, this.sharedOpIds, { rootDir: this.rootDir, limits: options.backgroundLimits });
+      this.broker = new ToolBroker(executors, this.store, runtimePath, { PATH: [...runtimePath, "/usr/bin", "/bin"].join(":") }, hostEnv, this.sharedOpIds, { rootDir: this.rootDir, limits: { ...backgroundLimits(this.policy.backgroundTasks), ...options.backgroundLimits } });
       this.externalDispatcher = new GoverningToolDispatcher(
         this.store,
         () => this.opts.governingRegistry?.() ?? null,

@@ -24,6 +24,7 @@
  * name; it is accepted only inside a root this policy lists.
  */
 
+import { backgroundTaskPolicy, type BackgroundTaskPolicy } from "./background.ts";
 import { err } from "./errors.ts";
 import { DEFAULT_LIMITS, type SchedulerLimits } from "./scheduler.ts";
 import { ISOLATION_LEVELS, type AgentProfile, type GrantSet, type Isolation, type RepoGrant } from "./types.ts";
@@ -80,6 +81,7 @@ export interface SupervisorPolicy {
    * against the governing session's current callable tools at each edge.
    */
   allowedTools: string[];
+  backgroundTasks: BackgroundTaskPolicy;
   /**
    * Pooled writer-worktree root (absolute host path) or null for the
    * default `<agentBaseDir>/subagents/<sessionId>/worktrees` layout.
@@ -129,6 +131,7 @@ export function defaultSupervisorPolicy(): SupervisorPolicy {
     gateMaxRoundsCeiling: 3,
     toolNetwork: false,
     allowedTools: [],
+    backgroundTasks: backgroundTaskPolicy(undefined),
     worktreeRoot: null,
     workspaceOwnerCheckoutAllowed: false,
   };

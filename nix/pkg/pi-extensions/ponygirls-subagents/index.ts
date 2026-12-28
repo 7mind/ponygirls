@@ -26,6 +26,7 @@ import type { PromptCacheRequest } from "./src/cache-window.ts";
 import { requestPromptCachePreference } from "../prompt-cache-preference.ts";
 import type { GateSpecInput, ReviewSpecInput } from "./src/gate.ts";
 import { instructionsFromPromptOptions, parseSelection } from "./src/instructions.ts";
+import { backgroundTaskPolicy } from "./src/background.ts";
 import { SCHEDULER_LIMIT_KEYS, defaultSupervisorPolicy, validateAllowedTools, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
 import { DEFAULT_LIMITS, type SchedulerLimits } from "./src/scheduler.ts";
 import { BackendRegistry, registerBackendHost } from "./src/backends.ts";
@@ -116,6 +117,7 @@ export function loadPolicy(): LoadedPolicy {
   // a present value must be an absolute path (relative/empty/NUL rejected
   // visibly, never a silent home fallback).
   policy.worktreeRoot = validateWorktreeRoot(raw.worktreeRoot);
+  policy.backgroundTasks = backgroundTaskPolicy(raw.backgroundTasks);
   const schedulerLimits = validateSchedulerLimits(raw);
   const schedulerOverrides = Object.fromEntries(SCHEDULER_LIMIT_KEYS.filter(key => raw[key] !== undefined).map(key => [key, schedulerLimits[key]]));
   policy.revision += 1;

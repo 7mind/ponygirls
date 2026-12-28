@@ -70,6 +70,21 @@ test("a wildcard cannot delegate the governing bg_task; no-shell writers, reader
   await deny(byAgent(reviewer)[0]!);
 });
 
+test("policy limits bound running jobs, lifetime and output; constructor limits take precedence per field", async t => {
+  const policy = defaultSupervisorPolicy();
+  policy.backgroundTasks = { perAgent: 1, total: 2, maxLifetimeMs: 60_000, logMaxBytes: 3 };
+  const { writer } = fixture(t, { policy, backgroundLimits: { total: 3 } });
+  const one = await writer("one"), two = await writer("two"), three = await writer("three"), four = await writer("four");
+  assert.match((await one.call("bg_task", { ...spawn, timeout_ms: 60_001 })).content, /lifetimeMs/);
+  const { id } = await call(one, { ...spawn, command: "printf abcdef" });
+  assert.equal((await call(one, wait(id))).logBytes, 3);
+  await call(one, spawn);
+  assert.match((await one.call("bg_task", spawn)).content, /perAgent/);
+  await call(two, spawn);
+  await call(three, spawn);
+  assert.match((await four.call("bg_task", spawn)).content, /total/);
+});
+
 test("tasks and caps belong to the authenticated generation and release on a confirmed termination", async t => {
   const { sup, writer } = fixture(t, { backgroundLimits: { total: 2, perAgent: 1 } });
   const one = await writer("one"), two = await writer("two"), three = await writer("three");
