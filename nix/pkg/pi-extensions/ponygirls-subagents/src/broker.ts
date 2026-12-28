@@ -28,6 +28,7 @@ import { BACKGROUND_LIMITS, TaskRunner, validateBackgroundLimit, type Background
 import { BG_TASK, SHELL_TOOL, TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs, type BackgroundArgs } from "./tools.ts";
 import { checkoutDirectories, directoryIdentity, type WorkspaceAncestor, type WorkspaceCorridor, type WorkspaceReaderInput } from "../../child-context/filesystem.ts";
 import type { SandboxView, ToolExecutor, ToolJobResult, ToolJobSpec } from "./sandbox.ts";
+import { RunTaskSummaries } from "./run-tasks.ts";
 import type { RunStore } from "./store.ts";
 import type { AgentId, GrantSet, OperationId } from "./types.ts";
 
@@ -110,6 +111,7 @@ export class ToolBroker {
   private store: RunStore;
   private jobs = new Map<OperationId, OwnedJob>();
   private sharedIds: Set<OperationId>;
+  readonly runTasks = new RunTaskSummaries();
   private readonly groups = new Map<AgentId, TaskGroup>();
   private readonly taskCharges = new Map<OperationId, AgentId>();
   private readonly limits: BackgroundLimits;
@@ -233,8 +235,8 @@ export class ToolBroker {
     if (this.taskCharges.size >= this.limits.total) throw err("CAPACITY_EXCEEDED", `total (${this.limits.total}) running tasks`);
     this.sharedIds.add(operationId);
     const digest = args.digest === undefined ? undefined : new DigestSession(args.digest);
-    this.store.append("tool.intent", { operationId, agentId, taskRunId, generation, tool: BG_TASK, backgroundId: id, label: args.label,
-      ...(digest ? { digest: digest.name } : {}) });
+    this.runTasks.record(this.store.append("tool.intent", { operationId, agentId, taskRunId, generation, tool: BG_TASK, backgroundId: id, label: args.label,
+      ...(digest ? { digest: digest.name } : {}) }));
     let spec: ToolJobSpec;
     try {
       if (!group) {
@@ -243,8 +245,8 @@ export class ToolBroker {
       }
       spec = this.jobSpec(this.taskView(caller), caller.writableRoot, operationId, ["bash", "-c", args.command], caller.workdir, null, timeoutMs);
     } catch (e) {
-      this.store.append("tool.outcome", { operationId, backgroundId: id, status: "error", error: String(e).slice(0, 500),
-        ...(digest ? { digest: { name: digest.name, status: "not_run" } } : {}) });
+      this.runTasks.record(this.store.append("tool.outcome", { operationId, backgroundId: id, status: "error", error: String(e).slice(0, 500),
+        ...(digest ? { digest: { name: digest.name, status: "not_run" } } : {}) }));
       throw e;
     }
     const runner = new TaskRunner(args.label, join(group.directory, `${id}.log`), caller.workdir, this.limits);
@@ -253,7 +255,7 @@ export class ToolBroker {
       const status = evidence.state === "uncertain" || digest?.uncertain ? "uncertain" : evidence.state === "completed" ? "ok" : "error";
       const body = { operationId, backgroundId: id, status, ...runner.summary(),
         ...(digest ? { digest: { name: digest.name, status: digest.result!.status } } : {}) };
-      try { this.store.append("tool.outcome", body); }
+      try { this.runTasks.record(this.store.append("tool.outcome", body)); }
       catch (e) {
         this.retainReceipt(operationId, { ...body, phase: "background-commit-failed", error: String(e).slice(0, 500) });
         throw e;

@@ -83,7 +83,7 @@ export interface WorkspaceManager {
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
 /** No hooks, fsmonitor commands, or untracked caches when the host runs git. */
-const GIT_HARDENING = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
+export const GIT_HARDENING = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
 
 /**
  * Repo IDs that keep their verbatim physical leaf name: single path
@@ -114,9 +114,9 @@ export function stagedWorktreeLeaf(leaf: string): { base: string; agentId: strin
 }
 
 /** Host environment without inherited GIT_* overrides. */
-function gitEnv(): Record<string, string> {
+export function gitEnv(host: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
+  for (const [k, v] of Object.entries(host)) {
     if (v !== undefined && !k.startsWith("GIT_")) env[k] = v;
   }
   env["GIT_OPTIONAL_LOCKS"] = "0";
@@ -124,7 +124,7 @@ function gitEnv(): Record<string, string> {
 }
 
 function runGit(args: string[], cwd: string): { ok: true; out: string } | { ok: false; message: string } {
-  const r = spawnSync("git", [...GIT_HARDENING, ...args], { cwd, env: gitEnv(), encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
+  const r = spawnSync("git", [...GIT_HARDENING, ...args], { cwd, env: gitEnv(process.env), encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
   if (r.error) return { ok: false, message: (r.error as Error).message };
   if (r.status !== 0) return { ok: false, message: (r.stderr ?? "").trim() || `git exited ${r.status}` };
   return { ok: true, out: r.stdout ?? "" };
@@ -237,7 +237,7 @@ export class GitWorkspaceManager implements WorkspaceManager {
 }
 
 /** Parse `git status --porcelain=v1 -z --no-renames` (NUL-separated, unquoted). */
-function parsePorcelainZ(out: string): Array<{ code: string; path: string }> {
+export function parsePorcelainZ(out: string): Array<{ code: string; path: string }> {
   const entries: Array<{ code: string; path: string }> = [];
   for (const raw of out.split("\0")) {
     if (raw.length < 4) continue;

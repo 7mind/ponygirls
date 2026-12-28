@@ -40,7 +40,7 @@ import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./pro
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
 import { BwrapToolExecutor, HostToolExecutor, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
-import { backgroundArgs, toolSetDescription, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
+import { backgroundArgs, toolSetDescription, TOOL_RESULT_MAX, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
 import type {
   AgentId,
   AgentRecord,
@@ -75,11 +75,14 @@ import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, rel
 import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from "./cache-window.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
+import { factsView, ProcessWorkspaceObserver, RunObservations, type FactsView, type TaskFacts, type WorkspaceObserver } from "./observations.ts";
+import { validateScope } from "./scope.ts";
 import { AgentReferences, type ReadArgs } from "./references.ts";
 
 export type CallerId = AgentId | "governor" | "user";
 
 export interface SpawnParams {
+  scope?: string[];
   tools?: string[];
   taskName: string;
   message: string;
@@ -130,6 +133,7 @@ export interface SpawnResult extends ModelView {
 }
 
 export interface AgentView extends ModelView {
+  lastFacts?: FactsView;
   /** Volatile root health; observed agent state may predate this failure. */
   storageFailure?: StoreFailure;
   id: AgentId;
@@ -304,6 +308,8 @@ interface ActiveRun {
 
 interface AgentRuntime {
   record: AgentRecord;
+  /** Physical workspace proven at launch; the journal path can be a retired pool alias. */
+  workerTree?: string;
   context: ChildContextReceipts;
   thinkingLevel: ObservedThinkingLevel;
   parentModel: Model<Api> | null;
@@ -318,7 +324,7 @@ interface AgentRuntime {
   queue: QueuedTask[];
   activeRun: ActiveRun | null;
   /** Latest terminal result (deliverable text kept apart from outcome detail). */
-  lastResult: ({ taskRunId: TaskRunId; outcome: string; detail: string } & RetainedText) | null;
+  lastResult: ({ taskRunId: TaskRunId; outcome: string; detail: string; facts?: TaskFacts | { pending: true } } & RetainedText) | null;
   /** Deliverable text of the latest settled generation (its inline prefix is the gate's candidate answer). */
   lastText: ({ taskRunId: TaskRunId } & RetainedText) | null;
   usage: UsageTotals;
@@ -418,6 +424,7 @@ export interface SupervisorOptions {
   backgroundLimits?: Partial<BackgroundLimits>;
   executors?: ToolExecutors;
   workspace?: WorkspaceManager;
+  workspaceObserver?: WorkspaceObserver;
   workerPath?: string;
   sdkRoot?: string | null;
   deterministic?: boolean;
@@ -563,6 +570,7 @@ export class Supervisor implements GateHost {
   private paths = new PathRegistry();
   private broker!: ToolBroker;
   private workspace!: WorkspaceManager;
+  private observations!: RunObservations;
   private agents = new Map<AgentId, AgentRuntime>();
   private messages = new Map<MessageId, MailboxMessage>();
   private questions = new Map<MessageId, PendingQuestion>();
@@ -704,6 +712,7 @@ export class Supervisor implements GateHost {
         },
       );
       this.workspace = options.workspace ?? new GitWorkspaceManager();
+      this.observations = new RunObservations(options.workspaceObserver ?? new ProcessWorkspaceObserver(hostEnv));
       this.epoch = randomUUID();
       this.gate = new GateController(this);
       this.opts = options;
@@ -805,6 +814,7 @@ export class Supervisor implements GateHost {
             createdEntryId: (b["requestId"] as string) ?? "",
             nativeSessionPath: null,
             grants: replayGrants,
+            ...(b["scope"] === undefined ? {} : { scope: validateScope(b["scope"]) }),
             // Journals written before prepared workspaces carry no flag: extension-made.
             allocation: { ...(b["allocation"] as WorkspaceAllocation), external: (b["allocation"] as { external?: unknown } | undefined)?.external === true },
             ...(b["childContext"] === undefined ? {} : { childContext: parseContextStart(b["childContext"]) }),
@@ -908,10 +918,20 @@ export class Supervisor implements GateHost {
           settledRuns.set(b["taskRunId"] as string, { agentId: b["agentId"] as string, outcome: (b["outcome"] as string) ?? "failed", error: (b["error"] as string) ?? "" });
           break;
         }
+        case "tool.intent":
+        case "tool.outcome":
+          this.broker.runTasks.record(r);
+          break;
+        case "task.facts": {
+          const last = this.agents.get(b["agentId"] as string)?.lastResult;
+          if (last && last.taskRunId === b["taskRunId"]) last.facts = b as unknown as TaskFacts;
+          break;
+        }
         case "task.terminal": {
           const agentId = b["agentId"] as string;
           const taskRunId = b["taskRunId"] as string;
           const outcome = (b["outcome"] as string) ?? "failed";
+          this.broker.runTasks.take(taskRunId);
           if (taskRunId) this.terminalRuns.set(taskRunId, { agentId, outcome });
           const rt = this.agents.get(agentId);
           if (rt && taskRunId) {
@@ -1329,6 +1349,7 @@ export class Supervisor implements GateHost {
 
   async shutdown(): Promise<void> {
     this.suspended = true;
+    this.observations.shutdown();
     // Retire broker journal ownership up front: detached late paths from
     // this owner (abort settlements, receipt flushes) must not append
     // behind whoever acquires the root next. cancelJobs records below are
@@ -1699,6 +1720,8 @@ export class Supervisor implements GateHost {
       // Validate everything before charging capacity or creating anything.
       if (!params.taskName || !params.message) throw err("INVALID", "spawn requires taskName and message");
       if (params.profile !== "reader" && params.profile !== "writer") throw err("INVALID", "profile must be reader/writer");
+      const scope = params.scope === undefined ? undefined : validateScope(params.scope);
+      if (scope !== undefined && params.profile !== "writer") throw err("INVALID", "scope requires a writer");
       const parentRt = isGovernor(caller) ? null : this.agents.get(caller);
       if (!isGovernor(caller) && !parentRt) throw err("NOT_FOUND", "caller unknown");
       if (!isGovernor(caller) && this.gate.isReviewer(caller)) throw err("FORBIDDEN", "managed reviewer cannot delegate");
@@ -1766,6 +1789,7 @@ export class Supervisor implements GateHost {
       if (prepared === null && isolation === "worktree" && params.profile === "writer" && !checkout) {
         throw err("WORKSPACE_UNAVAILABLE", `worktree isolation needs a git checkout with a commit at ${ownerWorkdir}`);
       }
+      if (scope !== undefined && isolation === "none" && !checkout) throw err("INVALID", "scope requires a writable Git workspace");
       if (gateSpec && params.profile === "writer" && isolation === "none" && !checkout) {
         throw err("INVALID", `a gated writer needs a git checkout to fingerprint; ${ownerWorkdir} is not one`);
       }
@@ -1865,6 +1889,7 @@ export class Supervisor implements GateHost {
             createdEntryId: requestId,
             nativeSessionPath: null,
             grants: granted.grants,
+            ...(scope !== undefined ? { scope } : {}),
             allocation,
             ...(childContext ? { childContext } : {}),
             instructions,
@@ -1898,6 +1923,7 @@ export class Supervisor implements GateHost {
             requestId,
             digest,
             grants: granted.grants,
+            ...(scope !== undefined ? { scope } : {}),
             allocation,
             ...(childContext ? { childContext } : {}),
             instructions,
@@ -3092,7 +3118,9 @@ export class Supervisor implements GateHost {
   }
 
   private workdirOf(rt: AgentRuntime): string {
-    return this.effectiveAllocation(rt.record).workdir;
+    const allocation = this.effectiveAllocation(rt.record);
+    rt.workerTree = allocation.git?.workTree;
+    return allocation.workdir;
   }
 
   /** Launch the worker process and accept initial input (runnable lease held). */
@@ -3759,6 +3787,7 @@ export class Supervisor implements GateHost {
         return this.refs.spawned(await this.spawn(caller, {
           taskName: str("task_name"),
           tools: args["tools"] as SpawnParams["tools"],
+          scope: args["scope"] as SpawnParams["scope"],
           message: str("message"),
           profile: str("profile") as "reader" | "writer",
           isolation: args["isolation"] === undefined ? undefined : str("isolation") as Isolation,
@@ -4239,9 +4268,32 @@ export class Supervisor implements GateHost {
     }
     rt.queue = rt.queue.filter((q) => q.id !== taskRunId);
     rt.lastResult = { taskRunId, outcome, detail, ...retained };
+    if (rt.record.profile === "writer") this.scheduleFacts(rt, taskRunId);
     this.notifyChanged();
     this.pumpQueue(rt);
     this.resumeOwnerAfterDescendant(rt);
+  }
+
+  private scheduleFacts(rt: AgentRuntime, taskRunId: TaskRunId): void {
+    const publish = (facts: TaskFacts) => {
+      if (this.disposed) return;
+      try {
+        this.store.append("task.facts", { agentId: rt.record.id, taskRunId, ...facts });
+        if (rt.lastResult?.taskRunId === taskRunId) rt.lastResult.facts = facts;
+      } catch {
+        if (rt.lastResult?.taskRunId === taskRunId) rt.lastResult.facts = { ...facts, workspace: { unavailable: "not collected" } };
+      }
+      if (!this.suspended) this.detached(() => { if (!this.disposed) this.notifyChanged(); });
+    };
+    try {
+      const tasks = this.broker.runTasks.take(taskRunId);
+      if (!tasks && !rt.record.allocation.git) return;
+      rt.lastResult!.facts = { pending: true };
+      this.observations.start(rt.record, rt.workerTree, taskRunId, tasks ?? { tasks: [], tasksOmitted: 0, tasksFailed: 0 }, publish);
+    } catch {
+      // Even registration failure must not write or throw on the terminal path.
+      queueMicrotask(() => publish({ workspace: { unavailable: "not collected" }, tasks: [], tasksOmitted: 0, tasksFailed: null, tasksIncomplete: true }));
+    }
   }
 
   /** Dispatch the next queued task to a loaded idle worker (runnable lease required). */
@@ -4711,7 +4763,7 @@ export class Supervisor implements GateHost {
     this.sweepExpiredQuestions();
     const out: AgentView[] = [];
     for (const rt of this.agents.values()) {
-      if (this.visibleTo(caller, rt.record)) out.push(this.viewOf(rt));
+      if (this.visibleTo(caller, rt.record)) out.push(this.viewOf(rt, "list"));
     }
     out.sort((a, b) => (a.path < b.path ? -1 : 1));
     return out;
@@ -4781,7 +4833,7 @@ export class Supervisor implements GateHost {
 
   read(caller: CallerId, target: AgentId, view: "status" | "result" | "reviews" | "events", cursor: number, limit: number, taskRunId: TaskRunId | null): ReadResult {
     const rt = this.visibleAgent(caller, target, taskRunId);
-    if (view === "status") return { status: this.viewOf(rt), result: null, events: [], cursor };
+    if (view === "status") return { status: this.viewOf(rt, "status"), result: null, events: [], cursor };
     if (view === "result") return this.readResult(caller, target, taskRunId, { offset: 0, length: RESULT_TEXT_MAX }, cursor);
     if (view === "reviews") return this.readReviews(caller, target, taskRunId, { offset: 0, length: RESULT_TEXT_MAX }, cursor);
     if (view !== "events") throw err("INVALID", "view must be status, result, reviews, or events");
@@ -6312,7 +6364,7 @@ export class Supervisor implements GateHost {
     }
   }
 
-  private viewOf(rt: AgentRuntime): AgentView {
+  private viewOf(rt: AgentRuntime, facts?: "status" | "list"): AgentView {
     const r = rt.record;
     let openQuestion: AgentView["openQuestion"] = null;
     for (const q of this.questions.values()) {
@@ -6327,6 +6379,7 @@ export class Supervisor implements GateHost {
       isolation: r.grants.isolation,
       workdir: r.allocation.workdir,
       externalTools: [...(r.grants.externalTools ?? [])],
+      ...(facts && rt.lastResult?.facts ? { lastFacts: factsView(rt.lastResult.facts, facts === "status") } : {}),
       ...modelView(rt),
       observed: r.observed,
       desiredLifecycle: r.desiredLifecycle,
@@ -6357,8 +6410,7 @@ function assertGateFits(spec: NormalizedGateSpec, writer: boolean): void {
   }
 }
 
-/** Tool results returned to a child are bounded; a cut is always marked. */
-export const TOOL_RESULT_MAX = 24_000;
+export { TOOL_RESULT_MAX };
 
 function isDigesting(task: BackgroundTask): boolean {
   return task.runner.evidence !== null && task.digest?.result === null;
