@@ -19,7 +19,8 @@ import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { newerModelIn, type ModelIdentity } from "../../model-generations.ts";
-import { ToolBroker, type BrokerCaller, type CallerSandbox, type ToolExecutors } from "./broker.ts";
+import type { BackgroundLimits } from "./background.ts";
+import { normalizeArgs, ToolBroker, type BackgroundTask, type BrokerCaller, type CallerSandbox, type ToolExecutors } from "./broker.ts";
 import { err, type SubagentsError } from "./errors.ts";
 import { historyPath, nativeHistoryId, openRegisteredHistoryFile, publicHistorySource, readRegisteredHistoryPage, reconstructedHistoryPrefix, type HistoryFeed, type RegisteredHistorySource } from "./history.ts";
 import type { Api, CacheRetention, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
@@ -39,7 +40,7 @@ import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./pro
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
 import { BwrapToolExecutor, HostToolExecutor, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
-import { CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
+import { backgroundArgs, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
 import type {
   AgentId,
   AgentRecord,
@@ -289,7 +290,12 @@ interface PreparedTicket {
   description: unknown;
 }
 
+type BackgroundWake = "ended" | "timeout" | "cache_window" | "steer" | "interrupt";
+
 interface ActiveRun {
+  started?: boolean;
+  settling?: boolean;
+  backgroundWait?: { id: string; wake(reason: BackgroundWake): void };
   taskRunId: TaskRunId;
   generation: number;
   interruptRequested: boolean;
@@ -408,6 +414,7 @@ export interface SupervisorOptions {
   backends?: () => BackendRegistry;
   /** Admission capacity (index.ts passes the policy file's validated limits); depth comes from policy.maxDepth only. */
   schedulerLimits?: Partial<SchedulerLimits>;
+  backgroundLimits?: Partial<BackgroundLimits>;
   executors?: ToolExecutors;
   workspace?: WorkspaceManager;
   workerPath?: string;
@@ -666,7 +673,7 @@ export class Supervisor implements GateHost {
       const runtimePath = sandboxRuntimePath(process.env["PATH"] ?? "", homedir());
       const hostEnv: Record<string, string> = {};
       for (const [k, v] of Object.entries(process.env)) if (v !== undefined) hostEnv[k] = v;
-      this.broker = new ToolBroker(executors, this.store, runtimePath, { PATH: [...runtimePath, "/usr/bin", "/bin"].join(":") }, hostEnv, this.sharedOpIds);
+      this.broker = new ToolBroker(executors, this.store, runtimePath, { PATH: [...runtimePath, "/usr/bin", "/bin"].join(":") }, hostEnv, this.sharedOpIds, { rootDir: this.rootDir, limits: options.backgroundLimits });
       this.externalDispatcher = new GoverningToolDispatcher(
         this.store,
         () => this.opts.governingRegistry?.() ?? null,
@@ -1339,7 +1346,9 @@ export class Supervisor implements GateHost {
       }
       for (const rt of this.agents.values()) {
         attempt(() => { rt.leaseWaitCancel?.(); rt.leaseWaitCancel = null; });
+        rt.activeRun?.backgroundWait?.wake("interrupt");
         try { await this.broker.cancelJobs(rt.record.id); } catch (e) { failures.push(e); }
+        this.broker.retireBackground(rt.record.id);
         attempt(() => this.externalDispatcher.fenceAgentNow(rt.record.id, "root shutdown; effect unconfirmed"));
         attempt(() => this.purgePreparedTickets(rt.record.id));
         attempt(() => {
@@ -2985,7 +2994,10 @@ export class Supervisor implements GateHost {
     rt.record.residency = "loaded";
     worker.setEventHandler((event) => {
       this.detached(() => {
-        if (rt.worker === worker) { this.onWorkerEvent(rt, event); this.notifyHistory(); }
+        if (rt.worker !== worker) return;
+        const draining = this.onWorkerEvent(rt, event);
+        if (draining) return draining.then(() => this.notifyHistory());
+        this.notifyHistory();
       });
     });
     worker.setToolRequestHandler(async (payload, envelope) => this.onToolRequest(rt, worker, payload, envelope));
@@ -3020,6 +3032,7 @@ export class Supervisor implements GateHost {
     const tools: string[] = [...FILE_TOOLS];
     if (rt.record.profile === "writer" && rt.record.allocation.writableRoot) tools.push(...WRITE_TOOLS);
     if (grants.shell) tools.push(SHELL_TOOL);
+    if (grants.shell && grants.tools.includes(SHELL_TOOL) && rt.record.profile === "writer") tools.push(BG_TASK);
     tools.push(...CHILD_CONTROL_TOOLS);
     if (grants.nesting && rt.record.depth < grants.maxDepth) tools.push(...DELEGATION_TOOLS);
     // Host isolation only: sandbox never gains parent external capabilities.
@@ -3038,7 +3051,7 @@ export class Supervisor implements GateHost {
     const tools = this.childTools(rt, rt.record.grants);
     // Preserved parent schemas/descriptions for external proxies (no generic catchall).
     const externalDefs = this.externalDefinitions(
-      tools.filter((name) => (rt.record.grants.externalTools ?? []).includes(name)),
+      tools.filter((name) => name !== BG_TASK && (rt.record.grants.externalTools ?? []).includes(name)),
     );
     return {
       taskText,
@@ -3137,7 +3150,7 @@ export class Supervisor implements GateHost {
 
   // -- worker event intake -----------------------------------------------------
 
-  private onWorkerEvent(rt: AgentRuntime, event: WorkerEvent): void {
+  private onWorkerEvent(rt: AgentRuntime, event: WorkerEvent): void | Promise<void> {
     // Late ORIGINAL-usage receipts bypass both the generation fence and
     // the reviewer early-return below: they carry their own captured
     // (agent, task, generation) identity, and losing them merely to a
@@ -3190,8 +3203,7 @@ export class Supervisor implements GateHost {
         break;
       case "settled":
         rt.streaming = null;
-        this.finalizeGeneration(rt, String(event.detail["status"] ?? "failed"), this.finalText(rt, event.detail), String(event.detail["error"] ?? ""), event.detail["usage"] as UsageDetail | undefined);
-        break;
+        return this.finalizeGeneration(rt, String(event.detail["status"] ?? "failed"), this.finalText(rt, event.detail), String(event.detail["error"] ?? ""), event.detail["usage"] as UsageDetail | undefined);
       default:
         break;
     }
@@ -3204,6 +3216,7 @@ export class Supervisor implements GateHost {
     rt.record.residency = "unloaded";
     rt.leaseWaitCancel?.();
     rt.leaseWaitCancel = null;
+    rt.activeRun?.backgroundWait?.wake("interrupt");
     this.cancelCallerWaits(rt.record.id);
     await this.cancelPendingSpawns(rt.record.id);
     const why = `worker exited (code ${info.code ?? "-"}, signal ${info.signal ?? "-"})`;
@@ -3225,7 +3238,8 @@ export class Supervisor implements GateHost {
       // retirement; control-quiescent afterwards, effects still unknown —
       // a later task may proceed after terminal UNCERTAIN in host scope).
       await this.externalDispatcher.fenceAgent(rt.record.id, "worker exited; effect unconfirmed");
-      this.finalizeGeneration(rt, totalCancelled > 0 ? "uncertain" : "failed", NO_FINAL_TEXT, why, { ...(rt.usageSnapshot ?? {}), unknown: true });
+      const draining = this.finalizeGeneration(rt, totalCancelled > 0 ? "uncertain" : "failed", NO_FINAL_TEXT, why, { ...(rt.usageSnapshot ?? {}), unknown: true });
+      if (draining) await draining;
     }
     rt.record.detail = why;
     this.releaseResident(rt);
@@ -3470,7 +3484,7 @@ export class Supervisor implements GateHost {
     if (rt.activeRun.generation !== envGen) {
       return { ok: false, code: "STALE_GENERATION", error: "STALE_GENERATION: execution generation superseded" };
     }
-    if (rt.activeRun.interruptRequested) {
+    if (rt.activeRun.interruptRequested || rt.activeRun.settling || rt.activeRun.backgroundWait) {
       return { ok: false, code: "NOT_RUNNING", error: "NOT_RUNNING: the generation is being interrupted" };
     }
     if (record.desiredLifecycle === "closed") {
@@ -3512,7 +3526,7 @@ export class Supervisor implements GateHost {
     if (envelope?.executionGeneration != null && rt.activeRun.generation !== envelope.executionGeneration) {
       return { content: "STALE_GENERATION: execution generation superseded", isError: true };
     }
-    if (rt.activeRun.interruptRequested) return { content: "NOT_RUNNING: the generation is being interrupted", isError: true };
+    if (rt.activeRun.interruptRequested || rt.activeRun.settling) return { content: "NOT_RUNNING: the generation is being interrupted", isError: true };
     if (payload.usage) {
       rt.usageSnapshot = payload.usage;
       const contextTokens = normalizeContextTokens(payload.usage.contextTokens);
@@ -3552,6 +3566,12 @@ export class Supervisor implements GateHost {
       // commit): no NEW native effects until explicit reconciliation.
       const billingHold = this.admissionHoldError();
       if (billingHold) return { content: `${billingHold.code}: ${billingHold.message}`, isError: true };
+      if (payload.tool === BG_TASK) {
+        const run = rt.activeRun;
+        if (!run.started || run.taskRunId !== envelope?.taskRunId || run.generation !== envelope.executionGeneration ||
+            record.desiredLifecycle !== "open" || rt.quarantined) throw err("STALE_GENERATION", "background task needs a live authenticated run");
+        return { content: await this.childBackground(rt, run, caller, payload), isError: false };
+      }
       if (([...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL] as readonly string[]).includes(payload.tool)) {
         const result = await this.nativeTool(rt, caller, payload.tool, payload.args, payload.toolCallId, envelope?.taskRunId === rt.activeRun.taskRunId && envelope?.executionGeneration === rt.activeRun.generation);
         const text = result.timedOut
@@ -3629,6 +3649,69 @@ export class Supervisor implements GateHost {
     }
   }
 
+  private async childBackground(rt: AgentRuntime, run: ActiveRun, caller: BrokerCaller, payload: ToolRequest): Promise<string> {
+    const args = backgroundArgs(normalizeArgs(payload.args));
+    const short = (task: BackgroundTask) => this.refs.short("background", task.id);
+    if (args.action === "spawn") {
+      if (!payload.toolCallId) throw err("INVALID", "missing spawn call id");
+      const operationId = `bg:${JSON.stringify([caller.agentId, run.taskRunId, run.generation, payload.toolCallId])}`;
+      const native = randomUUID();
+      const id = this.refs.short("background", native);
+      const task = await this.broker.spawnBackground(caller, operationId, native, args);
+      const ended = () => { if (run.backgroundWait?.id === task.id) run.backgroundWait.wake("ended"); };
+      void task.committed.then(ended, ended);
+      return JSON.stringify({ id, ...task.runner.summary() });
+    }
+    if (args.action === "list") {
+      const all = this.broker.backgroundTasks(caller).reverse();
+      const cursor = args.cursor === undefined ? null : this.refs.resolve("background", args.cursor);
+      const from = cursor === null ? 0 : all.findIndex(task => task.id === cursor);
+      if (from < 0) throw err("INVALID", "unknown task cursor");
+      let count = Math.min(args.limit, all.length - from);
+      for (;;) {
+        const tasks = all.slice(from, from + count).map(task => ({ id: short(task), ...task.runner.summary() }));
+        const next = all[from + count];
+        const json = JSON.stringify({ tasks, nextCursor: next ? short(next) : null });
+        if (json.length <= TOOL_RESULT_MAX || count <= 1) return json;
+        count--;
+      }
+    }
+    const task = this.broker.backgroundTask(caller, this.refs.resolve("background", args.id));
+    const id = short(task);
+    if (args.action === "read") {
+      let limit = args.limit;
+      for (;;) {
+        const json = JSON.stringify({ id, ...task.runner.read(args.offset, limit) });
+        if (json.length <= TOOL_RESULT_MAX || limit === 1) return json;
+        limit = Math.ceil(limit / 2);
+      }
+    }
+    if (args.action === "terminate") {
+      task.runner.stop("terminate");
+      await task.committed;
+      return JSON.stringify({ id, ...task.runner.result() });
+    }
+    const reason = task.runner.evidence ? "ended" : await this.waitBackground(rt, run, task, args.timeoutMs ?? WAIT_DEFAULT_MS);
+    if (task.runner.evidence) await task.committed;
+    return JSON.stringify({ id, reason, ...task.runner.result() });
+  }
+
+  private waitBackground(rt: AgentRuntime, run: ActiveRun, task: BackgroundTask, asked: number): Promise<BackgroundWake> {
+    this.broker.assertQuiescent(rt.record.id);
+    this.externalDispatcher.assertQuiescent(rt.record.id);
+    if (!rt.runnableLease || run.backgroundWait) throw err("CONFLICT", "already parked");
+    const timeout = this.cacheSafeTimeout(rt.record.id, asked);
+    const pending = new Promise<BackgroundWake>(resolve => {
+      const wake = (reason: BackgroundWake) => {
+        clearTimeout(timer);
+        resolve(reason);
+      };
+      const timer = setTimeout(() => wake(timeout < asked ? "cache_window" : "timeout"), timeout);
+      run.backgroundWait = { id: task.id, wake };
+    });
+    return this.park(rt, pending, run).finally(() => { delete run.backgroundWait; });
+  }
+
   /** Child control tools: the same supervisor methods, caller from the channel. */
   private async childControl(rt: AgentRuntime, tool: string, args: Record<string, unknown>, toolCallId: string): Promise<unknown> {
     const caller = rt.record.id;
@@ -3700,24 +3783,29 @@ export class Supervisor implements GateHost {
     const targets = Array.isArray(args["targets"]) ? this.refs.targets(args["targets"]) : null;
     const condition = (typeof args["condition"] === "string" ? args["condition"] : "activity") as WaitCondition;
     const pending = this.wait(rt.record.id, typeof args["cursor"] === "number" ? args["cursor"] : 0, typeof args["timeout_ms"] === "number" ? args["timeout_ms"] : WAIT_DEFAULT_MS, targets, condition);
+    return this.park(rt, pending);
+  }
+
+  private async park<T>(rt: AgentRuntime, pending: Promise<T>, background?: ActiveRun): Promise<T> {
     rt.record.detail = "waiting (runnable slot released)";
     this.releaseRunnable(rt);
-    let result: WaitResult;
+    const retired = () => background !== undefined && (this.suspended || rt.activeRun !== background || !rt.worker || background.interruptRequested || background.settling);
     try {
-      result = await pending;
+      return await pending;
     } finally {
-      const { ticket, cancel } = this.scheduler.acquireRunnableQueued(rt.record.id);
-      rt.leaseWaitCancel = cancel;
-      const lease = await ticket;
-      rt.leaseWaitCancel = null;
-      if (lease && rt.activeRun && rt.record.desiredLifecycle === "open") {
-        rt.runnableLease = lease;
-        rt.record.detail = "running";
-      } else if (lease) {
-        this.releaseTicket(lease);
+      if (!retired()) {
+        const { ticket, cancel } = this.scheduler.acquireRunnableQueued(rt.record.id);
+        rt.leaseWaitCancel = cancel;
+        const lease = await ticket;
+        rt.leaseWaitCancel = null;
+        if (lease && !retired() && rt.activeRun && rt.record.desiredLifecycle === "open") {
+          rt.runnableLease = lease;
+          rt.record.detail = "running";
+        } else if (lease) {
+          this.releaseTicket(lease);
+        }
       }
     }
-    return result;
   }
 
   // -- generation finalization ---------------------------------------------------
@@ -3759,7 +3847,23 @@ export class Supervisor implements GateHost {
     return { text: kept.slice(0, RESULT_TEXT_MAX), stored, fullLength: final.fullLength };
   }
 
-  private finalizeGeneration(rt: AgentRuntime, status: string, final: FinalText, error: string, usage: UsageDetail | undefined): void {
+  private finalizeGeneration(rt: AgentRuntime, status: string, final: FinalText, error: string, usage: UsageDetail | undefined): void | Promise<void> {
+    const run = rt.activeRun;
+    if (!run || !this.broker.hasBackground(rt.record.id)) return this.finishGeneration(rt, status, final, error, usage);
+    run.settling = true;
+    run.backgroundWait?.wake("interrupt");
+    rt.leaseWaitCancel?.();
+    return this.broker.stopBackground(rt.record.id).then(confirmed => {
+      if (!confirmed) {
+        rt.quarantined = "background task stop unconfirmed; replacement execution prohibited here";
+        this.publish("agent.quarantined", { agentId: rt.record.id, reason: rt.quarantined });
+      }
+      this.finishGeneration(rt, confirmed ? status : "uncertain", final, error, usage);
+      this.broker.retireBackground(rt.record.id);
+    });
+  }
+
+  private finishGeneration(rt: AgentRuntime, status: string, final: FinalText, error: string, usage: UsageDetail | undefined): void {
     const record = rt.record;
     const run = rt.activeRun;
     if (!run) return; // Duplicate terminal outcome: ignore (exactly-once).
@@ -4095,6 +4199,7 @@ export class Supervisor implements GateHost {
   /** generation.started carries the worker ownership binding for recovery. */
   private publishGenerationStarted(rt: AgentRuntime, taskRunId: TaskRunId, generation: number, extra: Record<string, unknown>): JournalRecord {
     const started = this.publish("generation.started", { agentId: rt.record.id, taskRunId, generation, workerPid: rt.workerPid, workerBoot: rt.workerBoot, ...extra });
+    if (rt.activeRun) rt.activeRun.started = true;
     rt.context.start(taskRunId, generation);
     return started;
   }
@@ -4206,7 +4311,7 @@ export class Supervisor implements GateHost {
         this.detached(() => {
           if (rt.activeRun !== run) return;
           if (rt.record.observed === "starting") rt.record.observed = "running";
-          this.finalizeGeneration(rt, "failed", NO_FINAL_TEXT, heldFailure, { unknown: false });
+          return this.finalizeGeneration(rt, "failed", NO_FINAL_TEXT, heldFailure, { unknown: false });
         });
         return;
       }
@@ -4230,7 +4335,7 @@ export class Supervisor implements GateHost {
       this.detached(() => {
         if (rt.activeRun !== run) return;
         if (rt.record.observed === "starting") rt.record.observed = "running";
-        this.finalizeGeneration(rt, "failed", NO_FINAL_TEXT, failure, { unknown: false });
+        return this.finalizeGeneration(rt, "failed", NO_FINAL_TEXT, failure, { unknown: false });
       });
     })();
   }
@@ -4383,6 +4488,7 @@ export class Supervisor implements GateHost {
         // note: inserted at a safe SDK boundary, no inference when idle;
         // retained for reconciliation when unloaded. steer: next boundary.
         this.deliverMessage(rt, message);
+        if (mode === "steer") rt.activeRun?.backgroundWait?.wake("steer");
       }
       return { messageId, taskRunId };
     });
@@ -4626,7 +4732,7 @@ export class Supervisor implements GateHost {
         if (!CHILD_TOOL_NAMES.has(name)) return "Governing session only";
         if (name === GATE_DECISION_TOOL) return "Gate reviewers only";
         if (reviewer) return "Gate reviewer has read-only access";
-        if (name === SHELL_TOOL) return r.profile === "reader" ? "Reader has no shell grant" : "No shell grant";
+        if (name === SHELL_TOOL || name === BG_TASK) return r.profile === "reader" ? "Reader has no shell grant" : "No shell grant";
         if ((WRITE_TOOLS as readonly string[]).includes(name)) return r.profile === "reader" ? "Reader workspace" : "No writable workspace";
         if ((DELEGATION_TOOLS as readonly string[]).includes(name)) return "No delegation grant at this depth";
       }
@@ -4990,6 +5096,7 @@ export class Supervisor implements GateHost {
   private async interruptSubtree(rt: AgentRuntime): Promise<void> {
     const record = rt.record;
     if (rt.activeRun) rt.activeRun.interruptRequested = true;
+    rt.activeRun?.backgroundWait?.wake("interrupt");
     await this.cancelPendingSpawns(record.id);
     if (rt.worker !== null) this.backendSessions.get(rt.worker)?.cancel();
     const queuedGate = rt.queue.find((q) => q.gated && !q.dispatched);
@@ -5103,6 +5210,7 @@ export class Supervisor implements GateHost {
     rt.pendingReview = null;
     rt.pendingRepair = null;
     rt.parkedStartup = null;
+    this.broker.retireBackground(rt.record.id);
     this.paths.retire(rt.record.path);
     const worker = rt.worker;
     rt.worker = null;
@@ -5414,7 +5522,9 @@ export class Supervisor implements GateHost {
         // failures only after every agent has had its cleanup attempted;
         // failed recovery stays suspended and never schedules replacements.
         attempt(() => this.externalDispatcher.fenceAgentNow(rt.record.id, "recovery: retire live external scopes; effect unconfirmed"));
+        rt.activeRun?.backgroundWait?.wake("interrupt");
         try { await this.broker.cancelJobs(rt.record.id); } catch (e) { failures.push(e); }
+        this.broker.retireBackground(rt.record.id);
         attempt(() => this.purgePreparedTickets(rt.record.id));
       }
       for (const waiter of this.waiters.splice(0)) {

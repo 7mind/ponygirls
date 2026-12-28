@@ -1,0 +1,225 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test, { type TestContext } from "node:test";
+import { defaultSupervisorPolicy } from "../src/policy.ts";
+import { readProcessIdentity, verifyOwnership } from "../src/process-identity.ts";
+import { PROTOCOL_VERSION } from "../src/types.ts";
+import { DummyToolExecutor } from "../src/sandbox.ts";
+import { InMemoryRunStore } from "../src/store.ts";
+import { Supervisor, TOOL_RESULT_MAX, type SupervisorOptions } from "../src/supervisor.ts";
+import type { ProviderAdmissionHandler } from "../src/worker-launch.ts";
+import { CtlWorker, gateSpec, mkSup, terminals } from "./ctl-worker.ts";
+import { TEST_MODEL, testGovernor, until } from "./fake-worker.ts";
+import { testDir } from "./test-dirs.ts";
+
+const spawn = { action: "spawn", label: "probe", command: "sleep 30" };
+const wait = (id: string) => ({ action: "wait", id, timeout_ms: 3_600_000 });
+
+async function call(worker: CtlWorker, args: Record<string, unknown>) {
+  const response = await worker.call("bg_task", args);
+  assert.equal(response.isError, false, response.content);
+  assert.ok(response.content.length <= TOOL_RESULT_MAX);
+  return JSON.parse(response.content);
+}
+
+class Worker extends CtlWorker {
+  private handler!: ProviderAdmissionHandler;
+  setProviderAdmissionRequestHandler(handler: ProviderAdmissionHandler): void { this.handler = handler; }
+  admit(sup: Supervisor) {
+    const payload = { reason: "stream" as const, provider: TEST_MODEL.provider, modelId: TEST_MODEL.id, thinkingLevel: TEST_MODEL.thinkingLevel, cacheRetention: null };
+    return this.handler(payload, { protocolVersion: PROTOCOL_VERSION, rootEpoch: sup.currentEpoch, agentId: this.agentId, workerInstanceId: this.instanceId,
+      requestId: "admission", seq: 1, type: "request", operation: "provider.admission", taskRunId: this.taskRunId, executionGeneration: this.generation, payload });
+  }
+}
+
+function fixture(t: TestContext, options: Partial<SupervisorOptions>) {
+  const policy = defaultSupervisorPolicy();
+  const workers = new Map<string, Worker>();
+  const sup = new Supervisor({ rootId: "root-1", rootDir: testDir("sa-bg-test-"), governor: testGovernor, policy,
+    workerFactory: ({ agentId }) => {
+      const worker = new Worker(agentId);
+      workers.set(agentId, worker);
+      return worker;
+    }, ...options });
+  t.after(() => sup.shutdown());
+  const writer = async (taskName: string) => {
+    const result = await sup.spawn("governor", { taskName, message: "work", profile: "writer", isolation: "none" }, taskName);
+    return workers.get(result.agentId)!;
+  };
+  return { sup, writer, workers };
+}
+
+test("a wildcard cannot delegate the governing bg_task; no-shell writers, readers and reviewers cannot invoke it", async t => {
+  const handle = { name: "bg_task", description: "governing", parameters: { type: "object" }, execute: async () => ({ content: [], details: {} }) };
+  const { sup, byAgent } = mkSup({ policy: p => { p.allowedTools = ["*"]; },
+    governingRegistry: () => ({ isActive: () => true, listHandles: () => [handle], getHandle: () => handle, baseCtx: () => ({}) }) });
+  t.after(() => sup.shutdown());
+  const reader = await sup.spawn("governor", { taskName: "reader", message: "work", profile: "reader", gate: gateSpec() }, "reader");
+  const noShell = await sup.spawn("governor", { taskName: "noshell", message: "work", profile: "writer", isolation: "none", shell: false }, "noshell");
+  const deny = async (worker: CtlWorker) => {
+    assert.ok(!worker.initTools.includes("bg_task"));
+    assert.match((await worker.call("bg_task", spawn)).content, /POLICY_DENIED/);
+  };
+  await deny(byAgent(noShell.agentId)[0]!);
+  const parent = byAgent(reader.agentId)[0]!;
+  await deny(parent);
+  parent.settle();
+  const reviewer = sup.gateController.inspect(reader.taskRunId)!.reviewerId!;
+  await until(() => !!byAgent(reviewer)[0]?.init);
+  await deny(byAgent(reviewer)[0]!);
+});
+
+test("tasks and caps belong to the authenticated generation and release on a confirmed termination", async t => {
+  const { sup, writer } = fixture(t, { backgroundLimits: { total: 2, perAgent: 1 } });
+  const one = await writer("one"), two = await writer("two"), three = await writer("three");
+  for (const extra of [{ cwd: "/" }, { notify: true }, { timeout_ms: 0 }, { action: "clear" }]) {
+    assert.match((await one.call("bg_task", { ...spawn, ...extra })).content, /INVALID/);
+  }
+  const { id } = await call(one, spawn);
+  assert.match(id, /^[1-9]\d*$/);
+  assert.match((await one.call("bg_task", spawn)).content, /perAgent/);
+  assert.match((await two.call("bg_task", { action: "terminate", id })).content, /NOT_FOUND/);
+  await call(two, spawn);
+  assert.match((await three.call("bg_task", spawn)).content, /total/);
+  const terminate = { action: "terminate", id };
+  const stopped = await Promise.all([call(one, terminate), call(one, terminate)]);
+  assert.equal(stopped[0].state, "terminated");
+  assert.deepEqual(stopped[0], stopped[1]);
+  assert.equal((await call(one, wait(id))).reason, "ended");
+  assert.equal(sup.runStore.readSince(0, 100).records.filter(r => r.kind === "tool.outcome").length, 1);
+  await call(three, spawn);
+  const previous = one.taskRunId;
+  one.settle();
+  await until(() => terminals(sup, previous).length > 0);
+  await sup.sendMessage("governor", one.agentId, "task", "again", {}, "reuse");
+  await until(() => one.taskRunId !== previous);
+  assert.match((await one.call("bg_task", wait(id))).content, /NOT_FOUND/);
+  assert.deepEqual((await call(one, { action: "list" })).tasks, []);
+});
+
+for (const trigger of ["succeeded", "failed", "interrupted", "interrupt", "close", "exit", "shutdown", "recover"]) {
+  test(`${trigger} stops the live group and records exactly one outcome before retirement`, async t => {
+    const { sup, writer } = fixture(t, {});
+    const w = await writer("worker");
+    const task = await call(w, { ...spawn, command: "sleep 30 >/dev/null 2>&1 & echo $$ $!; wait" });
+    await until(() => readFileSync(task.logPath, "utf8").endsWith("\n"));
+    const pids = readFileSync(task.logPath, "utf8").trim().split(" ").map(Number);
+    assert.equal(pids.length, 2);
+    for (const pid of pids) assert.ok(readProcessIdentity(pid));
+    switch (trigger) {
+      case "shutdown": await sup.shutdown(); break;
+      case "recover": assert.deepEqual((await sup.recover()).quarantined, []); break;
+      case "close": await sup.close("governor", w.agentId, "close"); break;
+      case "exit": w.crash(); break;
+      case "interrupt": {
+        const waiting = call(w, wait(task.id));
+        await sup.interrupt("governor", w.agentId, "stop");
+        assert.equal((await waiting).reason, "interrupt");
+        break;
+      }
+      default: w.settle(trigger);
+    }
+    if (trigger !== "shutdown") await until(() => terminals(sup, w.taskRunId).length === 1);
+    for (const pid of pids) assert.equal(verifyOwnership(pid, null), "dead");
+    const records = sup.runStore.readSince(0, 100).records;
+    const intent = records.find(r => r.kind === "tool.intent")!;
+    const ends = records.filter(r => r.kind === "tool.outcome" && r.body.operationId === intent.body.operationId);
+    assert.equal(ends.length, 1);
+    assert.equal(ends[0]!.body.backgroundId, intent.body.backgroundId);
+    assert.equal(ends[0]!.body.state, "terminated");
+    if (trigger !== "shutdown") assert.ok(ends[0]!.seq < records.find(r => r.kind === "generation.settled")!.seq);
+  });
+}
+
+test("recovery quarantines a writer with a task intent but no exit receipt and never replays", async t => {
+  const { sup, writer } = fixture(t, {});
+  const worker = await writer("lost");
+  await call(worker, spawn);
+  const replay = new InMemoryRunStore("root-1");
+  for (const r of sup.runStore.readSince(0, 100).records) replay.append(r.kind, r.body);
+  await sup.shutdown();
+  const { sup: restored } = fixture(t, { store: replay });
+  assert.deepEqual((await restored.recover()).quarantined, [worker.agentId]);
+  assert.deepEqual(terminals(restored, worker.taskRunId), ["uncertain"]);
+  await assert.rejects(restored.sendMessage("governor", worker.agentId, "task", "again", {}, "next"), /RECOVERY_OWNER_UNCONFIRMED/);
+  assert.equal(replay.readSince(0, 100).records.filter(r => r.kind === "tool.intent").length, 1);
+});
+
+test("both waits release the only runnable lease while background work continues, then fairly reacquire", async t => {
+  const { sup, writer, workers } = fixture(t, { schedulerLimits: { maxRunnable: 1 }, policy: { ...defaultSupervisorPolicy(), nesting: true, maxDepth: 2 } });
+  const first = await writer("first");
+  const { id } = await call(first, spawn);
+  for (const kind of ["bg_task", "wait_agent"]) {
+    const second = await sup.spawn(first.agentId, { taskName: kind, message: "work", profile: "reader" }, kind);
+    assert.ok(!workers.has(second.agentId));
+    const pending = kind === "bg_task" ? call(first, wait(id)) : first.call("wait_agent", { targets: [second], condition: "all_settled" });
+    await until(() => workers.has(second.agentId));
+    assert.equal(sup.admissionScheduler.runnableCount, 1);
+    await sup.sendMessage("governor", first.agentId, "steer", "new input", {}, `steer-${kind}`);
+    if (kind === "bg_task") {
+      await until(() => sup.admissionScheduler.queuedCount === 1);
+      assert.equal((await first.admit(sup)).ok, false);
+    } else assert.equal(sup.admissionScheduler.queuedCount, 0);
+    workers.get(second.agentId)!.settle();
+    const result = await pending;
+    if (kind === "bg_task") assert.equal(result.reason, "steer");
+    else assert.equal(JSON.parse(result.content).reason, "settled");
+    assert.equal(sup.admissionScheduler.runnableCount, 1);
+    assert.equal((await first.admit(sup)).ok, true);
+  }
+});
+
+test("wait deadlines distinguish requested timeout, latest prompt cache window and completion", async t => {
+  const host = new DummyToolExecutor();
+  const done = Promise.withResolvers<void>();
+  host.handler = async spec => {
+    spec.task!.output(Buffer.from("started"));
+    await done.promise;
+    return { exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "" };
+  };
+  const { sup, writer } = fixture(t, { cacheWindowMs: 1000, executors: { host, sandbox: new DummyToolExecutor() } });
+  const w = await writer("waiter");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const { id } = await call(w, spawn);
+  assert.equal((await w.admit(sup)).ok, true);
+  for (const [timeout_ms, elapsed, reason] of [[300, 300, "timeout"], [3600000, 700, "cache_window"]] as const) {
+    const pending = call(w, { ...wait(id), timeout_ms });
+    t.mock.timers.tick(elapsed - 1);
+    await Promise.resolve();
+    assert.equal(sup.admissionScheduler.runnableCount, 0);
+    t.mock.timers.tick(1);
+    const reply = await pending;
+    assert.equal(reply.reason, reason);
+    assert.equal(reply.state, "running");
+    assert.equal(reply.lastOutputAgeMs, reason === "timeout" ? 300 : 1000);
+  }
+  const pending = call(w, wait(id));
+  done.resolve();
+  assert.equal((await pending).reason, "ended");
+  assert.equal((await call(w, wait(id))).state, "completed");
+});
+
+test("read/list keep byte offsets, bounded JSON, and cut evidence even when escaped output exceeds a page", async t => {
+  const { writer } = fixture(t, { backgroundLimits: { logBytes: 8192, tailBytes: 5 } });
+  const w = await writer("output");
+  const { id } = await call(w, { ...spawn, command: "printf 'λ'; printf '\\001%.0s' {1..9000}; printf 'THE-END'" });
+  const ended = await call(w, wait(id));
+  assert.equal(ended.logBytes, 8192);
+  assert.equal(ended.logCut, true);
+  assert.equal(ended.tail, "E-END");
+  let offset = 0, text = "";
+  while (offset < ended.logBytes) {
+    const page = await call(w, { action: "read", id, offset, limit: 8192 });
+    assert.equal(page.logCut, true);
+    text += page.text;
+    assert.ok(page.nextOffset > offset);
+    offset = page.nextOffset;
+  }
+  assert.equal(text, "λ" + "\x01".repeat(8190));
+  const next = await call(w, { ...spawn, command: "true" });
+  const list = await call(w, { action: "list", limit: 1 });
+  assert.equal(list.tasks[0].id, next.id);
+  const last = await call(w, { action: "list", cursor: list.nextCursor });
+  assert.equal(last.tasks[0].id, id);
+  assert.equal(last.tasks[0].logCut, true);
+});
