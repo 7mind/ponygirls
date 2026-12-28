@@ -257,6 +257,9 @@ manure editable <id> on|off                             # open or close; closing
   (`CONTRACT.md` §0.1). Editable artifacts add nothing to that and remove nothing from it. In subdomain mode an
   artifact's scripts cannot write another artifact's values (the origin rule of content writes), and read them
   only where any anonymous client could.
+- Who opens an internal editable artifact is the author of the edits its page makes, and an opening needs no click:
+  a signed-in browser that is sent to the artifact's address obtains the grant (`CONTRACT.md` §7.3.2, §5.6). So the
+  uploader of an internal editable artifact can have edits recorded under the user id of whoever follows a link to it.
 - An editable public artifact accepts writes from anyone: up to the limits of §3 per artifact, at the rate of §3
   per client. Only registered users create artifacts and open them.
 - There is no compare-and-set and no locking: a form is a shared sheet, not a ballot. Who needs one answer per
