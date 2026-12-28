@@ -93,7 +93,7 @@ for the tool example and limit defaults.
 
 ## Extension reload and provider accounts
 
-Pi `/reload` detaches the old extension runtime but keeps the process-local
+A compatible Pi `/reload` detaches the old extension runtime but keeps the process-local
 supervisor and workers alive. The newly loaded runtime reattaches the current
 model registry, delegated-tool event bus, UI status, and notice sink. Journal
 notices produced in the detach/attach gap retain their cursor and are delivered
@@ -102,7 +102,11 @@ the detached binding retires itself and shuts the subtree down rather than
 orphaning workers. Switching sessions or quitting is immediately terminal. A
 reload that changes or invalidates `subagents-policy.json` is also terminal for
 the live subtree so the replacement supervisor applies the new authority and
-scheduler limits; durable files remain available to recovery.
+scheduler limits; durable files remain available to recovery. Reloading after
+an upgrade from a version without tool sets likewise replaces the supervisor
+and stops running agents and their background tasks. On resume, the recorded
+concrete grants, including those from older journals, can narrow but never
+expand. Changed defaults and set definitions apply to new spawns.
 
 A retained worker keeps its native Pi conversation and selected model across
 `/reload`. Built-in and declarative providers read the approved host
@@ -256,9 +260,13 @@ execution generation. Its decimal `background` reference is session-scoped,
 not authority: another agent, a later task or a repair generation cannot use
 it. See [examples](../README.md#writer-background-tasks).
 
+Set `backgroundTasks` in `subagents-policy.json` to override any of:
+`perAgent` (4 running tasks per writer), `total` (16 per supervisor),
+`maxLifetimeMs` (7200000, two hours) and `logMaxBytes` (16777216, 16 MiB).
+These limits must be integers from 1 to 2147483647 with `perAgent <= total`.
+
 - `spawn`: supply a label (up to 128 bytes) and command (up to 32 KiB).
-  Four running tasks per writer, 16 per supervisor; two hours maximum,
-  shortened with a positive `timeout_ms`. `terminate` requests a stop and
+  A positive `timeout_ms` may shorten the configured lifetime. `terminate` requests a stop and
   joins it. `list` pages newest first (up to 20, continue with `nextCursor`
   as `cursor`).
 - `wait`: no model request or runnable lease while parked. `reason` is
@@ -274,7 +282,7 @@ it. See [examples](../README.md#writer-background-tasks).
   `nextOffset`). Pages stop before a split UTF-8 character, except that a
   limit smaller than the first character returns that whole character to
   make progress. The supervisor drains stdout and stderr in arrival order,
-  keeping at most 16 MiB per log. Later bytes are dropped (`logCut:true`)
+  keeping up to `logMaxBytes` per log. Later bytes are dropped (`logCut:true`)
   but still feed the tail (last 2 KiB, at most 30 lines; a shorter suffix
   if needed to fit the JSON reply). This bounds
   captured output, not unrelated writes by a host command. Exit code or
@@ -710,18 +718,21 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   `tool_call`/`tool_result` extension hooks (permission prompts, logging),
   transcript `tool_execution_*` events, `nestedCalls` summaries, and image
   normalization are NOT replayed for delegated external calls. Authority is
-  the root+owner `allowedTools` intersection plus the supervisor journal;
-  billed usage is accounted exactly once there, not in the parent
-  transcript. Do not claim hook/event equivalence.
+  the selected sets bounded by the root allowlist and owner grants;
+  billed usage is accounted exactly once in the supervisor journal, not
+  in the parent transcript. Do not claim hook/event equivalence.
 - **External delegation is host-only and least-privilege.** Only
   `none`/`worktree` children receive approved concrete external names;
   `sandbox` and gate reviewers never do, and reserved names are never
-  delegable. The default `allowedTools` is empty; Home Manager grants the
-  read-only `ast_grep_search` by default,
-  `mcp__codegraph__codegraph_explore` only when the `codegraph`
-  MCP server is configured, and Haystack's read tools (`get`, `search`,
-  `retrieve`) only when the Haystack client is enabled. Arbitrary whitelisted tools
-  are not magically
+  delegable. A sandbox spawn rejects nonempty `tools` and ignores defaults.
+  `spawn_agent` takes `tools`, a list of set names from `toolSets` (each
+  maps to a nonempty list of full-name `*` patterns). Omission uses
+  `defaultToolSets`, empty by default; `[]` always selects none. The built-in
+  `all` selects all approved tools. Every nested selection is limited to the
+  owner's grant and the root's currently callable `allowedTools`. A set may
+  be listed but grant nothing outside the allowlist; check `externalTools`
+  in agent status. [Home Manager's sets](../README.md#configure) do not
+  enable delegation by default. Approved tools are not necessarily
   read-only: reader/writer profiles do not bound external effects, only
   naming (the whitelist bounds *which* tools, not JS isolation).
 - **No diff view.** `read_agent` returns status, paged results, and events; a

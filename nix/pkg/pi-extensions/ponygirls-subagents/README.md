@@ -358,6 +358,9 @@ worker models unavailable.
   "gateBypassAllowed": false,
   "gateMaxRoundsCeiling": 3,
   "allowedTools": ["mcp__codegraph__codegraph_explore"],
+  "toolSets": {"codegraph": ["mcp__codegraph__codegraph_explore"]},
+  "defaultToolSets": [],
+  "backgroundTasks": {"perAgent": 4, "total": 16, "maxLifetimeMs": 7200000, "logMaxBytes": 16777216},
   "worktreeRoot": null,
   "workspaceOwnerCheckoutAllowed": false,
   "maxRunnable": 16,
@@ -444,10 +447,10 @@ the file is rejected rather than carrying a limit that could never bind.
 When upgrading from the old 4/8/32 defaults, check partial overrides against
 this ordering. For example, keeping `maxResidentWorkers: 8` also requires
 setting `maxRunnable` to 8 or less.
-The policy file is read at session start. An invalid policy makes subagents
-unavailable (reported at start and by every subagent tool). The numbers in
-that file are the baseline for the capacity settings pane, not a ceiling on
-local overrides.
+The policy file is read at tool registration and session start. Reload Pi
+after editing it. An invalid policy makes subagents unavailable (reported
+at start and by every subagent tool). The three scheduler limits are the
+baseline for the capacity settings pane, not a ceiling on local overrides.
 
 ### Capacity settings
 
@@ -510,19 +513,24 @@ takes precedence over `...AllowedModels`), `...AllowedModels`,
 `...LatestModelsOnly` (default true), `...MaxDepth` (1–2), `...Nesting` (needs
 depth 2), `...Repos` (`repoId`, `checkoutPath`, optional `readRoots`,
 `allowWriters`), `...GateBypassAllowed`, `...GateMaxRoundsCeiling`
-(`null` for unlimited), `...AllowedTools` (explicit full-name allowlist for
-governing-session external tools; empty default denies all; Home Manager
-grants the read-only `ast_grep_search` by default,
-`mcp__codegraph__codegraph_explore` only when the
-`codegraph` MCP server is configured, and Haystack's read tools
-(`mcp__haystack__get`, `mcp__haystack__search`, `mcp__haystack__retrieve`)
-only when the Haystack client is enabled; that default grant alone manages the
-file), `...WorktreeRoot` (null default keeps
+(`null` for unlimited), `...AllowedTools` (ceiling for external delegation),
+`...ToolSets` (lists of patterns, merged by name across modules),
+`...DefaultToolSets` (default `[]`), `...BackgroundTasks` (writer limits),
+`...WorktreeRoot` (null default keeps
 the home layout; an absolute path pools writer worktrees per session as
 above; setting it manages the file),
 `...WorkspaceOwnerCheckoutAllowed`, `...MaxRunnable` (default 16),
 `...MaxResidentWorkers` (default 24), `...MaxOpenAgents` (default 48; the
 ordering above is asserted at evaluation).
+
+Home Manager's default allowlist includes `ast_grep_search` (set `ast-grep`),
+`mcp__codegraph__codegraph_explore` (`codegraph`, when its server is configured),
+and `mcp__haystack__get`, `mcp__haystack__search`, `mcp__haystack__retrieve`
+(`haystack-read`, when the client is enabled and its server registered).
+An explicit list replaces that allowlist. Only an empty list also suppresses
+these shipped set definitions. A listed set can grant nothing if its tools
+are outside the allowlist; `externalTools` in the agent's status shows what
+was granted.
 
 Built-in and declarative `models.json` providers retain live access to the
 approved `~/.pi/agent/auth.json` through `PI_SUBAGENTS_HOST_AGENT_DIR`;
@@ -554,7 +562,7 @@ package tree from `PI_SUBAGENTS_SDK_ROOT`, which the home-manager pi wrapper
 sets to the exact pi derivation (`nix/hm/pi.nix`); without it spawning fails
 explicitly.
 
-Pi `/reload` rebinds the new extension runtime to the existing process-local
+A compatible Pi `/reload` rebinds the new extension runtime to the existing process-local
 supervisor instead of terminating workers. Active child conversations and
 portable provider requests continue, and completion notices emitted during
 reload are retained. Backend registrations are revoked synchronously, old sessions
@@ -566,9 +574,11 @@ same provider does not replace the child identity or transcript. An account
 that cannot access the selected model fails on the next request; credentials
 and models are never silently substituted. An unattached reload handoff expires
 after 30 seconds, and a changed/invalid policy intentionally replaces the live
-supervisor so new authority and limits take effect. Session switching, quit, and
+supervisor so new authority and limits take effect. Upgrading from a supervisor
+that predates tool sets also stops running agents and their background tasks
+on reload, even with no change to the policy file. Session switching, quit, and
 process exit remain terminal for live workers (durable recovery still applies).
-A retained supervisor that predates child context does not advertise the hook
+A compatible retained supervisor without child context does not advertise the hook
 or call contributors. Ordinary listing, spawning and history keep using that
 supervisor, even when it has no children. Start a fresh session or restart Pi
 to use child context.
@@ -689,16 +699,21 @@ bg_task {action:"list"}
 bg_task {action:"terminate", id:"42"}
 ```
 
-Use the returned string `id`. At most four tasks per writer and 16 across
-the supervisor run simultaneously. Tasks last at most two hours (give
+`backgroundTasks` in the policy sets the simultaneous limits `perAgent`
+(default 4 per writer) and `total` (16 per supervisor), `maxLifetimeMs`
+(7200000, two hours) and `logMaxBytes` (16777216, 16 MiB per log).
+Each is an integer from 1 to 2147483647; omitted keys keep their defaults.
+`perAgent` cannot exceed `total`.
+
+Use the returned string `id`. Tasks run up to the configured lifetime (give
 `spawn` a smaller `timeout_ms` to shorten it). `wait` gives up the runnable
 slot until completion, the requested timeout (default 30 seconds), the
 [prompt cache window](#waits-and-the-prompt-cache), a steer or an interrupt.
 Check `reason` and `state`; wait again if still running. No completion
 notice wakes the governor. Exit evidence comes from the executor. The
 combined log (`logPath`, also accessible with `read` and `grep`) keeps the
-first 16 MiB. `logCut` marks overflow; the returned tail still follows the
-actual end, up to 2 KiB and 30 lines.
+first `logMaxBytes` bytes. `logCut` marks overflow; the returned tail still
+follows the actual end, up to 2 KiB and 30 lines.
 
 Tasks stop at the end of the writer's turn (generation), on interruption,
 close, recovery or supervisor shutdown. Compatible `/reload` keeps the same
@@ -722,6 +737,23 @@ external tools, and built-in/control/delegation names (`read`, `bash`,
 `send_message`, `spawn_agent`, `submit_gate_decision`, `manage_gate`, …)
 are never delegable even via `*`. A malformed list fails visibly
 (`INVALID`), never silently discards entries.
+
+By default a child gets **no delegated tools**. Name the sets the brief needs:
+
+```text
+spawn_agent(task_name="trace", profile="reader", tools=["codegraph"], message="Trace the call with CodeGraph.")
+```
+
+`toolSets` maps names matching `[a-z0-9][a-z0-9-]*` to nonempty lists of
+`allowedTools`-style patterns. A host spawn selects the union of the named
+sets, intersected with `allowedTools`. `tools: []` selects none; omission
+selects `defaultToolSets` (empty unless configured). Use `tools: ["all"]`
+or `defaultToolSets: ["all"]` for the previous behavior. `all` is built in,
+not redefinable. Unknown names fail at spawn or, for defaults, at policy load.
+Sandbox children ignore defaults and reject a nonempty `tools` selection.
+Reviewers never receive delegated tools. Only new spawns select sets;
+resuming an agent intersects its recorded concrete grant with the current
+root and owner grants, even for sessions recorded before tool sets.
 
 Each edge resolves patterns to concrete currently-callable parent names and
 intersects with the owner's grant, so children cannot widen authority and

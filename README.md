@@ -274,7 +274,8 @@ beside the modules, not in these packages:
 
 For Haystack, Pi also declares the tools that only read (`get`, `search`, `retrieve`) to the model without
 `tool_search`, and `nix/hm/pi.nix` adds them to the default of `pi.subagentsAllowedTools` when the Haystack client
-is enabled; `put` stays behind `tool_search`. The record
+is enabled and its server registered. Select `tools: ["haystack-read"]` at spawn to delegate them; the
+default selects no sets. `put` stays behind `tool_search`. The record
 types these texts ask agents to write are described in [`haystack/docs/record-types.md`](haystack/docs/record-types.md).
 
 ---
