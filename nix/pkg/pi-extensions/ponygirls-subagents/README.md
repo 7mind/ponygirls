@@ -869,6 +869,25 @@ uncertainty and a next task may proceed after terminal UNCERTAIN in host
 scope, with late billing preserved under the original identity; replays
 rebuild duplicate fencing and never re-account.
 
+## Which task ends wake the governing session
+
+Set `notify` on `spawn_agent`, or override it for one descendant run with
+`send_message(mode="task", notify=...)`. Omission on reuse keeps the spawn
+setting. Nested delegation changes only the governing session's notices.
+
+- `outcome` (default): report every end immediately.
+- `failure`: use for a gated unit whose pass needs no decision. Hold `passed`
+  and `succeeded` (including advisory review regardless of feedback); report
+  every other outcome immediately. Held ends arrive in order with the next
+  notice or when the tree has no running or queued work, whichever comes first.
+- `none`: never report this run's end, even at idle. Use `wait_agent` to join.
+
+Messages and questions to the governor, quarantines and controller failures
+still wake it. The journal, waits, status and results still include quiet ends.
+Held ends are handed to Pi exactly once across orderly reload and clean replay,
+at least once across a crash. See [notice delivery](docs/ponygirls-subagents.md#notice-delivery)
+for the idle rule and the limits of that guarantee.
+
 ## Waits and the prompt cache
 
 To reduce prompt-cache misses, `wait_agent` can end with reason `timeout`

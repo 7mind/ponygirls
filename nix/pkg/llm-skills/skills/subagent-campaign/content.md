@@ -201,6 +201,13 @@ the highest thinking level; the median context was about two thirds of the
 window, requests slowed as it grew and stalled near the compaction threshold;
 the rubric grew ninefold by appending.
 
+For a gated unit whose pass needs no decision, spawn with `notify="failure"`:
+`passed` and `succeeded` wait for the next notice or an idle tree; other ends
+wake you immediately. Keep `outcome` (the default) when every end needs a turn.
+With `none` even the last end stays silent: join it with `wait_agent`.
+`send_message` in task mode can override the setting for one run. Questions
+still arrive immediately.
+
 - Clerical output is scripted or delegated: briefs from a template, status
   from the harness's records, descriptions and evidence tables by a child that
   returns a path. Yours: decisions and classification against the bar.
