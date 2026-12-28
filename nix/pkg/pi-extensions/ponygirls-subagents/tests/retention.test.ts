@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { completeReviewCall, pinReview, verifyReviewFile } from "../src/review-session.ts";
 import { testDir } from "./test-dirs.ts";
 import { approve, blocked, CtlWorker, gateSpec, mkSup, revise, terminals } from "./ctl-worker.ts";
-import { until } from "./fake-worker.ts";
+import { testGovernor, until } from "./fake-worker.ts";
+import { GitWorkspaceManager } from "../src/workspace.ts";
 import { normalizeGateSpec, type GateSpecInput, type WorkspaceFingerprint } from "../src/gate.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { MAX_TEXT_BYTES, type InitializePayload } from "../src/protocol.ts";
@@ -49,12 +51,14 @@ const retained = { ...gateSpec(), retain: true };
 const original = "original-user-task";
 const usage = { input: 20, output: 1, cost: 0, unknown: false };
 
-function reviewHarness(t: TestContext) {
+function reviewHarness(t: TestContext, repo?: string) {
   const dir = testDir("retained-gate-");
   const control = { tokens: 500 as number | null, window: 1000 as number | undefined, refuse: false };
   const open = (snapshot?: InMemoryRunStore) => {
     const workers: CtlWorker[] = [];
-    const h = mkSup({ dir, store: snapshot ?? new FileRunStore(dir, "root-1"), policy: p => { p.gateMaxRoundsCeiling = null; p.repos = [{ repoId: "repo", checkoutPath: dir, readRoots: [dir], allowWriters: true }]; }, factory: o => {
+    const h = mkSup({ dir,
+      ...(repo ? { workspace: new GitWorkspaceManager(), governor: () => ({ ...testGovernor(), cwd: repo }) } : {}),
+      store: snapshot ?? new FileRunStore(dir, "root-1"), policy: p => { p.gateMaxRoundsCeiling = null; p.repos = [{ repoId: "repo", checkoutPath: dir, readRoots: [dir], allowWriters: true }]; }, factory: o => {
       const worker = new CtlWorker(o.agentId);
       workers.push(worker);
       let native: SessionManager | undefined;
@@ -167,6 +171,52 @@ test("retention reopens only that panel member's conversation at exactly half co
   await until(() => h.task.terminal === "passed");
   assert.equal(h.task.feedback.find(f => f.round === 2 && f.reviewerId === h.reviewerId)!.evaluation!.form, "retained");
   assert.equal(h.task.feedback.find(f => f.round === 2 && f.reviewerId === otherId)!.evaluation, undefined);
+});
+
+for (const missing of [false, true]) test(`retained runner reopens its conversation but always replaces the checkout (missing verdict: ${missing})`, async t => {
+  const repo = testDir("retained-run-");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", ...args], { cwd: repo, timeout: 5000 });
+  git("init", "-q");
+  writeFileSync(join(repo, "tracked"), "first");
+  git("add", "tracked");
+  git("commit", "-qm", "first");
+  const h = reviewHarness(t, repo).open();
+  const a = await h.sup.spawn("governor", { taskName: "unit", profile: "writer", message: original, isolation: "none", gate: { ...retained, run: true } }, "run");
+  const writer = h.byId(a.agentId)[0]!;
+  const task = h.sup.gateController.inspect(a.taskRunId)!;
+  const id = task.reviewerIds[0]!;
+  writer.settle();
+  const one = await h.reviewer(id, 0);
+  const path = String(one.init!.workdir);
+  assert.notEqual(path, repo);
+  assert.equal(readFileSync(join(path, "tracked"), "utf8"), "first");
+  writeFileSync(join(path, "extra"), "from round one");
+  await one.decide(revise("candidate-1"));
+  await until(() => writer.generation === 2);
+  assert.ok(!existsSync(path));
+  writeFileSync(join(repo, "tracked"), "second");
+  git("commit", "-qam", "second");
+  writer.settle();
+  const two = await h.reviewer(id, 1);
+  assert.equal((two.init!.restore as { sessionFile: string }).sessionFile, one.sessionFile);
+  assert.equal(two.init!.workdir, path);
+  assert.ok(two.delivered[0]!.text.includes(path));
+  assert.equal(readFileSync(join(path, "tracked"), "utf8"), "second");
+  assert.ok(!existsSync(join(path, "extra")));
+  let current = two;
+  if (missing) {
+    writeFileSync(join(path, "extra"), "from failed recheck");
+    two.settle("failed");
+    current = await h.reviewer(id, 2);
+    assert.equal(current.init!.restore, null);
+    assert.equal(current.init!.workdir, path);
+    assert.ok(!existsSync(join(path, "extra")));
+  }
+  assert.equal((await current.call("bash", { command: "test" })).isError, false);
+  await current.decide(approve("candidate-2"));
+  await until(() => terminals(h.sup, a.taskRunId).length === 1);
+  assert.deepEqual(terminals(h.sup, a.taskRunId), ["passed"]);
+  assert.ok(!existsSync(path));
 });
 
 function finding(id: string) {

@@ -127,8 +127,9 @@ function hostPlace(isolation: Isolation): { own: string; workdir: string } | nul
  * nothing confines them (sandbox.ts HostToolExecutor), so a host child is never told of a sandbox, a view or a
  * private home: a child that believed in them deleted files in the user's home directory.
  */
-export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Isolation, toolSetsDescription?: string, recheck?: boolean): ToolSpec<S> {
+export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Isolation, toolSetsDescription?: string, recheck?: boolean, reviewCopy?: boolean): ToolSpec<S> {
   const host = hostPlace(isolation);
+  const rooted = host === null || reviewCopy;
   const reads = host === null ? "inside your workspace view" : "on the host";
   switch (name) {
     case "read":
@@ -172,17 +173,17 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
       };
     case "write":
       return {
-        description: host === null
+        description: rooted
           ? "Create or overwrite a file inside your assigned worktree."
           : `Create or overwrite a file on the host, where nothing confines this tool: write only inside ${host.own} and at paths your task names.`,
         parameters: T.Object({
-          path: T.String({ description: host === null ? "Path to the file (relative to the worktree or absolute inside it)" : "Path to the file (relative to your working directory, or absolute)" }),
+          path: T.String({ description: rooted ? "Path to the file (relative to the worktree or absolute inside it)" : "Path to the file (relative to your working directory, or absolute)" }),
           content: T.String({ description: "Full file content" }),
         }),
       };
     case "edit":
       return {
-        description: host === null
+        description: rooted
           ? "Edit a file inside your assigned worktree with exact text replacements. Each edits[].oldText must occur exactly once in the original file; edits must not overlap."
           : `Edit a file on the host with exact text replacements; nothing confines this tool, so edit only inside ${host.own} and at paths your task names. Each edits[].oldText must occur exactly once in the original file; edits must not overlap.`,
         parameters: T.Object({
@@ -209,7 +210,9 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
       };
     case "bash":
       return {
-        description: (host === null
+        description: reviewCopy ? (host === null
+          ? "Run a command in the disposable checkout, with no network."
+          : "Run a host command in the disposable checkout. The shell is not confined: never modify the original workspace.") : (host === null
           ? "Run a shell command in the restricted sandbox: your worktree is writable, there is no network, and your home directory is private scratch."
           : `Run a shell command on the host, under the user's real account with its environment and network access, in your working directory (${host.workdir}). This is not a sandbox: the home directory is the user's real home, and it and everything else outside ${host.own} belong to the user and to other sessions. Write only inside ${host.own} and at paths your task names, put scratch files in a directory you make with \`mktemp -d\`, and delete nothing you did not create.`) + " Use bg_task instead for commands taking over ten minutes or while doing other work.",
         parameters: T.Object({
@@ -340,15 +343,18 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>, 
 }
 
 function reviewProperties<S>(T: TypeBuilder<S>, gate: boolean): Record<string, S> {
+  const run = T.Optional(T.Boolean({ description: "For Git writers with bash, give this reviewer write/edit/bash in a disposable checkout per round (314k files with filters took about half a minute and several GB; filters are disabled here). Dirty or unavailable copies fall back to read-only; host shells are not confined." }));
   const retain: Record<string, S> = gate ? { retain: T.Optional(T.Boolean({ description: "Continue this reviewer’s conversation to check corrections. Omit or retry_review for independent review. Fresh on interruption, failed restore, model/thinking change, unknown or over-half context, oversized recheck or missing restored verdict. Expired caches refill at full price. Two consecutive blocker returns stop repairs." })) } : {};
   const model = T.Object({ provider: T.String(), id: T.String() }, { description: "Reviewer model (must be allowlisted)" });
   return {
     model: T.Optional(model),
+    run,
     ...retain,
     thinkingLevel: T.Optional(T.String({ description: "Shared thinking level; required here or for every reviewer" })),
     prompt: T.Optional(T.String({ description: "Shared frozen rubric; required here or for every reviewer" })),
     reviewers: T.Optional(T.Array(T.Object({
       model,
+      run,
       ...retain,
       thinkingLevel: T.Optional(T.String()),
       prompt: T.Optional(T.String({ description: "Independent rubric, replacing the shared prompt for this reviewer" })),
@@ -600,6 +606,37 @@ const matcher=(g)=>(${pathMatcher.toString()})(g,path.basename);
 const walk=function*(root){const st=[root];while(st.length){const d=st.pop();let es;try{es=entries(d)}catch{continue}es.sort((x,y)=>x.name<y.name?1:-1);for(const e of es){const p=path.join(d,e.name);if(e.isDirectory()){if(e.name==='.git'||e.name==='node_modules')continue;yield {p,dir:true};st.push(p)}else yield {p,dir:false}}}};
 `;
 
+const APPLY_EDITS = `const spans=[];
+a.edits.forEach((e,i)=>{const at=s.indexOf(e.oldText);if(at<0)fail('edits['+i+'].oldText not found in '+a.path);
+if(s.indexOf(e.oldText,at+1)>=0)fail('edits['+i+'].oldText occurs more than once in '+a.path+'; add context to make it unique');
+spans.push({start:at,end:at+e.oldText.length,text:e.newText,i})});
+spans.sort((x,y)=>x.start-y.start);for(let k=1;k<spans.length;k++)if(spans[k].start<spans[k-1].end)fail('edits['+spans[k-1].i+'] and edits['+spans[k].i+'] overlap in '+a.path);
+let out='',pos=0;for(const sp of spans){out+=s.slice(pos,sp.start)+sp.text;pos=sp.end}out+=s.slice(pos);`;
+
+// Unlike ordinary host writers, review file tools may only mutate the copy. Descend one directory
+// at a time and check the open file before truncating: a hard link can also alias a candidate file.
+const REVIEW_FILE = `${PRELUDE}
+const root=process.argv[1],rel=path.relative(root,path.resolve(a.path)),parts=rel.split(path.sep),leaf=parts.pop();
+const deny=()=>fail('write or edit outside the review copy or through a link is forbidden');
+if(!leaf||leaf==='..'||parts.includes('..')||fs.realpathSync.native('.')!==root)deny();
+let parent=root;
+for(const part of parts){
+  if(process.argv[2]==='write'&&!fs.existsSync(part))fs.mkdirSync(part);
+  if(!fs.lstatSync(part).isDirectory())deny();
+  process.chdir(part);parent=path.join(parent,part);
+  if(fs.realpathSync.native('.')!==parent)deny();
+}
+const c=fs.constants,fd=fs.openSync(leaf,c.O_NOFOLLOW|c.O_NONBLOCK|(process.argv[2]==='write'?c.O_CREAT|c.O_WRONLY:c.O_RDWR));
+const st=fs.fstatSync(fd);if(!st.isFile()||st.nlink!==1)deny();
+const save=text=>{fs.ftruncateSync(fd);const bytes=Buffer.from(text);let pos=0;
+while(pos<bytes.length)pos+=fs.writeSync(fd,bytes,pos,bytes.length-pos,pos);fs.closeSync(fd)};
+`;
+
+export const REVIEW_FILE_SCRIPTS = {
+  write: `${REVIEW_FILE}save(a.content);process.stdout.write('Wrote '+Buffer.byteLength(a.content)+' bytes to '+a.path);`,
+  edit: `${REVIEW_FILE}const s=fs.readFileSync(fd,'utf8');${APPLY_EDITS}save(out);process.stdout.write('Applied '+spans.length+' edit(s) to '+a.path);`,
+};
+
 export const TOOL_SCRIPTS: Record<string, string> = {
   read: `${PRELUDE}const s=useFile(a.path,'r',f=>fs.readFileSync(f,'utf8'));const L=s.split('\\n');const start=a.offset||1;const limit=a.limit||${READ_DEFAULT_LINES};
 if(start>L.length&&L.length>0)fail('offset '+start+' is beyond the end of the file ('+L.length+' lines)');
@@ -621,11 +658,6 @@ for(let j=i+1;j<=Math.min(L.length-1,i+ctx);j++)out.push(label+'-'+(j+1)+'-'+L[j
 process.stdout.write(out.length?out.join('\\n')+(n>=lim?'\\n[match limit '+lim+' reached]':''):'No matches found');`,
   write: `${PRELUDE}fs.mkdirSync(path.dirname(a.path),{recursive:true});useFile(a.path,'w',f=>fs.writeFileSync(f,a.content));
 process.stdout.write('Wrote '+Buffer.byteLength(a.content)+' bytes to '+a.path);`,
-  edit: `${PRELUDE}const s=fs.readFileSync(a.path,'utf8');const spans=[];
-a.edits.forEach((e,i)=>{const at=s.indexOf(e.oldText);if(at<0)fail('edits['+i+'].oldText not found in '+a.path);
-if(s.indexOf(e.oldText,at+1)>=0)fail('edits['+i+'].oldText occurs more than once in '+a.path+'; add context to make it unique');
-spans.push({start:at,end:at+e.oldText.length,text:e.newText,i})});
-spans.sort((x,y)=>x.start-y.start);for(let k=1;k<spans.length;k++)if(spans[k].start<spans[k-1].end)fail('edits['+spans[k-1].i+'] and edits['+spans[k].i+'] overlap in '+a.path);
-let out='',pos=0;for(const sp of spans){out+=s.slice(pos,sp.start)+sp.text;pos=sp.end}out+=s.slice(pos);useFile(a.path,'w',f=>fs.writeFileSync(f,out));
+  edit: `${PRELUDE}const s=fs.readFileSync(a.path,'utf8');${APPLY_EDITS}useFile(a.path,'w',f=>fs.writeFileSync(f,out));
 process.stdout.write('Applied '+spans.length+' edit(s) to '+a.path);`,
 };

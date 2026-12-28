@@ -794,7 +794,7 @@ test("review panels and advisory dispatch are exposed by the governing schemas",
       assert.ok(review.properties!["model"]);
       const slot = review.properties!["reviewers"]!.items!.properties!;
       const advisory = review === spawn["review"];
-      assert.deepEqual(Object.keys(slot).sort(), advisory ? ["model", "prompt", "thinkingLevel"] : ["model", "prompt", "retain", "thinkingLevel"]);
+      assert.deepEqual(Object.keys(slot).sort(), advisory ? ["model", "prompt", "run", "thinkingLevel"] : ["model", "prompt", "retain", "run", "thinkingLevel"]);
       assert.equal(!!review.properties!["retain"], !advisory);
     }
     assert.equal(spawn["review"]!.properties!["maxRounds"], undefined);

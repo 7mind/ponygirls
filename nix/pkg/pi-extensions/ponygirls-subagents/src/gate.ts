@@ -18,6 +18,7 @@ import { err } from "./errors.ts";
 import { isDigestSpec } from "../../task-digest/index.ts";
 import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } from "./tools.ts";
 import type { StreamedCheckResult } from "./broker.ts";
+import type { ReviewCopyReport } from "./review-copy.ts";
 import { hookDetail, hookResult, noExit, type OnPassedResult } from "./on-passed.ts";
 import type { CandidateCommit } from "./workspace.ts";
 import { fitsReviewPrompt, quoteReviewField, recheckPrompt, type Evaluation, type ReviewInput, type ReviewSnapshot } from "./recheck.ts";
@@ -88,6 +89,7 @@ function streamedOutput(e: GateCheckEvidence, check: StreamedCheckResult["stream
 }
 
 export interface ReviewerSpecInput {
+  run?: boolean;
   retain?: boolean;
   model: { provider: string; id: string };
   thinkingLevel?: string;
@@ -95,6 +97,7 @@ export interface ReviewerSpecInput {
 }
 
 export interface ReviewSpecInput {
+  run?: boolean;
   model?: { provider: string; id: string };
   thinkingLevel?: string;
   prompt?: string;
@@ -115,6 +118,7 @@ export interface GateSpecInput extends ReviewSpecInput {
 }
 
 export interface NormalizedReviewerSpec {
+  run?: true;
   retain?: true;
   model: { provider: string; id: string };
   thinkingLevel: string;
@@ -143,6 +147,10 @@ export interface WorkspaceFingerprint {
   textOnly: boolean;
   textHash: string | null;
   files: Array<{ path: string; kind: string; mode: string; hash: string }>;
+}
+
+function needsCommit(spec: NormalizedGateSpec): boolean {
+  return spec.onPassed !== undefined || spec.reviewers.some(r => r.run);
 }
 
 export interface CandidateRecord {
@@ -242,6 +250,7 @@ interface PanelReview {
 }
 
 interface GateTaskState {
+  copies?: ReviewCopyReport[];
   onPassed?: "running" | "stopping" | OnPassedResult;
   agentId: AgentId;
   taskRunId: TaskRunId;
@@ -266,6 +275,46 @@ interface GateTaskState {
   /** Fingerprint summaries per round; repeats raise stagnation warnings. */
   fingerprintHistory: string[];
   stagnationWarning: string | null;
+}
+
+type ReviewCopySummary = Pick<ReviewCopyReport, "round" | "reviewerIndex" | "candidateId"> & (
+  | { status: "copied" | "not_requested" | "not_prepared" }
+  | { status: "read_only"; reason: string }
+);
+
+export function reviewCopySummaries(task: GateTaskState): ReviewCopySummary[] {
+  if (!task.spec.reviewers.some(r => r.run)) return [];
+  const rounds = new Map<number, string>();
+  const bySlot = new Map<string, ReviewCopyReport[]>();
+  for (const f of task.feedback) rounds.set(f.round, f.candidateId);
+  for (const c of task.copies ?? []) {
+    rounds.set(c.round, c.candidateId);
+    // Resuming an interrupted evaluation can produce several checkouts for one slot.
+    const key = `${c.round}:${c.reviewerIndex}`;
+    const entries = bySlot.get(key) ?? [];
+    entries.push(c);
+    bySlot.set(key, entries);
+  }
+  const summaries: ReviewCopySummary[] = [];
+  for (const [round, candidate] of [...rounds].sort(([a], [b]) => a - b)) {
+    for (const [index, reviewer] of task.spec.reviewers.entries()) {
+      const slot = { round, reviewerIndex: index, candidateId: candidate };
+      const entries = bySlot.get(`${round}:${index}`);
+      if (!entries) summaries.push({ ...slot, status: reviewer.run ? "not_prepared" : "not_requested" });
+      else for (const c of entries) summaries.push(c.copied ? { ...slot, status: "copied" } : { ...slot, status: "read_only", reason: c.reason! });
+    }
+  }
+  return summaries;
+}
+
+function reviewCopyLine(copy: ReviewCopySummary): string {
+  const prefix = `Round ${copy.round} · reviewer ${copy.reviewerIndex + 1} · ${copy.candidateId}: `;
+  switch (copy.status) {
+    case "copied": return prefix + "disposable checkout";
+    case "not_requested": return prefix + "read-only: not requested";
+    case "not_prepared": return prefix + "checkout not prepared";
+    case "read_only": return prefix + `read-only: ${copy.reason}`;
+  }
 }
 
 /** Supervisor services consumed by the gate (implemented in supervisor.ts). */
@@ -321,8 +370,9 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
     return { ok: false, error: err("INVALID", "review does not accept gate rounds, checks, or promised outputs") };
   }
   if (input.model !== undefined && input.reviewers !== undefined) return { ok: false, error: err("INVALID", "pass model or reviewers, not both") };
+  if (input.reviewers !== undefined && input.run !== undefined && input.run !== false) return { ok: false, error: err("INVALID", "set run on each reviewer, not the panel") };
   if (input.retain !== undefined && input.reviewers !== undefined) return { ok: false, error: err("INVALID", "set retain on individual reviewers, not the panel") };
-  const slots = input.reviewers === undefined ? [{ model: input.model, thinkingLevel: input.thinkingLevel, prompt: input.prompt, retain: input.retain }] : input.reviewers;
+  const slots = input.reviewers === undefined ? [{ model: input.model, thinkingLevel: input.thinkingLevel, prompt: input.prompt, run: input.run, retain: input.retain }] : input.reviewers;
   if (!Array.isArray(slots) || slots.length === 0) return { ok: false, error: err("INVALID", "reviewers must be a nonempty array") };
   const reviewers: NormalizedReviewerSpec[] = [];
   for (const slot of slots) {
@@ -340,7 +390,8 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
     if (policy.allowedModels !== null && !policy.allowedModels.some((m) => m.provider === model.provider && m.id === model.id)) {
       return { ok: false, error: err("POLICY_DENIED", `reviewer model ${model.provider}/${model.id} not in root allowlist`) };
     }
-    reviewers.push({ model: { ...model }, thinkingLevel, prompt, ...(slot.retain ? { retain: true } : {}) });
+    if (slot.run !== undefined && typeof slot.run !== "boolean") return { ok: false, error: err("INVALID", "reviewer.run must be boolean") };
+    reviewers.push({ model: { ...model }, thinkingLevel, prompt, ...(slot.run ? { run: true } : {}), ...(slot.retain ? { retain: true } : {}) });
   }
   let maxRounds: number | null = mode === "review" ? 1 : DEFAULT_GATE_MAX_ROUNDS;
   if (input.maxRounds === null) {
@@ -617,7 +668,7 @@ export class GateController {
     if (!task || task.terminal || task.agentId !== agentId) return;
     try {
       // Freeze the candidate: fingerprint the paused workspace now.
-      const before = task.spec.onPassed ? this.host.candidateCommit(agentId) : undefined;
+      const before = needsCommit(task.spec) ? this.host.candidateCommit(agentId) : undefined;
       const fingerprint = this.host.fingerprintWorkspace(agentId, task.spec.promisedOutputs);
       const commit = this.frozenCommit(agentId, before);
       const candidate: CandidateRecord = {
@@ -916,10 +967,27 @@ export class GateController {
     return task.feedback.filter((f) => round === null || f.round === round).sort((a, b) => a.round - b.round || a.reviewerIndex - b.reviewerIndex);
   }
 
+  async reviewStopFailed(taskRunId: TaskRunId, failedReviewer: AgentId): Promise<void> {
+    const task = this.tasks.get(taskRunId);
+    if (!task || task.terminal) return;
+    // Fence every member now, but do not publish the terminal or pump the writer's queue until
+    // peer cancellations finish. The initiating drain is awaiting this method, not vice versa.
+    task.terminal = "gate_error";
+    task.review = null;
+    void this.host.cancelReviewer(failedReviewer);
+    await Promise.all(task.reviewerIds.filter(id => id !== failedReviewer).map(id => this.host.cancelReviewer(id)));
+    try {
+      this.host.settleGatedTask(task.agentId, task.taskRunId, "gate_error", "reviewer command stop or copy cleanup unconfirmed");
+    } catch {
+      // As in terminateQuietly, the store already reports its failure.
+    }
+  }
+
   report(taskRunId: TaskRunId): { text: string; count: number } {
     const task = this.tasks.get(taskRunId);
     if (!task) return { text: "", count: 0 };
     const feedback = this.orderedFeedback(task, null);
+    const copies = reviewCopySummaries(task).map(reviewCopyLine);
     const reports = feedback.map((f) => {
       const model = task.spec.reviewers[f.reviewerIndex]!.model;
       const form = !f.evaluation ? "" : f.evaluation.form === "retained" ? " · retained" : ` · fresh (${f.evaluation.reason})`;
@@ -928,7 +996,7 @@ export class GateController {
     for (const f of task.recheckFailures ?? []) {
       reports.push(`Round ${f.round} · reviewer ${this.host.refs.short("agent", f.reviewerId)} · restored evaluation ended without a verdict; retried fresh: ${quoteReviewField(f.reason)}`);
     }
-    return { count: feedback.length, text: reports.join("\n\n") };
+    return { count: feedback.length, text: [...copies, ...reports].join("\n\n") };
   }
 
   /** Link raw reviewer IDs, never the panel-prefixed IDs used in repair prompts. */
@@ -1212,7 +1280,7 @@ export class GateController {
       throw err("NOT_FOUND", `candidate ${candidateId} not recorded for this run`);
     }
     if (!this.host.quiescent(prior.agentId)) throw err("CONFLICT", "actor/workspace not quiescent");
-    const before = spec.onPassed ? this.host.candidateCommit(prior.agentId) : undefined;
+    const before = needsCommit(spec) ? this.host.candidateCommit(prior.agentId) : undefined;
     if (!this.host.workspaceMatches(prior.agentId, prior.candidate)) {
       throw err("CONFLICT", "candidate no longer matches current workspace; submit current work as a new task");
     }
@@ -1358,6 +1426,7 @@ export class GateController {
    * nothing is re-admitted or re-applied.
    */
   importTask(restored: {
+    copies?: ReviewCopyReport[];
     onPassed?: OnPassedResult;
     agentId: AgentId;
     taskRunId: TaskRunId;

@@ -63,8 +63,13 @@ stay in its worktree. Its result is cut at 8,000 characters unless you set
 
 In this harness:
 
-- Managed reviewers (`gate`, `review`) hold read tools only. A review that
-  must run something is an ordinary writer agent, and you keep its rounds.
+- Managed reviewers (`gate`, `review`) read only by default. For a Git writer
+  with shell authority, set `run: true` beside a reviewer's model for bash and
+  edits in a disposable checkout per round (one 314k-file measurement with LFS
+  filters: about half a minute and several GB; filters are disabled here).
+  Ask a host writer to commit: dirty or unknown candidates and failed or timed-out
+  checkouts fall back to read-only review. Host shells are not confined; forbid
+  touching the original and do not rely on stopping detached processes.
 - Gate reviewer `retain:true` continues one conversation to check corrections,
   not for independent review (omit it or use `retry_review` for that). Restore
   adds only the accepted tool result missing when the worker stopped. Expect

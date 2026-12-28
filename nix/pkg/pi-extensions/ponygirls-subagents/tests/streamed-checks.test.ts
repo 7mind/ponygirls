@@ -374,6 +374,9 @@ test("an orphaned streamed intent after writer settlement cannot restore a resum
   const restarted = h.open();
   t.after(() => restarted.sup.shutdown());
   assert.ok(restarted.sup.needsRecovery);
+  assert.deepEqual(terminals(restarted.sup, h.taskRunId), []);
+  const report = restarted.sup.read("governor", h.agentId, "reviews", 0, 1, h.taskRunId);
+  assert.equal(report.result!.outcome, "gate_error");
   await restarted.sup.recover();
   assert.deepEqual(terminals(restarted.sup, h.taskRunId), ["gate_error"]);
   await assert.rejects(restarted.sup.manageGate("governor", { kind: "resume_review", taskRunId: h.taskRunId, reviewId: "review-1" }, "resume"), /RECOVERY_OWNER_UNCONFIRMED/);
