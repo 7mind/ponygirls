@@ -763,12 +763,13 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
   private def form(req: Request[IO]): IO[Map[String,String]] =
     IO(Require(header(req,"Content-Type").exists(_.split(";",2)(0).trim == "application/x-www-form-urlencoded"), "bad-envelope")) *>
       body(req,config.limits.maxRequestBodyBytes).map { bytes =>
-        Exact.string(bytes).split("&",-1).filter(_.nonEmpty).foldLeft(Map.empty[String,String]) { (out,pair) =>
+        try Exact.string(bytes).split("&",-1).filter(_.nonEmpty).foldLeft(Map.empty[String,String]) { (out,pair) =>
           val parts = pair.split("=",2)
           val key = URLDecoder.decode(parts(0),"UTF-8")
           Require(!out.contains(key), "bad-envelope")
           out.updated(key,URLDecoder.decode(if parts.length == 2 then parts(1) else "","UTF-8"))
         }
+        catch case _: IllegalArgumentException | _: java.nio.charset.CharacterCodingException => throw DomainError("bad-envelope")
       }
   /** A path inside an artifact in its canonical form, without the mount: a page's path, or a viewer's. What is no
     * such path is `invalid-path`. */

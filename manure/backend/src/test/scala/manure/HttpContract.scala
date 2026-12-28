@@ -899,6 +899,51 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       _ <- emptyRedirect(redeemed)
     yield ()
   }}
+  test("a form body that is no form is a bad request on every route that reads one, and spends nothing: an escape that is not hexadecimal or is cut short, " +
+    "in a name or in a value, and a byte that is not UTF-8") { leg.resource.use { f =>
+    // One unlock a minute: a refused form that counted as an attempt would leave none for the password.
+    val h = app(f,_.copy(unlockRatePerMinute=1))
+    def posted(path: String,body: Array[Byte],cookie: Option[String] = None): IO[org.http4s.Response[IO]] =
+      val form = request(Method.POST,path,None,Some(Api)).withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/x-www-form-urlencoded"))
+      h.app.run(cookie.fold(form)(withCookie(form,_)))
+    val broken = Vector("x%zz=1","x=%zz","x%=1","x=%","x%4=1","x=%4").map(pair => pair -> Exact.utf8(pair)) :+ ("x=<0xFF>" -> Array[Byte]('x','=',0xff.toByte))
+    for
+      session <- browserCookie(h)
+      external <- f.artifacts.init(f.identity,InitUpload("external",ArtifactKind.Directory,Visibility.External,Vector.empty,None,Vector.empty,None,None))
+      _ <- f.artifacts.finish(f.identity,external.artifact.id)
+      internal <- site(f,Visibility.Internal)
+      id = internal.artifact.id
+      value <- f.artifacts.createGrant(f.identity,id)
+      held <- f.artifacts.createGrant(f.identity,id).flatMap(f.artifacts.redeem(id,_)).map(grant => s"mgrant-dev-$id=${grant._1}")
+      // Each route with the fields of its work and one more pair: the work is done unless that pair refuses the body.
+      unlock = (pair: Array[Byte]) => posted(s"/view/${external.artifact.id}/__manure/unlock",Exact.utf8(s"password=${external.externalPassword.get}&") ++ pair)
+      redeem = (pair: Array[Byte]) => posted(s"/view/$id/__manure/grant",Exact.utf8(s"grant=$value&") ++ pair)
+      routes = Vector[(String,Array[Byte] => IO[org.http4s.Response[IO]])]("/api/current/logout" -> (pair => posted("/api/current/logout",pair,Some(session))),
+        "/__manure/unlock" -> unlock,"/__manure/grant" -> redeem,"/__manure/logout" -> (pair => posted(s"/view/$id/__manure/logout",pair,Some(held))))
+      _ <- broken.traverse_ { (name,pair) => routes.traverse_ { (route,post) =>
+        post(pair).flatMap(r => refusalOf(r).map(refusal => assertEquals((refusal,headerOf(r,"Retry-After")),(refused(400,wire.ErrorCode.BadEnvelope),Option.empty[String]),s"$route $name")))
+      } }
+      // Nothing was spent: the session and the grant of the refused logouts hold, and the same password and grant do their work.
+      after <- Vector(h.app.run(withCookie(command(wire.Command.Whoami(),None),session)),h.app.run(withCookie(request(Method.GET,s"/view/$id/nested/secret.md"),held)),
+        unlock(Exact.utf8("x=1")),redeem(Exact.utf8("x=1"))).traverse(_.flatMap(r => r.body.compile.drain.as(r.status.code)))
+      _ <- IO(assertEquals(after,Vector(200,200,303,303)))
+    yield ()
+  }.unsafeRunSync() }
+  test("a form body is read as form-encoded text: `+` is a space and `%2B` a plus, an escape whose bytes are not UTF-8 is U+FFFD, a name without `=` has an " +
+    "empty value, and a name that comes twice is refused") { run { (f,h) => for
+    a <- site(f,Visibility.Internal)
+    id = a.artifact.id
+    // The grant's form: its answer shows `next` as it was read.
+    answered = (fields: String) => f.artifacts.createGrant(f.identity,id).flatMap { value =>
+      h.app.run(request(Method.POST,s"/view/$id/__manure/grant",None,Some(Api)).withEntity(s"grant=$value&$fields")
+        .putHeaders(Header.Raw(CIString("Content-Type"),"application/x-www-form-urlencoded"))).flatMap(refusalOf).map(answer => (answer._1,answer._2,answer._3))
+    }
+    led = (to: String) => (303,Option.empty[wire.ErrorCode],Option(s"/view/$id/__manure/continue$to"))
+    refusal = (code: wire.ErrorCode) => (400,Option(code),Option.empty[String])
+    _ <- Vector("next=/a+b" -> led("/a%20b"),"next=/a%20b" -> led("/a%20b"),"next=/a%2Bb" -> led("/a%2Bb"),"next=/a%FFb" -> led("/a%EF%BF%BDb"),
+      "next=" -> refusal(wire.ErrorCode.InvalidPath),"next" -> refusal(wire.ErrorCode.InvalidPath),"x=1&x=2" -> refusal(wire.ErrorCode.BadEnvelope))
+      .traverse_((fields,expected) => answered(fields).map(assertEquals(_,expected,fields)))
+  yield () }}
   test("the unlock throttle counts per artifact and client: behind the trusted proxy a client that spent its attempts leaves another judged by its password, " +
     "and is itself judged by its password on another artifact; an IPv6 /64 is one client, two IPv4 addresses are two; without a trusted proxy the socket " +
     "peer's bucket counts") { run { (f,h) =>
