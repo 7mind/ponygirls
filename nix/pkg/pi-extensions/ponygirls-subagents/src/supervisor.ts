@@ -3727,7 +3727,8 @@ export class Supervisor implements GateHost {
           ? `tool timed out${result.stdout ? `\n${result.stdout.slice(0, 4000)}` : ""}`
           : `${result.stdout}${result.stderr ? `\n[stderr]\n${result.stderr.slice(0, 2000)}` : ""}${result.truncated ? "\n[output truncated by the sandbox]" : ""}`;
         const exit = result.exitCode !== 0 ? `\n[exit ${result.exitCode ?? result.signal}]` : "";
-        return { ...(result.contextRevision !== undefined ? { contextRevision: result.contextRevision } : {}), content: `${boundedText(text)}${exit}`, isError: result.exitCode !== 0 || result.timedOut };
+        const content = caller.reviewCopy ? reviewToolText(text, exit) : `${boundedText(text)}${exit}`;
+        return { ...(result.contextRevision !== undefined ? { contextRevision: result.contextRevision } : {}), content, isError: result.exitCode !== 0 || result.timedOut };
       }
       // Generic external route: fail closed without an authenticated
       // envelope, then live re-authorization (current binding/identity/
@@ -6831,6 +6832,12 @@ function taskReply(task: BackgroundTask, id: string, reason?: BackgroundWake): s
 
 /** Headroom for the tool.prepare response envelope around prepared args. */
 const PREPARE_RESPONSE_HEADROOM_BYTES = 8 * 1024;
+function reviewToolText(text: string, exit: string): string {
+  if (text.length + exit.length <= TOOL_RESULT_MAX) return text + exit;
+  const suffix = `\n[output truncated]${exit}`;
+  return text.slice(0, TOOL_RESULT_MAX - suffix.length) + suffix;
+}
+
 function boundedText(text: string): string {
   return text.length <= TOOL_RESULT_MAX ? text : `${text.slice(0, TOOL_RESULT_MAX)}\n[output truncated: ${text.length - TOOL_RESULT_MAX} more characters]`;
 }

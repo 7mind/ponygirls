@@ -224,6 +224,31 @@ interface GateTaskState {
   stagnationWarning: string | null;
 }
 
+function reviewCopyLines(task: GateTaskState): string[] {
+  if (!task.spec.reviewers.some(r => r.run)) return [];
+  const rounds = new Map<number, string>();
+  const bySlot = new Map<string, ReviewCopyReport[]>();
+  for (const f of task.feedback) rounds.set(f.round, f.candidateId);
+  for (const c of task.copies ?? []) {
+    rounds.set(c.round, c.candidateId);
+    // Resuming an interrupted evaluation can produce several checkouts for one slot.
+    const key = `${c.round}:${c.reviewerIndex}`;
+    const entries = bySlot.get(key) ?? [];
+    entries.push(c);
+    bySlot.set(key, entries);
+  }
+  const lines: string[] = [];
+  for (const [round, candidate] of [...rounds].sort(([a], [b]) => a - b)) {
+    for (const [index, reviewer] of task.spec.reviewers.entries()) {
+      const prefix = `Round ${round} · reviewer ${index + 1} · ${candidate}: `;
+      const entries = bySlot.get(`${round}:${index}`);
+      if (!entries) lines.push(prefix + (reviewer.run ? "checkout not prepared" : "read-only: not requested"));
+      else for (const c of entries) lines.push(prefix + (c.copied ? "disposable checkout" : `read-only: ${c.reason}`));
+    }
+  }
+  return lines;
+}
+
 /** Supervisor services consumed by the gate (implemented in supervisor.ts). */
 export interface GateHost {
   refs: Pick<AgentReferences, "short">;
@@ -808,8 +833,7 @@ export class GateController {
     const task = this.tasks.get(taskRunId);
     if (!task) return { text: "", count: 0 };
     const feedback = this.orderedFeedback(task, null);
-    const copies = (task.copies ?? []).map(c =>
-      `Round ${c.round} · reviewer ${c.reviewerIndex + 1} · ${c.candidateId}: ${c.copied ? "disposable checkout" : `read-only: ${c.reason}`}`);
+    const copies = reviewCopyLines(task);
     const reports = feedback.map((f) => {
       const model = task.spec.reviewers[f.reviewerIndex]!.model;
       return `## Round ${f.round} · reviewer ${f.reviewerIndex + 1} · ${model.provider}/${model.id} · ${this.host.refs.short("agent", f.reviewerId)}\nCandidate ${f.candidateId}\n${f.verdict ? JSON.stringify(f.verdict, null, 2) : `Review failed: ${f.error}`}`;
