@@ -326,6 +326,13 @@ The helper checks for Node 22+ with TypeScript execution enabled, trying
 the supervisor's Node first, then candidates on the existing job `PATH`.
 No interpreter is copied or mounted. If none is usable, the
 reply includes the tail with a diagnostic.
+For a sandboxed writer whose view does not show the installed extension,
+the helper and the digest module (seven fixed files) are copied into the
+generation's private log directory, which the view already binds read-only.
+Known limit: whether the installation is visible is judged by its path as
+the loader spells it. If that path holds a symbolic link that the view shows
+while hiding the link's target, the helper is absent in the job and each
+digest of that agent falls back to the tail with `digest helper failed`.
 The program gets the [BG_* variables](../../task-digest/README.md) and no
 stdin. It can write anywhere the writer's shell can.
 
