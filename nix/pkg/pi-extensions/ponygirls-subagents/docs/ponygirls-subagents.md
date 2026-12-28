@@ -312,6 +312,54 @@ These limits must be integers from 1 to 2147483647 with `perAgent <= total`.
   logs and workspace before starting a replacement elsewhere; never signal
   a guessed PID.
 
+### Optional digests for writers
+
+`bg_task spawn` accepts `digest` (up to 4096 bytes), for example `"bazel"`, `"junit"` or
+`"./show-errors"`. Without it the usual tail is returned. A slash means an
+absolute path or a path relative to the command's working directory. Names
+are looked up first in `.pi/digests/` at the writer's workspace root, then
+in `digests/` under the user's Pi agent directory if visible, then among
+the shipped programs. A broken nearer entry still shadows a farther one.
+Lookup and execution share a single job with the writer's `bash` authority,
+working directory and environment, inside the sandbox for sandboxed agents.
+The helper checks for Node 22+ with TypeScript execution enabled, trying
+the supervisor's Node first, then candidates on the existing job `PATH`.
+No interpreter is copied or mounted. If none is usable, the
+reply includes the tail with a diagnostic.
+For a sandboxed writer whose view does not show the installed extension,
+the helper and the digest module (seven fixed files) are copied into the
+generation's private log directory, which the view already binds read-only.
+Known limit: whether the installation is visible is judged by its path as
+the loader spells it. If that path holds a symbolic link that the view shows
+while hiding the link's target, the helper is absent in the job and each
+digest of that agent falls back to the tail with `digest helper failed`.
+The program gets the [BG_* variables](../../task-digest/README.md) and no
+stdin. It can write anywhere the writer's shell can.
+
+The digester runs once when a command exits, times out or is explicitly
+terminated. It uses the same task slot. A wait stays parked until the text
+is ready unless interrupted, steered or released by the wait timeout or
+cache window (`state: "running", phase: "digesting"`; wait again). Ending
+the generation cancels a running digester and does not start a new one.
+A known unconfirmed stop also prevents later digest launches in this generation.
+A ten-second supervisor deadline releases the reply with a timeout diagnostic
+if the helper has not reported, even if stop confirmation is still
+pending. The charge, stop bound and quarantine rules above still apply.
+
+`wait` and `terminate` keep the original exit evidence and `logCut` flag:
+when set, the digester could read only the captured prefix. On success
+`digest: {source:"digester", digester, text}` replaces `tail`. The module
+marks output cut to 12 KiB. On failure, silence or timeout the rolling
+`tail` remains, with `digest: {source:"tail", digester, note}`. `replyCut`
+marks further trimming for the reply. `list` and `read` show only digest
+source and status; `read.text` is still the requested log page.
+
+The task outcome records the requested name or path and digest status,
+not its text or diagnostic. `timed_out`, `not_run` and `cancelled` are
+supervisor observations. `ran`, `not_found_or_not_runnable` and `failed`
+reflect the untrusted helper report; a missing or invalid report is also
+`failed`. None is evidence of command success.
+
 ## Observations after settlement
 
 For a Git writer, `spawn_agent scope` is an optional list of up to 64

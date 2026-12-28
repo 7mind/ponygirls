@@ -13,6 +13,7 @@
  */
 
 import { MAX_SCOPE_PATTERNS, MAX_SCOPE_PATTERN_BYTES, pathMatcher } from "./scope.ts";
+import { isDigestSpec } from "../../task-digest/index.ts";
 import { err } from "./errors.ts";
 import type { SupervisorPolicy } from "./policy.ts";
 import type { Isolation } from "./types.ts";
@@ -193,6 +194,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
         parameters: T.Object({
           action: T.Union(["spawn", "wait", "read", "list", "terminate"].map(action => T.Literal(action))),
           label: T.Optional(T.String()), command: T.Optional(T.String()), id: T.Optional(T.String()),
+          digest: T.Optional(T.String({ description: "Spawn only: replace the tail with a digest. Name in .pi/digests/, the user digests directory, or shipped bazel/junit; or an absolute or cwd-relative path containing /." })),
           timeout_ms: T.Optional(T.Integer({ minimum: 1 })), offset: T.Optional(T.Integer({ minimum: 0 })),
           limit: T.Optional(T.Integer({ minimum: 1 })), cursor: T.Optional(T.String()),
         }),
@@ -456,7 +458,7 @@ export function validateToolArgs(tool: string, args: Record<string, unknown>): R
 }
 
 export type BackgroundArgs =
-  | { action: "spawn"; label: string; command: string; timeoutMs?: number }
+  | { action: "spawn"; label: string; command: string; timeoutMs?: number; digest?: string }
   | { action: "wait"; id: string; timeoutMs?: number }
   | { action: "terminate"; id: string }
   | { action: "list"; cursor?: string; limit: number }
@@ -481,11 +483,13 @@ export function backgroundArgs(args: Record<string, unknown>): BackgroundArgs {
   const action = args["action"];
   switch (action) {
     case "spawn": {
-      fields("label", "command", "timeout_ms");
+      fields("label", "command", "timeout_ms", "digest");
+      const digest = str(args, "digest", false);
+      if (digest !== undefined && !isDigestSpec(digest)) throw err("INVALID", "digest must be a name or path containing /");
       const label = str(args, "label", true)!;
       if (Buffer.byteLength(label) > MAX_LABEL_BYTES) throw err("INVALID", `label exceeds ${MAX_LABEL_BYTES} bytes`);
       const { command } = validateToolArgs(SHELL_TOOL, args);
-      return { action, label, command: command as string, timeoutMs: number("timeout_ms", 1, MAX_TIMER_MS) };
+      return { action, label, command: command as string, digest, timeoutMs: number("timeout_ms", 1, MAX_TIMER_MS) };
     }
     case "wait":
       fields("id", "timeout_ms");

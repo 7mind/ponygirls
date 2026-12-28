@@ -51,7 +51,7 @@ export interface TaskEvidence {
   error?: string;
 }
 
-type EndedTask = { logPath: string; evidence: TaskEvidence; cwd: string; label: string; startedAt: number; endedAt: number; tail: string };
+export type EndedTask = { logPath: string; evidence: TaskEvidence; cwd: string; label: string; startedAt: number; endedAt: number; tail: string };
 
 function endedText(task: EndedTask): string {
   return task.tail;
@@ -192,6 +192,8 @@ export class TaskRunner {
   }
 
   get evidence(): TaskEvidence | null { return this.ended?.evidence ?? null; }
+
+  get endedCommand(): EndedTask | null { return this.started ? this.ended : null; }
 
   summary() {
     const outcome = this.ended ? this.ended.evidence : {
