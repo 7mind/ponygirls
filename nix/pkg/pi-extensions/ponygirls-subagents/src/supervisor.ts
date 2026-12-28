@@ -184,6 +184,8 @@ export interface AgentToolsView {
 
 /** A gate evaluation shown in a transcript. */
 export interface ReviewTranscript extends ModelView {
+  startByte?: number;
+  evaluation?: Evaluation;
   reviewId: string;
   taskRunId: TaskRunId;
   candidateId: string;
@@ -5184,7 +5186,9 @@ export class Supervisor implements GateHost {
       // Only a reviewer's latest evaluation can be the one it is executing.
       const latest = !sessions.slice(i + 1).some((later) => later.reviewerId === r.reviewerId);
       const active = latest && reviewerRt?.activeRun?.taskRunId === r.taskRunId;
-      return { reviewId: r.reviewId, taskRunId: r.taskRunId, candidateId: r.candidateId, model: r.model, requestedThinkingLevel: r.requestedThinkingLevel, thinkingLevel: r.thinkingLevel, sessionFile: r.sessionFile, at: r.at, active, streaming: active ? reviewerRt!.streaming : null };
+      return { reviewId: r.reviewId, taskRunId: r.taskRunId, candidateId: r.candidateId, model: r.model,
+        requestedThinkingLevel: r.requestedThinkingLevel, thinkingLevel: r.thinkingLevel, sessionFile: r.sessionFile,
+        ...(r.evaluation ? { evaluation: r.evaluation, startByte: r.startByte } : {}), at: r.at, active, streaming: active ? reviewerRt!.streaming : null };
     });
     // A reviewer's in-flight text belongs to the review it is executing.
     return { sessionFile: reviewer ? null : (rt.record.nativeSessionPath ?? this.newestSessionFile(target)), reviews, streaming: !reviewer && rt.activeRun ? rt.streaming : null, messages };

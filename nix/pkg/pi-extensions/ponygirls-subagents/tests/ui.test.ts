@@ -1128,3 +1128,19 @@ test("a transcript opened from the list shows its conversation in the first fram
     }
   }
 });
+
+
+test("a shared UTF-8 review session appears once per evaluation, not once per entire file", () => {
+  const first = session(["first-ä"]) + "\n";
+  const second = session(["second-β"]);
+  const source: TranscriptSource = { sessionFile: null, streaming: null, messages: new Map(), reviews: [] };
+  const review = { taskRunId: "t1", model: "m", requestedThinkingLevel: "off", thinkingLevel: "off", sessionFile: "/review", at: "a", active: false, streaming: null } as const;
+  source.reviews.push({ ...review, reviewId: "review-1", candidateId: "one", startByte: 0 });
+  const { ui } = transcriptView({ rows: () => 40, source: () => source, file: () => ({ text: first + second, version: "1" }) });
+  source.reviews.push({ ...review, reviewId: "review-2", candidateId: "two", startByte: Buffer.byteLength(first) });
+  ui.refresh();
+  const text = ui.render(100).join("\n");
+  assert.equal(text.split("first-ä").length, 2);
+  assert.equal(text.split("second-β").length, 2);
+  assert.ok(text.indexOf("first-ä") < text.indexOf("review-2") && text.indexOf("review-2") < text.indexOf("second-β"));
+});
