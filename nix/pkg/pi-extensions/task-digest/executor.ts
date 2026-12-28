@@ -1,0 +1,100 @@
+import { spawn } from "node:child_process";
+
+export type Environment = Record<string, string>;
+
+export interface Invocation {
+  file: string;
+  args: string[];
+  cwd: string;
+  env: Environment;
+  timeoutMs: number;
+  maxBytes: number;
+}
+
+export interface Execution {
+  code: number | null;
+  timedOut: boolean;
+  stdout: Buffer;
+  stderr: Buffer;
+  truncated: boolean;
+}
+
+export interface Executor {
+  run(input: Invocation): Promise<Execution>;
+}
+
+class Capture {
+  readonly buffer: Buffer;
+  length = 0;
+  truncated = false;
+
+  constructor(limit: number) { this.buffer = Buffer.alloc(limit); }
+
+  append(bytes: Buffer): void {
+    const written = bytes.copy(this.buffer, this.length);
+    this.length += written;
+    if (written < bytes.length) this.truncated = true;
+  }
+
+  bytes(): Buffer { return this.buffer.subarray(0, this.length); }
+}
+
+export class HostExecutor implements Executor {
+  run(input: Invocation): Promise<Execution> {
+    return new Promise((resolve, reject) => {
+      const stdout = new Capture(input.maxBytes);
+      const stderr = new Capture(input.maxBytes);
+      const child = spawn(input.file, input.args, {
+        cwd: input.cwd, env: input.env, stdio: ["ignore", "pipe", "pipe"], detached: true,
+      });
+      let timedOut = false;
+      const deadline = setTimeout(() => {
+        timedOut = true;
+        // A child of the digester may still hold the pipes after its parent exits.
+        try {
+          if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") reject(error);
+        }
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, input.timeoutMs);
+      child.stdout.on("data", bytes => stdout.append(bytes));
+      child.stderr.on("data", bytes => stderr.append(bytes));
+      child.stdout.on("error", reject);
+      child.stderr.on("error", reject);
+      child.once("error", reject);
+      child.once("close", code => {
+        clearTimeout(deadline);
+        resolve({ code, timedOut, stdout: stdout.bytes(), stderr: stderr.bytes(), truncated: stdout.truncated });
+      });
+    });
+  }
+}
+
+export interface MemoryResponse {
+  code: number | null;
+  elapsedMs: number;
+  stdout: string;
+  stderr: string;
+}
+
+export class MemoryExecutor implements Executor {
+  readonly calls: Invocation[] = [];
+  readonly response: MemoryResponse | Error;
+
+  constructor(response: MemoryResponse | Error) { this.response = response; }
+
+  async run(input: Invocation): Promise<Execution> {
+    this.calls.push(input);
+    if (this.response instanceof Error) throw this.response;
+    const { stdout, stderr, elapsedMs, code } = this.response;
+    const timedOut = elapsedMs >= input.timeoutMs;
+    return {
+      code: timedOut ? null : code, timedOut,
+      stdout: Buffer.from(stdout).subarray(0, input.maxBytes),
+      stderr: Buffer.from(stderr).subarray(0, input.maxBytes),
+      truncated: Buffer.byteLength(stdout) > input.maxBytes,
+    };
+  }
+}
