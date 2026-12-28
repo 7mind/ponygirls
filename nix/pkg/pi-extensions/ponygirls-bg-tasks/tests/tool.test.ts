@@ -151,6 +151,23 @@ for (const [name, make] of Object.entries(setups)) {
     await fails(s, { action: "list", cursor: foreign, limit: 5 }, "CURSOR_INVALID");
   });
 
+  test(`${name}: only spawn accepts a digester and lookup waits until after launch`, async (t) => {
+    const s = await make(t);
+    const spawn = { action: "spawn", label: "test", command: "exit 0", cwd: "/", notify: true };
+    for (const digest of ["", "UPPER", "bad.name", "-first", "./nul\0path", "./\ud800", "a".repeat(1_500_000)]) {
+      await fails(s, { ...spawn, digest }, "INVALID_REQUEST");
+    }
+    await fails(s, { action: "list", digest: "name" }, "INVALID_REQUEST");
+    assert.equal((await s.backend.list(null, null, 10)).items.length, 0);
+    for (const digest of ["a_1-b", "./not created yet", "/not/here", undefined]) {
+      const { details } = await call(s, digest === undefined ? spawn : { ...spawn, digest });
+      const task = await finished(s, details.task.id);
+      assert.equal(task.digest, digest);
+      assert.equal("digest" in task, digest !== undefined);
+      assert.ok(!("digest" in details.task));
+    }
+  });
+
   test(`${name}: pagination returns every retained record through the watermark despite inserts and clears`, async (t) => {
     const s = await make(t);
     const ids: string[] = [];

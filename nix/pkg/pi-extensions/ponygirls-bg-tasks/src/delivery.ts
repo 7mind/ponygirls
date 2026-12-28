@@ -16,6 +16,7 @@ import {
   RECEIPT_CHECK_INTERVAL_MS, START_TIMEOUT_MS, retryDelayMs, type CompletionDetails, type CompletionEvent,
   type SessionId, type TaskRecord,
 } from "./protocol.ts";
+import { NoticeOutputs, type NoticeOutput } from "./notice-output.ts";
 import { displayValue } from "./terminal-text.ts";
 import { formatExit } from "./tool.ts";
 
@@ -249,6 +250,7 @@ export function connectBackend(dispatcher: NoticeDispatcher, backend: NoticeBack
 }
 
 export interface DispatcherDeps {
+  output: NoticeOutput;
   sessionId: SessionId;
   ids: ModelIds;
   receipts: ReceiptSource;
@@ -260,6 +262,7 @@ export interface DispatcherDeps {
 
 export class NoticeDispatcher {
   private readonly deps: DispatcherDeps;
+  private readonly outputs: NoticeOutputs;
   private backend: NoticeBackend | null = null;
   /** The attached supervisor's received marks still need checking against the session file. */
   private reconcilePending = false;
@@ -289,6 +292,7 @@ export class NoticeDispatcher {
 
   constructor(deps: DispatcherDeps) {
     this.deps = deps;
+    this.outputs = new NoticeOutputs(deps.output, deps.timers);
   }
 
   /** Bind a ready supervisor: reconcile receipts against the session file, then drain. */
@@ -385,6 +389,7 @@ export class NoticeDispatcher {
   forget(task: TaskRecord): void {
     const id = task.event?.id;
     if (!id) return;
+    this.outputs.forget(id);
     this.guards.delete(id);
     if (this.inflight) {
       this.inflight.ids.delete(id);
@@ -395,6 +400,7 @@ export class NoticeDispatcher {
 
   dispose(): void {
     this.disposed = true;
+    this.outputs.retain(new Set());
     if (this.timer !== null) this.deps.timers.clearTimeout(this.timer);
     this.timer = null;
   }
@@ -539,7 +545,9 @@ export class NoticeDispatcher {
     const eligibleIds = new Set(eligible.map((t) => t.event!.id));
     for (const [id, guard] of this.guards) if (guard.state !== "inflight" && !eligibleIds.has(id)) this.guards.delete(id);
     this.waitingForIdle = false;
-    if (this.inflight || this.disposed) return;
+    if (this.disposed || this.backend !== backend || this.drainAgain || !this.deps.host.isCurrent()) return;
+    this.outputs.retain(eligibleIds);
+    if (this.inflight) return;
     const now = this.deps.timers.now();
     const sendable = eligible.filter((t) => {
       const id = t.event!.id;
@@ -559,11 +567,16 @@ export class NoticeDispatcher {
       }
     }
     // Allocate references before claiming the slot: a failed presentation is a failed drain, not a submission.
+    const blocks = this.outputs.blocks(sendable, task => this.deps.ids.short("background", task.id), task => backend.logPath(task), () => this.schedule());
+    if (!blocks.length) return;
+    sendable.length = blocks.length;
     const resent = sendable.some((t) => receipts.present.has(t.event!.id));
     const message = buildCompletionMessage(this.deps.sessionId, sendable, (t) => backend.logPath(t), resent, this.deps.ids);
+    message.content.push({ type: "text", text: blocks.join("") });
     // Fresh ownership check immediately before calling Pi.
     if (this.disposed || !this.deps.host.isCurrent() || this.inflight) return;
     for (const task of sendable) {
+      this.outputs.forget(task.event!.id);
       const previous = this.guards.get(task.event!.id);
       this.guards.set(task.event!.id, { state: "inflight", attempts: (previous?.attempts ?? 0) + 1, taskId: task.id, notBefore: 0 });
     }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { readProcessIdentity, verifyOwnership } from "../src/process-identity.ts";
@@ -144,6 +145,68 @@ for (const trigger of ["succeeded", "failed", "interrupted", "interrupt", "close
     assert.equal(ends[0]!.body.backgroundId, intent.body.backgroundId);
     assert.equal(ends[0]!.body.state, "terminated");
     if (trigger !== "shutdown") assert.ok(ends[0]!.seq < records.find(r => r.kind === "generation.settled")!.seq);
+  });
+}
+
+// Node's detached spawn creates a new session on both supported host platforms.
+const detachedScript = `
+const fs = require("node:fs");
+const mode = process.argv[2];
+process.chdir(__dirname);
+if (mode === "holder") {
+  fs.writeFileSync("holder.pid", String(process.pid));
+  const deadline = Date.now() + 20000;
+  const poll = setInterval(() => {
+    if (!fs.existsSync("release") && Date.now() < deadline) return;
+    clearInterval(poll);
+    try { fs.writeSync(1, "late"); } catch (e) { fs.writeFileSync("write-error", e.code); }
+  }, 10);
+} else {
+  const child = require("node:child_process").spawn(process.execPath, [__filename, "holder"], {
+    detached: true, stdio: mode === "redirected" ? "ignore" : "inherit",
+  });
+  child.unref();
+  if (mode === "stop") setInterval(() => {}, 100);
+  process.stdout.write(mode === "large" ? Buffer.alloc(1024 * 1024, 65) : "before exit");
+}`;
+
+for (const mode of ["held", "redirected", "large", "stop"]) {
+  test(`host confirms the empty group independently of detached output: ${mode}`, { timeout: 20_000 }, async t => {
+    const { sup, writer } = fixture(t, { backgroundLimits: { total: 1 } });
+    const worker = await writer("owner");
+    const dir = testDir("sa-detached-"), script = join(dir, "launch.cjs"), pidPath = join(dir, "holder.pid");
+    writeFileSync(script, detachedScript);
+    const release = async () => {
+      writeFileSync(join(dir, "release"), "");
+      if (existsSync(pidPath)) await until(() => verifyOwnership(Number(readFileSync(pidPath, "utf8")), null) === "dead", 5000, "holder exit");
+    };
+    t.after(release);
+    const task = await call(worker, { ...spawn, command: `exec "${process.execPath}" "${script}" ${mode}`, timeout_ms: 15_000 });
+    await until(() => existsSync(pidPath) && Number(readFileSync(pidPath, "utf8")) > 1, 5000, "holder started");
+    if (mode === "stop") {
+      await until(() => readFileSync(task.logPath, "utf8") === "before exit", 5000, "command output");
+      const stopped = await call(worker, { action: "terminate", id: task.id });
+      assert.equal(stopped.state, "terminated");
+      assert.equal(stopped.signal, "SIGKILL");
+    }
+    const result = await call(worker, { action: "wait", id: task.id, timeout_ms: 10_000 });
+    assert.equal(result.state, mode === "stop" ? "terminated" : "completed");
+    assert.equal(result.exitCode, mode === "stop" ? null : 0);
+    if (mode === "held") assert.ok(result.durationMs >= 1_000, "closed before the one-second drain grace");
+    assert.ok(readProcessIdentity(Number(readFileSync(pidPath, "utf8"))), "detached child stopped with the task");
+    const page = await call(worker, { action: "read", id: task.id, offset: 0 });
+    const list = await call(worker, { action: "list" });
+    const end = sup.runStore.readSince(0, 100).records.find(r => r.kind === "tool.outcome")!;
+    for (const body of [result, list.tasks[0], page, end.body]) assert.equal(body.detachedOutput, mode === "redirected" ? undefined : true);
+    assert.deepEqual(readFileSync(task.logPath), mode === "large" ? Buffer.alloc(1024 * 1024, 65) : Buffer.from("before exit"));
+    await release();
+    if (mode !== "redirected") assert.ok(existsSync(join(dir, "write-error")), "supervisor left its pipe open");
+    const next = await call(worker, { ...spawn, command: "true" });
+    assert.equal((await call(worker, { action: "wait", id: next.id, timeout_ms: 5000 })).state, "completed");
+    worker.settle();
+    await until(() => terminals(sup, worker.taskRunId).length === 1);
+    assert.deepEqual(terminals(sup, worker.taskRunId), ["succeeded"]);
+    assert.ok(!sup.runStore.readSince(0, 100).records.some(r => r.kind === "agent.quarantined"));
   });
 }
 

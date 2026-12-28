@@ -46,6 +46,7 @@ export interface TaskEvidence {
   signal: string | null;
   timedOut: boolean;
   terminated: boolean;
+  detachedOutput?: true;
   durationMs: number;
   error?: string;
 }
@@ -85,6 +86,7 @@ function tailText(bytes: Buffer, limits: BackgroundLimits): string {
 export class TaskRunner {
   private readonly controller = new AbortController();
   private started = false;
+  private draining = false;
   private readonly launch = Promise.withResolvers<boolean>();
   private readonly completion = Promise.withResolvers<TaskEvidence>();
   private readonly stopped = Promise.withResolvers<void>();
@@ -117,7 +119,16 @@ export class TaskRunner {
     try {
       this.fd = openSync(this.logPath, "wx", 0o600);
       this.lifetime = setTimeout(() => this.stop("timeout"), spec.timeoutMs);
-      const task = { signal: this.controller.signal, launched: () => { this.started = true; this.launch.resolve(true); }, output: (bytes: Buffer) => this.capture(bytes) };
+      const task = {
+        signal: this.controller.signal,
+        launched: () => { this.started = true; this.launch.resolve(true); },
+        draining: () => {
+          this.draining = true;
+          clearTimeout(this.lifetime);
+          clearTimeout(this.stopDeadline);
+        },
+        output: (bytes: Buffer) => this.capture(bytes),
+      };
       void executor.exec({ ...spec, task }).then(result => this.finish(result, result.stderr), e => this.finish(null, String(e)));
     } catch (e) {
       this.finish(null, String(e));
@@ -164,6 +175,7 @@ export class TaskRunner {
       state: !confirmed ? "uncertain" : timedOut ? "timed_out" : terminated ? "terminated"
         : !failure && result?.exitCode === 0 ? "completed" : "failed",
       exitCode: result?.exitCode ?? null, signal: result?.signal ?? null, timedOut, terminated,
+      ...(result?.detachedOutput ? { detachedOutput: true } : {}),
       durationMs: Math.max(0, endedAt - this.startedAt), ...(failure ? { error: failure.slice(0, 500) } : {}),
     };
     this.ended = { label: this.label, cwd: this.cwd, logPath: this.logPath, startedAt: this.startedAt, endedAt, evidence, tail: tailText(this.tail, this.limits) };
@@ -173,7 +185,7 @@ export class TaskRunner {
   }
 
   stop(reason: "terminate" | "timeout" | "output_failed"): void {
-    if (this.ended || this.controller.signal.aborted) return;
+    if (this.ended || this.draining || this.controller.signal.aborted) return;
     this.controller.abort(reason);
     // Even an executor that never acknowledges cancellation cannot block supervisor teardown.
     this.stopDeadline = setTimeout(() => this.finish(null, "executor did not confirm stop"), TASK_STOP_BOUND_MS);

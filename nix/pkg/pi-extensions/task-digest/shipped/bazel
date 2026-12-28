@@ -9,6 +9,7 @@ const PRIOR_LIMIT = 8;
 const PRIOR_BYTES = 256;
 const ERROR_LIMIT = 3;
 const BLOCK_BYTES = 3072;
+const FRAME_LIMIT = 2;
 const TARGET_LIMIT = 256;
 const LINE_BYTES = 4096;
 const OUTCOME = /^(?:INFO: Build completed(?: successfully)?(?:,|$)|ERROR: Build did NOT complete successfully)/;
@@ -17,6 +18,7 @@ const TRAILER = /^ERROR: (?:Build failed\. Not running target|Couldn't start the
 const PROCESSES = /^INFO: [\d,]+ process(?:es)?:/;
 const START = /^(?:INFO: (?:Invocation ID:|Analyzed |Found )|Loading:|Analyzing:|FAIL: )/;
 const TEST_OUTPUT_END = "=".repeat(80);
+const AFTER_FRAME = /^(?:FAIL: \/\/|INFO: (?:From Testing|Found |Elapsed time:))/;
 const TARGET = /^((?:@@?[^/\s]*)?\/\/\S+)\s+(?:\(cached\)\s+)?(.+)$/;
 
 class Invocation {
@@ -30,7 +32,7 @@ class Invocation {
   blocks = [];
   capturing = false;
   pending = null;
-  limited = false;
+  limits = new Set();
 
   accept(line) {
     if (/^(?:INFO|ERROR|WARNING|FAIL|FAILED):/.test(line)) this.capturing = false;
@@ -50,18 +52,23 @@ class Invocation {
       const failure = /^FAIL: (\S+) .*\(see (.+\/test\.log)\)/.exec(line);
       if (failure) {
         if (this.failures.size < TARGET_LIMIT) this.failures.set(failure[1], { row: line, paths: [failure[2]] });
-        else this.limited = true;
+        else this.limits.add("target limit");
       }
     } else if (line.startsWith("ERROR: ")) {
-      if (this.blocks.length === ERROR_LIMIT) { this.limited = true; return; }
-      this.blocks.push(clip(line, BLOCK_BYTES));
+      if (this.blocks.length === ERROR_LIMIT) { this.limits.add("error block limit"); return; }
+      const text = clip(line, BLOCK_BYTES);
+      this.blocks.push({ text, frames: 0, cut: text !== line });
+      if (text !== line) this.limits.add("error block cut");
       this.capturing = true;
     } else if (this.capturing) {
-      const block = this.blocks.at(-1) + "\n" + line;
-      this.blocks[this.blocks.length - 1] = clip(block, BLOCK_BYTES);
-      if (Buffer.byteLength(block) > BLOCK_BYTES) {
-        this.capturing = false;
-        this.limited = true;
+      const block = this.blocks.at(-1);
+      if (line.startsWith("\tat ") && ++block.frames > FRAME_LIMIT) return;
+      if (block.cut) return;
+      const extended = block.text + "\n" + line;
+      block.text = clip(extended, BLOCK_BYTES);
+      if (block.text !== extended) {
+        block.cut = true;
+        this.limits.add("error block cut");
       }
     }
   }
@@ -71,14 +78,14 @@ class Invocation {
     if (match) {
       this.pending = null;
       if (/^PASSED\b/.test(match[2])) return;
-      if (this.targets.length === TARGET_LIMIT) { this.limited = true; return; }
+      if (this.targets.length === TARGET_LIMIT) { this.limits.add("target limit"); return; }
       const paths = this.failures.get(match[1])?.paths ?? [];
       this.failures.delete(match[1]);
       this.pending = { row: line, paths };
       this.targets.push(this.pending);
     } else if (this.pending && /^\s+.+\/test\.log$/.test(line)) {
       const path = line.trim();
-      if (this.pending.paths.length === TARGET_LIMIT) this.limited = true;
+      if (this.pending.paths.length === TARGET_LIMIT) this.limits.add("target limit");
       else if (!this.pending.paths.includes(path)) this.pending.paths.push(path);
     }
   }
@@ -87,9 +94,12 @@ class Invocation {
     const reports = new Reports(scan);
     for (const header of [this.outcome, this.noTests, this.processes, this.executed]) if (header) out.line(header);
     if (this.outcome.startsWith("ERROR: Build")) {
-      for (const block of this.blocks) out.line(block.trimEnd());
+      for (const { text, frames } of this.blocks) {
+        out.line(text.trimEnd());
+        if (frames > FRAME_LIMIT) out.line(`[${frames - FRAME_LIMIT} stack frames omitted]`);
+      }
     }
-    if (this.limited) scan.limited = true;
+    for (const limit of this.limits) scan.limits.add(limit);
     for (const { row, paths } of [...this.targets, ...this.failures.values()]) {
       if (!out.line(row)) break;
       for (const path of paths) {
@@ -119,8 +129,9 @@ for (const raw of scan.lines()) {
   const line = clip(raw.replace(/^\(\d\d:\d\d:\d\d\) /, ""), LINE_BYTES);
   if (/^=+ Test output for /.test(line)) { testOutput = true; continue; }
   if (testOutput) {
-    if (line === TEST_OUTPUT_END) testOutput = false;
-    continue;
+    if (raw.endsWith(TEST_OUTPUT_END)) { testOutput = false; continue; }
+    if (!AFTER_FRAME.test(line)) continue;
+    testOutput = false;
   }
   const summary = line.startsWith("INFO: Elapsed time:") || PROCESSES.test(line) || OUTCOME.test(line);
   if (current.outcome && (START.test(line) || summary)) {
@@ -129,7 +140,7 @@ for (const raw of scan.lines()) {
     current = summary && possibleNext ? possibleNext : new Invocation();
     possibleNext = null;
   } else if (line.startsWith("INFO: Invocation ID:") && (current.hasId || current.blocks.length || current.failures.size)) {
-    scan.limited = true;
+    if (current.hasId || current.failures.size) scan.limits.add("interrupted invocation omitted");
     current = new Invocation();
   } else if (current.outcome) {
     // An ERROR can be a trailer of this build or the first diagnostic of an
@@ -146,6 +157,6 @@ if (!current.outcome && !earlier.length) {
   const out = new Output();
   for (const outcome of earlier) out.line(`Earlier: ${clip(outcome, PRIOR_BYTES)}`);
   if (omitted) out.line(`${omitted} earlier invocations omitted`);
-  if (!current.outcome) scan.limited = true;
+  if (!current.outcome) scan.limits.add("last outcome missing");
   out.finish(scan, current.print(out, scan));
 }

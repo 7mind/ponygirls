@@ -290,10 +290,17 @@ These limits must be integers from 1 to 2147483647 with `perAgent <= total`.
 - On settlement (before gate capture), worker loss, interrupt, close,
   recovery and shutdown the broker stops outstanding tasks. A compatible
   `/reload` retains the supervisor and tasks. A policy change, expired
-  handoff or quit stops them before releasing journal ownership. Confirmation
-  requires executor close and no live group members (sandbox: death of the
-  PID namespace). A host child leaving the process group escapes tracking;
-  do not daemonize. A stop unconfirmed after five seconds makes even an
+  handoff or quit stops them before releasing journal ownership. Sandbox
+  confirmation requires executor close and death of the PID namespace.
+- On the host, confirmation requires an empty process group. A process
+  that leaves the group is not tracked or stopped with the task. After
+  confirmation the supervisor allows up to one second for buffered output
+  to drain. If a detached process still holds stdout or stderr, the
+  supervisor closes its end of the pipe. Later writes fail as with a
+  closed `bash` pipe. The task outcome in the journal and the `wait`,
+  `list` and `read` replies include `detachedOutput: true`. This does not
+  change the command's exit evidence or quarantine the writer.
+- A stop unconfirmed after five seconds makes even an
   otherwise successful generation `uncertain` and quarantines the writer.
   The supervisor still charges that execution to the running-task limit.
   Late confirmation frees capacity but does not rewrite the outcome or

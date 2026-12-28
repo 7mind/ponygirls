@@ -26,6 +26,17 @@ test("host captures both pipes beyond the disk cap and takes exit evidence only 
   assert.equal(runner.result().tail, "exit 0\n");
 });
 
+test("host spawn error is still a failed launch, not a held pipe or an unconfirmed stop", { timeout: 5000 }, async () => {
+  const spec = job("unused");
+  const runner = new TaskRunner("missing", join(spec.cwd, "log"), spec.cwd, BACKGROUND_LIMITS);
+  runner.start(new HostToolExecutor(), { ...spec, argv: [join(spec.cwd, "nonexistent")] });
+  assert.equal(await runner.launched, false);
+  const result = await runner.done;
+  assert.equal(result.state, "failed");
+  assert.match(result.error!, /ENOENT/);
+  assert.equal(result.detachedOutput, undefined);
+});
+
 test("an exit with a live descendant is not complete until the group stops, even without open pipes", async () => {
   const spec = job(`\"${resolveExe("sleep")}\" 30 >/dev/null 2>&1 & echo $!; exit 0`);
   const log = join(spec.cwd, "log");

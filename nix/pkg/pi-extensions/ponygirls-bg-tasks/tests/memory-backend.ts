@@ -54,6 +54,7 @@ export class MemoryTaskBackend implements TaskBackend {
       exit: null, reason: null, reasonDetail: null, logPath: `tasks/${id}/terminal.log`, logBytes: 0, notify: request.notify,
       event: null, pid: null, pgid: null, interruptedActivation: null, clearing: false, cleanupUnconfirmed: false,
     };
+    if (request.digest !== undefined) task.digest = request.digest;
     this.tasks.set(id, task);
     this.logs.set(id, new Uint8Array());
     const m = FIXTURE.exec(request.command.trim());

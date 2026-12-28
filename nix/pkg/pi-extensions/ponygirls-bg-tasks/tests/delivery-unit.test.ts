@@ -4,10 +4,13 @@ import { constants as bufferConstants } from "node:buffer";
 import { appendFileSync, closeSync, ftruncateSync, openSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { DIGEST_TIMEOUT_MS } from "../../task-digest/index.ts";
+import { FileNoticeOutput, OUTPUT_DEADLINE_MS } from "../src/notice-output.ts";
 import { NoticeDispatcher, SessionFileReceipts, type CompletionMessage, type Timers } from "../src/delivery.ts";
 import { RETRY_BASE_MS, RETRY_MAX_MS, RECEIPT_CHECK_INTERVAL_MS, START_TIMEOUT_MS, type SessionId, type TaskRecord } from "../src/protocol.ts";
 import { defer, eventually, tempDir } from "./fixtures.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
+import { MemoryNoticeOutput } from "./memory-notice-output.ts";
 import { MemoryTaskBackend } from "./memory-backend.ts";
 
 const SID = "unit-session" as SessionId;
@@ -54,8 +57,9 @@ function setup(t: import("node:test").TestContext) {
   const errors: unknown[] = [];
   const state = { idle: true, current: true };
   const ids = new MemoryIdStore().scope(SID);
+  const output = new MemoryNoticeOutput();
   const dispatcher = new NoticeDispatcher({
-    sessionId: SID, ids,
+    sessionId: SID, ids, output,
     receipts: new SessionFileReceipts(sessionFile, SID),
     sink: { submit: (m) => { sent.push(m); } },
     reporter: { unconfirmed: (ids) => { unconfirmed.push(ids); }, error: (e) => { errors.push(e); } },
@@ -73,7 +77,7 @@ function setup(t: import("node:test").TestContext) {
   const persist = (message: CompletionMessage) => append({ type: "custom_message", customType: message.customType, content: message.content, display: true, details: message.details });
   const respond = (stopReason: "stop" | "error" | "aborted") => append({ type: "message", message: { role: "assistant", content: [], stopReason } });
   defer(t, () => dispatcher.dispose());
-  return { backend, ids, timers, sent, unconfirmed, errors, state, dispatcher, persist, respond, sessionFile };
+  return { backend, ids, timers, output, sent, unconfirmed, errors, state, dispatcher, persist, respond, sessionFile };
 }
 
 async function completed(backend: MemoryTaskBackend, label: string, notify = true): Promise<TaskRecord> {
@@ -497,3 +501,115 @@ async function flushReal(): Promise<void> {
   await new Promise((r) => setTimeout(r, 50));
   await flush();
 }
+
+test("one hanging digester cannot consume another deadline or discard its siblings", async t => {
+  const f = setup(t);
+  const tasks = await Promise.all(["first", "hung", "last"].map(label => completed(f.backend, label)));
+  f.output.responses.set(tasks[1].id, new Promise(() => {}));
+  f.dispatcher.attach(f.backend);
+  await flush();
+  assert.equal(f.output.calls.length, 3);
+  await f.timers.advance(DIGEST_TIMEOUT_MS - 1);
+  assert.equal(f.sent.length, 0);
+  await f.timers.advance(OUTPUT_DEADLINE_MS - DIGEST_TIMEOUT_MS + 1);
+  assert.ok(f.output.calls[1].signal.aborted);
+  assert.deepEqual(f.sent[0].details.events.map(e => e.taskId), tasks.map(task => task.id));
+  assert.match(f.sent[0].content[1].text, /first.*unavailable.*last/s);
+});
+
+test("batch omissions account for UTF-8 bytes and survive retry after regrouping", async t => {
+  const f = setup(t);
+  const tasks = await Promise.all(["one", "two", "three"].map(label => completed(f.backend, label)));
+  f.output.responses.set(tasks[0].id, Promise.resolve("é".repeat(6000)));
+  f.output.responses.set(tasks[1].id, Promise.resolve("二".repeat(2000)));
+  f.dispatcher.attach(f.backend);
+  await flush();
+  const initial = f.sent[0].content[1].text;
+  assert.ok(Buffer.byteLength(initial) <= 16 * 1024);
+  assert.match(initial, /é{6000}/);
+  assert.doesNotMatch(initial, /二|three/);
+  assert.equal(initial.match(/omitted/g)?.length, 2);
+  await run(f, "error", true);
+  await f.backend.setNotify(tasks[0].id, false);
+  await f.timers.advance(RETRY_BASE_MS);
+  assert.ok(initial.endsWith(f.sent[0].content[1].text));
+  assert.equal(f.output.calls.length, 3);
+});
+
+test("previously shown blocks split across notices instead of shrinking on replay", async t => {
+  const f = setup(t);
+  const tasks = await Promise.all(["A", "B"].map(label => completed(f.backend, label)));
+  for (const task of tasks) f.output.saved.set(f.backend.logPath(task), task.label.repeat(12000));
+  const extra = await completed(f.backend, "fresh");
+  f.dispatcher.attach(f.backend);
+  await flush();
+  assert.deepEqual(f.sent[0].details.events.map(e => e.taskId), [tasks[0].id]);
+  assert.ok(f.sent[0].content[1].text.endsWith("A".repeat(12000)));
+  await run(f, "completed", true);
+  assert.deepEqual(f.sent[0].details.events.map(e => e.taskId), [tasks[1].id, extra.id]);
+  assert.ok(f.sent[0].content[1].text.includes("B".repeat(12000)));
+  assert.ok(f.sent[0].content[1].text.endsWith("fresh"));
+  assert.deepEqual(f.output.calls.map(c => c.task.id), [extra.id]);
+});
+
+test("preparation respects mute, enable and cancellation before submission", async t => {
+  const f = setup(t);
+  const muted = await completed(f.backend, "muted", false);
+  const running = await completed(f.backend, "preparing");
+  f.output.responses.set(running.id, new Promise(() => {}));
+  f.dispatcher.attach(f.backend);
+  await flush();
+  assert.deepEqual(f.output.calls.map(c => c.task.id), [running.id]);
+  f.dispatcher.forget(await f.backend.setNotify(running.id, false));
+  assert.ok(f.output.calls[0].signal.aborted);
+  await f.backend.setNotify(muted.id, true);
+  f.dispatcher.terminal();
+  await flush();
+  assert.deepEqual(f.sent[0].details.events.map(e => e.taskId), [muted.id]);
+  assert.deepEqual(f.output.calls.map(c => c.task.id), [running.id, muted.id]);
+  await run(f, "completed", true);
+  const disposing = await completed(f.backend, "closing");
+  f.output.responses.set(disposing.id, new Promise(() => {}));
+  f.dispatcher.terminal();
+  await flush();
+  f.dispatcher.dispose();
+  await flush();
+  assert.ok(f.output.calls.at(-1)!.signal.aborted);
+  assert.equal(f.sent.length, 0);
+});
+
+test("cache publication failure still submits the evidence and never repeats the digester", async t => {
+  const f = setup(t);
+  const task = await completed(f.backend, "uncached");
+  f.output.failWrite = true;
+  f.dispatcher.attach(f.backend);
+  await flush();
+  assert.deepEqual(f.sent[0].details.events.map(e => e.taskId), [task.id]);
+  const first = f.sent[0].content[1].text;
+  assert.match(first, /unavailable/);
+  await run(f, "error", true);
+  await f.timers.advance(RETRY_BASE_MS);
+  assert.equal(f.sent[0].content[1].text, first);
+  assert.equal(f.output.calls.length, 1);
+});
+
+test("an interrupted sidecar claim prevents a second execution even from a fresh reader", async t => {
+  const dir = tempDir(t, "bg-claim-");
+  const path = join(dir, "terminal.log");
+  const roots = { project: null, user: null, shipped: dir };
+  const first = new FileNoticeOutput(roots);
+  assert.equal(await first.claim(path), null);
+  const replacement = new FileNoticeOutput(roots);
+  assert.match((await replacement.claim(path))!, /unavailable/);
+});
+
+test("a multibyte tail cannot include the incomplete line before its final 4 KiB", async t => {
+  const dir = tempDir(t, "bg-bytes-");
+  const path = join(dir, "terminal.log");
+  const output = new FileNoticeOutput({ project: null, user: null, shipped: dir });
+  const task = await completed(new MemoryTaskBackend(SID), "bounded");
+  const last = "é".repeat(2048);
+  writeFileSync(path, `split\n${last}`);
+  const body = await output.produce(task, path, new AbortController().signal);
+  assert.equal(body.slice(body.indexOf("\n") + 1), last);
+});

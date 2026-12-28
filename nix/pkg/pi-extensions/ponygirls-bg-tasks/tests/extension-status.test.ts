@@ -48,6 +48,7 @@ test("border badge shows running tasks and clears when none remain", async (t) =
   const mod = (await import("../index.ts")) as { default: (api: unknown) => void };
   mod.default(pi);
   const ctx = {
+    cwd: tempDir(t, "bg-cwd-"),
     sessionManager: {
       getSessionId: () => "bg-status-test",
       getSessionFile: () => sessionFile,
@@ -175,6 +176,7 @@ test("a status-backend outage keeps the badge and reports once per episode", asy
   mod.default(pi);
   // No session file: the status backend is unreachable (NO_PERSISTENT_SESSION).
   const ctx = {
+    cwd: tempDir(t, "bg-cwd-"),
     sessionManager: {
       getSessionId: () => "bg-status-outage",
       getSessionFile: () => null,
@@ -239,6 +241,7 @@ async function startSession(t: TestContext, sessionId: string, sessionFile: stri
   const mod = (await import("../index.ts")) as { default: (api: unknown) => void };
   mod.default(pi);
   const ctx = {
+    cwd: tempDir(t, "bg-cwd-"),
     // As in pi, a sent notice becomes a custom_message entry of the session.
     sessionManager: { getSessionId: () => sessionId, getSessionFile: () => sessionFile, getEntries: () => sent.map(({ message }) => ({ type: "custom_message", display: true, ...message })) },
     ui: {

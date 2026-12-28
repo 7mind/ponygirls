@@ -224,3 +224,25 @@ test("tui: --no-session says once that background tasks are off, in one whole li
   assert.deepEqual(provider.requests(), [], "the notice started no model turn");
   assert.doesNotMatch(screen, /status backend unreachable|--no-se(?!ssion)/, "collapsed, the notice is not the cut raw text");
 });
+
+test("rpc: user and shipped digester roots work in the installed extension", async t => {
+  const dir = tempDir(t, "bg-pkg-digest-");
+  const provider = await fakeProvider(t, dir);
+  const user = join(dir, "agent/digests");
+  mkdirSync(user, { recursive: true });
+  writeFileSync(join(user, "custom"), `#!${process.env.PI_BG_TASKS_SHELL}\necho user-result\n`, { mode: 0o700 });
+  const rpc = new Rpc(t, baseArgs(join(dir, "sessions")), environment(dir, provider.port));
+  const cases = [
+    { digest: "custom", command: "echo raw", result: "user-result" },
+    { digest: "bazel", command: "echo raw; echo 'INFO: Build completed successfully'", result: "Build completed successfully" },
+  ];
+  for (const [i, { digest, command, result }] of cases.entries()) {
+    await rpc.command("prompt", { message: spawnPrompt({ label: "digest", command: `sleep 0.3; ${command}`, digest, notify: true, cwd: dir }) });
+    const notice = await waitFor(() => provider.requests().filter(r => r.last.includes("[bg-task]"))[i], { message: "digested notice" });
+    assert.ok(notice.last.includes(result));
+    assert.ok(!notice.last.includes("raw"));
+    await waitFor(() => rpc.settledCount() >= (i + 1) * 2, { message: "notice answered" });
+  }
+  rpc.proc.stdin.end();
+  await rpc.exited;
+});

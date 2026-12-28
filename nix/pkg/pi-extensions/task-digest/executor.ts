@@ -40,16 +40,20 @@ class Capture {
 }
 
 export class HostExecutor implements Executor {
+  private readonly signal: AbortSignal;
+
+  constructor(signal: AbortSignal) { this.signal = signal; }
+
   run(input: Invocation): Promise<Execution> {
     return new Promise((resolve, reject) => {
+      this.signal.throwIfAborted();
       const stdout = new Capture(input.maxBytes);
       const stderr = new Capture(input.maxBytes);
       const child = spawn(input.file, input.args, {
         cwd: input.cwd, env: input.env, stdio: ["ignore", "pipe", "pipe"], detached: true,
       });
       let timedOut = false;
-      const deadline = setTimeout(() => {
-        timedOut = true;
+      const stop = () => {
         // A child of the digester may still hold the pipes after its parent exits.
         try {
           if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
@@ -58,6 +62,11 @@ export class HostExecutor implements Executor {
         }
         child.stdout.destroy();
         child.stderr.destroy();
+      };
+      this.signal.addEventListener("abort", stop, { once: true });
+      const deadline = setTimeout(() => {
+        timedOut = true;
+        stop();
       }, input.timeoutMs);
       child.stdout.on("data", bytes => stdout.append(bytes));
       child.stderr.on("data", bytes => stderr.append(bytes));
@@ -66,6 +75,8 @@ export class HostExecutor implements Executor {
       child.once("error", reject);
       child.once("close", code => {
         clearTimeout(deadline);
+        this.signal.removeEventListener("abort", stop);
+        if (this.signal.aborted) return reject(this.signal.reason);
         resolve({ code, timedOut, stdout: stdout.bytes(), stderr: stderr.bytes(), truncated: stdout.truncated });
       });
     });
@@ -83,9 +94,15 @@ export class MemoryExecutor implements Executor {
   readonly calls: Invocation[] = [];
   readonly response: MemoryResponse | Error;
 
-  constructor(response: MemoryResponse | Error) { this.response = response; }
+  private readonly signal: AbortSignal;
+
+  constructor(response: MemoryResponse | Error, signal: AbortSignal) {
+    this.response = response;
+    this.signal = signal;
+  }
 
   async run(input: Invocation): Promise<Execution> {
+    this.signal.throwIfAborted();
     this.calls.push(input);
     if (this.response instanceof Error) throw this.response;
     const { stdout, stderr, elapsedMs, code } = this.response;

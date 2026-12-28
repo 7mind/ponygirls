@@ -718,8 +718,12 @@ follows the actual end, up to 2 KiB and 30 lines.
 Tasks stop at the end of the writer's turn (generation), on interruption,
 close, recovery or supervisor shutdown. Compatible `/reload` keeps the same
 owner and tasks; a policy-changing reload or expired handoff stops them.
-On the host, stay in the original process group: processes that leave it
-escape cleanup. Host processes can also survive a supervisor crash. An
+On the host, a process that leaves the task's group is neither tracked
+nor stopped with the task. Once the group is empty the supervisor drains
+output for up to one second. If a detached process still holds a pipe,
+the supervisor closes it and records `detachedOutput: true`; later writes
+fail as they would to a closed `bash` pipe. This alone does not quarantine
+the writer. Host processes can also survive a supervisor crash. An
 unconfirmed stop makes the run uncertain and quarantines the writer even
 at an ordinary turn end. The supervisor keeps counting the task against
 capacity until it observes confirmation.

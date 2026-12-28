@@ -1,5 +1,6 @@
 /** The `bg_task` agent tool: one discriminated request per call, bounded responses. */
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { isDigestSpec } from "../../task-digest/index.ts";
 import { Value } from "typebox/value";
 import { UnknownModelId, type ModelIds } from "../../model-ids.ts";
 import type { TaskBackend } from "./backend.ts";
@@ -152,13 +153,16 @@ function validate(params: unknown): BgTaskRequest {
   }
   const schema = ACTION_SCHEMAS.get(params.action)!;
   if (!Value.Check(schema, params)) {
-    const fields = Object.keys(schema.properties).filter((k) => k !== "action");
+    const fields = Object.keys(schema.properties).filter((k) => k !== "action" && k !== "digest");
     const first = [...Value.Errors(schema, params)][0];
-    throw new BgTaskError("INVALID_REQUEST", `${params.action} takes exactly {${fields.join(", ")}}${first ? `; ${first.instancePath || "/"}: ${first.message}` : ""}`);
+    throw new BgTaskError("INVALID_REQUEST", `${params.action} takes exactly {${fields.join(", ")}}${params.action === "spawn" && params.digest !== undefined ? " and optional digest" : ""}${first ? `; ${first.instancePath || "/"}: ${first.message}` : ""}`);
   }
   const request = params as BgTaskRequest;
   if (request.action === "spawn" && !request.cwd.startsWith("/")) throw new BgTaskError("INVALID_REQUEST", "cwd must be an absolute path");
   if (request.action === "spawn" && Buffer.byteLength(request.command) > MAX_COMMAND_BYTES) throw new BgTaskError("INVALID_REQUEST", `command exceeds ${MAX_COMMAND_BYTES} bytes`);
+  if (request.action === "spawn" && request.digest !== undefined && !isDigestSpec(request.digest)) {
+    throw new BgTaskError("INVALID_REQUEST", "digest must be a name [a-z0-9][a-z0-9_-]* or a path containing / without NUL");
+  }
   return request;
 }
 
@@ -182,7 +186,7 @@ export async function runBgTask(host: ToolHost, request: BgTaskRequest, signal: 
     if (signal?.aborted) throw new BgTaskError("INVALID_REQUEST", "the tool call was aborted before the task was launched");
     const backend = await host.backend();
     if (signal?.aborted) throw new BgTaskError("INVALID_REQUEST", "the tool call was aborted before the task was launched");
-    const task = await backend.spawn({ label: request.label, command: request.command, cwd: request.cwd, notify: request.notify });
+    const task = await backend.spawn({ label: request.label, command: request.command, cwd: request.cwd, notify: request.notify, digest: request.digest });
     const logPath = backend.logPath(task);
     let reference: string;
     try {
@@ -291,7 +295,7 @@ export async function runBgTask(host: ToolHost, request: BgTaskRequest, signal: 
 const DESCRIPTION = [
   "Run and manage local background shell commands in this session. Each task gets its own PTY and process group;",
   "output is kept on disk until explicitly cleared. Pass `action` plus that action's fields:",
-  "spawn {label, command, cwd, notify}, all four required, returns immediately after launch;",
+  "spawn {label, command, cwd, notify} plus optional digest returns immediately after launch;",
   "list {cursor, limit}, both optional, pages through all retained tasks;",
   "read {id, offset, limit} returns sanitized output and the next offset;",
   "signal {id, signal} sends one POSIX signal to the task's group; terminate {id} sends TERM, escalates to KILL, and reports the observed outcome;",
@@ -306,7 +310,8 @@ export function createBgTaskTool(host: ToolHost): ToolDefinition<typeof BgTaskPa
     label: "Background task",
     description: DESCRIPTION,
     promptSnippet: "bg_task: launch, inspect, signal, terminate, mute, and clear background shell tasks with completion notices",
-    parameters: BgTaskParamsSchema,
+    // Pi retains this schema; only this registration's session may update its digest catalog.
+    parameters: { ...BgTaskParamsSchema, properties: { ...BgTaskParamsSchema.properties, digest: { ...BgTaskParamsSchema.properties.digest } } },
     async execute(_toolCallId, params, signal) {
       const request = validate(params);
       const output = await runBgTask(host, request, signal);
