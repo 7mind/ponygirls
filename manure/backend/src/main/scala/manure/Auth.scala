@@ -20,7 +20,9 @@ object SecretCodec:
   def sha256(value: String): String = sha256(Exact.utf8(value))
   def canonical(value: String): Boolean = Secrets.canonical(value)
   def equal(a: String, b: String): Boolean = MessageDigest.isEqual(Exact.utf8(a), Exact.utf8(b))
-  def verify(candidate: String, digest: String): Boolean = equal(sha256(candidate), digest)
+  /** Whether `candidate` is the secret of `digest`. A candidate that has no UTF-8 form is the secret of none. */
+  def verify(candidate: String, digest: String): Boolean =
+    try equal(sha256(candidate), digest) catch case _: java.nio.charset.CharacterCodingException => false
   def readHash(path: Path): String = readHash(path,DigestReader.Bounded)
   private[manure] def readHash(path: Path,digests: DigestReader): String =
     // The shared codec permits one terminal LF. Preserve the two startup diagnostics.

@@ -996,6 +996,18 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       posted(h,path,body).flatMap(refusalOf).map(answer => assertEquals((answer._1,answer._2),expected,s"$path $name"))
     } }
   yield () }}
+  test("an unlock whose password is no text is a wrong password, 401 password-invalid: a surrogate without its pair, which a JSON body holds as an " +
+    "escape; the password itself then unlocks") { run { (f,h) => for
+    external <- f.artifacts.init(f.identity,InitUpload("external",ArtifactKind.Directory,Visibility.External,Vector.empty,None,Vector.empty,None,None))
+    _ <- f.artifacts.finish(f.identity,external.artifact.id)
+    unlock = (password: String) => posted(h,s"/view/${external.artifact.id}/__manure/current",
+      Exact.utf8(s"""{"requestId":"$commandRequestId","apiVersion":"1.0.0","command":{"Unlock":{"password":"$password"}}}"""))
+    _ <- Vector("a high surrogate alone" -> "\\ud800","a low surrogate alone" -> "\\udc00").traverse_ { (name,escape) =>
+      unlock(escape).flatMap(r => refusalOf(r).map(refusal => assertEquals((refusal,headerOf(r,"Retry-After")),(refused(401,wire.ErrorCode.PasswordInvalid),Option.empty[String]),name)))
+    }
+    opened <- unlock(external.externalPassword.get).flatMap(refusalOf)
+    _ <- IO(assertEquals((opened._1,opened._4.size),(200,1)))
+  yield () }}
   test("the unlock throttle counts per artifact and client: behind the trusted proxy a client that spent its attempts leaves another judged by its password, " +
     "and is itself judged by its password on another artifact; an IPv6 /64 is one client, two IPv4 addresses are two; without a trusted proxy the socket " +
     "peer's bucket counts") { run { (f,h) =>
