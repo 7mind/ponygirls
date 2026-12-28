@@ -2531,9 +2531,10 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         bytes <- page.body.compile.to(Array)
         _ <- IO(if path == "/nested/secret.md" then assertEquals(bytes.toVector,LinkedPage.toVector))
       yield () }
-      // H13: a `next` that is no continuation refuses the form and leaves the grant unused.
+      // H13: a `next` that is no continuation refuses the form and leaves the grant unused. `/a%2Fb` is refused only as
+      // a name that holds `/` when decoded; a name that begins with one is refused as a path as well.
       _ <- Vector("//evil.example/","https://evil.example/","/\\evil.example","/__manure/logout","/__manure/files/a/content","/api/x","/a/../b",
-        "/__manure/view/../x","","a","/a\r\nb","/" + "a"*1025,"/%2F%2Fevil.example").traverse_ { next => for
+        "/__manure/view/../x","","a","/a\r\nb","/" + "a"*1025,"/%2F%2Fevil.example","/a%2Fb").traverse_ { next => for
         value <- granted
         refusal <- redeemed(from(redemption("/__manure/grant","grant" -> value,"next" -> next),Api)).flatMap(refusalOf)
         _ <- IO(assertEquals(refusal,refused(400,wire.ErrorCode.InvalidPath),next.take(40)))
@@ -2578,7 +2579,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       }) } }
       // H18: a rest that is no continuation.
       _ <- Vector("/__manure/continue","/__manure/continue//x","/__manure/continue/a/../b","/__manure/continue/__manure/files/a/content","/__manure/continue/api/x",
-        "/__manure/continue/%2F%2Fevil.example").traverse_ { path =>
+        "/__manure/continue/%2F%2Fevil.example","/__manure/continue/a%2Fb").traverse_ { path =>
         sub.app.run(onHost(id,request(Method.GET,path))).flatMap(refusalOf).map(assertEquals(_,refused(400,wire.ErrorCode.InvalidPath),path))
       }
       // H28: other artifacts.
