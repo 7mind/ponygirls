@@ -607,6 +607,7 @@ export class ToolBroker {
       taskRunId: caller.taskRunId,
       generation: caller.generation,
       tool: request.tool,
+      ...(caller.reviewCopy ? { reviewCopy: true } : {}),
       parentOperationId: request.parentOperationId ?? null,
     });
     // Invocation-specific cancellation (existing per-operation executor

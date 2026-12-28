@@ -32,7 +32,7 @@ import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { EventBus, Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
 import { registerStatsCollector } from "../../ponygirls-model-stats-collector.ts";
 import { parseStatement } from "./structured-result.ts";
-import { SUBMIT_RESULT, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, RESULT_TEXT_MAX, childToolGuidelines, childToolSpec, type TypeBuilder } from "./tools.ts";
+import { GATE_DECISION_TOOL, SHELL_TOOL, SUBMIT_RESULT, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, RESULT_TEXT_MAX, childToolGuidelines, childToolSpec, type TypeBuilder } from "./tools.ts";
 import { instructionHash, parseInstructionSet } from "./instructions.ts";
 import { MAX_PAYLOAD_BYTES, parseRetainedFragments, type RetainedFragment } from "./protocol.ts";
 import { PROTOCOL_VERSION, VERIFIED_SDK_VERSION, type ContextFile, type InstructionSet } from "./types.ts";
@@ -1652,8 +1652,9 @@ async function resolveModel(sdk: SdkModules, init: InitializePayload, agentDir: 
  * as the supervisor runs them for this agent, which the worker knows only from `isolation` in its initialize
  * payload; omitted is as "none" (see InitializePayload).
  */
-export function nativeToolDefinition<S>(T: TypeBuilder<S>, init: Pick<InitializePayload, "isolation" | "toolSetsDescription">, name: string): { name: string; label: string; description: string; promptGuidelines: string[]; parameters: S; executionMode: "sequential"; prepareArguments?: (args: unknown) => unknown } {
-  const spec = childToolSpec(T, name, init.isolation ?? "none", init.toolSetsDescription);
+export function nativeToolDefinition<S>(T: TypeBuilder<S>, init: Pick<InitializePayload, "isolation" | "toolSetsDescription"> & Partial<Pick<InitializePayload, "tools">>, name: string): { name: string; label: string; description: string; promptGuidelines: string[]; parameters: S; executionMode: "sequential"; prepareArguments?: (args: unknown) => unknown } {
+  const reviewCopy = init.tools?.includes(GATE_DECISION_TOOL) && init.tools.includes(SHELL_TOOL);
+  const spec = childToolSpec(T, name, init.isolation ?? "none", init.toolSetsDescription, reviewCopy);
   return {
     name, label: name, description: spec.description, promptGuidelines: childToolGuidelines(name), parameters: spec.parameters, executionMode: "sequential",
     // Reject malformed statements before SDK schema validation can coerce their fields.

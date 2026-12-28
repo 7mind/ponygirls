@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test";
 import { COPY_TIMEOUT_MS, GitCheckout, InMemoryCheckout, ReviewCopies, reviewCopyPrompt, type Checkout } from "../src/review-copy.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
 import { AgentReferences } from "../src/references.ts";
-import { FileRunStore } from "../src/store.ts";
+import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
 import { MAX_TEXT_BYTES } from "../src/protocol.ts";
 import { BASH_MAX_TIMEOUT_MS, REVIEW_FILE_SCRIPTS, TOOL_RESULT_MAX } from "../src/tools.ts";
 import { captureCandidateCommit, GitWorkspaceManager } from "../src/workspace.ts";
@@ -374,12 +374,23 @@ for (const confirmed of [true, false]) test(`verdict stops a running command bef
   assert.equal(await requested.promise, h.executors.host.specs.at(-1)!.operationId);
   assert.ok(existsSync(path));
   assert.deepEqual(terminals(h.sup, a.taskRunId), []);
+  const interrupted = new InMemoryRunStore("root-1");
+  interrupted.appendBatch(h.sup.runStore.readSince(0, 1000).records);
   stop.resolve();
   await job;
   await until(() => terminals(h.sup, a.taskRunId).length === 1);
   assert.ok(!existsSync(path));
   assert.deepEqual(terminals(h.sup, a.taskRunId), [confirmed ? "passed" : "gate_error"]);
   assert.equal(h.sup.gateController.inspect(a.taskRunId)!.feedback[0]!.verdict!.decision, "approve");
+  if (confirmed) {
+    // Crash between decision and cancellation receipt: the resumed gate cannot apply the approval.
+    const { sup } = mkSup({ store: interrupted });
+    t.after(() => sup.shutdown());
+    assert.ok(sup.needsRecovery);
+    await sup.recover();
+    assert.deepEqual(terminals(sup, a.taskRunId), ["gate_error"]);
+    assert.equal(sup.gateController.inspect(a.taskRunId)!.feedback[0]!.verdict!.decision, "approve");
+  }
 });
 
 test("the copy paragraph fits the worker prompt and retains the end of the gate contract", () => {
@@ -387,4 +398,23 @@ test("the copy paragraph fits the worker prompt and retains the end of the gate 
   assert.ok(Buffer.byteLength(prompt) <= MAX_TEXT_BYTES);
   assert.ok(prompt.includes("start") && prompt.endsWith("end"));
   assert.ok(!prompt.includes("\ufffd"));
+});
+
+test("a changed host workspace cannot move the frozen checkout or obtain approval", async t => {
+  const h = fixture(t);
+  const head = git(h.repo, "rev-parse", "HEAD");
+  const gate = { ...running, checks: [{ id: "test", command: "work" }] };
+  const run = await h.sup.spawn("governor", { ...writer, gate }, "main");
+  h.executors.host.handler = () => {
+    writeFileSync(join(h.repo, "tracked"), "new head");
+    git(h.repo, "commit", "-qam", "during checks");
+    return { exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "" };
+  };
+  h.workers[0]!.settle();
+  const w = await reviewer(h, run.taskRunId, 0, 1);
+  assert.notEqual(git(h.repo, "rev-parse", "HEAD"), head);
+  assert.equal(git(String(w.init!.workdir), "rev-parse", "HEAD"), head);
+  await w.decide(approve("candidate-1"));
+  await until(() => terminals(h.sup, run.taskRunId).length === 1);
+  assert.deepEqual(terminals(h.sup, run.taskRunId), ["candidate_superseded"]);
 });

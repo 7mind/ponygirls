@@ -127,8 +127,9 @@ function hostPlace(isolation: Isolation): { own: string; workdir: string } | nul
  * nothing confines them (sandbox.ts HostToolExecutor), so a host child is never told of a sandbox, a view or a
  * private home: a child that believed in them deleted files in the user's home directory.
  */
-export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Isolation, toolSetsDescription?: string): ToolSpec<S> {
+export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Isolation, toolSetsDescription?: string, reviewCopy?: boolean): ToolSpec<S> {
   const host = hostPlace(isolation);
+  const rooted = host === null || reviewCopy;
   const reads = host === null ? "inside your workspace view" : "on the host";
   switch (name) {
     case "read":
@@ -172,17 +173,17 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
       };
     case "write":
       return {
-        description: host === null
+        description: rooted
           ? "Create or overwrite a file inside your assigned worktree."
           : `Create or overwrite a file on the host, where nothing confines this tool: write only inside ${host.own} and at paths your task names.`,
         parameters: T.Object({
-          path: T.String({ description: host === null ? "Path to the file (relative to the worktree or absolute inside it)" : "Path to the file (relative to your working directory, or absolute)" }),
+          path: T.String({ description: rooted ? "Path to the file (relative to the worktree or absolute inside it)" : "Path to the file (relative to your working directory, or absolute)" }),
           content: T.String({ description: "Full file content" }),
         }),
       };
     case "edit":
       return {
-        description: host === null
+        description: rooted
           ? "Edit a file inside your assigned worktree with exact text replacements. Each edits[].oldText must occur exactly once in the original file; edits must not overlap."
           : `Edit a file on the host with exact text replacements; nothing confines this tool, so edit only inside ${host.own} and at paths your task names. Each edits[].oldText must occur exactly once in the original file; edits must not overlap.`,
         parameters: T.Object({
@@ -209,7 +210,9 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
       };
     case "bash":
       return {
-        description: (host === null
+        description: reviewCopy ? (host === null
+          ? "Run a command in the disposable checkout, with no network."
+          : "Run a host command in the disposable checkout. The shell is not confined: never modify the original workspace.") : (host === null
           ? "Run a shell command in the restricted sandbox: your worktree is writable, there is no network, and your home directory is private scratch."
           : `Run a shell command on the host, under the user's real account with its environment and network access, in your working directory (${host.workdir}). This is not a sandbox: the home directory is the user's real home, and it and everything else outside ${host.own} belong to the user and to other sessions. Write only inside ${host.own} and at paths your task names, put scratch files in a directory you make with \`mktemp -d\`, and delete nothing you did not create.`) + " Use bg_task instead for commands taking over ten minutes or while doing other work.",
         parameters: T.Object({

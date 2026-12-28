@@ -765,6 +765,7 @@ export class Supervisor implements GateHost {
     const started = new Map<TaskRunId, { agentId: AgentId; generation: number; workerPid: number | null; workerBoot: ProcessIdentity | null }>();
     const settledGen = new Set<string>();
     const streamedChecks = new Map<string, TaskRunId>();
+    const reviewJobs = new Map<string, TaskRunId>();
     const reviewerLinks: Array<{ reviewerId: AgentId; taskRunId: TaskRunId; mainAgentId: AgentId | null }> = [];
     const settledRuns = new Map<TaskRunId, { agentId: AgentId; outcome: string; error: string }>();
     interface GateDraft {
@@ -794,6 +795,7 @@ export class Supervisor implements GateHost {
       const checkReceipt = r.kind === "tool.outcome" || (r.kind === "recovery.event" && b["phase"] === "gate-check-commit-failed");
       if (checkReceipt && (b["status"] === "ok" || b["status"] === "error" || b["status"] === "cancelled")) {
         streamedChecks.delete(b["operationId"] as string);
+        reviewJobs.delete(b["operationId"] as string);
       }
       switch (r.kind) {
         case "root.init":
@@ -967,6 +969,9 @@ export class Supervisor implements GateHost {
         case "tool.outcome":
           if (r.kind === "tool.intent" && b["tool"] === "gate-check" && b["streamed"] === true) {
             streamedChecks.set(b["operationId"] as string, b["taskRunId"] as string);
+          }
+          if (r.kind === "tool.intent" && b["reviewCopy"] === true) {
+            reviewJobs.set(b["operationId"] as string, b["taskRunId"] as string);
           }
           this.broker.runTasks.record(r);
           break;
@@ -1307,6 +1312,13 @@ export class Supervisor implements GateHost {
       if (gate !== null && !gate.terminal && gate.linkedFrom !== null && gate.candidate === null) {
         this.pendingSettle.set(taskRunId, { agentId: draft.agentId, outcome: "interrupted", error: "PROCESS_LOST: linked review stopped before candidate publication" });
       }
+    }
+    // A reviewer can record a decision before its foreground command is confirmed stopped.
+    for (const taskRunId of reviewJobs.values()) {
+      const task = this.gate.inspect(taskRunId);
+      if (!task || task.terminal) continue;
+      this.gate.cancelTask(taskRunId, "gate_error");
+      this.pendingSettle.set(taskRunId, { agentId: task.agentId, outcome: "gate_error", error: "reviewer command stop unconfirmed after restart" });
     }
     // Checks run after the writer generation settled: lost-generation reconciliation
     // cannot catch an orphaned check/helper. Never infer a resumable panel over one.
