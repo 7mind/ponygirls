@@ -15,8 +15,13 @@ const TOKEN_MAX = 64;
 const PANEL_MAX = 32;
 
 function token(value: string): string {
-  const escaped = encodeURIComponent(sanitizeDisplay(value, TOKEN_MAX).toWellFormed());
-  return escaped.length > TOKEN_MAX ? `${escaped.slice(0, TOKEN_MAX).replace(/%[\da-f]?$/i, "")}…` : escaped || "-";
+  let escaped = "";
+  for (const char of sanitizeDisplay(value, TOKEN_MAX).toWellFormed()) {
+    const part = encodeURIComponent(char);
+    if (escaped.length + part.length > TOKEN_MAX) return `${escaped}…`;
+    escaped += part;
+  }
+  return escaped || "-";
 }
 
 function slug(record: AgentRecord): string {
