@@ -4909,14 +4909,15 @@ export class Supervisor implements GateHost {
   }
 
   private noticesIdle(): boolean {
+    const admissionHeld = this.admissionHoldError() !== null;
     for (const rt of this.agents.values()) {
       const { id, currentTaskRunId } = rt.record;
       if (this.gate.isReviewer(id)) continue;
-      const manualQueue = rt.held || this.restoredQueues.has(rt);
-      if (!manualQueue && rt.queue.some(q => !q.dispatched)) return false;
+      if (currentTaskRunId !== null && this.gate.inspect(currentTaskRunId)?.review?.status === "interrupted") continue;
+      const queueBlocked = admissionHeld || rt.quarantined !== null || rt.record.desiredLifecycle === "closed" || rt.held || this.restoredQueues.has(rt);
+      if (!queueBlocked && rt.queue.some(q => !q.dispatched)) return false;
       if (currentTaskRunId === null || this.terminalRuns.has(currentTaskRunId)) continue;
-      if (manualQueue && rt.queue.some(q => !q.dispatched && q.id === currentTaskRunId)) continue;
-      if (this.gate.inspect(currentTaskRunId)?.review?.status === "interrupted") continue;
+      if (queueBlocked && rt.queue.some(q => !q.dispatched && q.id === currentTaskRunId)) continue;
       return false;
     }
     return true;

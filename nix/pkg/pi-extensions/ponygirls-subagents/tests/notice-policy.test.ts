@@ -3,7 +3,7 @@ import test, { type TestContext } from "node:test";
 import { setImmediate as drain } from "node:timers/promises";
 import { NoticeDelivery, type NoticeMessage, type NoticeSink } from "../src/notice-delivery.ts";
 import { parseNotices } from "../src/render.ts";
-import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
+import { FileRunStore, InMemoryRunStore, type JournalKind } from "../src/store.ts";
 import type { SpawnParams, SpawnResult } from "../src/supervisor.ts";
 import type { Notify } from "../src/types.ts";
 import { approve, blocked, gateSpec, mkSup, terminals } from "./ctl-worker.ts";
@@ -335,4 +335,71 @@ test("OSC sequences in separate notes cannot swallow a held end during reload", 
   assert.deepEqual(runs(), [["message", quiet.taskRunId, "message"]]);
   await settle(sender);
   assert.equal(runs().length, 1);
+});
+
+async function expectIdleDespiteQueue(f: ReturnType<typeof fixture>, quiet: SpawnResult, busy: SpawnResult, owner: SpawnResult, queued: string) {
+  const before = f.runs();
+  await f.settle(quiet);
+  assert.deepEqual(f.runs(), before);
+  await f.settle(busy);
+  // The queued ID still belongs to this agent, but has not dispatched or ended.
+  const { status } = f.sup.read("governor", owner.agentId, "status", 0, 1, queued);
+  assert.equal(status.currentTaskRunId, owner.taskRunId);
+  assert.deepEqual(terminals(f.sup, queued), []);
+  assert.deepEqual(f.runs(), [...before, [quiet.taskRunId]]);
+}
+
+test("a quarantined writer's queue cannot keep held ends from the idle governor", async t => {
+  const f = fixture(t, {});
+  const busy = await f.spawn("busy", "none");
+  const quiet = await f.spawn("quiet", "failure");
+  const writer = await f.spawn("writer", "none", { profile: "writer", isolation: "none" });
+  const queued = await f.sup.sendMessage("governor", writer.agentId, "task", "later", {}, "later");
+  f.executors.host.handler = () => ({ stopConfirmed: false, exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "" });
+  const task = await f.byAgent(writer.agentId)[0]!.call("bg_task", { action: "spawn", label: "probe", command: "probe" });
+  assert.equal(task.isError, false);
+  await f.settle(writer);
+  assert.deepEqual(f.runs(), [["quarantined"]]);
+  await expectIdleDespiteQueue(f, quiet, busy, writer, queued.taskRunId!);
+});
+
+test("work behind an interrupted review does not delay the idle batch until manual resume", async t => {
+  const f = fixture(t, {});
+  const busy = await f.spawn("busy", "none");
+  const quiet = await f.spawn("quiet", "failure");
+  const main = await f.spawn("main", "none", { gate: gateSpec(2) });
+  const queued = await f.sup.sendMessage("governor", main.agentId, "task", "later", {}, "later");
+  await f.settle(main);
+  const gate = f.sup.gateController.inspect(main.taskRunId)!;
+  await f.sup.interrupt("governor", gate.reviewerId!, "stop-review");
+  assert.equal(gate.review!.status, "interrupted");
+  await expectIdleDespiteQueue(f, quiet, busy, main, queued.taskRunId!);
+});
+
+test("a task accepted while admission is held for a missing receipt does not block the idle batch", async t => {
+  class FaultStore extends InMemoryRunStore {
+    override append(kind: JournalKind, body: Record<string, unknown>) {
+      if (kind === "tool.outcome" && body.status === "cancelled") throw new Error("cancel receipt failed");
+      return super.append(kind, body);
+    }
+  }
+  const f = fixture(t, { store: new FaultStore("root-1") });
+  const busy = await f.spawn("busy", "none");
+  const quiet = await f.spawn("quiet", "failure");
+  const writer = await f.spawn("writer", "none", { profile: "writer", isolation: "none" });
+  const release = Promise.withResolvers<void>();
+  f.executors.host.handler = async () => {
+    await release.promise;
+    return { exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "" };
+  };
+  const job = f.byAgent(writer.agentId)[0]!.call("bash", { command: "probe" });
+  await drain();
+  await assert.rejects(f.sup.toolBroker.cancelJobs(writer.agentId), /cancel receipt failed/);
+  release.resolve();
+  await job;
+  await f.settle(writer);
+  assert.ok(f.sup.toolBroker.hasPendingReceipts());
+  const queued = await f.sup.sendMessage("governor", writer.agentId, "task", "later", {}, "later");
+  await expectIdleDespiteQueue(f, quiet, busy, writer, queued.taskRunId!);
+  assert.ok(f.sup.toolBroker.hasPendingReceipts());
 });
