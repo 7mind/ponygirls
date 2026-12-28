@@ -1,6 +1,7 @@
 /** The governor and its workers share one session's references. Translate only
  * subagent identity fields, never free text, filesystem paths or external tool data. */
 import { isUuid, type ModelIds } from "../../model-ids.ts";
+import { TOOL_RESULT_MAX } from "./tools.ts";
 import { err } from "./errors.ts";
 import type { AgentView, CallerId, ReadResult, SpawnResult, Supervisor } from "./supervisor.ts";
 import type { JournalEventView, WaitResult } from "./types.ts";
@@ -72,7 +73,18 @@ export class AgentReferences {
   }
 
   list(value: ReturnType<Supervisor["listWithCapacity"]>) {
-    return { ...value, agents: value.agents.map(agent => this.status(agent)) };
+    const reply = { ...value, agents: value.agents.map(agent => this.status(agent)) };
+    // Never cut an otherwise complete JSON reply to make room for observations.
+    if (reply.agents.some(agent => agent.lastFacts)) {
+      let excess = JSON.stringify(reply).length - TOOL_RESULT_MAX;
+      for (let i = reply.agents.length - 1; i >= 0 && excess > 0; i--) {
+        const agent = reply.agents[i]!;
+        if (!agent.lastFacts) continue;
+        excess -= JSON.stringify({ lastFacts: agent.lastFacts }).length - 1;
+        delete agent.lastFacts;
+      }
+    }
+    return reply;
   }
 
   private event({ route, ...value }: JournalEventView): JournalEventView {
@@ -89,10 +101,19 @@ export class AgentReferences {
     const { status, result, events, ...rest } = args.view === "reviews" ? supervisor.readReviews(caller, target, run, page, cursor)
       : args.view === "result" ? supervisor.readResult(caller, target, run, page, cursor)
       : supervisor.read(caller, target, args.view, cursor, args.limit ?? 20, run);
-    return {
+    const reply = {
       ...rest, status: this.status(status), events: events.map(event => this.event(event)),
       result: result && { ...result, taskRunId: this.short("run", result.taskRunId) },
     };
+    const facts = reply.status.lastFacts;
+    if (facts) {
+      while (facts.outsideScope?.length && JSON.stringify(reply).length > TOOL_RESULT_MAX) {
+        facts.outsideScope.pop();
+        facts.outsideOmitted = facts.outside! - facts.outsideScope.length;
+      }
+      if (JSON.stringify(reply).length > TOOL_RESULT_MAX) delete reply.status.lastFacts;
+    }
+    return reply;
   }
 
   wait(value: WaitResult): WaitResult {

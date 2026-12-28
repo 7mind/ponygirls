@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
-import type { GitTree } from "./types.ts";
+import type { RunTasks } from "./run-tasks.ts";
+import type { AgentRecord, GitTree, TaskRunId } from "./types.ts";
 
 export interface ObservationInput {
   git: GitTree;
@@ -81,5 +82,94 @@ export class ProcessWorkspaceObserver implements WorkspaceObserver {
         catch (e) { reject(e); }
       });
     });
+  }
+}
+
+export const OBSERVATION_DEADLINE_MS = 5000;
+
+type Unavailable = { unavailable: "sandboxed" | "timeout" | "shutdown" | "not collected" | "workspace unavailable" };
+export interface TaskFacts extends RunTasks {
+  overlapped?: true;
+  workspace?: WorkspaceFacts | Unavailable;
+}
+
+export interface FactsView {
+  overlapped?: true;
+  pending?: true;
+  unavailable?: Unavailable["unavailable"];
+  head?: string;
+  clean?: boolean;
+  changed?: number;
+  shared?: boolean;
+  outside?: number;
+  outsideScope?: string[];
+  outsideOmitted?: number;
+  tasksFailed?: number | null;
+  tasksIncomplete?: true;
+}
+
+export function factsView(facts: TaskFacts | { pending: true }, includePaths: boolean): FactsView {
+  if ("pending" in facts) return { pending: true };
+  const view: FactsView = { tasksFailed: facts.tasksFailed };
+  if (facts.overlapped) view.overlapped = true;
+  if (facts.tasksIncomplete) view.tasksIncomplete = true;
+  const w = facts.workspace;
+  if (!w) return view;
+  if ("unavailable" in w) return { ...view, unavailable: w.unavailable };
+  if (w.outsideScope !== undefined) {
+    view.outside = w.outsideScope.length + w.outsideOmitted!;
+    if (includePaths) {
+      view.outsideScope = [...w.outsideScope];
+      view.outsideOmitted = w.outsideOmitted;
+    }
+  }
+  return { ...view, head: w.head.slice(0, 12), clean: w.dirty === 0, changed: w.changed, shared: w.shared };
+}
+
+/** No controller lease or serialized transition is held while a workspace is observed. */
+export class RunObservations {
+  private readonly observer: WorkspaceObserver;
+  private readonly jobs = new Map<TaskRunId, () => void>();
+  private closing = false;
+
+  constructor(observer: WorkspaceObserver) { this.observer = observer; }
+
+  shutdown(): void {
+    this.closing = true;
+    for (const cancel of this.jobs.values()) cancel();
+  }
+
+  start(record: AgentRecord, taskRunId: TaskRunId, summary: RunTasks, publish: (facts: TaskFacts) => void): void {
+    const deadline = performance.now() + OBSERVATION_DEADLINE_MS;
+    const controller = new AbortController();
+    const { currentTaskRunId, executionGeneration } = record;
+    const finish = (workspace: TaskFacts["workspace"]) => {
+      if (!this.jobs.delete(taskRunId)) return;
+      clearTimeout(timer);
+      if (workspace && "unavailable" in workspace) controller.abort();
+      const overlapped = record.executionGeneration !== executionGeneration || record.currentTaskRunId !== currentTaskRunId;
+      publish({ ...summary, ...(workspace ? { workspace } : {}), ...(overlapped ? { overlapped: true } : {}) });
+    };
+    const timeout = () => finish({ unavailable: "timeout" });
+    const timer = setTimeout(timeout, OBSERVATION_DEADLINE_MS);
+    const cancel = () => finish({ unavailable: "shutdown" });
+    this.jobs.set(taskRunId, cancel);
+    if (this.closing) return queueMicrotask(cancel);
+    const collect = async () => {
+      if (controller.signal.aborted) return;
+      if (this.closing) return cancel();
+      if (performance.now() >= deadline) return timeout();
+      const git = record.allocation.git;
+      if (!git) return finish(undefined);
+      if (record.grants.isolation === "sandbox") return finish({ unavailable: "sandboxed" });
+      const facts = await this.observer.observe({ git, shared: record.grants.isolation === "none", scope: record.scope }, controller.signal);
+      if (performance.now() >= deadline) return timeout();
+      finish(facts);
+    };
+    try {
+      setImmediate(() => void collect().catch(() => finish({ unavailable: "workspace unavailable" })));
+    } catch {
+      queueMicrotask(() => finish({ unavailable: "not collected" }));
+    }
   }
 }

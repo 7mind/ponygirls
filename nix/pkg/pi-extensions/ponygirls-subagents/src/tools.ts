@@ -31,6 +31,7 @@ export const CHILD_TOOL_NAMES: ReadonlySet<string> = new Set([...FILE_TOOLS, ...
 
 /** Characters of a settled generation's final text kept as its result unless the agent was spawned with a larger result_limit. */
 export const RESULT_TEXT_MAX = 8000;
+export const TOOL_RESULT_MAX = 24_000;
 /**
  * Largest result_limit (characters): four times a 128 KiB structured report,
  * and at most 1.5 MiB of UTF-8 per retained result (kept in a store side
