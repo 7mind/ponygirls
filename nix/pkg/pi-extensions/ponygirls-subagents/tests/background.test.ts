@@ -151,11 +151,11 @@ if (mode === "holder") {
     detached: true, stdio: mode === "redirected" ? "ignore" : "inherit",
   });
   child.unref();
-  if (mode === "stop") setInterval(() => {}, 100);
+  if (mode === "stop" || mode === "timeout") setInterval(() => {}, 100);
   process.stdout.write(mode === "large" ? Buffer.alloc(1024 * 1024, 65) : "before exit");
 }`;
 
-for (const mode of ["held", "redirected", "large", "stop"]) {
+for (const mode of ["held", "redirected", "large", "stop", "timeout"]) {
   test(`host confirms the empty group independently of detached output: ${mode}`, { timeout: 20_000 }, async t => {
     const { sup, writer } = fixture(t, { backgroundLimits: { total: 1 } });
     const worker = await writer("owner");
@@ -166,7 +166,7 @@ for (const mode of ["held", "redirected", "large", "stop"]) {
       if (existsSync(pidPath)) await until(() => verifyOwnership(Number(readFileSync(pidPath, "utf8")), null) === "dead", 5000, "holder exit");
     };
     t.after(release);
-    const task = await call(worker, { ...spawn, command: `exec "${process.execPath}" "${script}" ${mode}`, timeout_ms: 15_000 });
+    const task = await call(worker, { ...spawn, command: `exec "${process.execPath}" "${script}" ${mode}`, timeout_ms: mode === "timeout" ? 1_000 : 15_000 });
     await until(() => existsSync(pidPath) && Number(readFileSync(pidPath, "utf8")) > 1, 5000, "holder started");
     if (mode === "stop") {
       await until(() => readFileSync(task.logPath, "utf8") === "before exit", 5000, "command output");
@@ -175,8 +175,12 @@ for (const mode of ["held", "redirected", "large", "stop"]) {
       assert.equal(stopped.signal, "SIGKILL");
     }
     const result = await call(worker, { action: "wait", id: task.id, timeout_ms: 10_000 });
-    assert.equal(result.state, mode === "stop" ? "terminated" : "completed");
-    assert.equal(result.exitCode, mode === "stop" ? null : 0);
+    if (mode === "timeout") {
+      assert.equal(result.state, "timed_out");
+      assert.ok(result.timedOut && result.durationMs >= 1_000);
+      assert.equal(result.signal, "SIGKILL");
+    } else assert.equal(result.state, mode === "stop" ? "terminated" : "completed");
+    assert.equal(result.exitCode, mode === "stop" || mode === "timeout" ? null : 0);
     if (mode === "held") assert.ok(result.durationMs >= 1_000, "closed before the one-second drain grace");
     assert.ok(readProcessIdentity(Number(readFileSync(pidPath, "utf8"))), "detached child stopped with the task");
     const page = await call(worker, { action: "read", id: task.id, offset: 0 });
