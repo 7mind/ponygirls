@@ -86,6 +86,19 @@ test("policy limits bound running jobs, lifetime and output; constructor limits 
   assert.match((await four.call("bg_task", spawn)).content, /total/);
 });
 
+test("the policy total alone limits concurrent tasks across writers", async t => {
+  const policy = defaultSupervisorPolicy();
+  policy.backgroundTasks.perAgent = 1;
+  policy.backgroundTasks.total = 2;
+  const { writer } = fixture(t, { policy });
+  const one = await writer("one"), two = await writer("two"), three = await writer("three");
+  const { id } = await call(one, spawn);
+  await call(two, spawn);
+  assert.equal((await three.call("bg_task", spawn)).isError, true);
+  await call(one, { action: "terminate", id });
+  await call(three, spawn);
+});
+
 test("tasks and caps belong to the authenticated generation and release on a confirmed termination", async t => {
   const { sup, writer } = fixture(t, { backgroundLimits: { total: 2, perAgent: 1 } });
   const one = await writer("one"), two = await writer("two"), three = await writer("three");
