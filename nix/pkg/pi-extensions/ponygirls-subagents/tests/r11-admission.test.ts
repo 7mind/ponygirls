@@ -645,7 +645,7 @@ test("R11 billing-debt: failed external usage commit holds health and denies new
   try {
     // Genuine admission: public spawn, real CtlWorker call path for the
     // external effect (caller grants observed, never invented).
-    const g = await sup.spawn("governor", { taskName: "billed", message: "go", profile: "writer", isolation: "none" }, "r11bill-1");
+    const g = await sup.spawn("governor", { tools: ["all"], taskName: "billed", message: "go", profile: "writer", isolation: "none" }, "r11bill-1");
     await tick(100);
     const worker = built.byAgent(g.agentId)[0];
     const res = await worker.call(CG, { q: "x" });

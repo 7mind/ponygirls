@@ -55,8 +55,8 @@ test("a wildcard cannot delegate the governing bg_task; no-shell writers, reader
   const { sup, byAgent } = mkSup({ policy: p => { p.allowedTools = ["*"]; },
     governingRegistry: () => ({ isActive: () => true, listHandles: () => [handle], getHandle: () => handle, baseCtx: () => ({}) }) });
   t.after(() => sup.shutdown());
-  const reader = await sup.spawn("governor", { taskName: "reader", message: "work", profile: "reader", gate: gateSpec() }, "reader");
-  const noShell = await sup.spawn("governor", { taskName: "noshell", message: "work", profile: "writer", isolation: "none", shell: false }, "noshell");
+  const reader = await sup.spawn("governor", { tools: ["all"], taskName: "reader", message: "work", profile: "reader", gate: gateSpec() }, "reader");
+  const noShell = await sup.spawn("governor", { tools: ["all"], taskName: "noshell", message: "work", profile: "writer", isolation: "none", shell: false }, "noshell");
   const deny = async (worker: CtlWorker) => {
     assert.ok(!worker.initTools.includes("bg_task"));
     assert.match((await worker.call("bg_task", spawn)).content, /POLICY_DENIED/);

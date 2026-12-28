@@ -127,7 +127,7 @@ test("storage failure during delegated preparation prevents execution", { timeou
     prepareDelegatedCall: async (call) => { entered.resolve(); await release.promise; return call.args; },
   });
   t.after(async () => { release.resolve(); await sup.shutdown(); });
-  await sup.spawn("governor", { taskName: "probe", profile: "reader", isolation: "none", message: "wait" }, "spawn");
+  await sup.spawn("governor", { tools: ["all"], taskName: "probe", profile: "reader", isolation: "none", message: "wait" }, "spawn");
   const pending = workers[0]!.call(name, { query: "probe" });
   await entered.promise;
   withFullDisk(t, () => assert.throws(() => store.append("task.phase", {}), /STORE_FAILED.*ENOSPC/));

@@ -32,7 +32,7 @@ import { checkoutDirectories, directoryChain } from "../../child-context/filesys
 import { ChildContextReceipts, parseContextStart, planChildContext } from "./child-context.ts";
 import { EMPTY_INSTRUCTIONS, instructionHash, parseSelection } from "./instructions.ts";
 import { ISOLATION_LEVELS } from "./types.ts";
-import { intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, validateSchedulerLimits, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
+import { ALL_TOOLS_SET, intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, validateSchedulerLimits, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
 import { GoverningToolDispatcher, type GoverningRegistry } from "./external-dispatcher.ts";
 import { snapshotGoverningHandles } from "./governing-runtime.ts";
 import type { DelegatedCall } from "./delegated-call.ts";
@@ -80,6 +80,7 @@ import { AgentReferences, type ReadArgs } from "./references.ts";
 export type CallerId = AgentId | "governor" | "user";
 
 export interface SpawnParams {
+  tools?: string[];
   taskName: string;
   message: string;
   profile: "reader" | "writer";
@@ -1731,6 +1732,7 @@ export class Supervisor implements GateHost {
       }
       const governor = parentRt ? null : this.opts.governor();
       const granted = intersectGrants(this.policy, ownerGrants, {
+        tools: params.tools,
         profile: params.profile,
         isolation,
         repoId: params.repoId ?? null,
@@ -3750,6 +3752,7 @@ export class Supervisor implements GateHost {
         if (args["gate"] !== undefined || args["review"] !== undefined) throw err("FORBIDDEN", "only the governing session configures reviews");
         return this.refs.spawned(await this.spawn(caller, {
           taskName: str("task_name"),
+          tools: args["tools"] as SpawnParams["tools"],
           message: str("message"),
           profile: str("profile") as "reader" | "writer",
           isolation: args["isolation"] === undefined ? undefined : str("isolation") as Isolation,
@@ -5263,6 +5266,8 @@ export class Supervisor implements GateHost {
     const parent = rt.record.parentId ? this.agents.get(rt.record.parentId) : undefined;
     const ownerGrants = parent ? parent.record.grants : rootGrants(this.policy, rootExternal);
     const granted = intersectGrants(this.policy, ownerGrants, {
+      // Set selection is a spawn decision. Resume rechecks the recorded concrete grant, never today's defaults.
+      tools: rt.record.grants.isolation === "sandbox" ? [] : [ALL_TOOLS_SET],
       profile: rt.record.profile,
       isolation: rt.record.grants.isolation,
       repoId: rt.record.grants.isolation === "sandbox" ? rt.record.allocation.repoId : null,

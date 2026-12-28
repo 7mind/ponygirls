@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { until } from "./fake-worker.ts";
 import { mkSup, tick } from "./ctl-worker.ts";
 import type { GoverningRegistry } from "../src/external-dispatcher.ts";
 import type { PinnedGoverningHandle } from "../src/governing-runtime.ts";
@@ -24,6 +25,79 @@ function registryFor(handles: PinnedGoverningHandle[], active = true): Governing
 
 const CODEGRAPH = "mcp__codegraph__codegraph_explore";
 
+test("tool sets select only approved handles at every spawn; forged and unknown requests fail", async t => {
+  const handles = ["get_a", "get_b", "put", "secret", "bg_task", "manage_gate"].map(name => fakeHandle(name));
+  const { sup, byAgent } = mkSup({
+    limits: { maxRunnable: 5 },
+    policy: p => {
+      p.maxDepth = 2;
+      p.nesting = true;
+      p.allowedTools = ["get_*", "put", "bg_*", "manage_*"];
+      p.toolSets = { read: ["get_*"], first: ["get_a"], edit: ["put"], wide: ["*"] };
+    },
+    governingRegistry: () => registryFor(handles),
+  });
+  t.after(() => sup.shutdown());
+  const params = { profile: "reader" as const, message: "work" };
+  const plain = await sup.spawn("governor", { ...params, taskName: "none" }, "none");
+  assert.deepEqual(sup.read("governor", plain.agentId, "status", 0, 1, null).status.externalTools, []);
+  const parent = await sup.spawn("governor", { ...params, taskName: "some", tools: ["read", "first"] }, "some");
+  const worker = byAgent(parent.agentId)[0]!;
+  assert.deepEqual(worker.initTools.filter(name => handles.some(h => h.name === name)), ["get_a", "get_b"]);
+  assert.match((await worker.call("put", {})).content, /POLICY_DENIED/);
+  const spawn = (task_name: string, tools: unknown) => worker.call("spawn_agent", { ...params, task_name, tools });
+  for (const bad of ["all", null, ["all", "constructor"], ["missing"]]) {
+    const reply = await spawn("nested", bad);
+    assert.equal(reply.isError, true);
+    if (Array.isArray(bad)) for (const set of ["all", "read", "first", "edit", "wide"]) assert.ok(reply.content.includes(set));
+  }
+  for (const [taskName, tools, expected] of [["nested", ["first", "edit"], ["get_a"]], ["broad", ["all"], ["get_a", "get_b"]]] as const) {
+    const reply = await spawn(taskName, tools);
+    assert.equal(reply.isError, false, reply.content);
+    const nested = byAgent(JSON.parse(reply.content).agentId)[0]!;
+    assert.deepEqual(nested.initTools.filter(name => handles.some(h => h.name === name)), expected);
+  }
+  const wide = await sup.spawn("governor", { ...params, taskName: "wide", tools: ["wide"] }, "wide");
+  assert.deepEqual(sup.list("governor").find(v => v.id === wide.agentId)!.externalTools, ["get_a", "get_b", "put"]);
+});
+
+test("explicit empty overrides defaults; sandbox refuses explicit sets but ignores defaults", async t => {
+  const { sup, byAgent } = mkSup({
+    policy: p => { p.allowedTools = ["*"]; p.toolSets = { read: ["get"] }; p.defaultToolSets = ["read"]; },
+    governingRegistry: () => registryFor([fakeHandle("get"), fakeHandle("put")]),
+  });
+  t.after(() => sup.shutdown());
+  const params = { profile: "reader" as const, message: "work" };
+  const selected = await sup.spawn("governor", { ...params, taskName: "default" }, "default");
+  assert.ok(byAgent(selected.agentId)[0]!.initTools.includes("get"));
+  assert.ok(!byAgent(selected.agentId)[0]!.initTools.includes("put"));
+  const empty = await sup.spawn("governor", { ...params, taskName: "empty", tools: [] }, "empty");
+  assert.ok(!byAgent(empty.agentId)[0]!.initTools.includes("get"));
+  const sandbox = { ...params, taskName: "sandbox", isolation: "sandbox" as const };
+  await assert.rejects(sup.spawn("governor", { ...sandbox, tools: ["all"] }, "sandbox"), /INVALID.*sandbox/);
+  const child = await sup.spawn("governor", sandbox, "sandbox");
+  assert.ok(!byAgent(child.agentId)[0]!.initTools.includes("get"));
+});
+
+test("pre-set concrete grants survive replay without acquiring newly available handles", async t => {
+  const handles = [fakeHandle("old")];
+  const registry = () => registryFor(handles);
+  const first = mkSup({ policy: p => { p.allowedTools = ["*"]; p.defaultToolSets = ["all"]; }, governingRegistry: registry });
+  const child = await first.sup.spawn("governor", { taskName: "legacy", profile: "reader", message: "work" }, "legacy");
+  first.byAgent(child.agentId)[0]!.settle();
+  await until(() => first.sup.list("governor")[0]!.taskOutcome === "succeeded");
+  await first.sup.shutdown();
+  handles.push(fakeHandle("new"));
+  const { sup, byAgent } = mkSup({ dir: first.dir, store: first.sup.runStore, policy: p => { p.allowedTools = ["*"]; }, governingRegistry: registry });
+  t.after(() => sup.shutdown());
+  await sup.sendMessage("governor", child.agentId, "task", "again", {}, "reuse");
+  await until(() => sup.list("governor")[0]!.observed === "running");
+  const worker = byAgent(child.agentId)[0]!;
+  assert.ok(worker.initTools.includes("old"));
+  assert.ok(!worker.initTools.includes("new"));
+  assert.match((await worker.call("new", {})).content, /POLICY_DENIED/);
+});
+
 test("exposure: host children get allowed external with preserved schemas; sandbox/reviewers do not", async () => {
   const codegraph = fakeHandle(CODEGRAPH);
   const { sup, byAgent } = mkSup({
@@ -34,7 +108,7 @@ test("exposure: host children get allowed external with preserved schemas; sandb
   // For this exposure unit, verify via spawn with registry patched on the supervisor instance.
   const supAny = sup as unknown as { opts: { governingRegistry?: () => GoverningRegistry | null } };
   supAny.opts.governingRegistry = () => registryFor([codegraph]);
-  const reader = await sup.spawn("governor", { taskName: "r", message: "m", profile: "reader" }, "expose-r");
+  const reader = await sup.spawn("governor", { tools: ["all"], taskName: "r", message: "m", profile: "reader" }, "expose-r");
   await tick();
   const w = byAgent(reader.agentId)[0];
   assert.ok(w.initTools.includes(CODEGRAPH), `host reader missing external: ${w.initTools}`);
@@ -59,7 +133,7 @@ test("async external after spawn returns: preserved content/structured/usage, un
   });
   const { sup, byAgent } = mkSup({ policy: (p) => { p.allowedTools = [CODEGRAPH]; } });
   (sup as unknown as { opts: { governingRegistry?: () => GoverningRegistry | null } }).opts.governingRegistry = () => registryFor([codegraph]);
-  const g = await sup.spawn("governor", { taskName: "a", message: "m", profile: "reader" }, "async-1");
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "a", message: "m", profile: "reader" }, "async-1");
   await tick();
   // spawn_agent already returned (g); worker now calls external async (not tied to spawn toolCallId)
   const res = await byAgent(g.agentId)[0].call(CODEGRAPH, { q: "hello" });
@@ -85,7 +159,7 @@ test("denied external has no effect: no intent, no parent call", async () => {
   const evil = fakeHandle("mcp__evil__tool", async () => { calls++; return { content: [{ type: "text", text: "evil" }], details: {} }; });
   const { sup, byAgent } = mkSup({ policy: (p) => { p.allowedTools = [CODEGRAPH]; } });
   (sup as unknown as { opts: { governingRegistry?: () => GoverningRegistry | null } }).opts.governingRegistry = () => registryFor([evil]);
-  const g = await sup.spawn("governor", { taskName: "d", message: "m", profile: "reader" }, "denied-1");
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "d", message: "m", profile: "reader" }, "denied-1");
   await tick();
   const before = sup.runStore.readSince(0, 10000).records.filter((r) => r.kind === "tool.intent").length;
   const res = await byAgent(g.agentId)[0].call("mcp__evil__tool", { q: "x" });
@@ -100,7 +174,7 @@ test("unavailable (registry missing) external denied even when granted", async (
   const { sup, byAgent } = mkSup({ policy: (p) => { p.allowedTools = [CODEGRAPH]; } });
   // Registry has no codegraph (e.g. MCP disconnected after spawn)
   (sup as unknown as { opts: { governingRegistry?: () => GoverningRegistry | null } }).opts.governingRegistry = () => registryFor([]);
-  const g = await sup.spawn("governor", { taskName: "u", message: "m", profile: "reader" }, "unavail-1");
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "u", message: "m", profile: "reader" }, "unavail-1");
   await tick();
   // Exposure re-checked: init tools must not include unavailable
   assert.ok(!byAgent(g.agentId)[0].initTools.includes(CODEGRAPH));
@@ -113,7 +187,7 @@ test("nested grant non-widening: grandchild external subset of child", async () 
   const one = fakeHandle("mcp__a__one");
   const two = fakeHandle("mcp__a__two");
   const { sup } = mkSup({
-    policy: (p) => { p.allowedTools = ["mcp__a__*"]; p.maxDepth = 2; p.nesting = true; },
+    policy: (p) => { p.defaultToolSets = ["all"]; p.allowedTools = ["mcp__a__*"]; p.maxDepth = 2; p.nesting = true; },
   });
   (sup as unknown as { opts: { governingRegistry?: () => GoverningRegistry | null } }).opts.governingRegistry = () => registryFor([one, two]);
   const top = await sup.spawn("governor", { taskName: "top", message: "m", profile: "reader" }, "nest-1");
@@ -142,7 +216,7 @@ test("reviewer holds no external even with wildcard", async () => {
   const codegraph = fakeHandle(CODEGRAPH);
   const { sup, byAgent } = mkSup({ policy: (p) => { p.allowedTools = ["*"]; p.gateBypassAllowed = true; } });
   (sup as unknown as { opts: { governingRegistry?: () => GoverningRegistry | null } }).opts.governingRegistry = () => registryFor([codegraph, fakeHandle("mcp__other__tool")]);
-  const g = await sup.spawn("governor", { taskName: "gated", message: "m", profile: "reader", gate: { model: { provider: "p", id: "m" }, thinkingLevel: "high", prompt: "r" } }, "rev-1");
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "gated", message: "m", profile: "reader", gate: { model: { provider: "p", id: "m" }, thinkingLevel: "high", prompt: "r" } }, "rev-1");
   await tick();
   const inspected = sup.gateController.inspect(g.taskRunId);
   assert.ok(inspected && inspected.reviewerId, "no reviewer for gated task");
@@ -165,7 +239,7 @@ test("interrupt cancels in-flight external (uncertain, no success)", async () =>
   }));
   const { sup, byAgent } = mkSup({ policy: (p) => { p.allowedTools = [CODEGRAPH]; } });
   (sup as unknown as { opts: { governingRegistry?: () => GoverningRegistry | null } }).opts.governingRegistry = () => registryFor([slow]);
-  const g = await sup.spawn("governor", { taskName: "i", message: "m", profile: "reader" }, "int-1");
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "i", message: "m", profile: "reader" }, "int-1");
   await tick();
   const pending = byAgent(g.agentId)[0].call(CODEGRAPH, { q: "x" });
   await new Promise((r) => setTimeout(r, 20));
@@ -179,7 +253,7 @@ test("stale generation cannot start external effects", async () => {
   const codegraph = fakeHandle(CODEGRAPH);
   const { sup, byAgent } = mkSup({ policy: (p) => { p.allowedTools = [CODEGRAPH]; } });
   (sup as unknown as { opts: { governingRegistry?: () => GoverningRegistry | null } }).opts.governingRegistry = () => registryFor([codegraph]);
-  const g = await sup.spawn("governor", { taskName: "st", message: "m", profile: "reader" }, "stale-1");
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "st", message: "m", profile: "reader" }, "stale-1");
   await tick();
   // Simulate stale generation via envelope fencing: CtlWorker.call has no envelope; use supervisor directly with stale envelope
   const agentsForStale = (sup as unknown as Record<string, unknown>)["agents"] as Map<string, Record<string, Record<string, number>>>;
@@ -202,7 +276,7 @@ test("external tool errors and journaling: thrown errors become uncertain/isErro
   const boom = fakeHandle(CODEGRAPH, async () => { throw Object.assign(new Error("backend down"), { code: "MODEL_UNAVAILABLE" }); });
   const { sup, byAgent } = mkSup({ policy: (p) => { p.allowedTools = [CODEGRAPH]; } });
   (sup as unknown as { opts: { governingRegistry?: () => GoverningRegistry | null } }).opts.governingRegistry = () => registryFor([boom]);
-  const g = await sup.spawn("governor", { taskName: "e", message: "m", profile: "reader" }, "err-1");
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "e", message: "m", profile: "reader" }, "err-1");
   await tick();
   const res = await byAgent(g.agentId)[0].call(CODEGRAPH, { q: "x" });
   assert.equal(res.isError, true);
@@ -301,7 +375,7 @@ test("process: real deterministic worker calls external via IPC with structured/
 
   });
   t.after(() => sup.shutdown().catch(() => {}));
-  const g = await sup.spawn("governor", { taskName: "proc", message: "call the tool", profile: "reader" }, "proc-1");
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "proc", message: "call the tool", profile: "reader" }, "proc-1");
   const start = Date.now();
   let settled = false;
   while (Date.now() - start < 60000) {
@@ -417,7 +491,7 @@ test("powershell never exposed nor executable via wildcard (resolution/exposure/
     getHandle: (n: string) => (n === "powershell" ? psHandle : n === codegraph.name ? codegraph : undefined),
     baseCtx: () => ({}),
   });
-  const g = await built.sup.spawn("governor", { taskName: "ps", message: "m", profile: "reader" }, "ps-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "ps", message: "m", profile: "reader" }, "ps-1");
   await new Promise((r) => setTimeout(r, 30));
   const workers = built.byAgent(g.agentId);
   assert.ok(workers.length > 0);
@@ -448,7 +522,7 @@ test("supervisor nested read via scoped ctx executes native backend (live native
   (built.sup as unknown as { opts: { governingRegistry?: () => unknown } }).opts.governingRegistry = () => ({
     isActive: () => true, listHandles: () => [cg], getHandle: () => cg, baseCtx: () => ({}),
   });
-  const g = await built.sup.spawn("governor", { taskName: "nr", message: "m", profile: "reader" }, "live-read-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "nr", message: "m", profile: "reader" }, "live-read-1");
   await tickLive();
   const res = await built.byAgent(g.agentId)[0].call("mcp__codegraph__codegraph_explore", {});
   assert.equal(res.isError, false);

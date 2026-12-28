@@ -27,7 +27,7 @@ import { requestPromptCachePreference } from "../prompt-cache-preference.ts";
 import type { GateSpecInput, ReviewSpecInput } from "./src/gate.ts";
 import { instructionsFromPromptOptions, parseSelection } from "./src/instructions.ts";
 import { backgroundTaskPolicy } from "./src/background.ts";
-import { SCHEDULER_LIMIT_KEYS, defaultSupervisorPolicy, validateAllowedTools, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
+import { SCHEDULER_LIMIT_KEYS, defaultSupervisorPolicy, validateAllowedTools, validateDefaultToolSets, validateToolSets, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
 import { DEFAULT_LIMITS, type SchedulerLimits } from "./src/scheduler.ts";
 import { BackendRegistry, registerBackendHost } from "./src/backends.ts";
 import { GoverningModels } from "./src/parent-models.ts";
@@ -117,6 +117,8 @@ export function loadPolicy(): LoadedPolicy {
   // a present value must be an absolute path (relative/empty/NUL rejected
   // visibly, never a silent home fallback).
   policy.worktreeRoot = validateWorktreeRoot(raw.worktreeRoot);
+  policy.toolSets = validateToolSets(raw.toolSets);
+  policy.defaultToolSets = validateDefaultToolSets(raw.defaultToolSets, policy.toolSets);
   policy.backgroundTasks = backgroundTaskPolicy(raw.backgroundTasks);
   const schedulerLimits = validateSchedulerLimits(raw);
   const schedulerOverrides = Object.fromEntries(SCHEDULER_LIMIT_KEYS.filter(key => raw[key] !== undefined).map(key => [key, schedulerLimits[key]]));
@@ -526,10 +528,11 @@ export default function (pi: ExtensionAPI): void {
       renderResult: (result, options, theme, context) => renderSpawnResult(result, options, theme, context),
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
-          const p = params as { task_name: string; message: string; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
+          const p = params as { task_name: string; message: string; tools?: string[]; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
           const { supervisor, refs } = governing(ctx);
           const spawned = await supervisor.spawn(caller, {
             taskName: p.task_name,
+            tools: p.tools,
             message: p.message,
             profile: p.profile,
             isolation: p.isolation,

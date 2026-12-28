@@ -33,6 +33,18 @@ function limitsFrom(t: TestContext, policy: unknown): SchedulerLimits {
   return withPolicyFile(t, policy, () => loadPolicy().schedulerLimits);
 }
 
+test("tool sets and defaults fail closed on malformed or undeclared selections", t => {
+  for (const toolSets of [null, [], 42, { all: ["*"] }, { "-bad": ["x"] }, { X: ["x"] }, { "a_b": ["x"] },
+    { a: [] }, { a: "x" }, { a: ["x", ""] }, { a: [true] }]) {
+    assert.throws(() => withPolicyFile(t, { toolSets }, loadPolicy), /INVALID.*toolSets/);
+  }
+  for (const defaultToolSets of [null, "all", {}, ["all", "unknown"], ["constructor"], [123]]) {
+    assert.throws(() => withPolicyFile(t, { defaultToolSets }, loadPolicy), /INVALID.*defaultToolSets/);
+  }
+  const { policy } = withPolicyFile(t, { toolSets: { constructor: ["mcp__*"] }, defaultToolSets: ["constructor"] }, loadPolicy);
+  assert.deepEqual(policy.toolSets[policy.defaultToolSets[0]!], ["mcp__*"]);
+});
+
 test("background task limits reject invalid, unknown and misordered overrides at policy load", t => {
   for (const backgroundTasks of [null, [], "4", { perAgent: 0 }, { total: 2.5 }, { logBytes: 1 }, { logMaxBytes: "42" },
     { maxLifetimeMs: 2 ** 31 }, { perAgent: 3, total: 2 }, { total: 1 }, { perAgent: 100 }]) {
