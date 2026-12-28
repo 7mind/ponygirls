@@ -27,7 +27,7 @@ test("list_agents shows the external tools each child's grant holds", async () =
     policy: (p) => { p.allowedTools = [CG, MR_READ]; },
     governingRegistry: () => ({ isActive: () => true, listHandles: () => handles, getHandle: (n: string) => handles.find((h) => h.name === n), baseCtx: () => ({}) }),
   });
-  const spawned = await built.sup.spawn("governor", { taskName: "book", message: "m", profile: "writer", isolation: "none" }, "evidence-1");
+  const spawned = await built.sup.spawn("governor", { tools: ["all"], taskName: "book", message: "m", profile: "writer", isolation: "none" }, "evidence-1");
   await tick();
   const view = built.sup.list("governor").find((v) => v.id === spawned.agentId);
   assert.ok(view);

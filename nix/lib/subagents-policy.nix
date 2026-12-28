@@ -3,7 +3,8 @@
 # nix/hm/pi.nix renders the result with pkgs.formats.json; the
 # `subagents-policy-shape` flake check asserts it stays complete against
 # every field the extension's loadPolicy reads (maxDepth, nesting, repos,
-# allowedModels, latestModelsOnly, allowedTools, worktreeRoot, gateBypassAllowed,
+# allowedModels, latestModelsOnly, allowedTools, toolSets, defaultToolSets,
+# backgroundTasks, worktreeRoot, gateBypassAllowed,
 # gateMaxRoundsCeiling, workspaceOwnerCheckoutAllowed,
 # maxRunnable, maxResidentWorkers, maxOpenAgents), so a
 # managed file can never half-clobber a hand-maintained partial one.
@@ -12,6 +13,9 @@
 , allowedModels
 , latestModelsOnly
 , allowedTools
+, toolSets
+, defaultToolSets
+, backgroundTasks
 , worktreeRoot
 , maxDepth
 , nesting
@@ -43,7 +47,7 @@
     else
       map (m: { provider = m.provider; id = m.id; }) allowedModels;
   inherit latestModelsOnly;
-  allowedTools = allowedTools;
+  inherit allowedTools toolSets defaultToolSets backgroundTasks;
   worktreeRoot = worktreeRoot;
   gateBypassAllowed = gateBypassAllowed;
   gateMaxRoundsCeiling = gateMaxRoundsCeiling;

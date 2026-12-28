@@ -15,7 +15,7 @@ function fixture(t: TestContext, maxRunnable: number) {
   let handles = [search, update];
   const { sup, byAgent, dir } = mkSup({
     limits: { maxRunnable },
-    policy: (p) => { p.allowedTools = [SEARCH]; p.nesting = true; p.maxDepth = 2; },
+    policy: (p) => { p.defaultToolSets = ["all"]; p.allowedTools = [SEARCH]; p.nesting = true; p.maxDepth = 2; },
     governingRegistry: () => ({ isActive: () => true, listHandles: () => handles, getHandle: (name) => handles.find((h) => h.name === name), baseCtx: () => ({}) }),
   });
   t.after(async () => {

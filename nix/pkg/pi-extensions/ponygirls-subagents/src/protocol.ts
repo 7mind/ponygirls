@@ -17,7 +17,7 @@ import type { Api, CacheRetention, Model } from "@earendil-works/pi-ai";
 import { parseParentModel, type ProviderRequestAuth } from "./parent-models.ts";
 import type { ReplaySection } from "../../child-context/contract.ts";
 import { parseInstructionSet } from "./instructions.ts";
-import { RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX } from "./tools.ts";
+import { MAX_TOOL_SET_DESCRIPTION_CHARS, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX } from "./tools.ts";
 import { ISOLATION_LEVELS, PROTOCOL_VERSION, type InstructionSet, type Isolation } from "./types.ts";
 
 export const MAX_PAYLOAD_BYTES = 256 * 1024;
@@ -354,6 +354,7 @@ export interface InitializePayload {
   resultLimit?: number;
   /** Preserved schemas for external proxies (subset of tools; empty when none). */
   externalTools?: ExternalToolDefinition[];
+  toolSetsDescription?: string;
   /**
    * Native-session restore: the supervisor wrote validated checkpoint bytes
    * to sessionFile before launch (single owner: no worker was running).
@@ -398,6 +399,9 @@ export function validateInitializePayload(raw: unknown): { ok: true; value: Init
   }
   if (!Array.isArray(p["tools"]) || !(p["tools"] as unknown[]).every(isNonEmptyString)) {
     return { ok: false, error: err("INVALID", "initialize.tools must be an array of tool names") };
+  }
+  if (p["toolSetsDescription"] !== undefined && (!isNonEmptyString(p["toolSetsDescription"]) || p["toolSetsDescription"].length > MAX_TOOL_SET_DESCRIPTION_CHARS)) {
+    return { ok: false, error: err("INVALID", "invalid initialize.toolSetsDescription") };
   }
   if (p["externalTools"] !== undefined && p["externalTools"] !== null) {
     if (!Array.isArray(p["externalTools"])) {

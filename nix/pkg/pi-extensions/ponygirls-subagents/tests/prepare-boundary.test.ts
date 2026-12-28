@@ -73,7 +73,7 @@ test("prepare boundary fits-args but oversize full payload denies pre-terminal (
   const built = mkSup({ policy: (p) => { p.allowedTools = [CG]; } });
   setRegistry(built.sup, () => ({ isActive: () => true, listHandles: () => [tool as never], getHandle: () => tool as never, baseCtx: () => ({}) }));
   try {
-    const g = await built.sup.spawn("governor", { taskName: "bp", message: "m", profile: "reader" }, "bp-1");
+    const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "bp", message: "m", profile: "reader" }, "bp-1");
     await tick();
     const rt = (built.sup as unknown as { agents: Map<string, unknown> }).agents.get(g.agentId);
     const worker = built.byAgent(g.agentId)[0];
@@ -116,7 +116,7 @@ test("prepare ordinary successful control fits full payload (small args mint + i
   const built = mkSup({ policy: (p) => { p.allowedTools = [CG]; } });
   setRegistry(built.sup, () => ({ isActive: () => true, listHandles: () => [tool as never], getHandle: () => tool as never, baseCtx: () => ({}) }));
   try {
-    const g = await built.sup.spawn("governor", { taskName: "ctl", message: "m", profile: "reader" }, "ctl-1");
+    const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "ctl", message: "m", profile: "reader" }, "ctl-1");
     await tick();
     const rt = (built.sup as unknown as { agents: Map<string, unknown> }).agents.get(g.agentId);
     const worker = built.byAgent(g.agentId)[0];

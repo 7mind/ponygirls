@@ -24,7 +24,7 @@ import { err } from "./errors.ts";
 import { resolveExe } from "./sandbox.ts";
 import { authorizeTool, pathWithin } from "./policy.ts";
 import { DigestSession } from "./worker-digest.ts";
-import { BACKGROUND_LIMITS, TaskRunner, type BackgroundLimits, type TaskEvidence } from "./background.ts";
+import { BACKGROUND_LIMITS, TaskRunner, validateBackgroundLimit, type BackgroundLimits, type TaskEvidence } from "./background.ts";
 import { BG_TASK, SHELL_TOOL, TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs, type BackgroundArgs } from "./tools.ts";
 import { checkoutDirectories, directoryIdentity, type WorkspaceAncestor, type WorkspaceCorridor, type WorkspaceReaderInput } from "../../child-context/filesystem.ts";
 import type { SandboxView, ToolExecutor, ToolJobResult, ToolJobSpec } from "./sandbox.ts";
@@ -168,9 +168,7 @@ export class ToolBroker {
     this.rootDir = background?.rootDir;
     this.agentDir = background?.agentDir;
     this.limits = { ...BACKGROUND_LIMITS, ...background?.limits };
-    for (const [name, value] of Object.entries(this.limits)) {
-      if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) throw err("INVALID", `invalid background limit ${name}`);
-    }
+    for (const [name, value] of Object.entries(this.limits)) validateBackgroundLimit(name, value);
     this.executors = executors;
     this.store = store;
     this.runtimeRoots = runtimeRoots;

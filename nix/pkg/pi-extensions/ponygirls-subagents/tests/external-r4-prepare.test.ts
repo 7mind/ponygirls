@@ -87,7 +87,7 @@ async function realWorkerHarness(
     }),
   });
   t.after(() => sup.shutdown().catch(() => {}));
-  const g = await sup.spawn("governor", { taskName: "r4", message: "go", profile: "reader" }, `r4-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "r4", message: "go", profile: "reader" }, `r4-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
   const done = (async () => {
     const start = Date.now();
     while (Date.now() - start < 60000) {
@@ -203,7 +203,7 @@ async function ticketHarness(
     getHandle: (n: string) => opts.handles().find((h) => (h as { name?: string }).name === n),
     baseCtx: () => ({}),
   });
-  const g = await built.sup.spawn("governor", { taskName: "tick", message: "m", profile: "reader" }, `tick-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "tick", message: "m", profile: "reader" }, `tick-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
   await tick();
   const rt = (built.sup as unknown as { agents: Map<string, unknown> }).agents.get(g.agentId);
   return {

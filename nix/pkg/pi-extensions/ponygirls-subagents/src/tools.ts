@@ -14,6 +14,7 @@
 
 import { isDigestSpec } from "../../task-digest/index.ts";
 import { err } from "./errors.ts";
+import type { SupervisorPolicy } from "./policy.ts";
 import type { Isolation } from "./types.ts";
 
 export const FILE_TOOLS = ["read", "grep", "find", "ls"] as const;
@@ -71,6 +72,7 @@ export interface TypeBuilder<S> {
  */
 export const DELEGATION_GUIDELINES: Readonly<Record<"spawn_agent" | "send_message", readonly string[]>> = {
   spawn_agent: [
+    "A child gets no delegated tools unless you name sets in tools or the policy sets defaults. If a brief needs an external system, name its set in the brief and at spawn.",
     "A subagent reads external systems only through the tools in its grant (externalTools in list_agents). When its task depends on external state it cannot read (merge request targets, pipelines, issues, remote refs), read that state yourself immediately before delegating and give each value with its source and observation time.",
     "A subagent does not inherit your instructions: it loads no AGENTS.md or other instruction file, gets none of your system prompt additions, and does not see your conversation. All it has of them is its brief (a managed reviewer: its rubric) and the skills and context files you pass. When you delegate, put into the brief the parts of your instructions that apply to the task, each quoted with its source (an instruction file, the system prompt, the user in this session, your own brief). Leave out what does not apply; pass a whole file with context_files only when most of it applies to the child.",
     "A subagent does not inherit your texts or your history, and it has Haystack's tools only where they are in its grant. When earlier records bear on the task, retrieve them yourself and put their keys and the relevant content into the brief; when the subagent should look for itself, say so in the brief and name the tools in its grant. What a subagent learns that should outlast the task comes back in its result; you decide what to save.",
@@ -115,7 +117,7 @@ function hostPlace(isolation: Isolation): { own: string; workdir: string } | nul
  * nothing confines them (sandbox.ts HostToolExecutor), so a host child is never told of a sandbox, a view or a
  * private home: a child that believed in them deleted files in the user's home directory.
  */
-export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Isolation): ToolSpec<S> {
+export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Isolation, toolSetsDescription?: string): ToolSpec<S> {
   const host = hostPlace(isolation);
   const reads = host === null ? "inside your workspace view" : "on the host";
   switch (name) {
@@ -250,7 +252,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
     case "spawn_agent":
       return {
         description: "Delegate a task to a new child agent in your subtree. Returns immediately with its id, task-run id, model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed); use wait_agent to join it. You must wait for (or close) your children before finishing. The default 48-agent cap counts open identities, including nested agents and reviewers; close_agent releases slots. A child is never less isolated than you; it can receive only skills and context files you have.",
-        parameters: spawnParameters(T, {}),
+        parameters: spawnParameters(T, {}, toolSetsDescription ?? toolSetDescription({ toolSets: {}, defaultToolSets: [] })),
       };
     case "interrupt_agent":
       return { description: "Interrupt a descendant's active task run (and its descendants).", parameters: T.Object({ target: T.String() }) };
@@ -261,8 +263,28 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
   }
 }
 
+const TOOL_SET_LIST_CHARS = 256;
+export const MAX_TOOL_SET_DESCRIPTION_CHARS = 768;
+
+function boundedSetNames(names: string[]): string {
+  const sorted = [...new Set(names)].sort();
+  let shown = "", omitted = 0;
+  for (const name of sorted) {
+    const next = shown ? `, ${name}` : name;
+    if (shown.length + next.length > TOOL_SET_LIST_CHARS) omitted++;
+    else shown += next;
+  }
+  return omitted ? `${shown}${shown ? ", " : ""}… (${omitted} more)` : shown;
+}
+
+export function toolSetDescription(policy: Pick<SupervisorPolicy, "toolSets" | "defaultToolSets">): string {
+  const sets = boundedSetNames(Object.keys(policy.toolSets));
+  const defaults = boundedSetNames(policy.defaultToolSets);
+  return `Delegated tool sets, limited to your grants: all (every approved tool)${sets ? `, ${sets}` : ""}. Omitted: ${defaults ? `defaults [${defaults}]` : "none"}; []: none. Sandbox: none; do not name sets.`;
+}
+
 /** spawn_agent arguments shared by the governing tool and child delegation. */
-export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>): S {
+export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>, toolSetsDescription: string): S {
   return T.Object({
     task_name: T.String({ description: "Short task name; becomes part of the canonical path" }),
     message: T.String({ description: "Initial task text (the child sees only this, not your conversation)" }),
@@ -273,6 +295,7 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>):
     repo_id: T.Optional(T.String({ description: "Registered repository id (sandbox only; required for sandboxed writers)" })),
     base_commit: T.Optional(T.String({ description: "Commit a worktree/sandbox writer starts from (default HEAD; required when the checkout is dirty)" })),
     result_limit: T.Optional(T.Integer({ description: `Characters of the child's final text kept as each task run's result (default ${RESULT_TEXT_MAX}, at most ${RESULT_TEXT_HARD_MAX}; outside that range is refused); read a long result page by page with read_agent offset` })),
+    tools: T.Optional(T.Array(T.String(), { description: toolSetsDescription })),
     skills: T.Optional(T.Array(T.String(), { description: "Names of your skills to pass to the child (omitted: none)" })),
     all_skills: T.Optional(T.Boolean({ description: "Pass every skill you have (instead of listing skills)" })),
     context_files: T.Optional(T.Array(T.String(), { description: "Paths of your context files (AGENTS.md and the like, as shown in your project context) to pass to the child (omitted: none)" })),

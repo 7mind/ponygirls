@@ -56,8 +56,8 @@ test("a wildcard cannot delegate the governing bg_task; no-shell writers, reader
   const { sup, byAgent } = mkSup({ policy: p => { p.allowedTools = ["*"]; },
     governingRegistry: () => ({ isActive: () => true, listHandles: () => [handle], getHandle: () => handle, baseCtx: () => ({}) }) });
   t.after(() => sup.shutdown());
-  const reader = await sup.spawn("governor", { taskName: "reader", message: "work", profile: "reader", gate: gateSpec() }, "reader");
-  const noShell = await sup.spawn("governor", { taskName: "noshell", message: "work", profile: "writer", isolation: "none", shell: false }, "noshell");
+  const reader = await sup.spawn("governor", { tools: ["all"], taskName: "reader", message: "work", profile: "reader", gate: gateSpec() }, "reader");
+  const noShell = await sup.spawn("governor", { tools: ["all"], taskName: "noshell", message: "work", profile: "writer", isolation: "none", shell: false }, "noshell");
   const deny = async (worker: CtlWorker) => {
     assert.ok(!worker.initTools.includes("bg_task"));
     assert.match((await worker.call("bg_task", spawn)).content, /POLICY_DENIED/);
@@ -69,6 +69,34 @@ test("a wildcard cannot delegate the governing bg_task; no-shell writers, reader
   const reviewer = sup.gateController.inspect(reader.taskRunId)!.reviewerId!;
   await until(() => !!byAgent(reviewer)[0]?.init);
   await deny(byAgent(reviewer)[0]!);
+});
+
+test("policy limits bound running jobs, lifetime and output; constructor limits take precedence per field", async t => {
+  const policy = defaultSupervisorPolicy();
+  policy.backgroundTasks = { perAgent: 1, total: 2, maxLifetimeMs: 60_000, logMaxBytes: 3 };
+  const { writer } = fixture(t, { policy, backgroundLimits: { total: 3 } });
+  const one = await writer("one"), two = await writer("two"), three = await writer("three"), four = await writer("four");
+  assert.match((await one.call("bg_task", { ...spawn, timeout_ms: 60_001 })).content, /lifetimeMs/);
+  const { id } = await call(one, { ...spawn, command: "printf abcdef" });
+  assert.equal((await call(one, wait(id))).logBytes, 3);
+  await call(one, spawn);
+  assert.match((await one.call("bg_task", spawn)).content, /perAgent/);
+  await call(two, spawn);
+  await call(three, spawn);
+  assert.match((await four.call("bg_task", spawn)).content, /total/);
+});
+
+test("the policy total alone limits concurrent tasks across writers", async t => {
+  const policy = defaultSupervisorPolicy();
+  policy.backgroundTasks.perAgent = 1;
+  policy.backgroundTasks.total = 2;
+  const { writer } = fixture(t, { policy });
+  const one = await writer("one"), two = await writer("two"), three = await writer("three");
+  const { id } = await call(one, spawn);
+  await call(two, spawn);
+  assert.equal((await three.call("bg_task", spawn)).isError, true);
+  await call(one, { action: "terminate", id });
+  await call(three, spawn);
 });
 
 test("tasks and caps belong to the authenticated generation and release on a confirmed termination", async t => {

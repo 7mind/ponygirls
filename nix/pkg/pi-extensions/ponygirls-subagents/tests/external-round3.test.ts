@@ -148,7 +148,7 @@ test("F5 supervisor rejects invalid usage domain (negative/Infinity/NaN)", async
   (built.sup as unknown as { opts: { governingRegistry?: () => unknown } }).opts.governingRegistry = () => ({
     isActive: () => true, listHandles: () => [cg], getHandle: () => cg, baseCtx: () => ({}),
   });
-  const g = await built.sup.spawn("governor", { taskName: "u", message: "m", profile: "reader" }, "inv-use-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "u", message: "m", profile: "reader" }, "inv-use-1");
   await tick();
   await built.byAgent(g.agentId)[0].call(CG, { q: "x" });
   const view = built.sup.list("governor").find((v) => v.id === g.agentId) as unknown as { usage: { inputTokens: number; outputTokens: number } };

@@ -629,6 +629,7 @@ test("provider-start hold: worker continuation ASK denied BEFORE entry while hel
       const policy = defaultSupervisorPolicy();
       policy.allowedModels = [{ provider: "p", id: "m" }];
       policy.allowedTools = [CG];
+      policy.defaultToolSets = ["all"];
       const executors = { sandbox: new DummyToolExecutor(), host: new DummyToolExecutor() };
       const trace: AdmissionTrace[] = [];
       const sup = new Supervisor({
@@ -774,7 +775,7 @@ test("provider-start hold: healthy two-turn enters (control, passes)", () => {
         governingRegistry: () => ({ isActive: () => true, listHandles: () => [CG_HANDLE], getHandle: () => CG_HANDLE, baseCtx: () => ({}) }),
       });
       try {
-        const g = await sup.spawn("governor", { taskName: "two-turn", message: "go", profile: "writer", isolation: "none" }, "provholdfixh-1");
+        const g = await sup.spawn("governor", { tools: ["all"], taskName: "two-turn", message: "go", profile: "writer", isolation: "none" }, "provholdfixh-1");
         const agentDir = join(dir, "worker-home", g.agentId);
         const entries = await waitEntryCount(agentDir, 2, TERMINAL_TIMEOUT_MS);
         assert.ok(entries.length >= 2, "healthy two-turn entries missing (setup failure)");
@@ -938,7 +939,7 @@ test("provider-start hold: managed reviewer continuation ASK denied BEFORE entry
         governingRegistry: () => ({ isActive: () => true, listHandles: () => [CG_HANDLE], getHandle: () => CG_HANDLE, baseCtx: () => ({}) }),
       });
       try {
-        const holder = await sup.spawn("governor", { taskName: "holder", message: "hold", profile: "writer", isolation: "none" }, "provholdrev-h");
+        const holder = await sup.spawn("governor", { tools: ["all"], taskName: "holder", message: "hold", profile: "writer", isolation: "none" }, "provholdrev-h");
         await tick(100);
         const candidate = await sup.spawn("governor", { taskName: "gated", message: "go", profile: "reader", gate: { ...gateSpec(3) } }, "provholdrev-1");
         await tick(100);
@@ -1293,7 +1294,7 @@ test("provider-start hold: continuation-specific unavailable denies next ENTRY (
         governingRegistry: () => ({ isActive: () => true, listHandles: () => [CG_HANDLE], getHandle: () => CG_HANDLE, baseCtx: () => ({}) }),
       });
       try {
-        const g1 = await sup.spawn("governor", { taskName: "two-turn", message: "go", profile: "writer", isolation: "none" }, "provholdnext-1");
+        const g1 = await sup.spawn("governor", { tools: ["all"], taskName: "two-turn", message: "go", profile: "writer", isolation: "none" }, "provholdnext-1");
         const agentDir1 = join(dir, "worker-home", g1.agentId);
         const term1 = await waitTerminal(sup, g1.taskRunId, TERMINAL_TIMEOUT_MS);
         assert.ok(term1, "terminal never observed (setup failure)");
@@ -1380,7 +1381,7 @@ test("provider-start hold: held retry denied during backoff window (fixed)", () 
         governingRegistry: () => ({ isActive: () => true, listHandles: () => [CG_HANDLE], getHandle: () => CG_HANDLE, baseCtx: () => ({}) }),
       });
       try {
-        const holder = await sup.spawn("governor", { taskName: "holder", message: "hold", profile: "writer", isolation: "none" }, "provholdheldretry-h");
+        const holder = await sup.spawn("governor", { tools: ["all"], taskName: "holder", message: "hold", profile: "writer", isolation: "none" }, "provholdheldretry-h");
         await tick(100);
         const g1 = await sup.spawn("governor", { taskName: "retry", message: "go", profile: "writer", isolation: "none" }, "provholdheldretry-1");
         const agentDir1 = join(dir, "worker-home", g1.agentId);
@@ -1569,7 +1570,7 @@ test("provider-start hold: held overflow turn denied with zero ENTRY (fixed)", (
         governingRegistry: () => ({ isActive: () => true, listHandles: () => [CG_HANDLE], getHandle: () => CG_HANDLE, baseCtx: () => ({}) }),
       });
       try {
-        const g1 = await sup.spawn("governor", { taskName: "compact", message: "go", profile: "writer", isolation: "none" }, "provholdcompactheld-1");
+        const g1 = await sup.spawn("governor", { tools: ["all"], taskName: "compact", message: "go", profile: "writer", isolation: "none" }, "provholdcompactheld-1");
         const agentDir1 = join(dir, "worker-home", g1.agentId);
         const e1 = await waitEntryCount(agentDir1, 1, OPERATIVE_TIMEOUT_MS);
         assert.ok(e1.length >= 1, "ENTRY 1 never observed pre-hold (setup failure)");
@@ -1696,7 +1697,7 @@ test("provider-start hold: admission requires task-run/generation identity (fixe
         governingRegistry: () => ({ isActive: () => true, listHandles: () => [CG_HANDLE], getHandle: () => CG_HANDLE, baseCtx: () => ({}) }),
       });
       try {
-        const g = await sup.spawn("governor", { taskName: "ids", message: "go", profile: "writer", isolation: "none" }, "provholdids-1");
+        const g = await sup.spawn("governor", { tools: ["all"], taskName: "ids", message: "go", profile: "writer", isolation: "none" }, "provholdids-1");
         const agentDir = join(dir, "worker-home", g.agentId);
         const e1 = await waitEntryCount(agentDir, 2, TERMINAL_TIMEOUT_MS);
         assert.ok(e1.length >= 2, "healthy two-turn entries present (setup failure)");
@@ -2008,7 +2009,7 @@ test("provider-start hold: held split compaction denies second summary (fixed)",
         }
       };
       try {
-        const holder = await sup.spawn("governor", { taskName: "holder", message: "hold", profile: "writer", isolation: "none" }, "provholdcompactheld2-h");
+        const holder = await sup.spawn("governor", { tools: ["all"], taskName: "holder", message: "hold", profile: "writer", isolation: "none" }, "provholdcompactheld2-h");
         await tick(100);
         const g = await sup.spawn("governor", { taskName: "phase1", message: "read big1", profile: "writer", isolation: "none" }, "provholdcompactheld2-1");
         const agentDir = join(dir, "worker-home", g.agentId);

@@ -139,12 +139,24 @@ the tail and a reason. The execution limit is 10 seconds; preparation including
 storage gets at most one extra second. If unavailable, output is marked as such.
 
 Only enabled notices prepare output; enabling a finished muted task also works.
-Preparation runs in parallel. Each batch allows 16 KiB for the added text,
-including headings. Later blocks are omitted first, with a marker. A private
+Preparation runs in parallel. Each notice covers tasks whose output is ready;
+tasks still in preparation follow in a later notice within their own preparation
+limit, so tasks that finish close together can arrive out of creation order.
+Preparation starts for at most the first ten tasks due at a time, so later tasks
+may wait for earlier notices to be sent and answered before preparation begins.
+
+Each batch allows 16 KiB for the added text, including headings. Later blocks
+are omitted first, with a marker. A private
 `notice` file beside the log reserves the task before execution and retains the
-chosen block (even an omission) until `clear`. An interrupted reservation gives
-unavailable output, not another execution. Retries reuse it, splitting batches
-if already shown blocks no longer fit together.
+chosen block until `clear`. For tasks prepared together, an omission is fixed
+at preparation time, even if the batch eventually sent would have room. The
+notice still names the log; the digester is not run again. Retries reuse the
+saved blocks, splitting batches if already shown blocks no longer fit together.
+
+If a reservation is interrupted after the file is created, output stays
+unavailable rather than risking a second execution. If the file could not be
+created at all, the first notice says output is unavailable, but a later retry
+may succeed and include the text.
 
 ## Outcomes
 

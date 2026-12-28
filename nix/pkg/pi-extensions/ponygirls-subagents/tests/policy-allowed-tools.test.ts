@@ -54,6 +54,7 @@ test("reserved built-in/control names never resolve, even via wildcard", () => {
 test("reader and writer both receive explicitly approved external (not magically read-only)", () => {
   const p = defaultSupervisorPolicy();
   p.allowedTools = ["mcp__codegraph__codegraph_explore"];
+  p.defaultToolSets = ["all"];
   const concrete = ["mcp__codegraph__codegraph_explore"];
   const reader = intersectGrants(p, rootGrants(p, concrete), { profile: "reader", isolation: "worktree", repoId: null, shell: false, network: false, model: null, depth: 1 }, concrete);
   const writer = intersectGrants(p, rootGrants(p, concrete), { profile: "writer", isolation: "worktree", repoId: null, shell: true, network: false, model: null, depth: 1 }, concrete);
@@ -68,6 +69,7 @@ test("sandbox never gains parent external; nested edges cannot widen", () => {
   const p = defaultSupervisorPolicy();
   p.maxDepth = 2;
   p.nesting = true;
+  p.defaultToolSets = ["all"];
   const concrete = ["mcp__a__one", "mcp__a__two"];
   const top = intersectGrants(p, rootGrants(p, concrete), { profile: "writer", isolation: "worktree", repoId: null, shell: true, network: false, model: null, depth: 1 }, concrete);
   assert.ok(top.ok);

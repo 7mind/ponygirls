@@ -120,7 +120,7 @@ test("R3 null envelope external denied at supervisor (fail closed)", async () =>
   (sup as unknown as { opts: { governingRegistry?: () => unknown } }).opts.governingRegistry = () => ({
     isActive: () => true, listHandles: () => [cg], getHandle: () => cg, baseCtx: () => ({}),
   });
-  const g = await sup.spawn("governor", { taskName: "n", message: "m", profile: "reader" }, "null-env-1");
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "n", message: "m", profile: "reader" }, "null-env-1");
   await tick();
   const rt = (sup as unknown as { agents: Map<string, unknown> }).agents as Map<string, unknown>;
   const onTool = (sup as unknown as { onToolRequest: (rt: unknown, w: unknown, p: unknown, e: unknown) => Promise<{ content: string; isError: boolean }> }).onToolRequest;
@@ -135,7 +135,7 @@ test("R4 worker death during external settles uncertain", async () => {
   (built.sup as unknown as { opts: { governingRegistry?: () => unknown } }).opts.governingRegistry = () => ({
     isActive: () => true, listHandles: () => [cg], getHandle: () => cg, baseCtx: () => ({}),
   });
-  const g = await built.sup.spawn("governor", { taskName: "w", message: "m", profile: "reader" }, "death-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "w", message: "m", profile: "reader" }, "death-1");
   await tick();
   const worker = built.byAgent(g.agentId)[0];
   const pending = worker.call(CG, { q: "x" });
@@ -236,7 +236,7 @@ test("R4 gate admission blocked while external effects unconfirmed", async () =>
   (built.sup as unknown as { opts: { governingRegistry?: () => unknown } }).opts.governingRegistry = () => ({
     isActive: () => true, listHandles: () => [cg], getHandle: () => cg, baseCtx: () => ({}),
   });
-  const g = await built.sup.spawn("governor", { taskName: "q", message: "m", profile: "reader" }, "gate-q-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "q", message: "m", profile: "reader" }, "gate-q-1");
   await tick();
   const pending = built.byAgent(g.agentId)[0].call(CG, { q: "x" });
   await new Promise((r) => setTimeout(r, 20));

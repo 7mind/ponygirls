@@ -60,7 +60,7 @@ test("U1 restart totals keep each op own receipt (no aggregate re-account)", asy
   const store1 = new FileRunStore(dir, "root-u1");
   const first = mkSup({ dir, store: store1, policy: policyOf });
   (first.sup as unknown as { opts: { governingRegistry?: unknown } }).opts.governingRegistry = reg;
-  const g = await first.sup.spawn("governor", { taskName: "u", message: "m", profile: "reader" }, "u1-1");
+  const g = await first.sup.spawn("governor", { tools: ["all"], taskName: "u", message: "m", profile: "reader" }, "u1-1");
   await tick();
   // Assistant-side usage so totals include it: settle the worker run.
   await first.byAgent(g.agentId)[0].call(CG, {});

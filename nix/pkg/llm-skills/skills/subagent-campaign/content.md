@@ -50,8 +50,10 @@ A unit brief is a file at an absolute path; `test -s` it before spawning:
 In this harness a child sees only its task message: no instruction file
 (`AGENTS.md`), nothing of your system prompt or conversation, no skills or
 context files unless you pass them, and no extensions, so by default no
-inbox (its question comes to you). The rules of your instructions that
-bind a unit's work therefore stand in its brief or in the campaign brief it
+inbox (its question comes to you). Name the tool sets the child needs in its
+brief and in `spawn_agent` `tools`; by default it gets no delegated tools.
+Writers with shell access have `bg_task` for long commands. The rules of your
+instructions that bind a unit's work stand in its brief or the campaign brief it
 cites, each quoted with its source. A host-isolated child runs with your
 environment. A worktree writer starts from the committed base, and its changes
 stay in its worktree. Its result is cut at 8,000 characters unless you set

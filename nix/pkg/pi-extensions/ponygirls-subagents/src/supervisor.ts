@@ -19,7 +19,7 @@ import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { newerModelIn, type ModelIdentity } from "../../model-generations.ts";
-import type { BackgroundLimits } from "./background.ts";
+import { backgroundLimits, type BackgroundLimits } from "./background.ts";
 import { normalizeArgs, ToolBroker, type BackgroundTask, type BrokerCaller, type CallerSandbox, type ToolExecutors } from "./broker.ts";
 import { err, type SubagentsError } from "./errors.ts";
 import { historyPath, nativeHistoryId, openRegisteredHistoryFile, publicHistorySource, readRegisteredHistoryPage, reconstructedHistoryPrefix, type HistoryFeed, type RegisteredHistorySource } from "./history.ts";
@@ -32,7 +32,7 @@ import { checkoutDirectories, directoryChain } from "../../child-context/filesys
 import { ChildContextReceipts, parseContextStart, planChildContext } from "./child-context.ts";
 import { EMPTY_INSTRUCTIONS, instructionHash, parseSelection } from "./instructions.ts";
 import { ISOLATION_LEVELS } from "./types.ts";
-import { intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, validateSchedulerLimits, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
+import { ALL_TOOLS_SET, intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, validateSchedulerLimits, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
 import { GoverningToolDispatcher, type GoverningRegistry } from "./external-dispatcher.ts";
 import { snapshotGoverningHandles } from "./governing-runtime.ts";
 import type { DelegatedCall } from "./delegated-call.ts";
@@ -40,7 +40,7 @@ import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./pro
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
 import { BwrapToolExecutor, HostToolExecutor, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
-import { backgroundArgs, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
+import { backgroundArgs, toolSetDescription, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
 import type {
   AgentId,
   AgentRecord,
@@ -80,6 +80,7 @@ import { AgentReferences, type ReadArgs } from "./references.ts";
 export type CallerId = AgentId | "governor" | "user";
 
 export interface SpawnParams {
+  tools?: string[];
   taskName: string;
   message: string;
   profile: "reader" | "writer";
@@ -673,7 +674,7 @@ export class Supervisor implements GateHost {
       const runtimePath = sandboxRuntimePath(process.env["PATH"] ?? "", homedir());
       const hostEnv: Record<string, string> = {};
       for (const [k, v] of Object.entries(process.env)) if (v !== undefined) hostEnv[k] = v;
-      this.broker = new ToolBroker(executors, this.store, runtimePath, { PATH: [...runtimePath, "/usr/bin", "/bin"].join(":") }, hostEnv, this.sharedOpIds, { rootDir: this.rootDir, limits: options.backgroundLimits, agentDir: options.hostAgentDir });
+      this.broker = new ToolBroker(executors, this.store, runtimePath, { PATH: [...runtimePath, "/usr/bin", "/bin"].join(":") }, hostEnv, this.sharedOpIds, { rootDir: this.rootDir, limits: { ...backgroundLimits(this.policy.backgroundTasks), ...options.backgroundLimits }, agentDir: options.hostAgentDir });
       this.externalDispatcher = new GoverningToolDispatcher(
         this.store,
         () => this.opts.governingRegistry?.() ?? null,
@@ -1731,6 +1732,7 @@ export class Supervisor implements GateHost {
       }
       const governor = parentRt ? null : this.opts.governor();
       const granted = intersectGrants(this.policy, ownerGrants, {
+        tools: params.tools,
         profile: params.profile,
         isolation,
         repoId: params.repoId ?? null,
@@ -3077,6 +3079,7 @@ export class Supervisor implements GateHost {
       tools,
       resultLimit: rt.record.resultLimit,
       externalTools: externalDefs,
+      ...(tools.includes("spawn_agent") ? { toolSetsDescription: toolSetDescription(this.policy) } : {}),
       restore: rt.pendingRestore,
     };
   }
@@ -3754,6 +3757,7 @@ export class Supervisor implements GateHost {
         if (args["gate"] !== undefined || args["review"] !== undefined) throw err("FORBIDDEN", "only the governing session configures reviews");
         return this.refs.spawned(await this.spawn(caller, {
           taskName: str("task_name"),
+          tools: args["tools"] as SpawnParams["tools"],
           message: str("message"),
           profile: str("profile") as "reader" | "writer",
           isolation: args["isolation"] === undefined ? undefined : str("isolation") as Isolation,
@@ -5267,6 +5271,8 @@ export class Supervisor implements GateHost {
     const parent = rt.record.parentId ? this.agents.get(rt.record.parentId) : undefined;
     const ownerGrants = parent ? parent.record.grants : rootGrants(this.policy, rootExternal);
     const granted = intersectGrants(this.policy, ownerGrants, {
+      // Set selection is a spawn decision. Resume rechecks the recorded concrete grant, never today's defaults.
+      tools: rt.record.grants.isolation === "sandbox" ? [] : [ALL_TOOLS_SET],
       profile: rt.record.profile,
       isolation: rt.record.grants.isolation,
       repoId: rt.record.grants.isolation === "sandbox" ? rt.record.allocation.repoId : null,
