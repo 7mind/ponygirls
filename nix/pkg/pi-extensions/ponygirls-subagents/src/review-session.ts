@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, openSync, readSync } from "node:fs";
-import type { ToolResultMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import { nativeHistoryId } from "./history.ts";
 import { GATE_DECISION_TOOL } from "./tools.ts";
 
@@ -61,16 +61,19 @@ export function verifyReviewFile(file: string, pin: ReviewPin): void {
   }
 }
 
+export function decisionMessage(session: ReviewSessionManager, toolCallId: string): AssistantMessage | null {
+  const branch = session.getBranch();
+  const last = branch.findLastIndex(e => e.type === "message" && (e.message as { role?: string })?.role === "assistant");
+  const assistant = branch[last]?.message as AssistantMessage | undefined;
+  if (!assistant?.content.some(c => c.type === "toolCall" && c.name === GATE_DECISION_TOOL && c.id === toolCallId) ||
+      branch.slice(last + 1).some(e => (e.message as { toolCallId?: string } | undefined)?.toolCallId === toolCallId)) return null;
+  return assistant;
+}
+
 /** The worker was stopped inside the accepted call, before Pi could append the result. */
 export function completeReviewCall(session: ReviewSessionManager, pin: ReviewPin): void {
   if (session.getSessionId() !== pin.sessionId || session.getLeafId() !== pin.leafEntryId) throw new Error("review leaf mismatch");
-  const branch = session.getBranch();
-  const last = branch.findLastIndex(e => e.type === "message" && (e.message as { role?: string })?.role === "assistant");
-  const assistant = branch[last]?.message as { content?: Array<{ type: string; name?: string; id?: string }> } | undefined;
-  if (!assistant?.content?.some(c => c.type === "toolCall" && c.name === GATE_DECISION_TOOL && c.id === pin.toolCallId) ||
-      branch.slice(last + 1).some(e => (e.message as { toolCallId?: string } | undefined)?.toolCallId === pin.toolCallId)) {
-    throw new Error("missing or already answered review decision call");
-  }
+  if (!decisionMessage(session, pin.toolCallId)) throw new Error("missing or already answered review decision call");
   verifyReviewFile(session.getSessionFile()!, pin);
   session.appendMessage({ role: "toolResult", toolName: GATE_DECISION_TOOL, toolCallId: pin.toolCallId,
     content: [{ type: "text", text: JSON.stringify({ accepted: true }) }], isError: false, timestamp: Date.now() });

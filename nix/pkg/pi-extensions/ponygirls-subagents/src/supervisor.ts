@@ -3658,7 +3658,7 @@ export class Supervisor implements GateHost {
     try {
       if (payload.tool === GATE_DECISION_TOOL) {
         const snapshot: ReviewSnapshot | undefined = rt.activeRun.reviewInput?.retention ? {
-          tokens: payload.usage && !payload.usage.unknown ? normalizeContextTokens(payload.usage.contextTokens) : null,
+          tokens: normalizeContextTokens(payload.usage?.contextTokens) || null,
           window: rt.contextWindow,
           ...(payload.reviewPin?.toolCallId === payload.toolCallId ? { pin: payload.reviewPin } : {}),
         } : undefined;

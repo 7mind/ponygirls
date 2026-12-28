@@ -732,7 +732,7 @@ export class GateController {
     const own = previous.find(f => f.reviewerId === member.reviewerId);
     if (!own?.verdict || !own.snapshot?.pin || !task.previousFingerprint) return fresh("previous conversation unavailable");
     const { tokens, window, pin } = own.snapshot;
-    if (tokens === null || window === null || window <= 0) return fresh("context size unknown");
+    if (tokens === null || tokens <= 0 || window === null || window <= 0) return fresh("context size unknown");
     if (tokens > window / 2) return fresh("context over half the window");
     const prompt = recheckPrompt(task.previousFingerprint, task.candidate!.fingerprint, previous, own,
       section => this.buildReviewPrompt(task, evidence, evidence.some(checkFailed), member.reviewerIndex, section));

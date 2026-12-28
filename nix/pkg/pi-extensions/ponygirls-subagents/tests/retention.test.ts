@@ -315,15 +315,19 @@ test("corrections compare adjacent manifests and bound each list without droppin
 });
 
 
-test("scripted SDK workers carry a verdict pin over IPC and continue the same session after worker exit", async t => {
+for (const zeroVerdict of [false, true]) test(`scripted SDK workers pin only the decision turn’s context over IPC (zero verdict: ${zeroVerdict})`, async t => {
   const dir = testDir("retained-sdk-"), handles: WorkerHandle[] = [];
   let main: CtlWorker | undefined;
   const h = mkSup({ dir, policy: p => { p.allowedModels = null; }, factory: ({ agentId, rootEpoch }) => {
     if (!main) return main = new CtlWorker(agentId);
     const args = handles.length === 0 ? revise("candidate-1") : approve("candidate-2");
+    const script = zeroVerdict && handles.length === 0 ? [
+      { tool: "read", args: { path: "test" }, usage: { input: 300, output: 100 } },
+      { tool: "submit_gate_decision", args, usage: { input: 0, output: 0 } },
+    ] : [{ tool: "submit_gate_decision", args }];
     const worker = new WorkerHandle({ agentId, rootEpoch, sdkRoot: sdkRoot(), workerPath: new URL("../src/worker.ts", import.meta.url).pathname,
       agentDir: join(dir, "workers", agentId), sessionsDir: join(dir, "sessions"), deterministic: true,
-      script: [{ tool: "submit_gate_decision", args }] }, newWorkerBinding(rootEpoch, agentId));
+      script }, newWorkerBinding(rootEpoch, agentId));
     handles.push(worker);
     return worker;
   } });
@@ -340,10 +344,13 @@ test("scripted SDK workers carry a verdict pin over IPC and continue the same se
   main!.settle();
   await until(() => !!task.terminal, 30000, "second SDK verdict");
   assert.equal(task.terminal, "passed", JSON.stringify(task.feedback));
-  assert.equal(task.feedback[1]!.evaluation?.form, "retained", JSON.stringify(task.feedback));
+  if (zeroVerdict) {
+    assert.equal(task.feedback[0]!.snapshot!.tokens, null);
+    assert.equal(task.feedback[1]!.evaluation?.form, "fresh", JSON.stringify(task.feedback));
+  } else assert.equal(task.feedback[1]!.evaluation?.form, "retained", JSON.stringify(task.feedback));
   const sessions = h.sup.transcript("governor", run.agentId).reviews;
   assert.equal(sessions.length, 2);
-  assert.equal(sessions[0]!.sessionFile, sessions[1]!.sessionFile);
+  assert.equal(sessions[0]!.sessionFile === sessions[1]!.sessionFile, !zeroVerdict);
   assert.equal(handles.length, 2);
 });
 

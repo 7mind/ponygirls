@@ -31,7 +31,7 @@ import type { Api, AssistantMessage, AssistantMessageEventStream, CredentialStor
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { EventBus, Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
 import { registerStatsCollector } from "../../ponygirls-model-stats-collector.ts";
-import { CHECKPOINT_MAX_BYTES, completeReviewCall, pinReview, verifyReviewFile, type ReviewSessionManager } from "./review-session.ts";
+import { CHECKPOINT_MAX_BYTES, completeReviewCall, decisionMessage, pinReview, verifyReviewFile, type ReviewSessionManager } from "./review-session.ts";
 import { parseStatement } from "./structured-result.ts";
 import { GATE_DECISION_TOOL, SUBMIT_RESULT, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, RESULT_TEXT_MAX, childToolGuidelines, childToolSpec, type TypeBuilder } from "./tools.ts";
 import { instructionHash, parseInstructionSet } from "./instructions.ts";
@@ -1461,7 +1461,14 @@ function makeProxyExecute(toolName: string, retainReview?: true): (toolCallId: s
         if (at >= 0) state.unreleasedTickets.splice(at, 1);
       }
       const reviewPin = retainReview && toolName === GATE_DECISION_TOOL ? pinReview(state.session!.sessionManager, toolCallId) : undefined;
-      send({ type: "request", operation: "tool.execute", requestId, payload: { tool: toolName, ...(reviewPin ? { reviewPin } : {}), args: (params ?? {}) as Record<string, unknown>, toolCallId, ...(ticket !== null ? { ticket } : {}), usage: { ...state.gen.usage } } });
+      const usage = { ...state.gen.usage };
+      if (reviewPin) {
+        // Accumulated usage keeps the last positive context estimate. Retention needs this exact turn.
+        const decision = decisionMessage(state.session!.sessionManager, toolCallId);
+        const count = decision && isFullUsageShape(decision.usage) ? contextTokensOf(decision.usage) : 0;
+        usage.contextTokens = count > 0 ? count : null;
+      }
+      send({ type: "request", operation: "tool.execute", requestId, payload: { tool: toolName, ...(reviewPin ? { reviewPin } : {}), args: (params ?? {}) as Record<string, unknown>, toolCallId, ...(ticket !== null ? { ticket } : {}), usage } });
     });
     // External billed usage is accounted exactly once by the supervisor
     // journal (originating invocation); the worker counts assistant usage
