@@ -5210,25 +5210,28 @@ export class Supervisor implements GateHost {
     rt.pendingReview = null;
     rt.pendingRepair = null;
     rt.parkedStartup = null;
+    const uncertain = this.broker.unconfirmedBackground(rt.record.id);
     this.broker.retireBackground(rt.record.id);
     this.paths.retire(rt.record.path);
     const worker = rt.worker;
     rt.worker = null;
     worker?.kill();
     // A worker that never confirmed its interrupt is stopped here; its jobs
-    // were cancelled by the interrupt, so the run ends interrupted.
+    // were cancelled by the interrupt, but an unconfirmed task still wins.
     if (rt.activeRun && this.gate.isReviewer(rt.record.id)) {
       this.reviewerSettled(rt, "closed", undefined);
     } else if (rt.activeRun) {
       const run = rt.activeRun;
-      this.pendingSettle.set(run.taskRunId, { agentId: rt.record.id, outcome: "interrupted", error: "closed; the worker did not confirm its interrupt and was stopped" });
+      const outcome = uncertain ? "uncertain" : "interrupted";
+      const error = uncertain ? "closed; background task stop unconfirmed" : "closed; the worker did not confirm its interrupt and was stopped";
+      this.pendingSettle.set(run.taskRunId, { agentId: rt.record.id, outcome, error });
       rt.activeRun = null;
       const accounted = this.accountWorkerUsage(rt, run, { ...(rt.usageSnapshot ?? {}), unknown: true });
       rt.usageSnapshot = null;
       this.publish("usage.reported", { agentId: rt.record.id, taskRunId: run.taskRunId, generation: run.generation, ...accounted });
-      this.publish("generation.settled", { agentId: rt.record.id, taskRunId: run.taskRunId, generation: run.generation, outcome: "interrupted", cause: "CLOSED" });
-      if (rt.gateTaskRunId === run.taskRunId) this.gate.cancelTask(run.taskRunId, "interrupted");
-      this.settleTaskTerminal(rt, run.taskRunId, "interrupted", "closed; the worker did not confirm its interrupt and was stopped");
+      this.publish("generation.settled", { agentId: rt.record.id, taskRunId: run.taskRunId, generation: run.generation, outcome, cause: "CLOSED" });
+      if (rt.gateTaskRunId === run.taskRunId) this.gate.cancelTask(run.taskRunId, outcome);
+      this.settleTaskTerminal(rt, run.taskRunId, outcome, error);
     }
     for (const q of rt.queue.filter((x) => !x.dispatched)) {
       if (q.gated) this.gate.cancelTask(q.id, "interrupted");

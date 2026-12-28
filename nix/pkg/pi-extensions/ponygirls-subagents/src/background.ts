@@ -116,8 +116,9 @@ export class TaskRunner {
     const timedOut = result?.timedOut === true || this.controller.signal.reason === "timeout";
     const terminated = this.controller.signal.reason === "terminate";
     const failure = this.fault ?? error;
+    const confirmed = result === null ? !this.started && !this.controller.signal.aborted : result.stopConfirmed === true;
     const evidence: TaskEvidence = {
-      state: (this.started && result?.stopConfirmed !== true) || result?.stopConfirmed === false ? "uncertain" : timedOut ? "timed_out" : terminated ? "terminated"
+      state: !confirmed ? "uncertain" : timedOut ? "timed_out" : terminated ? "terminated"
         : !failure && result?.exitCode === 0 ? "completed" : "failed",
       exitCode: result?.exitCode ?? null, signal: result?.signal ?? null, timedOut, terminated,
       durationMs: Math.max(0, endedAt - this.startedAt), ...(failure ? { error: failure.slice(0, 500) } : {}),
@@ -132,8 +133,7 @@ export class TaskRunner {
     if (this.ended || this.controller.signal.aborted) return;
     this.controller.abort(reason);
     // Even an executor that never acknowledges cancellation cannot block supervisor teardown.
-    this.stopDeadline = setTimeout(() => this.finish({ operationId: "", exitCode: null, signal: null, stdout: "", stderr: "",
-      timedOut: false, truncated: false, stopConfirmed: false }, "executor did not confirm stop"), TASK_STOP_BOUND_MS);
+    this.stopDeadline = setTimeout(() => this.finish(null, "executor did not confirm stop"), TASK_STOP_BOUND_MS);
   }
 
   get evidence(): TaskEvidence | null { return this.ended?.evidence ?? null; }

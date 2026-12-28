@@ -146,6 +146,52 @@ test("recovery quarantines a writer with a task intent but no exit receipt and n
   assert.equal(replay.readSince(0, 100).records.filter(r => r.kind === "tool.intent").length, 1);
 });
 
+test("an unconfirmed stop makes settlement uncertain and prohibits replacement", async t => {
+  const host = new DummyToolExecutor();
+  host.handler = () => ({ stopConfirmed: false, exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "" });
+  const { sup, writer } = fixture(t, { executors: { host, sandbox: new DummyToolExecutor() } });
+  const w = await writer("unconfirmed");
+  const { id } = await call(w, spawn);
+  assert.equal((await call(w, wait(id))).state, "uncertain");
+  w.settle();
+  await until(() => terminals(sup, w.taskRunId).length === 1);
+  assert.deepEqual(terminals(sup, w.taskRunId), ["uncertain"]);
+  await assert.rejects(sup.sendMessage("governor", w.agentId, "task", "again", {}, "next"), /RECOVERY_OWNER_UNCONFIRMED/);
+});
+
+test("recovery stops an owned live process before quarantine for an unaccounted effect", async t => {
+  const { sup, writer } = fixture(t, {});
+  const w = await writer("quarantine");
+  const task = await call(w, { ...spawn, command: "echo $$; exec sleep 30" });
+  await until(() => readFileSync(task.logPath, "utf8").endsWith("\n"));
+  const pid = Number(readFileSync(task.logPath, "utf8"));
+  assert.ok(readProcessIdentity(pid));
+  sup.runStore.append("tool.intent", { agentId: w.agentId, taskRunId: w.taskRunId, generation: w.generation, operationId: "lost-effect", tool: "write" });
+  assert.deepEqual((await sup.recover()).quarantined, [w.agentId]);
+  assert.equal(verifyOwnership(pid, null), "dead");
+  const records = sup.runStore.readSince(0, 100).records;
+  const end = records.find(r => r.kind === "tool.outcome" && r.body.state === "terminated")!;
+  assert.ok(end.seq < records.find(r => r.kind === "agent.quarantined")!.seq);
+});
+
+test("spawn applies the smaller lifetime, refuses longer requests and holds the cap until exit", async t => {
+  const host = new DummyToolExecutor();
+  host.handler = () => new Promise(() => {});
+  const { writer } = fixture(t, { backgroundLimits: { lifetimeMs: 200 }, executors: { host, sandbox: new DummyToolExecutor() } });
+  const worker = await writer("short");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  assert.match((await worker.call("bg_task", { ...spawn, timeout_ms: 201 })).content, /lifetimeMs/);
+  for (const timeout of [100, 200]) {
+    const { id } = await call(worker, timeout === 200 ? spawn : { ...spawn, timeout_ms: timeout });
+    t.mock.timers.tick(timeout - 1);
+    assert.equal((await call(worker, { action: "list" })).tasks[0].state, "running");
+    t.mock.timers.tick(1);
+    const outcome = await call(worker, wait(id));
+    assert.equal(outcome.state, "timed_out");
+    assert.equal(outcome.durationMs, timeout);
+  }
+});
+
 test("both waits release the only runnable lease while background work continues, then fairly reacquire", async t => {
   const { sup, writer, workers } = fixture(t, { schedulerLimits: { maxRunnable: 1 }, policy: { ...defaultSupervisorPolicy(), nesting: true, maxDepth: 2 } });
   const first = await writer("first");

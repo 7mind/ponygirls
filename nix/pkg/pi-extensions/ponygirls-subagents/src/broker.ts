@@ -265,7 +265,14 @@ export class ToolBroker {
     for (const task of tasks) task.runner.stop("terminate");
     const commits = await Promise.allSettled(tasks.map(task => task.committed));
     for (const commit of commits) if (commit.status === "rejected") throw commit.reason;
-    return tasks.every(task => task.runner.evidence?.state !== "uncertain");
+    return !this.unconfirmedBackground(agentId);
+  }
+
+  unconfirmedBackground(agentId: AgentId): boolean {
+    const group = this.groups.get(agentId);
+    if (!group) return false;
+    for (const { runner } of group.tasks.values()) if (!runner.evidence || runner.evidence.state === "uncertain") return true;
+    return false;
   }
 
   retireBackground(agentId: AgentId): void {
