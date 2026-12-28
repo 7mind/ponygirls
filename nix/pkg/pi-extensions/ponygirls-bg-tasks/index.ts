@@ -209,9 +209,12 @@ const MAX_DIGESTERS = 16;
 const MAX_DESCRIPTION_CHARS = 120;
 
 async function digestDescription(directories: Directories): Promise<string> {
-  const entries = await list(directories, MAX_DIGESTERS);
+  const entries = await list(directories);
+  const shown = entries.slice(0, MAX_DIGESTERS);
+  const omitted = entries.length - shown.length;
   return ["Spawn: log tail by default, or digester name / path relative to task cwd or absolute. Available:",
-    ...entries.map(({ name, description }) => `${name}: ${shorten(displayValue(description), MAX_DESCRIPTION_CHARS)}`),
+    ...shown.map(({ name, description }) => `${name}: ${shorten(displayValue(description), MAX_DESCRIPTION_CHARS)}`),
+    ...(omitted ? [`${omitted} more not shown`] : []),
   ].join("\n");
 }
 
