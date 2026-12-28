@@ -340,7 +340,7 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>, 
 }
 
 function reviewProperties<S>(T: TypeBuilder<S>, gate: boolean): Record<string, S> {
-  const retain: Record<string, S> = gate ? { retain: T.Optional(T.Boolean({ description: "Continue this gate reviewer’s conversation to check corrections, not a new independent pass. Falls back to a fresh review if interrupted, unavailable, changed or over half context." })) } : {};
+  const retain: Record<string, S> = gate ? { retain: T.Optional(T.Boolean({ description: "Continue this reviewer’s conversation to check corrections. Omit or retry_review for independent review. Fresh on interruption, failed restore, model/thinking change, unknown or over-half context, oversized recheck or missing restored verdict. Expired caches refill at full price. Two consecutive blocker returns stop repairs." })) } : {};
   const model = T.Object({ provider: T.String(), id: T.String() }, { description: "Reviewer model (must be allowlisted)" });
   return {
     model: T.Optional(model),

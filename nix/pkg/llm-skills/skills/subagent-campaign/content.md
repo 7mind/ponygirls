@@ -65,8 +65,14 @@ In this harness:
 
 - Managed reviewers (`gate`, `review`) hold read tools only. A review that
   must run something is an ordinary writer agent, and you keep its rounds.
-- Each managed review is a fresh conversation. "The same reviewers check"
-  needs an ordinary agent given a new task; a closed agent cannot resume.
+- Gate reviewer `retain:true` continues one conversation to check corrections,
+  not for independent review (omit it or use `retry_review` for that). Restore
+  adds only the accepted tool result missing when the worker stopped. Expect
+  fresh review after interruption, unavailable history, model/thinking change,
+  unknown or over-half context, oversized recheck or missing restored verdict.
+  After the cache window the context is cached again at full price. A blocker
+  can name its previous id in `returns`; a second consecutive return stops
+  repairs with `review_limit_reached`.
 - A gate passes only when every reviewer approves, and a "revise" with rounds
   left starts the writer's repair without passing you. To apply the bar
   yourself use `review` (advisory, no repair); in a gate the bar must be in
