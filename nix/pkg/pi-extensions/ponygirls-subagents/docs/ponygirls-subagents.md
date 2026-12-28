@@ -312,6 +312,54 @@ These limits must be integers from 1 to 2147483647 with `perAgent <= total`.
   logs and workspace before starting a replacement elsewhere; never signal
   a guessed PID.
 
+## Observations after settlement
+
+For a Git writer, `spawn_agent scope` is an optional list of up to 64
+nonempty relative patterns, each at most 256 UTF-8 bytes, without `..` or
+NUL. The `find` matcher handles `*`, `?`, `**`, `**/`, character classes
+and brace alternatives. With `/` it matches worktree-relative paths;
+without `/` it matches basenames. Scope belongs to `agent.spawned`, not to
+a single run. It is advisory, never a write restriction or review rule.
+
+After `task.terminal`, on any outcome, a separate `task.facts` record names
+`agentId` and `taskRunId`. Settlement, joins, follow-ups and the gate never
+wait for it. No snapshot is atomic. `overlapped: true` means a later run or
+generation of this agent started before observation finished. It does not
+track other writers. Neither a changed path nor an observed commit proves
+who made the change, that it is correct or that a check passed.
+
+- `workspace.base` is the recorded allocation commit, not the previous run's
+  head. `head` is the observed HEAD commit. `shared` is true for isolation
+  `none`. Caller-prepared workspaces may also have preexisting changes.
+- `dirty` counts Git porcelain entries (all untracked files, no rename
+  detection). `changed` counts distinct paths in those entries or the
+  base-to-head committed delta. Renames count both paths; a dirty reversal
+  of a commit still counts. Git-visible mode changes, deletions and submodule
+  entries count, ignored-only files and promised-only outputs do not. This
+  does not replace the gate's independent candidate fingerprint.
+- If scoped, `outsideScope` lists the first 20 sorted unmatched paths, escaped
+  and shortened to 256 characters each. `outsideOmitted` counts the rest.
+  Empty scope matches nothing. Match before display escaping or shortening.
+- The host helper uses the recorded Git directory and tree, with a five-second
+  deadline including startup, 1 MiB per Git stream and 64 KiB for the helper
+  reply. On failure (including malformed UTF-8), timeout, shutdown or sandbox
+  isolation, `workspace.unavailable` replaces the Git fields. Close retains
+  the workspace and does not cancel collection. Shutdown cancels outstanding
+  observations without joining. An older journal or a crash can leave no
+  facts record; replay does not resample the workspace.
+- `tasks` retains up to 64 background jobs in start order across repairs:
+  native `id`, `label`, `state`, `exitCode`, `signal`, `durationMs` (unknown
+  values null). `tasksOmitted` counts the rest. `tasksFailed` counts all states
+  other than `completed`, including termination. Missing outcomes or a bounded
+  summary that cannot reconstruct the total give `tasksIncomplete: true` and
+  `tasksFailed: null`. A non-Git writer only gets a record if it ran jobs.
+
+`list_agents` and `read_agent view=status` show `lastFacts` for the last
+ended run: `pending`, an unavailable reason or the short head, clean flag,
+shared flag, changed and outside counts, failed task count and any overlap
+or incompleteness flags. Status alone also shows the outside paths. Whole
+paths, then summaries, can be omitted to fit the 24,000-character reply limit.
+
 ## Results
 
 A task run's result is the final assistant text of its last generation.
