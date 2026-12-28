@@ -728,6 +728,25 @@ test("children can be handed only the skills and context files pi loaded for the
   }
 });
 
+test("a gate policy override reaches every gate schema and refuses unsafe timers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-check-policy-"));
+  const path = join(dir, "subagents-policy.json");
+  try {
+    const ceiling = 7654321;
+    writeFileSync(path, JSON.stringify({ gateCheckTimeoutCeilingMs: ceiling }));
+    const { schemas } = await loadExtension(dir);
+    for (const tool of ["spawn_agent", "manage_gate", "send_message"]) {
+      const check = schemas.get(tool)!.properties!["gate"]!.properties!["checks"]!.items!;
+      assert.equal((check.properties!["timeoutMs"] as { maximum: number }).maximum, ceiling);
+    }
+    const { loadPolicy } = await import("../index.ts");
+    for (const value of [0, 0.1, null, "1000", 2147483648]) {
+      writeFileSync(path, JSON.stringify({ gateCheckTimeoutCeilingMs: value }));
+      assert.throws(() => loadPolicy(), /POLICY_DENIED.*gateCheckTimeoutCeilingMs/);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("the governing model is told about gate checks and promised outputs", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-ext-"));
   try {
@@ -735,7 +754,7 @@ test("the governing model is told about gate checks and promised outputs", async
     for (const tool of ["spawn_agent", "manage_gate", "send_message"]) {
       const gate = schemas.get(tool)!.properties!["gate"]!;
       const check = gate.properties!["checks"]!.items!;
-      assert.deepEqual(Object.keys(check.properties!).sort(), ["command", "id", "timeoutMs"], tool);
+      assert.deepEqual(Object.keys(check.properties!).sort(), ["command", "digest", "id", "timeoutMs"], tool);
       assert.ok(gate.properties!["promisedOutputs"], `${tool} lacks promisedOutputs`);
     }
   } finally {

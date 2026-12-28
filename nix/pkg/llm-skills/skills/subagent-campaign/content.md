@@ -71,9 +71,11 @@ In this harness:
   left starts the writer's repair without passing you. To apply the bar
   yourself use `review` (advisory, no repair); in a gate the bar must be in
   the rubric.
-- A gate check runs at most 600 s. Its output and the writer's final text
-  reach the reviewer cut at 4,000 characters each: diffs and long outputs go
-  as files named in the rubric; longer suites are yours to run (§7).
+- Gate checks default to 120 s; set `timeoutMs` up to the policy ceiling
+  (600 s if absent, two hours by default under Home Manager). Reviewers get
+  the first 4,000 characters of the answer and ordinary check output. A longer
+  timeout or `digest` keeps a bounded log readable by host reviewers only;
+  sandboxed reviewers get the digest or tail. Run over-ceiling suites yourself (§7).
 - An approval that carries blockers ends the run as `gate_error`: put the
   verdict form first in the rubric; `manage_gate retry_review` re-reviews the
   frozen candidate.

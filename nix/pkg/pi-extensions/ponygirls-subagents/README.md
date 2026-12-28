@@ -394,6 +394,7 @@ worker models unavailable.
   "latestModelsOnly": true,
   "gateBypassAllowed": false,
   "gateMaxRoundsCeiling": 3,
+  "gateCheckTimeoutCeilingMs": 7200000,
   "allowedTools": ["mcp__codegraph__codegraph_explore"],
   "toolSets": {"codegraph": ["mcp__codegraph__codegraph_explore"]},
   "defaultToolSets": [],
@@ -550,7 +551,8 @@ takes precedence over `...AllowedModels`), `...AllowedModels`,
 `...LatestModelsOnly` (default true), `...MaxDepth` (1–2), `...Nesting` (needs
 depth 2), `...Repos` (`repoId`, `checkoutPath`, optional `readRoots`,
 `allowWriters`), `...GateBypassAllowed`, `...GateMaxRoundsCeiling`
-(`null` for unlimited), `...AllowedTools` (ceiling for external delegation),
+(`null` for unlimited), `...GateCheckTimeoutCeilingMs` (default 7200000,
+which does not by itself enable management), `...AllowedTools` (ceiling for external delegation),
 `...ToolSets` (lists of patterns, merged by name across modules),
 `...DefaultToolSets` (default `[]`), `...BackgroundTasks` (writer limits),
 `...WorktreeRoot` (null default keeps
@@ -1120,10 +1122,27 @@ spawn_agent(task_name="parser", message="Implement empty-input handling per SPEC
         promisedOutputs:["src/parser.test.ts"]})
 ```
 
-`checks` (writers only) run in the writer's workspace before every review,
-each with its own timeout (default 120 s, at most 600 s); a non-zero exit
-forbids approval. `promisedOutputs` (writers only) name files the
-deliverable must contain; they are part of the reviewed candidate.
+`checks` (writers only) run in the writer's workspace before every review
+and again on unanimous approval. A non-zero recheck prevents a pass.
+`promisedOutputs` (writers only) name files the deliverable must contain;
+they are part of the reviewed candidate.
+
+Each `timeoutMs` defaults to 120000. The maximum is
+`gateCheckTimeoutCeilingMs` in the policy (600000 if absent; two hours
+by default in Home Manager). For example, with the policy above:
+
+```text
+checks:[{id:"suite", command:"./test", timeoutMs:3600000, digest:"junit"}]
+```
+
+Through ten minutes without `digest`, reviewers get the exit code and
+first 4,000 characters, without a log. A larger timeout or a `digest`
+uses the task runner and keeps a bounded log with the session. A digest
+uses the same names, paths and limits as `bg_task`. It replaces the output
+preview, not the exit evidence; failure gives the tail and a reason.
+Host reviewers can read the log at the supplied path. Sandboxed reviewers
+cannot; without a digest they get the tail instead of the prefix.
+See [gate checks](docs/ponygirls-subagents.md#gate-checks).
 
 The definitions of the subagent tools are long (`spawn_agent`, `send_message`
 and `manage_gate` about 2,850, 1,430 and 1,030 tokens for a Claude model) and

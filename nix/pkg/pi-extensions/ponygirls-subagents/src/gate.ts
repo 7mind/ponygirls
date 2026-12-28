@@ -15,7 +15,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ModelIdentity } from "../../model-generations.ts";
 import { err } from "./errors.ts";
-import { BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS, MAX_COMMAND_BYTES } from "./tools.ts";
+import { isDigestSpec } from "../../task-digest/index.ts";
+import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } from "./tools.ts";
+import type { StreamedCheckResult } from "./broker.ts";
 import type { RunStore } from "./store.ts";
 import type { AgentReferences } from "./references.ts";
 import type { SupervisorPolicy } from "./policy.ts";
@@ -30,13 +32,46 @@ export const GATE_SCHEMA_VERSION = 1;
 export interface GateCheckSpec {
   id: string;
   command: string;
+  digest?: string;
   timeoutMs?: number;
 }
 
 export interface NormalizedGateCheck {
   id: string;
   command: string;
+  digest?: string;
   timeoutMs: number;
+}
+
+export interface GateCheckResult {
+  exitCode: number | null;
+  output: string;
+  cancelled?: boolean;
+  streamed?: StreamedCheckResult["streamed"];
+}
+
+export interface GateCheckEvidence extends Omit<GateCheckResult, "cancelled"> {
+  id: string;
+  outputRemainder?: string;
+}
+
+const RECORDED_CHECK_CHARS = 2000;
+
+function recordedCheck(e: GateCheckEvidence): GateCheckEvidence {
+  const output = e.output.slice(0, RECORDED_CHECK_CHARS);
+  if (!e.streamed) return { id: e.id, exitCode: e.exitCode, output };
+  const remainder = !e.streamed.sandbox && !e.streamed.digest ? e.output.slice(RECORDED_CHECK_CHARS) : "";
+  return { ...e, output, ...(remainder ? { outputRemainder: remainder } : {}) };
+}
+
+function streamedOutput(e: GateCheckEvidence, check: StreamedCheckResult["streamed"]): string {
+  const { signal, timedOut, digest, sandbox, logCut, logPath } = check;
+  const detail = `${signal ? ` signal=${signal}` : ""}${timedOut ? " timedOut=true" : ""}`;
+  const text = digest?.status === "ran" ? digest.text
+    : digest ? `${digest.note}\n${check.tail}` : sandbox ? check.tail : e.output + (e.outputRemainder ?? "");
+  const label = logCut ? "Log (truncated)" : "Log";
+  const log = sandbox ? `${label}: not readable from this sandbox.` : `${label}: ${logPath}`;
+  return `- ${e.id}: exit=${e.exitCode}${detail}\n${text}\n${log}`;
 }
 
 export interface ReviewerSpecInput {
@@ -172,7 +207,7 @@ interface GateTaskState {
   terminal: GateTerminalOutcome | null;
   linkedFrom: TaskRunId | null;
   /** Bounded trusted-check evidence per round (controller-executed). */
-  evidence: Array<{ round: number; id: string; exitCode: number | null; output: string }>;
+  evidence: Array<GateCheckEvidence & { round: number }>;
   /** Fingerprint summaries per round; repeats raise stagnation warnings. */
   fingerprintHistory: string[];
   stagnationWarning: string | null;
@@ -190,7 +225,7 @@ export interface GateHost {
   cancelReviewer(reviewerId: AgentId): Promise<void>;
   fingerprintWorkspace(agentId: AgentId, promisedOutputs: string[]): WorkspaceFingerprint;
   /** Check execution carries the EXPECTED task run: admission verifies identity/nonterminal before intent/execution. */
-  runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck): Promise<{ exitCode: number | null; output: string }>;
+  runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck): Promise<GateCheckResult>;
   settleGatedTask(agentId: AgentId, taskRunId: TaskRunId, outcome: string, detail: string): void;
   /** A linked retry/bypass run becomes the agent's current task run. */
   beginLinkedRun(agentId: AgentId, taskRunId: TaskRunId): void;
@@ -200,6 +235,12 @@ export interface GateHost {
   quiescent(agentId: AgentId): boolean;
   nowIso(): string;
   feedbackRecorded(): void;
+}
+
+export function checkTimeoutError(id: string, timeoutMs: number, policy: SupervisorPolicy) {
+  const ceiling = policy.gateCheckTimeoutCeilingMs;
+  return !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > ceiling
+    ? err("INVALID", `gate check ${id} timeoutMs must be an integer in 1..${ceiling}`) : null;
 }
 
 export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy, mode: "gate" | "review" = "gate"): { ok: true; spec: NormalizedGateSpec } | { ok: false; error: ReturnType<typeof err> } {
@@ -249,10 +290,13 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
     seen.add(c.id);
     if (typeof c.command !== "string" || !c.command) return { ok: false, error: err("INVALID", `gate check ${c.id} needs a command`) };
     if (Buffer.byteLength(c.command, "utf8") > MAX_COMMAND_BYTES) return { ok: false, error: err("PAYLOAD_TOO_LARGE", `gate check ${c.id} command exceeds ${MAX_COMMAND_BYTES} bytes`) };
-    if (c.timeoutMs !== undefined && (!Number.isInteger(c.timeoutMs) || c.timeoutMs < 1 || c.timeoutMs > BASH_MAX_TIMEOUT_MS)) {
-      return { ok: false, error: err("INVALID", `gate check ${c.id} timeoutMs must be an integer in 1..${BASH_MAX_TIMEOUT_MS}`) };
+    const timeoutMs = c.timeoutMs === undefined ? BASH_DEFAULT_TIMEOUT_MS : c.timeoutMs;
+    const invalid = checkTimeoutError(c.id, timeoutMs, policy);
+    if (invalid) return { ok: false, error: invalid };
+    if (c.digest !== undefined && (typeof c.digest !== "string" || Buffer.byteLength(c.digest) > MAX_DIGEST_SPEC_BYTES || !isDigestSpec(c.digest))) {
+      return { ok: false, error: err("INVALID", `gate check ${c.id} digest must be a name or path containing /, up to ${MAX_DIGEST_SPEC_BYTES} bytes`) };
     }
-    checks.push({ id: c.id, command: c.command, timeoutMs: c.timeoutMs ?? BASH_DEFAULT_TIMEOUT_MS });
+    checks.push({ id: c.id, command: c.command, timeoutMs, ...(c.digest === undefined ? {} : { digest: c.digest }) });
   }
   const promisedOutputs = input.promisedOutputs ?? [];
   if (!promisedOutputs.every((p) => typeof p === "string" && p.length > 0)) return { ok: false, error: err("INVALID", "gate promisedOutputs must be nonempty paths") };
@@ -523,28 +567,29 @@ export class GateController {
   private async runChecksAndReview(task: GateTaskState): Promise<void> {
     try {
       if (task.terminal) return;
-      const evidence: Array<{ id: string; exitCode: number | null; output: string }> = [];
+      const evidence: GateCheckEvidence[] = [];
       for (const check of task.spec.checks) {
         // Revalidate termination between awaits so an obsolete check never executes on (or phases) a newer run.
         if (task.terminal) return;
         try {
           const res = await this.host.runCheck(task.agentId, task.taskRunId, check);
-          evidence.push({ id: check.id, exitCode: res.exitCode, output: res.output.slice(0, 4000) });
+          if (res.cancelled || (res.streamed && task.terminal)) return;
+          if (res.streamed) evidence.push({ id: check.id, exitCode: res.exitCode, output: res.output, streamed: res.streamed });
+          else evidence.push({ id: check.id, exitCode: res.exitCode, output: res.output.slice(0, 4000) });
         } catch (e) {
           evidence.push({ id: check.id, exitCode: null, output: `check failed to run: ${(e as Error).message}` });
         }
       }
       // Retained per round (bounded): bypass and inspectors reference the
       // failed/unperformed check evidence of terminal runs.
+      const recorded = evidence.map(recordedCheck);
       this.host.runStore.append("gate.evidence", {
         agentId: task.agentId,
         taskRunId: task.taskRunId,
         round: task.roundsAdmitted,
-        evidence: evidence.map((e) => ({ id: e.id, exitCode: e.exitCode, output: e.output.slice(0, 2000) })),
+        evidence: recorded,
       });
-      for (const e of evidence) {
-        task.evidence.push({ round: task.roundsAdmitted, id: e.id, exitCode: e.exitCode, output: e.output.slice(0, 2000) });
-      }
+      for (const e of recorded) task.evidence.push({ round: task.roundsAdmitted, ...e });
       // Historical retention must never discard a check from the current candidate.
       while (task.evidence.length > Math.max(CHECK_EVIDENCE_HISTORY_MAX, evidence.length)) task.evidence.shift();
       if (task.terminal) return;
@@ -560,7 +605,7 @@ export class GateController {
 
   private buildReviewPrompt(
     task: GateTaskState,
-    evidence: Array<{ id: string; exitCode: number | null; output: string }>,
+    evidence: GateCheckEvidence[],
     hasFailures: boolean,
     reviewerIndex: number,
   ): string {
@@ -582,7 +627,8 @@ export class GateController {
     if (evidence.length > 0) {
       lines.push(`Trusted check evidence (controller-executed; model assertions are not evidence):`);
       for (const e of evidence) {
-        lines.push(`- ${e.id}: exit=${e.exitCode}\n${e.output}`);
+        if (e.streamed) lines.push(streamedOutput(e, e.streamed));
+        else lines.push(`- ${e.id}: exit=${e.exitCode}\n${e.output}`);
       }
       lines.push(``);
     }
@@ -613,7 +659,7 @@ export class GateController {
     };
   }
 
-  private startMembers(task: GateTaskState, reviewerIds: AgentId[], evidence: Array<{ id: string; exitCode: number | null; output: string }>): void {
+  private startMembers(task: GateTaskState, reviewerIds: AgentId[], evidence: GateCheckEvidence[]): void {
     const review = task.review!;
     for (const member of review.members) {
       if (task.terminal || task.review !== review || review.status !== "running") return;
@@ -753,6 +799,7 @@ export class GateController {
       }
       const evidenceOk = await this.verifyRequiredEvidence(task, review, application);
       if (!this.applying(task, review, application)) return;
+      if (evidenceOk === null) return;
       if (!evidenceOk.ok) {
         this.terminate(task, "gate_error", `GATE_INVALID_APPROVAL: ${evidenceOk.message}`);
         return;
@@ -799,7 +846,7 @@ export class GateController {
     this.host.startRepairExecution(task.agentId, task.taskRunId, criticism);
   }
 
-  private async verifyRequiredEvidence(task: GateTaskState, review: PanelReview, application: number): Promise<{ ok: true } | { ok: false; message: string }> {
+  private async verifyRequiredEvidence(task: GateTaskState, review: PanelReview, application: number): Promise<{ ok: true } | { ok: false; message: string } | null> {
     // Approval-time rechecks carry the same binding policy as admission checks.
     // Reachability note: post-H1, a newer run cannot start during live review,
     // so rechecks normally still target the reviewed run; terminal/interrupt
@@ -808,6 +855,7 @@ export class GateController {
       if (!this.applying(task, review, application)) return { ok: false, message: "review interrupted during approval recheck" };
       try {
         const res = await this.host.runCheck(task.agentId, task.taskRunId, check);
+        if (res.cancelled) return null;
         if (res.exitCode !== 0) {
           return { ok: false, message: `required check ${check.id} failed (exit ${res.exitCode})` };
         }
@@ -843,6 +891,14 @@ export class GateController {
     task.terminal = outcome as GateTerminalOutcome;
     task.review = null;
     for (const reviewerId of task.reviewerIds) void this.host.cancelReviewer(reviewerId);
+  }
+
+  /** A stopped admission has no panel to resume. After repair, review still names the previous round. */
+  suspendCheck(taskRunId: TaskRunId): void {
+    const task = this.tasks.get(taskRunId);
+    if (!task || task.terminal || !task.candidate) return;
+    if (task.review?.reviewId === `review-${task.roundsAdmitted}` && task.review.candidateId === task.candidate.candidateId) return;
+    this.terminate(task, "interrupted", "gated task interrupted during check admission");
   }
 
   /**
@@ -1153,7 +1209,7 @@ export function fingerprintSummary(f: WorkspaceFingerprint): string {
   return `${f.files.length} files @${f.baseCommit?.slice(0, 12) ?? "none"} #${digest}`;
 }
 
-function bypassDetail(reason: string, evidence: Array<{ round: number; id: string; exitCode: number | null; output: string }>): string {
+function bypassDetail(reason: string, evidence: Array<GateCheckEvidence & { round: number }>): string {
   const failed = evidence.filter((e) => e.exitCode !== 0).slice(-5);
   const lines = [`bypass: ${reason}`];
   for (const e of failed) {

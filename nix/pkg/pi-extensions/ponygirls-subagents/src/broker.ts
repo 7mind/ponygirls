@@ -23,9 +23,9 @@ import { isUuid } from "../../model-ids.ts";
 import { err } from "./errors.ts";
 import { resolveExe } from "./sandbox.ts";
 import { authorizeTool, pathWithin } from "./policy.ts";
-import { DigestSession } from "./worker-digest.ts";
+import { DigestSession, type DigestResult } from "./worker-digest.ts";
 import { BACKGROUND_LIMITS, TaskRunner, validateBackgroundLimit, type BackgroundLimits, type TaskEvidence } from "./background.ts";
-import { BG_TASK, SHELL_TOOL, TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs, type BackgroundArgs } from "./tools.ts";
+import { BG_TASK, MAX_DIGEST_SPEC_BYTES, SHELL_TOOL, TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs, type BackgroundArgs } from "./tools.ts";
 import { checkoutDirectories, directoryIdentity, type WorkspaceAncestor, type WorkspaceCorridor, type WorkspaceReaderInput } from "../../child-context/filesystem.ts";
 import type { SandboxView, ToolExecutor, ToolJobResult, ToolJobSpec } from "./sandbox.ts";
 import { RunTaskSummaries } from "./run-tasks.ts";
@@ -95,6 +95,38 @@ export interface BackgroundTask {
   committed: Promise<void>;
 }
 
+interface ControllerCheck {
+  job: OwnedJob;
+  cancel(): Promise<void>;
+}
+
+export interface StreamedCheckResult {
+  exitCode: number | null;
+  output: string;
+  cancelled: boolean;
+  streamed: {
+    signal: string | null;
+    timedOut: boolean;
+    logPath: string;
+    logCut: boolean;
+    sandbox: boolean;
+    digest?: DigestResult;
+    tail?: string;
+  };
+}
+
+// The legacy display groups stderr after stdout, unlike the arrival-order log.
+const CHECK_OUTPUT_CHARS = 4000;
+const UTF8_MAX_BYTES = 4;
+export class CheckPrefix {
+  private readonly bytes = Buffer.alloc(CHECK_OUTPUT_CHARS * UTF8_MAX_BYTES);
+  private size = 0;
+  append(bytes: Buffer): void {
+    this.size += bytes.copy(this.bytes, this.size);
+  }
+  text(): string { return this.bytes.toString("utf8", 0, this.size); }
+}
+
 interface TaskGroup {
   taskRunId: string;
   generation: number;
@@ -102,7 +134,6 @@ interface TaskGroup {
   tasks: Map<string, BackgroundTask>;
 }
 
-const MAX_DIGEST_SPEC_BYTES = 4096;
 const TOOL_TIMEOUT_MS = 120_000;
 const TOOL_MAX_OUTPUT = 256 * 1024;
 
@@ -112,6 +143,7 @@ export class ToolBroker {
   private jobs = new Map<OperationId, OwnedJob>();
   private sharedIds: Set<OperationId>;
   readonly runTasks = new RunTaskSummaries();
+  private readonly checks = new Map<AgentId, ControllerCheck>();
   private readonly groups = new Map<AgentId, TaskGroup>();
   private readonly taskCharges = new Map<OperationId, AgentId>();
   private readonly limits: BackgroundLimits;
@@ -312,7 +344,7 @@ export class ToolBroker {
 
   /** Active (unfinished) owned jobs for an agent. */
   activeJobs(agentId: AgentId): OwnedJob[] {
-    return [...this.jobs.values(), ...[...this.workspaceReads.values()].map(entry => entry.job)].filter(j => j.agentId === agentId && !j.done);
+    return [...this.jobs.values(), ...[...this.checks.values()].map(entry => entry.job), ...[...this.workspaceReads.values()].map(entry => entry.job)].filter(j => j.agentId === agentId && !j.done);
   }
 
   /**
@@ -354,6 +386,7 @@ export class ToolBroker {
     this.flushReceipts();
     const active = [...this.jobs.values()].filter(j => j.agentId === agentId && !j.done);
     const failures: unknown[] = [];
+    const checking = this.stopStreamedCheck(agentId)?.catch((error: unknown) => { failures.push(error); });
     const stopping = this.groups.has(agentId) ? this.stopBackground(agentId).catch((error: unknown) => { failures.push(error); }) : null;
     const lookups = this.cancelWorkspaceReads(agentId).catch((error: unknown) => { failures.push(error); });
     // Own the entire batch before awaiting: cancelling the first backend
@@ -386,8 +419,85 @@ export class ToolBroker {
     // Preserve the original error/code rather than reporting clean cleanup.
     await lookups;
     if (stopping) await stopping;
+    if (checking) await checking;
     if (failures.length > 0) throw failures[0];
     return active.map((j) => j.operationId);
+  }
+
+  stopStreamedCheck(agentId: AgentId): Promise<void> | undefined {
+    return this.checks.get(agentId)?.cancel();
+  }
+
+  /** A controller operation, not a worker task. Its sole receipt covers the helper too. */
+  async runStreamedCheck(opts: {
+    agentId: AgentId;
+    taskRunId: string;
+    generation: number;
+    sandbox: CallerSandbox | null;
+    cwd: string;
+    checkoutRoot: string;
+    id: string;
+    command: string;
+    timeoutMs: number;
+    digest?: string;
+    canDigest(): boolean;
+    unconfirmed(): void;
+  }): Promise<StreamedCheckResult> {
+    this.flushReceipts();
+    if (this.disposed || !this.rootDir) throw err("NOT_RUNNING", "check owner unavailable");
+    if (this.hasPendingReceipts()) throw err("STORE_FAILED", "uncommitted tool receipts");
+    const { agentId, taskRunId, generation, sandbox, cwd } = opts;
+    if (this.checks.has(agentId)) throw err("CONFLICT", "another controller check is running");
+    const operationId = randomUUID();
+    const spec = this.jobSpec(sandbox, null, operationId, ["bash", "-c", opts.command], cwd, null, opts.timeoutMs);
+    const executor = this.executorFor(spec);
+    const directory = mkdtempSync(join(this.rootDir, "gate-check-"));
+    const logPath = join(directory, "output.log");
+    const runner = new TaskRunner(opts.id, logPath, cwd, this.limits);
+    const digest = opts.digest === undefined ? undefined : new DigestSession(opts.digest);
+    const job: OwnedJob = { backend: sandbox ? "sandbox" : "host", operationId, agentId, tool: "gate-check", startedAt: new Date().toISOString(), done: false };
+    const prefixes = { stdout: new CheckPrefix(), stderr: new CheckPrefix() };
+    this.sharedIds.add(operationId);
+    this.store.append("tool.intent", { operationId, agentId, taskRunId, generation, tool: job.tool, streamed: true,
+      ...(digest ? { digest: digest.name } : {}) });
+    let cancelled = false;
+    const completion = runner.done.then(async evidence => {
+      if (digest) {
+        if (cancelled || this.disposed || this.hasPendingReceipts() || this.store.writeFailure() || !opts.canDigest()) digest.cancel();
+        const view = spec.view && { ...spec.view, readOnlyRoots: [...(spec.view.readOnlyRoots ?? []), directory] };
+        await digest.start(runner.endedCommand, { ...spec, view }, executor, opts.checkoutRoot,
+          this.agentDir ?? join(homedir(), ".pi", "agent"), this.limits);
+      }
+      const uncertain = evidence.state === "uncertain" || digest?.uncertain;
+      const status = uncertain ? "uncertain" : cancelled ? "cancelled" : evidence.state === "completed" ? "ok" : "error";
+      const summary = runner.summary();
+      const body = { operationId, status, ...summary, ...(digest ? { digest: { name: digest.name, status: digest.result!.status } } : {}) };
+      try { this.store.append("tool.outcome", body); }
+      catch (e) {
+        this.retainReceipt(operationId, { ...body, phase: "gate-check-commit-failed" });
+        throw e;
+      } finally {
+        if (uncertain) opts.unconfirmed();
+      }
+      const stderr = prefixes.stderr.text();
+      const output = prefixes.stdout.text() + (stderr ? `\n[stderr]\n${stderr}` : "");
+      return {
+        exitCode: evidence.exitCode, output: output.slice(0, CHECK_OUTPUT_CHARS), cancelled,
+        streamed: {
+          signal: evidence.signal, timedOut: evidence.timedOut, logPath, logCut: summary.logCut, sandbox: sandbox !== null,
+          ...(digest ? { digest: digest.result! } : {}),
+          ...(digest?.result?.status !== "ran" && (digest || sandbox) ? { tail: runner.endedCommand?.tail ?? "" } : {}),
+        },
+      };
+    }).finally(() => this.checks.delete(agentId));
+    this.checks.set(agentId, { job, cancel: async () => {
+      cancelled = true;
+      digest?.cancel();
+      runner.stop("terminate");
+      await completion;
+    } });
+    runner.start(executor, spec, (bytes, source) => prefixes[source].append(bytes));
+    return completion;
   }
 
   /**

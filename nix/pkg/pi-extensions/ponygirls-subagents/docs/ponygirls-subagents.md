@@ -411,6 +411,40 @@ contain only the footer. Reopening with the same profile reproduces history
 and the journaled unit fields. Live execution state, question deadlines,
 pending observations, storage health and capacity are not durable snapshots.
 
+## Gate checks
+
+Each writer check has its own `timeoutMs` (integer milliseconds from 1 through
+`gateCheckTimeoutCeilingMs`). The default timeout is 120000. The policy
+ceiling is an integer from 1 through 2147483647, default 600000 without the
+key or 7200000 in a Home Manager generated policy. Below 120000 set a timeout
+explicitly. This ceiling does not change `bash` or `backgroundTasks`.
+
+A check at or below 600000 without `digest` uses the ordinary controller job:
+exit code and the first 4000 characters of stdout then marked stderr reach
+reviewers, without a log. A longer timeout or an explicit `digest` selects
+the task runner **for that check**. Checks run serially per gate, outside
+both worker task quotas, before the panel and again on unanimous approval.
+Rechecks must exit zero for a pass.
+
+- Streamed checks use the same workspace and authority as ordinary checks.
+  The private session log keeps the first `backgroundTasks.logMaxBytes`
+  bytes from both pipes in arrival order. Logs are removed with the session.
+  A host reviewer gets the prefix and log path (marked if truncated).
+  A sandboxed reviewer gets the rolling tail instead; its view does not
+  include the log.
+- `digest` selects a [writer digester](#optional-digests-for-writers) by
+  name or path. The helper runs once per execution, including a recheck,
+  under the check's authority. Only the sandbox helper gets an extra
+  read-only bind of that execution's log directory. Reviewers get the
+  bounded digest or, on failure, the reason and rolling tail. Neither
+  replaces the runner's exit code, signal or timeout. `resume_review`
+  reuses recorded evidence; `retry_review` runs fresh checks.
+- Interrupt, close, recovery and shutdown (including a reload that releases
+  the journal) stop a streamed command or its helper and wait for confirmation
+  as for [writer tasks](#writer-background-tasks). An unconfirmed stop ends
+  the gate as `gate_error` and quarantines the writer against reuse. Inspect
+  the log, workspace and outstanding processes before starting a replacement.
+
 ## Observations after settlement
 
 For a Git writer, `spawn_agent scope` is an optional list of up to 64
