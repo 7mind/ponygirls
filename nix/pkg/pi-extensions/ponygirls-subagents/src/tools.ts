@@ -18,13 +18,14 @@ import type { Isolation } from "./types.ts";
 export const FILE_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const WRITE_TOOLS = ["write", "edit"] as const;
 export const SHELL_TOOL = "bash";
+export const BG_TASK = "bg_task";
 export const GATE_DECISION_TOOL = "submit_gate_decision";
 /** Control tools every non-reviewer child holds (parent contact, own subtree). */
 export const CHILD_CONTROL_TOOLS = ["send_message", "wait_agent", "list_agents", "read_agent"] as const;
 /** Control tools a child holds only when it may delegate. */
 export const DELEGATION_TOOLS = ["spawn_agent", "interrupt_agent", "close_agent"] as const;
 
-export const CHILD_TOOL_NAMES: ReadonlySet<string> = new Set([...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL, ...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS, GATE_DECISION_TOOL]);
+export const CHILD_TOOL_NAMES: ReadonlySet<string> = new Set([...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL, BG_TASK, ...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS, GATE_DECISION_TOOL]);
 
 /** Characters of a settled generation's final text kept as its result unless the agent was spawned with a larger result_limit. */
 export const RESULT_TEXT_MAX = 8000;
@@ -182,11 +183,21 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
           ),
         }),
       };
+    case BG_TASK:
+      return {
+        description: "Run a background bash command here; tasks stop when your turn ends. spawn(label,command[,timeout_ms]) returns id and log path. wait(id[,timeout_ms]) returns exit evidence and tail, or still running on timeout, cache window or steer: wait again to continue. read(id,offset,limit) pages log bytes; list([cursor,limit]); terminate(id) stops and joins.",
+        parameters: T.Object({
+          action: T.Union(["spawn", "wait", "read", "list", "terminate"].map(action => T.Literal(action))),
+          label: T.Optional(T.String()), command: T.Optional(T.String()), id: T.Optional(T.String()),
+          timeout_ms: T.Optional(T.Integer({ minimum: 1 })), offset: T.Optional(T.Integer({ minimum: 0 })),
+          limit: T.Optional(T.Integer({ minimum: 1 })), cursor: T.Optional(T.String()),
+        }),
+      };
     case "bash":
       return {
-        description: host === null
+        description: (host === null
           ? "Run a shell command in the restricted sandbox: your worktree is writable, there is no network, and your home directory is private scratch."
-          : `Run a shell command on the host, under the user's real account with its environment and network access, in your working directory (${host.workdir}). This is not a sandbox: the home directory is the user's real home, and it and everything else outside ${host.own} belong to the user and to other sessions. Write only inside ${host.own} and at paths your task names, put scratch files in a directory you make with \`mktemp -d\`, and delete nothing you did not create.`,
+          : `Run a shell command on the host, under the user's real account with its environment and network access, in your working directory (${host.workdir}). This is not a sandbox: the home directory is the user's real home, and it and everything else outside ${host.own} belong to the user and to other sessions. Write only inside ${host.own} and at paths your task names, put scratch files in a directory you make with \`mktemp -d\`, and delete nothing you did not create.`) + " Use bg_task instead for commands taking over ten minutes or while doing other work.",
         parameters: T.Object({
           command: T.String({ description: "Shell command to execute" }),
           timeout: T.Optional(T.Number({ description: "Timeout in seconds (default 120, maximum 600)" })),
@@ -415,6 +426,54 @@ export function validateToolArgs(tool: string, args: Record<string, unknown>): R
     }
     default:
       throw err("POLICY_DENIED", `no implementation for tool ${tool}`);
+  }
+}
+
+export type BackgroundArgs =
+  | { action: "spawn"; label: string; command: string; timeoutMs?: number }
+  | { action: "wait"; id: string; timeoutMs?: number }
+  | { action: "terminate"; id: string }
+  | { action: "list"; cursor?: string; limit: number }
+  | { action: "read"; id: string; offset: number; limit: number };
+
+const MAX_LABEL_BYTES = 128;
+const MAX_TIMER_MS = 2_147_483_647;
+const LIST_PAGE = 20;
+const LOG_PAGE_BYTES = 8192;
+
+export function backgroundArgs(args: Record<string, unknown>): BackgroundArgs {
+  const fields = (...names: string[]) => {
+    for (const key of Object.keys(args)) {
+      if ((key !== "action" && !names.includes(key)) || args[key] === null) throw err("INVALID", `unexpected or null field ${key}`);
+    }
+  };
+  const number = (key: string, minimum: number, maximum: number) => {
+    const value = posInt(args, key, minimum);
+    if (value !== undefined && value > maximum) throw err("INVALID", `${key} exceeds ${maximum}`);
+    return value;
+  };
+  const action = args["action"];
+  switch (action) {
+    case "spawn": {
+      fields("label", "command", "timeout_ms");
+      const label = str(args, "label", true)!;
+      if (Buffer.byteLength(label) > MAX_LABEL_BYTES) throw err("INVALID", `label exceeds ${MAX_LABEL_BYTES} bytes`);
+      const { command } = validateToolArgs(SHELL_TOOL, args);
+      return { action, label, command: command as string, timeoutMs: number("timeout_ms", 1, MAX_TIMER_MS) };
+    }
+    case "wait":
+      fields("id", "timeout_ms");
+      return { action, id: str(args, "id", true)!, timeoutMs: number("timeout_ms", 1, MAX_TIMER_MS) };
+    case "terminate":
+      fields("id");
+      return { action, id: str(args, "id", true)! };
+    case "list":
+      fields("cursor", "limit");
+      return { action, cursor: str(args, "cursor", false), limit: number("limit", 1, LIST_PAGE) ?? LIST_PAGE };
+    case "read":
+      fields("id", "offset", "limit");
+      return { action, id: str(args, "id", true)!, offset: number("offset", 0, Number.MAX_SAFE_INTEGER) ?? 0, limit: number("limit", 1, LOG_PAGE_BYTES) ?? LOG_PAGE_BYTES };
+    default: throw err("INVALID", "unknown bg_task action");
   }
 }
 
