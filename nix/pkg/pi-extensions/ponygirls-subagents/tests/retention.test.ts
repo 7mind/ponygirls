@@ -5,13 +5,16 @@ import test, { type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { completeReviewCall, pinReview, verifyReviewFile } from "../src/review-session.ts";
 import { testDir } from "./test-dirs.ts";
-
 import { approve, blocked, CtlWorker, gateSpec, mkSup, revise, terminals } from "./ctl-worker.ts";
 import { until } from "./fake-worker.ts";
 import { normalizeGateSpec, type GateSpecInput, type WorkspaceFingerprint } from "../src/gate.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import type { InitializePayload } from "../src/protocol.ts";
-import { FileRunStore } from "../src/store.ts";
+import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
+import { WorkerHandle, newWorkerBinding } from "../src/worker-launch.ts";
+import { SIM_MODEL, SIM_PROVIDER } from "../src/deterministic.ts";
+import { sdkRoot } from "./real-worker-fixture.ts";
+import { TOOL_RESULT_MAX } from "../src/tools.ts";
 
 function decisionCall(session: SessionManager, id: string, args: Record<string, unknown>) {
   session.appendMessage({ role: "assistant", content: [{ type: "toolCall", name: "submit_gate_decision", id, arguments: JSON.parse(JSON.stringify(args)) }],
@@ -49,9 +52,9 @@ const usage = { input: 20, output: 1, cost: 0, unknown: false };
 function reviewHarness(t: TestContext) {
   const dir = testDir("retained-gate-");
   const control = { tokens: 500 as number | null, window: 1000 as number | undefined, refuse: false };
-  const open = () => {
+  const open = (snapshot?: InMemoryRunStore) => {
     const workers: CtlWorker[] = [];
-    const h = mkSup({ dir, store: new FileRunStore(dir, "root-1"), policy: p => { p.gateMaxRoundsCeiling = null; }, factory: o => {
+    const h = mkSup({ dir, store: snapshot ?? new FileRunStore(dir, "root-1"), policy: p => { p.gateMaxRoundsCeiling = null; p.repos = [{ repoId: "repo", checkoutPath: dir, readRoots: [dir], allowWriters: true }]; }, factory: o => {
       const worker = new CtlWorker(o.agentId);
       workers.push(worker);
       let native: SessionManager | undefined;
@@ -161,4 +164,181 @@ test("retention reopens only that panel member's conversation at exactly half co
   await until(() => h.task.terminal === "passed");
   assert.equal(h.task.feedback.find(f => f.round === 2 && f.reviewerId === h.reviewerId)!.evaluation!.form, "retained");
   assert.equal(h.task.feedback.find(f => f.round === 2 && f.reviewerId === otherId)!.evaluation, undefined);
+});
+
+function finding(id: string) {
+  return { id, target: `target:${id.slice(0, 20)}`, problem: "problem", requiredChange: "fix", evidenceRefs: [] };
+}
+
+for (const reason of ["missing", "same-size edit", "replaced inode", "restore rejected", "model", "thinking", "over half", "unknown size", "oversized ids"]) {
+  test(`fresh fallback with an explicit recorded reason: ${reason}`, async t => {
+    const h = await first(t, retained);
+    if (reason === "over half") h.control.tokens = 501;
+    if (reason === "unknown size") h.control.tokens = null;
+    const verdict = revise("candidate-1");
+    if (reason === "oversized ids") verdict.blockers = Array.from({ length: 60 }, (_, i) => finding(`${i}-${"λ".repeat(600)}`));
+    await h.one.decide(verdict);
+    const file = h.one.sessionFile!;
+    if (reason === "missing") unlinkSync(file);
+    if (reason === "same-size edit") writeFileSync(file, readFileSync(file, "utf8").replace("original", "altered!"));
+    if (reason === "replaced inode") { renameSync(file, file + ".old"); writeFileSync(file, readFileSync(file + ".old")); }
+    if (reason === "restore rejected") h.control.refuse = true;
+    if (reason === "model") h.task.spec.reviewers[0]!.model.id = "another";
+    if (reason === "thinking") h.task.spec.reviewers[0]!.thinkingLevel = "low";
+    await repair(h.writer, 2);
+    const fresh = await h.reviewer(h.reviewerId, h.control.refuse ? 2 : 1);
+    assert.equal(fresh.init!.restore, null);
+    assert.ok(fresh.initText!.includes(retained.prompt) && fresh.initText!.includes(original));
+    assert.notEqual(fresh.sessionFile, file);
+    await fresh.decide(approve("candidate-2"));
+    await until(() => h.task.terminal === "passed");
+    const actual = h.task.feedback[1]!.evaluation;
+    assert.ok(actual?.form === "fresh" && actual.reason.length > 0);
+    assert.deepEqual(h.records().findLast(r => r.kind === "gate.review_session")!.body.evaluation, actual);
+    let offset = 0, report = "";
+    for (;;) {
+      const page = h.sup.readReviews("governor", h.agentId, h.taskRunId, { offset, length: null }, 0);
+      assert.ok(JSON.stringify(page).length <= TOOL_RESULT_MAX);
+      report += page.result!.text;
+      if (page.result!.nextOffset === null) break;
+      offset = page.result!.nextOffset;
+    }
+    assert.ok(report.includes(actual.reason));
+  });
+}
+
+for (const failure of ["worker", "provider"]) test(`a restored ${failure} failure allows exactly one fresh attempt without a second verdict`, async t => {
+  const h = await first(t, retained);
+  await h.one.decide(revise("candidate-1"));
+  await repair(h.writer, 2);
+  const restored = await h.reviewer(h.reviewerId, 1);
+  assert.ok(restored.init!.restore);
+  if (failure === "worker") restored.crash();
+  else restored.fire("settled", { status: "failed", error: "fixture-provider-failure", usage });
+  const fresh = await h.reviewer(h.reviewerId, 2);
+  assert.ok(restored.killed);
+  assert.equal(fresh.init!.restore, null);
+  assert.ok(fresh.initText!.includes(retained.prompt));
+  assert.equal((await restored.decide(approve("candidate-2"))).isError, true);
+  assert.equal(h.task.feedback.length, 1);
+  if (failure === "worker") fresh.settle("failed");
+  else await fresh.decide(approve("candidate-2"));
+  await until(() => h.task.terminal !== null);
+  assert.equal(h.task.terminal, failure === "worker" ? "gate_error" : "passed");
+  assert.equal(h.task.roundsAdmitted, 2);
+  assert.equal(h.byId(h.reviewerId).length, 3);
+  const second = h.task.feedback.filter(f => f.round === 2);
+  assert.equal(second.length, 1);
+  const evaluation = second[0]!.evaluation;
+  assert.ok(evaluation?.form === "fresh" && evaluation.reason);
+  if (failure === "provider") assert.ok(evaluation.reason.includes("fixture-provider-failure"));
+  const report = h.sup.readReviews("governor", h.agentId, h.taskRunId, { offset: 0, length: null }, 0).result!;
+  assert.ok(report.text.includes(evaluation.reason));
+  assert.equal(report.reviewCount, 2);
+  const sessions = h.sup.transcript("governor", h.agentId).reviews;
+  assert.equal(sessions.length, 3);
+  assert.equal(sessions[0]!.sessionFile, sessions[1]!.sessionFile);
+  assert.ok(sessions[1]!.startByte! > sessions[0]!.startByte!);
+  assert.notEqual(sessions[1]!.sessionFile, sessions[2]!.sessionFile);
+  assert.equal(h.sup.admissionScheduler.runnableCount, 0);
+});
+
+test("an interrupted recheck waits for explicit resumption, then gets a fresh full evaluation", async t => {
+  const h = await first(t, retained);
+  await h.one.decide(revise("candidate-1"));
+  await repair(h.writer, 2);
+  const restored = await h.reviewer(h.reviewerId, 1);
+  await h.sup.interrupt("governor", h.reviewerId, "stop");
+  assert.ok(restored.killed);
+  assert.equal(h.byId(h.reviewerId).length, 2);
+  await h.sup.manageGate("governor", { kind: "resume_review", taskRunId: h.taskRunId, reviewId: "review-2" }, "resume");
+  const resumed = await h.reviewer(h.reviewerId, 2);
+  assert.equal(resumed.init!.restore, null);
+  assert.ok(resumed.initText!.includes(original));
+  await resumed.decide(approve("candidate-2"));
+  await until(() => h.task.terminal === "passed");
+  const evaluation = h.task.feedback[1]!.evaluation;
+  assert.ok(evaluation?.form === "fresh" && evaluation.reason.length > 0);
+});
+
+test("a linked retry reuses reviewer identity but only restores its own first conversation", async t => {
+  const h = await first(t, retained);
+  await h.one.decide(blocked("candidate-1"));
+  await until(() => h.task.terminal === "gate_blocked");
+  const retry = await h.sup.manageGate("governor", { kind: "retry_review", taskRunId: h.taskRunId, candidateId: "candidate-1", gate: null }, "retry");
+  const one = await h.reviewer(h.reviewerId, 1);
+  assert.equal(one.taskRunId, retry.taskRunId);
+  assert.equal(one.init!.restore, null);
+  assert.notEqual(one.sessionFile, h.one.sessionFile);
+  await one.decide(revise("candidate-1"));
+  await repair(h.writer, 2);
+  const two = await h.reviewer(h.reviewerId, 2);
+  assert.equal(two.sessionFile, one.sessionFile);
+  assert.equal(two.taskRunId, retry.taskRunId);
+  await two.decide(approve("candidate-2"));
+  await until(() => terminals(h.sup, retry.taskRunId).length > 0);
+  assert.deepEqual(terminals(h.sup, retry.taskRunId), ["passed"]);
+});
+
+
+test("corrections compare adjacent manifests and bound each list without dropping an own blocker", async t => {
+  const h = reviewHarness(t).open();
+  const entry = (path: string) => ({ path, mode: "100644", hash: "unchanged", kind: "modified" });
+  const before = ["unchanged", "old", "diff-hash", "diff-kind", "diff-mode"].map(entry);
+  const after = [entry("unchanged"), { ...entry("diff-hash"), hash: "edited" }, { ...entry("diff-kind"), kind: "promised" },
+    { ...entry("diff-mode"), mode: "100755" }, ...Array.from({ length: 60 }, (_, i) => entry(`path-${100 + i}`))];
+  let files = before;
+  h.sup.fingerprintWorkspace = (): WorkspaceFingerprint => ({ baseCommit: "base", textOnly: false, textHash: null, files });
+  h.executors.sandbox.handler = () => ({ exitCode: 23, signal: null, timedOut: false, truncated: false, stdout: "check-output", stderr: "" });
+  const run = await h.sup.spawn("governor", { taskName: "mixed", message: original, profile: "writer", isolation: "sandbox", repoId: "repo", baseCommit: "base",
+    gate: { reviewers: [retained, gateSpec()], checks: [{ id: "test", command: "check" }] } }, "mixed");
+  const [a, b] = h.sup.gateController.inspect(run.taskRunId)!.reviewerIds;
+  const writer = h.byId(run.agentId)[0]!;
+  writer.settle();
+  const list = (tag: string) => Array.from({ length: 13 }, (_, i) => finding(`${tag}-${100 + i}`));
+  await (await h.reviewer(a!, 0)).decide({ ...revise("candidate-1"), blockers: list("mine"), advisories: list("advice") });
+  await (await h.reviewer(b!, 0)).decide({ ...revise("candidate-1"), blockers: list("peer") });
+  files = after;
+  await repair(writer, 2);
+  const prompt = (await h.reviewer(a!, 1)).delivered[0]!.text;
+  for (const token of ["removed old", "changed diff-kind", "changed diff-hash", "changed diff-mode", "added path-145", "check-output", "23", "base", "correction-2"]) {
+    assert.ok(prompt.includes(token), token);
+  }
+  assert.ok(!prompt.includes("added path-146") && !prompt.includes("changed unchanged"));
+  for (const f of list("mine")) assert.ok(prompt.includes(f.id) && prompt.includes(f.target));
+  for (const tag of ["peer", "advice"]) assert.equal(list(tag).filter(f => prompt.includes(f.id)).length, 10);
+  assert.ok(!prompt.includes(retained.prompt) && !prompt.includes(original));
+});
+
+
+test("scripted SDK workers carry a verdict pin over IPC and continue the same session after worker exit", async t => {
+  const dir = testDir("retained-sdk-"), handles: WorkerHandle[] = [];
+  let main: CtlWorker | undefined;
+  const h = mkSup({ dir, policy: p => { p.allowedModels = null; }, factory: ({ agentId, rootEpoch }) => {
+    if (!main) return main = new CtlWorker(agentId);
+    const args = handles.length === 0 ? revise("candidate-1") : approve("candidate-2");
+    const worker = new WorkerHandle({ agentId, rootEpoch, sdkRoot: sdkRoot(), workerPath: new URL("../src/worker.ts", import.meta.url).pathname,
+      agentDir: join(dir, "workers", agentId), sessionsDir: join(dir, "sessions"), deterministic: true,
+      script: [{ tool: "submit_gate_decision", args }] }, newWorkerBinding(rootEpoch, agentId));
+    handles.push(worker);
+    return worker;
+  } });
+  t.after(async () => {
+    await h.sup.shutdown();
+    await until(() => handles.every(w => w.pid === null || w.exit !== null), 30000, "reviewer exit");
+  });
+  const run = await h.sup.spawn("governor", { taskName: "sdk", message: "work", profile: "reader",
+    gate: { ...retained, model: { provider: SIM_PROVIDER, id: SIM_MODEL }, thinkingLevel: "off" } }, "sdk");
+  const task = h.sup.gateController.inspect(run.taskRunId)!;
+  main!.settle();
+  await until(() => main!.generation === 2 || !!task.terminal, 30000, "first SDK verdict");
+  assert.ok(task.feedback[0]?.snapshot?.pin, JSON.stringify(task.feedback));
+  main!.settle();
+  await until(() => !!task.terminal, 30000, "second SDK verdict");
+  assert.equal(task.terminal, "passed", JSON.stringify(task.feedback));
+  assert.equal(task.feedback[1]!.evaluation?.form, "retained", JSON.stringify(task.feedback));
+  const sessions = h.sup.transcript("governor", run.agentId).reviews;
+  assert.equal(sessions.length, 2);
+  assert.equal(sessions[0]!.sessionFile, sessions[1]!.sessionFile);
+  assert.equal(handles.length, 2);
 });
