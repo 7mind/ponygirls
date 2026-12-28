@@ -226,7 +226,12 @@ export default function (pi: ExtensionAPI): void {
   const durableBindings = processRuntime().bindings;
   // Registration precedes session_start. Keep policy errors visible through the usual session and tool paths.
   let registered: LoadedPolicy | Error;
-  try { registered = loadPolicy(); } catch (e) { registered = e instanceof Error ? e : new Error(String(e)); }
+  try {
+    registered = loadPolicy();
+  } catch (e) {
+    registered = e instanceof Error ? e : new Error(String(e));
+    registered.message += ". Correct subagents-policy.json, then reload Pi with /reload.";
+  }
   const fingerprint = registered instanceof Error ? null : policyFingerprint(registered);
   const capacityPreferences = new CapacityPreferences(agentBaseDir(), capacityPreferenceFiles, record => pi.appendEntry(CAPACITY_SESSION_SETTING, record));
   let settingsView = new ScopedSettingsView("fullscreen");
