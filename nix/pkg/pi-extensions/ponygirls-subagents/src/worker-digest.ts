@@ -53,7 +53,7 @@ function helperPath(spec: ToolJobSpec, directory: string): string {
   // The packaged extension is already visible through the system runtime. A development or test
   // checkout need not be: stage only these fixed files under the existing read-only log bind.
   const view = spec.view;
-  if (!view || DIGEST_FILES.every(file => installedInView(join(installed, file), view))) return join(installed, HELPER);
+  if (!view || installedInView(DIGEST_FILES.map(file => join(installed, file)), view)) return join(installed, HELPER);
   const root = mkdtempSync(join(directory, "digest-"));
   for (const file of DIGEST_FILES) {
     const destination = join(root, file);

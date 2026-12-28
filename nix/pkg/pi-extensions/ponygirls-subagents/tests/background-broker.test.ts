@@ -154,21 +154,31 @@ test("a sandbox already showing the installed extension runs the fixed helper in
   assert.ok(executor.specs[1]!.argv.includes(fileURLToPath(new URL("../src/digest-helper.ts", import.meta.url))));
 });
 
-for (const rebound of [false, true]) test(`bwrap ancestor read root does not defeat an extension hide (rebind: ${rebound})`, async t => {
-  const exec = new BwrapToolExecutor();
-  if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
-  const { caller, launch, broker } = setup(exec, true);
-  const helper = fileURLToPath(new URL("../src/digest-helper.ts", import.meta.url));
-  const installed = dirname(dirname(dirname(helper)));
-  caller.sandbox!.readRoots.push(dirname(installed));
-  caller.sandbox!.hidePaths.push(installed);
-  if (rebound) caller.sandbox!.readRoots.push(installed);
-  const visibility = await broker.execute(caller, { tool: "bash", args: { command: `test -r "${helper}"` } });
-  assert.equal(visibility.exitCode, rebound ? 0 : 1, visibility.stderr);
-  const task = await launch("echo 'INFO: Build completed successfully, 1 total action'", "bazel");
-  await task.committed;
-  assert.equal(task.digest?.result?.status, "ran", JSON.stringify(task.digest?.result));
-});
+for (const mask of ["hide", "aliased hide", "aliased storage"]) for (const rebound of [false, true]) {
+  test(`bwrap ancestor read root does not defeat an extension ${mask} (rebind: ${rebound})`, async t => {
+    const exec = new BwrapToolExecutor();
+    if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
+    const { caller, launch, broker } = setup(exec, true);
+    const helper = fileURLToPath(new URL("../src/digest-helper.ts", import.meta.url));
+    const installed = dirname(dirname(dirname(helper)));
+    const view = caller.sandbox!;
+    view.readRoots.push(dirname(installed));
+    const alias = join(testDir("sa-digest-hide-"), "agent");
+    symlinkSync(installed, alias);
+    if (mask === "aliased storage") {
+      view.storageRoots = [alias];
+      if (rebound) view.readOnlyRoots = [installed];
+    } else {
+      view.hidePaths.push(mask === "hide" ? installed : alias);
+      if (rebound) view.readRoots.push(installed);
+    }
+    const visibility = await broker.execute(caller, { tool: "bash", args: { command: `test -r "${helper}"` } });
+    assert.equal(visibility.exitCode, rebound ? 0 : 1, visibility.stderr);
+    const task = await launch("echo 'INFO: Build completed successfully, 1 total action'", "bazel");
+    await task.committed;
+    assert.equal(task.digest?.result?.status, "ran", JSON.stringify(task.digest?.result));
+  });
+}
 
 for (const available of [false, true]) test(`hidden supervisor Node uses only a compatible interpreter already in the sandbox (available: ${available})`, async t => {
   const exec = new BwrapToolExecutor();
