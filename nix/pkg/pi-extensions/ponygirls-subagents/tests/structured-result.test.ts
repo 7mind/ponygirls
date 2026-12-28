@@ -58,6 +58,30 @@ test("only spawn enables submission, including nested spawn; unrequested calls a
   assert.deepEqual(submissions(sup), [{ agentId: child.agentId, taskRunId: own, generation: 1, statement: done }]);
 });
 
+test("interrupt acceptance fences submission before the worker stops", async t => {
+  const { sup, workers } = mkSup({});
+  t.after(() => sup.shutdown());
+  const run = await sup.spawn("governor", recording, "spawn");
+  const w = workers[0]!;
+  w.settleOnInterrupt = false;
+  await sup.interrupt("governor", run.agentId, "interrupt");
+  assert.deepEqual(terminals(sup, run.taskRunId), []);
+  assert.equal((await w.call("submit_result", done)).isError, true);
+  assert.deepEqual(submissions(sup), []);
+  w.settle("interrupted");
+});
+
+test("quarantine alone fences submission from an otherwise live worker", async t => {
+  const { sup, workers } = mkSup({});
+  t.after(() => sup.shutdown());
+  const run = await sup.spawn("governor", recording, "spawn");
+  // Normal quarantine also retires the execution. Isolate this fence without triggering settlement.
+  const { agents } = sup as unknown as { agents: Map<string, { quarantined: string | null }> };
+  agents.get(run.agentId)!.quarantined = "unconfirmed stop";
+  assert.equal((await workers[0]!.call("submit_result", done)).isError, true);
+  assert.deepEqual(submissions(sup), []);
+});
+
 function atLimit() {
   const open = Array.from({ length: 16 }, () => ({ kind: "unverified", text: "a".repeat(450) }));
   const value = { ready: false, open, notes: "" };
