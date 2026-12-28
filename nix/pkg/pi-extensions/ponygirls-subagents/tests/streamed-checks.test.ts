@@ -190,3 +190,161 @@ test("failed, silent and timed out helpers preserve the command's exit and real 
     assert.ok(Buffer.byteLength(row.streamed!.tail!) <= 2048);
   }
 });
+
+for (const stage of ["command", "helper"]) test(`interrupt waits for the ${stage} stop receipt before queued work, without admitting more checks`, async t => {
+  const h = await candidate(t, [stage === "command" ? long : digest, { id: "obsolete", command: "second" }]);
+  const executor = h.executors.host;
+  const release = Promise.withResolvers<void>();
+  const aborted = Promise.withResolvers<void>();
+  executor.exec = async spec => {
+    executor.specs.push(spec);
+    spec.task!.launched();
+    const result = { ...ok, stopConfirmed: true, operationId: spec.operationId };
+    if (stage === "helper" && executor.specs.length === 1) return result;
+    spec.task!.signal.addEventListener("abort", () => aborted.resolve());
+    await release.promise;
+    return { ...result, exitCode: null, signal: "SIGKILL" };
+  };
+  h.writer.settle();
+  const expected = stage === "helper" ? 2 : 1;
+  await until(() => executor.specs.length === expected);
+  const next = await h.sup.sendMessage("governor", h.agentId, "task", "next", {}, "queue");
+  const stop = h.sup.interrupt("governor", h.agentId, "interrupt");
+  await aborted.promise;
+  await turn();
+  assert.deepEqual(terminals(h.sup, h.taskRunId), []);
+  assert.equal(h.writer.taskRunId, h.taskRunId);
+  release.resolve();
+  await stop;
+  await until(() => h.writer.taskRunId === next.taskRunId);
+  assert.deepEqual(terminals(h.sup, h.taskRunId), ["interrupted"]);
+  assert.equal(executor.specs.length, expected);
+  assert.equal(h.review(), undefined);
+  const outcomes = h.records().filter(r => r.kind === "tool.outcome");
+  assert.deepEqual(outcomes.map(r => [r.body.status, r.body.exitCode]), [["cancelled", stage === "helper" ? 0 : null]]);
+  assert.ok(outcomes[0]!.seq < h.records().find(r => r.kind === "generation.started" && r.body.taskRunId === next.taskRunId)!.seq);
+});
+
+for (const action of ["close", "shutdown"]) test(`${action} joins the digest before releasing its owner`, async t => {
+  const h = await candidate(t, [digest, long]);
+  h.executors.host.handler = spec => spec.argv[2] === "true" ? ok : new Promise(() => {});
+  h.writer.settle();
+  await until(() => h.executors.host.specs.length === 2);
+  if (action === "close") await h.sup.close("governor", h.agentId, "close");
+  else await h.sup.shutdown();
+  assert.equal(h.executors.host.specs[1]!.task!.signal.aborted, true);
+  assert.equal(h.executors.host.specs.length, 2);
+  assert.equal(h.sup.toolBroker.activeJobs(h.agentId).length, 0);
+  assert.deepEqual(h.records().filter(r => r.kind === "tool.outcome").map(r => r.body.status), ["cancelled"]);
+  assert.deepEqual(terminals(h.sup, h.taskRunId), ["interrupted"]);
+});
+
+for (const stage of ["command", "helper"]) test(`unconfirmed ${stage} stop bars every subsequent check, reviewer and retry`, async t => {
+  const h = await candidate(t, [digest, { id: "obsolete", command: "second" }]);
+  h.executors.host.handler = spec => ({ ...ok, stopConfirmed: stage === "helper" && spec.argv[2] === "true" });
+  h.writer.settle();
+  await until(() => terminals(h.sup, h.taskRunId).length > 0);
+  assert.deepEqual(terminals(h.sup, h.taskRunId), ["gate_error"]);
+  assert.match(String(h.records().find(r => r.kind === "task.terminal")!.body.detail), /stop unconfirmed/);
+  assert.equal(h.executors.host.specs.length, stage === "helper" ? 2 : 1);
+  assert.equal(h.review(), undefined);
+  assert.deepEqual(h.records().filter(r => r.kind === "tool.outcome").map(r => r.body.status), ["uncertain"]);
+  const retry = { kind: "retry_review", taskRunId: h.taskRunId, candidateId: "candidate-1", gate: null } as const;
+  await assert.rejects(h.sup.manageGate("governor", retry, "retry"), /RECOVERY_OWNER_UNCONFIRMED/);
+  await h.sup.shutdown();
+  const restarted = h.open();
+  t.after(() => restarted.sup.shutdown());
+  await restarted.sup.recover();
+  await assert.rejects(restarted.sup.manageGate("governor", retry, "retry-again"), /RECOVERY_OWNER_UNCONFIRMED/);
+});
+
+test("an interrupted approval recheck with no stop receipt fails at the stop bound and never starts queued work", async t => {
+  const h = await candidate(t, [long]);
+  h.writer.settle();
+  await until(() => !!h.review());
+  const host = h.executors.host;
+  host.exec = async spec => {
+    host.specs.push(spec);
+    spec.task!.launched();
+    return new Promise<ToolJobResult>(() => {});
+  };
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  await h.byAgent(h.reviewerId)[0]!.decide(approve("candidate-1"));
+  await turn();
+  assert.equal(host.specs.length, 2);
+  const next = await h.sup.sendMessage("governor", h.agentId, "task", "next", {}, "queue");
+  const stop = h.sup.interrupt("governor", h.agentId, "interrupt");
+  await turn();
+  assert.equal(host.specs[1]!.task!.signal.aborted, true);
+  t.mock.timers.tick(4999);
+  await turn();
+  assert.deepEqual(terminals(h.sup, h.taskRunId), []);
+  t.mock.timers.tick(1);
+  await stop;
+  assert.deepEqual(terminals(h.sup, h.taskRunId), ["gate_error"]);
+  assert.equal(h.records().some(r => r.kind === "generation.started" && r.body.taskRunId === next.taskRunId), false);
+});
+
+test("recovery cancels a digest on approval recheck, preserving the verdict for explicit resumption", async t => {
+  const h = await candidate(t, [digest]);
+  const host = h.executors.host;
+  h.writer.settle();
+  await until(() => !!h.review());
+  host.handler = spec => spec.argv[2] === "true" ? ok : new Promise(() => {});
+  await h.byAgent(h.reviewerId)[0]!.decide(approve("candidate-1"));
+  await until(() => host.specs.length === 4);
+  await h.sup.recover();
+  assert.ok(host.specs[3]!.task!.signal.aborted);
+  assert.deepEqual(terminals(h.sup, h.taskRunId), []);
+  host.handler = () => ok;
+  await h.sup.manageGate("governor", { kind: "resume_review", taskRunId: h.taskRunId, reviewId: "review-1" }, "resume");
+  await until(() => terminals(h.sup, h.taskRunId).length > 0);
+  assert.deepEqual(terminals(h.sup, h.taskRunId), ["passed"]);
+  assert.equal(host.specs.length, 6);
+  assert.equal(h.byAgent(h.reviewerId).length, 1);
+});
+
+test("resume reuses bounded evidence and the same log after restart; retry runs checks and digest anew", async t => {
+  const h = await candidate(t, [long, digest]);
+  h.executors.host.handler = spec => {
+    spec.task!.output(Buffer.from(spec.argv[2] === "true" ? "x".repeat(3300) : '{"status":"ran","text":"stored summary"}\n'), "stdout");
+    return ok;
+  };
+  h.writer.settle();
+  await until(() => !!h.review());
+  const first = h.evidence();
+  await h.sup.shutdown();
+  const reopened = h.open();
+  t.after(() => reopened.sup.shutdown());
+  await reopened.sup.recover();
+  await reopened.sup.manageGate("governor", { kind: "resume_review", taskRunId: h.taskRunId, reviewId: "review-1" }, "resume");
+  const reviewers = () => reopened.byAgent(h.reviewerId);
+  await until(() => !!reviewers()[0]?.initText);
+  assert.equal(reopened.executors.host.specs.length, 0);
+  const prompt = reviewers()[0]!.initText!;
+  assert.ok(prompt.includes("x".repeat(3300)) && prompt.includes("stored summary"));
+  for (const row of first) {
+    assert.ok(prompt.includes(row.streamed!.logPath));
+    assert.equal(statSync(row.streamed!.logPath).size, 64);
+  }
+  await reviewers()[0]!.decide(blocked("candidate-1"));
+  await until(() => terminals(reopened.sup, h.taskRunId).length === 1);
+  const retry = await reopened.sup.manageGate("governor", { kind: "retry_review", taskRunId: h.taskRunId, candidateId: "candidate-1", gate: null }, "retry");
+  await until(() => !!reviewers()[1]?.initText);
+  assert.equal(reopened.executors.host.specs.length, 3);
+  assert.notEqual(reopened.sup.gateController.inspect(retry.taskRunId)!.evidence[0]!.streamed!.logPath, first[0]!.streamed!.logPath);
+  assert.ok(!reviewers()[1]!.initText!.includes("stored summary"));
+});
+
+test("controller checks can run while the worker task quota is full", async t => {
+  const h = await candidate(t, [long]);
+  const other = await h.sup.spawn("governor", { taskName: "busy", profile: "writer", message: "work" }, "other");
+  h.executors.host.handler = spec => spec.argv[2] === "held" ? new Promise(() => {}) : ok;
+  const task = { action: "spawn", label: "busy", command: "held" };
+  assert.equal((await h.byAgent(other.agentId)[0]!.call("bg_task", task)).isError, false);
+  assert.match((await h.writer.call("bg_task", task)).content, /CAPACITY_EXCEEDED/);
+  h.writer.settle();
+  await until(() => !!h.review());
+  assert.equal(h.evidence()[0]!.exitCode, 0);
+  assert.ok(h.evidence()[0]!.streamed);
+});
