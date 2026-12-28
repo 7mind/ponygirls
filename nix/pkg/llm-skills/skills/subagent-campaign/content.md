@@ -218,10 +218,10 @@ still arrive immediately.
   at a lower level.
 - Keep material out of your context: results of at most N words plus paths; a
   child or a script reads diffs and logs.
-- State is a snapshot file replaced at each checkpoint (heads, open agents
-  with base and brief, blockers, open questions), not a log you type. Compact
-  or hand over when a wave has settled and the snapshot is written, before the
-  harness forces it.
+- Read the units' state with `list_agents(view="units")` and their history
+  with `list_agents(view="history")`, continuing from the returned cursor.
+  Do not type a status table or a ledger. Compact or hand over when a wave
+  has settled, before the harness forces it.
 - A rubric is one file under a cap set in the brief. A ruling edits it in
   place. At each wave remove rules that decided no finding.
 - A description is one page linking its evidence; an unsupported sentence is

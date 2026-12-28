@@ -40,8 +40,9 @@ import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./pro
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
 import { BwrapToolExecutor, HostToolExecutor, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
+import { renderHistory, renderUnits, type UnitRow } from "./campaign-views.ts";
 import { omittedStatement, parseStatement, statementView, type RunStatement, type StatementView } from "./structured-result.ts";
-import { SUBMIT_RESULT, backgroundArgs, toolSetDescription, TOOL_RESULT_MAX, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
+import { SUBMIT_RESULT, backgroundArgs, listArgs, toolSetDescription, TOOL_RESULT_MAX, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
 import type {
   AgentId,
   AgentRecord,
@@ -3655,7 +3656,8 @@ export class Supervisor implements GateHost {
         }
       }
       if (payload.tool === SUBMIT_RESULT || (CHILD_CONTROL_TOOLS as readonly string[]).includes(payload.tool) || (DELEGATION_TOOLS as readonly string[]).includes(payload.tool)) {
-        return { content: boundedText(JSON.stringify(await this.childControl(rt, payload.tool, payload.args, payload.toolCallId))), isError: false };
+        const reply = await this.childControl(rt, payload.tool, payload.args, payload.toolCallId);
+        return { content: payload.tool === "list_agents" && typeof reply === "string" ? reply : boundedText(JSON.stringify(reply)), isError: false };
       }
       const caller = this.brokerCaller(rt);
       // Native file/shell route (existing broker, child workdir/isolation).
@@ -3851,7 +3853,7 @@ export class Supervisor implements GateHost {
           model: args["model"] as SpawnParams["model"],
         }, requestId));
       case "list_agents":
-        return this.refs.list(this.listWithCapacity(caller));
+        return this.listAgents(caller, args);
       case "read_agent":
         return this.refs.read(this, caller, {
           target: str("target"), view: str("view") as ReadArgs["view"],
@@ -4855,6 +4857,40 @@ export class Supervisor implements GateHost {
   }
 
   // -- observation -----------------------------------------------------------------
+
+  listAgents(caller: CallerId, raw: Record<string, unknown>): string | ReturnType<AgentReferences["list"]> {
+    const args = listArgs(raw);
+    if (!args) return this.refs.list(this.listWithCapacity(caller));
+    if (args.view === "history") {
+      return renderHistory({
+        store: this.store, refs: this.refs, gate: this.gate, messages: this.messages,
+        visible: id => {
+          const rt = this.agents.get(id);
+          return rt && this.visibleTo(caller, rt.record) ? rt.record : undefined;
+        },
+      }, args.cursor, args.limit);
+    }
+    // list() sweeps expired questions, which writes the journal; these projections only observe.
+    const asking = new Set<AgentId>();
+    const now = Date.now();
+    for (const q of this.questions.values()) {
+      if (q.to === "governor" && !q.answered && !q.cancelled && Date.parse(q.deadlineAt) > now) asking.add(q.from);
+    }
+    const rows: UnitRow[] = [];
+    for (const rt of this.agents.values()) {
+      const record = rt.record;
+      if (!this.visibleTo(caller, record)) continue;
+      const run = record.currentTaskRunId;
+      rows.push({
+        record, quarantined: rt.quarantined !== null, lastResult: rt.lastResult, asksGovernor: asking.has(record.id),
+        gate: run === null ? null : this.gate.inspect(run),
+        statement: record.result === "record" && run !== null
+          ? statementView(run, this.statementFor(rt, run), this.terminalRuns.has(run), "list") : undefined,
+      });
+    }
+    rows.sort((a, b) => a.record.path < b.record.path ? -1 : 1);
+    return renderUnits(rows, this.capacity(), this.storageFailure !== null, this.refs);
+  }
 
   list(caller: CallerId): AgentView[] {
     this.sweepExpiredQuestions();

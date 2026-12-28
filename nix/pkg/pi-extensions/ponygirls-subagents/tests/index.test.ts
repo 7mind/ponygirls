@@ -627,6 +627,45 @@ test("governing controls, worker questions, notices and resumed sessions agree o
   }
 });
 
+test("governing list views return plain text with the JSON tree's agent references across reload", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-list-reload-"));
+  const root = join(dir, "subagents", "sess-1");
+  const { FileRunStore } = await import("../src/store.ts");
+  const { sup, workers } = mkSup({ dir: root, rootId: "sess-1", store: new FileRunStore(root, "sess-1") });
+  const run = await sup.spawn("governor", { taskName: "unit", profile: "reader", message: "work" }, "spawn");
+  workers[0]!.settle();
+  await sup.serialized(() => {});
+  await sup.shutdown();
+  let ext = await loadExtension(dir);
+  t.after(async () => {
+    await ext.handlers.get("session_shutdown")!({ reason: "quit" }, ext.ctx);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const list = async (args: object) => {
+    const result = await ext.tools.get("list_agents")!("list", args, undefined, undefined, ext.ctx);
+    assert.equal(result.isError, undefined, result.content[0]!.text);
+    return result.content[0]!.text;
+  };
+  await ext.handlers.get("session_start")!({}, ext.ctx);
+  for (const args of [{ cursor: 0 }, { view: "units", limit: 1 }]) {
+    const reply = await ext.tools.get("list_agents")!("bounds", args, undefined, undefined, ext.ctx);
+    assert.equal(reply.isError, true);
+    assert.match(reply.content[0]!.text, /^INVALID:/);
+  }
+  const id = JSON.parse(await list({})).agents[0].id;
+  assert.equal(profileIds(dir, "sess-1").resolve("agent", id), run.agentId);
+  const units = await list({ view: "units" });
+  const history = await list({ view: "history", limit: 1 });
+  assert.equal(units.split(" ")[0], id);
+  assert.equal(history.split(" ")[1], id);
+  assert.equal(history.split("\n").length, 2);
+  await ext.handlers.get("session_shutdown")!({ reason: "reload" }, ext.ctx);
+  ext = await loadExtension(dir);
+  await ext.handlers.get("session_start")!({ reason: "reload" }, ext.ctx);
+  assert.equal(await list({ view: "units" }), units);
+  assert.equal(await list({ view: "history", limit: 1 }), history);
+});
+
 test("notices already in the journal are not redelivered when a session is attached again", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-ext-"));
   try {

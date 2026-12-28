@@ -360,6 +360,59 @@ supervisor observations. `ran`, `not_found_or_not_runnable` and `failed`
 reflect the untrusted helper report; a missing or invalid report is also
 `failed`. None is evidence of command success.
 
+## Compact campaign views
+
+Omit `view` on `list_agents` for the usual JSON tree and capacity. Both
+compact views are plain text. Each line identifies the agent by the same
+decimal reference as the JSON list, followed by its task slug. Permissions
+are unchanged: a child sees itself, its parent and its descendants. Question
+and task messages involving another, invisible agent are not shown.
+
+```text
+list_agents(view="units")
+5 parser state=settled outcome=passed mode=gate round=2 verdicts=1:approve head=eb10ef67c6b1 dirty=1 changed=1 outside=1 tasks=1 failed=0 agentReady=true agentOpen=0
+capacity runnable=0/16 resident=1/24 open=1/48 queued=0 created=1 reserved=0
+```
+
+- Rows follow the tree order, including reviewers and closed agents. The
+  footer reports shared capacity; `omitted` counts any rows left out to fit.
+  Verdicts are for the main agent's current round in panel order (positions
+  start at 1; `moreVerdicts` counts any beyond the first 32 received).
+- Writer facts describe the last ended run (`previousRunFacts` when that
+  isn't the current run). `dirty` counts uncommitted entries; `outside`
+  includes paths omitted from the detailed view. `overlap` means a later
+  execution overlapped observation. `tasks` includes omitted jobs; `failed=?`
+  means incomplete evidence. No observation is inferred for an old journal.
+- `agentReady` and `agentOpen` summarize the worker's own statement, never a
+  gate decision. A requested but absent statement is `pending` or `missing`.
+  `asksGovernor` marks a live question to the governing session.
+
+```text
+list_agents(view="history", cursor=80, limit=1)
+2026-12-28T20:55:30.153Z 5 parser gate.decision round=2 candidate=candidate-2 reviewer=1 verdict=approve
+cursor=85 end=false
+```
+
+Only `view="history"` accepts `cursor` and `limit`. History starts after
+`cursor` (default 0), oldest first. A cursor at the journal end returns no
+events; one beyond it is refused with the current end. History includes spawns
+(initial task acceptance for ordinary agents), follow-up task acceptance,
+questions and answers, gate registration, round admission with candidate,
+check counts, reviewer verdicts or failures, run endings including gate ends,
+facts, statements, closures and quarantine. Check counts use only recorded
+round evidence, not the separate re-run at approval. Use `read_agent` for
+individual reports. Neither view includes agent prose, job labels or paths.
+Names are shortened, stripped of terminal escapes and percent-encoded.
+
+Both replies fit 24,000 characters, with whole lines only. History returns
+up to `limit` events (default 20, range 1–100), reserving room for a full
+line before reading. To bound synchronous work even in a quiet stretch it
+examines at most 4,096 journal records per call. Continue from the last
+sequence consumed, including skipped records, until `end=true`; a page can
+contain only the footer. Reopening with the same profile reproduces history
+and the journaled unit fields. Live execution state, question deadlines,
+pending observations, storage health and capacity are not durable snapshots.
+
 ## Gate checks
 
 Each writer check has its own `timeoutMs` (integer milliseconds from 1 through
