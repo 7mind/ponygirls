@@ -223,7 +223,6 @@ for (const end of ["resolve", "reject", "timeout", "shutdown", "close"] as const
     byAgent(peer.agentId)[0]!.settle();
     await turn();
     assert.deepEqual(terminals(sup, peer.taskRunId), ["succeeded"]);
-    assert.equal(OBSERVATION_DEADLINE_MS, 5000);
     t.mock.timers.tick(OBSERVATION_DEADLINE_MS - 1);
     await turn();
     assert.equal(w.taskRunId, next ? next.taskRunId : run.taskRunId);

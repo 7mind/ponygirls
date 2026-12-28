@@ -96,7 +96,10 @@ export class ProcessWorkspaceObserver implements WorkspaceObserver {
   }
 }
 
-export const OBSERVATION_DEADLINE_MS = 5000;
+// Nothing waits for an observation, so the deadline only bounds a lost helper and the time a view shows "pending".
+// Measured on a work tree of 370,000 tracked files with a warm file cache: 2.5 to 2.9 s for the whole helper
+// (Git status is nearly all of it). Five seconds left too little room for a cold cache.
+export const OBSERVATION_DEADLINE_MS = 20_000;
 
 type Unavailable = { unavailable: "sandboxed" | "timeout" | "shutdown" | "not collected" | "workspace unavailable" };
 export interface TaskFacts extends RunTasks {

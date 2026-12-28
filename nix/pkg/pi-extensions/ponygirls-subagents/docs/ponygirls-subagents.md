@@ -395,9 +395,13 @@ who made the change, that it is correct or that a check passed.
   Empty scope matches nothing. Match before display escaping or shortening.
 - The host helper uses the recorded Git directory and the worker's proven
   worktree, checking linked-worktree pointers in both directions. A removed
-  pool alias is not a reason to use a replacement tree. Limits are five
+  pool alias is not a reason to use a replacement tree. A run that ends
+  before any worker was launched in this supervisor (after a restart, or a
+  queued run closed before dispatch) is observed through the recorded path,
+  so a removed alias then gives `workspace unavailable`. Limits are twenty
   seconds including startup, 1 MiB per Git stream and 64 KiB for the helper
-  reply. On failure (including malformed UTF-8), timeout, shutdown or sandbox
+  reply; on a work tree of 370,000 tracked files the helper took under three
+  seconds with a warm file cache. On failure (including malformed UTF-8), timeout, shutdown or sandbox
   isolation, `workspace.unavailable` replaces the Git fields. When many runs
   end at once, some observations may reach the deadline and report unavailable.
   Close retains the workspace and does not cancel collection. Shutdown cancels outstanding
