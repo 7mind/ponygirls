@@ -184,6 +184,6 @@ export class TaskRunner {
     }
     const length = pageLength(bytes.subarray(0, available), limit);
     const nextOffset = offset + length;
-    return { ...this.summary(), text: bytes.toString("utf8", 0, length), offset, nextOffset, eof: offset + bytes.length === this.size && length === available };
+    return { ...this.summary(), text: bytes.toString("utf8", 0, length), offset, nextOffset, eof: nextOffset === this.size };
   }
 }

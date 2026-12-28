@@ -357,9 +357,15 @@ test("paging a growing log leaves a partial pipe character for the next read", a
   stream.output(bytes.subarray(0, 2));
   const first = await call(w, { action: "read", id, offset: 0 });
   assert.equal(first.text, "a");
+  const partial = await call(w, { action: "read", id, offset: first.nextOffset });
+  assert.equal(partial.text, "");
+  assert.equal(partial.nextOffset, first.nextOffset);
+  assert.ok(partial.nextOffset < partial.logBytes);
+  assert.equal(partial.eof, false);
   stream.output(bytes.subarray(2));
-  const next = await call(w, { action: "read", id, offset: first.nextOffset });
+  const next = await call(w, { action: "read", id, offset: partial.nextOffset });
   assert.equal(next.text, "λb");
+  assert.equal(next.eof, true);
 });
 
 test("wait and terminate preserve exit evidence and the true suffix of an oversized escaped tail", async t => {
