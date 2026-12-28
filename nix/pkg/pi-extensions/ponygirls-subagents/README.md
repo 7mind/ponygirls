@@ -721,7 +721,8 @@ network and a read-only runtime `PATH`). Every ordinary child also has
 that preempts the parent's settlement waits), `wait_agent` (releases its
 runnable slot while waiting), `list_agents`, and `read_agent`. Readers and
 writers spawned with `result: "record"` also get `submit_result`. Reviewers
-hold only the read tools plus `submit_gate_decision`.
+hold only the read tools plus `submit_gate_decision` unless given a
+[disposable checkout](#reviewers-that-run-commands).
 
 ### Writer background tasks
 
@@ -1186,6 +1187,32 @@ reviewer reads the paused workspace and returns one structured decision
 through `submit_gate_decision`. Terminal outcomes are `passed`,
 `review_limit_reached`, `gate_blocked`, `gate_error`, `candidate_superseded`,
 or (explicit governor bypass only) `gate_bypassed`.
+
+### Reviewers that run commands
+
+For a Git writer with a shell, set `run: true` beside a single reviewer's
+`model` or on individual `reviewers` entries, in `gate` or advisory `review`:
+
+```text
+review={model:{provider:"openai", id:"gpt-5"}, thinkingLevel:"high", run:true,
+        prompt:"Reproduce the reported regression and say what the test proves."}
+```
+
+Each evaluation gets `bash`, `write` and `edit` in a fresh, disposable
+checkout of the frozen commit. It has its own Git metadata, no remote and
+borrows objects through an alternate. Filtered files such as LFS pointers are
+as stored in Git. Ask the writer to commit: staged, unstaged or untracked
+changes (not ignored files), an unknown commit, unavailable Git objects or
+checkout failure including the 120-second deadline mean **read-only review**.
+The prompt and `read_agent view=reviews` give the reason.
+
+Budget disk and time per running reviewer per round. On bigvm0 on 28 Dec,
+an alternate-based checkout of 313,843 files took 31 s and several GB;
+removal took 8.5 s. That measurement included LFS smudging, disabled here.
+The writer's isolation applies. File writes are rooted in the copy; a host
+shell is **not confined**, and a process that detaches itself may outlive
+cancellation. Never change the original. Approval still requires the
+candidate fingerprint to match. See [review copies](docs/ponygirls-subagents.md#review-copies).
 
 ### Reviewer panels
 

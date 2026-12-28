@@ -413,6 +413,43 @@ contain only the footer. Reopening with the same profile reproduces history
 and the journaled unit fields. Live execution state, question deadlines,
 pending observations, storage health and capacity are not durable snapshots.
 
+## Review copies
+
+`run: true` applies to one reviewer: alongside `model` for a single reviewer,
+or on a `reviewers` entry in a gate or advisory review. It requires a writer
+with Git and shell authority. Omit it or set it false for read-only review.
+It grants no external tools, messages, nesting or background jobs.
+
+For each evaluation the supervisor initializes a separate Git repository
+under the session's `review-copies/<reviewer-id>` with the source common
+object directory as an alternate. It checks out the **frozen** commit detached,
+without a remote, inherited config, hooks or content filters. Changes to refs,
+configuration, the stash or the work tree stay in the copy. Read expanded
+filtered files such as LFS content in the original. Ignored files aren't
+copied. The same reviewer gets a fresh checkout at the same path next round.
+
+- A moving or unknown HEAD, staged, unstaged or untracked non-ignored changes
+  at freeze, inaccessible objects or an unsuccessful checkout (120 s total)
+  fall back to ordinary read-only review. The prompt, `gate.review_copy`
+  and `read_agent view=reviews` identify the copy or the fallback reason.
+- `write` and `edit` only change regular files inside the copy, not links.
+  `bash` uses the writer's isolation and timeouts (120 s default, 600 s max).
+  The sandbox has no network; only the copy and normal scratch are writable.
+  The original remains read-only. The alternate must already be readable in
+  the sandbox. **Host shells are not confined.** Never modify the original;
+  the approval-time fingerprint check remains the safeguard. Observations
+  from reviewer commands go in finding text, not controller evidence refs.
+- Evaluation teardown stops foreground commands as for a writer, then removes
+  the copy. A detached host process is not covered. An unconfirmed stop ends
+  the run as `gate_error` without erasing a submitted verdict. Reopening
+  removes abandoned copies; a reviewer command without a confirmed outcome
+  is not resumed.
+- Budget a checkout per enabled reviewer per round. On bigvm0 on 28 Dec,
+  with three concurrent builds, a 313,843-file alternate-based checkout took
+  31 s and several GB; deletion took 8.5 s. This measurement used user Git
+  configuration and included LFS hard links (1.4 GB under `.git`); this
+  implementation disables those filters to avoid writable links to the source.
+
 ## Gate checks
 
 Each writer check has its own `timeoutMs` (integer milliseconds from 1 through
@@ -935,8 +972,9 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   no acceptance condition and no automatic repair. It ends `succeeded` even if
   reviewers request changes, are blocked, or fail; the report retains those
   outcomes. `gate` retains unanimous approval and round-limit semantics. Both
-  modes pause the candidate while reviews run, use the same protected read-only
-  workers, and charge all reviewer identities before dispatch.
+  modes pause the candidate while reviews run, use the same protected
+  workers, and charge all reviewer identities before dispatch. An unconfirmed
+  reviewer command stop overrides either outcome with `gate_error`.
 
 ## Genuine limitations
 
