@@ -94,7 +94,8 @@ test("idle completion posts a displayed custom message and starts exactly one fo
   assert.ok(entry.details.events[0].logPath.startsWith("/"));
   const textContent = entry.content.map((p) => p.text).join("");
   assert.match(textContent, /completed/);
-  assert.doesNotMatch(textContent, /finished\r?\n/, "no raw output tail");
+  assert.match(entry.content[1].text, /\nfinished$/);
+  assert.ok(contextLabels(f.model.requests[2]).at(-1).endsWith("\nfinished"));
   await receipt(f.rt.session, id);
   await quiet();
   assert.equal(f.model.requests.length, 3);

@@ -5,13 +5,14 @@
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { list, type Directories } from "../task-digest/index.ts";
-import { displayValue, shorten } from "./src/terminal-text.ts";
+import { displayValue, sanitizeTerminalText, shorten } from "./src/terminal-text.ts";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { profileIds, sessionIds, type ModelIds } from "../model-ids.ts";
 import { Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, CustomViewToggle, PONY_ENTER, PONY_ORDER, providePonyEntry } from "@ponygirls/pi-ui";
 import { Value } from "typebox/value";
 import { Activation, readRuntimeConfig } from "./src/activation.ts";
+import { FileNoticeOutput } from "./src/notice-output.ts";
 import { NoticeDispatcher, SessionFileReceipts, connectBackend, systemTimers, type ReceiptSource } from "./src/delivery.ts";
 import { BgTaskError, COMPLETION_CUSTOM_TYPE, CompletionDetailsSchema, MAX_LIST_ITEMS, SIGNAL_NAMES, STATUS_CUSTOM_TYPE, type SessionId, type SignalName, type TaskRecord } from "./src/protocol.ts";
 import { BADGE_GLYPH, BG_STATUS_KEY, bgBadge, bgOverview, countRunning } from "./src/status.ts";
@@ -247,7 +248,7 @@ export default function bgTasks(pi: ExtensionAPI): void {
     const self: { value: Bound | null } = { value: null };
     const ids = profileIds(agentDir, sessionId);
     const dispatcher = new NoticeDispatcher({
-      sessionId, ids,
+      sessionId, ids, output: new FileNoticeOutput(directories),
       receipts: sessionFile ? new SessionFileReceipts(sessionFile, sessionId) : NO_RECEIPTS,
       sink: { submit: (message) => pi.sendMessage(message, { deliverAs: "followUp", triggerTurn: true }) },
       reporter: {
@@ -307,7 +308,10 @@ export default function bgTasks(pi: ExtensionAPI): void {
   pi.registerMessageRenderer(COMPLETION_CUSTOM_TYPE, (message, options, theme) => {
     const text = messageText(message.content);
     const details = Value.Check(CompletionDetailsSchema, message.details) ? message.details : undefined;
-    if (options.expanded || !details) return new Text(renderCompletion(details, text, theme).join("\n"), 1, 0);
+    if (options.expanded || !details) {
+      const output = details && Array.isArray(message.content) ? messageText(message.content.slice(1)) : "";
+      return new Text(renderCompletion(details, text, theme).join("\n") + sanitizeTerminalText(output), 1, 0);
+    }
     return new OneLine(() => completionLine(details, (id) => bound?.tasks.get(id), Date.now(), theme), 1);
   });
   // Collapsed only: expanded, pi's default rendering of the notice stays as it was.
