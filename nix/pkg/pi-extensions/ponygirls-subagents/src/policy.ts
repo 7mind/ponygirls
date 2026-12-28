@@ -25,6 +25,7 @@
  */
 
 import { backgroundTaskPolicy, type BackgroundTaskPolicy } from "./background.ts";
+import { BASH_MAX_TIMEOUT_MS } from "./tools.ts";
 import { err } from "./errors.ts";
 import { DEFAULT_LIMITS, type SchedulerLimits } from "./scheduler.ts";
 import { ISOLATION_LEVELS, type AgentProfile, type GrantSet, type Isolation, type RepoGrant } from "./types.ts";
@@ -74,6 +75,7 @@ export interface SupervisorPolicy {
   gateBypassAllowed: boolean;
   /** Round ceiling; null permits unlimited agreement rounds. */
   gateMaxRoundsCeiling: number | null;
+  gateCheckTimeoutCeilingMs: number;
   /** Tool-job network default (deny unless an explicit grant allows). */
   toolNetwork: boolean;
   /**
@@ -135,6 +137,7 @@ export function defaultSupervisorPolicy(): SupervisorPolicy {
     latestModelsOnly: true,
     gateBypassAllowed: false,
     gateMaxRoundsCeiling: 3,
+    gateCheckTimeoutCeilingMs: BASH_MAX_TIMEOUT_MS,
     toolNetwork: false,
     allowedTools: [],
     toolSets: {},

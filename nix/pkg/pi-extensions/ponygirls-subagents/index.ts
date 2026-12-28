@@ -34,7 +34,7 @@ import { GoverningModels } from "./src/parent-models.ts";
 import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
-import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, toolSetDescription, waitParameters } from "./src/tools.ts";
+import { BASH_MAX_TIMEOUT_MS, MAX_TIMER_MS, DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, toolSetDescription, waitParameters } from "./src/tools.ts";
 import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, BADGE_GLYPH, agentPaneRows, agentsBadge, agentsOverview, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
@@ -92,6 +92,13 @@ export function loadPolicy(): LoadedPolicy {
   if (typeof raw.gateBypassAllowed === "boolean") policy.gateBypassAllowed = raw.gateBypassAllowed;
   if (raw.gateMaxRoundsCeiling === null || typeof raw.gateMaxRoundsCeiling === "number") {
     policy.gateMaxRoundsCeiling = raw.gateMaxRoundsCeiling;
+  }
+  const ceiling = raw.gateCheckTimeoutCeilingMs;
+  if (ceiling !== undefined) {
+    if (!Number.isInteger(ceiling) || ceiling < 1 || ceiling > MAX_TIMER_MS) {
+      throw new Error(`POLICY_DENIED: ${path}: gateCheckTimeoutCeilingMs must be an integer in 1..${MAX_TIMER_MS}`);
+    }
+    policy.gateCheckTimeoutCeilingMs = ceiling;
   }
   // Explicit null opts out of the model allowlist: every model may be
   // assigned (availability/credentials still fail naturally at launch).
@@ -232,6 +239,7 @@ export default function (pi: ExtensionAPI): void {
     registered = e instanceof Error ? e : new Error(String(e));
     registered.message += ". Correct subagents-policy.json, then reload Pi with /reload.";
   }
+  const checkCeiling = registered instanceof Error ? BASH_MAX_TIMEOUT_MS : registered.policy.gateCheckTimeoutCeilingMs;
   const fingerprint = registered instanceof Error ? null : policyFingerprint(registered);
   const capacityPreferences = new CapacityPreferences(agentBaseDir(), capacityPreferenceFiles, record => pi.appendEntry(CAPACITY_SESSION_SETTING, record));
   let settingsView = new ScopedSettingsView("fullscreen");
@@ -539,7 +547,7 @@ export default function (pi: ExtensionAPI): void {
       promptGuidelines: [...DELEGATION_GUIDELINES.spawn_agent],
       parameters: spawnParameters<TSchema>(Type, {
         model: Type.Optional(Type.Object({ provider: Type.String(), id: Type.String(), thinkingLevel: Type.Optional(Type.String()) })),
-        gate: Type.Optional(gateParameters<TSchema>(Type)),
+        gate: Type.Optional(gateParameters<TSchema>(Type, checkCeiling)),
         review: Type.Optional(reviewParameters<TSchema>(Type)),
         repo_path: Type.Optional(Type.String({
           description: "Absolute path of a committed Git top-level equal to or beneath your working directory, compared after resolving symlinks. Governing session and worktree writers only: selects the source of a fresh managed worktree, not an in-place workspace. Cannot combine with repo_id or workspace_path",
@@ -594,7 +602,7 @@ export default function (pi: ExtensionAPI): void {
         mode: Type.Union([Type.Literal("note"), Type.Literal("steer"), Type.Literal("task")]),
         request_reply: Type.Optional(Type.Boolean()),
         reply_to: Type.Optional(Type.String({ description: "Question message id being answered" })),
-        gate: Type.Optional(gateParameters<TSchema>(Type)),
+        gate: Type.Optional(gateParameters<TSchema>(Type, checkCeiling)),
         model: Type.Optional(Type.Object({ provider: Type.String(), id: Type.String(), thinkingLevel: Type.Optional(Type.String()) }, { description: "Explicit model for safe settled task reuse; requires root allowedModels approval" })),
       }),
       executionMode: "sequential",
@@ -726,7 +734,7 @@ export default function (pi: ExtensionAPI): void {
         candidate_id: Type.Optional(Type.String()),
         reason: Type.Optional(Type.String()),
         max_rounds: Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Null()])),
-        gate: Type.Optional(gateParameters<TSchema>(Type)),
+        gate: Type.Optional(gateParameters<TSchema>(Type, checkCeiling)),
       }),
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {

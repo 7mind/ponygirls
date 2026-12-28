@@ -423,6 +423,7 @@ let
     repos = cfg.pi.subagentsRepos;
     gateBypassAllowed = cfg.pi.subagentsGateBypassAllowed;
     gateMaxRoundsCeiling = cfg.pi.subagentsGateMaxRoundsCeiling;
+    gateCheckTimeoutCeilingMs = cfg.pi.subagentsGateCheckTimeoutCeilingMs;
     workspaceOwnerCheckoutAllowed = cfg.pi.subagentsWorkspaceOwnerCheckoutAllowed;
     maxRunnable = cfg.pi.subagentsMaxRunnable;
     maxResidentWorkers = cfg.pi.subagentsMaxResidentWorkers;
@@ -434,9 +435,9 @@ let
 
   backgroundTaskDefaults = builtins.fromJSON (builtins.readFile ../pkg/pi-extensions/ponygirls-subagents/src/background-defaults.json);
 
-  # The managed subagents-policy.json is complete, so emit it as soon as any
-  # subagents option diverges from the extension defaults; otherwise leave a
-  # hand-maintained file (or none) alone.
+  # The longer HM check ceiling applies to managed files only. Its default
+  # must not on its own take over a hand-maintained file.
+  gateCheckTimeoutDefault = 7200000;
   subagentsPolicyManaged =
     cfg.pi.subagentsAllowAllModels
     || cfg.pi.subagentsAllowedModels != [ ]
@@ -451,6 +452,7 @@ let
     || cfg.pi.subagentsRepos != [ ]
     || cfg.pi.subagentsGateBypassAllowed
     || cfg.pi.subagentsGateMaxRoundsCeiling != 3
+    || cfg.pi.subagentsGateCheckTimeoutCeilingMs != gateCheckTimeoutDefault
     || cfg.pi.subagentsWorkspaceOwnerCheckoutAllowed
     || cfg.pi.subagentsMaxRunnable != subagentsLimitDefaults.maxRunnable
     || cfg.pi.subagentsMaxResidentWorkers != subagentsLimitDefaults.maxResidentWorkers
@@ -987,6 +989,16 @@ in
       description = ''
         Ceiling for gate agreement rounds (`null` permits unlimited rounds),
         written as `gateMaxRoundsCeiling` into `subagents-policy.json`.
+      '';
+    };
+
+    smind.hm.dev.llm.pi.subagentsGateCheckTimeoutCeilingMs = lib.mkOption {
+      type = lib.types.ints.between 1 2147483647;
+      default = gateCheckTimeoutDefault;
+      description = ''
+        Maximum gate check timeout in milliseconds (`gateCheckTimeoutCeilingMs`).
+        Managed policies allow two hours by default; without this key the
+        extension allows ten minutes. Below 120000, checks must specify a timeout.
       '';
     };
 

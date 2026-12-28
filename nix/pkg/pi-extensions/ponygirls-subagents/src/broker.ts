@@ -25,7 +25,7 @@ import { resolveExe } from "./sandbox.ts";
 import { authorizeTool, pathWithin } from "./policy.ts";
 import { DigestSession } from "./worker-digest.ts";
 import { BACKGROUND_LIMITS, TaskRunner, validateBackgroundLimit, type BackgroundLimits, type TaskEvidence } from "./background.ts";
-import { BG_TASK, SHELL_TOOL, TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs, type BackgroundArgs } from "./tools.ts";
+import { BG_TASK, MAX_DIGEST_SPEC_BYTES, SHELL_TOOL, TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs, type BackgroundArgs } from "./tools.ts";
 import { checkoutDirectories, directoryIdentity, type WorkspaceAncestor, type WorkspaceCorridor, type WorkspaceReaderInput } from "../../child-context/filesystem.ts";
 import type { SandboxView, ToolExecutor, ToolJobResult, ToolJobSpec } from "./sandbox.ts";
 import { RunTaskSummaries } from "./run-tasks.ts";
@@ -102,7 +102,6 @@ interface TaskGroup {
   tasks: Map<string, BackgroundTask>;
 }
 
-const MAX_DIGEST_SPEC_BYTES = 4096;
 const TOOL_TIMEOUT_MS = 120_000;
 const TOOL_MAX_OUTPUT = 256 * 1024;
 

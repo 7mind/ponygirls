@@ -15,7 +15,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ModelIdentity } from "../../model-generations.ts";
 import { err } from "./errors.ts";
-import { BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS, MAX_COMMAND_BYTES } from "./tools.ts";
+import { isDigestSpec } from "../../task-digest/index.ts";
+import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } from "./tools.ts";
 import type { RunStore } from "./store.ts";
 import type { AgentReferences } from "./references.ts";
 import type { SupervisorPolicy } from "./policy.ts";
@@ -30,12 +31,14 @@ export const GATE_SCHEMA_VERSION = 1;
 export interface GateCheckSpec {
   id: string;
   command: string;
+  digest?: string;
   timeoutMs?: number;
 }
 
 export interface NormalizedGateCheck {
   id: string;
   command: string;
+  digest?: string;
   timeoutMs: number;
 }
 
@@ -202,6 +205,12 @@ export interface GateHost {
   feedbackRecorded(): void;
 }
 
+export function checkTimeoutError(id: string, timeoutMs: number, policy: SupervisorPolicy) {
+  const ceiling = policy.gateCheckTimeoutCeilingMs;
+  return !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > ceiling
+    ? err("INVALID", `gate check ${id} timeoutMs must be an integer in 1..${ceiling}`) : null;
+}
+
 export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy, mode: "gate" | "review" = "gate"): { ok: true; spec: NormalizedGateSpec } | { ok: false; error: ReturnType<typeof err> } {
   if (!input || typeof input !== "object") return { ok: false, error: err("INVALID", "review configuration must be an object") };
   if (mode === "review" && (input.maxRounds !== undefined || input.checks !== undefined || input.promisedOutputs !== undefined)) {
@@ -249,10 +258,13 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
     seen.add(c.id);
     if (typeof c.command !== "string" || !c.command) return { ok: false, error: err("INVALID", `gate check ${c.id} needs a command`) };
     if (Buffer.byteLength(c.command, "utf8") > MAX_COMMAND_BYTES) return { ok: false, error: err("PAYLOAD_TOO_LARGE", `gate check ${c.id} command exceeds ${MAX_COMMAND_BYTES} bytes`) };
-    if (c.timeoutMs !== undefined && (!Number.isInteger(c.timeoutMs) || c.timeoutMs < 1 || c.timeoutMs > BASH_MAX_TIMEOUT_MS)) {
-      return { ok: false, error: err("INVALID", `gate check ${c.id} timeoutMs must be an integer in 1..${BASH_MAX_TIMEOUT_MS}`) };
+    const timeoutMs = c.timeoutMs === undefined ? BASH_DEFAULT_TIMEOUT_MS : c.timeoutMs;
+    const invalid = checkTimeoutError(c.id, timeoutMs, policy);
+    if (invalid) return { ok: false, error: invalid };
+    if (c.digest !== undefined && (typeof c.digest !== "string" || Buffer.byteLength(c.digest) > MAX_DIGEST_SPEC_BYTES || !isDigestSpec(c.digest))) {
+      return { ok: false, error: err("INVALID", `gate check ${c.id} digest must be a name or path containing /, up to ${MAX_DIGEST_SPEC_BYTES} bytes`) };
     }
-    checks.push({ id: c.id, command: c.command, timeoutMs: c.timeoutMs ?? BASH_DEFAULT_TIMEOUT_MS });
+    checks.push({ id: c.id, command: c.command, timeoutMs, ...(c.digest === undefined ? {} : { digest: c.digest }) });
   }
   const promisedOutputs = input.promisedOutputs ?? [];
   if (!promisedOutputs.every((p) => typeof p === "string" && p.length > 0)) return { ok: false, error: err("INVALID", "gate promisedOutputs must be nonempty paths") };
