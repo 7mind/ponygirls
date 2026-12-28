@@ -18,9 +18,10 @@
  */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { err } from "./errors.ts";
+import { verifyOwnership } from "./process-identity.ts";
 import type { AccessDirectory } from "../../child-context/contract.ts";
 
 /** The restricted filesystem view of one sandboxed tool job. */
@@ -62,7 +63,14 @@ export interface SandboxView {
   network: boolean;
 }
 
+export interface TaskStream {
+  signal: AbortSignal;
+  launched(): void;
+  output(bytes: Buffer): void;
+}
+
 export interface ToolJobSpec {
+  task?: TaskStream;
   operationId: string;
   /** Executable resolved by the supervisor (absolute path). */
   argv: string[];
@@ -87,6 +95,7 @@ function decodeAccessDirectory(bytes: Buffer): ToolJobResult["accessDirectory"] 
 }
 
 export interface ToolJobResult {
+  stopConfirmed?: boolean;
   accessDirectory?: AccessDirectory & { cwd: string };
   operationId: string;
   exitCode: number | null;
@@ -189,6 +198,97 @@ async function cancelJob(running: Map<string, ChildProcess>, operationId: string
   });
 }
 
+export const TASK_STOP_BOUND_MS = 5_000;
+const GROUP_POLL_MS = 25;
+
+/** A zombie cannot write again. In particular PID 1 inside a container need not reap promptly. */
+function groupStopped(pid: number): boolean {
+  try { process.kill(-pid, 0); }
+  catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH"; }
+  if (process.platform !== "linux") return false;
+  try {
+    let zombie = false;
+    for (const name of readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      let stat: string;
+      try { stat = readFileSync(`/proc/${name}/stat`, "utf8"); }
+      catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+        return false;
+      }
+      const [state, , group] = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+      if (group !== String(pid)) continue;
+      if (state !== "Z" && state !== "X" && state !== "x") return false;
+      zombie = true;
+    }
+    return zombie;
+  } catch { return false; }
+}
+
+/** For bwrap the namespace init exits only after the kernel has killed its namespace. */
+function namespaceStopped(info: string): boolean {
+  try {
+    const pid = JSON.parse(info)["child-pid"];
+    return Number.isSafeInteger(pid) && pid > 1 && verifyOwnership(pid, null) === "dead";
+  } catch { return false; }
+}
+
+function runTaskProcess(
+  file: string, args: string[], spawnOpts: { cwd: string | undefined; env: Record<string, string> | undefined },
+  operationId: string, group: boolean, stream: TaskStream,
+): Promise<ToolJobResult> {
+  return new Promise((resolve) => {
+    const child = spawn(file, args, { ...spawnOpts, detached: group, stdio: ["ignore", "pipe", "pipe", group ? "ignore" : "pipe"] });
+    let info = "";
+    child.stdio[3]?.on("data", (data: Buffer) => { info += data.toString(); });
+    let fault = "";
+    let exited = false;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let poll: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+    const finish = (stopConfirmed: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(deadline);
+      clearTimeout(poll);
+      stream.signal.removeEventListener("abort", stop);
+      if (!stopConfirmed) {
+        for (const pipe of child.stdio) pipe?.destroy();
+        child.unref();
+      }
+      resolve({ operationId, exitCode: child.exitCode, signal: child.signalCode, stdout: "", stderr: fault,
+        timedOut: stream.signal.reason === "timeout", truncated: false, stopConfirmed });
+    };
+    const bound = () => { deadline ??= setTimeout(() => finish(false), TASK_STOP_BOUND_MS); };
+    const stop = () => {
+      bound();
+      if (!exited) signalJob(child, "SIGKILL", group);
+    };
+    child.once("spawn", stream.launched);
+    child.once("error", (e) => { fault = e.message; bound(); });
+    for (const pipe of [child.stdout, child.stderr]) {
+      pipe!.on("data", stream.output);
+      pipe!.on("error", (e) => { fault = e.message; stop(); });
+    }
+    child.once("exit", () => {
+      exited = true;
+      bound();
+      if (group) signalJob(child, "SIGKILL", true);
+    });
+    child.once("close", () => {
+      if (done) return;
+      bound();
+      const confirm = () => {
+        if (child.pid === undefined || (group ? groupStopped(child.pid) : namespaceStopped(info))) finish(true);
+        else poll = setTimeout(confirm, GROUP_POLL_MS);
+      };
+      confirm();
+    });
+    stream.signal.addEventListener("abort", stop, { once: true });
+    if (stream.signal.aborted) stop();
+  });
+}
+
 /**
  * Run one job process with capped output and a timeout. A host job runs as
  * its own process group, and the group is killed when its leader exits, so
@@ -203,6 +303,7 @@ function runJob(
   processGroup: boolean,
   running: Map<string, ChildProcess>,
 ): Promise<ToolJobResult> {
+  if (spec.task) return runTaskProcess(file, args, spawnOpts, spec.operationId, processGroup, spec.task);
   return new Promise<ToolJobResult>((resolve) => {
     const child = spawn(file, args, {
       cwd: spawnOpts.cwd,
@@ -393,6 +494,7 @@ export class BwrapToolExecutor implements ToolExecutor {
     }
     if (view.writableRoot) args.push("--bind", view.writableRoot, view.writableRoot);
     args.push("--bind", view.tmpDir, view.tmpDir);
+    if (spec.task) args.push("--info-fd", "3");
     args.push("--chdir", spec.cwd, "--");
     // --die-with-parent and the PID namespace end the whole job with the launcher.
     return runJob(this.bwrapPath, [...args, ...spec.argv], { cwd: undefined, env: undefined }, spec, false, this.running);
@@ -451,6 +553,16 @@ export class DummyToolExecutor implements ToolExecutor {
     const probe = this.probe();
     if (!probe.ok) throw probe.error;
     this.specs.push(spec);
+    if (spec.task) {
+      spec.task.launched();
+      if (!this.handler) return { operationId: spec.operationId, exitCode: 0, signal: null, stdout: "", stderr: "", truncated: false, timedOut: false, stopConfirmed: true };
+      const aborted = new Promise<ToolJobResult>(resolve => spec.task!.signal.addEventListener("abort", () => {
+        this.cancelled.push(spec.operationId);
+        resolve({ operationId: spec.operationId, exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", truncated: false,
+          timedOut: spec.task!.signal.reason === "timeout", stopConfirmed: true });
+      }, { once: true }));
+      return Promise.race([aborted, Promise.resolve(this.handler(spec)).then(result => ({ operationId: spec.operationId, stopConfirmed: true, ...result }))]);
+    }
     if (this.handler) return { operationId: spec.operationId, ...(await this.handler(spec)) };
     return {
       operationId: spec.operationId,

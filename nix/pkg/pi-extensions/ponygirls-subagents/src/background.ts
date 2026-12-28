@@ -1,0 +1,162 @@
+import { closeSync, constants, openSync, readSync, writeSync } from "node:fs";
+import { err } from "./errors.ts";
+import { TASK_STOP_BOUND_MS, type ToolExecutor, type ToolJobResult, type ToolJobSpec } from "./sandbox.ts";
+
+export interface BackgroundLimits {
+  perAgent: number;
+  total: number;
+  lifetimeMs: number;
+  logBytes: number;
+  tailBytes: number;
+  tailLines: number;
+}
+
+export const BACKGROUND_LIMITS: BackgroundLimits = {
+  perAgent: 4, total: 16, lifetimeMs: 2 * 60 * 60_000, logBytes: 16 * 1024 * 1024, tailBytes: 2048, tailLines: 30,
+};
+
+export interface TaskEvidence {
+  state: "completed" | "failed" | "terminated" | "timed_out" | "uncertain";
+  exitCode: number | null;
+  signal: string | null;
+  timedOut: boolean;
+  terminated: boolean;
+  durationMs: number;
+  error?: string;
+}
+
+type EndedTask = { logPath: string; evidence: TaskEvidence; cwd: string; label: string; startedAt: number; endedAt: number; tail: string };
+
+function endedText(task: EndedTask): string {
+  return task.tail;
+}
+
+function tailText(bytes: Buffer, limits: BackgroundLimits): string {
+  const lines = bytes.toString("utf8").split("\n");
+  const count = limits.tailLines + (lines.at(-1) === "" ? 1 : 0);
+  const text = lines.slice(-count).join("\n");
+  // A partial or malformed UTF-8 sequence can expand to a three-byte replacement character.
+  const encoded = Buffer.from(text);
+  let start = Math.max(0, encoded.length - limits.tailBytes);
+  while (start < encoded.length && (encoded[start]! & 0xc0) === 0x80) start++;
+  return encoded.toString("utf8", start);
+}
+
+/** A single shell job. Authority, admission, journal and owner lifetime belong to its caller. */
+export class TaskRunner {
+  private readonly controller = new AbortController();
+  private started = false;
+  private readonly launch = Promise.withResolvers<boolean>();
+  private readonly completion = Promise.withResolvers<TaskEvidence>();
+  readonly launched = this.launch.promise;
+  readonly done = this.completion.promise;
+  readonly startedAt = Date.now();
+  private readonly logPath: string;
+  private readonly cwd: string;
+  private readonly limits: BackgroundLimits;
+  readonly label: string;
+  private fd: number | null = null;
+  private lifetime: ReturnType<typeof setTimeout> | undefined;
+  private stopDeadline: ReturnType<typeof setTimeout> | undefined;
+  private size = 0;
+  private cut = false;
+  private tail: Buffer = Buffer.alloc(0);
+  private lastOutput: number | null = null;
+  private fault: string | undefined;
+  private ended: EndedTask | null = null;
+
+  constructor(label: string, logPath: string, cwd: string, limits: BackgroundLimits) {
+    this.label = label;
+    this.logPath = logPath;
+    this.cwd = cwd;
+    this.limits = limits;
+  }
+
+  start(executor: ToolExecutor, spec: ToolJobSpec): void {
+    try {
+      this.fd = openSync(this.logPath, "wx", 0o600);
+      this.lifetime = setTimeout(() => this.stop("timeout"), spec.timeoutMs);
+      const task = { signal: this.controller.signal, launched: () => { this.started = true; this.launch.resolve(true); }, output: (bytes: Buffer) => this.capture(bytes) };
+      void executor.exec({ ...spec, task }).then(result => this.finish(result, result.stderr), e => this.finish(null, String(e)));
+    } catch (e) {
+      this.finish(null, String(e));
+    }
+  }
+
+  private capture(bytes: Buffer): void {
+    if (this.fd === null) return;
+    this.lastOutput = Date.now();
+    const keep = this.limits.tailBytes;
+    this.tail = bytes.length >= keep ? Buffer.from(bytes.subarray(-keep)) : Buffer.concat([this.tail.subarray(bytes.length - keep), bytes]);
+    const length = Math.min(bytes.length, this.limits.logBytes - this.size);
+    if (length < bytes.length) this.cut = true;
+    try {
+      for (let offset = 0; offset < length;) {
+        const written = writeSync(this.fd, bytes, offset, length - offset, this.size);
+        if (!written) throw new Error("short log write");
+        offset += written;
+        this.size += written;
+      }
+    } catch (e) {
+      this.fault = String(e);
+      this.cut = true;
+      this.stop("output_failed");
+    }
+  }
+
+  private finish(result: ToolJobResult | null, error: string): void {
+    if (this.ended) return;
+    clearTimeout(this.lifetime);
+    clearTimeout(this.stopDeadline);
+    if (this.fd !== null) {
+      try { closeSync(this.fd); } catch (e) { this.fault = String(e); }
+      this.fd = null;
+    }
+    const endedAt = Date.now();
+    const timedOut = result?.timedOut === true || this.controller.signal.reason === "timeout";
+    const terminated = this.controller.signal.reason === "terminate";
+    const failure = this.fault ?? error;
+    const evidence: TaskEvidence = {
+      state: (this.started && result?.stopConfirmed !== true) || result?.stopConfirmed === false ? "uncertain" : timedOut ? "timed_out" : terminated ? "terminated"
+        : !failure && result?.exitCode === 0 ? "completed" : "failed",
+      exitCode: result?.exitCode ?? null, signal: result?.signal ?? null, timedOut, terminated,
+      durationMs: Math.max(0, endedAt - this.startedAt), ...(failure ? { error: failure.slice(0, 500) } : {}),
+    };
+    this.ended = { label: this.label, cwd: this.cwd, logPath: this.logPath, startedAt: this.startedAt, endedAt, evidence, tail: tailText(this.tail, this.limits) };
+    this.tail = Buffer.alloc(0);
+    this.launch.resolve(false);
+    this.completion.resolve(evidence);
+  }
+
+  stop(reason: "terminate" | "timeout" | "output_failed"): void {
+    if (this.ended || this.controller.signal.aborted) return;
+    this.controller.abort(reason);
+    // Even an executor that never acknowledges cancellation cannot block supervisor teardown.
+    this.stopDeadline = setTimeout(() => this.finish({ operationId: "", exitCode: null, signal: null, stdout: "", stderr: "",
+      timedOut: false, truncated: false, stopConfirmed: false }, "executor did not confirm stop"), TASK_STOP_BOUND_MS);
+  }
+
+  get evidence(): TaskEvidence | null { return this.ended?.evidence ?? null; }
+
+  summary() {
+    const outcome = this.ended ? this.ended.evidence : {
+      state: "running", lastOutputAgeMs: this.lastOutput === null ? null : Math.max(0, Date.now() - this.lastOutput),
+    };
+    return { label: this.label, logPath: this.logPath, logBytes: this.size, logCut: this.cut, ...outcome };
+  }
+
+  result() {
+    return { ...this.summary(), ...(this.ended ? { tail: endedText(this.ended) } : {}) };
+  }
+
+  read(offset: number, limit: number) {
+    if (offset > this.size) throw err("INVALID", "offset beyond log end");
+    const bytes = Buffer.alloc(Math.min(limit, this.size - offset));
+    const fd = openSync(this.logPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (readSync(fd, bytes, 0, bytes.length, offset) !== bytes.length) throw err("INVALID", "log no longer complete");
+    } finally { closeSync(fd); }
+    const nextOffset = offset + bytes.length;
+    return { ...this.summary(), text: bytes.toString("utf8"), offset, nextOffset, eof: nextOffset === this.size };
+  }
+}
