@@ -216,6 +216,48 @@ test("both waits release the only runnable lease while background work continues
   }
 });
 
+test("even an ended task yields the only lease to a parked child and queues behind it", async t => {
+  const { sup, writer, workers } = fixture(t, { schedulerLimits: { maxRunnable: 1 }, policy: { ...defaultSupervisorPolicy(), nesting: true, maxDepth: 2 } });
+  const first = await writer("owner");
+  const { id } = await call(first, spawn);
+  await call(first, { action: "terminate", id });
+  const child = await sup.spawn(first.agentId, { taskName: "parked", message: "work", profile: "reader" }, "parked");
+  assert.ok(!workers.has(child.agentId));
+  const pending = call(first, wait(id));
+  await until(() => workers.has(child.agentId) && sup.admissionScheduler.queuedCount === 1);
+  assert.equal((await first.admit(sup)).ok, false);
+  assert.match((await first.call("wait_agent", { condition: "all_settled" })).content, /CONFLICT/);
+  assert.equal(sup.admissionScheduler.queuedCount, 1);
+  workers.get(child.agentId)!.settle();
+  assert.equal((await pending).reason, "ended");
+  assert.equal(sup.admissionScheduler.runnableCount, 1);
+  assert.equal(sup.admissionScheduler.queuedCount, 0);
+});
+
+for (const interrupt of [false, true]) test(`overlapping waits cannot leak a ticket on ${interrupt ? "interrupt" : "completion"}`, async t => {
+  const { sup, writer } = fixture(t, { schedulerLimits: { maxRunnable: 1 } });
+  const w = await writer("owner");
+  const { id } = await call(w, spawn);
+  const pending = call(w, wait(id));
+  assert.equal(sup.admissionScheduler.runnableCount, 0);
+  assert.match((await w.call("wait_agent", { condition: "all_settled" })).content, /CONFLICT/);
+  assert.match((await w.call("bg_task", wait(id))).content, /CONFLICT/);
+  assert.equal(sup.admissionScheduler.runnableCount, 0);
+  if (interrupt) await sup.interrupt("governor", w.agentId, "interrupt");
+  else await call(w, { action: "terminate", id });
+  assert.equal((await pending).reason, interrupt ? "interrupt" : "ended");
+  if (!interrupt) {
+    const join = w.call("wait_agent", { cursor: sup.runStore.durableSeq() });
+    assert.match((await w.call("bg_task", wait(id))).content, /CONFLICT/);
+    sup.cancelCallerWaits(w.agentId);
+    assert.equal(JSON.parse((await join).content).reason, "input");
+    w.settle();
+  }
+  await until(() => terminals(sup, w.taskRunId).length === 1);
+  assert.equal(sup.admissionScheduler.runnableCount, 0);
+  assert.equal(sup.admissionScheduler.queuedCount, 0);
+});
+
 test("wait deadlines distinguish requested timeout, latest prompt cache window and completion", async t => {
   const host = new DummyToolExecutor();
   const done = Promise.withResolvers<void>();

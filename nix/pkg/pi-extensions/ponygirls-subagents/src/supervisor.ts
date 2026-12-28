@@ -3484,7 +3484,7 @@ export class Supervisor implements GateHost {
     if (rt.activeRun.generation !== envGen) {
       return { ok: false, code: "STALE_GENERATION", error: "STALE_GENERATION: execution generation superseded" };
     }
-    if (rt.activeRun.interruptRequested || rt.activeRun.settling || rt.activeRun.backgroundWait) {
+    if (rt.activeRun.interruptRequested || rt.activeRun.settling || !rt.runnableLease || rt.activeRun.backgroundWait) {
       return { ok: false, code: "NOT_RUNNING", error: "NOT_RUNNING: the generation is being interrupted" };
     }
     if (record.desiredLifecycle === "closed") {
@@ -3691,15 +3691,14 @@ export class Supervisor implements GateHost {
       await task.committed;
       return JSON.stringify({ id, ...task.runner.result() });
     }
-    const reason = task.runner.evidence ? "ended" : await this.waitBackground(rt, run, task, args.timeoutMs ?? WAIT_DEFAULT_MS);
+    const reason = await this.waitBackground(rt, run, task, args.timeoutMs ?? WAIT_DEFAULT_MS);
     if (task.runner.evidence) await task.committed;
     return JSON.stringify({ id, reason, ...task.runner.result() });
   }
 
   private waitBackground(rt: AgentRuntime, run: ActiveRun, task: BackgroundTask, asked: number): Promise<BackgroundWake> {
-    this.broker.assertQuiescent(rt.record.id);
-    this.externalDispatcher.assertQuiescent(rt.record.id);
-    if (!rt.runnableLease || run.backgroundWait) throw err("CONFLICT", "already parked");
+    this.assertCanPark(rt);
+    if (task.runner.evidence) return this.park(rt, Promise.resolve<BackgroundWake>("ended"), run);
     const timeout = this.cacheSafeTimeout(rt.record.id, asked);
     const pending = new Promise<BackgroundWake>(resolve => {
       const wake = (reason: BackgroundWake) => {
@@ -3773,23 +3772,27 @@ export class Supervisor implements GateHost {
     }
   }
 
-  /**
-   * A child's wait parks it: the runnable lease is released while waiting
-   * and reacquired (fair queue) before the result returns to its model.
-   */
-  private async childWait(rt: AgentRuntime, args: Record<string, unknown>): Promise<WaitResult> {
+  private assertCanPark(rt: AgentRuntime): ActiveRun {
+    const run = rt.activeRun;
+    if (!run || !rt.runnableLease || run.backgroundWait || rt.leaseWaitCancel) throw err("CONFLICT", "already parked");
     this.broker.assertQuiescent(rt.record.id);
     this.externalDispatcher.assertQuiescent(rt.record.id);
+    return run;
+  }
+
+  private async childWait(rt: AgentRuntime, args: Record<string, unknown>): Promise<WaitResult> {
+    const run = this.assertCanPark(rt);
     const targets = Array.isArray(args["targets"]) ? this.refs.targets(args["targets"]) : null;
     const condition = (typeof args["condition"] === "string" ? args["condition"] : "activity") as WaitCondition;
     const pending = this.wait(rt.record.id, typeof args["cursor"] === "number" ? args["cursor"] : 0, typeof args["timeout_ms"] === "number" ? args["timeout_ms"] : WAIT_DEFAULT_MS, targets, condition);
-    return this.park(rt, pending);
+    return this.park(rt, pending, run);
   }
 
-  private async park<T>(rt: AgentRuntime, pending: Promise<T>, background?: ActiveRun): Promise<T> {
+  /** Release synchronously even on immediate completion, then reacquire through the fair queue. */
+  private async park<T>(rt: AgentRuntime, pending: Promise<T>, run: ActiveRun): Promise<T> {
     rt.record.detail = "waiting (runnable slot released)";
     this.releaseRunnable(rt);
-    const retired = () => background !== undefined && (this.suspended || rt.activeRun !== background || !rt.worker || background.interruptRequested || background.settling);
+    const retired = () => this.suspended || rt.activeRun !== run || !rt.worker || run.interruptRequested || run.settling;
     try {
       return await pending;
     } finally {
