@@ -1255,7 +1255,7 @@ export class Supervisor implements GateHost {
           const rt = this.agents.get(draft.agentId);
           if (rt) {
             rt.record.taskPhase = "repair_queued";
-            rt.pendingRepair = draft.repairCriticism;
+            rt.pendingRepair = this.gate.recoveredRepair(taskRunId, draft.repairCriticism);
           }
         }
       }

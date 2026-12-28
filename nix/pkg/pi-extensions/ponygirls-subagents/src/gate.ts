@@ -186,6 +186,28 @@ export interface ReviewFeedback {
   error: string | null;
 }
 
+function panelFindings(feedback: ReviewFeedback[]) {
+  const blockers: GateFinding[] = [], advisories: GateFinding[] = [];
+  for (const f of feedback) {
+    const d = f.verdict;
+    if (!d || d.decision === "blocked") continue;
+    const attribute = (finding: GateFinding): GateFinding => ({ ...finding, id: feedback.length === 1 ? finding.id : `reviewer-${f.reviewerIndex + 1}/${finding.id}` });
+    advisories.push(...d.advisories.map(attribute));
+    if (d.decision === "revise") blockers.push(...d.blockers.map(attribute));
+  }
+  return { blockers, advisories };
+}
+
+function repairInstruction(candidateId: string, round: number, { blockers, advisories }: ReturnType<typeof panelFindings>): string {
+  return [
+    `${REPAIR_PREFIX} ${candidateId} (round ${round}):`,
+    ...blockers.map((b) => `- [${b.id}]${b.returns ? ` (returns ${b.returns})` : ""} ${b.target}: ${b.problem} Required: ${b.requiredChange} (evidence: ${b.evidenceRefs.join(", ")})`),
+    ...(advisories.length > 0
+      ? [`Advisories (do not block):`, ...advisories.map((a) => `- [${a.id}] ${a.target}: ${a.problem}`)]
+      : []),
+  ].join("\n");
+}
+
 interface ReviewMember {
   evaluation?: Evaluation;
   reviewerId: AgentId;
@@ -825,19 +847,14 @@ export class GateController {
       this.terminate(task, "gate_error", errors.map((f) => `reviewer ${f.reviewerIndex + 1}: ${f.error}`).join("\n"));
       return;
     }
-    const blockers: GateFinding[] = [];
-    const advisories: GateFinding[] = [];
+    const { blockers, advisories } = panelFindings(feedback);
     const blockedReasons: string[] = [];
     const prerequisites: string[] = [];
     for (const f of feedback) {
       const d = f.verdict!;
-      const attribute = (finding: GateFinding): GateFinding => ({ ...finding, id: feedback.length === 1 ? finding.id : `reviewer-${f.reviewerIndex + 1}/${finding.id}` });
       if (d.decision === "blocked") {
         blockedReasons.push(`reviewer ${f.reviewerIndex + 1}: ${d.reason}`);
         prerequisites.push(...d.missingPrerequisites);
-      } else {
-        advisories.push(...d.advisories.map(attribute));
-        if (d.decision === "revise") blockers.push(...d.blockers.map(attribute));
       }
     }
     const candidateId = review.candidateId;
@@ -925,12 +942,12 @@ export class GateController {
       return;
     }
     // revise
+    task.previousFindings = [...decision.blockers, ...decision.advisories];
     const chain = this.secondReturn(task);
     if (chain) {
       this.terminate(task, "review_limit_reached", chain);
       return;
     }
-    task.previousFindings = [...decision.blockers, ...decision.advisories];
     if (task.spec.maxRounds !== null && task.roundsAdmitted >= task.spec.maxRounds) {
       this.terminate(task, "review_limit_reached", `valid revise at round ${task.roundsAdmitted}; no repair dispatched`);
       return;
@@ -940,13 +957,7 @@ export class GateController {
     if (task.repairCommandId === commandId) return; // deduplicated
     task.repairCommandId = commandId;
     task.repairReserved = true;
-    const criticism = [
-      `${REPAIR_PREFIX} ${task.candidate.candidateId} (round ${task.roundsAdmitted}):`,
-      ...decision.blockers.map((b) => `- [${b.id}]${b.returns ? ` (returns ${b.returns})` : ""} ${b.target}: ${b.problem} Required: ${b.requiredChange} (evidence: ${b.evidenceRefs.join(", ")})`),
-      ...(decision.advisories.length > 0
-        ? [`Advisories (do not block):`, ...decision.advisories.map((a) => `- [${a.id}] ${a.target}: ${a.problem}`)]
-        : []),
-    ].join("\n");
+    const criticism = repairInstruction(task.candidate.candidateId, task.roundsAdmitted, decision);
     this.host.runStore.append("gate.repair_command", {
       agentId: task.agentId,
       taskRunId: task.taskRunId,
@@ -1286,9 +1297,25 @@ export class GateController {
     stagnationWarning: string | null;
   }): void {
     if (this.tasks.has(restored.taskRunId)) return;
-    this.tasks.set(restored.taskRunId, { ...restored, review: null, repairReserved: false });
+    const task = { ...restored, review: null, repairReserved: false };
+    if (task.spec.reviewers.some(r => r.retain)) {
+      const feedback = this.orderedFeedback(task, task.roundsAdmitted);
+      if (feedback.some(f => f.verdict?.decision === "revise")) {
+        const { blockers, advisories } = panelFindings(feedback);
+        task.previousFindings = [...blockers, ...advisories];
+      }
+    }
+    this.tasks.set(restored.taskRunId, task);
     // Imported in journal order: a later (linked) run takes the reviewer.
     for (const reviewerId of restored.reviewerIds) this.linkReviewer(reviewerId, restored.taskRunId, restored.agentId);
+  }
+
+  /** For retained panels, the repair command's preview may omit a return link. */
+  recoveredRepair(taskRunId: TaskRunId, preview: string): string {
+    const task = this.tasks.get(taskRunId)!;
+    if (!task.candidate || !task.spec.reviewers.some(r => r.retain)) return preview;
+    const findings = panelFindings(this.orderedFeedback(task, task.roundsAdmitted));
+    return repairInstruction(task.candidate.candidateId, task.roundsAdmitted, findings);
   }
 
   /** Retain ownership even if panel creation fails before gate registration. */

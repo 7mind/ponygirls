@@ -501,3 +501,29 @@ for (const restart of [false, true]) test(`failed restored attempt remains in re
   const evaluation = task.feedback[1]!.evaluation;
   assert.ok(evaluation?.form === "fresh" && report.text.includes(evaluation.reason));
 });
+
+test("a reserved repair restores a return beyond the journal preview in panel order", async t => {
+  const h = await first(t, { reviewers: [gateSpec(), retained] });
+  const peer = h.task.reviewerIds[1]!;
+  await h.one.decide(approve("candidate-1"));
+  await (await h.reviewer(peer, 0)).decide(revision(1, "unresolved-link"));
+  await repair(h.writer, 2);
+  await (await h.reviewer(peer, 1)).decide(revision(2, "returning-link", "unresolved-link"));
+  await (await h.reviewer(h.reviewerId, 1)).decide({ ...revision(2, "long"), blockers: [{ ...finding("long"), problem: "x".repeat(8000) }] });
+  await until(() => h.writer.generation === 3);
+  const live = h.writer.delivered.at(-1)!.text;
+  assert.ok(live.indexOf("unresolved-link") > 8000);
+  const snapshot = new InMemoryRunStore("root-1");
+  for (const r of h.records()) {
+    snapshot.append(r.kind, r.body);
+    if (r.kind === "gate.repair_command" && r.body.reviewId === "review-2") break;
+  }
+  await h.sup.shutdown();
+  const reopened = h.open(snapshot);
+  await reopened.sup.recover();
+  await until(() => reopened.byId(h.agentId)[0]?.generation === 3);
+  const restored = reopened.byId(h.agentId)[0]!.delivered;
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0]!.text.length, live.length);
+  assert.equal(restored[0]!.text, live);
+});
