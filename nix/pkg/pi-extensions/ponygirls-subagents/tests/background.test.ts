@@ -631,3 +631,131 @@ for (const trigger of ["interrupt", "close", "settle"] as const) test(`${trigger
   assert.equal(end.body.exitCode, 7);
   assert.ok(end.seq < records.find(r => r.kind === "generation.settled")!.seq);
 });
+
+const commandExit = { exitCode: 7, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "" };
+const outputFrame = Buffer.from('{"status":"ran","text":"final"}\n');
+
+test("steer, cache and wait deadlines during digest preparation do not return a premature tail", async t => {
+  const host = new DummyToolExecutor();
+  const release = Promise.withResolvers<void>();
+  host.handler = async spec => {
+    if (host.specs.length === 1) {
+      spec.task!.output(Buffer.from("early"), "stdout");
+      return commandExit;
+    }
+    await release.promise;
+    spec.task!.output(Buffer.from("diagnostic"), "stderr");
+    spec.task!.output(outputFrame, "stdout");
+    return { ...commandExit, exitCode: 0 };
+  };
+  const { sup, writer } = digestFixture(t, { cacheWindowMs: 1000, executors: { host, sandbox: new DummyToolExecutor() } });
+  const worker = await writer("early");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const { id } = await call(worker, digestCommand);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(host.specs.length, 2);
+  assert.ok((await worker.admit(sup)).ok);
+  for (const reason of ["steer", "timeout", "cache_window"]) {
+    const pending = call(worker, { ...wait(id), timeout_ms: reason === "timeout" ? 200 : 5000 });
+    assert.equal(sup.admissionScheduler.runnableCount, 0);
+    if (reason === "steer") await sup.sendMessage("governor", worker.agentId, "steer", "input", {}, "steer");
+    else t.mock.timers.tick(reason === "timeout" ? 200 : 800);
+    const early = await pending;
+    assert.equal(early.reason, reason);
+    assert.equal(early.state, "running");
+    assert.equal(early.phase, "digesting");
+    assert.equal(early.tail, undefined);
+    assert.equal(early.digest, undefined);
+  }
+  const pending = call(worker, wait(id));
+  assert.equal(sup.admissionScheduler.runnableCount, 0);
+  release.resolve();
+  assert.equal((await pending).digest.text, "final");
+  assert.equal(sup.admissionScheduler.runnableCount, 1);
+});
+
+test("a digest deadline releases wait but an unconfirmed stop holds the charge and quarantines at settlement", async t => {
+  const host = new DummyToolExecutor();
+  host.exec = async spec => {
+    host.specs.push(spec);
+    spec.task!.launched();
+    if (host.specs.length === 1) {
+      spec.task!.output(Buffer.from("command"), "stdout");
+      return { operationId: spec.operationId, ...commandExit, stopConfirmed: true };
+    }
+    return new Promise(() => {});
+  };
+  const { sup, writer } = digestFixture(t, { backgroundLimits: { total: 1 }, executors: { host, sandbox: new DummyToolExecutor() } });
+  const worker = await writer("deadline"), other = await writer("replacement");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const { id } = await call(worker, digestCommand);
+  const pending = call(worker, wait(id));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const helper = host.specs[1]!.task!;
+  t.mock.timers.tick(9_999);
+  assert.equal(helper.signal.aborted, false);
+  assert.equal(sup.admissionScheduler.runnableCount, 1);
+  t.mock.timers.tick(1);
+  const result = await pending;
+  assert.equal(helper.signal.aborted, true);
+  assert.equal(result.exitCode, 7);
+  assert.equal(result.timedOut, false);
+  assert.equal(result.tail, "command");
+  assert.match(result.digest.note, /timed out/);
+  assert.match((await other.call("bg_task", spawn)).content, /CAPACITY_EXCEEDED/);
+  worker.settle();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  t.mock.timers.tick(4_999);
+  assert.deepEqual(terminals(sup, worker.taskRunId), []);
+  t.mock.timers.tick(1);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(terminals(sup, worker.taskRunId), ["uncertain"]);
+  await assert.rejects(sup.sendMessage("governor", worker.agentId, "task", "again", {}, "next"), /RECOVERY_OWNER_UNCONFIRMED/);
+  assert.match((await other.call("bg_task", spawn)).content, /CAPACITY_EXCEEDED/);
+  const receipt = sup.runStore.readSince(0, 100).records.find(r => r.kind === "tool.outcome")!;
+  assert.equal(receipt.body.status, "uncertain");
+  assert.deepEqual(receipt.body.digest, { name: "report", status: "timed_out" });
+});
+
+test("malformed, extra, oversized or forged helper frames yield the rolling tail, never new exit evidence", async t => {
+  const host = new DummyToolExecutor();
+  const frames = [Buffer.from("not json"), Buffer.concat([outputFrame, outputFrame]), Buffer.from('{"status":"ran","text":"ok","exitCode":0}\n'),
+    Buffer.from('{"status":"ran","status":"ran","text":"ok"}\n'), Buffer.from('{"status":"cancelled","note":"stop"}\n'),
+    Buffer.from(JSON.stringify({ status: "ran", text: "a".repeat(13000) }) + "\n"), Buffer.alloc(40_000, 65)];
+  host.handler = spec => {
+    if (host.specs.length % 2 === 1) {
+      spec.task!.output(Buffer.from("first"), "stderr");
+      spec.task!.output(Buffer.from("last"), "stdout");
+      return commandExit;
+    }
+    spec.task!.output(frames[host.specs.length / 2 - 1]!, "stdout");
+    return { ...commandExit, exitCode: 0 };
+  };
+  const { writer } = digestFixture(t, { backgroundLimits: { logBytes: 5 }, executors: { host, sandbox: new DummyToolExecutor() } });
+  const w = await writer("frame");
+  for (const _frame of frames) {
+    const { id } = await call(w, digestCommand);
+    const reply = await call(w, wait(id));
+    assert.equal(reply.state, "failed");
+    assert.equal(reply.exitCode, 7);
+    assert.equal(reply.tail, "firstlast");
+    assert.equal(reply.digest.source, "tail");
+    assert.ok(reply.digest.note);
+  }
+});
+
+test("without digest the reply still consists of the runner's original result", async t => {
+  const { sup, writer } = digestFixture(t, {});
+  const worker = await writer("plain");
+  const { id } = await call(worker, { ...spawn, command: "echo output; exit 7" });
+  const reply = await call(worker, wait(id));
+  const native = sup.refs.resolve("background", id);
+  const caller = { agentId: worker.agentId, generation: worker.generation, taskRunId: worker.taskRunId,
+    grants: { tools: ["bash"], shell: true, externalTools: [], repos: [], nesting: false, maxDepth: 1, network: false, isolation: "none" as const },
+    workdir: worker.init!.workdir as string, writableRoot: null, sandbox: null };
+  const task = sup.toolBroker.backgroundTask(caller, native);
+  assert.deepEqual(reply, { id, reason: "ended", ...task.runner.result() });
+  assert.deepEqual(await call(worker, { action: "read", id }), { id, ...task.runner.read(0, 8192) });
+  assert.deepEqual((await call(worker, { action: "list" })).tasks[0], { id, ...task.runner.summary() });
+  assert.deepEqual(await call(worker, { action: "terminate", id }), { id, ...task.runner.result() });
+});
