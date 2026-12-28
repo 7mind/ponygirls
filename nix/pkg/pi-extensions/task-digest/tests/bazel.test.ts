@@ -95,6 +95,12 @@ test("Bazel samples a large log, retaining earlier outcomes but details only for
   assert.match(stdout, /3 processes:/);
 });
 
+test("Bazel recovers a summary after sampling drops the closing test output rule", t => {
+  const { log, largeLog, run } = setup(t);
+  largeLog("==================== Test output for //app:long:\nnoise", log("test-timeout"));
+  assert.match(run(0).stdout, /TIMEOUT in 600.0s/);
+});
+
 test("Bazel bounds earlier outcomes and the final invocation's output", t => {
   const { log, digest } = setup(t);
   const output = digest(log("no-tests").repeat(11) + log("test-timeout") + "//app:target FAILED in 1.0s\n".repeat(500));

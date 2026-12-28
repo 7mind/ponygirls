@@ -103,13 +103,15 @@ function parse(xml, filename, scan) {
     if (token.open) {
       check(stack.length < MAX_DEPTH && (!root || parent));
       const name = token.open;
-      const frame = { name, attrs: token.attrs, counts: totals(), text: "" };
+      const ignored = parent?.ignored || name === "system-out" || name === "system-err";
+      const frame = { name, attrs: token.attrs, counts: totals(), text: "", ignored };
       if (!parent) root = frame;
       if (name === "testcase") frame.counts.tests = 1;
       stack.push(frame);
     } else if (token.close) {
       const frame = stack.pop();
       check(frame && token.close === frame.name);
+      if (frame.ignored) continue;
       const { name, attrs, counts } = frame;
       if (["testsuite", "testsuites", "testcase"].includes(name)) applyAttributes(counts, attrs);
       if (Object.hasOwn(OUTCOMES, name)) {

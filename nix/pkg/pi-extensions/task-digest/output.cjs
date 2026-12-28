@@ -49,7 +49,8 @@ class Scan {
       const newline = tail.indexOf(10);
       return [head.subarray(0, head.lastIndexOf(10) + 1), newline < 0 ? Buffer.alloc(0) : tail.subarray(newline + 1)];
     });
-    for (const chunk of chunks) {
+    for (const [index, chunk] of chunks.entries()) {
+      if (index > 0) yield null; // No continuity across the unsampled middle.
       for (let start = 0; start < chunk.length;) {
         if (this.expired()) return;
         const newline = chunk.indexOf(10, start);

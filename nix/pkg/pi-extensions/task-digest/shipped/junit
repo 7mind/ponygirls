@@ -29,7 +29,7 @@ function consider(path, logged) {
 
 function loggedFiles() {
   for (const line of scan.lines()) {
-    if (!line.includes(".xml")) continue;
+    if (line === null || !line.includes(".xml")) continue;
     for (const match of line.matchAll(/"([^"\n]+)"|'([^'\n]+)'|[^\s"'<>()[\],=;]+/g)) {
       if (!remaining || reports.full() || scan.expired()) return;
       const raw = match[1] ?? match[2] ?? match[0];

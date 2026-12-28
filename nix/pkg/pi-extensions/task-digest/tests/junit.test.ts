@@ -60,6 +60,14 @@ test("nested totals are not double counted; CDATA is literal and malformed files
   assert.doesNotMatch(stdout, /<failure\/>/);
 });
 
+test("embedded XML in system-out is not counted as test evidence", t => {
+  const { cwd, run } = workspace(t, "junit");
+  writeFileSync(join(cwd, "suite.xml"), "<testsuite><testcase/><system-out><failure>noise</failure></system-out></testsuite>");
+  const { stdout } = run(0);
+  assert.match(stdout, /1 tests, 0 failures/);
+  assert.doesNotMatch(stdout, /noise/);
+});
+
 test("without results JUnit requests fallback, including unreadable-only and unrelated XML", t => {
   const { cwd, run } = workspace(t, "junit");
   run(1);

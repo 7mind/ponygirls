@@ -100,6 +100,12 @@ const earlier = [];
 let omitted = 0;
 let testOutput = false;
 for (const raw of scan.lines()) {
+  if (raw === null) {
+    testOutput = false;
+    current.capturing = false;
+    current.pending = null;
+    continue;
+  }
   const line = clip(raw.replace(/^\(\d\d:\d\d:\d\d\) /, ""), LINE_BYTES);
   if (/^=+ Test output for /.test(line)) { testOutput = true; continue; }
   if (testOutput) {
