@@ -312,3 +312,32 @@ test("unconfirmed hook stop quarantines instead of turning a pass into gate_erro
   assert.deepEqual(h.notices().map(n => n.kind), ["quarantined", "ended"]);
   await assert.rejects(h.sup.sendMessage("governor", h.agentId, "task", "again", {}, "again"), /RECOVERY_OWNER_UNCONFIRMED/);
 });
+
+test("a moving HEAD during fingerprinting leaves no candidate commit and cannot launch the hook", async t => {
+  const h = await start(t, gate, "none");
+  const fingerprint = h.sup.fingerprintWorkspace.bind(h.sup);
+  h.sup.fingerprintWorkspace = (id, paths) => {
+    const result = fingerprint(id, paths);
+    h.sup.fingerprintWorkspace = fingerprint;
+    h.git("commit", "--allow-empty", "-qm", "concurrent edit");
+    return result;
+  };
+  await h.pass();
+  assert.equal(h.sup.gateController.inspect(h.taskRunId)!.candidate!.commit, undefined);
+  assert.equal(h.executor.specs.length, 0);
+  assert.equal(h.result()?.status, "not_started");
+  assert.deepEqual(terminals(h.sup, h.taskRunId), ["passed"]);
+  assert.equal(h.notices().length, 1);
+});
+
+test("a linked review adding a hook freezes the already verified workspace, not a stale commit", async t => {
+  const h = await start(t, gateSpec(), "none");
+  await h.freeze();
+  await h.decide(h.taskRunId, blocked);
+  assert.equal(h.sup.gateController.inspect(h.taskRunId)!.candidate!.commit, undefined);
+  const retry = await h.sup.manageGate("governor", { kind: "retry_review", taskRunId: h.taskRunId, candidateId: "candidate-1", gate }, "retry");
+  await drain();
+  await h.decide(retry.taskRunId, approve);
+  assert.deepEqual(h.executor.specs.map(job => job.env.PI_GATE_TASK_RUN_ID), [retry.taskRunId]);
+  assert.equal(h.executor.specs[0]!.env.PI_GATE_HEAD_COMMIT, h.base);
+});

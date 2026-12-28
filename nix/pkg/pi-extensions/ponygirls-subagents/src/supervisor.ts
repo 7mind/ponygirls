@@ -6500,11 +6500,12 @@ export class Supervisor implements GateHost {
 
   gateSuspended(): boolean { return this.suspended || this.disposed; }
 
-  candidateCommit(agentId: AgentId): CandidateCommit {
-    const rt = this.agents.get(agentId)!;
-    const allocation = this.effectiveAllocation(rt.record);
-    if (!allocation.git) throw err("INVALID", "onPassed requires a Git writer workspace");
-    return candidateCommit(allocation.git, !allocation.external && rt.record.grants.isolation !== "none");
+  candidateCommit(agentId: AgentId): CandidateCommit | undefined {
+    const { git, workdir } = this.effectiveAllocation(this.agents.get(agentId)!.record);
+    if (!git) return undefined;
+    const cwd = realDirectory(workdir), tree = realDirectory(git.workTree);
+    if (!cwd || !tree || !pathWithin(cwd, tree)) return undefined;
+    return candidateCommit(git);
   }
 
   private onPassedEnvironment(rt: AgentRuntime, candidate: CandidateRecord, check: NormalizedGateCheck): Record<string, string> {
@@ -6513,10 +6514,12 @@ export class Supervisor implements GateHost {
     const invalid = checkTimeoutError(check.id, check.timeoutMs, current);
     if (invalid) throw invalid;
     if (rt.record.desiredLifecycle !== "open" || rt.quarantined) throw err("CONFLICT", "writer closed or quarantined");
-    if (!candidate.commit?.clean || !candidate.baseCommit) throw err("CONFLICT", "candidate was not a clean commit at freeze");
+    if (!candidate.commit || !candidate.baseCommit) throw err("CONFLICT", "unverified commit at freeze");
+    if (!candidate.commit.clean) throw err("CONFLICT", "candidate was not a clean commit at freeze");
+    if (!this.workspaceMatches(rt.record.id, candidate)) throw err("CONFLICT", "candidate workspace changed before handover");
     const commit = this.candidateCommit(rt.record.id);
+    if (!commit || !commit.clean) throw err("CONFLICT", "cannot verify a clean workspace before handover");
     if (commit.head !== candidate.commit.head) throw err("CONFLICT", "candidate HEAD moved before handover");
-    if (!commit.clean || !this.workspaceMatches(rt.record.id, candidate)) throw err("CONFLICT", "candidate workspace changed before handover");
     return {
       PI_GATE_TASK_RUN_ID: candidate.taskRunId,
       PI_GATE_CANDIDATE_ID: candidate.candidateId,

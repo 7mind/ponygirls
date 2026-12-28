@@ -187,13 +187,14 @@ export interface CandidateCommit {
   clean: boolean;
 }
 
-/** Only an onPassed gate needs the exact commit, not just the fingerprinted delta. */
-export function candidateCommit(git: GitTree, managed: boolean): CandidateCommit {
-  verifyTree({ git, managed });
-  const head = worktreeGit(git.workTree, git.gitDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
-  if (!head.ok || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head.out.trim())) throw err("WORKSPACE_UNAVAILABLE", "unverified HEAD");
+/** Sample on both sides of fingerprinting; an unverified tree has no publishable commit. */
+export function candidateCommit(git: GitTree): CandidateCommit | undefined {
+  try { verifyTree({ git, managed: false }); }
+  catch { return undefined; }
   const status = worktreeGit(git.workTree, git.gitDir, ["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=none"]);
-  if (!status.ok) throw err("WORKSPACE_UNAVAILABLE", "cannot determine whether candidate is committed");
+  if (!status.ok) return undefined;
+  const head = worktreeGit(git.workTree, git.gitDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (!head.ok || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head.out.trim())) return undefined;
   return { head: head.out.trim(), clean: status.out.length === 0 };
 }
 

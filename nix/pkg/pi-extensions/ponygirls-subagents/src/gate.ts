@@ -245,7 +245,7 @@ export interface GateHost {
   fingerprintWorkspace(agentId: AgentId, promisedOutputs: string[]): WorkspaceFingerprint;
   /** Check execution carries the EXPECTED task run: admission verifies identity/nonterminal before intent/execution. */
   runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck, passing?: CandidateRecord): Promise<GateCheckResult>;
-  candidateCommit(agentId: AgentId): CandidateCommit;
+  candidateCommit(agentId: AgentId): CandidateCommit | undefined;
   gateSuspended(): boolean;
   settleGatedTask(agentId: AgentId, taskRunId: TaskRunId, outcome: string, detail: string): void;
   /** A linked retry/bypass run becomes the agent's current task run. */
@@ -556,15 +556,24 @@ export class GateController {
     };
   }
 
+  private frozenCommit(agentId: AgentId, before: CandidateCommit | undefined): CandidateCommit | undefined {
+    if (!before) return undefined;
+    const after = this.host.candidateCommit(agentId);
+    if (!after || after.head !== before.head) return undefined;
+    return { head: before.head, clean: before.clean && after.clean };
+  }
+
   /** Called by the supervisor when an eligible gated main execution settles. */
   candidateSettled(agentId: AgentId, taskRunId: TaskRunId, generation: number, resultText: string): void {
     const task = this.tasks.get(taskRunId);
     if (!task || task.terminal || task.agentId !== agentId) return;
     try {
       // Freeze the candidate: fingerprint the paused workspace now.
+      const before = task.spec.onPassed ? this.host.candidateCommit(agentId) : undefined;
       const fingerprint = this.host.fingerprintWorkspace(agentId, task.spec.promisedOutputs);
+      const commit = this.frozenCommit(agentId, before);
       const candidate: CandidateRecord = {
-        ...(task.spec.onPassed ? { commit: this.host.candidateCommit(agentId) } : {}),
+        ...(commit ? { commit } : {}),
         candidateId: `candidate-${task.roundsAdmitted + 1}`,
         taskRunId,
         generation,
@@ -1075,11 +1084,12 @@ export class GateController {
       throw err("NOT_FOUND", `candidate ${candidateId} not recorded for this run`);
     }
     if (!this.host.quiescent(prior.agentId)) throw err("CONFLICT", "actor/workspace not quiescent");
+    const before = spec.onPassed ? this.host.candidateCommit(prior.agentId) : undefined;
     if (!this.host.workspaceMatches(prior.agentId, prior.candidate)) {
       throw err("CONFLICT", "candidate no longer matches current workspace; submit current work as a new task");
     }
     const taskRunId = randomUUID();
-    const commit = spec.onPassed ? prior.candidate.commit ?? this.host.candidateCommit(prior.agentId) : undefined;
+    const commit = this.frozenCommit(prior.agentId, before);
     const sameReviewers = JSON.stringify(spec.reviewers) === JSON.stringify(prior.spec.reviewers);
     const reviewerIds = sameReviewers ? [...prior.reviewerIds] : this.host.createReviewerPanel(prior.agentId, taskRunId, spec);
     this.host.runStore.append("gate.registered", {
