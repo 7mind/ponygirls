@@ -7,7 +7,7 @@ import test from "node:test";
 import { EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
 import { Type, type TSchema } from "typebox";
-import { childToolSpec } from "../src/tools.ts";
+import { childToolSpec, MAX_TOOL_SET_DESCRIPTION_CHARS } from "../src/tools.ts";
 import { promptCacheWindowMs } from "../src/cache-window.ts";
 import { HISTORY_CHANNEL, type HistoryFeed } from "../src/history.ts";
 import { existsSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -28,7 +28,7 @@ type ToolExecute = (id: string, params: unknown, signal: AbortSignal | undefined
 
 type Handler = (event: unknown, ctx: unknown) => Promise<void>;
 
-type Schema = { properties?: Record<string, Schema>; items?: Schema; anyOf?: Schema[] };
+type Schema = { description?: string; properties?: Record<string, Schema>; items?: Schema; anyOf?: Schema[] };
 
 async function loadExtension(agentDir: string): Promise<{ tools: Map<string, ToolExecute>; schemas: Map<string, Schema>; descriptions: Map<string, string>; commands: Map<string, string>; handlers: Map<string, Handler>; sent: Submission[]; ctx: unknown; events: EventEmitter; active: string[] }> {
   process.env["PI_CODING_AGENT_DIR"] = agentDir;
@@ -380,6 +380,39 @@ test("a reload handoff that is never reattached retires its supervisor lease", a
     if (replacement) await replacement.handlers.get("session_shutdown")!({ reason: "quit" }, replacement.ctx);
     rmSync(agentDir, { recursive: true, force: true });
   }
+});
+
+test("spawn schema stays bounded and stable across equivalent catalogs, including long names and defaults", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-tool-catalog-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const describe = async (names: string[]) => {
+    const toolSets = Object.fromEntries(names.map(name => [name, ["*"]]));
+    writeFileSync(join(dir, "subagents-policy.json"), JSON.stringify({ toolSets, defaultToolSets: names }));
+    const ext = await loadExtension(dir);
+    const description = ext.schemas.get("spawn_agent")!.properties!["tools"]!.description!;
+    assert.ok(description.length <= MAX_TOOL_SET_DESCRIPTION_CHARS);
+    return description;
+  };
+  const names = ["a".repeat(5000), ...Array.from({ length: 500 }, (_, i) => `tool-${i}`)];
+  const initial = await describe(names);
+  assert.equal(await describe(names.reverse()), initial);
+  assert.notEqual(await describe([]), initial);
+});
+
+test("incoming policy fingerprint replaces a supervisor retained under an earlier tool contract", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-tools-reload-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const first = await loadExtension(dir);
+  await first.handlers.get("session_start")!({}, first.ctx);
+  await first.handlers.get("session_shutdown")!({ reason: "reload" }, first.ctx);
+  // The outgoing version did not see the change when it chose to retain this tree.
+  writeFileSync(join(dir, "subagents-policy.json"), JSON.stringify({ toolSets: { incoming: ["*"] } }));
+  const second = await loadExtension(dir);
+  t.after(() => second.handlers.get("session_shutdown")!({ reason: "quit" }, second.ctx));
+  await second.handlers.get("session_start")!({ reason: "reload" }, second.ctx);
+  const result = await second.tools.get("spawn_agent")!("unknown", { task_name: "test", profile: "reader", message: "work", tools: ["missing"] }, undefined, undefined, second.ctx);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0]!.text, /INVALID.*incoming/);
 });
 
 test("a policy-changing reload replaces the supervisor and applies new limits", async () => {

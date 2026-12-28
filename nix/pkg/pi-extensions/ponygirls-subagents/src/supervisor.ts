@@ -40,7 +40,7 @@ import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./pro
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
 import { BwrapToolExecutor, HostToolExecutor, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
-import { backgroundArgs, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
+import { backgroundArgs, toolSetDescription, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
 import type {
   AgentId,
   AgentRecord,
@@ -3079,6 +3079,7 @@ export class Supervisor implements GateHost {
       tools,
       resultLimit: rt.record.resultLimit,
       externalTools: externalDefs,
+      ...(tools.includes("spawn_agent") ? { toolSetsDescription: toolSetDescription(this.policy) } : {}),
       restore: rt.pendingRestore,
     };
   }
