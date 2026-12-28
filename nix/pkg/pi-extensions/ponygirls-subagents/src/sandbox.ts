@@ -66,6 +66,7 @@ export interface SandboxView {
 export interface TaskStream {
   signal: AbortSignal;
   launched(): void;
+  /** The group is empty. The executor must now resolve within a bounded time, even with open pipes. */
   draining(): void;
   output(bytes: Buffer): void;
 }
@@ -286,7 +287,8 @@ function runTaskProcess(
         // Only host groups are watched from exit, independently of inherited output pipes.
         clearTimeout(deadline);
         stream.draining();
-        drain = setTimeout(() => finish(true, true), TASK_DRAIN_GRACE_MS);
+        // If the event loop stalled through the grace, poll once for already-buffered input before closing.
+        drain = setTimeout(() => setImmediate(() => finish(true, true)), TASK_DRAIN_GRACE_MS);
       }
     };
     child.once("exit", () => {
