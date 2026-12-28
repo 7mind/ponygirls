@@ -78,12 +78,20 @@ def stress():
         yield "|".join(rows)
 
 
-def pilot():
-    for line in Path(__file__).with_name("pilot.txt").read_text().splitlines():
+def authored(filename):
+    for line in Path(__file__).with_name(filename).read_text().splitlines():
         if line.startswith("# "):
             group = line[2:]
         else:
             yield group, line
+
+
+def holdout():
+    yield from authored("holdout.txt")
+
+
+def pilot():
+    yield from authored("pilot.txt")
     for spec in stress():
         yield "Stress", spec
 
@@ -104,8 +112,9 @@ def examples(rows):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--requests", action="store_true")
+    parser.add_argument("--holdout", action="store_true")
     args = parser.parse_args()
-    for example in examples(pilot()):
+    for example in examples(holdout() if args.holdout else pilot()):
         if args.requests:
             example = {k: example[k] for k in ("key", "system", "payload")}
         print(compact(example))

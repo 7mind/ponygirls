@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from itertools import accumulate
 from pathlib import Path
 
-from corpus import compact, digest, examples, pilot
+from corpus import compact, digest, examples, holdout, pilot
 
 
 def require(condition, reason):
@@ -122,7 +122,8 @@ def report(cases, results):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directories", type=Path, nargs="+")
+    parser.add_argument("--holdout", action="store_true")
     args = parser.parse_args()
-    cases = list(examples(pilot()))
+    cases = list(examples(holdout() if args.holdout else pilot()))
     for directory in args.directories:
         print(compact({"arm": directory.name, **report(cases, load_run(directory, cases))}))

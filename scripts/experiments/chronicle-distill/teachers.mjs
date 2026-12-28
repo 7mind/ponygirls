@@ -11,6 +11,10 @@ const MODELS = new Map([
   ['deepseek', ['tokenfactory', 'deepseek-ai/DeepSeek-V4-Pro-0813', 'medium']],
   ['reference', ['tokenfactory', 'Qwen/Qwen3.8-27B', 'off']],
 ]);
+const JUDGES = new Map([
+  ['kimi', ['tokenfactory', 'moonshotai/Kimi-K3.1-Pro', 'medium']],
+  ['glm', ['tokenfactory', 'zai-org/GLM-5.4', 'medium']],
+]);
 const MAX_DELTAS = 256 * 1024, MAX_TEXT = 64 * 1024, DEADLINE_MS = 180_000;
 const PARALLEL = 4;
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -82,13 +86,19 @@ async function label({ registry, model }, reasoning, request) {
 }
 
 async function main() {
-  const [arm, out, split] = process.argv.slice(2);
-  if (!MODELS.has(arm) || !out || !['pilot', 'train'].includes(split) || process.argv.length !== 5) {
+  const [arm, out, split, source] = process.argv.slice(2);
+  const review = split === 'judge' || split === 'judge-students';
+  const models = review ? JUDGES : MODELS;
+  const scripts = new Map([['pilot', './corpus.py'], ['train', './training.py'],
+    ['judge', './judge.py'], ['judge-students', './judge.py']]);
+  if (!models.has(arm) || !out || !scripts.has(split) || process.argv.length !== (review ? 6 : 5)) {
     throw Error('usage');
   }
-  const [backend, id, reasoning] = MODELS.get(arm);
-  const file = fileURLToPath(new URL(split === 'pilot' ? './corpus.py' : './training.py', import.meta.url));
-  const raw = execFileSync('python3', [file, '--requests'], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+  const [backend, id, reasoning] = models.get(arm);
+  const file = fileURLToPath(new URL(scripts.get(split), import.meta.url));
+  const args = review ? [file, source, '--requests', arm] : [file, '--requests'];
+  if (split === 'judge-students') args.push('--students');
+  const raw = execFileSync('python3', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
   const requests = raw.trimEnd().split('\n').map(line => JSON.parse(line));
   if (!requests.length || requests.length > 512 || requests.some(r => Object.keys(r).sort().join() !== 'key,payload,system' ||
       sha(JSON.stringify([r.system, r.payload])) !== r.key || Buffer.byteLength(r.payload) > 160 * 1024)) throw Error('corpus');

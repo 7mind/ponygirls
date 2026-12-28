@@ -1,6 +1,6 @@
 # Chronicle annotation distillation pilot
 
-This standalone experiment asks whether a small instruction model can learn to separate work from runtime noise, find task changes, and produce compact annotations. It uses **only synthetic conversations**. It does not read Chronicle, change the indexer, grade summary truth automatically, or measure retrieval or Arc throughput. Keep labels and adapters internal. Use a fresh private output directory outside the repository. Never point a model at private transcripts by substituting them for the fixtures.
+This standalone experiment asks whether a small instruction model can learn to separate work from runtime noise, find task changes, and produce compact annotations. It uses **only synthetic conversations**. It does not read Chronicle, change the indexer, or measure retrieval or Arc throughput. Independent models can flag factual discrepancies; they do not establish ground truth. Keep labels and adapters internal. Use a fresh private output directory outside the repository. Never point a model at private transcripts by substituting them for the fixtures.
 
 ## What counts
 
@@ -26,7 +26,20 @@ python3 score.py "$out"/pilot-{astra,sol,deepseek,reference}
 python3 review.py "$out"
 ```
 
-A failed call produces a nonzero exit. Inspect failures, never repeat them to obtain a better result. A completed run can include failures. Missing end records or unanswered windows stop the comparison. For a human review give the reader `blind.txt`, not `key.json`. The three candidates are shuffled separately per case. The reference is hosted Qwen3.8-27B with reasoning requested off, not a local quantization.
+A failed call produces a nonzero exit. Inspect failures, never repeat them to obtain a better result. A completed run can include failures. Missing end records or unanswered windows stop the comparison. `review.py` exports anonymous answers for inspection; the decoding key is separate. The reference is hosted Qwen3.8-27B with reasoning requested off, not a local quantization.
+
+### Independent summary checks
+
+Use `first` for the original synthetic results and `second` for a fresh private directory. Only use the known teacher runs produced above. These two **live** runs submit synthetic sources and candidate summaries, never tags, scores, model names or answer keys. The candidates change position between judges. Neither judge is a candidate. They grade summaries collectively per window for lost facts or unsupported claims. A valid context-only answer has no summaries; an invalid candidate is unavailable, not an empty answer.
+
+```bash
+for judge in kimi glm; do
+  timeout 1800 node teachers.mjs "$judge" "$second" judge "$first"
+done
+python3 judge.py "$first" --results "$second"
+```
+
+Each judge also gets eight anonymous controls, each containing a faithful summary, a material omission and a false claim. Require at least six triples separated correctly (clean vs defective) and valid main verdicts on at least 95% of windows per judge for `calibrated`. An incomplete run cannot be scored. A missing or malformed verdict counts as unknown for the whole window. `both-flag` means both found some defect, not necessarily the same one. Report the two votes separately even when both pass calibration.
 
 ## Students
 
@@ -55,4 +68,28 @@ for size in 4 9; do
 done
 ```
 
-`training.py` supplies 16 domains × 10 templates, disjoint by input from the pilot. Only exact teacher partitions enter training; fewer than 90% stops the run. Inspect rejected cases for whole patterns disappearing. Accepted summaries are still unverified. Both students use the same order, batch size, two epochs and rank-8 LoRA. The 9B recomputes activations to fit. Only answer tokens and the end marker contribute to loss. Generation uses BF16 text weights, local PyTorch kernels, non-thinking chat templates, greedy decoding and at most 512 new tokens. A length stop is a miss. Pass the pinned local base explicitly to reload the adapter; PEFT records the original training path in its metadata. Neither these models nor the teacher screen runs Chronicle’s production parser.
+`training.py` supplies 16 domains × 10 templates, disjoint by input from the pilot. The original recipe trains only on exact teacher partitions; fewer than 90% stops the run. Inspect rejected cases for whole patterns disappearing. Accepted summaries are still unverified. Both students use the same order, batch size, two epochs and rank-8 LoRA. The 9B recomputes activations to fit. Only answer tokens and the end marker contribute to loss. Generation uses BF16 text weights, local PyTorch kernels, non-thinking chat templates, greedy decoding and at most 512 new tokens. A length stop is a miss. Pass the pinned local base explicitly to reload the adapter; PEFT records the original training path in its metadata. Neither these models nor the teacher screen runs Chronicle’s production parser.
+
+## Matched 4B follow-up
+
+Freeze `corpus.py --holdout` before training. Its 80 new windows are independent of the 100 diagnostic windows used to identify the failure pattern. The first 24 mix runtime and work within messages. Compare exactness across all windows, then the mixed subset, invalid answers, omissions, noise and individual regressions. Use the same prompt, scorer, base, template, seed, batch size, learning rate, epochs and generation settings. No new teacher calls are needed.
+
+`mixed.py` keeps exact teacher labels and supplies authored targets only for the known mixed pattern that the filter rejected. It never rewrites an evaluation answer. An unresolved label or teacher acceptance below 90% stops training. Both recipes add 320 authored examples spanning 16 more domains. For 128 of these, `separate` puts the same sections into separate messages with their original roles instead of newline-delimited sections. The two arms have matching section text, intended tasks and summaries; packing changes input length and target coordinates. Both use activation checkpointing. Differences from the first adapter also include more optimizer updates; the matched pair, not the original adapter, isolates layout.
+
+```bash
+set -eu
+model="$models/Qwen3.5-4B"
+timeout 1200 python3 student.py "$model" "$second/fresh-first" --adapter "$first/adapter-4" --holdout
+for recipe in separate mixed; do
+  a="$second/adapter-$recipe"
+  timeout 1800 python3 student.py "$model" "$a" --labels "$first/train-astra" --recipe "$recipe"
+  timeout 1200 python3 student.py "$model" "$second/fresh-$recipe" --adapter "$a" --holdout
+  timeout 1800 python3 student.py "$model" "$second/pilot-$recipe" --adapter "$a"
+done
+python3 score.py --holdout "$second"/fresh-{first,separate,mixed}
+python3 score.py "$first/tuned-4" "$second"/pilot-{separate,mixed}
+```
+
+Use the actual first adapter and evaluation directory names if different. `pairs.json` records which answers came from the teacher, the corrections and the authored additions. Treat the synthetic cases as development data for any later tuning.
+
+For the same independent review of the three student runs, use `timeout 1800 node teachers.mjs "$judge" "$second" judge-students "$second"` with each of `kimi` and `glm`, then `python3 judge.py "$second" --students --results "$second"`. These are additional live judgments, not training labels. Compare only valid, commonly graded windows when attributing differences to summary quality rather than partition validity.
