@@ -66,6 +66,7 @@ export interface SandboxView {
 export interface TaskStream {
   signal: AbortSignal;
   launched(): void;
+  draining(): void;
   output(bytes: Buffer): void;
 }
 
@@ -96,6 +97,7 @@ function decodeAccessDirectory(bytes: Buffer): ToolJobResult["accessDirectory"] 
 
 export interface ToolJobResult {
   stopConfirmed?: boolean;
+  detachedOutput?: true;
   accessDirectory?: AccessDirectory & { cwd: string };
   operationId: string;
   exitCode: number | null;
@@ -200,6 +202,8 @@ async function cancelJob(running: Map<string, ChildProcess>, operationId: string
 
 export const TASK_STOP_BOUND_MS = 5_000;
 const GROUP_POLL_MS = 25;
+// Drain the group's final buffered writes without letting an escaped pipe holder delay completion indefinitely.
+const TASK_DRAIN_GRACE_MS = 1_000;
 
 /** A zombie cannot write again. In particular PID 1 inside a container need not reap promptly. */
 function groupStopped(pid: number): boolean {
@@ -243,21 +247,24 @@ function runTaskProcess(
     child.stdio[3]?.on("data", (data: Buffer) => { info += data.toString(); });
     let fault = "";
     let exited = false;
+    let closed = false;
+    let drain: ReturnType<typeof setTimeout> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let poll: ReturnType<typeof setTimeout> | undefined;
     let done = false;
-    const finish = (stopConfirmed: boolean) => {
+    const finish = (stopConfirmed: boolean, detachedOutput?: true) => {
       if (done) return;
       done = true;
       clearTimeout(deadline);
+      clearTimeout(drain);
       clearTimeout(poll);
       stream.signal.removeEventListener("abort", stop);
-      if (!stopConfirmed) {
+      if (!stopConfirmed || detachedOutput) {
         for (const pipe of child.stdio) pipe?.destroy();
         child.unref();
       }
       resolve({ operationId, exitCode: child.exitCode, signal: child.signalCode, stdout: "", stderr: fault,
-        timedOut: stream.signal.reason === "timeout", truncated: false, stopConfirmed });
+        timedOut: stream.signal.reason === "timeout", truncated: false, stopConfirmed, ...(detachedOutput ? { detachedOutput } : {}) });
     };
     const bound = () => { deadline ??= setTimeout(() => finish(false), TASK_STOP_BOUND_MS); };
     const stop = () => {
@@ -270,18 +277,34 @@ function runTaskProcess(
       pipe!.on("data", stream.output);
       pipe!.on("error", (e) => { fault = e.message; stop(); });
     }
+    const confirm = () => {
+      if (child.pid !== undefined && !(group ? groupStopped(child.pid) : namespaceStopped(info))) {
+        poll = setTimeout(confirm, GROUP_POLL_MS);
+      } else if (closed) {
+        finish(true);
+      } else {
+        // Only host groups are watched from exit, independently of inherited output pipes.
+        clearTimeout(deadline);
+        stream.draining();
+        drain = setTimeout(() => finish(true, true), TASK_DRAIN_GRACE_MS);
+      }
+    };
     child.once("exit", () => {
       exited = true;
       bound();
-      if (group) signalJob(child, "SIGKILL", true);
+      if (group) {
+        signalJob(child, "SIGKILL", true);
+        if (!done) confirm();
+      }
     });
     child.once("close", () => {
       if (done) return;
+      closed = true;
+      if (group && exited) {
+        if (drain) finish(true);
+        return;
+      }
       bound();
-      const confirm = () => {
-        if (child.pid === undefined || (group ? groupStopped(child.pid) : namespaceStopped(info))) finish(true);
-        else poll = setTimeout(confirm, GROUP_POLL_MS);
-      };
       confirm();
     });
     stream.signal.addEventListener("abort", stop, { once: true });
