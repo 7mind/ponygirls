@@ -373,7 +373,14 @@ logout preserves bearer credentials while revoking their existing bound grants.
 
 Only actual browser sessions enable path-mode document-navigation exchange for
 an internal artifact grant. Raw content routes and content commands cannot use
-management cookies; subdomain content never receives host-only dashboard cookies.
+management cookies; subdomain content never receives host-only dashboard cookies,
+and a session authorises nothing on an artifact's host. There a document
+navigation without a grant is sent to the dashboard's open address
+(`/?open=<id>&next=<path>`, `CONTRACT.md` §7.3.2), which hands the grant over
+once a session exists. That address is a path and query of the sign-in origin
+without a fragment, so it is the `returnTo` of a provider sign-in started on it
+and the callback returns the browser to it; over 512 characters the return is
+to `/`.
 Content grants keep their existing finite expiry and artifact/password/credential
 bindings. Redemption, metadata delivery and each content open revalidate the
 current session/runtime/configured token using the **same caller transaction**

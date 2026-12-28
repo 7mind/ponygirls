@@ -3,7 +3,7 @@
  * passwords stay transient. No HTML injection; account surfaces belong to account.js.
  */
 import * as current from "./current-protocol.js";
-import { ID_RE, NEW_TAB_NOTE, LIST_ROUTES, MODELS_PREFIX, routeAddress, modelsFragment, workspaceAddress, domHelpers, errorLabel, bytes, expired, contentUrl, createConnection } from "./common.js";
+import { ID_RE, NEW_TAB_NOTE, LIST_ROUTES, MODELS_PREFIX, routeAddress, modelsFragment, workspaceAddress, domHelpers, errorLabel, bytes, expired, contentUrl, openRequest, createConnection } from "./common.js";
 import { createOverlays } from "./overlays.js";
 import { createDetail } from "./detail.js";
 import { createUpload } from "./upload.js";
@@ -638,6 +638,16 @@ function expressionInput(input, list, change, compositionChange) {
     }
     $("login-section").hidden = false;
   }
+  // An open address (common.js) is acted on once a session exists and leaves the address at once. Until then the
+  // address keeps it: it is also the return path of a provider sign-in.
+  function takeOpenRequest() {
+    var request = openRequest(window.location.search);
+    if (request === null) { return; }
+    if (request.invalid) {
+      window.history.replaceState(null, "", window.location.pathname);
+      overlays.inform("Not an artifact's address", ["The link that led here names no artifact to open. Nothing was opened."], false);
+    } else { detail.openAt(request.id, request.next); }
+  }
   function checkSession() {
     var epoch = ctx.sessionEpoch;
     $("session-section").hidden = false;
@@ -663,7 +673,7 @@ function expressionInput(input, list, change, compositionChange) {
       $("main").after(outlet);
       showUsersEntry(epoch, body.user_id);
       showModelsEntry(epoch);
-      updateControls(); handleRoute();
+      updateControls(); takeOpenRequest(); handleRoute();
       if (capabilities === null) { checkHostingMode(); }
       return true;
     }).catch(function (error) {

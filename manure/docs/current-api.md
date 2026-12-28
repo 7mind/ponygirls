@@ -223,7 +223,11 @@ These are current routes, not retained legacy management APIs:
 * HTML navigation uses URL-encoded form adapters `POST /__manure/unlock`,
   `/__manure/grant`, `/__manure/logout` and API `/api/current/login` and
   `/api/current/logout`, with the same Origin/auth checks as their typed
-  commands and 303 to the canonical root. These exist because cross-origin
+  commands and 303 to the canonical root. The `/__manure/grant` form may
+  carry `next`, a path of the artifact: its 303 is then to
+  `/__manure/continue<next>`, and `GET /__manure/continue/<path>` answers
+  303 to the path with a grant that holds and a 401 page without one
+  (CONTRACT §7.3.2). These exist because cross-origin
   browser navigation cannot submit application/json; they are not alternate
   JSON management DTOs. Only `application/x-www-form-urlencoded` is admitted.
 * No JSON `GET /__manure/manifest` alternate: use ContentCommand.GetManifest.
@@ -243,9 +247,13 @@ An already valid content grant needs no exchange. Missing Fetch Metadata does
 not opt in; fetches, raw/file endpoints, content APIs and management bearers do
 not gain this session fallback. A supplied Origin must exactly match the API
 origin; existing human/session, rate, visibility and revocation checks apply.
-This does not restore path-mode origin isolation. Subdomain mode is unchanged:
-its host-only dashboard cookie is not shared with content hosts; use dashboard
-Open's one-time POST handoff (or an existing content grant).
+This does not restore path-mode origin isolation. In subdomain mode the
+host-only dashboard cookie is not shared with content hosts and no session is
+exchanged there: a document navigation to an internal artifact without a grant
+is answered 303 to the dashboard's open address `/?open=<id>&next=<path>`,
+which does Open's one-time POST handoff and continues to the path. On the API
+origin `GET /view/<id>...` is answered 308 to the artifact's own host
+(CONTRACT §7.3.2).
 
 ## Catalogue requirements and open matching regression
 

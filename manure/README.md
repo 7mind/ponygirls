@@ -176,7 +176,11 @@ Set JSON `"content_mode": "path"`; `content_suffix` may then be omitted
 (no dummy suffix). In Nix set `smind.services.manure.contentMode = "path";`
 and omit `contentSuffix`. Only the API hostname/certificate is needed; the
 managed proxy creates no wildcard content vhost. The setting is explicit;
-there is no automatic fallback from subdomain mode. A path-mode API hostname
+there is no automatic fallback from subdomain mode. After a switch from path
+mode to subdomain mode, a stored address `https://<api-origin>/view/<id>/…`
+still leads on: `GET` answers `308` to `https://<id>.<content-suffix>/…` with
+the rest of the path and the query unchanged, for every id and without a
+lookup (other methods stay `404`; CONTRACT §7.3.2). A path-mode API hostname
 must not start with a 32-lowercase-hex artifact-ID label: such ambiguous
 configurations are rejected so existing subdomain URLs keep their meaning.
 
@@ -567,6 +571,16 @@ to `#/artifact/<id>?open`: that tab (signing in first when needed) shows the art
 form-POSTs it to the content endpoint (isolated origin in default subdomain mode only); a refused grant is reported on
 that page. Click, keyboard, middle-click, "open in new tab" and a copied link address all take this path. When content
 hosting is unavailable, no working link is advertised.
+
+In subdomain mode an internal artifact's own address opens too (CONTRACT §7.3.2). A browser that navigates to
+`https://<id>.<content-suffix>/<page>` without a grant is sent to the dashboard at `/?open=<id>&next=<page>`. Signed in,
+the dashboard obtains the one-time grant and form-POSTs it with the page; the artifact's host redeems it and leads through
+`/__manure/continue/<page>` to the page. Signed out, the dashboard shows its sign-in first, by password or by a provider,
+and then does the same. Only the path is carried: a query or fragment of the address is dropped. After a provider sign-in
+an address whose `/?open=…` form is longer than 512 characters returns to the dashboard's start (open the link again),
+and for a path whose form would pass 2048 characters the artifact's host answers `401` as before. A browser that does not
+keep the artifact host's cookie ends on a `401` page of `/__manure/continue/…` with one link, not in a loop. Requests that
+are no document navigation (scripts, frames, command-line clients) get `401 grant-required` as before.
 All configured users can manage all artifacts; the sidebar is an access filter, not an ownership boundary.
 
 **Quick upload:** after logging in, paste a screenshot (Ctrl+V) or drop files
@@ -599,7 +613,8 @@ management cookie can be sent. An expired/revoked content cookie does not block
 that exchange. Without a dashboard session the retry shows a sign-in link to
 the artifact details, not a loop. Raw/download and content API requests still
 require their own content authorization; External links still ask for a password.
-Subdomain hosting does not share the management session.
+Subdomain hosting does not share the management session: an artifact's host reads no management credential, and a
+document navigation without a grant is sent to the dashboard instead (above).
 
 Ready artifacts have an **Access mode** selector in details. Any configured
 user can change Internal, External, or Public access; Public changes require
@@ -913,6 +928,14 @@ No host/DNS/deployment change is implied here — operator configuration only.
   `Referrer-Policy: strict-origin`, while API JSON/dynamic responses
   **and** uploaded untrusted bytes keep `no-referrer`. `Origin: null`
   is never accepted anywhere, and no secret ever travels in a URL.
+- Opening needs no click, in either mode. A signed-in browser that is sent to an internal artifact's address
+  (to the dashboard's Open link or `/?open=…` address in subdomain mode) obtains the grant and shows the artifact. Any
+  site can send a browser there. In subdomain mode it cannot read what opens, and the artifact's script reaches its own
+  artifact only, with a grant bound to the viewer (in an editable artifact its edits carry the viewer's user id); in path
+  mode the script reaches the viewer's whole session. Two residuals of subdomain mode (CONTRACT §5.6): an artifact's
+  script can capture a grant for its own artifact with a service worker on its own origin and use it elsewhere for up
+  to 24 h (not fixed); and a signed-out person who follows a link and signs in, by password or now also by a provider,
+  lands on the artifact with no further click, where a page can imitate a sign-in.
 - Sharing, plainly: every registered user sees and deletes every
   artifact; external passwords revoke by rotation (also kills grant
   cookies); TTL expiry cuts auth immediately, sweeper deletes later.
