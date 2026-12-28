@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, linkSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { COPY_TIMEOUT_MS, GitCheckout, InMemoryCheckout, ReviewCopies, reviewCopyPrompt, type Checkout } from "../src/review-copy.ts";
+import { MemoryIdStore } from "../../model-ids.ts";
+import { AgentReferences } from "../src/references.ts";
 import { FileRunStore } from "../src/store.ts";
 import { MAX_TEXT_BYTES } from "../src/protocol.ts";
 import { BASH_MAX_TIMEOUT_MS, REVIEW_FILE_SCRIPTS, TOOL_RESULT_MAX } from "../src/tools.ts";
@@ -142,7 +144,8 @@ test("reviewer file jobs permit edits in the copy but deny absolute, relative, s
 function fixture(t: TestContext, reviewCheckout?: Checkout) {
   const dir = testDir("run-supervisor-");
   const repo = repository();
-  const open = () => mkSup({ dir, store: new FileRunStore(dir, "root-1"), reviewCheckout, workspace: new GitWorkspaceManager(),
+  const refs = new AgentReferences(new MemoryIdStore().scope("root-1"));
+  const open = () => mkSup({ dir, refs, store: new FileRunStore(dir, "root-1"), reviewCheckout, workspace: new GitWorkspaceManager(),
     governor: () => ({ ...testGovernor(), cwd: repo }), policy: p => {
       p.repos = [{ repoId: "repo", checkoutPath: repo, readRoots: [repo], allowWriters: true },
         { repoId: "hidden", checkoutPath: repo, readRoots: [], allowWriters: true }];
@@ -247,4 +250,141 @@ test("sandbox binds only the copy writable and falls back if the writer cannot r
     await until(() => terminals(h.sup, a.taskRunId).length > 0);
     assert.deepEqual(terminals(h.sup, a.taskRunId), ["succeeded"]);
   }
+});
+
+for (const reason of ["dirty", "untracked", "failure", "timeout"] as const) test(`${reason} falls back to a recorded read-only review without failing the gate`, async t => {
+  const checkout = new InMemoryCheckout();
+  const started = Promise.withResolvers<void>();
+  checkout.handler = async (_dir, _objects, _head, signal) => {
+    started.resolve();
+    if (reason === "timeout") await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve()));
+    else throw new Error("untrusted failure text");
+  };
+  const h = fixture(t, checkout);
+  const run = await h.sup.spawn("governor", { ...writer, gate: running }, "work");
+  if (reason === "dirty" || reason === "untracked") writeFileSync(join(h.repo, reason === "dirty" ? "tracked" : "new"), "not committed");
+  if (reason === "timeout") t.mock.timers.enable({ apis: ["setTimeout"] });
+  h.workers[0]!.settle();
+  if (reason === "timeout") {
+    await started.promise;
+    t.mock.timers.tick(COPY_TIMEOUT_MS);
+    t.mock.timers.reset();
+  }
+  const w = await reviewer(h, run.taskRunId, 0, 1);
+  assert.equal(w.init!.workdir, h.repo);
+  assert.equal((await w.call("bash", { command: "true" })).isError, true);
+  assert.equal((await w.call("write", { path: "test", content: "no" })).isError, true);
+  const row = records(h)[0]!;
+  assert.equal(row.copied, false);
+  assert.match(String(row.reason), reason === "timeout" ? /timed out/ : reason === "failure" ? /failed/ : /untracked/);
+  assert.ok(w.initText!.includes(String(row.reason)));
+  await w.decide(approve("candidate-1"));
+  await until(() => terminals(h.sup, run.taskRunId).length === 1);
+  assert.deepEqual(terminals(h.sup, run.taskRunId), ["passed"]);
+  const report = (sup: Fixture["sup"]) => {
+    const reply = sup.read("governor", run.agentId, "reviews", 0, 1, null);
+    assert.ok(JSON.stringify(reply).length <= TOOL_RESULT_MAX);
+    return reply.result!.text;
+  };
+  const live = report(h.sup);
+  assert.ok(live.includes(String(row.reason)));
+  assert.ok(!live.includes("untrusted failure text"));
+  await h.sup.shutdown();
+  const reopened = h.open();
+  t.after(() => reopened.sup.shutdown());
+  assert.equal(report(reopened.sup), live);
+});
+
+test("adding run at retry cannot substitute a later clean commit for an unknown candidate HEAD", async t => {
+  const h = fixture(t);
+  const a = await h.sup.spawn("governor", { ...writer, gate: gateSpec() }, "work");
+  h.workers[0]!.settle();
+  const original = await reviewer(h, a.taskRunId, 0, 1);
+  await original.decide(approve("candidate-1"));
+  await until(() => terminals(h.sup, a.taskRunId).length > 0);
+  const retry = await h.sup.manageGate("governor", { kind: "retry_review", taskRunId: a.taskRunId, candidateId: "candidate-1", gate: running }, "retry");
+  const w = await reviewer(h, retry.taskRunId, 0, 1);
+  assert.ok(!w.initTools.includes("bash"));
+  assert.match(String(records(h)[0]!.reason), /unknown/);
+});
+
+for (const end of ["exit", "failure", "interrupt", "close", "shutdown", "recover"] as const) test(`${end} retires the review copy`, async t => {
+  const h = fixture(t);
+  const a = await h.sup.spawn("governor", { ...writer, gate: running }, "work");
+  h.workers[0]!.settle();
+  const w = await reviewer(h, a.taskRunId, 0, 1);
+  const copy = String(w.init!.workdir);
+  assert.ok(existsSync(copy) && copy !== h.repo);
+  if (end === "exit" || end === "failure") {
+    if (end === "exit") w.crash();
+    else w.settle("failed");
+    await until(() => terminals(h.sup, a.taskRunId).length === 1);
+    assert.deepEqual(terminals(h.sup, a.taskRunId), ["gate_error"]);
+  } else if (end === "interrupt") await h.sup.interrupt("governor", a.agentId, "interrupt");
+  else if (end === "close") await h.sup.close("governor", a.agentId, "close");
+  else if (end === "recover") await h.sup.recover();
+  else await h.sup.shutdown();
+  assert.ok(!existsSync(copy));
+  if (end === "shutdown") {
+    mkdirSync(copy);
+    symlinkSync(h.repo, join(copy, "link"));
+    const reopened = h.open();
+    t.after(() => reopened.sup.shutdown());
+    assert.ok(!existsSync(copy));
+    assert.ok(existsSync(join(h.repo, "tracked")));
+  }
+});
+
+test("interrupt during checkout joins cancellation and cannot launch a late reviewer", async t => {
+  const checkout = new InMemoryCheckout();
+  const started = Promise.withResolvers<string>();
+  checkout.handler = (path, _objects, _head, signal) => new Promise(resolve => {
+    started.resolve(path);
+    signal.addEventListener("abort", () => resolve());
+  });
+  const h = fixture(t, checkout);
+  const a = await h.sup.spawn("governor", { ...writer, gate: running }, "work");
+  h.workers[0]!.settle();
+  const path = await started.promise;
+  await h.sup.interrupt("governor", a.agentId, "cancel");
+  assert.ok(!existsSync(path));
+  assert.equal(h.workers.length, 1);
+  assert.deepEqual(terminals(h.sup, a.taskRunId), ["interrupted"]);
+});
+
+for (const confirmed of [true, false]) test(`verdict stops a running command before cleanup (confirmed=${confirmed})`, async t => {
+  const h = fixture(t);
+  const a = await h.sup.spawn("governor", { ...writer, gate: running }, "work");
+  h.workers[0]!.settle();
+  const w = await reviewer(h, a.taskRunId, 0, 1);
+  const path = String(w.init!.workdir);
+  const stop = Promise.withResolvers<void>();
+  const requested = Promise.withResolvers<string>();
+  h.executors.host.handler = async () => {
+    await stop.promise;
+    return { exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "" };
+  };
+  h.executors.host.cancel = async id => {
+    requested.resolve(id);
+    await stop.promise;
+    if (!confirmed) throw new Error("cannot confirm");
+  };
+  const job = w.call("bash", { command: "running" });
+  assert.equal((await w.decide(approve("candidate-1"))).isError, false);
+  assert.equal(await requested.promise, h.executors.host.specs.at(-1)!.operationId);
+  assert.ok(existsSync(path));
+  assert.deepEqual(terminals(h.sup, a.taskRunId), []);
+  stop.resolve();
+  await job;
+  await until(() => terminals(h.sup, a.taskRunId).length === 1);
+  assert.ok(!existsSync(path));
+  assert.deepEqual(terminals(h.sup, a.taskRunId), [confirmed ? "passed" : "gate_error"]);
+  assert.equal(h.sup.gateController.inspect(a.taskRunId)!.feedback[0]!.verdict!.decision, "approve");
+});
+
+test("the copy paragraph fits the worker prompt and retains the end of the gate contract", () => {
+  const prompt = reviewCopyPrompt(`start${"猫".repeat(22000)}end`, { copied: true, path: "/copy" }, "/source");
+  assert.ok(Buffer.byteLength(prompt) <= MAX_TEXT_BYTES);
+  assert.ok(prompt.includes("start") && prompt.endsWith("end"));
+  assert.ok(!prompt.includes("\ufffd"));
 });
