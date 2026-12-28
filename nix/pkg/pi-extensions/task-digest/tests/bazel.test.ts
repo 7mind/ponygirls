@@ -179,6 +179,9 @@ test("Bazel counts excess Java frames without losing the underlying cause", t =>
   assert.match(output, /38 .*frames/);
   assert.match(output, /Caused by: .*INVALID_ARGUMENT/);
   assert.match(output, /operator_test_mypy_lint +FAILED TO BUILD/);
+  const cut = digest(log("java-failed").replace("GrpcRemoteExecutor", "x".repeat(4000)));
+  assert.match(cut, /38 .*frames/);
+  assert.match(cut, /block.*cut/);
 });
 
 test("Bazel distinguishes cut error blocks from sampling and earlier omissions, ignoring preamble errors", t => {

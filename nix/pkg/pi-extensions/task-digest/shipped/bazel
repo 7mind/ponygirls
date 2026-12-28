@@ -56,16 +56,18 @@ class Invocation {
       }
     } else if (line.startsWith("ERROR: ")) {
       if (this.blocks.length === ERROR_LIMIT) { this.limits.add("error block limit"); return; }
-      this.blocks.push({ text: clip(line, BLOCK_BYTES), frames: 0 });
-      if (Buffer.byteLength(line) > BLOCK_BYTES) this.limits.add("error block cut");
+      const text = clip(line, BLOCK_BYTES);
+      this.blocks.push({ text, frames: 0, cut: text !== line });
+      if (text !== line) this.limits.add("error block cut");
       this.capturing = true;
     } else if (this.capturing) {
       const block = this.blocks.at(-1);
       if (line.startsWith("\tat ") && ++block.frames > FRAME_LIMIT) return;
+      if (block.cut) return;
       const extended = block.text + "\n" + line;
       block.text = clip(extended, BLOCK_BYTES);
       if (block.text !== extended) {
-        this.capturing = false;
+        block.cut = true;
         this.limits.add("error block cut");
       }
     }
