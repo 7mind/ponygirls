@@ -1,0 +1,74 @@
+#!/usr/bin/env node
+// Summarize JUnit XML results and show failed and errored cases.
+const fs = require("node:fs");
+const { join, resolve } = require("node:path");
+const { Reports } = require("../reader.cjs");
+const { Output, Scan } = require("../output.cjs");
+
+const ENTRY_LIMIT = 20000;
+const PATH_LIMIT = 4096;
+const scan = new Scan();
+const reports = new Reports(scan);
+const cwd = process.env.BG_CWD;
+const startedAt = Number(process.env.BG_STARTED_AT);
+const seen = new Set();
+let remaining = ENTRY_LIMIT;
+
+function consider(path, logged) {
+  if (!remaining) { scan.limited = true; return; }
+  remaining--;
+  try {
+    const file = fs.realpathSync.native(path);
+    if (seen.has(file)) return;
+    const info = fs.statSync(file);
+    if (!info.isFile() || (!logged && info.mtimeMs < startedAt)) return;
+    seen.add(file);
+    reports.read(file);
+  } catch { /* A log reference need not exist. */ }
+}
+
+function loggedFiles() {
+  for (const line of scan.lines()) {
+    if (!line.includes(".xml")) continue;
+    for (const match of line.matchAll(/"([^"\n]+)"|'([^'\n]+)'|[^\s"'<>()[\],=;]+/g)) {
+      if (!remaining || reports.full() || scan.expired()) return;
+      const raw = match[1] ?? match[2] ?? match[0];
+      if (raw.length > PATH_LIMIT) continue;
+      const token = raw.replace(/[.:]$/, "");
+      if (token.endsWith(".xml")) consider(resolve(cwd, token), true);
+    }
+  }
+}
+
+function walk() {
+  const pending = [cwd];
+  while (pending.length) {
+    const path = pending.pop();
+    let directory;
+    try {
+      directory = fs.opendirSync(path);
+      for (let entry; (entry = directory.readSync());) {
+        if (!remaining || reports.full() || scan.expired()) { scan.limited = true; return; }
+        if (entry.isFile() && entry.name.endsWith(".xml")) {
+          consider(join(path, entry.name), false);
+        } else {
+          remaining--;
+          if (entry.isDirectory() && entry.name !== ".git" && entry.name !== "node_modules") pending.push(join(path, entry.name));
+        }
+      }
+    } catch { scan.limited = true; }
+    finally { if (directory) directory.closeSync(); }
+  }
+}
+
+loggedFiles();
+walk();
+if (!reports.valid) {
+  if (reports.errors.length) process.stderr.write(reports.errors[0] + "\n");
+  process.exitCode = 1;
+} else {
+  const out = new Output();
+  const { tests, failures, errors, skipped, time } = reports.counts;
+  out.line(`JUnit: ${tests} tests, ${failures} failures, ${errors} errors, ${skipped} skipped, ${time.toFixed(3)}s`);
+  out.finish(scan, reports.print(out));
+}

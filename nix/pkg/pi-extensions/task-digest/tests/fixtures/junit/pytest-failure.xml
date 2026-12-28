@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="1" tests="4" time="1.954" timestamp="2026-11-23T10:04:21.580500+00:00" hostname="localhost"><testcase classname="app.ops.test_relay" name="test_each_alert_is_relayed_once_across_restarts" time="0.119" /><testcase classname="app.ops.test_relay" name="test_failed_deliveries_are_kept_and_retried" time="0.063" /><testcase classname="app.ops.test_relay" name="test_needs_a_cluster" time="0.001"><skipped type="pytest.skip" message="no cluster">app/ops/test_relay.py:88: no cluster</skipped></testcase><testcase classname="app.ops.test_relay" name="test_command_notifier_gets_the_alert_on_stdin" time="0.040"><failure message="AssertionError: assert 1 == 0&#10; +  where 1 = &lt;function main at 0x7f6c6b0825c0&gt;([&apos;--context&apos;, &apos;c&apos;])">def test_command_notifier_gets_the_alert_on_stdin(tmp_path):
+        rc = main([&quot;--context&quot;, &quot;c&quot;])
+&gt;       assert rc == 0
+E       AssertionError: assert 1 == 0
+
+app/ops/test_relay.py:211: AssertionError</failure></testcase></testsuite></testsuites>
