@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { digestOf, MemoryExecutor } from "../../task-digest/index.ts";
 import test, { type TestContext } from "node:test";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { readProcessIdentity, verifyOwnership } from "../src/process-identity.ts";
 import { PROTOCOL_VERSION } from "../src/types.ts";
-import { DummyToolExecutor, type ToolJobResult } from "../src/sandbox.ts";
+import { DummyToolExecutor, resolveExe, type ToolJobResult } from "../src/sandbox.ts";
 import { InMemoryRunStore } from "../src/store.ts";
 import { Supervisor, TOOL_RESULT_MAX, type SupervisorOptions } from "../src/supervisor.ts";
 import { toolRequestTimer } from "../src/worker.ts";
@@ -179,11 +182,11 @@ if (mode === "holder") {
     detached: true, stdio: mode === "redirected" ? "ignore" : "inherit",
   });
   child.unref();
-  if (mode === "stop") setInterval(() => {}, 100);
+  if (mode === "stop" || mode === "timeout") setInterval(() => {}, 100);
   process.stdout.write(mode === "large" ? Buffer.alloc(1024 * 1024, 65) : "before exit");
 }`;
 
-for (const mode of ["held", "redirected", "large", "stop"]) {
+for (const mode of ["held", "redirected", "large", "stop", "timeout"]) {
   test(`host confirms the empty group independently of detached output: ${mode}`, { timeout: 20_000 }, async t => {
     const { sup, writer } = fixture(t, { backgroundLimits: { total: 1 } });
     const worker = await writer("owner");
@@ -194,7 +197,7 @@ for (const mode of ["held", "redirected", "large", "stop"]) {
       if (existsSync(pidPath)) await until(() => verifyOwnership(Number(readFileSync(pidPath, "utf8")), null) === "dead", 5000, "holder exit");
     };
     t.after(release);
-    const task = await call(worker, { ...spawn, command: `exec "${process.execPath}" "${script}" ${mode}`, timeout_ms: 15_000 });
+    const task = await call(worker, { ...spawn, command: `exec "${process.execPath}" "${script}" ${mode}`, timeout_ms: mode === "timeout" ? 1_000 : 15_000 });
     await until(() => existsSync(pidPath) && Number(readFileSync(pidPath, "utf8")) > 1, 5000, "holder started");
     if (mode === "stop") {
       await until(() => readFileSync(task.logPath, "utf8") === "before exit", 5000, "command output");
@@ -203,8 +206,12 @@ for (const mode of ["held", "redirected", "large", "stop"]) {
       assert.equal(stopped.signal, "SIGKILL");
     }
     const result = await call(worker, { action: "wait", id: task.id, timeout_ms: 10_000 });
-    assert.equal(result.state, mode === "stop" ? "terminated" : "completed");
-    assert.equal(result.exitCode, mode === "stop" ? null : 0);
+    if (mode === "timeout") {
+      assert.equal(result.state, "timed_out");
+      assert.ok(result.timedOut && result.durationMs >= 1_000);
+      assert.equal(result.signal, "SIGKILL");
+    } else assert.equal(result.state, mode === "stop" ? "terminated" : "completed");
+    assert.equal(result.exitCode, mode === "stop" || mode === "timeout" ? null : 0);
     if (mode === "held") assert.ok(result.durationMs >= 1_000, "closed before the one-second drain grace");
     assert.ok(readProcessIdentity(Number(readFileSync(pidPath, "utf8"))), "detached child stopped with the task");
     const page = await call(worker, { action: "read", id: task.id, offset: 0 });
@@ -393,7 +400,7 @@ test("wait deadlines distinguish requested timeout, latest prompt cache window a
   const host = new DummyToolExecutor();
   const done = Promise.withResolvers<void>();
   host.handler = async spec => {
-    spec.task!.output(Buffer.from("started"));
+    spec.task!.output(Buffer.from("started"), "stdout");
     await done.promise;
     return { exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "" };
   };
@@ -445,7 +452,7 @@ test("paging a growing log leaves a partial pipe character for the next read", a
   const { id } = await call(w, spawn);
   const stream = host.specs[0]!.task!;
   const bytes = Buffer.from("aλb");
-  stream.output(bytes.subarray(0, 2));
+  stream.output(bytes.subarray(0, 2), "stdout");
   const first = await call(w, { action: "read", id, offset: 0 });
   assert.equal(first.text, "a");
   const partial = await call(w, { action: "read", id, offset: first.nextOffset });
@@ -453,7 +460,7 @@ test("paging a growing log leaves a partial pipe character for the next read", a
   assert.equal(partial.nextOffset, first.nextOffset);
   assert.ok(partial.nextOffset < partial.logBytes);
   assert.equal(partial.eof, false);
-  stream.output(bytes.subarray(2));
+  stream.output(bytes.subarray(2), "stderr");
   const next = await call(w, { action: "read", id, offset: partial.nextOffset });
   assert.equal(next.text, "λb");
   assert.equal(next.eof, true);
@@ -507,4 +514,321 @@ test("the worker timeout still cuts ordinary calls at 15 minutes but not a super
   t.mock.timers.tick(1);
   assert.equal(expired, 1);
   t.mock.timers.tick(60 * 60_000);
+});
+
+function digestFixture(t: TestContext, options: Partial<SupervisorOptions>) {
+  const cwd = testDir("sa-digest-project-"), agent = testDir("sa-digest-profile-");
+  const project = join(cwd, ".pi", "digests");
+  mkdirSync(project, { recursive: true });
+  const program = (name: string, script: string) => writeFileSync(join(project, name), `#!${resolveExe("bash")}\nset -eu\n${script}\n`, { mode: 0o700 });
+  return { cwd, program, ...fixture(t, { ...options, governor: () => ({ ...testGovernor(), cwd }), hostAgentDir: agent }) };
+}
+
+const digestCommand = { ...spawn, command: "printf 'first and last'; exit 7", digest: "report" };
+
+test("an in-place writer resolves digest names at the Git root but paths at its nested cwd", async t => {
+  const root = testDir("sa-digest-checkout-"), cwd = join(root, "nested");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, timeout: 5000 });
+  git("init", "-q");
+  git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "base", "--allow-empty");
+  for (const [dir, marker] of [[root, "root"], [cwd, "nested"]] as const) {
+    const path = join(dir, ".pi", "digests");
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, "report"), `#!${resolveExe("bash")}\nprintf '%s:%s' ${marker} "$BG_CWD"`, { mode: 0o700 });
+  }
+  const { writer } = fixture(t, { governor: () => ({ ...testGovernor(), cwd }) });
+  const w = await writer("nested");
+  for (const [digest, marker] of [["report", "root"], ["./.pi/digests/report", "nested"]] as const) {
+    const { id } = await call(w, { ...digestCommand, digest });
+    assert.equal((await call(w, wait(id))).digest.text, `${marker}:${cwd}`);
+  }
+});
+
+test("one digest at the running cap is reused by wait and terminate, never run by list or read", async t => {
+  const { sup, writer, program, cwd } = digestFixture(t, { backgroundLimits: { perAgent: 1, total: 1, logBytes: 5 } });
+  program("report", `echo called >> calls; printf 'unique digest %s' "$BG_EXIT"`);
+  const w = await writer("reports");
+  for (const digest of [null, "", "BAD", 3, "/bad\0path"]) assert.match((await w.call("bg_task", { ...digestCommand, digest })).content, /INVALID/);
+  const { id } = await call(w, digestCommand);
+  const ended = await call(w, wait(id));
+  assert.equal(ended.state, "failed");
+  assert.equal(ended.exitCode, 7);
+  assert.equal(ended.logCut, true);
+  assert.equal(ended.tail, undefined);
+  assert.deepEqual(ended.digest, { source: "digester", digester: "report", text: "unique digest 7" });
+  const read = await call(w, { action: "read", id });
+  assert.equal(read.text, "first");
+  assert.deepEqual(read.digest, { source: "digester", status: "ran" });
+  assert.deepEqual((await call(w, { action: "list" })).tasks[0].digest, read.digest);
+  assert.deepEqual(await call(w, wait(id)), ended);
+  assert.deepEqual((await call(w, { action: "terminate", id })).digest, ended.digest);
+  assert.equal(readFileSync(join(cwd, "calls"), "utf8"), "called\n");
+  const records = sup.runStore.readSince(0, 100).records;
+  assert.deepEqual(records.filter(r => r.kind === "tool.outcome").map(r => r.body.digest), [{ name: "report", status: "ran" }]);
+  assert.ok(!JSON.stringify(records).includes("unique digest"));
+});
+
+function moduleDigest(cwd: string, logPath: string, digester: string, response: { code: number; stdout: string; stderr: string }) {
+  const executor = new MemoryExecutor({ ...response, elapsedMs: 1 }, new AbortController().signal);
+  return digestOf({
+    digester, logPath, cwd, label: digestCommand.label, exitCode: 7, signal: null, timedOut: false,
+    startedAt: 0, endedAt: 1, tailBytes: 4, tailLines: 30, allowPath: () => true, node: process.execPath, env: {},
+    directories: { project: join(cwd, ".pi", "digests"), user: null, shipped: fileURLToPath(new URL("../../task-digest/shipped/", import.meta.url)) },
+  }, executor);
+}
+
+test("a cut log never supplies the fallback tail or changes command evidence, even on a hung digest", { timeout: 20_000 }, async t => {
+  const { sup, writer, program, cwd } = digestFixture(t, { backgroundLimits: { logBytes: 5, tailBytes: 4 } });
+  program("silent", "printf '  '");
+  program("fails", "printf private-note >&2; exit 11");
+  program("hang", "echo $$ > hung; exec sleep 30");
+  const w = await writer("fallback");
+  for (const [digest, status] of [["missing", "not_found_or_not_runnable"], ["silent", "failed"],
+    ["fails", "failed"], ["hang", "timed_out"]] as const) {
+    const { id } = await call(w, { ...digestCommand, digest });
+    const result = await call(w, wait(id));
+    assert.equal(result.exitCode, 7);
+    assert.equal(result.timedOut, false);
+    assert.equal(result.logCut, true);
+    assert.equal(result.tail, "last");
+    assert.equal(result.digest.source, "tail");
+    assert.equal(result.digest.digester, digest);
+    assert.ok(result.digest.note.trim().length > 0);
+    if (digest !== "hang") {
+      const expected = await moduleDigest(cwd, result.logPath, digest, digest === "fails"
+        ? { code: 11, stdout: "", stderr: "private-note" } : { code: 0, stdout: "  ", stderr: "" });
+      assert.equal(result.digest.note, expected.note);
+    } else {
+      const pid = Number(readFileSync(join(cwd, "hung"), "utf8"));
+      await until(() => verifyOwnership(pid, null) === "dead");
+    }
+    await until(() => sup.runStore.readSince(0, 100).records.some(r => r.kind === "tool.outcome" && (r.body.digest as { name: string }).name === digest));
+    const records = sup.runStore.readSince(0, 100).records;
+    assert.deepEqual(records.findLast(r => r.kind === "tool.outcome")!.body.digest, { name: digest, status });
+    assert.ok(!JSON.stringify(records).includes("private-note"));
+  }
+});
+
+test("oversized escaped digest keeps the module's truncation marker and fits the final JSON", async t => {
+  const { writer, program, cwd } = digestFixture(t, {});
+  program("report", `printf '%.0s"' {1..30000}`);
+  const w = await writer("oversized");
+  const { id } = await call(w, digestCommand);
+  const result = await call(w, wait(id));
+  assert.equal(result.exitCode, 7);
+  assert.equal(result.digest.source, "digester");
+  const stdout = '"'.repeat(30000);
+  const expected = await moduleDigest(cwd, result.logPath, digestCommand.digest, { code: 0, stdout, stderr: "" });
+  assert.ok(expected.text.endsWith(result.digest.text));
+  assert.ok(!stdout.endsWith(result.digest.text));
+  assert.equal(result.replyCut, true);
+});
+
+test("explicit terminate and task timeout digest once, generation teardown does not start new code", async t => {
+  const { sup, writer, program, cwd } = digestFixture(t, {});
+  program("report", `echo called >> calls; printf '%s:%s' "$BG_SIGNAL" "$BG_TIMED_OUT"`);
+  const w = await writer("endings");
+  for (const action of ["terminate", "timeout", "settle"]) {
+    const { id } = await call(w, { ...spawn, digest: "report", ...(action === "timeout" ? { timeout_ms: 200 } : {}) });
+    if (action === "settle") {
+      w.settle();
+      await until(() => terminals(sup, w.taskRunId).length === 1);
+      const end = sup.runStore.readSince(0, 100).records.findLast(r => r.kind === "tool.outcome")!;
+      assert.deepEqual(end.body.digest, { name: "report", status: "not_run" });
+    } else {
+      const reply = await call(w, action === "timeout" ? wait(id) : { action, id });
+      assert.equal(reply.digest.text, action === "timeout" ? "SIGKILL:1" : "SIGKILL:");
+    }
+  }
+  assert.equal(readFileSync(join(cwd, "calls"), "utf8"), "called\ncalled\n");
+});
+
+for (const trigger of ["interrupt", "close", "settle"] as const) test(`${trigger} stops and joins the real digest before generation settlement`, async t => {
+  const { sup, writer, program, cwd } = digestFixture(t, {});
+  program("report", "echo $$ > running; exec sleep 30");
+  const w = await writer("digesting");
+  const { id } = await call(w, digestCommand);
+  const path = join(cwd, "running");
+  await until(() => existsSync(path) && Number(readFileSync(path, "utf8")) > 1);
+  const pid = Number(readFileSync(path, "utf8"));
+  assert.ok(readProcessIdentity(pid));
+  const waiting = call(w, wait(id));
+  assert.equal(sup.admissionScheduler.runnableCount, 0);
+  if (trigger === "settle") w.settle();
+  else await sup[trigger]("governor", w.agentId, "stop");
+  const reply = await waiting;
+  assert.equal(reply.reason, "interrupt");
+  assert.equal(reply.phase, "digesting");
+  assert.equal(reply.tail, undefined);
+  await until(() => terminals(sup, w.taskRunId).length === 1);
+  assert.equal(verifyOwnership(pid, null), "dead");
+  const records = sup.runStore.readSince(0, 100).records;
+  const end = records.find(r => r.kind === "tool.outcome")!;
+  assert.deepEqual(end.body.digest, { name: "report", status: "cancelled" });
+  assert.equal(end.body.exitCode, 7);
+  assert.ok(end.seq < records.find(r => r.kind === "generation.settled")!.seq);
+});
+
+const commandExit = { exitCode: 7, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "" };
+const outputFrame = Buffer.from('{"status":"ran","text":"final"}\n');
+
+test("steer, cache and wait deadlines during digest preparation do not return a premature tail", async t => {
+  const host = new DummyToolExecutor();
+  const release = Promise.withResolvers<void>();
+  host.handler = async spec => {
+    if (host.specs.length === 1) {
+      spec.task!.output(Buffer.from("early"), "stdout");
+      return commandExit;
+    }
+    await release.promise;
+    spec.task!.output(Buffer.from("diagnostic"), "stderr");
+    spec.task!.output(outputFrame, "stdout");
+    return { ...commandExit, exitCode: 0 };
+  };
+  const { sup, writer } = digestFixture(t, { cacheWindowMs: 1000, executors: { host, sandbox: new DummyToolExecutor() } });
+  const worker = await writer("early");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const { id } = await call(worker, digestCommand);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(host.specs.length, 2);
+  assert.ok((await worker.admit(sup)).ok);
+  for (const reason of ["steer", "timeout", "cache_window"]) {
+    const pending = call(worker, { ...wait(id), timeout_ms: reason === "timeout" ? 200 : 5000 });
+    assert.equal(sup.admissionScheduler.runnableCount, 0);
+    if (reason === "steer") await sup.sendMessage("governor", worker.agentId, "steer", "input", {}, "steer");
+    else t.mock.timers.tick(reason === "timeout" ? 200 : 800);
+    const early = await pending;
+    assert.equal(early.reason, reason);
+    assert.equal(early.state, "running");
+    assert.equal(early.phase, "digesting");
+    assert.equal(early.tail, undefined);
+    assert.equal(early.digest, undefined);
+  }
+  const pending = call(worker, wait(id));
+  assert.equal(sup.admissionScheduler.runnableCount, 0);
+  release.resolve();
+  assert.equal((await pending).digest.text, "final");
+  assert.equal(sup.admissionScheduler.runnableCount, 1);
+});
+
+test("a digest deadline releases wait but an unconfirmed stop holds the charge and quarantines at settlement", async t => {
+  const host = new DummyToolExecutor();
+  host.exec = async spec => {
+    host.specs.push(spec);
+    spec.task!.launched();
+    if (host.specs.length === 1) {
+      spec.task!.output(Buffer.from("command"), "stdout");
+      return { operationId: spec.operationId, ...commandExit, stopConfirmed: true };
+    }
+    return new Promise(() => {});
+  };
+  const { sup, writer } = digestFixture(t, { backgroundLimits: { total: 1 }, executors: { host, sandbox: new DummyToolExecutor() } });
+  const worker = await writer("deadline"), other = await writer("replacement");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const { id } = await call(worker, digestCommand);
+  const pending = call(worker, wait(id));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const helper = host.specs[1]!.task!;
+  t.mock.timers.tick(9_999);
+  assert.equal(helper.signal.aborted, false);
+  assert.equal(sup.admissionScheduler.runnableCount, 1);
+  t.mock.timers.tick(1);
+  const result = await pending;
+  assert.equal(helper.signal.aborted, true);
+  assert.equal(result.exitCode, 7);
+  assert.equal(result.timedOut, false);
+  assert.equal(result.tail, "command");
+  assert.ok(result.digest.note.trim().length > 0);
+  assert.match((await other.call("bg_task", spawn)).content, /CAPACITY_EXCEEDED/);
+  worker.settle();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  t.mock.timers.tick(4_999);
+  assert.deepEqual(terminals(sup, worker.taskRunId), []);
+  t.mock.timers.tick(1);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(terminals(sup, worker.taskRunId), ["uncertain"]);
+  await assert.rejects(sup.sendMessage("governor", worker.agentId, "task", "again", {}, "next"), /RECOVERY_OWNER_UNCONFIRMED/);
+  assert.match((await other.call("bg_task", spawn)).content, /CAPACITY_EXCEEDED/);
+  const receipt = sup.runStore.readSince(0, 100).records.find(r => r.kind === "tool.outcome")!;
+  assert.equal(receipt.body.status, "uncertain");
+  assert.deepEqual(receipt.body.digest, { name: "report", status: "timed_out" });
+});
+
+test("malformed, extra, oversized or forged helper frames yield the rolling tail, never new exit evidence", async t => {
+  const host = new DummyToolExecutor();
+  const frames = [Buffer.from("not json"), Buffer.concat([outputFrame, outputFrame]), Buffer.from('{"status":"ran","text":"ok","exitCode":0}\n'),
+    Buffer.from('{"status":"ran","status":"ran","text":"ok"}\n'), Buffer.from('{"status":"cancelled","note":"stop"}\n'),
+    Buffer.from(JSON.stringify({ status: "ran", text: "a".repeat(13000) }) + "\n"), Buffer.alloc(40_000, 65)];
+  host.handler = spec => {
+    if (host.specs.length % 2 === 1) {
+      spec.task!.output(Buffer.from("first"), "stderr");
+      spec.task!.output(Buffer.from("last"), "stdout");
+      return commandExit;
+    }
+    spec.task!.output(frames[host.specs.length / 2 - 1]!, "stdout");
+    return { ...commandExit, exitCode: 0 };
+  };
+  const { writer } = digestFixture(t, { backgroundLimits: { logBytes: 5 }, executors: { host, sandbox: new DummyToolExecutor() } });
+  const w = await writer("frame");
+  for (const _frame of frames) {
+    const { id } = await call(w, digestCommand);
+    const reply = await call(w, wait(id));
+    assert.equal(reply.state, "failed");
+    assert.equal(reply.exitCode, 7);
+    assert.equal(reply.tail, "firstlast");
+    assert.equal(reply.digest.source, "tail");
+    assert.ok(reply.digest.note);
+  }
+});
+
+test("without digest the reply still consists of the runner's original result", async t => {
+  const { sup, writer } = digestFixture(t, {});
+  const worker = await writer("plain");
+  const { id } = await call(worker, { ...spawn, command: "echo output; exit 7" });
+  const reply = await call(worker, wait(id));
+  const native = sup.refs.resolve("background", id);
+  const caller = { agentId: worker.agentId, generation: worker.generation, taskRunId: worker.taskRunId,
+    grants: { tools: ["bash"], shell: true, externalTools: [], repos: [], nesting: false, maxDepth: 1, network: false, isolation: "none" as const },
+    workdir: worker.init!.workdir as string, writableRoot: null, sandbox: null };
+  const task = sup.toolBroker.backgroundTask(caller, native);
+  assert.deepEqual(reply, { id, reason: "ended", ...task.runner.result() });
+  assert.deepEqual(await call(worker, { action: "read", id }), { id, ...task.runner.read(0, 8192) });
+  assert.deepEqual((await call(worker, { action: "list" })).tasks[0], { id, ...task.runner.summary() });
+  assert.deepEqual(await call(worker, { action: "terminate", id }), { id, ...task.runner.result() });
+});
+
+test("the digest byte limit is enforced before the intent or command", async t => {
+  const host = new DummyToolExecutor();
+  const { sup, writer } = digestFixture(t, { executors: { host, sandbox: new DummyToolExecutor() } });
+  const w = await writer("bounded");
+  const digest = "./" + "λ".repeat(2047);
+  assert.match((await w.call("bg_task", { ...digestCommand, digest: digest + "a" })).content, /INVALID/);
+  assert.equal(host.specs.length, 0);
+  assert.ok(!sup.runStore.readSince(0, 100).records.some(r => r.kind === "tool.intent"));
+  const task = await call(w, { ...digestCommand, digest });
+  await call(w, wait(task.id));
+  assert.equal(host.specs.length, 2);
+});
+
+test("a command finishing after a sibling's unconfirmed stop cannot start its digester", async t => {
+  const host = new DummyToolExecutor();
+  const release = Promise.withResolvers<void>();
+  host.handler = async () => {
+    if (host.specs.length === 1) {
+      await release.promise;
+      return commandExit;
+    }
+    return { ...commandExit, stopConfirmed: false };
+  };
+  const { sup, writer } = digestFixture(t, { executors: { host, sandbox: new DummyToolExecutor() } });
+  const w = await writer("siblings");
+  const pending = await call(w, digestCommand);
+  const sibling = await call(w, spawn);
+  assert.equal((await call(w, wait(sibling.id))).state, "uncertain");
+  release.resolve();
+  const result = await call(w, wait(pending.id));
+  assert.equal(result.exitCode, 7);
+  assert.equal(host.specs.length, 2);
+  const end = sup.runStore.readSince(0, 100).records.findLast(r => r.kind === "tool.outcome")!;
+  assert.deepEqual(end.body.digest, { name: "report", status: "not_run" });
 });

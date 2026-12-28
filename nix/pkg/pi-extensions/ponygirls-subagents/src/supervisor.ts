@@ -674,7 +674,7 @@ export class Supervisor implements GateHost {
       const runtimePath = sandboxRuntimePath(process.env["PATH"] ?? "", homedir());
       const hostEnv: Record<string, string> = {};
       for (const [k, v] of Object.entries(process.env)) if (v !== undefined) hostEnv[k] = v;
-      this.broker = new ToolBroker(executors, this.store, runtimePath, { PATH: [...runtimePath, "/usr/bin", "/bin"].join(":") }, hostEnv, this.sharedOpIds, { rootDir: this.rootDir, limits: { ...backgroundLimits(this.policy.backgroundTasks), ...options.backgroundLimits } });
+      this.broker = new ToolBroker(executors, this.store, runtimePath, { PATH: [...runtimePath, "/usr/bin", "/bin"].join(":") }, hostEnv, this.sharedOpIds, { rootDir: this.rootDir, limits: { ...backgroundLimits(this.policy.backgroundTasks), ...options.backgroundLimits }, agentDir: options.hostAgentDir });
       this.externalDispatcher = new GoverningToolDispatcher(
         this.store,
         () => this.opts.governingRegistry?.() ?? null,
@@ -2489,6 +2489,7 @@ export class Supervisor implements GateHost {
       generation: rt.activeRun?.generation ?? null,
       grants: record.grants,
       workdir: alloc.workdir,
+      checkoutRoot: alloc.git?.workTree,
       writableRoot: alloc.writableRoot,
       sandbox: this.sandboxOf({ ...record, allocation: alloc }, alloc.readRoots, this.reviewerCandidateOf(record)),
     };
@@ -3660,10 +3661,12 @@ export class Supervisor implements GateHost {
       const operationId = `bg:${JSON.stringify([caller.agentId, run.taskRunId, run.generation, payload.toolCallId])}`;
       const native = randomUUID();
       const id = this.refs.short("background", native);
-      const task = await this.broker.spawnBackground(caller, operationId, native, args);
+      const task = await this.broker.spawnBackground(caller, operationId, native, args, () =>
+        rt.activeRun === run && rt.worker !== null && !run.interruptRequested && !run.settling && rt.record.desiredLifecycle === "open" &&
+        !rt.quarantined && this.admissionHoldError() === null && rt.record.grants.shell && rt.record.grants.tools.includes(SHELL_TOOL));
       const ended = () => { if (run.backgroundWait?.id === task.id) run.backgroundWait.wake("ended"); };
-      void task.committed.then(ended, ended);
-      return JSON.stringify({ id, ...task.runner.summary() });
+      void task.ready.then(ended, ended);
+      return JSON.stringify({ id, ...backgroundSummary(task) });
     }
     if (args.action === "list") {
       const all = this.broker.backgroundTasks(caller).reverse();
@@ -3672,7 +3675,7 @@ export class Supervisor implements GateHost {
       if (from < 0) throw err("INVALID", "unknown task cursor");
       let count = Math.min(args.limit, all.length - from);
       for (;;) {
-        const tasks = all.slice(from, from + count).map(task => ({ id: short(task), ...task.runner.summary() }));
+        const tasks = all.slice(from, from + count).map(task => ({ id: short(task), ...backgroundSummary(task) }));
         const next = all[from + count];
         const json = JSON.stringify({ tasks, nextCursor: next ? short(next) : null });
         if (json.length <= TOOL_RESULT_MAX || count <= 1) return json;
@@ -3684,31 +3687,33 @@ export class Supervisor implements GateHost {
     if (args.action === "read") {
       let limit = args.limit;
       for (;;) {
-        const json = JSON.stringify({ id, ...task.runner.read(args.offset, limit) });
+        const { text, offset, nextOffset, eof } = task.runner.read(args.offset, limit);
+        const json = JSON.stringify({ id, ...backgroundSummary(task), text, offset, nextOffset, eof });
         if (json.length <= TOOL_RESULT_MAX || limit === 1) return json;
         limit = Math.ceil(limit / 2);
       }
     }
     if (args.action === "terminate") {
       task.runner.stop("terminate");
-      await task.committed;
+      await task.ready;
       return taskReply(task, id);
     }
-    const reason = await this.waitBackground(rt, run, task, args.timeoutMs ?? WAIT_DEFAULT_MS);
-    if (task.runner.evidence) await task.committed;
+    const { reason, digesting } = await this.waitBackground(rt, run, task, args.timeoutMs ?? WAIT_DEFAULT_MS);
+    if (digesting || isDigesting(task)) return JSON.stringify({ id, reason, ...digestingSummary(task) });
+    if (task.runner.evidence) await task.ready;
     return taskReply(task, id, reason);
   }
 
-  private waitBackground(rt: AgentRuntime, run: ActiveRun, task: BackgroundTask, asked: number): Promise<BackgroundWake> {
+  private waitBackground(rt: AgentRuntime, run: ActiveRun, task: BackgroundTask, asked: number) {
     this.assertCanPark(rt);
-    const pending = new Promise<BackgroundWake>(resolve => {
+    const pending = new Promise<{ reason: BackgroundWake; digesting: boolean }>(resolve => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const wake = (reason: BackgroundWake) => {
         clearTimeout(timer);
-        resolve(reason);
+        resolve({ reason, digesting: isDigesting(task) });
       };
       run.backgroundWait = { id: task.id, wake };
-      if (task.runner.evidence) return resolve("ended");
+      if (task.runner.evidence && !isDigesting(task)) return wake("ended");
       const timeout = this.cacheSafeTimeout(rt.record.id, asked);
       timer = setTimeout(() => wake(timeout < asked ? "cache_window" : "timeout"), timeout);
     });
@@ -6355,10 +6360,34 @@ function assertGateFits(spec: NormalizedGateSpec, writer: boolean): void {
 /** Tool results returned to a child are bounded; a cut is always marked. */
 export const TOOL_RESULT_MAX = 24_000;
 
-/** Budget after JSON escaping. Keep all evidence, dropping whole characters from the front of the tail only. */
+function isDigesting(task: BackgroundTask): boolean {
+  return task.runner.evidence !== null && task.digest?.result === null;
+}
+
+function digestingSummary(task: BackgroundTask) {
+  const { label, logPath, logBytes, logCut } = task.runner.summary();
+  return { label, logPath, logBytes, logCut, state: "running", phase: "digesting" };
+}
+
+function backgroundSummary(task: BackgroundTask) {
+  if (isDigesting(task)) return digestingSummary(task);
+  const result = task.digest?.result;
+  if (!result) return task.runner.summary();
+  return { ...task.runner.summary(), digest: { source: result.status === "ran" ? "digester" : "tail", status: result.status } };
+}
+
+const DIGEST_DISPLAY_CHARS = 512;
+
+/** Budget after JSON escaping. Keep all evidence and the true suffix, including a module truncation marker. */
 function taskReply(task: BackgroundTask, id: string, reason?: BackgroundWake): string {
-  const { tail, ...evidence } = task.runner.result();
-  const encode = (text: string | undefined) => JSON.stringify({ id, reason, ...evidence, tail: text, ...(text !== tail ? { replyCut: true } : {}) });
+  const { tail: rolling, ...evidence } = task.runner.result();
+  const result = task.digest?.result;
+  const digester = task.digest?.name.slice(0, DIGEST_DISPLAY_CHARS).toWellFormed();
+  const tail = result?.status === "ran" ? result.text : rolling;
+  const encode = (text: string | undefined) => JSON.stringify({ id, reason, ...evidence,
+    ...(result?.status === "ran" ? { digest: { source: "digester", digester, text } } :
+      { tail: text, ...(result ? { digest: { source: "tail", digester, note: result.note } } : {}) }),
+    ...(text !== tail || digester !== task.digest?.name ? { replyCut: true } : {}) });
   if (tail === undefined || tail.length < TOOL_RESULT_MAX) {
     const json = encode(tail);
     if (json.length <= TOOL_RESULT_MAX) return json;

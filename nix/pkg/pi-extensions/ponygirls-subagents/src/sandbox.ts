@@ -19,7 +19,7 @@
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { dirname, isAbsolute } from "node:path";
+import { dirname, isAbsolute, normalize } from "node:path";
 import { err } from "./errors.ts";
 import { verifyOwnership } from "./process-identity.ts";
 import type { AccessDirectory } from "../../child-context/contract.ts";
@@ -66,8 +66,9 @@ export interface SandboxView {
 export interface TaskStream {
   signal: AbortSignal;
   launched(): void;
+  /** The group is empty. The executor must now resolve within a bounded time, even with open pipes. */
   draining(): void;
-  output(bytes: Buffer): void;
+  output(bytes: Buffer, source: "stdout" | "stderr"): void;
 }
 
 export interface ToolJobSpec {
@@ -156,6 +157,72 @@ export function sandboxRuntimePath(hostPath: string, home: string): string[] {
 
 function isUnder(path: string, root: string): boolean {
   return path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`);
+}
+
+interface ViewMount {
+  kind: "--ro-bind" | "--bind" | "mask";
+  root: string;
+}
+
+/** Mounts applied over the runtime, in bubblewrap order. */
+function viewMounts(view: SandboxView): ViewMount[] {
+  const mounts: ViewMount[] = [];
+  // Hides only matter where a bound root would otherwise expose them;
+  // they are applied after the read roots, and approved paths beneath a
+  // hide are bound again afterwards.
+  // Matched by real path and placed at the path the view shows, so a
+  // symlinked read root cannot re-expose a hidden directory.
+  const real = (p: string): string => (existsSync(p) ? realpathSync(p) : p);
+  const exposed = [...SYSTEM_RUNTIME_ROOTS, ...view.runtimeRoots, ...view.readRoots].filter((p) => existsSync(p));
+  const hides = new Set<string>();
+  for (const hide of view.hidePaths.filter((h) => existsSync(h)).map(real)) {
+    for (const root of exposed) {
+      const realRoot = real(root);
+      if (isUnder(hide, realRoot)) hides.add(root + hide.slice(realRoot.length));
+    }
+  }
+  const hidden = (p: string): boolean => [...hides].some((h) => isUnder(p, h));
+  for (const root of view.readRoots) {
+    if (existsSync(root) && !hidden(root)) mounts.push({ kind: "--ro-bind", root });
+  }
+  for (const root of hides) mounts.push({ kind: "mask", root });
+  for (const root of view.readRoots) {
+    if (existsSync(root) && hidden(root)) mounts.push({ kind: "--ro-bind", root });
+  }
+  // Hard storage namespaces: masked after every read-only bind above
+  // (base and approved-path re-bind alike). Unlike hidePaths, storage
+  // roots are never re-bound here — equality/descendant read roots stay
+  // masked — while the writer's own writableRoot below still re-appears.
+  // Matched by real path like hides; an exposed root at or under storage
+  // is shadowed at its shown path.
+  const storageMasks = new Set<string>();
+  for (const storage of (view.storageRoots ?? []).filter((s) => existsSync(s)).map(real)) {
+    for (const root of exposed) {
+      const realRoot = real(root);
+      if (isUnder(storage, realRoot)) storageMasks.add(root + storage.slice(realRoot.length));
+      else if (isUnder(realRoot, storage)) storageMasks.add(root);
+    }
+  }
+  for (const root of storageMasks) mounts.push({ kind: "mask", root });
+  // Supervisor-selected read-only exceptions: exact workspace paths bound
+  // after the storage masks (missing paths skipped, never an error).
+  for (const root of view.readOnlyRoots ?? []) {
+    if (existsSync(root)) mounts.push({ kind: "--ro-bind", root });
+  }
+  if (view.writableRoot) mounts.push({ kind: "--bind", root: view.writableRoot });
+  mounts.push({ kind: "--bind", root: view.tmpDir });
+  return mounts;
+}
+
+/** For placement of fixed extension files only: the last covering mount wins. */
+export function installedInView(files: string | readonly string[], view: SandboxView): boolean {
+  const mounts = viewMounts(view);
+  const runtime = [...SYSTEM_RUNTIME_ROOTS, ...view.runtimeRoots];
+  const paths = typeof files === "string" ? [files] : files;
+  return paths.every(path => {
+    const mount = mounts.findLast(({ root }) => isUnder(path, normalize(root)));
+    return mount ? mount.kind !== "mask" : runtime.some(root => isUnder(path, root));
+  });
 }
 
 export function resolveRuntimeRoots(explicit: string[]): string[] {
@@ -273,8 +340,9 @@ function runTaskProcess(
     };
     child.once("spawn", stream.launched);
     child.once("error", (e) => { fault = e.message; bound(); });
-    for (const pipe of [child.stdout, child.stderr]) {
-      pipe!.on("data", stream.output);
+    for (const source of ["stdout", "stderr"] as const) {
+      const pipe = child[source];
+      pipe!.on("data", (bytes: Buffer) => stream.output(bytes, source));
       pipe!.on("error", (e) => { fault = e.message; stop(); });
     }
     const confirm = () => {
@@ -286,7 +354,8 @@ function runTaskProcess(
         // Only host groups are watched from exit, independently of inherited output pipes.
         clearTimeout(deadline);
         stream.draining();
-        drain = setTimeout(() => finish(true, true), TASK_DRAIN_GRACE_MS);
+        // If the event loop stalled through the grace, poll once for already-buffered input before closing.
+        drain = setTimeout(() => setImmediate(() => finish(true, true)), TASK_DRAIN_GRACE_MS);
       }
     };
     child.once("exit", () => {
@@ -467,56 +536,11 @@ export class BwrapToolExecutor implements ToolExecutor {
     for (const [k, v] of Object.entries(spec.env)) {
       args.push("--setenv", k, v);
     }
-    // Hides only matter where a bound root would otherwise expose them;
-    // they are applied after the read roots, and approved paths beneath a
-    // hide are bound again afterwards.
-    // Matched by real path and placed at the path the view shows, so a
-    // symlinked read root cannot re-expose a hidden directory.
-    const real = (p: string): string => (existsSync(p) ? realpathSync(p) : p);
-    const exposed = [...SYSTEM_RUNTIME_ROOTS, ...view.runtimeRoots, ...view.readRoots].filter((p) => existsSync(p));
-    const hides = new Set<string>();
-    for (const hide of view.hidePaths.filter((h) => existsSync(h)).map(real)) {
-      for (const root of exposed) {
-        const realRoot = real(root);
-        if (isUnder(hide, realRoot)) hides.add(root + hide.slice(realRoot.length));
-      }
+    for (const { kind, root } of viewMounts(view)) {
+      if (kind !== "mask") args.push(kind, root, root);
+      else if (statSync(root).isDirectory()) args.push("--tmpfs", root);
+      else args.push("--ro-bind", "/dev/null", root);
     }
-    const hidden = (p: string): boolean => [...hides].some((h) => isUnder(p, h));
-    for (const root of view.readRoots) {
-      if (existsSync(root) && !hidden(root)) args.push("--ro-bind", root, root);
-    }
-    for (const hide of hides) {
-      if (statSync(hide).isDirectory()) args.push("--tmpfs", hide);
-      else args.push("--ro-bind", "/dev/null", hide);
-    }
-    for (const root of view.readRoots) {
-      if (existsSync(root) && hidden(root)) args.push("--ro-bind", root, root);
-    }
-    // Hard storage namespaces: masked after every read-only bind above
-    // (base and approved-path re-bind alike). Unlike hidePaths, storage
-    // roots are never re-bound here — equality/descendant read roots stay
-    // masked — while the writer's own writableRoot below still re-appears.
-    // Matched by real path like hides; an exposed root at or under storage
-    // is shadowed at its shown path.
-    const storageMasks = new Set<string>();
-    for (const storage of (view.storageRoots ?? []).filter((s) => existsSync(s)).map(real)) {
-      for (const root of exposed) {
-        const realRoot = real(root);
-        if (isUnder(storage, realRoot)) storageMasks.add(root + storage.slice(realRoot.length));
-        else if (isUnder(realRoot, storage)) storageMasks.add(root);
-      }
-    }
-    for (const mask of storageMasks) {
-      if (statSync(mask).isDirectory()) args.push("--tmpfs", mask);
-      else args.push("--ro-bind", "/dev/null", mask);
-    }
-    // Supervisor-selected read-only exceptions: exact workspace paths bound
-    // after the storage masks (missing paths skipped, never an error).
-    for (const root of view.readOnlyRoots ?? []) {
-      if (existsSync(root)) args.push("--ro-bind", root, root);
-    }
-    if (view.writableRoot) args.push("--bind", view.writableRoot, view.writableRoot);
-    args.push("--bind", view.tmpDir, view.tmpDir);
     if (spec.task) args.push("--info-fd", "3");
     args.push("--chdir", spec.cwd, "--");
     // --die-with-parent and the PID namespace end the whole job with the launcher.
