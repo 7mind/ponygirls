@@ -12,7 +12,7 @@ import { Value } from "typebox/value";
 import type { ModelIds } from "../../model-ids.ts";
 import type { TaskBackend } from "./backend.ts";
 import {
-  COMPLETION_CUSTOM_TYPE, COMPLETION_SCHEMA_VERSION, CompletionDetailsSchema, MAX_LIST_ITEMS, MAX_NOTICE_BATCH,
+  COMPLETION_CUSTOM_TYPE, COMPLETION_SCHEMA_VERSION, CompletionDetailsSchema, MAX_LIST_ITEMS,
   RECEIPT_CHECK_INTERVAL_MS, START_TIMEOUT_MS, retryDelayMs, type CompletionDetails, type CompletionEvent,
   type SessionId, type TaskRecord,
 } from "./protocol.ts";
@@ -549,15 +549,15 @@ export class NoticeDispatcher {
     this.outputs.retain(eligibleIds);
     if (this.inflight) return;
     const now = this.deps.timers.now();
-    const sendable = eligible.filter((t) => {
+    const due = eligible.filter((t) => {
       const id = t.event!.id;
       if (receipts.answered.has(id)) return false;
       // Already in the session but unanswered: an active run may still answer it.
       if (this.running && receipts.present.has(id)) return false;
       const guard = this.guards.get(id);
       return !guard || (guard.state === "retry" && now >= guard.notBefore);
-    }).slice(0, MAX_NOTICE_BATCH);
-    if (!sendable.length) return;
+    });
+    if (!due.length) return;
     if (this.compacting > 0) return;
     if (!this.running) {
       if (this.inputRunDeadline !== null && now < this.inputRunDeadline) return;
@@ -567,12 +567,12 @@ export class NoticeDispatcher {
       }
     }
     // Allocate references before claiming the slot: a failed presentation is a failed drain, not a submission.
-    const blocks = this.outputs.blocks(sendable, task => this.deps.ids.short("background", task.id), task => backend.logPath(task), () => this.schedule());
+    const blocks = this.outputs.blocks(due, task => this.deps.ids.short("background", task.id), task => backend.logPath(task), () => this.schedule());
     if (!blocks.length) return;
-    sendable.length = blocks.length;
+    const sendable = blocks.map(block => block.task);
     const resent = sendable.some((t) => receipts.present.has(t.event!.id));
     const message = buildCompletionMessage(this.deps.sessionId, sendable, (t) => backend.logPath(t), resent, this.deps.ids);
-    message.content.push({ type: "text", text: blocks.join("") });
+    message.content.push({ type: "text", text: blocks.map(block => block.text).join("") });
     // Fresh ownership check immediately before calling Pi.
     if (this.disposed || !this.deps.host.isCurrent() || this.inflight) return;
     for (const task of sendable) {
