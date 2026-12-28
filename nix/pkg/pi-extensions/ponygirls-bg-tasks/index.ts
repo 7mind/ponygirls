@@ -2,6 +2,10 @@
  * ponygirls-bg-tasks: background shell tasks for Pi — the `bg_task` tool,
  * the `/bg` output inspector, and completion notices.
  */
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { list, type Directories } from "../task-digest/index.ts";
+import { displayValue, shorten } from "./src/terminal-text.ts";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { profileIds, sessionIds, type ModelIds } from "../model-ids.ts";
 import { Text } from "@earendil-works/pi-tui";
@@ -200,6 +204,16 @@ const openBgInspector = async (ctx: ExtensionContext, b: Bound, action: "open" |
   });
 };
 
+const MAX_DIGESTERS = 16;
+const MAX_DESCRIPTION_CHARS = 120;
+
+async function digestDescription(directories: Directories): Promise<string> {
+  const entries = await list(directories, MAX_DIGESTERS);
+  return ["Spawn: log tail by default, or digester name / path relative to task cwd or absolute. Available:",
+    ...entries.map(({ name, description }) => `${name}: ${shorten(displayValue(description), MAX_DESCRIPTION_CHARS)}`),
+  ].join("\n");
+}
+
 export default function bgTasks(pi: ExtensionAPI): void {
   const config = readRuntimeConfig(process.env);
   const agentDir = getAgentDir();
@@ -210,19 +224,22 @@ export default function bgTasks(pi: ExtensionAPI): void {
     return bound;
   };
 
-  pi.registerTool({
-    ...createBgTaskTool({
-      backend: () => current().activation.backend(),
-      sessionId: () => current().activation.sessionId,
-      get ids() { return current().ids; },
-      sessions: sessionIds(agentDir),
-      noticeState: (task) => bound?.dispatcher.localState(task) ?? null,
-      noticeForgotten: (task) => bound?.dispatcher.forget(task),
-    }),
-    ...bgTaskRenderers,
+  const tool = createBgTaskTool({
+    backend: () => current().activation.backend(),
+    sessionId: () => current().activation.sessionId,
+    get ids() { return current().ids; },
+    sessions: sessionIds(agentDir),
+    noticeState: (task) => bound?.dispatcher.localState(task) ?? null,
+    noticeForgotten: (task) => bound?.dispatcher.forget(task),
   });
+  pi.registerTool({ ...tool, ...bgTaskRenderers });
 
   pi.on("session_start", async (_event, ctx) => {
+    const directories = {
+      project: join(ctx.cwd, ".pi/digests"), user: join(agentDir, "digests"),
+      shipped: fileURLToPath(new URL("../task-digest/shipped/", import.meta.url)),
+    };
+    Object.assign(tool.parameters.properties.digest, { description: await digestDescription(directories) });
     const sessionId = ctx.sessionManager.getSessionId() as SessionId;
     const sessionFile = ctx.sessionManager.getSessionFile();
     const pipeSession = process.platform === "darwin" && process.env.SMIND_SANDBOXED === "1" ? ctx.sessionManager : undefined;

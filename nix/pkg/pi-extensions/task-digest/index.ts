@@ -124,7 +124,7 @@ async function description(path: string): Promise<string> {
   } finally { await file.close(); }
 }
 
-export async function list(directories: Directories): Promise<Entry[]> {
+export async function list(directories: Directories, limit?: number): Promise<Entry[]> {
   const seen = new Set<string>();
   const entries: Entry[] = [];
   for (const source of ORDER) {
@@ -142,6 +142,7 @@ export async function list(directories: Directories): Promise<Entry[]> {
         const path = await named(root, name);
         if (path === null || !(await stat(path)).isFile()) continue;
         entries.push({ name, source, description: await description(path) });
+        if (entries.length === limit) return entries;
       } catch { /* Missing, unreadable or escaping entries still shadow later ones. */ }
     }
   }

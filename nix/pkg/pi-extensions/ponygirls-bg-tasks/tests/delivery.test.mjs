@@ -1,7 +1,7 @@
 // Step 6: completion delivery through the actual Pi extension path — the real
 // extension and supervisor in a scripted, provider-free Pi runtime.
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { collectPonyEntries } from "@ponygirls/pi-ui";
@@ -653,4 +653,25 @@ test("an overview extension loaded beside it collects the entry; its action is a
   assert.deepEqual(running.facts.map((group) => group.map((fact) => fact.label)), [["Running"]]);
   assert.match(running.facts[0][0].value[0].text, /^sleepy \d+s$/);
   assert.deepEqual(f.rt.errors, []);
+});
+
+
+test("the provider sees a bounded digest catalog scoped to the session cwd", async (t) => {
+  const dir = tempDir(t, "bg-catalog-");
+  const root = join(dir, ".pi/digests");
+  mkdirSync(root, { recursive: true });
+  for (let i = 0; i < 20; i++) writeFileSync(join(root, `tool-${i}`), `#!/bin/sh\n# local-${i} ${"x".repeat(500)}\n# hidden\n`);
+  const f = await setup(t, () => text("ready"), { dir });
+  const g = await setup(t, () => text("ready"));
+  const parameter = async ({ rt, model }) => {
+    await rt.session.prompt("go");
+    return model.requests[0].context.messages.flatMap(m => m.toolsAdded ?? []).find(tool => tool.name === "bg_task").parameters.properties.digest.description;
+  };
+  const local = await parameter(f);
+  assert.match(local, /tool-0.*local-0/);
+  assert.doesNotMatch(local, /hidden|x{121}/);
+  assert.equal(local.match(/local-/g).length, 16);
+  const other = await parameter(g);
+  assert.doesNotMatch(other, /local-/);
+  assert.match(other, /bazel: .+/);
 });

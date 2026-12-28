@@ -310,7 +310,8 @@ export function createBgTaskTool(host: ToolHost): ToolDefinition<typeof BgTaskPa
     label: "Background task",
     description: DESCRIPTION,
     promptSnippet: "bg_task: launch, inspect, signal, terminate, mute, and clear background shell tasks with completion notices",
-    parameters: BgTaskParamsSchema,
+    // Pi retains this schema; only this registration's session may update its digest catalog.
+    parameters: { ...BgTaskParamsSchema, properties: { ...BgTaskParamsSchema.properties, digest: { ...BgTaskParamsSchema.properties.digest } } },
     async execute(_toolCallId, params, signal) {
       const request = validate(params);
       const output = await runBgTask(host, request, signal);
