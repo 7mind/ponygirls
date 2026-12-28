@@ -369,7 +369,7 @@ test("wait deadlines distinguish requested timeout, latest prompt cache window a
   const host = new DummyToolExecutor();
   const done = Promise.withResolvers<void>();
   host.handler = async spec => {
-    spec.task!.output(Buffer.from("started"));
+    spec.task!.output(Buffer.from("started"), "stdout");
     await done.promise;
     return { exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "" };
   };
@@ -421,7 +421,7 @@ test("paging a growing log leaves a partial pipe character for the next read", a
   const { id } = await call(w, spawn);
   const stream = host.specs[0]!.task!;
   const bytes = Buffer.from("aλb");
-  stream.output(bytes.subarray(0, 2));
+  stream.output(bytes.subarray(0, 2), "stdout");
   const first = await call(w, { action: "read", id, offset: 0 });
   assert.equal(first.text, "a");
   const partial = await call(w, { action: "read", id, offset: first.nextOffset });
@@ -429,7 +429,7 @@ test("paging a growing log leaves a partial pipe character for the next read", a
   assert.equal(partial.nextOffset, first.nextOffset);
   assert.ok(partial.nextOffset < partial.logBytes);
   assert.equal(partial.eof, false);
-  stream.output(bytes.subarray(2));
+  stream.output(bytes.subarray(2), "stderr");
   const next = await call(w, { action: "read", id, offset: partial.nextOffset });
   assert.equal(next.text, "λb");
   assert.equal(next.eof, true);

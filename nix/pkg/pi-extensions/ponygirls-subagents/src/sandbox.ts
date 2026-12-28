@@ -68,7 +68,7 @@ export interface TaskStream {
   launched(): void;
   /** The group is empty. The executor must now resolve within a bounded time, even with open pipes. */
   draining(): void;
-  output(bytes: Buffer): void;
+  output(bytes: Buffer, source: "stdout" | "stderr"): void;
 }
 
 export interface ToolJobSpec {
@@ -274,8 +274,9 @@ function runTaskProcess(
     };
     child.once("spawn", stream.launched);
     child.once("error", (e) => { fault = e.message; bound(); });
-    for (const pipe of [child.stdout, child.stderr]) {
-      pipe!.on("data", stream.output);
+    for (const source of ["stdout", "stderr"] as const) {
+      const pipe = child[source];
+      pipe!.on("data", (bytes: Buffer) => stream.output(bytes, source));
       pipe!.on("error", (e) => { fault = e.message; stop(); });
     }
     const confirm = () => {
