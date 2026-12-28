@@ -4987,7 +4987,7 @@ export class Supervisor implements GateHost {
       last = Math.max(last, r.seq);
     }
     if (through === 0) return { lines, cursor: last };
-    return { lines, cursor: last, accepted: () => {
+    return { lines, cursor: last, acknowledgeHeld: () => {
       // Pi owns the page even if the watermark fails. A crash can repeat it, never skip it.
       this.retireHeldEnds(through);
       if (this.storageFailure === null) this.store.append("notice.delivered", { through });

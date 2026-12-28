@@ -317,3 +317,19 @@ test("a held line beyond the message text bound is paged, not acknowledged behin
   await tick();
   assert.deepEqual(runs().flat(), [...Array(16).fill("quarantined"), agent.taskRunId]);
 });
+
+test("OSC sequences in separate notes cannot swallow a held end during reload", async t => {
+  const { sup, spawn, settle, pump, sink, runs } = fixture(t, {});
+  const sender = await spawn("sender", "none");
+  const quiet = await spawn("quiet", "failure");
+  const note = (id: string) => sup.sendMessage(sender.agentId, "parent", "note", `\x1b]0;${id}\x1b\\`, {}, id);
+  pump.detach();
+  await note("before");
+  await settle(quiet);
+  await note("after");
+  pump.attach(sink);
+  await tick();
+  assert.deepEqual(runs(), [["message", quiet.taskRunId, "message"]]);
+  await settle(sender);
+  assert.equal(runs().length, 1);
+});

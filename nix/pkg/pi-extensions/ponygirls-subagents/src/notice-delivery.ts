@@ -11,7 +11,7 @@ const NOTICE_MAX_ATTEMPTS = 3;
 export interface NoticePage {
   lines: string[];
   cursor: number;
-  accepted?(): void;
+  acknowledgeHeld?(): void;
 }
 
 export interface NoticeSource {
@@ -79,19 +79,21 @@ export class NoticeDelivery {
             this.deliveredFailure = failure;
             this.pendingFailure = null;
           }
-          const { lines, cursor, accepted } = this.source.noticesSince(this.cursor, NOTICE_BATCH, this.flushHeld);
+          const { lines, cursor, acknowledgeHeld } = this.source.noticesSince(this.cursor, NOTICE_BATCH, this.flushHeld);
           // A wake releases the whole batch, even across a rejected page or reload.
           this.flushHeld = lines.length > 0;
           if (lines.length > 0) {
+            // OSC sequences in separate records must not span an end we acknowledge.
+            const records = acknowledgeHeld ? lines.map(line => sanitizeDisplay(line, NOTICE_BODY_MAX)) : lines;
             this.sink.submit({
               customType: CUSTOM_NOTICE,
-              content: [{ type: "text", text: sanitizeDisplay(NOTICE_HEADER + lines.join("\n"), NOTICE_TEXT_MAX) }],
+              content: [{ type: "text", text: sanitizeDisplay(NOTICE_HEADER + records.join("\n"), NOTICE_TEXT_MAX) }],
               display: true,
               details: { schemaVersion: 1, cursor },
             });
           }
           this.cursor = cursor;
-          if (lines.length > 0) accepted?.();
+          if (lines.length > 0) acknowledgeHeld?.();
           this.failures = 0;
           if (lines.length === 0) break;
         }
