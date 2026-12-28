@@ -83,7 +83,7 @@ export interface WorkspaceManager {
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
 /** No hooks, fsmonitor commands, or untracked caches when the host runs git. */
-const GIT_HARDENING = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
+export const GIT_HARDENING = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
 
 /**
  * Repo IDs that keep their verbatim physical leaf name: single path
@@ -237,7 +237,7 @@ export class GitWorkspaceManager implements WorkspaceManager {
 }
 
 /** Parse `git status --porcelain=v1 -z --no-renames` (NUL-separated, unquoted). */
-function parsePorcelainZ(out: string): Array<{ code: string; path: string }> {
+export function parsePorcelainZ(out: string): Array<{ code: string; path: string }> {
   const entries: Array<{ code: string; path: string }> = [];
   for (const raw of out.split("\0")) {
     if (raw.length < 4) continue;

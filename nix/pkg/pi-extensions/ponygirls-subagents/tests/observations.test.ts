@@ -2,9 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { InMemoryRunStore } from "../src/store.ts";
 import { MAX_RECORDED_TASKS, RunTaskSummaries } from "../src/run-tasks.ts";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { resolveExe } from "../src/sandbox.ts";
+import { ProcessWorkspaceObserver } from "../src/observations.ts";
+import { testDir } from "./test-dirs.ts";
 import { MAX_SCOPE_PATTERNS, MAX_SCOPE_PATTERN_BYTES } from "../src/scope.ts";
-import { DummyWorkspaceManager } from "../src/workspace.ts";
+import { DummyWorkspaceManager, GitWorkspaceManager } from "../src/workspace.ts";
 import { mkSup } from "./ctl-worker.ts";
 import { TEST_GOVERNOR_CWD } from "./fake-worker.ts";
 
@@ -63,4 +68,39 @@ test("run summaries retain repair generations, count failures beyond the cap and
   assert.equal(lost.tasksIncomplete, true);
   assert.equal(lost.tasksFailed, null);
   assert.equal(lost.tasks[0]!.state, "uncertain");
+});
+
+function git(cwd: string, ...args: string[]) {
+  return execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=test", "-c", "user.email=test@example.com", ...args], { cwd, encoding: "utf8", timeout: 5000 }).trim();
+}
+
+function checkout() {
+  const dir = testDir("facts-");
+  const repo = join(dir, "repo");
+  mkdirSync(repo);
+  git(repo, "init", "-q");
+  writeFileSync(join(repo, "base"), "file");
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "base");
+  return { dir, repo, base: git(repo, "rev-parse", "HEAD") };
+}
+
+test("same Git head can be clean or dirty; overflow and hostile names remain countable", async () => {
+  const { dir, repo, base } = checkout();
+  const wt = new GitWorkspaceManager().allocateWriter("repo", repo, base, join(dir, "writers"));
+  const input = { git: { workTree: wt.worktreePath, gitDir: wt.gitDir, baseCommit: base }, shared: false };
+  const observer = new ProcessWorkspaceObserver(dirname(resolveExe("git")));
+  const signal = AbortSignal.timeout(5000);
+  assert.deepEqual(await observer.observe(input, signal), { base, head: base, shared: false, dirty: 0, changed: 0 });
+  for (let i = 0; i < 25; i++) writeFileSync(join(wt.worktreePath, `untracked-${i}`), "new");
+  writeFileSync(join(wt.worktreePath, "a\n\x1b\u202e"), "unsafe");
+  rmSync(join(wt.worktreePath, "base"));
+  const unscoped = await observer.observe(input, signal);
+  assert.deepEqual(unscoped, { base, head: base, shared: false, dirty: 27, changed: 27 });
+  const scoped = await observer.observe({ ...input, scope: [] }, signal);
+  assert.equal(scoped.outsideScope!.length, 20);
+  assert.equal(scoped.outsideOmitted, 7);
+  assert.doesNotMatch(scoped.outsideScope![0]!, /[\n\x1b\u202e]/);
+  writeFileSync(join(wt.worktreePath, ".git"), `gitdir: ${join(repo, ".git")}\n`);
+  await assert.rejects(observer.observe(input, signal));
 });
