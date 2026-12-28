@@ -49,6 +49,7 @@ export const RESERVED_CHILD_TOOLS = [
   "interrupt_agent",
   "close_agent",
   "submit_gate_decision",
+  "submit_result",
   "manage_gate",
 ] as const;
 

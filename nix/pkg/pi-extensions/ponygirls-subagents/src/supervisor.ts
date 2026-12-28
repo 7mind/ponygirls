@@ -40,7 +40,8 @@ import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./pro
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
 import { BwrapToolExecutor, HostToolExecutor, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
-import { backgroundArgs, toolSetDescription, TOOL_RESULT_MAX, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
+import { parseStatement, type RunStatement } from "./structured-result.ts";
+import { SUBMIT_RESULT, backgroundArgs, toolSetDescription, TOOL_RESULT_MAX, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
 import type {
   AgentId,
   AgentRecord,
@@ -82,6 +83,7 @@ import { AgentReferences, type ReadArgs } from "./references.ts";
 export type CallerId = AgentId | "governor" | "user";
 
 export interface SpawnParams {
+  result?: "record";
   scope?: string[];
   tools?: string[];
   taskName: string;
@@ -323,6 +325,7 @@ interface AgentRuntime {
   residentLease: LeaseTicket | null;
   queue: QueuedTask[];
   activeRun: ActiveRun | null;
+  lastStatement?: RunStatement;
   /** Latest terminal result (deliverable text kept apart from outcome detail). */
   lastResult: ({ taskRunId: TaskRunId; outcome: string; detail: string; facts?: TaskFacts | { pending: true } } & RetainedText) | null;
   /** Deliverable text of the latest settled generation (its inline prefix is the gate's candidate answer). */
@@ -804,7 +807,9 @@ export class Supervisor implements GateHost {
             (replayGrants as GrantSet).externalTools = [];
           }
           if (b["managedGate"] === true && b["childContext"] !== undefined) throw err("RECOVERY_CORRUPT", "Managed reviewer has child context startup data");
+          if (b["result"] !== undefined && (b["result"] !== "record" || b["managedGate"] === true)) throw err("RECOVERY_CORRUPT", "invalid result setting");
           const record: AgentRecord = {
+            ...(b["result"] === "record" ? { result: b["result"] } : {}),
             id: agentId,
             path,
             rootId: this.rootId,
@@ -922,6 +927,17 @@ export class Supervisor implements GateHost {
         case "tool.outcome":
           this.broker.runTasks.record(r);
           break;
+        case "task.statement": {
+          const rt = this.agents.get(b["agentId"] as AgentId);
+          const taskRunId = b["taskRunId"] as TaskRunId;
+          const run = started.get(taskRunId);
+          if (!rt || rt.record.result !== "record" || !run || run.agentId !== rt.record.id || run.generation !== b["generation"] ||
+              taskRunId !== rt.record.currentTaskRunId || settledGen.has(`${run.agentId}:${run.generation}`) || this.terminalRuns.has(taskRunId)) {
+            throw err("RECOVERY_CORRUPT", "statement outside its generation");
+          }
+          rt.lastStatement = { taskRunId, generation: run.generation, statement: parseStatement(b["statement"]) };
+          break;
+        }
         case "task.facts": {
           const last = this.agents.get(b["agentId"] as string)?.lastResult;
           if (last && last.taskRunId === b["taskRunId"]) last.facts = b as unknown as TaskFacts;
@@ -1720,6 +1736,8 @@ export class Supervisor implements GateHost {
       // Validate everything before charging capacity or creating anything.
       if (!params.taskName || !params.message) throw err("INVALID", "spawn requires taskName and message");
       if (params.profile !== "reader" && params.profile !== "writer") throw err("INVALID", "profile must be reader/writer");
+      const resultMode = params.result;
+      if (resultMode !== undefined && resultMode !== "record") throw err("INVALID", "result must be record");
       const scope = params.scope === undefined ? undefined : validateScope(params.scope);
       if (scope !== undefined && params.profile !== "writer") throw err("INVALID", "scope requires a writer");
       const parentRt = isGovernor(caller) ? null : this.agents.get(caller);
@@ -1890,6 +1908,7 @@ export class Supervisor implements GateHost {
             nativeSessionPath: null,
             grants: granted.grants,
             ...(scope !== undefined ? { scope } : {}),
+            ...(resultMode !== undefined ? { result: resultMode } : {}),
             allocation,
             ...(childContext ? { childContext } : {}),
             instructions,
@@ -1924,6 +1943,7 @@ export class Supervisor implements GateHost {
             digest,
             grants: granted.grants,
             ...(scope !== undefined ? { scope } : {}),
+            ...(resultMode !== undefined ? { result: resultMode } : {}),
             allocation,
             ...(childContext ? { childContext } : {}),
             instructions,
@@ -3063,6 +3083,7 @@ export class Supervisor implements GateHost {
     if (grants.shell) tools.push(SHELL_TOOL);
     if (grants.shell && grants.tools.includes(SHELL_TOOL) && rt.record.profile === "writer") tools.push(BG_TASK);
     tools.push(...CHILD_CONTROL_TOOLS);
+    if (rt.record.result === "record") tools.push(SUBMIT_RESULT);
     if (grants.nesting && rt.record.depth < grants.maxDepth) tools.push(...DELEGATION_TOOLS);
     // Host isolation only: sandbox never gains parent external capabilities.
     // Intersected at exposure AND re-checked at execution (no silent widening).
@@ -3579,7 +3600,14 @@ export class Supervisor implements GateHost {
         const res = this.gate.submitDecision(record.id, payload.args);
         return res.ok ? { content: JSON.stringify({ accepted: true }), isError: false } : { content: `${res.error.code}: ${res.error.message}`, isError: true };
       }
-      if ((CHILD_CONTROL_TOOLS as readonly string[]).includes(payload.tool) || (DELEGATION_TOOLS as readonly string[]).includes(payload.tool)) {
+      if (payload.tool === SUBMIT_RESULT) {
+        const run = rt.activeRun;
+        if (!run.started || run.taskRunId !== envelope?.taskRunId || run.generation !== envelope.executionGeneration ||
+            record.desiredLifecycle !== "open" || rt.quarantined || this.terminalRuns.has(run.taskRunId)) {
+          throw err("STALE_GENERATION", "submit_result needs a live authenticated run");
+        }
+      }
+      if (payload.tool === SUBMIT_RESULT || (CHILD_CONTROL_TOOLS as readonly string[]).includes(payload.tool) || (DELEGATION_TOOLS as readonly string[]).includes(payload.tool)) {
         return { content: boundedText(JSON.stringify(await this.childControl(rt, payload.tool, payload.args, payload.toolCallId))), isError: false };
       }
       const caller = this.brokerCaller(rt);
@@ -3759,7 +3787,15 @@ export class Supervisor implements GateHost {
     };
     const target = () => this.refs.resolve("agent", str("target"));
     switch (tool) {
+      case SUBMIT_RESULT: {
+        const { taskRunId, generation } = rt.activeRun!;
+        const submission = { taskRunId, generation, statement: parseStatement(args) };
+        this.store.append("task.statement", { agentId: caller, ...submission });
+        rt.lastStatement = submission;
+        return { accepted: true };
+      }
       case "send_message":
+        if (Object.hasOwn(args, "result")) throw err("INVALID", "result is set only at spawn");
         if (args["gate"] !== undefined) throw err("FORBIDDEN", "gated follow-ups require the governing session");
         return this.refs.sent(await this.sendMessage(caller, target(), str("mode") as MessageMode, str("message"), {
           requestReply: args["request_reply"] === true ? true : undefined,
@@ -3788,6 +3824,7 @@ export class Supervisor implements GateHost {
           taskName: str("task_name"),
           tools: args["tools"] as SpawnParams["tools"],
           scope: args["scope"] as SpawnParams["scope"],
+          result: args["result"] as SpawnParams["result"],
           message: str("message"),
           profile: str("profile") as "reader" | "writer",
           isolation: args["isolation"] === undefined ? undefined : str("isolation") as Isolation,
