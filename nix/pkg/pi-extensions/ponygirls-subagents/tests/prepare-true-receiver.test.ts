@@ -277,7 +277,7 @@ test("prepare timeout true receiver: gated positive RX strictly after parsed SDK
   });
   t.after(() => sup.shutdown());
 
-  const g = await sup.spawn("governor", { taskName: "true-rx", message: "go", profile: "reader" }, `true-rx-${Date.now()}`);
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "true-rx", message: "go", profile: "reader" }, `true-rx-${Date.now()}`);
   const entryStart = Date.now();
   while (state.entries.length < 1 && Date.now() - entryStart < 20000) {
     await new Promise((r) => setTimeout(r, 100));
@@ -502,7 +502,7 @@ test("prepare interrupt while awaiting RPC: exact positive ACK, single interrupt
   });
   t.after(() => sup.shutdown());
 
-  const g = await sup.spawn("governor", { taskName: "prep-int", message: "go", profile: "reader" }, `prep-int-${Date.now()}`);
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "prep-int", message: "go", profile: "reader" }, `prep-int-${Date.now()}`);
   const entryStart = Date.now();
   while (entryBox.at === null && Date.now() - entryStart < 20000) {
     await new Promise((r) => setTimeout(r, 100));

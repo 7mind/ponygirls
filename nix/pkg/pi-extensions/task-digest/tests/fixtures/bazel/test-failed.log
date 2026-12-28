@@ -1,0 +1,41 @@
+(05:09:35) INFO: Invocation ID: 11111111-2222-4333-8444-555555555555
+(05:09:35) INFO: Current date is 2026-11-20
+(05:09:36) Loading: 
+(05:09:36) Loading: 0 packages loaded
+(05:09:37) Analyzing: 3 targets (0 packages loaded, 0 targets configured)
+(05:09:38) INFO: Analyzed 3 targets (0 packages loaded, 12 targets configured).
+(05:12:40) FAIL: //app/pipeline:baseline_mypy_lint (Exit 1) (see @TESTLOGS@/app/pipeline/baseline_mypy_lint/test.log)
+(05:12:40) INFO: From Testing //app/pipeline:baseline_mypy_lint:
+==================== Test output for //app/pipeline:baseline_mypy_lint:
+app/pipeline/tests/baseline/baseline.py:544: error: No overload variant of "fullmatch" of "Pattern" matches argument type "object"  [call-overload]
+app/pipeline/tests/baseline/baseline.py:544: note: Possible overload variants:
+app/pipeline/tests/baseline/baseline.py:544: note:     def fullmatch(self, string: str, pos: int = ..., endpos: int = ...) -> Match[str] | None
+app/pipeline/tests/baseline/baseline.py:548: error: Need type annotation for "item"  [var-annotated]
+Found 2 errors in 1 file (checked 2 source files)
+Remote server execution message: Action details (uncached result): https://buildbarn.example.invalid/blobs/sha256/historical_execute_response/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1228/
+================================================================================
+(05:12:41) FAIL: //app/store:store_test (Exit 1) (see @TESTLOGS@/app/store/store_test/test.log)
+(05:12:41) INFO: From Testing //app/store:store_test:
+==================== Test output for //app/store:store_test:
+=== RUN   TestMergeKeepsEmbeddings
+    merge_test.go:481: 
+        	Error Trace:	app/store/merge_test.go:481
+        	Error:      	Received unexpected error:
+        	            	operation has no merge job statistics
+        	Test:       	TestMergeKeepsEmbeddings
+--- FAIL: TestMergeKeepsEmbeddings (72.39s)
+FAIL
+================================================================================
+(05:12:42) INFO: Found 3 test targets...
+(05:12:43) [1,539 / 1,539] 3 / 3 tests, 2 failed; no actions running
+(05:12:43) INFO: Elapsed time: 187.261s, Critical Path: 183.58s
+(05:12:43) INFO: 9 processes: 1530 action cache hit, 4 internal, 5 remote.
+(05:12:43) INFO: Build completed, 2 tests FAILED, 9 total actions
+(05:12:43) INFO: 
+//app/pipeline:baseline_test                                             PASSED in 116.9s
+//app/pipeline:baseline_mypy_lint                                        FAILED in 0.5s
+  @TESTLOGS@/app/pipeline/baseline_mypy_lint/test.log
+//app/store:store_test                                                   FAILED in 72.6s
+  @TESTLOGS@/app/store/store_test/test.log
+
+Executed 3 out of 3 tests: 1 test passes and 2 fail remotely.

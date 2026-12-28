@@ -93,7 +93,7 @@ for the tool example and limit defaults.
 
 ## Extension reload and provider accounts
 
-Pi `/reload` detaches the old extension runtime but keeps the process-local
+A compatible Pi `/reload` detaches the old extension runtime but keeps the process-local
 supervisor and workers alive. The newly loaded runtime reattaches the current
 model registry, delegated-tool event bus, UI status, and notice sink. Journal
 notices produced in the detach/attach gap retain their cursor and are delivered
@@ -102,7 +102,11 @@ the detached binding retires itself and shuts the subtree down rather than
 orphaning workers. Switching sessions or quitting is immediately terminal. A
 reload that changes or invalidates `subagents-policy.json` is also terminal for
 the live subtree so the replacement supervisor applies the new authority and
-scheduler limits; durable files remain available to recovery.
+scheduler limits; durable files remain available to recovery. Reloading after
+an upgrade from a version without tool sets likewise replaces the supervisor
+and stops running agents and their background tasks. On resume, the recorded
+concrete grants, including those from older journals, can narrow but never
+expand. Changed defaults and set definitions apply to new spawns.
 
 A retained worker keeps its native Pi conversation and selected model across
 `/reload`. Built-in and declarative providers read the approved host
@@ -246,6 +250,442 @@ dirty/untracked files and explicit promised outputs (content and mode);
 exceeding the file cap fails closed instead of silently partial.
 - Git required for writer worktrees.
 
+## Writer background tasks
+
+Only an ordinary writer with the shell grant gets `bg_task`. No external
+grant, including a wildcard, can delegate the governing session's `bg_task`.
+Commands run through the same executor and view as `bash`; there is no
+`cwd`, notification or arbitrary signal option. A task belongs to one
+execution generation. Its decimal `background` reference is session-scoped,
+not authority: another agent, a later task or a repair generation cannot use
+it. See [examples](../README.md#writer-background-tasks).
+
+Set `backgroundTasks` in `subagents-policy.json` to override any of:
+`perAgent` (4 running tasks per writer), `total` (16 per supervisor),
+`maxLifetimeMs` (7200000, two hours) and `logMaxBytes` (16777216, 16 MiB).
+These limits must be integers from 1 to 2147483647 with `perAgent <= total`.
+
+- `spawn`: supply a label (up to 128 bytes) and command (up to 32 KiB).
+  A positive `timeout_ms` may shorten the configured lifetime. `terminate` requests a stop and
+  joins it. `list` pages newest first (up to 20, continue with `nextCursor`
+  as `cursor`).
+- `wait`: no model request or runnable lease while parked. `reason` is
+  `ended`, `timeout` (default wait 30 seconds), `cache_window`, `steer` or
+  `interrupt`. An abort may discard the reply. A shortened wait uses the
+  latest provider request and the [same cache heuristic as wait_agent](../README.md#waits-and-the-prompt-cache);
+  fair lease reacquisition may delay delivery. Wait again if still running.
+  A task does not block `wait_agent` or send completion notices.
+- `logPath` is a private file under the session root, outside the worktree;
+  the supervisor binds just that generation's log directory read-only in
+  its sandbox tool views. Logs are retained with the session. Use `read`,
+  `grep` or `bg_task read` (byte `offset`, `limit` up to 8192, continue at
+  `nextOffset`). Pages stop before a split UTF-8 character, except that a
+  limit smaller than the first character returns that whole character to
+  make progress. The supervisor drains stdout and stderr in arrival order,
+  keeping up to `logMaxBytes` per log. Later bytes are dropped (`logCut:true`)
+  but still feed the tail (last 2 KiB, at most 30 lines; a shorter suffix
+  if needed to fit the JSON reply). This bounds
+  captured output, not unrelated writes by a host command. Exit code or
+  signal, timeout, termination and duration are independent of log text.
+- On settlement (before gate capture), worker loss, interrupt, close,
+  recovery and shutdown the broker stops outstanding tasks. A compatible
+  `/reload` retains the supervisor and tasks. A policy change, expired
+  handoff or quit stops them before releasing journal ownership. Sandbox
+  confirmation requires executor close and death of the PID namespace.
+- On the host, confirmation requires an empty process group. A process
+  that leaves the group is not tracked or stopped with the task. After
+  confirmation the supervisor allows up to one second for buffered output
+  to drain. If a detached process still holds stdout or stderr, the
+  supervisor closes its end of the pipe. Later writes fail as with a
+  closed `bash` pipe. The task outcome in the journal and the `wait`,
+  `list` and `read` replies include `detachedOutput: true`. This does not
+  change the command's exit evidence or quarantine the writer.
+- A stop unconfirmed after five seconds makes even an
+  otherwise successful generation `uncertain` and quarantines the writer.
+  The supervisor still charges that execution to the running-task limit.
+  Late confirmation frees capacity but does not rewrite the outcome or
+  remove quarantine.
+- Only launch intent and the observed outcome are journaled, not a command
+  to replay. A supervisor crash may leave host processes alive. An intent
+  without confirmed outcome makes the lost generation `uncertain` and
+  quarantines the writer against replacement execution. Inspect processes,
+  logs and workspace before starting a replacement elsewhere; never signal
+  a guessed PID.
+
+### Optional digests for writers
+
+`bg_task spawn` accepts `digest` (up to 4096 bytes), for example `"bazel"`, `"junit"` or
+`"./show-errors"`. Without it the usual tail is returned. A slash means an
+absolute path or a path relative to the command's working directory. Names
+are looked up first in `.pi/digests/` at the writer's workspace root, then
+in `digests/` under the user's Pi agent directory if visible, then among
+the shipped programs. A broken nearer entry still shadows a farther one.
+Lookup and execution share a single job with the writer's `bash` authority,
+working directory and environment, inside the sandbox for sandboxed agents.
+The helper checks for Node 22+ with TypeScript execution enabled, trying
+the supervisor's Node first, then candidates on the existing job `PATH`.
+No interpreter is copied or mounted. If none is usable, the
+reply includes the tail with a diagnostic.
+For a sandboxed writer whose view does not show the installed extension,
+the helper and the digest module (seven fixed files) are copied into the
+generation's private log directory, which the view already binds read-only.
+Known limit: whether the installation is visible is judged by its path as
+the loader spells it. If that path holds a symbolic link that the view shows
+while hiding the link's target, the helper is absent in the job and each
+digest of that agent falls back to the tail with `digest helper failed`.
+The program gets the [BG_* variables](../../task-digest/README.md) and no
+stdin. It can write anywhere the writer's shell can.
+
+The digester runs once when a command exits, times out or is explicitly
+terminated. It uses the same task slot. A wait stays parked until the text
+is ready unless interrupted, steered or released by the wait timeout or
+cache window (`state: "running", phase: "digesting"`; wait again). Ending
+the generation cancels a running digester and does not start a new one.
+A known unconfirmed stop also prevents later digest launches in this generation.
+A ten-second supervisor deadline releases the reply with a timeout diagnostic
+if the helper has not reported, even if stop confirmation is still
+pending. The charge, stop bound and quarantine rules above still apply.
+
+`wait` and `terminate` keep the original exit evidence and `logCut` flag:
+when set, the digester could read only the captured prefix. On success
+`digest: {source:"digester", digester, text}` replaces `tail`. The module
+marks output cut to 12 KiB. On failure, silence or timeout the rolling
+`tail` remains, with `digest: {source:"tail", digester, note}`. `replyCut`
+marks further trimming for the reply. `list` and `read` show only digest
+source and status; `read.text` is still the requested log page.
+
+The task outcome records the requested name or path and digest status,
+not its text or diagnostic. `timed_out`, `not_run` and `cancelled` are
+supervisor observations. `ran`, `not_found_or_not_runnable` and `failed`
+reflect the untrusted helper report; a missing or invalid report is also
+`failed`. None is evidence of command success.
+
+## Compact campaign views
+
+Omit `view` on `list_agents` for the usual JSON tree and capacity. Both
+compact views are plain text. Each line identifies the agent by the same
+decimal reference as the JSON list, followed by its task slug. Permissions
+are unchanged: a child sees itself, its parent and its descendants. Question
+and task messages involving another, invisible agent are not shown.
+
+```text
+list_agents(view="units")
+5 parser state=settled outcome=passed mode=gate round=2 verdicts=1:approve head=eb10ef67c6b1 dirty=1 changed=1 outside=1 tasks=1 failed=0 agentReady=true agentOpen=0
+capacity runnable=0/16 resident=1/24 open=1/48 queued=0 created=1 reserved=0
+```
+
+- Rows follow the tree order, including reviewers and closed agents. The
+  footer reports shared capacity; `omitted` counts any rows left out to fit.
+  Verdicts are for the main agent's current round in panel order (positions
+  start at 1; `moreVerdicts` counts any beyond the first 32 received).
+- Writer facts describe the last ended run (`previousRunFacts` when that
+  isn't the current run). `dirty` counts uncommitted entries; `outside`
+  includes paths omitted from the detailed view. `overlap` means a later
+  execution overlapped observation. `tasks` includes omitted jobs; `failed=?`
+  means incomplete evidence. No observation is inferred for an old journal.
+- `agentReady` and `agentOpen` summarize the worker's own statement, never a
+  gate decision. A requested but absent statement is `pending` or `missing`.
+  `asksGovernor` marks a live question to the governing session.
+
+```text
+list_agents(view="history", cursor=80, limit=1)
+2026-12-28T20:55:30.153Z 5 parser gate.decision round=2 candidate=candidate-2 reviewer=1 verdict=approve
+cursor=85 end=false
+```
+
+Only `view="history"` accepts `cursor` and `limit`. History starts after
+`cursor` (default 0), oldest first. A cursor at the journal end returns no
+events; one beyond it is refused with the current end. History includes spawns
+(initial task acceptance for ordinary agents), follow-up task acceptance,
+questions and answers, gate registration, round admission with candidate,
+check counts, reviewer verdicts or failures, run endings including gate ends,
+facts, statements, closures and quarantine. Check counts use only recorded
+round evidence, not the separate re-run at approval. Use `read_agent` for
+individual reports. Neither view includes agent prose, job labels or paths.
+Names are shortened, stripped of terminal escapes and percent-encoded.
+
+Both replies fit 24,000 characters, with whole lines only. History returns
+up to `limit` events (default 20, range 1–100), reserving room for a full
+line before reading. To bound synchronous work even in a quiet stretch it
+examines at most 4,096 journal records per call. Continue from the last
+sequence consumed, including skipped records, until `end=true`; a page can
+contain only the footer. Reopening with the same profile reproduces history
+and the journaled unit fields. Live execution state, question deadlines,
+pending observations, storage health and capacity are not durable snapshots.
+
+## Review copies
+
+`run: true` applies to one reviewer: alongside `model` for a single reviewer,
+or on a `reviewers` entry in a gate or advisory review. It requires a writer
+with Git and shell authority. Omit it or set it false for read-only review.
+It grants no external tools, messages, nesting or background jobs.
+
+For each evaluation the supervisor initializes a separate Git repository
+under the session's `review-copies/<reviewer-id>` with the source common
+object directory as an alternate. It checks out the **frozen** commit detached,
+without a remote, inherited config, hooks or content filters. Changes to refs,
+configuration, the stash or the work tree stay in the copy. A disposable
+local Git identity enables stashes and test commits. Read expanded filtered
+files such as LFS content in the original. Ignored outputs and submodule
+contents are not copied. Even with `retain: true`, only the conversation
+continues: each round and each fresh attempt after a failed recheck gets a
+new checkout at the same path, subject to the same read-only fallbacks.
+
+- A moving or unknown HEAD, staged, unstaged or untracked non-ignored changes
+  at freeze, inaccessible objects or an unsuccessful checkout (120 s total)
+  fall back to ordinary read-only review. The prompt, `gate.review_copy`
+  and `read_agent view=reviews` identify the copy or the fallback reason.
+- `write` and `edit` only change regular files inside the copy, not links.
+  `bash` uses the writer's isolation and timeouts (120 s default, 600 s max).
+  The sandbox has no network; only the copy and normal scratch are writable.
+  The original remains read-only. The alternate must already be readable in
+  the sandbox. The writer cannot write the source Git administration from
+  its sandbox to commit changes, so changed sandbox worktrees normally
+  receive read-only review. **Host shells are not confined.** Never modify the original;
+  the approval-time fingerprint check remains the safeguard. Observations
+  from reviewer commands go in finding text, not controller evidence refs.
+- Evaluation teardown stops foreground commands as for a writer, then removes
+  the copy. A detached host process is not covered. An unconfirmed stop ends
+  the run as `gate_error` without erasing a submitted verdict. The supervisor
+  leaves that copy in place to avoid racing a surviving process and records
+  the reason in `gate.review_copy_left`. Reopening removes abandoned copies;
+  any unremovable leftovers are reported and
+  never reused. A reviewer command without a confirmed outcome is not resumed.
+- Budget a checkout per enabled reviewer per round. On bigvm0 on 28 Dec,
+  with three concurrent builds, a 313,843-file alternate-based checkout took
+  31 s and several GB; deletion took 8.5 s. This measurement used user Git
+  configuration and included LFS hard links (1.4 GB under `.git`); this
+  implementation disables those filters to avoid writable links to the source.
+
+## Retained reviews
+
+`retain:true` belongs beside `model` on a gate or on an individual member of
+`reviewers`, never on a whole panel or an advisory `review`. Leave it off
+for independent readings. Round one gets the full rubric and task. Later
+rounds check that member’s own findings and the corrections, not the whole
+candidate anew. The recheck carries the current response, fingerprint and
+check evidence, up to 50 paths added, changed or removed from the previous
+fingerprint, the reviewer's blocker IDs and targets, up to ten of its
+advisories and ten peer blockers. Omitted entries are counted. A correction
+can introduce a new blocker; other new observations are advisories.
+
+Each evaluation releases its worker and leases. The journal pins the native
+conversation at `submit_gate_decision`. A new worker verifies the pin before
+continuing. The only addition to prior history is one accepted result for
+the original decision call: the old worker stopped before receiving it.
+No earlier entry is edited. After the provider's cache window the context
+is cached again at full price; long repairs can erode the saving.
+
+- A missing or mismatched file, refused restore, model or thinking change,
+  unknown context size, more than half the window used, or required recheck
+  content exceeding 64 KiB gives a fresh full review. `resume_review` starts
+  interrupted members fresh. `retry_review` starts a new task run: even
+  reused reviewers start fresh, then retain only within the new run.
+- If a restored evaluation ends without a verdict, that member alone gets
+  one fresh attempt in the same round. A malformed verdict is not a missing
+  verdict. `read_agent view=reviews` reports retention or the reason for a
+  fresh start, including a failed restored attempt.
+- In a recheck only, a revision blocker may set `returns` to one of that
+  reviewer's own preceding-round blocker IDs, without the panel prefix.
+  The repair names that ID. A second consecutive link (A, B returns A,
+  C returns B) stops the loop with `review_limit_reached` and the chain
+  instead of a repair, regardless of `maxRounds`. The governor decides
+  what to do next.
+
+## Gate checks
+
+Each writer check has its own `timeoutMs` (integer milliseconds from 1 through
+`gateCheckTimeoutCeilingMs`). The default timeout is 120000. The policy
+ceiling is an integer from 1 through 2147483647, default 600000 without the
+key or 7200000 in a Home Manager generated policy. Below 120000 set a timeout
+explicitly. This ceiling does not change `bash` or `backgroundTasks`.
+
+A check at or below 600000 without `digest` uses the ordinary controller job:
+exit code and the first 4000 characters of stdout then marked stderr reach
+reviewers, without a log. A longer timeout or an explicit `digest` selects
+the task runner **for that check**. Checks run serially per gate, outside
+both worker task quotas, before the panel. Only exit code zero counts as
+success. A non-zero or absent exit code in that round forbids approval:
+no successful recheck can rescue it, so no recheck starts. If the panel
+unanimously approves an unchanged candidate whose checks all passed,
+the controller reruns them; each recheck must also exit zero.
+
+A reviewer can request a revision to let the writer repair the failure
+in a new round. Unanimous approval despite a failed check, or a failing
+recheck, ends the run with `gate_error` (`GATE_INVALID_APPROVAL`). After
+this terminal refusal, request repairs in a new gated follow-up task for
+the writer. The governing session can use `manage_gate retry_review` to run
+checks afresh on the unchanged candidate and distinguish a flaky check from
+a repeatable failure. If policy permits, `manage_gate bypass` with a reason records
+explicit acceptance and the failed evidence, not approval. Resuming an
+interrupted panel retains the round's original evidence.
+
+- Streamed checks use the same workspace and authority as ordinary checks.
+  The private session log keeps the first `backgroundTasks.logMaxBytes`
+  bytes from both pipes in arrival order. Logs are removed with the session.
+  A host reviewer gets the prefix and log path (marked if truncated).
+  A sandboxed reviewer gets the rolling tail instead; its view does not
+  include the log.
+- `digest` selects a [writer digester](#optional-digests-for-writers) by
+  name or path. The helper runs once per execution, including a recheck,
+  under the check's authority. Only the sandbox helper gets an extra
+  read-only bind of that execution's log directory. Reviewers get the
+  bounded digest or, on failure, the reason and rolling tail. Neither
+  replaces the runner's exit code, signal or timeout. `resume_review`
+  reuses recorded evidence; `retry_review` runs fresh checks.
+- Interrupt, close, recovery and shutdown (including a reload that releases
+  the journal) stop a streamed command or its helper and wait for confirmation
+  as for [writer tasks](#writer-background-tasks). An unconfirmed stop ends
+  the gate as `gate_error` and quarantines the writer against reuse. Inspect
+  the log, workspace and outstanding processes before starting a replacement.
+
+### Post-pass command
+
+Only the governing session can set `gate.onPassed` on a Git writer, at
+spawn, on a gated follow-up or in a replacement `retry_review` specification.
+An advisory `review` never runs it. The policy key `gateOnPassedAllowed`
+(Home Manager `smind.hm.dev.llm.pi.subagentsGateOnPassedAllowed`) is false
+by default. Enabling it authorizes an unattended command after a pass,
+without a governing turn. **Get the repository owner's explicit permission
+before using it to push or open a review request.**
+
+Use `{command: "./record-approval", timeoutMs: 120000}` for a routine
+handover. No `digest` is accepted. `timeoutMs` is optional, with the same
+default and ceiling as a check. The controller runs Bash in the check's
+working directory, with its authority and environment (read-only worktree
+and no network in a sandbox, the user's authority on the host). Above
+600000 ms it uses the streamed check path. It adds these variables only
+for this command:
+
+- `PI_GATE_TASK_RUN_ID` (native run ID), `PI_GATE_CANDIDATE_ID`;
+- `PI_GATE_BASE_COMMIT`, `PI_GATE_HEAD_COMMIT` (the reviewed commit);
+- `PI_GATE_AGENT_NAME` (the last component of the canonical agent path).
+
+Initial checks and approval rechecks must all pass, and all reviewers must
+approve. The controller then records `gate.on_passed_intent`, keeping the
+writer paused until settlement. It does not start the command if policy
+has been withdrawn, the candidate was not a clean commit at freeze, or
+HEAD, cleanliness or the reviewed fingerprint cannot be verified at launch.
+Staged, unstaged and untracked changes count; ignored files do not make
+Git status dirty. The hook should use the supplied commit, not assume a
+shared checkout cannot change after launch.
+
+Once intent is durable the run ends `passed` regardless of command result.
+`task.terminal.onPassed` records the status, exit code, signal, timeout and
+up to 2000 characters of output. The end detail summarizes it. Read
+`status.onPassed` in `read_agent view=status`; if `omittedForSize` is set,
+the paged `view=reviews` report still includes the recorded output.
+Steering notices carry the outcome and exit evidence, not the command's
+output. Interrupt, close and orderly shutdown stop the job and record
+`interrupted` if cancellation wins. Even on the short path, a signal attempt
+or cancellation deadline is not proof of exit. An unconfirmed stop quarantines
+the writer; a confirmed pre-launch failure does not. Recovery treats intent without
+a terminal result as `uncertain`, never reruns it and does not restore a
+resumable review over it. A linked retry is a separate run, not a way to
+recover a missing receipt; it can execute the hook again.
+
+Any result other than success (exit zero without a timeout, signal or
+uncertainty) wakes the governor even under `notify="none"`. Failed commands
+are never retried automatically. Their notices use the same acknowledgment
+as held ends, including at-least-once handoff across restart. A successful
+command follows the ordinary notice setting.
+
+## Observations after settlement
+
+For a Git writer, `spawn_agent scope` is an optional list of up to 64
+nonempty relative patterns, each at most 256 UTF-8 bytes, without `..` or
+NUL. The `find` matcher handles `*`, `?`, `**`, `**/`, character classes
+and brace alternatives. With `/` it matches worktree-relative paths;
+without `/` it matches basenames. Scope belongs to `agent.spawned`, not to
+a single run. It is advisory, never a write restriction or review rule.
+
+After `task.terminal`, on any outcome, a separate `task.facts` record names
+`agentId` and `taskRunId`. Settlement, joins, follow-ups and the gate never
+wait for it. No snapshot is atomic. `overlapped: true` means a later run or
+generation of this agent started before observation finished. It does not
+track other writers. Neither a changed path nor an observed commit proves
+who made the change, that it is correct or that a check passed.
+
+- `workspace.base` is the recorded allocation commit, not the previous run's
+  head. `head` is the observed HEAD commit. The observer ignores Git
+  replacement refs so those IDs refer to the original objects. `shared` is
+  true for isolation `none`. Caller-prepared workspaces may also have
+  preexisting changes.
+- `dirty` counts Git porcelain entries (all untracked files, no rename
+  detection). `changed` counts distinct paths in those entries or the
+  base-to-head committed delta. Renames count both paths; a dirty reversal
+  of a commit still counts. Git-visible mode changes, deletions and submodule
+  entries count, ignored-only files and promised-only outputs do not. This
+  does not replace the gate's independent candidate fingerprint. System,
+  user and repository Git configuration still apply: ignore rules (including
+  `.git/info/exclude`) can hide untracked files, and configured clean filters
+  can run during status. A clean tree is not a complete filesystem inventory.
+- If scoped, `outsideScope` lists the first 20 sorted unmatched paths, escaped
+  and shortened to 256 characters each. `outsideOmitted` counts the rest.
+  Empty scope matches nothing. Match before display escaping or shortening.
+- The host helper uses the recorded Git directory and the worker's proven
+  worktree, checking linked-worktree pointers in both directions. A removed
+  pool alias is not a reason to use a replacement tree. A run that ends
+  before any worker was launched in this supervisor (after a restart, or a
+  queued run closed before dispatch) is observed through the recorded path,
+  so a removed alias then gives `workspace unavailable`. Limits are twenty
+  seconds including startup, 1 MiB per Git stream and 64 KiB for the helper
+  reply; on a work tree of 370,000 tracked files the helper took under three
+  seconds with a warm file cache. On failure (including malformed UTF-8), timeout, shutdown or sandbox
+  isolation, `workspace.unavailable` replaces the Git fields. When many runs
+  end at once, some observations may reach the deadline and report unavailable.
+  Close retains the workspace and does not cancel collection. Shutdown cancels outstanding
+  observations without joining. An older journal or a crash can leave no
+  facts record; replay does not resample the workspace.
+- `tasks` retains up to 64 background jobs in start order across repairs:
+  native `id`, `label`, `state`, `exitCode`, `signal`, `durationMs` (unknown
+  values null). `tasksOmitted` counts the rest. `tasksFailed` counts all states
+  other than `completed`, including termination. Missing outcomes or a bounded
+  summary that cannot reconstruct the total give `tasksIncomplete: true` and
+  `tasksFailed: null`. A non-Git writer only gets a record if it ran jobs.
+
+`list_agents` and `read_agent view=status` show `lastFacts` for the last
+ended run: `pending`, an unavailable reason or the short head, clean flag,
+shared flag, changed and outside counts, failed task count and any overlap
+or incompleteness flags. Status alone also shows the outside paths. Whole
+paths, then summaries, can be omitted to fit the 24,000-character reply limit.
+
+## Worker statements
+
+`spawn_agent(result="record", …)` asks a reader or writer to call
+`submit_result` once when done, before its final text, for each task run.
+The setting survives reload and reuse. `send_message` refuses `result`;
+managed reviewers never get the tool. Without this setting (including
+older journals), no statement is expected or shown.
+
+```json
+{"ready":false,"open":[{"kind":"question","text":"Should imports preserve blank rows?"}],"notes":"Export is complete."}
+```
+
+- `ready` is the agent's own assessment that the deliverable is complete
+  as asked. `open` holds up to 16 items: `kind` is `question`, `blocker`,
+  `deviation` or `unverified`; `text` is at most 500 Unicode code points.
+  Optional `notes` allows 2,000 code points. Empty strings are allowed.
+- The record must fit in 8,000 UTF-8 bytes of compact JSON. Invalid calls
+  (including unknown fields) give a reason; the agent can correct and retry.
+  Each accepted call immediately appends `task.statement` for that agent,
+  run and generation. The latest accepted statement wins. A repair keeps
+  the candidate's statement and generation visible until it submits its
+  own. A new task run, even a linked retry, never inherits a statement.
+- `read_agent` shows `status.agentStatement` with its `taskRunId` and,
+  for a submission, `generation`. `view=status` selects the current run;
+  `view=result` matches the text returned, which may be an earlier run.
+  `task_run_id` selects a run explicitly in either view. Read `ready` and
+  `open` before the text. Later result pages (`offset > 0`) show `ready`
+  and `openCount` instead. If the full record cannot fit beside the status
+  or first page, the summary carries `omittedForSize: true`.
+- `list_agents` shows just `ready` and `openCount` in `agentStatement`.
+  To fit the reply budget it drops facts first, then whole statement
+  summaries, from the end. Use `read_agent` for individual details.
+- Until submission, `agentStatement.state` is `pending`, then `missing`
+  if the run ends without a statement. Neither the statement nor its
+  absence affects settlement, dispatch, approvals or gate decisions.
+
 ## Results
 
 A task run's result is the final assistant text of its last generation.
@@ -327,6 +767,35 @@ session is attached again (below). Ephemeral (`--no-session`) governing
 sessions still delegate, but recovery has no native session to restore.
 Notice delivery does not depend on session persistence or user-input handlers.
 
+### Notice delivery
+
+`spawn_agent` chooses `notify` for the agent, including future runs. The
+owner or another ancestor can override it for a single descendant task with
+`send_message(mode="task", notify=...)`, not for a note, steer or reply.
+Linked retries and bypasses are new runs with the spawn setting. This controls
+only governing-session notices, including for nested agents. It does not
+change messages, the owner's waits, `list_agents` or `read_agent`.
+Except for the mandatory wake on a failed [post-pass command](#post-pass-command):
+
+- `outcome` (default and old journals) reports every task end immediately.
+- `failure` holds only `passed` and `succeeded`, including advisory reviews
+  even if feedback contains problems. Every other outcome wakes immediately.
+  Use it when a gated pass needs no decision.
+- `none` never reports this run's end. Even the last end can be silent;
+  use `wait_agent` if you need to join. It can still make other held ends due.
+
+Held ends go out in journal order, in pages of up to 20 lines, with the
+next notice or when the tree is idle. Parked starts, waits, descendant joins,
+reviews and repairs count as work in progress, even without runnable leases;
+managed reviewers share the main run. Work held for manual resume and
+explicitly interrupted reviews do not keep the tree busy. Queued tasks count
+only if they can start without manual action. This excludes queues on
+quarantined agents, tasks behind an interrupted review and tasks blocked
+by an admission hold (such as uncommitted billing or a pending receipt).
+Governor-bound messages and questions, quarantines,
+controller errors and volatile storage alerts are immediate and release
+held ends. The volatile alert itself never advances the journal cursor.
+
 Child notices (terminal outcomes, quarantines, controller failures, messages
 and questions addressed to the governing session) are drained by one
 session-scoped delivery pump whenever the supervisor changes. Every page is
@@ -361,8 +830,14 @@ its existing pipeline and is not an ownership receipt. Retained ingress can and
 does request inference independently of that pipeline.
 
 Ownership acceptance is neither model-run completion nor fsync. The pending SDK
-queue is in-process; reattaching starts at the current journal end, so old history
-is not replayed. There is no crash-durable exactly-once governing-notice receipt.
+queue is in-process. Fresh attachments normally skip old history. The exception
+is unacknowledged held ends and failed post-pass commands: replay uses `agent.spawned` and task `mailbox.accepted` settings
+and rebuilds the outstanding `task.terminal` lines. Only after Pi accepts a
+page containing held ends does the supervisor journal `notice.delivered` through
+its last held sequence. Handoff of these lines is exactly once across orderly
+reload and clean replay, at least once across a crash: a crash or write failure
+between enqueue and this watermark can repeat a line. This guarantees handoff
+to Pi, not crash-durable delivery from Pi's queue to the model.
 
 ## Model and thinking level
 
@@ -591,8 +1066,9 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   no acceptance condition and no automatic repair. It ends `succeeded` even if
   reviewers request changes, are blocked, or fail; the report retains those
   outcomes. `gate` retains unanimous approval and round-limit semantics. Both
-  modes pause the candidate while reviews run, use the same protected read-only
-  workers, and charge all reviewer identities before dispatch.
+  modes pause the candidate while reviews run, use the same protected
+  workers, and charge all reviewer identities before dispatch. An unconfirmed
+  reviewer command stop overrides either outcome with `gate_error`.
 
 ## Genuine limitations
 
@@ -659,25 +1135,28 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   `tool_call`/`tool_result` extension hooks (permission prompts, logging),
   transcript `tool_execution_*` events, `nestedCalls` summaries, and image
   normalization are NOT replayed for delegated external calls. Authority is
-  the root+owner `allowedTools` intersection plus the supervisor journal;
-  billed usage is accounted exactly once there, not in the parent
-  transcript. Do not claim hook/event equivalence.
+  the selected sets bounded by the root allowlist and owner grants;
+  billed usage is accounted exactly once in the supervisor journal, not
+  in the parent transcript. Do not claim hook/event equivalence.
 - **External delegation is host-only and least-privilege.** Only
   `none`/`worktree` children receive approved concrete external names;
   `sandbox` and gate reviewers never do, and reserved names are never
-  delegable. The default `allowedTools` is empty; Home Manager grants the
-  read-only `ast_grep_search` by default,
-  `mcp__codegraph__codegraph_explore` only when the `codegraph`
-  MCP server is configured, and Haystack's read tools (`get`, `search`,
-  `retrieve`) only when the Haystack client is enabled. Arbitrary whitelisted tools
-  are not magically
+  delegable. A sandbox spawn rejects nonempty `tools` and ignores defaults.
+  `spawn_agent` takes `tools`, a list of set names from `toolSets` (each
+  maps to a nonempty list of full-name `*` patterns). Omission uses
+  `defaultToolSets`, empty by default; `[]` always selects none. The built-in
+  `all` selects all approved tools. Every nested selection is limited to the
+  owner's grant and the root's currently callable `allowedTools`. A set may
+  be listed but grant nothing outside the allowlist; check `externalTools`
+  in agent status. [Home Manager's sets](../README.md#configure) do not
+  enable delegation by default. Approved tools are not necessarily
   read-only: reader/writer profiles do not bound external effects, only
   naming (the whitelist bounds *which* tools, not JS isolation).
 - **No diff view.** `read_agent` returns status, paged results, and events; a
   worktree writer's changes are inspected with `git -C <workdir> diff`.
 - **Transcripts show what the session file holds.** Text being generated
   streams into the view; thinking and tool calls appear when their message
-  completes. Gate reviews appear inside the gated agent's transcript (each
-  review is a fresh session file, never resumed). The `/agents` screen was
+  completes. Gate reviews appear inside the gated agent's transcript, one
+  frame per evaluation even for a shared file. The `/agents` screen was
   exercised in a real terminal (tmux) in pi's fullscreen and regular modes
   at 160×45, 150×50, 120×32, and 100×30.

@@ -225,7 +225,7 @@ test("billing-debt repair: onChange-after-commit accounts once, no false hold (r
         onChange,
       });
       try {
-        const g1 = await sup.spawn("governor", { taskName: "billed", message: "do external work", profile: "writer", isolation: "none" }, "billfix-cb-1");
+        const g1 = await sup.spawn("governor", { tools: ["all"], taskName: "billed", message: "do external work", profile: "writer", isolation: "none" }, "billfix-cb-1");
         const found = await operativeOp(sup, g1.taskRunId, CG, OPERATIVE_TIMEOUT_MS);
         assert.ok(found, "no outcome-backed external CG op");
         const op = found.op;
@@ -323,6 +323,7 @@ test("billing-debt repair: nested NEW native denied while INNER debt held (real 
       const policy = defaultSupervisorPolicy();
       policy.allowedModels = [{ provider: "p", id: "m" }];
       policy.allowedTools = [OUTER, INNER];
+      policy.defaultToolSets = ["all"];
       const executors = { sandbox: new DummyToolExecutor(), host: new DummyToolExecutor() };
       const handles = [OUTER_HANDLE, INNER_HANDLE];
       const byName = new Map(handles.map((h) => [h.name, h]));

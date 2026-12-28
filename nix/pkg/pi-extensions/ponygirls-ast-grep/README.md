@@ -57,8 +57,9 @@ and sets `PONYGIRLS_AST_GREP_BIN` and `PONYGIRLS_AST_GREP_GIT_BIN` to pinned
 executables. For a local trial, `pi -e ./nix/pkg/pi-extensions/ponygirls-ast-grep/index.ts`
 loads it; set those paths or put `ast-grep` (not `sg`) and `git` on PATH.
 
-Home Manager also grants the tool to subagents by default
-(`smind.hm.dev.llm.pi.subagentsAllowedTools`). A subagent's call runs in the
+Home Manager approves the tool for delegation by default
+(`smind.hm.dev.llm.pi.subagentsAllowedTools`). Select `tools: ["ast-grep"]`
+at spawn; the default selects no sets. A subagent's call runs in the
 governing session but searches from the subagent's own working directory, in
 Git or outside it. Sandboxed subagents and gate reviewers never receive
 delegated tools, so they do not get this one. The path checks do not replace

@@ -46,7 +46,7 @@ test("L2 late-hook commit fault still totals after restart via durable receipt",
   const store1: RunStore = new FlakyStore(dir, "root-late-fault");
   const first = mkSup({ dir, store: store1, policy: (p) => { p.allowedTools = [CG]; } });
   (first.sup as unknown as { opts: { governingRegistry?: unknown } }).opts.governingRegistry = reg;
-  const g = await first.sup.spawn("governor", { taskName: "l", message: "m", profile: "reader" }, "late-fault-1");
+  const g = await first.sup.spawn("governor", { tools: ["all"], taskName: "l", message: "m", profile: "reader" }, "late-fault-1");
   await tick();
   const gen1 = g.taskRunId;
   const pending = first.byAgent(g.agentId)[0].call(CG, { q: "x" });

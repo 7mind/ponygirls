@@ -1,0 +1,10 @@
+INFO: Analyzed target //app/native/py/tests:test_differential (0 packages loaded, 0 targets configured).
+INFO: Found 1 test target...
+INFO: Elapsed time: 603.477s, Critical Path: 600.48s
+INFO: 3 processes: 29 action cache hit, 2 internal, 2 remote.
+INFO: Build completed, 1 test FAILED, 3 total actions
+INFO: 
+//app/native/py/tests:test_differential                                 TIMEOUT in 600.0s
+  @TESTLOGS@/app/native/py/tests/test_differential/test.log
+
+Executed 1 out of 1 test: 1 fails remotely.

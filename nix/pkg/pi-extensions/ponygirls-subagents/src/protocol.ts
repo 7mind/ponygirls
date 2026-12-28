@@ -1,3 +1,4 @@
+import type { ReviewPin } from "./review-session.ts";
 import { parseBackendWorker, type BackendWorkerDescriptor } from "./backend-contract.ts";
 /**
  * ponygirls-subagents — private supervisor/worker IPC protocol.
@@ -17,7 +18,7 @@ import type { Api, CacheRetention, Model } from "@earendil-works/pi-ai";
 import { parseParentModel, type ProviderRequestAuth } from "./parent-models.ts";
 import type { ReplaySection } from "../../child-context/contract.ts";
 import { parseInstructionSet } from "./instructions.ts";
-import { RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX } from "./tools.ts";
+import { MAX_TOOL_SET_DESCRIPTION_CHARS, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX } from "./tools.ts";
 import { ISOLATION_LEVELS, PROTOCOL_VERSION, type InstructionSet, type Isolation } from "./types.ts";
 
 export const MAX_PAYLOAD_BYTES = 256 * 1024;
@@ -354,13 +355,15 @@ export interface InitializePayload {
   resultLimit?: number;
   /** Preserved schemas for external proxies (subset of tools; empty when none). */
   externalTools?: ExternalToolDefinition[];
+  toolSetsDescription?: string;
+  retainReview?: true;
   /**
    * Native-session restore: the supervisor wrote validated checkpoint bytes
    * to sessionFile before launch (single owner: no worker was running).
    * The worker opens it and selects leafEntryId through the native
-   * branch API; unknown leaves refuse resume rather than patching history.
+   * branch API. Retained reviewers instead reopen their pinned file at its leaf.
    */
-  restore?: { sessionFile: string; leafEntryId: string | null } | null;
+  restore?: { sessionFile: string; leafEntryId: string | null; reviewPin?: ReviewPin } | null;
   /** The parent's compaction settings for this worker's model; omitted: the worker's own settings decide. */
   compaction?: WorkerCompaction;
   /**
@@ -371,6 +374,7 @@ export interface InitializePayload {
 }
 
 export interface InitializeResponse {
+  contextWindow?: number;
   installedInstructionHash?: string;
   ok?: boolean;
   sessionId?: string;
@@ -398,6 +402,9 @@ export function validateInitializePayload(raw: unknown): { ok: true; value: Init
   }
   if (!Array.isArray(p["tools"]) || !(p["tools"] as unknown[]).every(isNonEmptyString)) {
     return { ok: false, error: err("INVALID", "initialize.tools must be an array of tool names") };
+  }
+  if (p["toolSetsDescription"] !== undefined && (!isNonEmptyString(p["toolSetsDescription"]) || p["toolSetsDescription"].length > MAX_TOOL_SET_DESCRIPTION_CHARS)) {
+    return { ok: false, error: err("INVALID", "invalid initialize.toolSetsDescription") };
   }
   if (p["externalTools"] !== undefined && p["externalTools"] !== null) {
     if (!Array.isArray(p["externalTools"])) {

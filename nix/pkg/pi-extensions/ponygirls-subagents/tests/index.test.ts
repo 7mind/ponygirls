@@ -7,7 +7,7 @@ import test from "node:test";
 import { EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
 import { Type, type TSchema } from "typebox";
-import { childToolSpec } from "../src/tools.ts";
+import { childToolSpec, MAX_TOOL_SET_DESCRIPTION_CHARS } from "../src/tools.ts";
 import { promptCacheWindowMs } from "../src/cache-window.ts";
 import { HISTORY_CHANNEL, type HistoryFeed } from "../src/history.ts";
 import { existsSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -22,13 +22,16 @@ import { parseNotices } from "../src/render.ts";
 import { GateController } from "../src/gate.ts";
 import { DEFAULT_LIMITS, type CapacitySnapshot } from "../src/scheduler.ts";
 import { WorkerHandle } from "../src/worker-launch.ts";
+import { validateInitializePayload } from "../src/protocol.ts";
+import { nativeToolDefinition } from "../src/worker.ts";
+import { mkSup } from "./ctl-worker.ts";
 
 type Submission = { message: unknown; options: Parameters<ExtensionAPI["enqueueMessage"]>[1] };
 type ToolExecute = (id: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: unknown) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
 
 type Handler = (event: unknown, ctx: unknown) => Promise<void>;
 
-type Schema = { properties?: Record<string, Schema>; items?: Schema; anyOf?: Schema[] };
+type Schema = { description?: string; properties?: Record<string, Schema>; items?: Schema; anyOf?: Schema[] };
 
 async function loadExtension(agentDir: string): Promise<{ tools: Map<string, ToolExecute>; schemas: Map<string, Schema>; descriptions: Map<string, string>; commands: Map<string, string>; handlers: Map<string, Handler>; sent: Submission[]; ctx: unknown; events: EventEmitter; active: string[] }> {
   process.env["PI_CODING_AGENT_DIR"] = agentDir;
@@ -382,6 +385,52 @@ test("a reload handoff that is never reattached retires its supervisor lease", a
   }
 });
 
+test("spawn schema stays bounded and stable across equivalent catalogs, including long names and defaults", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-tool-catalog-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const describe = async (names: string[], defaultToolSets: string[]) => {
+    const toolSets = Object.fromEntries(names.map(name => [name, ["*"]]));
+    writeFileSync(join(dir, "subagents-policy.json"), JSON.stringify({ toolSets, defaultToolSets, nesting: true, maxDepth: 2 }));
+    const ext = await loadExtension(dir);
+    const selection = ext.schemas.get("spawn_agent")!.properties!["tools"]!;
+    assert.ok(selection.description!.length <= MAX_TOOL_SET_DESCRIPTION_CHARS);
+    return selection;
+  };
+  const names = ["a".repeat(5000), ...Array.from({ length: 500 }, (_, i) => `tool-${i}`)];
+  const initial = await describe(names, names);
+  names.reverse();
+  assert.deepEqual(await describe(names, names), initial);
+  const baseline = await describe(["docs", "issues"], ["docs"]);
+  assert.notEqual((await describe(["docs", "issues"], ["issues"])).description, baseline.description);
+  const renamed = await describe(["docs", "commits"], ["docs"]);
+  assert.notEqual(renamed.description, baseline.description);
+
+  const { loadPolicy } = await import("../index.ts");
+  const { sup, byAgent } = mkSup({ policy: p => Object.assign(p, loadPolicy().policy) });
+  t.after(() => sup.shutdown());
+  const child = await sup.spawn("governor", { taskName: "parent", message: "work", profile: "reader" }, "parent");
+  const init = validateInitializePayload(byAgent(child.agentId)[0]!.init);
+  assert.ok(init.ok && init.value.tools.includes("spawn_agent"));
+  const nested = nativeToolDefinition<TSchema>(Type, init.value, "spawn_agent").parameters as Schema;
+  assert.deepEqual(nested.properties!["tools"], renamed);
+});
+
+test("incoming policy fingerprint replaces a supervisor retained under an earlier tool contract", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-tools-reload-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const first = await loadExtension(dir);
+  await first.handlers.get("session_start")!({}, first.ctx);
+  await first.handlers.get("session_shutdown")!({ reason: "reload" }, first.ctx);
+  // The outgoing version did not see the change when it chose to retain this tree.
+  writeFileSync(join(dir, "subagents-policy.json"), JSON.stringify({ toolSets: { incoming: ["*"] } }));
+  const second = await loadExtension(dir);
+  t.after(() => second.handlers.get("session_shutdown")!({ reason: "quit" }, second.ctx));
+  await second.handlers.get("session_start")!({ reason: "reload" }, second.ctx);
+  const result = await second.tools.get("spawn_agent")!("unknown", { task_name: "test", profile: "reader", message: "work", tools: ["missing"] }, undefined, undefined, second.ctx);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0]!.text, /INVALID.*incoming/);
+});
+
 test("a policy-changing reload replaces the supervisor and applies new limits", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-policy-reload-"));
   let second: Awaited<ReturnType<typeof loadExtension>> | null = null;
@@ -578,6 +627,45 @@ test("governing controls, worker questions, notices and resumed sessions agree o
   }
 });
 
+test("governing list views return plain text with the JSON tree's agent references across reload", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-list-reload-"));
+  const root = join(dir, "subagents", "sess-1");
+  const { FileRunStore } = await import("../src/store.ts");
+  const { sup, workers } = mkSup({ dir: root, rootId: "sess-1", store: new FileRunStore(root, "sess-1") });
+  const run = await sup.spawn("governor", { taskName: "unit", profile: "reader", message: "work" }, "spawn");
+  workers[0]!.settle();
+  await sup.serialized(() => {});
+  await sup.shutdown();
+  let ext = await loadExtension(dir);
+  t.after(async () => {
+    await ext.handlers.get("session_shutdown")!({ reason: "quit" }, ext.ctx);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const list = async (args: object) => {
+    const result = await ext.tools.get("list_agents")!("list", args, undefined, undefined, ext.ctx);
+    assert.equal(result.isError, undefined, result.content[0]!.text);
+    return result.content[0]!.text;
+  };
+  await ext.handlers.get("session_start")!({}, ext.ctx);
+  for (const args of [{ cursor: 0 }, { view: "units", limit: 1 }]) {
+    const reply = await ext.tools.get("list_agents")!("bounds", args, undefined, undefined, ext.ctx);
+    assert.equal(reply.isError, true);
+    assert.match(reply.content[0]!.text, /^INVALID:/);
+  }
+  const id = JSON.parse(await list({})).agents[0].id;
+  assert.equal(profileIds(dir, "sess-1").resolve("agent", id), run.agentId);
+  const units = await list({ view: "units" });
+  const history = await list({ view: "history", limit: 1 });
+  assert.equal(units.split(" ")[0], id);
+  assert.equal(history.split(" ")[1], id);
+  assert.equal(history.split("\n").length, 2);
+  await ext.handlers.get("session_shutdown")!({ reason: "reload" }, ext.ctx);
+  ext = await loadExtension(dir);
+  await ext.handlers.get("session_start")!({ reason: "reload" }, ext.ctx);
+  assert.equal(await list({ view: "units" }), units);
+  assert.equal(await list({ view: "history", limit: 1 }), history);
+});
+
 test("notices already in the journal are not redelivered when a session is attached again", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-ext-"));
   try {
@@ -645,6 +733,25 @@ test("children can be handed only the skills and context files pi loaded for the
   }
 });
 
+test("a gate policy override reaches every gate schema and refuses unsafe timers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-check-policy-"));
+  const path = join(dir, "subagents-policy.json");
+  try {
+    const ceiling = 7654321;
+    writeFileSync(path, JSON.stringify({ gateCheckTimeoutCeilingMs: ceiling }));
+    const { schemas } = await loadExtension(dir);
+    for (const tool of ["spawn_agent", "manage_gate", "send_message"]) {
+      const check = schemas.get(tool)!.properties!["gate"]!.properties!["checks"]!.items!;
+      assert.equal((check.properties!["timeoutMs"] as { maximum: number }).maximum, ceiling);
+    }
+    const { loadPolicy } = await import("../index.ts");
+    for (const value of [0, 0.1, null, "1000", 2147483648]) {
+      writeFileSync(path, JSON.stringify({ gateCheckTimeoutCeilingMs: value }));
+      assert.throws(() => loadPolicy(), /POLICY_DENIED.*gateCheckTimeoutCeilingMs/);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("the governing model is told about gate checks and promised outputs", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-ext-"));
   try {
@@ -652,7 +759,7 @@ test("the governing model is told about gate checks and promised outputs", async
     for (const tool of ["spawn_agent", "manage_gate", "send_message"]) {
       const gate = schemas.get(tool)!.properties!["gate"]!;
       const check = gate.properties!["checks"]!.items!;
-      assert.deepEqual(Object.keys(check.properties!).sort(), ["command", "id", "timeoutMs"], tool);
+      assert.deepEqual(Object.keys(check.properties!).sort(), ["command", "digest", "id", "timeoutMs"], tool);
       assert.ok(gate.properties!["promisedOutputs"], `${tool} lacks promisedOutputs`);
     }
   } finally {
@@ -686,7 +793,9 @@ test("review panels and advisory dispatch are exposed by the governing schemas",
       assert.ok(review.properties!["prompt"]);
       assert.ok(review.properties!["model"]);
       const slot = review.properties!["reviewers"]!.items!.properties!;
-      assert.deepEqual(Object.keys(slot).sort(), ["model", "prompt", "thinkingLevel"]);
+      const advisory = review === spawn["review"];
+      assert.deepEqual(Object.keys(slot).sort(), advisory ? ["model", "prompt", "run", "thinkingLevel"] : ["model", "prompt", "retain", "run", "thinkingLevel"]);
+      assert.equal(!!review.properties!["retain"], !advisory);
     }
     assert.equal(spawn["review"]!.properties!["maxRounds"], undefined);
     assert.equal(spawn["review"]!.properties!["checks"], undefined);

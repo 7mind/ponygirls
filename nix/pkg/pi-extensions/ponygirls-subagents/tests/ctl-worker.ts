@@ -133,6 +133,7 @@ export function mkSup(opts: {
   parentModels?: ParentModels;
   dir?: string;
   workspace?: WorkspaceManager;
+  reviewCheckout?: SupervisorOptions["reviewCheckout"];
   governor?: () => GovernorContext;
   onChange?: () => void;
   cacheWindowMs?: number;
@@ -154,6 +155,7 @@ export function mkSup(opts: {
     schedulerLimits: { maxRunnable: 4, maxResidentWorkers: 8, maxOpenAgents: 32, ...(opts.limits ?? {}) },
     executors,
     workspace: opts.workspace ?? new DummyWorkspaceManager(),
+    reviewCheckout: opts.reviewCheckout,
     governingRegistry: opts.governingRegistry,
     parentModels: opts.parentModels,
     onChange: opts.onChange,

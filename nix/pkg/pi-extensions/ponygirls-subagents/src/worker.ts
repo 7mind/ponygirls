@@ -31,7 +31,9 @@ import type { Api, AssistantMessage, AssistantMessageEventStream, CredentialStor
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { EventBus, Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
 import { registerStatsCollector } from "../../ponygirls-model-stats-collector.ts";
-import { CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, RESULT_TEXT_MAX, childToolGuidelines, childToolSpec, type TypeBuilder } from "./tools.ts";
+import { CHECKPOINT_MAX_BYTES, completeReviewCall, decisionMessage, pinReview, verifyReviewFile, type ReviewSessionManager } from "./review-session.ts";
+import { parseStatement } from "./structured-result.ts";
+import { GATE_DECISION_TOOL, SHELL_TOOL, SUBMIT_RESULT, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, RESULT_TEXT_MAX, childToolGuidelines, childToolSpec, type TypeBuilder } from "./tools.ts";
 import { instructionHash, parseInstructionSet } from "./instructions.ts";
 import { MAX_PAYLOAD_BYTES, parseRetainedFragments, type RetainedFragment } from "./protocol.ts";
 import { PROTOCOL_VERSION, VERIFIED_SDK_VERSION, type ContextFile, type InstructionSet } from "./types.ts";
@@ -59,7 +61,6 @@ const PI_VERSION = "1.0.0";
 const SDK_VERIFIED = `(this extension is verified against Pi SDK ${VERIFIED_SDK_VERSION})`;
 const CAPABILITIES = ["proxy-tools", "sequential", "checkpoint", "gate-decision", "control-tools"];
 const TOOL_REQUEST_TIMEOUT_MS = 15 * 60_000;
-const CHECKPOINT_MAX_BYTES = 16 * 1024 * 1024;
 const PREVIEW_MAX = 2000;
 const TERMINAL_ERROR_MAX_BYTES = 8 * 1024;
 /** In-flight assistant text is forwarded at most this often (the transcript view shows it live). */
@@ -165,10 +166,10 @@ interface WorkerModelRuntime {
   getModel: (provider: string, id: string) => Record<string, unknown> | undefined;
 }
 
-interface SessionManagerLike {
+interface SessionManagerLike extends ReviewSessionManager {
   getSessionFile: () => string | undefined;
   getLeafId: () => string | null;
-  getBranch: () => Array<{ id: string; type: string; details?: unknown; provider?: string; modelId?: string; thinkingLevel?: string }>;
+  getBranch: () => Array<{ id: string; type: string; message?: unknown; details?: unknown; provider?: string; modelId?: string; thinkingLevel?: string }>;
   appendModelChange: (provider: string, modelId: string) => string;
   appendThinkingLevelChange: (thinkingLevel: string) => string;
   branch: (branchFromId: string) => void;
@@ -176,7 +177,7 @@ interface SessionManagerLike {
 
 interface WorkerSession {
   sessionId: string;
-  readonly model: { provider: string; id: string };
+  readonly model: { provider: string; id: string; contextWindow?: number };
   readonly thinkingLevel: string;
   readonly isCompacting?: boolean;
   agent: {
@@ -749,7 +750,12 @@ export function shouldSkipPreparation(stopReason: string | null | undefined): bo
   return stopReason === "length";
 }
 /** Control tools are bounded by the supervisor (wait timeouts, lease queues), not by a worker timer. */
-const SUPERVISOR_BOUNDED_TOOLS: ReadonlySet<string> = new Set([...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS]);
+const SUPERVISOR_BOUNDED_TOOLS: ReadonlySet<string> = new Set([...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS, SUBMIT_RESULT]);
+
+export function toolRequestTimer(tool: string, params: unknown, expire: () => void): ReturnType<typeof setTimeout> | undefined {
+  if (SUPERVISOR_BOUNDED_TOOLS.has(tool) || (tool === BG_TASK && (params as { action?: string } | null)?.action === "wait")) return undefined;
+  return setTimeout(expire, TOOL_REQUEST_TIMEOUT_MS);
+}
 
 /**
  * Ask the supervisor to prepare (parent prepareArguments + public schema
@@ -1416,7 +1422,7 @@ export async function decorateProviderGuard(
 }
 
 /** Every registered tool executes in the supervisor (broker or controller) over IPC. */
-function makeProxyExecute(toolName: string): (toolCallId: string, params: unknown, signal?: AbortSignal) => Promise<unknown> {
+function makeProxyExecute(toolName: string, retainReview?: true): (toolCallId: string, params: unknown, signal?: AbortSignal) => Promise<unknown> {
   return async (toolCallId: string, params: unknown, signal?: AbortSignal) => {
     const requestId = randomUUID();
     if (Buffer.byteLength(JSON.stringify(params ?? {}), "utf8") > MAX_PAYLOAD_BYTES - ENVELOPE_HEADROOM_BYTES) {
@@ -1437,7 +1443,7 @@ function makeProxyExecute(toolName: string): (toolCallId: string, params: unknow
         state.pendingTools.delete(requestId);
         resolve(r);
       };
-      const timer = SUPERVISOR_BOUNDED_TOOLS.has(toolName) ? undefined : setTimeout(() => finish({ content: `tool ${toolName} timed out waiting for the supervisor`, isError: true }), TOOL_REQUEST_TIMEOUT_MS);
+      const timer = toolRequestTimer(toolName, params, () => finish({ content: `tool ${toolName} timed out waiting for the supervisor`, isError: true }));
       state.pendingTools.set(requestId, { toolCallId, resolve: finish, timer });
       // An abort ends the call here; the supervisor cancels the job itself.
       // Child-owned cancellation: the supervisor aborts the governing call;
@@ -1454,7 +1460,15 @@ function makeProxyExecute(toolName: string): (toolCallId: string, params: unknow
         const at = state.unreleasedTickets.indexOf(ticket);
         if (at >= 0) state.unreleasedTickets.splice(at, 1);
       }
-      send({ type: "request", operation: "tool.execute", requestId, payload: { tool: toolName, args: (params ?? {}) as Record<string, unknown>, toolCallId, ...(ticket !== null ? { ticket } : {}), usage: { ...state.gen.usage } } });
+      const reviewPin = retainReview && toolName === GATE_DECISION_TOOL ? pinReview(state.session!.sessionManager, toolCallId) : undefined;
+      const usage = { ...state.gen.usage };
+      if (reviewPin) {
+        // Accumulated usage keeps the last positive context estimate. Retention needs this exact turn.
+        const decision = decisionMessage(state.session!.sessionManager, toolCallId);
+        const count = decision && isFullUsageShape(decision.usage) ? contextTokensOf(decision.usage) : 0;
+        usage.contextTokens = count > 0 ? count : null;
+      }
+      send({ type: "request", operation: "tool.execute", requestId, payload: { tool: toolName, ...(reviewPin ? { reviewPin } : {}), args: (params ?? {}) as Record<string, unknown>, toolCallId, ...(ticket !== null ? { ticket } : {}), usage } });
     });
     // External billed usage is accounted exactly once by the supervisor
     // journal (originating invocation); the worker counts assistant usage
@@ -1646,9 +1660,14 @@ async function resolveModel(sdk: SdkModules, init: InitializePayload, agentDir: 
  * as the supervisor runs them for this agent, which the worker knows only from `isolation` in its initialize
  * payload; omitted is as "none" (see InitializePayload).
  */
-export function nativeToolDefinition<S>(T: TypeBuilder<S>, init: Pick<InitializePayload, "isolation">, name: string): { name: string; label: string; description: string; promptGuidelines: string[]; parameters: S; executionMode: "sequential" } {
-  const spec = childToolSpec(T, name, init.isolation ?? "none");
-  return { name, label: name, description: spec.description, promptGuidelines: childToolGuidelines(name), parameters: spec.parameters, executionMode: "sequential" };
+export function nativeToolDefinition<S>(T: TypeBuilder<S>, init: Pick<InitializePayload, "isolation" | "toolSetsDescription" | "restore"> & Partial<Pick<InitializePayload, "tools">>, name: string): { name: string; label: string; description: string; promptGuidelines: string[]; parameters: S; executionMode: "sequential"; prepareArguments?: (args: unknown) => unknown } {
+  const reviewCopy = init.tools?.includes(GATE_DECISION_TOOL) && init.tools.includes(SHELL_TOOL);
+  const spec = childToolSpec(T, name, init.isolation ?? "none", init.toolSetsDescription, init.restore?.reviewPin !== undefined, reviewCopy);
+  return {
+    name, label: name, description: spec.description, promptGuidelines: childToolGuidelines(name), parameters: spec.parameters, executionMode: "sequential",
+    // Reject malformed statements before SDK schema validation can coerce their fields.
+    ...(name === SUBMIT_RESULT ? { prepareArguments: parseStatement } : {}),
+  };
 }
 
 async function handleInitialize(env: IpcEnvelope): Promise<void> {
@@ -1741,22 +1760,23 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
           execute: makeProxyExecute(name),
         });
       }
-      return sdk.defineTool({ ...nativeToolDefinition(Type, init, name), execute: makeProxyExecute(name) });
+      return sdk.defineTool({ ...nativeToolDefinition(Type, init, name), execute: makeProxyExecute(name, init.retainReview) });
     });
     const resolved = await resolveModel(sdk, init, agentDir);
     const { modelRuntime, model } = resolved;
     parentProvider = resolved.parentProvider;
     // Native sessions are file-backed and supervisor-owned (under the root
-    // store, outside tool views). A gate reviewer gets a fresh file for each
-    // evaluation (it is never restored), kept for its transcript.
+    // store, outside tool views). A retained reviewer reopens its own pinned file.
     let sessionManager: SessionManagerLike;
     if (init.restore?.sessionFile) {
       try {
+        if (init.restore.reviewPin) verifyReviewFile(init.restore.sessionFile, init.restore.reviewPin);
         sessionManager = sdk.SessionManager.open(init.restore.sessionFile);
+        if (init.restore.reviewPin) completeReviewCall(sessionManager, init.restore.reviewPin);
       } catch (e) {
         throw new Error(`RECOVERY_CORRUPT: cannot open restored session: ${(e as Error).message}`);
       }
-      if (init.restore.leafEntryId) {
+      if (init.restore.leafEntryId && !init.restore.reviewPin) {
         try {
           sessionManager.branch(init.restore.leafEntryId);
         } catch (e) {
@@ -1791,7 +1811,7 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
     // The SDK honors explicit selection on restore but only records initial
     // selection for new sessions. Persist changed selection on the native
     // branch too, without rewriting any historical assistant attribution.
-    if (init.restore) {
+    if (init.restore && !init.restore.reviewPin) {
       const branch = sessionManager.getBranch();
       const selected = branch.filter((entry) => entry.type === "model_change").at(-1);
       if (!selected || selected.provider !== session.model.provider || selected.modelId !== session.model.id) {
@@ -1823,6 +1843,7 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
   await decorateProviderGuard(session, { provider: init.model.provider, id: init.model.id, thinkingLevel: init.model.thinkingLevel }, parentProvider);
   ack(env.requestId, {
     sessionId: session.sessionId,
+    ...(init.retainReview ? { contextWindow: session.model.contextWindow } : {}),
     ...(installedInstructionHash !== undefined ? { installedInstructionHash } : {}),
     sessionFile: session.sessionManager.getSessionFile() ?? null,
     thinkingLevel: session.thinkingLevel,

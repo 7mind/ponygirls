@@ -83,6 +83,9 @@ export type Residency = "loaded" | "unloaded";
 /** Message delivery mode. */
 export type MessageMode = "note" | "steer" | "task";
 
+/** Which task outcomes wake the governing session. */
+export type Notify = "outcome" | "failure" | "none";
+
 /**
  * Provider usage summed over reported generations. `inputTokens` is the
  * whole prompt: uncached, cache-read, and cache-write tokens together; the
@@ -104,6 +107,8 @@ export interface UsageTotals {
 export interface ChildContextStart { contributorId: string; data: string | null; verifyInstallation: boolean }
 
 export interface AgentRecord {
+  result?: "record";
+  scope?: string[];
   id: AgentId;
   /** Canonical task path, e.g. "/root/builder". Immutable; never reused. */
   path: string;
@@ -124,6 +129,7 @@ export interface AgentRecord {
   model: ResolvedModel | null;
   /** Characters of a task run's final text retained as its result (RESULT_TEXT_MAX unless raised at spawn). */
   resultLimit: number;
+  notify?: Notify;
   currentTaskRunId: TaskRunId | null;
   executionGeneration: number;
   pendingTaskIds: TaskRunId[];

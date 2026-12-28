@@ -98,7 +98,7 @@ for (const backend of ["memory", "file"] as const) {
         rmSync(dir, { recursive: true, force: true });
       });
       const agents = [];
-      for (let i = 0; i < 2; i++) agents.push(await sup.spawn("governor", { taskName: `worker-${i}`, message: "hold", profile: "reader" }, `spawn-${i}`));
+      for (let i = 0; i < 2; i++) agents.push(await sup.spawn("governor", { tools: ["all"], taskName: `worker-${i}`, message: "hold", profile: "reader" }, `spawn-${i}`));
       await tick();
       assert.equal(workers.length, 2);
       executors.host.handler = () => promise;

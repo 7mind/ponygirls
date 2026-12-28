@@ -733,8 +733,8 @@ export class TranscriptView extends PanelLayout implements Component, Focusable 
   private input: Input;
   private items: TranscriptItem[] = [];
   private version: string | null = null;
-  /** Parsed gate evaluations by session file. */
-  private reviewItems = new Map<string, { version: string; items: TranscriptItem[] }>();
+  /** A retained file has one frame per evaluation, not one copy of its whole history per frame. */
+  private reviewItems = new Map<string, { version: string; slices: Map<number, TranscriptItem[]> }>();
   private source: TranscriptSource;
   private snapshot: AgentView | null;
   private scrollFromBottom = 0;
@@ -787,11 +787,20 @@ export class TranscriptView extends PanelLayout implements Component, Focusable 
   }
 
   private reload(): void {
+    const segments = new Map<string, number[]>();
     for (const review of this.source.reviews) {
-      const version = this.deps.reader.version(review.sessionFile);
-      if (version !== null && version !== this.reviewItems.get(review.sessionFile)?.version) {
-        this.reviewItems.set(review.sessionFile, { version, items: parseTranscript(this.deps.reader.read(review.sessionFile)) });
-      }
+      const starts = segments.get(review.sessionFile) ?? [];
+      starts.push(review.startByte ?? 0);
+      segments.set(review.sessionFile, starts);
+    }
+    for (const [file, starts] of segments) {
+      const stamp = this.deps.reader.version(file);
+      const version = `${stamp}:${starts.join(",")}`;
+      if (stamp === null || version === this.reviewItems.get(file)?.version) continue;
+      const bytes = Buffer.from(this.deps.reader.read(file));
+      const slices = new Map<number, TranscriptItem[]>();
+      starts.forEach((start, i) => slices.set(start, parseTranscript(bytes.toString("utf8", start, starts[i + 1]))));
+      this.reviewItems.set(file, { version, slices });
     }
     const file = this.source.sessionFile;
     if (!file) {
@@ -870,9 +879,9 @@ export class TranscriptView extends PanelLayout implements Component, Focusable 
     const s = this.deps.style;
     const view = this.snapshot;
     const reviews: ReviewBlock[] = this.source.reviews.map((r) => ({
-      label: `gate ${r.reviewId} · ${r.candidateId} · ${r.model}`,
+      label: `gate ${r.reviewId} · ${r.candidateId} · ${r.model}${r.evaluation ? ` · ${r.evaluation.form}` : ""}`,
       at: r.at,
-      items: this.reviewItems.get(r.sessionFile)?.items ?? [],
+      items: this.reviewItems.get(r.sessionFile)?.slices.get(r.startByte ?? 0) ?? [],
       active: r.active,
       streaming: r.streaming,
     }));

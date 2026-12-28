@@ -1,11 +1,13 @@
 /** The governor and its workers share one session's references. Translate only
  * subagent identity fields, never free text, filesystem paths or external tool data. */
 import { isUuid, type ModelIds } from "../../model-ids.ts";
+import { omittedStatement } from "./structured-result.ts";
+import { TOOL_RESULT_MAX } from "./tools.ts";
 import { err } from "./errors.ts";
 import type { AgentView, CallerId, ReadResult, SpawnResult, Supervisor } from "./supervisor.ts";
 import type { JournalEventView, WaitResult } from "./types.ts";
 
-type Kind = "agent" | "run" | "message" | "join";
+type Kind = "background" | "agent" | "run" | "message" | "join";
 type Target = { agentId: string; taskRunId: string | null };
 export type ReadArgs = {
   target: string; view: "status" | "result" | "reviews" | "events"; task_run_id?: string;
@@ -62,8 +64,10 @@ export class AgentReferences {
 
   status(value: AgentView): AgentView {
     const q = value.openQuestion;
+    const statement = value.agentStatement;
     return {
       ...value,
+      ...(statement?.taskRunId ? { agentStatement: { ...statement, taskRunId: this.short("run", statement.taskRunId) } } : {}),
       id: this.short("agent", value.id), path: this.path(value.path), parentId: this.short("agent", value.parentId),
       currentTaskRunId: this.short("run", value.currentTaskRunId), managedGateFor: this.short("run", value.managedGateFor),
       gateTaskRunId: this.short("run", value.gateTaskRunId),
@@ -72,7 +76,20 @@ export class AgentReferences {
   }
 
   list(value: ReturnType<Supervisor["listWithCapacity"]>) {
-    return { ...value, agents: value.agents.map(agent => this.status(agent)) };
+    const reply = { ...value, agents: value.agents.map(agent => this.status(agent)) };
+    // Never cut an otherwise complete JSON reply to make room for observations.
+    if (reply.agents.some(agent => agent.lastFacts || agent.agentStatement)) {
+      let excess = JSON.stringify(reply).length - TOOL_RESULT_MAX;
+      for (const key of ["lastFacts", "agentStatement"] as const) {
+        for (let i = reply.agents.length - 1; i >= 0 && excess > 0; i--) {
+          const agent = reply.agents[i]!;
+          if (!agent[key]) continue;
+          excess -= JSON.stringify({ [key]: agent[key] }).length - 1;
+          delete agent[key];
+        }
+      }
+    }
+    return reply;
   }
 
   private event({ route, ...value }: JournalEventView): JournalEventView {
@@ -89,10 +106,29 @@ export class AgentReferences {
     const { status, result, events, ...rest } = args.view === "reviews" ? supervisor.readReviews(caller, target, run, page, cursor)
       : args.view === "result" ? supervisor.readResult(caller, target, run, page, cursor)
       : supervisor.read(caller, target, args.view, cursor, args.limit ?? 20, run);
-    return {
+    const reply = {
       ...rest, status: this.status(status), events: events.map(event => this.event(event)),
       result: result && { ...result, taskRunId: this.short("run", result.taskRunId) },
     };
+    const statement = reply.status.agentStatement;
+    if (statement && "open" in statement && JSON.stringify(reply).length > TOOL_RESULT_MAX) {
+      reply.status.agentStatement = omittedStatement(statement);
+    }
+    const facts = reply.status.lastFacts;
+    if (facts) {
+      while (facts.outsideScope?.length && JSON.stringify(reply).length > TOOL_RESULT_MAX) {
+        facts.outsideScope.pop();
+        facts.outsideOmitted = facts.outside! - facts.outsideScope.length;
+      }
+      if (JSON.stringify(reply).length > TOOL_RESULT_MAX) delete reply.status.lastFacts;
+    }
+    const hook = reply.status.onPassed;
+    if (hook && JSON.stringify(reply).length > TOOL_RESULT_MAX) {
+      // Keep exit evidence; the full recorded prefix is also in the paged review report.
+      reply.status.onPassed = { ...hook, output: "", omittedForSize: true };
+      if (JSON.stringify(reply).length > TOOL_RESULT_MAX) throw err("PAYLOAD_TOO_LARGE", "agent status and handover evidence exceed the tool budget");
+    }
+    return reply;
   }
 
   wait(value: WaitResult): WaitResult {

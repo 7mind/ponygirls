@@ -66,6 +66,9 @@ export type JournalKind =
   | "generation.started"
   | "generation.settled"
   | "task.terminal"
+  | "notice.delivered"
+  | "task.facts"
+  | "task.statement"
   | "task.queued"
   | "task.phase"
   | "tool.intent"
@@ -74,14 +77,18 @@ export type JournalKind =
   | "usage_late.pending"
   | "policy.changed"
   | "gate.registered"
+  | "gate.on_passed_intent"
   | "gate.round_admitted"
   | "gate.candidate"
   | "gate.evidence"
   | "gate.decision"
   | "gate.review_failed"
+  | "gate.recheck_failed"
   | "gate.repair_command"
   | "gate.limits"
   | "gate.review_session"
+  | "gate.review_copy"
+  | "gate.review_copy_left"
   | "history.source"
   | "checkpoint.published"
   | "checkpoint.superseded"
@@ -778,7 +785,8 @@ export class InMemoryRunStore implements RunStore {
   }
 
   readSince(cursor: number, limit: number): { records: JournalRecord[]; cursor: number } {
-    const out = this.records.filter((r) => r.seq > cursor).slice(0, Math.max(0, limit));
+    const start = Math.max(0, Math.min(cursor, this.records.length));
+    const out = this.records.slice(start, start + Math.max(0, limit));
     return { records: out, cursor: out.length > 0 ? out[out.length - 1]!.seq : cursor };
   }
 

@@ -15,6 +15,7 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { err } from "./errors.ts";
+import type { ReviewPin } from "./review-session.ts";
 import { bindChannel, isCacheRetention, validateEnvelope, type ChannelBinding, type IpcEnvelope, type ProviderAdmissionPayload, type ProviderAdmissionResponse, type WorkerEvent } from "./protocol.ts";
 import { PROTOCOL_VERSION } from "./types.ts";
 
@@ -39,6 +40,7 @@ export interface WorkerLaunchOptions {
 
 export type WorkerEventHandler = (event: WorkerEvent, envelope: IpcEnvelope) => void;
 export interface ToolRequest {
+  reviewPin?: ReviewPin;
   tool: string;
   args: Record<string, unknown>;
   toolCallId: string;
@@ -369,7 +371,7 @@ export class WorkerHandle {
       return;
     }
     if (env.operation === "tool.execute") {
-      const payload = env.payload as { tool?: string; args?: Record<string, unknown>; toolCallId?: string; ticket?: string; usage?: ToolRequest["usage"] };
+      const payload = env.payload as { tool?: string; args?: Record<string, unknown>; toolCallId?: string; ticket?: string; reviewPin?: ReviewPin; usage?: ToolRequest["usage"] };
       if (typeof payload?.["tool"] !== "string" || !this.onToolRequest) {
         this.respondTool(env, { content: "INVALID: malformed tool request", isError: true });
         return;
@@ -380,6 +382,7 @@ export class WorkerHandle {
           args: (payload["args"] as Record<string, unknown>) ?? {},
           toolCallId: typeof payload["toolCallId"] === "string" ? (payload["toolCallId"] as string) : "",
           ticket: typeof payload["ticket"] === "string" ? (payload["ticket"] as string) : undefined,
+          ...(payload.reviewPin ? { reviewPin: payload.reviewPin } : {}),
           usage: payload["usage"] ?? null,
         }, env);
         this.respondTool(env, result);

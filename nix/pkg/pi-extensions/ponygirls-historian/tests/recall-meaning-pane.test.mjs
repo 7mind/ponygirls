@@ -19,7 +19,8 @@ const SERVICE = JSON.stringify({ version: 1, embedding: {
   operationUrl: `https://${HOST}:8443/v1/embeddings?api-version=7&signature=QUERYSECRET`, credentialFile: '/run/secrets/embedding-key-file',
   manifestUrl: `https://${HOST}:8443/v1/manifest?signature=QUERYSECRET`, model: null, revision: null, dimensions: null, sendDimensions: null,
   queryPrefix: null, documentPrefix: null, normalization: null, deadlineMs: 30000, maxBatch: 16, maxInputBytes: 8192, maxRequestBytes: 1048576, maxResponseBytes: 8388608 } });
-const NEVER_SHOWN = ['QUERYSECRET', 'embedding-key-file', '/run/secrets', '8443', '/v1/', 'api-version', 'signature', 'https:'];
+// The port with its colon: the bare digits can occur in the project's hex hash, which the status text shows.
+const NEVER_SHOWN = ['QUERYSECRET', 'embedding-key-file', '/run/secrets', ':8443', '/v1/', 'api-version', 'signature', 'https:'];
 const REFUSED = 'the search settings are refused: the file is no JSON in UTF-8';
 const NO_SERVICE = 'unavailable · no embedding service is configured (programs.pi.search.embedding)';
 const MODEL = { provider: 'fixture', id: 'scripted', thinking: 'off' };

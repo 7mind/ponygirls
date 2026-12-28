@@ -25,16 +25,18 @@ import { Supervisor, TOOL_RESULT_MAX, type AgentView, type CallerId } from "./sr
 import type { PromptCacheRequest } from "./src/cache-window.ts";
 import { requestPromptCachePreference } from "../prompt-cache-preference.ts";
 import type { GateSpecInput, ReviewSpecInput } from "./src/gate.ts";
+import { err } from "./src/errors.ts";
 import { instructionsFromPromptOptions, parseSelection } from "./src/instructions.ts";
-import { SCHEDULER_LIMIT_KEYS, defaultSupervisorPolicy, validateAllowedTools, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
+import { backgroundTaskPolicy } from "./src/background.ts";
+import { SCHEDULER_LIMIT_KEYS, LEGACY_CHECK_CEILING_MS, defaultSupervisorPolicy, validateAllowedTools, validateDefaultToolSets, validateToolSets, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
 import { DEFAULT_LIMITS, type SchedulerLimits } from "./src/scheduler.ts";
 import { BackendRegistry, registerBackendHost } from "./src/backends.ts";
 import { GoverningModels } from "./src/parent-models.ts";
 import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
-import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
-import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
+import { MAX_TIMER_MS, DELEGATION_GUIDELINES, LIST_GUIDELINE, listArgs, listParameters, gateParameters, notifyParameter, readParameters, reviewParameters, spawnParameters, toolSetDescription, waitParameters } from "./src/tools.ts";
+import type { InstructionSet, Isolation, Notify, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, BADGE_GLYPH, agentPaneRows, agentsBadge, agentsOverview, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
 import { randomUUID } from "node:crypto";
@@ -88,9 +90,20 @@ export function loadPolicy(): LoadedPolicy {
   }
   if (typeof raw.maxDepth === "number") policy.maxDepth = Math.min(2, Math.max(1, Math.floor(raw.maxDepth)));
   if (raw.nesting === true && policy.maxDepth >= 2) policy.nesting = true;
+  if (raw.gateOnPassedAllowed !== undefined) {
+    if (typeof raw.gateOnPassedAllowed !== "boolean") throw new Error(`POLICY_DENIED: ${path}: gateOnPassedAllowed must be a boolean`);
+    policy.gateOnPassedAllowed = raw.gateOnPassedAllowed;
+  }
   if (typeof raw.gateBypassAllowed === "boolean") policy.gateBypassAllowed = raw.gateBypassAllowed;
   if (raw.gateMaxRoundsCeiling === null || typeof raw.gateMaxRoundsCeiling === "number") {
     policy.gateMaxRoundsCeiling = raw.gateMaxRoundsCeiling;
+  }
+  const ceiling = raw.gateCheckTimeoutCeilingMs;
+  if (ceiling !== undefined) {
+    if (!Number.isInteger(ceiling) || ceiling < 1 || ceiling > MAX_TIMER_MS) {
+      throw new Error(`POLICY_DENIED: ${path}: gateCheckTimeoutCeilingMs must be an integer in 1..${MAX_TIMER_MS}`);
+    }
+    policy.gateCheckTimeoutCeilingMs = ceiling;
   }
   // Explicit null opts out of the model allowlist: every model may be
   // assigned (availability/credentials still fail naturally at launch).
@@ -116,10 +129,17 @@ export function loadPolicy(): LoadedPolicy {
   // a present value must be an absolute path (relative/empty/NUL rejected
   // visibly, never a silent home fallback).
   policy.worktreeRoot = validateWorktreeRoot(raw.worktreeRoot);
+  policy.toolSets = validateToolSets(raw.toolSets);
+  policy.defaultToolSets = validateDefaultToolSets(raw.defaultToolSets, policy.toolSets);
+  policy.backgroundTasks = backgroundTaskPolicy(raw.backgroundTasks);
   const schedulerLimits = validateSchedulerLimits(raw);
   const schedulerOverrides = Object.fromEntries(SCHEDULER_LIMIT_KEYS.filter(key => raw[key] !== undefined).map(key => [key, schedulerLimits[key]]));
   policy.revision += 1;
   return { policy, schedulerLimits, schedulerOverrides };
+}
+
+function policyFingerprint({ policy, schedulerLimits }: LoadedPolicy): string {
+  return JSON.stringify({ policy, schedulerLimits });
 }
 
 interface SessionBinding {
@@ -216,6 +236,16 @@ export default function (pi: ExtensionAPI): void {
   const bindings = new Map<string, SessionBinding>();
   const gates = new ProfileGates(new FileJournalArchive(join(agentBaseDir(), "subagents")));
   const durableBindings = processRuntime().bindings;
+  // Registration precedes session_start. Keep policy errors visible through the usual session and tool paths.
+  let registered: LoadedPolicy | Error;
+  try {
+    registered = loadPolicy();
+  } catch (e) {
+    registered = e instanceof Error ? e : new Error(String(e));
+    registered.message += ". Correct subagents-policy.json, then reload Pi with /reload.";
+  }
+  const checkCeiling = registered instanceof Error ? LEGACY_CHECK_CEILING_MS : registered.policy.gateCheckTimeoutCeilingMs;
+  const fingerprint = registered instanceof Error ? null : policyFingerprint(registered);
   const capacityPreferences = new CapacityPreferences(agentBaseDir(), capacityPreferenceFiles, record => pi.appendEntry(CAPACITY_SESSION_SETTING, record));
   let settingsView = new ScopedSettingsView("fullscreen");
   let currentBinding: SessionBinding | null = null;
@@ -346,6 +376,15 @@ export default function (pi: ExtensionAPI): void {
     binding.handoffTimer.unref?.();
   }
 
+  function retainedBinding(rootDir: string): SessionBinding | undefined {
+    const binding = durableBindings.get(rootDir);
+    // The old extension checked its own policy at shutdown. Recheck with the incoming contract before attach.
+    if (binding && binding.historyAbort instanceof AbortController && binding.policyFingerprint !== fingerprint) {
+      retireDetachedBinding(binding);
+    }
+    return binding;
+  }
+
   /** The session's supervisor; throws (no fallback) when the root store cannot be opened. */
   function bindingFor(ctx: ExtensionContext): SessionBinding {
     const sessionId = ctx.sessionManager.getSessionId();
@@ -357,7 +396,10 @@ export default function (pi: ExtensionAPI): void {
       return existing;
     }
     const rootDir = join(agentBaseDir(), "subagents", sessionId);
-    const durable = durableBindings.get(rootDir);
+    const durable = retainedBinding(rootDir);
+    if (registered instanceof Error) throw registered;
+    const loaded = loadPolicy();
+    if (policyFingerprint(loaded) !== fingerprint) throw new Error("POLICY_DENIED: subagent policy changed after registration; reload Pi");
     if (durable) {
       attach(durable, ctx);
       if (typeof durable.supervisor.setSchedulerLimits !== "function") return durable;
@@ -372,7 +414,7 @@ export default function (pi: ExtensionAPI): void {
       durable.supervisor.setSchedulerLimits(schedulerLimits);
       return durable;
     }
-    const { policy, schedulerLimits: policyLimits, schedulerOverrides } = loadPolicy();
+    const { policy, schedulerOverrides } = loaded;
     const schedulerLimits = resolveCapacityLimits(capacityPreferences.snapshot(ctx, schedulerOverrides), "effective");
     const sdkRoot = process.env["PI_SUBAGENTS_SDK_ROOT"];
     if (!sdkRoot) throw new Error("SANDBOX_UNAVAILABLE: PI_SUBAGENTS_SDK_ROOT is not set; workers cannot load the pi SDK");
@@ -388,11 +430,11 @@ export default function (pi: ExtensionAPI): void {
       ui: ctx.ui, statusTimer: null, currentCtx: ctx, pane: new CustomViewToggle(), governingBaseCtx: null, governingActive: true, providerActive: true,
       prepareDelegatedCall: (call) => prepareThroughEventBus(pi.events, call),
       onSupervisorChange: () => {}, handoffTimer: null, finishHandoff: null,
-      childContext: () => undefined, policyFingerprint: JSON.stringify({ policy, schedulerLimits: policyLimits }),
+      childContext: () => undefined, policyFingerprint: policyFingerprint(loaded),
       policySchedulerOverrides: schedulerOverrides, retiring: null, historyAbort: new AbortController(),
       // Start at the journal end: history from an earlier attachment is not redelivered.
       notices: new NoticeDelivery(
-        { noticesSince: (cursor, limit) => binding.supervisor.noticesSince(cursor, limit) },
+        { noticesSince: (cursor, limit, flushHeld) => binding.supervisor.noticesSince(cursor, limit, flushHeld) },
         noticeSink(ctx),
         store.durableSeq(),
       ),
@@ -402,6 +444,7 @@ export default function (pi: ExtensionAPI): void {
       refs: binding.refs,
       rootDir,
       store,
+      onPassedPolicy: () => loadPolicy().policy,
       policy,
       schedulerLimits,
       governor: () => ({ model: binding.model, cwd: binding.cwd, instructions: binding.instructions }),
@@ -510,7 +553,7 @@ export default function (pi: ExtensionAPI): void {
       promptGuidelines: [...DELEGATION_GUIDELINES.spawn_agent],
       parameters: spawnParameters<TSchema>(Type, {
         model: Type.Optional(Type.Object({ provider: Type.String(), id: Type.String(), thinkingLevel: Type.Optional(Type.String()) })),
-        gate: Type.Optional(gateParameters<TSchema>(Type)),
+        gate: Type.Optional(gateParameters<TSchema>(Type, checkCeiling)),
         review: Type.Optional(reviewParameters<TSchema>(Type)),
         repo_path: Type.Optional(Type.String({
           description: "Absolute path of a committed Git top-level equal to or beneath your working directory, compared after resolving symlinks. Governing session and worktree writers only: selects the source of a fresh managed worktree, not an in-place workspace. Cannot combine with repo_id or workspace_path",
@@ -518,16 +561,20 @@ export default function (pi: ExtensionAPI): void {
         workspace_path: Type.Optional(Type.String({
           description: "Absolute path of a git work tree you prepared for this child (its top-level directory, with a commit), used instead of a worktree made for it; isolation worktree only, without base_commit. It stays yours: nothing creates, resets, or removes it",
         })),
-      }),
+      }, registered instanceof Error ? "Subagent policy unavailable" : toolSetDescription(registered.policy)),
       executionMode: "sequential",
       renderCall: (args, theme, context) => renderSpawnCall(args, theme, context),
       renderResult: (result, options, theme, context) => renderSpawnResult(result, options, theme, context),
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
-          const p = params as { task_name: string; message: string; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
+          const p = params as { task_name: string; message: string; notify?: Notify; tools?: string[]; scope?: string[]; result?: "record"; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
           const { supervisor, refs } = governing(ctx);
           const spawned = await supervisor.spawn(caller, {
             taskName: p.task_name,
+            notify: p.notify,
+            tools: p.tools,
+            scope: p.scope,
+            result: p.result,
             message: p.message,
             profile: p.profile,
             isolation: p.isolation,
@@ -561,18 +608,20 @@ export default function (pi: ExtensionAPI): void {
         target: Type.String({ description: "Agent id" }),
         message: Type.String(),
         mode: Type.Union([Type.Literal("note"), Type.Literal("steer"), Type.Literal("task")]),
+        notify: notifyParameter<TSchema>(Type, "task"),
         request_reply: Type.Optional(Type.Boolean()),
         reply_to: Type.Optional(Type.String({ description: "Question message id being answered" })),
-        gate: Type.Optional(gateParameters<TSchema>(Type)),
+        gate: Type.Optional(gateParameters<TSchema>(Type, checkCeiling)),
         model: Type.Optional(Type.Object({ provider: Type.String(), id: Type.String(), thinkingLevel: Type.Optional(Type.String()) }, { description: "Explicit model for safe settled task reuse; requires root allowedModels approval" })),
       }),
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
-          const p = params as { target: string; message: string; mode: "note" | "steer" | "task"; request_reply?: boolean; reply_to?: string; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput };
+          if (Object.hasOwn(params, "result")) throw err("INVALID", "result is set only at spawn");
+          const p = params as { target: string; message: string; mode: "note" | "steer" | "task"; notify?: Notify; request_reply?: boolean; reply_to?: string; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput };
           const { supervisor, refs } = governing(ctx);
           const sent = await supervisor.sendMessage(caller, refs.resolve("agent", p.target), p.mode, p.message, {
-            requestReply: p.request_reply, replyTo: p.reply_to === undefined ? undefined : refs.resolve("message", p.reply_to), model: p.model, gate: p.gate,
+            notify: p.notify, requestReply: p.request_reply, replyTo: p.reply_to === undefined ? undefined : refs.resolve("message", p.reply_to), model: p.model, gate: p.gate,
           }, `tool:${toolCallId}`);
           if (p.gate) declareGateControls();
           return ok(refs.sent(sent));
@@ -587,12 +636,19 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "list_agents",
       label: "List subagents",
-      description: "Return the subagent tree (agents: id, path, profile, model, requestedThinkingLevel, effective thinkingLevel (unresolved until confirmed), the external tools (MCP etc) it may call, observed state, pending intent, current task-run id, generation, outcome, usage, and any open question a child asked you) and capacity: runnable/resident/open use against the configured limits (maxRunnable, maxResidentWorkers, maxOpenAgents), shared by the whole tree.",
-      parameters: Type.Object({}),
-      async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+      description: "Return the subagent tree (agents: id, path, profile, model, requestedThinkingLevel, effective thinkingLevel (unresolved until confirmed), the external tools (MCP etc) it may call, observed state, pending intent, current task-run id, generation, outcome, usage, and any open question a child asked you) and capacity: runnable/resident/open use against the configured limits (maxRunnable, maxResidentWorkers, maxOpenAgents), shared by the whole tree, or request compact units or history.",
+      promptGuidelines: [LIST_GUIDELINE],
+      parameters: listParameters<TSchema>(Type),
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         try {
           const { supervisor, refs } = governing(ctx);
-          return ok(refs.list(supervisor.listWithCapacity(caller)));
+          const args = params as Record<string, unknown>;
+          if (typeof supervisor.listAgents !== "function") {
+            if (listArgs(args)) throw new Error("UPGRADE_RESTART_REQUIRED: restart Pi for compact list views");
+            return ok(refs.list(supervisor.listWithCapacity(caller)));
+          }
+          const reply = supervisor.listAgents(caller, args);
+          return typeof reply === "string" ? { content: [{ type: "text" as const, text: reply }], details: {} } : ok(reply);
         } catch (e) {
           return failed(e);
         }
@@ -695,7 +751,7 @@ export default function (pi: ExtensionAPI): void {
         candidate_id: Type.Optional(Type.String()),
         reason: Type.Optional(Type.String()),
         max_rounds: Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Null()])),
-        gate: Type.Optional(gateParameters<TSchema>(Type)),
+        gate: Type.Optional(gateParameters<TSchema>(Type, checkCeiling)),
       }),
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
@@ -929,7 +985,7 @@ export default function (pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     try {
       const sessionId = ctx.sessionManager.getSessionId();
-      const retiring = sessionId ? durableBindings.get(join(agentBaseDir(), "subagents", sessionId))?.retiring : null;
+      const retiring = sessionId ? retainedBinding(join(agentBaseDir(), "subagents", sessionId))?.retiring : null;
       if (retiring) await retiring;
       const binding = bindingFor(ctx);
       binding.model = currentModel(ctx);
@@ -998,9 +1054,9 @@ export default function (pi: ExtensionAPI): void {
     let preserve = event.reason === "reload";
     if (preserve) {
       try {
-        const { policy, schedulerLimits, schedulerOverrides } = loadPolicy();
-        preserve = JSON.stringify({ policy, schedulerLimits }) === binding.policyFingerprint;
-        if (preserve) binding.policySchedulerOverrides = schedulerOverrides;
+        const loaded = loadPolicy();
+        preserve = policyFingerprint(loaded) === binding.policyFingerprint;
+        if (preserve) binding.policySchedulerOverrides = loaded.schedulerOverrides;
       } catch {
         preserve = false;
       }

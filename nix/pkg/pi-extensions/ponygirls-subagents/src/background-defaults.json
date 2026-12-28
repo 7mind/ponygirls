@@ -1,0 +1,6 @@
+{
+  "perAgent": 4,
+  "total": 16,
+  "maxLifetimeMs": 7200000,
+  "logMaxBytes": 16777216
+}

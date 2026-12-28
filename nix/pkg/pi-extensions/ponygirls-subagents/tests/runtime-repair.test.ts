@@ -88,7 +88,7 @@ test("W1 oversize prepare settles promptly with error, zero effects (real worker
     }),
   });
   t.after(() => sup.shutdown().catch(() => {}));
-  const g = await sup.spawn("governor", { taskName: "w1r", message: "go", profile: "reader" }, "w1r-1");
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "w1r", message: "go", profile: "reader" }, "w1r-1");
   let settled = false;
   const start = Date.now();
   while (Date.now() - start < 12000) {
@@ -172,7 +172,7 @@ test("W3 same-object swap denies at prepare (no ticket, zero effects)", async ()
   };
   const built = mkSup({ policy: (p) => { p.allowedTools = [CG]; } });
   setRegistry(built.sup, () => ({ isActive: () => true, listHandles: () => [tool as never], getHandle: () => tool as never, baseCtx: () => ({}) }));
-  const g = await built.sup.spawn("governor", { taskName: "w3r", message: "m", profile: "reader" }, "w3r-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "w3r", message: "m", profile: "reader" }, "w3r-1");
   await tick();
   const supAny = built.sup as unknown as {
     onPrepareRequest: (rt: unknown, worker: unknown, payload: unknown, env: unknown) => Promise<{ ok: boolean; error?: string }>;
@@ -196,7 +196,7 @@ test("W3 positive: stable handle mints single-use ticket (PrepOnce)", async () =
   };
   const built = mkSup({ policy: (p) => { p.allowedTools = [CG]; } });
   setRegistry(built.sup, () => ({ isActive: () => true, listHandles: () => [tool as never], getHandle: () => tool as never, baseCtx: () => ({}) }));
-  const g = await built.sup.spawn("governor", { taskName: "w3pr", message: "m", profile: "reader" }, "w3pr-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "w3pr", message: "m", profile: "reader" }, "w3pr-1");
   await tick();
   const rt = (built.sup as unknown as { agents: Map<string, unknown> }).agents.get(g.agentId);
   const worker = built.byAgent(g.agentId)[0];
@@ -230,7 +230,7 @@ test("W5 prepareOnly never quarantines (FileRunStore)", async () => {
   const store1 = new FileRunStore(dir, "root-w5r");
   const first = mkSup(mkArgs(store1) as never);
   setRegistry(first.sup, () => ({ isActive: () => true, listHandles: () => [tool as never], getHandle: () => tool as never, baseCtx: () => ({}) }));
-  const g = await first.sup.spawn("governor", { taskName: "w", message: "write", profile: "writer", isolation: "none" }, "w5r-1");
+  const g = await first.sup.spawn("governor", { tools: ["all"], taskName: "w", message: "write", profile: "writer", isolation: "none" }, "w5r-1");
   await tick();
   const rt = (first.sup as unknown as { agents: Map<string, unknown> }).agents.get(g.agentId);
   const worker = first.byAgent(g.agentId)[0];
@@ -284,7 +284,7 @@ async function realPrepareHarness(t: TestContext, opts: { schema: unknown; prepa
     governingRegistry: () => ({ isActive: () => true, listHandles: () => [parent as never], getHandle: () => parent as never, baseCtx: () => ({}) }),
   });
   t.after(() => sup.shutdown().catch(() => {}));
-  const g = await sup.spawn("governor", { taskName: "ar", message: "go", profile: "reader" }, `ar-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "ar", message: "go", profile: "reader" }, `ar-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
   const start = Date.now();
   while (Date.now() - start < 60000) {
     const recs = sup.runStore.readSince(0, 100000).records;
@@ -414,7 +414,7 @@ test("B fault then restart totals once (FileRunStore)", async () => {
     const store1 = new Flaky(dir, "root-br");
     const first = mkSup({ dir, store: store1 as never, policy: (p) => { p.allowedTools = [CG, INNER]; } });
     setRegistry(first.sup, reg as never);
-    const g = await first.sup.spawn("governor", { taskName: "b", message: "m", profile: "reader" }, "br-1");
+    const g = await first.sup.spawn("governor", { tools: ["all"], taskName: "b", message: "m", profile: "reader" }, "br-1");
     await tick();
     const pending = first.byAgent(g.agentId)[0].call(CG, {});
     await new Promise((r) => setTimeout(r, 20));
@@ -465,7 +465,7 @@ test("C recover retires pending jobs; retained scope denies; late once", async (
   const reg = () => ({ isActive: () => true, listHandles: () => [outer as never, inner as never], getHandle: (n: string) => (n === CG ? outer : inner) as never, baseCtx: () => ({}) });
   const built = mkSup({ policy: (p) => { p.allowedTools = [CG, INNER]; } });
   setRegistry(built.sup, reg as never);
-  const g = await built.sup.spawn("governor", { taskName: "c", message: "m", profile: "reader" }, "cr-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "c", message: "m", profile: "reader" }, "cr-1");
   await tick();
   const pending = built.byAgent(g.agentId)[0].call(CG, {});
   await new Promise((r) => setTimeout(r, 30));
@@ -502,7 +502,7 @@ test("C fresh restart with pending invocation: no new ok", async () => {
   const store1 = new FileRunStore(dir, "root-cr");
   const first = mkSup({ dir, store: store1 as never, policy: (p) => { p.allowedTools = [CG, INNER]; } });
   setRegistry(first.sup, reg as never);
-  const g = await first.sup.spawn("governor", { taskName: "c", message: "m", profile: "reader" }, "crf-1");
+  const g = await first.sup.spawn("governor", { tools: ["all"], taskName: "c", message: "m", profile: "reader" }, "crf-1");
   await tick();
   const pending = first.byAgent(g.agentId)[0].call(CG, {});
   await new Promise((r) => setTimeout(r, 20));
@@ -544,7 +544,7 @@ test("D faulted accounting exact once: live == ledger", async () => {
   const store = new Flaky("root-dr");
   const built = mkSup({ store: store as never, policy: (p) => { p.allowedTools = [CG]; } });
   setRegistry(built.sup, () => ({ isActive: () => true, listHandles: () => [cg as never], getHandle: () => cg as never, baseCtx: () => ({}) }));
-  const g = await built.sup.spawn("governor", { taskName: "d", message: "m", profile: "reader" }, "dr-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "d", message: "m", profile: "reader" }, "dr-1");
   await tick();
   faultArmed = true;
   const res = await built.byAgent(g.agentId)[0].call(CG, {});
@@ -632,7 +632,7 @@ test("delayed prepare errors once, no fallback; late ignored (real worker, delay
     governingRegistry: () => ({ isActive: () => true, listHandles: () => [parent as never], getHandle: () => parent as never, baseCtx: () => ({}) }),
   });
   t.after(() => sup.shutdown().catch(() => {}));
-  const g = await sup.spawn("governor", { taskName: "dr2", message: "go", profile: "reader" }, `dr2-${Date.now()}`);
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "dr2", message: "go", profile: "reader" }, `dr2-${Date.now()}`);
   const recs = () => sup.runStore.readSince(0, 100000).records;
   const t0 = Date.now();
   while (Date.now() - t0 < 30000) {
@@ -842,7 +842,7 @@ test("recover catch-up fault retries to exact ledger (same supervisor)", async (
   const store = new Flaky("root-rcr");
   const built = mkSup({ store: store as never, policy: (p) => { p.allowedTools = [CG]; } });
   setRegistry(built.sup, () => ({ isActive: () => true, listHandles: () => [cg as never], getHandle: () => cg as never, baseCtx: () => ({}) }));
-  const g = await built.sup.spawn("governor", { taskName: "d", message: "m", profile: "reader" }, "rcr-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "d", message: "m", profile: "reader" }, "rcr-1");
   await tick();
   armNormal = true;
   const res = await built.byAgent(g.agentId)[0].call(CG, {});
@@ -914,7 +914,7 @@ test("recover catch-up fault retries to exact ledger (fresh restart, same retry)
     const store1 = new FlakyFile(dir, "root-rcrf");
     const first = mkSup({ dir, store: store1 as never, policy: (p) => { p.allowedTools = [CG]; } });
     setRegistry(first.sup, reg as never);
-    const g = await first.sup.spawn("governor", { taskName: "d", message: "m", profile: "reader" }, "rcrf-1");
+    const g = await first.sup.spawn("governor", { tools: ["all"], taskName: "d", message: "m", profile: "reader" }, "rcrf-1");
     await tick();
     armNormal = true;
     const res = await first.byAgent(g.agentId)[0].call(CG, {});
@@ -992,7 +992,7 @@ test("recover window: cooperative abort-resolved 5/7 stays durable (same + retry
       limits: { maxRunnable: 64, maxResidentWorkers: 64, maxOpenAgents: 128 },
     });
     setRegistry(built.sup, reg as never);
-    const g = await built.sup.spawn("governor", { taskName: "w", message: "m", profile: "reader" }, "rwin-1");
+    const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "w", message: "m", profile: "reader" }, "rwin-1");
     await tick();
     // Fillers lengthen recover's post-fence tail so the abort-triggered
     // settlement lands mid-recover (suspended), not after unsuspend.
@@ -1079,7 +1079,7 @@ test("owner chain: revoked owner denies grandchild; restore is sticky; nested sa
   });
   const { randomUUID: uuid } = await import("node:crypto");
   const built = mkSup({
-    policy: (p) => { p.allowedTools = [B, O]; p.nesting = true; p.maxDepth = 3; },
+    policy: (p) => { p.defaultToolSets = ["all"]; p.allowedTools = [B, O]; p.nesting = true; p.maxDepth = 3; },
     limits: { maxRunnable: 8, maxResidentWorkers: 8, maxOpenAgents: 16 },
   });
   setRegistry(built.sup, reg as never);
@@ -1185,7 +1185,7 @@ test("native op-specific abort cancels backend, releases caller, spares parallel
     }) as never,
   };
   setRegistry(built.sup, () => ({ isActive: () => true, listHandles: () => [outer as never], getHandle: () => outer as never, baseCtx: () => ({}) }));
-  const g = await built.sup.spawn("governor", { taskName: "s", message: "m", profile: "reader" }, "nsig-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "s", message: "m", profile: "reader" }, "nsig-1");
   await tick(50);
   const worker = built.byAgent(g.agentId)[0];
   // Parallel: abort ONLY the first invocation's signal after both entered.
@@ -1648,7 +1648,7 @@ test("global pause: mid-recover NEW admissions denied before intent/effects", as
   for (let i = 0; i < 20; i++) {
     await built.sup.spawn("governor", { taskName: `fill-${i}`, message: "pad", profile: "reader" }, `rpgfill-${i}`);
   }
-  const b = await built.sup.spawn("governor", { taskName: "govB", message: "m", profile: "reader" }, "rpg-b-1");
+  const b = await built.sup.spawn("governor", { tools: ["all"], taskName: "govB", message: "m", profile: "reader" }, "rpg-b-1");
   await tick(50);
   const workerB = built.byAgent(b.agentId)[0];
   // Hung native backend for A's legitimate bash job.
@@ -1773,7 +1773,7 @@ test("tickets: oversize prepare fails visibly without minting (real worker)", as
     governingRegistry: () => ({ isActive: () => true, listHandles: () => [parent as never], getHandle: () => parent as never, baseCtx: () => ({}) }),
   });
   t.after(() => sup.shutdown().catch(() => {}));
-  const g = await sup.spawn("governor", { taskName: "tov", message: "go", profile: "reader" }, "tov-1");
+  const g = await sup.spawn("governor", { tools: ["all"], taskName: "tov", message: "go", profile: "reader" }, "tov-1");
   const start = Date.now();
   while (Date.now() - start < 20000) {
     if (sup.runStore.readSince(0, 100000).records.some((r) => r.kind === "task.terminal" && (r.body as Record<string, unknown>)["taskRunId"] === g.taskRunId)) break;
@@ -1808,7 +1808,7 @@ test("tickets: oversize prepare mints nothing pre-terminal (no intent)", async (
   };
   const built = mkSup({ policy: (p) => { p.allowedTools = [CG]; } });
   setRegistry(built.sup, () => ({ isActive: () => true, listHandles: () => [tool as never], getHandle: () => tool as never, baseCtx: () => ({}) }));
-  const g = await built.sup.spawn("governor", { taskName: "tp", message: "m", profile: "reader" }, "tpp-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "tp", message: "m", profile: "reader" }, "tpp-1");
   await tick();
   const rt = (built.sup as unknown as { agents: Map<string, unknown> }).agents.get(g.agentId);
   const worker = built.byAgent(g.agentId)[0];
@@ -1836,7 +1836,7 @@ test("tickets: minted-but-unconsumed purge on normal terminal (no worker release
   };
   const built = mkSup({ policy: (p) => { p.allowedTools = [CG]; } });
   setRegistry(built.sup, () => ({ isActive: () => true, listHandles: () => [tool as never], getHandle: () => tool as never, baseCtx: () => ({}) }));
-  const g = await built.sup.spawn("governor", { taskName: "tp", message: "m", profile: "reader" }, "tp-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "tp", message: "m", profile: "reader" }, "tp-1");
   await tick();
   const rt = (built.sup as unknown as { agents: Map<string, unknown> }).agents.get(g.agentId);
   const worker = built.byAgent(g.agentId)[0];
@@ -1876,7 +1876,7 @@ test("grants: narrowed authority survives FileRunStore restart (+fault visible)"
   const mkArgs = (store: FileRunStore): Parameters<typeof mkSup>[0] => ({
     dir,
     store: store as unknown as Parameters<typeof mkSup>[0] extends { store?: infer S } ? S : never,
-    policy: (p) => { p.allowedTools = [B]; p.nesting = true; p.maxDepth = 3; },
+    policy: (p) => { p.defaultToolSets = ["all"]; p.allowedTools = [B]; p.nesting = true; p.maxDepth = 3; },
     limits: { maxRunnable: 8, maxResidentWorkers: 8, maxOpenAgents: 16 },
   });
   try {
@@ -1960,7 +1960,7 @@ test("grants: narrowing persistence fault fails the reload visibly", async () =>
       limits: { maxRunnable: 8, maxResidentWorkers: 8, maxOpenAgents: 16 },
     });
     setRegistry(first.sup, () => ({ isActive: () => true, listHandles: () => [tool as never], getHandle: () => tool as never, baseCtx: () => ({}) }));
-    const p = await first.sup.spawn("governor", { taskName: "parent", message: "own", profile: "reader" }, "grpf-p-1");
+    const p = await first.sup.spawn("governor", { tools: ["all"], taskName: "parent", message: "own", profile: "reader" }, "grpf-p-1");
     await tick(50);
     const pWorker = first.byAgent(p.agentId)[0];
     pWorker.settle("succeeded", "p done");
@@ -2019,7 +2019,7 @@ test("catch-up: post-snapshot receipt bills on FIRST recover (no second call)", 
     for (let i = 0; i < 25; i++) {
       await built.sup.spawn("governor", { taskName: `fill-${i}`, message: "pad", profile: "reader" }, `c1rfill-${i}`);
     }
-    const g = await built.sup.spawn("governor", { taskName: "w", message: "m", profile: "reader" }, "c1r-1");
+    const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "w", message: "m", profile: "reader" }, "c1r-1");
     await tick(50);
     const pending = built.byAgent(g.agentId)[0].call(CG, {});
     await tick(50);
@@ -2104,7 +2104,7 @@ test("tickets: resident agent repeat tasks retain nothing", async () => {
   };
   const built = mkSup({ policy: (p) => { p.allowedTools = [CG]; } });
   setRegistry(built.sup, () => ({ isActive: () => true, listHandles: () => [tool as never], getHandle: () => tool as never, baseCtx: () => ({}) }));
-  const g = await built.sup.spawn("governor", { taskName: "tp", message: "m", profile: "reader" }, "tpr-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "tp", message: "m", profile: "reader" }, "tpr-1");
   await tick();
   const supAny = built.sup as unknown as {
     onPrepareRequest: (rt: unknown, worker: unknown, payload: unknown, env: unknown) => Promise<{ ok: boolean; ticket?: string; error?: string }>;
@@ -2143,7 +2143,7 @@ test("disposal: post-shutdown dispatcher admission denied (same boundary)", asyn
   };
   const built = mkSup({ policy: (p) => { p.allowedTools = [CG]; } });
   setRegistry(built.sup, () => ({ isActive: () => true, listHandles: () => [tool as never], getHandle: () => tool as never, baseCtx: () => ({}) }));
-  const g = await built.sup.spawn("governor", { taskName: "d", message: "m", profile: "reader" }, "dsp-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "d", message: "m", profile: "reader" }, "dsp-1");
   await tick();
   const rt = (built.sup as unknown as { agents: Map<string, { record: { grants: unknown; allocation: { workdir: string; writableRoot: string | null } } ; activeRun: { taskRunId: string; generation: number } }> }).agents.get(g.agentId)!;
   const caller = {
@@ -2544,7 +2544,7 @@ test("ids: native-external same explicit ID denies across routes (supervisor wir
   };
   const built = mkSup({ policy: (p) => { p.allowedTools = [B]; } });
   setRegistry(built.sup, () => ({ isActive: () => true, listHandles: () => [toolB as never], getHandle: () => toolB as never, baseCtx: () => ({}) }));
-  const g = await built.sup.spawn("governor", { taskName: "x", message: "m", profile: "reader" }, "xid-1");
+  const g = await built.sup.spawn("governor", { tools: ["all"], taskName: "x", message: "m", profile: "reader" }, "xid-1");
   await tick(50);
   const rt = (built.sup as unknown as { agents: Map<string, { record: { grants: unknown }; activeRun: { taskRunId: string; generation: number } }> }).agents.get(g.agentId)!;
   const caller = {

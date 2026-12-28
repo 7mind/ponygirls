@@ -3,11 +3,19 @@ import { sanitizeDisplay } from "./display.ts";
 export const CUSTOM_NOTICE = "pi-subagents-notice";
 const NOTICE_BATCH = 20;
 const NOTICE_TEXT_MAX = 48_000;
+const NOTICE_HEADER = "[subagents]\n";
+export const NOTICE_BODY_MAX = NOTICE_TEXT_MAX - NOTICE_HEADER.length;
 const NOTICE_RETRY_DELAY_MS = 100;
 const NOTICE_MAX_ATTEMPTS = 3;
 
+export interface NoticePage {
+  lines: string[];
+  cursor: number;
+  acknowledgeHeld?(): void;
+}
+
 export interface NoticeSource {
-  noticesSince(cursor: number, limit: number): { lines: string[]; cursor: number };
+  noticesSince(cursor: number, limit: number, flushHeld?: boolean): NoticePage;
 }
 
 export interface NoticeMessage {
@@ -33,6 +41,7 @@ export class NoticeDelivery {
   private readonly source: NoticeSource;
   private sink: NoticeSink;
   private attached = true;
+  private flushHeld = false;
   private pendingFailure: string | null = null;
   private deliveredFailure: string | null = null;
 
@@ -66,19 +75,25 @@ export class NoticeDelivery {
               display: true,
               details: { schemaVersion: 1, cursor: this.cursor, volatile: true },
             });
+            this.flushHeld = true;
             this.deliveredFailure = failure;
             this.pendingFailure = null;
           }
-          const { lines, cursor } = this.source.noticesSince(this.cursor, NOTICE_BATCH);
+          const { lines, cursor, acknowledgeHeld } = this.source.noticesSince(this.cursor, NOTICE_BATCH, this.flushHeld);
+          // A wake releases the whole batch, even across a rejected page or reload.
+          this.flushHeld = lines.length > 0;
           if (lines.length > 0) {
+            // OSC sequences in separate records must not span an end we acknowledge.
+            const records = acknowledgeHeld ? lines.map(line => sanitizeDisplay(line, NOTICE_BODY_MAX)) : lines;
             this.sink.submit({
               customType: CUSTOM_NOTICE,
-              content: [{ type: "text", text: sanitizeDisplay(`[subagents]\n${lines.join("\n")}`, NOTICE_TEXT_MAX) }],
+              content: [{ type: "text", text: sanitizeDisplay(NOTICE_HEADER + records.join("\n"), NOTICE_TEXT_MAX) }],
               display: true,
               details: { schemaVersion: 1, cursor },
             });
           }
           this.cursor = cursor;
+          if (lines.length > 0) acknowledgeHeld?.();
           this.failures = 0;
           if (lines.length === 0) break;
         }

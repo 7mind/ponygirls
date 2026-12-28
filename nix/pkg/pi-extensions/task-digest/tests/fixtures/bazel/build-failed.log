@@ -1,0 +1,34 @@
+(21:12:46) INFO: Invocation ID: 11111111-2222-4333-8444-777777777777
+(21:12:47) INFO: Analyzed 10 targets (0 packages loaded, 0 targets configured).
+(21:12:52) ERROR: /work/app/deploy/chart/BUILD.bazel:14:8: Running nogo on //app/deploy/chart:chart_test failed: (Exit 1): builder failed: error executing ValidateNogo command (from target //app/deploy/chart:chart_test) bazel-out/k8-opt-exec/bin/external/rules_go/go/toolchain/builder validate -nogo bazel-out/k8-fastbuild/bin/app/deploy/chart/chart_test_nogo.external_nogo
+# Configuration: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+# Execution platform: //platforms:linux-x86_64
+Remote server execution message: Action details (uncached result): https://buildbarn.example.invalid/blobs/sha256/historical_execute_response/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc-1206/
+
+nogo: errors found by nogo during build-time code analysis:
+app/deploy/chart/conformance_chart_test.go:1:1: Run goimports on file (goimports)
+
+-------------------Suggested Fix---------------------
+--- a/app/deploy/chart/conformance_chart_test.go
++++ b/app/deploy/chart/conformance_chart_test.go
+@@ -19,8 +19,8 @@
+ )
+ 
+ const (
+-	ingestWorker = "new-data-chunk"
+-	mergeWorker  = "merge"
++	ingestWorker  = "new-data-chunk"
++	mergeWorker   = "merge"
+ 	initialOffset = 17
+ )
+ 
+-----------------------------------------------------
+To apply the suggested fix, run the following command:
+$ patch -p1 < bazel-out/k8-fastbuild/bin/app/deploy/chart/chart_test_nogo.external_nogo/nogo.patch
+
+Target //app/deploy/chart:chart_test_fix failed to build
+(21:12:54) INFO: Elapsed time: 7.943s, Critical Path: 1.83s
+(21:12:54) INFO: 25 processes: 685 action cache hit, 15 remote cache hit, 6 internal, 4 remote.
+(21:12:54) ERROR: Build did NOT complete successfully
+(21:12:54) FAILED: 
+(21:12:54) ERROR: Build failed. Not running target

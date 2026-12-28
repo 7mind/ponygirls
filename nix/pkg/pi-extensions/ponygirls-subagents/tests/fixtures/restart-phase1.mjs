@@ -74,7 +74,7 @@ const sup = new Supervisor({
   governingRegistry: () => ({ isActive: () => true, listHandles: () => [CG_HANDLE], getHandle: () => CG_HANDLE, baseCtx: () => ({}) }),
 });
 
-const holder = await sup.spawn('governor', { taskName: 'holder', message: 'hold', profile: 'writer', isolation: 'none' }, 'restart-h');
+const holder = await sup.spawn('governor', { tools: ["all"], taskName: 'holder', message: 'hold', profile: 'writer', isolation: 'none' }, 'restart-h');
 const w = holders.find((x) => x.agentId === holder.agentId);
 assert.ok(w, 'SETUP: holder worker missing');
 const res = await w.call(CG, { q: 'x' });

@@ -18,9 +18,10 @@
  */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
-import { dirname, isAbsolute } from "node:path";
+import { accessSync, constants, existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, normalize } from "node:path";
 import { err } from "./errors.ts";
+import { verifyOwnership } from "./process-identity.ts";
 import type { AccessDirectory } from "../../child-context/contract.ts";
 
 /** The restricted filesystem view of one sandboxed tool job. */
@@ -62,7 +63,18 @@ export interface SandboxView {
   network: boolean;
 }
 
+export interface TaskStream {
+  signal: AbortSignal;
+  launched(): void;
+  /** The group is empty. The executor must now resolve within a bounded time, even with open pipes. */
+  draining(): void;
+  output(bytes: Buffer, source: "stdout" | "stderr"): void;
+}
+
 export interface ToolJobSpec {
+  task?: TaskStream;
+  /** Capped-output handovers need launch and stop evidence even on the short path. */
+  confirmStop?: { launched(): void };
   operationId: string;
   /** Executable resolved by the supervisor (absolute path). */
   argv: string[];
@@ -87,6 +99,8 @@ function decodeAccessDirectory(bytes: Buffer): ToolJobResult["accessDirectory"] 
 }
 
 export interface ToolJobResult {
+  stopConfirmed?: boolean;
+  detachedOutput?: true;
   accessDirectory?: AccessDirectory & { cwd: string };
   operationId: string;
   exitCode: number | null;
@@ -101,7 +115,7 @@ export interface ToolExecutor {
   readonly backend: string;
   probe(): { ok: true } | { ok: false; error: ReturnType<typeof err> };
   exec(spec: ToolJobSpec): Promise<ToolJobResult>;
-  /** Best-effort cancellation of a running job; resolves when reaped. */
+  /** Best effort only. A resolved cancellation is not proof of process exit. */
   cancel?(operationId: string): Promise<void>;
 }
 
@@ -110,7 +124,7 @@ const SYSTEM_RUNTIME_ROOTS = ["/nix/store", "/usr", "/bin", "/sbin", "/lib", "/l
 /** Identity files plus the FHS alternatives links many /usr/bin tools resolve through. */
 const IDENTITY_FILES = ["/etc/passwd", "/etc/group", "/etc/alternatives"];
 const PROBE_TIMEOUT_MS = 15_000;
-const CANCEL_GRACE_MS = 5000;
+export const CANCEL_GRACE_MS = 5000;
 
 /** Resolve an executable through PATH to its real absolute path (no shell). */
 export function resolveExe(exe: string, pathEnv?: string): string {
@@ -147,6 +161,72 @@ function isUnder(path: string, root: string): boolean {
   return path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
 
+interface ViewMount {
+  kind: "--ro-bind" | "--bind" | "mask";
+  root: string;
+}
+
+/** Mounts applied over the runtime, in bubblewrap order. */
+function viewMounts(view: SandboxView): ViewMount[] {
+  const mounts: ViewMount[] = [];
+  // Hides only matter where a bound root would otherwise expose them;
+  // they are applied after the read roots, and approved paths beneath a
+  // hide are bound again afterwards.
+  // Matched by real path and placed at the path the view shows, so a
+  // symlinked read root cannot re-expose a hidden directory.
+  const real = (p: string): string => (existsSync(p) ? realpathSync(p) : p);
+  const exposed = [...SYSTEM_RUNTIME_ROOTS, ...view.runtimeRoots, ...view.readRoots].filter((p) => existsSync(p));
+  const hides = new Set<string>();
+  for (const hide of view.hidePaths.filter((h) => existsSync(h)).map(real)) {
+    for (const root of exposed) {
+      const realRoot = real(root);
+      if (isUnder(hide, realRoot)) hides.add(root + hide.slice(realRoot.length));
+    }
+  }
+  const hidden = (p: string): boolean => [...hides].some((h) => isUnder(p, h));
+  for (const root of view.readRoots) {
+    if (existsSync(root) && !hidden(root)) mounts.push({ kind: "--ro-bind", root });
+  }
+  for (const root of hides) mounts.push({ kind: "mask", root });
+  for (const root of view.readRoots) {
+    if (existsSync(root) && hidden(root)) mounts.push({ kind: "--ro-bind", root });
+  }
+  // Hard storage namespaces: masked after every read-only bind above
+  // (base and approved-path re-bind alike). Unlike hidePaths, storage
+  // roots are never re-bound here — equality/descendant read roots stay
+  // masked — while the writer's own writableRoot below still re-appears.
+  // Matched by real path like hides; an exposed root at or under storage
+  // is shadowed at its shown path.
+  const storageMasks = new Set<string>();
+  for (const storage of (view.storageRoots ?? []).filter((s) => existsSync(s)).map(real)) {
+    for (const root of exposed) {
+      const realRoot = real(root);
+      if (isUnder(storage, realRoot)) storageMasks.add(root + storage.slice(realRoot.length));
+      else if (isUnder(realRoot, storage)) storageMasks.add(root);
+    }
+  }
+  for (const root of storageMasks) mounts.push({ kind: "mask", root });
+  // Supervisor-selected read-only exceptions: exact workspace paths bound
+  // after the storage masks (missing paths skipped, never an error).
+  for (const root of view.readOnlyRoots ?? []) {
+    if (existsSync(root)) mounts.push({ kind: "--ro-bind", root });
+  }
+  if (view.writableRoot) mounts.push({ kind: "--bind", root: view.writableRoot });
+  mounts.push({ kind: "--bind", root: view.tmpDir });
+  return mounts;
+}
+
+/** For placement of fixed extension files only: the last covering mount wins. */
+export function installedInView(files: string | readonly string[], view: SandboxView): boolean {
+  const mounts = viewMounts(view);
+  const runtime = [...SYSTEM_RUNTIME_ROOTS, ...view.runtimeRoots];
+  const paths = typeof files === "string" ? [files] : files;
+  return paths.every(path => {
+    const mount = mounts.findLast(({ root }) => isUnder(path, normalize(root)));
+    return mount ? mount.kind !== "mask" : runtime.some(root => isUnder(path, root));
+  });
+}
+
 export function resolveRuntimeRoots(explicit: string[]): string[] {
   // Resolve Nix runtime closures through known package paths only.
   // Never scan /nix/store (flat, millions of entries).
@@ -172,7 +252,7 @@ function signalJob(child: ChildProcess, signal: NodeJS.Signals, processGroup: bo
   }
 }
 
-/** Terminate a running job (SIGTERM, then SIGKILL after a grace period); resolves when reaped. */
+/** Terminate a running job. The SIGKILL deadline does not prove that the job exited. */
 async function cancelJob(running: Map<string, ChildProcess>, operationId: string, processGroup: boolean): Promise<void> {
   const child = running.get(operationId);
   if (!child) return;
@@ -186,6 +266,120 @@ async function cancelJob(running: Map<string, ChildProcess>, operationId: string
       resolve();
     });
     signalJob(child, "SIGTERM", processGroup);
+  });
+}
+
+export const TASK_STOP_BOUND_MS = 5_000;
+const GROUP_POLL_MS = 25;
+// Drain the group's final buffered writes without letting an escaped pipe holder delay completion indefinitely.
+const TASK_DRAIN_GRACE_MS = 1_000;
+
+/** A zombie cannot write again. In particular PID 1 inside a container need not reap promptly. */
+function groupStopped(pid: number): boolean {
+  try { process.kill(-pid, 0); }
+  catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH"; }
+  if (process.platform !== "linux") return false;
+  try {
+    let zombie = false;
+    for (const name of readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      let stat: string;
+      try { stat = readFileSync(`/proc/${name}/stat`, "utf8"); }
+      catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+        return false;
+      }
+      const [state, , group] = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+      if (group !== String(pid)) continue;
+      if (state !== "Z" && state !== "X" && state !== "x") return false;
+      zombie = true;
+    }
+    return zombie;
+  } catch { return false; }
+}
+
+/** For bwrap the namespace init exits only after the kernel has killed its namespace. */
+function namespaceStopped(info: string): boolean {
+  try {
+    const pid = JSON.parse(info)["child-pid"];
+    return Number.isSafeInteger(pid) && pid > 1 && verifyOwnership(pid, null) === "dead";
+  } catch { return false; }
+}
+
+function runTaskProcess(
+  file: string, args: string[], spawnOpts: { cwd: string | undefined; env: Record<string, string> | undefined },
+  operationId: string, group: boolean, stream: TaskStream,
+): Promise<ToolJobResult> {
+  return new Promise((resolve) => {
+    const child = spawn(file, args, { ...spawnOpts, detached: group, stdio: group ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", "pipe"] });
+    let info = "";
+    child.stdio[3]?.on("data", (data: Buffer) => { info += data.toString(); });
+    let fault = "";
+    let exited = false;
+    let closed = false;
+    let drain: ReturnType<typeof setTimeout> | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let poll: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+    const finish = (stopConfirmed: boolean, detachedOutput?: true) => {
+      if (done) return;
+      done = true;
+      clearTimeout(deadline);
+      clearTimeout(drain);
+      clearTimeout(poll);
+      stream.signal.removeEventListener("abort", stop);
+      if (!stopConfirmed || detachedOutput) {
+        for (const pipe of child.stdio) pipe?.destroy();
+        child.unref();
+      }
+      resolve({ operationId, exitCode: child.exitCode, signal: child.signalCode, stdout: "", stderr: fault,
+        timedOut: stream.signal.reason === "timeout", truncated: false, stopConfirmed, ...(detachedOutput ? { detachedOutput } : {}) });
+    };
+    const bound = () => { deadline ??= setTimeout(() => finish(false), TASK_STOP_BOUND_MS); };
+    const stop = () => {
+      bound();
+      if (!exited) signalJob(child, "SIGKILL", group);
+    };
+    child.once("spawn", stream.launched);
+    child.once("error", (e) => { fault = e.message; bound(); });
+    for (const source of ["stdout", "stderr"] as const) {
+      const pipe = child[source];
+      pipe!.on("data", (bytes: Buffer) => stream.output(bytes, source));
+      pipe!.on("error", (e) => { fault = e.message; stop(); });
+    }
+    const confirm = () => {
+      if (child.pid !== undefined && !(group ? groupStopped(child.pid) : namespaceStopped(info))) {
+        poll = setTimeout(confirm, GROUP_POLL_MS);
+      } else if (closed) {
+        finish(true);
+      } else {
+        // Only host groups are watched from exit, independently of inherited output pipes.
+        clearTimeout(deadline);
+        stream.draining();
+        // If the event loop stalled through the grace, poll once for already-buffered input before closing.
+        drain = setTimeout(() => setImmediate(() => finish(true, true)), TASK_DRAIN_GRACE_MS);
+      }
+    };
+    child.once("exit", () => {
+      exited = true;
+      bound();
+      if (group) {
+        signalJob(child, "SIGKILL", true);
+        if (!done) confirm();
+      }
+    });
+    child.once("close", () => {
+      if (done) return;
+      closed = true;
+      if (group && exited) {
+        if (drain) finish(true);
+        return;
+      }
+      bound();
+      confirm();
+    });
+    stream.signal.addEventListener("abort", stop, { once: true });
+    if (stream.signal.aborted) stop();
   });
 }
 
@@ -203,14 +397,16 @@ function runJob(
   processGroup: boolean,
   running: Map<string, ChildProcess>,
 ): Promise<ToolJobResult> {
+  if (spec.task) return runTaskProcess(file, args, spawnOpts, spec.operationId, processGroup, spec.task);
   return new Promise<ToolJobResult>((resolve) => {
     const child = spawn(file, args, {
       cwd: spawnOpts.cwd,
       env: spawnOpts.env,
       detached: processGroup,
-      stdio: [spec.stdin === null ? "ignore" : "pipe", "pipe", "pipe", ...(spec.trackAccess ? ["pipe" as const] : [])],
+      stdio: [spec.stdin === null ? "ignore" : "pipe", "pipe", "pipe", ...(spec.trackAccess || (spec.confirmStop && !processGroup) ? ["pipe" as const] : [])],
     });
     running.set(spec.operationId, child);
+    if (child.pid !== undefined) spec.confirmStop?.launched();
     if (spec.stdin !== null) {
       // A job that exits without reading its input must not fail the broker.
       child.stdin?.on("error", () => {});
@@ -236,16 +432,40 @@ function runJob(
     };
     child.stdout?.on("data", (d: Buffer) => onData(d, "out"));
     child.stderr?.on("data", (d: Buffer) => onData(d, "err"));
+    let stopDeadline: ReturnType<typeof setTimeout> | undefined;
+    let poll: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+    const bound = () => {
+      if (spec.confirmStop && !done) stopDeadline ??= setTimeout(() => {
+        finish(child.exitCode, child.signalCode, "stop unconfirmed", false);
+      }, TASK_STOP_BOUND_MS);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
       signalJob(child, "SIGKILL", processGroup);
+      bound();
     }, spec.timeoutMs);
-    if (processGroup) child.on("exit", () => signalJob(child, "SIGKILL", true));
-    const finish = (exitCode: number | null, signal: string | null, extraErr: string): void => {
+    child.once("exit", () => {
+      if (processGroup) signalJob(child, "SIGKILL", true);
+      if (spec.confirmStop) {
+        clearTimeout(timer);
+        bound();
+      }
+    });
+    const finish = (exitCode: number | null, signal: string | null, extraErr: string, stopped: boolean): void => {
+      if (done) return;
+      done = true;
       clearTimeout(timer);
+      clearTimeout(stopDeadline);
+      clearTimeout(poll);
       running.delete(spec.operationId);
+      if (spec.confirmStop && !stopped) {
+        for (const pipe of child.stdio) pipe?.destroy();
+        child.unref();
+      }
       resolve({
         operationId: spec.operationId,
+        ...(spec.confirmStop ? { stopConfirmed: stopped } : {}),
         ...(exitCode === 0 && access.length && access.length <= 65536 ? { accessDirectory: decodeAccessDirectory(access) } : {}),
         exitCode,
         signal,
@@ -255,8 +475,22 @@ function runJob(
         timedOut,
       });
     };
-    child.on("error", (e) => finish(null, null, `\nspawn error: ${(e as Error).message}`));
-    child.on("close", (code, signal) => finish(code, signal, ""));
+    child.on("error", e => {
+      if (spec.confirmStop && child.pid !== undefined) bound();
+      else finish(null, null, `\nspawn error: ${e.message}`, true);
+    });
+    child.once("close", (code, signal) => {
+      if (done) return;
+      if (!spec.confirmStop || child.pid === undefined) return finish(code, signal, "", true);
+      const pid = child.pid;
+      // The leader can close before the kernel has reaped its group or namespace.
+      const confirm = () => {
+        if (processGroup ? groupStopped(pid) : namespaceStopped(access.toString("utf8"))) finish(code, signal, "", true);
+        else poll = setTimeout(confirm, GROUP_POLL_MS);
+      };
+      bound();
+      confirm();
+    });
   });
 }
 
@@ -343,56 +577,12 @@ export class BwrapToolExecutor implements ToolExecutor {
     for (const [k, v] of Object.entries(spec.env)) {
       args.push("--setenv", k, v);
     }
-    // Hides only matter where a bound root would otherwise expose them;
-    // they are applied after the read roots, and approved paths beneath a
-    // hide are bound again afterwards.
-    // Matched by real path and placed at the path the view shows, so a
-    // symlinked read root cannot re-expose a hidden directory.
-    const real = (p: string): string => (existsSync(p) ? realpathSync(p) : p);
-    const exposed = [...SYSTEM_RUNTIME_ROOTS, ...view.runtimeRoots, ...view.readRoots].filter((p) => existsSync(p));
-    const hides = new Set<string>();
-    for (const hide of view.hidePaths.filter((h) => existsSync(h)).map(real)) {
-      for (const root of exposed) {
-        const realRoot = real(root);
-        if (isUnder(hide, realRoot)) hides.add(root + hide.slice(realRoot.length));
-      }
+    for (const { kind, root } of viewMounts(view)) {
+      if (kind !== "mask") args.push(kind, root, root);
+      else if (statSync(root).isDirectory()) args.push("--tmpfs", root);
+      else args.push("--ro-bind", "/dev/null", root);
     }
-    const hidden = (p: string): boolean => [...hides].some((h) => isUnder(p, h));
-    for (const root of view.readRoots) {
-      if (existsSync(root) && !hidden(root)) args.push("--ro-bind", root, root);
-    }
-    for (const hide of hides) {
-      if (statSync(hide).isDirectory()) args.push("--tmpfs", hide);
-      else args.push("--ro-bind", "/dev/null", hide);
-    }
-    for (const root of view.readRoots) {
-      if (existsSync(root) && hidden(root)) args.push("--ro-bind", root, root);
-    }
-    // Hard storage namespaces: masked after every read-only bind above
-    // (base and approved-path re-bind alike). Unlike hidePaths, storage
-    // roots are never re-bound here — equality/descendant read roots stay
-    // masked — while the writer's own writableRoot below still re-appears.
-    // Matched by real path like hides; an exposed root at or under storage
-    // is shadowed at its shown path.
-    const storageMasks = new Set<string>();
-    for (const storage of (view.storageRoots ?? []).filter((s) => existsSync(s)).map(real)) {
-      for (const root of exposed) {
-        const realRoot = real(root);
-        if (isUnder(storage, realRoot)) storageMasks.add(root + storage.slice(realRoot.length));
-        else if (isUnder(realRoot, storage)) storageMasks.add(root);
-      }
-    }
-    for (const mask of storageMasks) {
-      if (statSync(mask).isDirectory()) args.push("--tmpfs", mask);
-      else args.push("--ro-bind", "/dev/null", mask);
-    }
-    // Supervisor-selected read-only exceptions: exact workspace paths bound
-    // after the storage masks (missing paths skipped, never an error).
-    for (const root of view.readOnlyRoots ?? []) {
-      if (existsSync(root)) args.push("--ro-bind", root, root);
-    }
-    if (view.writableRoot) args.push("--bind", view.writableRoot, view.writableRoot);
-    args.push("--bind", view.tmpDir, view.tmpDir);
+    if (spec.task || spec.confirmStop) args.push("--info-fd", "3");
     args.push("--chdir", spec.cwd, "--");
     // --die-with-parent and the PID namespace end the whole job with the launcher.
     return runJob(this.bwrapPath, [...args, ...spec.argv], { cwd: undefined, env: undefined }, spec, false, this.running);
@@ -451,9 +641,23 @@ export class DummyToolExecutor implements ToolExecutor {
     const probe = this.probe();
     if (!probe.ok) throw probe.error;
     this.specs.push(spec);
-    if (this.handler) return { operationId: spec.operationId, ...(await this.handler(spec)) };
+    if (spec.task) {
+      spec.task.launched();
+      if (!this.handler) return { operationId: spec.operationId, exitCode: 0, signal: null, stdout: "", stderr: "", truncated: false, timedOut: false, stopConfirmed: true };
+      const aborted = new Promise<ToolJobResult>(resolve => spec.task!.signal.addEventListener("abort", () => {
+        this.cancelled.push(spec.operationId);
+        resolve({ operationId: spec.operationId, exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", truncated: false,
+          timedOut: spec.task!.signal.reason === "timeout", stopConfirmed: true });
+      }, { once: true }));
+      return Promise.race([aborted, Promise.resolve(this.handler(spec)).then(result => ({ operationId: spec.operationId, stopConfirmed: true, ...result }))]);
+    }
+    const result = this.handler?.(spec);
+    spec.confirmStop?.launched();
+    const confirmation = spec.confirmStop ? { stopConfirmed: true } : {};
+    if (result) return { operationId: spec.operationId, ...confirmation, ...await result };
     return {
       operationId: spec.operationId,
+      ...confirmation,
       exitCode: 0,
       signal: null,
       stdout: `dummy:${spec.argv.join(" ")}`,

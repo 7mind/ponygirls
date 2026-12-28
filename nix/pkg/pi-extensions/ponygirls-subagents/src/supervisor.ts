@@ -19,27 +19,31 @@ import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { newerModelIn, type ModelIdentity } from "../../model-generations.ts";
-import { ToolBroker, type BrokerCaller, type CallerSandbox, type ToolExecutors } from "./broker.ts";
+import { backgroundLimits, type BackgroundLimits } from "./background.ts";
+import { normalizeArgs, ToolBroker, type BackgroundTask, type BrokerCaller, type CallerSandbox, type ToolExecutors } from "./broker.ts";
 import { err, type SubagentsError } from "./errors.ts";
 import { historyPath, nativeHistoryId, openRegisteredHistoryFile, publicHistorySource, readRegisteredHistoryPage, reconstructedHistoryPrefix, type HistoryFeed, type RegisteredHistorySource } from "./history.ts";
 import type { Api, CacheRetention, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { BackendSlot, type BackendRegistry } from "./backends.ts";
 import { parseParentModel, parseProviderRequestAuth, type ParentModels } from "./parent-models.ts";
-import { GateController, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
+import { GateController, checkTimeoutError, type GateCheckEvidence, type GateCheckResult, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type RecheckFailure, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
 import type { ChildContextContributor, ChildContextSnapshot, WorkspaceFileGroup, WorkspaceReadResult } from "../../child-context/contract.ts";
 import { checkoutDirectories, directoryChain } from "../../child-context/filesystem.ts";
 import { ChildContextReceipts, parseContextStart, planChildContext } from "./child-context.ts";
 import { EMPTY_INSTRUCTIONS, instructionHash, parseSelection } from "./instructions.ts";
 import { ISOLATION_LEVELS } from "./types.ts";
-import { intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, validateSchedulerLimits, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
+import { ALL_TOOLS_SET, LEGACY_CHECK_CEILING_MS, intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, validateSchedulerLimits, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
 import { GoverningToolDispatcher, type GoverningRegistry } from "./external-dispatcher.ts";
 import { snapshotGoverningHandles } from "./governing-runtime.ts";
 import type { DelegatedCall } from "./delegated-call.ts";
 import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./process-identity.ts";
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
-import { BwrapToolExecutor, HostToolExecutor, sandboxRuntimePath } from "./sandbox.ts";
+import { BwrapToolExecutor, HostToolExecutor, installedInView, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
-import { CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
+import { ReviewCopies, GitCheckout, reviewCopyPrompt, type Checkout, type ReviewCopy, type ReviewCopyReport } from "./review-copy.ts";
+import { renderHistory, renderUnits, type UnitRow } from "./campaign-views.ts";
+import { omittedStatement, parseStatement, statementView, type RunStatement, type StatementView } from "./structured-result.ts";
+import { SUBMIT_RESULT, backgroundArgs, listArgs, toolSetDescription, TOOL_RESULT_MAX, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
 import type {
   AgentId,
   AgentRecord,
@@ -51,6 +55,7 @@ import type {
   MailboxMessage,
   MessageId,
   MessageMode,
+  Notify,
   OperationId,
   PendingQuestion,
   QueuedTask,
@@ -69,16 +74,26 @@ import { WorkerHandle, newWorkerBinding, type ToolPrepareRequest, type ToolPrepa
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { Tool as AiTool, ToolCall as AiToolCall } from "@earendil-works/pi-ai";
 import type { InitializeResponse, IpcEnvelope, ProviderAdmissionPayload, ProviderAdmissionResponse, WorkerCompaction, WorkerEvent } from "./protocol.ts";
-import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction } from "./protocol.ts";
+import { verifyReviewFile, type ReviewPin } from "./review-session.ts";
+import type { Evaluation, ReviewInput, ReviewSnapshot } from "./recheck.ts";
+import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction, taskHeader } from "./protocol.ts";
 import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, releaseAllocationIntent, type AllocationIntent, parseAllocationIntent, parsePendingWorkspace, pendingWorkspace, publicationCheck, releasePendingWorkspace, unlockPublishedWorkspace, type PendingWorkspace } from "./pending-workspace.ts";
-import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
+import { candidateCommit, type CandidateCommit, GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from "./cache-window.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
+import { hookDetail, hookNotice, noExit, type OnPassedResult } from "./on-passed.ts";
+import { NOTICE_BODY_MAX, type NoticePage } from "./notice-delivery.ts";
+import { factsView, ProcessWorkspaceObserver, RunObservations, type FactsView, type TaskFacts, type WorkspaceObserver } from "./observations.ts";
+import { validateScope } from "./scope.ts";
 import { AgentReferences, type ReadArgs } from "./references.ts";
 
 export type CallerId = AgentId | "governor" | "user";
 
 export interface SpawnParams {
+  notify?: Notify;
+  result?: "record";
+  scope?: string[];
+  tools?: string[];
   taskName: string;
   message: string;
   profile: "reader" | "writer";
@@ -128,6 +143,9 @@ export interface SpawnResult extends ModelView {
 }
 
 export interface AgentView extends ModelView {
+  lastFacts?: FactsView;
+  agentStatement?: StatementView;
+  onPassed?: OnPassedResult & { omittedForSize?: true };
   /** Volatile root health; observed agent state may predate this failure. */
   storageFailure?: StoreFailure;
   id: AgentId;
@@ -169,6 +187,8 @@ export interface AgentToolsView {
 
 /** A gate evaluation shown in a transcript. */
 export interface ReviewTranscript extends ModelView {
+  startByte?: number;
+  evaluation?: Evaluation;
   reviewId: string;
   taskRunId: TaskRunId;
   candidateId: string;
@@ -289,7 +309,20 @@ interface PreparedTicket {
   description: unknown;
 }
 
+type BackgroundWake = "ended" | "timeout" | "cache_window" | "steer" | "interrupt";
+
+interface ReviewPreparation {
+  controller: AbortController;
+  result: Promise<ReviewCopy>;
+  access?: { path: string; grants: GrantSet };
+}
+
 interface ActiveRun {
+  review?: ReviewPreparation;
+  reviewInput?: ReviewInput;
+  started?: boolean;
+  settling?: boolean;
+  backgroundWait?: { id: string; wake(reason: BackgroundWake): void };
   taskRunId: TaskRunId;
   generation: number;
   interruptRequested: boolean;
@@ -297,6 +330,8 @@ interface ActiveRun {
 
 interface AgentRuntime {
   record: AgentRecord;
+  /** Physical workspace proven at launch; the journal path can be a retired pool alias. */
+  workerTree?: string;
   context: ChildContextReceipts;
   thinkingLevel: ObservedThinkingLevel;
   parentModel: Model<Api> | null;
@@ -310,8 +345,9 @@ interface AgentRuntime {
   residentLease: LeaseTicket | null;
   queue: QueuedTask[];
   activeRun: ActiveRun | null;
+  lastStatement?: RunStatement;
   /** Latest terminal result (deliverable text kept apart from outcome detail). */
-  lastResult: ({ taskRunId: TaskRunId; outcome: string; detail: string } & RetainedText) | null;
+  lastResult: ({ taskRunId: TaskRunId; outcome: string; detail: string; facts?: TaskFacts | { pending: true } } & RetainedText) | null;
   /** Deliverable text of the latest settled generation (its inline prefix is the gate's candidate answer). */
   lastText: ({ taskRunId: TaskRunId } & RetainedText) | null;
   usage: UsageTotals;
@@ -325,6 +361,7 @@ interface AgentRuntime {
   pendingRepair: string | null;
   /** Reviewer evaluation parked for lack of capacity. */
   pendingReview: ReviewInput | null;
+  reviewDrain?: Promise<void>;
   /** Spawn startup parked for lack of a runnable lease (task text to launch). */
   parkedStartup: string | null;
   /** Validated restore for the next worker launch (bytes already placed). */
@@ -350,15 +387,11 @@ interface AgentRuntime {
   held: boolean;
 }
 
-interface ReviewInput {
-  taskRunId: TaskRunId;
-  reviewId: string;
-  candidateId: string;
-  prompt: string;
-}
-
 /** One gate evaluation's conversation file. */
 interface ReviewSession extends ModelView {
+  round?: number;
+  evaluation?: Evaluation;
+  startByte?: number;
   reviewerId: AgentId;
   /** The gated agent whose candidate was reviewed. */
   agentId: AgentId;
@@ -381,6 +414,8 @@ interface WaiterReg {
 }
 
 export interface SupervisorOptions {
+  /** Recheck a file-backed policy just before an unattended handover. */
+  onPassedPolicy?: () => SupervisorPolicy;
   rootId: string;
   /** Profile-backed in the extension; standalone supervisors use an isolated in-memory namespace. */
   refs?: AgentReferences;
@@ -408,8 +443,11 @@ export interface SupervisorOptions {
   backends?: () => BackendRegistry;
   /** Admission capacity (index.ts passes the policy file's validated limits); depth comes from policy.maxDepth only. */
   schedulerLimits?: Partial<SchedulerLimits>;
+  backgroundLimits?: Partial<BackgroundLimits>;
   executors?: ToolExecutors;
   workspace?: WorkspaceManager;
+  workspaceObserver?: WorkspaceObserver;
+  reviewCheckout?: Checkout;
   workerPath?: string;
   sdkRoot?: string | null;
   deterministic?: boolean;
@@ -530,6 +568,12 @@ function payloadDigest(payload: unknown): string {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 32);
 }
 
+function noticeSetting(value: unknown, code: "INVALID" | "RECOVERY_CORRUPT"): Notify {
+  if (value === undefined) return "outcome";
+  if (value === "none" || value === "failure" || value === "outcome") return value;
+  throw err(code, "notify must be outcome, failure or none");
+}
+
 function isGovernor(caller: CallerId): caller is "governor" | "user" {
   return caller === "governor" || caller === "user";
 }
@@ -555,9 +599,15 @@ export class Supervisor implements GateHost {
   private paths = new PathRegistry();
   private broker!: ToolBroker;
   private workspace!: WorkspaceManager;
+  private observations!: RunObservations;
+  private reviewCopies!: ReviewCopies;
   private agents = new Map<AgentId, AgentRuntime>();
   private messages = new Map<MessageId, MailboxMessage>();
   private questions = new Map<MessageId, PendingQuestion>();
+  private readonly heldEnds = new Map<number, JournalRecord>();
+  private urgentThrough = 0;
+  private readonly restoredQueues = new WeakSet<AgentRuntime>();
+  private readonly taskNotify = new Map<TaskRunId, Notify>();
   /** Exactly one terminal outcome per task run. */
   private terminalRuns = new Map<TaskRunId, { agentId: AgentId; outcome: string }>();
   /** External operation IDs whose usage was already accounted (exactly-once). */
@@ -666,7 +716,7 @@ export class Supervisor implements GateHost {
       const runtimePath = sandboxRuntimePath(process.env["PATH"] ?? "", homedir());
       const hostEnv: Record<string, string> = {};
       for (const [k, v] of Object.entries(process.env)) if (v !== undefined) hostEnv[k] = v;
-      this.broker = new ToolBroker(executors, this.store, runtimePath, { PATH: [...runtimePath, "/usr/bin", "/bin"].join(":") }, hostEnv, this.sharedOpIds);
+      this.broker = new ToolBroker(executors, this.store, runtimePath, { PATH: [...runtimePath, "/usr/bin", "/bin"].join(":") }, hostEnv, this.sharedOpIds, { rootDir: this.rootDir, limits: { ...backgroundLimits(this.policy.backgroundTasks), ...options.backgroundLimits }, agentDir: options.hostAgentDir });
       this.externalDispatcher = new GoverningToolDispatcher(
         this.store,
         () => this.opts.governingRegistry?.() ?? null,
@@ -696,6 +746,9 @@ export class Supervisor implements GateHost {
         },
       );
       this.workspace = options.workspace ?? new GitWorkspaceManager();
+      this.reviewCopies = new ReviewCopies(this.rootDir, options.reviewCheckout ?? new GitCheckout());
+      const sweepFailures = this.reviewCopies.sweep();
+      this.observations = new RunObservations(options.workspaceObserver ?? new ProcessWorkspaceObserver(hostEnv));
       this.epoch = randomUUID();
       this.gate = new GateController(this);
       this.opts = options;
@@ -704,6 +757,7 @@ export class Supervisor implements GateHost {
       this.now = options.now ?? (() => new Date().toISOString());
       this.replayJournal();
       this.store.append("root.init", { rootId: this.rootId, epoch: this.epoch, at: this.now() });
+      for (const error of sweepFailures) this.store.append("recovery.event", { phase: "controller_error", error });
   }
 
   /**
@@ -717,9 +771,12 @@ export class Supervisor implements GateHost {
     let spawned = 0;
     const started = new Map<TaskRunId, { agentId: AgentId; generation: number; workerPid: number | null; workerBoot: ProcessIdentity | null }>();
     const settledGen = new Set<string>();
+    const checksRequiringStop = new Map<string, TaskRunId>();
+    const reviewJobs = new Map<string, TaskRunId>();
     const reviewerLinks: Array<{ reviewerId: AgentId; taskRunId: TaskRunId; mainAgentId: AgentId | null }> = [];
     const settledRuns = new Map<TaskRunId, { agentId: AgentId; outcome: string; error: string }>();
     interface GateDraft {
+      onPassed?: OnPassedResult;
       agentId: AgentId;
       taskText: string;
       spec: NormalizedGateSpec;
@@ -733,7 +790,9 @@ export class Supervisor implements GateHost {
       reviewerId: AgentId | null;
       reviewerIds: AgentId[];
       feedback: ReviewFeedback[];
-      evidence: Array<{ round: number; id: string; exitCode: number | null; output: string }>;
+      copies?: ReviewCopyReport[];
+      recheckFailures?: RecheckFailure[];
+      evidence: Array<GateCheckEvidence & { round: number }>;
     }
     const gates = new Map<TaskRunId, GateDraft>();
     const allocating = new Map<AgentId, AllocationIntent>();
@@ -742,6 +801,11 @@ export class Supervisor implements GateHost {
 
     for (const r of records) {
       const b = r.body as Record<string, unknown>;
+      const checkReceipt = r.kind === "tool.outcome" || (r.kind === "recovery.event" && b["phase"] === "gate-check-commit-failed");
+      if (checkReceipt && (b["status"] === "ok" || b["status"] === "error" || b["status"] === "cancelled")) {
+        checksRequiringStop.delete(b["operationId"] as string);
+        reviewJobs.delete(b["operationId"] as string);
+      }
       switch (r.kind) {
         case "root.init":
         case "recovery.event":
@@ -787,7 +851,9 @@ export class Supervisor implements GateHost {
             (replayGrants as GrantSet).externalTools = [];
           }
           if (b["managedGate"] === true && b["childContext"] !== undefined) throw err("RECOVERY_CORRUPT", "Managed reviewer has child context startup data");
+          if (b["result"] !== undefined && (b["result"] !== "record" || b["managedGate"] === true)) throw err("RECOVERY_CORRUPT", "invalid result setting");
           const record: AgentRecord = {
+            ...(b["result"] === "record" ? { result: b["result"] } : {}),
             id: agentId,
             path,
             rootId: this.rootId,
@@ -797,6 +863,7 @@ export class Supervisor implements GateHost {
             createdEntryId: (b["requestId"] as string) ?? "",
             nativeSessionPath: null,
             grants: replayGrants,
+            ...(b["scope"] === undefined ? {} : { scope: validateScope(b["scope"]) }),
             // Journals written before prepared workspaces carry no flag: extension-made.
             allocation: { ...(b["allocation"] as WorkspaceAllocation), external: (b["allocation"] as { external?: unknown } | undefined)?.external === true },
             ...(b["childContext"] === undefined ? {} : { childContext: parseContextStart(b["childContext"]) }),
@@ -804,6 +871,7 @@ export class Supervisor implements GateHost {
             instructionHash: instructionHash(b["instructions"] as InstructionSet),
             policyRevision: this.policy.revision,
             model: (b["model"] as ResolvedModel | null) ?? null,
+            notify: noticeSetting(b["notify"], "RECOVERY_CORRUPT"),
             // Journals written before result limits existed retain the default.
             resultLimit: typeof b["resultLimit"] === "number" ? b["resultLimit"] : RESULT_TEXT_MAX,
             currentTaskRunId: (b["taskRunId"] as string) ?? null,
@@ -848,6 +916,7 @@ export class Supervisor implements GateHost {
         }
         case "gate.review_session":
           this.reviewSessions.push({
+            ...(b["evaluation"] ? { evaluation: b["evaluation"] as Evaluation, round: b["round"] as number, startByte: b["startByte"] as number } : {}),
             reviewerId: b["reviewerId"] as AgentId,
             agentId: b["agentId"] as AgentId,
             taskRunId: b["taskRunId"] as TaskRunId,
@@ -900,10 +969,57 @@ export class Supervisor implements GateHost {
           settledRuns.set(b["taskRunId"] as string, { agentId: b["agentId"] as string, outcome: (b["outcome"] as string) ?? "failed", error: (b["error"] as string) ?? "" });
           break;
         }
+        case "notice.delivered": {
+          const through = b["through"];
+          if (typeof through !== "number" || !this.heldEnds.has(through)) throw err("RECOVERY_CORRUPT", "invalid held notice watermark");
+          this.retireHeldEnds(through);
+          break;
+        }
+        case "tool.intent":
+        case "tool.outcome":
+          if (r.kind === "tool.intent" && b["tool"] === "gate-check" && (b["streamed"] === true || b["onPassed"] === true)) {
+            checksRequiringStop.set(b["operationId"] as string, b["taskRunId"] as string);
+          }
+          if (r.kind === "tool.intent" && b["reviewCopy"] === true) {
+            reviewJobs.set(b["operationId"] as string, b["taskRunId"] as string);
+          }
+          this.broker.runTasks.record(r);
+          break;
+        case "task.statement": {
+          const rt = this.agents.get(b["agentId"] as AgentId);
+          const taskRunId = b["taskRunId"] as TaskRunId;
+          const run = started.get(taskRunId);
+          if (!rt || rt.record.result !== "record" || !run || run.agentId !== rt.record.id || run.generation !== b["generation"] ||
+              taskRunId !== rt.record.currentTaskRunId || settledGen.has(`${run.agentId}:${run.generation}`) || this.terminalRuns.has(taskRunId)) {
+            throw err("RECOVERY_CORRUPT", "statement outside its generation");
+          }
+          rt.lastStatement = { taskRunId, generation: run.generation, statement: parseStatement(b["statement"]) };
+          break;
+        }
+        case "task.facts": {
+          const last = this.agents.get(b["agentId"] as string)?.lastResult;
+          if (last && last.taskRunId === b["taskRunId"]) last.facts = b as unknown as TaskFacts;
+          break;
+        }
+        case "gate.on_passed_intent": {
+          const draft = gates.get(b.taskRunId as string);
+          if (!draft?.spec.onPassed || draft.onPassed || draft.agentId !== b.agentId || draft.candidates.at(-1)?.candidateId !== b.candidateId) {
+            throw err("RECOVERY_CORRUPT", "invalid onPassed intent");
+          }
+          draft.onPassed = noExit("uncertain", "process stopped before the onPassed result was committed");
+          break;
+        }
         case "task.terminal": {
+          const draft = gates.get(b.taskRunId as string);
+          if (draft?.onPassed) {
+            if (b.outcome !== "passed" || !b.onPassed) throw err("RECOVERY_CORRUPT", "missing onPassed result");
+            draft.onPassed = b.onPassed as OnPassedResult;
+          }
+          this.trackHeldEnd(r);
           const agentId = b["agentId"] as string;
           const taskRunId = b["taskRunId"] as string;
           const outcome = (b["outcome"] as string) ?? "failed";
+          this.broker.runTasks.take(taskRunId);
           if (taskRunId) this.terminalRuns.set(taskRunId, { agentId, outcome });
           const rt = this.agents.get(agentId);
           if (rt && taskRunId) {
@@ -991,6 +1107,7 @@ export class Supervisor implements GateHost {
             // Acceptance owns task intent; task.queued is only a projection.
             // A crash between these appends must not lose the accepted run.
             if (message.mode === "task" && message.taskRunId !== null && !rt.queue.some((q) => q.id === message.taskRunId)) {
+              if (b["notify"] !== undefined) this.taskNotify.set(message.taskRunId, noticeSetting(b["notify"], "RECOVERY_CORRUPT"));
               rt.queue.push({ id: message.taskRunId, agentId: rt.record.id, messageId, text: message.text, createdAt: r.at, replaces: null, dispatched: false, ...(gated ? { gated: true } : {}) });
               rt.record.pendingTaskIds.push(message.taskRunId);
             }
@@ -1087,6 +1204,11 @@ export class Supervisor implements GateHost {
           }
           break;
         }
+        case "gate.recheck_failed": {
+          const draft = gates.get(b["taskRunId"] as string);
+          if (draft) (draft.recheckFailures ??= []).push({ round: b["round"] as number, reviewerId: b["reviewerId"] as string, reason: b["reason"] as string });
+          break;
+        }
         case "gate.decision":
         case "gate.review_failed": {
           const draft = gates.get(b["taskRunId"] as string);
@@ -1097,6 +1219,8 @@ export class Supervisor implements GateHost {
               reason: "blocked (legacy journal did not retain the reason)", missingPrerequisites: ["not retained"],
             } as GateDecisionInput;
             draft.feedback.push({
+              ...(b["evaluation"] ? { evaluation: b["evaluation"] as Evaluation } : {}),
+              ...(b["snapshot"] ? { snapshot: b["snapshot"] as ReviewSnapshot } : {}),
               round: (b["round"] as number | undefined) ?? draft.rounds,
               reviewerIndex: (b["reviewerIndex"] as number | undefined) ?? 0,
               reviewerId: (b["reviewerId"] as string | undefined) ?? draft.reviewerId ?? "",
@@ -1108,11 +1232,17 @@ export class Supervisor implements GateHost {
           }
           break;
         }
+        case "gate.review_copy": {
+          const draft = gates.get(b["taskRunId"] as string);
+          if (!draft) throw err("RECOVERY_CORRUPT", "review copy without gate");
+          (draft.copies ??= []).push(b as unknown as ReviewCopyReport);
+          break;
+        }
         case "gate.evidence": {
           const draft = gates.get(b["taskRunId"] as string);
           if (draft) {
-            for (const row of (b["evidence"] as Array<{ id: string; exitCode: number | null; output: string }>) ?? []) {
-              draft.evidence.push({ round: (b["round"] as number) ?? draft.rounds, id: row.id, exitCode: row.exitCode, output: row.output });
+            for (const row of (b["evidence"] as GateCheckEvidence[]) ?? []) {
+              draft.evidence.push({ ...row, round: (b["round"] as number) ?? draft.rounds });
             }
           }
           break;
@@ -1138,21 +1268,29 @@ export class Supervisor implements GateHost {
         ? `round ${history.length}: candidate unchanged since previous round; no implicit stop applied`
         : null;
       const terminal = this.terminalRuns.get(taskRunId)?.outcome ?? null;
+      if (!terminal && draft.onPassed) {
+        const detail = hookDetail(draft.candidates.at(-1)!.candidateId, draft.onPassed);
+        this.pendingSettle.set(taskRunId, { agentId: draft.agentId, outcome: "passed", error: detail });
+      }
       this.gate.importTask({
+        ...(draft.onPassed ? { onPassed: draft.onPassed } : {}),
         agentId: draft.agentId,
         taskRunId,
         taskText: draft.taskText,
         spec: draft.spec,
         roundsAdmitted: draft.rounds,
         candidate: draft.candidates.length > 0 ? draft.candidates[draft.candidates.length - 1]! : null,
+        ...(draft.spec.reviewers.some(r => r.retain) ? { previousFingerprint: draft.candidates.at(-2)?.fingerprint } : {}),
         previousFindings: draft.findings,
         lastResponse: draft.lastResponse,
         repairCommandId: draft.repairCommandId,
-        terminal: terminal as GateTerminalOutcome | null,
+        terminal: draft.onPassed ? "passed" : terminal as GateTerminalOutcome | null,
         linkedFrom: draft.linkedFrom,
         reviewerId: draft.reviewerId,
         reviewerIds: draft.reviewerIds,
         feedback: draft.feedback,
+        ...(draft.copies ? { copies: draft.copies } : {}),
+        ...(draft.recheckFailures ? { recheckFailures: draft.recheckFailures } : {}),
         evidence: draft.evidence,
         fingerprintHistory: history,
         stagnationWarning: stagnation,
@@ -1168,7 +1306,7 @@ export class Supervisor implements GateHost {
           const rt = this.agents.get(draft.agentId);
           if (rt) {
             rt.record.taskPhase = "repair_queued";
-            rt.pendingRepair = draft.repairCriticism;
+            rt.pendingRepair = this.gate.recoveredRepair(taskRunId, draft.repairCriticism);
           }
         }
       }
@@ -1198,6 +1336,7 @@ export class Supervisor implements GateHost {
       if (!cur || this.terminalRuns.has(cur) || this.pendingLost.has(rt.record.id) || rt.record.desiredLifecycle === "closed") continue;
       const gated = rt.gateTaskRunId === cur;
       const gate = gated ? this.gate.inspect(cur) : null;
+      if (gate?.onPassed) continue;
       if (gate !== null && gate.candidate !== null && gate.candidate.generation === rt.record.executionGeneration && (gate.review !== null || gate.repairReserved)) continue;
       const settled = settledRuns.get(cur);
       if (settled && settled.agentId === rt.record.id) {
@@ -1212,7 +1351,28 @@ export class Supervisor implements GateHost {
         this.pendingSettle.set(taskRunId, { agentId: draft.agentId, outcome: "interrupted", error: "PROCESS_LOST: linked review stopped before candidate publication" });
       }
     }
+    // A reviewer can record a decision before its foreground command is confirmed stopped.
+    for (const taskRunId of reviewJobs.values()) {
+      const task = this.gate.inspect(taskRunId);
+      if (!task || task.terminal) continue;
+      this.gate.cancelTask(taskRunId, "gate_error");
+      this.pendingSettle.set(taskRunId, { agentId: task.agentId, outcome: "gate_error", error: "reviewer command stop unconfirmed after restart" });
+    }
+    // Checks run after the writer generation settled: lost-generation reconciliation
+    // cannot catch an orphaned check/helper. Never infer a resumable panel over one.
+    for (const taskRunId of checksRequiringStop.values()) {
+      const task = this.gate.inspect(taskRunId);
+      if (!task) continue;
+      const rt = this.agents.get(task.agentId)!;
+      rt.quarantined = CHECK_STOP_UNCONFIRMED;
+      if (task.terminal) continue;
+      this.gate.cancelTask(taskRunId, "gate_error");
+      this.pendingSettle.set(taskRunId, { agentId: task.agentId, outcome: "gate_error", error: CHECK_STOP_UNCONFIRMED });
+    }
     for (const rt of this.agents.values()) {
+      // A clean reopen may not call recover(). Until resumed, even ordinary
+      // restored queues have no live dispatch to wait for. Do not alter admission.
+      if (rt.queue.some(q => !q.dispatched)) this.restoredQueues.add(rt);
       if (rt.queue.some((q) => q.gated && !q.dispatched)) rt.held = true;
     }
     for (const [agentId, workspace] of publishedClaims) {
@@ -1321,6 +1481,7 @@ export class Supervisor implements GateHost {
 
   async shutdown(): Promise<void> {
     this.suspended = true;
+    this.observations.shutdown();
     // Retire broker journal ownership up front: detached late paths from
     // this owner (abort settlements, receipt flushes) must not append
     // behind whoever acquires the root next. cancelJobs records below are
@@ -1339,7 +1500,12 @@ export class Supervisor implements GateHost {
       }
       for (const rt of this.agents.values()) {
         attempt(() => { rt.leaseWaitCancel?.(); rt.leaseWaitCancel = null; });
+        rt.activeRun?.backgroundWait?.wake("interrupt");
+        const drain = this.stopReviewCopy(rt);
+        if (drain) await drain;
         try { await this.broker.cancelJobs(rt.record.id); } catch (e) { failures.push(e); }
+        attempt(() => this.gate.finishStoppedHook(rt.record.currentTaskRunId, "interrupted"));
+        this.broker.retireBackground(rt.record.id);
         attempt(() => this.externalDispatcher.fenceAgentNow(rt.record.id, "root shutdown; effect unconfirmed"));
         attempt(() => this.purgePreparedTickets(rt.record.id));
         attempt(() => {
@@ -1674,7 +1840,8 @@ export class Supervisor implements GateHost {
   async spawn(caller: CallerId, params: SpawnParams, requestId: string, signal?: AbortSignal): Promise<SpawnResult> {
     const ownerRun = this.agents.get(caller)?.activeRun;
     const { result } = await this.serialized(async () => {
-      const digest = payloadDigest({ caller, params });
+      const notify = noticeSetting(params.notify, "INVALID");
+      const digest = payloadDigest({ caller, params: notify === "outcome" ? { ...params, notify: undefined } : params });
       const committed = this.replaySpawn(requestId, digest);
       if (committed) return { result: committed };
       const reservation = this.pendingSpawns.get(requestId);
@@ -1689,6 +1856,10 @@ export class Supervisor implements GateHost {
       // Validate everything before charging capacity or creating anything.
       if (!params.taskName || !params.message) throw err("INVALID", "spawn requires taskName and message");
       if (params.profile !== "reader" && params.profile !== "writer") throw err("INVALID", "profile must be reader/writer");
+      const resultMode = params.result;
+      if (resultMode !== undefined && resultMode !== "record") throw err("INVALID", "result must be record");
+      const scope = params.scope === undefined ? undefined : validateScope(params.scope);
+      if (scope !== undefined && params.profile !== "writer") throw err("INVALID", "scope requires a writer");
       const parentRt = isGovernor(caller) ? null : this.agents.get(caller);
       if (!isGovernor(caller) && !parentRt) throw err("NOT_FOUND", "caller unknown");
       if (!isGovernor(caller) && this.gate.isReviewer(caller)) throw err("FORBIDDEN", "managed reviewer cannot delegate");
@@ -1722,6 +1893,7 @@ export class Supervisor implements GateHost {
       }
       const governor = parentRt ? null : this.opts.governor();
       const granted = intersectGrants(this.policy, ownerGrants, {
+        tools: params.tools,
         profile: params.profile,
         isolation,
         repoId: params.repoId ?? null,
@@ -1739,7 +1911,7 @@ export class Supervisor implements GateHost {
       this.assertLatestModel(model);
       if (this.opts.parentModels !== undefined) { if (this.opts.backends === undefined || this.opts.backends().select(model) === null) this.opts.parentModels.describe(model); }
       const gateSpec = params.gate ? this.gate.validateSpec(params.gate) : params.review ? this.gate.validateSpec(params.review, "review") : null;
-      if (gateSpec) assertGateFits(gateSpec, params.profile === "writer");
+      if (gateSpec) assertGateFits(gateSpec, params.profile === "writer", granted.grants);
       const path = PathRegistry.childPath(parentRt ? parentRt.record.path : "/root", params.taskName);
       if (this.paths.isTaken(path)) throw err("CONFLICT", `task path ${path} already used`);
       const reg = params.repoId ? this.policy.repos.find((r) => r.repoId === params.repoId) : undefined;
@@ -1755,6 +1927,8 @@ export class Supervisor implements GateHost {
       if (prepared === null && isolation === "worktree" && params.profile === "writer" && !checkout) {
         throw err("WORKSPACE_UNAVAILABLE", `worktree isolation needs a git checkout with a commit at ${ownerWorkdir}`);
       }
+      if (gateSpec?.onPassed && isolation === "none" && !checkout) throw err("INVALID", "onPassed requires a Git writer workspace");
+      if (scope !== undefined && isolation === "none" && !checkout) throw err("INVALID", "scope requires a writable Git workspace");
       if (gateSpec && params.profile === "writer" && isolation === "none" && !checkout) {
         throw err("INVALID", `a gated writer needs a git checkout to fingerprint; ${ownerWorkdir} is not one`);
       }
@@ -1854,6 +2028,8 @@ export class Supervisor implements GateHost {
             createdEntryId: requestId,
             nativeSessionPath: null,
             grants: granted.grants,
+            ...(scope !== undefined ? { scope } : {}),
+            ...(resultMode !== undefined ? { result: resultMode } : {}),
             allocation,
             ...(childContext ? { childContext } : {}),
             instructions,
@@ -1861,6 +2037,7 @@ export class Supervisor implements GateHost {
             policyRevision: this.policy.revision,
             model,
             resultLimit,
+            notify,
             currentTaskRunId: taskRunId,
             executionGeneration: 1,
             pendingTaskIds: [],
@@ -1887,11 +2064,14 @@ export class Supervisor implements GateHost {
             requestId,
             digest,
             grants: granted.grants,
+            ...(scope !== undefined ? { scope } : {}),
+            ...(resultMode !== undefined ? { result: resultMode } : {}),
             allocation,
             ...(childContext ? { childContext } : {}),
             instructions,
             model,
             resultLimit,
+            ...(notify !== "outcome" ? { notify } : {}),
             gated: gateSpec !== null,
           });
           this.scheduler.commitAgentCreation(charged.reservation, agentId);
@@ -2472,13 +2652,16 @@ export class Supervisor implements GateHost {
   private brokerCaller(rt: AgentRuntime): BrokerCaller {
     const record = rt.record;
     const alloc = this.effectiveAllocation(record);
+    const access = rt.activeRun?.review?.access;
     return {
+      ...(access ? { reviewCopy: true } : {}),
       agentId: record.id,
       taskRunId: rt.activeRun?.taskRunId ?? null,
       generation: rt.activeRun?.generation ?? null,
-      grants: record.grants,
-      workdir: alloc.workdir,
-      writableRoot: alloc.writableRoot,
+      grants: access?.grants ?? record.grants,
+      workdir: access?.path ?? alloc.workdir,
+      checkoutRoot: access?.path ?? alloc.git?.workTree,
+      writableRoot: access?.path ?? alloc.writableRoot,
       sandbox: this.sandboxOf({ ...record, allocation: alloc }, alloc.readRoots, this.reviewerCandidateOf(record)),
     };
   }
@@ -2985,7 +3168,10 @@ export class Supervisor implements GateHost {
     rt.record.residency = "loaded";
     worker.setEventHandler((event) => {
       this.detached(() => {
-        if (rt.worker === worker) { this.onWorkerEvent(rt, event); this.notifyHistory(); }
+        if (rt.worker !== worker) return;
+        const draining = this.onWorkerEvent(rt, event);
+        if (draining) return draining.then(() => this.notifyHistory());
+        this.notifyHistory();
       });
     });
     worker.setToolRequestHandler(async (payload, envelope) => this.onToolRequest(rt, worker, payload, envelope));
@@ -3015,12 +3201,14 @@ export class Supervisor implements GateHost {
 
   /** The exact tool allowlist a child's worker registers (the supervisor re-checks every call). */
   private childTools(rt: AgentRuntime, grants: GrantSet, currentExternal?: ReadonlySet<string>): string[] {
-    // Reviewers hold only read tools + gate decision (never external).
-    if (this.gate.isReviewer(rt.record.id)) return [...FILE_TOOLS, GATE_DECISION_TOOL];
+    // Only the active evaluation can hold a writable checkout, never the reviewer identity.
+    if (this.gate.isReviewer(rt.record.id)) return [...(rt.activeRun?.review?.access?.grants.tools ?? FILE_TOOLS), GATE_DECISION_TOOL];
     const tools: string[] = [...FILE_TOOLS];
     if (rt.record.profile === "writer" && rt.record.allocation.writableRoot) tools.push(...WRITE_TOOLS);
     if (grants.shell) tools.push(SHELL_TOOL);
+    if (grants.shell && grants.tools.includes(SHELL_TOOL) && rt.record.profile === "writer") tools.push(BG_TASK);
     tools.push(...CHILD_CONTROL_TOOLS);
+    if (rt.record.result === "record") tools.push(SUBMIT_RESULT);
     if (grants.nesting && rt.record.depth < grants.maxDepth) tools.push(...DELEGATION_TOOLS);
     // Host isolation only: sandbox never gains parent external capabilities.
     // Intersected at exposure AND re-checked at execution (no silent widening).
@@ -3038,7 +3226,7 @@ export class Supervisor implements GateHost {
     const tools = this.childTools(rt, rt.record.grants);
     // Preserved parent schemas/descriptions for external proxies (no generic catchall).
     const externalDefs = this.externalDefinitions(
-      tools.filter((name) => (rt.record.grants.externalTools ?? []).includes(name)),
+      tools.filter((name) => name !== BG_TASK && (rt.record.grants.externalTools ?? []).includes(name)),
     );
     return {
       taskText,
@@ -3060,10 +3248,11 @@ export class Supervisor implements GateHost {
       executionGeneration: rt.record.executionGeneration,
       workdir,
       readRoots: rt.record.allocation.readRoots,
-      writable: rt.record.profile === "writer",
+      writable: rt.record.profile === "writer" || !!rt.activeRun?.review?.access,
       tools,
       resultLimit: rt.record.resultLimit,
       externalTools: externalDefs,
+      ...(tools.includes("spawn_agent") ? { toolSetsDescription: toolSetDescription(this.policy) } : {}),
       restore: rt.pendingRestore,
     };
   }
@@ -3075,7 +3264,10 @@ export class Supervisor implements GateHost {
   }
 
   private workdirOf(rt: AgentRuntime): string {
-    return this.effectiveAllocation(rt.record).workdir;
+    if (rt.activeRun?.review?.access) return rt.activeRun.review.access.path;
+    const allocation = this.effectiveAllocation(rt.record);
+    rt.workerTree = allocation.git?.workTree;
+    return allocation.workdir;
   }
 
   /** Launch the worker process and accept initial input (runnable lease held). */
@@ -3137,7 +3329,7 @@ export class Supervisor implements GateHost {
 
   // -- worker event intake -----------------------------------------------------
 
-  private onWorkerEvent(rt: AgentRuntime, event: WorkerEvent): void {
+  private onWorkerEvent(rt: AgentRuntime, event: WorkerEvent): void | Promise<void> {
     // Late ORIGINAL-usage receipts bypass both the generation fence and
     // the reviewer early-return below: they carry their own captured
     // (agent, task, generation) identity, and losing them merely to a
@@ -3190,8 +3382,7 @@ export class Supervisor implements GateHost {
         break;
       case "settled":
         rt.streaming = null;
-        this.finalizeGeneration(rt, String(event.detail["status"] ?? "failed"), this.finalText(rt, event.detail), String(event.detail["error"] ?? ""), event.detail["usage"] as UsageDetail | undefined);
-        break;
+        return this.finalizeGeneration(rt, String(event.detail["status"] ?? "failed"), this.finalText(rt, event.detail), String(event.detail["error"] ?? ""), event.detail["usage"] as UsageDetail | undefined);
       default:
         break;
     }
@@ -3204,13 +3395,14 @@ export class Supervisor implements GateHost {
     rt.record.residency = "unloaded";
     rt.leaseWaitCancel?.();
     rt.leaseWaitCancel = null;
+    rt.activeRun?.backgroundWait?.wake("interrupt");
     this.cancelCallerWaits(rt.record.id);
     await this.cancelPendingSpawns(rt.record.id);
     const why = `worker exited (code ${info.code ?? "-"}, signal ${info.signal ?? "-"})`;
     const run = rt.activeRun;
     if (this.gate.isReviewer(rt.record.id)) {
       this.reviewerSettled(rt, why, undefined);
-      this.releaseResident(rt);
+      if (!rt.activeRun) this.releaseResident(rt);
       return;
     }
     if (run) {
@@ -3225,7 +3417,8 @@ export class Supervisor implements GateHost {
       // retirement; control-quiescent afterwards, effects still unknown —
       // a later task may proceed after terminal UNCERTAIN in host scope).
       await this.externalDispatcher.fenceAgent(rt.record.id, "worker exited; effect unconfirmed");
-      this.finalizeGeneration(rt, totalCancelled > 0 ? "uncertain" : "failed", NO_FINAL_TEXT, why, { ...(rt.usageSnapshot ?? {}), unknown: true });
+      const draining = this.finalizeGeneration(rt, totalCancelled > 0 ? "uncertain" : "failed", NO_FINAL_TEXT, why, { ...(rt.usageSnapshot ?? {}), unknown: true });
+      if (draining) await draining;
     }
     rt.record.detail = why;
     this.releaseResident(rt);
@@ -3470,7 +3663,7 @@ export class Supervisor implements GateHost {
     if (rt.activeRun.generation !== envGen) {
       return { ok: false, code: "STALE_GENERATION", error: "STALE_GENERATION: execution generation superseded" };
     }
-    if (rt.activeRun.interruptRequested) {
+    if (rt.activeRun.interruptRequested || rt.activeRun.settling || rt.activeRun.backgroundWait) {
       return { ok: false, code: "NOT_RUNNING", error: "NOT_RUNNING: the generation is being interrupted" };
     }
     if (record.desiredLifecycle === "closed") {
@@ -3512,7 +3705,7 @@ export class Supervisor implements GateHost {
     if (envelope?.executionGeneration != null && rt.activeRun.generation !== envelope.executionGeneration) {
       return { content: "STALE_GENERATION: execution generation superseded", isError: true };
     }
-    if (rt.activeRun.interruptRequested) return { content: "NOT_RUNNING: the generation is being interrupted", isError: true };
+    if (rt.activeRun.interruptRequested || rt.activeRun.settling) return { content: "NOT_RUNNING: the generation is being interrupted", isError: true };
     if (payload.usage) {
       rt.usageSnapshot = payload.usage;
       const contextTokens = normalizeContextTokens(payload.usage.contextTokens);
@@ -3525,16 +3718,30 @@ export class Supervisor implements GateHost {
     }
     // Reviewers never receive external tools (defense in depth: exposure
     // already strips them, but a wildcard must not bypass here).
-    if (this.gate.isReviewer(record.id) && !(FILE_TOOLS as readonly string[]).includes(payload.tool) && payload.tool !== GATE_DECISION_TOOL) {
+    if (this.gate.isReviewer(record.id) && !(FILE_TOOLS as readonly string[]).includes(payload.tool) && payload.tool !== GATE_DECISION_TOOL &&
+        !rt.activeRun.review?.access?.grants.tools.includes(payload.tool)) {
       return { content: `POLICY_DENIED: tool ${payload.tool} is not available to a reviewer`, isError: true };
     }
     try {
       if (payload.tool === GATE_DECISION_TOOL) {
-        const res = this.gate.submitDecision(record.id, payload.args);
+        const snapshot: ReviewSnapshot | undefined = rt.activeRun.reviewInput?.retention ? {
+          tokens: normalizeContextTokens(payload.usage?.contextTokens) || null,
+          window: rt.contextWindow,
+          ...(payload.reviewPin?.toolCallId === payload.toolCallId ? { pin: payload.reviewPin } : {}),
+        } : undefined;
+        const res = this.gate.submitDecision(record.id, payload.args, snapshot);
         return res.ok ? { content: JSON.stringify({ accepted: true }), isError: false } : { content: `${res.error.code}: ${res.error.message}`, isError: true };
       }
-      if ((CHILD_CONTROL_TOOLS as readonly string[]).includes(payload.tool) || (DELEGATION_TOOLS as readonly string[]).includes(payload.tool)) {
-        return { content: boundedText(JSON.stringify(await this.childControl(rt, payload.tool, payload.args, payload.toolCallId))), isError: false };
+      if (payload.tool === SUBMIT_RESULT) {
+        const run = rt.activeRun;
+        if (!run.started || run.taskRunId !== envelope?.taskRunId || run.generation !== envelope.executionGeneration ||
+            record.result !== "record" || record.desiredLifecycle !== "open" || rt.quarantined || this.terminalRuns.has(run.taskRunId)) {
+          throw err("STALE_GENERATION", "submit_result needs a live authenticated run");
+        }
+      }
+      if (payload.tool === SUBMIT_RESULT || (CHILD_CONTROL_TOOLS as readonly string[]).includes(payload.tool) || (DELEGATION_TOOLS as readonly string[]).includes(payload.tool)) {
+        const reply = await this.childControl(rt, payload.tool, payload.args, payload.toolCallId);
+        return { content: payload.tool === "list_agents" && typeof reply === "string" ? reply : boundedText(JSON.stringify(reply)), isError: false };
       }
       const caller = this.brokerCaller(rt);
       // Native file/shell route (existing broker, child workdir/isolation).
@@ -3552,13 +3759,20 @@ export class Supervisor implements GateHost {
       // commit): no NEW native effects until explicit reconciliation.
       const billingHold = this.admissionHoldError();
       if (billingHold) return { content: `${billingHold.code}: ${billingHold.message}`, isError: true };
+      if (payload.tool === BG_TASK) {
+        const run = rt.activeRun;
+        if (!run.started || run.taskRunId !== envelope?.taskRunId || run.generation !== envelope.executionGeneration ||
+            record.desiredLifecycle !== "open" || rt.quarantined) throw err("STALE_GENERATION", "background task needs a live authenticated run");
+        return { content: await this.childBackground(rt, run, caller, payload), isError: false };
+      }
       if (([...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL] as readonly string[]).includes(payload.tool)) {
         const result = await this.nativeTool(rt, caller, payload.tool, payload.args, payload.toolCallId, envelope?.taskRunId === rt.activeRun.taskRunId && envelope?.executionGeneration === rt.activeRun.generation);
         const text = result.timedOut
           ? `tool timed out${result.stdout ? `\n${result.stdout.slice(0, 4000)}` : ""}`
           : `${result.stdout}${result.stderr ? `\n[stderr]\n${result.stderr.slice(0, 2000)}` : ""}${result.truncated ? "\n[output truncated by the sandbox]" : ""}`;
         const exit = result.exitCode !== 0 ? `\n[exit ${result.exitCode ?? result.signal}]` : "";
-        return { ...(result.contextRevision !== undefined ? { contextRevision: result.contextRevision } : {}), content: `${boundedText(text)}${exit}`, isError: result.exitCode !== 0 || result.timedOut };
+        const content = caller.reviewCopy ? reviewToolText(text, exit) : `${boundedText(text)}${exit}`;
+        return { ...(result.contextRevision !== undefined ? { contextRevision: result.contextRevision } : {}), content, isError: result.exitCode !== 0 || result.timedOut };
       }
       // Generic external route: fail closed without an authenticated
       // envelope, then live re-authorization (current binding/identity/
@@ -3629,6 +3843,73 @@ export class Supervisor implements GateHost {
     }
   }
 
+  private async childBackground(rt: AgentRuntime, run: ActiveRun, caller: BrokerCaller, payload: ToolRequest): Promise<string> {
+    const args = backgroundArgs(normalizeArgs(payload.args));
+    const short = (task: BackgroundTask) => this.refs.short("background", task.id);
+    if (args.action === "spawn") {
+      if (!payload.toolCallId) throw err("INVALID", "missing spawn call id");
+      const operationId = `bg:${JSON.stringify([caller.agentId, run.taskRunId, run.generation, payload.toolCallId])}`;
+      const native = randomUUID();
+      const id = this.refs.short("background", native);
+      const task = await this.broker.spawnBackground(caller, operationId, native, args, () =>
+        rt.activeRun === run && rt.worker !== null && !run.interruptRequested && !run.settling && rt.record.desiredLifecycle === "open" &&
+        !rt.quarantined && this.admissionHoldError() === null && rt.record.grants.shell && rt.record.grants.tools.includes(SHELL_TOOL));
+      const ended = () => { if (run.backgroundWait?.id === task.id) run.backgroundWait.wake("ended"); };
+      void task.ready.then(ended, ended);
+      return JSON.stringify({ id, ...backgroundSummary(task) });
+    }
+    if (args.action === "list") {
+      const all = this.broker.backgroundTasks(caller).reverse();
+      const cursor = args.cursor === undefined ? null : this.refs.resolve("background", args.cursor);
+      const from = cursor === null ? 0 : all.findIndex(task => task.id === cursor);
+      if (from < 0) throw err("INVALID", "unknown task cursor");
+      let count = Math.min(args.limit, all.length - from);
+      for (;;) {
+        const tasks = all.slice(from, from + count).map(task => ({ id: short(task), ...backgroundSummary(task) }));
+        const next = all[from + count];
+        const json = JSON.stringify({ tasks, nextCursor: next ? short(next) : null });
+        if (json.length <= TOOL_RESULT_MAX || count <= 1) return json;
+        count--;
+      }
+    }
+    const task = this.broker.backgroundTask(caller, this.refs.resolve("background", args.id));
+    const id = short(task);
+    if (args.action === "read") {
+      let limit = args.limit;
+      for (;;) {
+        const { text, offset, nextOffset, eof } = task.runner.read(args.offset, limit);
+        const json = JSON.stringify({ id, ...backgroundSummary(task), text, offset, nextOffset, eof });
+        if (json.length <= TOOL_RESULT_MAX || limit === 1) return json;
+        limit = Math.ceil(limit / 2);
+      }
+    }
+    if (args.action === "terminate") {
+      task.runner.stop("terminate");
+      await task.ready;
+      return taskReply(task, id);
+    }
+    const { reason, digesting } = await this.waitBackground(rt, run, task, args.timeoutMs ?? WAIT_DEFAULT_MS);
+    if (digesting || isDigesting(task)) return JSON.stringify({ id, reason, ...digestingSummary(task) });
+    if (task.runner.evidence) await task.ready;
+    return taskReply(task, id, reason);
+  }
+
+  private waitBackground(rt: AgentRuntime, run: ActiveRun, task: BackgroundTask, asked: number) {
+    this.assertCanPark(rt);
+    const pending = new Promise<{ reason: BackgroundWake; digesting: boolean }>(resolve => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const wake = (reason: BackgroundWake) => {
+        clearTimeout(timer);
+        resolve({ reason, digesting: isDigesting(task) });
+      };
+      run.backgroundWait = { id: task.id, wake };
+      if (task.runner.evidence && !isDigesting(task)) return wake("ended");
+      const timeout = this.cacheSafeTimeout(rt.record.id, asked);
+      timer = setTimeout(() => wake(timeout < asked ? "cache_window" : "timeout"), timeout);
+    });
+    return this.park(rt, pending, run).finally(() => { delete run.backgroundWait; });
+  }
+
   /** Child control tools: the same supervisor methods, caller from the channel. */
   private async childControl(rt: AgentRuntime, tool: string, args: Record<string, unknown>, toolCallId: string): Promise<unknown> {
     const caller = rt.record.id;
@@ -3640,15 +3921,24 @@ export class Supervisor implements GateHost {
     };
     const target = () => this.refs.resolve("agent", str("target"));
     switch (tool) {
+      case SUBMIT_RESULT: {
+        const { taskRunId, generation } = rt.activeRun!;
+        const submission = { taskRunId, generation, statement: parseStatement(args) };
+        this.store.append("task.statement", { agentId: caller, ...submission });
+        rt.lastStatement = submission;
+        return { accepted: true };
+      }
       case "send_message":
+        if (Object.hasOwn(args, "result")) throw err("INVALID", "result is set only at spawn");
         if (args["gate"] !== undefined) throw err("FORBIDDEN", "gated follow-ups require the governing session");
         return this.refs.sent(await this.sendMessage(caller, target(), str("mode") as MessageMode, str("message"), {
+          notify: args["notify"] as Notify | undefined,
           requestReply: args["request_reply"] === true ? true : undefined,
           replyTo: args["reply_to"] === undefined ? undefined : this.refs.resolve("message", str("reply_to")),
           model: args["model"] as SpawnParams["model"],
         }, requestId));
       case "list_agents":
-        return this.refs.list(this.listWithCapacity(caller));
+        return this.listAgents(caller, args);
       case "read_agent":
         return this.refs.read(this, caller, {
           target: str("target"), view: str("view") as ReadArgs["view"],
@@ -3667,6 +3957,10 @@ export class Supervisor implements GateHost {
         if (args["gate"] !== undefined || args["review"] !== undefined) throw err("FORBIDDEN", "only the governing session configures reviews");
         return this.refs.spawned(await this.spawn(caller, {
           taskName: str("task_name"),
+          notify: args["notify"] as Notify | undefined,
+          tools: args["tools"] as SpawnParams["tools"],
+          scope: args["scope"] as SpawnParams["scope"],
+          result: args["result"] as SpawnParams["result"],
           message: str("message"),
           profile: str("profile") as "reader" | "writer",
           isolation: args["isolation"] === undefined ? undefined : str("isolation") as Isolation,
@@ -3690,34 +3984,43 @@ export class Supervisor implements GateHost {
     }
   }
 
-  /**
-   * A child's wait parks it: the runnable lease is released while waiting
-   * and reacquired (fair queue) before the result returns to its model.
-   */
-  private async childWait(rt: AgentRuntime, args: Record<string, unknown>): Promise<WaitResult> {
+  private assertCanPark(rt: AgentRuntime): ActiveRun {
+    const run = rt.activeRun;
+    if (!run || !rt.runnableLease || run.backgroundWait || rt.leaseWaitCancel) throw err("CONFLICT", "already parked");
     this.broker.assertQuiescent(rt.record.id);
     this.externalDispatcher.assertQuiescent(rt.record.id);
+    return run;
+  }
+
+  private async childWait(rt: AgentRuntime, args: Record<string, unknown>): Promise<WaitResult> {
+    const run = this.assertCanPark(rt);
     const targets = Array.isArray(args["targets"]) ? this.refs.targets(args["targets"]) : null;
     const condition = (typeof args["condition"] === "string" ? args["condition"] : "activity") as WaitCondition;
     const pending = this.wait(rt.record.id, typeof args["cursor"] === "number" ? args["cursor"] : 0, typeof args["timeout_ms"] === "number" ? args["timeout_ms"] : WAIT_DEFAULT_MS, targets, condition);
+    return this.park(rt, pending, run);
+  }
+
+  /** Release synchronously even on immediate completion, then reacquire through the fair queue. */
+  private async park<T>(rt: AgentRuntime, pending: Promise<T>, run: ActiveRun): Promise<T> {
     rt.record.detail = "waiting (runnable slot released)";
     this.releaseRunnable(rt);
-    let result: WaitResult;
+    const retired = () => this.suspended || rt.activeRun !== run || !rt.worker || run.interruptRequested || run.settling;
     try {
-      result = await pending;
+      return await pending;
     } finally {
-      const { ticket, cancel } = this.scheduler.acquireRunnableQueued(rt.record.id);
-      rt.leaseWaitCancel = cancel;
-      const lease = await ticket;
-      rt.leaseWaitCancel = null;
-      if (lease && rt.activeRun && rt.record.desiredLifecycle === "open") {
-        rt.runnableLease = lease;
-        rt.record.detail = "running";
-      } else if (lease) {
-        this.releaseTicket(lease);
+      if (!retired()) {
+        const { ticket, cancel } = this.scheduler.acquireRunnableQueued(rt.record.id);
+        rt.leaseWaitCancel = cancel;
+        const lease = await ticket;
+        rt.leaseWaitCancel = null;
+        if (lease && !retired() && rt.activeRun && rt.record.desiredLifecycle === "open") {
+          rt.runnableLease = lease;
+          rt.record.detail = "running";
+        } else if (lease) {
+          this.releaseTicket(lease);
+        }
       }
     }
-    return result;
   }
 
   // -- generation finalization ---------------------------------------------------
@@ -3759,7 +4062,26 @@ export class Supervisor implements GateHost {
     return { text: kept.slice(0, RESULT_TEXT_MAX), stored, fullLength: final.fullLength };
   }
 
-  private finalizeGeneration(rt: AgentRuntime, status: string, final: FinalText, error: string, usage: UsageDetail | undefined): void {
+  private finalizeGeneration(rt: AgentRuntime, status: string, final: FinalText, error: string, usage: UsageDetail | undefined): void | Promise<void> {
+    const run = rt.activeRun;
+    if (!run || !this.broker.hasBackground(rt.record.id)) return this.finishGeneration(rt, status, final, error, usage);
+    run.settling = true;
+    run.backgroundWait?.wake("interrupt");
+    rt.leaseWaitCancel?.();
+    return this.broker.stopBackground(rt.record.id).then(confirmed => {
+      if (!confirmed) {
+        rt.quarantined = "background task stop unconfirmed; replacement execution prohibited here";
+        this.publish("agent.quarantined", { agentId: rt.record.id, reason: rt.quarantined });
+      }
+      try {
+        this.finishGeneration(rt, confirmed ? status : "uncertain", final, error, usage);
+      } finally {
+        if (rt.activeRun !== run) this.broker.retireBackground(rt.record.id);
+      }
+    });
+  }
+
+  private finishGeneration(rt: AgentRuntime, status: string, final: FinalText, error: string, usage: UsageDetail | undefined): void {
     const record = rt.record;
     const run = rt.activeRun;
     if (!run) return; // Duplicate terminal outcome: ignore (exactly-once).
@@ -4095,6 +4417,7 @@ export class Supervisor implements GateHost {
   /** generation.started carries the worker ownership binding for recovery. */
   private publishGenerationStarted(rt: AgentRuntime, taskRunId: TaskRunId, generation: number, extra: Record<string, unknown>): JournalRecord {
     const started = this.publish("generation.started", { agentId: rt.record.id, taskRunId, generation, workerPid: rt.workerPid, workerBoot: rt.workerBoot, ...extra });
+    if (rt.activeRun) rt.activeRun.started = true;
     rt.context.start(taskRunId, generation);
     return started;
   }
@@ -4107,7 +4430,10 @@ export class Supervisor implements GateHost {
       : { text: "", stored: null, fullLength: 0 };
     const text = retained.text;
     this.pendingSettle.set(taskRunId, { agentId: rt.record.id, outcome, error: detail });
-    this.store.append("task.terminal", { agentId: rt.record.id, taskRunId, outcome, preview: text.slice(0, PREVIEW_MAX), detail: detail.slice(0, PREVIEW_MAX) });
+    const hook = this.gate.inspect(taskRunId)?.onPassed;
+    const terminal = this.store.append("task.terminal", { agentId: rt.record.id, taskRunId, outcome, preview: text.slice(0, PREVIEW_MAX), detail: detail.slice(0, PREVIEW_MAX),
+      ...(typeof hook === "object" ? { onPassed: hook } : {}) });
+    this.trackHeldEnd(terminal);
     this.terminalRuns.set(taskRunId, { agentId: rt.record.id, outcome });
     this.pendingSettle.delete(taskRunId);
     if (taskRunId === rt.record.currentTaskRunId) {
@@ -4118,9 +4444,32 @@ export class Supervisor implements GateHost {
     }
     rt.queue = rt.queue.filter((q) => q.id !== taskRunId);
     rt.lastResult = { taskRunId, outcome, detail, ...retained };
+    if (rt.record.profile === "writer") this.scheduleFacts(rt, taskRunId);
     this.notifyChanged();
     this.pumpQueue(rt);
     this.resumeOwnerAfterDescendant(rt);
+  }
+
+  private scheduleFacts(rt: AgentRuntime, taskRunId: TaskRunId): void {
+    const publish = (facts: TaskFacts) => {
+      if (this.disposed) return;
+      try {
+        this.store.append("task.facts", { agentId: rt.record.id, taskRunId, ...facts });
+        if (rt.lastResult?.taskRunId === taskRunId) rt.lastResult.facts = facts;
+      } catch {
+        if (rt.lastResult?.taskRunId === taskRunId) rt.lastResult.facts = { ...facts, workspace: { unavailable: "not collected" } };
+      }
+      if (!this.suspended) this.detached(() => { if (!this.disposed) this.notifyChanged(); });
+    };
+    try {
+      const tasks = this.broker.runTasks.take(taskRunId);
+      if (!tasks && !rt.record.allocation.git) return;
+      rt.lastResult!.facts = { pending: true };
+      this.observations.start(rt.record, rt.workerTree, taskRunId, tasks ?? { tasks: [], tasksOmitted: 0, tasksFailed: 0 }, publish);
+    } catch {
+      // Even registration failure must not write or throw on the terminal path.
+      queueMicrotask(() => publish({ workspace: { unavailable: "not collected" }, tasks: [], tasksOmitted: 0, tasksFailed: null, tasksIncomplete: true }));
+    }
   }
 
   /** Dispatch the next queued task to a loaded idle worker (runnable lease required). */
@@ -4132,6 +4481,7 @@ export class Supervisor implements GateHost {
     if (this.pendingLost.has(rt.record.id) || rt.parkedStartup !== null) return;
     const next = rt.queue.find((q) => !q.dispatched);
     if (!next || (next.gated && rt.loading)) return;
+    this.restoredQueues.delete(rt);
     this.assertQueuedGate(rt, next);
     if (!rt.worker) {
       if (!rt.loading) this.detached(() => this.loadForQueue(rt));
@@ -4206,7 +4556,7 @@ export class Supervisor implements GateHost {
         this.detached(() => {
           if (rt.activeRun !== run) return;
           if (rt.record.observed === "starting") rt.record.observed = "running";
-          this.finalizeGeneration(rt, "failed", NO_FINAL_TEXT, heldFailure, { unknown: false });
+          return this.finalizeGeneration(rt, "failed", NO_FINAL_TEXT, heldFailure, { unknown: false });
         });
         return;
       }
@@ -4230,7 +4580,7 @@ export class Supervisor implements GateHost {
       this.detached(() => {
         if (rt.activeRun !== run) return;
         if (rt.record.observed === "starting") rt.record.observed = "running";
-        this.finalizeGeneration(rt, "failed", NO_FINAL_TEXT, failure, { unknown: false });
+        return this.finalizeGeneration(rt, "failed", NO_FINAL_TEXT, failure, { unknown: false });
       });
     })();
   }
@@ -4242,11 +4592,14 @@ export class Supervisor implements GateHost {
     target: AgentId | "parent",
     mode: MessageMode,
     text: string,
-    opts: { requestReply?: boolean; replyTo?: MessageId; model?: SpawnParams["model"]; gate?: GateSpecInput },
+    opts: { notify?: Notify; requestReply?: boolean; replyTo?: MessageId; model?: SpawnParams["model"]; gate?: GateSpecInput },
     requestId: string,
   ): Promise<{ messageId: MessageId; taskRunId: TaskRunId | null }> {
     return this.serialized(async () => {
       this.sweepExpiredQuestions();
+      if (opts.notify !== undefined && (mode !== "task" || opts.replyTo !== undefined)) {
+        throw err("INVALID", "notify requires mode=task and cannot answer a question");
+      }
       if (opts.gate !== undefined) {
         if (!isGovernor(caller)) throw err("FORBIDDEN", "gated follow-ups require the governing session");
         if (mode !== "task" || opts.replyTo !== undefined || opts.model !== undefined) {
@@ -4268,14 +4621,17 @@ export class Supervisor implements GateHost {
       if (opts.replyTo !== undefined) {
         return this.answerQuestion(caller, from, to, opts.replyTo, text, requestId);
       }
-      const digest = payloadDigest({ caller, to, mode, text, opts });
+      const rt = to === "governor" ? null : this.agents.get(to)!;
+      if (rt && opts.notify !== undefined) this.checkControl(caller, rt.record);
+      const inherited = rt?.record.notify ?? "outcome";
+      const notify = opts.notify === undefined ? inherited : noticeSetting(opts.notify, "INVALID");
+      const digest = payloadDigest({ caller, to, mode, text, opts: notify === inherited ? { ...opts, notify: undefined } : opts });
       const prior = this.store.loadCommand(requestId);
       if (prior) {
         const b = prior.body as { messageId?: string; digest?: string; taskRunId?: string | null };
         if (prior.kind === "mailbox.accepted" && b.digest === digest && typeof b.messageId === "string") return { messageId: b.messageId, taskRunId: b.taskRunId ?? null };
         throw err("DUPLICATE_REQUEST", "conflicting reuse of requestId");
       }
-      const rt = to === "governor" ? null : this.agents.get(to)!;
       if (to === "governor" && mode !== "note") throw err("INVALID", "messages to the governing session are notes (optionally questions)");
       if (rt && rt.record.desiredLifecycle === "closed") throw err("CLOSED", "target is closed");
       if (rt && mode === "steer" && (!rt.activeRun || rt.record.observed !== "running")) {
@@ -4317,6 +4673,7 @@ export class Supervisor implements GateHost {
         text,
         taskRunId,
         requestReply: message.requestReply,
+        ...(mode === "task" && (notify !== "outcome" || notify !== inherited) ? { notify } : {}),
         model,
         deadlineAt,
         requestId,
@@ -4339,6 +4696,7 @@ export class Supervisor implements GateHost {
         ? { id: taskRunId!, agentId: to, messageId, text, createdAt: this.now(), replaces: null, dispatched: false, ...(gated ? { gated: true as const } : {}) }
         : null;
       if (rt && queued) {
+        if (notify !== inherited) this.taskNotify.set(queued.id, notify);
         rt.queue.push(queued);
         rt.record.pendingTaskIds.push(queued.id);
         rt.record.detail = "task queued: acceptance persistence interrupted; explicit recovery may be required";
@@ -4368,6 +4726,7 @@ export class Supervisor implements GateHost {
         // or suspend/dispose): the task queues with a held detail and
         // nothing dispatches until explicit recovery.
         rt.held = false;
+        this.restoredQueues.delete(rt);
         const taskHold = this.admissionHoldError();
         if (taskHold !== null) {
           rt.record.detail = `task queued: ${taskHold.message}`;
@@ -4383,6 +4742,7 @@ export class Supervisor implements GateHost {
         // note: inserted at a safe SDK boundary, no inference when idle;
         // retained for reconciliation when unloaded. steer: next boundary.
         this.deliverMessage(rt, message);
+        if (mode === "steer") rt.activeRun?.backgroundWait?.wake("steer");
       }
       return { messageId, taskRunId };
     });
@@ -4400,6 +4760,7 @@ export class Supervisor implements GateHost {
     if (hold !== null) throw hold;
     if (allocation.external) this.assertPreparedWorkspace(allocation);
     const spec = this.gate.validateSpec(input);
+    assertGateFits(spec, true, rt.record.grants);
     const charged = this.scheduler.reserveAgentCreation(spec.reviewers.length);
     if (!charged.ok) {
       throw err(charged.code, `${charged.message}. A gated follow-up needs open-agent slots for the entire reviewer panel. Close an unneeded subtree to reclaim slots.`, { capacity: "open_agents", ...this.scheduler.snapshot() });
@@ -4585,11 +4946,45 @@ export class Supervisor implements GateHost {
 
   // -- observation -----------------------------------------------------------------
 
+  listAgents(caller: CallerId, raw: Record<string, unknown>): string | ReturnType<AgentReferences["list"]> {
+    const args = listArgs(raw);
+    if (!args) return this.refs.list(this.listWithCapacity(caller));
+    if (args.view === "history") {
+      return renderHistory({
+        store: this.store, refs: this.refs, gate: this.gate, messages: this.messages,
+        visible: id => {
+          const rt = this.agents.get(id);
+          return rt && this.visibleTo(caller, rt.record) ? rt.record : undefined;
+        },
+      }, args.cursor, args.limit);
+    }
+    // list() sweeps expired questions, which writes the journal; these projections only observe.
+    const asking = new Set<AgentId>();
+    const now = Date.now();
+    for (const q of this.questions.values()) {
+      if (q.to === "governor" && !q.answered && !q.cancelled && Date.parse(q.deadlineAt) > now) asking.add(q.from);
+    }
+    const rows: UnitRow[] = [];
+    for (const rt of this.agents.values()) {
+      const record = rt.record;
+      if (!this.visibleTo(caller, record)) continue;
+      const run = record.currentTaskRunId;
+      rows.push({
+        record, quarantined: rt.quarantined !== null, lastResult: rt.lastResult, asksGovernor: asking.has(record.id),
+        gate: run === null ? null : this.gate.inspect(run),
+        statement: record.result === "record" && run !== null
+          ? statementView(run, this.statementFor(rt, run), this.terminalRuns.has(run), "list") : undefined,
+      });
+    }
+    rows.sort((a, b) => a.record.path < b.record.path ? -1 : 1);
+    return renderUnits(rows, this.capacity(), this.storageFailure !== null, this.refs);
+  }
+
   list(caller: CallerId): AgentView[] {
     this.sweepExpiredQuestions();
     const out: AgentView[] = [];
     for (const rt of this.agents.values()) {
-      if (this.visibleTo(caller, rt.record)) out.push(this.viewOf(rt));
+      if (this.visibleTo(caller, rt.record)) out.push(this.viewOf(rt, "list"));
     }
     out.sort((a, b) => (a.path < b.path ? -1 : 1));
     return out;
@@ -4626,7 +5021,8 @@ export class Supervisor implements GateHost {
         if (!CHILD_TOOL_NAMES.has(name)) return "Governing session only";
         if (name === GATE_DECISION_TOOL) return "Gate reviewers only";
         if (reviewer) return "Gate reviewer has read-only access";
-        if (name === SHELL_TOOL) return r.profile === "reader" ? "Reader has no shell grant" : "No shell grant";
+        if (name === SUBMIT_RESULT) return "Result record not requested at spawn";
+        if (name === SHELL_TOOL || name === BG_TASK) return r.profile === "reader" ? "Reader has no shell grant" : "No shell grant";
         if ((WRITE_TOOLS as readonly string[]).includes(name)) return r.profile === "reader" ? "Reader workspace" : "No writable workspace";
         if ((DELEGATION_TOOLS as readonly string[]).includes(name)) return "No delegation grant at this depth";
       }
@@ -4659,7 +5055,7 @@ export class Supervisor implements GateHost {
 
   read(caller: CallerId, target: AgentId, view: "status" | "result" | "reviews" | "events", cursor: number, limit: number, taskRunId: TaskRunId | null): ReadResult {
     const rt = this.visibleAgent(caller, target, taskRunId);
-    if (view === "status") return { status: this.viewOf(rt), result: null, events: [], cursor };
+    if (view === "status") return { status: this.viewOf(rt, "status", taskRunId), result: null, events: [], cursor };
     if (view === "result") return this.readResult(caller, target, taskRunId, { offset: 0, length: RESULT_TEXT_MAX }, cursor);
     if (view === "reviews") return this.readReviews(caller, target, taskRunId, { offset: 0, length: RESULT_TEXT_MAX }, cursor);
     if (view !== "events") throw err("INVALID", "view must be status, result, reviews, or events");
@@ -4675,43 +5071,116 @@ export class Supervisor implements GateHost {
     };
   }
 
-  /**
-   * Notices for the governing conversation after a journal cursor: terminal
-   * outcomes and messages addressed to the governing session. At most
-   * `limit` lines; the returned cursor never passes an undelivered line.
-   */
-  noticesSince(cursor: number, limit: number): { lines: string[]; cursor: number } {
-    const lines: string[] = [];
+  private terminalNotice(r: JournalRecord): "hold" | "wake" | "skip" | "urgent" {
+    const hook = r.body.onPassed as OnPassedResult | undefined;
+    if (hook && hook.status !== "succeeded") return "urgent";
+    const { taskRunId, agentId, outcome } = r.body;
+    const notify = this.taskNotify.get(String(taskRunId)) ?? this.agents.get(String(agentId))?.record.notify;
+    if (notify === "none") return "skip";
+    if (notify === "failure" && (outcome === "succeeded" || outcome === "passed")) return "hold";
+    return "wake";
+  }
+
+  private trackHeldEnd(r: JournalRecord): void {
+    const kind = this.terminalNotice(r);
+    if (kind === "urgent") this.urgentThrough = r.seq;
+    if (kind === "hold" || kind === "urgent") this.heldEnds.set(r.seq, r);
+  }
+
+  private retireHeldEnds(through: number): void {
+    if (through >= this.urgentThrough) this.urgentThrough = 0;
+    for (const seq of this.heldEnds.keys()) {
+      if (seq > through) break;
+      this.heldEnds.delete(seq);
+    }
+  }
+
+  private noticesIdle(): boolean {
+    const admissionHeld = this.admissionHoldError() !== null;
+    for (const rt of this.agents.values()) {
+      const { id, currentTaskRunId } = rt.record;
+      if (this.gate.isReviewer(id)) continue;
+      if (currentTaskRunId !== null && this.gate.inspect(currentTaskRunId)?.review?.status === "interrupted") continue;
+      const queueBlocked = admissionHeld || rt.quarantined !== null || rt.record.desiredLifecycle === "closed" || rt.held || this.restoredQueues.has(rt);
+      if (!queueBlocked && rt.queue.some(q => !q.dispatched)) return false;
+      if (currentTaskRunId === null || this.terminalRuns.has(currentTaskRunId)) continue;
+      if (queueBlocked && rt.queue.some(q => !q.dispatched && q.id === currentTaskRunId)) continue;
+      return false;
+    }
+    return true;
+  }
+
+  private wakesGovernor(r: JournalRecord): boolean {
+    switch (r.kind) {
+      case "task.terminal": return this.terminalNotice(r) === "wake";
+      case "agent.quarantined": return typeof r.body["reason"] === "string";
+      case "recovery.event": return r.body["phase"] === "controller_error" && typeof r.body["error"] === "string";
+      case "mailbox.accepted": return r.body["to"] === "governor" && typeof r.body["text"] === "string";
+      default: return false;
+    }
+  }
+
+  private noticeLine(r: JournalRecord): string {
     const pathOf = (id: string) => {
       const rt = this.agents.get(id);
       return rt ? this.refs.path(rt.record.path) : this.refs.short("agent", id);
     };
-    let last = cursor;
-    for (const r of this.store.readSince(cursor, Number.MAX_SAFE_INTEGER).records) {
-      let line: string | null = null;
-      if (r.kind === "task.terminal") {
+    switch (r.kind) {
+      case "task.terminal": {
         const path = pathOf(String(r.body["agentId"]));
-        const detail = typeof r.body["detail"] === "string" ? r.body["detail"].trim() : "";
-        line = `${path} task ${this.refs.short("run", String(r.body["taskRunId"]))} ended ${String(r.body["outcome"])}${detail === "" ? "" : `: ${detail}`}`;
-      } else if (r.kind === "agent.quarantined" && typeof r.body["reason"] === "string") {
-        const path = pathOf(String(r.body["agentId"]));
-        line = `${path} quarantined: ${r.body["reason"]}`;
-      } else if (r.kind === "recovery.event" && r.body["phase"] === "controller_error" && typeof r.body["error"] === "string") {
-        line = `controller failure: ${r.body["error"]}`;
-      } else if (r.kind === "mailbox.accepted" && r.body["to"] === "governor" && typeof r.body["text"] === "string") {
+        const hook = r.body.onPassed as OnPassedResult | undefined;
+        const detail = hook ? hookNotice(hook) : typeof r.body["detail"] === "string" ? r.body["detail"].trim() : "";
+        return `${path} task ${this.refs.short("run", String(r.body["taskRunId"]))} ended ${String(r.body["outcome"])}${detail === "" ? "" : `: ${detail}`}`;
+      }
+      case "agent.quarantined": return `${pathOf(String(r.body["agentId"]))} quarantined: ${r.body["reason"]}`;
+      case "recovery.event": return `controller failure: ${r.body["error"]}`;
+      case "mailbox.accepted": {
         const from = String(r.body["from"]);
         const label = r.body["requestReply"] === true ? `question ${this.refs.short("message", String(r.body["messageId"]))}` : "message";
-        line = `${label} from ${pathOf(from)} (${this.refs.short("agent", from)}): ${r.body["text"].slice(0, 2000)}`;
+        return `${label} from ${pathOf(from)} (${this.refs.short("agent", from)}): ${String(r.body["text"]).slice(0, 2000)}`;
       }
-      if (line === null) {
-        last = r.seq;
-        continue;
-      }
-      if (lines.length >= limit) return { lines, cursor: last };
-      lines.push(line);
-      last = r.seq;
+      default: throw err("INVALID", "not a governing notice");
     }
-    return { lines, cursor: last };
+  }
+
+  private *noticeRecords(cursor: number, records: JournalRecord[], release: boolean): Iterable<JournalRecord> {
+    if (release) {
+      // Held history predating the attachment/cursor precedes new journal lines.
+      for (const [seq, r] of this.heldEnds) {
+        if (seq > cursor) break;
+        yield r;
+      }
+    }
+    yield* records;
+  }
+
+  /** The scan cursor may pass held lines. Only successful submission retires them. */
+  noticesSince(cursor: number, limit: number, flushHeld?: boolean): NoticePage {
+    const { records } = this.store.readSince(cursor, Number.MAX_SAFE_INTEGER);
+    const release = this.heldEnds.size > 0 && (this.urgentThrough > 0 || flushHeld || this.noticesIdle() || records.some(r => this.wakesGovernor(r)));
+    const lines: string[] = [];
+    let last = cursor;
+    let through = 0;
+    let remaining = NOTICE_BODY_MAX;
+    for (const r of this.noticeRecords(cursor, records, release)) {
+      const held = release && this.heldEnds.has(r.seq);
+      if (held || this.wakesGovernor(r)) {
+        if (lines.length >= limit) break;
+        const line = this.noticeLine(r);
+        // Never acknowledge a held end behind the pump's display cut.
+        if (release && lines.length > 0 && line.length > remaining) break;
+        lines.push(line);
+        remaining -= line.length + 1;
+        if (held) through = r.seq;
+      }
+      last = Math.max(last, r.seq);
+    }
+    if (through === 0) return { lines, cursor: last };
+    return { lines, cursor: last, acknowledgeHeld: () => {
+      // Pi owns the page even if the watermark fails. A crash can repeat it, never skip it.
+      this.retireHeldEnds(through);
+      if (this.storageFailure === null) this.store.append("notice.delivered", { through });
+    } };
   }
 
   /**
@@ -4722,8 +5191,9 @@ export class Supervisor implements GateHost {
    */
   readResult(caller: CallerId, target: AgentId, taskRunId: TaskRunId | null, page: ResultPage, cursor: number): ReadResult {
     const rt = this.visibleAgent(caller, target, taskRunId);
-    const status = this.viewOf(rt);
     const run = taskRunId !== null && taskRunId !== rt.lastResult?.taskRunId ? this.resultFromJournal(target, taskRunId) : rt.lastResult;
+    if (!run && taskRunId !== null && rt.record.result !== "record") throw err("NOT_FOUND", "no result for this task run of the target agent");
+    const status = this.viewOf(rt, page.offset === 0 ? "result" : "page", run?.taskRunId ?? taskRunId);
     if (!run) return { status, result: null, events: [], cursor };
     const whole = run.stored ? this.store.loadResult(target, run.stored) : run.text;
     const truncated = run.fullLength !== null ? run.fullLength > whole.length : whole.length >= rt.record.resultLimit;
@@ -4737,8 +5207,11 @@ export class Supervisor implements GateHost {
     const runId = taskRunId ?? rt.record.currentTaskRunId;
     const state = runId === null ? null : this.gate.inspect(runId);
     if (!state || state.agentId !== target) return { status, result: null, events: [], cursor };
-    if (!state.terminal) throw err("CONFLICT", "review report is available after the task settles; use events for progress");
+    // A gate may already be fenced while it waits for reviewer commands to stop.
+    const draining = !this.terminalRuns.has(state.taskRunId) && state.reviewerIds.some(id => this.agents.get(id)?.reviewDrain);
+    if (!state.terminal || draining) throw err("CONFLICT", "review report is available after the task settles; use events for progress");
     const report = this.gate.report(state.taskRunId);
+    if (typeof state.onPassed === "object") report.text += `\n\n## onPassed\n${JSON.stringify(state.onPassed)}`;
     return this.pageText(status, { taskRunId: state.taskRunId, outcome: state.terminal, detail: "All reviewer feedback in candidate-round and reviewer declaration order." }, report.text, page, cursor, report.text.length, false, report.count);
   }
 
@@ -4758,13 +5231,17 @@ export class Supervisor implements GateHost {
     for (let escaped = escapedLength(whole.slice(page.offset, page.offset + size)); size > 0 && escaped > room; escaped = escapedLength(whole.slice(page.offset, page.offset + size))) {
       size = Math.min(size - 1, Math.floor((size * room) / escaped));
     }
+    const statement = status.agentStatement;
+    if (statement && "open" in statement && (room < 0 || (size <= 0 && page.offset < total))) {
+      return this.pageText({ ...status, agentStatement: omittedStatement(statement) }, run, whole, page, cursor, resultLimit, truncated, reviewCount);
+    }
     if (size <= 0 && page.offset < total) throw err("PAYLOAD_TOO_LARGE", "agent status and outcome detail leave no room for result text in one reply");
     const end = page.offset + Math.max(size, 0);
     return reply(whole.slice(page.offset, end), end < total ? end : null);
   }
 
   /** An earlier run's result: its terminal record plus its last generation's text. */
-  private resultFromJournal(agentId: AgentId, taskRunId: TaskRunId): { taskRunId: TaskRunId; outcome: string | null; detail: string } & RetainedText {
+  private resultFromJournal(agentId: AgentId, taskRunId: TaskRunId): ({ taskRunId: TaskRunId; outcome: string | null; detail: string } & RetainedText) | null {
     let retained: RetainedText | null = null;
     let terminal: Record<string, unknown> | null = null;
     for (const r of this.store.readSince(0, Number.MAX_SAFE_INTEGER).records) {
@@ -4772,7 +5249,7 @@ export class Supervisor implements GateHost {
       if (r.kind === "generation.settled" && typeof r.body["text"] === "string") retained = retainedFromRecord(r.body);
       if (r.kind === "task.terminal") terminal = r.body;
     }
-    if (!terminal && !retained?.text) throw err("NOT_FOUND", "no result for this task run of the target agent");
+    if (!terminal && !retained?.text) return null;
     return { taskRunId, outcome: (terminal?.["outcome"] as string | undefined) ?? null, detail: (terminal?.["detail"] as string | undefined) ?? "", ...(retained ?? { text: "", stored: null, fullLength: null }) };
   }
 
@@ -4796,7 +5273,9 @@ export class Supervisor implements GateHost {
       // Only a reviewer's latest evaluation can be the one it is executing.
       const latest = !sessions.slice(i + 1).some((later) => later.reviewerId === r.reviewerId);
       const active = latest && reviewerRt?.activeRun?.taskRunId === r.taskRunId;
-      return { reviewId: r.reviewId, taskRunId: r.taskRunId, candidateId: r.candidateId, model: r.model, requestedThinkingLevel: r.requestedThinkingLevel, thinkingLevel: r.thinkingLevel, sessionFile: r.sessionFile, at: r.at, active, streaming: active ? reviewerRt!.streaming : null };
+      return { reviewId: r.reviewId, taskRunId: r.taskRunId, candidateId: r.candidateId, model: r.model,
+        requestedThinkingLevel: r.requestedThinkingLevel, thinkingLevel: r.thinkingLevel, sessionFile: r.sessionFile,
+        ...(r.evaluation ? { evaluation: r.evaluation, startByte: r.startByte } : {}), at: r.at, active, streaming: active ? reviewerRt!.streaming : null };
     });
     // A reviewer's in-flight text belongs to the review it is executing.
     return { sessionFile: reviewer ? null : (rt.record.nativeSessionPath ?? this.newestSessionFile(target)), reviews, streaming: !reviewer && rt.activeRun ? rt.streaming : null, messages };
@@ -4946,6 +5425,7 @@ export class Supervisor implements GateHost {
 
   /** Targeted waits follow their targets; untargeted waits see what the caller may see. */
   private eventRelevant(waiter: WaiterReg, r: JournalRecord): boolean {
+    if (r.kind === "notice.delivered") return false;
     const b = r.body;
     if (waiter.targets) {
       return waiter.targets.some((t) => (t.taskRunId === null || t.taskRunId === b["taskRunId"] || (b["from"] === t.agentId && t.taskRunId === b["fromTaskRunId"])) && (b["agentId"] === t.agentId || b["from"] === t.agentId || b["to"] === t.agentId));
@@ -4989,17 +5469,51 @@ export class Supervisor implements GateHost {
 
   private async interruptSubtree(rt: AgentRuntime): Promise<void> {
     const record = rt.record;
-    if (rt.activeRun) rt.activeRun.interruptRequested = true;
-    await this.cancelPendingSpawns(record.id);
-    if (rt.worker !== null) this.backendSessions.get(rt.worker)?.cancel();
-    const queuedGate = rt.queue.find((q) => q.gated && !q.dispatched);
-    const taskRunId = rt.activeRun?.taskRunId ?? queuedGate?.id ?? record.currentTaskRunId;
-    this.publish("agent.interrupted", { agentId: record.id, taskRunId });
-    rt.context.interrupt(taskRunId);
-    this.cancelCallerWaits(record.id);
-    rt.leaseWaitCancel?.();
+    const initial = record.currentTaskRunId;
+    const passing = initial !== null && this.gate.inspect(initial)?.onPassed === "running";
+    let taskRunId = initial;
+    let stoppedHook = false;
+    try {
+      if (rt.activeRun) rt.activeRun.interruptRequested = true;
+      rt.activeRun?.backgroundWait?.wake("interrupt");
+      await this.cancelPendingSpawns(record.id);
+      if (passing && record.currentTaskRunId !== initial) return;
+      if (rt.worker !== null) this.backendSessions.get(rt.worker)?.cancel();
+      const queuedGate = rt.queue.find((q) => q.gated && !q.dispatched);
+      taskRunId = rt.activeRun?.taskRunId ?? queuedGate?.id ?? record.currentTaskRunId;
+      this.publish("agent.interrupted", { agentId: record.id, taskRunId });
+      rt.context.interrupt(taskRunId);
+      this.cancelCallerWaits(record.id);
+      rt.leaseWaitCancel?.();
+    } finally {
+      // A failure publishing the interrupt cannot leave the command running.
+      if (taskRunId && this.gate.inspect(taskRunId)?.onPassed === "running") {
+        stoppedHook = true;
+        try {
+          await this.broker.cancelJobs(record.id);
+          await this.externalDispatcher.cancelJobs(record.id);
+        } finally { this.gate.finishStoppedHook(taskRunId, "interrupted"); }
+      }
+    }
+    if (!stoppedHook && !passing) await this.interruptExecution(rt);
+    for (const child of this.childrenOf(record.id)) {
+      if (child.activeRun || child.parkedStartup !== null) await this.interruptSubtree(child);
+    }
+  }
+
+  private async interruptExecution(rt: AgentRuntime): Promise<void> {
+    const record = rt.record;
     // An owner joining descendants settles (interrupted) once they stop.
     if (rt.afterDescendants) rt.joinInterrupted = true;
+    // Gate settlement pumps the next queued generation. Join only streamed
+    // checks here; legacy jobs retain their late-result fence below.
+    const stopping = this.broker.stopStreamedCheck(record.id);
+    if (stopping) await stopping;
+    for (const id of [record.id, ...this.gate.reviewersOf(record.id)]) {
+      const member = this.agents.get(id);
+      const drain = member && this.stopReviewCopy(member);
+      if (drain) await drain;
+    }
     // A gated task in review/repair stops with its reviewer; a running or
     // joining main settles itself as interrupted.
     this.gate.interruptForAgent(record.id, rt.activeRun !== null || rt.afterDescendants !== null);
@@ -5024,9 +5538,6 @@ export class Supervisor implements GateHost {
         // Acceptance does not imply termination; the settled event (or
         // recovery reconciliation) confirms the stopped state separately.
       }
-    }
-    for (const child of this.childrenOf(record.id)) {
-      if (child.activeRun || child.parkedStartup !== null) await this.interruptSubtree(child);
     }
   }
 
@@ -5103,24 +5614,28 @@ export class Supervisor implements GateHost {
     rt.pendingReview = null;
     rt.pendingRepair = null;
     rt.parkedStartup = null;
+    const uncertain = this.broker.unconfirmedBackground(rt.record.id);
+    this.broker.retireBackground(rt.record.id);
     this.paths.retire(rt.record.path);
     const worker = rt.worker;
     rt.worker = null;
     worker?.kill();
     // A worker that never confirmed its interrupt is stopped here; its jobs
-    // were cancelled by the interrupt, so the run ends interrupted.
+    // were cancelled by the interrupt, but an unconfirmed task still wins.
     if (rt.activeRun && this.gate.isReviewer(rt.record.id)) {
       this.reviewerSettled(rt, "closed", undefined);
     } else if (rt.activeRun) {
       const run = rt.activeRun;
-      this.pendingSettle.set(run.taskRunId, { agentId: rt.record.id, outcome: "interrupted", error: "closed; the worker did not confirm its interrupt and was stopped" });
+      const outcome = uncertain ? "uncertain" : "interrupted";
+      const error = uncertain ? "closed; background task stop unconfirmed" : "closed; the worker did not confirm its interrupt and was stopped";
+      this.pendingSettle.set(run.taskRunId, { agentId: rt.record.id, outcome, error });
       rt.activeRun = null;
       const accounted = this.accountWorkerUsage(rt, run, { ...(rt.usageSnapshot ?? {}), unknown: true });
       rt.usageSnapshot = null;
       this.publish("usage.reported", { agentId: rt.record.id, taskRunId: run.taskRunId, generation: run.generation, ...accounted });
-      this.publish("generation.settled", { agentId: rt.record.id, taskRunId: run.taskRunId, generation: run.generation, outcome: "interrupted", cause: "CLOSED" });
-      if (rt.gateTaskRunId === run.taskRunId) this.gate.cancelTask(run.taskRunId, "interrupted");
-      this.settleTaskTerminal(rt, run.taskRunId, "interrupted", "closed; the worker did not confirm its interrupt and was stopped");
+      this.publish("generation.settled", { agentId: rt.record.id, taskRunId: run.taskRunId, generation: run.generation, outcome, cause: "CLOSED" });
+      if (rt.gateTaskRunId === run.taskRunId) this.gate.cancelTask(run.taskRunId, outcome);
+      this.settleTaskTerminal(rt, run.taskRunId, outcome, error);
     }
     for (const q of rt.queue.filter((x) => !x.dispatched)) {
       if (q.gated) this.gate.cancelTask(q.id, "interrupted");
@@ -5145,6 +5660,8 @@ export class Supervisor implements GateHost {
     const parent = rt.record.parentId ? this.agents.get(rt.record.parentId) : undefined;
     const ownerGrants = parent ? parent.record.grants : rootGrants(this.policy, rootExternal);
     const granted = intersectGrants(this.policy, ownerGrants, {
+      // Set selection is a spawn decision. Resume rechecks the recorded concrete grant, never today's defaults.
+      tools: rt.record.grants.isolation === "sandbox" ? [] : [ALL_TOOLS_SET],
       profile: rt.record.profile,
       isolation: rt.record.grants.isolation,
       repoId: rt.record.grants.isolation === "sandbox" ? rt.record.allocation.repoId : null,
@@ -5414,7 +5931,18 @@ export class Supervisor implements GateHost {
         // failures only after every agent has had its cleanup attempted;
         // failed recovery stays suspended and never schedules replacements.
         attempt(() => this.externalDispatcher.fenceAgentNow(rt.record.id, "recovery: retire live external scopes; effect unconfirmed"));
+        rt.activeRun?.backgroundWait?.wake("interrupt");
+        const drain = this.stopReviewCopy(rt);
+        if (drain) await drain;
         try { await this.broker.cancelJobs(rt.record.id); } catch (e) { failures.push(e); }
+        attempt(() => {
+          const id = rt.record.currentTaskRunId;
+          if (id && this.gate.inspect(id)?.onPassed === "stopping") {
+            this.gate.finishStoppedHook(id, "uncertain");
+            settled.push(id);
+          }
+        });
+        this.broker.retireBackground(rt.record.id);
         attempt(() => this.purgePreparedTickets(rt.record.id));
       }
       for (const waiter of this.waiters.splice(0)) {
@@ -5643,6 +6171,7 @@ export class Supervisor implements GateHost {
       if (resumeHold !== null) throw resumeHold;
       if (rt.record.model !== null) this.assertLatestModel(rt.record.model);
       rt.held = false;
+      this.restoredQueues.delete(rt);
       // Move it to the front: the explicit choice dispatches first.
       rt.queue = [queued, ...rt.queue.filter((q) => q !== queued)];
       if (queued.gated) await this.loadForQueue(rt);
@@ -5672,6 +6201,7 @@ export class Supervisor implements GateHost {
       // The task's governor is whoever owns the main agent; the main actor
       // and its reviewer never control their own validation.
       if (!isGovernor(caller) && caller !== main.record.parentId) throw err("FORBIDDEN", "only the task's governor manages its gate");
+      if (main.quarantined === CHECK_STOP_UNCONFIRMED) throw err("RECOVERY_OWNER_UNCONFIRMED", main.quarantined);
       if (state.spec.mode === "review" && action.kind !== "resume_review") throw err("INVALID", "review-only dispatch has no gate limits, retry, or bypass");
       switch (action.kind) {
         case "resume_review":
@@ -5679,7 +6209,9 @@ export class Supervisor implements GateHost {
           return { taskRunId: action.taskRunId };
         case "retry_review": {
           const spec = this.gate.validateSpec(action.gate ?? state.spec);
-          assertGateFits(spec, main.record.allocation.writableRoot !== null);
+          if (spec.onPassed && !isGovernor(caller)) throw err("FORBIDDEN", "only the governing session may set onPassed");
+          if (spec.onPassed && !main.record.allocation.git) throw err("INVALID", "onPassed requires a Git writer workspace");
+          assertGateFits(spec, main.record.allocation.writableRoot !== null && main.record.allocation.git !== null, main.record.grants);
           return { taskRunId: this.gate.retryReview(action.taskRunId, action.candidateId, spec, commandId) };
         }
         case "bypass":
@@ -5733,11 +6265,12 @@ export class Supervisor implements GateHost {
 
   quiescent(agentId: AgentId): boolean {
     const rt = this.agents.get(agentId);
-    if (!rt || rt.activeRun || rt.pendingRepair || this.broker.activeJobs(agentId).length > 0 || this.externalDispatcher.activeJobs(agentId).length > 0) return false;
+    if (!rt || rt.quarantined === CHECK_STOP_UNCONFIRMED || rt.activeRun || rt.pendingRepair || this.broker.activeJobs(agentId).length > 0 || this.externalDispatcher.activeJobs(agentId).length > 0) return false;
     if (rt.record.currentTaskRunId !== null && !this.terminalRuns.has(rt.record.currentTaskRunId)) return false;
     if (rt.queue.some((q) => q.gated && !q.dispatched)) return false;
     for (const reviewerId of this.gate.reviewersOf(agentId)) {
-      if (this.agents.get(reviewerId)?.activeRun) return false;
+      const reviewer = this.agents.get(reviewerId);
+      if (reviewer?.activeRun || reviewer?.reviewDrain) return false;
     }
     return true;
   }
@@ -5813,7 +6346,7 @@ export class Supervisor implements GateHost {
     this.gate.linkReviewer(record.id, taskRunId, mainAgentId);
   }
 
-  /** Fresh in-memory reviewer conversation per evaluation, same identity. */
+  /** Fresh worker per evaluation; retained conversations are file-backed. */
   startReviewerExecution(reviewerId: AgentId, input: ReviewInput): void {
     const rt = this.agents.get(reviewerId);
     if (!rt) throw err("NOT_FOUND", "unknown reviewer");
@@ -5837,6 +6370,89 @@ export class Supervisor implements GateHost {
       rt.pendingReview = null;
       this.launchReview(rt, input);
     }
+  }
+
+  private async reviewRestore(rt: AgentRuntime, input: ReviewInput, round: number, pin: ReviewPin) {
+    const prior = this.reviewSessions.findLast(r => r.reviewerId === rt.record.id && r.taskRunId === input.taskRunId && r.round === round - 1);
+    if (!prior) throw new Error("previous evaluation unavailable");
+    const current = modelView(rt);
+    const task = this.gate.inspect(input.taskRunId)!;
+    const spec = task.spec.reviewers[task.reviewerIds.indexOf(rt.record.id)]!;
+    if (prior.model !== current.model || prior.model !== `${spec.model.provider}/${spec.model.id}` ||
+        prior.requestedThinkingLevel !== current.requestedThinkingLevel || prior.requestedThinkingLevel !== spec.thinkingLevel) {
+      throw new Error("reviewer model or thinking level changed");
+    }
+    const source = [...this.historySources.values()].find(s => s.sessionFile === prior.sessionFile && s.kind === "review" &&
+      s.agentId === rt.record.id && s.taskRunId === input.taskRunId && s.sessionId === pin.sessionId);
+    if (!source) throw new Error("review history identity changed");
+    await reconstructedHistoryPrefix(this.rootDir, source);
+    verifyReviewFile(source.sessionFile, pin);
+    return { prior, restore: { sessionFile: source.sessionFile, leafEntryId: pin.leafEntryId, reviewPin: pin } };
+  }
+
+  private async prepareReview(rt: AgentRuntime, run: ActiveRun, input: ReviewInput): Promise<string> {
+    const task = this.gate.inspect(run.taskRunId)!;
+    const reviewerIndex = task.reviewerIds.indexOf(rt.record.id);
+    const main = this.agents.get(task.agentId)!;
+    const grants = this.grantsForReload(main, []);
+    const allocation = this.effectiveAllocation(main.record);
+    const git = allocation.git;
+    const controller = new AbortController();
+    const readable = (objects: string) => {
+      const view = this.sandboxOf(main.record, allocation.readRoots);
+      return !view || installedInView(objects, { ...view, writableRoot: allocation.writableRoot, network: false, runtimeRoots: [] });
+    };
+    const authorized = git && main.record.profile === "writer" && main.record.grants.shell && grants.ok && grants.grants.shell &&
+      grants.grants.isolation === rt.record.grants.isolation && [...WRITE_TOOLS, SHELL_TOOL].every(tool => main.record.grants.tools.includes(tool));
+    const prep: ReviewPreparation = {
+      controller,
+      result: authorized && git ? this.reviewCopies.prepare(rt.record.id, git, task.candidate?.commit, readable, controller.signal)
+        : Promise.resolve({ copied: false, reason: "writer shell or workspace unavailable" }),
+    };
+    run.review = prep;
+    const copy = await prep.result;
+    if (rt.activeRun !== run || run.settling || run.interruptRequested || this.suspended || this.disposed || task.terminal) return input.prompt;
+    const report: ReviewCopyReport = {
+      reviewerId: rt.record.id, reviewerIndex, round: task.roundsAdmitted, candidateId: input.candidateId,
+      copied: copy.copied, ...(copy.copied ? {} : { reason: copy.reason }),
+    };
+    this.store.append("gate.review_copy", { agentId: task.agentId, taskRunId: run.taskRunId, ...report });
+    (task.copies ??= []).push(report);
+    if (copy.copied) {
+      prep.access = { path: copy.path, grants: { ...rt.record.grants, tools: [...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL], shell: true } };
+    }
+    const recheck = input.retention?.restore?.prompt;
+    return reviewCopyPrompt(recheck ?? input.prompt, copy, git?.workTree ?? allocation.workdir, recheck !== undefined);
+  }
+
+  /** A replacement evaluation cannot inherit an old checkout or race its teardown. */
+  private stopReviewCopy(rt: AgentRuntime): Promise<void> | undefined {
+    if (rt.reviewDrain) return rt.reviewDrain;
+    const run = rt.activeRun;
+    if (!run?.review) return undefined;
+    const preparation = run.review;
+    run.settling = true;
+    preparation.controller.abort();
+    const retire = async () => {
+      try {
+        await this.broker.cancelJobs(rt.record.id, true);
+      } catch (error) {
+        // A surviving command may still be mutating the checkout. Leave it for the next root owner.
+        if ((await preparation.result).copied) {
+          this.store.append("gate.review_copy_left", {
+            agentId: this.gate.inspect(run.taskRunId)!.agentId, taskRunId: run.taskRunId,
+            reviewerId: rt.record.id, generation: run.generation, reason: "command_stop_unconfirmed",
+          });
+        }
+        throw error;
+      }
+      if ((await preparation.result).copied) await this.reviewCopies.remove(rt.record.id);
+    };
+    rt.reviewDrain = retire().catch(() => this.gate.reviewStopFailed(run.taskRunId, rt.record.id)).finally(() => {
+      delete run.review;
+      delete rt.reviewDrain;
+    });
+    return rt.reviewDrain;
   }
 
   private launchReview(rt: AgentRuntime, input: ReviewInput): void {
@@ -5869,19 +6485,28 @@ export class Supervisor implements GateHost {
     rt.record.observed = "starting";
     rt.record.detail = `reviewing ${input.candidateId}`;
     const generation = rt.record.executionGeneration;
-    const run: ActiveRun = { taskRunId: rt.record.currentTaskRunId!, generation, interruptRequested: false };
+    const run: ActiveRun = { taskRunId: input.taskRunId, generation, interruptRequested: false, reviewInput: input };
     rt.activeRun = run;
     void (async () => {
       try {
         mkdirSync(rt.record.allocation.tmpDir, { recursive: true });
+        const retained = input.retention;
+        const previous = retained?.restore ? await this.reviewRestore(rt, input, retained.round, retained.restore.pin) : null;
+        if (rt.activeRun !== run || this.suspended || this.disposed) return;
+        const task = this.gate.inspect(input.taskRunId)!;
+        const requested = task.spec.reviewers[task.reviewerIds.indexOf(rt.record.id)]?.run;
+        const prompt = requested ? await this.prepareReview(rt, run, input) : retained?.restore?.prompt ?? input.prompt;
+        if (requested && (rt.activeRun !== run || run.settling || run.interruptRequested || this.disposed || this.suspended || task.terminal)) return;
         const worker = await this.launchWorker(rt);
         // Re-check AFTER the launch await at the actual send boundary: a
         // shutdown or recover that landed mid-launch holds the root now, so
         // the fresh worker must not be prompted. Park visibly without model
         // cost — but only while this run still owns the runtime; a newer
         // run or worker owns its own boundary and must not be disturbed.
+        if (requested && (rt.activeRun !== run || rt.worker !== worker || run.settling || run.interruptRequested || task.terminal)) return;
         const postLaunchHold = this.admissionHoldError();
         if (postLaunchHold !== null) {
+          if (requested) await this.stopReviewCopy(rt);
           if (rt.activeRun === run && rt.worker === worker) {
             rt.pendingReview = input;
             rt.record.observed = "queued";
@@ -5897,11 +6522,29 @@ export class Supervisor implements GateHost {
           }
           return;
         }
-        const res = await this.initializeWorker(worker, { ...this.initPayload(rt, input.prompt, this.workdirOf(rt)), restore: null }, { taskRunId: run.taskRunId, generation });
+        if (rt.activeRun !== run || rt.worker !== worker) return;
+        const init = this.initPayload(rt, prompt, this.workdirOf(rt));
+        const scope = { taskRunId: run.taskRunId, generation };
+        // A restore is load-only. Verify what opened before allowing a single model request.
+        const res = await this.initializeWorker(worker, { ...init, ...(retained ? { retainReview: true as const } : {}),
+          ...(previous ? { taskText: null, executionGeneration: generation - 1, restore: previous.restore } : { restore: null }),
+        }, scope);
         if (!res || res.ok !== true) throw new Error(`reviewer initialize rejected: ${res?.message ?? "unknown"}`);
         const thinkingLevel = observedThinkingLevel(res.thinkingLevel);
+        let startByte = 0;
+        if (previous) {
+          if (res.sessionFile !== previous.restore.sessionFile || res.sessionId !== previous.restore.reviewPin.sessionId || thinkingLevel !== previous.prior.thinkingLevel) {
+            throw new Error("restored session identity or thinking level changed");
+          }
+          startByte = await reconstructedHistoryPrefix(this.rootDir, { agentId: rt.record.id, sessionId: res.sessionId, sessionFile: res.sessionFile });
+        }
+        if (retained) {
+          if (rt.activeRun !== run || rt.worker !== worker || run.settling || run.interruptRequested || this.suspended || this.disposed) return;
+          if (rt.contextWindow === null && Number.isSafeInteger(res.contextWindow)) rt.contextWindow = res.contextWindow!;
+          if (previous && this.admissionHoldError()) throw new Error("review admission held during restore");
+        }
         this.registerHistory(rt, res.sessionId, res.sessionFile, "review", input.taskRunId, null, 0);
-        this.detached(() => {
+        const recordSession = () => {
           if (rt.activeRun === run) rt.record.observed = "running";
           if (rt.worker === worker) rt.thinkingLevel = thinkingLevel;
           const agentId = this.gate.inspect(input.taskRunId)?.agentId;
@@ -5916,11 +6559,21 @@ export class Supervisor implements GateHost {
               thinkingLevel,
               sessionFile: res.sessionFile,
               at: this.now(),
+              ...(retained ? { round: retained.round, evaluation: retained.evaluation, startByte } : {}),
             };
             this.reviewSessions.push(session);
             this.publish("gate.review_session", { ...session });
           }
-        });
+        };
+        if (!retained) this.detached(recordSession);
+        else recordSession();
+        if (previous && retained?.restore) {
+          const ids = init.promptIds!;
+          const text = taskHeader(ids.agentId, ids.taskRunId) + prompt;
+          run.started = true;
+          const sent = await worker.request("deliver", { mode: "task", text }, scope) as { ok?: boolean; message?: string };
+          if (!sent?.ok) throw new Error(`recheck delivery rejected: ${sent?.message ?? "unknown"}`);
+        }
       } catch (e) {
         this.detached(() => {
           // Never settle into a retired journal: once shutdown closed the
@@ -5935,25 +6588,42 @@ export class Supervisor implements GateHost {
   /** A reviewer execution ended: a missing committed decision is a gate error. */
   private reviewerSettled(rt: AgentRuntime, why: string, usage: UsageDetail | undefined): void {
     if (!rt.activeRun) return;
+    this.stopReviewCopy(rt);
     const run = rt.activeRun;
     rt.activeRun = null;
     rt.streaming = null;
     // A reviewer stopped right after its decision reported its usage with
     // that tool call; anything else unreported is unknown.
     const decided = this.gate.inspectFor(rt.record.id) === "decided";
-    const accounted = this.accountWorkerUsage(rt, run, usage ?? (rt.usageSnapshot && decided ? rt.usageSnapshot : { ...(rt.usageSnapshot ?? {}), unknown: true }));
+    const loadOnly = run.reviewInput?.retention?.restore && !run.started;
+    const accounted = this.accountWorkerUsage(rt, run, loadOnly ? { input: 0, output: 0, cost: 0, unknown: false } :
+      usage ?? (rt.usageSnapshot && decided ? rt.usageSnapshot : { ...(rt.usageSnapshot ?? {}), unknown: true }));
     rt.usageSnapshot = null;
     this.publish("usage.reported", { agentId: rt.record.id, taskRunId: run.taskRunId, generation: run.generation, ...accounted });
-    if (!decided && this.gate.inspectFor(rt.record.id) === "undecided") this.gate.executionFailed(rt.record.id, why);
+    const input = run.reviewInput;
+    let retry: ReviewInput | undefined;
+    if (!decided && this.gate.inspectFor(rt.record.id) === "undecided") {
+      if (input?.retention?.restore && !run.interruptRequested && !this.suspended && rt.record.desiredLifecycle === "open") {
+        retry = { ...input, retention: this.gate.freshAttempt(rt.record.id, run.taskRunId, input.retention.round, run.started === true, why) };
+      } else this.gate.executionFailed(rt.record.id, why);
+    }
     rt.record.observed = "settled";
     rt.record.detail = "managed gate reviewer (idle)";
-    // Disposable conversation: the worker goes with its evaluation.
     const worker = rt.worker;
     rt.worker = null;
     worker?.kill();
     rt.record.residency = "unloaded";
     this.releaseRunnable(rt);
     this.releaseResident(rt);
+    if (retry && rt.reviewDrain) {
+      // A missing retained verdict gets one fresh evaluation, never its predecessor's checkout.
+      const fresh = retry;
+      void rt.reviewDrain.then(() => this.detached(() => {
+        if (this.suspended || this.disposed || rt.record.desiredLifecycle !== "open" || rt.record.executionGeneration !== run.generation ||
+            this.gate.inspectFor(rt.record.id) !== "undecided") return;
+        this.startReviewerExecution(rt.record.id, fresh);
+      }));
+    } else if (retry) this.startReviewerExecution(rt.record.id, retry);
   }
 
   /** Stop a reviewer (never rejects: callers fire and forget). */
@@ -5975,6 +6645,8 @@ export class Supervisor implements GateHost {
       rt.record.residency = "unloaded";
     } catch (e) {
       this.reportFailure(e);
+    } finally {
+      if (rt.reviewDrain) await rt.reviewDrain;
     }
   }
 
@@ -6052,7 +6724,44 @@ export class Supervisor implements GateHost {
     return current.files.every((f) => prev.get(f.path) === `${f.mode}\0${f.hash}`);
   }
 
-  async runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck): Promise<{ exitCode: number | null; output: string }> {
+  gateSuspended(): boolean { return this.suspended || this.disposed; }
+
+  candidateCommit(agentId: AgentId): CandidateCommit | undefined {
+    const { git, workdir } = this.effectiveAllocation(this.agents.get(agentId)!.record);
+    if (!git) return undefined;
+    const cwd = realDirectory(workdir), tree = realDirectory(git.workTree);
+    if (!cwd || !tree || !pathWithin(cwd, tree)) return undefined;
+    return candidateCommit(git);
+  }
+
+  private onPassedEnvironment(rt: AgentRuntime, candidate: CandidateRecord, check: NormalizedGateCheck): Record<string, string> {
+    const task = this.gate.inspect(candidate.taskRunId);
+    if (!task || task.candidate !== candidate || task.onPassed !== "running" || task.agentId !== rt.record.id ||
+        candidate.taskRunId !== rt.record.currentTaskRunId || task.spec.onPassed?.command !== check.command ||
+        task.spec.onPassed.timeoutMs !== check.timeoutMs || check.digest !== undefined) {
+      throw err("STALE_GENERATION", "onPassed needs the reserved command and candidate");
+    }
+    const current = this.opts.onPassedPolicy ? this.opts.onPassedPolicy() : this.policy;
+    if (this.policy.gateOnPassedAllowed !== true || current.gateOnPassedAllowed !== true) throw err("POLICY_DENIED", "onPassed requires gateOnPassedAllowed");
+    const invalid = checkTimeoutError(check.id, check.timeoutMs, current);
+    if (invalid) throw invalid;
+    if (rt.record.desiredLifecycle !== "open" || rt.quarantined) throw err("CONFLICT", "writer closed or quarantined");
+    if (!candidate.commit || !candidate.baseCommit) throw err("CONFLICT", "unverified commit at freeze");
+    if (!candidate.commit.clean) throw err("CONFLICT", "candidate was not a clean commit at freeze");
+    if (!this.workspaceMatches(rt.record.id, candidate)) throw err("CONFLICT", "candidate workspace changed before handover");
+    const commit = this.candidateCommit(rt.record.id);
+    if (!commit || !commit.clean) throw err("CONFLICT", "cannot verify a clean workspace before handover");
+    if (commit.head !== candidate.commit.head) throw err("CONFLICT", "candidate HEAD moved before handover");
+    return {
+      PI_GATE_TASK_RUN_ID: candidate.taskRunId,
+      PI_GATE_CANDIDATE_ID: candidate.candidateId,
+      PI_GATE_BASE_COMMIT: candidate.baseCommit,
+      PI_GATE_HEAD_COMMIT: commit.head,
+      PI_GATE_AGENT_NAME: basename(rt.record.path),
+    };
+  }
+
+  async runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck, passing?: CandidateRecord): Promise<GateCheckResult> {
     // NEW native check effects are not CONTROL-route exempt: while the
     // admission hold is active no next declared check may start, even with
     // a valid binding. The gate loop reports this denial as visible paused
@@ -6072,7 +6781,44 @@ export class Supervisor implements GateHost {
     if (rt.record.currentTaskRunId !== expectedTaskRunId) throw err("STALE_GENERATION", "check targets a superseded task run");
     if (this.terminalRuns.has(expectedTaskRunId)) throw err("STALE_GENERATION", "check targets a terminal task run");
     if (this.gate.inspect(expectedTaskRunId)?.terminal) throw err("STALE_GENERATION", "check targets a terminal gated run");
+    const invalid = checkTimeoutError(check.id, check.timeoutMs, this.policy);
+    if (invalid) throw invalid;
+    const handover = passing ? {
+      onPassedEnv: this.onPassedEnvironment(rt, passing, check),
+      onCancel: () => this.gate.fenceOnPassed(expectedTaskRunId),
+    } : undefined;
+    let unconfirmed = false;
+    const quarantine = () => {
+      unconfirmed = true;
+      rt.quarantined = CHECK_STOP_UNCONFIRMED;
+      this.publish("agent.quarantined", { agentId, reason: rt.quarantined });
+      if (!passing) {
+        this.gate.cancelTask(expectedTaskRunId, "gate_error");
+        this.settleGatedTask(agentId, expectedTaskRunId, "gate_error", CHECK_STOP_UNCONFIRMED);
+      }
+    };
+    if (check.timeoutMs > LEGACY_CHECK_CEILING_MS || check.digest !== undefined) {
+      const result = await this.broker.runStreamedCheck({
+        agentId, taskRunId: expectedTaskRunId, generation: rt.record.executionGeneration,
+        sandbox: this.sandboxOf({ ...rt.record, allocation: alloc }, [writable], [writable]),
+        cwd: alloc.workdir, checkoutRoot: alloc.git?.workTree ?? writable,
+        id: check.id, command: check.command, timeoutMs: check.timeoutMs, digest: check.digest,
+        canDigest: () => !this.admissionHoldError() && !rt.quarantined && rt.record.desiredLifecycle === "open" &&
+          rt.record.currentTaskRunId === expectedTaskRunId && !this.terminalRuns.has(expectedTaskRunId),
+        unconfirmed: quarantine,
+        ...handover,
+      });
+      if (passing) return { ...result, unconfirmed };
+      // Recovery can be waiting on an earlier agent when this job finishes.
+      // Do not advance to review or apply an in-flight approval under that hold.
+      if (this.suspended) {
+        this.gate.suspendCheck(expectedTaskRunId);
+        return { ...result, cancelled: true };
+      }
+      return result;
+    }
     const result = await this.broker.runControllerCheck({
+      ...(handover ? { ...handover, unconfirmed: quarantine } : {}),
       agentId,
       taskRunId: expectedTaskRunId,
       generation: rt.record.executionGeneration,
@@ -6083,7 +6829,8 @@ export class Supervisor implements GateHost {
       cwd: alloc.workdir,
       timeoutMs: check.timeoutMs,
     });
-    return { exitCode: result.exitCode, output: `${result.stdout}${result.stderr ? `\n[stderr]\n${result.stderr}` : ""}`.slice(0, RESULT_TEXT_MAX) };
+    const output = `${result.stdout}${result.stderr ? `\n[stderr]\n${result.stderr}` : ""}`.slice(0, RESULT_TEXT_MAX);
+    return { exitCode: result.exitCode, output, ...(passing ? { signal: result.signal, timedOut: result.timedOut, unconfirmed } : {}) };
   }
 
   // -- helpers -------------------------------------------------------------------------------
@@ -6181,8 +6928,22 @@ export class Supervisor implements GateHost {
     }
   }
 
-  private viewOf(rt: AgentRuntime): AgentView {
+  private statementFor(rt: AgentRuntime, taskRunId: TaskRunId): RunStatement | undefined {
+    if (rt.lastStatement?.taskRunId === taskRunId) return rt.lastStatement;
+    if (taskRunId === rt.record.currentTaskRunId) return undefined;
+    const entry = this.store.readSince(0, Number.MAX_SAFE_INTEGER).records.findLast(r =>
+      r.kind === "task.statement" && r.body.agentId === rt.record.id && r.body.taskRunId === taskRunId);
+    if (!entry) return undefined;
+    return { taskRunId, generation: entry.body.generation as number, statement: parseStatement(entry.body.statement) };
+  }
+
+  private viewOf(rt: AgentRuntime, view?: "status" | "list" | "result" | "page", taskRunId?: TaskRunId | null): AgentView {
     const r = rt.record;
+    const run = taskRunId ?? r.currentTaskRunId;
+    const onPassed = view === "status" && run && this.terminalRuns.get(run)?.agentId === r.id ? this.gate.inspect(run)?.onPassed : undefined;
+    const agentStatement = view && run !== null && r.result === "record"
+      ? statementView(run, this.statementFor(rt, run), this.terminalRuns.has(run), view === "status" || view === "result" ? "full" : view)
+      : undefined;
     let openQuestion: AgentView["openQuestion"] = null;
     for (const q of this.questions.values()) {
       if (q.from === r.id && !q.answered && !q.cancelled) openQuestion = { messageId: q.messageId, to: q.to, text: q.text.slice(0, 2000), deadlineAt: q.deadlineAt };
@@ -6194,8 +6955,11 @@ export class Supervisor implements GateHost {
       depth: r.depth,
       profile: r.profile,
       isolation: r.grants.isolation,
-      workdir: r.allocation.workdir,
+      workdir: rt.activeRun?.review?.access?.path ?? r.allocation.workdir,
       externalTools: [...(r.grants.externalTools ?? [])],
+      ...((view === "status" || view === "list") && rt.lastResult?.facts ? { lastFacts: factsView(rt.lastResult.facts, view === "status") } : {}),
+      ...(agentStatement ? { agentStatement } : {}),
+      ...(typeof onPassed === "object" ? { onPassed } : {}),
       ...modelView(rt),
       observed: r.observed,
       desiredLifecycle: r.desiredLifecycle,
@@ -6220,16 +6984,73 @@ export class Supervisor implements GateHost {
 }
 
 /** Checks run in, and promised outputs belong to, a writer workspace; text-only candidates have neither. */
-function assertGateFits(spec: NormalizedGateSpec, writer: boolean): void {
+function assertGateFits(spec: NormalizedGateSpec, writer: boolean, grants: GrantSet): void {
+  if (spec.reviewers.some(r => r.run)) {
+    if (!writer) throw err("INVALID", "reviewer.run requires a Git writer workspace");
+    if (!grants.shell || !grants.tools.includes(SHELL_TOOL)) throw err("POLICY_DENIED", "reviewer.run requires a writer with shell authority");
+  }
+  if (!writer && spec.onPassed) throw err("INVALID", "onPassed requires a Git writer workspace");
   if (!writer && (spec.checks.length > 0 || spec.promisedOutputs.length > 0)) {
     throw err("INVALID", "gate checks and promised outputs need a writer workspace");
   }
 }
 
-/** Tool results returned to a child are bounded; a cut is always marked. */
-export const TOOL_RESULT_MAX = 24_000;
+export { TOOL_RESULT_MAX };
+
+function isDigesting(task: BackgroundTask): boolean {
+  return task.runner.evidence !== null && task.digest?.result === null;
+}
+
+function digestingSummary(task: BackgroundTask) {
+  const { label, logPath, logBytes, logCut } = task.runner.summary();
+  return { label, logPath, logBytes, logCut, state: "running", phase: "digesting" };
+}
+
+const CHECK_STOP_UNCONFIRMED = "gate check or digester stop unconfirmed; replacement execution prohibited here";
+
+function backgroundSummary(task: BackgroundTask) {
+  if (isDigesting(task)) return digestingSummary(task);
+  const result = task.digest?.result;
+  if (!result) return task.runner.summary();
+  return { ...task.runner.summary(), digest: { source: result.status === "ran" ? "digester" : "tail", status: result.status } };
+}
+
+const DIGEST_DISPLAY_CHARS = 512;
+
+/** Budget after JSON escaping. Keep all evidence and the true suffix, including a module truncation marker. */
+function taskReply(task: BackgroundTask, id: string, reason?: BackgroundWake): string {
+  const { tail: rolling, ...evidence } = task.runner.result();
+  const result = task.digest?.result;
+  const digester = task.digest?.name.slice(0, DIGEST_DISPLAY_CHARS).toWellFormed();
+  const tail = result?.status === "ran" ? result.text : rolling;
+  const encode = (text: string | undefined) => JSON.stringify({ id, reason, ...evidence,
+    ...(result?.status === "ran" ? { digest: { source: "digester", digester, text } } :
+      { tail: text, ...(result ? { digest: { source: "tail", digester, note: result.note } } : {}) }),
+    ...(text !== tail || digester !== task.digest?.name ? { replyCut: true } : {}) });
+  if (tail === undefined || tail.length < TOOL_RESULT_MAX) {
+    const json = encode(tail);
+    if (json.length <= TOOL_RESULT_MAX) return json;
+  }
+  if (tail === undefined || encode("").length > TOOL_RESULT_MAX) throw err("PAYLOAD_TOO_LARGE", "task metadata exceeds reply limit");
+  const chars = Array.from(tail.slice(-TOOL_RESULT_MAX));
+  const suffix = (length: number) => encode(chars.slice(chars.length - length).join(""));
+  let low = 0, high = chars.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (suffix(mid).length <= TOOL_RESULT_MAX) low = mid;
+    else high = mid - 1;
+  }
+  return suffix(low);
+}
+
 /** Headroom for the tool.prepare response envelope around prepared args. */
 const PREPARE_RESPONSE_HEADROOM_BYTES = 8 * 1024;
+function reviewToolText(text: string, exit: string): string {
+  if (text.length + exit.length <= TOOL_RESULT_MAX) return text + exit;
+  const suffix = `\n[output truncated]${exit}`;
+  return text.slice(0, TOOL_RESULT_MAX - suffix.length) + suffix;
+}
+
 function boundedText(text: string): string {
   return text.length <= TOOL_RESULT_MAX ? text : `${text.slice(0, TOOL_RESULT_MAX)}\n[output truncated: ${text.length - TOOL_RESULT_MAX} more characters]`;
 }

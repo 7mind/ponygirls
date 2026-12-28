@@ -50,8 +50,10 @@ A unit brief is a file at an absolute path; `test -s` it before spawning:
 In this harness a child sees only its task message: no instruction file
 (`AGENTS.md`), nothing of your system prompt or conversation, no skills or
 context files unless you pass them, and no extensions, so by default no
-inbox (its question comes to you). The rules of your instructions that
-bind a unit's work therefore stand in its brief or in the campaign brief it
+inbox (its question comes to you). Name the tool sets the child needs in its
+brief and in `spawn_agent` `tools`; by default it gets no delegated tools.
+Writers with shell access have `bg_task` for long commands. The rules of your
+instructions that bind a unit's work stand in its brief or the campaign brief it
 cites, each quoted with its source. A host-isolated child runs with your
 environment. A worktree writer starts from the committed base, and its changes
 stay in its worktree. Its result is cut at 8,000 characters unless you set
@@ -61,17 +63,30 @@ stay in its worktree. Its result is cut at 8,000 characters unless you set
 
 In this harness:
 
-- Managed reviewers (`gate`, `review`) hold read tools only. A review that
-  must run something is an ordinary writer agent, and you keep its rounds.
-- Each managed review is a fresh conversation. "The same reviewers check"
-  needs an ordinary agent given a new task; a closed agent cannot resume.
+- Managed reviewers (`gate`, `review`) read only by default. For a Git writer
+  with shell authority, set `run: true` beside a reviewer's model for bash and
+  edits in a disposable checkout per round (one 314k-file measurement with LFS
+  filters: about half a minute and several GB; filters are disabled here).
+  Ask a host writer to commit: dirty or unknown candidates and failed or timed-out
+  checkouts fall back to read-only review. Host shells are not confined; forbid
+  touching the original and do not rely on stopping detached processes.
+- Gate reviewer `retain:true` continues one conversation to check corrections,
+  not for independent review (omit it or use `retry_review` for that). Restore
+  adds only the accepted tool result missing when the worker stopped. Expect
+  fresh review after interruption, unavailable history, model/thinking change,
+  unknown or over-half context, oversized recheck or missing restored verdict.
+  After the cache window the context is cached again at full price. A blocker
+  can name its previous id in `returns`; a second consecutive return stops
+  repairs with `review_limit_reached`.
 - A gate passes only when every reviewer approves, and a "revise" with rounds
   left starts the writer's repair without passing you. To apply the bar
   yourself use `review` (advisory, no repair); in a gate the bar must be in
   the rubric.
-- A gate check runs at most 600 s. Its output and the writer's final text
-  reach the reviewer cut at 4,000 characters each: diffs and long outputs go
-  as files named in the rubric; longer suites are yours to run (§7).
+- Gate checks default to 120 s; set `timeoutMs` up to the policy ceiling
+  (600 s if absent, two hours by default under Home Manager). Reviewers get
+  the first 4,000 characters of the answer and ordinary check output. A longer
+  timeout or `digest` keeps a bounded log readable by host reviewers only;
+  sandboxed reviewers get the digest or tail. Run over-ceiling suites yourself (§7).
 - An approval that carries blockers ends the run as `gate_error`: put the
   verdict form first in the rubric; `manage_gate retry_review` re-reviews the
   frozen candidate.
@@ -199,6 +214,21 @@ the highest thinking level; the median context was about two thirds of the
 window, requests slowed as it grew and stalled near the compaction threshold;
 the rubric grew ninefold by appending.
 
+For a gated unit whose pass needs no decision, spawn with `notify="failure"`:
+`passed` and `succeeded` wait for the next notice or an idle tree; other ends
+wake you immediately. Keep `outcome` (the default) when every end needs a turn.
+With `none` even the last end stays silent: join it with `wait_agent`.
+`send_message` in task mode can override the setting for one run. Questions
+still arrive immediately.
+
+For a routine handover, `gate.onPassed` can name a command to run once on
+an unchanged, clean Git commit after approval and rechecks. It is off unless
+`gateOnPassedAllowed` enables it; then it runs without a governing turn.
+Get the repository owner's explicit permission before using it to push or
+open a review request. A failed or uncertain command leaves the pass intact,
+wakes you even with `notify="none"` and is never retried automatically.
+Check `read_agent` status or reviews before requesting another run.
+
 - Clerical output is scripted or delegated: briefs from a template, status
   from the harness's records, descriptions and evidence tables by a child that
   returns a path. Yours: decisions and classification against the bar.
@@ -207,10 +237,10 @@ the rubric grew ninefold by appending.
   at a lower level.
 - Keep material out of your context: results of at most N words plus paths; a
   child or a script reads diffs and logs.
-- State is a snapshot file replaced at each checkpoint (heads, open agents
-  with base and brief, blockers, open questions), not a log you type. Compact
-  or hand over when a wave has settled and the snapshot is written, before the
-  harness forces it.
+- Read the units' state with `list_agents(view="units")` and their history
+  with `list_agents(view="history")`, continuing from the returned cursor.
+  Do not type a status table or a ledger. Compact or hand over when a wave
+  has settled, before the harness forces it.
 - A rubric is one file under a cap set in the brief. A ruling edits it in
   place. At each wave remove rules that decided no finding.
 - A description is one page linking its evidence; an unsupported sentence is

@@ -1,0 +1,7 @@
+<testsuites>
+	<testsuite errors="0" failures="1" skipped="0" tests="1" time="72.395" name="example.com/app/store.TestMergeKeepsEmbeddings" timestamp="2026-11-23T20:20:19.455Z">
+		<testcase classname="store" name="TestMergeKeepsEmbeddings" time="72.390">
+			<failure message="Failed" type="">=== RUN   TestMergeKeepsEmbeddings&#xA;    merge_test.go:481: &#xA;        &#x9;Error Trace:&#x9;app/store/merge_test.go:481&#xA;        &#x9;Error:      &#x9;Received unexpected error:&#xA;        &#x9;            &#x9;operation has no merge job statistics&#xA;        &#x9;Test:       &#x9;TestMergeKeepsEmbeddings&#xA;--- FAIL: TestMergeKeepsEmbeddings (72.39s)&#xA;</failure>
+		</testcase>
+	</testsuite>
+</testsuites>

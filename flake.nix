@@ -255,6 +255,18 @@
             '';
           haystack-run-check = import ./nix/tests/haystack-run-check.nix { inherit pkgs nixpkgs; haystackModule = self.homeManagerModules.haystack; };
           pi-codegraph-wiring = import ./nix/lib/pi-codegraph-test.nix { inherit pkgs; };
+          ponygirls-task-digest = pkgs.runCommand "ponygirls-task-digest-test" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
+            sdk = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+          } ''
+            cp -r ${./nix/pkg/pi-extensions/task-digest} task-digest
+            mkdir node_modules
+            ln -s "$sdk/node_modules/@types" node_modules/@types
+            cd task-digest
+            tsc -p tsconfig.json
+            node --test tests/*.test.ts
+            touch $out
+          '';
           ponygirls-ast-grep = pkgs.runCommand "ponygirls-ast-grep-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git ];
             PI_AST_GREP_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
@@ -1051,6 +1063,7 @@
             }) ''
               export HOME=$TMPDIR
               cp ${./nix/pkg/pi-extensions/model-ids.ts} model-ids.ts
+              cp -r ${./nix/pkg/pi-extensions/task-digest} task-digest
               cp -r ${./nix/pkg/pi-extensions/ponygirls-bg-tasks} ponygirls-bg-tasks
               chmod -R u+w ponygirls-bg-tasks
               cd ponygirls-bg-tasks

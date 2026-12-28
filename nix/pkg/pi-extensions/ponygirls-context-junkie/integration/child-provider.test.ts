@@ -260,7 +260,7 @@ test("a delegated parser gets clean data; the next direct access delivers nested
   const f = await fixture(t, "delegated"); f.discovery.nested = true;
   mkdirSync(join(f.workdir, "nested")); writeFileSync(join(f.workdir, "nested/probe.txt"), '{"number":73}');
   writeFileSync(join(f.workdir, "nested/AGENTS.md"), "PARSER_NESTED_MARKER");
-  const child = await f.sup.spawn("governor", { taskName: "parser", profile: "reader", message: "Read the number." }, "parser");
+  const child = await f.sup.spawn("governor", { tools: ["all"], taskName: "parser", profile: "reader", message: "Read the number." }, "parser");
   assert.equal((await terminal(f.sup, child.agentId, child.taskRunId, 1)).outcome, "succeeded");
   assert.equal(f.messages[1].find(m => m.role === "tool")?.content, "73");
   assert.ok(!JSON.stringify(f.messages[1]).includes("PARSER_NESTED_MARKER"));
