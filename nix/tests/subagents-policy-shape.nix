@@ -22,6 +22,7 @@ let
       { repoId = "other"; checkoutPath = "/o"; readRoots = [ "/o" "/o/lib" ]; allowWriters = false; }
     ];
     gateBypassAllowed = true;
+    gateOnPassedAllowed = true;
     gateMaxRoundsCeiling = null;
     gateCheckTimeoutCeilingMs = 987654;
     workspaceOwnerCheckoutAllowed = true;
@@ -42,6 +43,7 @@ let
     nesting = false;
     repos = [ ];
     gateBypassAllowed = false;
+    gateOnPassedAllowed = false;
     gateMaxRoundsCeiling = 3;
     gateCheckTimeoutCeilingMs = 180000;
     workspaceOwnerCheckoutAllowed = false;
@@ -157,6 +159,7 @@ let
     subagentsDefaultToolSets = [ "corp" ];
     subagentsBackgroundTasks = taskLimits;
     subagentsGateCheckTimeoutCeilingMs = 7654321;
+    subagentsGateOnPassedAllowed = true;
   } { };
   unmanaged = { subagentsAllowAllModels = false; subagentsAllowedTools = [ ]; };
   manages = extra: (evalWorktree (unmanaged // extra)).home.file ? "/home/alice/.pi/agent/subagents-policy.json";
@@ -222,6 +225,7 @@ assert listed == {
   backgroundTasks = taskLimits;
   worktreeRoot = "/srv/nvme/subagents-worktrees";
   gateBypassAllowed = true;
+  gateOnPassedAllowed = true;
   gateMaxRoundsCeiling = null;
   gateCheckTimeoutCeilingMs = 987654;
   workspaceOwnerCheckoutAllowed = true;
@@ -241,6 +245,7 @@ assert open == {
   backgroundTasks = taskLimits;
   worktreeRoot = null;
   gateBypassAllowed = false;
+  gateOnPassedAllowed = false;
   gateMaxRoundsCeiling = 3;
   gateCheckTimeoutCeilingMs = 180000;
   workspaceOwnerCheckoutAllowed = false;
@@ -284,6 +289,8 @@ assert manages { subagentsToolSets.own = [ "service_*" ]; };
 assert manages { subagentsDefaultToolSets = [ "all" ]; };
 assert manages { subagentsBackgroundTasks.logMaxBytes = 8192; };
 assert manages { subagentsGateCheckTimeoutCeilingMs = 7654321; };
+assert manages { subagentsGateOnPassedAllowed = true; };
+assert !(manages { subagentsGateOnPassedAllowed = false; });
 assert builtins.all (a: a.assertion) customPolicy.assertions;
 assert builtins.any (a: !a.assertion) (evalWorktree { subagentsBackgroundTasks = { perAgent = 3; total = 2; }; }).assertions;
 assert builtins.any (a: !a.assertion && builtins.match ".*subagentsWorktreeRoot.*" a.message != null) worktreeInvalidAssertions;
@@ -324,11 +331,11 @@ assert !(failedLimitAssertion limitsDefault.assertions);
 assert !(failedLimitAssertion limitsCustom.assertions);
 assert failedLimitAssertion limitsMisordered.assertions;
 pkgs.runCommandLocal "subagents-policy-shape-test" { } ''
-  ${pkgs.jq}/bin/jq -e '.allowedModels == null and .latestModelsOnly == true and .allowedTools == ["ast_grep_search"] and .maxRunnable == 16 and .maxResidentWorkers == 24 and .maxOpenAgents == 48' ${limitsDefault.home.file."/home/alice/.pi/agent/subagents-policy.json".source}
+  ${pkgs.jq}/bin/jq -e '.allowedModels == null and .latestModelsOnly == true and .allowedTools == ["ast_grep_search"] and .maxRunnable == 16 and .maxResidentWorkers == 24 and .maxOpenAgents == 48 and .gateOnPassedAllowed == false' ${limitsDefault.home.file."/home/alice/.pi/agent/subagents-policy.json".source}
   ${pkgs.jq}/bin/jq -e '.allowedModels == [] and .latestModelsOnly == false' ${latestModelsOptOut.home.file."/home/alice/.pi/agent/subagents-policy.json".source}
   ${pkgs.jq}/bin/jq -e --argjson limits '${builtins.toJSON taskLimits}' '
     (.toolSets.corp | sort) == ["service_list", "service_read"] and .toolSets.other == ["service_*"] and
-    .toolSets["ast-grep"] == .allowedTools and .defaultToolSets == ["corp"] and .backgroundTasks == $limits and .gateCheckTimeoutCeilingMs == 7654321
+    .toolSets["ast-grep"] == .allowedTools and .defaultToolSets == ["corp"] and .backgroundTasks == $limits and .gateCheckTimeoutCeilingMs == 7654321 and .gateOnPassedAllowed == true
   ' ${customPolicy.home.file."/home/alice/.pi/agent/subagents-policy.json".source}
   touch $out
 ''

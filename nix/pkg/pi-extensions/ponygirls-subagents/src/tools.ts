@@ -376,6 +376,10 @@ export function gateParameters<S>(T: TypeBuilder<S>, ceiling: number): S {
       timeoutMs: T.Optional(T.Integer({ minimum: 1, maximum: ceiling, description: `Maximum ${ceiling} ms. Default ${BASH_DEFAULT_TIMEOUT_MS} ms${ceiling < BASH_DEFAULT_TIMEOUT_MS ? " exceeds policy; specify a timeout" : ""}.` })),
       digest: T.Optional(T.String({ description: "Show reviewers a digest of the check log (bg_task name or path), or the tail and reason on failure." })),
     }), { description: "Writers only: commands run before review. All must exit zero for approval, then pass again on recheck." })),
+    onPassed: T.Optional(T.Object({
+      command: T.String({ description: "Bash command with gate check authority; publication requires the repository owner's permission." }),
+      timeoutMs: T.Optional(T.Integer({ minimum: 1, maximum: ceiling, description: `Default ${BASH_DEFAULT_TIMEOUT_MS} ms; maximum ${ceiling} ms.` })),
+    }, { additionalProperties: false, description: "Git writers only, requires gateOnPassedAllowed. Run once after approval and rechecks on an unchanged, committed candidate, without another turn. Failure wakes you without changing the pass or retrying." })),
     promisedOutputs: T.Optional(T.Array(T.String(), { description: "Writers only: workspace-relative files the deliverable must contain; part of the reviewed candidate" })),
   });
 }

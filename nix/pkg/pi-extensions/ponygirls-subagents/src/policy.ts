@@ -74,6 +74,7 @@ export interface SupervisorPolicy {
   latestModelsOnly: boolean;
   /** Whether gate bypass is permitted by the governor. */
   gateBypassAllowed: boolean;
+  gateOnPassedAllowed: boolean;
   /** Round ceiling; null permits unlimited agreement rounds. */
   gateMaxRoundsCeiling: number | null;
   gateCheckTimeoutCeilingMs: number;
@@ -137,6 +138,7 @@ export function defaultSupervisorPolicy(): SupervisorPolicy {
     allowedModels: [],
     latestModelsOnly: true,
     gateBypassAllowed: false,
+    gateOnPassedAllowed: false,
     gateMaxRoundsCeiling: 3,
     gateCheckTimeoutCeilingMs: LEGACY_CHECK_CEILING_MS,
     toolNetwork: false,

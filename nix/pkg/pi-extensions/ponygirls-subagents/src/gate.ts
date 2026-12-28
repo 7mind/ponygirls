@@ -92,7 +92,13 @@ export interface ReviewSpecInput {
   reviewers?: ReviewerSpecInput[];
 }
 
+export interface OnPassedSpec {
+  command: string;
+  timeoutMs?: number;
+}
+
 export interface GateSpecInput extends ReviewSpecInput {
+  onPassed?: OnPassedSpec;
   maxRounds?: number | null;
   checks?: GateCheckSpec[];
   promisedOutputs?: string[];
@@ -105,6 +111,7 @@ export interface NormalizedReviewerSpec {
 }
 
 export interface NormalizedGateSpec {
+  onPassed?: Required<OnPassedSpec>;
   mode: "gate" | "review";
   reviewers: NormalizedReviewerSpec[];
   maxRounds: number | null;
@@ -250,6 +257,21 @@ export function checkTimeoutError(id: string, timeoutMs: number, policy: Supervi
 
 export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy, mode: "gate" | "review" = "gate"): { ok: true; spec: NormalizedGateSpec } | { ok: false; error: ReturnType<typeof err> } {
   if (!input || typeof input !== "object") return { ok: false, error: err("INVALID", "review configuration must be an object") };
+  let onPassed: Required<OnPassedSpec> | undefined;
+  if (input.onPassed !== undefined) {
+    if (mode !== "gate") return { ok: false, error: err("INVALID", "review does not accept onPassed") };
+    if (policy.gateOnPassedAllowed !== true) return { ok: false, error: err("POLICY_DENIED", "onPassed requires gateOnPassedAllowed") };
+    const hook = input.onPassed;
+    if (!hook || typeof hook !== "object" || Array.isArray(hook) || Object.keys(hook).some(k => k !== "command" && k !== "timeoutMs") ||
+        typeof hook.command !== "string" || !hook.command.trim() || hook.command.includes("\0")) {
+      return { ok: false, error: err("INVALID", "onPassed requires a command and accepts only an optional timeoutMs") };
+    }
+    if (Buffer.byteLength(hook.command, "utf8") > MAX_COMMAND_BYTES) return { ok: false, error: err("PAYLOAD_TOO_LARGE", `onPassed command exceeds ${MAX_COMMAND_BYTES} bytes`) };
+    const timeoutMs = hook.timeoutMs === undefined ? BASH_DEFAULT_TIMEOUT_MS : hook.timeoutMs;
+    const invalid = checkTimeoutError("onPassed", timeoutMs, policy);
+    if (invalid) return { ok: false, error: invalid };
+    onPassed = { command: hook.command, timeoutMs };
+  }
   if (mode === "review" && (input.maxRounds !== undefined || input.checks !== undefined || input.promisedOutputs !== undefined)) {
     return { ok: false, error: err("INVALID", "review does not accept gate rounds, checks, or promised outputs") };
   }
@@ -312,6 +334,7 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
       reviewers,
       maxRounds,
       checks,
+      ...(onPassed ? { onPassed } : {}),
       promisedOutputs,
       rubricRevision: `rubric-${hashString(JSON.stringify({ mode, reviewers }))}`,
     },

@@ -90,6 +90,10 @@ export function loadPolicy(): LoadedPolicy {
   }
   if (typeof raw.maxDepth === "number") policy.maxDepth = Math.min(2, Math.max(1, Math.floor(raw.maxDepth)));
   if (raw.nesting === true && policy.maxDepth >= 2) policy.nesting = true;
+  if (raw.gateOnPassedAllowed !== undefined) {
+    if (typeof raw.gateOnPassedAllowed !== "boolean") throw new Error(`POLICY_DENIED: ${path}: gateOnPassedAllowed must be a boolean`);
+    policy.gateOnPassedAllowed = raw.gateOnPassedAllowed;
+  }
   if (typeof raw.gateBypassAllowed === "boolean") policy.gateBypassAllowed = raw.gateBypassAllowed;
   if (raw.gateMaxRoundsCeiling === null || typeof raw.gateMaxRoundsCeiling === "number") {
     policy.gateMaxRoundsCeiling = raw.gateMaxRoundsCeiling;

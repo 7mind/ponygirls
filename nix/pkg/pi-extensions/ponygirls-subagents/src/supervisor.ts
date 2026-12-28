@@ -1852,6 +1852,7 @@ export class Supervisor implements GateHost {
       if (prepared === null && isolation === "worktree" && params.profile === "writer" && !checkout) {
         throw err("WORKSPACE_UNAVAILABLE", `worktree isolation needs a git checkout with a commit at ${ownerWorkdir}`);
       }
+      if (gateSpec?.onPassed && isolation === "none" && !checkout) throw err("INVALID", "onPassed requires a Git writer workspace");
       if (scope !== undefined && isolation === "none" && !checkout) throw err("INVALID", "scope requires a writable Git workspace");
       if (gateSpec && params.profile === "writer" && isolation === "none" && !checkout) {
         throw err("INVALID", `a gated writer needs a git checkout to fingerprint; ${ownerWorkdir} is not one`);
@@ -6039,6 +6040,8 @@ export class Supervisor implements GateHost {
           return { taskRunId: action.taskRunId };
         case "retry_review": {
           const spec = this.gate.validateSpec(action.gate ?? state.spec);
+          if (spec.onPassed && !isGovernor(caller)) throw err("FORBIDDEN", "only the governing session may set onPassed");
+          if (spec.onPassed && !main.record.allocation.git) throw err("INVALID", "onPassed requires a Git writer workspace");
           assertGateFits(spec, main.record.allocation.writableRoot !== null);
           return { taskRunId: this.gate.retryReview(action.taskRunId, action.candidateId, spec, commandId) };
         }
@@ -6621,6 +6624,7 @@ export class Supervisor implements GateHost {
 
 /** Checks run in, and promised outputs belong to, a writer workspace; text-only candidates have neither. */
 function assertGateFits(spec: NormalizedGateSpec, writer: boolean): void {
+  if (!writer && spec.onPassed) throw err("INVALID", "onPassed requires a Git writer workspace");
   if (!writer && (spec.checks.length > 0 || spec.promisedOutputs.length > 0)) {
     throw err("INVALID", "gate checks and promised outputs need a writer workspace");
   }
