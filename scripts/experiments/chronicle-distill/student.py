@@ -106,7 +106,11 @@ def evaluate(model, tok, args):
         model = peft.PeftModel.from_pretrained(model, args.adapter, local_files_only=True).merge_and_unload(safe_merge=True)
         identity += ':' + sha
     model.eval()
-    cases = list(examples(args.evaluation()))
+    if args.exam:
+        from scenes import frozen
+        cases = frozen(args.exam)
+    else:
+        cases = list(examples(args.evaluation()))
     inputs = prompts(tok, cases)
     raw = ''.join(compact({k: x[k] for k in ('key', 'system', 'payload')}) + '\n' for x in cases)
     save(args.out / 'run.json', dict(input=digest(raw), id=identity, count=len(cases), maxNew=OUTPUT_LIMIT,
@@ -149,8 +153,11 @@ def main():
     parser.add_argument('--recipe', choices=('original', 'separate', 'mixed', 'ordinary', 'paired'), default='original')
     parser.add_argument('--positives', type=Path, help='teacher metadata for the contrast pairs')
     evaluation_options(parser)
+    parser.add_argument('--exam', type=Path, help='evaluate the frozen synthetic exam')
     args = parser.parse_args()
-    if args.evaluation is not pilot and args.labels:
+    if args.exam and args.evaluation is not pilot:
+        parser.error('choose only one evaluation set')
+    if (args.exam or args.evaluation is not pilot) and args.labels:
         parser.error('evaluation windows cannot be used for training')
     if (args.recipe in ('ordinary', 'paired')) != bool(args.positives):
         parser.error('--positives is required only for ordinary and paired training')

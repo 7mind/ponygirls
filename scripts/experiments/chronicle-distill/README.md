@@ -1,5 +1,7 @@
 # Chronicle annotation distillation pilot
 
+For the later 4B experiment with separate evidence selection and synopsis adapters, see [Evidence-first training](EVIDENCE.md).
+
 This standalone experiment asks whether a small instruction model can learn to separate work from runtime noise, find task changes, and produce compact annotations. It uses **only synthetic conversations**. It does not read Chronicle, change the indexer, or measure retrieval or Arc throughput. Independent models can flag factual discrepancies; they do not establish ground truth. Keep labels and adapters internal. Use a fresh private output directory outside the repository. Never point a model at private transcripts by substituting them for the fixtures.
 
 ## What counts

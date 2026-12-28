@@ -87,11 +87,13 @@ async function label({ registry, model }, reasoning, request) {
 
 async function main() {
   const [arm, out, split, source] = process.argv.slice(2);
-  const grading = new Map([['judge', []], ['judge-students', ['--students']], ['judge-paired', ['--paired']]]);
+  const grading = new Map([['judge', []], ['judge-students', ['--students']],
+    ['judge-paired', ['--paired']], ['judge-exam', ['--exam']]]);
   const review = grading.has(split);
   const models = review ? JUDGES : MODELS;
   const scripts = new Map([['pilot', './corpus.py'], ['paired', './corpus.py'],
-    ['train', './training.py'], ['contrast', './contrast.py']]);
+    ['train', './training.py'], ['contrast', './contrast.py'], ['scenes', './scenes.py'], ['exam', './scenes.py']]);
+  const reference = split === 'exam' && arm === 'reference';
   if (review) scripts.set(split, './judge.py');
   if (!models.has(arm) || !out || !scripts.has(split) || process.argv.length !== (review ? 6 : 5)) {
     throw Error('usage');
@@ -100,6 +102,8 @@ async function main() {
   const file = fileURLToPath(new URL(scripts.get(split), import.meta.url));
   const args = review ? [file, source, '--requests', arm, ...grading.get(split)] : [file, '--requests'];
   if (split === 'paired') args.push('--paired');
+  if (reference) args.push('--cases', out);
+  else if (split === 'exam') args.push('--exam');
   const raw = execFileSync('python3', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
   const requests = raw.trimEnd().split('\n').map(line => JSON.parse(line));
   if (!requests.length || requests.length > 512 || requests.some(r => Object.keys(r).sort().join() !== 'key,payload,system' ||
