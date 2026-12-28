@@ -3484,7 +3484,7 @@ export class Supervisor implements GateHost {
     if (rt.activeRun.generation !== envGen) {
       return { ok: false, code: "STALE_GENERATION", error: "STALE_GENERATION: execution generation superseded" };
     }
-    if (rt.activeRun.interruptRequested || rt.activeRun.settling || !rt.runnableLease || rt.activeRun.backgroundWait) {
+    if (rt.activeRun.interruptRequested || rt.activeRun.settling || rt.activeRun.backgroundWait) {
       return { ok: false, code: "NOT_RUNNING", error: "NOT_RUNNING: the generation is being interrupted" };
     }
     if (record.desiredLifecycle === "closed") {
@@ -3698,15 +3698,16 @@ export class Supervisor implements GateHost {
 
   private waitBackground(rt: AgentRuntime, run: ActiveRun, task: BackgroundTask, asked: number): Promise<BackgroundWake> {
     this.assertCanPark(rt);
-    if (task.runner.evidence) return this.park(rt, Promise.resolve<BackgroundWake>("ended"), run);
-    const timeout = this.cacheSafeTimeout(rt.record.id, asked);
     const pending = new Promise<BackgroundWake>(resolve => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const wake = (reason: BackgroundWake) => {
         clearTimeout(timer);
         resolve(reason);
       };
-      const timer = setTimeout(() => wake(timeout < asked ? "cache_window" : "timeout"), timeout);
       run.backgroundWait = { id: task.id, wake };
+      if (task.runner.evidence) return resolve("ended");
+      const timeout = this.cacheSafeTimeout(rt.record.id, asked);
+      timer = setTimeout(() => wake(timeout < asked ? "cache_window" : "timeout"), timeout);
     });
     return this.park(rt, pending, run).finally(() => { delete run.backgroundWait; });
   }

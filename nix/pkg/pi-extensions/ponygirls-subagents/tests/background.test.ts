@@ -221,6 +221,17 @@ test("spawn applies the smaller lifetime, refuses longer requests and holds the 
   }
 });
 
+test("wait_agent without background tasks preserves provider admission while parked", async t => {
+  const { sup, writer } = fixture(t, {});
+  const w = await writer("owner");
+  const pending = w.call("wait_agent", { cursor: sup.runStore.durableSeq() });
+  assert.equal(sup.admissionScheduler.runnableCount, 0);
+  const admission = await w.admit(sup);
+  sup.cancelCallerWaits(w.agentId);
+  assert.equal(JSON.parse((await pending).content).reason, "input");
+  assert.equal(admission.ok, true);
+});
+
 test("both waits release the only runnable lease while background work continues, then fairly reacquire", async t => {
   const { sup, writer, workers } = fixture(t, { schedulerLimits: { maxRunnable: 1 }, policy: { ...defaultSupervisorPolicy(), nesting: true, maxDepth: 2 } });
   const first = await writer("first");
