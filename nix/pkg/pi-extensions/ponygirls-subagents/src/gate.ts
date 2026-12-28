@@ -57,6 +57,10 @@ export interface GateCheckEvidence extends Omit<GateCheckResult, "cancelled"> {
 
 const RECORDED_CHECK_CHARS = 2000;
 
+function checkFailed(result: GateCheckResult): boolean {
+  return result.exitCode !== 0;
+}
+
 function recordedCheck(e: GateCheckEvidence): GateCheckEvidence {
   const output = e.output.slice(0, RECORDED_CHECK_CHARS);
   if (!e.streamed) return { id: e.id, exitCode: e.exitCode, output };
@@ -669,7 +673,7 @@ export class GateController {
           taskRunId: task.taskRunId,
           reviewId: task.reviewerIds.length === 1 ? review.reviewId : `${review.reviewId}/reviewer-${member.reviewerIndex + 1}`,
           candidateId: review.candidateId,
-          prompt: this.buildReviewPrompt(task, evidence, evidence.some((e) => e.exitCode !== 0), member.reviewerIndex),
+          prompt: this.buildReviewPrompt(task, evidence, evidence.some(checkFailed), member.reviewerIndex),
         });
       } catch (e) {
         this.executionFailed(member.reviewerId, (e as Error).message);
@@ -847,6 +851,13 @@ export class GateController {
   }
 
   private async verifyRequiredEvidence(task: GateTaskState, review: PanelReview, application: number): Promise<{ ok: true } | { ok: false; message: string } | null> {
+    const failed = task.evidence.find(e => e.round === task.roundsAdmitted && checkFailed(e));
+    if (failed) {
+      const end = [failed.exitCode === null ? "no exit code" : `exit ${failed.exitCode}`];
+      if (failed.streamed?.signal) end.push(`signal ${failed.streamed.signal}`);
+      if (failed.streamed?.timedOut) end.push("timed out");
+      return { ok: false, message: `required check ${failed.id} failed before review (${end.join(", ")})` };
+    }
     // Approval-time rechecks carry the same binding policy as admission checks.
     // Reachability note: post-H1, a newer run cannot start during live review,
     // so rechecks normally still target the reviewed run; terminal/interrupt
@@ -856,7 +867,7 @@ export class GateController {
       try {
         const res = await this.host.runCheck(task.agentId, task.taskRunId, check);
         if (res.cancelled) return null;
-        if (res.exitCode !== 0) {
+        if (checkFailed(res)) {
           return { ok: false, message: `required check ${check.id} failed (exit ${res.exitCode})` };
         }
       } catch (e) {
@@ -1210,7 +1221,7 @@ export function fingerprintSummary(f: WorkspaceFingerprint): string {
 }
 
 function bypassDetail(reason: string, evidence: Array<GateCheckEvidence & { round: number }>): string {
-  const failed = evidence.filter((e) => e.exitCode !== 0).slice(-5);
+  const failed = evidence.filter(checkFailed).slice(-5);
   const lines = [`bypass: ${reason}`];
   for (const e of failed) {
     lines.push(`unperformed/failed check ${e.id} (round ${e.round}, exit ${e.exitCode}): ${e.output.slice(0, 300)}`);
