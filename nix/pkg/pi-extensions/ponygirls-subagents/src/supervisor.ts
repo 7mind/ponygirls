@@ -52,6 +52,7 @@ import type {
   MailboxMessage,
   MessageId,
   MessageMode,
+  Notify,
   OperationId,
   PendingQuestion,
   QueuedTask,
@@ -80,6 +81,7 @@ import { AgentReferences, type ReadArgs } from "./references.ts";
 export type CallerId = AgentId | "governor" | "user";
 
 export interface SpawnParams {
+  notify?: Notify;
   tools?: string[];
   taskName: string;
   message: string;
@@ -538,6 +540,12 @@ function payloadDigest(payload: unknown): string {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 32);
 }
 
+function noticeSetting(value: unknown, code: "INVALID" | "RECOVERY_CORRUPT"): Notify {
+  if (value === undefined) return "outcome";
+  if (value === "none" || value === "failure" || value === "outcome") return value;
+  throw err(code, "notify must be outcome, failure or none");
+}
+
 function isGovernor(caller: CallerId): caller is "governor" | "user" {
   return caller === "governor" || caller === "user";
 }
@@ -566,6 +574,7 @@ export class Supervisor implements GateHost {
   private agents = new Map<AgentId, AgentRuntime>();
   private messages = new Map<MessageId, MailboxMessage>();
   private questions = new Map<MessageId, PendingQuestion>();
+  private readonly taskNotify = new Map<TaskRunId, Notify>();
   /** Exactly one terminal outcome per task run. */
   private terminalRuns = new Map<TaskRunId, { agentId: AgentId; outcome: string }>();
   /** External operation IDs whose usage was already accounted (exactly-once). */
@@ -812,6 +821,7 @@ export class Supervisor implements GateHost {
             instructionHash: instructionHash(b["instructions"] as InstructionSet),
             policyRevision: this.policy.revision,
             model: (b["model"] as ResolvedModel | null) ?? null,
+            notify: noticeSetting(b["notify"], "RECOVERY_CORRUPT"),
             // Journals written before result limits existed retain the default.
             resultLimit: typeof b["resultLimit"] === "number" ? b["resultLimit"] : RESULT_TEXT_MAX,
             currentTaskRunId: (b["taskRunId"] as string) ?? null,
@@ -999,6 +1009,7 @@ export class Supervisor implements GateHost {
             // Acceptance owns task intent; task.queued is only a projection.
             // A crash between these appends must not lose the accepted run.
             if (message.mode === "task" && message.taskRunId !== null && !rt.queue.some((q) => q.id === message.taskRunId)) {
+              if (b["notify"] !== undefined) this.taskNotify.set(message.taskRunId, noticeSetting(b["notify"], "RECOVERY_CORRUPT"));
               rt.queue.push({ id: message.taskRunId, agentId: rt.record.id, messageId, text: message.text, createdAt: r.at, replaces: null, dispatched: false, ...(gated ? { gated: true } : {}) });
               rt.record.pendingTaskIds.push(message.taskRunId);
             }
@@ -1684,7 +1695,8 @@ export class Supervisor implements GateHost {
   async spawn(caller: CallerId, params: SpawnParams, requestId: string, signal?: AbortSignal): Promise<SpawnResult> {
     const ownerRun = this.agents.get(caller)?.activeRun;
     const { result } = await this.serialized(async () => {
-      const digest = payloadDigest({ caller, params });
+      const notify = noticeSetting(params.notify, "INVALID");
+      const digest = payloadDigest({ caller, params: notify === "outcome" ? { ...params, notify: undefined } : params });
       const committed = this.replaySpawn(requestId, digest);
       if (committed) return { result: committed };
       const reservation = this.pendingSpawns.get(requestId);
@@ -1872,6 +1884,7 @@ export class Supervisor implements GateHost {
             policyRevision: this.policy.revision,
             model,
             resultLimit,
+            notify,
             currentTaskRunId: taskRunId,
             executionGeneration: 1,
             pendingTaskIds: [],
@@ -1903,6 +1916,7 @@ export class Supervisor implements GateHost {
             instructions,
             model,
             resultLimit,
+            ...(notify !== "outcome" ? { notify } : {}),
             gated: gateSpec !== null,
           });
           this.scheduler.commitAgentCreation(charged.reservation, agentId);
@@ -3734,6 +3748,7 @@ export class Supervisor implements GateHost {
       case "send_message":
         if (args["gate"] !== undefined) throw err("FORBIDDEN", "gated follow-ups require the governing session");
         return this.refs.sent(await this.sendMessage(caller, target(), str("mode") as MessageMode, str("message"), {
+          notify: args["notify"] as Notify | undefined,
           requestReply: args["request_reply"] === true ? true : undefined,
           replyTo: args["reply_to"] === undefined ? undefined : this.refs.resolve("message", str("reply_to")),
           model: args["model"] as SpawnParams["model"],
@@ -3758,6 +3773,7 @@ export class Supervisor implements GateHost {
         if (args["gate"] !== undefined || args["review"] !== undefined) throw err("FORBIDDEN", "only the governing session configures reviews");
         return this.refs.spawned(await this.spawn(caller, {
           taskName: str("task_name"),
+          notify: args["notify"] as Notify | undefined,
           tools: args["tools"] as SpawnParams["tools"],
           message: str("message"),
           profile: str("profile") as "reader" | "writer",
@@ -4363,11 +4379,14 @@ export class Supervisor implements GateHost {
     target: AgentId | "parent",
     mode: MessageMode,
     text: string,
-    opts: { requestReply?: boolean; replyTo?: MessageId; model?: SpawnParams["model"]; gate?: GateSpecInput },
+    opts: { notify?: Notify; requestReply?: boolean; replyTo?: MessageId; model?: SpawnParams["model"]; gate?: GateSpecInput },
     requestId: string,
   ): Promise<{ messageId: MessageId; taskRunId: TaskRunId | null }> {
     return this.serialized(async () => {
       this.sweepExpiredQuestions();
+      if (opts.notify !== undefined && (mode !== "task" || opts.replyTo !== undefined)) {
+        throw err("INVALID", "notify requires mode=task and cannot answer a question");
+      }
       if (opts.gate !== undefined) {
         if (!isGovernor(caller)) throw err("FORBIDDEN", "gated follow-ups require the governing session");
         if (mode !== "task" || opts.replyTo !== undefined || opts.model !== undefined) {
@@ -4389,14 +4408,17 @@ export class Supervisor implements GateHost {
       if (opts.replyTo !== undefined) {
         return this.answerQuestion(caller, from, to, opts.replyTo, text, requestId);
       }
-      const digest = payloadDigest({ caller, to, mode, text, opts });
+      const rt = to === "governor" ? null : this.agents.get(to)!;
+      if (rt && opts.notify !== undefined) this.checkControl(caller, rt.record);
+      const inherited = rt?.record.notify ?? "outcome";
+      const notify = opts.notify === undefined ? inherited : noticeSetting(opts.notify, "INVALID");
+      const digest = payloadDigest({ caller, to, mode, text, opts: notify === inherited ? { ...opts, notify: undefined } : opts });
       const prior = this.store.loadCommand(requestId);
       if (prior) {
         const b = prior.body as { messageId?: string; digest?: string; taskRunId?: string | null };
         if (prior.kind === "mailbox.accepted" && b.digest === digest && typeof b.messageId === "string") return { messageId: b.messageId, taskRunId: b.taskRunId ?? null };
         throw err("DUPLICATE_REQUEST", "conflicting reuse of requestId");
       }
-      const rt = to === "governor" ? null : this.agents.get(to)!;
       if (to === "governor" && mode !== "note") throw err("INVALID", "messages to the governing session are notes (optionally questions)");
       if (rt && rt.record.desiredLifecycle === "closed") throw err("CLOSED", "target is closed");
       if (rt && mode === "steer" && (!rt.activeRun || rt.record.observed !== "running")) {
@@ -4438,6 +4460,7 @@ export class Supervisor implements GateHost {
         text,
         taskRunId,
         requestReply: message.requestReply,
+        ...(mode === "task" && (notify !== "outcome" || notify !== inherited) ? { notify } : {}),
         model,
         deadlineAt,
         requestId,
@@ -4460,6 +4483,7 @@ export class Supervisor implements GateHost {
         ? { id: taskRunId!, agentId: to, messageId, text, createdAt: this.now(), replaces: null, dispatched: false, ...(gated ? { gated: true as const } : {}) }
         : null;
       if (rt && queued) {
+        if (notify !== inherited) this.taskNotify.set(queued.id, notify);
         rt.queue.push(queued);
         rt.record.pendingTaskIds.push(queued.id);
         rt.record.detail = "task queued: acceptance persistence interrupted; explicit recovery may be required";
