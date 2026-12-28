@@ -710,7 +710,7 @@ export class Supervisor implements GateHost {
         },
       );
       this.workspace = options.workspace ?? new GitWorkspaceManager();
-      this.observations = new RunObservations(options.workspaceObserver ?? new ProcessWorkspaceObserver(hostEnv["PATH"] ?? "/usr/bin:/bin"));
+      this.observations = new RunObservations(options.workspaceObserver ?? new ProcessWorkspaceObserver(hostEnv));
       this.epoch = randomUUID();
       this.gate = new GateController(this);
       this.opts = options;

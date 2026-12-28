@@ -336,7 +336,10 @@ who made the change, that it is correct or that a check passed.
   base-to-head committed delta. Renames count both paths; a dirty reversal
   of a commit still counts. Git-visible mode changes, deletions and submodule
   entries count, ignored-only files and promised-only outputs do not. This
-  does not replace the gate's independent candidate fingerprint.
+  does not replace the gate's independent candidate fingerprint. System,
+  user and repository Git configuration still apply: ignore rules (including
+  `.git/info/exclude`) can hide untracked files, and configured clean filters
+  can run during status. A clean tree is not a complete filesystem inventory.
 - If scoped, `outsideScope` lists the first 20 sorted unmatched paths, escaped
   and shortened to 256 characters each. `outsideOmitted` counts the rest.
   Empty scope matches nothing. Match before display escaping or shortening.

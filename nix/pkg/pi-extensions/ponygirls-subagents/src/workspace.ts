@@ -114,9 +114,9 @@ export function stagedWorktreeLeaf(leaf: string): { base: string; agentId: strin
 }
 
 /** Host environment without inherited GIT_* overrides. */
-function gitEnv(): Record<string, string> {
+export function gitEnv(host: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
+  for (const [k, v] of Object.entries(host)) {
     if (v !== undefined && !k.startsWith("GIT_")) env[k] = v;
   }
   env["GIT_OPTIONAL_LOCKS"] = "0";
@@ -124,7 +124,7 @@ function gitEnv(): Record<string, string> {
 }
 
 function runGit(args: string[], cwd: string): { ok: true; out: string } | { ok: false; message: string } {
-  const r = spawnSync("git", [...GIT_HARDENING, ...args], { cwd, env: gitEnv(), encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
+  const r = spawnSync("git", [...GIT_HARDENING, ...args], { cwd, env: gitEnv(process.env), encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
   if (r.error) return { ok: false, message: (r.error as Error).message };
   if (r.status !== 0) return { ok: false, message: (r.stderr ?? "").trim() || `git exited ${r.status}` };
   return { ok: true, out: r.stdout ?? "" };

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
+import { gitEnv } from "./workspace.ts";
 import type { RunTasks } from "./run-tasks.ts";
 import type { AgentRecord, GitTree, TaskRunId } from "./types.ts";
 
@@ -40,23 +41,29 @@ export class InMemoryWorkspaceObserver implements WorkspaceObserver {
 const MAX_OBSERVATION_BYTES = 64 * 1024;
 
 export class ProcessWorkspaceObserver implements WorkspaceObserver {
-  private readonly path: string;
-  constructor(path: string) {
-    this.path = path.split(":").filter(isAbsolute).join(":");
+  private readonly env: Record<string, string>;
+
+  constructor(host: Record<string, string>) {
+    this.env = gitEnv(host);
+    this.env.PATH = (host.PATH ?? "/usr/bin:/bin").split(":").filter(isAbsolute).join(":");
+    this.env.GIT_TERMINAL_PROMPT = "0";
+    this.env.GIT_NO_LAZY_FETCH = "1";
+    // Preserve Git's configuration sources, not options for launching the Node helper.
+    delete this.env.NODE_OPTIONS;
   }
 
   async observe(input: ObservationInput, signal: AbortSignal): Promise<WorkspaceFacts> {
     signal.throwIfAborted();
     const request = JSON.stringify(input);
     // Empty PATH would search the writer's current directory for git.
-    if (!this.path || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.git.baseCommit) || Buffer.byteLength(request) > MAX_OBSERVATION_BYTES) {
+    if (!this.env.PATH || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.git.baseCommit) || Buffer.byteLength(request) > MAX_OBSERVATION_BYTES) {
       throw new Error("unavailable workspace");
     }
     const helper = fileURLToPath(new URL("./observe-workspace.ts", import.meta.url));
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [helper], {
         detached: true, stdio: ["pipe", "pipe", "ignore"],
-        env: { PATH: this.path, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_LAZY_FETCH: "1" },
+        env: this.env,
       });
       const stop = () => {
         if (child.pid && child.exitCode === null && child.signalCode === null) {

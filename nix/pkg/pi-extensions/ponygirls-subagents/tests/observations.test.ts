@@ -90,7 +90,7 @@ test("same Git head can be clean or dirty; overflow and hostile names remain cou
   const { dir, repo, base } = checkout();
   const wt = new GitWorkspaceManager().allocateWriter("repo", repo, base, join(dir, "writers"));
   const input = { git: { workTree: wt.worktreePath, gitDir: wt.gitDir, baseCommit: base }, shared: false };
-  const observer = new ProcessWorkspaceObserver(dirname(resolveExe("git")));
+  const observer = new ProcessWorkspaceObserver({ PATH: dirname(resolveExe("git")) });
   const signal = AbortSignal.timeout(5000);
   assert.deepEqual(await observer.observe(input, signal), { base, head: base, shared: false, dirty: 0, changed: 0 });
   for (let i = 0; i < 25; i++) writeFileSync(join(wt.worktreePath, `untracked-${i}`), "new");
@@ -106,6 +106,24 @@ test("same Git head can be clean or dirty; overflow and hostile names remain cou
   await assert.rejects(observer.observe(input, signal));
 });
 
+test("an untracked path ignored only by the user's Git configuration is not dirty or outside scope", async () => {
+  const { dir, repo, base } = checkout();
+  const wt = new GitWorkspaceManager().allocateWriter("repo", repo, base, join(dir, "writers"));
+  const input = { git: { workTree: wt.worktreePath, gitDir: wt.gitDir, baseCommit: base }, shared: false, scope: [] };
+  const home = join(dir, "home");
+  mkdirSync(home);
+  const observer = new ProcessWorkspaceObserver({ PATH: dirname(resolveExe("git")), HOME: home, GIT_CONFIG_GLOBAL: "/dev/null" });
+  const signal = AbortSignal.timeout(OBSERVATION_DEADLINE_MS);
+  writeFileSync(join(wt.worktreePath, "private-artifact"), "not tracked");
+  assert.deepEqual((await observer.observe(input, signal)).outsideScope, ["private-artifact"]);
+  writeFileSync(join(home, "excludes"), "private-artifact\n");
+  writeFileSync(join(home, ".gitconfig"), "[core]\n  excludesFile = ~/excludes\n");
+  const facts = await observer.observe(input, signal);
+  assert.equal(facts.dirty, 0);
+  assert.equal(facts.changed, 0);
+  assert.deepEqual(facts.outsideScope, []);
+});
+
 function observed(sup: Supervisor, run: string): TaskFacts | undefined {
   const records = sup.runStore.readSince(0, 1000).records.filter(r => r.kind === "task.facts" && r.body.taskRunId === run);
   assert.ok(records.length <= 1);
@@ -115,7 +133,7 @@ function observed(sup: Supervisor, run: string): TaskFacts | undefined {
 test("a relative Git search path never runs a writer-supplied executable", async () => {
   const { repo, base } = checkout();
   writeFileSync(join(repo, "git"), "#!/bin/sh\n: > invoked\nexit 1\n", { mode: 0o755 });
-  const observer = new ProcessWorkspaceObserver(".:bin");
+  const observer = new ProcessWorkspaceObserver({ PATH: ".:bin" });
   const input = { git: { workTree: repo, gitDir: join(repo, ".git"), baseCommit: base }, shared: true };
   await assert.rejects(observer.observe(input, AbortSignal.timeout(OBSERVATION_DEADLINE_MS)));
   assert.equal(existsSync(join(repo, "invoked")), false);
