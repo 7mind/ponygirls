@@ -788,9 +788,20 @@ export class GateController {
     return task.feedback.filter((f) => round === null || f.round === round).sort((a, b) => a.round - b.round || a.reviewerIndex - b.reviewerIndex);
   }
 
-  reviewStopFailed(taskRunId: TaskRunId): void {
+  async reviewStopFailed(taskRunId: TaskRunId, failedReviewer: AgentId): Promise<void> {
     const task = this.tasks.get(taskRunId);
-    if (task && !task.terminal) this.terminateQuietly(task, "gate_error", "reviewer command stop or copy cleanup unconfirmed");
+    if (!task || task.terminal) return;
+    // Fence every member now, but do not publish the terminal or pump the writer's queue until
+    // peer cancellations finish. The initiating drain is awaiting this method, not vice versa.
+    task.terminal = "gate_error";
+    task.review = null;
+    void this.host.cancelReviewer(failedReviewer);
+    await Promise.all(task.reviewerIds.filter(id => id !== failedReviewer).map(id => this.host.cancelReviewer(id)));
+    try {
+      this.host.settleGatedTask(task.agentId, task.taskRunId, "gate_error", "reviewer command stop or copy cleanup unconfirmed");
+    } catch {
+      // As in terminateQuietly, the store already reports its failure.
+    }
   }
 
   report(taskRunId: TaskRunId): { text: string; count: number } {

@@ -6334,7 +6334,7 @@ export class Supervisor implements GateHost {
         if (copy.copied) await this.reviewCopies.remove(rt.record.id);
       }
     };
-    rt.reviewDrain = retire().catch(() => this.gate.reviewStopFailed(run.taskRunId)).finally(() => {
+    rt.reviewDrain = retire().catch(() => this.gate.reviewStopFailed(run.taskRunId, rt.record.id)).finally(() => {
       delete run.review;
       delete rt.reviewDrain;
     });

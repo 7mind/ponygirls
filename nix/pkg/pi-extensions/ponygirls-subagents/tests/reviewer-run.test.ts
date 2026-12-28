@@ -453,3 +453,45 @@ test("verdict and reopen remove nonempty restricted directories without changing
   t.after(() => reopened.sup.shutdown());
   removed();
 });
+
+test("uncertain stop fences the panel and joins the peer command before settlement or successor dispatch", async t => {
+  const h = fixture(t);
+  const a = await h.sup.spawn("governor", { ...writer, gate: { reviewers: [running, running] } }, "panel");
+  const main = h.workers[0]!;
+  const next = await h.sup.sendMessage("governor", a.agentId, "task", "next", {}, "next");
+  main.settle();
+  const first = await reviewer(h, a.taskRunId, 0, 1);
+  const peer = await reviewer(h, a.taskRunId, 1, 1);
+  const firstStop = Promise.withResolvers<void>();
+  const peerStop = Promise.withResolvers<void>();
+  const peerCancelling = Promise.withResolvers<void>();
+  const host = h.executors.host;
+  host.handler = async spec => {
+    await (spec.cwd === first.init!.workdir ? firstStop : peerStop).promise;
+    return { exitCode: 0, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "" };
+  };
+  host.cancel = async id => {
+    if (id === host.specs[0]!.operationId) {
+      firstStop.resolve();
+      throw new Error("unconfirmed");
+    }
+    peerCancelling.resolve();
+    await peerStop.promise;
+  };
+  const jobs = [first, peer].map(w => w.call("bash", { command: "work" }));
+  assert.equal((await first.decide(approve("candidate-1"))).isError, false);
+  await peerCancelling.promise;
+  try {
+    assert.equal((await peer.decide(approve("candidate-1"))).isError, true);
+    assert.deepEqual(terminals(h.sup, a.taskRunId), []);
+    assert.equal(main.taskRunId, a.taskRunId);
+    assert.ok(existsSync(String(peer.init!.workdir)));
+  } finally {
+    peerStop.resolve();
+    await Promise.all(jobs);
+  }
+  await until(() => main.taskRunId === next.taskRunId);
+  assert.deepEqual(terminals(h.sup, a.taskRunId), ["gate_error"]);
+  assert.ok(!existsSync(String(peer.init!.workdir)));
+  assert.equal(h.sup.gateController.inspect(a.taskRunId)!.feedback.length, 1);
+});
