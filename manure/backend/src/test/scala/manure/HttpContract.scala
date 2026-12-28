@@ -944,6 +944,58 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       "next=" -> refusal(wire.ErrorCode.InvalidPath),"next" -> refusal(wire.ErrorCode.InvalidPath),"x=1&x=2" -> refusal(wire.ErrorCode.BadEnvelope))
       .traverse_((fields,expected) => answered(fields).map(assertEquals(_,expected,fields)))
   yield () }}
+  private def posted(h: Http,path: String,body: Array[Byte],cookie: Option[String] = None): IO[org.http4s.Response[IO]] =
+    val json = request(Method.POST,path,None,Some(Api)).withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
+    h.app.run(cookie.fold(json)(withCookie(json,_)))
+  private def envelope(c: wire.Command): Array[Byte] =
+    Exact.utf8(CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(commandRequestId,"1.0.0",c)).noSpaces)
+  private def envelope(c: wire.ContentCommand): Array[Byte] =
+    Exact.utf8(CurrentWire.encode(wire.ContentEnvelope.codecJson,wire.ContentEnvelope(commandRequestId,"1.0.0",c)).noSpaces)
+  test("a JSON body of bytes that are not UTF-8 is a bad request on both routes that read one, and spends nothing: a byte that no UTF-8 holds and a " +
+    "character cut short, after the envelope and inside its last string") { leg.resource.use { f =>
+    // One unlock and one mutation a minute: a refused body that counted as either would leave none for the password or for the session's logout.
+    val h = app(f,_.copy(unlockRatePerMinute=1,rateLimitPerMinute=1))
+    val inString = (more: Int) => (valid: Array[Byte]) => valid.patch(valid.lastIndexOf('"'.toByte),Array(more.toByte),0)
+    val broken = Vector[(String,Array[Byte] => Array[Byte])]("<0xFF> after the envelope" -> (_ :+ 0xff.toByte),"<0xFF> in a string" -> inString(0xff),
+      "the first byte of two after the envelope" -> (_ :+ 0xc3.toByte),"the first byte of two in a string" -> inString(0xc3))
+    for
+      session <- browserCookie(h)
+      external <- f.artifacts.init(f.identity,InitUpload("external",ArtifactKind.Directory,Visibility.External,Vector.empty,None,Vector.empty,None,None))
+      _ <- f.artifacts.finish(f.identity,external.artifact.id)
+      internal <- site(f,Visibility.Internal)
+      id = internal.artifact.id
+      value <- f.artifacts.createGrant(f.identity,id)
+      held <- f.artifacts.createGrant(f.identity,id).flatMap(f.artifacts.redeem(id,_)).map(grant => s"mgrant-dev-$id=${grant._1}")
+      // Each route with the envelope of its work as `sent` leaves it: the work is done unless the body is refused.
+      logout = (sent: Array[Byte] => Array[Byte]) => posted(h,"/api/current",sent(envelope(wire.Command.Logout())),Some(session))
+      unlock = (sent: Array[Byte] => Array[Byte]) =>
+        posted(h,s"/view/${external.artifact.id}/__manure/current",sent(envelope(wire.ContentCommand.Unlock(external.externalPassword.get))))
+      redeem = (sent: Array[Byte] => Array[Byte]) => posted(h,s"/view/$id/__manure/current",sent(envelope(wire.ContentCommand.RedeemGrant(value))))
+      leave = (sent: Array[Byte] => Array[Byte]) => posted(h,s"/view/$id/__manure/current",sent(envelope(wire.ContentCommand.Logout())),Some(held))
+      routes = Vector("/api/current Logout" -> logout,"/__manure/current Unlock" -> unlock,"/__manure/current RedeemGrant" -> redeem,"/__manure/current Logout" -> leave)
+      _ <- broken.traverse_ { (name,sent) => routes.traverse_ { (route,post) =>
+        post(sent).flatMap(r => refusalOf(r).map(refusal => assertEquals((refusal,headerOf(r,"Retry-After")),(refused(400,wire.ErrorCode.BadEnvelope),Option.empty[String]),s"$route $name")))
+      } }
+      // Nothing was spent: the grant of the refused logouts reads its page, and each envelope as it is does its work, the session's logout last.
+      after <- Vector(h.app.run(withCookie(request(Method.GET,s"/view/$id/nested/secret.md"),held)),unlock(identity),redeem(identity),logout(identity))
+        .traverse(_.flatMap(r => r.body.compile.drain.as(r.status.code)))
+      _ <- IO(assertEquals(after,Vector(200,200,200,200)))
+    yield ()
+  }.unsafeRunSync() }
+  test("a JSON body that is UTF-8 is judged as the text it is, on both routes: no text at all, text that is no JSON and a byte-order mark before the " +
+    "envelope are bad-envelope; JSON without this version is unsupported-version, and with it and nothing else bad-envelope") { run { (f,h) => for
+    a <- site(f,Visibility.Public)
+    routes = Vector("/api/current" -> envelope(wire.Command.Version()),s"/view/${a.artifact.id}/__manure/current" -> envelope(wire.ContentCommand.GetManifest()))
+    refusal = (code: wire.ErrorCode) => (400,Option(code))
+    bodies = (valid: Array[Byte]) => Vector(("the envelope",valid,(200,Option.empty[wire.ErrorCode])),
+      ("no text",Array.emptyByteArray,refusal(wire.ErrorCode.BadEnvelope)),("{",Exact.utf8("{"),refusal(wire.ErrorCode.BadEnvelope)),
+      ("a byte-order mark and the envelope",Exact.utf8("\ufeff") ++ valid,refusal(wire.ErrorCode.BadEnvelope)),
+      ("[]",Exact.utf8("[]"),refusal(wire.ErrorCode.UnsupportedVersion)),
+      ("the version alone",Exact.utf8("""{"apiVersion":"1.0.0"}"""),refusal(wire.ErrorCode.BadEnvelope)))
+    _ <- routes.traverse_ { (path,valid) => bodies(valid).traverse_ { (name,body,expected) =>
+      posted(h,path,body).flatMap(refusalOf).map(answer => assertEquals((answer._1,answer._2),expected,s"$path $name"))
+    } }
+  yield () }}
   test("the unlock throttle counts per artifact and client: behind the trusted proxy a client that spent its attempts leaves another judged by its password, " +
     "and is itself judged by its password on another artifact; an IPv6 /64 is one client, two IPv4 addresses are two; without a trusted proxy the socket " +
     "peer's bucket counts") { run { (f,h) =>

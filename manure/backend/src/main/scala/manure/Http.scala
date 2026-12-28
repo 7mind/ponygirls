@@ -155,7 +155,9 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
       req.body.take(1).compile.last.flatMap(first => IO(Require(first.isEmpty, "bad-envelope")))
   private def readJson(req: Request[IO]): IO[io.circe.Json] =
     IO(Require(header(req,"Content-Type").exists(_.split(";",2)(0).trim == "application/json"), "bad-envelope")) *>
-      body(req,config.limits.maxRequestBodyBytes).map(b => CurrentWire.parse(Exact.string(b)))
+      body(req,config.limits.maxRequestBodyBytes).map { bytes =>
+        CurrentWire.parse(try Exact.string(bytes) catch case _: java.nio.charset.CharacterCodingException => throw DomainError("bad-envelope"))
+      }
   private def accountPath(req: Request[IO]): Boolean =
     val path = req.uri.path.renderString
     path == "/api/account/v1" || path.startsWith("/api/account/v1/")
