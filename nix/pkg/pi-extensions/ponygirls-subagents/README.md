@@ -725,9 +725,9 @@ A name selects an executable in the working tree's `.pi/digests/`, then
 in the user's agent directory under `digests/`, then the shipped `bazel`
 or `junit`. A slash selects an absolute or cwd-relative path. Lookup and
 execution use the writer's `bash` permissions, including its sandbox.
-The helper needs the supervisor's Node in that view or a Node 22+ with
-TypeScript execution enabled on its `PATH`; otherwise it falls back to
-the tail with a diagnostic. `wait` and `terminate` return `digest: {source:"digester", digester, text}`
+The helper needs Node 22+ with TypeScript execution enabled. It tries the
+supervisor's Node in that view, then the job's `PATH`; otherwise it falls
+back to the tail with a diagnostic. `wait` and `terminate` return `digest: {source:"digester", digester, text}`
 on success. On failure they return the rolling `tail` and
 `digest: {source:"tail", digester, note}`. Trust the exit evidence, not
 this text. The digester runs once; wait again if `phase` is `digesting`.

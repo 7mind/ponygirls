@@ -33,15 +33,18 @@ const DIGEST_FILES = [HELPER, "task-digest/index.ts", "task-digest/executor.ts",
   "task-digest/shipped/bazel", "task-digest/shipped/junit"];
 
 // Select the runtime inside the view: neither the supervisor's executable nor a PATH entry
-// should cause a new runtime bind. The preferred Node already runs the extension.
+// should cause a new runtime bind. The supervisor may have started with different Node flags.
 const RUN_HELPER = `
+compatible_node() {
+  [[ -f "$1" && -x "$1" ]] &&
+    "$1" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 && process.features.typescript ? 0 : 1)' >/dev/null 2>&1
+}
 preferred=$1
 shift
-if [[ -f "$preferred" && -x "$preferred" ]]; then exec "$preferred" "$@"; fi
+if compatible_node "$preferred"; then exec "$preferred" "$@"; fi
 IFS=: read -r -a dirs <<< "$PATH"
 for dir in "\${dirs[@]}"; do
-  [[ "$dir" == /* && -f "$dir/node" && -x "$dir/node" ]] || continue
-  if "$dir/node" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 && process.features.typescript ? 0 : 1)' >/dev/null 2>&1; then
+  if [[ "$dir" == /* ]] && compatible_node "$dir/node"; then
     exec "$dir/node" "$@"
   fi
 done

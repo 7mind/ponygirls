@@ -180,7 +180,7 @@ for (const mask of ["hide", "aliased hide", "aliased storage"]) for (const rebou
   });
 }
 
-for (const available of [false, true]) test(`hidden supervisor Node uses only a compatible interpreter already in the sandbox (available: ${available})`, async t => {
+for (const [preferred, available] of [["hidden", false], ["hidden", true], ["incompatible", true]] as const) test(`${preferred} supervisor Node uses only a compatible interpreter already in the sandbox (available: ${available})`, async t => {
   const exec = new BwrapToolExecutor();
   if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
   const dir = testDir("sa-digest-runtime-"), alternate = join(dir, "alternate");
@@ -194,6 +194,11 @@ for (const available of [false, true]) test(`hidden supervisor Node uses only a 
   caller.sandbox!.readOnlyRoots = available ? [incompatible, alternate] : [incompatible];
   const check = await broker.execute(caller, { tool: "bash", args: { command: `[[ ! -x "${process.execPath}" && -x "${incompatible}/node" ]] && ${available ? `"${alternate}/node" -v` : "true"}` } });
   assert.equal(check.exitCode, 0, check.stderr);
+  if (preferred === "incompatible") {
+    // Substitute an executable that cannot run TypeScript, leaving the view and the real launch untouched.
+    const run = exec.exec.bind(exec);
+    exec.exec = spec => run({ ...spec, argv: spec.argv.map(arg => arg === process.execPath ? join(incompatible, "node") : arg) });
+  }
   const task = await launch("echo 'INFO: Build completed successfully, 1 total action'", "bazel");
   await task.committed;
   const result = task.digest!.result!;
