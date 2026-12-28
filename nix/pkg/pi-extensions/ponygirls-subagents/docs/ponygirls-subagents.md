@@ -246,6 +246,50 @@ dirty/untracked files and explicit promised outputs (content and mode);
 exceeding the file cap fails closed instead of silently partial.
 - Git required for writer worktrees.
 
+## Writer background tasks
+
+Only an ordinary writer with the shell grant gets `bg_task`. No external
+grant, including a wildcard, can delegate the governing session's `bg_task`.
+Commands run through the same executor and view as `bash`; there is no
+`cwd`, notification or arbitrary signal option. A task belongs to one
+execution generation. Its decimal `background` reference is session-scoped,
+not authority: another agent, a later task or a repair generation cannot use
+it. See [examples](../README.md#writer-background-tasks).
+
+- `spawn`: supply a label (up to 128 bytes) and command (up to 32 KiB).
+  Four running tasks per writer, 16 per supervisor; two hours maximum,
+  shortened with a positive `timeout_ms`. `terminate` requests a stop and
+  joins it. `list` pages newest first (up to 20, continue with `nextCursor`
+  as `cursor`).
+- `wait`: no model request or runnable lease while parked. `reason` is
+  `ended`, `timeout` (default wait 30 seconds), `cache_window`, `steer` or
+  `interrupt`. An abort may discard the reply. A shortened wait uses the
+  latest provider request and the [same cache heuristic as wait_agent](../README.md#waits-and-the-prompt-cache);
+  fair lease reacquisition may delay delivery. Wait again if still running.
+  A task does not block `wait_agent` or send completion notices.
+- `logPath` is a private file under the session root, outside the worktree;
+  the supervisor binds just that generation's log directory read-only in
+  its sandbox tool views. Logs are retained with the session. Use `read`,
+  `grep` or `bg_task read` (byte `offset`, `limit` up to 8192, continue at
+  `nextOffset`). The supervisor drains stdout and stderr in arrival order,
+  keeping at most 16 MiB per log. Later bytes are dropped (`logCut:true`)
+  but still feed the tail (last 2 KiB, at most 30 lines). This bounds
+  captured output, not unrelated writes by a host command. Exit code or
+  signal, timeout, termination and duration are independent of log text.
+- On settlement (before gate capture), worker loss, interrupt, close,
+  recovery and shutdown the broker stops outstanding tasks. A compatible
+  `/reload` retains the supervisor and tasks. A policy change, expired
+  handoff or quit stops them before releasing journal ownership. Confirmation
+  requires executor close and no live group members (sandbox: death of the
+  PID namespace). A host child leaving the process group escapes tracking;
+  do not daemonize. A stop unconfirmed after five seconds is uncertain.
+- Only launch intent and the observed outcome are journaled, not a command
+  to replay. A supervisor crash may leave host processes alive. An intent
+  without confirmed outcome makes the lost generation `uncertain` and
+  quarantines the writer against replacement execution. Inspect processes,
+  logs and workspace before starting a replacement elsewhere; never signal
+  a guessed PID.
+
 ## Results
 
 A task run's result is the final assistant text of its last generation.

@@ -673,6 +673,41 @@ that preempts the parent's settlement waits), `wait_agent` (releases its
 runnable slot while waiting), `list_agents`, and `read_agent`. Reviewers
 hold only the read tools plus `submit_gate_decision`.
 
+### Writer background tasks
+
+A writer with `bash` can instead use `bg_task` for long commands or to keep
+working while a command runs. This is a reserved child tool, never the
+similarly named governing-session tool, even under `allowedTools: ["*"]`.
+Readers and managed reviewers cannot use it. Tasks have the same working
+directory, shell, environment, filesystem and network access as `bash`.
+
+```text
+bg_task {action:"spawn", label:"tests", command:"./run-tests.sh"}
+bg_task {action:"wait", id:"42", timeout_ms:3600000}
+bg_task {action:"read", id:"42", offset:0, limit:8192}
+bg_task {action:"list"}
+bg_task {action:"terminate", id:"42"}
+```
+
+Use the returned string `id`. At most four tasks per writer and 16 across
+the supervisor run simultaneously. Tasks last at most two hours (give
+`spawn` a smaller `timeout_ms` to shorten it). `wait` gives up the runnable
+slot until completion, the requested timeout (default 30 seconds), the
+[prompt cache window](#waits-and-the-prompt-cache), a steer or an interrupt.
+Check `reason` and `state`; wait again if still running. No completion
+notice wakes the governor. Exit evidence comes from the executor. The
+combined log (`logPath`, also accessible with `read` and `grep`) keeps the
+first 16 MiB. `logCut` marks overflow; the returned tail still follows the
+actual end, up to 2 KiB and 30 lines.
+
+Tasks stop at the end of the writer's turn (generation), on interruption,
+close, recovery or supervisor shutdown. Compatible `/reload` keeps the same
+owner and tasks; a policy-changing reload or expired handoff stops them.
+On the host, stay in the original process group: processes that leave it
+escape cleanup. After a supervisor crash host processes can remain alive;
+unconfirmed effects make the lost run uncertain and quarantine the writer.
+See [task lifetime and recovery](docs/ponygirls-subagents.md#writer-background-tasks).
+
 ### Delegated governing-session tools (MCP etc)
 
 Host-isolated children (`none`/`worktree`; readers and writers alike) may
