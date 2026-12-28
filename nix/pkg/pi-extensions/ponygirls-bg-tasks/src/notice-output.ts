@@ -127,6 +127,12 @@ async function prepare(output: NoticeOutput, entries: Preparation[], timers: Tim
   for (const [i, choice] of choices.entries()) {
     const { heading } = entries[i];
     if (Buffer.byteLength(heading + choice.body) > BATCH_BYTES) choice.body = UNAVAILABLE;
+    const minimum = Buffer.byteLength(heading + (choice.fresh ? OMITTED : choice.body));
+    if (bytes + minimum > BATCH_BYTES) {
+      // A replayed block forced a new batch. Fresh output can use its remaining space.
+      bytes = 0;
+      omit = false;
+    }
     if (choice.fresh) {
       const reserve = entries.slice(i + 1).reduce((sum, next) => sum + Buffer.byteLength(next.heading + OMITTED), 0);
       if (omit || bytes + Buffer.byteLength(heading + choice.body) + reserve > BATCH_BYTES) {

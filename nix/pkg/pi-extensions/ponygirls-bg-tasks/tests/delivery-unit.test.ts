@@ -541,14 +541,16 @@ test("previously shown blocks split across notices instead of shrinking on repla
   const f = setup(t);
   const tasks = await Promise.all(["A", "B"].map(label => completed(f.backend, label)));
   for (const task of tasks) f.output.saved.set(f.backend.logPath(task), task.label.repeat(12000));
+  const extra = await completed(f.backend, "fresh");
   f.dispatcher.attach(f.backend);
   await flush();
-  for (const task of tasks) {
-    assert.deepEqual(f.sent[0].details.events.map(e => e.taskId), [task.id]);
-    assert.ok(f.sent[0].content[1].text.endsWith(task.label.repeat(12000)));
-    await run(f, "completed", true);
-  }
-  assert.equal(f.output.calls.length, 0);
+  assert.deepEqual(f.sent[0].details.events.map(e => e.taskId), [tasks[0].id]);
+  assert.ok(f.sent[0].content[1].text.endsWith("A".repeat(12000)));
+  await run(f, "completed", true);
+  assert.deepEqual(f.sent[0].details.events.map(e => e.taskId), [tasks[1].id, extra.id]);
+  assert.ok(f.sent[0].content[1].text.includes("B".repeat(12000)));
+  assert.ok(f.sent[0].content[1].text.endsWith("fresh"));
+  assert.deepEqual(f.output.calls.map(c => c.task.id), [extra.id]);
 });
 
 test("preparation respects mute, enable and cancellation before submission", async t => {
