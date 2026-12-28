@@ -165,8 +165,9 @@ const HISTORY_LINE_MAX = 512;
 
 export function renderHistory(source: HistorySource, cursor: number, limit: number): string {
   const end = source.store.durableSeq();
+  if (cursor > end) throw err("INVALID", `cursor ${cursor} exceeds journal end ${end}`);
   const lines: string[] = [];
-  let room = TOOL_RESULT_MAX - `cursor=${Math.max(cursor, end)} end=false`.length;
+  let room = TOOL_RESULT_MAX - `cursor=${end} end=false`.length;
   let left = HISTORY_SCAN_MAX;
   while (cursor < end) {
     // Never prefetch a record we cannot consume, even if every record produces a line.
@@ -186,6 +187,6 @@ export function renderHistory(source: HistorySource, cursor: number, limit: numb
       room -= line.length + 1;
     }
   }
-  lines.push(`cursor=${cursor} end=${cursor >= end}`);
+  lines.push(`cursor=${cursor} end=${cursor === end}`);
   return lines.join("\n");
 }

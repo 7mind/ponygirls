@@ -68,8 +68,10 @@ test("default JSON is unchanged; child text views address exactly self, parent a
   }
   const questions = list(sup, "history").lines.map(line => fields(line).question).filter(Boolean);
   assert.deepEqual(questions, ["asked", "answered"]);
-  for (const args of [{ view: "other" }, { view: "history", cursor: -1 }, { view: "history", limit: 0 }]) {
-    assert.equal((await worker.call("list_agents", args)).isError, true);
+  for (const args of [{ view: "other" }, { view: "history", cursor: -1 }, { view: "history", limit: 0 }, { limit: 1 }, { view: "units", cursor: 0 }]) {
+    const reply = await worker.call("list_agents", args);
+    assert.equal(reply.isError, true);
+    assert.match(reply.content, /^INVALID:/);
   }
 });
 
@@ -98,6 +100,12 @@ for (const backend of ["file", "memory"]) test(`${backend}: a silent journal pag
   assert.equal(two.lines[0]!.split(" ")[3], b.kind);
   assert.equal(Number(two.footer.cursor), b.seq);
   assert.equal(two.footer.end, "true");
+  const end = list(sup, "history", { cursor: b.seq });
+  assert.deepEqual(end.lines, []);
+  assert.deepEqual(end.footer, two.footer);
+  assert.throws(() => sup.listAgents("governor", { view: "history", cursor: b.seq + 1 }), {
+    code: "INVALID", message: new RegExp(`\\b${b.seq}\\b`),
+  });
 });
 
 function unit(sup: Supervisor, name: string) {

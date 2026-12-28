@@ -393,7 +393,9 @@ list_agents(view="history", cursor=80, limit=1)
 cursor=85 end=false
 ```
 
-History starts after `cursor` (default 0), oldest first. It includes spawns
+Only `view="history"` accepts `cursor` and `limit`. History starts after
+`cursor` (default 0), oldest first. A cursor at the journal end returns no
+events; one beyond it is refused with the current end. History includes spawns
 (initial task acceptance for ordinary agents), follow-up task acceptance,
 questions and answers, gate registration, round admission with candidate,
 check counts, reviewer verdicts or failures, run endings including gate ends,

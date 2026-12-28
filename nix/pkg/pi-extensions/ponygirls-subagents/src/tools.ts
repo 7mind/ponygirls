@@ -406,6 +406,9 @@ export function listParameters<S>(T: TypeBuilder<S>): S {
 export type ListArgs = { view: "units" } | { view: "history"; cursor: number; limit: number };
 
 export function listArgs(args: Record<string, unknown>): ListArgs | null {
+  if (args.view !== "history" && (args.cursor !== undefined || args.limit !== undefined)) {
+    throw err("INVALID", "cursor and limit require view=history");
+  }
   if (args.view === undefined) return null;
   if (args.view === "units") return { view: "units" };
   if (args.view !== "history") throw err("INVALID", "view must be units or history");

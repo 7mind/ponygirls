@@ -647,6 +647,11 @@ test("governing list views return plain text with the JSON tree's agent referenc
     return result.content[0]!.text;
   };
   await ext.handlers.get("session_start")!({}, ext.ctx);
+  for (const args of [{ cursor: 0 }, { view: "units", limit: 1 }]) {
+    const reply = await ext.tools.get("list_agents")!("bounds", args, undefined, undefined, ext.ctx);
+    assert.equal(reply.isError, true);
+    assert.match(reply.content[0]!.text, /^INVALID:/);
+  }
   const id = JSON.parse(await list({})).agents[0].id;
   assert.equal(profileIds(dir, "sess-1").resolve("agent", id), run.agentId);
   const units = await list({ view: "units" });

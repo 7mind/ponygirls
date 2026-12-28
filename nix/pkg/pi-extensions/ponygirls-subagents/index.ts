@@ -35,7 +35,7 @@ import { GoverningModels } from "./src/parent-models.ts";
 import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
-import { MAX_TIMER_MS, DELEGATION_GUIDELINES, LIST_GUIDELINE, listParameters, gateParameters, notifyParameter, readParameters, reviewParameters, spawnParameters, toolSetDescription, waitParameters } from "./src/tools.ts";
+import { MAX_TIMER_MS, DELEGATION_GUIDELINES, LIST_GUIDELINE, listArgs, listParameters, gateParameters, notifyParameter, readParameters, reviewParameters, spawnParameters, toolSetDescription, waitParameters } from "./src/tools.ts";
 import type { InstructionSet, Isolation, Notify, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, BADGE_GLYPH, agentPaneRows, agentsBadge, agentsOverview, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
@@ -639,7 +639,7 @@ export default function (pi: ExtensionAPI): void {
           const { supervisor, refs } = governing(ctx);
           const args = params as Record<string, unknown>;
           if (typeof supervisor.listAgents !== "function") {
-            if (args.view !== undefined) throw new Error("UPGRADE_RESTART_REQUIRED: restart Pi for compact list views");
+            if (listArgs(args)) throw new Error("UPGRADE_RESTART_REQUIRED: restart Pi for compact list views");
             return ok(refs.list(supervisor.listWithCapacity(caller)));
           }
           const reply = supervisor.listAgents(caller, args);
