@@ -86,7 +86,8 @@ for (const sandbox of [false, true]) test(`digester lookup, explicit paths and e
   const hidden = join(root, "sentinel");
   writeFileSync(hidden, "outside\n");
   const program = (path: string, script: string) => writeFileSync(path, `#!${resolveExe("bash")}\nset -eu\n${script}\n`, { mode: 0o700 });
-  program(join(project, "probe"), `IFS= read -r line < "${hidden}" || exit 17; printf '%s' "$line"`);
+  const denied = "SENTINEL_INACCESSIBLE";
+  program(join(project, "probe"), `IFS= read -r line 2>/dev/null < "${hidden}" || { printf '${denied}' >&2; exit 17; }; printf '%s' "$line"`);
   program(join(project, "facts"), `[[ "$BG_LABEL" == test && "$PWD" == "$BG_CWD" && "$BG_EXIT" == 7 && -z "$BG_SIGNAL" && -z "$BG_TIMED_OUT" ]]
     (( BG_ENDED_AT >= BG_STARTED_AT && BG_STARTED_AT > 0 ))
     IFS= read -r line < "$BG_LOG"; printf '%s:%s:%s' "$BG_CWD" "$CHECK" "$line"`);
@@ -101,7 +102,7 @@ for (const sandbox of [false, true]) test(`digester lookup, explicit paths and e
   const probe = await digest("probe");
   if (sandbox) {
     assert.equal(probe.status, "failed");
-    assert.ok("note" in probe && probe.note.includes("exit 17"));
+    assert.ok("note" in probe && probe.note.includes(denied));
   } else assert.deepEqual(probe, { status: "ran", text: "outside" });
   assert.deepEqual(await digest("facts"), { status: "ran", text: `${cwd}:${sandbox ? "restricted" : "host"}:payload` });
   assert.deepEqual(await digest(".pi/digests/facts"), await digest("facts"));

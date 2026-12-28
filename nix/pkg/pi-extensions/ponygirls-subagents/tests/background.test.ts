@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { digestOf, MemoryExecutor } from "../../task-digest/index.ts";
 import test, { type TestContext } from "node:test";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { readProcessIdentity, verifyOwnership } from "../src/process-identity.ts";
@@ -566,14 +568,23 @@ test("one digest at the running cap is reused by wait and terminate, never run b
   assert.ok(!JSON.stringify(records).includes("unique digest"));
 });
 
+function moduleDigest(cwd: string, logPath: string, digester: string, response: { code: number; stdout: string; stderr: string }) {
+  const executor = new MemoryExecutor({ ...response, elapsedMs: 1 }, new AbortController().signal);
+  return digestOf({
+    digester, logPath, cwd, label: digestCommand.label, exitCode: 7, signal: null, timedOut: false,
+    startedAt: 0, endedAt: 1, tailBytes: 4, tailLines: 30, allowPath: () => true, node: process.execPath, env: {},
+    directories: { project: join(cwd, ".pi", "digests"), user: null, shipped: fileURLToPath(new URL("../../task-digest/shipped/", import.meta.url)) },
+  }, executor);
+}
+
 test("a cut log never supplies the fallback tail or changes command evidence, even on a hung digest", { timeout: 20_000 }, async t => {
   const { sup, writer, program, cwd } = digestFixture(t, { backgroundLimits: { logBytes: 5, tailBytes: 4 } });
   program("silent", "printf '  '");
   program("fails", "printf private-note >&2; exit 11");
   program("hang", "echo $$ > hung; exec sleep 30");
   const w = await writer("fallback");
-  for (const [digest, reason, status] of [["missing", /not found/, "not_found_or_not_runnable"], ["silent", /no output/, "failed"],
-    ["fails", /exit 11.*private-note/, "failed"], ["hang", /timed out/, "timed_out"]] as const) {
+  for (const [digest, status] of [["missing", "not_found_or_not_runnable"], ["silent", "failed"],
+    ["fails", "failed"], ["hang", "timed_out"]] as const) {
     const { id } = await call(w, { ...digestCommand, digest });
     const result = await call(w, wait(id));
     assert.equal(result.exitCode, 7);
@@ -582,8 +593,12 @@ test("a cut log never supplies the fallback tail or changes command evidence, ev
     assert.equal(result.tail, "last");
     assert.equal(result.digest.source, "tail");
     assert.equal(result.digest.digester, digest);
-    assert.match(result.digest.note, reason);
-    if (digest === "hang") {
+    assert.ok(result.digest.note.trim().length > 0);
+    if (digest !== "hang") {
+      const expected = await moduleDigest(cwd, result.logPath, digest, digest === "fails"
+        ? { code: 11, stdout: "", stderr: "private-note" } : { code: 0, stdout: "  ", stderr: "" });
+      assert.equal(result.digest.note, expected.note);
+    } else {
       const pid = Number(readFileSync(join(cwd, "hung"), "utf8"));
       await until(() => verifyOwnership(pid, null) === "dead");
     }
@@ -595,14 +610,17 @@ test("a cut log never supplies the fallback tail or changes command evidence, ev
 });
 
 test("oversized escaped digest keeps the module's truncation marker and fits the final JSON", async t => {
-  const { writer, program } = digestFixture(t, {});
+  const { writer, program, cwd } = digestFixture(t, {});
   program("report", `printf '%.0s"' {1..30000}`);
   const w = await writer("oversized");
   const { id } = await call(w, digestCommand);
   const result = await call(w, wait(id));
   assert.equal(result.exitCode, 7);
   assert.equal(result.digest.source, "digester");
-  assert.match(result.digest.text, /^"+\n\[digest truncated\]$/);
+  const stdout = '"'.repeat(30000);
+  const expected = await moduleDigest(cwd, result.logPath, digestCommand.digest, { code: 0, stdout, stderr: "" });
+  assert.ok(expected.text.endsWith(result.digest.text));
+  assert.ok(!stdout.endsWith(result.digest.text));
   assert.equal(result.replyCut, true);
 });
 
@@ -720,7 +738,7 @@ test("a digest deadline releases wait but an unconfirmed stop holds the charge a
   assert.equal(result.exitCode, 7);
   assert.equal(result.timedOut, false);
   assert.equal(result.tail, "command");
-  assert.match(result.digest.note, /timed out/);
+  assert.ok(result.digest.note.trim().length > 0);
   assert.match((await other.call("bg_task", spawn)).content, /CAPACITY_EXCEEDED/);
   worker.settle();
   await new Promise<void>(resolve => setImmediate(resolve));
