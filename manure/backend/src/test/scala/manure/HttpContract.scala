@@ -2328,6 +2328,13 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   /** Status, code of the envelope's failure, `Location`, and the cookies set. */
   private def refusalOf(response: org.http4s.Response[IO]): IO[(Int,Option[wire.ErrorCode],Option[String],Vector[String])] =
     response.body.compile.to(Array).map(body => (response.status.code,failureCode(body),headerOf(response,"Location"),cookiesSet(response)))
+  /** What keeps an answer out of another origin's documents, frames and forms: the resource policy, and the content
+    * policy's `frame-ancestors` and `form-action`. */
+  private def shield(response: org.http4s.Response[IO]): (Option[String],Option[String],Option[String]) =
+    val directives = headerOf(response,"Content-Security-Policy").toVector.flatMap(_.split(";").map(_.trim))
+    (headerOf(response,"Cross-Origin-Resource-Policy"),directives.find(_.startsWith("frame-ancestors ")),directives.find(_.startsWith("form-action ")))
+  /** A cookie that is set, without its value. */
+  private def unvalued(cookie: String): String = cookie.takeWhile(_ != '=') + cookie.dropWhile(_ != ';')
   private val NoGrant = (401,Option[wire.ErrorCode](wire.ErrorCode.GrantRequired),Option.empty[String],Vector.empty[String])
   private def refused(status: Int,code: wire.ErrorCode) = (status,Option(code),Option.empty[String],Vector.empty[String])
 
@@ -2361,6 +2368,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       served <- sub.app.run(onHost(id,withCookie(navigated(request(Method.GET,"/nested/secret.md")),"mgrant-dev=" + held)))
       bytes <- served.body.compile.to(Array)
       _ <- IO(assertEquals((served.status.code,headerOf(served,"Location"),bytes.toVector),(200,Option.empty[String],LinkedPage.toVector)))
+      // H30: and it is shielded as the page is.
+      _ <- IO(assertEquals(shield(plain),shield(served)))
       _ <- f.artifacts.patch(f.identity,id,ArtifactPatch(None,Some(Visibility.Public),TtlPatch.Unchanged))
       _ <- f.artifacts.patch(f.identity,id,ArtifactPatch(None,Some(Visibility.Internal),TtlPatch.Unchanged))
       _ <- Vector(held,foreign,"zz").traverse_ { cookie =>
@@ -2394,7 +2403,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       _ <- answer(id,navigated(request(Method.GET,"/api/x"))).map(assertEquals(_,refused(404,wire.ErrorCode.NotFound)))
       // H7: a path that is none is refused before any address is made, for a known and an unknown id.
       _ <- Vector(id,"0"*32).traverse_ { host =>
-        Vector("/%2Fattacker.test","/a//x","/a/../b","/a%00b","/__manure/view/%2Fattacker.test").traverse_ { path =>
+        Vector("/%2Fattacker.test","/a//x","/a/../b","/a%00b","/a%0D%0Ab","/__manure/view/%2Fattacker.test").traverse_ { path =>
           answer(host,navigated(request(Method.GET,path))).map(assertEquals(_,refused(400,wire.ErrorCode.InvalidPath),s"$host $path"))
         }
       }
@@ -2468,18 +2477,31 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         _ <- IO(assertEquals((continued.status.code,headerOf(continued,"Location"),cookiesSet(continued)),(303,Option(path),Vector.empty[String]),path))
         page <- redeemed(withCookie(navigated(request(Method.GET,path)),cookie))
         _ <- IO(assertEquals((page.status.code,headerOf(page,"Location")),(200,Option.empty[String]),path))
+        // H30: the two redirects are shielded as the file's page is.
+        _ <- IO(if path == "/nested/secret.md" then assertEquals(shield(answer),shield(page),"the form's answer"))
+        _ <- IO(if path == "/nested/secret.md" then assertEquals(shield(continued),shield(page),"the continuation route"))
+        // The grant cookie is the one the form without `next` sets.
+        bare <- granted.flatMap(other => redeemed(from(redemption("/__manure/grant","grant" -> other),Api)))
+        _ <- IO(assertEquals(cookiesSet(answer).map(unvalued),cookiesSet(bare).map(unvalued),path))
         bytes <- page.body.compile.to(Array)
         _ <- IO(if path == "/nested/secret.md" then assertEquals(bytes.toVector,LinkedPage.toVector))
       yield () }
       // H13: a `next` that is no continuation refuses the form and leaves the grant unused.
       _ <- Vector("//evil.example/","https://evil.example/","/\\evil.example","/__manure/logout","/__manure/files/a/content","/api/x","/a/../b",
-        "/__manure/view/../x","","a","/a\r\nb","/" + "a"*1025).traverse_ { next => for
+        "/__manure/view/../x","","a","/a\r\nb","/" + "a"*1025,"/%2F%2Fevil.example").traverse_ { next => for
         value <- granted
         refusal <- redeemed(from(redemption("/__manure/grant","grant" -> value,"next" -> next),Api)).flatMap(refusalOf)
         _ <- IO(assertEquals(refusal,refused(400,wire.ErrorCode.InvalidPath),next.take(40)))
         again <- redeemed(from(redemption("/__manure/grant","grant" -> value,"next" -> "/"),Api))
         _ <- IO(assertEquals((again.status.code,headerOf(again,"Location")),(303,Option("/__manure/continue/")),"the grant after " + next.take(40)))
       yield () }
+      // H13: an encoded dot pair in a name is a name. It leaves encoded again, on this host: `%2e%2e` a browser would
+      // read as a dot segment.
+      value <- granted
+      kept <- redeemed(from(redemption("/__manure/grant","grant" -> value,"next" -> "/%252e%252e/x"),Api))
+      _ <- IO(assertEquals((kept.status.code,headerOf(kept,"Location")),(303,Option("/__manure/continue/%252e%252e/x"))))
+      onward <- redeemed(withCookie(navigated(request(Method.GET,"/__manure/continue/%252e%252e/x")),cookiesSet(kept).head.takeWhile(_ != ';')))
+      _ <- IO(assertEquals((onward.status.code,headerOf(onward,"Location")),(303,Option("/%252e%252e/x"))))
       // H14: the origin rule holds with `next`.
       value <- granted
       form = redemption("/__manure/grant","grant" -> value,"next" -> "/nested/secret.md")
@@ -2498,8 +2520,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       id = a.artifact.id
       session <- browserCookie(sub)
       // H16, H17: the page. Its one link is the continuation, as the address has it.
-      target = "/a%22%3C%3E%26.md"
-      _ <- Vector(
+      _ <- Vector("/a%22%3C%3E%26.md","/%252e%252e/x").traverse_ { target => Vector(
         request(Method.GET,"/__manure/continue" + target),
         withCookie(request(Method.GET,"/__manure/continue" + target),"mgrant-dev=" + "A"*43),
         withCookie(navigated(request(Method.GET,"/__manure/continue" + target)),session)
@@ -2509,9 +2530,10 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         val lower = html.toLowerCase(java.util.Locale.ROOT)
         assert(!lower.contains("<script") && !lower.contains("http-equiv"),html)
         assertEquals("<a\\s[^>]*>".r.findAllIn(html).toVector,Vector(s"<a href=\"$target\">"))
-      }) }
+      }) } }
       // H18: a rest that is no continuation.
-      _ <- Vector("/__manure/continue","/__manure/continue//x","/__manure/continue/a/../b","/__manure/continue/__manure/files/a/content","/__manure/continue/api/x").traverse_ { path =>
+      _ <- Vector("/__manure/continue","/__manure/continue//x","/__manure/continue/a/../b","/__manure/continue/__manure/files/a/content","/__manure/continue/api/x",
+        "/__manure/continue/%2F%2Fevil.example").traverse_ { path =>
         sub.app.run(onHost(id,request(Method.GET,path))).flatMap(refusalOf).map(assertEquals(_,refused(400,wire.ErrorCode.InvalidPath),path))
       }
       // H28: other artifacts.
@@ -2597,6 +2619,9 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       absent <- sub.app.run(request(Method.GET,s"/view/$unknown/x"))
       headers = (r: org.http4s.Response[IO],of: String) => r.headers.headers.filterNot(_.name == CIString("Date")).map(h => (h.name.toString,h.value.replace(of,"<id>")))
       _ <- IO(assertEquals((absent.status.code,headers(absent,unknown)),(known.status.code,headers(known,id))))
+      // It is shielded as every answer of this origin is.
+      unrouted <- sub.app.run(request(Method.GET,"/view"))
+      _ <- IO(assertEquals(shield(known),shield(unrouted)))
       // H22: no credential is resolved for the answer.
       session <- browserCookie(sub)
       _ <- Vector(withCookie(request(Method.GET,s"/view/$id/x"),session),request(Method.GET,s"/view/$id/x",Some(f.token)),request(Method.GET,s"/view/$id/x",Some("not-a-token")),
@@ -2614,6 +2639,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
           .map(request(Method.GET,_))).traverse_ { asked =>
         sub.app.run(asked).flatMap(refusalOf).map(assertEquals(_,refused(404,wire.ErrorCode.NotFound),asked.method.name + " " + asked.uri.renderString))
       }
+      // An id that is none is no old address for a credential either: one that is not valid is refused as on every path.
+      _ <- sub.app.run(request(Method.GET,s"/view/${id}0/",Some("not-a-token"))).flatMap(refusalOf).map(assertEquals(_,refused(401,wire.ErrorCode.Unauthorized)))
       // H25: on an artifact's host the path is that artifact's.
       other <- site(f,Visibility.Internal)
       _ <- sub.app.run(onHost(other.artifact.id,request(Method.GET,s"/view/$id/x"))).flatMap(refusalOf).map(assertEquals(_,NoGrant))
