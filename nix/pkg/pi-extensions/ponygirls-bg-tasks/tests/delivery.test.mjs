@@ -1,7 +1,7 @@
 // Step 6: completion delivery through the actual Pi extension path — the real
 // extension and supervisor in a scripted, provider-free Pi runtime.
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { collectPonyEntries } from "@ponygirls/pi-ui";
@@ -94,7 +94,8 @@ test("idle completion posts a displayed custom message and starts exactly one fo
   assert.ok(entry.details.events[0].logPath.startsWith("/"));
   const textContent = entry.content.map((p) => p.text).join("");
   assert.match(textContent, /completed/);
-  assert.doesNotMatch(textContent, /finished\r?\n/, "no raw output tail");
+  assert.match(entry.content[1].text, /\nfinished$/);
+  assert.ok(contextLabels(f.model.requests[2]).at(-1).endsWith("\nfinished"));
   await receipt(f.rt.session, id);
   await quiet();
   assert.equal(f.model.requests.length, 3);
@@ -653,4 +654,87 @@ test("an overview extension loaded beside it collects the entry; its action is a
   assert.deepEqual(running.facts.map((group) => group.map((fact) => fact.label)), [["Running"]]);
   assert.match(running.facts[0][0].value[0].text, /^sleepy \d+s$/);
   assert.deepEqual(f.rt.errors, []);
+});
+
+
+test("the provider sees a bounded digest catalog scoped to the session cwd", async (t) => {
+  const dir = tempDir(t, "bg-catalog-");
+  const root = join(dir, ".pi/digests");
+  mkdirSync(root, { recursive: true });
+  for (let i = 0; i < 20; i++) writeFileSync(join(root, `tool-${i}`), `#!/bin/sh\n# local-${i} ${"x".repeat(500)}\n# hidden\n`);
+  const f = await setup(t, () => text("ready"), { dir });
+  const g = await setup(t, () => text("ready"));
+  const parameter = async ({ rt, model }) => {
+    await rt.session.prompt("go");
+    return model.requests[0].context.messages.flatMap(m => m.toolsAdded ?? []).find(tool => tool.name === "bg_task").parameters.properties.digest.description;
+  };
+  const local = await parameter(f);
+  assert.match(local, /tool-0.*local-0/);
+  assert.doesNotMatch(local, /hidden|x{121}/);
+  assert.equal(local.match(/local-/g).length, 16);
+  const other = await parameter(g);
+  assert.doesNotMatch(other, /local-/);
+  assert.match(other, /bazel: .+/);
+});
+
+test("a task-created project digester runs in task cwd once across unanswered reload, without changing evidence", async t => {
+  const dir = tempDir(t, "bg-created-");
+  const cwd = join(dir, "work");
+  mkdirSync(cwd);
+  mkdirSync(join(dir, ".pi/digests"), { recursive: true });
+  const command = `cat >../.pi/digests/result <<'END'
+#!${process.env.PI_BG_TASKS_SHELL}
+set -eu
+[[ -f "$BG_LOG" && "$BG_CWD" -ef . && "$BG_LABEL" == failed && "$BG_EXIT" == 3 && -z "$BG_SIGNAL" && -z "$BG_TIMED_OUT" ]]
+[[ "$BG_STARTED_AT" -gt 1000000000000 && "$BG_ENDED_AT" -ge "$BG_STARTED_AT" ]]
+echo invoked >> calls
+printf '\\033]0;title\\007\\033[32mexit 9\\b0\\033[0m\\n'
+END
+chmod +x ../.pi/digests/result
+echo original
+exit 3`;
+  const call = spawnCall("failed", command);
+  Object.assign(call.arguments, { cwd, digest: "result" });
+  let attempts = 0;
+  const f = await setup(t, r => {
+    if (r.index === 1) return reply(call);
+    if (isNotice(r) && !attempts++) return { content: [], stopReason: "error", errorMessage: "failed response" };
+    return text("ok");
+  }, { dir });
+  const session = f.rt.session;
+  await session.prompt("go");
+  const [id] = taskIdsFromResults(session);
+  await waitFor(() => attempts === 1, { message: "first submission" });
+  await session.waitForIdle();
+  const [first] = customEntries(session, TYPE);
+  assert.match(first.content[0].text, /exit 3/);
+  assert.match(first.content[1].text, /result.*\nexit 0/s);
+  assert.doesNotMatch(first.content[1].text, /original|title|[\x1b\x08]/);
+  assert.deepEqual(registry(session)[id].exit, { kind: "code", code: 3 });
+  await session.reload();
+  await receipt(session, id);
+  await session.waitForIdle();
+  const notices = customEntries(session, TYPE);
+  assert.equal(notices.length, 2);
+  assert.deepEqual(notices[1].content[1], first.content[1]);
+  assert.equal(readFileSync(join(cwd, "calls"), "utf8"), "invoked\n");
+  assert.deepEqual(f.rt.errors, []);
+});
+
+test("a failing relative digester preserves a sanitized and bounded tail and one-line diagnostic", async t => {
+  const dir = tempDir(t, "bg-fallback-");
+  const cwd = join(dir, "work");
+  mkdirSync(cwd);
+  writeFileSync(join(cwd, "my reader"), `#!${process.env.PI_BG_TASKS_SHELL}\nprintf '\\033[31mbroken\\033[0m\\nreason\\nhidden' >&2\nexit 19\n`, { mode: 0o700 });
+  const call = spawnCall("failed", `printf 'old\\n'; for i in {1..39}; do echo "line-$i"; done; printf '\\033]0;title\\007before\\rafter!\\n'`);
+  Object.assign(call.arguments, { cwd, digest: "./my reader" });
+  const f = await setup(t, r => r.index === 1 ? reply(call) : text("ok"), { dir });
+  await f.rt.session.prompt("go");
+  await receipt(f.rt.session, taskIdsFromResults(f.rt.session)[0]);
+  const [notice] = customEntries(f.rt.session, TYPE);
+  const output = notice.content[1].text.trim();
+  assert.match(output, /my reader.*19.*broken reason/);
+  assert.doesNotMatch(output, /hidden|old|title|before|\x1b/);
+  assert.equal(output.split("\n").length, 41);
+  assert.ok(output.endsWith("after!"));
 });

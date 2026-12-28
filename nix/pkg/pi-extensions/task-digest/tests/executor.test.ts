@@ -7,7 +7,7 @@ function invocation(script: string): Invocation {
 }
 
 for (const backend of ["host", "memory"]) {
-  const executor = (reply: MemoryResponse | Error) => backend === "host" ? new HostExecutor() : new MemoryExecutor(reply);
+  const executor = (reply: MemoryResponse | Error) => backend === "host" ? new HostExecutor(new AbortController().signal) : new MemoryExecutor(reply, new AbortController().signal);
 
   test(`${backend}: preserves literal arguments, EOF on stdin and non-zero status`, async () => {
     const literal = "$(echo expanded) ' ; *";
@@ -48,3 +48,16 @@ for (const backend of ["host", "memory"]) {
     await assert.rejects(executor(new Error("launch failed")).run(input));
   });
 }
+
+
+test("aborting interrupts the running group and prevents later launches", async () => {
+  const controller = new AbortController();
+  const host = new HostExecutor(controller.signal);
+  const memory = new MemoryExecutor(new Error("unreachable"), controller.signal);
+  const input = invocation("setInterval(() => {}, 60000)");
+  const running = host.run(input);
+  controller.abort();
+  await assert.rejects(running, { name: "AbortError" });
+  for (const executor of [host, memory]) await assert.rejects(executor.run(input), { name: "AbortError" });
+  assert.equal(memory.calls.length, 0);
+});

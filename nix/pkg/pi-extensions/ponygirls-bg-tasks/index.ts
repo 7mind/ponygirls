@@ -2,12 +2,17 @@
  * ponygirls-bg-tasks: background shell tasks for Pi — the `bg_task` tool,
  * the `/bg` output inspector, and completion notices.
  */
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { list, type Directories } from "../task-digest/index.ts";
+import { displayValue, sanitizeTerminalText, shorten } from "./src/terminal-text.ts";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { profileIds, sessionIds, type ModelIds } from "../model-ids.ts";
 import { Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, CustomViewToggle, PONY_ENTER, PONY_ORDER, providePonyEntry } from "@ponygirls/pi-ui";
 import { Value } from "typebox/value";
 import { Activation, readRuntimeConfig } from "./src/activation.ts";
+import { FileNoticeOutput } from "./src/notice-output.ts";
 import { NoticeDispatcher, SessionFileReceipts, connectBackend, systemTimers, type ReceiptSource } from "./src/delivery.ts";
 import { BgTaskError, COMPLETION_CUSTOM_TYPE, CompletionDetailsSchema, MAX_LIST_ITEMS, SIGNAL_NAMES, STATUS_CUSTOM_TYPE, type SessionId, type SignalName, type TaskRecord } from "./src/protocol.ts";
 import { BADGE_GLYPH, BG_STATUS_KEY, bgBadge, bgOverview, countRunning } from "./src/status.ts";
@@ -200,6 +205,16 @@ const openBgInspector = async (ctx: ExtensionContext, b: Bound, action: "open" |
   });
 };
 
+const MAX_DIGESTERS = 16;
+const MAX_DESCRIPTION_CHARS = 120;
+
+async function digestDescription(directories: Directories): Promise<string> {
+  const entries = await list(directories, MAX_DIGESTERS);
+  return ["Spawn: log tail by default, or digester name / path relative to task cwd or absolute. Available:",
+    ...entries.map(({ name, description }) => `${name}: ${shorten(displayValue(description), MAX_DESCRIPTION_CHARS)}`),
+  ].join("\n");
+}
+
 export default function bgTasks(pi: ExtensionAPI): void {
   const config = readRuntimeConfig(process.env);
   const agentDir = getAgentDir();
@@ -210,19 +225,22 @@ export default function bgTasks(pi: ExtensionAPI): void {
     return bound;
   };
 
-  pi.registerTool({
-    ...createBgTaskTool({
-      backend: () => current().activation.backend(),
-      sessionId: () => current().activation.sessionId,
-      get ids() { return current().ids; },
-      sessions: sessionIds(agentDir),
-      noticeState: (task) => bound?.dispatcher.localState(task) ?? null,
-      noticeForgotten: (task) => bound?.dispatcher.forget(task),
-    }),
-    ...bgTaskRenderers,
+  const tool = createBgTaskTool({
+    backend: () => current().activation.backend(),
+    sessionId: () => current().activation.sessionId,
+    get ids() { return current().ids; },
+    sessions: sessionIds(agentDir),
+    noticeState: (task) => bound?.dispatcher.localState(task) ?? null,
+    noticeForgotten: (task) => bound?.dispatcher.forget(task),
   });
+  pi.registerTool({ ...tool, ...bgTaskRenderers });
 
   pi.on("session_start", async (_event, ctx) => {
+    const directories = {
+      project: join(ctx.cwd, ".pi/digests"), user: join(agentDir, "digests"),
+      shipped: fileURLToPath(new URL("../task-digest/shipped/", import.meta.url)),
+    };
+    Object.assign(tool.parameters.properties.digest, { description: await digestDescription(directories) });
     const sessionId = ctx.sessionManager.getSessionId() as SessionId;
     const sessionFile = ctx.sessionManager.getSessionFile();
     const pipeSession = process.platform === "darwin" && process.env.SMIND_SANDBOXED === "1" ? ctx.sessionManager : undefined;
@@ -230,7 +248,7 @@ export default function bgTasks(pi: ExtensionAPI): void {
     const self: { value: Bound | null } = { value: null };
     const ids = profileIds(agentDir, sessionId);
     const dispatcher = new NoticeDispatcher({
-      sessionId, ids,
+      sessionId, ids, output: new FileNoticeOutput(directories),
       receipts: sessionFile ? new SessionFileReceipts(sessionFile, sessionId) : NO_RECEIPTS,
       sink: { submit: (message) => pi.sendMessage(message, { deliverAs: "followUp", triggerTurn: true }) },
       reporter: {
@@ -290,7 +308,10 @@ export default function bgTasks(pi: ExtensionAPI): void {
   pi.registerMessageRenderer(COMPLETION_CUSTOM_TYPE, (message, options, theme) => {
     const text = messageText(message.content);
     const details = Value.Check(CompletionDetailsSchema, message.details) ? message.details : undefined;
-    if (options.expanded || !details) return new Text(renderCompletion(details, text, theme).join("\n"), 1, 0);
+    if (options.expanded || !details) {
+      const output = details && Array.isArray(message.content) ? messageText(message.content.slice(1)) : "";
+      return new Text(renderCompletion(details, text, theme).join("\n") + sanitizeTerminalText(output), 1, 0);
+    }
     return new OneLine(() => completionLine(details, (id) => bound?.tasks.get(id), Date.now(), theme), 1);
   });
   // Collapsed only: expanded, pi's default rendering of the notice stays as it was.

@@ -118,6 +118,7 @@ export const TaskRecordSchema = Type.Object({
   logPath: Type.String(),
   logBytes: Type.Integer({ minimum: 0 }),
   notify: Type.Boolean(),
+  digest: Type.Optional(Type.String()),
   event: Nullable(Type.Object({ id: Type.String(), status: Type.Enum(NOTICE_STATUSES) }, { additionalProperties: false })),
   pid: Nullable(Type.Integer()),
   pgid: Nullable(Type.Integer()),
@@ -175,6 +176,7 @@ export const SpawnRequestSchema = Type.Object({
   label: Type.String({ minLength: 1, maxLength: MAX_LABEL_CHARS, description: "Short human-readable label" }),
   command: Type.String({ minLength: 1, maxLength: MAX_COMMAND_BYTES, description: "Shell command run with bash --noprofile --norc -c in its own PTY and process group" }),
   cwd: Type.String({ minLength: 1, maxLength: MAX_CWD_CHARS, description: "Absolute working directory" }),
+  digest: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_CWD_CHARS })),
   notify: Type.Boolean({ description: "true: post a completion notice and wake the agent; false: no proactive notice, inspect later" }),
 }, { additionalProperties: false });
 export const ListRequestSchema = Type.Object({
@@ -220,6 +222,7 @@ export const BgTaskParamsSchema = Type.Object({
   label: Type.Optional(Type.String({ maxLength: MAX_LABEL_CHARS, description: `Short human-readable label, at most ${MAX_LABEL_CHARS} characters` })),
   command: Type.Optional(Type.String({ description: "Shell command, run with bash --noprofile --norc -c" })),
   cwd: Type.Optional(Type.String({ description: "Absolute working directory" })),
+  digest: Type.Optional(Type.String({ description: "Optional spawn digester name or path; otherwise the log tail" })),
   notify: Type.Optional(Type.Boolean({ description: "true posts a completion notice and wakes you; false sends none: inspect the task yourself" })),
   cursor: Type.Optional(Type.Union([Type.String(), Type.Null()], { description: "nextCursor from the previous page; null (default): the newest page" })),
   limit: Type.Optional(Type.Integer({ description: `list: page size 1..${MAX_LIST_ITEMS} (default ${DEFAULT_LIST_LIMIT}); read: raw log bytes 1..${MAX_READ_BYTES}` })),

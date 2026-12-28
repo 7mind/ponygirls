@@ -38,7 +38,7 @@ Darwin yolo uses inherited pipes so Pi can reach its supervisor under Seatbelt.
   `SESSION_BUSY`; failed handoffs close the old client and clean up rather than
   leaving tasks owned by an inaccessible client.
 - **State** lives beside the native session file:
-  `<session>.jsonl.bg-tasks/{owner.lock,tasks.json,tasks/<id>/terminal.log,clearing/}`
+  `<session>.jsonl.bg-tasks/{owner.lock,tasks.json,tasks/<id>/{terminal.log,notice},clearing/}`
   (directories 0700, files 0600). `--no-session` is refused with
   `NO_PERSISTENT_SESSION`. Inside yolo, the session directory must be a
   persistent writable bind.
@@ -51,7 +51,7 @@ execution):
 
 | action | arguments | result |
 |---|---|---|
-| `spawn` | `label`, `command`, absolute `cwd`, `notify` (required boolean) | task ID, state, log path, notice policy; returns after launch |
+| `spawn` | `label`, `command`, absolute `cwd`, `notify` (required boolean), optional `digest` | task ID, state, log path, notice policy; returns after launch |
 | `list` | `cursor` (`null` = newest page), `limit` ≤ 50 | compact summaries newest first, `nextCursor` |
 | `read` | `id`, `offset` (bytes or `"tail"`), `limit` ≤ 32768 | sanitized text, accurate `nextOffset`, size, EOF |
 | `signal` | `id`, one of SIGINT SIGTERM SIGKILL SIGHUP SIGUSR1 SIGUSR2 SIGSTOP SIGCONT | delivery to the owned group; state stays observed |
@@ -118,6 +118,33 @@ notice only if the outage notice did; otherwise both are shown and are in
 context for the next turn. A session without a file is not an outage: it
 says `⚙ background tasks are off: this session is not saved (--no-session)`
 once and never starts a turn.
+
+## Completion output
+
+A completion notice gives the supervisor's outcome, exit evidence and log path first.
+The next part, also visible on expansion, is **untrusted task output**. By default
+it shows up to 40 lines from the final 4 KiB of the log, sanitized as for `read`.
+A digester can instead return up to 12 KiB. Output never replaces exit evidence:
+use the observed status and the complete log to decide what happened.
+
+For example, set `digest: "bazel"` or `digest: "junit"` on `spawn`. Names match
+`[a-z0-9][a-z0-9_-]*`. Lookup at completion searches `.pi/digests/` under the Pi
+session cwd, then `digests/` under Pi's agent directory, then the packaged
+`task-digest/shipped/`. A slash selects an absolute path or a path relative to the
+**task** cwd. The tool lists up to 16 digesters at session start, but the task
+can create its own before finishing. A digester is a program run with the session's
+permissions in the task cwd. See [the contract](../task-digest/README.md) for
+the `BG_*` inputs, output and trust boundaries. Failed or missing digesters give
+the tail and a reason. The execution limit is 10 seconds; preparation including
+storage gets at most one extra second. If unavailable, output is marked as such.
+
+Only enabled notices prepare output; enabling a finished muted task also works.
+Preparation runs in parallel. Each batch allows 16 KiB for the added text,
+including headings. Later blocks are omitted first, with a marker. A private
+`notice` file beside the log reserves the task before execution and retains the
+chosen block (even an omission) until `clear`. An interrupted reservation gives
+unavailable output, not another execution. Retries reuse it, splitting batches
+if already shown blocks no longer fit together.
 
 ## Outcomes
 

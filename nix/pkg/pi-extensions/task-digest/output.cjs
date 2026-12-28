@@ -5,7 +5,7 @@ const { stripVTControlCharacters } = require("node:util");
 const WINDOW_BYTES = 4 * 1024 * 1024;
 const SCAN_MS = 5000;
 const OUTPUT_BYTES = 12 * 1024;
-const FOOTER_BYTES = 256;
+const FOOTER_BYTES = 384;
 
 function clip(text, bytes) {
   if (Buffer.byteLength(text) <= bytes) return text;
@@ -33,10 +33,11 @@ class Scan {
   deadline = performance.now() + SCAN_MS;
   limited = false;
   sampled = false;
+  limits = new Set();
 
   expired() {
     if (performance.now() < this.deadline) return false;
-    this.limited = true;
+    this.limits.add("time limit");
     return true;
   }
 
@@ -80,7 +81,8 @@ class Output {
   finish(scan, omittedCases) {
     if (omittedCases) this.text += `${omittedCases} failed/errored cases omitted\n`;
     if (scan.sampled) this.text += "[log sampled: start and end only]\n";
-    if (scan.limited) this.text += "[scan limited; results incomplete]\n";
+    if (scan.limited) scan.limits.add("file scan limited");
+    if (scan.limits.size) this.text += `[results incomplete: ${[...scan.limits].join("; ")}]\n`;
     if (this.truncated) this.text += "[digest truncated]\n";
     process.stdout.write(this.text);
   }
