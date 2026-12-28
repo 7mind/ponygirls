@@ -3,6 +3,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { serialize } from "node:v8";
+import { CheckPrefix } from "../src/broker.ts";
 import { normalizeGateSpec, type GateCheckSpec } from "../src/gate.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { BwrapToolExecutor, HostToolExecutor, resolveExe, type ToolJobResult } from "../src/sandbox.ts";
@@ -83,6 +85,17 @@ test("streamed deadlines allow >10 minutes; default and explicit deadlines abort
     [[0, null, false], [null, "SIGKILL", true], [null, "SIGKILL", true]]);
 });
 
+test("the live check prefix retains less than one input chunk even before final formatting", () => {
+  const prefix = new CheckPrefix();
+  const chunkBytes = 64 * 1024;
+  for (let i = 0; i < 128; i++) {
+    prefix.append(Buffer.alloc(chunkBytes, i));
+    // Measure the accumulator's retained state, not process RSS or the sliced result.
+    assert.ok(serialize(prefix).byteLength < chunkBytes);
+  }
+  assert.equal(prefix.text().slice(0, 4000), "\0".repeat(4000));
+});
+
 test("one mixed round preserves the legacy 600000 route, grouped output, record and evidence; long output stays bounded", async t => {
   const legacy = { id: "old", command: "legacy", timeoutMs: 600000 };
   const h = await candidate(t, [legacy, long, digest]);
@@ -93,7 +106,7 @@ test("one mixed round preserves the legacy 600000 route, grouped output, record 
     if (spec.argv[2] !== "true") spec.task!.output(Buffer.from(JSON.stringify({ status: "ran", text: summary }) + "\n"), "stdout");
     else {
       spec.task!.output(Buffer.from("error"), "stderr");
-      for (let i = 0; i < 128; i++) spec.task!.output(chunk, "stdout");
+      for (let i = 0; i < 128; i++) spec.task!.output(Buffer.from(chunk), "stdout");
       spec.task!.output(Buffer.from("end"), "stdout");
     }
     return ok;

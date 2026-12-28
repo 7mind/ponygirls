@@ -118,7 +118,7 @@ export interface StreamedCheckResult {
 // The legacy display groups stderr after stdout, unlike the arrival-order log.
 const CHECK_OUTPUT_CHARS = 4000;
 const UTF8_MAX_BYTES = 4;
-class CheckPrefix {
+export class CheckPrefix {
   private readonly bytes = Buffer.alloc(CHECK_OUTPUT_CHARS * UTF8_MAX_BYTES);
   private size = 0;
   append(bytes: Buffer): void {
