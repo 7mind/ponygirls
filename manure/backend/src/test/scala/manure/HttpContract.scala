@@ -2854,5 +2854,19 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     yield ()
   }.unsafeRunSync() }
 
+  test("a request with the field Service-Worker is answered by the checks of host and transport first, as the same request without the field: bad-host on a host that is none of the service's, tls-required over a transport that the configuration refuses") { run { (f,h) =>
+    val secured = app(f,_.copy(loopbackDev=false,apiOrigin=ApiOrigin.parse("https://127.0.0.1:47329")))
+    // K8, beside the note's seven: its 4.1 has the refusal after the checks that every request passes.
+    val asked = Vector(
+      ("a host that is none of the service's",h,request(Method.GET,"/sw.js").putHeaders(Header.Raw(CIString("Host"),"elsewhere.example.org")),refused(400,wire.ErrorCode.BadHost)),
+      ("a transport that the configuration refuses",secured,request(Method.GET,"/sw.js"),refused(403,wire.ErrorCode.TlsRequired)))
+    for
+      answers <- asked.traverse((name,http,request,_) => http.app.run(forWorker(request)).flatMap(refusalOf).map(named(name,_)))
+      _ <- IO(assertEquals(answers,asked.map((name,_,_,checked) => named(name,checked))))
+      plain <- asked.traverse((name,http,request,_) => http.app.run(request).flatMap(refusalOf).map(named(name,_)))
+      _ <- IO(assertEquals(plain,asked.map((name,_,_,checked) => named(name,checked)),"without the field"))
+    yield ()
+  }}
+
 final class HttpMemorySuite extends HttpContract(MemoryLeg)
 final class HttpPostgresSuite extends HttpContract(PostgresLeg)
