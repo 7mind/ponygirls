@@ -138,6 +138,9 @@ test("legacy and false retain initialize both rounds identically; retain require
   const legacy = await starts(gateSpec());
   assert.ok(legacy.every(e => e.restore === null && e.task!.includes(original)));
   assert.deepEqual(await starts({ ...gateSpec(), retain: false }), legacy);
+  const enabled = await first(t, retained);
+  assert.equal(enabled.one.initText, legacy[0]!.task);
+  assert.equal(enabled.one.init!.restore, null);
 });
 
 test("retention reopens only that panel member's conversation at exactly half context", async t => {
@@ -359,7 +362,8 @@ for (const limit of [3, 5, null]) test(`second consecutive return stops the gate
   assert.ok(criticism.includes("origin") && criticism.includes("unresolved"));
   h.writer.settle();
   const three = await h.reviewer(h.reviewerId, 2);
-  await three.decide(revision(3, "again", "unresolved"));
+  const last = limit === 5 ? "again" + "x".repeat(30000) : "again";
+  await three.decide(revision(3, last, "unresolved"));
   await until(() => !!h.task.terminal);
   assert.equal(h.task.terminal, "review_limit_reached");
   assert.equal(h.task.feedback.length, 3);
@@ -367,6 +371,10 @@ for (const limit of [3, 5, null]) test(`second consecutive return stops the gate
   const end = h.records().find(r => r.kind === "task.terminal")!;
   assert.ok(end.seq > h.records().findLast(r => r.kind === "gate.decision")!.seq);
   const detail = String(end.body.detail);
+  const page = h.sup.read("governor", h.agentId, "result", 0, 1, h.taskRunId);
+  assert.ok(JSON.stringify(page).length <= TOOL_RESULT_MAX);
+  assert.equal(page.result!.detail, detail);
+  assert.ok(h.sup.gateController.report(h.taskRunId).text.includes(last));
   assert.ok(detail.includes("origin") && detail.indexOf("origin") < detail.indexOf("unresolved") && detail.indexOf("unresolved") < detail.indexOf("again"));
 });
 
