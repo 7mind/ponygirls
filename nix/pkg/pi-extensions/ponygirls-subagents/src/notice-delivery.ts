@@ -78,6 +78,8 @@ export class NoticeDelivery {
             this.pendingFailure = null;
           }
           const { lines, cursor, accepted } = this.source.noticesSince(this.cursor, NOTICE_BATCH, this.flushHeld);
+          // A wake releases the whole batch, even across a rejected page or reload.
+          this.flushHeld = lines.length > 0;
           if (lines.length > 0) {
             this.sink.submit({
               customType: CUSTOM_NOTICE,
@@ -88,7 +90,6 @@ export class NoticeDelivery {
           }
           this.cursor = cursor;
           if (lines.length > 0) accepted?.();
-          else this.flushHeld = false;
           this.failures = 0;
           if (lines.length === 0) break;
         }

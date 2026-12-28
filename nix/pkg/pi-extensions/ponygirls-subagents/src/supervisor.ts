@@ -584,6 +584,7 @@ export class Supervisor implements GateHost {
   private messages = new Map<MessageId, MailboxMessage>();
   private questions = new Map<MessageId, PendingQuestion>();
   private readonly heldEnds = new Map<number, JournalRecord>();
+  private readonly restoredQueues = new WeakSet<AgentRuntime>();
   private readonly taskNotify = new Map<TaskRunId, Notify>();
   /** Exactly one terminal outcome per task run. */
   private terminalRuns = new Map<TaskRunId, { agentId: AgentId; outcome: string }>();
@@ -1261,6 +1262,9 @@ export class Supervisor implements GateHost {
       }
     }
     for (const rt of this.agents.values()) {
+      // A clean reopen may not call recover(). Until resumed, even ordinary
+      // restored queues have no live dispatch to wait for. Do not alter admission.
+      if (rt.queue.some(q => !q.dispatched)) this.restoredQueues.add(rt);
       if (rt.queue.some((q) => q.gated && !q.dispatched)) rt.held = true;
     }
     for (const [agentId, workspace] of publishedClaims) {
@@ -4331,6 +4335,7 @@ export class Supervisor implements GateHost {
     if (this.pendingLost.has(rt.record.id) || rt.parkedStartup !== null) return;
     const next = rt.queue.find((q) => !q.dispatched);
     if (!next || (next.gated && rt.loading)) return;
+    this.restoredQueues.delete(rt);
     this.assertQueuedGate(rt, next);
     if (!rt.worker) {
       if (!rt.loading) this.detached(() => this.loadForQueue(rt));
@@ -4575,6 +4580,7 @@ export class Supervisor implements GateHost {
         // or suspend/dispose): the task queues with a held detail and
         // nothing dispatches until explicit recovery.
         rt.held = false;
+        this.restoredQueues.delete(rt);
         const taskHold = this.admissionHoldError();
         if (taskHold !== null) {
           rt.record.detail = `task queued: ${taskHold.message}`;
@@ -4906,9 +4912,10 @@ export class Supervisor implements GateHost {
     for (const rt of this.agents.values()) {
       const { id, currentTaskRunId } = rt.record;
       if (this.gate.isReviewer(id)) continue;
-      if (!rt.held && rt.queue.some(q => !q.dispatched)) return false;
+      const manualQueue = rt.held || this.restoredQueues.has(rt);
+      if (!manualQueue && rt.queue.some(q => !q.dispatched)) return false;
       if (currentTaskRunId === null || this.terminalRuns.has(currentTaskRunId)) continue;
-      if (rt.held && rt.queue.some(q => !q.dispatched && q.id === currentTaskRunId)) continue;
+      if (manualQueue && rt.queue.some(q => !q.dispatched && q.id === currentTaskRunId)) continue;
       if (this.gate.inspect(currentTaskRunId)?.review?.status === "interrupted") continue;
       return false;
     }
@@ -4953,18 +4960,17 @@ export class Supervisor implements GateHost {
     const lines: string[] = [];
     let last = cursor;
     let through = 0;
-    let release = 0;
-    if (this.heldEnds.size > 0) {
-      release = flushHeld || this.noticesIdle() ? this.store.durableSeq() : records.findLast(r => this.wakesGovernor(r))?.seq ?? 0;
+    const release = this.heldEnds.size > 0 && (flushHeld || this.noticesIdle() || records.some(r => this.wakesGovernor(r)));
+    if (release) {
       // Held history predating the attachment/cursor precedes new journal lines.
       for (const [seq, r] of this.heldEnds) {
-        if (seq > cursor || seq > release || lines.length >= limit) break;
+        if (seq > cursor || lines.length >= limit) break;
         lines.push(this.noticeLine(r));
         through = seq;
       }
     }
     for (const r of records) {
-      const held = r.seq <= release && this.heldEnds.has(r.seq);
+      const held = release && this.heldEnds.has(r.seq);
       if (held || this.wakesGovernor(r)) {
         if (lines.length >= limit) break;
         lines.push(this.noticeLine(r));
@@ -5919,6 +5925,7 @@ export class Supervisor implements GateHost {
       if (resumeHold !== null) throw resumeHold;
       if (rt.record.model !== null) this.assertLatestModel(rt.record.model);
       rt.held = false;
+      this.restoredQueues.delete(rt);
       // Move it to the front: the explicit choice dispatches first.
       rt.queue = [queued, ...rt.queue.filter((q) => q !== queued)];
       if (queued.gated) await this.loadForQueue(rt);

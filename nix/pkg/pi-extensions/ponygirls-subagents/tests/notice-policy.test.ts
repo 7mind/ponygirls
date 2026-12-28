@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { NoticeDelivery, type NoticeMessage, type NoticeSink } from "../src/notice-delivery.ts";
 import { parseNotices } from "../src/render.ts";
-import { FileRunStore } from "../src/store.ts";
+import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
 import type { SpawnParams, SpawnResult } from "../src/supervisor.ts";
 import type { Notify } from "../src/types.ts";
 import { approve, blocked, gateSpec, mkSup, terminals, tick } from "./ctl-worker.ts";
@@ -170,7 +170,8 @@ test("a child controls its own descendants' notices, not its parent's, and can s
   assert.deepEqual(runs(), []);
   await settle(child);
   assert.deepEqual(runs(), [[sup.refs.resolve("run", JSON.parse(queued.content).taskRunId)]]);
-  await worker.call("send_message", { target: child.agentId, message: "third", mode: "task" });
+  const third = await worker.call("send_message", { target: child.agentId, message: "third", mode: "task" });
+  assert.equal(third.isError, false);
   await settle(child);
   assert.equal(runs().length, 1);
 });
@@ -275,4 +276,33 @@ test("a recovery-held manual queue cannot indefinitely postpone an idle notifica
   const recovery = await sup.recover();
   assert.deepEqual(recovery.requeued, [next.taskRunId]);
   assert.deepEqual(runs(), [[done.taskRunId]]);
+});
+
+test("replaying an already reconciled manual queue still flushes an unacknowledged hold", async t => {
+  const store = new InMemoryRunStore("root-1");
+  const before = fixture(t, { store });
+  const busy = await before.spawn("busy", "none");
+  await before.sup.sendMessage("governor", busy.agentId, "task", "next", {}, "next");
+  const done = await before.spawn("quiet", "failure");
+  await before.settle(done);
+  before.pump.detach();
+  await before.sup.recover();
+  await before.stop();
+  const after = fixture(t, { store });
+  assert.equal(after.sup.needsRecovery, false);
+  await tick();
+  assert.deepEqual(after.runs(), [[done.taskRunId]]);
+});
+
+test("a notice awaiting delivery during reload also carries holds that arrive before attachment", async t => {
+  const { spawn, settle, pump, sink, runs } = fixture(t, {});
+  const loud = await spawn("loud");
+  const quiet = await spawn("quiet", "failure");
+  await spawn("still-running");
+  pump.detach();
+  await settle(loud);
+  await settle(quiet);
+  pump.attach(sink);
+  await tick();
+  assert.deepEqual(runs(), [[loud.taskRunId, quiet.taskRunId]]);
 });
