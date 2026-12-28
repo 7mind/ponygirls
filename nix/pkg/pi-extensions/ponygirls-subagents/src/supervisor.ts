@@ -3604,7 +3604,7 @@ export class Supervisor implements GateHost {
       if (payload.tool === SUBMIT_RESULT) {
         const run = rt.activeRun;
         if (!run.started || run.taskRunId !== envelope?.taskRunId || run.generation !== envelope.executionGeneration ||
-            record.desiredLifecycle !== "open" || rt.quarantined || this.terminalRuns.has(run.taskRunId)) {
+            record.result !== "record" || record.desiredLifecycle !== "open" || rt.quarantined || this.terminalRuns.has(run.taskRunId)) {
           throw err("STALE_GENERATION", "submit_result needs a live authenticated run");
         }
       }
