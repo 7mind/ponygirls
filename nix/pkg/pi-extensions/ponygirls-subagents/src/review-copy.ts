@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { err } from "./errors.ts";
@@ -63,6 +63,21 @@ function commonDirectory(git: Pick<GitTree, "workTree" | "gitDir">): string {
   return common;
 }
 
+// Tools may leave whole read-only trees. Repair directories only: a file may be a hard link.
+const OWNER_RWX = 0o700;
+function makeRemovable(path: string): void {
+  const pending = [path];
+  while (pending.length) {
+    const dir = pending.pop()!;
+    const st = lstatSync(dir, { throwIfNoEntry: false });
+    if (!st?.isDirectory()) continue;
+    if ((st.mode & OWNER_RWX) !== OWNER_RWX) chmodSync(dir, OWNER_RWX);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) pending.push(join(dir, entry.name));
+    }
+  }
+}
+
 export class ReviewCopies {
   private readonly root: string;
   private readonly checkout: Checkout;
@@ -78,16 +93,32 @@ export class ReviewCopies {
   }
 
   /** Called with the root lock held, before admitting any new execution. */
-  sweep(): void {
-    if (!existsSync(this.root)) return;
-    if (!lstatSync(this.root).isDirectory()) throw err("WORKSPACE_UNAVAILABLE", "unsafe reviewer copy root");
-    for (const id of readdirSync(this.root)) {
-      if (STAGED_ID.test(id)) rmSync(this.directory(id), { recursive: true, force: true });
+  sweep(): string[] {
+    const failures: string[] = [];
+    try {
+      if (!existsSync(this.root)) return failures;
+      if (!lstatSync(this.root).isDirectory()) return ["unsafe reviewer copy root; cleanup skipped"];
+      for (const id of readdirSync(this.root)) {
+        if (!STAGED_ID.test(id)) continue;
+        try {
+          const path = this.directory(id);
+          makeRemovable(path);
+          rmSync(path, { recursive: true, force: true });
+        } catch {
+          // A surviving host job may still be writing. Exclusive mkdir prevents reuse.
+          failures.push(`could not remove abandoned review copy ${id}`);
+        }
+      }
+    } catch {
+      failures.push("could not inspect abandoned review copies");
     }
+    return failures;
   }
 
   async remove(id: string): Promise<void> {
-    await rm(this.directory(id), { recursive: true, force: true });
+    const path = this.directory(id);
+    makeRemovable(path);
+    await rm(path, { recursive: true, force: true });
   }
 
   async prepare(id: string, git: Pick<GitTree, "workTree" | "gitDir">, commit: CandidateCommit | undefined, readable: (objects: string) => boolean, signal: AbortSignal): Promise<ReviewCopy> {

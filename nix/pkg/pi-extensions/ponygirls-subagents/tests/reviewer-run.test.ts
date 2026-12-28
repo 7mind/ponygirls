@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, statSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { COPY_TIMEOUT_MS, GitCheckout, InMemoryCheckout, ReviewCopies, reviewCopyPrompt, type Checkout } from "../src/review-copy.ts";
@@ -417,4 +417,39 @@ test("a changed host workspace cannot move the frozen checkout or obtain approva
   await w.decide(approve("candidate-1"));
   await until(() => terminals(h.sup, run.taskRunId).length === 1);
   assert.deepEqual(terminals(h.sup, run.taskRunId), ["candidate_superseded"]);
+});
+
+test("verdict and reopen remove nonempty restricted directories without changing an outside link target", async t => {
+  const h = fixture(t);
+  const a = await h.sup.spawn("governor", { ...writer, gate: running }, "work");
+  h.workers[0]!.settle();
+  const w = await reviewer(h, a.taskRunId, 0, 1);
+  const copy = String(w.init!.workdir);
+  const outside = testDir("run-outside-");
+  writeFileSync(join(outside, "keep"), "untouched");
+  chmodSync(outside, 0o555);
+  t.after(() => chmodSync(outside, 0o700));
+  const restrict = () => {
+    const ro = join(copy, "ro");
+    mkdirSync(join(ro, "child"), { recursive: true });
+    writeFileSync(join(ro, "child", "file"), "output");
+    symlinkSync(outside, join(ro, "outside"));
+    chmodSync(join(ro, "child"), 0);
+    chmodSync(ro, 0o555);
+  };
+  const removed = () => {
+    assert.ok(!existsSync(copy));
+    assert.equal(statSync(outside).mode & 0o777, 0o555);
+    assert.equal(readFileSync(join(outside, "keep"), "utf8"), "untouched");
+  };
+  restrict();
+  await w.decide(approve("candidate-1"));
+  await until(() => terminals(h.sup, a.taskRunId).length === 1);
+  assert.deepEqual(terminals(h.sup, a.taskRunId), ["passed"]);
+  removed();
+  await h.sup.shutdown();
+  restrict();
+  const reopened = h.open();
+  t.after(() => reopened.sup.shutdown());
+  removed();
 });

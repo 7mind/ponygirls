@@ -741,7 +741,7 @@ export class Supervisor implements GateHost {
       );
       this.workspace = options.workspace ?? new GitWorkspaceManager();
       this.reviewCopies = new ReviewCopies(this.rootDir, options.reviewCheckout ?? new GitCheckout());
-      this.reviewCopies.sweep();
+      const sweepFailures = this.reviewCopies.sweep();
       this.observations = new RunObservations(options.workspaceObserver ?? new ProcessWorkspaceObserver(hostEnv));
       this.epoch = randomUUID();
       this.gate = new GateController(this);
@@ -751,6 +751,7 @@ export class Supervisor implements GateHost {
       this.now = options.now ?? (() => new Date().toISOString());
       this.replayJournal();
       this.store.append("root.init", { rootId: this.rootId, epoch: this.epoch, at: this.now() });
+      for (const error of sweepFailures) this.store.append("recovery.event", { phase: "controller_error", error });
   }
 
   /**
