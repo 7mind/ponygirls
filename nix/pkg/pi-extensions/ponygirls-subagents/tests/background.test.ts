@@ -7,6 +7,7 @@ import { PROTOCOL_VERSION } from "../src/types.ts";
 import { DummyToolExecutor } from "../src/sandbox.ts";
 import { InMemoryRunStore } from "../src/store.ts";
 import { Supervisor, TOOL_RESULT_MAX, type SupervisorOptions } from "../src/supervisor.ts";
+import { toolRequestTimer } from "../src/worker.ts";
 import type { ProviderAdmissionHandler } from "../src/worker-launch.ts";
 import { CtlWorker, gateSpec, mkSup, terminals } from "./ctl-worker.ts";
 import { TEST_MODEL, testGovernor, until } from "./fake-worker.ts";
@@ -222,4 +223,16 @@ test("read/list keep byte offsets, bounded JSON, and cut evidence even when esca
   const last = await call(w, { action: "list", cursor: list.nextCursor });
   assert.equal(last.tasks[0].id, id);
   assert.equal(last.tasks[0].logCut, true);
+});
+
+test("the worker timeout still cuts ordinary calls at 15 minutes but not a supervisor-parked task wait", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let expired = 0;
+  toolRequestTimer("bg_task", spawn, () => { expired++; });
+  toolRequestTimer("bg_task", wait("1"), () => assert.fail("worker cut a background wait"));
+  t.mock.timers.tick(15 * 60_000 - 1);
+  assert.equal(expired, 0);
+  t.mock.timers.tick(1);
+  assert.equal(expired, 1);
+  t.mock.timers.tick(60 * 60_000);
 });

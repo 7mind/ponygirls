@@ -749,7 +749,12 @@ export function shouldSkipPreparation(stopReason: string | null | undefined): bo
   return stopReason === "length";
 }
 /** Control tools are bounded by the supervisor (wait timeouts, lease queues), not by a worker timer. */
-const SUPERVISOR_BOUNDED_TOOLS: ReadonlySet<string> = new Set([BG_TASK, ...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS]);
+const SUPERVISOR_BOUNDED_TOOLS: ReadonlySet<string> = new Set([...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS]);
+
+export function toolRequestTimer(tool: string, params: unknown, expire: () => void): ReturnType<typeof setTimeout> | undefined {
+  if (SUPERVISOR_BOUNDED_TOOLS.has(tool) || (tool === BG_TASK && (params as { action?: string } | null)?.action === "wait")) return undefined;
+  return setTimeout(expire, TOOL_REQUEST_TIMEOUT_MS);
+}
 
 /**
  * Ask the supervisor to prepare (parent prepareArguments + public schema
@@ -1437,7 +1442,7 @@ function makeProxyExecute(toolName: string): (toolCallId: string, params: unknow
         state.pendingTools.delete(requestId);
         resolve(r);
       };
-      const timer = SUPERVISOR_BOUNDED_TOOLS.has(toolName) ? undefined : setTimeout(() => finish({ content: `tool ${toolName} timed out waiting for the supervisor`, isError: true }), TOOL_REQUEST_TIMEOUT_MS);
+      const timer = toolRequestTimer(toolName, params, () => finish({ content: `tool ${toolName} timed out waiting for the supervisor`, isError: true }));
       state.pendingTools.set(requestId, { toolCallId, resolve: finish, timer });
       // An abort ends the call here; the supervisor cancels the job itself.
       // Child-owned cancellation: the supervisor aborts the governing call;

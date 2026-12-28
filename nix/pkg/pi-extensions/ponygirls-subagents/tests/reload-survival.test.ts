@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, type TextContent, type ToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
@@ -17,6 +17,8 @@ import {
 import subagents from "../index.ts";
 import { registerChildContext, requestChildContextEvidence } from "../../child-context/contract.ts";
 import type { Supervisor } from "../src/supervisor.ts";
+import { readProcessIdentity, verifyOwnership } from "../src/process-identity.ts";
+import { until } from "./fake-worker.ts";
 
 const CHILD_PROVIDER = "reload-child";
 const CHILD_MODEL = "scripted";
@@ -46,10 +48,12 @@ function assistant(model: { api: string; provider: string; id: string }, content
   return stream;
 }
 
-function sse(response: import("node:http").ServerResponse, callTool: boolean): void {
+function sse(response: import("node:http").ServerResponse, callTool: boolean, background?: boolean): void {
+  const tool = background ? { name: "bg_task", arguments: JSON.stringify({ action: "spawn", label: "probe", command: "echo $$ > task.pid; exec sleep 60" }) }
+    : { name: "read", arguments: JSON.stringify({ path: "probe.txt" }) };
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   const delta = callTool
-    ? { role: "assistant", tool_calls: [{ index: 0, id: "read-probe", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "probe.txt" }) } }] }
+    ? { role: "assistant", tool_calls: [{ index: 0, id: "read-probe", type: "function", function: tool }] }
     : { role: "assistant", content: "continued after reload" };
   response.write(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
   response.write(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: callTool ? "tool_calls" : "stop" }] })}\n\n`);
@@ -58,7 +62,11 @@ function sse(response: import("node:http").ServerResponse, callTool: boolean): v
 }
 
 // Regression: /reload used to shut the supervisor down, killing active workers.
-test("a subagent session survives reload and continues with a rotated provider account", { timeout: 30_000 }, async (t) => {
+for (const [probe, title] of [
+  ["read", "a subagent session survives reload and continues with a rotated provider account"],
+  ["denied", "a real reader is not offered bg_task and an unoffered attempt does not execute"],
+  ["writer", "a real writer task survives compatible reload and stops on policy-changing reload"],
+] as const) test(title, { timeout: 30_000 }, async (t) => {
   if (!process.env["PI_SUBAGENTS_SDK_ROOT"]) {
     t.skip("PI_SUBAGENTS_SDK_ROOT is required for the real worker");
     return;
@@ -68,6 +76,8 @@ test("a subagent session survives reload and continues with a rotated provider a
   process.env["PI_CODING_AGENT_DIR"] = dir;
   initTheme("dark", false);
   writeFileSync(join(dir, "probe.txt"), "probe survives reload\n");
+  const offered: boolean[] = [];
+  const releaseTask = Promise.withResolvers<void>();
   const firstRequestEntered = Promise.withResolvers<void>();
   const releaseFirstRequest = Promise.withResolvers<void>();
   const secondRequestEntered = Promise.withResolvers<void>();
@@ -79,7 +89,8 @@ test("a subagent session survives reload and continues with a rotated provider a
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { messages: Array<{ role: string }> };
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { messages: Array<{ role: string }>; tools: Array<{ function: { name: string } }> };
+    offered.push(body.tools.some(tool => tool.function.name === "bg_task"));
     childRequests.push({
       authorization: request.headers.authorization,
       hasToolResult: body.messages.some((message) => message.role === "tool"),
@@ -90,11 +101,13 @@ test("a subagent session survives reload and continues with a rotated provider a
       await releaseFirstRequest.promise;
     } else {
       secondRequestEntered.resolve();
+      if (probe === "writer") await releaseTask.promise;
     }
-    sse(response, callTool);
+    sse(response, callTool, probe !== "read");
   });
   t.after(async () => {
     releaseFirstRequest.resolve();
+    releaseTask.resolve();
     try {
       if (session !== null) {
         try { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
@@ -131,7 +144,7 @@ test("a subagent session survives reload and continues with a rotated provider a
       governorRequests++;
       if (governorRequests === 1) return assistant(model, [{
         type: "toolCall", id: "spawn-child", name: "spawn_agent", arguments: {
-          task_name: "reload-child", message: "Read probe.txt, then report completion.", profile: "reader", isolation: "none",
+          task_name: "reload-child", message: "Read probe.txt, then report completion.", profile: probe === "writer" ? "writer" : "reader", isolation: "none",
           model: { provider: CHILD_PROVIDER, id: CHILD_MODEL },
         },
       }], "toolUse");
@@ -169,6 +182,24 @@ test("a subagent session survives reload and continues with a rotated provider a
   assert.equal(governorRequests, 2);
   assert.deepEqual(childRequests, [{ authorization: `Bearer ${OLD_KEY}`, hasToolResult: false }]);
 
+  assert.equal(offered[0], probe === "writer");
+  const pidPath = join(dir, "task.pid");
+  if (probe === "writer") {
+    releaseFirstRequest.resolve();
+    await within(secondRequestEntered.promise, "no response to background spawn");
+    await until(() => existsSync(pidPath) && Number(readFileSync(pidPath, "utf8")) > 1);
+    const pid = Number(readFileSync(pidPath, "utf8"));
+    const identity = readProcessIdentity(pid);
+    assert.ok(identity);
+    await session.reload();
+    assert.equal(verifyOwnership(pid, identity), "live-match");
+    writeFileSync(join(dir, "subagents-policy.json"), JSON.stringify({ maxDepth: 2 }));
+    await session.reload();
+    assert.equal(verifyOwnership(pid, identity), "dead");
+    const journal = readFileSync(join(dir, "subagents", session.sessionManager.getSessionId(), "journal.log"), "utf8");
+    assert.match(journal, /"kind":"tool.outcome".*"state":"terminated"/);
+    return;
+  }
   await within(session.reload({ beforeSessionStart: async () => {
     await modelRuntime.setRuntimeApiKey(CHILD_PROVIDER, NEW_KEY);
     releaseFirstRequest.resolve();
@@ -188,6 +219,10 @@ test("a subagent session survives reload and continues with a rotated provider a
   assert.equal(list.isError, false, list.content[0].text);
   assert.equal(JSON.parse(list.content[0].text).agents[0].path, "/root/reload-child");
   const journal = readFileSync(join(dir, "subagents", session.sessionManager.getSessionId(), "journal.log"), "utf8");
+  if (probe === "denied") {
+    assert.ok(!existsSync(pidPath));
+    assert.doesNotMatch(journal, /"kind":"tool.intent"/);
+  }
   const spawned = journal.split("\n").filter(Boolean).map((line) => JSON.parse(line.slice(line.indexOf(" ", line.indexOf(" ") + 1) + 1)) as { kind: string; body: unknown }).filter((record) => record.kind === "agent.spawned");
   assert.equal(spawned.length, 1, `reload must not replace the child identity: ${JSON.stringify(spawned)}`);
   assert.match(journal, /\"kind\":\"task.terminal\".*\"outcome\":\"succeeded\"/);
