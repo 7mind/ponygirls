@@ -312,6 +312,41 @@ These limits must be integers from 1 to 2147483647 with `perAgent <= total`.
   logs and workspace before starting a replacement elsewhere; never signal
   a guessed PID.
 
+### Optional digests for writers
+
+`bg_task spawn` accepts `digest`, for example `"bazel"`, `"junit"` or
+`"./show-errors"`. Without it the usual tail is returned. A slash means an
+absolute path or a path relative to the command's working directory. Names
+are looked up first in `.pi/digests/` at the writer's workspace root, then
+in `digests/` under the user's Pi agent directory if visible, then among
+the shipped programs. A broken nearer entry still shadows a farther one.
+Lookup and execution share a single job with the writer's `bash` authority,
+working directory and environment, inside the sandbox for sandboxed agents.
+The program gets the [BG_* variables](../../task-digest/README.md) and no
+stdin. It can write anywhere the writer's shell can.
+
+The digester runs once when a command exits, times out or is explicitly
+terminated. It uses the same task slot. A wait stays parked until the text
+is ready unless interrupted, steered or released by the wait timeout or
+cache window (`state: "running", phase: "digesting"`; wait again). Ending
+the generation cancels a running digester and does not start a new one.
+A ten-second deadline releases the reply even if stop confirmation is still
+pending. The charge, stop bound and quarantine rules above still apply.
+
+`wait` and `terminate` keep the original exit evidence and `logCut` flag:
+when set, the digester could read only the captured prefix. On success
+`digest: {source:"digester", digester, text}` replaces `tail`. The module
+marks output cut to 12 KiB. On failure, silence or timeout the rolling
+`tail` remains, with `digest: {source:"tail", digester, note}`. `replyCut`
+marks further trimming for the reply. `list` and `read` show only digest
+source and status; `read.text` is still the requested log page.
+
+The task outcome records the requested name or path and digest status,
+not its text or diagnostic. `timed_out`, `not_run` and `cancelled` are
+supervisor observations. `ran`, `not_found_or_not_runnable` and `failed`
+reflect the untrusted helper report; a missing or invalid report is also
+`failed`. None is evidence of command success.
+
 ## Results
 
 A task run's result is the final assistant text of its last generation.

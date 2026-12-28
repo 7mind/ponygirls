@@ -715,6 +715,22 @@ combined log (`logPath`, also accessible with `read` and `grep`) keeps the
 first `logMaxBytes` bytes. `logCut` marks overflow; the returned tail still
 follows the actual end, up to 2 KiB and 30 lines.
 
+For a summary instead of the tail, pass `digest` at spawn:
+
+```text
+bg_task {action:"spawn", label:"tests", command:"./run-tests.sh", digest:"junit"}
+```
+
+A name selects an executable in the working tree's `.pi/digests/`, then
+in the user's agent directory under `digests/`, then the shipped `bazel`
+or `junit`. A slash selects an absolute or cwd-relative path. Lookup and
+execution use the writer's `bash` permissions, including its sandbox.
+`wait` and `terminate` return `digest: {source:"digester", digester, text}`
+on success. On failure they return the rolling `tail` and
+`digest: {source:"tail", digester, note}`. Trust the exit evidence, not
+this text. The digester runs once; wait again if `phase` is `digesting`.
+See [the digester contract](../task-digest/README.md).
+
 Tasks stop at the end of the writer's turn (generation), on interruption,
 close, recovery or supervisor shutdown. Compatible `/reload` keeps the same
 owner and tasks; a policy-changing reload or expired handoff stops them.

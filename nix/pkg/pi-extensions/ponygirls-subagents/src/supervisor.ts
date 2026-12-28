@@ -6381,12 +6381,12 @@ const DIGEST_DISPLAY_CHARS = 512;
 function taskReply(task: BackgroundTask, id: string, reason?: BackgroundWake): string {
   const { tail: rolling, ...evidence } = task.runner.result();
   const result = task.digest?.result;
-  const digester = task.digest?.name.slice(0, DIGEST_DISPLAY_CHARS);
+  const digester = task.digest?.name.slice(0, DIGEST_DISPLAY_CHARS).toWellFormed();
   const tail = result?.status === "ran" ? result.text : rolling;
   const encode = (text: string | undefined) => JSON.stringify({ id, reason, ...evidence,
     ...(result?.status === "ran" ? { digest: { source: "digester", digester, text } } :
       { tail: text, ...(result ? { digest: { source: "tail", digester, note: result.note } } : {}) }),
-    ...(text !== tail ? { replyCut: true } : {}) });
+    ...(text !== tail || digester !== task.digest?.name ? { replyCut: true } : {}) });
   if (tail === undefined || tail.length < TOOL_RESULT_MAX) {
     const json = encode(tail);
     if (json.length <= TOOL_RESULT_MAX) return json;
