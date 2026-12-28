@@ -628,7 +628,13 @@ export default function (pi: ExtensionAPI): void {
       parameters: listParameters<TSchema>(Type),
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         try {
-          const reply = governing(ctx).supervisor.listAgents(caller, params as Record<string, unknown>);
+          const { supervisor, refs } = governing(ctx);
+          const args = params as Record<string, unknown>;
+          if (typeof supervisor.listAgents !== "function") {
+            if (args.view !== undefined) throw new Error("UPGRADE_RESTART_REQUIRED: restart Pi for compact list views");
+            return ok(refs.list(supervisor.listWithCapacity(caller)));
+          }
+          const reply = supervisor.listAgents(caller, args);
           return typeof reply === "string" ? { content: [{ type: "text" as const, text: reply }], details: {} } : ok(reply);
         } catch (e) {
           return failed(e);
