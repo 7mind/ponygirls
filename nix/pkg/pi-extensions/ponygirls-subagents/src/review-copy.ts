@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lchmodSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { err } from "./errors.ts";
 import { MAX_TEXT_BYTES } from "./protocol.ts";
@@ -66,18 +67,31 @@ function commonDirectory(git: Pick<GitTree, "workTree" | "gitDir">): string {
   return common;
 }
 
-// Tools may leave whole read-only trees. Repair directories only: a file may be a hard link.
+// A surviving job can still swap directory entries. Linux O_PATH (not exposed by Node)
+// pins even mode-000 directories. Descend via that handle, never through a replaceable name.
+const LINUX_O_PATH = 0o10000000;
 const OWNER_RWX = 0o700;
-function makeRemovable(path: string): void {
-  const pending = [path];
-  while (pending.length) {
-    const dir = pending.pop()!;
-    const st = lstatSync(dir, { throwIfNoEntry: false });
-    if (!st?.isDirectory()) continue;
-    if ((st.mode & OWNER_RWX) !== OWNER_RWX) chmodSync(dir, OWNER_RWX);
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isDirectory()) pending.push(join(dir, entry.name));
+const REPAIR_BATCH = 32;
+function* makeRemovable(path: string): Generator<void> {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st?.isDirectory()) return;
+  const fd = process.platform === "linux" ? openSync(path, LINUX_O_PATH | constants.O_DIRECTORY | constants.O_NOFOLLOW) : null;
+  try {
+    const dir = fd === null ? path : `/proc/self/fd/${fd}`;
+    if (fd !== null) {
+      const opened = fstatSync(fd);
+      if (opened.dev !== st.dev || opened.ino !== st.ino) throw err("WORKSPACE_UNAVAILABLE", "review directory changed during cleanup");
     }
+    if ((st.mode & OWNER_RWX) !== OWNER_RWX) {
+      if (fd === null) lchmodSync(dir, OWNER_RWX); // Darwin
+      else chmodSync(dir, OWNER_RWX);
+    }
+    yield;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) yield* makeRemovable(join(dir, entry.name));
+    }
+  } finally {
+    if (fd !== null) closeSync(fd);
   }
 }
 
@@ -105,7 +119,7 @@ export class ReviewCopies {
         if (!STAGED_ID.test(id)) continue;
         try {
           const path = this.directory(id);
-          makeRemovable(path);
+          for (const _ of makeRemovable(path)) { /* synchronous at open under the root lock */ }
           rmSync(path, { recursive: true, force: true });
         } catch {
           // A surviving host job may still be writing. Exclusive mkdir prevents reuse.
@@ -120,7 +134,10 @@ export class ReviewCopies {
 
   async remove(id: string): Promise<void> {
     const path = this.directory(id);
-    makeRemovable(path);
+    let visited = 0;
+    for (const _ of makeRemovable(path)) {
+      if (++visited % REPAIR_BATCH === 0) await setImmediate();
+    }
     await rm(path, { recursive: true, force: true });
   }
 
