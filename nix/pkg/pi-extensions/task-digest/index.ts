@@ -16,6 +16,9 @@ export interface Directories {
 export interface DigestRequest {
   digester: string | null;
   logPath: string;
+  tailBytes: number;
+  tailLines: number;
+  sanitize?: (text: string) => string;
   exitCode: number | null;
   signal: string | null;
   timedOut: boolean;
@@ -44,8 +47,7 @@ export interface Entry {
 
 const ORDER = ["project", "user", "shipped"] as const;
 const NAME = /^[a-z0-9][a-z0-9_-]*$/;
-const TAIL_BYTES = 8192;
-const TAIL_LINES = 40;
+const OMITTED_LINE = "[last line omitted]";
 const DIGEST_BYTES = 12288;
 const NOTE_BYTES = 512;
 const STDERR_LINES = 2;
@@ -64,19 +66,26 @@ function prefix(text: string, limit: number): string {
   return new StringDecoder("utf8").write(Buffer.from(text).subarray(0, limit));
 }
 
-async function tail(path: string): Promise<string> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+function output(request: DigestRequest, text: string): string {
+  return clean(request.sanitize ? request.sanitize(text) : text);
+}
+
+async function tail(request: DigestRequest): Promise<string> {
+  const { tailBytes, tailLines } = request;
+  const file = await open(request.logPath, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const info = await file.stat();
     if (!info.isFile()) throw new Error("not a log file");
-    const length = Math.min(info.size, TAIL_BYTES + 1);
+    const length = Math.min(info.size, tailBytes + 1);
     const buffer = Buffer.alloc(length);
     const { bytesRead } = await file.read(buffer, 0, length, info.size - length);
-    const start = info.size > TAIL_BYTES ? buffer.indexOf(10) + 1 : 0;
-    if (info.size > TAIL_BYTES && (!start || start >= bytesRead)) return "[last line omitted]";
-    const lines = clean(buffer.toString("utf8", start, bytesRead)).replace(/\n$/, "").split("\n").slice(-TAIL_LINES);
-    while (lines.length && Buffer.byteLength(lines.join("\n")) > TAIL_BYTES) lines.shift();
-    return lines.length ? lines.join("\n") : "[last line omitted]";
+    const start = info.size > tailBytes ? buffer.indexOf(10) + 1 : 0;
+    const omitted = prefix(OMITTED_LINE, tailBytes);
+    if (info.size > tailBytes && (!start || start >= bytesRead)) return omitted;
+    const lines = output(request, buffer.toString("utf8", start, bytesRead)).replace(/\n$/, "").split("\n").slice(-tailLines);
+    while (lines.length && Buffer.byteLength(lines.join("\n")) > tailBytes) lines.shift();
+    const text = lines.join("\n");
+    return !lines.length || (start > 0 && !text) ? omitted : text;
   } finally { await file.close(); }
 }
 
@@ -172,12 +181,15 @@ function invocation(request: DigestRequest, file: string, shipped: boolean): Inv
 }
 
 export async function digestOf(request: DigestRequest, executor: Executor): Promise<Digest> {
+  if (!Number.isSafeInteger(request.tailBytes) || request.tailBytes <= 0 || !Number.isSafeInteger(request.tailLines) || request.tailLines <= 0) {
+    throw new RangeError("tail bounds must be positive integers");
+  }
   const fallback: Digest = { text: "", source: "tail" };
-  try { fallback.text = await tail(request.logPath); } catch { fallback.note = "log unavailable"; }
+  try { fallback.text = await tail(request); } catch { fallback.note = "log unavailable"; }
   const name = request.digester;
   if (name === null) return fallback;
   const failed = (reason: string, stderr?: Buffer): Digest => {
-    const first = stderr ? clean(stderr.toString().split(/\r\n?|\n/, STDERR_LINES).join(" ")).trim() : "";
+    const first = stderr ? output(request, stderr.toString().split(/\r\n?|\n/, STDERR_LINES).join(" ")).trim() : "";
     const label = prefix(clean(name).replace(/\n/g, " "), NOTE_BYTES / 2);
     const note = `${label}: ${reason}${fallback.note ? `; ${fallback.note}` : ""}${first ? `: ${first}` : ""}`;
     return { ...fallback, note: prefix(note, NOTE_BYTES) };
@@ -190,7 +202,7 @@ export async function digestOf(request: DigestRequest, executor: Executor): Prom
     const result = await executor.run(invocation(request, match.file, match.shipped));
     if (result.timedOut) return failed("timed out", result.stderr);
     if (result.code !== 0) return failed(result.code === null ? "terminated" : `exit ${result.code}`, result.stderr);
-    let text = clean(result.stdout.toString());
+    let text = output(request, result.stdout.toString());
     if (!text.trim()) return failed("no output", result.stderr);
     if (result.truncated || Buffer.byteLength(text) > DIGEST_BYTES) {
       text = prefix(text, DIGEST_BYTES - Buffer.byteLength(TRUNCATED)) + TRUNCATED;

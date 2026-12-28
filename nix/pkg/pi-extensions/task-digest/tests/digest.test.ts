@@ -15,7 +15,7 @@ function fixture(t: TestContext) {
   const logPath = join(cwd, "output");
   writeFileSync(logPath, "raw tail\n");
   const request: DigestRequest = {
-    digester: "sample", logPath, cwd, exitCode: 0, signal: null, timedOut: false,
+    digester: "sample", tailBytes: 8192, tailLines: 40, logPath, cwd, exitCode: 0, signal: null, timedOut: false,
     label: "a task", startedAt: 123, endedAt: 456, directories, allowPath: () => false,
     node: "/caller/node", env: { EXTRA: "caller", BG_EXIT: "stale" },
   };
@@ -143,4 +143,24 @@ test("successful overflow cuts UTF-8 before the marker instead of falling back",
   assert.equal(result.source, "digester");
   assert.match(result.text, /^aé+\n\[.*\]$/);
   assert(Buffer.byteLength(result.text) <= 12288);
+});
+
+test("callers choose both tail bounds, including on digester failure", async t => {
+  const { request, executor } = fixture(t);
+  writeFileSync(request.logPath, "discarded\nsecond\nlast\n");
+  for (const digester of [null, "missing"]) {
+    const bounded = { ...request, digester, tailBytes: 32, tailLines: 2 };
+    assert.equal((await digestOf(bounded, executor)).text, "second\nlast");
+    assert.equal((await digestOf({ ...bounded, tailBytes: 10 }, executor)).text, "last");
+  }
+});
+
+test("one empty line after an oversized line does not hide the omission", async t => {
+  const { request, executor } = fixture(t);
+  for (const newline of ["\n", "\r\n"]) {
+    writeFileSync(request.logPath, "x".repeat(9000));
+    const omitted = await digestOf(request, executor);
+    writeFileSync(request.logPath, "x".repeat(9000) + newline.repeat(2));
+    assert.equal((await digestOf(request, executor)).text, omitted.text);
+  }
 });

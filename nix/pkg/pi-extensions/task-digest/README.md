@@ -2,7 +2,7 @@
 
 `digestOf(request, executor)` returns `{ text, source: "tail" | "digester", digester?, note? }` for an ended task. **A digest never replaces exit evidence.** Only the observed status and complete log decide what happened. Display this text to an agent; do not parse it or feed it back into task state.
 
-With `digester: null` the text is the last 40 lines within the final 8 KiB of the log, without terminal controls. A split leading line is dropped; an oversized final line gets an omission marker. Failure to read the log gives an empty tail with a diagnostic.
+With `digester: null` the text is the last `tailLines` lines within the final `tailBytes` bytes of the log, without terminal controls. A split leading line is dropped; an oversized final line gets an omission marker even with a trailing empty line. Both bounds are required positive integers, also used on fallback. A caller may provide `sanitize` to apply its terminal rendering policy before control stripping. Failure to read the log gives an empty tail with a diagnostic.
 
 ## Writing a digester
 
