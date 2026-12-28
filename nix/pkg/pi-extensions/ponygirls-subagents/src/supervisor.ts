@@ -53,6 +53,7 @@ import type {
   MailboxMessage,
   MessageId,
   MessageMode,
+  Notify,
   OperationId,
   PendingQuestion,
   QueuedTask,
@@ -76,6 +77,7 @@ import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, rel
 import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from "./cache-window.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
+import { NOTICE_BODY_MAX, type NoticePage } from "./notice-delivery.ts";
 import { factsView, ProcessWorkspaceObserver, RunObservations, type FactsView, type TaskFacts, type WorkspaceObserver } from "./observations.ts";
 import { validateScope } from "./scope.ts";
 import { AgentReferences, type ReadArgs } from "./references.ts";
@@ -83,6 +85,7 @@ import { AgentReferences, type ReadArgs } from "./references.ts";
 export type CallerId = AgentId | "governor" | "user";
 
 export interface SpawnParams {
+  notify?: Notify;
   result?: "record";
   scope?: string[];
   tools?: string[];
@@ -549,6 +552,12 @@ function payloadDigest(payload: unknown): string {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 32);
 }
 
+function noticeSetting(value: unknown, code: "INVALID" | "RECOVERY_CORRUPT"): Notify {
+  if (value === undefined) return "outcome";
+  if (value === "none" || value === "failure" || value === "outcome") return value;
+  throw err(code, "notify must be outcome, failure or none");
+}
+
 function isGovernor(caller: CallerId): caller is "governor" | "user" {
   return caller === "governor" || caller === "user";
 }
@@ -578,6 +587,9 @@ export class Supervisor implements GateHost {
   private agents = new Map<AgentId, AgentRuntime>();
   private messages = new Map<MessageId, MailboxMessage>();
   private questions = new Map<MessageId, PendingQuestion>();
+  private readonly heldEnds = new Map<number, JournalRecord>();
+  private readonly restoredQueues = new WeakSet<AgentRuntime>();
+  private readonly taskNotify = new Map<TaskRunId, Notify>();
   /** Exactly one terminal outcome per task run. */
   private terminalRuns = new Map<TaskRunId, { agentId: AgentId; outcome: string }>();
   /** External operation IDs whose usage was already accounted (exactly-once). */
@@ -833,6 +845,7 @@ export class Supervisor implements GateHost {
             instructionHash: instructionHash(b["instructions"] as InstructionSet),
             policyRevision: this.policy.revision,
             model: (b["model"] as ResolvedModel | null) ?? null,
+            notify: noticeSetting(b["notify"], "RECOVERY_CORRUPT"),
             // Journals written before result limits existed retain the default.
             resultLimit: typeof b["resultLimit"] === "number" ? b["resultLimit"] : RESULT_TEXT_MAX,
             currentTaskRunId: (b["taskRunId"] as string) ?? null,
@@ -929,6 +942,12 @@ export class Supervisor implements GateHost {
           settledRuns.set(b["taskRunId"] as string, { agentId: b["agentId"] as string, outcome: (b["outcome"] as string) ?? "failed", error: (b["error"] as string) ?? "" });
           break;
         }
+        case "notice.delivered": {
+          const through = b["through"];
+          if (typeof through !== "number" || !this.heldEnds.has(through)) throw err("RECOVERY_CORRUPT", "invalid held notice watermark");
+          this.retireHeldEnds(through);
+          break;
+        }
         case "tool.intent":
         case "tool.outcome":
           if (r.kind === "tool.intent" && b["tool"] === "gate-check" && b["streamed"] === true) {
@@ -953,6 +972,7 @@ export class Supervisor implements GateHost {
           break;
         }
         case "task.terminal": {
+          this.trackHeldEnd(r);
           const agentId = b["agentId"] as string;
           const taskRunId = b["taskRunId"] as string;
           const outcome = (b["outcome"] as string) ?? "failed";
@@ -1044,6 +1064,7 @@ export class Supervisor implements GateHost {
             // Acceptance owns task intent; task.queued is only a projection.
             // A crash between these appends must not lose the accepted run.
             if (message.mode === "task" && message.taskRunId !== null && !rt.queue.some((q) => q.id === message.taskRunId)) {
+              if (b["notify"] !== undefined) this.taskNotify.set(message.taskRunId, noticeSetting(b["notify"], "RECOVERY_CORRUPT"));
               rt.queue.push({ id: message.taskRunId, agentId: rt.record.id, messageId, text: message.text, createdAt: r.at, replaces: null, dispatched: false, ...(gated ? { gated: true } : {}) });
               rt.record.pendingTaskIds.push(message.taskRunId);
             }
@@ -1277,6 +1298,9 @@ export class Supervisor implements GateHost {
       this.pendingSettle.set(taskRunId, { agentId: task.agentId, outcome: "gate_error", error: CHECK_STOP_UNCONFIRMED });
     }
     for (const rt of this.agents.values()) {
+      // A clean reopen may not call recover(). Until resumed, even ordinary
+      // restored queues have no live dispatch to wait for. Do not alter admission.
+      if (rt.queue.some(q => !q.dispatched)) this.restoredQueues.add(rt);
       if (rt.queue.some((q) => q.gated && !q.dispatched)) rt.held = true;
     }
     for (const [agentId, workspace] of publishedClaims) {
@@ -1741,7 +1765,8 @@ export class Supervisor implements GateHost {
   async spawn(caller: CallerId, params: SpawnParams, requestId: string, signal?: AbortSignal): Promise<SpawnResult> {
     const ownerRun = this.agents.get(caller)?.activeRun;
     const { result } = await this.serialized(async () => {
-      const digest = payloadDigest({ caller, params });
+      const notify = noticeSetting(params.notify, "INVALID");
+      const digest = payloadDigest({ caller, params: notify === "outcome" ? { ...params, notify: undefined } : params });
       const committed = this.replaySpawn(requestId, digest);
       if (committed) return { result: committed };
       const reservation = this.pendingSpawns.get(requestId);
@@ -1936,6 +1961,7 @@ export class Supervisor implements GateHost {
             policyRevision: this.policy.revision,
             model,
             resultLimit,
+            notify,
             currentTaskRunId: taskRunId,
             executionGeneration: 1,
             pendingTaskIds: [],
@@ -1969,6 +1995,7 @@ export class Supervisor implements GateHost {
             instructions,
             model,
             resultLimit,
+            ...(notify !== "outcome" ? { notify } : {}),
             gated: gateSpec !== null,
           });
           this.scheduler.commitAgentCreation(charged.reservation, agentId);
@@ -3818,6 +3845,7 @@ export class Supervisor implements GateHost {
         if (Object.hasOwn(args, "result")) throw err("INVALID", "result is set only at spawn");
         if (args["gate"] !== undefined) throw err("FORBIDDEN", "gated follow-ups require the governing session");
         return this.refs.sent(await this.sendMessage(caller, target(), str("mode") as MessageMode, str("message"), {
+          notify: args["notify"] as Notify | undefined,
           requestReply: args["request_reply"] === true ? true : undefined,
           replyTo: args["reply_to"] === undefined ? undefined : this.refs.resolve("message", str("reply_to")),
           model: args["model"] as SpawnParams["model"],
@@ -3842,6 +3870,7 @@ export class Supervisor implements GateHost {
         if (args["gate"] !== undefined || args["review"] !== undefined) throw err("FORBIDDEN", "only the governing session configures reviews");
         return this.refs.spawned(await this.spawn(caller, {
           taskName: str("task_name"),
+          notify: args["notify"] as Notify | undefined,
           tools: args["tools"] as SpawnParams["tools"],
           scope: args["scope"] as SpawnParams["scope"],
           result: args["result"] as SpawnParams["result"],
@@ -4314,7 +4343,8 @@ export class Supervisor implements GateHost {
       : { text: "", stored: null, fullLength: 0 };
     const text = retained.text;
     this.pendingSettle.set(taskRunId, { agentId: rt.record.id, outcome, error: detail });
-    this.store.append("task.terminal", { agentId: rt.record.id, taskRunId, outcome, preview: text.slice(0, PREVIEW_MAX), detail: detail.slice(0, PREVIEW_MAX) });
+    const terminal = this.store.append("task.terminal", { agentId: rt.record.id, taskRunId, outcome, preview: text.slice(0, PREVIEW_MAX), detail: detail.slice(0, PREVIEW_MAX) });
+    this.trackHeldEnd(terminal);
     this.terminalRuns.set(taskRunId, { agentId: rt.record.id, outcome });
     this.pendingSettle.delete(taskRunId);
     if (taskRunId === rt.record.currentTaskRunId) {
@@ -4362,6 +4392,7 @@ export class Supervisor implements GateHost {
     if (this.pendingLost.has(rt.record.id) || rt.parkedStartup !== null) return;
     const next = rt.queue.find((q) => !q.dispatched);
     if (!next || (next.gated && rt.loading)) return;
+    this.restoredQueues.delete(rt);
     this.assertQueuedGate(rt, next);
     if (!rt.worker) {
       if (!rt.loading) this.detached(() => this.loadForQueue(rt));
@@ -4472,11 +4503,14 @@ export class Supervisor implements GateHost {
     target: AgentId | "parent",
     mode: MessageMode,
     text: string,
-    opts: { requestReply?: boolean; replyTo?: MessageId; model?: SpawnParams["model"]; gate?: GateSpecInput },
+    opts: { notify?: Notify; requestReply?: boolean; replyTo?: MessageId; model?: SpawnParams["model"]; gate?: GateSpecInput },
     requestId: string,
   ): Promise<{ messageId: MessageId; taskRunId: TaskRunId | null }> {
     return this.serialized(async () => {
       this.sweepExpiredQuestions();
+      if (opts.notify !== undefined && (mode !== "task" || opts.replyTo !== undefined)) {
+        throw err("INVALID", "notify requires mode=task and cannot answer a question");
+      }
       if (opts.gate !== undefined) {
         if (!isGovernor(caller)) throw err("FORBIDDEN", "gated follow-ups require the governing session");
         if (mode !== "task" || opts.replyTo !== undefined || opts.model !== undefined) {
@@ -4498,14 +4532,17 @@ export class Supervisor implements GateHost {
       if (opts.replyTo !== undefined) {
         return this.answerQuestion(caller, from, to, opts.replyTo, text, requestId);
       }
-      const digest = payloadDigest({ caller, to, mode, text, opts });
+      const rt = to === "governor" ? null : this.agents.get(to)!;
+      if (rt && opts.notify !== undefined) this.checkControl(caller, rt.record);
+      const inherited = rt?.record.notify ?? "outcome";
+      const notify = opts.notify === undefined ? inherited : noticeSetting(opts.notify, "INVALID");
+      const digest = payloadDigest({ caller, to, mode, text, opts: notify === inherited ? { ...opts, notify: undefined } : opts });
       const prior = this.store.loadCommand(requestId);
       if (prior) {
         const b = prior.body as { messageId?: string; digest?: string; taskRunId?: string | null };
         if (prior.kind === "mailbox.accepted" && b.digest === digest && typeof b.messageId === "string") return { messageId: b.messageId, taskRunId: b.taskRunId ?? null };
         throw err("DUPLICATE_REQUEST", "conflicting reuse of requestId");
       }
-      const rt = to === "governor" ? null : this.agents.get(to)!;
       if (to === "governor" && mode !== "note") throw err("INVALID", "messages to the governing session are notes (optionally questions)");
       if (rt && rt.record.desiredLifecycle === "closed") throw err("CLOSED", "target is closed");
       if (rt && mode === "steer" && (!rt.activeRun || rt.record.observed !== "running")) {
@@ -4547,6 +4584,7 @@ export class Supervisor implements GateHost {
         text,
         taskRunId,
         requestReply: message.requestReply,
+        ...(mode === "task" && (notify !== "outcome" || notify !== inherited) ? { notify } : {}),
         model,
         deadlineAt,
         requestId,
@@ -4569,6 +4607,7 @@ export class Supervisor implements GateHost {
         ? { id: taskRunId!, agentId: to, messageId, text, createdAt: this.now(), replaces: null, dispatched: false, ...(gated ? { gated: true as const } : {}) }
         : null;
       if (rt && queued) {
+        if (notify !== inherited) this.taskNotify.set(queued.id, notify);
         rt.queue.push(queued);
         rt.record.pendingTaskIds.push(queued.id);
         rt.record.detail = "task queued: acceptance persistence interrupted; explicit recovery may be required";
@@ -4598,6 +4637,7 @@ export class Supervisor implements GateHost {
         // or suspend/dispose): the task queues with a held detail and
         // nothing dispatches until explicit recovery.
         rt.held = false;
+        this.restoredQueues.delete(rt);
         const taskHold = this.admissionHoldError();
         if (taskHold !== null) {
           rt.record.detail = `task queued: ${taskHold.message}`;
@@ -4907,43 +4947,110 @@ export class Supervisor implements GateHost {
     };
   }
 
-  /**
-   * Notices for the governing conversation after a journal cursor: terminal
-   * outcomes and messages addressed to the governing session. At most
-   * `limit` lines; the returned cursor never passes an undelivered line.
-   */
-  noticesSince(cursor: number, limit: number): { lines: string[]; cursor: number } {
-    const lines: string[] = [];
+  private terminalNotice(r: JournalRecord): "hold" | "wake" | "skip" {
+    const { taskRunId, agentId, outcome } = r.body;
+    const notify = this.taskNotify.get(String(taskRunId)) ?? this.agents.get(String(agentId))?.record.notify;
+    if (notify === "none") return "skip";
+    if (notify === "failure" && (outcome === "succeeded" || outcome === "passed")) return "hold";
+    return "wake";
+  }
+
+  private trackHeldEnd(r: JournalRecord): void {
+    if (this.terminalNotice(r) === "hold") this.heldEnds.set(r.seq, r);
+  }
+
+  private retireHeldEnds(through: number): void {
+    for (const seq of this.heldEnds.keys()) {
+      if (seq > through) break;
+      this.heldEnds.delete(seq);
+    }
+  }
+
+  private noticesIdle(): boolean {
+    const admissionHeld = this.admissionHoldError() !== null;
+    for (const rt of this.agents.values()) {
+      const { id, currentTaskRunId } = rt.record;
+      if (this.gate.isReviewer(id)) continue;
+      if (currentTaskRunId !== null && this.gate.inspect(currentTaskRunId)?.review?.status === "interrupted") continue;
+      const queueBlocked = admissionHeld || rt.quarantined !== null || rt.record.desiredLifecycle === "closed" || rt.held || this.restoredQueues.has(rt);
+      if (!queueBlocked && rt.queue.some(q => !q.dispatched)) return false;
+      if (currentTaskRunId === null || this.terminalRuns.has(currentTaskRunId)) continue;
+      if (queueBlocked && rt.queue.some(q => !q.dispatched && q.id === currentTaskRunId)) continue;
+      return false;
+    }
+    return true;
+  }
+
+  private wakesGovernor(r: JournalRecord): boolean {
+    switch (r.kind) {
+      case "task.terminal": return this.terminalNotice(r) === "wake";
+      case "agent.quarantined": return typeof r.body["reason"] === "string";
+      case "recovery.event": return r.body["phase"] === "controller_error" && typeof r.body["error"] === "string";
+      case "mailbox.accepted": return r.body["to"] === "governor" && typeof r.body["text"] === "string";
+      default: return false;
+    }
+  }
+
+  private noticeLine(r: JournalRecord): string {
     const pathOf = (id: string) => {
       const rt = this.agents.get(id);
       return rt ? this.refs.path(rt.record.path) : this.refs.short("agent", id);
     };
-    let last = cursor;
-    for (const r of this.store.readSince(cursor, Number.MAX_SAFE_INTEGER).records) {
-      let line: string | null = null;
-      if (r.kind === "task.terminal") {
+    switch (r.kind) {
+      case "task.terminal": {
         const path = pathOf(String(r.body["agentId"]));
         const detail = typeof r.body["detail"] === "string" ? r.body["detail"].trim() : "";
-        line = `${path} task ${this.refs.short("run", String(r.body["taskRunId"]))} ended ${String(r.body["outcome"])}${detail === "" ? "" : `: ${detail}`}`;
-      } else if (r.kind === "agent.quarantined" && typeof r.body["reason"] === "string") {
-        const path = pathOf(String(r.body["agentId"]));
-        line = `${path} quarantined: ${r.body["reason"]}`;
-      } else if (r.kind === "recovery.event" && r.body["phase"] === "controller_error" && typeof r.body["error"] === "string") {
-        line = `controller failure: ${r.body["error"]}`;
-      } else if (r.kind === "mailbox.accepted" && r.body["to"] === "governor" && typeof r.body["text"] === "string") {
+        return `${path} task ${this.refs.short("run", String(r.body["taskRunId"]))} ended ${String(r.body["outcome"])}${detail === "" ? "" : `: ${detail}`}`;
+      }
+      case "agent.quarantined": return `${pathOf(String(r.body["agentId"]))} quarantined: ${r.body["reason"]}`;
+      case "recovery.event": return `controller failure: ${r.body["error"]}`;
+      case "mailbox.accepted": {
         const from = String(r.body["from"]);
         const label = r.body["requestReply"] === true ? `question ${this.refs.short("message", String(r.body["messageId"]))}` : "message";
-        line = `${label} from ${pathOf(from)} (${this.refs.short("agent", from)}): ${r.body["text"].slice(0, 2000)}`;
+        return `${label} from ${pathOf(from)} (${this.refs.short("agent", from)}): ${String(r.body["text"]).slice(0, 2000)}`;
       }
-      if (line === null) {
-        last = r.seq;
-        continue;
-      }
-      if (lines.length >= limit) return { lines, cursor: last };
-      lines.push(line);
-      last = r.seq;
+      default: throw err("INVALID", "not a governing notice");
     }
-    return { lines, cursor: last };
+  }
+
+  private *noticeRecords(cursor: number, records: JournalRecord[], release: boolean): Iterable<JournalRecord> {
+    if (release) {
+      // Held history predating the attachment/cursor precedes new journal lines.
+      for (const [seq, r] of this.heldEnds) {
+        if (seq > cursor) break;
+        yield r;
+      }
+    }
+    yield* records;
+  }
+
+  /** The scan cursor may pass held lines. Only successful submission retires them. */
+  noticesSince(cursor: number, limit: number, flushHeld?: boolean): NoticePage {
+    const { records } = this.store.readSince(cursor, Number.MAX_SAFE_INTEGER);
+    const release = this.heldEnds.size > 0 && (flushHeld || this.noticesIdle() || records.some(r => this.wakesGovernor(r)));
+    const lines: string[] = [];
+    let last = cursor;
+    let through = 0;
+    let remaining = NOTICE_BODY_MAX;
+    for (const r of this.noticeRecords(cursor, records, release)) {
+      const held = release && this.heldEnds.has(r.seq);
+      if (held || this.wakesGovernor(r)) {
+        if (lines.length >= limit) break;
+        const line = this.noticeLine(r);
+        // Never acknowledge a held end behind the pump's display cut.
+        if (release && lines.length > 0 && line.length > remaining) break;
+        lines.push(line);
+        remaining -= line.length + 1;
+        if (held) through = r.seq;
+      }
+      last = Math.max(last, r.seq);
+    }
+    if (through === 0) return { lines, cursor: last };
+    return { lines, cursor: last, acknowledgeHeld: () => {
+      // Pi owns the page even if the watermark fails. A crash can repeat it, never skip it.
+      this.retireHeldEnds(through);
+      if (this.storageFailure === null) this.store.append("notice.delivered", { through });
+    } };
   }
 
   /**
@@ -5183,6 +5290,7 @@ export class Supervisor implements GateHost {
 
   /** Targeted waits follow their targets; untargeted waits see what the caller may see. */
   private eventRelevant(waiter: WaiterReg, r: JournalRecord): boolean {
+    if (r.kind === "notice.delivered") return false;
     const b = r.body;
     if (waiter.targets) {
       return waiter.targets.some((t) => (t.taskRunId === null || t.taskRunId === b["taskRunId"] || (b["from"] === t.agentId && t.taskRunId === b["fromTaskRunId"])) && (b["agentId"] === t.agentId || b["from"] === t.agentId || b["to"] === t.agentId));
@@ -5893,6 +6001,7 @@ export class Supervisor implements GateHost {
       if (resumeHold !== null) throw resumeHold;
       if (rt.record.model !== null) this.assertLatestModel(rt.record.model);
       rt.held = false;
+      this.restoredQueues.delete(rt);
       // Move it to the front: the explicit choice dispatches first.
       rt.queue = [queued, ...rt.queue.filter((q) => q !== queued)];
       if (queued.gated) await this.loadForQueue(rt);

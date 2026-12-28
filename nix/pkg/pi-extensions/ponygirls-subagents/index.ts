@@ -35,8 +35,8 @@ import { GoverningModels } from "./src/parent-models.ts";
 import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
-import { MAX_TIMER_MS, DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, toolSetDescription, waitParameters } from "./src/tools.ts";
-import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
+import { MAX_TIMER_MS, DELEGATION_GUIDELINES, gateParameters, notifyParameter, readParameters, reviewParameters, spawnParameters, toolSetDescription, waitParameters } from "./src/tools.ts";
+import type { InstructionSet, Isolation, Notify, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, BADGE_GLYPH, agentPaneRows, agentsBadge, agentsOverview, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
 import { randomUUID } from "node:crypto";
@@ -430,7 +430,7 @@ export default function (pi: ExtensionAPI): void {
       policySchedulerOverrides: schedulerOverrides, retiring: null, historyAbort: new AbortController(),
       // Start at the journal end: history from an earlier attachment is not redelivered.
       notices: new NoticeDelivery(
-        { noticesSince: (cursor, limit) => binding.supervisor.noticesSince(cursor, limit) },
+        { noticesSince: (cursor, limit, flushHeld) => binding.supervisor.noticesSince(cursor, limit, flushHeld) },
         noticeSink(ctx),
         store.durableSeq(),
       ),
@@ -562,10 +562,11 @@ export default function (pi: ExtensionAPI): void {
       renderResult: (result, options, theme, context) => renderSpawnResult(result, options, theme, context),
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
-          const p = params as { task_name: string; message: string; tools?: string[]; scope?: string[]; result?: "record"; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
+          const p = params as { task_name: string; message: string; notify?: Notify; tools?: string[]; scope?: string[]; result?: "record"; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
           const { supervisor, refs } = governing(ctx);
           const spawned = await supervisor.spawn(caller, {
             taskName: p.task_name,
+            notify: p.notify,
             tools: p.tools,
             scope: p.scope,
             result: p.result,
@@ -602,6 +603,7 @@ export default function (pi: ExtensionAPI): void {
         target: Type.String({ description: "Agent id" }),
         message: Type.String(),
         mode: Type.Union([Type.Literal("note"), Type.Literal("steer"), Type.Literal("task")]),
+        notify: notifyParameter<TSchema>(Type, "task"),
         request_reply: Type.Optional(Type.Boolean()),
         reply_to: Type.Optional(Type.String({ description: "Question message id being answered" })),
         gate: Type.Optional(gateParameters<TSchema>(Type, checkCeiling)),
@@ -611,10 +613,10 @@ export default function (pi: ExtensionAPI): void {
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
           if (Object.hasOwn(params, "result")) throw err("INVALID", "result is set only at spawn");
-          const p = params as { target: string; message: string; mode: "note" | "steer" | "task"; request_reply?: boolean; reply_to?: string; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput };
+          const p = params as { target: string; message: string; mode: "note" | "steer" | "task"; notify?: Notify; request_reply?: boolean; reply_to?: string; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput };
           const { supervisor, refs } = governing(ctx);
           const sent = await supervisor.sendMessage(caller, refs.resolve("agent", p.target), p.mode, p.message, {
-            requestReply: p.request_reply, replyTo: p.reply_to === undefined ? undefined : refs.resolve("message", p.reply_to), model: p.model, gate: p.gate,
+            notify: p.notify, requestReply: p.request_reply, replyTo: p.reply_to === undefined ? undefined : refs.resolve("message", p.reply_to), model: p.model, gate: p.gate,
           }, `tool:${toolCallId}`);
           if (p.gate) declareGateControls();
           return ok(refs.sent(sent));
