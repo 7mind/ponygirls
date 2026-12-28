@@ -26,7 +26,7 @@ import { historyPath, nativeHistoryId, openRegisteredHistoryFile, publicHistoryS
 import type { Api, CacheRetention, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { BackendSlot, type BackendRegistry } from "./backends.ts";
 import { parseParentModel, parseProviderRequestAuth, type ParentModels } from "./parent-models.ts";
-import { GateController, checkTimeoutError, type GateCheckEvidence, type GateCheckResult, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
+import { GateController, checkTimeoutError, type GateCheckEvidence, type GateCheckResult, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type RecheckFailure, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
 import type { ChildContextContributor, ChildContextSnapshot, WorkspaceFileGroup, WorkspaceReadResult } from "../../child-context/contract.ts";
 import { checkoutDirectories, directoryChain } from "../../child-context/filesystem.ts";
 import { ChildContextReceipts, parseContextStart, planChildContext } from "./child-context.ts";
@@ -73,7 +73,9 @@ import { WorkerHandle, newWorkerBinding, type ToolPrepareRequest, type ToolPrepa
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { Tool as AiTool, ToolCall as AiToolCall } from "@earendil-works/pi-ai";
 import type { InitializeResponse, IpcEnvelope, ProviderAdmissionPayload, ProviderAdmissionResponse, WorkerCompaction, WorkerEvent } from "./protocol.ts";
-import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction } from "./protocol.ts";
+import { verifyReviewFile, type ReviewPin } from "./review-session.ts";
+import type { Evaluation, ReviewInput, ReviewSnapshot } from "./recheck.ts";
+import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction, taskHeader } from "./protocol.ts";
 import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, releaseAllocationIntent, type AllocationIntent, parseAllocationIntent, parsePendingWorkspace, pendingWorkspace, publicationCheck, releasePendingWorkspace, unlockPublishedWorkspace, type PendingWorkspace } from "./pending-workspace.ts";
 import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from "./cache-window.ts";
@@ -182,6 +184,8 @@ export interface AgentToolsView {
 
 /** A gate evaluation shown in a transcript. */
 export interface ReviewTranscript extends ModelView {
+  startByte?: number;
+  evaluation?: Evaluation;
   reviewId: string;
   taskRunId: TaskRunId;
   candidateId: string;
@@ -305,6 +309,7 @@ interface PreparedTicket {
 type BackgroundWake = "ended" | "timeout" | "cache_window" | "steer" | "interrupt";
 
 interface ActiveRun {
+  reviewInput?: ReviewInput;
   started?: boolean;
   settling?: boolean;
   backgroundWait?: { id: string; wake(reason: BackgroundWake): void };
@@ -371,15 +376,11 @@ interface AgentRuntime {
   held: boolean;
 }
 
-interface ReviewInput {
-  taskRunId: TaskRunId;
-  reviewId: string;
-  candidateId: string;
-  prompt: string;
-}
-
 /** One gate evaluation's conversation file. */
 interface ReviewSession extends ModelView {
+  round?: number;
+  evaluation?: Evaluation;
+  startByte?: number;
   reviewerId: AgentId;
   /** The gated agent whose candidate was reviewed. */
   agentId: AgentId;
@@ -768,6 +769,7 @@ export class Supervisor implements GateHost {
       reviewerId: AgentId | null;
       reviewerIds: AgentId[];
       feedback: ReviewFeedback[];
+      recheckFailures?: RecheckFailure[];
       evidence: Array<GateCheckEvidence & { round: number }>;
     }
     const gates = new Map<TaskRunId, GateDraft>();
@@ -891,6 +893,7 @@ export class Supervisor implements GateHost {
         }
         case "gate.review_session":
           this.reviewSessions.push({
+            ...(b["evaluation"] ? { evaluation: b["evaluation"] as Evaluation, round: b["round"] as number, startByte: b["startByte"] as number } : {}),
             reviewerId: b["reviewerId"] as AgentId,
             agentId: b["agentId"] as AgentId,
             taskRunId: b["taskRunId"] as TaskRunId,
@@ -1162,6 +1165,11 @@ export class Supervisor implements GateHost {
           }
           break;
         }
+        case "gate.recheck_failed": {
+          const draft = gates.get(b["taskRunId"] as string);
+          if (draft) (draft.recheckFailures ??= []).push({ round: b["round"] as number, reviewerId: b["reviewerId"] as string, reason: b["reason"] as string });
+          break;
+        }
         case "gate.decision":
         case "gate.review_failed": {
           const draft = gates.get(b["taskRunId"] as string);
@@ -1172,6 +1180,8 @@ export class Supervisor implements GateHost {
               reason: "blocked (legacy journal did not retain the reason)", missingPrerequisites: ["not retained"],
             } as GateDecisionInput;
             draft.feedback.push({
+              ...(b["evaluation"] ? { evaluation: b["evaluation"] as Evaluation } : {}),
+              ...(b["snapshot"] ? { snapshot: b["snapshot"] as ReviewSnapshot } : {}),
               round: (b["round"] as number | undefined) ?? draft.rounds,
               reviewerIndex: (b["reviewerIndex"] as number | undefined) ?? 0,
               reviewerId: (b["reviewerId"] as string | undefined) ?? draft.reviewerId ?? "",
@@ -1220,6 +1230,7 @@ export class Supervisor implements GateHost {
         spec: draft.spec,
         roundsAdmitted: draft.rounds,
         candidate: draft.candidates.length > 0 ? draft.candidates[draft.candidates.length - 1]! : null,
+        ...(draft.spec.reviewers.some(r => r.retain) ? { previousFingerprint: draft.candidates.at(-2)?.fingerprint } : {}),
         previousFindings: draft.findings,
         lastResponse: draft.lastResponse,
         repairCommandId: draft.repairCommandId,
@@ -1228,6 +1239,7 @@ export class Supervisor implements GateHost {
         reviewerId: draft.reviewerId,
         reviewerIds: draft.reviewerIds,
         feedback: draft.feedback,
+        ...(draft.recheckFailures ? { recheckFailures: draft.recheckFailures } : {}),
         evidence: draft.evidence,
         fingerprintHistory: history,
         stagnationWarning: stagnation,
@@ -1243,7 +1255,7 @@ export class Supervisor implements GateHost {
           const rt = this.agents.get(draft.agentId);
           if (rt) {
             rt.record.taskPhase = "repair_queued";
-            rt.pendingRepair = draft.repairCriticism;
+            rt.pendingRepair = this.gate.recoveredRepair(taskRunId, draft.repairCriticism);
           }
         }
       }
@@ -3324,7 +3336,7 @@ export class Supervisor implements GateHost {
     const run = rt.activeRun;
     if (this.gate.isReviewer(rt.record.id)) {
       this.reviewerSettled(rt, why, undefined);
-      this.releaseResident(rt);
+      if (!rt.activeRun) this.releaseResident(rt);
       return;
     }
     if (run) {
@@ -3645,7 +3657,12 @@ export class Supervisor implements GateHost {
     }
     try {
       if (payload.tool === GATE_DECISION_TOOL) {
-        const res = this.gate.submitDecision(record.id, payload.args);
+        const snapshot: ReviewSnapshot | undefined = rt.activeRun.reviewInput?.retention ? {
+          tokens: normalizeContextTokens(payload.usage?.contextTokens) || null,
+          window: rt.contextWindow,
+          ...(payload.reviewPin?.toolCallId === payload.toolCallId ? { pin: payload.reviewPin } : {}),
+        } : undefined;
+        const res = this.gate.submitDecision(record.id, payload.args, snapshot);
         return res.ok ? { content: JSON.stringify({ accepted: true }), isError: false } : { content: `${res.error.code}: ${res.error.message}`, isError: true };
       }
       if (payload.tool === SUBMIT_RESULT) {
@@ -5176,7 +5193,9 @@ export class Supervisor implements GateHost {
       // Only a reviewer's latest evaluation can be the one it is executing.
       const latest = !sessions.slice(i + 1).some((later) => later.reviewerId === r.reviewerId);
       const active = latest && reviewerRt?.activeRun?.taskRunId === r.taskRunId;
-      return { reviewId: r.reviewId, taskRunId: r.taskRunId, candidateId: r.candidateId, model: r.model, requestedThinkingLevel: r.requestedThinkingLevel, thinkingLevel: r.thinkingLevel, sessionFile: r.sessionFile, at: r.at, active, streaming: active ? reviewerRt!.streaming : null };
+      return { reviewId: r.reviewId, taskRunId: r.taskRunId, candidateId: r.candidateId, model: r.model,
+        requestedThinkingLevel: r.requestedThinkingLevel, thinkingLevel: r.thinkingLevel, sessionFile: r.sessionFile,
+        ...(r.evaluation ? { evaluation: r.evaluation, startByte: r.startByte } : {}), at: r.at, active, streaming: active ? reviewerRt!.streaming : null };
     });
     // A reviewer's in-flight text belongs to the review it is executing.
     return { sessionFile: reviewer ? null : (rt.record.nativeSessionPath ?? this.newestSessionFile(target)), reviews, streaming: !reviewer && rt.activeRun ? rt.streaming : null, messages };
@@ -6209,7 +6228,7 @@ export class Supervisor implements GateHost {
     this.gate.linkReviewer(record.id, taskRunId, mainAgentId);
   }
 
-  /** Fresh in-memory reviewer conversation per evaluation, same identity. */
+  /** Fresh worker per evaluation; retained conversations are file-backed. */
   startReviewerExecution(reviewerId: AgentId, input: ReviewInput): void {
     const rt = this.agents.get(reviewerId);
     if (!rt) throw err("NOT_FOUND", "unknown reviewer");
@@ -6233,6 +6252,24 @@ export class Supervisor implements GateHost {
       rt.pendingReview = null;
       this.launchReview(rt, input);
     }
+  }
+
+  private async reviewRestore(rt: AgentRuntime, input: ReviewInput, round: number, pin: ReviewPin) {
+    const prior = this.reviewSessions.findLast(r => r.reviewerId === rt.record.id && r.taskRunId === input.taskRunId && r.round === round - 1);
+    if (!prior) throw new Error("previous evaluation unavailable");
+    const current = modelView(rt);
+    const task = this.gate.inspect(input.taskRunId)!;
+    const spec = task.spec.reviewers[task.reviewerIds.indexOf(rt.record.id)]!;
+    if (prior.model !== current.model || prior.model !== `${spec.model.provider}/${spec.model.id}` ||
+        prior.requestedThinkingLevel !== current.requestedThinkingLevel || prior.requestedThinkingLevel !== spec.thinkingLevel) {
+      throw new Error("reviewer model or thinking level changed");
+    }
+    const source = [...this.historySources.values()].find(s => s.sessionFile === prior.sessionFile && s.kind === "review" &&
+      s.agentId === rt.record.id && s.taskRunId === input.taskRunId && s.sessionId === pin.sessionId);
+    if (!source) throw new Error("review history identity changed");
+    await reconstructedHistoryPrefix(this.rootDir, source);
+    verifyReviewFile(source.sessionFile, pin);
+    return { prior, restore: { sessionFile: source.sessionFile, leafEntryId: pin.leafEntryId, reviewPin: pin } };
   }
 
   private launchReview(rt: AgentRuntime, input: ReviewInput): void {
@@ -6265,11 +6302,14 @@ export class Supervisor implements GateHost {
     rt.record.observed = "starting";
     rt.record.detail = `reviewing ${input.candidateId}`;
     const generation = rt.record.executionGeneration;
-    const run: ActiveRun = { taskRunId: rt.record.currentTaskRunId!, generation, interruptRequested: false };
+    const run: ActiveRun = { taskRunId: input.taskRunId, generation, interruptRequested: false, reviewInput: input };
     rt.activeRun = run;
     void (async () => {
       try {
         mkdirSync(rt.record.allocation.tmpDir, { recursive: true });
+        const retained = input.retention;
+        const previous = retained?.restore ? await this.reviewRestore(rt, input, retained.round, retained.restore.pin) : null;
+        if (rt.activeRun !== run || this.suspended || this.disposed) return;
         const worker = await this.launchWorker(rt);
         // Re-check AFTER the launch await at the actual send boundary: a
         // shutdown or recover that landed mid-launch holds the root now, so
@@ -6293,11 +6333,29 @@ export class Supervisor implements GateHost {
           }
           return;
         }
-        const res = await this.initializeWorker(worker, { ...this.initPayload(rt, input.prompt, this.workdirOf(rt)), restore: null }, { taskRunId: run.taskRunId, generation });
+        if (rt.activeRun !== run || rt.worker !== worker) return;
+        const init = this.initPayload(rt, input.prompt, this.workdirOf(rt));
+        const scope = { taskRunId: run.taskRunId, generation };
+        // A restore is load-only. Verify what opened before allowing a single model request.
+        const res = await this.initializeWorker(worker, { ...init, ...(retained ? { retainReview: true as const } : {}),
+          ...(previous ? { taskText: null, executionGeneration: generation - 1, restore: previous.restore } : { restore: null }),
+        }, scope);
         if (!res || res.ok !== true) throw new Error(`reviewer initialize rejected: ${res?.message ?? "unknown"}`);
         const thinkingLevel = observedThinkingLevel(res.thinkingLevel);
+        let startByte = 0;
+        if (previous) {
+          if (res.sessionFile !== previous.restore.sessionFile || res.sessionId !== previous.restore.reviewPin.sessionId || thinkingLevel !== previous.prior.thinkingLevel) {
+            throw new Error("restored session identity or thinking level changed");
+          }
+          startByte = await reconstructedHistoryPrefix(this.rootDir, { agentId: rt.record.id, sessionId: res.sessionId, sessionFile: res.sessionFile });
+        }
+        if (retained) {
+          if (rt.activeRun !== run || rt.worker !== worker || this.suspended || this.disposed) return;
+          if (rt.contextWindow === null && Number.isSafeInteger(res.contextWindow)) rt.contextWindow = res.contextWindow!;
+          if (previous && this.admissionHoldError()) throw new Error("review admission held during restore");
+        }
         this.registerHistory(rt, res.sessionId, res.sessionFile, "review", input.taskRunId, null, 0);
-        this.detached(() => {
+        const recordSession = () => {
           if (rt.activeRun === run) rt.record.observed = "running";
           if (rt.worker === worker) rt.thinkingLevel = thinkingLevel;
           const agentId = this.gate.inspect(input.taskRunId)?.agentId;
@@ -6312,11 +6370,21 @@ export class Supervisor implements GateHost {
               thinkingLevel,
               sessionFile: res.sessionFile,
               at: this.now(),
+              ...(retained ? { round: retained.round, evaluation: retained.evaluation, startByte } : {}),
             };
             this.reviewSessions.push(session);
             this.publish("gate.review_session", { ...session });
           }
-        });
+        };
+        if (!retained) this.detached(recordSession);
+        else recordSession();
+        if (previous && retained?.restore) {
+          const ids = init.promptIds!;
+          const text = taskHeader(ids.agentId, ids.taskRunId) + retained.restore.prompt;
+          run.started = true;
+          const sent = await worker.request("deliver", { mode: "task", text }, scope) as { ok?: boolean; message?: string };
+          if (!sent?.ok) throw new Error(`recheck delivery rejected: ${sent?.message ?? "unknown"}`);
+        }
       } catch (e) {
         this.detached(() => {
           // Never settle into a retired journal: once shutdown closed the
@@ -6337,19 +6405,27 @@ export class Supervisor implements GateHost {
     // A reviewer stopped right after its decision reported its usage with
     // that tool call; anything else unreported is unknown.
     const decided = this.gate.inspectFor(rt.record.id) === "decided";
-    const accounted = this.accountWorkerUsage(rt, run, usage ?? (rt.usageSnapshot && decided ? rt.usageSnapshot : { ...(rt.usageSnapshot ?? {}), unknown: true }));
+    const loadOnly = run.reviewInput?.retention?.restore && !run.started;
+    const accounted = this.accountWorkerUsage(rt, run, loadOnly ? { input: 0, output: 0, cost: 0, unknown: false } :
+      usage ?? (rt.usageSnapshot && decided ? rt.usageSnapshot : { ...(rt.usageSnapshot ?? {}), unknown: true }));
     rt.usageSnapshot = null;
     this.publish("usage.reported", { agentId: rt.record.id, taskRunId: run.taskRunId, generation: run.generation, ...accounted });
-    if (!decided && this.gate.inspectFor(rt.record.id) === "undecided") this.gate.executionFailed(rt.record.id, why);
+    const input = run.reviewInput;
+    let retry: ReviewInput | undefined;
+    if (!decided && this.gate.inspectFor(rt.record.id) === "undecided") {
+      if (input?.retention?.restore && !run.interruptRequested && !this.suspended && rt.record.desiredLifecycle === "open") {
+        retry = { ...input, retention: this.gate.freshAttempt(rt.record.id, run.taskRunId, input.retention.round, run.started === true, why) };
+      } else this.gate.executionFailed(rt.record.id, why);
+    }
     rt.record.observed = "settled";
     rt.record.detail = "managed gate reviewer (idle)";
-    // Disposable conversation: the worker goes with its evaluation.
     const worker = rt.worker;
     rt.worker = null;
     worker?.kill();
     rt.record.residency = "unloaded";
     this.releaseRunnable(rt);
     this.releaseResident(rt);
+    if (retry) this.startReviewerExecution(rt.record.id, retry);
   }
 
   /** Stop a reviewer (never rejects: callers fire and forget). */

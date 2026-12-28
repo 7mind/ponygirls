@@ -669,8 +669,8 @@ A gated agent's transcript also shows each gate review where it happened:
 the reviewer's own conversation inside a `┃` gate frame, headed
 `╭─ gate review-N · candidate · model` and closed by the decision (live
 while the review runs); the gate's repair requests are labeled. A
-reviewer's row shows the reviews it ran. Each review is a fresh
-conversation (never resumed); its file is kept for the transcript.
+reviewer's row shows the reviews it ran. Even when a reviewer retains
+one conversation, each evaluation has its own frame.
 The badge shows on the editor's bottom-left border, next to the
 background-tasks and goal badges, while the tree has at least one agent:
 `👥`, the number of agents, then the live ones behind the list's state glyphs
@@ -1237,10 +1237,33 @@ panel; `manage_gate resume_review` explicitly resumes an interrupted panel or
 finishes its unapplied aggregate. A replacement specification on `retry_review`
 uses correctly configured reviewer models and prompts.
 
+### Retaining a gate reviewer
+
+Set `retain:true` beside the single reviewer's `model`, or on individual
+panel entries. The first round is a full review. Later rounds continue
+that reviewer's conversation to check its findings and the corrections,
+**not** to give a second independent reading. For one, omit `retain` or
+use `manage_gate retry_review`: a linked run starts fresh even if the
+reviewer identities are reused. One-shot `review` refuses `retain`.
+
+The worker stops after each decision. On verified restore the only addition
+before the recheck is the missing accepted tool result for that decision;
+no earlier entry is edited. A missing, changed or refused session, changed
+model or thinking level, unknown or over-half context, oversized required
+recheck material or an interrupted evaluation means a fresh review. If a
+restored worker ends without a verdict it gets one fresh attempt. See
+`read_agent view=reviews` for the form and reason. After the provider's cache
+window the context is cached again at full price, reducing the saving.
+
+A recheck blocker can name `returns:"F1"` for the reviewer's own unresolved
+blocker `F1` from the preceding round. The repair names the link. A second
+consecutive return in the chain stops repairs with `review_limit_reached`,
+even for unlimited rounds. See [retained reviews](docs/ponygirls-subagents.md#retained-reviews).
+
 ### One-shot reviews (no gate or repair loop)
 
 Pass `review` instead of `gate` for advisory feedback. It accepts the same
-single-reviewer or panel configuration, but not rounds, checks, or promised
+single-reviewer or panel configuration, but not retention, rounds, checks, or promised
 outputs. `gate` and `review` are mutually exclusive; only the governing session
 configures either.
 
