@@ -5182,10 +5182,6 @@ export class Supervisor implements GateHost {
     const record = rt.record;
     if (rt.activeRun) rt.activeRun.interruptRequested = true;
     rt.activeRun?.backgroundWait?.wake("interrupt");
-    // Gate settlement pumps the next queued generation. Join only streamed
-    // checks here; legacy jobs retain their late-result fence below.
-    const stopping = this.broker.stopStreamedCheck(record.id);
-    if (stopping) await stopping;
     await this.cancelPendingSpawns(record.id);
     if (rt.worker !== null) this.backendSessions.get(rt.worker)?.cancel();
     const queuedGate = rt.queue.find((q) => q.gated && !q.dispatched);
@@ -5196,6 +5192,10 @@ export class Supervisor implements GateHost {
     rt.leaseWaitCancel?.();
     // An owner joining descendants settles (interrupted) once they stop.
     if (rt.afterDescendants) rt.joinInterrupted = true;
+    // Gate settlement pumps the next queued generation. Join only streamed
+    // checks here; legacy jobs retain their late-result fence below.
+    const stopping = this.broker.stopStreamedCheck(record.id);
+    if (stopping) await stopping;
     // A gated task in review/repair stops with its reviewer; a running or
     // joining main settles itself as interrupted.
     this.gate.interruptForAgent(record.id, rt.activeRun !== null || rt.afterDescendants !== null);
@@ -5938,7 +5938,7 @@ export class Supervisor implements GateHost {
 
   quiescent(agentId: AgentId): boolean {
     const rt = this.agents.get(agentId);
-    if (!rt || rt.activeRun || rt.pendingRepair || this.broker.activeJobs(agentId).length > 0 || this.externalDispatcher.activeJobs(agentId).length > 0) return false;
+    if (!rt || rt.quarantined === CHECK_STOP_UNCONFIRMED || rt.activeRun || rt.pendingRepair || this.broker.activeJobs(agentId).length > 0 || this.externalDispatcher.activeJobs(agentId).length > 0) return false;
     if (rt.record.currentTaskRunId !== null && !this.terminalRuns.has(rt.record.currentTaskRunId)) return false;
     if (rt.queue.some((q) => q.gated && !q.dispatched)) return false;
     for (const reviewerId of this.gate.reviewersOf(agentId)) {
@@ -6294,8 +6294,11 @@ export class Supervisor implements GateHost {
           this.settleGatedTask(agentId, expectedTaskRunId, "gate_error", CHECK_STOP_UNCONFIRMED);
         },
       });
-      if (result.cancelled && this.suspended && !this.gate.inspect(expectedTaskRunId)?.review) {
-        this.gate.interruptForAgent(agentId, false);
+      // Recovery can be waiting on an earlier agent when this job finishes.
+      // Do not advance to review or apply an in-flight approval under that hold.
+      if (this.suspended) {
+        if (!this.gate.inspect(expectedTaskRunId)?.review) this.gate.interruptForAgent(agentId, false);
+        return { ...result, cancelled: true };
       }
       return result;
     }

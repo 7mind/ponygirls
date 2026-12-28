@@ -348,3 +348,37 @@ test("controller checks can run while the worker task quota is full", async t =>
   assert.equal(h.evidence()[0]!.exitCode, 0);
   assert.ok(h.evidence()[0]!.streamed);
 });
+
+test("an orphaned streamed intent after writer settlement cannot restore a resumable panel", async t => {
+  const h = await candidate(t, [long]);
+  h.writer.settle();
+  await until(() => !!h.review());
+  const intent = h.records().find(r => r.kind === "tool.intent")!;
+  h.sup.runStore.append("tool.intent", { ...intent.body, operationId: "lost-check" });
+  await h.sup.shutdown();
+  const restarted = h.open();
+  t.after(() => restarted.sup.shutdown());
+  assert.ok(restarted.sup.needsRecovery);
+  await restarted.sup.recover();
+  assert.deepEqual(terminals(restarted.sup, h.taskRunId), ["gate_error"]);
+  await assert.rejects(restarted.sup.manageGate("governor", { kind: "resume_review", taskRunId: h.taskRunId, reviewId: "review-1" }, "resume"), /RECOVERY_OWNER_UNCONFIRMED/);
+  assert.equal(restarted.workers.length, 0);
+});
+
+test("failure and silence in real digest programs keep a signalled check's tail and signal", async t => {
+  const h = await candidate(t, ["fails", "silent"].map(name => ({ id: name, command: "echo actual-tail; kill -TERM $$", digest: `./${name}` })));
+  for (const [name, code] of [["fails", 3], ["silent", 0]]) {
+    writeFileSync(join(h.workdir, String(name)), `#!${resolveExe("bash")}\nexit ${code}\n`, { mode: 0o700 });
+  }
+  const real = new HostToolExecutor();
+  h.executors.host.exec = spec => real.exec(spec);
+  h.writer.settle();
+  await until(() => !!h.review());
+  assert.equal(h.evidence().length, 2);
+  for (const { exitCode, streamed } of h.evidence()) {
+    assert.deepEqual([exitCode, streamed!.signal, streamed!.timedOut], [null, "SIGTERM", false]);
+    const result = streamed!.digest!;
+    assert.ok(result.status === "failed" && result.note.length > 0);
+    assert.ok(h.review()!.includes(`${result.note}\nactual-tail`));
+  }
+});

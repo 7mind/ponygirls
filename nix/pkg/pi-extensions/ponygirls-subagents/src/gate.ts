@@ -572,7 +572,7 @@ export class GateController {
         if (task.terminal) return;
         try {
           const res = await this.host.runCheck(task.agentId, task.taskRunId, check);
-          if (res.cancelled) return;
+          if (res.cancelled || (res.streamed && task.terminal)) return;
           if (res.streamed) evidence.push({ id: check.id, exitCode: res.exitCode, output: res.output, streamed: res.streamed });
           else evidence.push({ id: check.id, exitCode: res.exitCode, output: res.output.slice(0, 4000) });
         } catch (e) {
