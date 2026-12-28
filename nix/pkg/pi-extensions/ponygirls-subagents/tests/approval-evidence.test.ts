@@ -46,21 +46,41 @@ async function approval(h: ReturnType<typeof mkSup>, run: string, generation: nu
   return h.sup.runStore.readSince(0, 1000).records.find(r => r.kind === "task.terminal" && r.body.taskRunId === run)!.body;
 }
 
-test("one failed admission check refuses unanimous approval before any recheck; bypass retains its evidence", async t => {
-  const h = await fixture(t, [long, check]);
-  h.executors.host.handler = () => h.executors.host.specs.length === 2 ? { ...ok, exitCode: 37, stdout: "failed-output" } : ok;
+test("failed admission checks refuse unanimous approval before any recheck; bypass retains their evidence", async t => {
+  const h = await fixture(t, [{ id: "lint", command: "lint" }, long, check]);
+  h.executors.host.handler = () => {
+    switch (h.executors.host.specs.length) {
+      case 2: return { ...ok, exitCode: 19 };
+      case 3: return { ...ok, exitCode: 37, stdout: "failed-output" };
+      default: return ok;
+    }
+  };
   h.writer.settle();
   const result = await approval(h, h.taskRunId, 0, "candidate-1");
   assert.equal(result.outcome, "gate_error");
-  assert.equal(h.executors.host.specs.length, 2);
+  assert.equal(h.executors.host.specs.length, 3);
   assert.equal(h.sup.gateController.inspect(h.taskRunId)!.roundsAdmitted, 1);
   const detail = String(result.detail);
-  assert.ok(detail.includes("GATE_INVALID_APPROVAL") && detail.includes(check.id) && detail.includes("37"));
+  assert.ok(detail.includes("GATE_INVALID_APPROVAL") && !detail.includes("lint"));
+  assert.ok(detail.includes(long.id) && detail.indexOf(long.id) < detail.indexOf("19"));
+  assert.ok(detail.indexOf("19") < detail.indexOf(check.id) && detail.indexOf(check.id) < detail.indexOf("37"));
   const bypass = await h.sup.manageGate("governor", { kind: "bypass", taskRunId: h.taskRunId, candidateId: "candidate-1", reason: "accepted risk" }, "bypass");
   assert.deepEqual(terminals(h.sup, bypass.taskRunId), ["gate_bypassed"]);
   const accepted = h.sup.read("governor", h.agentId, "result", 0, 1, bypass.taskRunId).result!;
   assert.ok(accepted.detail.includes(check.id) && accepted.detail.includes("37") && accepted.detail.includes("failed-output"));
-  assert.equal(h.executors.host.specs.length, 2);
+  assert.equal(h.executors.host.specs.length, 3);
+});
+
+test("admission refusal lists the first five failures and counts the rest", async t => {
+  const checks = Array.from("abcdefg", letter => ({ id: `step-${letter}`, command: "check" }));
+  const h = await fixture(t, checks);
+  h.executors.host.handler = () => ({ ...ok, exitCode: 1 });
+  h.writer.settle();
+  const refusal = await approval(h, h.taskRunId, 0, "candidate-1");
+  const detail = String(refusal.detail);
+  assert.equal(refusal.outcome, "gate_error");
+  assert.deepEqual(checks.filter(c => detail.includes(c.id)), checks.slice(0, 5));
+  assert.ok(detail.slice(detail.indexOf(checks[4]!.id)).includes("2"));
 });
 
 for (const [name, first] of [

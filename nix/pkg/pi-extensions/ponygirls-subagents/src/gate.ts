@@ -56,6 +56,7 @@ export interface GateCheckEvidence extends Omit<GateCheckResult, "cancelled"> {
 }
 
 const RECORDED_CHECK_CHARS = 2000;
+const MAX_FAILURE_DETAILS = 5;
 
 function checkFailed(result: GateCheckResult): boolean {
   return result.exitCode !== 0;
@@ -851,12 +852,16 @@ export class GateController {
   }
 
   private async verifyRequiredEvidence(task: GateTaskState, review: PanelReview, application: number): Promise<{ ok: true } | { ok: false; message: string } | null> {
-    const failed = task.evidence.find(e => e.round === task.roundsAdmitted && checkFailed(e));
-    if (failed) {
-      const end = [failed.exitCode === null ? "no exit code" : `exit ${failed.exitCode}`];
-      if (failed.streamed?.signal) end.push(`signal ${failed.streamed.signal}`);
-      if (failed.streamed?.timedOut) end.push("timed out");
-      return { ok: false, message: `required check ${failed.id} failed before review (${end.join(", ")})` };
+    const failed = task.evidence.filter(e => e.round === task.roundsAdmitted && checkFailed(e));
+    if (failed.length) {
+      const details = failed.slice(0, MAX_FAILURE_DETAILS).map(e => {
+        const end = [e.exitCode === null ? "no exit code" : `exit ${e.exitCode}`];
+        if (e.streamed?.signal) end.push(`signal ${e.streamed.signal}`);
+        if (e.streamed?.timedOut) end.push("timed out");
+        return `required check ${e.id} failed before review (${end.join(", ")})`;
+      });
+      if (failed.length > details.length) details.push(`${failed.length - details.length} more`);
+      return { ok: false, message: details.join("; ") };
     }
     // Approval-time rechecks carry the same binding policy as admission checks.
     // Reachability note: post-H1, a newer run cannot start during live review,
@@ -1221,7 +1226,7 @@ export function fingerprintSummary(f: WorkspaceFingerprint): string {
 }
 
 function bypassDetail(reason: string, evidence: Array<GateCheckEvidence & { round: number }>): string {
-  const failed = evidence.filter(checkFailed).slice(-5);
+  const failed = evidence.filter(checkFailed).slice(-MAX_FAILURE_DETAILS);
   const lines = [`bypass: ${reason}`];
   for (const e of failed) {
     lines.push(`unperformed/failed check ${e.id} (round ${e.round}, exit ${e.exitCode}): ${e.output.slice(0, 300)}`);
