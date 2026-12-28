@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { Type, type TSchema } from "typebox";
 import { err } from "../src/errors.ts";
-import { InMemoryRunStore, type JournalKind } from "../src/store.ts";
+import { FileRunStore, InMemoryRunStore, type JournalKind } from "../src/store.ts";
 import { MAX_STATEMENT_BYTES } from "../src/structured-result.ts";
-import type { Supervisor } from "../src/supervisor.ts";
+import { TOOL_RESULT_MAX, type Supervisor } from "../src/supervisor.ts";
 import { nativeToolDefinition } from "../src/worker.ts";
-import { mkSup, terminals } from "./ctl-worker.ts";
-import { until } from "./fake-worker.ts";
+import { GitWorkspaceManager } from "../src/workspace.ts";
+import { approve, gateSpec, mkSup, revise, terminals } from "./ctl-worker.ts";
+import { testGovernor, until } from "./fake-worker.ts";
+import { testDir } from "./test-dirs.ts";
 
 const reader = { taskName: "inspect", profile: "reader", message: "work" } as const;
 const recording = { ...reader, result: "record" } as const;
@@ -25,6 +30,10 @@ test("only spawn enables submission, including nested spawn; unrequested calls a
   const run = await sup.spawn("governor", reader, "spawn");
   const parent = byAgent(run.agentId)[0]!;
   assert.ok(!parent.initTools.includes("submit_result"));
+  assert.ok(!Object.hasOwn(sup.list("governor")[0]!, "agentStatement"));
+  for (const view of ["status", "result"] as const) {
+    assert.ok(!Object.hasOwn(sup.refs.read(sup, "governor", { target: run.agentId, view }).status, "agentStatement"));
+  }
   const seq = sup.runStore.durableSeq();
   assert.equal((await parent.call("submit_result", done)).isError, true);
   assert.equal(sup.runStore.durableSeq(), seq);
@@ -111,4 +120,152 @@ test("failed statement append is reported and cannot replace the accepted record
   assert.equal(reply.isError, true);
   assert.match(reply.content, /STORE_FAILED.*no space/);
   assert.deepEqual(submissions(sup).map(b => b.statement), [first]);
+  assert.deepEqual(sup.list("governor")[0]!.agentStatement, { ready: false, openCount: 1 });
+});
+
+test("accepted statements replace earlier ones in status, list and paged result without cutting text", async t => {
+  const { sup, workers } = mkSup({});
+  t.after(() => sup.shutdown());
+  const run = await sup.spawn("governor", { ...recording, resultLimit: 50000 }, "spawn");
+  const w = workers[0]!;
+  const read = (view: "status" | "result", offset: number) => sup.refs.read(sup, "governor", { target: run.agentId, view, offset });
+  const taskRunId = sup.refs.short("run", run.taskRunId);
+  assert.equal((await w.call("submit_result", first)).isError, false);
+  assert.deepEqual(read("status", 0).status.agentStatement, { taskRunId, generation: 1, ...first });
+  const full = atLimit();
+  assert.equal((await w.call("submit_result", full)).isError, false);
+  assert.deepEqual(read("status", 0).status.agentStatement, { taskRunId, generation: 1, ...full });
+  assert.deepEqual(sup.refs.list(sup.listWithCapacity("governor")).agents[0]!.agentStatement, { ready: false, openCount: 16 });
+  const text = "\"\nabc".repeat(8000);
+  w.settle("succeeded", text);
+  await until(() => terminals(sup, run.taskRunId).length > 0);
+  assert.deepEqual(terminals(sup, run.taskRunId), ["succeeded"]);
+  let offset: number | null = 0;
+  let whole = "";
+  while (offset !== null) {
+    const reply = read("result", offset);
+    assert.ok(JSON.stringify(reply).length <= TOOL_RESULT_MAX);
+    assert.deepEqual(reply.status.agentStatement, { taskRunId, generation: 1, ...(offset === 0 ? full : { ready: false, openCount: 16 }) });
+    assert.equal(reply.result!.offset, whole.length);
+    whole += reply.result!.text;
+    offset = reply.result!.nextOffset;
+  }
+  assert.equal(whole, text);
+});
+
+test("reload and reuse keep statements paired with their own text, including historical reads and a missing submission", async t => {
+  const dir = testDir("statements-");
+  const reopen = () => mkSup({ dir, store: new FileRunStore(dir, "root-1") });
+  let h = reopen();
+  t.after(() => h.sup.shutdown());
+  const a = await h.sup.spawn("governor", recording, "A");
+  const read = (view: "result" | "status", id: string | null) => h.sup.read("governor", a.agentId, view, 0, 1, id);
+  const recordA = { taskRunId: a.taskRunId, generation: 1, ...first };
+  const w = h.workers[0]!;
+  await w.call("submit_result", first);
+  w.settle("succeeded", "A text");
+  await until(() => h.sup.quiescent(a.agentId));
+  await h.sup.shutdown();
+  h = reopen();
+  assert.deepEqual(read("status", null).status.agentStatement, recordA);
+  const b = await h.sup.sendMessage("governor", a.agentId, "task", "second", {}, "B");
+  const reloaded = h.workers[0]!;
+  assert.ok(reloaded.initTools.includes("submit_result"));
+  assert.deepEqual(read("status", null).status.agentStatement, { taskRunId: b.taskRunId, state: "pending" });
+  assert.deepEqual(h.sup.list("governor")[0]!.agentStatement, { state: "pending" });
+  const old = read("result", null);
+  assert.equal(old.result!.text, "A text");
+  assert.deepEqual(old.status.agentStatement, recordA);
+  assert.deepEqual(read("result", b.taskRunId).status.agentStatement, { taskRunId: b.taskRunId, state: "pending" });
+  reloaded.settle();
+  await until(() => h.sup.quiescent(a.agentId));
+  assert.deepEqual(terminals(h.sup, b.taskRunId!), ["succeeded"]);
+  assert.deepEqual(h.sup.list("governor")[0]!.agentStatement, { state: "missing" });
+  const missing = { taskRunId: b.taskRunId, state: "missing" };
+  for (const view of ["status", "result"] as const) assert.deepEqual(read(view, null).status.agentStatement, missing);
+  const c = await h.sup.sendMessage("governor", a.agentId, "task", "third", {}, "C");
+  assert.equal((await reloaded.call("submit_result", done)).isError, false);
+  reloaded.settle();
+  await until(() => h.sup.quiescent(a.agentId));
+  await h.sup.shutdown();
+  h = reopen();
+  for (const view of ["status", "result"] as const) {
+    assert.deepEqual(read(view, null).status.agentStatement, { taskRunId: c.taskRunId, generation: 3, ...done });
+    assert.deepEqual(read(view, a.taskRunId).status.agentStatement, recordA);
+    assert.deepEqual(read(view, b.taskRunId).status.agentStatement, missing);
+  }
+});
+
+test("reviewers cannot submit and repairs replace the candidate statement only on submission, without deciding the gate", async t => {
+  const repo = testDir("statement-gate-");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 5000 });
+  git("init", "-q");
+  git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "base");
+  const { sup, byAgent } = mkSup({ workspace: new GitWorkspaceManager(), governor: () => ({ ...testGovernor(), cwd: repo }) });
+  t.after(() => sup.shutdown());
+  const run = await sup.spawn("governor", { ...recording, profile: "writer", isolation: "none", gate: gateSpec() }, "gate");
+  const main = byAgent(run.agentId)[0]!;
+  const reviewer = sup.gateController.inspect(run.taskRunId)!.reviewerId!;
+  const status = () => sup.read("governor", run.agentId, "status", 0, 1, null).status.agentStatement;
+  const candidate = { taskRunId: run.taskRunId, generation: 1, ...done };
+  assert.ok(main.initTools.includes("submit_result"));
+  assert.equal((await main.call("submit_result", done)).isError, false);
+  main.settle();
+  await until(() => !!byAgent(reviewer)[0]?.init);
+  const review = byAgent(reviewer)[0]!;
+  assert.ok(!review.initTools.includes("submit_result"));
+  assert.equal((await review.call("submit_result", first)).isError, true);
+  assert.deepEqual(status(), candidate);
+  await review.decide(revise("candidate-1"));
+  await until(() => main.generation === 2);
+  assert.deepEqual(status(), candidate);
+  main.generation = 1;
+  assert.equal((await main.call("submit_result", first)).isError, true);
+  main.generation = 2;
+  assert.equal((await main.call("submit_result", first)).isError, false);
+  const repair = { taskRunId: run.taskRunId, generation: 2, ...first };
+  assert.deepEqual(status(), repair);
+  writeFileSync(join(repo, "repair"), "changed");
+  main.settle();
+  await until(() => !!byAgent(reviewer)[1]?.init);
+  await byAgent(reviewer)[1]!.decide(approve("candidate-2"));
+  await until(() => terminals(sup, run.taskRunId).length > 0);
+  assert.deepEqual(terminals(sup, run.taskRunId), ["passed"]);
+  assert.deepEqual(sup.read("governor", run.agentId, "result", 0, 1, null).status.agentStatement, repair);
+});
+
+test("long metadata keeps status, result and list JSON readable, dropping facts before statement summaries", async t => {
+  const h = mkSup({});
+  const run = await h.sup.spawn("governor", recording, "spawn");
+  const w = h.workers[0]!;
+  await w.call("submit_result", atLimit());
+  w.settle("succeeded", "answer");
+  await until(() => h.sup.quiescent(run.agentId));
+  await h.sup.shutdown();
+  const store = new InMemoryRunStore("root-1");
+  for (const { kind, body } of h.sup.runStore.readSince(0, 100).records) {
+    if (kind === "agent.spawned") store.append(kind, { ...body, allocation: { ...(body.allocation as object), workdir: "x".repeat(18000) } });
+    else store.append(kind, body);
+  }
+  const { sup } = mkSup({ store });
+  t.after(() => sup.shutdown());
+  const summary = { ready: false, openCount: 16 };
+  for (const view of ["result", "status"] as const) {
+    const reply = sup.refs.read(sup, "governor", { target: run.agentId, view });
+    assert.ok(JSON.stringify(reply).length <= TOOL_RESULT_MAX);
+    assert.deepEqual(reply.status.agentStatement, { taskRunId: sup.refs.short("run", run.taskRunId), generation: 1, ...summary, omittedForSize: true });
+    if (view === "result") assert.equal(reply.result!.text, "answer");
+  }
+  const list = sup.listWithCapacity("governor");
+  const agent = list.agents[0]!;
+  agent.workdir += "x".repeat(TOOL_RESULT_MAX - JSON.stringify(sup.refs.list(list)).length);
+  agent.lastFacts = { tasksFailed: 2 };
+  const reply = sup.refs.list(list);
+  assert.equal(JSON.stringify(reply).length, TOOL_RESULT_MAX);
+  assert.equal(reply.agents[0]!.lastFacts, undefined);
+  assert.deepEqual(reply.agents[0]!.agentStatement, summary);
+  agent.workdir += "x";
+  const tighter = sup.refs.list(list);
+  assert.ok(JSON.stringify(tighter).length <= TOOL_RESULT_MAX);
+  assert.equal(tighter.agents[0]!.agentStatement, undefined);
 });

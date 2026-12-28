@@ -56,3 +56,21 @@ export function parseStatement(raw: unknown): WorkerStatement {
   if (bytes > MAX_STATEMENT_BYTES) throw err("INVALID", `result is ${bytes} UTF-8 bytes; limit ${MAX_STATEMENT_BYTES}`);
   return statement;
 }
+
+type StatementSummary = { ready: boolean; openCount: number; omittedForSize?: true };
+export type StatementView =
+  | ({ taskRunId: TaskRunId; generation: number } & WorkerStatement)
+  | ({ taskRunId?: TaskRunId; generation?: number } & (StatementSummary | { state: "pending" | "missing" }));
+
+export function statementView(taskRunId: TaskRunId, submission: RunStatement | undefined, terminal: boolean, view: "list" | "full" | "page"): StatementView {
+  const identity = view === "list" ? {} : { taskRunId };
+  if (!submission) return { ...identity, state: terminal ? "missing" : "pending" };
+  const { generation, statement } = submission;
+  if (view === "full") return { taskRunId, generation, ...structuredClone(statement) };
+  const summary = { ready: statement.ready, openCount: statement.open.length };
+  return view === "list" ? summary : { taskRunId, generation, ...summary };
+}
+
+export function omittedStatement({ taskRunId, generation, ready, open }: WorkerStatement & { taskRunId: TaskRunId; generation: number }): StatementView {
+  return { taskRunId, generation, ready, openCount: open.length, omittedForSize: true };
+}

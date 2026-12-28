@@ -40,7 +40,7 @@ import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./pro
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
 import { BwrapToolExecutor, HostToolExecutor, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
-import { parseStatement, type RunStatement } from "./structured-result.ts";
+import { omittedStatement, parseStatement, statementView, type RunStatement, type StatementView } from "./structured-result.ts";
 import { SUBMIT_RESULT, backgroundArgs, toolSetDescription, TOOL_RESULT_MAX, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
 import type {
   AgentId,
@@ -136,6 +136,7 @@ export interface SpawnResult extends ModelView {
 
 export interface AgentView extends ModelView {
   lastFacts?: FactsView;
+  agentStatement?: StatementView;
   /** Volatile root health; observed agent state may predate this failure. */
   storageFailure?: StoreFailure;
   id: AgentId;
@@ -4870,7 +4871,7 @@ export class Supervisor implements GateHost {
 
   read(caller: CallerId, target: AgentId, view: "status" | "result" | "reviews" | "events", cursor: number, limit: number, taskRunId: TaskRunId | null): ReadResult {
     const rt = this.visibleAgent(caller, target, taskRunId);
-    if (view === "status") return { status: this.viewOf(rt, "status"), result: null, events: [], cursor };
+    if (view === "status") return { status: this.viewOf(rt, "status", taskRunId), result: null, events: [], cursor };
     if (view === "result") return this.readResult(caller, target, taskRunId, { offset: 0, length: RESULT_TEXT_MAX }, cursor);
     if (view === "reviews") return this.readReviews(caller, target, taskRunId, { offset: 0, length: RESULT_TEXT_MAX }, cursor);
     if (view !== "events") throw err("INVALID", "view must be status, result, reviews, or events");
@@ -4933,8 +4934,9 @@ export class Supervisor implements GateHost {
    */
   readResult(caller: CallerId, target: AgentId, taskRunId: TaskRunId | null, page: ResultPage, cursor: number): ReadResult {
     const rt = this.visibleAgent(caller, target, taskRunId);
-    const status = this.viewOf(rt);
     const run = taskRunId !== null && taskRunId !== rt.lastResult?.taskRunId ? this.resultFromJournal(target, taskRunId) : rt.lastResult;
+    if (!run && taskRunId !== null && rt.record.result !== "record") throw err("NOT_FOUND", "no result for this task run of the target agent");
+    const status = this.viewOf(rt, page.offset === 0 ? "result" : "page", run?.taskRunId ?? taskRunId);
     if (!run) return { status, result: null, events: [], cursor };
     const whole = run.stored ? this.store.loadResult(target, run.stored) : run.text;
     const truncated = run.fullLength !== null ? run.fullLength > whole.length : whole.length >= rt.record.resultLimit;
@@ -4964,7 +4966,13 @@ export class Supervisor implements GateHost {
       cursor,
     });
     // Everything but the text is measured first (with the widest next offset); the text gets the rest of one tool result.
-    const room = TOOL_RESULT_MAX - Math.max(JSON.stringify(reply("", total)).length, JSON.stringify(reply("", null)).length);
+    const available = () => TOOL_RESULT_MAX - Math.max(JSON.stringify(reply("", total)).length, JSON.stringify(reply("", null)).length);
+    let room = available();
+    const statement = status.agentStatement;
+    if (statement && "open" in statement && room < escapedLength(whole.slice(page.offset, page.offset + 1))) {
+      status.agentStatement = omittedStatement(statement);
+      room = available();
+    }
     let size = Math.min(total - page.offset, page.length ?? total);
     for (let escaped = escapedLength(whole.slice(page.offset, page.offset + size)); size > 0 && escaped > room; escaped = escapedLength(whole.slice(page.offset, page.offset + size))) {
       size = Math.min(size - 1, Math.floor((size * room) / escaped));
@@ -4975,7 +4983,7 @@ export class Supervisor implements GateHost {
   }
 
   /** An earlier run's result: its terminal record plus its last generation's text. */
-  private resultFromJournal(agentId: AgentId, taskRunId: TaskRunId): { taskRunId: TaskRunId; outcome: string | null; detail: string } & RetainedText {
+  private resultFromJournal(agentId: AgentId, taskRunId: TaskRunId): ({ taskRunId: TaskRunId; outcome: string | null; detail: string } & RetainedText) | null {
     let retained: RetainedText | null = null;
     let terminal: Record<string, unknown> | null = null;
     for (const r of this.store.readSince(0, Number.MAX_SAFE_INTEGER).records) {
@@ -4983,7 +4991,7 @@ export class Supervisor implements GateHost {
       if (r.kind === "generation.settled" && typeof r.body["text"] === "string") retained = retainedFromRecord(r.body);
       if (r.kind === "task.terminal") terminal = r.body;
     }
-    if (!terminal && !retained?.text) throw err("NOT_FOUND", "no result for this task run of the target agent");
+    if (!terminal && !retained?.text) return null;
     return { taskRunId, outcome: (terminal?.["outcome"] as string | undefined) ?? null, detail: (terminal?.["detail"] as string | undefined) ?? "", ...(retained ?? { text: "", stored: null, fullLength: null }) };
   }
 
@@ -6401,8 +6409,21 @@ export class Supervisor implements GateHost {
     }
   }
 
-  private viewOf(rt: AgentRuntime, facts?: "status" | "list"): AgentView {
+  private statementFor(rt: AgentRuntime, taskRunId: TaskRunId): RunStatement | undefined {
+    if (rt.lastStatement?.taskRunId === taskRunId) return rt.lastStatement;
+    if (taskRunId === rt.record.currentTaskRunId) return undefined;
+    const entry = this.store.readSince(0, Number.MAX_SAFE_INTEGER).records.findLast(r =>
+      r.kind === "task.statement" && r.body.agentId === rt.record.id && r.body.taskRunId === taskRunId);
+    if (!entry) return undefined;
+    return { taskRunId, generation: entry.body.generation as number, statement: parseStatement(entry.body.statement) };
+  }
+
+  private viewOf(rt: AgentRuntime, view?: "status" | "list" | "result" | "page", taskRunId?: TaskRunId | null): AgentView {
     const r = rt.record;
+    const run = taskRunId ?? r.currentTaskRunId;
+    const agentStatement = view && run !== null && r.result === "record"
+      ? statementView(run, this.statementFor(rt, run), this.terminalRuns.has(run), view === "status" || view === "result" ? "full" : view)
+      : undefined;
     let openQuestion: AgentView["openQuestion"] = null;
     for (const q of this.questions.values()) {
       if (q.from === r.id && !q.answered && !q.cancelled) openQuestion = { messageId: q.messageId, to: q.to, text: q.text.slice(0, 2000), deadlineAt: q.deadlineAt };
@@ -6416,7 +6437,8 @@ export class Supervisor implements GateHost {
       isolation: r.grants.isolation,
       workdir: r.allocation.workdir,
       externalTools: [...(r.grants.externalTools ?? [])],
-      ...(facts && rt.lastResult?.facts ? { lastFacts: factsView(rt.lastResult.facts, facts === "status") } : {}),
+      ...((view === "status" || view === "list") && rt.lastResult?.facts ? { lastFacts: factsView(rt.lastResult.facts, view === "status") } : {}),
+      ...(agentStatement ? { agentStatement } : {}),
       ...modelView(rt),
       observed: r.observed,
       desiredLifecycle: r.desiredLifecycle,
