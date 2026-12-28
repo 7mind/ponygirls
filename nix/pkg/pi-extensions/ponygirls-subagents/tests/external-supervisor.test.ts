@@ -33,7 +33,7 @@ test("tool sets select only approved handles at every spawn; forged and unknown 
       p.maxDepth = 2;
       p.nesting = true;
       p.allowedTools = ["get_*", "put", "bg_*", "manage_*"];
-      p.toolSets = { read: ["get_*"], first: ["get_a"], edit: ["put"], wide: ["*"] };
+      p.toolSets = { first: ["get_a"], second: ["*_b"], edit: ["put"], wide: ["*"] };
     },
     governingRegistry: () => registryFor(handles),
   });
@@ -41,7 +41,7 @@ test("tool sets select only approved handles at every spawn; forged and unknown 
   const params = { profile: "reader" as const, message: "work" };
   const plain = await sup.spawn("governor", { ...params, taskName: "none" }, "none");
   assert.deepEqual(sup.read("governor", plain.agentId, "status", 0, 1, null).status.externalTools, []);
-  const parent = await sup.spawn("governor", { ...params, taskName: "some", tools: ["read", "first"] }, "some");
+  const parent = await sup.spawn("governor", { ...params, taskName: "some", tools: ["first", "second"] }, "some");
   const worker = byAgent(parent.agentId)[0]!;
   assert.deepEqual(worker.initTools.filter(name => handles.some(h => h.name === name)), ["get_a", "get_b"]);
   assert.match((await worker.call("put", {})).content, /POLICY_DENIED/);
@@ -49,7 +49,7 @@ test("tool sets select only approved handles at every spawn; forged and unknown 
   for (const bad of ["all", null, ["all", "constructor"], ["missing"]]) {
     const reply = await spawn("nested", bad);
     assert.equal(reply.isError, true);
-    if (Array.isArray(bad)) for (const set of ["all", "read", "first", "edit", "wide"]) assert.ok(reply.content.includes(set));
+    if (Array.isArray(bad)) for (const set of ["all", "first", "second", "edit", "wide"]) assert.ok(reply.content.includes(set));
   }
   for (const [taskName, tools, expected] of [["nested", ["first", "edit"], ["get_a"]], ["broad", ["all"], ["get_a", "get_b"]]] as const) {
     const reply = await spawn(taskName, tools);
