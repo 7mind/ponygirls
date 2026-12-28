@@ -7,6 +7,8 @@ import type { AgentRecord, GitTree, TaskRunId } from "./types.ts";
 
 export interface ObservationInput {
   git: GitTree;
+  recordedTree?: string;
+  managed: boolean;
   shared: boolean;
   scope?: readonly string[];
 }
@@ -148,7 +150,7 @@ export class RunObservations {
     for (const cancel of this.jobs.values()) cancel();
   }
 
-  start(record: AgentRecord, taskRunId: TaskRunId, summary: RunTasks, publish: (facts: TaskFacts) => void): void {
+  start(record: AgentRecord, workerTree: string | undefined, taskRunId: TaskRunId, summary: RunTasks, publish: (facts: TaskFacts) => void): void {
     const deadline = performance.now() + OBSERVATION_DEADLINE_MS;
     const controller = new AbortController();
     const { currentTaskRunId, executionGeneration } = record;
@@ -171,7 +173,13 @@ export class RunObservations {
       const git = record.allocation.git;
       if (!git) return finish(undefined);
       if (record.grants.isolation === "sandbox") return finish({ unavailable: "sandboxed" });
-      const facts = await this.observer.observe({ git, shared: record.grants.isolation === "none", scope: record.scope }, controller.signal);
+      const facts = await this.observer.observe({
+        git: workerTree !== undefined ? { ...git, workTree: workerTree } : git,
+        ...(workerTree !== undefined && workerTree !== git.workTree ? { recordedTree: git.workTree } : {}),
+        managed: record.grants.isolation === "worktree" && !record.allocation.external,
+        shared: record.grants.isolation === "none",
+        scope: record.scope,
+      }, controller.signal);
       if (performance.now() >= deadline) return timeout();
       finish(facts);
     };

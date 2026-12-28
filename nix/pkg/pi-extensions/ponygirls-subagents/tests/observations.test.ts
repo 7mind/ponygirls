@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
 import { MAX_RECORDED_TASKS, RunTaskSummaries } from "../src/run-tasks.ts";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { resolveExe } from "../src/sandbox.ts";
 import { InMemoryWorkspaceObserver, OBSERVATION_DEADLINE_MS, ProcessWorkspaceObserver, type WorkspaceFacts, type TaskFacts } from "../src/observations.ts";
 import { testDir } from "./test-dirs.ts";
@@ -89,7 +89,7 @@ function checkout() {
 test("same Git head can be clean or dirty; overflow and hostile names remain countable", async () => {
   const { dir, repo, base } = checkout();
   const wt = new GitWorkspaceManager().allocateWriter("repo", repo, base, join(dir, "writers"));
-  const input = { git: { workTree: wt.worktreePath, gitDir: wt.gitDir, baseCommit: base }, shared: false };
+  const input = { git: { workTree: wt.worktreePath, gitDir: wt.gitDir, baseCommit: base }, managed: true, shared: false };
   const observer = new ProcessWorkspaceObserver({ PATH: dirname(resolveExe("git")) });
   const signal = AbortSignal.timeout(5000);
   assert.deepEqual(await observer.observe(input, signal), { base, head: base, shared: false, dirty: 0, changed: 0 });
@@ -109,7 +109,7 @@ test("same Git head can be clean or dirty; overflow and hostile names remain cou
 test("an untracked path ignored only by the user's Git configuration is not dirty or outside scope", async () => {
   const { dir, repo, base } = checkout();
   const wt = new GitWorkspaceManager().allocateWriter("repo", repo, base, join(dir, "writers"));
-  const input = { git: { workTree: wt.worktreePath, gitDir: wt.gitDir, baseCommit: base }, shared: false, scope: [] };
+  const input = { git: { workTree: wt.worktreePath, gitDir: wt.gitDir, baseCommit: base }, managed: true, shared: false, scope: [] };
   const home = join(dir, "home");
   mkdirSync(home);
   const observer = new ProcessWorkspaceObserver({ PATH: dirname(resolveExe("git")), HOME: home, GIT_CONFIG_GLOBAL: "/dev/null" });
@@ -134,7 +134,7 @@ test("a replacement ref for the allocation commit cannot conceal a committed out
   git(wt.worktreePath, "replace", base, head);
   assert.equal(git(wt.worktreePath, "diff", "--name-only", base, head, "--"), "");
   const observer = new ProcessWorkspaceObserver({ PATH: dirname(resolveExe("git")) });
-  const facts = await observer.observe({ git: { workTree: wt.worktreePath, gitDir: wt.gitDir, baseCommit: base }, shared: false, scope: ["inside"] },
+  const facts = await observer.observe({ git: { workTree: wt.worktreePath, gitDir: wt.gitDir, baseCommit: base }, managed: true, shared: false, scope: ["inside"] },
     AbortSignal.timeout(OBSERVATION_DEADLINE_MS));
   assert.deepEqual(facts, { base, head, shared: false, dirty: 0, changed: 1, outsideScope: ["outside"], outsideOmitted: 0 });
 });
@@ -149,7 +149,7 @@ test("a relative Git search path never runs a writer-supplied executable", async
   const { repo, base } = checkout();
   writeFileSync(join(repo, "git"), "#!/bin/sh\n: > invoked\nexit 1\n", { mode: 0o755 });
   const observer = new ProcessWorkspaceObserver({ PATH: ".:bin" });
-  const input = { git: { workTree: repo, gitDir: join(repo, ".git"), baseCommit: base }, shared: true };
+  const input = { git: { workTree: repo, gitDir: join(repo, ".git"), baseCommit: base }, managed: false, shared: true };
   await assert.rejects(observer.observe(input, AbortSignal.timeout(OBSERVATION_DEADLINE_MS)));
   assert.equal(existsSync(join(repo, "invoked")), false);
 });
@@ -346,6 +346,49 @@ test("reopen restores facts and scope without resampling the past, even when a l
   assert.deepEqual(observed(h.sup, broken.taskRunId!)?.workspace, { unavailable: "workspace unavailable" });
   assert.equal(status()?.unavailable, "workspace unavailable");
 });
+
+for (const variant of ["removed alias", "recreated display path", "conflicting backlink"]) {
+  test(`retained writer observes only the worktree proven for its run: ${variant}`, async t => {
+    const { dir, repo, base } = checkout();
+    const pool = join(realpathSync(dir), "pool"), alias = join(dir, "alias");
+    const wt = new GitWorkspaceManager().allocateWriter("repo", repo, base, join(pool, "root-1", "worktrees"));
+    symlinkSync(pool, alias);
+    const display = join(alias, "root-1", "worktrees", basename(wt.worktreePath));
+    const root = join(dir, "session"), tmpDir = join(root, "tmp", "old");
+    mkdirSync(tmpDir, { recursive: true });
+    const store = new FileRunStore(root, "root-1");
+    store.append("agent.spawned", {
+      agentId: "old", path: "/root/old", parentId: null, profile: "writer", requestId: "original", scope: [],
+      grants: { tools: ["read", "grep", "find", "ls", "write", "edit", "bash"], externalTools: [], repos: [],
+        shell: true, network: false, nesting: false, maxDepth: 1, isolation: "worktree" },
+      allocation: { kind: "writer", workdir: display, writableRoot: display, tmpDir, readRoots: [], repoId: null,
+        git: { workTree: display, gitDir: wt.gitDir, baseCommit: base } },
+      instructions: { contextFiles: [], skills: [] }, model: testGovernor().model, taskRunId: null,
+    });
+    store.close();
+    rmSync(alias);
+    const { sup, byAgent } = mkSup({ dir: root, store: new FileRunStore(root, "root-1"), workspace: new GitWorkspaceManager() });
+    t.after(() => sup.shutdown());
+    const run = await sup.sendMessage("governor", "old", "task", "continue", {}, "resume");
+    const worker = byAgent("old")[0]!;
+    assert.equal(worker.init!.workdir, wt.worktreePath);
+    assert.equal(sup.list("governor")[0]!.workdir, display);
+    writeFileSync(join(wt.worktreePath, "actual"), "worker edit");
+    if (variant !== "removed alias") {
+      const other = variant === "recreated display path" ? display : join(dir, "other");
+      mkdirSync(other, { recursive: true });
+      copyFileSync(join(wt.worktreePath, ".git"), join(other, ".git"));
+      writeFileSync(join(other, "unrelated"), "not the writer's work");
+      if (variant === "conflicting backlink") writeFileSync(join(wt.gitDir, "gitdir"), join(other, ".git") + "\n");
+    }
+    worker.settle();
+    await until(() => !!observed(sup, run.taskRunId!));
+    const facts = observed(sup, run.taskRunId!)!;
+    if (variant === "removed alias") {
+      assert.deepEqual(facts.workspace, { base, head: base, shared: false, dirty: 1, changed: 1, outsideScope: ["actual"], outsideOmitted: 0 });
+    } else assert.deepEqual(facts.workspace, { unavailable: "workspace unavailable" });
+  });
+}
 
 test("a late observation cannot replace a newer run in views, live or on replay; old journals have no facts", async t => {
   const { sup, byAgent, observer } = controlled(t, true);

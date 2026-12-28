@@ -308,6 +308,8 @@ interface ActiveRun {
 
 interface AgentRuntime {
   record: AgentRecord;
+  /** Physical workspace proven at launch; the journal path can be a retired pool alias. */
+  workerTree?: string;
   context: ChildContextReceipts;
   thinkingLevel: ObservedThinkingLevel;
   parentModel: Model<Api> | null;
@@ -3116,7 +3118,9 @@ export class Supervisor implements GateHost {
   }
 
   private workdirOf(rt: AgentRuntime): string {
-    return this.effectiveAllocation(rt.record).workdir;
+    const allocation = this.effectiveAllocation(rt.record);
+    rt.workerTree = allocation.git?.workTree;
+    return allocation.workdir;
   }
 
   /** Launch the worker process and accept initial input (runnable lease held). */
@@ -4285,7 +4289,7 @@ export class Supervisor implements GateHost {
       const tasks = this.broker.runTasks.take(taskRunId);
       if (!tasks && !rt.record.allocation.git) return;
       rt.lastResult!.facts = { pending: true };
-      this.observations.start(rt.record, taskRunId, tasks ?? { tasks: [], tasksOmitted: 0, tasksFailed: 0 }, publish);
+      this.observations.start(rt.record, rt.workerTree, taskRunId, tasks ?? { tasks: [], tasksOmitted: 0, tasksFailed: 0 }, publish);
     } catch {
       // Even registration failure must not write or throw on the terminal path.
       queueMicrotask(() => publish({ workspace: { unavailable: "not collected" }, tasks: [], tasksOmitted: 0, tasksFailed: null, tasksIncomplete: true }));

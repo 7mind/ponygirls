@@ -378,8 +378,9 @@ who made the change, that it is correct or that a check passed.
 
 - `workspace.base` is the recorded allocation commit, not the previous run's
   head. `head` is the observed HEAD commit. The observer ignores Git
-  replacement refs so those IDs refer to the original objects. `shared` is true for isolation
-  `none`. Caller-prepared workspaces may also have preexisting changes.
+  replacement refs so those IDs refer to the original objects. `shared` is
+  true for isolation `none`. Caller-prepared workspaces may also have
+  preexisting changes.
 - `dirty` counts Git porcelain entries (all untracked files, no rename
   detection). `changed` counts distinct paths in those entries or the
   base-to-head committed delta. Renames count both paths; a dirty reversal
@@ -392,13 +393,14 @@ who made the change, that it is correct or that a check passed.
 - If scoped, `outsideScope` lists the first 20 sorted unmatched paths, escaped
   and shortened to 256 characters each. `outsideOmitted` counts the rest.
   Empty scope matches nothing. Match before display escaping or shortening.
-- The host helper uses the recorded Git directory and tree, with a five-second
-  deadline including startup, 1 MiB per Git stream and 64 KiB for the helper
+- The host helper uses the recorded Git directory and the worker's proven
+  worktree, checking linked-worktree pointers in both directions. A removed
+  pool alias is not a reason to use a replacement tree. Limits are five
+  seconds including startup, 1 MiB per Git stream and 64 KiB for the helper
   reply. On failure (including malformed UTF-8), timeout, shutdown or sandbox
   isolation, `workspace.unavailable` replaces the Git fields. When many runs
   end at once, some observations may reach the deadline and report unavailable.
-  Close retains
-  the workspace and does not cancel collection. Shutdown cancels outstanding
+  Close retains the workspace and does not cancel collection. Shutdown cancels outstanding
   observations without joining. An older journal or a crash can leave no
   facts record; replay does not resample the workspace.
 - `tasks` retains up to 64 background jobs in start order across repairs:
