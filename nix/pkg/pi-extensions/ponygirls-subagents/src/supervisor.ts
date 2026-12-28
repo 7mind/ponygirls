@@ -6370,10 +6370,17 @@ export class Supervisor implements GateHost {
     const retire = async () => {
       try {
         await this.broker.cancelJobs(rt.record.id, true);
-      } finally {
-        const copy = await preparation.result;
-        if (copy.copied) await this.reviewCopies.remove(rt.record.id);
+      } catch (error) {
+        // A surviving command may still be mutating the checkout. Leave it for the next root owner.
+        if ((await preparation.result).copied) {
+          this.store.append("gate.review_copy_left", {
+            agentId: this.gate.inspect(run.taskRunId)!.agentId, taskRunId: run.taskRunId,
+            reviewerId: rt.record.id, generation: run.generation, reason: "command_stop_unconfirmed",
+          });
+        }
+        throw error;
       }
+      if ((await preparation.result).copied) await this.reviewCopies.remove(rt.record.id);
     };
     rt.reviewDrain = retire().catch(() => this.gate.reviewStopFailed(run.taskRunId, rt.record.id)).finally(() => {
       delete run.review;

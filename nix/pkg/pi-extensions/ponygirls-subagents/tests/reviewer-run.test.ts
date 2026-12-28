@@ -401,7 +401,10 @@ for (const confirmed of [true, false]) test(`verdict stops a running command bef
   stop.resolve();
   await job;
   await until(() => terminals(h.sup, a.taskRunId).length === 1);
-  assert.ok(!existsSync(path));
+  assert.equal(existsSync(path), !confirmed);
+  const left = h.sup.runStore.readSince(0, 1000).records.filter(r => r.kind === "gate.review_copy_left");
+  assert.deepEqual(left.map(r => [r.body.taskRunId, r.body.reviewerId, r.body.reason]),
+    confirmed ? [] : [[a.taskRunId, w.agentId, "command_stop_unconfirmed"]]);
   assert.deepEqual(terminals(h.sup, a.taskRunId), [confirmed ? "passed" : "gate_error"]);
   assert.equal(h.sup.gateController.inspect(a.taskRunId)!.feedback[0]!.verdict!.decision, "approve");
   if (confirmed) {
@@ -412,6 +415,13 @@ for (const confirmed of [true, false]) test(`verdict stops a running command bef
     await sup.recover();
     assert.deepEqual(terminals(sup, a.taskRunId), ["gate_error"]);
     assert.equal(sup.gateController.inspect(a.taskRunId)!.feedback[0]!.verdict!.decision, "approve");
+  } else {
+    await h.sup.shutdown();
+    assert.ok(existsSync(path));
+    const reopened = h.open();
+    t.after(() => reopened.sup.shutdown());
+    assert.ok(!existsSync(path));
+    assert.deepEqual(terminals(reopened.sup, a.taskRunId), ["gate_error"]);
   }
 });
 

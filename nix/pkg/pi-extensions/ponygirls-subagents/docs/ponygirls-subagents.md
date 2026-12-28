@@ -446,8 +446,10 @@ new checkout at the same path, subject to the same read-only fallbacks.
   from reviewer commands go in finding text, not controller evidence refs.
 - Evaluation teardown stops foreground commands as for a writer, then removes
   the copy. A detached host process is not covered. An unconfirmed stop ends
-  the run as `gate_error` without erasing a submitted verdict. Reopening
-  removes abandoned copies; any unremovable leftovers are reported and
+  the run as `gate_error` without erasing a submitted verdict. The supervisor
+  leaves that copy in place to avoid racing a surviving process and records
+  the reason in `gate.review_copy_left`. Reopening removes abandoned copies;
+  any unremovable leftovers are reported and
   never reused. A reviewer command without a confirmed outcome is not resumed.
 - Budget a checkout per enabled reviewer per round. On bigvm0 on 28 Dec,
   with three concurrent builds, a 313,843-file alternate-based checkout took
