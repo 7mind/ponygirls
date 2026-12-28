@@ -29,7 +29,7 @@ function setup(executor: ToolExecutor, sandbox: boolean) {
 
 for (const sandbox of [false, true]) test(`background jobs use the bash view and expose a readable log (${sandbox ? "bwrap" : "host"})`, async t => {
   const exec = sandbox ? new BwrapToolExecutor() : new HostToolExecutor();
-  if (!exec.probe().ok) { t.diagnostic("NOT-EXECUTED: bwrap unavailable"); return; }
+  if (!exec.probe().ok) { t.skip("bwrap unavailable; task view was not exercised"); return; }
   const { launch, broker, caller, unused } = setup(exec, sandbox);
   const command = 'printf "%s\\n" "$PWD" "$CHECK" > output; printf "marker:%s\\n" "$CHECK" >&2';
   const task = await launch(command);

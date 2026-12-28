@@ -238,7 +238,7 @@ function runTaskProcess(
   operationId: string, group: boolean, stream: TaskStream,
 ): Promise<ToolJobResult> {
   return new Promise((resolve) => {
-    const child = spawn(file, args, { ...spawnOpts, detached: group, stdio: ["ignore", "pipe", "pipe", group ? "ignore" : "pipe"] });
+    const child = spawn(file, args, { ...spawnOpts, detached: group, stdio: group ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", "pipe"] });
     let info = "";
     child.stdio[3]?.on("data", (data: Buffer) => { info += data.toString(); });
     let fault = "";
