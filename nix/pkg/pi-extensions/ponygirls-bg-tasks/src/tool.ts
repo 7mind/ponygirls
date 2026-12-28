@@ -153,9 +153,9 @@ function validate(params: unknown): BgTaskRequest {
   }
   const schema = ACTION_SCHEMAS.get(params.action)!;
   if (!Value.Check(schema, params)) {
-    const fields = Object.keys(schema.properties).filter((k) => k !== "action");
+    const fields = Object.keys(schema.properties).filter((k) => k !== "action" && k !== "digest");
     const first = [...Value.Errors(schema, params)][0];
-    throw new BgTaskError("INVALID_REQUEST", `${params.action} takes exactly {${fields.join(", ")}}${first ? `; ${first.instancePath || "/"}: ${first.message}` : ""}`);
+    throw new BgTaskError("INVALID_REQUEST", `${params.action} takes exactly {${fields.join(", ")}}${params.action === "spawn" && params.digest !== undefined ? " and optional digest" : ""}${first ? `; ${first.instancePath || "/"}: ${first.message}` : ""}`);
   }
   const request = params as BgTaskRequest;
   if (request.action === "spawn" && !request.cwd.startsWith("/")) throw new BgTaskError("INVALID_REQUEST", "cwd must be an absolute path");

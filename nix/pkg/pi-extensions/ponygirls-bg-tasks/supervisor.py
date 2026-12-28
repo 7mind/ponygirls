@@ -1421,7 +1421,7 @@ class Supervisor:
         fields = ("label", "command", "cwd", "notify")
         self._keys(args, fields + ("digest",) if "digest" in args else fields)
         digest = self._str(args, "digest") if "digest" in args else None
-        if digest is not None and (len(digest) > MAX_DIGEST_CHARS or "\x00" in digest or
+        if digest is not None and (len(digest) > MAX_DIGEST_CHARS or re.search(r"[\x00\ud800-\udfff]", digest) or
                                    ("/" not in digest and not re.fullmatch("[a-z0-9][a-z0-9_-]*", digest))):
             raise DomainError("INVALID_REQUEST", "invalid digest name or path")
         label = self._str(args, "label")

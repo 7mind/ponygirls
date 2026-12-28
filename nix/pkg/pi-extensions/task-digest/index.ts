@@ -56,7 +56,7 @@ const TRUNCATED = "\n[digest truncated]";
 export const DIGEST_TIMEOUT_MS = 10000;
 
 export function isDigestSpec(value: string): boolean {
-  return value.includes("/") ? !value.includes("\0") : NAME.test(value);
+  return value.includes("/") ? value.isWellFormed() && !value.includes("\0") : NAME.test(value);
 }
 
 function clean(text: string): string {
