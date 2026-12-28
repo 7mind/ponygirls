@@ -29,8 +29,13 @@ test("tail drops split lines, terminal controls and excess lines but keeps unter
   assert.deepEqual(await digestOf(request, executor), { source: "tail", text: "blue\nend" });
   writeFileSync(request.logPath, "x\n" + "é".repeat(4096));
   assert.equal((await digestOf(request, executor)).text, "é".repeat(4096));
-  writeFileSync(request.logPath, "x\n" + "é".repeat(4097));
-  assert.doesNotMatch((await digestOf(request, executor)).text, /é/);
+  for (const ending of ["", "\n"]) {
+    writeFileSync(request.logPath, "x\n" + "é".repeat(4097) + ending);
+    const omitted = await digestOf(request, executor);
+    assert(omitted.text.length > 0);
+    assert.doesNotMatch(omitted.text, /é/);
+    assert.equal((await digestOf({ ...request, digester: "missing" }, executor)).text, omitted.text);
+  }
   writeFileSync(request.logPath, "old\n" + "current\n".repeat(40));
   assert.equal((await digestOf(request, executor)).text, "current\n".repeat(40).trimEnd());
   assert.equal(executor.calls.length, 0);
@@ -77,12 +82,14 @@ test("only the approved canonical path is run; denied resolution stays private",
   const { request, user, executor } = fixture(t);
   const file = join(user, "private");
   writeFileSync(file, "", { mode: 0o755 });
-  symlinkSync(file, join(request.cwd, "alias"));
   request.digester = "./alias";
+  const missing = await digestOf(request, executor);
+  symlinkSync(file, join(request.cwd, "alias"));
   const seen: string[] = [];
   request.allowPath = path => { seen.push(path); return false; };
   const result = await digestOf(request, executor);
   assert.deepEqual(seen, [file]);
+  assert.deepEqual(result, missing);
   assert(!JSON.stringify(result).includes(file));
   assert.equal(executor.calls.length, 0);
   request.allowPath = path => path === file;

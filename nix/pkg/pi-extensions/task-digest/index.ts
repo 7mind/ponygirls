@@ -73,7 +73,7 @@ async function tail(path: string): Promise<string> {
     const buffer = Buffer.alloc(length);
     const { bytesRead } = await file.read(buffer, 0, length, info.size - length);
     const start = info.size > TAIL_BYTES ? buffer.indexOf(10) + 1 : 0;
-    if (info.size > TAIL_BYTES && !start) return "[last line omitted]";
+    if (info.size > TAIL_BYTES && (!start || start >= bytesRead)) return "[last line omitted]";
     const lines = clean(buffer.toString("utf8", start, bytesRead)).replace(/\n$/, "").split("\n").slice(-TAIL_LINES);
     while (lines.length && Buffer.byteLength(lines.join("\n")) > TAIL_BYTES) lines.shift();
     return lines.length ? lines.join("\n") : "[last line omitted]";
@@ -137,8 +137,11 @@ export async function list(directories: Directories): Promise<Entry[]> {
 
 async function resolve(request: DigestRequest, name: string): Promise<{ file: string; shipped: boolean } | null> {
   if (name.includes("/")) {
-    const file = await realpath(isAbsolute(name) ? name : `${request.cwd}/${name}`);
-    if (!request.allowPath(file)) return null;
+    let file: string;
+    try {
+      file = await realpath(isAbsolute(name) ? name : `${request.cwd}/${name}`);
+      if (request.allowPath(file) !== true) return null;
+    } catch { return null; } // Missing and denied paths must look the same outside the agent's view.
     let shipped = false;
     try { shipped = inside(await realpath(request.directories.shipped), file); } catch (error) {
       if (!absent(error)) throw error;
