@@ -1,0 +1,110 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { fixture, workspace } from "./scripts.ts";
+
+function setup(t: TestContext) {
+  const task = workspace(t, "bazel");
+  const logs = join(task.root, "testlogs");
+  function log(name: string) {
+    return fixture(`bazel/${name}.log`).replaceAll("@TESTLOGS@", logs);
+  }
+  function digest(text: string) {
+    writeFileSync(task.log, text);
+    return task.run(0).stdout;
+  }
+  return { ...task, path: task.log, logs, log, digest };
+}
+
+test("Bazel reports failed rows once, excludes passes and resolves test.xml next to each log", t => {
+  const { logs, log, digest } = setup(t);
+  const go = join(logs, "app/store/store_test");
+  const py = join(logs, "app/pipeline/baseline_mypy_lint");
+  mkdirSync(go, { recursive: true });
+  mkdirSync(py, { recursive: true });
+  writeFileSync(join(go, "test.xml"), fixture("junit/go-failure.xml"));
+  writeFileSync(join(py, "test.xml"), fixture("junit/pytest-failure.xml"));
+  const output = digest(log("test-failed"));
+  assert.match(output, /Build completed, 2 tests FAILED/);
+  assert.match(output, /9 processes: 1530 action cache hit/);
+  assert.match(output, /Executed 3 out of 3 tests: 1 test passes and 2 fail remotely/);
+  assert.match(output, /baseline_mypy_lint\s+FAILED in 0.5s/);
+  assert.match(output, /store_test\s+FAILED in 72.6s/);
+  for (const dir of [go, py]) assert(output.includes(join(dir, "test.log")));
+  assert.equal(output.match(/test\.log/g)?.length, 2);
+  assert.match(output, /merge_test.go:481/);
+  assert.match(output, /AssertionError: assert 1 == 0/);
+  assert.doesNotMatch(output, /baseline_test|PASSED|Test output for|Remote server/);
+});
+
+test("Bazel retains FAIL paths when a summary path is absent, and isolated malformed XML diagnostics", t => {
+  const { logs, log, digest } = setup(t);
+  const dir = join(logs, "app/store/store_test");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "test.xml"), "<testsuite>");
+  const output = digest(log("test-failed").replace(/^  .*\/test.log$/gm, ""));
+  assert(output.includes(join(dir, "test.log")));
+  assert(output.includes(join(dir, "test.xml")));
+  assert.match(output, /2 tests FAILED/);
+});
+
+test("Bazel recognizes unprefixed timeouts and excludes all cached and ordinary passed rows", t => {
+  const { log, digest } = setup(t);
+  const timeout = digest(log("test-timeout"));
+  assert.match(timeout, /test_differential\s+TIMEOUT in 600.0s/);
+  assert.match(timeout, /test_differential\/test.log/);
+  assert.match(timeout, /Executed 1 out of 1 test:/);
+  const passed = digest(log("test-passed-cached"));
+  assert.match(passed, /Build completed successfully/);
+  assert.match(passed, /Executed 2 out of 8 tests: 8 tests pass/);
+  assert.doesNotMatch(passed, /bulk_execution|PASSED/);
+});
+
+test("Bazel keeps multiline build and analysis errors, including the actual diagnostics", t => {
+  const { log, digest } = setup(t);
+  const build = digest(log("build-failed"));
+  assert.match(build, /Build did NOT complete successfully/);
+  assert.match(build, /25 processes:/);
+  assert.match(build, /BUILD.bazel:14:8/);
+  assert.match(build, /Run goimports on file/);
+  assert.match(build, /Suggested Fix/);
+  const analysis = digest(log("analysis-failed"));
+  assert.match(analysis, /1 process: 1 internal/);
+  assert.match(analysis, /Visibility error:\ntarget .* is not visible from/);
+  assert.match(analysis, /failed; build aborted/);
+});
+
+test("Bazel no-target error supersedes build success without starting another invocation", t => {
+  const { log, digest } = setup(t);
+  const output = digest(log("no-tests"));
+  assert.match(output, /No test targets were found/);
+  assert.match(output, /1 process:/);
+  assert.doesNotMatch(output, /completed successfully/);
+});
+
+test("Bazel samples a large log, retaining earlier outcomes but details only for the last invocation", t => {
+  const { log, largeLog, run } = setup(t);
+  largeLog(log("build-failed") + log("test-failed"), log("test-timeout"));
+  const { stdout } = run(0);
+  assert.match(stdout, /sampled/);
+  assert.match(stdout, /Build did NOT complete/);
+  assert.match(stdout, /2 tests FAILED/);
+  assert.doesNotMatch(stdout, /goimports|baseline_mypy|25 processes|9 processes/);
+  assert.match(stdout, /TIMEOUT in 600.0s/);
+  assert.match(stdout, /3 processes:/);
+});
+
+test("Bazel bounds earlier outcomes and the final invocation's output", t => {
+  const { log, digest } = setup(t);
+  const output = digest(log("no-tests").repeat(11) + log("test-timeout") + "//app:target FAILED in 1.0s\n".repeat(500));
+  assert.match(output, /3 earlier invocations omitted/);
+  assert.match(output, /TIMEOUT in 600.0s/);
+  assert.match(output, /incomplete/);
+});
+
+test("Bazel rejects unrelated failures", t => {
+  const task = setup(t);
+  writeFileSync(task.path, "ERROR: test failed\n//example:target FAILED in 1.0s\n");
+  task.run(1);
+});

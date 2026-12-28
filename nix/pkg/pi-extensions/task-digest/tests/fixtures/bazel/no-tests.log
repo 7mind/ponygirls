@@ -1,0 +1,11 @@
+(21:14:30) WARNING: The following configs were expanded more than once: [remote, remote-exec-base]. For repeatable flags, repeats are counted twice and may lead to unexpected behavior.
+(21:14:30) INFO: Invocation ID: 11111111-2222-4333-8444-999999999999
+(21:14:31) Loading: 0 packages loaded
+(21:14:31) WARNING: All specified test targets were excluded by filters
+(21:14:32) Analyzing: 0 targets (0 packages loaded, 0 targets configured)
+(21:14:33) INFO: Found 0 test targets...
+(21:14:33) INFO: Elapsed time: 3.287s, Critical Path: 1.45s
+(21:14:33) INFO: 1 process: 1 internal.
+(21:14:33) INFO: Build completed successfully, 1 total action
+(21:14:33) INFO: 
+(21:14:33) ERROR: No test targets were found, yet testing was requested

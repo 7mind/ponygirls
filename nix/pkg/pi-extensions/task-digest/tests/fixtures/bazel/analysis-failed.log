@@ -1,0 +1,9 @@
+(00:42:40) INFO: Invocation ID: 11111111-2222-4333-8444-888888888888
+(00:42:41) ERROR: /work/app/runtime/service/testdata/visibility/BUILD.bazel:1:10: in filegroup rule //app/runtime/service/testdata/visibility:visible_from_third_package: Visibility error:
+target '//app/inference/tests/baseline:inputs.json' is not visible from
+target '//app/runtime/service/testdata/visibility:visible_from_third_package'
+(00:42:41) ERROR: /work/app/runtime/service/testdata/visibility/BUILD.bazel:1:10: Analysis of target '//app/runtime/service/testdata/visibility:visible_from_third_package' (config: 09b368a) failed
+(00:42:41) ERROR: Analysis of target '//app/runtime/service/testdata/visibility:visible_from_third_package' failed; build aborted
+(00:42:41) INFO: Elapsed time: 1.102s, Critical Path: 0.02s
+(00:42:41) INFO: 1 process: 1 internal.
+(00:42:41) ERROR: Build did NOT complete successfully
