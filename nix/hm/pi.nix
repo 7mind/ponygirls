@@ -422,6 +422,7 @@ let
     nesting = cfg.pi.subagentsNesting;
     repos = cfg.pi.subagentsRepos;
     gateBypassAllowed = cfg.pi.subagentsGateBypassAllowed;
+    gateOnPassedAllowed = cfg.pi.subagentsGateOnPassedAllowed;
     gateMaxRoundsCeiling = cfg.pi.subagentsGateMaxRoundsCeiling;
     gateCheckTimeoutCeilingMs = cfg.pi.subagentsGateCheckTimeoutCeilingMs;
     workspaceOwnerCheckoutAllowed = cfg.pi.subagentsWorkspaceOwnerCheckoutAllowed;
@@ -451,6 +452,7 @@ let
     || cfg.pi.subagentsNesting
     || cfg.pi.subagentsRepos != [ ]
     || cfg.pi.subagentsGateBypassAllowed
+    || cfg.pi.subagentsGateOnPassedAllowed
     || cfg.pi.subagentsGateMaxRoundsCeiling != 3
     || cfg.pi.subagentsGateCheckTimeoutCeilingMs != gateCheckTimeoutDefault
     || cfg.pi.subagentsWorkspaceOwnerCheckoutAllowed
@@ -980,6 +982,16 @@ in
         Let the governor accept a gated result without validation
         (`manage_gate` bypass, recorded as `gate_bypassed`, never approval).
         Written as `gateBypassAllowed` into `subagents-policy.json`.
+      '';
+    };
+
+    smind.hm.dev.llm.pi.subagentsGateOnPassedAllowed = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Allow a managed gate to run the governor's onPassed command after
+        approval, without another model turn, with the authority of a check.
+        Written as `gateOnPassedAllowed` into `subagents-policy.json`.
       '';
     };
 

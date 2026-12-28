@@ -4,7 +4,7 @@
 # `subagents-policy-shape` flake check asserts it stays complete against
 # every field the extension's loadPolicy reads (maxDepth, nesting, repos,
 # allowedModels, latestModelsOnly, allowedTools, toolSets, defaultToolSets,
-# backgroundTasks, worktreeRoot, gateBypassAllowed,
+# backgroundTasks, worktreeRoot, gateBypassAllowed, gateOnPassedAllowed,
 # gateMaxRoundsCeiling, gateCheckTimeoutCeilingMs, workspaceOwnerCheckoutAllowed,
 # maxRunnable, maxResidentWorkers, maxOpenAgents), so a
 # managed file can never half-clobber a hand-maintained partial one.
@@ -21,6 +21,7 @@
 , nesting
 , repos
 , gateBypassAllowed
+, gateOnPassedAllowed
 , gateMaxRoundsCeiling
 , gateCheckTimeoutCeilingMs
 , workspaceOwnerCheckoutAllowed
@@ -51,7 +52,7 @@
   inherit allowedTools toolSets defaultToolSets backgroundTasks;
   worktreeRoot = worktreeRoot;
   gateBypassAllowed = gateBypassAllowed;
-  inherit gateMaxRoundsCeiling gateCheckTimeoutCeilingMs;
+  inherit gateOnPassedAllowed gateMaxRoundsCeiling gateCheckTimeoutCeilingMs;
   workspaceOwnerCheckoutAllowed = workspaceOwnerCheckoutAllowed;
   maxRunnable = maxRunnable;
   maxResidentWorkers = maxResidentWorkers;

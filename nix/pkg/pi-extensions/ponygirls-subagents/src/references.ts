@@ -122,6 +122,12 @@ export class AgentReferences {
       }
       if (JSON.stringify(reply).length > TOOL_RESULT_MAX) delete reply.status.lastFacts;
     }
+    const hook = reply.status.onPassed;
+    if (hook && JSON.stringify(reply).length > TOOL_RESULT_MAX) {
+      // Keep exit evidence; the full recorded prefix is also in the paged review report.
+      reply.status.onPassed = { ...hook, output: "", omittedForSize: true };
+      if (JSON.stringify(reply).length > TOOL_RESULT_MAX) throw err("PAYLOAD_TOO_LARGE", "agent status and handover evidence exceed the tool budget");
+    }
     return reply;
   }
 

@@ -21,7 +21,7 @@ import type { ContextFile } from "./types.ts";
 import { randomUUID } from "node:crypto";
 import { isUuid } from "../../model-ids.ts";
 import { err } from "./errors.ts";
-import { resolveExe } from "./sandbox.ts";
+import { CANCEL_GRACE_MS, resolveExe, TASK_STOP_BOUND_MS } from "./sandbox.ts";
 import { authorizeTool, pathWithin } from "./policy.ts";
 import { DigestSession, type DigestResult } from "./worker-digest.ts";
 import { BACKGROUND_LIMITS, TaskRunner, validateBackgroundLimit, type BackgroundLimits, type TaskEvidence } from "./background.ts";
@@ -78,6 +78,9 @@ export interface ToolRequest {
 }
 
 export interface OwnedJob {
+  stopEvidence?: Promise<boolean>;
+  onCancel?: () => void;
+  unconfirmed?: () => void;
   backend: keyof ToolExecutors;
   operationId: OperationId;
   agentId: AgentId;
@@ -381,6 +384,20 @@ export class ToolBroker {
     }
   }
 
+  private async cancelHandover(job: OwnedJob, evidence: Promise<boolean>): Promise<boolean> {
+    const executor = this.executors[job.backend];
+    if (!executor.cancel) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // Neither a signal attempt nor the executor's cancellation deadline
+      // establishes exit. Require the job's own positive stop receipt too.
+      return await Promise.race([
+        Promise.all([executor.cancel(job.operationId), evidence]).then(([, stopped]) => stopped),
+        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), CANCEL_GRACE_MS + TASK_STOP_BOUND_MS); }),
+      ]);
+    } finally { clearTimeout(timer); }
+  }
+
   /** Cancel owned tool jobs (best effort) and mark them done-uncertain. */
   async cancelJobs(agentId: AgentId): Promise<string[]> {
     this.flushReceipts();
@@ -391,19 +408,28 @@ export class ToolBroker {
     const lookups = this.cancelWorkspaceReads(agentId).catch((error: unknown) => { failures.push(error); });
     // Own the entire batch before awaiting: cancelling the first backend
     // can settle any of these jobs. None may publish ordinary success.
-    for (const job of active) job.done = true;
+    for (const job of active) {
+      job.done = true;
+      job.onCancel?.();
+    }
     for (const job of active) {
       let confirmed = this.executors[job.backend].cancel !== undefined;
-      for (const executor of [this.executors.sandbox, this.executors.host]) {
-        try {
-          await executor.cancel?.(job.operationId);
-        } catch (e) {
-          confirmed = false;
-          failures.push(e);
+      if (job.stopEvidence) {
+        try { confirmed = await this.cancelHandover(job, job.stopEvidence); }
+        catch (e) { confirmed = false; failures.push(e); }
+      } else {
+        for (const executor of [this.executors.sandbox, this.executors.host]) {
+          try {
+            await executor.cancel?.(job.operationId);
+          } catch (e) {
+            confirmed = false;
+            failures.push(e);
+          }
         }
       }
       const status = confirmed ? "cancelled" : "uncertain";
       try {
+        if (!confirmed) job.unconfirmed?.();
         this.store.append("tool.outcome", { operationId: job.operationId, status });
       } catch (e) {
         this.retainReceipt(job.operationId, {
@@ -430,6 +456,8 @@ export class ToolBroker {
 
   /** A controller operation, not a worker task. Its sole receipt covers the helper too. */
   async runStreamedCheck(opts: {
+    onPassedEnv?: Record<string, string>;
+    onCancel?: () => void;
     agentId: AgentId;
     taskRunId: string;
     generation: number;
@@ -450,6 +478,7 @@ export class ToolBroker {
     if (this.checks.has(agentId)) throw err("CONFLICT", "another controller check is running");
     const operationId = randomUUID();
     const spec = this.jobSpec(sandbox, null, operationId, ["bash", "-c", opts.command], cwd, null, opts.timeoutMs);
+    if (opts.onPassedEnv) spec.env = { ...spec.env, ...opts.onPassedEnv };
     const executor = this.executorFor(spec);
     const directory = mkdtempSync(join(this.rootDir, "gate-check-"));
     const logPath = join(directory, "output.log");
@@ -479,7 +508,7 @@ export class ToolBroker {
       } finally {
         if (uncertain) opts.unconfirmed();
       }
-      const stderr = prefixes.stderr.text();
+      const stderr = prefixes.stderr.text() || (opts.onPassedEnv ? evidence.error ?? "" : "");
       const output = prefixes.stdout.text() + (stderr ? `\n[stderr]\n${stderr}` : "");
       return {
         exitCode: evidence.exitCode, output: output.slice(0, CHECK_OUTPUT_CHARS), cancelled,
@@ -491,9 +520,12 @@ export class ToolBroker {
       };
     }).finally(() => this.checks.delete(agentId));
     this.checks.set(agentId, { job, cancel: async () => {
-      cancelled = true;
-      digest?.cancel();
-      runner.stop("terminate");
+      if (!opts.onPassedEnv || !runner.evidence) {
+        cancelled = true;
+        opts.onCancel?.();
+        digest?.cancel();
+        runner.stop("terminate");
+      }
       await completion;
     } });
     runner.start(executor, spec, (bytes, source) => prefixes[source].append(bytes));
@@ -508,6 +540,9 @@ export class ToolBroker {
    * stops a check from modifying sources.
    */
   async runControllerCheck(opts: {
+    onPassedEnv?: Record<string, string>;
+    onCancel?: () => void;
+    unconfirmed?: () => void;
     agentId: AgentId;
     taskRunId: string | null;
     generation: number;
@@ -524,6 +559,18 @@ export class ToolBroker {
     }
     const operationId = randomUUID();
     const job: OwnedJob = { backend: opts.sandbox === null ? "host" : "sandbox", operationId, agentId: opts.agentId, tool: "gate-check", startedAt: new Date().toISOString(), done: false };
+    const prepare = () => this.jobSpec(opts.sandbox, null, operationId, ["bash", "-c", opts.command], opts.cwd, null, opts.timeoutMs);
+    // Resolution failure before a handover has an executor cannot leave an orphan.
+    const prepared = opts.onPassedEnv ? prepare() : undefined;
+    const stop = prepared ? Promise.withResolvers<boolean>() : undefined;
+    let launched = false;
+    if (prepared && stop) {
+      prepared.env = { ...prepared.env, ...opts.onPassedEnv };
+      prepared.confirmStop = { launched: () => { launched = true; } };
+      job.stopEvidence = stop.promise;
+      job.onCancel = opts.onCancel;
+      job.unconfirmed = opts.unconfirmed;
+    }
     this.jobs.set(operationId, job);
     this.sharedIds.add(operationId);
     this.store.append("tool.intent", {
@@ -532,17 +579,21 @@ export class ToolBroker {
       taskRunId: opts.taskRunId,
       generation: opts.generation,
       tool: "gate-check",
+      ...(opts.onPassedEnv ? { onPassed: true } : {}),
     });
     try {
-      const spec = this.jobSpec(opts.sandbox, null, operationId, ["bash", "-c", opts.command], opts.cwd, null, opts.timeoutMs);
+      const spec = prepared ?? prepare();
       const result = await this.executorFor(spec).exec(spec);
+      stop?.resolve(result.stopConfirmed === true);
       // Same atomic outcome ownership as execute(): a cancellation that
       // owned this job first (cancelled outcome already journaled) must
       // not be followed by an ordinary-confirmed second record. The late
       // result returns cancel-marked, never clean success.
       if (job.done) return { ...result, exitCode: -1, stderr: `${result.stderr}\n[cancelled]` };
       job.done = true;
-      this.store.append("tool.outcome", { operationId, status: result.exitCode === 0 ? "ok" : "error", exitCode: result.exitCode });
+      const uncertain = prepared && result.stopConfirmed !== true;
+      if (uncertain) opts.unconfirmed?.();
+      this.store.append("tool.outcome", { operationId, status: uncertain ? "uncertain" : result.exitCode === 0 ? "ok" : "error", exitCode: result.exitCode });
       return result;
     } catch (e) {
       // Single outcome ownership (same as execute()): a cancellation that
@@ -553,13 +604,19 @@ export class ToolBroker {
       // receipt is retained instead of journaled out of order: it stays
       // visible via hasPendingReceipts until delivered, never dropped and
       // never a second ordinary-confirmed outcome.
+      stop?.resolve(!launched);
       if (!job.done) {
         job.done = true;
         const error = (e as Error).message;
+        const status = prepared && !launched ? "error" : "uncertain";
         if (!this.disposed) {
-          this.store.append("tool.outcome", { operationId, status: "uncertain", error });
+          this.store.append("tool.outcome", { operationId, status, error });
         } else {
-          this.retainReceipt(operationId, { phase: "gate-check-commit-failed", operationId, status: "uncertain", error });
+          this.retainReceipt(operationId, { phase: "gate-check-commit-failed", operationId, status, error });
+        }
+        if (prepared && launched) {
+          opts.unconfirmed?.();
+          return { operationId, stopConfirmed: false, exitCode: null, signal: null, stdout: "", stderr: error, timedOut: false, truncated: false };
         }
       }
       throw e;

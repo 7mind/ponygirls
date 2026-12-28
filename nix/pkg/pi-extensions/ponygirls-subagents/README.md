@@ -393,6 +393,7 @@ worker models unavailable.
   "allowedModels": [{ "provider": "zai", "id": "glm-5.3" }],
   "latestModelsOnly": true,
   "gateBypassAllowed": false,
+  "gateOnPassedAllowed": false,
   "gateMaxRoundsCeiling": 3,
   "gateCheckTimeoutCeilingMs": 7200000,
   "allowedTools": ["mcp__codegraph__codegraph_explore"],
@@ -550,7 +551,8 @@ half-clobbered:
 takes precedence over `...AllowedModels`), `...AllowedModels`,
 `...LatestModelsOnly` (default true), `...MaxDepth` (1–2), `...Nesting` (needs
 depth 2), `...Repos` (`repoId`, `checkoutPath`, optional `readRoots`,
-`allowWriters`), `...GateBypassAllowed`, `...GateMaxRoundsCeiling`
+`allowWriters`), `...GateBypassAllowed`, `...GateOnPassedAllowed` (default false),
+`...GateMaxRoundsCeiling`
 (`null` for unlimited), `...GateCheckTimeoutCeilingMs` (default 7200000,
 which does not by itself enable management), `...AllowedTools` (ceiling for external delegation),
 `...ToolSets` (lists of patterns, merged by name across modules),
@@ -877,6 +879,8 @@ rebuild duplicate fencing and never re-account.
 Set `notify` on `spawn_agent`, or override it for one descendant run with
 `send_message(mode="task", notify=...)`. Omission on reuse keeps the spawn
 setting. Nested delegation changes only the governing session's notices.
+A failed [post-pass command](#post-pass-command) always wakes the session,
+including under `none`. For all other ends:
 
 - `outcome` (default): report every end immediately.
 - `failure`: use for a gated unit whose pass needs no decision. Hold `passed`
@@ -1145,6 +1149,26 @@ preview, not the exit evidence; failure gives the tail and a reason.
 Host reviewers can read the log at the supplied path. Sandboxed reviewers
 cannot; without a digest they get the tail instead of the prefix.
 See [gate checks](docs/ponygirls-subagents.md#gate-checks).
+
+### Post-pass command
+
+For a routine handover the governing session can add, for example,
+`onPassed: {command: "./record-approval", timeoutMs: 120000}` to a Git
+writer's `gate`. This is **off by default**. Setting `gateOnPassedAllowed`
+to true lets the controller run that command without another governing
+turn, with the same authority as a gate check. Obtain the repository
+owner's explicit permission before using this to push or open review requests.
+
+The controller requires a clean commit at candidate freeze and the same
+clean, unchanged candidate after unanimous approval and successful rechecks.
+It records intent before launch and never automatically retries. The gate
+still ends `passed` if the command fails, cannot start, times out, is
+interrupted or has an uncertain result. All these cases wake the governing
+session regardless of `notify`. Inspect `read_agent` status or reviews before
+taking action. A linked retry is a new run and may execute the command again.
+See [execution and recovery](docs/ponygirls-subagents.md#post-pass-command).
+
+### Gate tool definitions
 
 The definitions of the subagent tools are long (`spawn_agent`, `send_message`
 and `manage_gate` about 2,850, 1,430 and 1,030 tokens for a Claude model) and
