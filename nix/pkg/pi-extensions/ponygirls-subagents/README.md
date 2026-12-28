@@ -1200,9 +1200,11 @@ unchanged candidate whose checks all passed triggers a recheck.
 
 When a check fails, reviewers can request a revision so the writer can
 repair the candidate in another round. If they instead all approve, the
-gate ends with `gate_error` (`GATE_INVALID_APPROVAL`), naming the failed
-check. To investigate a flaky check, the governing session can use
-`manage_gate retry_review` to run the checks afresh on the same candidate.
+gate ends with `gate_error` (`GATE_INVALID_APPROVAL`), naming up to five
+failed checks. The refusal is terminal, so request repairs in a new gated
+follow-up task for the writer. To investigate a flaky check, the governing
+session can use `manage_gate retry_review` to run the checks afresh on the
+same candidate.
 Where policy allows, an explicit `manage_gate bypass` records acceptance
 of the risk, not a pass.
 
