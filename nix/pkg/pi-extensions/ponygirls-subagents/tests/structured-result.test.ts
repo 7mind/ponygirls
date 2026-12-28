@@ -219,7 +219,9 @@ test("reviewers cannot submit and repairs replace the candidate statement only o
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 5000 });
   git("init", "-q");
   git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "base");
-  const { sup, byAgent } = mkSup({ workspace: new GitWorkspaceManager(), governor: () => ({ ...testGovernor(), cwd: repo }) });
+  const dir = testDir("statement-journal-");
+  const reopen = () => mkSup({ dir, store: new FileRunStore(dir, "root-1"), workspace: new GitWorkspaceManager(), governor: () => ({ ...testGovernor(), cwd: repo }) });
+  let { sup, byAgent } = reopen();
   t.after(() => sup.shutdown());
   const run = await sup.spawn("governor", { ...recording, profile: "writer", isolation: "none", gate: gateSpec() }, "gate");
   const main = byAgent(run.agentId)[0]!;
@@ -251,8 +253,16 @@ test("reviewers cannot submit and repairs replace the candidate statement only o
   assert.deepEqual(terminals(sup, run.taskRunId), ["passed"]);
   assert.deepEqual(sup.read("governor", run.agentId, "result", 0, 1, null).status.agentStatement, repair);
   const linked = await sup.manageGate("governor", { kind: "retry_review", taskRunId: run.taskRunId, candidateId: "candidate-2", gate: { ...gateSpec(), prompt: "other" } }, "retry");
-  assert.deepEqual(status(), { taskRunId: linked.taskRunId, state: "pending" });
-  assert.deepEqual(sup.read("governor", run.agentId, "status", 0, 1, run.taskRunId).status.agentStatement, repair);
+  const checkLinked = () => {
+    assert.deepEqual(status(), { taskRunId: linked.taskRunId, state: "pending" });
+    for (const view of ["status", "result"] as const) {
+      assert.deepEqual(sup.read("governor", run.agentId, view, 0, 1, run.taskRunId).status.agentStatement, repair);
+    }
+  };
+  checkLinked();
+  await sup.shutdown();
+  sup = reopen().sup;
+  checkLinked();
 });
 
 test("long metadata keeps status, result and list JSON readable, dropping facts before statement summaries", async t => {
