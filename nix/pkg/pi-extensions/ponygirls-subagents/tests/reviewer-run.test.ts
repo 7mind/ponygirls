@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, linkSync, statSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { reviewCopySummaries } from "../src/gate.ts";
 import { COPY_TIMEOUT_MS, GitCheckout, InMemoryCheckout, ReviewCopies, reviewCopyPrompt, type Checkout } from "../src/review-copy.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
 import { AgentReferences } from "../src/references.ts";
@@ -228,12 +229,15 @@ test("only the requested reviewer of a mixed panel runs, and a repair replaces i
   assert.deepEqual(terminals(h.sup, a.taskRunId), ["passed"]);
   assert.ok(!existsSync(copy));
   assert.deepEqual(records(h).map(r => [r.round, r.reviewerId, r.copied]), [[1, w.agentId, true], [2, w.agentId, true]]);
-  const report = (sup: Fixture["sup"]) => sup.read("governor", a.agentId, "reviews", 0, 1, null).result!.text;
+  const report = (sup: Fixture["sup"]) => {
+    const task = sup.gateController.inspect(a.taskRunId)!;
+    assert.deepEqual(reviewCopySummaries(task), [1, 2].flatMap(round => [
+      { round, reviewerIndex: 0, candidateId: `candidate-${round}`, status: "copied" },
+      { round, reviewerIndex: 1, candidateId: `candidate-${round}`, status: "not_requested" },
+    ]));
+    return sup.read("governor", a.agentId, "reviews", 0, 1, null).result!.text;
+  };
   const live = report(h.sup);
-  for (const round of [1, 2]) {
-    assert.match(live, new RegExp(`Round ${round} · reviewer 1 · candidate-${round}: disposable checkout`));
-    assert.match(live, new RegExp(`Round ${round} · reviewer 2 · candidate-${round}: read-only: not requested`));
-  }
   await h.sup.shutdown();
   const reopened = h.open();
   t.after(() => reopened.sup.shutdown());
@@ -522,11 +526,20 @@ test("reviewer bash keeps the exit status and truncation marker inside the tool 
   const a = await h.sup.spawn("governor", { ...writer, gate: running }, "work");
   h.workers[0]!.settle();
   const w = await reviewer(h, a.taskRunId, 0, 1);
-  for (const length of [TOOL_RESULT_MAX, TOOL_RESULT_MAX + 1]) {
+  const execute = async (length: number) => {
     h.executors.host.handler = () => ({ exitCode: 23, signal: null, timedOut: false, truncated: false, stdout: "x".repeat(length), stderr: "" });
     const reply = await w.call("bash", { command: "work" });
     assert.equal(reply.isError, true);
     assert.ok(reply.content.length <= TOOL_RESULT_MAX);
-    assert.match(reply.content, /^x+\n\[output truncated\]\n\[exit 23\]$/);
+    return reply.content;
+  };
+  const exit = await execute(0);
+  assert.match(exit, /\b23\b/);
+  for (const length of [TOOL_RESULT_MAX, TOOL_RESULT_MAX + 1]) {
+    const content = await execute(length);
+    const retained = content.match(/^x+/)![0].length;
+    assert.ok(retained > 0 && retained < length);
+    assert.ok(content.endsWith(exit));
+    assert.ok(content.slice(retained, -exit.length).trim().length > 0, "missing truncation marker");
   }
 });

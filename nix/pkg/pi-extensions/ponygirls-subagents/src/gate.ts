@@ -224,7 +224,12 @@ interface GateTaskState {
   stagnationWarning: string | null;
 }
 
-function reviewCopyLines(task: GateTaskState): string[] {
+type ReviewCopySummary = Pick<ReviewCopyReport, "round" | "reviewerIndex" | "candidateId"> & (
+  | { status: "copied" | "not_requested" | "not_prepared" }
+  | { status: "read_only"; reason: string }
+);
+
+export function reviewCopySummaries(task: GateTaskState): ReviewCopySummary[] {
   if (!task.spec.reviewers.some(r => r.run)) return [];
   const rounds = new Map<number, string>();
   const bySlot = new Map<string, ReviewCopyReport[]>();
@@ -237,16 +242,26 @@ function reviewCopyLines(task: GateTaskState): string[] {
     entries.push(c);
     bySlot.set(key, entries);
   }
-  const lines: string[] = [];
+  const summaries: ReviewCopySummary[] = [];
   for (const [round, candidate] of [...rounds].sort(([a], [b]) => a - b)) {
     for (const [index, reviewer] of task.spec.reviewers.entries()) {
-      const prefix = `Round ${round} · reviewer ${index + 1} · ${candidate}: `;
+      const slot = { round, reviewerIndex: index, candidateId: candidate };
       const entries = bySlot.get(`${round}:${index}`);
-      if (!entries) lines.push(prefix + (reviewer.run ? "checkout not prepared" : "read-only: not requested"));
-      else for (const c of entries) lines.push(prefix + (c.copied ? "disposable checkout" : `read-only: ${c.reason}`));
+      if (!entries) summaries.push({ ...slot, status: reviewer.run ? "not_prepared" : "not_requested" });
+      else for (const c of entries) summaries.push(c.copied ? { ...slot, status: "copied" } : { ...slot, status: "read_only", reason: c.reason! });
     }
   }
-  return lines;
+  return summaries;
+}
+
+function reviewCopyLine(copy: ReviewCopySummary): string {
+  const prefix = `Round ${copy.round} · reviewer ${copy.reviewerIndex + 1} · ${copy.candidateId}: `;
+  switch (copy.status) {
+    case "copied": return prefix + "disposable checkout";
+    case "not_requested": return prefix + "read-only: not requested";
+    case "not_prepared": return prefix + "checkout not prepared";
+    case "read_only": return prefix + `read-only: ${copy.reason}`;
+  }
 }
 
 /** Supervisor services consumed by the gate (implemented in supervisor.ts). */
@@ -833,7 +848,7 @@ export class GateController {
     const task = this.tasks.get(taskRunId);
     if (!task) return { text: "", count: 0 };
     const feedback = this.orderedFeedback(task, null);
-    const copies = reviewCopyLines(task);
+    const copies = reviewCopySummaries(task).map(reviewCopyLine);
     const reports = feedback.map((f) => {
       const model = task.spec.reviewers[f.reviewerIndex]!.model;
       return `## Round ${f.round} · reviewer ${f.reviewerIndex + 1} · ${model.provider}/${model.id} · ${this.host.refs.short("agent", f.reviewerId)}\nCandidate ${f.candidateId}\n${f.verdict ? JSON.stringify(f.verdict, null, 2) : `Review failed: ${f.error}`}`;
