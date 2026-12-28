@@ -594,6 +594,37 @@ const matcher=(g)=>(${pathMatcher.toString()})(g,path.basename);
 const walk=function*(root){const st=[root];while(st.length){const d=st.pop();let es;try{es=entries(d)}catch{continue}es.sort((x,y)=>x.name<y.name?1:-1);for(const e of es){const p=path.join(d,e.name);if(e.isDirectory()){if(e.name==='.git'||e.name==='node_modules')continue;yield {p,dir:true};st.push(p)}else yield {p,dir:false}}}};
 `;
 
+const APPLY_EDITS = `const spans=[];
+a.edits.forEach((e,i)=>{const at=s.indexOf(e.oldText);if(at<0)fail('edits['+i+'].oldText not found in '+a.path);
+if(s.indexOf(e.oldText,at+1)>=0)fail('edits['+i+'].oldText occurs more than once in '+a.path+'; add context to make it unique');
+spans.push({start:at,end:at+e.oldText.length,text:e.newText,i})});
+spans.sort((x,y)=>x.start-y.start);for(let k=1;k<spans.length;k++)if(spans[k].start<spans[k-1].end)fail('edits['+spans[k-1].i+'] and edits['+spans[k].i+'] overlap in '+a.path);
+let out='',pos=0;for(const sp of spans){out+=s.slice(pos,sp.start)+sp.text;pos=sp.end}out+=s.slice(pos);`;
+
+// Unlike ordinary host writers, review file tools may only mutate the copy. Descend one directory
+// at a time and check the open file before truncating: a hard link can also alias a candidate file.
+const REVIEW_FILE = `${PRELUDE}
+const root=process.argv[1],rel=path.relative(root,path.resolve(a.path)),parts=rel.split(path.sep),leaf=parts.pop();
+const deny=()=>fail('write or edit outside the review copy or through a link is forbidden');
+if(!leaf||leaf==='..'||parts.includes('..')||fs.realpathSync.native('.')!==root)deny();
+let parent=root;
+for(const part of parts){
+  if(process.argv[2]==='write'&&!fs.existsSync(part))fs.mkdirSync(part);
+  if(!fs.lstatSync(part).isDirectory())deny();
+  process.chdir(part);parent=path.join(parent,part);
+  if(fs.realpathSync.native('.')!==parent)deny();
+}
+const c=fs.constants,fd=fs.openSync(leaf,c.O_NOFOLLOW|c.O_NONBLOCK|(process.argv[2]==='write'?c.O_CREAT|c.O_WRONLY:c.O_RDWR));
+const st=fs.fstatSync(fd);if(!st.isFile()||st.nlink!==1)deny();
+const save=text=>{fs.ftruncateSync(fd);const bytes=Buffer.from(text);let pos=0;
+while(pos<bytes.length)pos+=fs.writeSync(fd,bytes,pos,bytes.length-pos,pos);fs.closeSync(fd)};
+`;
+
+export const REVIEW_FILE_SCRIPTS = {
+  write: `${REVIEW_FILE}save(a.content);process.stdout.write('Wrote '+Buffer.byteLength(a.content)+' bytes to '+a.path);`,
+  edit: `${REVIEW_FILE}const s=fs.readFileSync(fd,'utf8');${APPLY_EDITS}save(out);process.stdout.write('Applied '+spans.length+' edit(s) to '+a.path);`,
+};
+
 export const TOOL_SCRIPTS: Record<string, string> = {
   read: `${PRELUDE}const s=useFile(a.path,'r',f=>fs.readFileSync(f,'utf8'));const L=s.split('\\n');const start=a.offset||1;const limit=a.limit||${READ_DEFAULT_LINES};
 if(start>L.length&&L.length>0)fail('offset '+start+' is beyond the end of the file ('+L.length+' lines)');
@@ -615,11 +646,6 @@ for(let j=i+1;j<=Math.min(L.length-1,i+ctx);j++)out.push(label+'-'+(j+1)+'-'+L[j
 process.stdout.write(out.length?out.join('\\n')+(n>=lim?'\\n[match limit '+lim+' reached]':''):'No matches found');`,
   write: `${PRELUDE}fs.mkdirSync(path.dirname(a.path),{recursive:true});useFile(a.path,'w',f=>fs.writeFileSync(f,a.content));
 process.stdout.write('Wrote '+Buffer.byteLength(a.content)+' bytes to '+a.path);`,
-  edit: `${PRELUDE}const s=fs.readFileSync(a.path,'utf8');const spans=[];
-a.edits.forEach((e,i)=>{const at=s.indexOf(e.oldText);if(at<0)fail('edits['+i+'].oldText not found in '+a.path);
-if(s.indexOf(e.oldText,at+1)>=0)fail('edits['+i+'].oldText occurs more than once in '+a.path+'; add context to make it unique');
-spans.push({start:at,end:at+e.oldText.length,text:e.newText,i})});
-spans.sort((x,y)=>x.start-y.start);for(let k=1;k<spans.length;k++)if(spans[k].start<spans[k-1].end)fail('edits['+spans[k-1].i+'] and edits['+spans[k].i+'] overlap in '+a.path);
-let out='',pos=0;for(const sp of spans){out+=s.slice(pos,sp.start)+sp.text;pos=sp.end}out+=s.slice(pos);useFile(a.path,'w',f=>fs.writeFileSync(f,out));
+  edit: `${PRELUDE}const s=fs.readFileSync(a.path,'utf8');${APPLY_EDITS}useFile(a.path,'w',f=>fs.writeFileSync(f,out));
 process.stdout.write('Applied '+spans.length+' edit(s) to '+a.path);`,
 };

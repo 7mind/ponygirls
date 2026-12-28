@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { COPY_TIMEOUT_MS, GitCheckout, InMemoryCheckout, ReviewCopies } from "../src/review-copy.ts";
+import { REVIEW_FILE_SCRIPTS } from "../src/tools.ts";
 import { captureCandidateCommit, GitWorkspaceManager } from "../src/workspace.ts";
 import { gateSpec, mkSup } from "./ctl-worker.ts";
 import { testGovernor } from "./fake-worker.ts";
@@ -115,4 +116,23 @@ test("checkout deadline aborts and joins before removing a partial copy", async 
   assert.ok(!result.copied);
   assert.match(result.reason, /timed out/);
   assert.ok(!existsSync(path));
+});
+
+test("reviewer file jobs permit edits in the copy but deny absolute, relative, symlink and hard-link escapes", () => {
+  const copy = realpathSync(testDir("review-files-"));
+  const repo = repository();
+  const file = join(repo, "tracked");
+  symlinkSync(repo, join(copy, "link"));
+  symlinkSync(file, join(copy, "leaf"));
+  linkSync(file, join(copy, "hard"));
+  const invoke = (tool: "write" | "edit", path: string) => execFileSync(process.execPath,
+    ["-e", REVIEW_FILE_SCRIPTS[tool], copy, tool], { cwd: copy, timeout: 5000, stdio: "pipe",
+      input: JSON.stringify({ path, content: "first\n", edits: [{ oldText: "first", newText: "second" }] }) });
+  invoke("write", "dir/file");
+  invoke("edit", join(copy, "dir/file"));
+  assert.equal(readFileSync(join(copy, "dir/file"), "utf8"), "second\n");
+  for (const tool of ["edit", "write"] as const) {
+    for (const path of [file, `../${repo.split("/").at(-1)}/tracked`, "link/tracked", "leaf", "hard"]) assert.throws(() => invoke(tool, path));
+  }
+  assert.equal(readFileSync(file, "utf8"), "first\n");
 });

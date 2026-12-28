@@ -25,7 +25,7 @@ import { resolveExe } from "./sandbox.ts";
 import { authorizeTool, pathWithin } from "./policy.ts";
 import { DigestSession, type DigestResult } from "./worker-digest.ts";
 import { BACKGROUND_LIMITS, TaskRunner, validateBackgroundLimit, type BackgroundLimits, type TaskEvidence } from "./background.ts";
-import { BG_TASK, MAX_DIGEST_SPEC_BYTES, SHELL_TOOL, TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs, type BackgroundArgs } from "./tools.ts";
+import { REVIEW_FILE_SCRIPTS, BG_TASK, MAX_DIGEST_SPEC_BYTES, SHELL_TOOL, TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs, type BackgroundArgs } from "./tools.ts";
 import { checkoutDirectories, directoryIdentity, type WorkspaceAncestor, type WorkspaceCorridor, type WorkspaceReaderInput } from "../../child-context/filesystem.ts";
 import type { SandboxView, ToolExecutor, ToolJobResult, ToolJobSpec } from "./sandbox.ts";
 import { RunTaskSummaries } from "./run-tasks.ts";
@@ -33,6 +33,7 @@ import type { RunStore } from "./store.ts";
 import type { AgentId, GrantSet, OperationId } from "./types.ts";
 
 export interface BrokerCaller {
+  reviewCopy?: true;
   agentId: AgentId;
   taskRunId: string | null;
   generation: number | null;
@@ -382,7 +383,7 @@ export class ToolBroker {
   }
 
   /** Cancel owned tool jobs (best effort) and mark them done-uncertain. */
-  async cancelJobs(agentId: AgentId): Promise<string[]> {
+  async cancelJobs(agentId: AgentId, requireConfirmed?: true): Promise<string[]> {
     this.flushReceipts();
     const active = [...this.jobs.values()].filter(j => j.agentId === agentId && !j.done);
     const failures: unknown[] = [];
@@ -403,6 +404,7 @@ export class ToolBroker {
         }
       }
       const status = confirmed ? "cancelled" : "uncertain";
+      if (!confirmed && requireConfirmed) failures.push(err("UNCERTAIN_OPERATION", "reviewer command stop unconfirmed"));
       try {
         this.store.append("tool.outcome", { operationId: job.operationId, status });
       } catch (e) {
@@ -753,7 +755,9 @@ export class ToolBroker {
       case "write":
       case "edit":
         if (!caller.writableRoot) throw err("POLICY_DENIED", `${tool} requires a writer workspace`);
-        spec = this.jobSpec(this.taskView(caller), caller.writableRoot, operationId, [process.execPath, "-e", TOOL_SCRIPTS[tool]!], caller.workdir, JSON.stringify(args), TOOL_TIMEOUT_MS);
+        spec = this.jobSpec(this.taskView(caller), caller.writableRoot, operationId, caller.reviewCopy
+          ? [process.execPath, "-e", REVIEW_FILE_SCRIPTS[tool], caller.writableRoot, tool]
+          : [process.execPath, "-e", TOOL_SCRIPTS[tool]!], caller.workdir, JSON.stringify(args), TOOL_TIMEOUT_MS);
         break;
       case "bash":
         if (!caller.grants.shell) throw err("POLICY_DENIED", "shell authority not granted");
@@ -761,6 +765,10 @@ export class ToolBroker {
         break;
       default:
         throw err("POLICY_DENIED", `no implementation for tool ${tool}`);
+    }
+    if (caller.reviewCopy && spec.view === null) {
+      // A host GIT_DIR, GIT_INDEX_FILE or inherited filter configuration must not retarget this checkout.
+      spec.env = { ...Object.fromEntries(Object.entries(spec.env).filter(([key]) => !key.startsWith("GIT_"))), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
     }
     if (trackAccess && tool !== "bash") { spec.trackAccess = true; spec.argv.push("track-access"); }
     return this.executorFor(spec).exec(spec);
