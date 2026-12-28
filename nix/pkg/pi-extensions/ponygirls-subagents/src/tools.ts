@@ -309,7 +309,7 @@ export function toolSetDescription(policy: Pick<SupervisorPolicy, "toolSets" | "
 export function notifyParameter<S>(T: TypeBuilder<S>, use: "spawn" | "task"): S {
   const scope = use === "spawn" ? "Governing session notices (default outcome)." : "Override governing session notices for this task only (mode task, descendants only; otherwise the spawn setting holds).";
   return T.Optional(T.Union([T.Literal("outcome"), T.Literal("failure"), T.Literal("none")], {
-    description: `${scope} outcome wakes on every end. failure holds succeeded (including advisory review regardless of feedback) and passed until another notice or tree idle, and wakes on other ends. none never wakes on ends, even at idle; use wait_agent to join.`,
+    description: `${scope} A failed onPassed command always wakes you. Otherwise: outcome wakes on every end. failure holds succeeded (including advisory review regardless of feedback) and passed until another notice or tree idle, and wakes on other ends. none never wakes on ends, even at idle; use wait_agent to join.`,
   }));
 }
 
