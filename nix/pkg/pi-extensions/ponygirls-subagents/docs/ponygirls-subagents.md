@@ -314,7 +314,7 @@ These limits must be integers from 1 to 2147483647 with `perAgent <= total`.
 
 ### Optional digests for writers
 
-`bg_task spawn` accepts `digest`, for example `"bazel"`, `"junit"` or
+`bg_task spawn` accepts `digest` (up to 4096 bytes), for example `"bazel"`, `"junit"` or
 `"./show-errors"`. Without it the usual tail is returned. A slash means an
 absolute path or a path relative to the command's working directory. Names
 are looked up first in `.pi/digests/` at the writer's workspace root, then
@@ -334,7 +334,9 @@ terminated. It uses the same task slot. A wait stays parked until the text
 is ready unless interrupted, steered or released by the wait timeout or
 cache window (`state: "running", phase: "digesting"`; wait again). Ending
 the generation cancels a running digester and does not start a new one.
-A ten-second deadline releases the reply even if stop confirmation is still
+A known unconfirmed stop also prevents later digest launches in this generation.
+A ten-second supervisor deadline releases the reply with a timeout diagnostic
+if the helper has not reported, even if stop confirmation is still
 pending. The charge, stop bound and quarantine rules above still apply.
 
 `wait` and `terminate` keep the original exit evidence and `logCut` flag:

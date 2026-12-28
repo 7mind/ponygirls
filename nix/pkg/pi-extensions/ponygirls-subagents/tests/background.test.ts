@@ -796,3 +796,39 @@ test("without digest the reply still consists of the runner's original result", 
   assert.deepEqual((await call(worker, { action: "list" })).tasks[0], { id, ...task.runner.summary() });
   assert.deepEqual(await call(worker, { action: "terminate", id }), { id, ...task.runner.result() });
 });
+
+test("the digest byte limit is enforced before the intent or command", async t => {
+  const host = new DummyToolExecutor();
+  const { sup, writer } = digestFixture(t, { executors: { host, sandbox: new DummyToolExecutor() } });
+  const w = await writer("bounded");
+  const digest = "./" + "λ".repeat(2047);
+  assert.match((await w.call("bg_task", { ...digestCommand, digest: digest + "a" })).content, /INVALID/);
+  assert.equal(host.specs.length, 0);
+  assert.ok(!sup.runStore.readSince(0, 100).records.some(r => r.kind === "tool.intent"));
+  const task = await call(w, { ...digestCommand, digest });
+  await call(w, wait(task.id));
+  assert.equal(host.specs.length, 2);
+});
+
+test("a command finishing after a sibling's unconfirmed stop cannot start its digester", async t => {
+  const host = new DummyToolExecutor();
+  const release = Promise.withResolvers<void>();
+  host.handler = async () => {
+    if (host.specs.length === 1) {
+      await release.promise;
+      return commandExit;
+    }
+    return { ...commandExit, stopConfirmed: false };
+  };
+  const { sup, writer } = digestFixture(t, { executors: { host, sandbox: new DummyToolExecutor() } });
+  const w = await writer("siblings");
+  const pending = await call(w, digestCommand);
+  const sibling = await call(w, spawn);
+  assert.equal((await call(w, wait(sibling.id))).state, "uncertain");
+  release.resolve();
+  const result = await call(w, wait(pending.id));
+  assert.equal(result.exitCode, 7);
+  assert.equal(host.specs.length, 2);
+  const end = sup.runStore.readSince(0, 100).records.findLast(r => r.kind === "tool.outcome")!;
+  assert.deepEqual(end.body.digest, { name: "report", status: "not_run" });
+});

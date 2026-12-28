@@ -101,6 +101,7 @@ interface TaskGroup {
   tasks: Map<string, BackgroundTask>;
 }
 
+const MAX_DIGEST_SPEC_BYTES = 4096;
 const TOOL_TIMEOUT_MS = 120_000;
 const TOOL_MAX_OUTPUT = 256 * 1024;
 
@@ -208,6 +209,13 @@ export class ToolBroker {
     return { ...view, readOnlyRoots: [...(view.readOnlyRoots ?? []), group.directory] };
   }
 
+  private hasUncertainTask(agentId: AgentId): boolean {
+    const group = this.groups.get(agentId);
+    if (!group) return false;
+    for (const task of group.tasks.values()) if (task.runner.evidence?.state === "uncertain" || task.digest?.uncertain) return true;
+    return false;
+  }
+
   async spawnBackground(caller: BrokerCaller, operationId: string, id: string, args: Extract<BackgroundArgs, { action: "spawn" }>, canDigest?: () => boolean): Promise<BackgroundTask> {
     this.flushReceipts();
     if (this.disposed || !this.rootDir) throw err("NOT_RUNNING", "background task owner unavailable");
@@ -218,9 +226,8 @@ export class ToolBroker {
     if (this.sharedIds.has(operationId) || group?.tasks.has(id)) throw err("DUPLICATE_REQUEST", "background operation already admitted");
     const timeoutMs = args.timeoutMs ?? this.limits.lifetimeMs;
     if (timeoutMs > this.limits.lifetimeMs) throw err("INVALID", `timeout_ms exceeds lifetimeMs (${this.limits.lifetimeMs})`);
-    if (group && [...group.tasks.values()].some(task => task.runner.evidence?.state === "uncertain" || task.digest?.uncertain)) {
-      throw err("UNCERTAIN_OPERATION", "task stop unconfirmed");
-    }
+    if (args.digest !== undefined && Buffer.byteLength(args.digest) > MAX_DIGEST_SPEC_BYTES) throw err("INVALID", `digest exceeds ${MAX_DIGEST_SPEC_BYTES} bytes`);
+    if (this.hasUncertainTask(agentId)) throw err("UNCERTAIN_OPERATION", "task stop unconfirmed");
     const owned = [...this.taskCharges.values()].filter(owner => owner === agentId).length;
     if (owned >= this.limits.perAgent) throw err("CAPACITY_EXCEEDED", `perAgent (${this.limits.perAgent}) running tasks`);
     if (this.taskCharges.size >= this.limits.total) throw err("CAPACITY_EXCEEDED", `total (${this.limits.total}) running tasks`);
@@ -254,7 +261,7 @@ export class ToolBroker {
     };
     const executor = this.executorFor(spec);
     const committed = digest ? runner.done.then(async evidence => {
-      if (this.disposed || this.hasPendingReceipts() || this.store.writeFailure() || (canDigest && !canDigest())) digest.cancel();
+      if (this.disposed || this.hasPendingReceipts() || this.store.writeFailure() || this.hasUncertainTask(agentId) || (canDigest && !canDigest())) digest.cancel();
       await digest.start(runner.endedCommand, spec, executor, caller.checkoutRoot ?? caller.writableRoot ?? caller.workdir, this.agentDir ?? join(homedir(), ".pi", "agent"), this.limits);
       commit(evidence);
     }) : runner.done.then(commit);
