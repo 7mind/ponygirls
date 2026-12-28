@@ -705,7 +705,10 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       _ <- IO { assertEquals(ambiguous.status.code,400); assert(!ambiguous.headers.headers.exists(_.name == CIString("Set-Cookie"))) }
       sub = app(f,_.copy(contentMode="subdomain",contentSuffix="localhost"))
       isolated <- sub.app.run(navigate("/",Some(session)).putHeaders(Header.Raw(CIString("Host"),id+".localhost:47329")))
-      _ <- IO { assertEquals(isolated.status.code,401); assert(!isolated.headers.headers.exists(_.name == CIString("Set-Cookie"))) }
+      _ <- IO {
+        assertEquals((isolated.status.code,isolated.headers.headers.find(_.name == CIString("Location")).map(_.value)),(303,Option(s"http://127.0.0.1:47329/?open=$id&next=%2F")))
+        assert(!isolated.headers.headers.exists(_.name == CIString("Set-Cookie")))
+      }
       other <- f.artifacts.init(f.identity,InitUpload("other internal",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
       _ <- f.artifacts.finish(f.identity,other.artifact.id)
       wrongArtifact <- h.app.run(navigate(s"/view/${other.artifact.id}/",Some(grant)))
@@ -2299,6 +2302,331 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       }
     yield ()
   }}.unsafeRunSync() }
+
+  // ---- Content links: an artifact's own address that opens, and addresses of the old form (CONTRACT §7.3.2). ----
+
+  private val Api = "http://127.0.0.1:47329"
+  private val LinkedPage = Exact.utf8("the page asked for")
+  /** The adapter in `subdomain` mode, artifacts on `<id>.localhost`. */
+  private def linked(f: BackendFixture,adjust: Config => Config = c => c): Http = app(f,c => adjust(c.copy(contentMode="subdomain",contentSuffix="localhost")))
+  private def onHost(id: String,asked: Request[IO]): Request[IO] = asked.putHeaders(Header.Raw(CIString("Host"),id + ".localhost:47329"))
+  private def withCookie(asked: Request[IO],cookie: String): Request[IO] = asked.putHeaders(Header.Raw(CIString("Cookie"),cookie))
+  /** A ready directory artifact with `index.html` and `nested/secret.md`, each [[LinkedPage]]. */
+  private def site(f: BackendFixture,visibility: Visibility): IO[Initialized] = for
+    a <- f.artifacts.init(f.identity,InitUpload("linked",ArtifactKind.Directory,visibility,Vector("index.html","nested/secret.md").map(path =>
+      ManifestEntry(path,false,LinkedPage.length,SecretCodec.sha256(LinkedPage))),None,Vector.empty,None,None))
+    _ <- Vector("index.html","nested/secret.md").traverse_(path => f.artifacts.putChunk(f.identity,a.artifact.id,path,0,LinkedPage,SecretCodec.sha256(LinkedPage)))
+    _ <- f.artifacts.finish(f.identity,a.artifact.id)
+  yield a
+  private def queryValue(value: String): String = java.net.URLEncoder.encode(value,"UTF-8")
+  private def openAddress(id: String,continuation: String): String = s"$Api/?open=$id&next=${queryValue(continuation)}"
+  /** The form that redeems a one-time grant, as the dashboard posts it. */
+  private def redemption(path: String,fields: (String,String)*): Request[IO] =
+    request(Method.POST,path,None,None).withEntity(fields.map((key,value) => key + "=" + queryValue(value)).mkString("&"))
+      .putHeaders(Header.Raw(CIString("Content-Type"),"application/x-www-form-urlencoded"))
+  private def from(asked: Request[IO],origin: String): Request[IO] = asked.putHeaders(Header.Raw(CIString("Origin"),origin))
+  /** Status, code of the envelope's failure, `Location`, and the cookies set. */
+  private def refusalOf(response: org.http4s.Response[IO]): IO[(Int,Option[wire.ErrorCode],Option[String],Vector[String])] =
+    response.body.compile.to(Array).map(body => (response.status.code,failureCode(body),headerOf(response,"Location"),cookiesSet(response)))
+  private val NoGrant = (401,Option[wire.ErrorCode](wire.ErrorCode.GrantRequired),Option.empty[String],Vector.empty[String])
+  private def refused(status: Int,code: wire.ErrorCode) = (status,Option(code),Option.empty[String],Vector.empty[String])
+
+  test("a document navigation to an internal artifact's own host without a grant that holds is led to the dashboard's open address, whatever management credential comes with it; a grant that holds is served") { leg.resource.use { f =>
+    val sub = linked(f)
+    for
+      a <- site(f,Visibility.Internal)
+      id = a.artifact.id
+      other <- site(f,Visibility.Internal)
+      led = (asked: Request[IO]) => sub.app.run(asked).flatMap(r => r.body.compile.to(Array).map(body => (r.status.code,headerOf(r,"Location"),cookiesSet(r),body.length)))
+      // H1: the whole address, for the root, a directory, a file and a viewer path.
+      _ <- Vector("/","/nested/","/nested/secret.md","/__manure/view/nested/secret.md").traverse_ { path =>
+        led(onHost(id,navigated(request(Method.GET,path)))).map(answer => assertEquals(answer,(303,Option(openAddress(id,path)),Vector.empty[String],0),path))
+      }
+      // H30: the redirect has the headers of every answer.
+      plain <- sub.app.run(onHost(id,navigated(request(Method.GET,"/nested/secret.md"))))
+      _ <- IO(assertEquals((headerOf(plain,"Cache-Control"),headerOf(plain,"Referrer-Policy"),headerOf(plain,"Cross-Origin-Opener-Policy")),
+        (Option("no-store"),Option("no-referrer"),Option("same-origin"))))
+      // H2: a session, a token and a token that is not valid change nothing, and nothing is made by the answer.
+      session <- browserCookie(sub)
+      _ <- Vector(
+        withCookie(navigated(request(Method.GET,"/nested/secret.md")),session),
+        navigated(request(Method.GET,"/nested/secret.md",Some(f.token))),
+        navigated(request(Method.GET,"/nested/secret.md",Some("not-a-token"))),
+        withCookie(navigated(request(Method.GET,"/nested/secret.md",Some(f.token))),session),
+        withCookie(navigated(request(Method.GET,"/nested/secret.md")),session)
+      ).traverse_(asked => led(onHost(id,asked)).map(answer => assertEquals(answer,(303,Option(openAddress(id,"/nested/secret.md")),Vector.empty[String],0))))
+      // H3: the authorisation decides, not the cookie's presence.
+      held <- f.artifacts.createGrant(f.identity,id).flatMap(f.artifacts.redeem(id,_)).map(_._1)
+      foreign <- f.artifacts.createGrant(f.identity,other.artifact.id).flatMap(f.artifacts.redeem(other.artifact.id,_)).map(_._1)
+      served <- sub.app.run(onHost(id,withCookie(navigated(request(Method.GET,"/nested/secret.md")),"mgrant-dev=" + held)))
+      bytes <- served.body.compile.to(Array)
+      _ <- IO(assertEquals((served.status.code,headerOf(served,"Location"),bytes.toVector),(200,Option.empty[String],LinkedPage.toVector)))
+      _ <- f.artifacts.patch(f.identity,id,ArtifactPatch(None,Some(Visibility.Public),TtlPatch.Unchanged))
+      _ <- f.artifacts.patch(f.identity,id,ArtifactPatch(None,Some(Visibility.Internal),TtlPatch.Unchanged))
+      _ <- Vector(held,foreign,"zz").traverse_ { cookie =>
+        led(onHost(id,withCookie(navigated(request(Method.GET,"/nested/secret.md")),"mgrant-dev=" + cookie)))
+          .map(answer => assertEquals(answer,(303,Option(openAddress(id,"/nested/secret.md")),Vector.empty[String],0)))
+      }
+    yield ()
+  }.unsafeRunSync() }
+
+  test("only a document navigation to a page of a ready internal artifact is led to the dashboard: every other request, artifact, path and server is answered as it was") { leg.resource.use { f =>
+    val sub = linked(f)
+    def fetched(mode: Option[String],destination: Option[String]): Request[IO] =
+      val asked = request(Method.GET,"/nested/secret.md")
+      (mode.map("Sec-Fetch-Mode" -> _) ++ destination.map("Sec-Fetch-Dest" -> _)).foldLeft(asked)((r,h) => r.putHeaders(Header.Raw(CIString(h._1),h._2)))
+    for
+      a <- site(f,Visibility.Internal)
+      id = a.artifact.id
+      answer = (host: String,asked: Request[IO]) => sub.app.run(onHost(host,asked)).flatMap(refusalOf)
+      // H4: subresources, frames, requests without the headers, other methods.
+      _ <- Vector(fetched(None,None),fetched(Some("navigate"),None),fetched(None,Some("document")),fetched(Some("navigate"),Some("iframe")),
+        fetched(Some("no-cors"),Some("image")),fetched(Some("cors"),Some("empty")),fetched(Some("cors"),Some("document"))).zipWithIndex.traverse_ { (asked,index) =>
+        answer(id,asked).map(assertEquals(_,NoGrant,s"request $index"))
+      }
+      _ <- Vector(Method.POST,Method.HEAD).traverse_ { method =>
+        answer(id,navigated(request(method,"/nested/secret.md"))).map(got => assertEquals((got._1,got._3,got._4),(404,Option.empty[String],Vector.empty[String]),method.name))
+      }
+      // H5: the reserved routes are no pages.
+      _ <- Vector("/__manure/raw/nested/secret.md","/__manure/files/nested/secret.md/content","/__manure/viewer/viewer.js","/__manure/editable.js").traverse_ { path =>
+        answer(id,navigated(request(Method.GET,path))).map(assertEquals(_,NoGrant,path))
+      }
+      _ <- answer(id,navigated(request(Method.GET,"/api/x"))).map(assertEquals(_,refused(404,wire.ErrorCode.NotFound)))
+      // H7: a path that is none is refused before any address is made, for a known and an unknown id.
+      _ <- Vector(id,"0"*32).traverse_ { host =>
+        Vector("/%2Fattacker.test","/a//x","/a/../b","/a%00b","/__manure/view/%2Fattacker.test").traverse_ { path =>
+          answer(host,navigated(request(Method.GET,path))).map(assertEquals(_,refused(400,wire.ErrorCode.InvalidPath),s"$host $path"))
+        }
+      }
+      // H6: other artifacts, and ids without a ready artifact.
+      open <- site(f,Visibility.Public)
+      locked <- site(f,Visibility.External)
+      uploading <- f.artifacts.init(f.identity,InitUpload("uploading",ArtifactKind.Directory,Visibility.Internal,
+        Vector(ManifestEntry("index.html",false,LinkedPage.length,SecretCodec.sha256(LinkedPage))),None,Vector.empty,None,None))
+      shown <- sub.app.run(onHost(open.artifact.id,navigated(request(Method.GET,"/nested/secret.md"))))
+      _ <- shown.body.compile.drain
+      _ <- IO(assertEquals((shown.status.code,headerOf(shown,"Location")),(200,Option.empty[String])))
+      prompt <- sub.app.run(onHost(locked.artifact.id,navigated(request(Method.GET,"/"))))
+      _ <- IO(assertEquals((prompt.status.code,headerOf(prompt,"Location"),headerOf(prompt,"Content-Type").exists(_.startsWith("text/html"))),(200,Option.empty[String],true)))
+      _ <- answer(locked.artifact.id,navigated(request(Method.GET,"/nested/secret.md"))).map(assertEquals(_,refused(404,wire.ErrorCode.NotFound),"a nested path of an external artifact"))
+      _ <- Vector("0"*32,uploading.artifact.id).traverse_ { host =>
+        answer(host,navigated(request(Method.GET,"/"))).map(assertEquals(_,refused(404,wire.ErrorCode.NotFound),host))
+      }
+      expiring <- f.artifacts.init(f.identity,InitUpload("expiring",ArtifactKind.Directory,Visibility.Internal,Vector.empty,Some(60L),Vector.empty,None,None))
+      _ <- f.artifacts.finish(f.identity,expiring.artifact.id)
+      created = f.clock.now
+      _ <- IO { f.clock.now = expiring.artifact.expiresAtSeconds.get }
+      _ <- answer(expiring.artifact.id,navigated(request(Method.GET,"/"))).map(assertEquals(_,refused(404,wire.ErrorCode.NotFound),"an expired artifact"))
+      _ <- IO { f.clock.now = created }
+      // H9: no dashboard, nowhere to lead to.
+      _ <- linked(f,_.copy(dashboardDir=None)).app.run(onHost(id,navigated(request(Method.GET,"/nested/secret.md")))).flatMap(refusalOf).map(assertEquals(_,NoGrant))
+    yield ()
+  }.unsafeRunSync() }
+
+  test("the open address holds the path asked for as one value whatever characters a name has, and is not made when it would pass its bound") { leg.resource.use { f =>
+    val sub = linked(f)
+    for
+      a <- site(f,Visibility.Internal)
+      id = a.artifact.id
+      located = (path: String) => sub.app.run(onHost(id,navigated(request(Method.GET,path)))).map(r => (r.status.code,headerOf(r,"Location")))
+      // H8: names that would end the value, or add a second one, if they were written as they are.
+      _ <- Vector("/a%26open%3D" + "f"*32 + "%26next%3Dx","/a%3Db%23c%3Fd","/100%25%20done.md").traverse_ { path =>
+        located(path).map { (status,location) =>
+          val query = Uri.unsafeFromString(location.getOrElse(fail(s"no address for $path"))).query.multiParams
+          assertEquals((status,query.keySet,query.get("open"),query.get("next")),(303,Set("open","next"),Option(Seq(id)),Option(Seq(path))),path)
+        }
+      }
+      // H31: the path and query of the address at its bound, and one character over it. A character of three bytes is
+      // fifteen characters of the query.
+      wide = "%E4%B8%AD"
+      atBound = "/" + wide*44 + "/" + wide*44 + "/" + wide*44 + "abcdefghij.txt"
+      (status,location) <- located(atBound)
+      _ <- IO(assertEquals((status,location.map(_.stripPrefix(Api).length)),(303,Option(2048))))
+      over <- sub.app.run(onHost(id,navigated(request(Method.GET,atBound + "x")))).flatMap(refusalOf)
+      _ <- IO(assertEquals(over,NoGrant))
+    yield ()
+  }.unsafeRunSync() }
+
+  test("the form that redeems a grant takes the page to continue to: it is validated before the grant is used, the browser is sent through the continuation route, and that route leads on only with a grant that holds") { leg.resource.use { f =>
+    val sub = linked(f,_.copy(viewerDir=None))
+    for
+      a <- site(f,Visibility.Internal)
+      id = a.artifact.id
+      granted = f.artifacts.createGrant(f.identity,id)
+      redeemed = (asked: Request[IO]) => sub.app.run(onHost(id,asked))
+      // H12, R21: the form, the continuation route, the page.
+      _ <- Vector("/","/nested/","/nested/secret.md","/__manure/view/nested/secret.md").traverse_ { path => for
+        value <- granted
+        answer <- redeemed(from(redemption("/__manure/grant","grant" -> value,"next" -> path),Api))
+        cookie <- IO {
+          assertEquals((answer.status.code,headerOf(answer,"Location")),(303,Option("/__manure/continue" + path)),path)
+          val set = cookiesSet(answer)
+          assert(set.size == 1 && set.head.startsWith("mgrant-dev=") && set.head.contains("; Path=/; HttpOnly; SameSite=Lax"),set.map(_.dropWhile(_ != ';')).toString)
+          set.head.takeWhile(_ != ';')
+        }
+        continued <- redeemed(withCookie(navigated(request(Method.GET,"/__manure/continue" + path)),cookie))
+        _ <- IO(assertEquals((continued.status.code,headerOf(continued,"Location"),cookiesSet(continued)),(303,Option(path),Vector.empty[String]),path))
+        page <- redeemed(withCookie(navigated(request(Method.GET,path)),cookie))
+        _ <- IO(assertEquals((page.status.code,headerOf(page,"Location")),(200,Option.empty[String]),path))
+        bytes <- page.body.compile.to(Array)
+        _ <- IO(if path == "/nested/secret.md" then assertEquals(bytes.toVector,LinkedPage.toVector))
+      yield () }
+      // H13: a `next` that is no continuation refuses the form and leaves the grant unused.
+      _ <- Vector("//evil.example/","https://evil.example/","/\\evil.example","/__manure/logout","/__manure/files/a/content","/api/x","/a/../b",
+        "/__manure/view/../x","","a","/a\r\nb","/" + "a"*1025).traverse_ { next => for
+        value <- granted
+        refusal <- redeemed(from(redemption("/__manure/grant","grant" -> value,"next" -> next),Api)).flatMap(refusalOf)
+        _ <- IO(assertEquals(refusal,refused(400,wire.ErrorCode.InvalidPath),next.take(40)))
+        again <- redeemed(from(redemption("/__manure/grant","grant" -> value,"next" -> "/"),Api))
+        _ <- IO(assertEquals((again.status.code,headerOf(again,"Location")),(303,Option("/__manure/continue/")),"the grant after " + next.take(40)))
+      yield () }
+      // H14: the origin rule holds with `next`.
+      value <- granted
+      form = redemption("/__manure/grant","grant" -> value,"next" -> "/nested/secret.md")
+      _ <- Vector(from(form,"http://attacker.test"),from(form,"null"),form,from(form,s"http://$id.localhost:47329")).traverse_ { asked =>
+        redeemed(asked).flatMap(refusalOf).map(assertEquals(_,refused(403,wire.ErrorCode.Forbidden)))
+      }
+      proper <- redeemed(from(form,Api))
+      _ <- IO(assertEquals((proper.status.code,headerOf(proper,"Location")),(303,Option("/__manure/continue/nested/secret.md"))))
+    yield ()
+  }.unsafeRunSync() }
+
+  test("the continuation route without a grant that holds answers a page that leads nowhere by itself, and for an artifact that needs no grant or cannot give one answers as any route of it does") { leg.resource.use { f =>
+    val sub = linked(f)
+    for
+      a <- site(f,Visibility.Internal)
+      id = a.artifact.id
+      session <- browserCookie(sub)
+      // H16, H17: the page. Its one link is the continuation, as the address has it.
+      target = "/a%22%3C%3E%26.md"
+      _ <- Vector(
+        request(Method.GET,"/__manure/continue" + target),
+        withCookie(request(Method.GET,"/__manure/continue" + target),"mgrant-dev=" + "A"*43),
+        withCookie(navigated(request(Method.GET,"/__manure/continue" + target)),session)
+      ).traverse_ { asked => sub.app.run(onHost(id,asked)).flatMap(r => r.as[String].map { html =>
+        assertEquals((r.status.code,headerOf(r,"Location"),headerOf(r,"Refresh"),cookiesSet(r)),(401,Option.empty[String],Option.empty[String],Vector.empty[String]))
+        assert(headerOf(r,"Content-Type").exists(_.startsWith("text/html")) && headerOf(r,"Content-Security-Policy").exists(_.startsWith("default-src 'none'")))
+        val lower = html.toLowerCase(java.util.Locale.ROOT)
+        assert(!lower.contains("<script") && !lower.contains("http-equiv"),html)
+        assertEquals("<a\\s[^>]*>".r.findAllIn(html).toVector,Vector(s"<a href=\"$target\">"))
+      }) }
+      // H18: a rest that is no continuation.
+      _ <- Vector("/__manure/continue","/__manure/continue//x","/__manure/continue/a/../b","/__manure/continue/__manure/files/a/content","/__manure/continue/api/x").traverse_ { path =>
+        sub.app.run(onHost(id,request(Method.GET,path))).flatMap(refusalOf).map(assertEquals(_,refused(400,wire.ErrorCode.InvalidPath),path))
+      }
+      // H28: other artifacts.
+      open <- site(f,Visibility.Public)
+      locked <- site(f,Visibility.External)
+      gone <- site(f,Visibility.Internal)
+      _ <- f.artifacts.delete(f.identity,gone.artifact.id)
+      led <- sub.app.run(onHost(open.artifact.id,request(Method.GET,"/__manure/continue/nested/secret.md")))
+      _ <- IO(assertEquals((led.status.code,headerOf(led,"Location")),(303,Option("/nested/secret.md"))))
+      _ <- sub.app.run(onHost(locked.artifact.id,request(Method.GET,"/__manure/continue/"))).flatMap(refusalOf)
+        .map(assertEquals(_,refused(401,wire.ErrorCode.PasswordRequired)))
+      _ <- sub.app.run(onHost(gone.artifact.id,request(Method.GET,"/__manure/continue/"))).flatMap(refusalOf)
+        .map(assertEquals(_,refused(404,wire.ErrorCode.NotFound)))
+    yield ()
+  }.unsafeRunSync() }
+
+  test("in path mode the continuation carries the mount once, and a navigation is never led to the dashboard's open address") { run { (f,h) => for
+    a <- site(f,Visibility.Internal)
+    id = a.artifact.id
+    // H10: path mode's own page, as it was.
+    own <- h.app.run(navigated(request(Method.GET,s"/view/$id/nested/secret.md")))
+    _ <- IO(assertEquals((own.status.code,headerOf(own,"Location")),(200,Option.empty[String])))
+    // H29.
+    value <- f.artifacts.createGrant(f.identity,id)
+    answer <- h.app.run(from(redemption(s"/view/$id/__manure/grant","grant" -> value,"next" -> "/nested/secret.md"),Api))
+    cookie <- IO {
+      assertEquals((answer.status.code,headerOf(answer,"Location")),(303,Option(s"/view/$id/__manure/continue/nested/secret.md")))
+      cookiesSet(answer).head.takeWhile(_ != ';')
+    }
+    continued <- h.app.run(withCookie(request(Method.GET,s"/view/$id/__manure/continue/nested/secret.md"),cookie))
+    _ <- IO(assertEquals((continued.status.code,headerOf(continued,"Location")),(303,Option(s"/view/$id/nested/secret.md"))))
+  yield () }}
+
+  test("an artifact that is made internal between a document navigation's authorisation and the open of its file, on its own host, is answered the open's refusal in the route's two units: nothing leads to the dashboard from a later unit") { leg.resource.use { f => fileRoutes(f,_.copy(contentMode="subdomain",contentSuffix="localhost")).flatMap { routes => for
+    id <- served(f,Exact.utf8("0123456789"))
+    navigation = onHost(id,navigated(request(Method.GET,"/a.txt")))
+    _ <- routes.units.reset(n => if n == 1 then f.artifacts.patch(f.identity,id,ArtifactPatch(None,Some(Visibility.Internal),TtlPatch.Unchanged)).void else IO.unit)
+    refusal <- routes.http.app.run(navigation).flatMap(refusalOf)
+    after <- routes.units.count
+    // The navigation again: internal from its first unit on, it is led to the dashboard in that one unit.
+    _ <- routes.units.reset()
+    led <- routes.http.app.run(navigation)
+    _ <- led.body.compile.drain
+    units <- routes.units.count
+    stored <- routes.units.grantsStored
+    _ <- IO {
+      assertEquals((refusal,after),(NoGrant,2))
+      assertEquals((led.status.code,headerOf(led,"Location"),units),(303,Option(openAddress(id,"/a.txt")),1))
+      assertEquals(stored,0,"grants in the store that the adapter made")
+    }
+  yield () }}.unsafeRunSync() }
+
+  test("the dashboard's page is answered the same with an open address in its query, with a session or without: the server reads nothing of the query and no session for it") { leg.resource.use { f =>
+    val sub = linked(f)
+    def page(asked: Request[IO]) = sub.app.run(asked).flatMap(r => r.as[String].map(body =>
+      (r.status.code,r.headers.headers.filterNot(_.name == CIString("Date")).map(h => (h.name.toString,h.value)),body)))
+    for
+      session <- browserCookie(sub)
+      plain <- page(request(Method.GET,"/"))
+      _ <- Vector(request(Method.GET,"/?open=" + "a"*32 + "&next=%2F"),withCookie(request(Method.GET,"/?open=" + "a"*32 + "&next=%2F"),session),
+        withCookie(request(Method.GET,"/"),session)).traverse_(asked => page(asked).map(assertEquals(_,plain)))
+      _ <- IO { assertEquals(plain._1,200); assert(!plain._2.exists(_._1.equalsIgnoreCase("Set-Cookie"))) }
+    yield ()
+  }.unsafeRunSync() }
+
+  test("in subdomain mode an address of the old form on the API origin is answered a permanent redirect to the artifact's own host, the same for every id and credential, with the rest and the query as they came") { leg.resource.use { f =>
+    val sub = linked(f)
+    def moved(asked: Request[IO]) = sub.app.run(asked).flatMap(r => r.body.compile.to(Array).map(body =>
+      (r.status.code,headerOf(r,"Location"),cookiesSet(r),headerOf(r,"Cache-Control"),body.length)))
+    def to(location: String) = (308,Option(location),Vector.empty[String],Option("no-store"),0)
+    for
+      a <- site(f,Visibility.Internal)
+      id = a.artifact.id
+      host = s"http://$id.localhost:47329"
+      // H20, H32: the rest and the query, byte for byte.
+      _ <- Vector(s"/view/$id" -> "/",s"/view/$id/" -> "/","/nested/a%20b.md?x=1&y=%2F" -> "/nested/a%20b.md?x=1&y=%2F",
+        "/__manure/view/a.md?manure-continue=1" -> "/__manure/view/a.md?manure-continue=1","/x?a=%2F&b=c+d&e=%20" -> "/x?a=%2F&b=c+d&e=%20").traverse_ { (asked,rest) =>
+        moved(request(Method.GET,if asked.startsWith("/view/") then asked else s"/view/$id$asked")).map(assertEquals(_,to(host + rest),asked))
+      }
+      // H21: nothing is looked up.
+      unknown = "0"*32
+      known <- sub.app.run(request(Method.GET,s"/view/$id/x"))
+      absent <- sub.app.run(request(Method.GET,s"/view/$unknown/x"))
+      headers = (r: org.http4s.Response[IO],of: String) => r.headers.headers.filterNot(_.name == CIString("Date")).map(h => (h.name.toString,h.value.replace(of,"<id>")))
+      _ <- IO(assertEquals((absent.status.code,headers(absent,unknown)),(known.status.code,headers(known,id))))
+      // H22: no credential is resolved for the answer.
+      session <- browserCookie(sub)
+      _ <- Vector(withCookie(request(Method.GET,s"/view/$id/x"),session),request(Method.GET,s"/view/$id/x",Some(f.token)),request(Method.GET,s"/view/$id/x",Some("not-a-token")),
+        withCookie(request(Method.GET,s"/view/$id/x",Some(f.token)),session)).traverse_(asked => moved(asked).map(assertEquals(_,to(host + "/x"))))
+      // H23: the rest cannot reach the authority.
+      _ <- Vector(s"/view/$id//evil.example/x",s"/view/$id/%2F%2Fevil.example",s"/view/$id?next=//evil.example",s"/view/$id/@evil.example/").traverse_ { asked =>
+        sub.app.run(request(Method.GET,asked)).map { r =>
+          val location = java.net.URI.create(headerOf(r,"Location").getOrElse(fail(s"no address for $asked")))
+          assertEquals((r.status.code,location.getScheme,location.getHost,location.getPort,location.getRawUserInfo),(308,"http",s"$id.localhost",47329,null),asked)
+        }
+      }
+      // H24: other methods and other paths are no old addresses.
+      _ <- (Vector(Method.POST,Method.PUT,Method.HEAD,Method.DELETE).map(request(_,s"/view/$id/x")) ++
+        Vector("/view","/view/",s"/view/${id.take(31)}",s"/view/${id}0/",s"/view/${id.toUpperCase(java.util.Locale.ROOT)}/",s"/viewer/$id",s"/view/$id@evil.example/",s"/x/view/$id/")
+          .map(request(Method.GET,_))).traverse_ { asked =>
+        sub.app.run(asked).flatMap(refusalOf).map(assertEquals(_,refused(404,wire.ErrorCode.NotFound),asked.method.name + " " + asked.uri.renderString))
+      }
+      // H25: on an artifact's host the path is that artifact's.
+      other <- site(f,Visibility.Internal)
+      _ <- sub.app.run(onHost(other.artifact.id,request(Method.GET,s"/view/$id/x"))).flatMap(refusalOf).map(assertEquals(_,NoGrant))
+      // H27: the content address is of the origin the request came on (a second origin does not start in this mode;
+      // the adapter is asked directly).
+      second = linked(f,_.copy(allowedApiOrigins=Vector(ApiOrigin.parse("http://second.localhost:47330"))))
+      elsewhere <- second.app.run(request(Method.GET,s"/view/$id/x").putHeaders(Header.Raw(CIString("Host"),"second.localhost:47330")))
+      _ <- IO(assertEquals((elsewhere.status.code,headerOf(elsewhere,"Location")),(308,Option(s"http://$id.localhost:47330/x"))))
+      // H26: path mode.
+      mounted <- app(f).app.run(navigated(request(Method.GET,s"/view/$id/nested/secret.md")))
+      _ <- IO(assertEquals((mounted.status.code,headerOf(mounted,"Location")),(200,Option.empty[String])))
+    yield ()
+  }.unsafeRunSync() }
 
 final class HttpMemorySuite extends HttpContract(MemoryLeg)
 final class HttpPostgresSuite extends HttpContract(PostgresLeg)

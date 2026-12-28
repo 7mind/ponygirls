@@ -770,6 +770,23 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
           out.updated(key,URLDecoder.decode(if parts.length == 2 then parts(1) else "","UTF-8"))
         }
       }
+  /** A path inside an artifact in its canonical form, without the mount: a page's path, or a viewer's. What is no
+    * such path is `invalid-path`. */
+  private def continuationOf(local: String): String =
+    val viewerPrefix = if local.startsWith("/__manure/view/") then "/__manure/view" else ""
+    val (file,trailing) = decoded(local.stripPrefix(viewerPrefix))
+    viewerPrefix + "/" + encoded(file) + (if file.nonEmpty && trailing then "/" else "")
+  /** The longest path and query of the dashboard's open address that an artifact's host sends a browser to: a longer
+    * request line is one that a proxy in front of the API origin may refuse. */
+  private val openAddressMax = 2048
+  /** The answer of the continuation route to a browser that presented no grant: nothing follows it by itself. */
+  private def ungrantedPage(ctx: Context,continuation: String): Response[IO] =
+    Response[IO](Status.Unauthorized).withEntity(
+      "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Manure · Internal artifact</title>" + faviconLink(ctx) +
+        "</head><body><main><p>This browser presented no grant for this artifact. It may be refusing this host's cookies.</p><a href=\"" +
+        htmlAttribute(ctx.mount + continuation) + "\">Open again</a></main></body></html>")
+      .putHeaders(raw("Content-Type","text/html; charset=utf-8"),
+        raw("Content-Security-Policy","default-src 'none'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"))
   private def unlockPage(ctx: Context,status: Status = Status.Ok): IO[Response[IO]] = config.unlockShellDir match
     case Some(_) => asset(config.unlockShellDir,"index.html",ctx,false).map(_.withStatus(status))
     case None =>
@@ -783,11 +800,11 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
     def contentOrigin: String = ctx.contentOrigin
     def grant: CheckedIO[DomainError,Option[String]] = input(IO(presented(req,ctx,id)))
     def password: CheckedIO[DomainError,Option[String]] = input(IO(filePassword(req,ctx)))
-    def continuation: CheckedIO[DomainError,String] = input(IO {
-      val viewerPrefix = if path.startsWith("/__manure/view/") then "/__manure/view" else ""
-      val localPath = path.stripPrefix(viewerPrefix)
-      val (file,trailing) = decoded(if localPath.isEmpty then "/" else localPath)
-      ctx.mount + viewerPrefix + "/" + encoded(file) + (if file.nonEmpty && trailing then "/" else "")
+    private def local: String = continuationOf(if path.isEmpty then "/" else path)
+    def continuation: CheckedIO[DomainError,String] = input(IO(ctx.mount + local))
+    def openAddress: CheckedIO[DomainError,Option[String]] = input(IO {
+      val address = "/?open=" + id + "&next=" + URLEncoder.encode(local,"UTF-8")
+      Option.when(address.length <= openAddressMax)(ctx.origin.value + address)
     })
   private def contentCommand(r: ContentHead,ctx: Context,command: wire.ContentCommand,requestId: UUID): IO[Response[IO]] =
     run(contents.command(r,command)).map {
@@ -809,18 +826,26 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
       }
     else if req.method == Method.POST && Set("/__manure/unlock","/__manure/grant","/__manure/logout")(path) then
       form(req).flatMap { fields =>
+        // Where the redemption leads: validated before the grant is used.
+        val landing = fields.get("next").filter(_ => path == "/__manure/grant").fold("/")("/__manure/continue" + continuationOf(_))
         val command = path match
           case "/__manure/unlock" => wire.ContentCommand.Unlock(fields.getOrElse("password",""))
           case "/__manure/grant" => wire.ContentCommand.RedeemGrant(fields.getOrElse("grant",""))
           case _ => wire.ContentCommand.Logout()
         contentCommand(r,ctx,command,new UUID(0L,0L)).map { response =>
           response.withStatus(Status.SeeOther).withBodyStream(Stream.empty)
-            .putHeaders(raw("Content-Length","0"),raw("Location",ctx.mount + "/"))
+            .putHeaders(raw("Content-Length","0"),raw("Location",ctx.mount + landing))
         }.handleErrorWith {
           case e: DomainError if path == "/__manure/unlock" && Set("password-invalid","rate-limited")(e.code) =>
             unlockPage(ctx,if e.code == "password-invalid" then Status.Unauthorized else Status.TooManyRequests)
           case error => IO.raiseError(error)
         }
+      }
+    else if req.method == Method.GET && (path == "/__manure/continue" || path.startsWith("/__manure/continue/")) then
+      val continuation = continuationOf(path.stripPrefix("/__manure/continue"))
+      run(contents.continued(r)).map { granted =>
+        if granted then Response[IO](Status.SeeOther).putHeaders(raw("Location",ctx.mount + continuation),raw("Content-Length","0"))
+        else ungrantedPage(ctx,continuation)
       }
     else if req.method == Method.GET && path == "/__manure/viewer/favicon.svg" then
       IO.pure(Response[IO](Status.Ok).withEntity(faviconSvg).putHeaders(raw("Content-Type","image/svg+xml")))
@@ -895,10 +920,23 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
             (if continued then "Sign in on dashboard" else "Continue") + "</a></main></body></html>")
           .putHeaders(raw("Content-Type","text/html; charset=utf-8"),raw("Referrer-Policy","no-referrer"),
             raw("Content-Security-Policy","default-src 'none'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")))
+      case Navigation.Dashboard(location) =>
+        IO.pure(Response[IO](Status.SeeOther).putHeaders(raw("Location",location),raw("Content-Length","0")))
       case Navigation.Redirect(location,grant,session) =>
         val response = Response[IO](Status.SeeOther).putHeaders(raw("Location",location),raw("Content-Length","0"),
           raw("Set-Cookie",contentCookie(ctx,id,grant.value,grant.expiry,false)))
         IO.pure(response.withHeaders(Headers(response.headers.headers :+ raw("Set-Cookie",sessionCookie(ctx,session.value,false)))))
+    }
+  /** An address of path hosting that selected no artifact ([[context]]), so asked of a management host while every
+    * artifact has a host of its own: its id, and the rest of the request's target as it came. No credential is read
+    * and no artifact looked up for it. */
+  private def movedView(req: Request[IO]): Option[(String,String)] =
+    val path = req.uri.path.renderString
+    Option.when(req.method == Method.GET)(path.split("/",4).toVector).collect {
+      case Vector("","view",id,_*) if id.matches("[0-9a-f]{32}") =>
+        val rest = path.drop(("/view/" + id).length)
+        val query = req.uri.query.renderString
+        (id,(if rest.isEmpty then "/" else rest) + (if query.isEmpty then "" else "?" + query))
     }
   val app: HttpApp[IO] = org.http4s.HttpApp[IO] { req =>
     IO(context(req)).attempt.flatMap {
@@ -909,11 +947,14 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
         val plane = accountPath(req) && !ctx.content
         val action = IO.defer(ctx.contentId match
           case Some(id) => contentNavigation(req,ctx,id)
-          case None =>
-            if accountPath(req) then account(req,ctx)
-            else if modelsPath(req) then
-              if models.available then modelsRequest(req,ctx) else IO.raiseError(DomainError("not-found"))
-            else api(req,ctx))
+          case None => movedView(req) match
+            case Some((id,rest)) => IO.pure(Response[IO](Status.PermanentRedirect).putHeaders(
+              raw("Location",config.contentUrl(id,ctx.origin) + rest),raw("Content-Length","0")))
+            case None =>
+              if accountPath(req) then account(req,ctx)
+              else if modelsPath(req) then
+                if models.available then modelsRequest(req,ctx) else IO.raiseError(DomainError("not-found"))
+              else api(req,ctx))
         action.timeoutTo(config.requestTimeout,IO.raiseError(DomainError("unavailable")))
           .handleError(e => if plane then accountFailure(e) else failure(new UUID(0L,0L),e))
           .map(response => secure(if plane then planeAnswer(response) else response,ctx.content))

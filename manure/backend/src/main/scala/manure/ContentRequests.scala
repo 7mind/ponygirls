@@ -10,6 +10,8 @@ private[manure] trait ContentInput[F[+_,+_]] extends RequestHead[F]:
   def grant: F[DomainError,Option[String]]
   def password: F[DomainError,Option[String]]
   def continuation: F[DomainError,String]
+  /** The dashboard's address that opens this navigation's page; none when it would pass its bound. */
+  def openAddress: F[DomainError,Option[String]]
 
 private[manure] final class Granted(val value: String,val expiry: Double)
 private[manure] enum ContentAnswer:
@@ -27,6 +29,7 @@ private[manure] enum Navigation:
   case Serve(first: First)
   case Continue(location: String)
   case Redirect(location: String,grant: Granted,session: RequestSecret)
+  case Dashboard(location: String)
 
 private[manure] enum ContentEntry:
   case Unlock, UnlockAsset, Redirect
@@ -40,6 +43,7 @@ private[manure] trait ContentRequests[F[+_,+_]]:
   def viewer(r: ContentInput[F],first: First): F[ArtifactFailure,Artifact]
   def file(r: ContentInput[F],authorised: Artifact): F[ArtifactFailure,Artifact]
   def authorise(r: ContentInput[F]): F[ArtifactFailure,Artifact]
+  def continued(r: ContentInput[F]): F[ArtifactFailure,Boolean]
   def passwordPage(id: String): F[ArtifactFailure,Unit]
 
 private[manure] object ContentRequests:
@@ -81,13 +85,21 @@ private[manure] object ContentRequests:
     private def byGrant(r: ContentInput[F]): F[ArtifactFailure,Artifact] = r.grant.flatMap(artifacts.contentInfo(r.id,_,None,None))
 
     /** Path hosting alone can exchange a human session for a scoped grant, and only for a document. Management
-      * credentials never authorise raw bytes or content commands. A later refusal cannot start another exchange. */
+      * credentials never authorise raw bytes or content commands. A later refusal cannot start another exchange.
+      *
+      * On an artifact's own host no credential is read: a document that needs a grant is sent to the dashboard, which
+      * hands one over. The address is made before the authorisation, so a path that is none is refused first; where
+      * the address would pass its bound, or no dashboard is served, the refusal stands. */
     def navigate(r: ContentInput[F],document: Boolean): F[ArtifactFailure | AccountProblem,Navigation] =
-      if config.contentMode != "path" || !document then F.pure(Navigation.Serve(First.Here))
-      else byGrant(r).attempt.flatMap {
+      if !document then F.pure(Navigation.Serve(First.Here))
+      else if config.contentMode == "path" then first(r)(_ => exchange(r))
+      else if config.dashboardDir.isEmpty then F.pure(Navigation.Serve(First.Here))
+      else r.openAddress.flatMap(address => first(r)(refusal => F.fromOption(refusal)(address.map(Navigation.Dashboard(_)))))
+    private def first(r: ContentInput[F])(ungranted: DomainError => F[ArtifactFailure | AccountProblem,Navigation]): F[ArtifactFailure | AccountProblem,Navigation] =
+      byGrant(r).attempt.flatMap {
         case Right(a) => F.pure(Navigation.Serve(First.Authorised(a)))
         case Left(d: DomainError) if d.code == "password-required" => F.pure(Navigation.Serve(First.Locked))
-        case Left(d: DomainError) if d.code == "grant-required" => exchange(r)
+        case Left(d: DomainError) if d.code == "grant-required" => ungranted(d)
         case Left(error) => F.fail(error)
       }
     private def exchange(r: ContentInput[F]): F[ArtifactFailure | AccountProblem,Navigation] = for
@@ -111,6 +123,10 @@ private[manure] object ContentRequests:
       password <- r.password
       a <- artifacts.contentInfo(r.id,grant,password,None)
     yield a
+    /** Whether the continuation route may lead on: `false` where only a grant is missing. */
+    def continued(r: ContentInput[F]): F[ArtifactFailure,Boolean] = authorise(r).as(true).catchSome {
+      case d: DomainError if d.code == "grant-required" => F.pure(false)
+    }
     def passwordPage(id: String): F[ArtifactFailure,Unit] = artifacts.externalInfo(id).void
     /** A grant-only authorisation is reusable unless this file request also offers a password. */
     def file(r: ContentInput[F],authorised: Artifact): F[ArtifactFailure,Artifact] = r.password.flatMap {
