@@ -1435,7 +1435,6 @@ export class Supervisor implements GateHost {
 
   async shutdown(): Promise<void> {
     this.suspended = true;
-    this.gate.fenceOnPassed(null);
     this.observations.shutdown();
     // Retire broker journal ownership up front: detached late paths from
     // this owner (abort settlements, receipt flushes) must not append
@@ -5407,25 +5406,45 @@ export class Supervisor implements GateHost {
 
   private async interruptSubtree(rt: AgentRuntime): Promise<void> {
     const record = rt.record;
-    this.gate.fenceOnPassed(record.id);
-    if (rt.activeRun) rt.activeRun.interruptRequested = true;
-    rt.activeRun?.backgroundWait?.wake("interrupt");
-    await this.cancelPendingSpawns(record.id);
-    if (rt.worker !== null) this.backendSessions.get(rt.worker)?.cancel();
-    const queuedGate = rt.queue.find((q) => q.gated && !q.dispatched);
-    const taskRunId = rt.activeRun?.taskRunId ?? queuedGate?.id ?? record.currentTaskRunId;
-    this.publish("agent.interrupted", { agentId: record.id, taskRunId });
-    rt.context.interrupt(taskRunId);
-    this.cancelCallerWaits(record.id);
-    rt.leaseWaitCancel?.();
+    const initial = record.currentTaskRunId;
+    const passing = initial !== null && this.gate.inspect(initial)?.onPassed === "running";
+    let taskRunId = initial;
+    let stoppedHook = false;
+    try {
+      if (rt.activeRun) rt.activeRun.interruptRequested = true;
+      rt.activeRun?.backgroundWait?.wake("interrupt");
+      await this.cancelPendingSpawns(record.id);
+      if (passing && record.currentTaskRunId !== initial) return;
+      if (rt.worker !== null) this.backendSessions.get(rt.worker)?.cancel();
+      const queuedGate = rt.queue.find((q) => q.gated && !q.dispatched);
+      taskRunId = rt.activeRun?.taskRunId ?? queuedGate?.id ?? record.currentTaskRunId;
+      this.publish("agent.interrupted", { agentId: record.id, taskRunId });
+      rt.context.interrupt(taskRunId);
+      this.cancelCallerWaits(record.id);
+      rt.leaseWaitCancel?.();
+    } finally {
+      // A failure publishing the interrupt cannot leave the command running.
+      if (taskRunId && this.gate.inspect(taskRunId)?.onPassed === "running") {
+        stoppedHook = true;
+        try {
+          await this.broker.cancelJobs(record.id);
+          await this.externalDispatcher.cancelJobs(record.id);
+        } finally { this.gate.finishStoppedHook(taskRunId, "interrupted"); }
+      }
+    }
+    if (!stoppedHook && !passing) await this.interruptExecution(rt);
+    for (const child of this.childrenOf(record.id)) {
+      if (child.activeRun || child.parkedStartup !== null) await this.interruptSubtree(child);
+    }
+  }
+
+  private async interruptExecution(rt: AgentRuntime): Promise<void> {
+    const record = rt.record;
     // An owner joining descendants settles (interrupted) once they stop.
     if (rt.afterDescendants) rt.joinInterrupted = true;
-    // A hook can have started while pending spawns were being cancelled.
-    this.gate.fenceOnPassed(record.id);
-    const stoppingHook = taskRunId !== null && this.gate.inspect(taskRunId)?.onPassed === "stopping";
     // Gate settlement pumps the next queued generation. Join only streamed
-    // checks here; a hook stays fenced until cancelJobs has stopped it below.
-    const stopping = stoppingHook ? undefined : this.broker.stopStreamedCheck(record.id);
+    // checks here; legacy jobs retain their late-result fence below.
+    const stopping = this.broker.stopStreamedCheck(record.id);
     if (stopping) await stopping;
     // A gated task in review/repair stops with its reviewer; a running or
     // joining main settles itself as interrupted.
@@ -5441,23 +5460,16 @@ export class Supervisor implements GateHost {
       rt.pendingRepair = null;
       this.settleTaskTerminal(rt, record.currentTaskRunId, "interrupted", "interrupted before repair dispatch");
     }
-    try {
-      await this.broker.cancelJobs(record.id);
-      await this.externalDispatcher.cancelJobs(record.id);
-    } finally {
-      if (stoppingHook) this.gate.finishStoppedHook(taskRunId, "interrupted");
-    }
+    await this.broker.cancelJobs(record.id);
+    await this.externalDispatcher.cancelJobs(record.id);
     this.purgePreparedTickets(record.id);
-    if (!stoppingHook && rt.worker && rt.activeRun) {
+    if (rt.worker && rt.activeRun) {
       try {
         await rt.worker.request("interrupt", {}, { taskRunId: rt.activeRun.taskRunId, generation: rt.activeRun.generation, timeoutMs: INTERRUPT_TIMEOUT_MS });
       } catch {
         // Acceptance does not imply termination; the settled event (or
         // recovery reconciliation) confirms the stopped state separately.
       }
-    }
-    for (const child of this.childrenOf(record.id)) {
-      if (child.activeRun || child.parkedStartup !== null) await this.interruptSubtree(child);
     }
   }
 
@@ -5833,7 +5845,6 @@ export class Supervisor implements GateHost {
       // (no owned jobs) is distinct from effects-stopped. Truthful
       // uncertainty and native workspace quarantine are preserved below.
       this.suspended = true;
-      this.gate.fenceOnPassed(null);
       const failures: unknown[] = [];
       try { await this.cancelPendingSpawns(); } catch (e) { failures.push(e); }
       const attempt = (cleanup: () => void): void => {
@@ -6562,7 +6573,10 @@ export class Supervisor implements GateHost {
     if (this.gate.inspect(expectedTaskRunId)?.terminal) throw err("STALE_GENERATION", "check targets a terminal gated run");
     const invalid = checkTimeoutError(check.id, check.timeoutMs, this.policy);
     if (invalid) throw invalid;
-    const onPassedEnv = passing ? this.onPassedEnvironment(rt, passing, check) : undefined;
+    const handover = passing ? {
+      onPassedEnv: this.onPassedEnvironment(rt, passing, check),
+      onCancel: () => this.gate.fenceOnPassed(expectedTaskRunId),
+    } : undefined;
     let unconfirmed = false;
     const quarantine = () => {
       unconfirmed = true;
@@ -6582,7 +6596,7 @@ export class Supervisor implements GateHost {
         canDigest: () => !this.admissionHoldError() && !rt.quarantined && rt.record.desiredLifecycle === "open" &&
           rt.record.currentTaskRunId === expectedTaskRunId && !this.terminalRuns.has(expectedTaskRunId),
         unconfirmed: quarantine,
-        onPassedEnv,
+        ...handover,
       });
       if (passing) return { ...result, unconfirmed };
       // Recovery can be waiting on an earlier agent when this job finishes.
@@ -6594,7 +6608,7 @@ export class Supervisor implements GateHost {
       return result;
     }
     const result = await this.broker.runControllerCheck({
-      ...(onPassedEnv ? { onPassedEnv, unconfirmed: quarantine } : {}),
+      ...(handover ? { ...handover, unconfirmed: quarantine } : {}),
       agentId,
       taskRunId: expectedTaskRunId,
       generation: rt.record.executionGeneration,

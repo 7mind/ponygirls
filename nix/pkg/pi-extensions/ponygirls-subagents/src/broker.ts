@@ -79,6 +79,7 @@ export interface ToolRequest {
 
 export interface OwnedJob {
   stopEvidence?: Promise<boolean>;
+  onCancel?: () => void;
   unconfirmed?: () => void;
   backend: keyof ToolExecutors;
   operationId: OperationId;
@@ -407,7 +408,10 @@ export class ToolBroker {
     const lookups = this.cancelWorkspaceReads(agentId).catch((error: unknown) => { failures.push(error); });
     // Own the entire batch before awaiting: cancelling the first backend
     // can settle any of these jobs. None may publish ordinary success.
-    for (const job of active) job.done = true;
+    for (const job of active) {
+      job.done = true;
+      job.onCancel?.();
+    }
     for (const job of active) {
       let confirmed = this.executors[job.backend].cancel !== undefined;
       if (job.stopEvidence) {
@@ -453,6 +457,7 @@ export class ToolBroker {
   /** A controller operation, not a worker task. Its sole receipt covers the helper too. */
   async runStreamedCheck(opts: {
     onPassedEnv?: Record<string, string>;
+    onCancel?: () => void;
     agentId: AgentId;
     taskRunId: string;
     generation: number;
@@ -515,9 +520,12 @@ export class ToolBroker {
       };
     }).finally(() => this.checks.delete(agentId));
     this.checks.set(agentId, { job, cancel: async () => {
-      cancelled = true;
-      digest?.cancel();
-      runner.stop("terminate");
+      if (!opts.onPassedEnv || !runner.evidence) {
+        cancelled = true;
+        opts.onCancel?.();
+        digest?.cancel();
+        runner.stop("terminate");
+      }
       await completion;
     } });
     runner.start(executor, spec, (bytes, source) => prefixes[source].append(bytes));
@@ -533,6 +541,7 @@ export class ToolBroker {
    */
   async runControllerCheck(opts: {
     onPassedEnv?: Record<string, string>;
+    onCancel?: () => void;
     unconfirmed?: () => void;
     agentId: AgentId;
     taskRunId: string | null;
@@ -559,6 +568,7 @@ export class ToolBroker {
       prepared.env = { ...prepared.env, ...opts.onPassedEnv };
       prepared.confirmStop = { launched: () => { launched = true; } };
       job.stopEvidence = stop.promise;
+      job.onCancel = opts.onCancel;
       job.unconfirmed = opts.unconfirmed;
     }
     this.jobs.set(operationId, job);

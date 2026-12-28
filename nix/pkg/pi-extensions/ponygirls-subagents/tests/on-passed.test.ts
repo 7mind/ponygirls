@@ -478,3 +478,59 @@ test("an orphaned short hook intent still quarantines the writer on replay", asy
   assert.equal(reopened.sup.read("governor", h.agentId, "status", 0, 1, h.taskRunId).status.onPassed?.status, "uncertain");
   await assert.rejects(reopened.sup.manageGate("governor", { kind: "retry_review", taskRunId: h.taskRunId, candidateId: "candidate-1", gate: null }, "retry"), /RECOVERY_OWNER_UNCONFIRMED/);
 });
+
+test("an exit before shutdown reaches broker cancellation wins over the stop request", async t => {
+  const h = await start(t, gate, "none");
+  const release = Promise.withResolvers<typeof ok>();
+  h.executor.handler = () => release.promise;
+  await h.pass();
+  const resume = Promise.withResolvers<void>();
+  const holding = h.sup.serialized(() => resume.promise);
+  await drain();
+  const stopped = h.stop();
+  release.resolve(ok);
+  await drain();
+  resume.resolve();
+  await holding;
+  await stopped;
+  assert.equal(h.result()?.status, "succeeded");
+  assert.equal(h.result()?.exitCode, 0);
+  assert.equal(h.executor.cancelled.length, 0);
+});
+
+test("a failed interrupt journal entry cannot leave a fenced handover running", async t => {
+  const h = await start(t, { ...gate, onPassed: long }, "none");
+  h.executor.handler = () => new Promise(() => {});
+  await h.pass();
+  const append = h.sup.runStore.append.bind(h.sup.runStore);
+  h.sup.runStore.append = (kind, body) => {
+    if (kind === "agent.interrupted") throw new Error("interruption write failed");
+    return append(kind, body);
+  };
+  await assert.rejects(h.sup.interrupt("governor", h.agentId, "stop"), /interruption write failed/);
+  assert.ok(h.executor.cancelled.includes(h.executor.specs[0]!.operationId));
+  assert.equal(h.result()?.status, "interrupted");
+  assert.deepEqual(terminals(h.sup, h.taskRunId), ["passed"]);
+});
+
+test("a nested owner cannot add onPassed by retrying a governor-reviewed managed worktree", async t => {
+  const h = fixture(t, true);
+  const parent = await h.sup.spawn("governor", { ...writer, taskName: "parent" }, "parent");
+  const child = await h.sup.spawn(parent.agentId, { profile: "writer", message: "work", taskName: "child" }, "child");
+  const main = h.byAgent(child.agentId)[0]!;
+  main.settle();
+  await drain();
+  const next = await h.sup.sendMessage("governor", child.agentId, "task", "next", { gate: gateSpec() }, "next");
+  await drain();
+  main.settle();
+  await drain();
+  await h.decide(next.taskRunId!, blocked);
+  const retry = { kind: "retry_review", taskRunId: next.taskRunId!, candidateId: "candidate-1", gate } as const;
+  await assert.rejects(h.sup.manageGate(parent.agentId, retry, "nested"), /FORBIDDEN/);
+  const approved = await h.sup.manageGate("governor", retry, "approved");
+  await drain();
+  await h.decide(approved.taskRunId, approve);
+  assert.notEqual(child.workdir, h.repo);
+  assert.deepEqual(h.executors.host.specs.map(job => job.cwd), [child.workdir]);
+  assert.equal(h.executors.host.specs[0]!.env.PI_GATE_HEAD_COMMIT, h.base);
+});

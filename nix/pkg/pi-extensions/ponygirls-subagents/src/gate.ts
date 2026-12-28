@@ -943,11 +943,10 @@ export class GateController {
     return { ok: true };
   }
 
-  /** Claim completion before awaiting broker cancellation; late returns cannot win. */
-  fenceOnPassed(agentId: AgentId | null): void {
-    for (const task of this.tasks.values()) {
-      if (task.onPassed === "running" && (agentId === null || agentId === task.agentId)) task.onPassed = "stopping";
-    }
+  /** The broker claims the job for cancellation only if its exit has not won. */
+  fenceOnPassed(taskRunId: TaskRunId): void {
+    const task = this.tasks.get(taskRunId);
+    if (task?.onPassed === "running") task.onPassed = "stopping";
   }
 
   finishStoppedHook(taskRunId: TaskRunId | null, status: "interrupted" | "uncertain"): void {
@@ -1009,7 +1008,7 @@ export class GateController {
         void this.host.cancelReviewer(agentId);
         continue;
       }
-      if (task.agentId !== agentId || task.onPassed === "stopping") continue;
+      if (task.agentId !== agentId) continue;
       // The outcome is decided before the reviewer stops, so its stop cannot
       // be mistaken for a failed review.
       if (!mainActive) this.terminate(task, "interrupted", "gated task interrupted during review/repair");
