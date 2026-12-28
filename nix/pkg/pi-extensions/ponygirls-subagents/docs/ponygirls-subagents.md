@@ -322,6 +322,10 @@ in `digests/` under the user's Pi agent directory if visible, then among
 the shipped programs. A broken nearer entry still shadows a farther one.
 Lookup and execution share a single job with the writer's `bash` authority,
 working directory and environment, inside the sandbox for sandboxed agents.
+The helper uses the supervisor's Node when executable there, otherwise
+it looks for Node 22+ with TypeScript execution enabled on the existing
+job `PATH`. No interpreter is copied or mounted. If none is usable, the
+reply includes the tail with a diagnostic.
 The program gets the [BG_* variables](../../task-digest/README.md) and no
 stdin. It can write anywhere the writer's shell can.
 

@@ -9,7 +9,7 @@ import { BwrapToolExecutor, DummyToolExecutor, HostToolExecutor, resolveExe, typ
 import { InMemoryRunStore } from "../src/store.ts";
 import { testDir } from "./test-dirs.ts";
 
-function setup(executor: ToolExecutor, sandbox: boolean) {
+function setup(executor: ToolExecutor, sandbox: boolean, extraPath?: string) {
   const rootDir = testDir("sa-bg-broker-");
   const workdir = join(rootDir, "work"), tmpDir = join(rootDir, "scratch");
   mkdirSync(workdir); mkdirSync(tmpDir);
@@ -23,7 +23,7 @@ function setup(executor: ToolExecutor, sandbox: boolean) {
   const path = dirname(resolveExe("bash"));
   const unused = new DummyToolExecutor();
   const broker = new ToolBroker({ sandbox: sandbox ? executor : unused, host: sandbox ? unused : executor }, store, [path],
-    { PATH: path, CHECK: "restricted" }, { PATH: path, CHECK: "host" }, new Set(), { rootDir, agentDir: join(rootDir, "profile") });
+    { PATH: extraPath ? `${path}:${extraPath}` : path, CHECK: "restricted" }, { PATH: path, CHECK: "host" }, new Set(), { rootDir, agentDir: join(rootDir, "profile") });
   const launch = (command: string, digest?: string) => broker.spawnBackground(caller, randomUUID(), randomUUID(), { action: "spawn", label: "test", command, digest });
   return { broker, caller, store, launch, unused };
 }
@@ -167,4 +167,28 @@ for (const rebound of [false, true]) test(`bwrap ancestor read root does not def
   const task = await launch("echo 'INFO: Build completed successfully, 1 total action'", "bazel");
   await task.committed;
   assert.equal(task.digest?.result?.status, "ran", JSON.stringify(task.digest?.result));
+});
+
+for (const available of [false, true]) test(`hidden supervisor Node uses only a compatible interpreter already in the sandbox (available: ${available})`, async t => {
+  const exec = new BwrapToolExecutor();
+  if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
+  const dir = testDir("sa-digest-runtime-"), alternate = join(dir, "alternate");
+  // An existing read-only view of the same runtime at another path, independent of the hidden executable.
+  symlinkSync(dirname(process.execPath), alternate);
+  const incompatible = join(dir, "incompatible");
+  mkdirSync(incompatible);
+  writeFileSync(join(incompatible, "node"), `#!${resolveExe("bash")}\nexit 1\n`, { mode: 0o700 });
+  const { caller, broker, launch } = setup(exec, true, available ? `${incompatible}:${alternate}` : incompatible);
+  caller.sandbox!.hidePaths.push(process.execPath);
+  caller.sandbox!.readOnlyRoots = available ? [incompatible, alternate] : [incompatible];
+  const check = await broker.execute(caller, { tool: "bash", args: { command: `[[ ! -x "${process.execPath}" && -x "${incompatible}/node" ]] && ${available ? `"${alternate}/node" -v` : "true"}` } });
+  assert.equal(check.exitCode, 0, check.stderr);
+  const task = await launch("echo 'INFO: Build completed successfully, 1 total action'", "bazel");
+  await task.committed;
+  const result = task.digest!.result!;
+  if (available) assert.equal(result.status, "ran", JSON.stringify(result));
+  else {
+    assert.equal(result.status, "failed");
+    assert.ok("note" in result && result.note.length > 0);
+  }
 });

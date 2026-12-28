@@ -32,6 +32,22 @@ const HELPER = "ponygirls-subagents/src/digest-helper.ts";
 const DIGEST_FILES = [HELPER, "task-digest/index.ts", "task-digest/executor.ts", "task-digest/reader.cjs", "task-digest/output.cjs",
   "task-digest/shipped/bazel", "task-digest/shipped/junit"];
 
+// Select the runtime inside the view: neither the supervisor's executable nor a PATH entry
+// should cause a new runtime bind. The preferred Node already runs the extension.
+const RUN_HELPER = `
+preferred=$1
+shift
+if [[ -f "$preferred" && -x "$preferred" ]]; then exec "$preferred" "$@"; fi
+IFS=: read -r -a dirs <<< "$PATH"
+for dir in "\${dirs[@]}"; do
+  [[ "$dir" == /* && -f "$dir/node" && -x "$dir/node" ]] || continue
+  if "$dir/node" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 && process.features.typescript ? 0 : 1)' >/dev/null 2>&1; then
+    exec "$dir/node" "$@"
+  fi
+done
+printf '%s\\n' '{"status":"failed","note":"No compatible Node with TypeScript support in this view"}'
+`;
+
 function helperPath(spec: ToolJobSpec, directory: string): string {
   const installed = fileURLToPath(new URL("../../", import.meta.url));
   // The packaged extension is already visible through the system runtime. A development or test
@@ -140,7 +156,7 @@ export class DigestSession {
     try {
       const helper = helperPath(spec, dirname(logPath));
       // Keep the command's exact executable: bwrap derives runtime mounts from argv[0].
-      const argv = [spec.argv[0]!, "-c", 'exec "$@"', "digest", process.execPath, helper, JSON.stringify(input)];
+      const argv = [spec.argv[0]!, "-c", RUN_HELPER, "digest", process.execPath, helper, JSON.stringify(input)];
       const remaining = DIGEST_TIMEOUT_MS - Math.max(0, Date.now() - endedAt);
       if (remaining <= 0) {
         this.finish(true, timeout);
