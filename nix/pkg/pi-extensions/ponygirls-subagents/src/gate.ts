@@ -18,7 +18,7 @@ import { err } from "./errors.ts";
 import { isDigestSpec } from "../../task-digest/index.ts";
 import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } from "./tools.ts";
 import type { StreamedCheckResult } from "./broker.ts";
-import { recheckPrompt, type Evaluation, type ReviewInput, type ReviewSnapshot } from "./recheck.ts";
+import { fitsReviewPrompt, recheckPrompt, type Evaluation, type ReviewInput, type ReviewSnapshot } from "./recheck.ts";
 import type { RunStore } from "./store.ts";
 import type { AgentReferences } from "./references.ts";
 import type { SupervisorPolicy } from "./policy.ts";
@@ -653,6 +653,7 @@ export class GateController {
       }
       lines.push(``);
     }
+    const findingsStart = lines.length;
     if (corrections === undefined && task.previousFindings.length > 0) {
       lines.push(`Previous findings and the main agent's bounded response:`);
       for (const f of task.previousFindings.slice(-10)) {
@@ -660,6 +661,7 @@ export class GateController {
       }
       lines.push(``);
     }
+    const findingsEnd = lines.length;
     if (hasFailures) {
       lines.push(`Required checks failed or are missing. A syntactically valid approve contradicting this evidence is invalid. Use "blocked" when a prerequisite is unavailable, otherwise "revise".`);
       lines.push(``);
@@ -669,6 +671,10 @@ export class GateController {
       `Return your verdict ONLY through submit_gate_decision with schemaVersion 1, candidateId "${candidate.candidateId}", and one of: approve (advisories only); revise (at least one blocker); blocked (reason + missingPrerequisites). Advisory improvements alone must not force another round.`,
       `Every finding's evidenceRefs entries must be exactly one of: "${candidate.candidateId}:answer" (the recorded answer text)${files.length > 0 ? `, a changed file such as ${files.map((f) => `"${f}"`).join(", ")}` : ""}${task.spec.checks.length > 0 ? `, or a check output such as "${task.spec.checks[0]!.id}:output"` : ""}.`,
     );
+    // Oversized findings that forced a fresh start must not also prevent that start.
+    if (findingsEnd > findingsStart && task.spec.reviewers[reviewerIndex]!.retain && !fitsReviewPrompt(lines.join("\n"))) {
+      lines.splice(findingsStart, findingsEnd - findingsStart, "Previous findings omitted for size.");
+    }
     return lines.join("\n");
   }
 

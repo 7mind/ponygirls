@@ -9,7 +9,7 @@ import { approve, blocked, CtlWorker, gateSpec, mkSup, revise, terminals } from 
 import { until } from "./fake-worker.ts";
 import { normalizeGateSpec, type GateSpecInput, type WorkspaceFingerprint } from "../src/gate.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
-import type { InitializePayload } from "../src/protocol.ts";
+import { MAX_TEXT_BYTES, type InitializePayload } from "../src/protocol.ts";
 import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
 import { WorkerHandle, newWorkerBinding } from "../src/worker-launch.ts";
 import { SIM_MODEL, SIM_PROVIDER } from "../src/deterministic.ts";
@@ -176,7 +176,7 @@ for (const reason of ["missing", "same-size edit", "replaced inode", "restore re
     if (reason === "over half") h.control.tokens = 501;
     if (reason === "unknown size") h.control.tokens = null;
     const verdict = revise("candidate-1");
-    if (reason === "oversized ids") verdict.blockers = Array.from({ length: 60 }, (_, i) => finding(`${i}-${"λ".repeat(600)}`));
+    if (reason === "oversized ids") verdict.blockers = [finding("λ".repeat(MAX_TEXT_BYTES / 2))];
     await h.one.decide(verdict);
     const file = h.one.sessionFile!;
     if (reason === "missing") unlinkSync(file);
@@ -189,6 +189,7 @@ for (const reason of ["missing", "same-size edit", "replaced inode", "restore re
     const fresh = await h.reviewer(h.reviewerId, h.control.refuse ? 2 : 1);
     assert.equal(fresh.init!.restore, null);
     assert.ok(fresh.initText!.includes(retained.prompt) && fresh.initText!.includes(original));
+    assert.ok(Buffer.byteLength(fresh.initText!) <= MAX_TEXT_BYTES);
     assert.notEqual(fresh.sessionFile, file);
     await fresh.decide(approve("candidate-2"));
     await until(() => h.task.terminal === "passed");

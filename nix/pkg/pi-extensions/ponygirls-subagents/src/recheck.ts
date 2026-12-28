@@ -1,5 +1,5 @@
 import type { GateFinding, ReviewFeedback, WorkspaceFingerprint } from "./gate.ts";
-import { MAX_TEXT_BYTES } from "./protocol.ts";
+import { MAX_PAYLOAD_BYTES, MAX_TEXT_BYTES } from "./protocol.ts";
 import type { ReviewPin } from "./review-session.ts";
 
 export type Evaluation = { form: "fresh"; reason: string } | { form: "retained" };
@@ -19,6 +19,11 @@ export interface ReviewInput {
 const MAX_CHANGED_PATHS = 50;
 const MAX_FINDINGS = 10;
 const MAX_TARGET_CHARS = 256;
+const DELIVERY_HEADROOM = 256;
+
+export function fitsReviewPrompt(text: string): boolean {
+  return Buffer.byteLength(text) <= MAX_TEXT_BYTES && Buffer.byteLength(JSON.stringify(text)) + DELIVERY_HEADROOM <= MAX_PAYLOAD_BYTES;
+}
 
 function changes(before: WorkspaceFingerprint, after: WorkspaceFingerprint): string[] {
   const old = new Map(before.files.map(f => [f.path, f]));
@@ -59,7 +64,7 @@ export function recheckPrompt(before: WorkspaceFingerprint, after: WorkspaceFing
       if (rows.length) lines.push(`${label}${limit < rows.length ? ` (${rows.length - limit} omitted)` : ""}:`, ...rows.slice(0, limit));
     }
     const prompt = render(lines.join("\n"));
-    if (Buffer.byteLength(prompt) <= MAX_TEXT_BYTES) return prompt;
+    if (fitsReviewPrompt(prompt)) return prompt;
     const trim = sections.findLast(s => s.limit > 0);
     if (!trim) return null;
     trim.limit--;

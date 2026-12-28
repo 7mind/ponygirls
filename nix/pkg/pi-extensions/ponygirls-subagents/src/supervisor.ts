@@ -6398,7 +6398,9 @@ export class Supervisor implements GateHost {
     // A reviewer stopped right after its decision reported its usage with
     // that tool call; anything else unreported is unknown.
     const decided = this.gate.inspectFor(rt.record.id) === "decided";
-    const accounted = this.accountWorkerUsage(rt, run, usage ?? (rt.usageSnapshot && decided ? rt.usageSnapshot : { ...(rt.usageSnapshot ?? {}), unknown: true }));
+    const loadOnly = run.reviewInput?.retention?.restore && !run.started;
+    const accounted = this.accountWorkerUsage(rt, run, loadOnly ? { input: 0, output: 0, cost: 0, unknown: false } :
+      usage ?? (rt.usageSnapshot && decided ? rt.usageSnapshot : { ...(rt.usageSnapshot ?? {}), unknown: true }));
     rt.usageSnapshot = null;
     this.publish("usage.reported", { agentId: rt.record.id, taskRunId: run.taskRunId, generation: run.generation, ...accounted });
     const input = run.reviewInput;
