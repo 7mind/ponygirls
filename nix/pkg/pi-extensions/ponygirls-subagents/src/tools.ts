@@ -76,6 +76,7 @@ export interface TypeBuilder<S> {
  */
 export const DELEGATION_GUIDELINES: Readonly<Record<"spawn_agent" | "send_message", readonly string[]>> = {
   spawn_agent: [
+    'Use notify="failure" for a gated unit whose pass needs no decision from the governing session.',
     "For campaign units, ask for result: \"record\" and read the agent's ready and open fields before its final text.",
     "A child gets no delegated tools unless you name sets in tools or the policy sets defaults. If a brief needs an external system, name its set in the brief and at spawn.",
     "A subagent reads external systems only through the tools in its grant (externalTools in list_agents). When its task depends on external state it cannot read (merge request targets, pipelines, issues, remote refs), read that state yourself immediately before delegating and give each value with its source and observation time.",
@@ -252,6 +253,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Iso
           target: T.String({ description: "'parent' or a descendant agent id" }),
           message: T.String(),
           mode: T.Union([T.Literal("note"), T.Literal("steer"), T.Literal("task")]),
+          notify: notifyParameter(T, "task"),
           request_reply: T.Optional(T.Boolean()),
           reply_to: T.Optional(T.String()),
           model: T.Optional(T.Object({ provider: T.String(), id: T.String(), thinkingLevel: T.Optional(T.String()) })),
@@ -300,6 +302,13 @@ export function toolSetDescription(policy: Pick<SupervisorPolicy, "toolSets" | "
   return `Delegated tool sets, limited to your grants: all (every approved tool)${sets ? `, ${sets}` : ""}. Omitted: ${defaults ? `defaults [${defaults}]` : "none"}; []: none. Sandbox: none; do not name sets.`;
 }
 
+export function notifyParameter<S>(T: TypeBuilder<S>, use: "spawn" | "task"): S {
+  const scope = use === "spawn" ? "Governing session notices (default outcome)." : "Override governing session notices for this task only (mode task, descendants only; otherwise the spawn setting holds).";
+  return T.Optional(T.Union([T.Literal("outcome"), T.Literal("failure"), T.Literal("none")], {
+    description: `${scope} outcome wakes on every end. failure holds succeeded (including advisory review regardless of feedback) and passed until another notice or tree idle, and wakes on other ends. none never wakes on ends, even at idle; use wait_agent to join.`,
+  }));
+}
+
 /** spawn_agent arguments shared by the governing tool and child delegation. */
 export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>, toolSetsDescription: string): S {
   return T.Object({
@@ -311,6 +320,7 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>, 
     })),
     repo_id: T.Optional(T.String({ description: "Registered repository id (sandbox only; required for sandboxed writers)" })),
     base_commit: T.Optional(T.String({ description: "Commit a worktree/sandbox writer starts from (default HEAD; required when the checkout is dirty)" })),
+    notify: notifyParameter(T, "spawn"),
     result: T.Optional(T.Union([T.Literal("record")], { description: "Ask the agent to submit its own readiness, open items and optional notes before the final text of each task run." })),
     result_limit: T.Optional(T.Integer({ description: `Characters of the child's final text kept as each task run's result (default ${RESULT_TEXT_MAX}, at most ${RESULT_TEXT_HARD_MAX}; outside that range is refused); read a long result page by page with read_agent offset` })),
     tools: T.Optional(T.Array(T.String(), { description: toolSetsDescription })),

@@ -537,6 +537,34 @@ session is attached again (below). Ephemeral (`--no-session`) governing
 sessions still delegate, but recovery has no native session to restore.
 Notice delivery does not depend on session persistence or user-input handlers.
 
+### Notice delivery
+
+`spawn_agent` chooses `notify` for the agent, including future runs. The
+owner or another ancestor can override it for a single descendant task with
+`send_message(mode="task", notify=...)`, not for a note, steer or reply.
+Linked retries and bypasses are new runs with the spawn setting. This controls
+only governing-session notices, including for nested agents. It does not
+change messages, the owner's waits, `list_agents` or `read_agent`.
+
+- `outcome` (default and old journals) reports every task end immediately.
+- `failure` holds only `passed` and `succeeded`, including advisory reviews
+  even if feedback contains problems. Every other outcome wakes immediately.
+  Use it when a gated pass needs no decision.
+- `none` never reports this run's end. Even the last end can be silent;
+  use `wait_agent` if you need to join. It can still make other held ends due.
+
+Held ends go out in journal order, in pages of up to 20 lines, with the
+next notice or when the tree is idle. Parked starts, waits, descendant joins,
+reviews and repairs count as work in progress, even without runnable leases;
+managed reviewers share the main run. Work held for manual resume and
+explicitly interrupted reviews do not keep the tree busy. Queued tasks count
+only if they can start without manual action. This excludes queues on
+quarantined agents, tasks behind an interrupted review and tasks blocked
+by an admission hold (such as uncommitted billing or a pending receipt).
+Governor-bound messages and questions, quarantines,
+controller errors and volatile storage alerts are immediate and release
+held ends. The volatile alert itself never advances the journal cursor.
+
 Child notices (terminal outcomes, quarantines, controller failures, messages
 and questions addressed to the governing session) are drained by one
 session-scoped delivery pump whenever the supervisor changes. Every page is
@@ -571,8 +599,14 @@ its existing pipeline and is not an ownership receipt. Retained ingress can and
 does request inference independently of that pipeline.
 
 Ownership acceptance is neither model-run completion nor fsync. The pending SDK
-queue is in-process; reattaching starts at the current journal end, so old history
-is not replayed. There is no crash-durable exactly-once governing-notice receipt.
+queue is in-process. Fresh attachments normally skip old history. The exception
+is held ends: replay uses `agent.spawned` and task `mailbox.accepted` settings
+and rebuilds the outstanding `task.terminal` lines. Only after Pi accepts a
+page containing held ends does the supervisor journal `notice.delivered` through
+its last held sequence. Handoff of these lines is exactly once across orderly
+reload and clean replay, at least once across a crash: a crash or write failure
+between enqueue and this watermark can repeat a line. This guarantees handoff
+to Pi, not crash-durable delivery from Pi's queue to the model.
 
 ## Model and thinking level
 
