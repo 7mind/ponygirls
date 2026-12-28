@@ -153,6 +153,24 @@ test("accepted statements replace earlier ones in status, list and paged result 
   assert.equal(whole, text);
 });
 
+test("an older spawn without a result setting remains unrequested on replay and worker reload", async t => {
+  const store = new InMemoryRunStore("root-1");
+  const h = mkSup({ store });
+  const run = await h.sup.spawn("governor", reader, "old");
+  h.workers[0]!.settle();
+  await until(() => h.sup.quiescent(run.agentId));
+  await h.sup.shutdown();
+  const { sup, workers } = mkSup({ store });
+  t.after(() => sup.shutdown());
+  const reply = sup.read("governor", run.agentId, "result", 0, 1, null);
+  assert.ok(!Object.hasOwn(reply.status, "agentStatement"));
+  assert.equal(reply.result!.text, "done");
+  await sup.sendMessage("governor", run.agentId, "task", "continue", {}, "followup");
+  assert.ok(!workers[0]!.initTools.includes("submit_result"));
+  assert.equal((await workers[0]!.call("submit_result", first)).isError, true);
+  assert.deepEqual(submissions(sup), []);
+});
+
 test("reload and reuse keep statements paired with their own text, including historical reads and a missing submission", async t => {
   const dir = testDir("statements-");
   const reopen = () => mkSup({ dir, store: new FileRunStore(dir, "root-1") });
@@ -232,6 +250,9 @@ test("reviewers cannot submit and repairs replace the candidate statement only o
   await until(() => terminals(sup, run.taskRunId).length > 0);
   assert.deepEqual(terminals(sup, run.taskRunId), ["passed"]);
   assert.deepEqual(sup.read("governor", run.agentId, "result", 0, 1, null).status.agentStatement, repair);
+  const linked = await sup.manageGate("governor", { kind: "retry_review", taskRunId: run.taskRunId, candidateId: "candidate-2", gate: { ...gateSpec(), prompt: "other" } }, "retry");
+  assert.deepEqual(status(), { taskRunId: linked.taskRunId, state: "pending" });
+  assert.deepEqual(sup.read("governor", run.agentId, "status", 0, 1, run.taskRunId).status.agentStatement, repair);
 });
 
 test("long metadata keeps status, result and list JSON readable, dropping facts before statement summaries", async t => {

@@ -4966,16 +4966,14 @@ export class Supervisor implements GateHost {
       cursor,
     });
     // Everything but the text is measured first (with the widest next offset); the text gets the rest of one tool result.
-    const available = () => TOOL_RESULT_MAX - Math.max(JSON.stringify(reply("", total)).length, JSON.stringify(reply("", null)).length);
-    let room = available();
-    const statement = status.agentStatement;
-    if (statement && "open" in statement && room < escapedLength(whole.slice(page.offset, page.offset + 1))) {
-      status.agentStatement = omittedStatement(statement);
-      room = available();
-    }
+    const room = TOOL_RESULT_MAX - Math.max(JSON.stringify(reply("", total)).length, JSON.stringify(reply("", null)).length);
     let size = Math.min(total - page.offset, page.length ?? total);
     for (let escaped = escapedLength(whole.slice(page.offset, page.offset + size)); size > 0 && escaped > room; escaped = escapedLength(whole.slice(page.offset, page.offset + size))) {
       size = Math.min(size - 1, Math.floor((size * room) / escaped));
+    }
+    const statement = status.agentStatement;
+    if (statement && "open" in statement && (room < 0 || (size <= 0 && page.offset < total))) {
+      return this.pageText({ ...status, agentStatement: omittedStatement(statement) }, run, whole, page, cursor, resultLimit, truncated, reviewCount);
     }
     if (size <= 0 && page.offset < total) throw err("PAYLOAD_TOO_LARGE", "agent status and outcome detail leave no room for result text in one reply");
     const end = page.offset + Math.max(size, 0);

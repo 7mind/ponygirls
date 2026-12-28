@@ -76,7 +76,7 @@ export interface TypeBuilder<S> {
  */
 export const DELEGATION_GUIDELINES: Readonly<Record<"spawn_agent" | "send_message", readonly string[]>> = {
   spawn_agent: [
-    'For campaign units, ask for result: "record" and read the agent’s ready and open fields before its final text.',
+    "For campaign units, ask for result: \"record\" and read the agent's ready and open fields before its final text.",
     "A child gets no delegated tools unless you name sets in tools or the policy sets defaults. If a brief needs an external system, name its set in the brief and at spawn.",
     "A subagent reads external systems only through the tools in its grant (externalTools in list_agents). When its task depends on external state it cannot read (merge request targets, pipelines, issues, remote refs), read that state yourself immediately before delegating and give each value with its source and observation time.",
     "A subagent does not inherit your instructions: it loads no AGENTS.md or other instruction file, gets none of your system prompt additions, and does not see your conversation. All it has of them is its brief (a managed reviewer: its rubric) and the skills and context files you pass. When you delegate, put into the brief the parts of your instructions that apply to the task, each quoted with its source (an instruction file, the system prompt, the user in this session, your own brief). Leave out what does not apply; pass a whole file with context_files only when most of it applies to the child.",
@@ -88,7 +88,7 @@ export const DELEGATION_GUIDELINES: Readonly<Record<"spawn_agent" | "send_messag
 };
 
 export function childToolGuidelines(name: string): string[] {
-  if (name === SUBMIT_RESULT) return ["When the task’s work is done, call submit_result once. Do this before writing your final text."];
+  if (name === SUBMIT_RESULT) return ["When the work of the task is done, call submit_result once. Do this before writing your final text."];
   return name === "spawn_agent" || name === "send_message" ? [...DELEGATION_GUIDELINES[name]] : [];
 }
 
