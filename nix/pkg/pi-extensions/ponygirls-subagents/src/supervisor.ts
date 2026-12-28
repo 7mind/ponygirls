@@ -5173,7 +5173,8 @@ export class Supervisor implements GateHost {
     const state = runId === null ? null : this.gate.inspect(runId);
     if (!state || state.agentId !== target) return { status, result: null, events: [], cursor };
     // A gate may already be fenced while it waits for reviewer commands to stop.
-    if (!state.terminal || !this.terminalRuns.has(state.taskRunId)) throw err("CONFLICT", "review report is available after the task settles; use events for progress");
+    const draining = !this.terminalRuns.has(state.taskRunId) && state.reviewerIds.some(id => this.agents.get(id)?.reviewDrain);
+    if (!state.terminal || draining) throw err("CONFLICT", "review report is available after the task settles; use events for progress");
     const report = this.gate.report(state.taskRunId);
     return this.pageText(status, { taskRunId: state.taskRunId, outcome: state.terminal, detail: "All reviewer feedback in candidate-round and reviewer declaration order." }, report.text, page, cursor, report.text.length, false, report.count);
   }
