@@ -48,6 +48,12 @@
  *                                              (legacy navigational waiter: kept for
  *                                              compatibility, prefer assignDownload)
  *   reload {}                               -> {url}
+ *   withholdCookie {name, urlPart}          -> {} (TEST-ONLY: from now on the named
+ *                                              cookie is removed whenever this page is
+ *                                              about to send a request whose URL holds
+ *                                              urlPart, redirects included: the request
+ *                                              leaves as from a browser that did not
+ *                                              keep the cookie)
  *
  * Network capture runs automatically via CDP (sees real Cookie/Origin
  * headers and statuses, even for CORS-rejected responses via
@@ -241,6 +247,15 @@ async function runStep(ctx, step) {
       await download.saveAs(dest);
       const stat = await fs.promises.stat(dest);
       return { filename: download.suggestedFilename(), size: stat.size, path: dest };
+    }
+    case "withholdCookie": {
+      const cdp = await ctx.context.newCDPSession(page);
+      cdp.on("Fetch.requestPaused", async (event) => {
+        try { await ctx.context.clearCookies({ name: step.name }); }
+        finally { await cdp.send("Fetch.continueRequest", { requestId: event.requestId }).catch(() => {}); }
+      });
+      await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*" + step.urlPart + "*", requestStage: "Request" }] });
+      return {};
     }
     case "reload": {
       await page.reload({ waitUntil: "load", timeout: 15000 });

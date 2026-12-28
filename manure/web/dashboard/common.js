@@ -61,6 +61,26 @@ export function contentUrl(info, dashboardOrigin) {
   } catch (_error) { return null; }
 }
 
+// ── The open address ─────────────────────────────────────────────────────
+// /?open=<id>&next=<path>: where an artifact's own host sends a browser that presents no grant (CONTRACT §7.3.2).
+// What a query asks for: null when it has no `open`; { id, next } for an open address, which is exactly the two
+// parameters, an artifact id and a path; { invalid: true } for any other query with an `open`.
+export function openRequest(search) {
+  var params = new URLSearchParams(search);
+  if (!params.has("open")) { return null; }
+  var id = params.get("open"), next = params.get("next");
+  return Array.from(params.keys()).length === 2 && next !== null && ID_RE.test(id) && next.startsWith("/") ? { id: id, next: next } : { invalid: true };
+}
+// The address of the page `next` under a content link, without a query or a fragment that `next` holds; null unless
+// it is of the content link's origin.
+export function contentPage(content, next) {
+  try {
+    var page = new URL(content.replace(/\/$/, "") + next);
+    page.search = ""; page.hash = "";
+    return page.origin === new URL(content).origin ? page.href : null;
+  } catch (_error) { return null; }
+}
+
 // ── Addresses ────────────────────────────────────────────────────────────
 // #/artifacts?query=… (the list) · #/search?query=… (the same expression as cards) · #/artifact/<id>?query=… ·
 // #/upload · #/cli. The two list views write and read their expression alike.

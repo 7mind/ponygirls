@@ -3,7 +3,7 @@
  * One-time passwords stay transient; uploaded bytes never render here. Text always goes through textContent.
  */
 import * as current from "./current-protocol.js";
-import { API, ID_RE, errorLabel, bytes, contentUrl } from "./common.js";
+import { API, ID_RE, errorLabel, bytes, contentUrl, contentPage } from "./common.js";
 
 "use strict";
 
@@ -55,6 +55,8 @@ export function createDetail(ctx, catalogue) {
   var revealGeneration = 0;
   var passwordRead = null;
   var openGeneration = 0;
+  // The page an open address asked for (openAt): taken by the artifact page shown next, for that artifact alone.
+  var continuation = null;
   var currentDetailId = null;
   var currentDetailInfo = null;
   // The access mode chosen in the rail; it is sent only by Save after the confirmation.
@@ -250,6 +252,8 @@ export function createDetail(ctx, catalogue) {
     folder = routeFolder();
     // Opened by an Open link: the request leaves the address at once, so neither Reload nor Back repeats it.
     var opening = routeParams().has(OPEN_PARAM);
+    var next = continuation !== null && continuation.id === id ? continuation.next : null;
+    continuation = null;
     if (opening) { window.history.replaceState(null, "", routeHash(id)); }
     setText("detail-name", "Loading artifact…");
     $("detail-back-button").href = routeHash(null);
@@ -261,7 +265,7 @@ export function createDetail(ctx, catalogue) {
       if (epoch !== ctx.sessionEpoch || generation !== detailGeneration || !onPage(id)) { return; }
       renderDetail(info, id);
       if (accessMutations.has(id)) { accessNotice("info", "An access or password update is still in progress. Wait for its status to be refreshed.", false); }
-      if (opening && addressed(id)) { handOff(id, info); }
+      if (opening && addressed(id)) { handOff(id, info, next); }
       loadFiles();
       if (info.state !== "ready") { loadProgress(id, generation, epoch); }
     }).catch(function (error) {
@@ -477,30 +481,45 @@ export function createDetail(ctx, catalogue) {
     link.href = info.visibility === "internal" ? new URL("#/artifact/" + info.artifact_id + "?" + OPEN_PARAM, window.location.href).href : url;
     link.removeAttribute("aria-disabled");
   }
+  // An open address (common.js) becomes this artifact's page, which opens as an Open link's page does and continues to
+  // the page `next` of the content.
+  function openAt(id, next) {
+    continuation = { id: id, next: next };
+    window.history.replaceState(null, "", window.location.pathname + "#/artifact/" + id + "?" + OPEN_PARAM);
+  }
   // This tab was opened to show the artifact's content: internal content gets a single-use grant that this tab
-  // form-POSTs to the content endpoint; a failure stays visible on this artifact page.
-  function handOff(id, info) {
+  // form-POSTs to the content endpoint; a failure stays visible on this artifact page. next: the page of the content
+  // to continue to, null for its root.
+  function handOff(id, info, next) {
     var url = contentUrl(info, window.location.origin);
     if (url === null || info.state !== "ready") { fail(id, "Open failed (" + (url === null ? "content-unavailable" : "not-ready") + ")."); return; }
-    if (info.visibility !== "internal") { window.location.assign(url); return; }
+    if (info.visibility !== "internal") {
+      var page = next === null ? url : contentPage(url, next);
+      if (page === null) { fail(id, "Open failed (invalid-path)."); return; }
+      window.location.assign(page); return;
+    }
     var epoch = ctx.sessionEpoch;
     var generation = ++openGeneration;
     apiFetch(current.grant(id)).then(function (body) {
-      if (epoch === ctx.sessionEpoch && generation === openGeneration && addressed(id)) { postGrantHandoff(url, body.grant); }
+      if (epoch === ctx.sessionEpoch && generation === openGeneration && addressed(id)) { postGrantHandoff(url, body.grant, next); }
     }).catch(function (error) {
       if (epoch === ctx.sessionEpoch && generation === openGeneration && addressed(id)) { fail(id, "Open failed (" + errorLabel(error) + ")."); }
     });
   }
-  function postGrantHandoff(content, grant) {
+  function postGrantHandoff(content, grant, next) {
     var form = document.createElement("form");
     form.method = "POST";
     form.action = content.replace(/\/$/, "") + "/__manure/grant";
     form.enctype = "application/x-www-form-urlencoded";
-    var field = document.createElement("input");
-    field.type = "hidden";
-    field.name = "grant";
-    field.value = grant;
-    form.appendChild(field); document.body.appendChild(form);
+    var fields = next === null ? { grant: grant } : { grant: grant, next: next };
+    Object.keys(fields).forEach(function (name) {
+      var field = document.createElement("input");
+      field.type = "hidden";
+      field.name = name;
+      field.value = fields[name];
+      form.appendChild(field);
+    });
+    document.body.appendChild(form);
     form.submit(); form.remove();
   }
   // Failures of an action started on this page show on this page; actions started from the list report there.
@@ -966,6 +985,6 @@ export function createDetail(ctx, catalogue) {
   }
   function cancelOpen() { openGeneration++; hidePassword(); }
 
-  return { showDetail: showDetail, setOpenLink: setOpenLink, deleteArtifact: deleteArtifact, copy: copy,
+  return { showDetail: showDetail, openAt: openAt, setOpenLink: setOpenLink, deleteArtifact: deleteArtifact, copy: copy,
     invalidate: invalidate, leave: leave, clear: clear, cancelOpen: cancelOpen };
 }
