@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { InMemoryRunStore } from "../src/store.ts";
+import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
 import { MAX_RECORDED_TASKS, RunTaskSummaries } from "../src/run-tasks.ts";
 import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -11,8 +11,8 @@ import { testDir } from "./test-dirs.ts";
 import { MAX_SCOPE_PATTERNS, MAX_SCOPE_PATTERN_BYTES } from "../src/scope.ts";
 import { DummyWorkspaceManager, GitWorkspaceManager } from "../src/workspace.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
-import { Supervisor } from "../src/supervisor.ts";
-import { approve, CtlWorker, gateSpec, mkSup, terminals } from "./ctl-worker.ts";
+import { Supervisor, TOOL_RESULT_MAX } from "../src/supervisor.ts";
+import { approve, CtlWorker, gateSpec, mkSup, revise, terminals } from "./ctl-worker.ts";
 import { TEST_GOVERNOR_CWD, testGovernor, until } from "./fake-worker.ts";
 
 const writer = { profile: "writer", taskName: "write", message: "work", isolation: "none" } as const;
@@ -233,4 +233,165 @@ test("a real worktree reports committed and dirty changes against allocation, no
   assert.deepEqual(sup.refs.list(sup.listWithCapacity("governor")).agents[0]!.lastFacts, counts);
   assert.deepEqual(sup.refs.read(sup, "governor", { target: run.agentId, view: "status" }).status.lastFacts,
     { ...counts, outsideScope: ["base", "new", "outside"], outsideOmitted: 0 });
+});
+
+test("gate repair tasks survive generation retirement and only the terminal tree is reported", async t => {
+  const { dir, repo, base } = checkout();
+  const { sup, byAgent, executors } = mkSup({ dir: join(dir, "session"), workspace: new GitWorkspaceManager(), governor: () => ({ ...testGovernor(), cwd: repo }) });
+  t.after(() => sup.shutdown());
+  const run = await sup.spawn("governor", { ...writer, gate: gateSpec(), scope: [] }, "gate");
+  const w = byAgent(run.agentId)[0]!;
+  const reviewer = sup.gateController.inspect(run.taskRunId)!.reviewerId!;
+  const task = async (label: string, exitCode: number) => {
+    executors.host.handler = () => ({ exitCode, signal: null, timedOut: false, truncated: false, stdout: "", stderr: "", stopConfirmed: true });
+    const reply = await w.call("bg_task", { action: "spawn", command: "work", label });
+    assert.equal(reply.isError, false, reply.content);
+    const id = JSON.parse(reply.content).id;
+    const outcome = await w.call("bg_task", { action: "wait", id });
+    assert.equal(outcome.isError, false, outcome.content);
+    const { state, durationMs } = JSON.parse(outcome.content);
+    return { id: sup.refs.resolve("background", id), label, state, exitCode, durationMs, signal: null };
+  };
+  const passed = await task("check", 0);
+  w.settle();
+  await until(() => !!byAgent(reviewer)[0]?.init);
+  assert.equal(observed(sup, run.taskRunId), undefined);
+  await byAgent(reviewer)[0]!.decide(revise("candidate-1"));
+  await until(() => w.generation === 2);
+  const failed = await task("check", 7);
+  writeFileSync(join(repo, "repair"), "changed");
+  w.settle();
+  await until(() => !!byAgent(reviewer)[1]?.init);
+  const before = sup.runStore.readSince(0, 1000).records.filter(r => r.kind === "gate.candidate");
+  assert.equal(before.length, 2);
+  await byAgent(reviewer)[1]!.decide(approve("candidate-2"));
+  await until(() => !!observed(sup, run.taskRunId));
+  const facts = observed(sup, run.taskRunId)!;
+  assert.deepEqual(facts.tasks, [passed, failed]);
+  assert.deepEqual(facts.workspace, { base, head: base, dirty: 1, changed: 1, shared: true, outsideScope: ["repair"], outsideOmitted: 0 });
+  assert.equal(sup.list("governor").find(v => v.id === run.agentId)!.lastFacts!.tasksFailed, 1);
+  assert.deepEqual(terminals(sup, run.taskRunId), ["passed"]);
+  assert.deepEqual(sup.runStore.readSince(0, 1000).records.filter(r => r.kind === "gate.candidate"), before);
+});
+
+test("reopen restores facts and scope without resampling the past, even when a later workspace read fails", async t => {
+  const { dir, repo } = checkout();
+  const root = join(dir, "session");
+  const open = () => mkSup({ dir: root, store: new FileRunStore(root, "root-1"), workspace: new GitWorkspaceManager(), governor: () => ({ ...testGovernor(), cwd: repo }) });
+  let h = open();
+  t.after(() => h.sup.shutdown());
+  const run = await h.sup.spawn("governor", { ...writer, scope: ["ok"] }, "writer");
+  writeFileSync(join(repo, "old"), "first");
+  h.byAgent(run.agentId)[0]!.settle();
+  await until(() => !!observed(h.sup, run.taskRunId));
+  const status = () => h.sup.read("governor", run.agentId, "status", 0, 1, null).status.lastFacts;
+  assert.deepEqual(status()?.outsideScope, ["old"]);
+  await h.sup.shutdown();
+  writeFileSync(join(repo, "new"), "second");
+  writeFileSync(join(repo, "ok"), "in scope");
+  h = open();
+  assert.deepEqual(status()?.outsideScope, ["old"]);
+  const next = await h.sup.sendMessage("governor", run.agentId, "task", "again", {}, "reuse");
+  h.byAgent(run.agentId)[0]!.settle();
+  await until(() => !!observed(h.sup, next.taskRunId!));
+  assert.equal(status()?.changed, 3);
+  assert.deepEqual(status()?.outsideScope, ["new", "old"]);
+  const broken = await h.sup.sendMessage("governor", run.agentId, "task", "failed", {}, "broken");
+  rmSync(join(repo, ".git", "HEAD"));
+  h.byAgent(run.agentId)[0]!.settle("failed", "failure");
+  await until(() => !!observed(h.sup, broken.taskRunId!));
+  assert.deepEqual(terminals(h.sup, broken.taskRunId!), ["failed"]);
+  assert.deepEqual(observed(h.sup, broken.taskRunId!)?.workspace, { unavailable: "workspace unavailable" });
+  assert.equal(status()?.unavailable, "workspace unavailable");
+});
+
+test("a late observation cannot replace a newer run in views, live or on replay; old journals have no facts", async t => {
+  const { sup, byAgent, observer } = controlled(t, true);
+  const old = Promise.withResolvers<WorkspaceFacts>();
+  const run = await sup.spawn("governor", writer, "first");
+  const w = byAgent(run.agentId)[0]!;
+  const normal = observer.handler;
+  observer.handler = () => old.promise;
+  w.settle();
+  await sup.serialized(() => {});
+  await turn();
+  observer.handler = normal;
+  const next = await sup.sendMessage("governor", run.agentId, "task", "second", {}, "second");
+  w.settle();
+  await until(() => !!observed(sup, next.taskRunId!));
+  old.resolve({ base: "a".repeat(40), head: "b".repeat(40), shared: true, dirty: 3, changed: 5 });
+  await turn();
+  assert.equal(observed(sup, run.taskRunId)?.overlapped, true);
+  assert.equal(sup.list("governor")[0]!.lastFacts?.changed, 0);
+  await sup.shutdown();
+  for (const legacy of [false, true]) {
+    const store = new InMemoryRunStore("facts");
+    store.appendBatch(sup.runStore.readSince(0, 1000).records.filter(r => !legacy || r.kind !== "task.facts"));
+    const reopened = mkSup({ store, rootId: "facts" });
+    try {
+      await turn();
+      const view = reopened.sup.list("governor")[0]!;
+      if (legacy) assert.equal(view.lastFacts, undefined);
+      else assert.equal(view.lastFacts?.changed, 0);
+      assert.deepEqual(terminals(reopened.sup, next.taskRunId!), ["succeeded"]);
+    } finally { await reopened.sup.shutdown(); }
+  }
+});
+
+test("a sandbox never runs the host observer even when the registered worktree exists", async t => {
+  const { dir, repo } = checkout();
+  const { sup, byAgent } = mkSup({ dir: join(dir, "session"), workspace: new GitWorkspaceManager(),
+    policy: p => { p.repos = [{ repoId: "repo", checkoutPath: repo, readRoots: [repo], allowWriters: true }]; } });
+  t.after(() => sup.shutdown());
+  const run = await sup.spawn("governor", { ...writer, isolation: "sandbox", repoId: "repo", scope: [] }, "sandbox");
+  byAgent(run.agentId)[0]!.settle();
+  await until(() => !!observed(sup, run.taskRunId));
+  assert.deepEqual(observed(sup, run.taskRunId)?.workspace, { unavailable: "sandboxed" });
+});
+
+
+test("recovery reconstructs completed and interrupted background work before publishing uncertain facts", async t => {
+  const { dir, repo } = checkout();
+  const store = new InMemoryRunStore("root-1");
+  const params = { store, dir: join(dir, "session"), workspace: new GitWorkspaceManager(), governor: () => ({ ...testGovernor(), cwd: repo }) };
+  const first = mkSup(params);
+  const run = await first.sup.spawn("governor", writer, "first");
+  const w = first.byAgent(run.agentId)[0]!;
+  const result = await w.call("bg_task", { action: "spawn", label: "done", command: "work" });
+  assert.equal(result.isError, false);
+  const done = await w.call("bg_task", { action: "wait", id: JSON.parse(result.content).id });
+  assert.equal(done.isError, false);
+  store.append("tool.intent", { agentId: run.agentId, taskRunId: run.taskRunId, generation: 1, tool: "bg_task", operationId: "lost", backgroundId: "unfinished", label: "lost" });
+  await first.sup.shutdown();
+  const { sup } = mkSup(params);
+  t.after(() => sup.shutdown());
+  assert.deepEqual((await sup.recover()).quarantined, [run.agentId]);
+  await until(() => !!observed(sup, run.taskRunId));
+  const facts = observed(sup, run.taskRunId)!;
+  assert.deepEqual(terminals(sup, run.taskRunId), ["uncertain"]);
+  assert.deepEqual(facts.tasks.map(task => [task.label, task.state]), [["done", "completed"], ["lost", "uncertain"]]);
+  assert.equal(facts.tasksIncomplete, true);
+  assert.equal(facts.tasksFailed, null);
+});
+
+test("status and list preserve the JSON budget by dropping whole paths or summaries", async t => {
+  const { sup, byAgent, observer } = controlled(t, true);
+  const paths = Array.from({ length: 20 }, (_, i) => `${i}-${"x".repeat(245)}`);
+  observer.handler = async ({ git }) => ({ base: git.baseCommit, head: git.baseCommit, shared: true, dirty: 20, changed: 20, outsideScope: paths, outsideOmitted: 0 });
+  const run = await sup.spawn("governor", { ...writer, scope: [] }, "large");
+  const w = byAgent(run.agentId)[0]!;
+  w.settle();
+  await until(() => !!observed(sup, run.taskRunId));
+  const status = sup.read("governor", run.agentId, "status", 0, 1, null);
+  const list = sup.listWithCapacity("governor");
+  list.agents[0]!.workdir += "x".repeat(TOOL_RESULT_MAX - JSON.stringify(sup.refs.list(list)).length + 10);
+  const rendered = sup.refs.list(list);
+  assert.ok(JSON.stringify(rendered).length <= TOOL_RESULT_MAX);
+  assert.equal(rendered.agents[0]!.lastFacts, undefined);
+  status.status.workdir = "x".repeat(TOOL_RESULT_MAX - 2000);
+  const view = sup.refs.read({ read: () => status } as unknown as Supervisor, "governor", { target: run.agentId, view: "status" });
+  assert.ok(JSON.stringify(view).length <= TOOL_RESULT_MAX);
+  const facts = view.status.lastFacts!;
+  assert.ok(facts.outsideScope!.length > 0 && facts.outsideScope!.length < paths.length);
+  assert.equal(facts.outsideOmitted! + facts.outsideScope!.length, paths.length);
 });
