@@ -1021,6 +1021,29 @@ reuse or enough open slots for a required panel remain unavailable, report
 reviews. If independent delegated review cannot be obtained, state that it was
 **not performed**; self-review is not independent review.
 
+## Compact campaign views
+
+`list_agents()` still returns the full JSON tree. For a quick status check
+or a journal since your last look, ask for plain text:
+
+```text
+list_agents(view="units")
+5 parser state=settled outcome=passed mode=gate round=2 verdicts=1:approve head=eb10ef67c6b1 dirty=1 changed=1 outside=1 tasks=1 failed=0 agentReady=true agentOpen=0
+capacity runnable=0/16 resident=1/24 open=1/48 queued=0 created=1 reserved=0
+
+list_agents(view="history", cursor=80, limit=1)
+2026-12-28T20:55:30.153Z 5 parser gate.decision round=2 candidate=candidate-2 reviewer=1 verdict=approve
+cursor=85 end=false
+```
+
+Use the reference before the slug (`5` here) as the target of `read_agent`.
+The units footer counts omitted rows when the tree is too large. Continue
+history with the returned cursor until `end=true`, even after a page with no
+events. Lines reflect journaled facts, not a coordinator's log. Live states,
+open questions, pending observations and capacity may change across restarts.
+See [compact campaign views](docs/ponygirls-subagents.md#compact-campaign-views)
+for visibility, bounds and which checks the journal records.
+
 ## Ungated example
 
 Copy IDs from the tool results as strings. For example, `agentId: "12"` and
