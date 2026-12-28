@@ -156,3 +156,42 @@ test("Bazel rejects unrelated failures", t => {
   writeFileSync(task.path, "ERROR: test failed\n//example:target FAILED in 1.0s\n");
   task.run(1);
 });
+
+test("Bazel frames end at an attached rule or the next Bazel line without losing that line", t => {
+  const { digest } = setup(t);
+  for (const prefix of ["", "(12:34:56) "]) {
+    const failure = "FAIL: //app:lost (Exit 1) (see /missing/test.log)";
+    for (const boundary of ["x".repeat(5000) + "=".repeat(80), failure, "INFO: From Testing //app:t:", "INFO: Found 1 target", "INFO: Elapsed time: 1s"]) {
+      const output = digest(["===== Test output for //app:t:", "ERROR: nested", prefix + boundary,
+        "ERROR: surfaced", "ERROR: Build did NOT complete successfully"].join("\n"));
+      assert.match(output, /surfaced/);
+      assert.doesNotMatch(output, /nested/);
+      if (boundary === failure) assert.match(output, /\/missing\/test.log/);
+    }
+  }
+});
+
+test("Bazel counts excess Java frames without losing the underlying cause", t => {
+  const { log, digest } = setup(t);
+  const output = digest(log("java-failed"));
+  assert.equal(output.match(/^\tat /gm)?.length, 2);
+  assert.match(output, /GrpcRemoteExecutor\.java:180/);
+  assert.match(output, /38 .*frames/);
+  assert.match(output, /Caused by: .*INVALID_ARGUMENT/);
+  assert.match(output, /operator_test_mypy_lint +FAILED TO BUILD/);
+});
+
+test("Bazel distinguishes cut error blocks from sampling and earlier omissions, ignoring preamble errors", t => {
+  const { log, digest, largeLog, run } = setup(t);
+  const passed = log("test-passed-cached");
+  assert.equal(digest("ERROR: preamble\n" + passed), digest(passed));
+  for (const separator of ["", "\n"]) {
+    const output = digest("ERROR: bad" + separator + "x".repeat(5000) + "\nERROR: Build did NOT complete successfully");
+    assert.match(output, /block.*cut/);
+    assert.doesNotMatch(output, /sampled/);
+  }
+  largeLog(passed.repeat(10), log("test-failed"));
+  const result = run(0).stdout;
+  assert.match(result, /2 earlier invocations omitted/);
+  assert.match(result, /log sampled/);
+});

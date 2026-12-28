@@ -1,0 +1,54 @@
+(17:36:46) ERROR: /work/app/ops/BUILD.bazel:27:12: mypy //app/ops:watch_test failed: (Exit 34): Remote Execution Failure:
+Invalid Argument: Failed to run command: Failed to start process: fork/exec bazel-out/linux-x86_64-opt-exec/bin/tools/mypy/mypy_cli: no such file or directory
+
+java.io.IOException: com.google.devtools.build.lib.remote.ExecutionStatusException: INVALID_ARGUMENT: Failed to run command: Failed to start process: fork/exec bazel-out/linux-x86_64-opt-exec/bin/tools/mypy/mypy_cli: no such file or directory
+	at com.google.devtools.build.lib.remote.GrpcRemoteExecutor.executeRemotely(GrpcRemoteExecutor.java:180)
+	at com.google.devtools.build.lib.remote.RemoteExecutionService.executeRemotely(RemoteExecutionService.java:2051)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:1)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:2)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:3)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:4)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:5)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:6)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:7)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:8)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:9)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:10)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:11)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:12)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:13)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:14)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:15)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:16)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:17)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:18)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:19)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:20)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:21)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:22)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:23)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:24)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:25)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:26)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:27)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:28)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:29)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:30)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:31)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:32)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:33)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:34)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:35)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:36)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:37)
+	at com.google.devtools.build.lib.remote.Action.execute(Action.java:38)
+Caused by: com.google.devtools.build.lib.remote.ExecutionStatusException: INVALID_ARGUMENT: Failed to run command: Failed to start process: fork/exec bazel-out/linux-x86_64-opt-exec/bin/tools/mypy/mypy_cli: no such file or directory
+	... 26 more
+(17:36:50) INFO: Elapsed time: 5.501s, Critical Path: 1.21s
+(17:36:50) INFO: 26 processes: 1 action cache hit, 26 internal.
+(17:36:50) ERROR: Build did NOT complete successfully
+(17:36:50) FAILED:
+//app/ops:watch_test_mypy_lint                                        NO STATUS
+//app/ops:operator_test_mypy_lint                               FAILED TO BUILD
+
+Executed 0 out of 2 tests: 1 fails to build and 1 was skipped.
