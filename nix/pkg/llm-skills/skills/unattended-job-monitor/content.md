@@ -16,7 +16,9 @@ watcher through a command that replaces its exit status. Match task IDs;
 notices can arrive late.
 
 For `wait-until` and watchers following this contract, read the exit code
-and the last stdout line (JSON). **No record, no verdict.** Blind is not failed.
+and the last stdout line (JSON). Under a background task the record is the
+last line of the task's log; with `> watch.json 2> watch.log` it is in
+`watch.json` alone. **No record, no verdict.** Blind is not failed.
 
 Exit | Outcome | Next step
 ---:|---|---
@@ -34,14 +36,14 @@ Rehearse the real `wait-until` command with `--deadline-seconds 1
 a probe taking longer than the rehearsal deadline times out. Fix blindness
 before arming. Keep secrets out of probe stdout: observations can be logged.
 
-Use a log dedicated to this run whose last line reports progress or a
-terminal state. Identical observations spanning ten minutes mean stuck;
-a change or blind poll resets the stall timer.
+Watch the end of a build log for terminal markers. A marker from an earlier
+run would count, so the log must be this run's alone. Identical observations
+spanning ten minutes mean stuck; a change or blind poll resets the stall timer.
 
 ```sh
 wait-until --deadline-seconds 21600 --unavailable-seconds 300 \
-  --success-regex '^done$' --failure-regex '^failed$' \
-  --state-regex '^step [0-9]+$' --stall-seconds 600 -- tail -n 1 job.log
+  --success-regex '^BUILD SUCCESS$' --failure-regex '^BUILD FAILURE$' \
+  --stall-seconds 600 -- tail -n 50 build.log
 ```
 
 Filter a single JSON status object. State mode requires probe exit 0;
