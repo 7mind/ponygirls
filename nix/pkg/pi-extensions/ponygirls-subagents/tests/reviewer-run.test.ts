@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, linkSync, statSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, linkSync, statSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { reviewCopySummaries } from "../src/gate.ts";
@@ -668,6 +669,7 @@ for (const layout of ["separate", "bare-linked"]) test(`run reviewer copies a ${
   const workspace = new GitWorkspaceManager();
   const tree = workspace.describeCheckout(repo)!;
   const frozen = { head: tree.head, clean: true };
+  writeFileSync(join(root, ".git"), "gitdir: stale-worktree\n");
   const nested = new ReviewCopies(repo, new InMemoryCheckout());
   assert.ok(!(await nested.prepare(randomUUID(), tree, frozen, () => true, new AbortController().signal)).copied);
   const h = mkSup({ dir: root, workspace, governor: () => ({ ...testGovernor(), cwd: repo }) });
@@ -735,4 +737,24 @@ test("an incomplete index inventory never proves cleanliness", () => {
   const tree = new GitWorkspaceManager().describeCheckout(repository())!;
   const workspace = { ...tree, baseCommit: tree.head };
   assert.deepEqual(candidateCommit(workspace, 1), { head: tree.head, clean: false, indexFlags: "too_large" });
+});
+
+test("unreadable objects report the same access failure as objects outside the reviewer view", async t => {
+  const tree = new GitWorkspaceManager().describeCheckout(repository())!;
+  const checkout = new InMemoryCheckout();
+  const create = t.mock.method(checkout, "create");
+  const copies = new ReviewCopies(testDir("run-access-"), checkout);
+  const prepare = (visible: boolean) => copies.prepare(randomUUID(), tree, { head: tree.head, clean: true }, () => visible, new AbortController().signal);
+  const hidden = await prepare(false);
+  assert.ok(!hidden.copied && hidden.reason.trim());
+  const access = fs.accessSync;
+  t.mock.method(fs, "accessSync", (...args: Parameters<typeof access>) => {
+    if (args[0] === join(tree.gitDir, "objects")) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    access(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(await prepare(true), hidden);
+    assert.equal(create.mock.callCount(), 0);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 });

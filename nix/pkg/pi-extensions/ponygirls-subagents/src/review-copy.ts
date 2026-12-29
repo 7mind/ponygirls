@@ -75,8 +75,14 @@ function insideSource(root: string, workTree: string, common: string): boolean {
     const marker = join(dir, ".git");
     if (marker === common) return true;
     if (!lstatSync(marker, { throwIfNoEntry: false })?.isFile()) continue;
-    const target = /^gitdir: (.+)$/.exec(readPointer(marker));
-    if (target && pathWithin(realpathSync(resolve(dir, target[1]!)), common)) return true;
+    try {
+      const target = /^gitdir: (.+)$/.exec(readPointer(marker));
+      if (target && pathWithin(realpathSync(resolve(dir, target[1]!)), common)) return true;
+    } catch (error) {
+      // A stale gitfile cannot point to the existing common directory.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+    }
   }
   return false;
 }
@@ -163,29 +169,32 @@ export class ReviewCopies {
     const timer = setTimeout(() => deadline.abort(), COPY_TIMEOUT_MS);
     const stop = AbortSignal.any([signal, deadline.signal]);
     let created = false;
+    let failure = "cannot verify Git administration";
     try {
       const common = commonDirectory(git);
       const objects = join(common, "objects");
+      failure = "Git objects not accessible in reviewer view";
       if (/[\r\n]/.test(objects) || realpathSync(objects) !== objects || !lstatSync(objects).isDirectory()) {
         return { copied: false, reason: "unsafe Git alternate path" };
       }
       accessSync(objects, constants.R_OK | constants.X_OK);
-      if (!readable(objects)) {
-        return { copied: false, reason: "Git objects not accessible in reviewer view" };
-      }
+      if (!readable(objects)) return { copied: false, reason: failure };
+      failure = "cannot verify review copy location";
       if (insideSource(this.root, git.workTree, common)) {
         return { copied: false, reason: "review copy location inside source checkout" };
       }
+      failure = "cannot create review copy directory";
       mkdirSync(this.root, { recursive: true, mode: 0o700 });
       const path = this.directory(id);
       mkdirSync(path, { mode: 0o700 });
       created = true;
+      failure = "checkout failed";
       await this.checkout.create(path, objects, commit.head, stop);
       stop.throwIfAborted();
       return { copied: true, path };
     } catch {
       if (created) await this.remove(id);
-      return { copied: false, reason: deadline.signal.aborted ? "checkout timed out" : signal.aborted ? "checkout cancelled" : "checkout failed" };
+      return { copied: false, reason: deadline.signal.aborted ? "checkout timed out" : signal.aborted ? "checkout cancelled" : failure };
     } finally {
       clearTimeout(timer);
     }
