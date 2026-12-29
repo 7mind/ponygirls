@@ -1,9 +1,9 @@
-import type { ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
-import { CURSOR_MARKER, Editor, matchesKey, Key, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Focusable, type TuiMouseEvent } from '@earendil-works/pi-tui';
-import { BORDER_ORDER, CustomViewToggle, HINT, KEY, borderBadge, borderBadgeCompact, cutText, fit, fitRight, formatAgo, formatCount, frameRule, frameTitle, keyHints, PanelLayout, type BorderBadge, type Fact, type FactsState, type FrameTitle, type KeyHint, type PanelParts, type PonySummary, type UiTheme } from '@ponygirls/pi-ui';
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
+import { CURSOR_MARKER, Editor, matchesKey, Key, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Focusable, type TuiMouseEvent } from '@earendil-works/pi-tui';
+import { BORDER_ORDER, CustomViewToggle, HINT, KEY, MARKER_WIDTH, borderBadge, borderBadgeCompact, cutText, fit, fitRight, formatAgo, formatCount, frameRule, frameTitle, keyHints, listRow, PanelLayout, type BorderBadge, type Fact, type FactsState, type FrameTitle, type KeyHint, type PanelParts, type PonySummary, type UiTheme } from '@ponygirls/pi-ui';
 import type { Checkpoint } from './report.ts';
 import { checkpoints as collectCheckpoints, REPORT_TYPE } from './report.ts';
-import { checkpointBlocks, currentBlocks, currentSummary, reportContent, historyContent, terminalText } from './presentation.ts';
+import { checkpointBlocks, currentBlocks, currentSummary, reportContent, historyContent, terminalText, projectContent, projectLines, projectTitle, type ProjectSnapshot } from './presentation.ts';
 import { EMPTY_SET, type CurrentSet } from './current.ts';
 import { commentNodes, commentText, sameNode, type CommentDraft, type CommentNode, type SavedComment, type ShownComment } from './comments.ts';
 import { policyText } from './policy.ts';
@@ -12,6 +12,7 @@ import type { EffectivePreferences } from './preferences.ts';
 export const BADGE_GLYPH = '🐦';
 export const REPORTS_SHORTCUT = { key: 'ctrl+alt+c', label: '⌃⌥C' } as const;
 const PI_CHROME = 2;
+const TITLE_RULE_WIDTH = 6;
 const NODE_GUTTER = 2;
 const MAX_EDITOR_ROWS = 6;
 const MAX_INFO_ROWS = 2;
@@ -51,11 +52,11 @@ function buildColumns(totalWidth: number): Column[] {
   const idxCol: Column = { header: '#', width: 3, align: 'right' };
   const objCol: Column = { header: 'Objs', width: 4, align: 'right' };
   const statusCol: Column = { header: 'Status', width: 8, align: 'left' };
-  const markerWidth = 2;
+  const minRequestWidth = 8;
   const gapWidth = 3;
   const nGaps = 3;
-  const fixed = markerWidth + idxCol.width + objCol.width + statusCol.width + nGaps * gapWidth;
-  const reqWidth = Math.max(12, totalWidth - fixed);
+  const fixed = MARKER_WIDTH + idxCol.width + objCol.width + statusCol.width + nGaps * gapWidth;
+  const reqWidth = Math.max(minRequestWidth, totalWidth - fixed);
   return [idxCol, { header: 'Request ID', width: reqWidth, align: 'left' }, objCol, statusCol];
 }
 
@@ -67,21 +68,16 @@ interface TableRow { cells: string[]; selected: boolean }
 
 function tableLines(theme: UiTheme, columns: readonly Column[], rows: readonly TableRow[], width: number): string[] {
   const sep = ' │ ';
-  const headerLine = theme.fg('dim', columns.map(c => renderCell(c.header, c.width, c.align)).join(sep));
-  const ruleLine = theme.fg('dim', columns.map(c => '─'.repeat(c.width)).join('─┼─'));
+  const headerLine = columns.map(c => renderCell(c.header, c.width, c.align)).join(sep);
+  const ruleLine = columns.map(c => '─'.repeat(c.width)).join('─┼─');
+  const header = [headerLine, ruleLine].map(line => theme.fg('dim', stripTerminalSequences(truncateToWidth(`  ${line}`, width, ''))));
   const dataLines = rows.map((row, ri) => {
     const line = columns.map((col, ci) => renderCell(row.cells[ci] ?? '', col.width, col.align)).join(sep);
-    const marker = row.selected ? `${theme.fg('accent', '▌')} ` : '  ';
-    let styled = `${marker}${line}`;
-    styled = truncateToWidth(styled, width, '…');
-    if (row.selected) {
-      styled = theme.bg('selectedBg', theme.bold(styled));
-    } else if (ri % 2 === 1) {
-      styled = theme.bg('toolPendingBg', styled + ' '.repeat(Math.max(0, width - visibleWidth(styled))));
-    }
-    return styled;
+    const styled = listRow(theme, width, line, row.selected);
+    if (row.selected || ri % 2 === 0) return styled;
+    return theme.bg('toolPendingBg', styled + ' '.repeat(Math.max(0, width - visibleWidth(styled))));
   });
-  return [`  ${headerLine}`, `  ${ruleLine}`, ...dataLines];
+  return [...header, ...dataLines];
 }
 
 /**
@@ -111,7 +107,26 @@ interface CheckpointItem {
 }
 /** The first row of the report list once the branch has a current set: what its entries are now, not a saved answer. */
 interface CurrentItem { kind: 'current'; set: CurrentSet }
-type TableItem = CheckpointItem | CurrentItem;
+interface ProjectSource {
+  read(): ProjectSnapshot | undefined;
+  subscribe(changed: () => void): () => void;
+}
+function projectCall<T>(ctx: ExtensionContext, run: () => T): T | undefined {
+  try { return run(); }
+  catch (error) {
+    ctx.ui.notify(terminalText(`Cuckoo project source: ${String(error)}`), 'error');
+    return undefined;
+  }
+}
+function readProject(ctx: ExtensionContext, source: ProjectSource | undefined): ProjectSnapshot | undefined {
+  if (source === undefined) return undefined;
+  return projectCall(ctx, () => {
+    const snapshot = source.read();
+    return snapshot === undefined ? undefined : projectContent(snapshot);
+  });
+}
+interface ProjectItem { kind: 'project'; snapshot: ProjectSnapshot }
+type TableItem = CheckpointItem | CurrentItem | ProjectItem;
 const CURRENT_TITLE = 'Current set';
 /** What the comment keys say on the row of the current set: comments belong to the saved report they were made on. */
 const COMMENTS_ON_CHECKPOINTS = 'Comments are made on a saved checkpoint: select one in the list.';
@@ -186,17 +201,38 @@ export class CuckooView {
   private readonly inquire: (ctx: ExtensionContext) => void;
   private readonly comments: CommentHost;
   private readonly now: () => number;
+  private readonly events?: ExtensionAPI['events'];
   private lastReports: readonly Checkpoint[] = [];
   private lastCurrent: CurrentSet = EMPTY_SET;
   private lastFault: string | null = null;
   private lastEnabled = false;
   /** `now` is the clock the ages in the current set are counted from. */
-  constructor(inquire: (ctx: ExtensionContext) => void, comments: CommentHost, now: () => number) { this.inquire = inquire; this.comments = comments; this.now = now; }
+  constructor(inquire: (ctx: ExtensionContext) => void, comments: CommentHost, now: () => number, events?: ExtensionAPI['events']) {
+    this.inquire = inquire; this.comments = comments; this.now = now; this.events = events;
+  }
+
+  private projectSource(ctx: ExtensionContext): ProjectSource | undefined {
+    if (this.events === undefined) return undefined;
+    const sources: ProjectSource[] = [];
+    const discovered = projectCall(ctx, () => {
+      this.events!.emit('ponygirls-cuckoo:project:v1', {
+        cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId(), accept(source: ProjectSource) { sources.push(source); },
+      });
+      return true;
+    });
+    if (!discovered) return undefined;
+    if (sources.length > 1) {
+      ctx.ui.notify('Cuckoo: multiple project sources responded. Project details are hidden.', 'warning');
+      return undefined;
+    }
+    return sources[0];
+  }
 
   /** `current` is the current set of the branch the reports are from; without numbered reports or edits it has no row. */
   async showReports(ctx: ExtensionContext, reports: readonly Checkpoint[], intro: string, current: CurrentSet): Promise<void> {
     if (ctx.mode !== 'tui' || !ctx.hasUI) {
-      ctx.ui.notify(terminalText(reportContent(reports, intro, this.comments.saved(ctx, 'branch'), current, this.now()).plain), 'info');
+      const project = readProject(ctx, this.projectSource(ctx));
+      ctx.ui.notify(terminalText(reportContent(reports, intro, this.comments.saved(ctx, 'branch'), current, this.now(), project).plain), 'info');
       return;
     }
     const items: TableItem[] = [...(current.events === 0 ? [] : [{ kind: 'current' as const, set: current }]), ...[...reports].reverse().map((r): TableItem => ({
@@ -234,7 +270,7 @@ export class CuckooView {
 
   private async showTable(
     ctx: ExtensionContext,
-    opts: { title: string; noun: ItemNoun; items: readonly TableItem[]; intro: string; emptyMessage: string; commentScope: CommentScope },
+    opts: { title: string; noun: ItemNoun; items: TableItem[]; intro: string; emptyMessage: string; commentScope: CommentScope },
   ): Promise<void> {
     if (!this.active) return;
     let requested = false;
@@ -243,6 +279,16 @@ export class CuckooView {
     const closeReason = (): PanelClose => !this.active ? 'shutdown' : requested ? 'inquire' : 'close';
     await this.pane.toggle(ctx.ui, (tui, theme, keys, done) => {
       const state = { selectedIndex: 0, topRow: 0, scrollOffset: 0, node: null as number | null, focus: 'list' as Focus };
+      const source = opts.noun === 'checkpoint' ? this.projectSource(ctx) : undefined;
+      const projectIndex = opts.items[0]?.kind === 'current' ? 1 : 0;
+      function updateProject(): ProjectSnapshot | undefined {
+        const next = readProject(ctx, source);
+        if (opts.items[projectIndex]?.kind === 'project') opts.items.splice(projectIndex, 1);
+        if (opts.items.length && next) opts.items.splice(projectIndex, 0, { kind: 'project', snapshot: next });
+        return next;
+      }
+      let project = updateProject();
+      let closed = false;
       // Comments made in this panel; persisted together when it closes.
       const staged: CommentDraft[] = [];
       let saved: readonly SavedComment[] = [];
@@ -320,6 +366,8 @@ export class CuckooView {
 
         /** Every close path ends here: nothing typed in this panel is dropped silently. */
         dispose(): void {
+          closed = true;
+          if (unsubscribe) projectCall(ctx, unsubscribe);
           const open = draft;
           draft = null;
           if (open !== null) {
@@ -414,6 +462,7 @@ export class CuckooView {
         }
 
         private moveNode(direction: 1 | -1): void {
+          if (project && (!opts.items.length || opts.items[state.selectedIndex].kind === 'project')) return;
           const nodes = this.currentNodes();
           const current = this.nodeFromView(direction);
           if (current === null) { notice = 'This checkpoint has no rule, objective or answer to select.'; return; }
@@ -493,6 +542,7 @@ export class CuckooView {
 
         private startComment(): void {
           const item = opts.items[state.selectedIndex];
+          if (item?.kind === 'project' || (item === undefined && project)) return;
           if (item !== undefined && item.kind === 'current') { notice = COMMENTS_ON_CHECKPOINTS; return; }
           const index = this.nodeFromView(1);
           if (item === undefined || index === null) { notice = 'This checkpoint has no rule, objective or answer to comment on.'; return; }
@@ -521,6 +571,7 @@ export class CuckooView {
 
         private removeStaged(): void {
           const item = opts.items[state.selectedIndex];
+          if (item?.kind === 'project' || (item === undefined && project)) return;
           if (item !== undefined && item.kind === 'current') { notice = COMMENTS_ON_CHECKPOINTS; return; }
           const node = state.node === null ? undefined : this.selectedNodes()[state.node];
           if (item === undefined || node === undefined) { notice = 'Select an item with tab first.'; return; }
@@ -562,11 +613,11 @@ export class CuckooView {
         /** The keys that act in the current state. */
         private hints(): KeyHint[] {
           const inquire: KeyHint = { key: 'i', action: 'inquire now' };
-          if (opts.items.length === 0) return [inquire, HINT.close];
+          if (opts.items.length === 0) return project ? [HINT.scroll, HINT.page, inquire, HINT.close] : [inquire, HINT.close];
           const hasItems = this.hasItems();
           // The comment keys act on the items of a saved report; the current set, whose entries can be walked, takes none.
           const selected = opts.items[state.selectedIndex];
-          const comment: KeyHint[] = selected.kind === 'current' ? [] : [
+          const comment: KeyHint[] = selected.kind !== 'checkpoint' ? [] : [
             ...(hasItems ? [{ key: 'c', action: 'comment' }] : []),
             ...(staged.length === 0 ? [] : [{ key: 'x', action: 'remove new comment' }]),
           ];
@@ -630,6 +681,7 @@ export class CuckooView {
             const bodyLines: string[] = [];
             for (const line of errorLines) bodyLines.push(...wrapTextWithAnsi(line, w));
             bodyLines.push('', emptyLine);
+            if (project) bodyLines.push('', projectTitle(theme, w, project), ...projectLines(theme, w, project), '');
             for (const line of statusLines) bodyLines.push(...wrapTextWithAnsi(line, w));
             return { parts: { header: [frameTitle(theme, w, { title: opts.title }, 'none').line], body: bodyLines, footer }, titles: [], nodes: [] };
           }
@@ -649,6 +701,13 @@ export class CuckooView {
             const rows: TableRow[] = [];
             for (let i = state.topRow; i < visibleEnd && i < total; i++) {
               const item = opts.items[i];
+              if (item.kind === 'project') {
+                const { label, summary, counts, stale } = item.snapshot;
+                const detail = summary + (counts === '' ? '' : theme.fg('muted', ` · ${counts}`));
+                const status = stale ? theme.fg('muted', 'stale') : 'project';
+                rows.push({ cells: [label, visibleWidth(detail) <= columns[1].width ? detail : summary, '·', status], selected: i === state.selectedIndex });
+                continue;
+              }
               if (item.kind === 'current') {
                 rows.push({ cells: ['now', 'objectives and rules as the model last stated them', String(activeObjectives(item.set)), 'current'], selected: i === state.selectedIndex });
                 continue;
@@ -667,15 +726,21 @@ export class CuckooView {
             // Which rows of a longer list are shown; the pane's name outlasts it at narrow widths.
             const shownRows = total > maxRows ? [{ title: opts.title, meta: `${state.topRow + 1}–${visibleEnd} of ${total}` }] : [];
             header.push(fittingTitle(theme, w, [...shownRows, { title: opts.title }]), ...tableLines(theme, columns, rows, w));
-            titles.push(selectedItem.kind === 'current' ? CURRENT_TITLE : `${ITEM_TITLE[opts.noun]} ${ordinal}`);
+            if (selectedItem.kind !== 'project') titles.push(selectedItem.kind === 'current' ? CURRENT_TITLE : `${ITEM_TITLE[opts.noun]} ${ordinal}`);
           } else if (selectedItem.kind === 'current') {
             titles.push(`Cuckoo ${CURRENT_TITLE.toLowerCase()}`, CURRENT_TITLE);
-          } else {
+          } else if (selectedItem.kind === 'checkpoint') {
             // The table that numbers the rows is hidden, so the title says which one of how many this is.
             titles.push(`Cuckoo ${opts.noun} ${ordinal} of ${savedCount}`, `${ITEM_TITLE[opts.noun]} ${ordinal} of ${savedCount}`);
           }
 
           // Detail: one muted line about the selected row, then its blocks; `item` marks the lines of one selectable item.
+          if (selectedItem.kind === 'project') {
+            titles.push(projectTitle(theme, w - TITLE_RULE_WIDTH, selectedItem.snapshot));
+            const body = [...errorLines.flatMap(line => wrapTextWithAnsi(line, w)), ...projectLines(theme, w, selectedItem.snapshot),
+              '', ...statusLines.flatMap(line => wrapTextWithAnsi(line, w))];
+            return { parts: { header, body, footer }, titles, nodes: [] };
+          }
           const blockWidth = Math.max(20, w - 2 * NODE_GUTTER);
           let lead: string;
           let blocks: readonly { readonly item: boolean; readonly lines: readonly string[] }[];
@@ -764,7 +829,7 @@ export class CuckooView {
           const up = matchesKey(data, Key.up) || data === 'k';
           const down = matchesKey(data, Key.down) || data === 'j';
 
-          if (state.focus === 'report' && (up || down)) {
+          if ((state.focus === 'report' || (total === 0 && project)) && (up || down)) {
             this.stepItem(up ? -1 : 1);
             tui.requestRender();
             return;
@@ -856,6 +921,21 @@ export class CuckooView {
         }
       })();
 
+      const unsubscribe = source && projectCall(ctx, () => source.subscribe(() => {
+        if (closed) return;
+        // Only the project row can change. Keep the exact native row, draft and node across insertions.
+        const selected = opts.items[state.selectedIndex];
+        const previous = project;
+        project = updateProject();
+        if (selected && selected.kind !== 'project') state.selectedIndex = opts.items.indexOf(selected);
+        else if (previous && !project) {
+          state.selectedIndex = 0;
+          state.focus = 'list';
+          state.scrollOffset = 0;
+          panel.bodyScroll.scrollToStart();
+        }
+        tui.requestRender();
+      }));
       return panel;
     });
     if (requested && this.active) this.inquire(ctx);

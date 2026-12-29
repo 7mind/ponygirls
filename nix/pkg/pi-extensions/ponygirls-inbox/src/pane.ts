@@ -5,7 +5,7 @@ import {
   type Component, type DefaultTextStyle, type Focusable, type MarkdownTheme, type TUI,
 } from "@earendil-works/pi-tui";
 import { HINT, KEY, MARKER_WIDTH, PanelLayout, type PanelParts, ctrlKey, fit as fitCell, frameRule, frameTitle, keyHints, listRow, type KeyHint, type UiFg } from "@ponygirls/pi-ui";
-import { blockerOf, isOpen, isWaiting, type Answer, type DiscussionUpdate, type InboxItem, type ItemStatus, type Resolution } from "./store.ts";
+import { InboxStoreError, blockerOf, isOpen, isWaiting, type Answer, type DiscussionUpdate, type InboxItem, type ItemStatus, type Resolution } from "./store.ts";
 import { relativeTime } from "./time.ts";
 
 /** What the user means to do with an item. */
@@ -22,6 +22,7 @@ const SAVE_MESSAGE: Readonly<Record<Intent, string>> = {
 };
 const draftKey = (id: string, intent: Intent): string => `${id} ${intent}`;
 const isDiscussionEditor = (intent: Intent): boolean => intent === "comment" || intent === "block";
+const canResume = (base: InboxItem, item: InboxItem, intent: Intent): boolean => base.revision === item.revision || isDiscussionEditor(intent);
 /** The ages of these instants as a frame at `now` writes them: it differs exactly when one of them reads differently. */
 const ageTexts = (instants: readonly string[], now: number): string => instants.map((instant) => relativeTime(instant, now)).join("\n");
 
@@ -214,7 +215,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
   private exitArmed = false;
   /** Set when the chosen option moved: the next frame scrolls it into view. */
   private revealChoice = false;
-  private notice = "";
+  private notice: string | { kind: "conflict" } | { kind: "retained"; base: InboxItem; intent: EditorIntent } = "";
   private loadError = "";
   private hasFocus = false;
   private markdownTheme: MarkdownTheme;
@@ -304,7 +305,9 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
   private keepSelection(index: number): void {
     const list = this.visible();
     if (list.some((d) => d.id === this.selectedId)) return;
-    this.selectedId = list[Math.min(index, list.length - 1)]?.id ?? null;
+    const next = list[Math.min(index, list.length - 1)]?.id ?? null;
+    if (this.selectedId !== next) this.clearResume();
+    this.selectedId = next;
     if (!this.draft) this.scroll = 0;
   }
 
@@ -362,7 +365,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       // A draft for another outcome of the same item is kept beside this one, not used here.
       const key = draftKey(item.id, intent), retained = this.callbacks.retainedDrafts.get(key);
       if (retained !== undefined) {
-        if (retained.base.revision === item.revision || isDiscussionEditor(intent)) {
+        if (canResume(retained.base, item, intent)) {
           this.draft.base = retained.base;
           this.draft.text = retained.text;
         } else this.callbacks.retainedDrafts.delete(key);
@@ -469,7 +472,12 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       this.refresh();
       const settled = draft.intent === "answer" || draft.intent === "done";
       if (isOpen(draft.base.status) && settled && !this.loadError && !this.items.some(isWaiting)) this.callbacks.close();
-    } catch (error) { this.notice = `Save failed; draft retained: ${String(error)}`; }
+    } catch (error) {
+      if (draft.mode === "editor" && error instanceof InboxStoreError && (error.code === "conflict" || error.code === "not_found")) {
+        this.refresh();
+        this.notice = { kind: "conflict" };
+      } else this.notice = `Save failed; draft retained: ${error instanceof Error ? error.message : String(error)}`;
+    }
   }
 
   /** Marks an answer viewed or unread: no text and nothing to undo but the opposite key, so it is saved at once. */
@@ -516,6 +524,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     const text = this.editor!.getExpandedText();
     const safe = sanitize(text);
     if (safe !== text) this.editor!.setText(safe);
+    if (typeof this.notice !== "string" && this.notice.kind === "conflict" && safe !== this.draft!.text) this.notice = "";
   }
 
   /** Moves the detail by lines or by pages, within its length. */
@@ -548,11 +557,8 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       }
       this.exitArmed = false;
       if (cancel) {
-        const key = DRAFT_KEYS[this.draft.intent as EditorIntent];
-        const latest = this.latest();
-        const blockerClosed = this.draft.intent === "block" && latest !== undefined && !isOpen(latest.status);
         this.notice = this.draft.mode !== "editor" ? "Draft discarded." : !this.retainDraft() ? ""
-          : blockerClosed ? "Draft kept until the item is open again." : `Draft kept. Press ${key} to resume.`;
+          : { kind: "retained", base: this.draft.base, intent: this.draft.intent as EditorIntent };
         // A choice was made where the options stand: discarding it leaves the view where it is.
         const scroll = this.draft.mode === "choice" ? this.scroll : 0;
         this.resetDraft();
@@ -587,6 +593,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       return;
     }
     const item = this.current();
+    const { all, sort, selectedId } = this;
     const question = item?.kind === "question" ? item : undefined;
     const answer = item?.kind === "answer" ? item : undefined;
     if (cancel && this.all && !this.detail && this.query !== "") { this.query = ""; this.keepSelection(0); this.scroll = 0; }
@@ -629,6 +636,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       else if (matchesKey(data, Key.end)) this.scroll = Math.max(0, this.detailLength - this.detailRows);
       else { unbound(); return; }
     }
+    if (this.searching || this.all !== all || this.sort !== sort || this.selectedId !== selectedId) this.clearResume();
     this.redraw();
   }
 
@@ -763,6 +771,38 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     return this.viewport(rendered.lines, rows);
   }
 
+  private clearResume(): void {
+    if (typeof this.notice !== "string" && this.notice.kind === "retained") this.notice = "";
+  }
+
+  private draftWarning(): string {
+    const notice = this.notice;
+    if (typeof notice === "string") {
+      if (!this.changed()) return notice;
+      const separator = !notice ? "" : /[.!?]$/.test(notice) ? " " : ". ";
+      const change = this.latest()
+        ? `Changed elsewhere; draft kept. ${REBASE_KEY} adopts latest revision.`
+        : `${this.draft!.base.id} no longer exists; draft kept.`;
+      return `${notice}${separator}${change}`;
+    }
+    if (notice.kind === "conflict") {
+      const reason = this.latest() ? `changed elsewhere. ${REBASE_KEY} adopts latest revision.` : "no longer exists.";
+      return `Save failed; draft retained: ${this.draft!.base.id} ${reason}`;
+    }
+    const { base, intent } = notice;
+    const id = base.id, latest = this.items.find(item => item.id === id);
+    if (!latest) return `${id} no longer exists; draft cannot be resumed.`;
+    if (!canResume(base, latest, intent)) return `${id} changed elsewhere; draft cannot be resumed.`;
+    if (intent === "block" && !isOpen(latest.status)) {
+      return this.selectedId === id ? "Draft kept until the item is open again." : `Draft kept for ${id} until ${id} is open again.`;
+    }
+    const key = DRAFT_KEYS[intent];
+    if (this.selectedId === id) return `Draft kept. Press ${key} to resume.`;
+    return this.visible().some(item => item.id === id) ? `Draft kept for ${id}. Select ${id} and press ${key} to resume.`
+      : this.all ? `Draft kept for ${id}. Clear search and press ${key} on ${id} to resume.`
+      : `Draft kept for ${id} (in all). Press ${key} on ${id} to resume.`;
+  }
+
   private renderParts(width: number): PanelParts {
     if (!this.isMeasuring) this.refresh();
     const w = Math.max(0, Math.floor(width)), height = Math.max(0, Math.floor(this.height(this.getHeight())));
@@ -773,10 +813,17 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     const dim = (s: string) => this.theme.fg("dim", s);
     const draft = this.draft, d = draft?.base ?? this.current();
     const choice = draft?.mode === "choice" ? draft.choice : null;
-    const warning = [this.exitArmed ? `Press ${KEY.esc} again to leave. Draft will be kept.` : "", this.loadError, this.notice,
-      choice !== null ? `Option ${choice + 1} chosen. ${SAVE_KEY} saves it as the answer; e edits it first.` : "",
-      this.changed() ? `Changed elsewhere; draft kept. ${REBASE_KEY} adopts latest revision.` : ""].filter(Boolean).join(" ");
-    const hints: (readonly KeyHint[])[] = draft?.mode === "editor" ? [editorHints(draft.base), REBASE_HINTS]
+    const latest = draft?.mode === "editor" ? this.latest() : undefined;
+    let warning: string;
+    if (this.exitArmed && draft && (!latest || !canResume(draft.base, latest, draft.intent))) {
+      const reason = latest ? "Changed elsewhere" : this.loadError ? "Item no longer exists" : `${draft.base.id} no longer exists`;
+      const action = latest && !this.loadError ? `, or ${REBASE_KEY} to adopt latest.` : ".";
+      warning = `${this.loadError ? "Cannot load the inbox. " : ""}${reason}; draft cannot be resumed after leaving. Press ${KEY.esc} again to leave${action}`;
+    } else {
+      warning = [this.exitArmed ? `Press ${KEY.esc} again to leave. Draft will be kept.` : "", this.loadError, this.draftWarning(),
+        choice !== null ? `Option ${choice + 1} chosen. ${SAVE_KEY} saves it as the answer; e edits it first.` : ""].filter(Boolean).join(" ");
+    }
+    const hints: (readonly KeyHint[])[] = draft?.mode === "editor" ? [editorHints(draft.base), !latest || (this.exitArmed && !!this.loadError) ? [] : REBASE_HINTS]
       : draft?.mode === "choice" ? [CHOICE_HINTS]
       : draft ? [[{ key: SAVE_KEY, action: `confirm ${draft.intent}` }, { key: KEY.esc, action: "cancel" }]]
       : this.searching ? [SEARCH_HINTS]

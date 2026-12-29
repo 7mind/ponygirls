@@ -82,6 +82,8 @@ export type InboxItem = DecisionItem | Answer;
 
 export const isDecision = (item: InboxItem): item is DecisionItem => item.kind !== "answer";
 
+export type QuestionRevision = Pick<Question, "id" | "revision">;
+
 export interface AskInput {
 	question: string;
 	context: string;
@@ -135,6 +137,8 @@ export interface InboxStore {
 	get(project: string, id: string): InboxItem;
 	/** The first ask for (project, sessionId, toolCallId) wins, even after resolution. */
 	ask(project: string, input: AskInput): Question;
+	/** Replay the first ask by origin, or insert only if the named project question still has this public revision. */
+	askIfUnchanged(project: string, input: AskInput, guard: QuestionRevision): Question;
 	/** The first request for (project, sessionId, toolCallId) wins, even after resolution. */
 	request(project: string, input: RequestInput): OperatorAction;
 	/** The first pose for (project, sessionId, toolCallId) wins. */
@@ -323,6 +327,18 @@ function validateRevision(revision: number): void {
 	}
 }
 
+export function questionId(id: string): string {
+	if (parseItemId(id).kind !== "question") throw new InboxStoreError("validation", "Expected a question ID");
+	return id;
+}
+
+function questionRevision(guard: QuestionRevision): QuestionRevision {
+	if (!guard || typeof guard !== "object" || Array.isArray(guard)) throw new InboxStoreError("validation", "A question revision is required");
+	const { id, revision } = guard;
+	validateRevision(revision);
+	return { id: questionId(id), revision };
+}
+
 function validateQuestionState(status: unknown, answer: unknown): void {
 	if (status === "answered") text(answer, "answer", INBOX_LIMITS.answer, true);
 	else if ((status !== "pending" && status !== "dismissed") || answer !== null) {
@@ -508,11 +524,21 @@ export class MemoryInboxStore implements InboxStore {
 	}
 
 	ask(project: string, input: AskInput): Question {
+		return this.askOnce(project, input, null);
+	}
+
+	askIfUnchanged(project: string, input: AskInput, guard: QuestionRevision): Question {
+		this.ensureOpen();
+		return this.askOnce(project, input, questionRevision(guard));
+	}
+
+	private askOnce(project: string, input: AskInput, guard: QuestionRevision | null): Question {
 		this.ensureOpen();
 		validateAsk(project, input);
 		const questions = this.items(project).question;
 		const existing = questions.find((q) => q.sessionId === input.sessionId && q.toolCallId === input.toolCallId);
 		if (existing) return copy(existing);
+		if (guard !== null) checkRevision(this.get(project, guard.id), guard.revision);
 		const now = new Date().toISOString();
 		const question: Question = {
 			...input, options: [...input.options], recommended: [...input.recommended], kind: "question", id: itemId("question", questions.length + 1),
@@ -982,12 +1008,22 @@ export class RelationalInboxStore implements InboxStore {
 	}
 
 	ask(project: string, input: AskInput): Question {
+		return this.askOnce(project, input, null);
+	}
+
+	askIfUnchanged(project: string, input: AskInput, guard: QuestionRevision): Question {
+		this.ensureOpen();
+		return this.askOnce(project, input, questionRevision(guard));
+	}
+
+	private askOnce(project: string, input: AskInput, guard: QuestionRevision | null): Question {
 		this.ensureOpen();
 		validateAsk(project, input);
 		return this.database.write(() => {
 			const existing = this.database.prepare(`SELECT ${QUESTION_COLUMNS}, activity FROM decisions WHERE project = ? AND session_id = ? AND tool_call_id = ?`)
 				.get(project, input.sessionId, input.toolCallId);
 			if (existing) return questionFromRow(existing);
+			if (guard !== null) checkRevision(this.get(project, guard.id), guard.revision);
 			const number = this.allocate(project, "next_number");
 			const now = new Date().toISOString();
 			this.database.prepare(`INSERT INTO decisions (${QUESTION_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(

@@ -46,6 +46,12 @@ test("nested spawn snapshots scope rather than dropping it or taking a mutable r
   const spawns = sup.runStore.readSince(0, 100).records.filter(r => r.kind === "agent.spawned");
   assert.equal(Object.hasOwn(spawns[0]!.body, "scope"), false);
   assert.deepEqual(spawns[1]!.body.scope, ["src/**"]);
+  const feed = sup.runs("governor", new AbortController().signal, () => true);
+  const child = feed.read(0, 100).events.find(e => e.kind === "agent.spawned" && e.agentId !== parent.agentId);
+  assert.ok(child?.kind === "agent.spawned");
+  assert.equal(child.origin.from, parent.agentId);
+  assert.equal(child.origin.fromTaskRunId, parent.taskRunId);
+  assert.equal(child.shared, true);
 });
 
 test("run summaries retain repair generations, count failures beyond the cap and flag missing outcomes", () => {
@@ -281,6 +287,9 @@ test("gate repair tasks survive generation retirement and only the terminal tree
   const { sup, byAgent, executors } = mkSup({ dir: join(dir, "session"), workspace: new GitWorkspaceManager(), governor: () => ({ ...testGovernor(), cwd: repo }) });
   t.after(() => sup.shutdown());
   const run = await sup.spawn("governor", { ...writer, gate: gateSpec(), scope: [] }, "gate");
+  const feed = sup.runs("governor", new AbortController().signal, () => true);
+  const wakes: number[] = [];
+  feed.subscribe(() => wakes.push(feed.watermark()));
   const w = byAgent(run.agentId)[0]!;
   const reviewer = sup.gateController.inspect(run.taskRunId)!.reviewerId!;
   const task = async (label: string, exitCode: number) => {
@@ -309,6 +318,17 @@ test("gate repair tasks survive generation retirement and only the terminal tree
   await until(() => !!observed(sup, run.taskRunId));
   const facts = observed(sup, run.taskRunId)!;
   assert.deepEqual(facts.tasks, [passed, failed]);
+  const projected = feed.read(0, 256).events;
+  const terminal = projected.find(e => e.kind === "task.terminal");
+  const later = projected.find(e => e.kind === "task.facts");
+  assert.ok(terminal && later && terminal.seq < later.seq);
+  assert.equal(terminal.outcome, "passed");
+  assert.equal(later.taskRunId, run.taskRunId);
+  assert.equal(later.tasks, 2);
+  assert.equal(later.tasksFailed, 1);
+  assert.equal(later.head, base);
+  assert.equal(later.dirty, 1);
+  assert.ok(wakes.some(seq => seq >= later.seq));
   assert.deepEqual(facts.workspace, { base, head: base, dirty: 1, changed: 1, shared: true, outsideScope: ["repair"], outsideOmitted: 0 });
   assert.equal(sup.list("governor").find(v => v.id === run.agentId)!.lastFacts!.tasksFailed, 1);
   assert.deepEqual(terminals(sup, run.taskRunId), ["passed"]);

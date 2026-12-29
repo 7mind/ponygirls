@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import { PostgresInboxStore } from "./postgres.ts";
-import { InboxStoreError, SqliteInboxStore, type RelationalInboxStore } from "./store.ts";
+import { InboxStoreError, SqliteInboxStore, type InboxStore, type RelationalInboxStore } from "./store.ts";
 
 /** This choice belongs to the operator, never to a project or a session entry. */
 export function openInboxStore(sqlitePath: string, postgresConfig: string | undefined): RelationalInboxStore {
@@ -25,8 +25,9 @@ export function inboxOpener(postgresConfig: string | undefined): (path: string) 
 	};
 }
 
-export function storageKey(store: RelationalInboxStore, sqlitePath: string): string {
+export function storageKey(store: InboxStore, sqlitePath: string): string {
 	if (store instanceof PostgresInboxStore) return `postgres:${store.storeIdentity()}`;
+	if (!(store instanceof SqliteInboxStore)) return `memory:${store.storeIdentity()}`;
 	// A database copy also copies its id. Distinguish files at the same path after a restore.
 	const { dev, ino, birthtimeNs } = statSync(sqlitePath, { bigint: true });
 	return `${store.storeIdentity()}:${dev}:${ino}:${birthtimeNs}`;

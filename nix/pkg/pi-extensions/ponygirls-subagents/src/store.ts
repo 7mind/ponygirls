@@ -177,6 +177,7 @@ export interface StoreFailure {
 
 export interface RunStore {
   readonly rootId: string;
+  readonly commits: CommitNotifications;
   /** Latched durability failure; free space alone does not restore write authority. */
   writeFailure(): StoreFailure | null;
   onWriteFailure(listener: () => void): void;
@@ -456,7 +457,35 @@ export class FileJournalArchive implements JournalArchive {
   }
 }
 
+/** Commit notifications are hints. Observers page the durable journal from their own cursor. */
+export class CommitNotifications {
+  private listeners = new Set<() => void>();
+  private queued = false;
+
+  subscribe(wake: () => void): () => void {
+    this.listeners.add(wake);
+    return () => this.listeners.delete(wake);
+  }
+
+  changed(): void {
+    if (this.queued || this.listeners.size === 0) return;
+    this.queued = true;
+    queueMicrotask(() => {
+      this.queued = false;
+      for (const wake of [...this.listeners]) {
+        if (this.listeners.has(wake)) void this.notify(wake);
+      }
+    });
+  }
+
+  private async notify(wake: () => void): Promise<void> {
+    try { await wake(); }
+    catch (error) { console.error("subagents: run observer failed:", error); }
+  }
+}
+
 export class FileRunStore implements RunStore {
+  readonly commits = new CommitNotifications();
   readonly rootId: string;
   private dir: string;
   private journalPath: string;
@@ -551,6 +580,7 @@ export class FileRunStore implements RunStore {
     this.seq = lastSeq;
     this.committedBytes += framed.length;
     for (const record of records) this.index(record);
+    this.commits.changed();
     return records;
   }
 
@@ -749,6 +779,7 @@ export class FileRunStore implements RunStore {
 
 /** Hand-written in-memory dummy sharing the RunStore contract. */
 export class InMemoryRunStore implements RunStore {
+  readonly commits = new CommitNotifications();
   readonly rootId: string;
   private records: JournalRecord[] = [];
   private commands = new Map<string, JournalRecord>();
@@ -769,6 +800,7 @@ export class InMemoryRunStore implements RunStore {
     // it across supervisor instances stays consistent. close() is nominal.
     const record: JournalRecord = { seq: ++this.seq, kind, at: new Date().toISOString(), body };
     this.records.push(record);
+    this.commits.changed();
     return record;
   }
 
@@ -781,6 +813,7 @@ export class InMemoryRunStore implements RunStore {
       if (typeof requestId === "string" && !this.commands.has(requestId)) this.commands.set(requestId, record);
     }
     this.seq += records.length;
+    if (records.length) this.commits.changed();
     return records;
   }
 

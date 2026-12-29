@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, describe, test, type TestContext } from "node:test";
+import { storageKey } from "../src/backend.ts";
 import { PostgresInboxStore } from "../src/postgres.ts";
 import { ownedPostgres } from "./postgres-fixture.ts";
 import { promisify } from "node:util";
@@ -202,6 +203,54 @@ for (const adapter of [
 			assert.deepEqual(store.get("project-a", "Q1"), first);
 			assert.deepEqual(store.list("project-a").map((d) => d.id), ["Q1", "Q2"]);
 		});
+
+		test("a conditional ask checks the public question revision only for a new origin", (t) => {
+			const store = fresh(t);
+			const original = store.ask("a", input());
+			const closed = store.resolve("a", original.id, original.revision, dismissed);
+			const next = input({ toolCallId: "next", question: "Which version?" });
+			const reopened = store.resolve("a", closed.id, closed.revision, pending);
+			const before = store.generation();
+			assert.throws(() => store.askIfUnchanged("a", next, closed), errorCode("conflict"));
+			assert.equal(store.generation(), before);
+			assert.deepEqual(store.list("a"), [reopened]);
+
+			const retired = store.resolve("a", reopened.id, reopened.revision, dismissed);
+			const updated = store.discuss("a", retired.id, retired.revision, { kind: "comment", comment: "See the new requirements" });
+			assert.throws(() => store.askIfUnchanged("a", next, retired), errorCode("conflict"));
+			const created = store.askIfUnchanged("a", next, updated);
+			assert.equal(created.id, "Q2");
+			const saved = store.resolve("a", created.id, created.revision, answered("Latest"));
+			const current = store.resolve("a", updated.id, updated.revision, pending);
+			assert.deepEqual(store.askIfUnchanged("a", next, updated), saved);
+			assert.deepEqual(store.ask("a", next), saved);
+			assert.deepEqual(store.askIfUnchanged("a", input(), closed), current);
+			assert.deepEqual(store.list("a"), [current, saved]);
+		});
+
+		test("a conditional ask requires a question in the same project and a valid revision", (t) => {
+			const store = fresh(t);
+			const foreign = store.ask("b", input());
+			const action = store.request("a", request());
+			const answer = store.pose("a", input());
+			const before = store.generation();
+			assert.throws(() => store.askIfUnchanged("a", input(), foreign), errorCode("not_found"));
+			for (const guard of [action, answer, { id: "Q0", revision: 1 }, { id: "Q1", revision: 0 }]) {
+				assert.throws(() => store.askIfUnchanged("a", input(), guard), errorCode("validation"));
+			}
+			assert.equal(store.generation(), before);
+			assert.deepEqual(store.list("b"), [foreign]);
+			assert.equal(store.ask("a", input()).id, "Q1");
+			store.close();
+			assert.throws(() => store.askIfUnchanged("a", input(), {} as never), errorCode("closed"));
+		});
+
+		if (adapter.name === "MemoryInboxStore") {
+			test("storageKey identifies an in-memory store without touching sqlitePath", () => {
+				const store = new MemoryInboxStore();
+				assert.equal(storageKey(store, "/nonexistent/inbox.sqlite"), `memory:${store.storeIdentity()}`);
+			});
+		}
 
 		test("asks are idempotent by project, session, and tool call, including after answering", (t) => {
 			const store = fresh(t);
@@ -700,6 +749,7 @@ describe("SQLite durability and exact semantics", () => {
 
 	// Sessions started before an upgrade keep running the earlier code on the same file.
 	test("the earlier store and this one share a database: questions both ways, the rest unseen by the earlier one", (t) => {
+		t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-01-01T00:00:00Z") });
 		const path = databasePath(t);
 		const asked = { question: "From before the upgrade?", context: "ctx", options: ["yes", "no"], recommendation: "yes", sessionId: "old", toolCallId: "old-1" };
 		let earlier = new StoreV1(path);
@@ -715,6 +765,7 @@ describe("SQLite durability and exact semantics", () => {
 		earlier = new StoreV1(path);
 		t.after(() => earlier.close());
 		assert.deepEqual(earlier.list("p").map((d) => d.id), ["Q1", "Q2"], "the earlier code reads the questions and ignores what it does not know");
+		t.mock.timers.tick(1_000);
 		assert.equal(earlier.ask("p", { ...asked, toolCallId: "old-2" }).id, "Q3", "one sequence of question numbers for both");
 		const before = store.generation();
 		assert.equal(earlier.resolve("p", "Q2", 1, "answered", "Answered by an old session").revision, 2);
