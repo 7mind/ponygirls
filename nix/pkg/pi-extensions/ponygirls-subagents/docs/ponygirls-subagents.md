@@ -555,8 +555,10 @@ commit by default. To exclude changes merged from another line, use
 `enforceScope: {ref: "refs/heads/main"}`. Supply a full ref, an unambiguous
 short branch or tag name, or a full commit ID, not a revision expression.
 The helper takes Git's merge base with HEAD and reports if Git chose among
-several. An unresolved or ambiguous ref, missing merge base, read error or
-timeout fails the check.
+several. Choose a separate integration line: if the ref points to HEAD or
+a descendant (for example, the writer's own branch), the merge base is HEAD
+and only uncommitted changes count. An unresolved or ambiguous ref, missing
+merge base, read error or timeout fails the check.
 
 The round records the observed HEAD and comparison base, outside count,
 first twenty escaped paths and omitted count. A failed check rules out

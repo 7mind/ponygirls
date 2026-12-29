@@ -61,7 +61,10 @@ test("legacy scope command evidence is byte-identical; followup and retry cannot
   const { agentId, taskRunId } = await h.sup.spawn("governor", { ...writer, gate: { ...gateSpec(), checks: [command] } }, "spawn");
   h.byAgent(agentId)[0]!.settle();
   const panel = await reviewer(h, taskRunId, 0);
-  const evidence = h.store.readSince(0, 100).records.find(r => r.kind === "gate.evidence")!;
+  const { records } = h.store.readSince(0, 100);
+  const registration = records.find(r => r.kind === "gate.registered")!;
+  assert.equal(Object.hasOwn(registration.body.spec as object, "enforceScope"), false);
+  const evidence = records.find(r => r.kind === "gate.evidence")!;
   assert.equal(JSON.stringify(evidence.body), JSON.stringify({ agentId, taskRunId, round: 1, evidence: [{ id: command.id, exitCode: 0, output: stdout }] }));
   await panel.decide(approve("candidate-1"));
   await until(() => h.sup.quiescent(agentId));
@@ -69,6 +72,12 @@ test("legacy scope command evidence is byte-identical; followup and retry cannot
   assert.equal(h.executors.host.specs.length, 2);
   await assert.rejects(h.sup.sendMessage("governor", agentId, "task", "next", { gate }, "followup"), /INVALID: .*scope/);
   await assert.rejects(h.sup.manageGate("governor", { kind: "retry_review", taskRunId, candidateId: "candidate-1", gate }, "retry"), /INVALID: .*scope/);
+  await h.sup.shutdown();
+  const reopened = h.open(h.store);
+  await reopened.sup.recover();
+  assert.deepEqual(terminals(reopened.sup, taskRunId), ["passed"]);
+  assert.deepEqual(scopeResult(reopened, taskRunId), scopeResult(h, taskRunId));
+  assert.equal(reopened.executors.host.specs.length, 0);
 });
 
 type Harness = ReturnType<typeof mkSup>;
