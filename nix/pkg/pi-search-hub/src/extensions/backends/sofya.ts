@@ -7,7 +7,7 @@
  */
 
 import { providerJson, keyedSearch, keyedReader } from "../provider-response.js";
-import { timeoutSignal, providerError } from "../utils.js";
+import { timeoutSignal, providerError, readerError } from "../utils.js";
 import { parseSofya } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
@@ -67,7 +67,7 @@ export const fetchSofya = keyedReader(async (
 	});
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`Sofya fetch ${providerError(response.status, text, apiKey)}`);
+		throw readerError("Sofya fetch", response.status, text, apiKey);
 	}
 	const data = await providerJson(response, apiKey, "reader");
 	const results = Array.isArray(data.results)

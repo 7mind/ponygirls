@@ -77,6 +77,22 @@ export async function providerJson(response: Response, key: string | undefined, 
 	return (role === "search" ? clean(data, redact, "payload") : data) as Record<string, unknown>;
 }
 
+// Reader fallback must not depend on which characters a short key masks.
+export class RedactedProviderError extends Error {
+	readonly authentication: boolean;
+
+	constructor(message: string, original: Error) {
+		super(message);
+		this.authentication = isAuthenticationError(original);
+		if (original.name === "TimeoutError" || original.name === "AbortError") this.name = original.name;
+	}
+}
+
+export function isAuthenticationError(error: Error): boolean {
+	if (error instanceof RedactedProviderError) return error.authentication;
+	return /\b(401|403)\b/.test(error.message) || /unauthorized|forbidden/i.test(error.message);
+}
+
 export async function keyedRequest<T>(key: string | undefined, request: () => Promise<T>): Promise<T> {
 	if (!key) return request();
 	const redact = credentialRedactor(key);
@@ -86,7 +102,7 @@ export async function keyedRequest<T>(key: string | undefined, request: () => Pr
 		const message = error instanceof Error ? error.message : String(error);
 		const safe = redact(message);
 		if (safe === message) throw error;
-		throw new Error(safe);
+		throw new RedactedProviderError(safe, error instanceof Error ? error : new Error(message));
 	}
 }
 

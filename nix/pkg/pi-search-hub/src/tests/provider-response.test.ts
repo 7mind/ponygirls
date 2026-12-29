@@ -9,7 +9,7 @@ import { SearchService } from "../extensions/search-service.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKEND_DEFS } from "../extensions/backends/registry.js";
 import { fetchExaContents, searchExa } from "../extensions/backends/exa.js";
-import { DEFAULT_READER_FALLBACK, fetchWithReader } from "../extensions/readers/dispatch.js";
+import { DEFAULT_READER_FALLBACK, fetchWithFallback, fetchWithReader } from "../extensions/readers/dispatch.js";
 
 const url = "https://example.org/page";
 const key = "fixture12345678+privateTail/A?b=7";
@@ -148,4 +148,18 @@ it("masks numeric echoes in rendered search text and structured results", async 
 	} finally {
 		rmSync(cwd, { recursive: true });
 	}
+});
+
+it.each([
+	{ status: 401, body: "", apiKey: "40" },
+	{ status: 403, body: "", apiKey: "40" },
+	{ status: 400, body: "forbidden", apiKey: "bid" },
+])("never sends a URL to a fallback reader when masking hides authentication failure $status", async ({ status, body, apiKey }) => {
+	const transport = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(body, { status }))
+		.mockResolvedValueOnce(Response.json({ data: { markdown: "fallback" } }));
+	const failure = await fetchWithFallback(url, ["jina", "firecrawl"], {}, undefined, { backends: { jina: { apiKey } } })
+		.catch(error => error);
+	expect(failure).toBeInstanceOf(Error);
+	expect(failure.message).not.toContain(apiKey);
+	expect(transport).toHaveBeenCalledTimes(1);
 });

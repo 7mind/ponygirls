@@ -5,7 +5,7 @@
  */
 
 import { providerJson, keyedSearch, keyedReader } from "../provider-response.js";
-import { timeoutSignal, providerError } from "../utils.js";
+import { timeoutSignal, providerError, readerError } from "../utils.js";
 import { parseFirecrawl } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
@@ -34,7 +34,7 @@ export const fetchFirecrawl = keyedReader(async (
 	});
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`Firecrawl scrape ${providerError(response.status, text, apiKey)}`);
+		throw readerError("Firecrawl scrape", response.status, text, apiKey);
 	}
 	const data = await providerJson(response, apiKey, "reader");
 	const result = data.data as Record<string, unknown> | undefined;

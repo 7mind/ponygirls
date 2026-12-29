@@ -2,7 +2,7 @@
  * Shared utilities for pi-search-hub extension.
  */
 
-import { credentialRedactor } from "./provider-response.js";
+import { credentialRedactor, RedactedProviderError } from "./provider-response.js";
 import { DEFAULT_TIMEOUTS, validateTimeout } from "./engine/policy.js";
 import { join } from "node:path";
 import { readJsonPreferences, withFileLock, writeJsonPreferences } from "@ponygirls/pi-settings";
@@ -343,4 +343,10 @@ export function providerError(status: number, text: string, key: string | undefi
 		// Redact x-api-key / Authorization header values in raw text
 		.replace(/(x-api-key|authorization)\s*:\s*[\w.\/-]{8,}/gi, "$1: [redacted]");
 	return `API error (${status}): ${safe.slice(0, 300)}`;
+}
+
+export function readerError(prefix: string, status: number, text: string, key: string | undefined): Error {
+	const original = new Error(`${prefix} ${sanitizeError(status, text)}`);
+	if (!key) return original;
+	return new RedactedProviderError(`${prefix} ${providerError(status, text, key)}`, original);
 }

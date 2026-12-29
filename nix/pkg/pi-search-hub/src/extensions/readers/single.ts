@@ -6,7 +6,7 @@
 import { resolveTimeouts } from "../engine/policy.js";
 import type { SearchConfig } from "../types.js";
 import { keyedRequest } from "../provider-response.js";
-import { timeoutSignal, providerError, MISSING_KEY_HELP } from "../utils.js";
+import { timeoutSignal, readerError, MISSING_KEY_HELP } from "../utils.js";
 import { resolveBackendKey } from "../credentials.js";
 import { fetchSofya } from "../backends/sofya.js";
 import { fetchFirecrawl } from "../backends/firecrawl.js";
@@ -124,7 +124,7 @@ export async function fetchWithReader(
 
 				if (!response.ok) {
 					const text = await response.text().catch(() => "");
-					throw new Error(`Failed to read ${url}: ${providerError(response.status, text, jinaKey)}`);
+					throw readerError(`Failed to read ${url}:`, response.status, text, jinaKey);
 				}
 
 				// Size guard — refuse oversized payloads before buffering into memory.

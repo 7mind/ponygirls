@@ -575,8 +575,8 @@ are outside the allowlist; `externalTools` in the agent's status shows what
 was granted.
 
 Pages a worker reads are untrusted input. The search package redacts echoes
-of the keys it sends, but cannot redact native providers' credentials by
-value because Pi's registry handles them.
+of the keys it sends, even short keys that also match ordinary text. It cannot
+redact native providers' credentials by value because Pi's registry handles them.
 
 Built-in and declarative `models.json` providers retain live access to the
 approved `~/.pi/agent/auth.json` through `PI_SUBAGENTS_HOST_AGENT_DIR`;

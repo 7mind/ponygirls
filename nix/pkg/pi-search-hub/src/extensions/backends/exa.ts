@@ -4,7 +4,7 @@
  */
 
 import { providerJson, keyedSearch, keyedReader } from "../provider-response.js";
-import { timeoutSignal, providerError, checkExaUsage, incrementExaUsage } from "../utils.js";
+import { timeoutSignal, providerError, readerError, checkExaUsage, incrementExaUsage } from "../utils.js";
 import { parseExa } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
@@ -39,7 +39,7 @@ export const fetchExaContents = keyedReader(async (
 		} catch {
 			// use raw
 		}
-		throw new Error(`Exa contents ${providerError(response.status, detail, apiKey)}`);
+		throw readerError("Exa contents", response.status, detail, apiKey);
 	}
 
 	// Increment usage after successful request
