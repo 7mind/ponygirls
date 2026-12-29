@@ -174,3 +174,19 @@ it.each([
 	expect(failure.message).not.toContain(apiKey);
 	expect(transport).toHaveBeenCalledTimes(1);
 });
+
+it.each([
+	{ apiKey: "ear", body: "Bearer OtherSecret123" },
+	{ apiKey: "a", body: "Bearer abcdefgh12345" },
+	{ apiKey: "token", body: "token=OtherSecret123" },
+])("keeps pattern protection when a request key overlaps $body", async ({ apiKey, body }) => {
+	vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(`rejected: ${body}`, { status: 401 }));
+	const search = searchExa("fixture", 1, apiKey);
+	const read = fetchWithReader(url, "jina", {}, undefined, { backends: { jina: { apiKey } } });
+	for (const failure of await Promise.all([search.catch(error => error), read.catch(error => error)])) {
+		expect(failure).toBeInstanceOf(Error);
+		expect(failure.message).toContain("rejected:");
+		expect(failure.message).not.toContain(apiKey);
+		expect(failure.message).not.toContain("123");
+	}
+});

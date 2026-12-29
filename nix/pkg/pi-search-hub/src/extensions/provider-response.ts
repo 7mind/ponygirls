@@ -1,26 +1,42 @@
 type Redact = (text: string) => string;
 
+type Span = { start: number; end: number };
+
 /** Match literal characters and percent escapes in any mixture. Only the hex
  * digits of an escape consumed by this match are case-insensitive. */
-export function credentialRedactor(key: string): Redact {
+function credentialMatcher(key: string) {
 	// Fetch strips HTTP whitespace from field values. Also cover the token
 	// without padding when it follows the Bearer scheme.
 	const token = key.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
-	if (!token) return text => text;
 	const parts = Array.from(token, literal => ({
 		literal,
 		escape: Array.from(Buffer.from(literal), byte => `%${byte.toString(16).padStart(2, "0")}`).join("").toUpperCase(),
 	}));
-	// A separator outside the HTTP header alphabet cannot join two fragments into another match.
-	const marker = "█";
-	return text => {
-		if (!text.includes("%") && !(token.includes(" ") && text.includes("+"))) return text.replaceAll(token, marker);
-		let result = "";
+	return function* matches(text: string): Generator<Span> {
+		if (!token) return;
+		const special = token.includes(" ") ? /[%+]/g : /%/g;
+		let nextEscape = special.exec(text)?.index ?? Infinity;
+		let nextLiteral = text.indexOf(token);
 		let start = 0;
-		for (let index = 0; index <= text.length - token.length; index++) {
-			if (text[index] !== token[0] && text[index] !== "%") continue;
+		while (start <= text.length - token.length) {
+			// Use native substring search outside the windows where an escape
+			// could participate. One '%' must not slow down a whole page.
+			if (nextEscape < start) {
+				special.lastIndex = start;
+				nextEscape = special.exec(text)?.index ?? Infinity;
+			}
+			if (nextLiteral !== -1 && nextLiteral < start) nextLiteral = text.indexOf(token, start);
+			const firstMixed = nextEscape - token.length + 1;
+			if (nextLiteral !== -1 && nextLiteral < firstMixed) {
+				start = nextLiteral + token.length;
+				yield { start: nextLiteral, end: start };
+				continue;
+			}
+			start = Math.max(start, firstMixed);
+			if (start > text.length - token.length) break;
+			if (text[start] !== token[0] && text[start] !== "%") { start++; continue; }
 			// A literal '%' and a %25 escape can start at the same offset.
-			let positions = new Set([index]);
+			let positions = new Set([start]);
 			for (const { literal, escape } of parts) {
 				const next = new Set<number>();
 				for (const pos of positions) {
@@ -30,13 +46,50 @@ export function credentialRedactor(key: string): Redact {
 				positions = next;
 				if (!positions.size) break;
 			}
-			if (!positions.size) continue;
-			result += text.slice(start, index) + marker;
-			start = Math.max(...positions);
-			index = start - 1;
+			if (!positions.size) { start++; continue; }
+			const end = Math.max(...positions);
+			yield { start, end };
+			start = end;
 		}
-		return start ? result + text.slice(start) : text;
 	};
+}
+
+// A separator outside the HTTP header alphabet cannot join two fragments into another match.
+export function credentialRedactor(key: string): Redact {
+	const matches = credentialMatcher(key);
+	return text => {
+		let result = "";
+		let offset = 0;
+		for (const { start, end } of matches(text)) {
+			result += text.slice(offset, start) + "█";
+			offset = end;
+		}
+		return offset ? result + text.slice(offset) : text;
+	};
+}
+
+/** Match both detectors against the original. Either one can split a match
+ * of the other (a short key in 'Bearer', or a pattern matching half a key). */
+export function redactErrorText(text: string, key: string | undefined, rules: readonly [RegExp, string][]): string {
+	let covered: Uint8Array | undefined;
+	if (key) {
+		for (const { start, end } of credentialMatcher(key)(text)) {
+			covered ??= new Uint8Array(text.length);
+			covered.fill(1, start, end);
+		}
+	}
+	if (!covered) return rules.reduce((safe, [pattern, replacement]) => safe.replace(pattern, replacement), text);
+	for (const [pattern] of rules) {
+		for (const match of text.matchAll(pattern)) covered.fill(1, match.index, match.index + match[0].length);
+	}
+	let safe = "";
+	let offset = 0;
+	for (let start = covered.indexOf(1); start !== -1; start = covered.indexOf(1, offset)) {
+		safe += text.slice(offset, start) + "█";
+		offset = covered.indexOf(0, start);
+		if (offset === -1) return safe;
+	}
+	return safe + text.slice(offset);
 }
 
 // The fresh JSON payload can include arbitrarily deep, unused metadata.

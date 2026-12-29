@@ -2,7 +2,7 @@
  * Shared utilities for pi-search-hub extension.
  */
 
-import { credentialRedactor, RedactedProviderError } from "./provider-response.js";
+import { redactErrorText, RedactedProviderError } from "./provider-response.js";
 import { DEFAULT_TIMEOUTS, validateTimeout } from "./engine/policy.js";
 import { join } from "node:path";
 import { readJsonPreferences, withFileLock, writeJsonPreferences } from "@ponygirls/pi-settings";
@@ -333,15 +333,16 @@ export function sanitizeError(status: number, text: string): string {
 }
 
 export function providerError(status: number, text: string, key: string | undefined): string {
-	const safe = (key ? credentialRedactor(key)(text) : text)
+	const safe = redactErrorText(text, key, [
 		// Redact "Bearer <token>" and "Token <value>" patterns
-		.replace(/(bearer|token)\s+[\w.\/-]{8,}/gi, "$1 [redacted]")
+		[/(bearer|token)\s+[\w.\/-]{8,}/gi, "$1 [redacted]"],
 		// Redact key=value or "key": "value" pairs for known secret keys
-		.replace(/(api[-_]?key|bearer|token|authorization|secret|password)["']?\s*[:=]\s*["']?[\w.\/-]{8,}/gi, "[redacted]")
+		[/(api[-_]?key|bearer|token|authorization|secret|password)["']?\s*[:=]\s*["']?[\w.\/-]{8,}/gi, "[redacted]"],
 		// Redact JSON key-value pairs where the value looks like a key
-		.replace(/"(?:api[-_]?key|apiKey|token|secret|password|bearer)"\s*:\s*"[^"']{8,}"/gi, '"[redacted]"')
+		[/"(?:api[-_]?key|apiKey|token|secret|password|bearer)"\s*:\s*"[^"']{8,}"/gi, '"[redacted]"'],
 		// Redact x-api-key / Authorization header values in raw text
-		.replace(/(x-api-key|authorization)\s*:\s*[\w.\/-]{8,}/gi, "$1: [redacted]");
+		[/(x-api-key|authorization)\s*:\s*[\w.\/-]{8,}/gi, "$1: [redacted]"],
+	]);
 	return `API error (${status}): ${safe.slice(0, 300)}`;
 }
 
