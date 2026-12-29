@@ -106,7 +106,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
     },
   };
   const now = (): number => Date.now();
-  let view = new CuckooView(inquire, commentHost, now);
+  let view = new CuckooView(inquire, commentHost, now, pi.events);
   let settingsView = new CuckooSettingsView();
   let questionsView = new CuckooQuestionsView();
   let manualRequested = false;
@@ -384,7 +384,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
     settingsView.dispose(); settingsView = new CuckooSettingsView();
     questionsView.dispose(); questionsView = new CuckooQuestionsView();
     manualRequested = false;
-    view = new CuckooView(inquire, commentHost, now);
+    view = new CuckooView(inquire, commentHost, now, pi.events);
     try { cancel(ctx, 'Checkpoint interrupted by reload or session replacement; no automatic retry'); } catch (error) { warn(ctx, error); }
     refresh(ctx);
   });

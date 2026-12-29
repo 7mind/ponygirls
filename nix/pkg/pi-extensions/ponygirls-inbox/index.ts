@@ -8,8 +8,8 @@ import { FileTogglePreferenceStore, FileProjectTogglePreferenceStore, SharedScop
 import { Box, Container, Markdown, Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, cutText, formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type BorderBadge, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { projectDisplayName, resolveProject } from "./src/project.ts";
-import { inboxOpener } from "./src/backend.ts";
-import { INBOX_LIMITS, InboxStoreError, awaitsMarker, blockerOf, isDecision, isWaiting, parseItemId, type Answer, type DiscussionUpdate, type InboxItem, type InboxStore, type MarkedAction, type Resolution } from "./src/store.ts";
+import { inboxOpener, storageKey } from "./src/backend.ts";
+import { INBOX_LIMITS, InboxStoreError, awaitsMarker, blockerOf, isDecision, isWaiting, parseItemId, type Answer, type AskInput, type DiscussionUpdate, type InboxItem, type InboxStore, type MarkedAction, type Question, type Resolution } from "./src/store.ts";
 import { assistantTextBefore, locateQuestion, questionPrefix, type BranchEntry } from "./src/anchor.ts";
 import { InboxPane, type RetainedDrafts } from "./src/pane.ts";
 import { contextLine, summarizeContext } from "./src/context.ts";
@@ -125,6 +125,7 @@ interface Snapshot {
 }
 
 interface Binding {
+  identity: symbol;
   ctx: ExtensionContext;
   project: string;
   sessionId: string;
@@ -144,6 +145,32 @@ interface Binding {
   retainedDrafts: RetainedDrafts;
   badge: BadgeRegistration | null;
   failure: string | null;
+}
+
+interface ProjectQuestions {
+  readonly project: string;
+  readonly storageKey: string;
+  generation(): string;
+  list(): Question[];
+  get(id: string): Question;
+  ask(input: AskInput): Question;
+  resolve(id: string, revision: number, resolution: Extract<Resolution, { status: "answered" | "dismissed" }>): Question;
+}
+
+interface QuestionsRequest {
+  cwd: string;
+  sessionId: string;
+  accept(api: { projectFor(directory: string): string; questions(): ProjectQuestions }): void;
+}
+
+function questionId(id: string): string {
+  if (parseItemId(id).kind !== "question") throw new InboxStoreError("validation", "Expected a question ID");
+  return id;
+}
+
+function questionOf(item: InboxItem): Question {
+  if (item.kind !== "question") throw new InboxStoreError("schema", "Expected a stored question");
+  return item;
 }
 
 /** The tool's actions, and for each the arguments it takes. Every other argument of a call is refused. */
@@ -231,6 +258,8 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     customType: SESSION_SETTING_TYPE, global: deps.preferences, projectStore: path => new FileProjectTogglePreferenceStore(path) });
   let settingsView = new ScopedSettingsView();
   let binding: Binding | null = null;
+  // A consumer can request questions before our session_start, even on a reload with the same session ID.
+  let nextBinding = Symbol();
   let settings: SettingsMode = { kind: "fault", message: "settings not loaded" };
   let visible = false;
   let settingsWarning: string | null = null;
@@ -440,6 +469,45 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     return b;
   };
 
+  pi.events.on("ponygirls-inbox:questions:v1", value => {
+    const request = value as Partial<QuestionsRequest> | null;
+    if (!request || typeof request.accept !== "function" || typeof request.cwd !== "string" || typeof request.sessionId !== "string") return;
+    const { cwd, sessionId } = request;
+    const identity = binding === null ? nextBinding : binding.identity;
+    const bound = (): Binding => {
+      if (binding === null || binding.identity !== identity || binding.sessionId !== sessionId || binding.ctx.cwd !== cwd || current(binding.ctx) !== binding) {
+        throw new Error("Inbox is not active for this session; /reload");
+      }
+      return binding;
+    };
+    let questions: ProjectQuestions | undefined;
+    request.accept({
+      projectFor(directory) {
+        if (identity !== nextBinding) bound();
+        return deps.projectFor(directory);
+      },
+      questions() {
+        const { project } = bound();
+        const store = () => storeFor(bound());
+        return questions ??= {
+          project, storageKey: storageKey(store(), deps.databasePath),
+          generation: () => store().generation(),
+          list: () => store().list(project).filter(item => item.kind === "question"),
+          get: id => questionOf(store().get(project, questionId(id))),
+          ask: input => store().ask(project, input),
+          resolve(id, revision, resolution) {
+            const { status } = resolution;
+            if (status !== "answered" && status !== "dismissed") {
+              throw new InboxStoreError("validation", "A question can only be answered or dismissed here");
+            }
+            const update: Resolution = status === "answered" ? { status, answer: resolution.answer } : { status, note: resolution.note };
+            return questionOf(store().resolve(project, questionId(id), revision, update));
+          },
+        };
+      },
+    });
+  });
+
   const openPane = async (b: Binding, id: string | null, action: "open" | "toggle"): Promise<void> => {
     if (b.pane.isDisposed) return;
     if (b.ctx.mode !== "tui") throw new Error("The inbox pane requires terminal UI; use /inbox answer, done, dismiss, reopen, follow-up, block, or unblock");
@@ -478,6 +546,8 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
   };
 
   pi.on("session_start", (_event, ctx) => {
+    const identity = nextBinding;
+    nextBinding = Symbol();
     settingsView.dispose(); settingsView = new ScopedSettingsView();
     if (binding !== null) { dispose(binding); binding = null; }
     ctx.ui.setWidget(STATUS_KEY, undefined);
@@ -488,7 +558,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       const ledger = new DeliveryLedger(deps.deliveryProject(project, null), sessionId);
       // An invalid receipt in the journal fails the start, before anything is published.
       ledger.read(journalOf(ctx.sessionManager));
-      const b: Binding = { ctx, project, sessionId, store: null, snapshot: null, ledger, admitted: new Set(), decided: new Map(), outcomeFault: false,
+      const b: Binding = { identity, ctx, project, sessionId, store: null, snapshot: null, ledger, admitted: new Set(), decided: new Map(), outcomeFault: false,
         stop: () => {}, tick: null, pane: new CustomViewToggle("fullscreen"), retainedDrafts: new Map(), badge: null, failure: null };
       binding = b;
       refresh(b);
@@ -507,6 +577,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
+    nextBinding = Symbol();
     settingsView.dispose();
     ctx.ui.setWidget(STATUS_KEY, undefined);
     const b = binding;

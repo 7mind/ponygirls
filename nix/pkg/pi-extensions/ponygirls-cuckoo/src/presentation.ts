@@ -1,5 +1,5 @@
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
-import { wrapTextWithAnsi } from '@earendil-works/pi-tui';
+import { stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
 import { PLAIN_THEME, formatAgo, type UiFg, type UiTheme } from '@ponygirls/pi-ui';
 import { checkpoints, historyText, issuesText, REPORT_TYPE, reportText, type Checkpoint } from './report.ts';
 import { commentsOn, savedComments, type NodeRef, type ShownComment } from './comments.ts';
@@ -226,14 +226,50 @@ function currentSection(theme: UiTheme, set: CurrentSet, width: number, nowMs: n
     '', ...currentBlocks(theme, set, width, nowMs).flatMap(block => block.lines)].join('\n');
 }
 
+export interface ProjectSnapshot {
+  readonly label: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly counts: string;
+  readonly stale: boolean;
+  readonly sections: readonly { readonly heading: string; readonly lines: readonly string[] }[];
+}
+
+function projectText(text: string): string {
+  return terminalText(stripTerminalSequences(text)).replace(/[\s\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim();
+}
+
+export function projectContent(snapshot: ProjectSnapshot): ProjectSnapshot | undefined {
+  const sections = snapshot.sections.map(section => ({
+    heading: projectText(section.heading), lines: section.lines.map(projectText).filter(Boolean),
+  })).filter(section => section.lines.length > 0);
+  if (sections.length === 0) return undefined;
+  return { label: projectText(snapshot.label), title: projectText(snapshot.title), summary: projectText(snapshot.summary),
+    counts: projectText(snapshot.counts), stale: snapshot.stale, sections };
+}
+
+export function projectTitle(theme: UiTheme, width: number, project: ProjectSnapshot): string {
+  const stale = project.stale ? theme.fg('muted', ' · stale') : '';
+  return truncateToWidth(project.title, Math.max(1, width - visibleWidth(stale)), '…') + stale;
+}
+
+export function projectLines(theme: UiTheme, width: number, project: ProjectSnapshot): string[] {
+  return project.sections.flatMap(section => [heading(theme, section.heading, 'accent'), ...section.lines])
+    .map(line => truncateToWidth(line, width, '…'));
+}
+
 /** Reports of one branch, preceded by its current set when it has one; `nowMs` is the time the ages in the set are counted from. */
-export function reportContent(reports: readonly Checkpoint[], intro: string, comments: readonly ShownComment[], current: CurrentSet, nowMs: number): CuckooContent {
-  const plainCurrent = currentSection(PLAIN_THEME, current, PLAIN_WIDTH, nowMs);
+export function reportContent(reports: readonly Checkpoint[], intro: string, comments: readonly ShownComment[], current: CurrentSet, nowMs: number, project?: ProjectSnapshot): CuckooContent {
+  const overview = (theme: UiTheme, width: number): string => [
+    currentSection(theme, current, width, nowMs),
+    project === undefined ? '' : [projectTitle(theme, width, project), ...projectLines(theme, width, project)].join('\n'),
+  ].filter(Boolean).join('\n\n');
+  const plainCurrent = overview(PLAIN_THEME, PLAIN_WIDTH);
   return {
     title: 'Cuckoo objectives and progress',
     plain: `${intro === '' ? '' : `${intro}\n\n`}${plainCurrent === '' ? '' : `${plainCurrent}\n\n`}${reportText(reports, comments)}`,
     render: (theme, width) => {
-      const themedCurrent = currentSection(theme, current, width, nowMs);
+      const themedCurrent = overview(theme, width);
       const checkpointsBody = reports.length === 0 ? theme.fg('muted', 'No Cuckoo reports on this branch yet.') :
         [...reports].reverse().map((value, index) => [
           `${heading(theme, `Checkpoint ${reports.length - index}`, 'accent')}${qualifier(theme, value)}`,

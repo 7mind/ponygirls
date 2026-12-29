@@ -720,11 +720,12 @@ acceptance are not new semantic-quality evidence.
 The terminal panel shows a selectable table with the detail of the selected
 row beneath. Once the branch has a [current set](#the-numbered-record), its row
 (`now`) is the first one and is selected when the panel opens; the saved
-checkpoints follow, newest first. A branch without a current set opens on its
-newest checkpoint. The panel has two focus states; the arrows act on the
+checkpoints follow, newest first. An optional [project row](#project-row)
+precedes the checkpoints. Without a current set the first available row opens.
+The panel has two focus states; the arrows act on the
 focused part:
 
-- **List** (initial). `↑`/`↓` select the current set or a checkpoint; the report scrolls with
+- **List** (initial). `↑`/`↓` select a row; the report scrolls with
   PgUp/PgDn, Home/End and the wheel. **Enter** focuses the report.
 - **Report.** The table folds away and the report takes its rows. `↑`/`↓` move
   the item cursor over rules, objectives and answers, and the view follows. The
@@ -747,7 +748,7 @@ cursor on the first item on screen, if there is one and the cursor is not on
 screen already; the cursor is kept until another checkpoint is selected.
 
 **Table viewport:** Shows up to 3 rows (bounded dynamically
-by allocated panel height): the current set, then checkpoints newest-first, with columns: index, request ID, objective count, and
+by allocated panel height): current set, project and checkpoints newest-first, with columns: index, request ID, objective count, and
 status (saved or invalid). The row of the current set reads `now`, counts its
 active objectives and has the status `current`. Column widths adapt to the terminal; the request-ID
 column yields first in narrow layouts. Odd rows have a subtle panel-background
@@ -829,6 +830,39 @@ to scrolling the transcript when it closes. RPC/plain-text output remains the
 complete unstyled flat report with all checkpoints, history attribution, and
 rule source/scope data; it states the current set first, under `Current set`. Theme changes regenerate colors. The border badge remains
 available while the panel is open.
+
+### Project row
+
+On opening a report Cuckoo emits `ponygirls-cuckoo:project:v1` on Pi's
+event bus with `{ cwd: string, sessionId: string, accept(source): void }`.
+An extension serving that directory and session can reply synchronously
+with a read-only source. For example, a project board with an `onChange`
+method can provide its current task
+
+```js
+pi.events.on('ponygirls-cuckoo:project:v1', ({ cwd, sessionId, accept }) => {
+  if (cwd !== board.directory || sessionId !== board.sessionId) return;
+  accept({
+    read: () => ({
+      label: 'ext', title: 'Board · atlas', summary: 'atlas', counts: '1 task',
+      stale: false, sections: [{ heading: 'Tasks', lines: [board.currentTask] }],
+    }),
+    subscribe: changed => board.onChange(changed),
+  });
+});
+```
+
+`read()` returns the snapshot above or `undefined`. Cuckoo sanitizes the
+plain text, fits the label to three columns, omits counts when space runs
+out and marks stale data. Empty sections and snapshots with no lines stay
+hidden. With no native rows, project details appear in the empty panel.
+The TUI calls `subscribe(changed)` even when the first read has no data.
+Invoke `changed()` after updating the snapshot. Return an unsubscribe
+function that Cuckoo calls on panel close. Plain output reads once.
+
+No reply leaves reports unchanged. Multiple replies produce a warning
+and hide project data. Project rows accept no comments and never enter
+saved checkpoints, history or model messages.
 
 ## Cadence and output
 

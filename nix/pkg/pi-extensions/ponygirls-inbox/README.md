@@ -542,6 +542,35 @@ original question's authorization, and a report on an operator action authorizes
 nothing beyond it. Explicit reads may repeat data and ordinary
 conversation history still replays; deduplication prevents new automatic insertions.
 
+## Questions from another Pi extension
+
+Discovery replies synchronously, including before Inbox's `session_start`.
+Request once per session, then call `questions()` after session startup. It
+opens the manual inbox on first use even when automation is off.
+
+```js
+const replies = [];
+pi.events.emit("ponygirls-inbox:questions:v1", {
+  cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId(),
+  accept: api => replies.push(api),
+});
+if (replies.length !== 1) throw new Error("Expected one Inbox extension");
+const [api] = replies;
+const questions = api.questions();
+if (api.projectFor(ctx.cwd) !== questions.project) throw new Error("Project changed; /reload");
+const pending = questions.list().filter(q => q.status === "pending");
+```
+
+`projectFor(directory)` resolves a project without opening storage. The same
+`questions()` object serves one session binding and project. Its `storageKey`
+identifies the database. Use `generation()` to invalidate cached reads, as
+changes elsewhere in the database can also advance it. `list()` returns all
+project questions. `get("Q1")`, `ask(input)` and `resolve(id, revision, resolution)`
+return a [Question](src/store.ts). Supply an `AskInput` with a stable
+`sessionId` and `toolCallId` for duplicate detection. Resolve only with
+`{ status: "answered", answer: "Yes" }` or `{ status: "dismissed", note: null }`.
+Stale revisions fail. Rediscover after reload or a session change.
+
 ## Persistence and isolation
 
 **SQLite is the default.** With `PI_INBOX_POSTGRES_CONFIG` unset, Pi uses
