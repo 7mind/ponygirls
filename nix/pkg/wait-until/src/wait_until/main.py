@@ -22,8 +22,14 @@ def _seconds(text: str) -> int:
     return int(text)
 
 
+class _Parser(argparse.ArgumentParser):
+    def _print_message(self, message, file=None):
+        if message:
+            _write(1 if file is sys.stdout else 2, message.rstrip("\n"))
+
+
 def parse(argv: list[str]) -> tuple[Config, list[str]]:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="wait-until", allow_abbrev=False, usage="%(prog)s [options] -- PROBE [ARG ...]",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Run one probe at a time until a condition holds. Supply positive whole seconds.",
@@ -42,7 +48,8 @@ probe group is killed. Processes that leave the group are outside this guarantee
 SIGKILL of wait-until prevents it from stopping a running probe.
 
 Progress goes to stderr; stdout gets one final JSON record (no record on usage
-or help). Probe observations may appear in it; keep secrets out of stdout.
+or help). Full or broken pipes can lose output without changing the exit code.
+Probe observations may appear in the record; keep secrets out of stdout.
 Exits: 0 met, 1 signal (INT/TERM/HUP), 2 usage, 10 failed, 20 stuck,
 30 deadline, 40 unavailable. Blindness is not failure.""",
     )
@@ -59,7 +66,9 @@ Exits: 0 met, 1 signal (INT/TERM/HUP), 2 usage, 10 failed, 20 stuck,
     parser.add_argument("--probe-timeout-seconds", type=_seconds, default=PROBE_TIMEOUT_SECONDS,
                         help="limit per probe (default %(default)s)")
     split = argv.index("--") if "--" in argv else len(argv)
-    args = parser.parse_args(argv[:split])
+    args, stray = parser.parse_known_args(argv[:split])
+    if stray:
+        parser.error("unexpected argument; put -- before the probe")
     probe = argv[split + 1:]
     if not probe or not probe[0]:
         parser.error("expected -- PROBE [ARG ...]")
@@ -84,11 +93,18 @@ def _write(fd: int, line: str) -> None:
     # Avoid buffered writes: a failed shutdown flush would replace the verdict's exit code.
     data = (line + "\n").encode("utf-8")
     try:
-        while data:
-            written = os.write(fd, data)
-            if not written:
-                return
-            data = data[written:]
+        blocking = os.get_blocking(fd)
+        if blocking:
+            os.set_blocking(fd, False)
+        try:
+            while data:
+                written = os.write(fd, data)
+                if not written:
+                    return
+                data = data[written:]
+        finally:
+            if blocking:
+                os.set_blocking(fd, True)
     except OSError:
         pass
 

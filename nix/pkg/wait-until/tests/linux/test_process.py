@@ -180,13 +180,34 @@ print("done")
                     if expected:
                         self.assertFalse(result.stdout)
 
+    def test_missing_separator_does_not_log_command(self):
+        result = subprocess.run([COMMAND, *REHEARSE, *EXIT, "echo", SECRET], capture_output=True,
+                                text=True, timeout=TEST_TIMEOUT)
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn(SECRET, result.stderr + result.stdout)
+
+    def test_full_progress_and_record_pipe_does_not_block_exit(self):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb"), os.fdopen(writer, "wb"):
+            os.set_blocking(writer, False)
+            with self.assertRaises(BlockingIOError):
+                while True:
+                    os.write(writer, b"." * 4096)
+            os.set_blocking(writer, True)
+            result = subprocess.run([COMMAND, *REHEARSE, *EXIT, "--", *python('raise SystemExit(1)')],
+                                    stdout=writer, stderr=writer, timeout=TEST_TIMEOUT)
+            self.assertEqual(result.returncode, 30)
+            self.assertTrue(os.get_blocking(writer))
+
     def test_failed_writes_do_not_replace_verdict(self):
         reader, writer = os.pipe()
         os.close(reader)
         with os.fdopen(writer, "wb") as broken:
-            result = subprocess.run([COMMAND, *REHEARSE, *STATE, "--", *python('print("bad")')],
-                                    stdout=broken, stderr=broken, timeout=TEST_TIMEOUT)
-        self.assertEqual(result.returncode, 10)
+            for args, code in (([*REHEARSE, *STATE, "--", *python('print("bad")')], 10),
+                               (["--help"], 0), (["--bogus"], 2)):
+                with self.subTest(args=args):
+                    result = subprocess.run([COMMAND, *args], stdout=broken, stderr=broken, timeout=TEST_TIMEOUT)
+                    self.assertEqual(result.returncode, code)
 
     def family(self, mode, signum, expected):
         with tempfile.TemporaryDirectory() as tmp:
