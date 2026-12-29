@@ -350,7 +350,7 @@ function runTaskProcess(
     };
     const bound = () => {
       if (!done) deadline ??= setTimeout(() => {
-        if (!ready && !exited) signalJob(child, "SIGKILL", true);
+        if (!host && !exited) signalJob(child, "SIGKILL", true);
         finish(false);
       }, TASK_STOP_BOUND_MS);
     };
@@ -360,21 +360,26 @@ function runTaskProcess(
       if (ready && !exited) signalJob(child, "SIGKILL", true);
     };
     child.once("spawn", stream.launched);
-    child.once("error", (e) => { fault = e.message; bound(); });
-    if (!host && child.pid !== undefined) {
+    child.once("error", (e) => {
+      fault = e.message;
+      if (child.pid === undefined) finish(true); // No launcher or namespace was created.
+      else bound();
+    });
+    if (child.pid === undefined) return;
+    if (!host) {
       bound();
       const report = child.stdio[BWRAP_INFO_FD]!;
       const barrier = child.stdio[BWRAP_BARRIER_FD] as Writable;
       report.on("data", (data: Buffer) => { info += data.toString(); });
       report.once("error", stop);
-      barrier.once("error", stop);
+      // Setup failure can close the barrier while the launcher is reporting its own exit code.
+      barrier.once("error", bound);
       report.once("end", () => {
-        if (exited || done) return;
-        if (namespacePid(info) === null) {
-          signalJob(child, "SIGKILL", true);
-          return;
-        }
-        ready = true;
+        if (done) return;
+        ready = namespacePid(info) !== null;
+        if (closed) return confirm();
+        if (exited) return;
+        if (!ready) return signalJob(child, "SIGKILL", true);
         // Closing the barrier would also release it. Kill before closing on abort.
         if (stopping) return stop();
         clearTimeout(deadline);

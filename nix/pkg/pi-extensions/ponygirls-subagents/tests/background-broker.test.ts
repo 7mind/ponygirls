@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import { PassThrough, type Readable } from "node:stream";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -269,4 +273,42 @@ test("an incomplete namespace report cannot release a command or confirm a sandb
   await task.committed;
   assert.equal((await task.runner.done).state, "uncertain");
   assert.ok(!existsSync(marker));
+});
+
+test("sandbox setup failure remains confirmed when the launcher exits before info EOF", async t => {
+  const exec = new BwrapToolExecutor();
+  if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
+  const { launch, caller, broker } = setup(exec, true);
+  rmdirSync(caller.sandbox!.tmpDir);
+  // Hold just the supervisor's EOF until both the real report and launcher have finished.
+  const spawn = childProcess.spawn;
+  t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+    const child = spawn(...args);
+    const report = child.stdio[3] as Readable;
+    const delayed = new PassThrough();
+    report.pipe(delayed, { end: false });
+    child.stdio[3] = delayed;
+    void Promise.all([once(child, "exit"), once(report, "end")]).then(() => delayed.end());
+    return child;
+  });
+  syncBuiltinESMExports();
+  try {
+    const task = await launch("true");
+    await task.committed;
+    const result = await task.runner.done;
+    assert.deepEqual([result.state, result.exitCode, result.durationMs < 1000], ["failed", 1, true]);
+    assert.equal(broker.unconfirmedBackground(caller.agentId), false);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
+test("a missing sandbox launcher is a failed spawn, not an unconfirmed task", async () => {
+  const launcher = join(testDir("sa-missing-launcher-"), "launcher");
+  writeFileSync(launcher, `#!${resolveExe("bash")}\nexit 0\n`, { mode: 0o700 });
+  const exec = new BwrapToolExecutor(launcher);
+  assert.ok(exec.probe().ok);
+  unlinkSync(launcher);
+  const { launch, caller, broker, store } = setup(exec, true);
+  await assert.rejects(launch("true"), /ENOENT/);
+  const outcome = store.readSince(0, 100).records.find(r => r.kind === "tool.outcome")!.body;
+  assert.deepEqual([outcome.status, outcome.state, broker.unconfirmedBackground(caller.agentId)], ["error", "failed", false]);
 });
