@@ -2,17 +2,18 @@
  * Perplexity Sonar backend — citation-based answers, needs API key.
  */
 
-import { timeoutSignal, sanitizeError } from "../utils.js";
+import { keyedSearch } from "../provider-response.js";
+import { timeoutSignal, providerError } from "../utils.js";
 import { parsePerplexity } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
-export async function searchPerplexity(
+export const searchPerplexity = keyedSearch(async (
 	query: string,
 	numResults: number,
 	apiKey: string,
 	signal?: AbortSignal,
 	model?: string,
-): Promise<{ results: SearchResult[] }> {
+): Promise<{ results: SearchResult[] }> => {
 	const body = {
 		model: model || "sonar",
 		messages: [
@@ -36,9 +37,9 @@ export async function searchPerplexity(
 
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`Perplexity ${sanitizeError(response.status, text)}`);
+		throw new Error(`Perplexity ${providerError(response.status, text, apiKey)}`);
 	}
 
 	const data = (await response.json()) as Record<string, unknown>;
 	return { results: parsePerplexity(data, query, numResults) };
-}
+});

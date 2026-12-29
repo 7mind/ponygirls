@@ -2,16 +2,17 @@
  * Serper.dev backend — Google search, needs API key.
  */
 
-import { timeoutSignal, sanitizeError } from "../utils.js";
+import { keyedSearch } from "../provider-response.js";
+import { timeoutSignal, providerError } from "../utils.js";
 import { parseSerper } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
-export async function searchSerper(
+export const searchSerper = keyedSearch(async (
 	query: string,
 	numResults: number,
 	apiKey: string,
 	signal?: AbortSignal,
-): Promise<{ results: SearchResult[] }> {
+): Promise<{ results: SearchResult[] }> => {
 	const body = { q: query, num: Math.min(numResults, 100) };
 	const response = await fetch("https://google.serper.dev/search", {
 		method: "POST",
@@ -24,8 +25,8 @@ export async function searchSerper(
 	});
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`Serper ${sanitizeError(response.status, text)}`);
+		throw new Error(`Serper ${providerError(response.status, text, apiKey)}`);
 	}
 	const data = (await response.json()) as Record<string, unknown>;
 	return { results: parseSerper(data, numResults) };
-}
+});

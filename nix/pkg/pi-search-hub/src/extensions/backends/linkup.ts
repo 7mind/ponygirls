@@ -3,17 +3,18 @@
  * Endpoint: POST https://api.linkup.so/v1/search
  */
 
-import { timeoutSignal, sanitizeError } from "../utils.js";
+import { keyedSearch } from "../provider-response.js";
+import { timeoutSignal, providerError } from "../utils.js";
 import { parseLinkup } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
-export async function searchLinkup(
+export const searchLinkup = keyedSearch(async (
 	query: string,
 	numResults: number,
 	apiKey: string,
 	signal?: AbortSignal,
 	depth?: "standard" | "deep",
-): Promise<{ results: SearchResult[] }> {
+): Promise<{ results: SearchResult[] }> => {
 	const body: Record<string, unknown> = {
 		query,
 		outputType: "searchResults",
@@ -31,8 +32,8 @@ export async function searchLinkup(
 	});
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`Linkup ${sanitizeError(response.status, text)}`);
+		throw new Error(`Linkup ${providerError(response.status, text, apiKey)}`);
 	}
 	const data = (await response.json()) as Record<string, unknown>;
 	return { results: parseLinkup(data, numResults) };
-}
+});

@@ -4,17 +4,18 @@
  * Endpoint: POST https://api.search.brave.com/app/v1/llm/context
  */
 
-import { timeoutSignal, sanitizeError } from "../utils.js";
+import { keyedSearch } from "../provider-response.js";
+import { timeoutSignal, providerError } from "../utils.js";
 import { parseBraveLLM } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
-export async function searchBraveLLM(
+export const searchBraveLLM = keyedSearch(async (
 	query: string,
 	numResults: number,
 	apiKey: string,
 	signal?: AbortSignal,
 	tokenBudget?: number,
-): Promise<{ results: SearchResult[] }> {
+): Promise<{ results: SearchResult[] }> => {
 	const body: Record<string, unknown> = { query };
 	if (tokenBudget) body.token_budget = tokenBudget;
 
@@ -30,8 +31,8 @@ export async function searchBraveLLM(
 	});
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`Brave LLM ${sanitizeError(response.status, text)}`);
+		throw new Error(`Brave LLM ${providerError(response.status, text, apiKey)}`);
 	}
 	const data = (await response.json()) as Record<string, unknown>;
 	return { results: parseBraveLLM(data, numResults) };
-}
+});

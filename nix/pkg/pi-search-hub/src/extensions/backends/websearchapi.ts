@@ -2,16 +2,17 @@
  * WebSearchAPI.ai backend — Google-powered, needs API key.
  */
 
-import { timeoutSignal, sanitizeError } from "../utils.js";
+import { keyedSearch } from "../provider-response.js";
+import { timeoutSignal, providerError } from "../utils.js";
 import { parseWebSearchAPI } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
-export async function searchWebSearchAPI(
+export const searchWebSearchAPI = keyedSearch(async (
 	query: string,
 	numResults: number,
 	apiKey: string,
 	signal?: AbortSignal,
-): Promise<{ results: SearchResult[] }> {
+): Promise<{ results: SearchResult[] }> => {
 	const body = {
 		query,
 		maxResults: Math.min(numResults, 20),
@@ -30,8 +31,8 @@ export async function searchWebSearchAPI(
 	});
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`WebSearchAPI ${sanitizeError(response.status, text)}`);
+		throw new Error(`WebSearchAPI ${providerError(response.status, text, apiKey)}`);
 	}
 	const data = (await response.json()) as Record<string, unknown>;
 	return { results: parseWebSearchAPI(data, numResults) };
-}
+});

@@ -2,6 +2,7 @@
  * Shared utilities for pi-search-hub extension.
  */
 
+import { credentialRedactor } from "./provider-response.js";
 import { DEFAULT_TIMEOUTS, validateTimeout } from "./engine/policy.js";
 import { join } from "node:path";
 import { readJsonPreferences, withFileLock, writeJsonPreferences } from "@ponygirls/pi-settings";
@@ -328,6 +329,10 @@ export function assertSafeUrl(url: string): void {
 
 /** Sanitize API error text — truncate and strip potential secrets. */
 export function sanitizeError(status: number, text: string): string {
+	return providerError(status, text, undefined);
+}
+
+export function providerError(status: number, text: string, key: string | undefined): string {
 	const safe = text
 		// Redact "Bearer <token>" and "Token <value>" patterns
 		.replace(/(bearer|token)\s+[\w.\/-]{8,}/gi, "$1 [redacted]")
@@ -336,7 +341,7 @@ export function sanitizeError(status: number, text: string): string {
 		// Redact JSON key-value pairs where the value looks like a key
 		.replace(/"(?:api[-_]?key|apiKey|token|secret|password|bearer)"\s*:\s*"[^"']{8,}"/gi, '"[redacted]"')
 		// Redact x-api-key / Authorization header values in raw text
-		.replace(/(x-api-key|authorization)\s*:\s*[\w.\/-]{8,}/gi, "$1: [redacted]")
-		.slice(0, 300);
-	return `API error (${status}): ${safe}`;
+		.replace(/(x-api-key|authorization)\s*:\s*[\w.\/-]{8,}/gi, "$1: [redacted]");
+	const detail = key ? credentialRedactor(key)(safe) : safe;
+	return `API error (${status}): ${detail.slice(0, 300)}`;
 }
