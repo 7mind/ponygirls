@@ -92,35 +92,37 @@ export function redactErrorText(text: string, key: string | undefined, rules: re
 	return safe + text.slice(offset);
 }
 
-// The fresh JSON payload can include arbitrarily deep, unused metadata.
-// Mask string values before parser clipping without walking it on the call stack.
-function cleanPayload(data: unknown, redact: Redact): void {
-	const pending = [data];
+// Use the same stack-safe walk before clipping and on the fresh adapter rows.
+// Only within result fields can property names and coerced values be echoes.
+function clean(data: unknown, redact: Redact, scope: "payload" | "result" | "field"): void {
+	const pending = [{ item: data, scope }];
 	while (pending.length) {
-		const item = pending.pop();
+		const { item, scope } = pending.pop()!;
 		if (item === null || typeof item !== "object") continue;
 		const fields = item as Record<string, unknown>;
 		for (const [field, value] of Object.entries(fields)) {
-			if (typeof value === "string") fields[field] = redact(value);
-			else if (value !== null && typeof value === "object") pending.push(value);
+			const name = scope === "field" && !Array.isArray(item) ? redact(field) : field;
+			if (name !== field) {
+				delete fields[field];
+				fields[name] = value;
+			}
+			if (typeof value === "string") {
+				fields[name] = redact(value);
+				continue;
+			}
+			const child = scope === "result" && !Array.isArray(item) && field !== "results" ? "field" : scope;
+			if (child === "field" && value !== undefined) {
+				let text: string;
+				try { text = String(value); } catch { continue; } // No rendered form to mask.
+				const safe = redact(text);
+				if (safe !== text) {
+					fields[name] = safe;
+					continue;
+				}
+			}
+			if (value !== null && typeof value === "object") pending.push({ item: value, scope: child });
 		}
 	}
-}
-
-// Adapter rows have fixed names. Their fields can be malformed JSON values:
-// protect both the rendered form (including array joins) and structured data.
-function clean(value: unknown, redact: Redact, insideField: boolean): unknown {
-	if (typeof value === "string") return redact(value);
-	if (insideField && value !== undefined) {
-		const text = String(value);
-		const safe = redact(text);
-		if (text !== safe) return safe;
-	}
-	if (value === null || typeof value !== "object") return value;
-	if (Array.isArray(value)) return value.map(item => clean(item, redact, insideField));
-	return Object.fromEntries(Object.entries(value).map(([field, item]) => [
-		insideField ? redact(field) : field, clean(item, redact, insideField || field !== "results"),
-	]));
 }
 
 async function decodeJson(response: Response, redact: Redact): Promise<unknown> {
@@ -141,7 +143,7 @@ export async function providerJson(response: Response, key: string | undefined, 
 	const data = await decodeJson(response, redact);
 	// Search parsers clip snippets. Readers need their unmodified per-URL
 	// statuses and do not clip until after keyedRequest has cleaned the fields.
-	if (role === "search") cleanPayload(data, redact);
+	if (role === "search") clean(data, redact, "payload");
 	return data as Record<string, unknown>;
 }
 
@@ -165,7 +167,10 @@ export async function keyedRequest<T>(key: string | undefined, request: () => Pr
 	if (!key) return request();
 	const redact = credentialRedactor(key);
 	try {
-		return clean(await request(), redact, false) as T;
+		const result = await request();
+		if (typeof result === "string") return redact(result) as T;
+		clean(result, redact, "result");
+		return result;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		const safe = redact(message);

@@ -190,3 +190,21 @@ it.each([
 		expect(failure.message).not.toContain("123");
 	}
 });
+
+describe.each(["shadowed toString", "deep array"])("clean Exa title: %s", kind => {
+	const depth = 50000;
+	const title = kind === "deep array" ? "[".repeat(depth) + "0" + "]".repeat(depth) : '{"toString":"label"}';
+	const body = `{"results":[{"title":${title},"url":"${url}","text":"clean"}]}`;
+
+	it("keeps the successful read", async () => {
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body));
+		const page = await fetchWithReader(url, "exa", {}, undefined, { backends: { exa: { apiKey: key } } });
+		expect(page.content).toBe("clean");
+	});
+
+	it("keeps the successful search", async () => {
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body));
+		const search = await searchExa("fixture", 1, key);
+		expect(search.results[0].snippet).toBe("clean");
+	});
+});
