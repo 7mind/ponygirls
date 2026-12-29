@@ -58,7 +58,7 @@ function failure(status: number, body: unknown): UploadError {
   if (status === 413 && code === 'too-large') return new UploadError('upload-too-large', false, false);
   if (status === 413) return new UploadError('http-413', true, false);
   if (status === 408 || status === 429 || status >= 500) return new UploadError(`http-${status}`, true, false);
-  return new UploadError('protocol-rejected', false, false);
+  return new UploadError(code !== null ? `protocol-rejected:${code}` : `protocol-rejected:http-${status}`, false, false);
 }
 export class HttpUploader implements Uploader {
   private readonly base: URL;

@@ -87,16 +87,18 @@ Commands:
   --unexclude PATH    collect from it again
   --exclusions        list excluded directories
   --retry REQUEST_ID  retry a stopped upload on the next scan
+  --retry-stopped     retry all stopped uploads on the next scan
   --drop REQUEST_ID   discard a queued upload; its source is not collected again
   --clear-policy-tombstones [--apply]
                       list the sources that a privacy or destination change
                       stopped collecting; with --apply, collect them again
 
---once, --retry and --drop need the daemon stopped.
+--once, --retry, --retry-stopped and --drop need the daemon stopped.
 
 Options:
   --config PATH       absolute path of the configuration
                       (default: $XDG_CONFIG_HOME/chronicle/collector.json)
+  --verbose           expand grouped roots, diagnostics and dropped entries (--status)
   --json              machine-readable output instead of text (not for --once
                       or the daemon, which always print JSON)
   -h, --help          show this help

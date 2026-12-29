@@ -579,6 +579,14 @@ export class Collector {
     if (entry !== undefined && payloadPredatesNormalization(entry.payload, entry.normalization)) { this.spool.discard(requestId, RETRY_REBUILD); return 'rebuild'; }
     this.spool.retry(requestId); return 'retried';
   }
+  retryStopped(): number {
+    const ids = [
+      ...this.spool.queue().filter(e => e.status === 'stopped').map(e => e.requestId),
+      ...this.spool.uploads().filter(u => u.status === 'stopped').map(u => u.requestId),
+    ];
+    for (const id of ids) this.retry(id);
+    return ids.length;
+  }
   /** The discovered files of the given sources, identified by reading them as a scan does; `unidentified` counts files that cannot be (over maxFileBytes, unreadable, incomplete). */
   locate(sourceKeys: ReadonlySet<string>): { files: Map<string, SourceLocation[]>; unidentified: number } {
     const files = new Map<string, SourceLocation[]>(); let unidentified = 0;

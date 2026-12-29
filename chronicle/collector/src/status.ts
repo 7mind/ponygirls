@@ -113,7 +113,34 @@ export class PauseNotices {
 const listedDiagnostics = (diagnostics: Diagnostic[]): Diagnostic[] => diagnostics.filter(diagnostic => diagnostic.code !== 'record-over-limit' && diagnostic.code !== IDENTIFIER_UNICODE);
 const probeText = (probe: UploadProbe): string => probe.outcome === 'failed' ? `not reached (${literal(probe.code ?? 'unknown')})` : probe.outcome === 'supported' ? 'has the part-upload API' : 'has no part-upload API';
 
-export function formatCollectorStatus(status: CollectorStatus): string {
+const COMPACT_LIST_THRESHOLD = 5;
+function formatDiagnosticGroups(diagnostics: Diagnostic[]): string[] {
+  const groups = new Map<string, { count: number; min?: number; max?: number; limit?: number }>();
+  for (const d of diagnostics) {
+    const g = groups.get(d.code) ?? { count: 0 };
+    g.count++;
+    if (d.measured !== undefined) {
+      g.min = g.min === undefined ? d.measured : Math.min(g.min, d.measured);
+      g.max = g.max === undefined ? d.measured : Math.max(g.max, d.measured);
+    }
+    if (d.limit !== undefined) g.limit = d.limit;
+    groups.set(d.code, g);
+  }
+  const out: string[] = [];
+  for (const [code, g] of [...groups.entries()].sort((a, b) => b[1].count - a[1].count)) {
+    const isBytes = code === 'snapshot-too-large' || code === 'payload-too-large' || code === 'admission-evidence-limit';
+    const range = g.min === undefined || g.max === undefined ? ''
+      : g.min === g.max ? ` (${isBytes ? bytes(g.min) : count(g.min)})`
+      : ` (${isBytes ? `${bytes(g.min)} – ${bytes(g.max)}` : `${count(g.min)} – ${count(g.max)}`})`;
+    const limit = g.limit === undefined ? '' : `, limit ${isBytes ? bytes(g.limit) : count(g.limit)}`;
+    out.push(`  ${literal(code)}: ${count(g.count)}${range}${limit}`);
+  }
+  out.push('  (pass --verbose for individual diagnostic entries)');
+  return out;
+}
+
+export function formatCollectorStatus(status: CollectorStatus, options: { verbose?: boolean } = {}): string {
+  const verbose = options.verbose === true;
   const paused = status.uploadProtocol === 'parts' && status.server.probe?.outcome === 'unsupported';
   const lines = [...(paused ? [uploadsPausedText(literal(status.server.endpoint))] : []), 'Chronicle collector: enabled (configuration)', `Namespace: ${literal(status.namespace)}`,
     `Upload protocol: ${status.uploadProtocol}${status.uploadProtocol === 'parts' && status.server.probe !== null ? ` · server ${probeText(status.server.probe)}` : ''}`];
@@ -126,11 +153,16 @@ export function formatCollectorStatus(status: CollectorStatus): string {
     const c = report.counters;
     lines.push(`Last saved scan started: ${new Date(report.at).toISOString()}`,
       `  Discovered: ${count(c.discovered)} · Scanned: ${count(c.scanned)} · Unchanged: ${count(c.unchanged)}`,
-      `  Read: ${bytes(c.scannedBytes)} (${count(c.scannedBytes)} bytes) · Waiting: ${count(c.waiting)} · Excluded: ${count(c.excluded)}${c.deferred === undefined ? '' : ` · Deferred by scan budget: ${count(c.deferred)}`}`,
+      `  Read: ${bytes(c.scannedBytes)}${verbose ? ` (${count(c.scannedBytes)} bytes)` : ''} · Waiting: ${count(c.waiting)} · Excluded: ${count(c.excluded)}${c.deferred === undefined ? '' : ` · Deferred by scan budget: ${count(c.deferred)}`}`,
       `  Enqueued: ${count(c.enqueued)} · Uploaded: ${count(c.uploaded)} · Upload failures: ${count(c.uploadFailures)}`,
       `  Quarantined: ${count(c.quarantined)} · Pending: ${count(c.pending)} · Stopped: ${count(c.stopped)} · Conflicts: ${count(c.conflicts)}${c.replacements === undefined ? '' : ` · Replacements: ${count(c.replacements)}`}`);
-    if (report.roots.length > 0) lines.push(`Roots in last saved scan (${count(report.roots.length)}):`);
-    for (const root of report.roots) lines.push(`  ${literal(root.format)} / ${rootLabel(root.rootId, root.pathId)}: discovered ${count(root.discovered)}, scanned ${count(root.scanned)}, read ${bytes(root.bytes)}, waiting ${count(root.waiting)}, excluded ${count(root.excluded)}, quarantined ${count(root.quarantined)}${root.deferred === undefined ? '' : `, deferred ${count(root.deferred)}`}`);
+    if (report.roots.length > 0) {
+      const activeRoots = verbose ? report.roots : report.roots.filter(r => r.discovered > 0 || r.scanned > 0 || r.waiting > 0 || r.excluded > 0 || r.quarantined > 0 || (r.deferred ?? 0) > 0);
+      const hiddenRoots = report.roots.length - activeRoots.length;
+      lines.push(`Roots in last saved scan (${count(activeRoots.length)}${hiddenRoots > 0 ? ` active of ${count(report.roots.length)}` : ''}):`);
+      for (const root of activeRoots) lines.push(`  ${literal(root.format)} / ${rootLabel(root.rootId, root.pathId)}: discovered ${count(root.discovered)}, scanned ${count(root.scanned)}, read ${bytes(root.bytes)}, waiting ${count(root.waiting)}, excluded ${count(root.excluded)}, quarantined ${count(root.quarantined)}${root.deferred === undefined ? '' : `, deferred ${count(root.deferred)}`}`);
+      if (hiddenRoots > 0) lines.push(`  (${count(hiddenRoots)} empty ${hiddenRoots === 1 ? 'root' : 'roots'} omitted; pass --verbose to list all)`);
+    }
   }
   if (status.sources.length > 0) {
     const full = status.sources.filter(source => source.lastPass.kind === 'full'); const reasons = new Map<string, number>();
@@ -148,10 +180,17 @@ export function formatCollectorStatus(status: CollectorStatus): string {
     if (entry.error === SERVER_PAYLOAD_TOO_LARGE) lines.push(`    Error: refused by the server as too large (${SERVER_PAYLOAD_TOO_LARGE}) · payload ${size(entry.payloadBytes)}`);
     else if (entry.error !== null) lines.push(`    Error: ${literal(entry.error)}`);
   }
-  if (status.uploads.length > 0) lines.push(`Part uploads: ${count(status.uploads.length)}`);
+  if (status.uploads.length > 0) {
+    const stoppedUploads = status.uploads.filter(u => u.status === 'stopped').length;
+    lines.push(`Part uploads: ${count(status.uploads.length)}${stoppedUploads > 0 ? ` (${count(stoppedUploads)} stopped; run --retry-stopped while daemon is stopped)` : ''}`);
+  }
   for (const upload of status.uploads) {
     const due = upload.status === 'pending' ? ` · next attempt: ${upload.nextAt === 0 ? 'due' : new Date(upload.nextAt).toISOString()}` : '';
-    lines.push(`  ${literal(upload.requestId)}: ${literal(upload.status)} · ${upload.append ? 'append' : 'replacement'} · ${size(Number(upload.newRawBytes))} new of ${size(Number(upload.rawBytes))} · parts acknowledged: ${count(upload.partsAcked)} · attempts: ${count(upload.attempts)}${due} · source: ${literal(upload.sourceKey)}`);
+    const sz = verbose
+      ? `${size(Number(upload.newRawBytes))} new of ${size(Number(upload.rawBytes))}`
+      : `${bytes(Number(upload.newRawBytes))} new of ${bytes(Number(upload.rawBytes))}`;
+    const src = verbose ? ` · source: ${literal(upload.sourceKey)}` : '';
+    lines.push(`  ${literal(upload.requestId)}: ${literal(upload.status)} · ${upload.append ? 'append' : 'replacement'} · ${sz} · parts acked: ${count(upload.partsAcked)} · attempts: ${count(upload.attempts)}${due}${src}`);
     if (upload.refused !== undefined) lines.push(`    Error: refused by the server as too large (upload-too-large) · ${upload.refused.unit === 'bytes' ? `${size(Number(upload.refused.measured))} over the server's maxRawBytes ${size(Number(upload.refused.limit))}` : `${count(Number(upload.refused.measured))} messages over the server's maxMessages ${count(Number(upload.refused.limit))}`}`);
     else if (upload.error !== null) lines.push(`    Error: ${literal(upload.error)}`);
   }
@@ -163,9 +202,17 @@ export function formatCollectorStatus(status: CollectorStatus): string {
   for (const row of status.recordsOverLimit) lines.push(`  ${recordOverLimitText(row)}`);
   const diagnostics = listedDiagnostics(status.diagnostics);
   lines.push(`Diagnostics: ${count(diagnostics.length)}`);
-  for (const diagnostic of diagnostics) lines.push(diagnosticLine(diagnostic));
+  if (!verbose && diagnostics.length > COMPACT_LIST_THRESHOLD) lines.push(...formatDiagnosticGroups(diagnostics));
+  else for (const diagnostic of diagnostics) lines.push(diagnosticLine(diagnostic));
   lines.push(`Dropped: ${count(status.dropped.length)}`);
-  for (const entry of status.dropped) lines.push(`  ${literal(entry.requestId)}: ${literal(entry.reason)} · source: ${literal(entry.sourceKey)}`);
+  if (!verbose && status.dropped.length > COMPACT_LIST_THRESHOLD) {
+    const byReason = new Map<string, number>();
+    for (const entry of status.dropped) byReason.set(entry.reason, (byReason.get(entry.reason) ?? 0) + 1);
+    for (const [reason, n] of [...byReason.entries()].sort((a, b) => b[1] - a[1])) lines.push(`  ${literal(reason)}: ${count(n)}`);
+    lines.push('  (pass --verbose for individual dropped request IDs)');
+  } else {
+    for (const entry of status.dropped) lines.push(`  ${literal(entry.requestId)}: ${literal(entry.reason)} · source: ${literal(entry.sourceKey)}`);
+  }
   const reporting = status.reporting;
   lines.push(`Reporting: sequence ${literal(reporting.sequence)}, acknowledged ${reporting.acceptedSequence === null ? 'never' : literal(reporting.acceptedSequence)}`);
   if (reporting.acceptedAt !== null) lines.push(`  Last acknowledged: ${new Date(reporting.acceptedAt).toISOString()}`);

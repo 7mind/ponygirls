@@ -26,36 +26,7 @@ function invoke(home: string, configHome: string | undefined, argv: string[], cw
   return spawnSync(process.execPath, [cli, ...argv], { encoding: 'utf8', env, cwd });
 }
 
-const HELP = `chronicle-collector — uploads local agent session histories to Chronicle
-
-Usage: chronicle-collector [--config PATH] [COMMAND] [--json]
-
-Commands:
-  (none)              run as a daemon, scanning every poll interval
-  --once              scan and upload once, then exit (1 on failure or leftovers)
-  --status            show the last scan, the queue and diagnostics
-  --summary PATH      show whether the daemon runs, the controls, the queue and
-                      whether PATH is excluded; changes nothing
-  --pause             stop collecting; queued uploads are kept
-  --resume            continue collecting
-  --exclude PATH      stop collecting from a directory
-  --unexclude PATH    collect from it again
-  --exclusions        list excluded directories
-  --retry REQUEST_ID  retry a stopped upload on the next scan
-  --drop REQUEST_ID   discard a queued upload; its source is not collected again
-  --clear-policy-tombstones [--apply]
-                      list the sources that a privacy or destination change
-                      stopped collecting; with --apply, collect them again
-
---once, --retry and --drop need the daemon stopped.
-
-Options:
-  --config PATH       absolute path of the configuration
-                      (default: $XDG_CONFIG_HOME/chronicle/collector.json)
-  --json              machine-readable output instead of text (not for --once
-                      or the daemon, which always print JSON)
-  -h, --help          show this help
-`;
+import { HELP } from '../src/cli.ts';
 const usageError = (message: string): string => `chronicle-collector: ${message}\nTry 'chronicle-collector --help'.\n`;
 const REQUEST_ID = '00000000-0000-4000-8000-000000000001';
 const enabledConfig = (dir: string, state: string) => ({ enabled: true, endpoint: 'http://127.0.0.1:9', tokenFile: join(dir, 'missing-token'), stateDir: state, discoverNative: false, discoverYolo: false });

@@ -43,3 +43,36 @@ test('GoodAtomic human status renders control characters literally, not as termi
   assert.match(text, /unsafe\\u000ddiagnostic/);
   assert.doesNotMatch(text, /\x1b|\r|\u009b|\u202e|\nFORGED/);
 });
+
+test('GoodAtomic human status groups noisy diagnostics, dropped entries, and empty roots by default while --verbose expands all', () => {
+  const value = status();
+  value.lastRun = {
+    at: Date.parse('2026-12-29T19:00:00Z'),
+    counters: { enabled: true, discovered: 100, scanned: 0, scannedBytes: 0, waiting: 0, excluded: 0, unchanged: 90, enqueued: 0, uploaded: 0, uploadFailures: 0, quarantined: 10, pending: 0, stopped: 0, conflicts: 0 },
+    roots: [
+      { format: 'pi', rootId: 'native', pathId: '1'.repeat(64), discovered: 100, scanned: 0, bytes: 0, waiting: 0, excluded: 0, quarantined: 10 },
+      { format: 'codex', rootId: 'yolo:empty', pathId: '2'.repeat(64), discovered: 0, scanned: 0, bytes: 0, waiting: 0, excluded: 0, quarantined: 0 },
+    ],
+  };
+  value.diagnostics = Array.from({ length: 8 }, (_, i) => ({
+    rootId: 'native',
+    pathId: `${i}`.padStart(64, '0'),
+    code: 'snapshot-too-large',
+    measured: (5 + i) * 1024 * 1024,
+    limit: 4 * 1024 * 1024,
+  }));
+  value.dropped = Array.from({ length: 7 }, (_, i) => ({
+    requestId: `00000000-0000-4000-8000-00000000000${i + 1}`,
+    sourceKey: `src-${i}`,
+    reason: 'source-changed',
+  }));
+  const compact = formatCollectorStatus(value);
+  assert.match(compact, /1 active of 2/);
+  assert.match(compact, /1 empty root omitted/);
+  assert.match(compact, /snapshot-too-large: 8 \(5 MiB – 12 MiB\), limit 4 MiB/);
+  assert.match(compact, /source-changed: 7/);
+  assert.doesNotMatch(compact, /yolo:empty/);
+  const full = formatCollectorStatus(value, { verbose: true });
+  assert.match(full, /yolo:empty/);
+  assert.match(full, /00000000-0000-4000-8000-000000000007: source-changed/);
+});
