@@ -100,7 +100,7 @@ function OwnerActivity({ connection, stats, user, actions, routing, modelsView }
         </Anchored>
       </div>
     </div>
-    {section === 'overview' && <Overview user={user} snapshots={snapshots} usage={usage}/>}
+    {section === 'overview' && <Overview user={user} snapshots={snapshots} usage={usage} refreshKey={refreshKey}/>}
     {section === 'collectors' && <Collectors connection={connection} stats={stats} user={user} refresh={refreshKey} refreshNow={refreshNow}/>}
     {section === 'jobs' && <Jobs connection={connection} stats={stats} user={user} actions={actions} refresh={refreshKey} refreshNow={refreshNow} claimSummary={claimSummary.meta}/>}
     {/* The section Models. Where the server has the shared Models view (shared/models-web), its module fills the outlet, above the live table

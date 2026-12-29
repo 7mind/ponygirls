@@ -403,6 +403,7 @@ final case class WorkerArchive(archive: SessionArchive)
 /** `raws`: the sizes of the windows in which the raw files are served (RawStream.Policy), which this store states in
   * its pins ([[PostgresRawStore]]). The constructors without them take production's. */
 class PostgresArchive(private[chronicle] val db: Database, config: Config, layout: RevisionLayoutPolicy, raws: RawStream.Policy, logger: logstage.IzLogger) extends SessionArchive with SessionReads with RawStore {
+  override def indexingProgress(owner: String): Option[Json] = Some(IndexingProgressReader.read(db, config, owner))
   def this(db: Database,config: Config,layout: RevisionLayoutPolicy) = this(db,config,layout,RawStream.Policy.production,logstage.IzLogger())
   def this(db: Database,config: Config) = this(db,config,RevisionLayoutPolicy.production)
   // The graph uses the native primary constructor. Only explicit PG fixture construction overrides this value.

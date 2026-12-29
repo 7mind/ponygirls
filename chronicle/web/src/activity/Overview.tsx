@@ -8,6 +8,7 @@ import { Glyph } from '../Glyph.tsx';
 import type { ModelUsageState } from '../ModelUsage.tsx';
 import { collectorsRouteFor, jobsRouteFor } from './state.ts';
 import { count } from './list.tsx';
+import { IndexingPipeline } from './IndexingPipeline.tsx';
 
 // Overview (spec §3.1 Activity): what needs attention first, each item linking to the filtered list that explains it.
 export const STALE_EXPRESSION = addMetadataFilter('', 'freshness', 'stale');
@@ -91,7 +92,7 @@ function attention(summary: ActivityResult, stale: ActivityResult | null, owner:
 }
 function Notice({ children }: { children: ReactNode }) { return <div className="notice notice-danger" role="alert"><Glyph name="alert"/><div>{children}</div></div>; }
 
-export function Overview({ user, snapshots, usage }: { user: UserInfo; snapshots: Snapshots; usage: ModelUsageState }) {
+export function Overview({ user, snapshots, usage, refreshKey = '' }: { user: UserInfo; snapshots: Snapshots; usage: ModelUsageState; refreshKey?: string }) {
   const { summary: summaryResource, stale: staleResource, unreported: unreportedResource } = snapshots;
   const summary = summaryResource.meta, stale = staleResource.meta, current = summary === null ? null : summary.current;
   // The all-clear needs every count it summarises: an unread or failed stale count leaves the list incomplete, never clear.
@@ -128,5 +129,6 @@ export function Overview({ user, snapshots, usage }: { user: UserInfo; snapshots
       <CollectorsCard summary={summary} stale={stale} unreported={unreportedResource.meta}/>
       <UsageCard usage={usage}/>
     </div>
+    <IndexingPipeline ownerId={user.id} refreshKey={refreshKey}/>
   </section>;
 }

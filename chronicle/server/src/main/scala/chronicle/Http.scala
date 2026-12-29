@@ -267,6 +267,14 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         accountOk.addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
       }}
     }
+    case r @ GET -> Root / "api" / "indexing" / "v1" / "progress" => handleAccount { IO.blocking {
+      profileSwitchBoundary(r,false)
+      val identity=auth.browser(cookie(r))
+      archive.indexingProgress(identity.user.id) match {
+        case Some(payload) => json(Status.Ok,payload)
+        case None => json(Status.NotFound,io.circe.Json.obj("error"->io.circe.Json.fromString("indexing-progress-unavailable")))
+      }
+    } }
     case r @ GET -> Root / "api" / "maintenance" / "v1" / "profile-switch" => handleAccount { IO.blocking {
       profileSwitchBoundary(r,false)
       json(Status.Ok,auth.previewOwnerProfileSwitch(auth.browser(cookie(r))).json)

@@ -829,6 +829,8 @@ object ClaimOrderSetting {
   * ''Search''). */
 trait SessionArchive extends IndexCheckpoints with JobClaims with PrefixClaims {
   def knownProfiles: Set[String]
+  /** Optional read-only aggregate indexing progress summary for the signed-in owner (PostgreSQL). */
+  def indexingProgress(owner: String): Option[Json] = None
   /** With each revision it stores, the archive stores the revision's lexical projection, which the archive index's
     * literal matching reads: of each message text and of each metadata value (ArchiveProjection.metadataValues), the
     * fragments of its case fold, ArchiveProjection.fragments of [[TextFold.fold]]. The fold and the cut are stored data
