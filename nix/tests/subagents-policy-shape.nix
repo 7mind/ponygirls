@@ -69,7 +69,7 @@ let
     options.smind.hm.dev.llm.fullscreenTui.enable = lib.mkOption { type = lib.types.bool; default = false; };
   };
   # HM-level wiring for subagentsAllowedTools: the read-only
-  # ast_grep_search tool by default, the least-privilege
+  # ast_grep_search tool, web tools with pi-search-hub, the least-privilege
   # codegraph default only when a `codegraph` MCP server is
   # configured (never from yolo/codegraph-bootstrap state), and
   # Haystack's three read tools only when the Haystack client is
@@ -152,6 +152,13 @@ let
   # model and tool settings differ from the extension's); misordered
   # limits trip the ordering assertion.
   limitsDefault = evalWorktree { };
+  withoutSearchHub = (evalPiWithModules [ {
+    programs.pi.settings.packages = nixpkgs.lib.mkForce [ "npm:fixture" ];
+  } ] { } { }).smind.hm.dev.llm.pi;
+  withoutBundle = (evalPiWithModules [ {
+    smind.hm.dev.llm.enable = nixpkgs.lib.mkForce false;
+    programs.pi.settings.packages = limitsDefault.programs.pi.settings.packages;
+  } ] { } { }).smind.hm.dev.llm.pi;
   customPolicy = evalPiWithModules [ {
     smind.hm.dev.llm.pi.subagentsToolSets.corp = [ "service_read" ];
   } ] {
@@ -253,17 +260,21 @@ assert open == {
   maxResidentWorkers = 8;
   maxOpenAgents = 32;
 };
-assert absentDefault == [ "ast_grep_search" ];
-assert presentDefault == [ "mcp__codegraph__codegraph_explore" "ast_grep_search" ];
+# Removing the package or disabling the module withdraws just its set and ceiling contribution.
+assert shipped.web != [ ];
+assert builtins.all (pi: !(pi.subagentsToolSets ? web) && pi.subagentsAllowedTools ++ shipped.web == absentDefault)
+  [ withoutSearchHub withoutBundle ];
+assert withoutSearchHub.subagentsAllowedTools == [ "ast_grep_search" ];
+assert presentDefault == [ "mcp__codegraph__codegraph_explore" ] ++ absentDefault;
 assert disabledOverride == [ ];
 assert wildcardOverride == [ "mcp__codegraph__*" ];
-assert haystackDefault == [ "ast_grep_search" ] ++ haystackReadGrant;
-assert bothDefault == [ "mcp__codegraph__codegraph_explore" "ast_grep_search" ] ++ haystackReadGrant;
+assert haystackDefault == absentDefault ++ haystackReadGrant;
+assert bothDefault == presentDefault ++ haystackReadGrant;
 # A `haystack` entry registered by hand grants nothing, with the client absent or disabled; nor does an
 # enabled client whose server is not in the registry.
-assert handRegisteredWithoutClient == [ "ast_grep_search" ];
-assert handRegisteredClientDisabled == [ "ast_grep_search" ];
-assert enabledWithoutServer == [ "ast_grep_search" ];
+assert handRegisteredWithoutClient == absentDefault;
+assert handRegisteredClientDisabled == absentDefault;
+assert enabledWithoutServer == absentDefault;
 assert haystackDisabledOverride == [ ];
 assert haystackOwnOverride == [ "mcp__haystack__get" ];
 assert builtins.all (asset: builtins.elem asset managedPiAssets) [ "AGENTS.md" "skills" "prompts" "models.json" "keybindings.json" ];
@@ -281,7 +292,7 @@ assert latestModelsOptOut.home.file ? "/home/alice/.pi/agent/subagents-policy.js
 # only when the tool list is explicitly empty as well.
 assert (evalWorktree { subagentsAllowAllModels = false; }).home.file ? "/home/alice/.pi/agent/subagents-policy.json";
 assert !((evalWorktree { subagentsAllowAllModels = false; subagentsAllowedTools = [ ]; }).home.file ? "/home/alice/.pi/agent/subagents-policy.json");
-assert shipped.codegraph ++ shipped.ast-grep ++ shipped.haystack-read == bothDefault;
+assert shipped.codegraph ++ shipped.ast-grep ++ shipped.web ++ shipped.haystack-read == bothDefault;
 assert (withServers { subagentsAllowedTools = [ "service_*" ]; }).subagentsToolSets == shipped;
 assert (withServers { subagentsAllowedTools = [ ]; }).subagentsToolSets == { };
 assert !((evalTools [ ] haystackServer { }).subagentsToolSets ? haystack-read);
@@ -331,11 +342,16 @@ assert !(failedLimitAssertion limitsDefault.assertions);
 assert !(failedLimitAssertion limitsCustom.assertions);
 assert failedLimitAssertion limitsMisordered.assertions;
 pkgs.runCommandLocal "subagents-policy-shape-test" { } ''
-  ${pkgs.jq}/bin/jq -e '.allowedModels == null and .latestModelsOnly == true and .allowedTools == ["ast_grep_search"] and .maxRunnable == 16 and .maxResidentWorkers == 24 and .maxOpenAgents == 48 and .gateOnPassedAllowed == false' ${limitsDefault.home.file."/home/alice/.pi/agent/subagents-policy.json".source}
+  ${pkgs.jq}/bin/jq -e --argjson web '${builtins.toJSON shipped.web}' '
+    .allowedModels == null and .latestModelsOnly == true and
+    .toolSets.web == $web and .allowedTools == (.toolSets["ast-grep"] + $web) and
+    (.defaultToolSets | index("web") == null and index("all") == null) and
+    .maxRunnable == 16 and .maxResidentWorkers == 24 and .maxOpenAgents == 48 and .gateOnPassedAllowed == false
+  ' ${limitsDefault.home.file."/home/alice/.pi/agent/subagents-policy.json".source}
   ${pkgs.jq}/bin/jq -e '.allowedModels == [] and .latestModelsOnly == false' ${latestModelsOptOut.home.file."/home/alice/.pi/agent/subagents-policy.json".source}
   ${pkgs.jq}/bin/jq -e --argjson limits '${builtins.toJSON taskLimits}' '
     (.toolSets.corp | sort) == ["service_list", "service_read"] and .toolSets.other == ["service_*"] and
-    .toolSets["ast-grep"] == .allowedTools and .defaultToolSets == ["corp"] and .backgroundTasks == $limits and .gateCheckTimeoutCeilingMs == 7654321 and .gateOnPassedAllowed == true
+    (.toolSets["ast-grep"] + .toolSets.web) == .allowedTools and .defaultToolSets == ["corp"] and .backgroundTasks == $limits and .gateCheckTimeoutCeilingMs == 7654321 and .gateOnPassedAllowed == true
   ' ${customPolicy.home.file."/home/alice/.pi/agent/subagents-policy.json".source}
   touch $out
 ''

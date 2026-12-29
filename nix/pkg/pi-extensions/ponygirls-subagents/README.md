@@ -565,6 +565,7 @@ above; setting it manages the file),
 ordering above is asserted at evaluation).
 
 Home Manager's default allowlist includes `ast_grep_search` (set `ast-grep`),
+`web_search` and `web_read` (`web`, when pi-search-hub is installed),
 `mcp__codegraph__codegraph_explore` (`codegraph`, when its server is configured),
 and `mcp__haystack__get`, `mcp__haystack__search`, `mcp__haystack__retrieve`
 (`haystack-read`, when the client is enabled and its server registered).
@@ -572,6 +573,10 @@ An explicit list replaces that allowlist. Only an empty list also suppresses
 these shipped set definitions. A listed set can grant nothing if its tools
 are outside the allowlist; `externalTools` in the agent's status shows what
 was granted.
+
+Pages a worker reads are untrusted input. The search package redacts echoes
+of the keys it sends, but cannot redact native providers' credentials by
+value because Pi's registry handles them.
 
 Built-in and declarative `models.json` providers retain live access to the
 approved `~/.pi/agent/auth.json` through `PI_SUBAGENTS_HOST_AGENT_DIR`;

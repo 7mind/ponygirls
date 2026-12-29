@@ -1149,7 +1149,10 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   owner's grant and the root's currently callable `allowedTools`. A set may
   be listed but grant nothing outside the allowlist; check `externalTools`
   in agent status. [Home Manager's sets](../README.md#configure) do not
-  enable delegation by default. Approved tools are not necessarily
+  enable delegation by default. With pi-search-hub installed, `tools: ["web"]`
+  selects `web_search` and `web_read`. Pages a worker reads are untrusted input.
+  The search package cannot redact native providers' credentials by value
+  because Pi's registry handles them. Approved tools are not necessarily
   read-only: reader/writer profiles do not bound external effects, only
   naming (the whitelist bounds *which* tools, not JS isolation).
 - **No diff view.** `read_agent` returns status, paged results, and events; a

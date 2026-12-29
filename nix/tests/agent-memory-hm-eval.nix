@@ -103,8 +103,8 @@ let
     manure = { description = listing ../hm/manure/listing.txt; exposure = deferred; toolExposure = null; };
   };
 
-  # pi.nix grants these two by default in this composition (tools.nix registers the codegraph server).
-  harnessGrant = [ "ast_grep_search" "mcp__codegraph__codegraph_explore" ];
+  # tools.nix registers the codegraph server; pi.nix installs ast-grep and pi-search-hub.
+  harnessGrant = [ "ast_grep_search" "mcp__codegraph__codegraph_explore" ] ++ configured.smind.hm.dev.llm.pi.subagentsToolSets.web;
   haystackGrant = map (tool: "mcp__haystack__${tool}") haystackReadTools;
   sorted = lib.sort builtins.lessThan;
   grant = config: config.smind.hm.dev.llm.pi.subagentsAllowedTools;
