@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import re
+import select
 import signal
 import sys
 from datetime import datetime, timezone
@@ -14,6 +15,7 @@ from wait_until.system import ProcessRunner, SystemClock
 INTERVAL_SECONDS = 30
 PROBE_TIMEOUT_SECONDS = 10
 OBSERVATION_CHARS = 512
+PROGRESS_CHARS = 80
 
 
 def _seconds(text: str) -> int:
@@ -49,7 +51,7 @@ probe group is killed. Processes that leave the group are outside this guarantee
 If the leader cannot be reaped, exit 40 immediately without another probe.
 SIGKILL of wait-until prevents it from stopping a running probe.
 
-Progress goes to stderr; stdout gets one final JSON record (no record on usage
+Progress includes observed values on stderr; stdout gets one final JSON record (no record on usage
 or help). Full or broken pipes can lose output without changing the exit code.
 Probe observations may appear in the record; keep secrets out of stdout.
 Exits: 0 met, 1 signal (INT/TERM/HUP), 2 usage, 10 failed, 20 stuck,
@@ -114,7 +116,7 @@ def _write(fd: int, line: str) -> None:
 def _record(verdict: Verdict, elapsed: float) -> str:
     last = verdict.last_poll
     observation = verdict.last_observation
-    return json.dumps({
+    record = {
         "at": _utc(),
         "elapsed_seconds": elapsed,
         "outcome": verdict.outcome.name.lower(),
@@ -124,7 +126,26 @@ def _record(verdict: Verdict, elapsed: float) -> str:
         "last_observation": observation[-OBSERVATION_CHARS:] if isinstance(observation, str) else observation,
         "last_poll": last.classification if last else None,
         "blind_reason": last.blind_reason if last else None,
-    })
+    }
+    while True:
+        line = json.dumps(record, ensure_ascii=False)
+        # Keep Unicode line breaks inside a single line even for splitlines() readers.
+        line = line.replace("\x85", "\\u0085").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+        if len((line + "\n").encode("utf-8")) <= select.PIPE_BUF:
+            return line
+        # Some systems guarantee atomic pipe writes only up to 512 bytes.
+        tail = record["last_observation"]
+        assert isinstance(tail, str) and tail
+        record["last_observation"] = tail[(len(tail) + 1) // 2:]
+
+
+def _progress(poll: Poll) -> str:
+    if poll.blind_reason is not None:
+        detail = poll.blind_reason
+    else:
+        tail = str(poll.observation)[-PROGRESS_CHARS:]
+        detail = "".join(char if char.isprintable() else " " for char in tail)
+    return f"{_utc()} {poll.classification} {detail}"
 
 
 def main() -> int:
@@ -138,8 +159,7 @@ def main() -> int:
     runner = ProcessRunner.command(clock, probe)
     for event in watch(config, clock, runner, started):
         if isinstance(event, Poll):
-            reason = f" {event.blind_reason}" if event.blind_reason else ""
-            _write(2, f"{_utc()} {event.classification}{reason}")
+            _write(2, _progress(event))
         else:
             _write(1, _record(event, clock.now() - started))
             return event.outcome.value

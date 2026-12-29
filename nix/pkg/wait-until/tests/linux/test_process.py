@@ -1,5 +1,6 @@
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -102,6 +103,27 @@ print("done")
 ''', SECRET)
         record = self.run_command(REHEARSE + STATE, probe, (0, "met"))
         self.assertEqual(record["last_observation"], "y" * 507 + "\ndone")
+
+    def test_record_fits_one_atomic_pipe_write(self):
+        for char in ("\x01", "\U0001f331"):
+            with self.subTest(char=char):
+                probe = python('import sys; sys.stdout.buffer.write(chr(int(sys.argv[1])).encode() * 512)', str(ord(char)))
+                result = subprocess.run([COMMAND, *REHEARSE, "--success-regex", ".", "--", *probe],
+                                        capture_output=True, timeout=TEST_TIMEOUT)
+                self.assertEqual(result.returncode, 0)
+                self.assertLessEqual(len(result.stdout), select.PIPE_BUF)
+                self.assertTrue(result.stdout.endswith(b"\n"))
+                self.assertEqual(json.loads(result.stdout)["last_observation"], char * 512)
+
+    def test_progress_shows_sanitised_observation_suffix(self):
+        output = "discarded" + "x" * 73 + "\t\n\x1b\u2028end"
+        probe = python('import sys; sys.stdout.buffer.write(sys.argv[1].encode())', output)
+        result = subprocess.run([COMMAND, *REHEARSE, "--success-regex", "end$", "--", *probe],
+                                capture_output=True, timeout=TEST_TIMEOUT)
+        self.assertEqual(result.returncode, 0)
+        progress, = result.stderr.decode().splitlines()
+        self.assertTrue(progress.endswith(" " + "x" * 73 + "    end"), progress)
+        self.assertEqual(json.loads(result.stdout)["last_observation"], output)
 
     def test_failure_over_success(self):
         self.run_command(REHEARSE + STATE, python('print("done\\nbad")'), (10, "failed"))
