@@ -83,8 +83,8 @@ import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from ".
 import { MemoryIdStore } from "../../model-ids.ts";
 import { hookDetail, hookNotice, noExit, type OnPassedResult } from "./on-passed.ts";
 import { NOTICE_BODY_MAX, type NoticePage } from "./notice-delivery.ts";
-import { factsView, ProcessWorkspaceObserver, RunObservations, type FactsView, type TaskFacts, type WorkspaceObserver } from "./observations.ts";
-import { validateScope } from "./scope.ts";
+import { factsView, ProcessWorkspaceObserver, RunObservations, ScopeObservationError, type FactsView, type TaskFacts, type WorkspaceObserver } from "./observations.ts";
+import { SCOPE_CHECK_ID, validateScope, type ScopePolicy, type ScopeSnapshot } from "./scope.ts";
 import { AgentReferences, type ReadArgs } from "./references.ts";
 
 export type CallerId = AgentId | "governor" | "user";
@@ -4437,6 +4437,7 @@ export class Supervisor implements GateHost {
     const terminal = this.store.append("task.terminal", { agentId: rt.record.id, taskRunId, outcome, preview: text.slice(0, PREVIEW_MAX), detail: detail.slice(0, PREVIEW_MAX),
       ...(typeof hook === "object" ? { onPassed: hook } : {}) });
     this.trackHeldEnd(terminal);
+    this.observations.cancelCheck(taskRunId);
     this.terminalRuns.set(taskRunId, { agentId: rt.record.id, outcome });
     this.pendingSettle.delete(taskRunId);
     if (taskRunId === rt.record.currentTaskRunId) {
@@ -5916,6 +5917,7 @@ export class Supervisor implements GateHost {
       // (no owned jobs) is distinct from effects-stopped. Truthful
       // uncertainty and native workspace quarantine are preserved below.
       this.suspended = true;
+      this.observations.cancelChecks();
       const failures: unknown[] = [];
       try { await this.cancelPendingSpawns(); } catch (e) { failures.push(e); }
       const attempt = (cleanup: () => void): void => {
@@ -6762,6 +6764,31 @@ export class Supervisor implements GateHost {
       PI_GATE_HEAD_COMMIT: commit.head,
       PI_GATE_AGENT_NAME: basename(rt.record.path),
     };
+  }
+
+  async runScopeCheck(agentId: AgentId, taskRunId: TaskRunId, comparison: ScopePolicy | ScopeSnapshot): Promise<GateCheckEvidence | null> {
+    const id = SCOPE_CHECK_ID;
+    const rt = this.agents.get(agentId);
+    const task = this.gate.inspect(taskRunId);
+    if (!rt || rt.record.currentTaskRunId !== taskRunId || !task || task.terminal || this.terminalRuns.has(taskRunId)) return null;
+    if (this.admissionHoldError()) return { id, exitCode: 1, output: "scope observation unavailable: admission paused" };
+    try {
+      const { head, base, multipleBases, outsideScope, outsideOmitted } = await this.observations.checkScope(rt.record, rt.workerTree, taskRunId, comparison);
+      if (this.gateSuspended()) {
+        this.gate.suspendCheck(taskRunId);
+        return null;
+      }
+      if (!outsideScope || outsideOmitted === undefined) throw new ScopeObservationError("missing scope observation");
+      const outside = outsideScope.length + outsideOmitted;
+      const output = [`base ${base}${multipleBases ? " (multiple merge bases)" : ""}; outside ${outside}; omitted ${outsideOmitted}`, ...outsideScope].join("\n");
+      return { id, exitCode: outside === 0 ? 0 : 1, output, scopeSnapshot: { head, base } };
+    } catch (error) {
+      if (this.gateSuspended()) {
+        this.gate.suspendCheck(taskRunId);
+        return null;
+      }
+      return { id, exitCode: 1, output: error instanceof ScopeObservationError ? error.message : "scope observation failed: workspace read failed" };
+    }
   }
 
   async runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck, passing?: CandidateRecord): Promise<GateCheckResult> {

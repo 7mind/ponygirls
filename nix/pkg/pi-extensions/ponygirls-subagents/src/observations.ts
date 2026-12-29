@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
 import { gitEnv } from "./workspace.ts";
+import type { ScopePolicy, ScopeSnapshot } from "./scope.ts";
 import type { RunTasks } from "./run-tasks.ts";
 import type { AgentRecord, GitTree, TaskRunId } from "./types.ts";
 
@@ -11,6 +12,7 @@ export interface ObservationInput {
   managed: boolean;
   shared: boolean;
   scope?: readonly string[];
+  comparison?: ScopePolicy | ScopeSnapshot;
 }
 
 export interface WorkspaceFacts {
@@ -19,6 +21,7 @@ export interface WorkspaceFacts {
   shared: boolean;
   dirty: number;
   changed: number;
+  multipleBases?: true;
   outsideScope?: string[];
   outsideOmitted?: number;
 }
@@ -89,14 +92,20 @@ export class ProcessWorkspaceObserver implements WorkspaceObserver {
       child.once("close", code => {
         signal.removeEventListener("abort", stop);
         if (code !== 0) return reject(new Error("workspace read failed"));
-        try { resolve(JSON.parse(Buffer.concat(output).toString("utf8"))); }
+        try {
+          const response = JSON.parse(Buffer.concat(output).toString("utf8"));
+          if (response.error) reject(new ScopeObservationError(response.error));
+          else resolve(response);
+        }
         catch (e) { reject(e); }
       });
     });
   }
 }
 
-// Nothing waits for an observation, so the deadline only bounds a lost helper and the time a view shows "pending".
+export class ScopeObservationError extends Error {}
+
+// Bounds a lost helper, the time a facts view shows "pending", and the gate's scope check.
 // Measured on a work tree of 370,000 tracked files with a warm file cache: 2.5 to 2.9 s for the whole helper
 // (Git status is nearly all of it). Five seconds left too little room for a cold cache.
 export const OBSERVATION_DEADLINE_MS = 20_000;
@@ -140,10 +149,21 @@ export function factsView(facts: TaskFacts | { pending: true }, includePaths: bo
   return { ...view, head: w.head.slice(0, 12), clean: w.dirty === 0, changed: w.changed, shared: w.shared };
 }
 
+function observationInput(record: AgentRecord, workerTree: string | undefined, git: GitTree): ObservationInput {
+  return {
+    git: workerTree !== undefined ? { ...git, workTree: workerTree } : git,
+    ...(workerTree !== undefined && workerTree !== git.workTree ? { recordedTree: git.workTree } : {}),
+    managed: record.grants.isolation === "worktree" && !record.allocation.external,
+    shared: record.grants.isolation === "none",
+    scope: record.scope,
+  };
+}
+
 /** No controller lease or serialized transition is held while a workspace is observed. */
 export class RunObservations {
   private readonly observer: WorkspaceObserver;
   private readonly jobs = new Map<TaskRunId, () => void>();
+  private readonly checks = new Map<TaskRunId, AbortController>();
   private closing = false;
 
   constructor(observer: WorkspaceObserver) { this.observer = observer; }
@@ -151,6 +171,35 @@ export class RunObservations {
   shutdown(): void {
     this.closing = true;
     for (const cancel of this.jobs.values()) cancel();
+    this.cancelChecks();
+  }
+
+  cancelChecks(): void {
+    for (const controller of this.checks.values()) controller.abort();
+  }
+
+  cancelCheck(taskRunId: TaskRunId): void {
+    this.checks.get(taskRunId)?.abort();
+  }
+
+  async checkScope(record: AgentRecord, workerTree: string | undefined, taskRunId: TaskRunId, comparison: ScopePolicy | ScopeSnapshot): Promise<WorkspaceFacts> {
+    const git = record.allocation.git;
+    if (!git || !record.scope || record.grants.isolation === "sandbox" || this.closing) throw new ScopeObservationError("workspace unavailable");
+    const controller = new AbortController();
+    this.checks.set(taskRunId, controller);
+    const deadline = performance.now() + OBSERVATION_DEADLINE_MS;
+    const timeout = new ScopeObservationError("scope observation timed out");
+    const timer = setTimeout(() => controller.abort(timeout), OBSERVATION_DEADLINE_MS);
+    const stopped = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true }));
+    try {
+      const input = { ...observationInput(record, workerTree, git), comparison };
+      const facts = await Promise.race([this.observer.observe(input, controller.signal), stopped]);
+      if (performance.now() >= deadline) throw timeout;
+      return facts;
+    } finally {
+      clearTimeout(timer);
+      if (this.checks.get(taskRunId) === controller) this.checks.delete(taskRunId);
+    }
   }
 
   start(record: AgentRecord, workerTree: string | undefined, taskRunId: TaskRunId, summary: RunTasks, publish: (facts: TaskFacts) => void): void {
@@ -176,13 +225,7 @@ export class RunObservations {
       const git = record.allocation.git;
       if (!git) return finish(undefined);
       if (record.grants.isolation === "sandbox") return finish({ unavailable: "sandboxed" });
-      const facts = await this.observer.observe({
-        git: workerTree !== undefined ? { ...git, workTree: workerTree } : git,
-        ...(workerTree !== undefined && workerTree !== git.workTree ? { recordedTree: git.workTree } : {}),
-        managed: record.grants.isolation === "worktree" && !record.allocation.external,
-        shared: record.grants.isolation === "none",
-        scope: record.scope,
-      }, controller.signal);
+      const facts = await this.observer.observe(observationInput(record, workerTree, git), controller.signal);
       if (performance.now() >= deadline) return timeout();
       finish(facts);
     };
