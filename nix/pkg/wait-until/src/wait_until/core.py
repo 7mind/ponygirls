@@ -88,7 +88,8 @@ def classify(patterns: StatePatterns | None, result: Sample | ProbeError) -> Pol
     if patterns.success.search(text, start):
         return Poll(Classification.MET, observation, None)
     if not observation.strip():
-        return Poll(Classification.BLIND, None, "empty")
+        reason = "truncated_line" if result.truncated and not observation else "empty"
+        return Poll(Classification.BLIND, None, reason)
     if patterns.state is not None and not patterns.state.search(text, start):
         return Poll(Classification.BLIND, None, "unrecognised")
     return Poll(Classification.NOT_YET, observation, None)

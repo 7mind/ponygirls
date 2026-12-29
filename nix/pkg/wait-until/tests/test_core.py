@@ -93,6 +93,11 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(verdict.outcome, Outcome.MET)
         self.assertEqual(verdict.last_observation, suffix.decode())
 
+    def test_only_line_lost_to_truncation_is_not_reported_as_empty_output(self):
+        output = b"x" * OUTPUT_BYTES + b"done\n"
+        verdict, _ = self.run_watch([Reply(0, 0, output)], deadline=1, unavailable=1)
+        self.assertEqual((verdict.outcome, verdict.last_poll.blind_reason), (Outcome.UNAVAILABLE, "truncated_line"))
+
     def test_cut_first_line_removed_and_malformed_utf8_replaced(self):
         output = b"xxbad" + b"!" * (OUTPUT_BYTES - 10) + b"\n\xffdone\n"
         verdict, _ = self.run_watch([Reply(0, 0, output)])
