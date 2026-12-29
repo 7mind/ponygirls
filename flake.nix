@@ -154,6 +154,7 @@
           codegraph = pkgs.callPackage ./nix/pkg/codegraph/package.nix { src = inputs.codegraph; };
           crawl4ai-mcp = pkgs.callPackage ./nix/pkg/crawl4ai/mcp.nix { };
           tokemon = pkgs.callPackage ./nix/pkg/tokemon/package.nix { };
+          wait-until = pkgs.callPackage ./nix/pkg/wait-until/package.nix { };
           tui-tmux = pkgs.callPackage ./nix/pkg/tui-tmux/default.nix { };
           haystack = self.lib.mkHaystackPackage { inherit pkgs; };
           haystack-cli = self.lib.mkHaystackClientPackage { inherit pkgs; };
@@ -327,6 +328,7 @@
           '';
           subagents-policy-shape = import ./nix/tests/subagents-policy-shape.nix { inherit pkgs nixpkgs inputs; };
           tokemon = self.packages.${system}.tokemon;
+          wait-until = self.packages.${system}.wait-until;
           ponygirls-yolo-badge = pkgs.runCommand "ponygirls-yolo-badge-test" {
             nativeBuildInputs = [ pkgs.nodejs ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
