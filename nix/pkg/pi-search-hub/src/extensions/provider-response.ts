@@ -39,20 +39,34 @@ export function credentialRedactor(key: string): Redact {
 	};
 }
 
-// Keep JSON schema names intact. Within an adapter's result fields even
-// property names and non-string values can come from malformed provider data.
-function clean(value: unknown, redact: Redact, location: "payload" | "result" | "field"): unknown {
+// The fresh JSON payload can include arbitrarily deep, unused metadata.
+// Mask string values before parser clipping without walking it on the call stack.
+function cleanPayload(data: unknown, redact: Redact): void {
+	const pending = [data];
+	while (pending.length) {
+		const item = pending.pop();
+		if (item === null || typeof item !== "object") continue;
+		const fields = item as Record<string, unknown>;
+		for (const [field, value] of Object.entries(fields)) {
+			if (typeof value === "string") fields[field] = redact(value);
+			else if (value !== null && typeof value === "object") pending.push(value);
+		}
+	}
+}
+
+// Adapter rows have fixed names. Their fields can be malformed JSON values:
+// protect both the rendered form (including array joins) and structured data.
+function clean(value: unknown, redact: Redact, insideField: boolean): unknown {
 	if (typeof value === "string") return redact(value);
-	if (value === null || typeof value !== "object") {
-		if (location !== "field" || value === undefined) return value;
+	if (insideField && value !== undefined) {
 		const text = String(value);
 		const safe = redact(text);
-		return text === safe ? value : safe;
+		if (text !== safe) return safe;
 	}
-	if (Array.isArray(value)) return value.map(item => clean(item, redact, location));
+	if (value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) return value.map(item => clean(item, redact, insideField));
 	return Object.fromEntries(Object.entries(value).map(([field, item]) => [
-		location === "field" ? redact(field) : field,
-		clean(item, redact, location === "result" && field !== "results" ? "field" : location),
+		insideField ? redact(field) : field, clean(item, redact, insideField || field !== "results"),
 	]));
 }
 
@@ -74,7 +88,8 @@ export async function providerJson(response: Response, key: string | undefined, 
 	const data = await decodeJson(response, redact);
 	// Search parsers clip snippets. Readers need their unmodified per-URL
 	// statuses and do not clip until after keyedRequest has cleaned the fields.
-	return (role === "search" ? clean(data, redact, "payload") : data) as Record<string, unknown>;
+	if (role === "search") cleanPayload(data, redact);
+	return data as Record<string, unknown>;
 }
 
 // Reader fallback must not depend on which characters a short key masks.
@@ -97,7 +112,7 @@ export async function keyedRequest<T>(key: string | undefined, request: () => Pr
 	if (!key) return request();
 	const redact = credentialRedactor(key);
 	try {
-		return clean(await request(), redact, "result") as T;
+		return clean(await request(), redact, false) as T;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		const safe = redact(message);

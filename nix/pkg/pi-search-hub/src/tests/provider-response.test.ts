@@ -130,17 +130,28 @@ it("does not expose the start of a credential through a JSON syntax error", asyn
 	expect(failure.message).not.toContain(key.slice(0, 8));
 });
 
-it("masks numeric echoes in rendered search text and structured results", async () => {
+it("ignores deeply nested metadata outside the result rows", async () => {
+	const depth = 50000;
+	const metadata = "[".repeat(depth) + "0" + "]".repeat(depth);
+	const row = { title: "good", url, text: "clean" };
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(`{"results":[${JSON.stringify(row)}],"metadata":${metadata}}`));
+	const result = await searchExa("fixture", 1, key);
+	expect(result.results).toEqual([{ title: row.title, url, snippet: row.text }]);
+});
+
+it.each([
+	{ query: "numeric", apiKey: "123456789", title: 123456789 },
+	{ query: "array", apiKey: "fixture,Secret7", title: ["fixture", "Secret7"] },
+])("masks $query echoes in rendered search text and structured results", async ({ query, apiKey, title }) => {
 	const cwd = mkdtempSync(join(tmpdir(), "search-echo-"));
-	const apiKey = "123456789";
 	try {
 		mkdirSync(join(cwd, ".pi"));
 		writeFileSync(join(cwd, ".pi/search.json"), JSON.stringify({ backends: { exa: { enabled: true, apiKey } } }));
 		refreshConfig(cwd, true);
 		const ctx = { cwd, modelRegistry: { getAvailableOfType: async () => [] } } as unknown as ExtensionContext;
-		vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results: [{ title: Number(apiKey), url, text: "safe" }] }));
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results: [{ title, url, text: "safe" }] }));
 		const service = new SearchService(new SharedRuntime(DEFAULT_CONCURRENCY));
-		const result = await service.search({ backend: "exa", query: "fixture" }, undefined, ctx);
+		const result = await service.search({ backend: "exa", query }, undefined, ctx);
 		expect(result.content[0].text).toContain("safe");
 		expect(result.content[0].text).not.toContain(apiKey);
 		expect(result.details.results[0].url).toBe(url);
