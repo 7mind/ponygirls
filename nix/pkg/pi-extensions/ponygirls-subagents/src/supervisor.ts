@@ -23,6 +23,7 @@ import { backgroundLimits, type BackgroundLimits } from "./background.ts";
 import { normalizeArgs, ToolBroker, type BackgroundTask, type BrokerCaller, type CallerSandbox, type ToolExecutors } from "./broker.ts";
 import { err, type SubagentsError } from "./errors.ts";
 import { historyPath, nativeHistoryId, openRegisteredHistoryFile, publicHistorySource, readRegisteredHistoryPage, reconstructedHistoryPrefix, type HistoryFeed, type RegisteredHistorySource } from "./history.ts";
+import { runFeed, sharedWriter, type RunFeed, type RunOrigin } from "./runs.ts";
 import type { Api, CacheRetention, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { BackendSlot, type BackendRegistry } from "./backends.ts";
 import { parseParentModel, parseProviderRequestAuth, type ParentModels } from "./parent-models.ts";
@@ -1712,6 +1713,20 @@ export class Supervisor implements GateHost {
     this.notifyChanged();
   }
 
+  runs(caller: CallerId, signal: AbortSignal, active: () => boolean): RunFeed {
+    if (!isGovernor(caller)) throw err("FORBIDDEN", "run feed is for the governing session");
+    return runFeed(this.store, id => {
+      const agent = this.agents.get(id);
+      if (!agent) throw err("RECOVERY_CORRUPT", "missing run agent");
+      return agent.record;
+    }, () => {
+      for (const { record, queue } of this.agents.values()) {
+        if (sharedWriter(record) && (!this.quiescent(record.id) || queue.some(task => !task.dispatched))) return true;
+      }
+      return false;
+    }, () => !this.disposed && active(), signal);
+  }
+
   historyFeed(caller: CallerId, signal: AbortSignal): HistoryFeed {
     if (!isGovernor(caller)) throw err("FORBIDDEN", "native history is for the governing session");
     const active = () => { if (signal.aborted || this.disposed) throw err("STALE_GENERATION", "history capability revoked"); };
@@ -2058,6 +2073,7 @@ export class Supervisor implements GateHost {
             agentId,
             path,
             parentId: record.parentId,
+            parentTaskRunId: ownerRun?.taskRunId ?? null,
             depth,
             profile: params.profile,
             taskRunId,
@@ -4748,7 +4764,7 @@ export class Supervisor implements GateHost {
     });
   }
 
-  private acceptGatedTask(rt: AgentRuntime, taskRunId: TaskRunId, input: GateSpecInput, text: string, body: Record<string, unknown> & { messageId: MessageId }): JournalRecord {
+  private acceptGatedTask(rt: AgentRuntime, taskRunId: TaskRunId, input: GateSpecInput, text: string, body: Record<string, unknown> & RunOrigin & { messageId: MessageId }): JournalRecord {
     if (!this.isSettledForReuse(rt) || !this.quiescent(rt.record.id)) {
       throw err("CONFLICT", "gate requires a settled open ordinary writer with no running, queued or owned work");
     }
@@ -4772,9 +4788,11 @@ export class Supervisor implements GateHost {
         panel.push(this.stageManagedReviewer(rt, allocation, taskRunId, reviewer, index));
       }
       const gate = this.gate.prepareRegistration(rt.record.id, taskRunId, spec, text, panel.map(({ record }) => record.id));
+      // The mailbox receipt alone owns the request in the command index.
+      const origin: RunOrigin = { requestId: body.requestId, from: body.from, fromTaskRunId: body.fromTaskRunId };
       const records = this.store.appendBatch([
         ...panel.map(({ body }) => ({ kind: "agent.spawned" as const, body })),
-        { kind: "gate.registered", body: gate.body },
+        { kind: "gate.registered", body: { ...gate.body, origin } },
         { kind: "mailbox.accepted", body: { ...body, gated: true } },
         { kind: "task.queued", body: { id: taskRunId, agentId: rt.record.id, messageId: body.messageId, text, replaces: null } },
       ]);

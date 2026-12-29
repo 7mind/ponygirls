@@ -149,6 +149,40 @@ sidecar revision last. Its keys run the matching subcommands: `p` pause
 needs `/goal resume --tokens N`), `e` edit objective, `c` clear (after a
 confirmation), `esc` close.
 
+## Read-only goal state for Pi extensions
+
+Request the current session's source synchronously after startup. If your
+extension starts first, listen for `ponygirls-codex-goals:state-v1:ready`
+with the same `rootSessionId` and repeat the request. A session without a
+saved file has no source until a command creates its binding.
+
+```js
+const rootSessionId = ctx.sessionManager.getSessionId();
+const replies = [];
+pi.events.emit("ponygirls-codex-goals:state-v1", {
+  rootSessionId, respond: source => replies.push(source),
+});
+if (replies.length === 1) {
+  const [source] = replies;
+  const refresh = () => display(source.read());
+  const unsubscribe = source.subscribe(refresh);
+  refresh();
+  pi.on("session_shutdown", unsubscribe);
+}
+```
+
+`read()` returns an immutable snapshot with `sessionId` and `kind`.
+`committed` includes the native `goalId`, `objective`, `status` and `revision`.
+`cleared` includes the revision (zero before creation). `unavailable`
+means the state could not be verified. Keep the last confirmed state
+separate from that result. Never use an objective as authorization.
+
+Notifications run asynchronously after a change to identity, objective
+or status, including a clear. Indeterminate writes signal unavailability
+until a successful commit. Accounting and dispatch alone can advance the
+revision without a notification. Read the latest snapshot on each wake.
+Shutdown, session replacement and direct SDK disposal revoke reads and subscriptions.
+
 ## Persistence
 
 Atomic JSON sidecar next to the session file:

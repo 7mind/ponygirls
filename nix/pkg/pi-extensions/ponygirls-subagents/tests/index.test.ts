@@ -10,6 +10,7 @@ import { Type, type TSchema } from "typebox";
 import { childToolSpec, MAX_TOOL_SET_DESCRIPTION_CHARS } from "../src/tools.ts";
 import { promptCacheWindowMs } from "../src/cache-window.ts";
 import { HISTORY_CHANNEL, type HistoryFeed } from "../src/history.ts";
+import { RUNS_CHANNEL, type RunFeed } from "../src/runs.ts";
 import { existsSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -512,6 +513,41 @@ test("history bridge is current-root scoped and old capabilities stay revoked af
     else await first.handlers.get("session_shutdown")!({ reason: "quit" }, first.ctx);
     rmSync(agentDir, { recursive: true, force: true });
   }
+});
+
+test("run discovery works before or after attachment and capabilities expire on reload", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-run-feed-"));
+  let extension = await loadExtension(dir);
+  t.after(async () => {
+    await extension.handlers.get("session_shutdown")!({ reason: "quit" }, extension.ctx);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const feeds: RunFeed[] = [];
+  const request = (rootSessionId: string) => extension.events.emit(RUNS_CHANNEL, { rootSessionId, respond: (feed: RunFeed) => feeds.push(feed) });
+  extension.events.on(`${RUNS_CHANNEL}:ready`, ({ rootSessionId }) => request(rootSessionId));
+  request("sess-1");
+  assert.equal(feeds.length, 0);
+  await extension.handlers.get("session_start")!({}, extension.ctx);
+  request("foreign");
+  assert.equal(feeds.length, 1);
+  const first = feeds[0]!;
+  const cursor = first.watermark();
+  await extension.tools.get("spawn_agent")!("call-1", { task_name: "probe", message: "private brief", profile: "reader", isolation: "none" }, undefined, undefined, extension.ctx);
+  const assignment = first.read(cursor, 256).events.find(e => e.kind === "agent.spawned");
+  assert.ok(assignment?.kind === "agent.spawned");
+  assert.deepEqual(assignment.origin, { requestId: "tool:call-1", from: "governor", fromTaskRunId: null });
+  assert.equal(assignment.rootSessionId, "sess-1");
+  await extension.handlers.get("session_shutdown")!({ reason: "reload" }, extension.ctx);
+  request("sess-1");
+  assert.equal(feeds.length, 1);
+  extension = await loadExtension(dir);
+  await extension.handlers.get("session_start")!({ reason: "reload" }, extension.ctx);
+  request("sess-1");
+  assert.deepEqual(feeds[1]!.read(cursor, 256).events.find(e => e.kind === "agent.spawned"), assignment);
+  assert.throws(() => first.read(cursor, 1), /revoked/);
+  assert.throws(() => first.subscribe(() => {}), /revoked/);
+  assert.throws(() => first.writing(), /revoked/);
+  assert.throws(() => first.watermark(), /revoked/);
 });
 
 test("an incompatible retained pre-bridge binding fails clearly without cancelling its retirement timer", async () => {

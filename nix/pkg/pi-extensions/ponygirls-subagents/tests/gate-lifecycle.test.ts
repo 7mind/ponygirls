@@ -197,6 +197,11 @@ test("bypass records gate_bypassed on a linked run, never passed", async () => {
   // Original outcome immutable.
   assert.equal(sup.gateController.inspect(res.taskRunId)?.terminal, "gate_error");
   assert.equal(sup.gateController.inspect(next)?.terminal, "gate_bypassed");
+  const events = sup.runs("governor", new AbortController().signal, () => true).read(0, 256).events;
+  const linked = events.filter(e => e.taskRunId === next);
+  assert.equal(linked.find(e => e.kind === "gate.registered")?.linkedFrom, res.taskRunId);
+  assert.equal(linked.find(e => e.kind === "task.terminal")?.outcome, "gate_bypassed");
+  assert.equal(events.find(e => e.taskRunId === res.taskRunId && e.kind === "gate.review_failed")?.agentId, res.agentId);
   cleanup();
 });
 

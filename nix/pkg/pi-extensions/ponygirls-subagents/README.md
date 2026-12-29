@@ -1051,6 +1051,48 @@ open questions, pending observations and capacity may change across restarts.
 See [compact campaign views](docs/ponygirls-subagents.md#compact-campaign-views)
 for visibility, bounds and which checks the journal records.
 
+## Run feed for Pi extensions
+
+The governing session exposes committed assignments and gate evidence through
+`ponygirls-subagents:runs-v1`. The [interface](src/runs.ts) is read-only.
+Request it on attachment and on the channel's `:ready` announcement to handle
+either extension order. Only the active root answers. A consumer that already
+holds a feed for that attachment can ignore duplicate announcements.
+
+```ts
+pi.events.emit("ponygirls-subagents:runs-v1", {
+  rootSessionId: ctx.sessionManager.getSessionId(),
+  respond(feed: RunFeed) {
+    const start = feed.watermark(); // For new work only. Resume saved cursors instead on reconnect.
+    const unsubscribe = feed.subscribe(scheduleRead);
+    const first = feed.read(start, 64);
+    // Persist first.events with first.nextSeq. Schedule another page unless first.eof.
+    // Keep unsubscribe for teardown.
+  },
+});
+```
+
+- `read(afterSeq, limit)` scans 1–256 **journal records**, after the given
+  sequence, with at most 256 KiB of event data per page. Filtered records
+  advance the cursor even on empty pages. Invalid cursors and gaps throw.
+  Use root session ID and sequence for deduplication. Wakes are coalesced
+  hints after commit. Reload, shutdown or session change revokes access.
+- Join by root and task-run ID. Ordinary spawns and task deliveries carry
+  the original request, sender and originating run. Older nested spawns can
+  lack the parent run. A gated follow-up's registration and mailbox receipt
+  identify the same assignment. A linked retry or bypass names its predecessor.
+  Managed reviewers appear on their gate. `writing()` independently reports
+  current unfinished or queued writers using isolation `none` or a caller's
+  prepared workspace. It cannot certify that any particular file changed.
+- Compare candidate fingerprints across generations. Check evidence covers
+  the recorded round, excluding individual approval reruns. Reviewer decisions
+  and repairs precede the controller's `task.terminal` outcome. Workspace and
+  background task facts can arrive later. Null fields indicate unavailable data.
+  The feed excludes instructions, commands, output, finding prose, file paths
+  and transcripts. Check and finding IDs are untrusted data. Lists expose up to
+  32 items each and omit IDs containing controls or longer than 128 code units.
+  `omitted` counts excluded items, or omitted task records on `task.facts`.
+
 ## Ungated example
 
 Copy IDs from the tool results as strings. For example, `agentId: "12"` and
