@@ -679,6 +679,8 @@ export class GateController {
     if (!before) return undefined;
     const after = this.host.candidateCommit(agentId);
     if (!after || after.head !== before.head) return undefined;
+    if (before.indexFlags) return before;
+    if (after.indexFlags) return after;
     return { head: before.head, clean: before.clean && after.clean };
   }
 

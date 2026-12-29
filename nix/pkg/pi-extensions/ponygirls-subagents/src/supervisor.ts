@@ -78,7 +78,7 @@ import { verifyReviewFile, type ReviewPin } from "./review-session.ts";
 import type { Evaluation, ReviewInput, ReviewSnapshot } from "./recheck.ts";
 import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction, taskHeader } from "./protocol.ts";
 import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, releaseAllocationIntent, type AllocationIntent, parseAllocationIntent, parsePendingWorkspace, pendingWorkspace, publicationCheck, releasePendingWorkspace, unlockPublishedWorkspace, type PendingWorkspace } from "./pending-workspace.ts";
-import { candidateCommit, type CandidateCommit, GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
+import { candidateCommit, indexFlagReason, type CandidateCommit, GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from "./cache-window.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
 import { hookDetail, hookNotice, noExit, type OnPassedResult } from "./on-passed.ts";
@@ -6752,9 +6752,11 @@ export class Supervisor implements GateHost {
     if (invalid) throw invalid;
     if (rt.record.desiredLifecycle !== "open" || rt.quarantined) throw err("CONFLICT", "writer closed or quarantined");
     if (!candidate.commit || !candidate.baseCommit) throw err("CONFLICT", "unverified commit at freeze");
+    if (candidate.commit.indexFlags) throw err("CONFLICT", indexFlagReason(candidate.commit.indexFlags));
     if (!candidate.commit.clean) throw err("CONFLICT", "candidate was not a clean commit at freeze");
     if (!this.workspaceMatches(rt.record.id, candidate)) throw err("CONFLICT", "candidate workspace changed before handover");
     const commit = this.candidateCommit(rt.record.id);
+    if (commit?.indexFlags) throw err("CONFLICT", indexFlagReason(commit.indexFlags));
     if (!commit || !commit.clean) throw err("CONFLICT", "cannot verify a clean workspace before handover");
     if (commit.head !== candidate.commit.head) throw err("CONFLICT", "candidate HEAD moved before handover");
     return {

@@ -10,7 +10,7 @@ import { BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS } from "./tools.ts";
 import { pathWithin } from "./policy.ts";
 import { resolveExe } from "./sandbox.ts";
 import type { GitTree } from "./types.ts";
-import { GIT_HARDENING, readPointer, STAGED_ID, type CandidateCommit } from "./workspace.ts";
+import { GIT_HARDENING, indexFlagReason, readPointer, STAGED_ID, type CandidateCommit } from "./workspace.ts";
 
 export const COPY_TIMEOUT_MS = 120_000;
 
@@ -158,6 +158,7 @@ export class ReviewCopies {
 
   async prepare(id: string, git: Pick<GitTree, "workTree" | "gitDir">, commit: CandidateCommit | undefined, readable: (objects: string) => boolean, signal: AbortSignal): Promise<ReviewCopy> {
     if (!commit) return { copied: false, reason: "candidate commit unknown" };
+    if (commit.indexFlags) return { copied: false, reason: indexFlagReason(commit.indexFlags) };
     if (!commit.clean) return { copied: false, reason: "uncommitted or untracked changes at freeze" };
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), COPY_TIMEOUT_MS);

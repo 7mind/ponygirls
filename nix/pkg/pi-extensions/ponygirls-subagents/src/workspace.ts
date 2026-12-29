@@ -84,6 +84,7 @@ export interface WorkspaceManager {
 
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
+const INDEX_INVENTORY_BYTES = 64 * 1024 * 1024;
 /** No hooks, fsmonitor commands, or untracked caches when the host runs git. */
 export const GIT_HARDENING = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
 
@@ -125,22 +126,22 @@ export function gitEnv(host: NodeJS.ProcessEnv): Record<string, string> {
   return env;
 }
 
-function runGit(args: string[], cwd: string): { ok: true; out: string } | { ok: false; message: string } {
-  const r = spawnSync("git", [...GIT_HARDENING, ...args], { cwd, env: gitEnv(process.env), encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
-  if (r.error) return { ok: false, message: (r.error as Error).message };
-  if (r.status !== 0) return { ok: false, message: (r.stderr ?? "").trim() || `git exited ${r.status}` };
+function runGit(args: string[], cwd: string, maxBuffer: number): { ok: true; out: string } | { ok: false; message: string; overflow: boolean } {
+  const r = spawnSync("git", [...GIT_HARDENING, ...args], { cwd, env: gitEnv(process.env), encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer });
+  if (r.error) return { ok: false, message: r.error.message, overflow: (r.error as NodeJS.ErrnoException).code === "ENOBUFS" };
+  if (r.status !== 0) return { ok: false, overflow: false, message: (r.stderr ?? "").trim() || `git exited ${r.status}` };
   return { ok: true, out: r.stdout ?? "" };
 }
 
 /** Git against the registered (trusted) checkout. */
 function git(checkoutPath: string, args: string[]): { ok: true; out: string } | { ok: false; message: string } {
-  const r = runGit(["-C", checkoutPath, ...args], checkoutPath);
+  const r = runGit(["-C", checkoutPath, ...args], checkoutPath, GIT_MAX_BUFFER);
   return r.ok ? { ok: true, out: r.out.trim() } : r;
 }
 
 /** Git against an agent worktree, pinned to its recorded git dir. */
-function worktreeGit(worktreePath: string, gitDir: string, args: string[]): { ok: true; out: string } | { ok: false; message: string } {
-  return runGit(["--git-dir", gitDir, "--work-tree", worktreePath, ...args], worktreePath);
+function worktreeGit(worktreePath: string, gitDir: string, args: string[], maxBuffer?: number): ReturnType<typeof runGit> {
+  return runGit(["--git-dir", gitDir, "--work-tree", worktreePath, ...args], worktreePath, maxBuffer ?? GIT_MAX_BUFFER);
 }
 
 const MAX_POINTER_BYTES = 8192;
@@ -185,16 +186,25 @@ export function verifyTree({ git: { workTree, gitDir }, recordedTree, managed }:
 export interface CandidateCommit {
   head: string;
   clean: boolean;
+  indexFlags?: true | "too_large";
+}
+
+export function indexFlagReason(flags: NonNullable<CandidateCommit["indexFlags"]>): string {
+  return flags === "too_large" ? "Git index inventory too large to verify" : "Git index has assume-unchanged or skip-worktree entries";
 }
 
 /** Sample on both sides of fingerprinting; an unverified tree has no publishable commit. */
-export function candidateCommit(git: GitTree): CandidateCommit | undefined {
+export function candidateCommit(git: GitTree, inventoryBytes?: number): CandidateCommit | undefined {
   try { verifyTree({ git, managed: false }); }
   catch { return undefined; }
   const status = worktreeGit(git.workTree, git.gitDir, ["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=none"]);
   if (!status.ok) return undefined;
   const head = worktreeGit(git.workTree, git.gitDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
   if (!head.ok || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head.out.trim())) return undefined;
+  const inventory = worktreeGit(git.workTree, git.gitDir, ["ls-files", "-v", "-z"], inventoryBytes ?? INDEX_INVENTORY_BYTES);
+  if (!inventory.ok) return inventory.overflow ? { head: head.out.trim(), clean: false, indexFlags: "too_large" } : undefined;
+  // -v lowercases assume-unchanged tags, including S (skip-worktree).
+  if (/(?:^|\0)[a-zS] /.test(inventory.out)) return { head: head.out.trim(), clean: false, indexFlags: true };
   return { head: head.out.trim(), clean: status.out.length === 0 };
 }
 

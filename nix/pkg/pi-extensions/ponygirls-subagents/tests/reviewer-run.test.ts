@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, linkSync, statSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, statSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { reviewCopySummaries } from "../src/gate.ts";
@@ -672,4 +672,46 @@ test("linked writer cannot place its copy inside a separately administered main 
   const copies = new ReviewCopies(main, new InMemoryCheckout());
   const result = await copies.prepare(randomUUID(), tree, { head: tree.head, clean: true }, () => true, new AbortController().signal);
   assert.ok(!result.copied);
+});
+
+for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+  for (const stage of ["base", "new", "launch", "absent"]) test(`${flag} at ${stage} prevents publishing unseen changes`, async t => {
+    const h = fixture(t);
+    h.sup.activePolicy.gateOnPassedAllowed = true;
+    const gate = { ...running, onPassed: { command: "handover" } };
+    const a = await h.sup.spawn("governor", { ...writer, gate, notify: "none" }, "work");
+    const name = stage === "new" ? "added" : "tracked";
+    const path = join(h.repo, name);
+    if (stage === "new") {
+      writeFileSync(path, "original");
+      git(h.repo, "add", name);
+      git(h.repo, "commit", "-qm", "add");
+    }
+    function hide() {
+      git(h.repo, "update-index", flag, name);
+      if (stage === "absent") unlinkSync(path);
+      else writeFileSync(path, "reviewed");
+      assert.equal(git(h.repo, "status", "--porcelain"), "");
+    }
+    if (stage !== "launch") hide();
+    h.workers[0]!.settle();
+    const w = await reviewer(h, a.taskRunId, 0, 1);
+    if (stage === "launch") hide();
+    await w.decide(approve("candidate-1"));
+    await until(() => terminals(h.sup, a.taskRunId).length === 1);
+    const task = h.sup.gateController.inspect(a.taskRunId)!;
+    assert.deepEqual([task.candidate!.commit!.clean, w.initTools.includes("bash"), task.terminal,
+      h.sup.read("governor", a.agentId, "status", 0, 1, null).status.onPassed?.status, h.executors.host.specs.length],
+      [stage === "launch", stage === "launch", "passed", "not_started", 0]);
+    if (stage !== "launch") {
+      const reason = records(h)[0]!.reason;
+      assert.ok(typeof reason === "string" && reason.trim() && w.initText!.includes(reason));
+    }
+  });
+}
+
+test("an incomplete index inventory never proves cleanliness", () => {
+  const tree = new GitWorkspaceManager().describeCheckout(repository())!;
+  const workspace = { ...tree, baseCommit: tree.head };
+  assert.deepEqual(candidateCommit(workspace, 1), { head: tree.head, clean: false, indexFlags: "too_large" });
 });
