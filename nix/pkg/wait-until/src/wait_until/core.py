@@ -76,14 +76,15 @@ def classify(patterns: StatePatterns | None, result: Sample | ProbeError) -> Pol
     text = result.tail.decode("utf-8", errors="replace")
     start = 0
     if result.truncated:
-        if "\n" in text:
-            text = text.partition("\n")[2]
-            if not text:
+        # A cut never creates a start of text (\A); only a real newline permits ^.
+        start = 1
+        boundary = text.find("\n")
+        if boundary >= 0:
+            text = text[boundary:]
+            if len(text) == start:
                 return Poll(Classification.BLIND, None, "truncated_line")
         else:
-            # Keep a long line's suffix searchable without manufacturing a ^ match.
             text = " " + text
-            start = 1
     if text.endswith("\n"):
         text = text[:-1].removesuffix("\r")
     observation = text[start:]

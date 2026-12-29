@@ -4,7 +4,7 @@ from dataclasses import replace
 from contract import classification, contracts
 from wait_until.core import Classification, Config, Outcome, StatePatterns, watch
 from wait_until.memory import ManualClock, Reply, ScriptedRunner
-from wait_until.ports import OUTPUT_BYTES
+from wait_until.ports import OUTPUT_BYTES, ProbeError
 
 
 def memory(reply):
@@ -59,6 +59,10 @@ class DecisionTests(unittest.TestCase):
         verdict, elapsed = self.run_watch([None], interval=5)
         self.assertEqual((verdict.outcome, elapsed), (Outcome.UNAVAILABLE, 5))
 
+    def test_unkillable_prevents_another_launch_even_before_outage_limit(self):
+        verdict, elapsed = self.run_watch([ProbeError.UNKILLABLE, Reply(0, 0, b"done")])
+        self.assertEqual((verdict.outcome, verdict.last_poll.blind_reason, elapsed), (Outcome.UNAVAILABLE, "unkillable", 0))
+
     def test_timeout_counts_from_launch_not_from_kill(self):
         verdict, elapsed = self.run_watch([Reply(9, 0, b"done")], probe_timeout=6)
         self.assertEqual((verdict.outcome, elapsed), (Outcome.UNAVAILABLE, 6))
@@ -106,6 +110,18 @@ class DecisionTests(unittest.TestCase):
                 patterns = StatePatterns.compile("^$", failure, None)
                 verdict, _ = self.run_watch([Reply(0, 0, output)], patterns=patterns, deadline=1, unavailable=1)
                 self.assertEqual((verdict.outcome, verdict.last_poll.blind_reason), (Outcome.UNAVAILABLE, "truncated_line"))
+
+    def test_truncation_keeps_empty_line_without_inventing_empty_output(self):
+        output = b"y" * OUTPUT_BYTES + b"\n\n"
+        for success, failure, expected, observation in (
+            (r"\A\Z", None, Outcome.UNAVAILABLE, None),
+            ("never", r"\A\Z", Outcome.UNAVAILABLE, None),
+            ("^$", None, Outcome.MET, ""),
+        ):
+            with self.subTest(success=success, failure=failure):
+                patterns = StatePatterns.compile(success, failure, None)
+                verdict, _ = self.run_watch([Reply(0, 0, output)], patterns=patterns, deadline=1, unavailable=1)
+                self.assertEqual((verdict.outcome, verdict.last_observation), (expected, observation))
 
     def test_truncation_does_not_invent_line_start(self):
         suffix = b"bad" + b"!" * (OUTPUT_BYTES - 7) + b"done"
