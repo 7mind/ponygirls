@@ -623,3 +623,23 @@ for (const length of [512, 3000]) test(`panel return identifies the second of tw
   const replayed = (await reopened.reviewer(peer, 0)).initText!;
   assert.ok(replayed.includes("reviewer-2/last-blocker") && !replayed.includes("reviewer-2/intermediate"));
 });
+
+for (const refuse of [false, true]) test(`oversized fresh fallback is budgeted only if selected (restore refused: ${refuse})`, async t => {
+  const h = await first(t, { ...retained, prompt: "R".repeat(62000) });
+  await h.one.decide(revise("candidate-1"));
+  await until(() => h.writer.generation === 2);
+  h.control.refuse = refuse;
+  h.writer.settle("succeeded", "A".repeat(4000));
+  await until(() => !!h.task.terminal || !!h.byId(h.reviewerId)[1]?.delivered.length);
+  const second = h.byId(h.reviewerId)[1];
+  assert.ok(second?.init?.restore, `restore skipped: ${h.task.terminal}`);
+  if (refuse) {
+    assert.equal(h.task.terminal, "gate_error");
+    assert.match(h.task.feedback.at(-1)!.error!, /PAYLOAD_TOO_LARGE/);
+  } else {
+    assert.equal(h.task.terminal, null);
+    assert.ok(second.delivered[0]!.text.includes("A".repeat(4000)));
+    await second.decide(approve("candidate-2"));
+    await until(() => h.task.terminal === "passed");
+  }
+});

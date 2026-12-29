@@ -20,7 +20,7 @@ const long = { id: "long", command: "true", timeoutMs: 650_000 };
 const digest = { id: "short", command: "true", digest: "report" };
 const turn = () => new Promise<void>(resolve => setImmediate(resolve));
 
-async function candidate(t: TestContext, checks: GateCheckSpec[], sandbox = false) {
+async function candidate(t: TestContext, checks: GateCheckSpec[], sandbox = false, run?: true) {
   const repo = testDir("gate-work-"), dir = testDir("gate-stream-");
   const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { timeout: 5000 });
   git("init", "-q");
@@ -34,7 +34,7 @@ async function candidate(t: TestContext, checks: GateCheckSpec[], sandbox = fals
   const h = open();
   t.after(() => h.sup.shutdown());
   const g = await h.sup.spawn("governor", { taskName: "checks", message: "make changes", profile: "writer",
-    ...(sandbox ? { isolation: "sandbox", repoId: "repo" } : { isolation: "none" }), gate: { ...gateSpec(), checks } }, "start");
+    ...(sandbox ? { isolation: "sandbox", repoId: "repo" } : { isolation: "none" }), gate: { ...gateSpec(), checks, ...(run ? { run } : {}) } }, "start");
   const reviewerId = h.sup.gateController.inspect(g.taskRunId)!.reviewerId!;
   return { ...h, ...g, open, reviewerId, writer: h.byAgent(g.agentId)[0]!,
     review: () => h.byAgent(reviewerId).at(-1)?.initText,
@@ -537,4 +537,34 @@ test("oversized mandatory check metadata errors after execution, before reviewer
   assert.deepEqual(terminals(h.sup, h.taskRunId), ["gate_error"]);
   assert.equal(h.byAgent(h.reviewerId).length, 0);
   assert.match(String(h.records().find(r => r.kind === "gate.review_failed")!.body.error), /PAYLOAD_TOO_LARGE/);
+});
+
+for (const run of [undefined, true] as const) test(`escaped evidence fits the exact initialize envelope (run=${run})`, async t => {
+  const checks = Array.from({ length: 11 }, (_, i) => ({ id: `row[${i}]`, command: "true" }));
+  async function review(nuls: number) {
+    const h = await candidate(t, checks, false, run);
+    let remaining = nuls;
+    h.executors.host.handler = () => {
+      const stdout = "\0".repeat(Math.min(remaining, 4000));
+      remaining -= stdout.length;
+      return { ...ok, stdout };
+    };
+    h.writer.settle();
+    await until(() => !!h.review() || !!terminals(h.sup, h.taskRunId).length);
+    assert.equal(remaining, 0);
+    const prompt = h.review();
+    assert.ok(prompt && Buffer.byteLength(prompt) < MAX_TEXT_BYTES);
+    const init = h.byAgent(h.reviewerId)[0]!.init;
+    return { prompt, size: Buffer.byteLength(JSON.stringify(init)) };
+  }
+  // Measure non-output bytes from the same layout; one more NUL would exceed the IPC limit.
+  const empty = await review(0);
+  const escaped = Buffer.byteLength(JSON.stringify("\0")) - Buffer.byteLength(JSON.stringify(""));
+  const count = Math.floor((MAX_PAYLOAD_BYTES - empty.size) / escaped);
+  const fits = await review(count);
+  assert.equal(fits.prompt.split("\0").length - 1, count);
+  assert.ok(fits.size <= MAX_PAYLOAD_BYTES && fits.size + escaped > MAX_PAYLOAD_BYTES);
+  const cut = await review(count + 1);
+  assert.ok(cut.size <= MAX_PAYLOAD_BYTES, String(cut.size));
+  for (const { id } of checks) assert.ok(cut.prompt.includes(id));
 });

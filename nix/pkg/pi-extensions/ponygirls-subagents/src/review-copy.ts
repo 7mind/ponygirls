@@ -4,7 +4,6 @@ import { rm } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import { dirname, join, resolve } from "node:path";
 import { err } from "./errors.ts";
-import { fitsReviewPrompt } from "./recheck.ts";
 import { BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS } from "./tools.ts";
 import { pathWithin } from "./policy.ts";
 import { resolveExe } from "./sandbox.ts";
@@ -210,12 +209,9 @@ export interface ReviewCopyReport {
   reason?: string;
 }
 
-export function reviewCopyPrompt(prompt: string | ((prefixBytes: number) => string), copy: ReviewCopy, original: string): string {
+export function reviewCopyPrefix(copy: ReviewCopy, original: string): string {
   const paragraph = copy.copied
     ? `Your shell (default ${BASH_DEFAULT_TIMEOUT_MS / 1000}s, maximum ${BASH_MAX_TIMEOUT_MS / 1000}s), write and edit tools are for the disposable checkout ${JSON.stringify(copy.path)}. Its changes are discarded and never part of the candidate. Filtered files are as stored in Git; ignored outputs and submodule contents are absent. Read expanded files and any missing outputs in the original ${JSON.stringify(original)}, which you must not modify. Cite only the candidate and controller checks as instructed; describe your runs as your observations in the finding text.`
     : `Read-only review without a shell: ${copy.reason}.`;
-  const prefix = `${paragraph}\n\n`;
-  const text = prefix + (typeof prompt === "string" ? prompt : prompt(Buffer.byteLength(prefix)));
-  if (!fitsReviewPrompt(text)) throw err("PAYLOAD_TOO_LARGE", "review content and copy instructions exceed prompt limit");
-  return text;
+  return `${paragraph}\n\n`;
 }

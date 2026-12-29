@@ -40,7 +40,7 @@ import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./pro
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
 import { BwrapToolExecutor, HostToolExecutor, installedInView, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
-import { ReviewCopies, GitCheckout, reviewCopyPrompt, type Checkout, type ReviewCopy, type ReviewCopyReport } from "./review-copy.ts";
+import { ReviewCopies, GitCheckout, reviewCopyPrefix, type Checkout, type ReviewCopy, type ReviewCopyReport } from "./review-copy.ts";
 import { renderHistory, renderUnits, type UnitRow } from "./campaign-views.ts";
 import { omittedStatement, parseStatement, statementView, type RunStatement, type StatementView } from "./structured-result.ts";
 import { SUBMIT_RESULT, backgroundArgs, listArgs, toolSetDescription, TOOL_RESULT_MAX, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
@@ -75,7 +75,7 @@ import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { Tool as AiTool, ToolCall as AiToolCall } from "@earendil-works/pi-ai";
 import type { InitializeResponse, IpcEnvelope, ProviderAdmissionPayload, ProviderAdmissionResponse, WorkerCompaction, WorkerEvent } from "./protocol.ts";
 import { verifyReviewFile, type ReviewPin } from "./review-session.ts";
-import type { Evaluation, ReviewInput, ReviewSnapshot } from "./recheck.ts";
+import { fitsReviewPrompt, type Evaluation, type ReviewInput, type ReviewSnapshot } from "./recheck.ts";
 import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction, taskHeader } from "./protocol.ts";
 import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, releaseAllocationIntent, type AllocationIntent, parseAllocationIntent, parsePendingWorkspace, pendingWorkspace, publicationCheck, releasePendingWorkspace, unlockPublishedWorkspace, type PendingWorkspace } from "./pending-workspace.ts";
 import { candidateCommit, indexFlagReason, type CandidateCommit, GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
@@ -6434,8 +6434,7 @@ export class Supervisor implements GateHost {
     if (copy.copied) {
       prep.access = { path: copy.path, grants: { ...rt.record.grants, tools: [...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL], shell: true } };
     }
-    const recheck = input.retention?.restore?.prompt;
-    return reviewCopyPrompt(recheck ?? input.prompt, copy, git?.workTree ?? allocation.workdir);
+    return reviewCopyPrefix(copy, git?.workTree ?? allocation.workdir);
   }
 
   /** A replacement evaluation cannot inherit an old checkout or race its teardown. */
@@ -6508,9 +6507,10 @@ export class Supervisor implements GateHost {
         if (rt.activeRun !== run || this.suspended || this.disposed) return;
         const task = this.gate.inspect(input.taskRunId)!;
         const requested = task.spec.reviewers[task.reviewerIds.indexOf(rt.record.id)]?.run;
-        const prompt = requested ? await this.prepareReview(rt, run, input) : retained?.restore?.prompt ?? input.prompt;
-        if (prompt === null) return;
-        if (typeof prompt !== "string") throw err("INVALID", "unexpected reviewer copy request");
+        const prefix = requested ? await this.prepareReview(rt, run, input) : "";
+        if (prefix === null) return;
+        const recheck = retained?.restore ? prefix + retained.restore.prompt : null;
+        if (recheck !== null && !fitsReviewPrompt(recheck)) throw err("PAYLOAD_TOO_LARGE", "review content and copy instructions exceed prompt limit");
         if (requested && (rt.activeRun !== run || run.settling || run.interruptRequested || this.disposed || this.suspended || task.terminal)) return;
         const worker = await this.launchWorker(rt);
         // Re-check AFTER the launch await at the actual send boundary: a
@@ -6538,12 +6538,17 @@ export class Supervisor implements GateHost {
           return;
         }
         if (rt.activeRun !== run || rt.worker !== worker) return;
-        const init = this.initPayload(rt, prompt, this.workdirOf(rt));
+        const init = { ...this.initPayload(rt, prefix, this.workdirOf(rt)), ...(retained ? { retainReview: true as const } : {}), restore: null };
+        if (!previous) {
+          // Only launch resolves the model, tools and settings. Count the escaped prefix in this exact envelope.
+          const overhead = Buffer.byteLength(JSON.stringify(init)) - Buffer.byteLength(JSON.stringify(""));
+          init.taskText = input.prompt !== null && Buffer.byteLength(JSON.stringify(input.prompt)) + overhead <= MAX_PAYLOAD_BYTES
+            ? input.prompt : prefix + input.freshPrompt(Buffer.byteLength(prefix), overhead);
+        }
         const scope = { taskRunId: run.taskRunId, generation };
         // A restore is load-only. Verify what opened before allowing a single model request.
-        const res = await this.initializeWorker(worker, { ...init, ...(retained ? { retainReview: true as const } : {}),
-          ...(previous ? { taskText: null, executionGeneration: generation - 1, restore: previous.restore } : { restore: null }),
-        }, scope);
+        const res = await this.initializeWorker(worker, previous
+          ? { ...init, taskText: null, executionGeneration: generation - 1, restore: previous.restore } : init, scope);
         if (!res || res.ok !== true) throw new Error(`reviewer initialize rejected: ${res?.message ?? "unknown"}`);
         const thinkingLevel = observedThinkingLevel(res.thinkingLevel);
         let startByte = 0;
@@ -6582,9 +6587,9 @@ export class Supervisor implements GateHost {
         };
         if (!retained) this.detached(recordSession);
         else recordSession();
-        if (previous && retained?.restore) {
+        if (previous && recheck !== null) {
           const ids = init.promptIds!;
-          const text = taskHeader(ids.agentId, ids.taskRunId) + prompt;
+          const text = taskHeader(ids.agentId, ids.taskRunId) + recheck;
           run.started = true;
           const sent = await worker.request("deliver", { mode: "task", text }, scope) as { ok?: boolean; message?: string };
           if (!sent?.ok) throw new Error(`recheck delivery rejected: ${sent?.message ?? "unknown"}`);
