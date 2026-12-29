@@ -6,6 +6,7 @@ from evidence import CONTEXT, NEW, segments
 from score import require
 
 
+TOOL_ROLES = frozenset(('tool', 'toolResult', 'bashExecution'))
 MAX_NOTE = 480
 GAP = ' … '
 
@@ -26,7 +27,7 @@ def render(evidence):
     # A short conclusion may give a verdict without the measurement that established it.
     if follow_up or (last_role == 'assistant' and len(last_text) < MAX_NOTE // 6):
         for i in range(len(evidence)-2, 0, -1):
-            if evidence[i][0] == 'tool' or (follow_up and evidence[i][0] == 'assistant'):
+            if evidence[i][0] in TOOL_ROLES or (follow_up and evidence[i][0] == 'assistant'):
                 indices.add(i)
                 break
     pieces = []

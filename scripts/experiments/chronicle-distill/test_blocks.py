@@ -14,6 +14,11 @@ KEEP = [0, 1, 4]
 WEAK_SWITCH = [0, 2, 1.5]
 
 
+class ByteEncoding:
+    def encode(self, text, *, add_special_tokens):
+        return list(text.encode())
+
+
 class ServingTest(unittest.TestCase):
     def test_long_output_has_no_interior_starts_and_mixed_turns_keep_scalar_coordinates(self):
         output = '  + print("画面🙂")\n' * 40
@@ -71,11 +76,44 @@ class ServingTest(unittest.TestCase):
         self.assertNotIn('do-not-index', part['tags'])
         self.assertEqual(len(set(part['tags'])), len(part['tags']))
 
-    def test_compact_view_hides_the_middle_from_the_prompt_but_keeps_all_source(self):
-        class ByteEncoding:
-            def encode(self, text, *, add_special_tokens):
-                return list(text.encode())
+    def test_collector_roles_keep_the_measurement_not_the_later_speculation(self):
+        for role in ('toolResult', 'bashExecution'):
+            with self.subTest(role=role):
+                messages = [Message('user', 'Check latency.', 1), Message(role, 'Measured 31 ms.', 1),
+                            Message('reasoning', 'Maybe 12 ms after tuning.', 1), Message('assistant', 'Done.', 1)]
+                source = dict(fragments=next(split(messages)).fragments, previous=None)
+                part, = response(source, message_units(source), [BEGIN, KEEP, KEEP, KEEP], 1)['parts']
+                self.assertIn('31 ms', part['summary'])
+                self.assertNotIn('12 ms', part['summary'])
 
+    def test_carried_collector_output_preserves_the_margin_but_not_role_tags(self):
+        for role in ('toolResult', 'bashExecution', 'reasoning'):
+            with self.subTest(role=role):
+                first = dict(fragments=next(split([Message(role, 'Latency', 1)])).fragments, previous=None)
+                part, = response(first, message_units(first), [BEGIN], 1)['parts']
+                previous = roll(first, [['new', 1, 0, part['summary'], part['tags']]])
+                rest = [Message(role, 'Trace\nSample', 1), Message(role, 'Independent', 2)]
+                source = dict(fragments=next(split(rest)).fragments, previous=previous)
+                items = message_units(source)
+                self.assertEqual(decode_blocks(source, items, [WEAK_SWITCH] * 3, 1), [CONTINUE, CONTINUE, NEW])
+                carried, _ = response(source, items, [KEEP, KEEP, BEGIN], 1)['parts']
+                self.assertIn('latency', carried['tags'])
+                self.assertNotIn(role.casefold(), carried['tags'])
+
+    def test_dense_collector_messages_retain_the_source_but_only_prompt_with_the_edges(self):
+        text = 'start\n' * 400 + 'OMITTED-MIDDLE\n' + 'end\n' * 600
+        for role in ('toolResult', 'bashExecution', 'reasoning'):
+            with self.subTest(role=role):
+                fragments = next(split([Message(role, text, 1)])).fragments
+                source = dict(fragments=fragments, previous=None)
+                self.assertEqual(len(block_units(source)), len(fragments))
+                items, ids, positions = prepare(ByteEncoding(), source, 4096)
+                self.assertEqual(len(positions), 1)
+                self.assertEqual(items[0].text, text)
+                self.assertEqual(items[0].role, role)
+                self.assertNotIn(b'OMITTED-MIDDLE', bytes(ids))
+
+    def test_compact_view_hides_the_middle_from_the_prompt_but_keeps_all_source(self):
         text = 'preamble ' + 'abc' * 1500 + 'PRIVATE-MIDDLE' + 'z' * 2500 + ' tail'
         source = dict(fragments=next(split([Message('tool', text, 1)])).fragments, previous=None)
         items, ids, positions = prepare(ByteEncoding(), source, 4096)

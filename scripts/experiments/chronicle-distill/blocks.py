@@ -5,11 +5,11 @@ from math import isfinite
 import re
 
 from evidence import CONTEXT, CONTINUE, NEW, KINDS, Unit, segments, tag_input, units
-from extract import excerpt, notes
+from extract import TOOL_ROLES, excerpt, notes
 from score import require
 
 
-OUTPUT_ROLES = frozenset(('tool', 'assistant'))
+OUTPUT_ROLES = TOOL_ROLES | {'reasoning', 'assistant'}
 DENSE_LINES = 8
 TAG_COUNT = 4
 VIEW_CHARS = 384
@@ -38,7 +38,7 @@ def same_message(a, b):
 
 
 def message_units(source):
-    """Keep the source of a dense tool/assistant message together, including its partial last fragment."""
+    """Keep the source of a dense output message together, including its partial last fragment."""
     fragments = source['fragments']
     lines = units(source)
     result = []
@@ -102,13 +102,14 @@ def decode_blocks(source, items, logits, margin):
 
 
 _WORD = re.compile(r'(?<![\w-])[^\W\d_][\w-]{2,63}(?![\w-])')
+_ROLE_STOP = frozenset(role.casefold() for role in OUTPUT_ROLES) | {'user', 'developer', 'system', 'prior'}
 _COMMON = frozenset('the for from and that not this with was are have but has into after before will when our use while been only there'.split())
 
 
 def keywords(note, available):
     # Prefer identifiers repeated in the goal and outcome. Never emit a role prefix as a tag.
     candidates = Counter(word for word in _WORD.findall(note.casefold())
-                         if word not in _COMMON and word not in ('user', 'developer', 'assistant', 'tool', 'system', 'prior')
+                         if word not in _COMMON and word not in _ROLE_STOP
                          and all(term in available for term in word.split('-')))
     return [word for word, _ in candidates.most_common(TAG_COUNT)]
 
