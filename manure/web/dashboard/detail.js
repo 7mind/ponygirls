@@ -847,7 +847,12 @@ export function createDetail(ctx, catalogue) {
     event.preventDefault();
     var id = currentDetailId, name = $("rename-input").value;
     if (!editable(id) || $("rename-form").hidden || editTarget !== id) { return; }
-    if (name.length === 0) { $("rename-input").setAttribute("aria-invalid", "true"); $("rename-input").focus(); return; }
+    if (name.trim().length === 0) {
+      $("rename-input").setAttribute("aria-invalid", "true");
+      detailNotice("danger", "Artifact name cannot be empty.", false);
+      $("rename-input").focus();
+      return;
+    }
     var unchanged = name === currentDetailInfo.name;
     stopRename(true);
     if (!unchanged) { patchMetadata(id, current.rename(id, name), "Name"); }

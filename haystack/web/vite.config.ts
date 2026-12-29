@@ -20,6 +20,7 @@ function sharedRoot(variable: string, fallback: string): string {
  */
 const MODELS_CLIENT = "models-web/models-client.js";
 const LOADED_MODELS_CLIENT = `\0${MODELS_CLIENT}`;
+const UI_WEB_MODULES = new Set(["ui-web/query-combobox.js", "ui-web/overlay-menu.js"]);
 
 function sharedAssets(): Plugin {
   const account = sharedRoot("ACCOUNT_WEB_ROOT", "../../shared/account-web/");
@@ -36,19 +37,32 @@ function sharedAssets(): Plugin {
     file(ui, "tokens.css", "ui/tokens.css", "text/css"),
     file(ui, "components.css", "ui/components.css", "text/css"),
     file(ui, "theme-init.js", "ui/theme-init.js", "text/javascript"),
+    file(ui, "query-combobox.js", "ui/query-combobox.js", "text/javascript"),
+    file(ui, "overlay-menu.js", "ui/overlay-menu.js", "text/javascript"),
     file(ui, "fonts/InterVariable.woff2", "ui/fonts/InterVariable.woff2", "font/woff2"),
     file(ui, "fonts/LICENSE.txt", "ui/fonts/LICENSE.txt", "text/plain"),
     { name: "ui/icons.svg", contentType: "image/svg+xml", read: async () => (await import(pathToFileURL(join(ui, "icons.js")).href) as IconModule).iconSprite() },
   ];
   return {
     name: "shared-assets",
-    resolveId(source) { return source === MODELS_CLIENT ? LOADED_MODELS_CLIENT : null; },
+    resolveId(source) {
+      if (source === MODELS_CLIENT) return LOADED_MODELS_CLIENT;
+      if (UI_WEB_MODULES.has(source)) return `\0${source}`;
+      return null;
+    },
     load(id) {
-      if (id !== LOADED_MODELS_CLIENT) return null;
-      const file = join(models, "models-client.js");
-      // The module is made of this file: an edit of it invalidates the module in a running development server.
-      this.addWatchFile(file);
-      return readFileSync(file, "utf8");
+      if (id === LOADED_MODELS_CLIENT) {
+        const file = join(models, "models-client.js");
+        // The module is made of this file: an edit of it invalidates the module in a running development server.
+        this.addWatchFile(file);
+        return readFileSync(file, "utf8");
+      }
+      if (id.startsWith("\0ui-web/")) {
+        const file = join(ui, id.slice("\0ui-web/".length));
+        this.addWatchFile(file);
+        return readFileSync(file, "utf8");
+      }
+      return null;
     },
     configureServer(server) {
       server.middlewares.use((request, response, next) => {

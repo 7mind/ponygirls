@@ -177,13 +177,19 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
   };
   const [rosterOpen, setRosterOpen] = useState(true);
   const [directOnly, setDirectOnly] = useState(false);
-  const narrow = () => window.matchMedia(NARROW).matches;
+  const [isNarrow, setIsNarrow] = useState(() => window.matchMedia(NARROW).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(NARROW);
+    const onChange = () => setIsNarrow(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
   const toggle = (which: "rail" | "roster") => {
-    if (narrow()) setDrawer((current) => current === which ? "none" : which);
+    if (isNarrow) setDrawer((current) => current === which ? "none" : which);
     else if (which === "roster") setRosterOpen((value) => !value);
   };
   const close = (which: "rail" | "roster" | "any") => {
-    if (narrow()) setDrawer("none");
+    if (isNarrow) setDrawer("none");
     else if (which === "roster") setRosterOpen(false);
   };
   useEffect(() => {
@@ -219,7 +225,7 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
   const active = participants.filter((participant) => participant.presence !== Presence.Left).length;
   const info = roster?.room ?? entry?.room ?? null;
   const archived = roomArchived(view, entry);
-  const rosterShown = narrow() ? drawer === "roster" : rosterOpen;
+  const rosterShown = isNarrow ? drawer === "roster" : rosterOpen;
   const timelineError = view.timeline.error !== null && !view.timeline.error.network ? view.timeline.error : null;
   // An older page that could not be read says so with its own Retry, whatever the failure: nothing else would read it.
   const olderError = view.timeline.olderError;
@@ -266,7 +272,7 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
       {readable
         // A new reading of the room (another generation of its data: a new epoch, a new target) places the view anew and
         // starts its own state (position, the count of new messages) afresh.
-        ? <Timeline key={`${view.id}:${view.timeline.generation}:${directOnly}`} room={view.id} view={view.timeline} names={names} directOnly={directOnly} retentionDays={info?.retentionDays ?? null} loadOlder={loadOlder}
+        ? <Timeline key={`${view.id}:${view.timeline.generation}`} room={view.id} view={view.timeline} names={names} directOnly={directOnly} retentionDays={info?.retentionDays ?? null} loadOlder={loadOlder}
           actions={actions} pending={pending} pendingActions={pendingActions} readFrom={readFrom} displayed={displayed} />
         : <div className="timeline" role="region" aria-label={`Room ${view.id}`}><div className="timeline-inner"><div className="empty timeline-empty"><UiIcon name="lock" />
           <h2>You are not a member of this room</h2>

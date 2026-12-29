@@ -381,7 +381,7 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
     }
   // Shared design system (shared/ui-web), copied into the dashboard directory as ui/ at packaging time;
   // the content shell (unlock_shell_dir) carries its own ui/ copy for the content-origin pages.
-  private val dashboardUiAssets = Set("ui/tokens.css","ui/components.css","ui/theme-init.js","ui/icons.js","ui/fonts/InterVariable.woff2")
+  private val dashboardUiAssets = Set("ui/tokens.css","ui/components.css","ui/theme-init.js","ui/icons.js","ui/query-combobox.js","ui/overlay-menu.js","ui/fonts/InterVariable.woff2")
   private def dashboardAsset(req: Request[IO]): Boolean =
     val path = req.uri.path.renderString
     req.method == Method.GET && (path == "/" || Set("/favicon.svg","/app.js","/styles.css","/current-protocol.js","/current-schema.js","/quick-upload.js","/sha256.js","/common.js","/detail.js","/upload.js","/upload.css","/overlays.js","/account.js","/account-client.js","/account.css","/models.js","/models-client.js","/models.css")(path) || dashboardUiAssets(path.drop(1)) || path.startsWith("/current/"))

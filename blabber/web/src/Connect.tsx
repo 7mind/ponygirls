@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { UiIcon } from "./Masthead.tsx";
+import { CopyButton } from "./MessageBody.tsx";
 
 /** Stands for the person's home directory in the settings example: the client takes an absolute path and expands no `~`. */
 export const HOME_PLACEHOLDER = "/home/YOUR-USER";
@@ -38,14 +39,20 @@ export function Connect({ account, origin, notice }: { account: string; origin: 
         <button type="button" className="btn btn-primary" data-account-settings="tokens"><UiIcon name="key" />Open Access tokens</button></div></li>
       <li className="card"><div className="card-body"><h2 className="step-title">Store it in a file only you can read</h2>
         <p>Run this in a terminal, from any shell (it runs in bash):</p>
-        <pre className="code-block">{STORE_COMMAND}</pre>
+        <div className="message-code connect-code">
+          <div className="message-code-bar"><span>bash</span><CopyButton text={STORE_COMMAND} label="Copy store-token command" done="Command copied" icon="copy" /></div>
+          <pre className="code-block">{STORE_COMMAND}</pre>
+        </div>
         <p>It creates the directory and the file for you alone, then asks for the token. Paste it only when it asks
           (<code>{STORE_PROMPT.trim()}</code>): what you paste is not shown. If the file exists already, the command stops
           before it asks, and nothing is overwritten; do not paste the token then.</p></div></li>
       <li className="card"><div className="card-body"><h2 className="step-title">Point the client at it</h2>
         <p>The Home Manager client module writes this file for you; without it, write <code>~/.pi/agent/blabber.json</code>,
           with <code>{HOME_PLACEHOLDER}</code> replaced by your home directory (<code>echo $HOME</code> prints it): the client takes an absolute path and does not expand <code>~</code>.</p>
-        <pre className="code-block">{settings}</pre></div></li>
+        <div className="message-code connect-code">
+          <div className="message-code-bar"><span>json</span><CopyButton text={settings} label="Copy blabber.json settings" done="Settings copied" icon="copy" /></div>
+          <pre className="code-block">{settings}</pre>
+        </div></div></li>
       <li className="card"><div className="card-body"><h2 className="step-title">Enable it in a session</h2>
         <p>In Pi: <code>/blabber enable &lt;room&gt;</code>. <code>/blabber</code> without arguments shows the session's status.</p></div></li>
     </ol>

@@ -297,8 +297,9 @@ export function RecordPage({ itemKey, edit, origin, onBack, onEdit, onEditDone, 
     onSaved={async (revision) => {
       setEditing(false); onEditDone();
       setToast({ text: `Saved as revision ${revision}`, action: revision > 1 ? { label: "View changes", run: () => {
-        const current = latestItem.current!;
-        void openSnapshot(current, revision - 1, current.revision);
+        const current = latestItem.current;
+        if (current !== null && current.revision >= revision) void openSnapshot(current, revision - 1, current.revision);
+        else void api.get(itemKey, revision).then((saved) => openSnapshot(saved, revision - 1, saved.revision)).catch(() => {});
       } } : null });
     }}
     onCancel={() => { setEditing(false); onEditDone(); }}
@@ -399,18 +400,23 @@ function RecordBody({ item, raw, onTyped, onCopy }: { item: Item; raw: boolean; 
 }
 
 function OutgoingLink({ relation, target, onAuthLost }: { relation: string; target: string; onAuthLost: () => void }) {
-  const [resolved, setResolved] = useState<{ title: string; archived: boolean } | "missing" | null>(null);
+  const [resolved, setResolved] = useState<{ title: string; archived: boolean } | "missing" | "unknown" | null>(null);
   useEffect(() => {
     let current = true;
     api.get(target).then(
       (item) => { if (current) setResolved({ title: item.document.title, archived: item.document.status === "archived" }); },
-      (error: unknown) => { if (!current) return; if (error instanceof AuthError) onAuthLost(); else setResolved("missing"); },
+      (error: unknown) => {
+        if (!current) return;
+        if (error instanceof AuthError) onAuthLost();
+        else if (error instanceof ApiError && error.code === "not-found") setResolved("missing");
+        else setResolved("unknown");
+      },
     );
     return () => { current = false; };
   }, [target, onAuthLost]);
   return <li><span className="chip chip-outline link-rel">{relation}</span><a className="link-key" href={itemHash(target, false)}>{target}</a>
-    <span className="link-title">{resolved === null ? "" : resolved === "missing" ? "No record has this key" : resolved.title}</span>
-    {resolved === "missing" ? <span className="chip chip-danger">dangling</span> : resolved !== null && resolved.archived ? <span className="chip">archived</span> : <span />}</li>;
+    <span className="link-title">{resolved === null ? "" : resolved === "missing" ? "No record has this key" : resolved === "unknown" ? "Could not verify target" : resolved.title}</span>
+    {resolved === "missing" ? <span className="chip chip-danger">dangling</span> : resolved === "unknown" ? <span className="chip chip-warn">unverified</span> : resolved !== null && resolved.archived ? <span className="chip">archived</span> : <span />}</li>;
 }
 
 function LinksSection({ ref, item, incoming, onAuthLost }: { ref: Ref<HTMLElement>; item: Item; incoming: Incoming; onAuthLost: () => void }) {

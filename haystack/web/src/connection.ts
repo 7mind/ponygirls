@@ -256,26 +256,30 @@ export class ConnectionManager {
     if (this.destroyed || this.suspended || this.frozen) return;
     const now = this.runtime.now();
     const gap = now - this.lastTick - TICK_MS;
-    if (gap > JUMP_THRESHOLD_MS) this.resume(gap >= PONG_TIMEOUT_MS);
+    let changed = false;
+    if (gap > JUMP_THRESHOLD_MS) { this.resume(gap >= PONG_TIMEOUT_MS); changed = true; }
     this.lastTick = now;
     for (const c of [...this.connections.values()]) {
       if (c.deadAt !== null) {
-        if (now - c.deadAt >= DEAD_RETENTION_MS) this.connections.delete(c.id);
+        if (now - c.deadAt >= DEAD_RETENTION_MS) { this.connections.delete(c.id); changed = true; }
         continue;
       }
       if (c.state === "NEW" && now - c.created >= CONNECT_TIMEOUT_MS && c.socket.readyState === SOCKET_CONNECTING) {
-        this.close(c, "Connect timeout"); this.schedule(); continue;
+        this.close(c, "Connect timeout"); this.schedule(); changed = true; continue;
       }
-      for (const ping of c.pings.values()) if (!ping.missed && now - ping.sent >= PONG_TIMEOUT_MS) { ping.missed = true; c.missed++; }
+      for (const ping of c.pings.values()) if (!ping.missed && now - ping.sent >= PONG_TIMEOUT_MS) { ping.missed = true; c.missed++; changed = true; }
       if (c.state !== "STALE" && [...c.pings.values()].some((p) => p.missed)) {
-        c.state = "STALE"; c.staleAt = now; this.log(`Heartbeat overdue on connection ${c.id}`);
+        c.state = "STALE"; c.staleAt = now; this.log(`Heartbeat overdue on connection ${c.id}`); changed = true;
         if (!this.live().some((other) => other.state === "NEW")) this.connect();
       }
-      if (c.staleAt !== null && now - c.staleAt >= STALE_GRACE_MS) { this.close(c, "Stale grace expired"); this.schedule(); }
-      else if (now - c.lastPing >= HEARTBEAT_MS) this.ping(c);
+      if (c.staleAt !== null && now - c.staleAt >= STALE_GRACE_MS) { this.close(c, "Stale grace expired"); this.schedule(); changed = true; }
+      else if (now - c.lastPing >= HEARTBEAT_MS) { this.ping(c); changed = true; }
     }
-    if (this.backoff !== null && now >= this.backoff.started + this.backoff.duration) this.connect();
-    this.publish();
+    if (this.backoff !== null) {
+      changed = true;
+      if (now >= this.backoff.started + this.backoff.duration) this.connect();
+    }
+    if (changed) this.publish();
   }
 
   retry(): void {

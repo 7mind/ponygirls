@@ -50,11 +50,11 @@ test("a suggestion is preselected only when it continues what is typed of the to
   assert.deepEqual(list("test", keys), { values: keys, preselected: NO_SUGGESTION }, "plain text: the keys that contain it are offered, none continues it");
   assert.deepEqual(list("test ", ["project:", "id:", "type:"]), { values: ["project:", "id:", "type:"], preselected: NO_SUGGESTION }, "nothing of the next token is typed");
   assert.deepEqual(list("", ["project:", "id:"]), { values: ["project:", "id:"], preselected: NO_SUGGESTION });
-  assert.deepEqual(list("ty", ["type:"]), { values: ["type:"], preselected: 0 });
-  assert.deepEqual(list("TY", ["type:"]), { values: ["type:"], preselected: 0 }, "field names ignore case");
-  assert.deepEqual(list("type", ["type:"]), { values: ["type:"], preselected: 0 }, "the colon continues a whole field name");
-  assert.deepEqual(list("pro", ["project:", 'id:"project-x:item"']), { values: ["project:", 'id:"project-x:item"'], preselected: 0 });
-  assert.deepEqual(list("x an", ["AND"]), { values: ["AND"], preselected: 0 });
+  assert.deepEqual(list("ty", ["type:"]), { values: ["type:"], preselected: NO_SUGGESTION });
+  assert.deepEqual(list("TY", ["type:"]), { values: ["type:"], preselected: NO_SUGGESTION }, "field names do not hijack Enter");
+  assert.deepEqual(list("type", ["type:"]), { values: ["type:"], preselected: NO_SUGGESTION }, "bare words do not hijack Enter");
+  assert.deepEqual(list("pro", ["project:", 'id:"project-x:item"']), { values: ["project:", 'id:"project-x:item"'], preselected: NO_SUGGESTION });
+  assert.deepEqual(list("x an", ["AND"]), { values: ["AND"], preselected: NO_SUGGESTION });
   // The server offers every value of type, status and importance, whatever is typed of the value.
   assert.deepEqual(list("type:t", ["type:fact", "type:todo"]), { values: ["type:fact", "type:todo"], preselected: 1 }, "the first that continues the token, not the first");
   assert.deepEqual(list("type:x", ["type:fact", "type:todo"]), { values: ["type:fact", "type:todo"], preselected: NO_SUGGESTION }, "no value continues the token");
@@ -76,7 +76,7 @@ test("a suggestion is preselected only when it continues what is typed of the to
   assert.deepEqual(list("type:fact", ["type:fact", "type:factoid"], 7), { values: ["type:fact", "type:factoid"], preselected: NO_SUGGESTION });
   // Suggestions that cannot be inserted are not listed, and the list is bounded.
   assert.deepEqual(suggestionList("a".repeat(4091) + " ty", { start: 4092, end: 4094, fragment: "ty" }, ["type:", "tag:"], 20), { values: ["tag:"], preselected: NO_SUGGESTION }, "past the query limit");
-  assert.deepEqual(suggestionList("t", { start: 0, end: 1, fragment: "t" }, ["type:", "tag:", "tags:"], 2), { values: ["type:", "tag:"], preselected: 0 });
+  assert.deepEqual(suggestionList("t", { start: 0, end: 1, fragment: "t" }, ["type:", "tag:", "tags:"], 2), { values: ["type:", "tag:"], preselected: NO_SUGGESTION });
 });
 
 test("filter shortcuts toggle a top-level conjunct and append field prefixes to the draft", () => {
@@ -215,22 +215,23 @@ test("J1: the directive's value is rewritten in place, the rest of the query as 
 });
 
 test("J1: the dashboard completes mode: and its three values itself", () => {
-  // A token that begins with mode: gets the three values, in the spelling of the name as typed; the server is not asked.
+  // A token that begins with mode: gets matching values in the spelling of the name as typed; the server is not asked.
   assert.deepEqual(directiveValues("mode:"), ["mode:hybrid", "mode:lexical", "mode:semantic"]);
-  assert.deepEqual(directiveValues("MODE:se"), ["MODE:hybrid", "MODE:lexical", "MODE:semantic"]);
+  assert.deepEqual(directiveValues("MODE:se"), ["MODE:semantic"]);
+  assert.deepEqual(directiveValues("mode:fast"), []);
   for (const fragment of ["", "m", "mode", "model:", "type:", "xmode:"]) assert.equal(directiveValues(fragment), null, fragment);
-  // A non-empty beginning of mode: adds it to the server's suggestions, after its field names and keywords.
+  // Empty token or prefix of mode: adds mode: to the server's suggestions, after its field names and keywords.
   assert.deepEqual(withDirectivePrefix("m", ["modified-by:", "modified-at"]), ["modified-by:", "modified-at", "mode:"]);
   assert.deepEqual(withDirectivePrefix("MO", ["modified-by:", "modified-at", 'id:"p:mo"']), ["modified-by:", "modified-at", "mode:", 'id:"p:mo"']);
   assert.deepEqual(withDirectivePrefix("mode", ['id:"p:mode-notes"']), ["mode:", 'id:"p:mode-notes"']);
-  assert.deepEqual(withDirectivePrefix("", ["project:", "id:"]), ["project:", "id:"], "an empty token: the inserter row offers mode:");
+  assert.deepEqual(withDirectivePrefix("", ["project:", "id:"]), ["project:", "id:", "mode:"]);
   assert.deepEqual(withDirectivePrefix("mx", []), []);
   assert.deepEqual(withDirectivePrefix("type:m", ["type:memo"]), ["type:memo"]);
-  // The list and its preselection follow the rule of every other term.
+  // Bare field prefix does not hijack Enter; committed mode: values preselect the first match.
   const list = (query: string, suggestions: string[]) => suggestionList(query, completionRange(query, query.length, query.length)!, suggestions, 20);
-  assert.deepEqual(list("type:fact mode", withDirectivePrefix("mode", ['id:"p:mode-notes"'])), { values: ["mode:", 'id:"p:mode-notes"'], preselected: 0 });
+  assert.deepEqual(list("type:fact mode", withDirectivePrefix("mode", ['id:"p:mode-notes"'])), { values: ["mode:", 'id:"p:mode-notes"'], preselected: NO_SUGGESTION });
   assert.deepEqual(list("type:fact mode:", directiveValues("mode:")!), { values: ["mode:hybrid", "mode:lexical", "mode:semantic"], preselected: 0 });
-  assert.deepEqual(list("mode:s", directiveValues("mode:s")!), { values: ["mode:hybrid", "mode:lexical", "mode:semantic"], preselected: 2 });
+  assert.deepEqual(list("mode:s", directiveValues("mode:s")!), { values: ["mode:semantic"], preselected: 0 });
   assert.deepEqual(list("mode:fast", directiveValues("mode:fast")!).preselected, NO_SUGGESTION);
   assert.deepEqual(list("mode:lexical", directiveValues("mode:lexical")!).preselected, NO_SUGGESTION, "a complete directive is applied as typed");
   assert.deepEqual(completionEdit("type:fact mode:", { start: 10, end: 15 }, "mode:hybrid"), { query: "type:fact mode:hybrid ", caret: 22 });

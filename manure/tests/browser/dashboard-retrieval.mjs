@@ -46,7 +46,7 @@ try{
     await page.locator('#list-form button[type=submit]').click();
     await page.waitForFunction(([wanted,applied])=>new URLSearchParams(location.hash.split('?')[1]).get('query')===applied &&
       document.querySelector('#catalogue-table').getAttribute('aria-busy')==='false' &&
-      document.querySelector('#list-status').textContent.endsWith(' hits · '+wanted) &&
+      (document.querySelector('#list-status').textContent.endsWith(' hit · '+wanted) || document.querySelector('#list-status').textContent.endsWith(' hits · '+wanted)) &&
       document.querySelector('#retrieval-results').textContent.includes('hayneedle'),[mode,text],{timeout:15000});
   };
   const noticeText=()=>page.locator('#list-notice').isVisible().then(visible=>visible ? page.locator('#list-notice-text').textContent() : null);

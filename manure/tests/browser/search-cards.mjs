@@ -304,7 +304,7 @@ if (input.stage === "provider") {
     assert.deepEqual((await shownCards(page)).map((card) => card.evidence), answer.hits.map((hit) => hit.evidence.map((entry) => ["Matched", evidenceLine(entry)])));
     await apply(page, "search", "mode:lexical showcase");
     await cardCount(page, 1);
-    assert.equal(await statusText(page), "1 hits · lexical");
+    assert.equal(await statusText(page), "1 hit · lexical");
     assert.equal(await summaryText(page), "Mode lexical (chosen) · 1 exact match");
     await apply(page, "search", "mode:lexical hayneedle");
     await cardCount(page, PUBLISHED);
@@ -431,7 +431,7 @@ if (input.stage === "provider") {
     await page.evaluate(() => window.__cards.release());
     await cardCount(page, 1);
     assert.deepEqual((await shownCards(page)).map((card) => card.title), ["cardfix-unfinished"]);
-    assert.equal(await statusText(page), "All 1 artifacts loaded");
+    assert.equal(await statusText(page), "All 1 artifact loaded");
     // Ranked hits that arrive after another search was applied are never shown.
     await hold("Search");
     await apply(page, "search", "hayneedle");
@@ -440,7 +440,7 @@ if (input.stage === "provider") {
     await apply(page, "search", "mode:lexical showcase");
     await page.evaluate(() => window.__cards.release());
     await cardCount(page, 1);
-    assert.equal(await statusText(page), "1 hits · lexical");
+    assert.equal(await statusText(page), "1 hit · lexical");
     assert.deepEqual(await page.evaluate(() => window.__cards.statuses.filter((text) => / (loaded|hits) · (more|hybrid)/.test(text))), [], "neither superseded answer was shown");
     // Superseded by the switch: the list shows its own page, not the answer the cards were waiting for.
     await hold("Search");
@@ -716,7 +716,7 @@ if (input.stage === "provider") {
     assert.deepEqual(await sent(page), [], "a refused mode sends nothing");
     await apply(page, "search", "hayneedle");
     await cardCount(page, 1);
-    assert.equal(await statusText(page), "1 hits · lexical");
+    assert.equal(await statusText(page), "1 hit · lexical");
     assert.equal(await noticeText(page), "Hybrid search is not available on this server: semantic retrieval is not configured; showing lexical results");
     assert.equal(await summaryText(page), "Mode lexical (default) · 1 exact match");
     assert.deepEqual((await searches(page)).map((read) => [read.mode, read.limit]), [["Lexical", input.maxListLimit]]);

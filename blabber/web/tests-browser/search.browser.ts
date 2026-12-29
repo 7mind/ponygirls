@@ -38,7 +38,7 @@ const ADMINISTRATOR = "Searching as administrator in one room of which you are n
 const GONE = "This message is no longer available: retention removed it after your search. The room is open at its newest messages.";
 
 const mastField = (page: Page) => page.getByRole("searchbox", { name: "Search messages in all your rooms" });
-const field = (page: Page) => page.getByRole("searchbox", { name: "Search text" });
+const field = (page: Page) => page.getByRole("combobox", { name: "Search text" });
 const hits = (page: Page) => page.locator("li[data-hit]");
 const hit = (page: Page, room: string, seq: number) => page.locator(`li[data-hit="${room}#${seq}"]`);
 const row = (page: Page) => page.getByRole("group", { name: "Filter shortcuts" });

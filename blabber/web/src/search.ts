@@ -142,6 +142,8 @@ export interface SearchSnapshot {
   origin: string | null;
   /** The page's checks refused the last submission (or page): nothing was sent, and the page shown stays as it was. */
   check: SearchCheck | null;
+  /** The rejected query text of a fresh submission when no search page exists yet, so the search page preserves what the user typed. */
+  draftSource?: string | null;
   page: SearchPage | null;
   capabilities: SearchCapabilities | null;
   /** The hit the person opened last: its room page says when the message is gone (9g). It belongs to the search's
@@ -320,6 +322,7 @@ export class Search {
   private generation = 0;
   private scoped = false;
   private check: SearchCheck | null = null;
+  private draftSource: string | null = null;
   private page: HeldPage | null = null;
   private controller: AbortController | null = null;
   private capabilities: SearchCapabilities | null = null;
@@ -338,7 +341,7 @@ export class Search {
    * workspace keeps its own snapshot until it tells its subscribers of a change. */
   snapshot(): SearchSnapshot {
     const page = this.page;
-    return { generation: this.generation, scoped: this.scoped, origin: this.origin, check: this.check,
+    return { generation: this.generation, scoped: this.scoped, origin: this.origin, check: this.check, draftSource: this.draftSource,
       page: page === null ? null : { ...page, privileged: this.deps.privileged(page.spec.room) }, capabilities: this.capabilities, opened: this.opened };
   }
 
@@ -353,6 +356,7 @@ export class Search {
     this.scoped = scoped && origin !== null;
     this.page = null;
     this.check = null;
+    this.draftSource = null;
     this.update();
   }
 
@@ -431,6 +435,7 @@ export class Search {
     this.controller = null;
     this.page = null;
     this.check = null;
+    this.draftSource = null;
     this.opened = null;
   }
 
@@ -440,7 +445,17 @@ export class Search {
   private admit(source: string, afresh: { origin: string | null } | null): void {
     const act = ++this.acts;
     const compiled = searchOf(source);
-    if (compiled.spec === null) { this.check = compiled.check; this.update(); return; }
+    if (compiled.spec === null) {
+      this.check = compiled.check;
+      if (afresh !== null && this.page === null) {
+        this.draftSource = source;
+        this.origin = afresh.origin;
+        this.scoped = false;
+        this.generation++;
+      }
+      this.update();
+      return;
+    }
     const spec = compiled.spec;
     if (this.fresh()) { this.accept(spec, afresh, this.capabilities!); return; }
     // An earlier refusal is no longer the last submission's; the page on screen stays while the capabilities are read.
@@ -462,13 +477,24 @@ export class Search {
 
   private accept(spec: SearchSpec, afresh: { origin: string | null } | null, capabilities: SearchCapabilities | null): void {
     const check = capabilities === null ? null : checkMode(spec, capabilities);
-    if (check !== null) { this.check = check; this.update(); return; }
+    if (check !== null) {
+      this.check = check;
+      if (afresh !== null && this.page === null) {
+        this.draftSource = spec.source;
+        this.origin = afresh.origin;
+        this.scoped = false;
+        this.generation++;
+      }
+      this.update();
+      return;
+    }
     if (afresh !== null) {
       this.generation++;
       this.origin = afresh.origin;
       this.scoped = false;
     }
     this.check = null;
+    this.draftSource = null;
     this.start(spec, 0, "start", null, spec.room === null ? this.deps.scopeRooms(spec.includeArchived) : null);
   }
 

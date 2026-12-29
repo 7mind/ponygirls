@@ -68,6 +68,9 @@
 .markdown-code { position: relative; }
 .code-controls { position: absolute; right: 0; bottom: 100%; display: flex; gap: var(--space-1); opacity: 0; }
 .markdown-code:is(:hover, :focus-within) > .code-controls { opacity: 1; }
+@media (hover: none) {
+  .heading-tools, .table-controls, .code-controls, .diagram-tools { opacity: 1; }
+}
 .prose pre code > .line { display: block; margin: 0 calc(-1 * var(--space-4)); padding: 0 var(--space-4); }
 /* The top padding holds the zoom tools, so they never cover the diagram. */
 .diagram { position: relative; padding: var(--space-6) var(--space-5) var(--space-5); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-surface); }

@@ -32,11 +32,11 @@ test('BA specified: a hint is preselected only when it continues the term as it 
   assert.equal(preselected('test ', 5, 5, 5, [operator('AND'), operator('NOT'), field('after')]), null);
   assert.equal(preselected('', 0, 0, 0, [operator('NOT'), field('after')]), null);
   assert.equal(preselected('status: ', 8, 8, 8, statuses), null);
-  // The beginning of a field name or of an operator, in either case; a whole field name is continued by its colon.
-  assert.equal(preselected('pro', 3, 0, 3, [field('producer'), field('project')]), 0);
-  assert.equal(preselected('x an', 4, 2, 4, [operator('AND')]), 0);
-  assert.equal(preselected('x AN', 4, 2, 4, [operator('AND')]), 0);
-  assert.equal(preselected('tag', 3, 0, 3, [field('tag'), field('tags')]), 0);
+  // Bare words (field or operator prefixes) are NEVER auto-preselected so Enter submits natural-language searches predictably.
+  assert.equal(preselected('pro', 3, 0, 3, [field('producer'), field('project')]), null);
+  assert.equal(preselected('x an', 4, 2, 4, [operator('AND')]), null);
+  assert.equal(preselected('x AN', 4, 2, 4, [operator('AND')]), null);
+  assert.equal(preselected('tag', 3, 0, 3, [field('tag'), field('tags')]), null);
   // A value: directly after the colon, and from its beginning, bare or in an open quote.
   assert.equal(preselected('status:', 7, 7, 7, statuses), 0);
   assert.equal(preselected('status:f', 8, 7, 8, [value('failed', '')]), 0);

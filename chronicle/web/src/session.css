@@ -40,6 +40,7 @@ body.split-shell #root, body.split-shell .app-views, body.split-shell .app-view:
 .msg-actions .btn { opacity: 0; }
 .msg-actions .msg-menu .btn { opacity: 0.55; }
 .msg:hover .msg-actions .btn, .msg:focus-within .msg-actions .btn, .tool-call:hover .msg-actions .btn, .tool-call:focus-within .msg-actions .btn { opacity: 1; }
+@media (hover: none) { .msg-actions .btn { opacity: 1; } }
 .msg-tech { opacity: 0; font-family: var(--font-mono); overflow-wrap: anywhere; }
 .msg:hover .msg-tech, .msg:focus-within .msg-tech { opacity: 1; }
 .msg-body { font-size: var(--text-md); line-height: var(--leading-prose); overflow-wrap: anywhere; }

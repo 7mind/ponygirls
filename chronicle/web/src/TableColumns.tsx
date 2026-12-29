@@ -54,13 +54,14 @@ export interface ColumnChoiceStore { read(): readonly string[] | null; write(ids
 export function browserColumnChoices(storage: Storage, key: string): ColumnChoiceStore {
   return {
     read() {
-      const raw = storage.getItem(key);
+      let raw: string | null = null;
+      try { raw = storage.getItem(key); } catch { return null; }
       if (raw === null) return null;
       let value: unknown;
       try { value = JSON.parse(raw); } catch { return null; }
       return Array.isArray(value) && value.every(item => typeof item === 'string') ? value as string[] : null;
     },
-    write(ids) { storage.setItem(key, JSON.stringify(ids)); },
+    write(ids) { try { storage.setItem(key, JSON.stringify(ids)); } catch { /* restricted browser storage */ } },
   };
 }
 /** The chosen columns are read from and written to `choices`. */

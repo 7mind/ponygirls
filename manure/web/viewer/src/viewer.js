@@ -204,15 +204,32 @@ function graphviz(text) {
     worker.postMessage(text);
   });
 }
-// Mermaid colours follow the theme resolved at load; Graphviz output gets a light ground instead.
-mermaid.initialize({startOnLoad:false, theme:document.documentElement.dataset.theme === 'dark' ? 'dark' : 'default', securityLevel:'strict', htmlLabels:false, maxTextSize:50000, maxEdges:500, suppressErrorRendering:true, flowchart:{htmlLabels:false}, secure:['secure','securityLevel','htmlLabels','startOnLoad','maxTextSize','maxEdges','suppressErrorRendering','flowchart']});
+// Mermaid colours follow the active theme, re-initializing & re-rendering when the user switches Light↔Dark.
+const mermaidSources = [];
+function initMermaid() {
+  mermaid.initialize({startOnLoad:false, theme:document.documentElement.dataset.theme === 'dark' ? 'dark' : 'default', securityLevel:'strict', htmlLabels:false, maxTextSize:50000, maxEdges:500, suppressErrorRendering:true, flowchart:{htmlLabels:false}, secure:['secure','securityLevel','htmlLabels','startOnLoad','maxTextSize','maxEdges','suppressErrorRendering','flowchart']});
+}
+initMermaid();
 let graphId = 0;
 async function diagram(text, kind, target) {
   const source = graphSource(text);
   const renderer = ['dot','gv','graphviz'].includes(kind) ? 'graphviz' : 'mermaid';
+  if (renderer === 'mermaid' && !mermaidSources.some(entry => entry.target === target)) {
+    mermaidSources.push({ source, target });
+  }
   const svg = renderer === 'graphviz' ? await graphviz(source) : (await mermaid.render(`diagram-${++graphId}`, source)).svg;
   svgImage(svg,target,'Rendered diagram',renderer);
 }
+new MutationObserver(() => {
+  if (mermaidSources.length === 0) return;
+  initMermaid();
+  for (const entry of mermaidSources) {
+    if (!entry.target.isConnected) continue;
+    void mermaid.render(`diagram-${++graphId}`, entry.source)
+      .then(({ svg }) => svgImage(svg, entry.target, 'Rendered diagram', 'mermaid'))
+      .catch(() => {});
+  }
+}).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 /** The address of the artifact's root: the document's raw address without its reserved route. */
 function artifactMount() { return raw.slice(0, raw.indexOf('/__manure/raw/')); }
 /** `form`: the inputs the document declares are kept for a form over the artifact's values; otherwise every input

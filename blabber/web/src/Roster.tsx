@@ -7,6 +7,7 @@ import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { UiIcon } from "./Masthead.tsx";
 import { CopyButton } from "./MessageBody.tsx";
 import { ACTIVITY_WORDS, localClock, personHandle, presenceWords } from "./words.ts";
+import { bindOutsideDismiss } from "ui-web/overlay-menu.js";
 import { focusMenu, menuKeys, useOverlay } from "./overlay.ts";
 import type { Readable } from "./workspace.ts";
 import type { RoomInfo } from "@ponygirls/blabber-api/blabber/api/RoomInfo.js";
@@ -32,21 +33,31 @@ function Identification({ participant, anchor, close, message, remove }: { parti
   const popover = useRef<HTMLElement>(null);
   const agent = participant.agent;
   useLayoutEffect(() => {
-    const element = popover.current;
-    if (element === null) return;
-    // Wide: fixed beside the roster, so that its scroller does not clip it (through the CSSOM: no inline style
-    // attribute under the page's policy). Narrow: an expanded row (CSS).
-    if (window.matchMedia(NARROW).matches) { element.style.removeProperty("left"); element.style.removeProperty("top"); return; }
-    const row = anchor.closest(".roster-row")!.getBoundingClientRect();
-    const top = Math.max(POPOVER_GAP_PX, Math.min(row.top, window.innerHeight - element.offsetHeight - POPOVER_GAP_PX));
-    element.style.setProperty("left", `${Math.max(POPOVER_GAP_PX, row.left - element.offsetWidth - POPOVER_GAP_PX)}px`);
-    element.style.setProperty("top", `${top}px`);
-  });
+    const position = () => {
+      const element = popover.current;
+      if (element === null) return;
+      // Wide: fixed beside the roster, so that its scroller does not clip it (through the CSSOM: no inline style
+      // attribute under the page's policy). Narrow: an expanded row (CSS).
+      if (window.matchMedia(NARROW).matches) { element.style.removeProperty("left"); element.style.removeProperty("top"); return; }
+      const rowEl = anchor.closest(".roster-row");
+      if (rowEl === null) return;
+      const row = rowEl.getBoundingClientRect();
+      const top = Math.max(POPOVER_GAP_PX, Math.min(row.top, window.innerHeight - element.offsetHeight - POPOVER_GAP_PX));
+      element.style.setProperty("left", `${Math.max(POPOVER_GAP_PX, row.left - element.offsetWidth - POPOVER_GAP_PX)}px`);
+      element.style.setProperty("top", `${top}px`);
+    };
+    position();
+    const scroller = anchor.closest(".roster-body");
+    window.addEventListener("resize", position);
+    scroller?.addEventListener("scroll", position, { passive: true });
+    return () => {
+      window.removeEventListener("resize", position);
+      scroller?.removeEventListener("scroll", position);
+    };
+  }, [anchor]);
   useEffect(() => {
-    const key = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); close(); } };
-    document.addEventListener("keydown", key);
-    return () => document.removeEventListener("keydown", key);
-  }, [close]);
+    return bindOutsideDismiss([anchor, popover.current], () => close());
+  }, [anchor, close]);
   if (agent === undefined) return null;
   const held = participant.activity === Activity.IdleHeld;
   return <section className="popover ident-pop" role="dialog" aria-label={`Identification of ${participant.handle}`} ref={popover}>

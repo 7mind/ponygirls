@@ -3,11 +3,12 @@
  * the only markup inserted is the constant icon SVG of ./ui/icons.js.
  */
 import { icon } from "./ui/icons.js";
+import { clampAnchoredPanel, DEFAULT_MENU_SELECTOR, focusFirstMenuItem, handleMenuKeydown, visibleMenuItems } from "./ui/overlay-menu.js";
 
 "use strict";
 
 var TOAST_MS = 3500;
-var MENU_ITEMS = '[role="menuitem"], [role="menuitemradio"]';
+var MENU_ITEMS = DEFAULT_MENU_SELECTOR;
 
 export function createOverlays(document, window) {
   var openMenu = null;
@@ -26,12 +27,13 @@ export function createOverlays(document, window) {
   }
 
   // Menus: a trigger [aria-haspopup="menu"][aria-controls=<menu id>] toggles its [role="menu"] element.
-  function items(menu) { return Array.from(menu.querySelectorAll(MENU_ITEMS)).filter(function (item) { return !item.hidden && !item.disabled; }); }
+  function items(menu) { return visibleMenuItems(menu, MENU_ITEMS); }
   function closeMenu(restoreFocus) {
     if (openMenu === null) { return; }
     var current = openMenu;
     openMenu = null;
     current.menu.hidden = true;
+    current.menu.removeAttribute("data-placement");
     current.trigger.setAttribute("aria-expanded", "false");
     if (restoreFocus) { current.trigger.focus(); }
   }
@@ -42,7 +44,8 @@ export function createOverlays(document, window) {
     menu.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
     openMenu = { trigger: trigger, menu: menu };
-    if (focusFirst && items(menu).length) { items(menu)[0].focus(); }
+    clampAnchoredPanel(menu, trigger);
+    if (focusFirst) { focusFirstMenuItem(menu, MENU_ITEMS); }
   }
   document.addEventListener("click", function (event) {
     var trigger = event.target.closest('[aria-haspopup="menu"][aria-controls]');
@@ -57,14 +60,11 @@ export function createOverlays(document, window) {
   });
   document.addEventListener("keydown", function (event) {
     if (openMenu === null) { return; }
-    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeMenu(true); return; }
-    if (event.key === "Tab") { closeMenu(false); return; }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") { return; }
-    var list = items(openMenu.menu);
-    if (!list.length) { return; }
-    event.preventDefault();
-    var index = list.indexOf(document.activeElement);
-    list[(index + (event.key === "ArrowDown" ? 1 : list.length - 1 + (index === -1 ? 1 : 0))) % list.length].focus();
+    handleMenuKeydown(event, openMenu.menu, {
+      selector: MENU_ITEMS,
+      onClose: function () { closeMenu(false); },
+      returnFocusTo: openMenu.trigger,
+    });
   }, true);
 
   // Popovers: a trigger inside an .anchor toggles its panel. A pointer press or focus outside the anchor, a route change

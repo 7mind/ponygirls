@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode, RefObject } from 'react';
-import { addExpressionField, addExpressionFilter, addMetadataField, addMetadataFilter } from './expression.ts';
+import { addExpressionField, addMetadataField, hasFilterPreset, toggleFilterPreset } from './expression.ts';
 import { Anchored } from './Popover.tsx';
 export interface FilterField { attribute: string; label: string }
 export interface FilterShortcut extends FilterField { value: string }
@@ -13,23 +13,42 @@ const ALWAYS_INLINE = 5, WIDE_INLINE = 10;
 const fieldName = (field: FilterField) => `Add ${field.label} filter`;
 /** Preset filters, a divider and field inserters as one shortcut row; `trailing` is the row's right end (order, help). */
 export function FilterBar({ expression, change, input, fields, presets, metadata, trailing }: Props & { trailing: ReactNode }) {
-  const pending = useRef(false), [error, setError] = useState<string | null>(null);
-  useLayoutEffect(() => { setError(null); if (pending.current && input.current !== null) { pending.current = false; input.current.focus({ preventScroll: true }); input.current.setSelectionRange(expression.length, expression.length); } }, [expression, input]);
-  function insert(field: FilterField, literal: string | null) {
+  const pendingFocus = useRef(false), [error, setError] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    setError(null);
+    if (pendingFocus.current && input.current !== null) {
+      pendingFocus.current = false;
+      input.current.focus({ preventScroll: true });
+      input.current.setSelectionRange(expression.length, expression.length);
+    }
+  }, [expression, input]);
+  function insertField(field: FilterField) {
     try {
-      const next = literal === null ? (metadata ? addMetadataField : addExpressionField)(expression, field.attribute) : (metadata ? addMetadataFilter : addExpressionFilter)(expression, field.attribute, literal);
+      const next = (metadata ? addMetadataField : addExpressionField)(expression, field.attribute);
       if (next.length > MAX_EXPRESSION_CHARACTERS) throw new Error('The shortcut would exceed the search expression limit.');
-      setError(null); pending.current = true; change(next);
+      setError(null); pendingFocus.current = true; change(next);
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not insert this filter.'); }
+  }
+  function togglePreset(preset: FilterShortcut) {
+    try {
+      const sameAttribute = presets.filter(other => other.attribute.toLowerCase() === preset.attribute.toLowerCase()).map(other => other.value);
+      const result = toggleFilterPreset(expression, preset.attribute, preset.value, metadata, sameAttribute);
+      if (result.expression.length > MAX_EXPRESSION_CHARACTERS) throw new Error('The shortcut would exceed the search expression limit.');
+      setError(null);
+      change(result.expression);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not apply this filter.'); }
   }
   const inline = fields.slice(0, WIDE_INLINE), more = fields.slice(ALWAYS_INLINE);
   return <div className="filterbar filter-shortcuts">
     <div className="filter-group" role="group" aria-label="Filter shortcuts">
-      {presets.map(field => <button type="button" className="filter" key={field.label} onClick={() => insert(field, field.value)}>{field.label}</button>)}
+      {presets.map(preset => {
+        const pressed = hasFilterPreset(expression, preset.attribute, preset.value, metadata);
+        return <button type="button" className="filter" key={preset.label} aria-pressed={pressed} onClick={() => togglePreset(preset)}>{preset.label}</button>;
+      })}
       {presets.length > 0 && fields.length > 0 && <span className="filter-divider" aria-hidden="true"/>}
-      {inline.map((field, index) => <button type="button" className={index < ALWAYS_INLINE ? 'filter filter-field' : 'filter filter-field filter-fold'} key={field.attribute} aria-label={fieldName(field)} title={field.label} onClick={() => insert(field, null)}>{field.attribute}:</button>)}
+      {inline.map((field, index) => <button type="button" className={index < ALWAYS_INLINE ? 'filter filter-field' : 'filter filter-field filter-fold'} key={field.attribute} aria-label={fieldName(field)} title={field.label} onClick={() => insertField(field)}>{field.attribute}:</button>)}
       {more.length > 0 && <Anchored className={fields.length > WIDE_INLINE ? 'filter-more' : 'filter-more filter-more-narrow'} buttonClassName="filter filter-field" buttonState={undefined} label="more…" ariaLabel="More filter fields" describedBy={undefined} panel="menu" panelClassName="menu filter-more-menu" panelLabel="Insert a field">
-        {more.map((field, index) => <button type="button" role="menuitem" className={index + ALWAYS_INLINE < WIDE_INLINE ? 'menu-item filter-menu-item filter-menu-fold' : 'menu-item filter-menu-item'} key={field.attribute} aria-label={fieldName(field)} onClick={() => insert(field, null)}>{field.attribute}:<span>{field.label}</span></button>)}
+        {more.map((field, index) => <button type="button" role="menuitem" className={index + ALWAYS_INLINE < WIDE_INLINE ? 'menu-item filter-menu-item filter-menu-fold' : 'menu-item filter-menu-item'} key={field.attribute} aria-label={fieldName(field)} onClick={() => insertField(field)}>{field.attribute}:<span>{field.label}</span></button>)}
       </Anchored>}
     </div>
     {trailing}

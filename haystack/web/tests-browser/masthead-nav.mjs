@@ -226,13 +226,15 @@ try {
   await check("masthead navigation at 390 px: the document is not moved when the Inbox count arrives while the reader has scrolled a record's wide table sideways", PHONE, async (page, inbox) => {
     await page.goto(`${base}/#/item/${encodeURIComponent(WIDE_RECORD)}`);
     await page.getByRole("heading", { name: `Title of ${WIDE_RECORD}`, exact: true }).waitFor();
-    await page.getByRole("table").waitFor();
-    await page.evaluate(() => window.scrollTo(document.documentElement.scrollWidth, 0));
-    const left = await documentScroll(page);
-    assert.ok(left[0] > 0, "the record's table makes the document scroll sideways");
+    const wrap = page.locator(".md-table-wrap").first();
+    await wrap.locator("table").waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "the wide table scrolls inside its wrapper without overflowing the document");
+    const left = await wrap.evaluate((element) => { element.scrollLeft = element.scrollWidth; return element.scrollLeft; });
+    assert.ok(left > 0, "the record's table scrolls sideways inside its wrapper");
     inbox.release();
     await strip(page).locator(".count").waitFor();
-    assert.deepEqual(await documentScroll(page), left, "the document is where the reader left the table");
+    assert.equal(await wrap.evaluate((element) => element.scrollLeft), left, "the table stays where the reader left it");
+    assert.deepEqual(await documentScroll(page), [0, 0], "the document stays at its start");
   });
 } finally {
   if (browser !== undefined) await browser.close();

@@ -700,7 +700,17 @@ function ConversationSnapshot({ connection, stats, user, sessionId, relatedHref,
         <PositionBar pane={sourcePane} total={messages.meta === null ? null : messages.meta.total} loading={loading || messages.loading} items={messages.items.length} goTo={goToPosition}/>
       </section>
       {rail !== null && <aside className="pane-rail" aria-label="Session side pane">
-        <div className="rail-tabs tabs" role="tablist" aria-label="Side pane">{SIDE_TABS.map(tab => <button type="button" role="tab" className="tab" key={tab.pane} id={`session-tab-${tab.pane}`} aria-selected={rail === tab.pane} aria-controls="session-side-panel" onClick={() => { setPane(tab.pane); if (tab.pane === 'find') setFindOpen(true); }}>{tab.label}{tab.pane === 'outline' && passages.meta !== null && passages.meta.total > 0n && <span className="count">{passages.meta.total.toString()}</span>}{tab.pane === 'related' && related.data !== null && <span className="count">{related.data.sessions.length}</span>}</button>)}</div>
+        <div className="rail-tabs tabs" role="tablist" aria-label="Side pane" onKeyDown={event => {
+          if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+          const index = SIDE_TABS.findIndex(tab => tab.pane === rail);
+          if (index < 0) return;
+          event.preventDefault();
+          const next = event.key === 'Home' ? 0 : event.key === 'End' ? SIDE_TABS.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : SIDE_TABS.length - 1)) % SIDE_TABS.length;
+          const target = SIDE_TABS[next]!;
+          setPane(target.pane);
+          if (target.pane === 'find') setFindOpen(true);
+          document.getElementById(`session-tab-${target.pane}`)?.focus();
+        }}>{SIDE_TABS.map(tab => <button type="button" role="tab" className="tab" key={tab.pane} id={`session-tab-${tab.pane}`} tabIndex={rail === tab.pane ? 0 : -1} aria-selected={rail === tab.pane} aria-controls="session-side-panel" onClick={() => { setPane(tab.pane); if (tab.pane === 'find') setFindOpen(true); }}>{tab.label}{tab.pane === 'outline' && passages.meta !== null && passages.meta.total > 0n && <span className="count">{passages.meta.total.toString()}</span>}{tab.pane === 'related' && related.data !== null && <span className="count">{related.data.sessions.length}</span>}</button>)}</div>
         <div className="pane" id="session-side-panel" role="tabpanel" aria-labelledby={`session-tab-${rail}`} data-pane="rail"><ScrollAnchor><div data-scroll-container>
           {rail === 'outline' && outline}
           {rail === 'find' && <div ref={setFindList}/>}

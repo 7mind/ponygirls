@@ -31,7 +31,7 @@
 }
 
 /* ── Room page shell ────────────────────────────────────────────────────── */
-.room-shell { --bb-rail-w: 232px; --bb-roster-w: 320px; position: relative; display: grid; grid-template-columns: var(--bb-rail-w) minmax(0, 1fr) var(--bb-roster-w); }
+.room-shell { --bb-rail-w: 232px; --bb-roster-w: 320px; position: relative; z-index: 1; isolation: isolate; display: grid; grid-template-columns: var(--bb-rail-w) minmax(0, 1fr) var(--bb-roster-w); }
 .split-shell .room-shell { flex: 1; min-height: 0; }
 .room-shell[data-roster="closed"] { grid-template-columns: var(--bb-rail-w) minmax(0, 1fr); }
 .room-shell[data-roster="closed"] > .room-roster { display: none; }
@@ -129,6 +129,7 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
 .msg-head > .msg-actions { position: absolute; top: var(--space-1); right: var(--space-2); gap: var(--space-1); padding: var(--space-0); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-surface); box-shadow: var(--shadow-1); opacity: 0; }
 .msg-actions:empty { display: none; }
 .msg:hover .msg-actions, .msg:focus-within .msg-actions { opacity: 1; }
+@media (hover: none) { .msg-head > .msg-actions { opacity: 1; } }
 .msg-ident { margin-top: var(--space-0); color: var(--text-muted); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .msg-body { margin-top: var(--space-1); font-size: var(--text-md); line-height: var(--leading-prose); overflow-wrap: anywhere; }
 .msg[data-state="pending"] .msg-body { color: var(--text-muted); }
@@ -178,6 +179,7 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
 .to-input:focus-visible { border-color: var(--focus); box-shadow: 0 0 0 3px var(--accent-soft-border); }
 .to-input::placeholder { color: var(--text-faint); }
 .to-suggest { top: auto; bottom: calc(100% + var(--space-1)); left: 0; right: auto; width: min(520px, 100%); }
+.to-suggest [role="listbox"] { max-height: min(280px, 40dvh); overflow-y: auto; }
 .to-suggest li span { font-family: var(--font-sans); }
 .composer-note { display: flex; align-items: flex-start; gap: var(--space-1); color: var(--text-muted); font-size: var(--text-xs); }
 .composer-note > .icon, .composer-own > .icon { margin-top: var(--space-0); }
@@ -272,6 +274,12 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
 }
 
 /* ── Search page ────────────────────────────────────────────────────────── */
+.search-page .querybar input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
+.search-draft { flex: none; background: var(--warn-bg); color: var(--warn-fg); }
+.rooms-filter { display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
+.rooms-filter .input { flex: 1; max-width: 360px; }
+.connect-code { align-self: stretch; }
+.connect-code .code-block { border: 0; border-radius: 0; }
 .search-filters .filter:disabled { opacity: 0.5; cursor: not-allowed; }
 /* A room id has up to 63 characters: a label that holds one ends where its row does (its title holds the id whole), and
  * a sentence that names one breaks inside it. */

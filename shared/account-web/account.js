@@ -1832,7 +1832,7 @@ export function installAccountUI(environment) {
       const foot = h('p', { class: 'xs muted' });
       const section = h('section', { class: 'account-section', 'data-view': 'users', 'aria-labelledby': titleId },
         h('div', { class: 'account-list-head' }, h('div', { class: 'grow' }, h('h1', { class: 'page-title', id: titleId }, 'Users')), segmented,
-          h('div', { class: 'querybar user-filter hide-md' }, icon('search'), query), enroll),
+          h('div', { class: 'querybar user-filter' }, icon('search'), query), enroll),
         slot, tableCard, foot);
 
       const listPhase = () => management ? self.admin.phase : self.adminIndexing.phase;

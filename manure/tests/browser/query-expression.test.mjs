@@ -56,10 +56,11 @@ test('a hint is preselected only when it continues what is typed of the term at 
     assert.ok(completeExpression(query,query.length).length > 0, query);
     assert.equal(preselected(query), null, 'nothing of the next term is typed: '+JSON.stringify(query));
   }
-  assert.equal(preselected('ac'), 'access:');
-  assert.equal(preselected('AC'), 'access:', 'field names ignore case');
-  assert.equal(preselected('report s'), 'state:', 'the first field the typed word begins');
-  assert.equal(preselected('tag'), 'tag:', 'the colon continues a whole field name');
+  // Bare words (field prefixes) NEVER hijack Enter; committed field: values preselect the first option.
+  assert.equal(preselected('ac'), null);
+  assert.equal(preselected('AC'), null, 'bare field prefix does not hijack Enter');
+  assert.equal(preselected('report s'), null, 'bare word at end of search does not hijack Enter');
+  assert.equal(preselected('tag'), null, 'plain word matching field name does not hijack Enter');
   assert.equal(preselected('access:'), 'internal', 'a colon preselects the first value of its field');
   assert.equal(preselected('access:p'), 'public');
   assert.equal(preselected('report'), null, 'plain text has no hints');

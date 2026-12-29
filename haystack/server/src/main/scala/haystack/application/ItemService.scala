@@ -61,7 +61,7 @@ object ItemService {
       _ <- F.ifThenFail(query.length > Query.MaxChars)(new InvalidQuery(Vector(QueryDiagnostic(s"query exceeds ${Query.MaxChars} characters", Span(0, query.length)))))
       _ <- F.ifThenFail(caret < 0 || caret > query.length ||
         caret > 0 && caret < query.length && Character.isHighSurrogate(query.charAt(caret - 1)) && Character.isLowSurrogate(query.charAt(caret)))(Fault("bad-envelope", "invalid caret"))
-      values <- store.complete(query.take(caret).split("\\s+").lastOption.getOrElse(""))
+      values <- store.complete(query.take(caret).split("\\s+", -1).lastOption.getOrElse(""))
     } yield values
 
     def put(key: String, documentJson: String, expectedRevision: Long, requestId: String, principal: Principal): F[ItemFailure, CommitSuccess] = for {

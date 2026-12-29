@@ -15,13 +15,14 @@ export const archiveFields: readonly FilterField[] = [
 ];
 const MAX_EXPRESSION_CHARACTERS = 4096;
 const LEGACY_PLACEHOLDER = 'Search conversations · project:"chronicle" AND NOT tag:"archived"';
-export interface QueryBarProps { composing: boolean; compositionChange: (composing: boolean) => void; completion: CompletionContext; value: string; applied: string; change: (value: string) => void; submit: (value: string) => void; disabled: boolean; submission: 'live' | 'explicit' }
+export interface QueryBarProps { composing: boolean; compositionChange: (composing: boolean) => void; completion: CompletionContext; value: string; applied: string; change: (value: string) => void; submit: (value: string) => void; disabled: boolean; submission: 'live' | 'explicit'; invalid?: boolean; onSuggestionsOpenChange?: (open: boolean) => void }
 /** The query bar of a view bar (spec §2.2): expression input with completion and clear, the Ctrl K hint and Search. Ctrl/⌘ K is the shell's (App). */
-export function QueryBar({ value, applied, change, submit, disabled, completion, compositionChange, composing, submission, inputRef, label, placeholder }: QueryBarProps & { inputRef: RefObject<HTMLInputElement | null>; label: string; placeholder: string }) {
+export function QueryBar({ value, applied, change, submit, disabled, completion, compositionChange, composing, submission, invalid, onSuggestionsOpenChange, inputRef, label, placeholder }: QueryBarProps & { inputRef: RefObject<HTMLInputElement | null>; label: string; placeholder: string }) {
   const valuesId = useId();
-  return <form className="querybar" role="search" aria-label={label} onSubmit={event => { event.preventDefault(); if (!composing) submit(value); }}>
+  const canClear = submission === 'live' ? value.length > 0 || applied.length > 0 : value.length > 0;
+  return <form className="querybar" data-invalid={invalid ? 'true' : undefined} role="search" aria-label={label} onSubmit={event => { event.preventDefault(); if (!composing) submit(value); }}>
     <Icon name="search" small={false}/>
-    <ExpressionInput context={completion} inputRef={inputRef} id={`${valuesId}-expression`} label="Search conversations" placeholder={placeholder} value={value} change={change} clear={() => { change(''); if (submission === 'live') submit(''); }} canClear={value.length > 0 || applied.length > 0} maxLength={MAX_EXPRESSION_CHARACTERS} compositionChange={compositionChange}/>
+    <ExpressionInput context={completion} inputRef={inputRef} id={`${valuesId}-expression`} label="Search conversations" placeholder={placeholder} value={value} change={change} clear={() => { change(''); if (submission === 'live') submit(''); }} canClear={canClear} maxLength={MAX_EXPRESSION_CHARACTERS} compositionChange={compositionChange} onSuggestionsOpenChange={onSuggestionsOpenChange}/>
     <span className="kbd hide-md" aria-hidden="true">Ctrl K</span>
     <button className="btn btn-primary" disabled={disabled || composing}>Search</button>
   </form>;

@@ -73,7 +73,7 @@ try {
   });
   await group('completion keyboard arrows Escape normal Tab IME and scalar-safe selection', async () => {
     const { context, page, fixture } = await scene(fixture => { fixture.hintResult = query => new api.ExpressionHintsResult('hash', NOW, 0, query.expression.length, [fieldHint('producer'), fieldHint('project')], false); });
-    const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }); await input.fill('p'); await page.clock.runFor(200); await page.getByRole('listbox').waitFor(); await input.press('ArrowDown'); await input.press('Enter'); assert.equal(await input.inputValue(), 'project:');
+    const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }); await input.fill('p'); await page.clock.runFor(200); await page.getByRole('listbox').waitFor(); await input.press('ArrowDown'); await input.press('ArrowDown'); await input.press('Enter'); assert.equal(await input.inputValue(), 'project:');
     await input.fill('q'); await page.clock.runFor(200); await page.getByRole('listbox').waitFor(); await input.press('Escape'); assert.equal(await page.getByRole('listbox').count(), 0); assert.equal(await input.inputValue(), 'q');
     await input.fill('r'); await page.clock.runFor(200); await page.getByRole('listbox').waitFor(); await input.press('Tab'); assert.equal(await input.inputValue(), 'r'); assert.equal(await page.getByRole('button', { name: 'Clear Search conversations', exact: true }).evaluate(element => element === document.activeElement), true);
     await input.focus(); await input.dispatchEvent('compositionstart'); await input.fill('猫'); const before = fixture.calls.filter(call => call.operation instanceof api.Operation_ExpressionHints).length; await page.clock.runFor(220); assert.equal(fixture.calls.filter(call => call.operation instanceof api.Operation_ExpressionHints).length, before); await input.press('Enter'); assert.equal(fixture.searchCount, 1, 'IME Enter does not submit');
@@ -85,16 +85,16 @@ try {
     // Paused: the Archive's own delayed application of a draft (350 ms) does not run, so a search below is Enter's.
     await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 1000));
     const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }), listbox = page.getByRole('listbox', { name: 'Expression suggestions', exact: true }), options = listbox.getByRole('option');
-    const selected = () => listbox.locator('[role="option"][aria-selected="true"] span').allTextContents(), legend = () => listbox.locator('.expression-hints-foot').textContent();
-    const offered = async (text, labels) => { await input.fill(text); await page.clock.runFor(200); await page.waitForFunction(expected => JSON.stringify([...document.querySelectorAll('[role="listbox"][aria-label="Expression suggestions"] [role="option"] span')].map(option => option.textContent)) === JSON.stringify(expected), labels); };
+    const selected = () => listbox.locator('[role="option"][aria-selected="true"] .suggest-label').allTextContents(), legend = () => listbox.locator('.expression-hints-foot').textContent();
+    const offered = async (text, labels) => { await input.fill(text); await page.clock.runFor(200); await page.waitForFunction(expected => JSON.stringify([...document.querySelectorAll('[role="listbox"][aria-label="Expression suggestions"] [role="option"] .suggest-label')].map(option => option.textContent)) === JSON.stringify(expected), labels); };
     // After a space nothing of the next term is typed: fields and operators are offered, none is preselected, Enter searches.
     await offered('test ', ['AND', 'NOT', 'OR', 'after', 'agent']);
-    assert.deepEqual(await selected(), []); assert.equal(await input.getAttribute('aria-activedescendant'), null, 'an empty term preselects nothing'); assert.equal(await legend(), '↑↓ select · Enter search · Escape close');
+    assert.deepEqual(await selected(), []); assert.equal(await input.getAttribute('aria-activedescendant'), null, 'an empty term preselects nothing'); assert.equal(await legend(), '↑↓ select · Enter search · Ctrl+Space hints · Escape close');
     await input.press('Enter'); await fixture.waitUntil(() => archiveExpressions(fixture).at(-1) === 'test ', 'Enter did not search the text as typed');
     assert.equal(await input.inputValue(), 'test '); assert.equal(await listbox.count(), 0, 'the submission closes the suggestions');
     // The arrows choose among hints that are not preselected: up from the bottom, down from the top.
     await input.fill(''); await offered('test ', ['AND', 'NOT', 'OR', 'after', 'agent']);
-    await input.press('ArrowUp'); assert.deepEqual(await selected(), ['agent']); assert.equal(await input.getAttribute('aria-activedescendant'), await options.last().getAttribute('id')); assert.equal(await legend(), '↑↓ select · Enter insert · Escape close');
+    await input.press('ArrowUp'); assert.deepEqual(await selected(), ['agent']); assert.equal(await input.getAttribute('aria-activedescendant'), await options.last().getAttribute('id')); assert.equal(await legend(), '↑↓ select · Enter insert · Ctrl+Space hints · Escape close');
     await input.press('ArrowDown'); assert.deepEqual(await selected(), ['AND']); await input.press('Enter'); assert.equal(await input.inputValue(), 'test AND');
     // A value, or an operator, that is complete as typed is searched, although a longer value is offered beside it.
     for (const [text, labels] of [['status:failed', ['failed']], ['status:FAILED', ['failed']], ['tag:arch', ['arch', 'architecture']]]) {
@@ -103,10 +103,15 @@ try {
     }
     await offered('x and', ['AND']); assert.deepEqual(await selected(), []);
     await offered('status: ', ['complete', 'failed']); assert.deepEqual(await selected(), [], 'whitespace after the colon: nothing of the value is typed');
-    // The beginning of a field, of an operator or of a value, and a field's colon, preselect the first hint: Enter inserts it.
+    // Bare words (field or operator prefixes) are not auto-preselected so Enter submits natural-language searches.
+    for (const [text, labels] of [['pro', ['producer', 'project']], ['x an', ['AND']]]) {
+      await offered(text, labels); assert.deepEqual(await selected(), [], `${text}: bare word preselects nothing`);
+      await input.press('Enter'); await fixture.waitUntil(() => archiveExpressions(fixture).at(-1) === text, `${text}: Enter submits bare word`); assert.equal(await input.inputValue(), text);
+    }
+    // Committed value completions directly after the colon preselect the first hint: Enter inserts it without searching.
     const searches = archiveExpressions(fixture).length;
-    for (const [text, labels, inserted] of [['pro', ['producer', 'project'], 'producer:'], ['x an', ['AND'], 'x AND'], ['status:', ['complete', 'failed'], 'status:"complete"'], ['status:f', ['failed'], 'status:"failed"']]) {
-      await offered(text, labels); assert.deepEqual(await selected(), [labels[0]], `${text}: the first hint is preselected`); assert.equal(await input.getAttribute('aria-activedescendant'), await options.first().getAttribute('id'));
+    for (const [text, labels, inserted] of [['status:', ['complete', 'failed'], 'status:"complete"'], ['status:f', ['failed'], 'status:"failed"']]) {
+      await offered(text, labels); assert.deepEqual(await selected(), [labels[0]], `${text}: the first value hint is preselected`); assert.equal(await input.getAttribute('aria-activedescendant'), await options.first().getAttribute('id'));
       await input.press('Enter'); assert.equal(await input.inputValue(), inserted);
     }
     assert.equal(archiveExpressions(fixture).length, searches, 'inserting a hint does not search'); await context.close();
@@ -115,23 +120,23 @@ try {
     const { context, page, fixture } = await scene(fixture => { fixture.hintResult = servedHints; });
     await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 1000));
     const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }), listbox = page.getByRole('listbox', { name: 'Expression suggestions', exact: true }), options = listbox.getByRole('option');
-    const labels = () => options.locator('span').allTextContents();
-    const shown = expected => page.waitForFunction(wanted => JSON.stringify([...document.querySelectorAll('[role="listbox"][aria-label="Expression suggestions"] [role="option"] span')].map(option => option.textContent)) === JSON.stringify(wanted), expected);
-    await input.fill('pro'); await page.clock.runFor(200); await shown(['producer', 'project']); assert.equal(await input.getAttribute('aria-activedescendant'), await options.first().getAttribute('id'));
+    const labels = () => options.locator('.suggest-label').allTextContents();
+    const shown = expected => page.waitForFunction(wanted => JSON.stringify([...document.querySelectorAll('[role="listbox"][aria-label="Expression suggestions"] [role="option"] .suggest-label')].map(option => option.textContent)) === JSON.stringify(wanted), expected);
+    await input.fill('status:'); await page.clock.runFor(200); await shown(['complete', 'failed']); assert.equal(await input.getAttribute('aria-activedescendant'), await options.first().getAttribute('id'));
     // The next key: no time has passed and no answer has come, and the list has not gone.
-    await input.press('j'); assert.equal(await input.inputValue(), 'proj');
-    assert.deepEqual(await labels(), ['producer', 'project'], 'the earlier hints stay in place'); assert.equal(await listbox.getAttribute('aria-busy'), 'true');
+    await input.press('f'); assert.equal(await input.inputValue(), 'status:f');
+    assert.deepEqual(await labels(), ['complete', 'failed'], 'the earlier hints stay in place'); assert.equal(await listbox.getAttribute('aria-busy'), 'true');
     assert.equal(await input.getAttribute('aria-activedescendant'), null, 'a hint for an earlier text is not preselected');
     await input.press('ArrowDown'); assert.equal(await input.getAttribute('aria-activedescendant'), null, 'nor chosen with the arrows');
-    await options.first().click(); assert.equal(await input.inputValue(), 'proj', 'nor inserted with the pointer');
-    await page.clock.runFor(200); await shown(['project']); assert.equal(await listbox.getAttribute('aria-busy'), 'false'); assert.equal(await input.getAttribute('aria-activedescendant'), await options.first().getAttribute('id'));
+    await options.first().click(); assert.equal(await input.inputValue(), 'status:f', 'nor inserted with the pointer');
+    await page.clock.runFor(200); await shown(['failed']); assert.equal(await listbox.getAttribute('aria-busy'), 'false'); assert.equal(await input.getAttribute('aria-activedescendant'), await options.first().getAttribute('id'));
     // A choice belongs to the state it was made in: a text typed and deleted again starts from the preselected hint.
-    await input.fill('pro'); await page.clock.runFor(200); await shown(['producer', 'project']); await input.press('ArrowDown'); assert.equal(await input.getAttribute('aria-activedescendant'), await options.last().getAttribute('id'));
-    await input.press('z'); await input.press('Backspace'); assert.equal(await input.inputValue(), 'pro'); assert.deepEqual(await labels(), ['producer', 'project']);
+    await input.fill('status:'); await page.clock.runFor(200); await shown(['complete', 'failed']); await input.press('ArrowDown'); assert.equal(await input.getAttribute('aria-activedescendant'), await options.last().getAttribute('id'));
+    await input.press('z'); await input.press('Backspace'); assert.equal(await input.inputValue(), 'status:'); assert.deepEqual(await labels(), ['complete', 'failed']);
     assert.equal(await input.getAttribute('aria-activedescendant'), null, 'the earlier choice does not come back with the earlier text'); assert.equal(await listbox.getAttribute('aria-busy'), 'true');
     await page.clock.runFor(200); await page.waitForFunction(() => document.querySelector('[role="listbox"][aria-label="Expression suggestions"]')?.getAttribute('aria-busy') === 'false'); assert.equal(await input.getAttribute('aria-activedescendant'), await options.first().getAttribute('id'));
     // Text with no hint: the list goes when that answer has come, not at the key.
-    await input.press('j'); await page.clock.runFor(200); await shown(['project']);
+    await input.fill('proj'); await page.clock.runFor(200); await shown(['project']);
     await input.press('x'); assert.equal(await listbox.count(), 1); await page.clock.runFor(200); await listbox.waitFor({ state: 'detached' });
     // Enter while the list is that of an earlier text searches what is typed.
     await input.fill('pro'); await page.clock.runFor(200); await shown(['producer', 'project']); await input.press('z');

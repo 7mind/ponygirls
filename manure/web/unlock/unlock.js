@@ -46,7 +46,14 @@ function clearError() {
 function pause() {
   throttled.hidden = false;
   for (const control of [input, show, submit]) control.disabled = true;
+  let remaining = Math.ceil(THROTTLE_WINDOW_MS / 1000);
+  const tick = setInterval(() => {
+    remaining = Math.max(0, remaining - 1);
+    const note = throttled.querySelector("span:last-child") || throttled;
+    if (remaining > 0) note.textContent = `Too many attempts. Try again in ${remaining}s.`;
+  }, 1000);
   setTimeout(() => {
+    clearInterval(tick);
     throttled.hidden = true;
     for (const control of [input, show, submit]) control.disabled = false;
     input.focus();
@@ -64,6 +71,7 @@ form.addEventListener("submit", (event) => {
   const body = new URLSearchParams();
   body.set("password", input.value);
   submit.disabled = true;
+  let restoreFocus = false;
   fetch(form.action, {
     method: "POST",
     credentials: "same-origin",
@@ -73,6 +81,7 @@ form.addEventListener("submit", (event) => {
     if (res.ok || res.redirected) {
       window.location.assign(new URL("../", form.action).href);
     } else if (res.status === WRONG_PASSWORD) {
+      restoreFocus = true;
       fieldError("That password is not correct. Check it and try again.");
     } else if (res.status === THROTTLED) {
       pause();
@@ -83,10 +92,14 @@ form.addEventListener("submit", (event) => {
     }
   }).catch(() => {
     /* Generic error: no secret, no server echo, no status detail. */
+    restoreFocus = true;
     fieldError("Unlock failed. Try again in a moment.");
   }).finally(() => {
     input.value = "";
-    if (throttled.hidden) submit.disabled = false;
+    if (throttled.hidden) {
+      submit.disabled = false;
+      if (restoreFocus) input.focus();
+    }
   });
 });
 

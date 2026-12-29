@@ -48,8 +48,6 @@ const ARCHIVE_INSTANCE = 'archive';
 const SEARCH_SUBMITTED = routeSlot<string | null>('search', () => null);
 const SEARCH_DRAFT = routeSlot<string>('search-draft', () => '');
 const SEARCH_INSTANCE = 'search';
-// Combobox focused by Ctrl/⌘ K in each view that has one (the views register the same shortcut; see App).
-const SHORTCUT_TARGETS: Readonly<Partial<Record<NavView, string>>> = { archive: 'Search conversations', search: 'Search conversations', activity: 'Search indexing job metadata' };
 // One collector page is enough to see stale collectors next to the owner-wide failure and lease counts.
 const ATTENTION_COLLECTOR_LIMIT = 50;
 const ACCOUNT_PROFILE_URL = '/api/account/v1/profile';
@@ -337,19 +335,22 @@ export function App({ connection, theme }: { connection: ChronicleConnection; th
     if (left === current) return;
     for (const dialog of panels.current.get(left)?.querySelectorAll('dialog[open]') ?? []) dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
   }, [current]);
-  // Every mounted view registers Ctrl/⌘ K for its own editor; the shown view's editor gets it.
+  // Every mounted view registers Ctrl/⌘ K for its own editor; only the visible shown view's combobox gets it.
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k' || document.querySelector('dialog[open]') !== null) return;
-      event.stopImmediatePropagation();
-      const label = SHORTCUT_TARGETS[current], panel = panels.current.get(current);
-      const target = label === undefined || panel === undefined ? null : panel.querySelector<HTMLInputElement>(`input[role="combobox"][aria-label="${label}"]`);
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k' || event.altKey || document.querySelector('dialog[open]') !== null) return;
+      if (sessionShown || accountShown) return;
+      const panel = panels.current.get(current);
+      if (panel === undefined || panel.hidden) return;
+      const candidates = [...panel.querySelectorAll<HTMLInputElement>('input[role="combobox"]')];
+      const target = candidates.find(el => el.closest('[hidden]') === null && el.getClientRects().length > 0) ?? null;
       if (target === null) return;
+      event.stopImmediatePropagation();
       event.preventDefault(); target.focus(); target.select();
     };
     window.addEventListener('keydown', shortcut, true);
     return () => window.removeEventListener('keydown', shortcut, true);
-  }, [current]);
+  }, [current, sessionShown, accountShown]);
   function view(item: NavView, user: UserInfo) {
     const routing: ViewRouting = { active: item === current && !sessionShown, route, router };
     switch (item) {

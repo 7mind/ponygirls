@@ -1,28 +1,43 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { api, AuthError } from "./api";
 import { UiIcon } from "./Masthead";
-import { completionEdit, completionRange, directiveValues, NO_SUGGESTION, suggestionDetail, suggestionList, withDirectivePrefix } from "./query-edit";
+import { completionEdit, completionRange, directiveValues, NO_SUGGESTION, suggestionDetail, suggestionList, suggestionTitle, withDirectivePrefix } from "./query-edit";
+import {
+  createHoverIntent,
+  highlightMatchParts,
+  isComposingEvent,
+  isPrimaryPointerEvent,
+  measureCaretAnchor,
+  moveActiveIndex,
+  positionPopupVertical,
+  scrollOptionIntoView,
+} from "ui-web/query-combobox.js";
 
 /** The suggestions last received: `state` numbers the state of the input they answer, `start` and `end` are its token. */
 interface Completion { state: number; start: number; end: number; values: string[] }
 const COMPLETION_DELAY_MS = 180;
-const COMPLETION_LIMIT = 20;
+const COMPLETION_LIMIT = 24;
 
 /**
  * The query bar of a list's view bar: the expression input with completions, Clear, the draft hint and the
  * submit control (`children`). `inputRef` lets the filter shortcuts edit the draft and return focus here.
  */
-export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCompositionChange, children }: {
-  value: string; draft: boolean; inputRef: RefObject<HTMLInputElement | null>; onChange: (value: string) => void; onAuthLost: () => void;
+export function QueryInput({ value, draft, invalid = false, errorId, inputRef, onChange, onAuthLost, onCompositionChange, children }: {
+  value: string; draft: boolean; invalid?: boolean; errorId?: string; inputRef: RefObject<HTMLInputElement | null>; onChange: (value: string) => void; onAuthLost: () => void;
   onCompositionChange: (value: boolean) => void; children: ReactNode;
 }) {
   const id = useId();
   const input = inputRef;
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const popupRef = useRef<HTMLDivElement | null>(null);
   const list = useRef<HTMLUListElement | null>(null);
   const pendingCaret = useRef<number | null>(null);
   const busy = useRef(false);
   const serial = useRef(0);
   const pump = useRef<() => void>(() => {});
+  const immediateNext = useRef(false);
+  const manualRequested = useRef(false);
+  const hoverIntent = useRef(createHoverIntent(3));
   const [caret, setCaret] = useState(0);
   const [focused, setFocused] = useState(false);
   const [dismissed, setDismissed] = useState(false);
@@ -33,35 +48,32 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
   const [error, setError] = useState("");
   const stamp = JSON.stringify([value, caret, focused, dismissed, composing, request]);
   const current = useRef(stamp);
-  // Numbers the states of the input: suggestions, and a choice among them, belong to the state they were requested in.
-  // A text typed and deleted again is a new state.
   const states = useRef(0);
   if (current.current !== stamp) { current.current = stamp; states.current++; }
   const state = states.current;
-  // Where suggestions are offered: a focused input, not dismissed or composing, with the caret in a completable token.
   const range = focused && !dismissed && !composing ? completionRange(value, caret, caret) : null;
-  // The list does not go while the reader types: the suggestions of an earlier state stay until the answer for this one
-  // replaces them. Until then none of them is active, and none can be inserted.
   const fresh = completion !== null && completion.state === state;
   const values = completion === null ? [] : completion.values;
   const chosen = fresh ? active : NO_SUGGESTION;
-  const expanded = range !== null && (values.length > 0 || error !== "");
+  const showEmptyNotice = fresh && manualRequested.current && values.length === 0 && error === "";
+  const expanded = range !== null && (values.length > 0 || error !== "" || showEmptyNotice);
 
   useEffect(() => {
     const token = ++serial.current;
     let ready = false, mounted = true;
     setError("");
-    if (range === null) setCompletion(null);
+    if (range === null) { setCompletion(null); manualRequested.current = false; }
     const offer = (suggestions: readonly string[]) => {
       if (range === null) return;
-      const list = suggestionList(value, range, suggestions, COMPLETION_LIMIT);
-      setCompletion({ state, start: range.start, end: range.end, values: list.values }); setActive(list.preselected);
+      const nextList = suggestionList(value, range, suggestions, COMPLETION_LIMIT);
+      setCompletion({ state, start: range.start, end: range.end, values: nextList.values });
+      setActive(nextList.preselected);
+      hoverIntent.current.reset();
     };
     pump.current = () => {
       if (!mounted || !ready || current.current !== stamp || range === null) return;
-      // The mode directive is completed here: the server's completion does not know it.
-      const modes = directiveValues(range.fragment);
-      if (modes !== null) { ready = false; offer(modes); return; }
+      const local = directiveValues(range.fragment, value, range.start);
+      if (local !== null) { ready = false; offer(local); return; }
       if (busy.current) return;
       busy.current = true; ready = false;
       void api.complete(range.fragment, range.fragment.length).then((result) => {
@@ -73,7 +85,9 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
         else { setCompletion(null); setError("Query suggestions unavailable."); }
       }).finally(() => { busy.current = false; pump.current(); });
     };
-    const timer = window.setTimeout(() => { ready = true; pump.current(); }, COMPLETION_DELAY_MS);
+    const delay = immediateNext.current ? 0 : COMPLETION_DELAY_MS;
+    immediateNext.current = false;
+    const timer = window.setTimeout(() => { ready = true; pump.current(); }, delay);
     return () => { mounted = false; window.clearTimeout(timer); };
   }, [stamp, value, caret, focused, dismissed, composing, request, onAuthLost]);
 
@@ -84,9 +98,16 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
     setCaret(pendingCaret.current); pendingCaret.current = null;
   }, [value]);
 
+  useLayoutEffect(() => {
+    if (!expanded || popupRef.current === null || input.current === null || barRef.current === null || range === null) return;
+    measureCaretAnchor(input.current, barRef.current, popupRef.current, range.start, 440);
+    positionPopupVertical(popupRef.current, barRef.current);
+  }, [expanded, range?.start, value, caret]);
+
   useEffect(() => {
     if (!expanded || chosen === NO_SUGGESTION || list.current === null) return;
-    list.current.children.item(chosen)?.scrollIntoView({ block: "nearest" });
+    hoverIntent.current.markProgrammaticScroll();
+    scrollOptionIntoView(list.current, chosen);
   }, [chosen, expanded]);
 
   useEffect(() => {
@@ -94,7 +115,6 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
       if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "k" || event.altKey) return;
       const target = event.target as HTMLElement | null;
       if (document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"]') || target?.closest('dialog[open], [role="dialog"], [aria-modal="true"]')) return;
-      // A list kept mounted under a record or the account page is hidden: the shortcut is not its own.
       if (input.current === null || input.current.getClientRects().length === 0) return;
       event.preventDefault(); input.current?.focus(); input.current?.select();
       setCaret(-1); setDismissed(true);
@@ -111,6 +131,8 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
 
   function edit(next: string, position: number, continueHints: boolean) {
     pendingCaret.current = next === value ? null : position;
+    immediateNext.current = continueHints;
+    manualRequested.current = false;
     setCompletion(null); setDismissed(!continueHints);
     onChange(next);
     input.current?.focus(); input.current?.setSelectionRange(position, position);
@@ -121,13 +143,19 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
     if (completion === null || !fresh) return;
     const next = completionEdit(value, completion, suggestion);
     if (next === null) return;
-    edit(next.query, next.caret, suggestion.endsWith(":") || /^(AND|OR|NOT)$/i.test(suggestion));
+    edit(next.query, next.caret, suggestion.endsWith(":") || /^(AND|OR|NOT|created-at|modified-at)$/i.test(suggestion));
   }
 
-  function clear() { setComposing(false); onCompositionChange(false); edit("", 0, false); }
+  function clear() {
+    if (composing) {
+      // Blur cancels active native IME composition before resetting the draft.
+      input.current?.blur();
+    }
+    setComposing(false); onCompositionChange(false); edit("", 0, false);
+  }
 
   function keydown(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.nativeEvent.isComposing || event.keyCode === 229 || composing) {
+    if (isComposingEvent(event, composing)) {
       if (event.key === "Enter") event.preventDefault();
       return;
     }
@@ -135,26 +163,38 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
       if (expanded) { event.preventDefault(); event.stopPropagation(); setDismissed(true); setCompletion(null); }
       else if (value !== "") { event.preventDefault(); event.stopPropagation(); clear(); }
     } else if (event.key === " " && event.ctrlKey) {
-      event.preventDefault(); locate(event.currentTarget); setRequest((current) => current + 1);
+      event.preventDefault();
+      immediateNext.current = true;
+      manualRequested.current = true;
+      locate(event.currentTarget);
+      setRequest((n) => n + 1);
+    } else if (!expanded && event.key === "ArrowDown" && dismissed) {
+      event.preventDefault();
+      immediateNext.current = true;
+      locate(event.currentTarget);
+      setRequest((n) => n + 1);
     } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && values.length > 0 && expanded) {
       event.preventDefault();
-      const down = event.key === "ArrowDown";
-      // From no suggestion, down enters the list at its top and up at its bottom.
-      if (fresh) setActive(chosen === NO_SUGGESTION ? (down ? 0 : values.length - 1) : (chosen + (down ? 1 : values.length - 1)) % values.length);
+      if (fresh) {
+        const nextIdx = moveActiveIndex(chosen === NO_SUGGESTION ? null : chosen, event.key === "ArrowDown" ? 1 : -1, values.map(() => ({})));
+        setActive(nextIdx === null ? NO_SUGGESTION : nextIdx);
+      }
     } else if (event.key === "Enter" && expanded && chosen !== NO_SUGGESTION) {
       event.preventDefault(); accept(values[chosen]!);
     } else if (event.key === "Enter" || event.key === "Tab") {
-      // Enter with no suggestion chosen is the form's: it applies the expression as typed. The suggestions close.
       setDismissed(true);
     }
   }
 
-  return <div className="querybar">
+  const matchNeedle = range === null ? "" : range.fragment.includes(":") ? range.fragment.slice(range.fragment.indexOf(":") + 1) : range.fragment;
+
+  return <div className="querybar" ref={barRef} data-invalid={invalid ? "true" : undefined}>
     <UiIcon name="search" />
     <input id={`${id}-input`} ref={input} role="combobox" aria-label="Query" aria-autocomplete="list" aria-expanded={expanded}
+      aria-invalid={invalid ? "true" : undefined} aria-describedby={invalid && errorId !== undefined ? errorId : undefined}
       aria-controls={expanded ? `${id}-options` : undefined} aria-activedescendant={expanded && chosen !== NO_SUGGESTION ? `${id}-option-${chosen}` : undefined}
       placeholder="Search text or type:todo" maxLength={4096} value={value} autoComplete="off" spellCheck={false}
-      onChange={(event) => { locate(event.currentTarget); onChange(event.currentTarget.value); }}
+      onChange={(event) => { manualRequested.current = false; locate(event.currentTarget); onChange(event.currentTarget.value); }}
       onFocus={(event) => { setFocused(true); locate(event.currentTarget); }} onClick={(event) => locate(event.currentTarget)}
       onSelect={(event) => { const element = event.currentTarget; setCaret(element.selectionStart === element.selectionEnd ? element.selectionStart ?? -1 : -1); }}
       onBlur={() => { setFocused(false); setDismissed(true); }} onKeyDown={keydown}
@@ -162,18 +202,27 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
       onCompositionEnd={(event) => { setComposing(false); onCompositionChange(false); locate(event.currentTarget); }} />
     <button type="button" className="btn btn-ghost btn-icon btn-sm query-clear" aria-label="Clear search expression" title="Clear query · Escape after dismissing suggestions"
       disabled={value === ""} onMouseDown={(event) => event.preventDefault()} onClick={clear}><UiIcon name="x" /></button>
-    {draft && <span className="query-draft" role="status">Draft · press Enter to apply</span>}
-    {!draft && <span className="kbd hide-md" aria-hidden="true">Ctrl K</span>}
+    {draft && <span className="query-draft" role="status"><span className="hide-sm">Draft · press Enter to apply</span><span className="show-sm">Draft</span></span>}
+    {!draft && !invalid && <span className="kbd hide-md" aria-hidden="true">Ctrl K</span>}
     {children}
-    {expanded && <div className="query-suggest">
-      <ul ref={list} id={`${id}-options`} role="listbox" aria-label="Query suggestions" aria-busy={completion !== null && !fresh}>
+    {expanded && <div className="query-suggest" ref={popupRef}>
+      <ul ref={list} id={`${id}-options`} role="listbox" aria-label="Query suggestions" aria-busy={completion !== null && !fresh}
+        onMouseLeave={() => { if (range !== null && !range.fragment.includes(":")) setActive(NO_SUGGESTION); }}>
         {values.map((suggestion, index) => {
           const detail = suggestionDetail(suggestion);
+          const title = suggestionTitle(suggestion);
+          const parts = highlightMatchParts(suggestion, matchNeedle);
           return <li key={`${index}:${suggestion}`} id={`${id}-option-${index}`} role="option"
-            aria-selected={chosen === index} onMouseDown={(event) => event.preventDefault()}
-            onMouseMove={() => { if (fresh) setActive(index); }} onClick={() => accept(suggestion)}>{suggestion}{detail !== null && <span>{detail}</span>}</li>;
+            aria-selected={chosen === index} title={title}
+            onMouseDown={(event) => { if (isPrimaryPointerEvent(event)) event.preventDefault(); }}
+            onMouseMove={(event) => { if (fresh && hoverIntent.current.shouldActivate(event.clientX, event.clientY)) setActive(index); }}
+            onClick={(event) => { if (isPrimaryPointerEvent(event)) accept(suggestion); }}>
+            <div className="suggest-label">{parts.map((part, i) => part.match ? <mark key={i}>{part.text}</mark> : part.text)}</div>
+            {detail !== null && <span className="suggest-detail">{detail}</span>}
+          </li>;
         })}
       </ul>
+      {showEmptyNotice && <p className="suggest-guidance" role="status">No matching suggestions.</p>}
       {error !== "" && <p role="status">{error}</p>}
       {values.length > 0 && <footer aria-hidden="true"><span><span className="kbd">↑</span> <span className="kbd">↓</span> select</span>
         <span><span className="kbd">Enter</span> {chosen === NO_SUGGESTION ? "search" : "insert"}</span><span><span className="kbd">Tab</span> next field</span><span><span className="kbd">Esc</span> dismiss</span></footer>}

@@ -223,3 +223,65 @@ export function addMetadataField(expression: string, attribute: string): string 
   validateMetadataExpression(expression);
   return conjoin(expression.trim(), `${filterAttribute(attribute)}:`);
 }
+/** Top-level un-negated positive conjunction terms (`attribute:value`) for AST-safe preset toggling. */
+function topLevelFilterRange(expression: string, attribute: string, value: string | null, metadata: boolean): { start: number; end: number; value: string } | null {
+  let scanned: Token[];
+  try { scanned = tokens(expression, true); } catch { return null; }
+  const lowerAttr = attribute.toLowerCase();
+  let hasOuterOr = false;
+  for (const token of scanned) {
+    if (token.depth === 0 && operatorOf(token, 'OR', metadata)) hasOuterOr = true;
+  }
+  if (hasOuterOr) return null;
+  let negated = false;
+  for (let index = 0; index < scanned.length; index++) {
+    const token = scanned[index]!;
+    if (token.depth !== 0) { negated = false; continue; }
+    if (operatorOf(token, 'NOT', metadata)) { negated = true; continue; }
+    if (operatorOf(token, 'AND', metadata)) { negated = false; continue; }
+    const colon = scanned[index + 1], val = scanned[index + 2];
+    if (!token.literal && colon !== undefined && !colon.literal && colon.text === ':' && val !== undefined) {
+      const parsed = itemText(val);
+      if (!negated && token.text.toLowerCase() === lowerAttr && parsed !== null && (value === null || parsed.toLowerCase() === value.toLowerCase())) {
+        let start = token.start, end = val.end;
+        const prev = scanned[index - 1], next = scanned[index + 3];
+        if (prev !== undefined && prev.depth === 0 && operatorOf(prev, 'AND', metadata)) start = prev.start;
+        else if (next !== undefined && next.depth === 0 && operatorOf(next, 'AND', metadata)) end = next.end;
+        return { start, end, value: parsed };
+      }
+      index += 2;
+    }
+    negated = false;
+  }
+  return null;
+}
+export function hasFilterPreset(expression: string, attribute: string, value: string, metadata: boolean): boolean {
+  return topLevelFilterRange(expression, attribute, value, metadata) !== null;
+}
+export function toggleFilterPreset(expression: string, attribute: string, value: string, metadata: boolean, exclusiveValues?: readonly string[]): { expression: string; active: boolean } {
+  const existing = topLevelFilterRange(expression, attribute, value, metadata);
+  if (existing !== null) {
+    const removed = (expression.slice(0, existing.start) + ' ' + expression.slice(existing.end)).replace(/\s+/g, ' ').trim();
+    return { expression: removed, active: false };
+  }
+  let base = expression;
+  if (exclusiveValues !== undefined) {
+    for (const other of exclusiveValues) {
+      if (other.toLowerCase() === value.toLowerCase()) continue;
+      const conflict = topLevelFilterRange(base, attribute, other, metadata);
+      if (conflict !== null) base = (base.slice(0, conflict.start) + ' ' + base.slice(conflict.end)).replace(/\s+/g, ' ').trim();
+    }
+  }
+  const clause = quickFilterClause(attribute, value);
+  if (metadata) {
+    validateMetadataExpression(base);
+    const trimmed = base.trim();
+    const needsParens = trimmed.length > 0 && tokens(trimmed, true).some(t => t.depth === 0 && operatorOf(t, 'OR', true));
+    const joined = trimmed.length === 0 ? clause : needsParens ? `(${trimmed}) AND ${clause}` : `${trimmed} AND ${clause}`;
+    return { expression: joined, active: true };
+  }
+  const { body, modeDirective } = splitGlobalMode(base);
+  const needsParens = body.length > 0 && tokens(body, true).some(t => t.depth === 0 && operatorOf(t, 'OR', false));
+  const joined = body.length === 0 ? clause : needsParens ? `(${body}) AND ${clause}` : `${body} AND ${clause}`;
+  return { expression: [modeDirective, joined].filter(part => part !== null).join(' '), active: true };
+}

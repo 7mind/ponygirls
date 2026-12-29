@@ -2,6 +2,7 @@
 // memory only, for one account: the page mounts a new App when the account changes). It sends through `Live` and
 // never repeats a request by itself.
 import type { Change, Detail, Entry, Live, Network, NetworkFailure, Problem, Session, Snapshot, Summary, User } from './live.js';
+import { clampAnchoredPanel, focusFirstMenuItem, handleMenuKeydown } from '../../ui/overlay-menu.js';
 import { h, icon, MADE, morph, SYNC, type Child } from './dom.js';
 import { Parsed, type Align, type Block, type Inline, type Item, type Level } from './markdown.js';
 import {
@@ -176,8 +177,12 @@ export class App {
   private readonly network: NetworkUi = { status: null, problem: null, busy: false, form: false, fieldError: null };
   private lostAt: number | null = null;
   private menu = false;
+  private menuWasOpen = false;
   private pairing = false;
   private dialog: Dialog | null = null;
+  private dialogOpener: HTMLElement | null = null;
+  private revealActiveRow = false;
+  private readonly textareaSizes = new WeakMap<HTMLTextAreaElement, string>();
   private toast: { readonly text: string; readonly open: string | null; readonly failed: boolean } | null = null;
   private toastTimer: number | undefined;
   private pollTimer: number | undefined;
@@ -197,10 +202,15 @@ export class App {
 
   constructor(private readonly root: HTMLElement, private readonly user: User, connect: Connect, private readonly env: Environment) {
     this.outlet = h('div', { 'data-account-outlet': true, 'data-account-user-id': user.id, hidden: true });
+    this.main.tabIndex = -1;
+    const skip = document.createElement('a');
+    skip.className = 'skip-link';
+    skip.href = '#main';
+    skip.textContent = 'Skip to content';
     this.adopt();
     this.head = this.masthead(); this.body = this.build(); this.tabs = this.tabbar();
     this.main.append(this.body);
-    this.frame.append(this.head, this.main, this.outlet, this.tabs);
+    this.frame.append(skip, this.head, this.main, this.outlet, this.tabs);
     root.replaceChildren(this.frame);
     root.addEventListener('click', this.onClick);
     root.addEventListener('input', this.onInput);
@@ -364,7 +374,7 @@ export class App {
     this.env.toFront();
     this.closeNote(tag);
     // As a click beside them: a confirmation that is open is cancelled, and the person's menu closes.
-    this.dialog = null; this.menu = false;
+    this.dialog = null; this.dialogOpener = null; this.menu = false;
     const item = note.open === null ? undefined : this.snapshot.items.find((candidate) => candidate.key === note.open);
     if (accountFragment(window.location.hash)) { this.leaveAccount(item === undefined ? viewPlace('inbox') : itemPlace(item)); return; }
     this.choice();
@@ -541,7 +551,20 @@ export class App {
         this.firstSession();
         break;
       case 'menu': this.menu = !this.menu; break;
-      case 'theme': document.dispatchEvent(new CustomEvent('ui:theme-choice', { detail: document.documentElement.dataset['theme'] === 'dark' ? 'light' : 'dark' })); this.menu = false; break;
+      case 'theme': {
+        const nextTheme = value !== '' ? value : (document.documentElement.dataset['theme'] === 'dark' ? 'light' : 'dark');
+        document.dispatchEvent(new CustomEvent('ui:theme-choice', { detail: nextTheme }));
+        this.menu = false;
+        break;
+      }
+      case 'host-sessions':
+        this.choice();
+        this.view = 'sessions';
+        this.filter = value;
+        this.filterSync++;
+        if (this.env.phone()) this.show.sessions = 'list';
+        this.firstSession();
+        break;
       // The click was on the state the row showed. If the browser's side has changed since, the row is shown
       // anew and nothing else is done: the next click is on what is seen.
       case 'notify': if (value === this.bell()) this.toggleNotify(); break;
@@ -569,14 +592,18 @@ export class App {
       case 'rename-cancel': this.closeRename(); return;
       case 'rename-save': this.rename(); return;
       case 'filter-clear': this.clearFilter(); return;
+      case 'filter-clear-inline': this.clearFilter(); return;
       case 'copy': void this.env.copy(element.dataset['text'] ?? '').then(() => { this.say('Copied'); this.render(); }, () => { this.sayFailed('Could not copy. Select the text instead.'); this.render(); }); return;
       case 'pair': this.pairing = value === '1'; break;
       case 'tn-form': this.network.form = value === '1'; this.network.fieldError = null; break;
       case 'tn-join': this.join(); return;
       case 'tn-status': this.askNetwork('status'); return;
-      case 'tn-disconnect': this.dialog = { title: 'Disconnect your tailnet?', text: 'The tailnet address stops working at once, for you and for any host that uses it. Joining again needs a new one-time key.', ok: 'Disconnect', run: () => this.askNetwork('disconnect') }; break;
-      case 'dialog-cancel': if (target === element || element instanceof HTMLButtonElement) this.dialog = null; else return; break;
-      case 'dialog-ok': { const dialog = this.dialog; this.dialog = null; dialog?.run(); break; }
+      case 'tn-disconnect':
+        this.dialogOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        this.dialog = { title: 'Disconnect your tailnet?', text: 'The tailnet address stops working at once, for you and for any host that uses it. Joining again needs a new one-time key.', ok: 'Disconnect', run: () => this.askNetwork('disconnect') };
+        break;
+      case 'dialog-cancel': if (target === element || element instanceof HTMLButtonElement) { this.closeDialog(); return; } else return;
+      case 'dialog-ok': { const dialog = this.dialog; this.dialog = null; this.dialogOpener = null; dialog?.run(); break; }
       case 'account': this.menu = false; break;
       default: return;
     }
@@ -770,12 +797,19 @@ export class App {
     this.selectedSession = routeOf(first);
     this.follow();
   }
+  private closeDialog(): void {
+    const opener = this.dialogOpener;
+    this.dialog = null;
+    this.dialogOpener = null;
+    this.render();
+    if (opener !== null && opener.isConnected) opener.focus();
+  }
   /** The session `direction` rows from the open one in the list; the first when none is open or the open one is
    * not listed. */
   private stepSession(direction: number): void {
     const order = this.listed(), index = order.findIndex((session) => routeOf(session) === this.selectedSession);
     const next = order[index < 0 ? 0 : index + direction];
-    if (next !== undefined) { this.selectedSession = routeOf(next); this.show.sessions = 'detail'; this.wanted = null; }
+    if (next !== undefined) { this.selectedSession = routeOf(next); this.show.sessions = 'detail'; this.wanted = null; this.revealActiveRow = true; }
   }
   private join(): void {
     const input = this.root.querySelector<HTMLInputElement>('#r-tn-key');
@@ -790,7 +824,7 @@ export class App {
   private step(direction: number): void {
     const order = inboxOrder(this.snapshot.items, this.tab), index = order.findIndex((item) => item.key === this.selectedItem);
     const next = order[index < 0 ? 0 : index + direction];
-    if (next !== undefined) { this.selectedItem = next.key; this.show.inbox = 'detail'; this.wanted = null; this.ensureDetail(); }
+    if (next !== undefined) { this.selectedItem = next.key; this.show.inbox = 'detail'; this.wanted = null; this.revealActiveRow = true; this.ensureDetail(); }
   }
   private choose(index: number): void {
     const item = this.currentItem(), detail = item === null ? null : this.details.get(item.key)?.detail ?? null;
@@ -821,9 +855,14 @@ export class App {
     this.render();
   };
   private readonly onKey = (event: KeyboardEvent): void => {
-    if (this.dialog !== null) { if (event.key === 'Escape') { this.dialog = null; this.render(); } return; }
+    if (this.dialog !== null) { if (event.key === 'Escape') { event.preventDefault(); this.closeDialog(); } return; }
     const target = event.target instanceof HTMLElement ? event.target : null;
     if (target !== null && !this.root.contains(target) && target !== document.body) return;
+    if (this.menu) {
+      const menuEl = this.root.querySelector<HTMLElement>('.r-menu');
+      const triggerEl = this.root.querySelector<HTMLElement>('.r-user-button');
+      if (handleMenuKeydown(event, menuEl, { onClose: () => { this.menu = false; this.render(); }, returnFocusTo: triggerEl })) return;
+    }
     // Under an account page no key is this page's, but for the one that closes the menu of its header.
     if (this.covered() && !(this.menu && event.key === 'Escape')) return;
     // A key pressed inside a composition of an input method belongs to that composition: its Enter is not "save".
@@ -904,8 +943,33 @@ export class App {
     this.frame.dataset['deep'] = String(this.view !== 'hosts' && this.show[this.view] === 'detail' && !this.covered());
     this.parsed.sweep();
     for (const area of this.main.querySelectorAll('textarea')) {
-      area.style.height = 'auto';
-      area.style.height = `${Math.min(area.scrollHeight + 2, window.innerHeight * 0.4)}px`;
+      const key = `${area.clientWidth}:${area.value}`;
+      if (this.textareaSizes.get(area) !== key) {
+        area.style.height = 'auto';
+        area.style.height = `${Math.min(area.scrollHeight + 2, window.innerHeight * 0.4)}px`;
+        this.textareaSizes.set(area, key);
+      }
+    }
+    if (this.menu && !this.menuWasOpen) {
+      const menuEl = this.root.querySelector<HTMLElement>('.r-menu');
+      const triggerEl = this.root.querySelector<HTMLElement>('.r-user-button');
+      if (menuEl !== null) {
+        clampAnchoredPanel(menuEl, triggerEl);
+        focusFirstMenuItem(menuEl);
+      }
+    }
+    this.menuWasOpen = this.menu;
+    if (this.dialog !== null) {
+      const dialogEl = this.root.querySelector<HTMLDialogElement>('dialog.r-dialog');
+      if (dialogEl !== null && !dialogEl.open) {
+        dialogEl.addEventListener('cancel', (event) => { event.preventDefault(); this.closeDialog(); }, { once: true });
+        dialogEl.showModal();
+        dialogEl.querySelector<HTMLElement>('[data-act="dialog-cancel"]')?.focus();
+      }
+    }
+    if (this.revealActiveRow) {
+      this.revealActiveRow = false;
+      this.root.querySelector<HTMLElement>('.r-pane-list [aria-current="true"]')?.scrollIntoView({ block: 'nearest' });
     }
     this.replace(before);
     this.record();
@@ -966,9 +1030,10 @@ export class App {
       h('div.view', { 'data-stale': stale ? 'true' : null }, body),
       h('div.toasts', { 'aria-live': 'polite' }, this.toast === null ? null : h('div.toast', { 'data-failed': this.toast.failed ? 'true' : null }, icon(this.toast.failed ? 'info' : 'check'), h('span', null, this.toast.text),
         this.toast.open === null ? null : h('button.link-button', { 'data-act': 'open-item', 'data-key': this.toast.open, type: 'button' }, 'Show'))),
-      this.dialog === null ? null : h('div.scrim', { 'data-act': 'dialog-cancel' }, h('div.dialog', { role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': 'r-dialog-title' },
-        h('h2', { id: 'r-dialog-title' }, this.dialog.title), h('p', null, this.dialog.text),
-        h('div.dialog-actions', null, h('button.btn', { 'data-act': 'dialog-cancel', type: 'button' }, 'Cancel'), h('button.btn.btn-danger', { 'data-act': 'dialog-ok', type: 'button' }, this.dialog.ok)))),
+      this.dialog === null ? null : h('dialog.dialog', { role: 'alertdialog', 'aria-labelledby': 'r-dialog-title', 'data-act': 'dialog-cancel' },
+        h('div.dialog-body', null,
+          h('h2', { id: 'r-dialog-title' }, this.dialog.title), h('p', null, this.dialog.text),
+          h('div.dialog-actions', null, h('button.btn', { 'data-act': 'dialog-cancel', type: 'button' }, 'Cancel'), h('button.btn.btn-danger', { 'data-act': 'dialog-ok', type: 'button' }, this.dialog.ok)))),
     );
   }
   /** The view that the header and the tab bar name as open: none while an account page is. */
@@ -979,7 +1044,10 @@ export class App {
       h('button', { 'data-act': 'nav', 'data-v': view, 'aria-current': this.named() === view ? 'page' : null, type: 'button' }, label,
         count === null ? null : h(`span.count${attention && count > 0 ? '.count-attn' : ''}`, null, count));
     const connection = this.snapshot.connection;
-    const dark = document.documentElement.dataset['theme'] === 'dark';
+    const themeChoice = document.documentElement.dataset['themeChoice'] ?? 'system';
+    const themeItem = (choice: 'system' | 'light' | 'dark', label: string, name: 'monitor' | 'sun' | 'moon'): HTMLElement =>
+      h('button.menu-item', { role: 'menuitemradio', 'aria-checked': String(themeChoice === choice), 'data-act': 'theme', 'data-v': choice, type: 'button' },
+        icon(name), label, themeChoice === choice ? h('span.menu-state', null, 'active') : null);
     return h('header.masthead', null,
       h('button.brand', { 'data-act': 'nav', 'data-v': 'inbox', type: 'button' }, h('span.brand-mark', null, icon('reins')), 'Reins'),
       h('nav.nav', { 'aria-label': 'Sections' }, nav('inbox', 'Inbox', pending, true), nav('sessions', 'Sessions', this.snapshot.sessions.length, false), nav('hosts', 'Hosts', null, false)),
@@ -993,7 +1061,12 @@ export class App {
         h('button.menu-item', { role: 'menuitem', 'data-act': 'account', 'data-account-settings': 'tokens', type: 'button' }, icon('key'), 'Access tokens'),
         h('div.menu-sep', null),
         this.bellItem(),
-        h('button.menu-item', { role: 'menuitem', 'data-act': 'theme', type: 'button' }, icon(dark ? 'sun' : 'moon'), dark ? 'Light theme' : 'Dark theme'),
+        h('div.menu-sep', null),
+        h('div.menu-label', null, 'Theme'),
+        themeItem('system', 'System', 'monitor'),
+        themeItem('light', 'Light', 'sun'),
+        themeItem('dark', 'Dark', 'moon'),
+        h('div.menu-sep', null),
         h('button.menu-item', { role: 'menuitem', 'data-act': 'account', 'data-account-logout': true, type: 'button' }, icon('out'), 'Sign out')));
   }
   /** The control of the notifications. It is built with the open menu only: to say what the browser permits,
@@ -1233,8 +1306,13 @@ export class App {
       : this.snapshot.connection === 'connecting' ? h('div.empty', null, spinner(), h('p', null, 'Connecting…'))
         : this.unpaired('No sessions connected', '“Share project inbox” or “Accept prompts”');
     // Keyed: it comes and goes above the list, which must stay the element it is, with its scroll.
-    const filter = !filterShown(sessions.length, this.filter) ? null : h('div.list-head', { 'data-key': 'filter' }, h('label.filter', null, icon('search'),
-      h('input.input', { type: 'text', 'data-draft': 'filter', [SYNC]: this.filterSync, autocomplete: 'off', spellcheck: 'false', placeholder: FILTER, 'aria-label': FILTER, value: this.filter })));
+    const matchedCount = fleets.reduce((sum, fleet) => sum + fleet.rows.length, 0);
+    const hasFilter = this.filter !== '';
+    const filter = !filterShown(sessions.length, this.filter) ? null : h('div.list-head', { 'data-key': 'filter' }, h('div.filter', null, icon('search'),
+      h('input.input', { type: 'text', 'data-draft': 'filter', 'data-has-value': hasFilter ? 'true' : null, [SYNC]: this.filterSync, autocomplete: 'off', spellcheck: 'false', placeholder: FILTER, 'aria-label': FILTER, value: this.filter }),
+      !hasFilter ? null : h('span.filter-end', null,
+        h('span.filter-count.num', { 'aria-live': 'polite' }, `${matchedCount}/${sessions.length}`),
+        h('button.btn.btn-ghost.btn-sm.btn-icon', { 'data-act': 'filter-clear-inline', 'aria-label': 'Clear filter', title: 'Clear filter (Esc)', type: 'button' }, icon('x', true)))));
     return h('div.pane-list', null, filter, h('div.pane', null, body));
   }
   private receipt(receipt: Receipt): HTMLElement {
@@ -1426,7 +1504,7 @@ export class App {
           h('tbody', null, rows.length === 0 ? h('tr', null, h('td.muted', { colspan: 3 }, 'No host is connected.'))
             : rows.map((row) => h('tr', { 'data-key': row.key },
               h('td', null, h('div.t-name.state.mono', null, dot(live ? 'ok' : 'off'), account(row))),
-              h('td', { 'data-th': 'Sessions' }, h('button.link-button', { 'data-act': 'nav', 'data-v': 'sessions', type: 'button' }, row.sessions.length === 1 ? '1 session' : `${row.sessions.length} sessions`), row.working === 0 ? null : h('span.muted', null, ` · ${row.working} working`)),
+              h('td', { 'data-th': 'Sessions' }, h('button.link-button', { 'data-act': 'host-sessions', 'data-v': account(row), type: 'button' }, row.sessions.length === 1 ? '1 session' : `${row.sessions.length} sessions`), row.working === 0 ? null : h('span.muted', null, ` · ${row.working} working`)),
               h('td', { 'data-th': 'Inboxes shared' }, row.shared.length > 0 ? row.shared.join(', ') : h('span.muted', null, 'none')))))),
         h('div.card-foot', null, h('span.grow', null, 'A host connects with one of your access tokens. Revoke the token to cut the host off.'),
           h('button.btn.btn-sm', { 'data-account-settings': 'tokens', type: 'button' }, icon('key'), 'Access tokens'))),

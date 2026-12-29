@@ -56,6 +56,7 @@ export function createUpload(ctx, catalogue) {
   var uploadAbort = null;
   var cancelRequested = false;
   var logoutConfirmed = false;
+  var daysTouched = false;
 
   // ── Settings (apply to the files that start next) ───────────────────────
   function accessValue() { return document.querySelector("#upload-access [aria-pressed=true]").dataset.access; }
@@ -89,6 +90,7 @@ export function createUpload(ctx, catalogue) {
   function resetSettings() {
     document.querySelectorAll("#upload-access button").forEach(function (button) { button.setAttribute("aria-pressed", String(button.dataset.access === "internal")); });
     $("upload-expiry").value = "never"; $("upload-days").value = ""; $("upload-tags").value = "";
+    daysTouched = false;
   }
 
   // ── Item state ──────────────────────────────────────────────────────────
@@ -307,7 +309,7 @@ export function createUpload(ctx, catalogue) {
     });
     $("upload-expiry").disabled = locked; $("upload-days").disabled = locked; $("upload-tags").disabled = locked;
     $("upload-days-field").hidden = $("upload-expiry").value !== "custom";
-    showFieldError("upload-days", "upload-days-error", $("upload-expiry").value === "custom" ? settings.expiryError : null);
+    showFieldError("upload-days", "upload-days-error", $("upload-expiry").value === "custom" && daysTouched ? settings.expiryError : null);
     showFieldError("upload-tags", "upload-tags-error", settings.tagError);
     setText("upload-access-help", ACCESS_HELP[settings.access]);
     $("upload-lock").hidden = !locked;
@@ -429,7 +431,8 @@ export function createUpload(ctx, catalogue) {
           if (error.status === 401) { showLoggedOut(); return; }
           item.stopped = cancelRequested;
           item.error = cancelRequested ? stoppedText(item) : failureText(item, error);
-          renderAll(); break;
+          renderAll();
+          if (cancelRequested || !error.status || error.status >= 500) { break; }
         }
       }
       if (stale()) { return; }
@@ -452,7 +455,10 @@ export function createUpload(ctx, catalogue) {
       renderAll();
     });
   });
-  ["upload-expiry", "upload-days", "upload-tags"].forEach(function (id) { $(id).addEventListener("input", renderAll); });
+  $("upload-expiry").addEventListener("change", function () { if ($("upload-expiry").value !== "custom") { daysTouched = false; } renderAll(); });
+  $("upload-days").addEventListener("input", function () { daysTouched = true; renderAll(); });
+  $("upload-days").addEventListener("blur", function () { if ($("upload-expiry").value === "custom") { daysTouched = true; renderAll(); } });
+  $("upload-tags").addEventListener("input", renderAll);
   $("upload-clear").addEventListener("click", clearList);
   $("upload-submit").addEventListener("click", function () { start(null); });
   $("upload-cancel").addEventListener("click", cancel);

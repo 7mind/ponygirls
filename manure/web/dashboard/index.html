@@ -83,16 +83,16 @@
 <button type="button" id="clear-search-button" class="btn btn-ghost btn-icon btn-sm" aria-label="Clear search query and focus search" title="Clear draft · Escape after closing suggestions"><span data-icon="x"></span></button>
 <span id="search-shortcut" class="kbd hide-md">Ctrl K</span>
 <button type="submit" id="search-submit" class="btn btn-primary">Search</button>
-<div id="query-suggestions" class="query-suggest" role="listbox" aria-label="Expression suggestions" hidden></div>
-<p id="query-diagnostic" class="query-diag" role="status" hidden></p>
+<div id="query-suggestions" class="query-suggest" hidden></div>
 </form>
 <div class="viewbar-meta"><span id="list-status" role="status" aria-live="polite"></span></div>
 <div class="segmented" role="group" aria-label="Presentation"><a id="presentation-list" href="#/artifacts" aria-current="true">List</a><a id="presentation-cards" href="#/search">Cards</a></div>
 <button type="button" id="refresh-button" class="btn btn-ghost btn-icon" aria-label="Refresh" title="Refresh the applied query (not the draft)"><span data-icon="refresh"></span></button>
 <a class="btn btn-primary" href="#/upload"><span data-icon="upload"></span>Upload</a>
 </div>
+<p id="query-diagnostic" class="query-diag" role="status" hidden></p>
 <div class="filterbar" role="group" aria-label="Scope and filter shortcuts">
-<div class="segmented" role="group" aria-label="Access" title="Applies immediately (sets access: in the query)">
+<div class="segmented" role="group" aria-label="Access" title="Updates access: in the query">
 <button type="button" data-visibility-preset="" aria-pressed="true">All</button>
 <button type="button" data-visibility-preset="internal" aria-pressed="false">Internal</button>
 <button type="button" data-visibility-preset="external" aria-pressed="false">External</button>

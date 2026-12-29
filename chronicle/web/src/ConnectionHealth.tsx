@@ -32,16 +32,18 @@ function rttWindow(stats: ManagerStats, now: number, seconds: number): string {
   return `${values[0]} / ${values[Math.floor(values.length / 2)]} / ${values.at(-1)} ms · n=${values.length}`;
 }
 export function ConnectionHealth({ connection, stats }: { connection: ChronicleConnection; stats: ManagerStats }) {
+  const [open, setOpen] = useState(false);
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
+    if (!open) return;
+    setNow(Date.now());
     let frame = 0, previous = 0;
     const animate = (at: number) => { if (at - previous >= CLOCK_TICK_MS) { previous = at; setNow(Date.now()); } frame = requestAnimationFrame(animate); };
     frame = requestAnimationFrame(animate); return () => cancelAnimationFrame(frame);
-  }, []);
+  }, [open]);
   const label = connectionLabel(stats), live = stats.sockets.filter(c => c.state !== 'DEAD'), tone = TONES[label], shown = shownLabel(label, stats);
-  useEffect(() => { document.title = `Chronicle · ${label} (${stats.activeId === null ? 0 : 1}/${live.length})`; }, [label, stats.activeId, live.length]);
   const loss = stats.sentPings === 0 ? '—' : `${Math.round(100 * stats.lostPings / stats.sentPings)}%`;
-  return <div className="connection-widget" data-state={label}><Anchored className="connection-control" buttonClassName="conn" buttonState={tone} ariaLabel={`Connection: ${shown}`} describedBy={undefined} panel="dialog" panelClassName="popover health-panel" panelLabel="Connection details"
+  return <div className="connection-widget" data-state={label}><Anchored className="connection-control" buttonClassName="conn" buttonState={tone} ariaLabel={`Connection: ${shown}`} describedBy={undefined} panel="dialog" panelClassName="popover health-panel" panelLabel="Connection details" onOpenChange={setOpen}
     label={<span className="conn-label">{shown}</span>}>
     <div className="health-heading"><strong>Connection</strong><span className={STATUS_CLASS[tone]}>{shown}</span></div>
     <p className="health-note">Hidden tabs may pause timers. Returning verifies liveness and reloads authorized snapshots; writes are never replayed.</p>

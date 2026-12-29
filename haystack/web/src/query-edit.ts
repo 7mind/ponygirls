@@ -363,10 +363,10 @@ export function appendField(query: string, field: string): string | null {
   return next.length <= MAX_QUERY ? next : null;
 }
 
-/** The completion API accepts a fragment, not a replacement span. Never splice
- * inside quotes (including a closed quoted value) or a noncollapsed selection. */
+import { preselectedIndex, scalarBoundary } from "ui-web/query-combobox.js";
+/** The completion API accepts a fragment, not a replacement span. Supports leading `-` negation and open quoted values (`tag:"mac`), while refusing closed quoted values or non-collapsed selections. */
 export function completionRange(query: string, start: number, end: number): { start: number; end: number; fragment: string } | null {
-  if (start !== end || start < 0 || start > query.length || start > 0 && /[\uD800-\uDBFF]/.test(query[start - 1]!) && /[\uDC00-\uDFFF]/.test(query[start]!)) return null;
+  if (start !== end || !scalarBoundary(query, start)) return null;
   let left = start, right = start;
   // Syntax delimiters inside JSON literals must not be treated as boundaries.
   const boundary = (char: string) => lexerSpace(char) || char === "(" || char === ")";
@@ -378,12 +378,27 @@ export function completionRange(query: string, start: number, end: number): { st
     if (c === '"') { quote = !quote; continue; }
     if (!quote && boundary(c)) tokenStart = i + 1;
   }
-  if (quote) return null;
   left = tokenStart;
+  if (quote) {
+    // Allow completing inside an unclosed open quoted field value (`tag:"mac`, `id:"proj`), never inside a closed quoted literal (`tag:"foo bar"`).
+    const prefix = query.slice(left, start);
+    const colon = prefix.indexOf(":");
+    if (colon <= 0 || prefix[colon + 1] !== '"') return null;
+    for (let j = start; j < query.length; j++) {
+      if (query[j] === "\\") { j++; continue; }
+      if (query[j] === '"') return null; // already closed quote
+    }
+    right = query.length;
+    if (!scalarBoundary(query, right)) return null;
+    const rawFragment = query.slice(left, start);
+    const cleanFragment = rawFragment.slice(0, colon + 1) + rawFragment.slice(colon + 2);
+    return { start: left, end: right, fragment: cleanFragment };
+  }
+  if (left < start && query[left] === "-") left++;
   for (; right < query.length && !boundary(query[right]!); right++) { /* whole token */ }
   const token = query.slice(left, right);
   if (token.includes('"') || token.includes("[") || token.includes("]") || token.includes("\\")) return null;
-  if (right < query.length && right > 0 && /[\uD800-\uDBFF]/.test(query[right - 1]!) && /[\uDC00-\uDFFF]/.test(query[right]!)) return null;
+  if (!scalarBoundary(query, right)) return null;
   return { start: left, end: right, fragment: query.slice(left, start) };
 }
 
@@ -411,46 +426,90 @@ function unquoted(suggestion: string): string {
   return typeof value === "string" ? suggestion.slice(0, quote + 1) + value : suggestion;
 }
 
+const FIELD_DETAILS: Readonly<Record<string, string>> = {
+  "project:": "Namespace project ID",
+  "id:": "Exact qualified record key",
+  "type:": "Record type",
+  "status:": "Lifecycle status",
+  "importance:": "low | normal | high | critical",
+  "human-attention:": "required | cleared",
+  "created-by:": "Creator account ID",
+  "modified-by:": "Last editor account ID",
+  "created-at": "Timestamp · >= \"YYYY-MM-DDTHH:MM:SSZ\"",
+  "modified-at": "Timestamp · >= \"YYYY-MM-DDTHH:MM:SSZ\"",
+  "archived:": "false | true | all",
+  "tag:": "Exact tag filter",
+  "tags:": "Alias for tag:",
+  "link:": "Typed link · link:[\"rel\",\"key\"]",
+  "linked-to:": "Records linking to key",
+  "linked-from:": "Records linked from key",
+  "exists": "JSON pointer exists · exists[\"/path\"]",
+  "field": "JSON field · field[\"/path\"] = val",
+  "mode:": "hybrid | lexical | semantic",
+  "AND": "Conjunction",
+  "OR": "Disjunction",
+  "NOT": "Negation",
+};
+
 /**
  * What the completion popup lists for the token at `range`, and which entry Enter inserts when the reader has chosen
- * none. Listed are the server's `suggestions` that can be inserted and would change the expression, at most `limit`.
- * Preselected is the first one that continues the token as it is typed up to the caret (`range.fragment`); texts are
- * compared without case. None is (NO_SUGGESTION) when nothing of the token is typed, when the token goes on after the
- * caret (an insertion replaces the whole token), when no suggestion continues it (plain text, for which the record keys
- * that contain it are offered), or when the token already is a suggested term that needs nothing after it (`type:todo`,
- * not `type:`): Enter then applies the expression as typed.
+ * none. Uses the shared safe preselection contract (`ui-web/query-combobox.js`): auto-preselects ONLY committed `field:`
+ * value completions (never bare field names or operators so Enter always submits plain-text queries predictably).
  */
 export function suggestionList(query: string, range: { start: number; end: number; fragment: string }, suggestions: readonly string[], limit: number): { values: string[]; preselected: number } {
-  const insertable = suggestions.filter((suggestion) => completionEdit(query, range, suggestion) !== null);
+  const before = query.slice(0, range.start).trimEnd();
+  const allowsBinaryOp = before.length > 0 && !/(AND|OR|NOT|\(|-)$/i.test(before);
+  const filtered = suggestions.filter((suggestion) => allowsBinaryOp || (suggestion !== "AND" && suggestion !== "OR"));
+  const insertable = filtered.filter((suggestion) => completionEdit(query, range, suggestion) !== null);
   const values = insertable.filter((suggestion) => completionEdit(query, range, suggestion)!.query !== query).slice(0, limit);
   const typed = range.fragment.toLowerCase(), token = query.slice(range.start, range.end).toLowerCase();
   const isToken = (suggestion: string) => unquoted(suggestion).toLowerCase() === token;
-  if (typed === "" || typed !== token || insertable.some((suggestion) => isToken(suggestion) && !suggestion.endsWith(":"))) return { values, preselected: NO_SUGGESTION };
-  const continuing = values.findIndex((suggestion) => !isToken(suggestion) && unquoted(suggestion).toLowerCase().startsWith(typed));
-  return { values, preselected: continuing === -1 ? NO_SUGGESTION : continuing };
+  if (typed === "" || !typed.includes(":") || (typed !== token && !token.startsWith(typed.slice(0, typed.indexOf(":") + 1) + '"')) || insertable.some((suggestion) => isToken(suggestion) && !suggestion.endsWith(":"))) {
+    return { values, preselected: NO_SUGGESTION };
+  }
+  const idx = preselectedIndex("value", values.map((suggestion) => ({
+    disabled: isToken(suggestion) || !unquoted(suggestion).toLowerCase().startsWith(typed),
+  })));
+  return { values, preselected: idx === null ? NO_SUGGESTION : idx };
 }
 
 /**
- * The dashboard's own completion of the directive, which the server's `complete` does not know. For a token that
- * begins with `mode:`, the three values in the spelling of the name as typed: the server is not asked. Otherwise null.
+ * Local completion for `mode:` directive values and timestamp operators after `created-at` / `modified-at`.
  */
-export function directiveValues(fragment: string): string[] | null {
-  if (!fragment.toLowerCase().startsWith(DIRECTIVE_PREFIX)) return null;
-  const typed = fragment.slice(0, DIRECTIVE_PREFIX.length);
-  return DIRECTIVE_MODES.map(({ mode }) => `${typed}${mode}`);
+export function directiveValues(fragment: string, query?: string, rangeStart?: number): string[] | null {
+  if (fragment.toLowerCase().startsWith(DIRECTIVE_PREFIX)) {
+    const typed = fragment.slice(0, DIRECTIVE_PREFIX.length);
+    const valPrefix = fragment.slice(DIRECTIVE_PREFIX.length).toLowerCase();
+    const all = DIRECTIVE_MODES.map(({ mode }) => `${typed}${mode}`);
+    if (valPrefix === "" || DIRECTIVE_MODES.some(({ mode }) => mode === valPrefix)) return all;
+    return DIRECTIVE_MODES.filter(({ mode }) => mode.startsWith(valPrefix)).map(({ mode }) => `${typed}${mode}`);
+  }
+  if (query !== undefined && rangeStart !== undefined && fragment === "") {
+    const before = query.slice(0, rangeStart).trimEnd();
+    if (/(?:^|[\s(])(created-at|modified-at)$/i.test(before)) {
+      return [">=", "<=", "=", "!=", ">", "<"];
+    }
+  }
+  return null;
 }
 
-/** The server's `suggestions` for `fragment`, with `mode:` among them when the fragment is a non-empty beginning of it. */
+/** The server's `suggestions` for `fragment`, with `mode:` among them when the fragment is empty or begins `mode:`. */
 export function withDirectivePrefix(fragment: string, suggestions: readonly string[]): string[] {
-  if (fragment === "" || !DIRECTIVE_PREFIX.startsWith(fragment.toLowerCase())) return [...suggestions];
+  if (fragment !== "" && !DIRECTIVE_PREFIX.startsWith(fragment.toLowerCase())) return [...suggestions];
   // After the server's field names and keywords, before its record keys (terms with a value).
   const values = suggestions.findIndex((suggestion) => suggestion.includes(":") && !suggestion.endsWith(":"));
   const at = values === -1 ? suggestions.length : values;
   return [...suggestions.slice(0, at), DIRECTIVE_PREFIX, ...suggestions.slice(at)];
 }
 
-/** What the completion list says beside a suggestion: the meaning of a directive's value, null for every other one. */
+/** Inline detail shown beside `mode:` values (field descriptions are exposed via `suggestionTitle` tooltips). */
 export function suggestionDetail(suggestion: string): string | null {
   const mode = directiveMode(suggestion);
-  return mode === null ? null : DIRECTIVE_MODES.find((candidate) => candidate.mode === mode)!.detail;
+  if (mode !== null) return DIRECTIVE_MODES.find((candidate) => candidate.mode === mode)!.detail;
+  return null;
+}
+
+/** Tooltip hint for fields, operators, and mode values. */
+export function suggestionTitle(suggestion: string): string | undefined {
+  return suggestionDetail(suggestion) ?? FIELD_DETAILS[suggestion];
 }

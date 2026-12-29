@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import type { RefObject } from 'react';
 import { createPortal } from 'react-dom';
+import { isComposingEvent } from 'ui-web/query-combobox.js';
 import { Operation_SearchSessionMessages, Result_SessionMessageSearch, type ContentView, type MessageSearchHit } from './api.ts';
 import { read, type ChronicleConnection } from './client.ts';
 import { RequestFailure, type ManagerStats } from './transport/types.ts';
@@ -95,12 +96,12 @@ export function SessionFind({ connection, stats, ownerId, sessionId, view, navig
       <input id={id} ref={input} type="text" placeholder="Find in this session…" title={`Literal, case-insensitive. All messages in source r${view.revision}; spaces preserved.`} autoComplete="off" spellCheck={false} value={draft}
         onChange={event => { clearResults(); setDraft(event.target.value); }} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
         onKeyDown={event => {
+          if (isComposingEvent(event, composing.current)) { if (event.key === 'Enter') event.preventDefault(); return; }
           if (event.key === 'Escape') { event.preventDefault(); reset(); close(); return; }
           if (event.key !== 'Enter') return;
-          if (composing.current || event.nativeEvent.isComposing) { event.preventDefault(); return; }
           if (found !== null) { event.preventDefault(); step(!event.shiftKey); }
         }}/>
-      <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="Reset find" title="Clear Find" onClick={reset}><Icon name="x" small={true}/></button>
+      <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="Reset find" title="Clear Find" disabled={draft === '' && found === null} onClick={reset}><Icon name="x" small={true}/></button>
     </form>
     <button type="button" className="btn btn-icon" aria-label="Previous match" title="Previous matching message (Shift+Enter)" aria-disabled={busy || hits.length === 0} onClick={() => step(false)}><Icon name="chevron-up" small={false}/></button>
     <button type="button" className="btn btn-icon" aria-label="Next match" title="Next matching message (Enter); loads more matches at the end" aria-disabled={busy || hits.length === 0 || (at === hits.length - 1 && !more)} onClick={() => step(true)}><Icon name="chevron-down" small={false}/></button>

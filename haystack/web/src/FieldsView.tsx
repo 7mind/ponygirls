@@ -41,6 +41,7 @@ function HighlightedText({ content, language, highlighter }: {
 }
 
 // Markdown headings stay below the page title and the field names (h1–h3): "#" becomes h4, "##" h5, deeper h6.
+// Kept at module scope so re-renders never unmount tables or reset horizontal scroll positions.
 const DEMOTED_HEADINGS = {
   h1: ({ children }: { children?: ReactNode }) => <h4 className="md-h1">{children}</h4>,
   h2: ({ children }: { children?: ReactNode }) => <h5 className="md-h2">{children}</h5>,
@@ -48,6 +49,12 @@ const DEMOTED_HEADINGS = {
   h4: ({ children }: { children?: ReactNode }) => <h6 className="md-h4">{children}</h6>,
   h5: ({ children }: { children?: ReactNode }) => <h6 className="md-h4">{children}</h6>,
   h6: ({ children }: { children?: ReactNode }) => <h6 className="md-h4">{children}</h6>,
+  table: ({ children }: { children?: ReactNode }) => <div className="md-table-wrap"><table>{children}</table></div>,
+  pre: ({ children }: { children?: ReactNode }) => <pre className="code-block">{children}</pre>,
+  a: ({ href, children, title }: { href?: string; children?: ReactNode; title?: string }) => href === undefined || href === "" ? <span>{children}</span> :
+    <a href={href} title={title} target="_blank" rel="noopener noreferrer">{children}</a>,
+  img: ({ alt, src }: { alt?: string; src?: string }) => <span className="md-image">{alt === undefined || alt === "" ? "Image" : alt}
+    {src !== undefined && src !== "" && <> · <a href={src} target="_blank" rel="noopener noreferrer">Open image</a></>}</span>,
 };
 
 function MarkdownContent({ content, highlighter }: { content: string; highlighter: SyntaxHighlighter }) {
@@ -59,16 +66,11 @@ function MarkdownContent({ content, highlighter }: { content: string; highlighte
     </pre></div>}
     <Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
     ...DEMOTED_HEADINGS,
-    pre: ({ children }) => <pre className="code-block">{children}</pre>,
     code: ({ children, className }) => {
       const language = /(?:^|\s)language-([^\s]+)/.exec(className === undefined ? "" : className);
       return language !== null && typeof children === "string" ?
         <HighlightedText content={children} language={language[1]!} highlighter={highlighter} /> : <code>{children}</code>;
     },
-    a: ({ href, children, title }) => href === undefined || href === "" ? <span>{children}</span> :
-      <a href={href} title={title} target="_blank" rel="noopener noreferrer">{children}</a>,
-    img: ({ alt, src }) => <span className="md-image">{alt === undefined || alt === "" ? "Image" : alt}
-      {src !== undefined && src !== "" && <> · <a href={src} target="_blank" rel="noopener noreferrer">Open image</a></>}</span>,
   }}>{body}</Markdown></div>;
 }
 

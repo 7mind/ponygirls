@@ -29,7 +29,7 @@ in buildNpmPackage {
   doCheck = true;
   checkPhase = ''
     runHook preCheck
-    npm test -w web
+    UI_WEB_ROOT=${uiWeb} npm test -w web
     runHook postCheck
   '';
   installPhase = ''

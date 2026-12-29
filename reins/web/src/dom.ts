@@ -59,6 +59,8 @@ const ICONS = {
   user: [['circle', { cx: 12, cy: 8, r: 4 }], p('M4 20a8 8 0 0 1 16 0')],
   plus: [p('M12 5v14M5 12h14')],
   search: [['circle', { cx: 11, cy: 11, r: 6 }], p('M15.5 15.5 20 20')],
+  x: [p('M6 6l12 12M18 6l-12 12')],
+  monitor: [['rect', { x: 2, y: 3, width: 20, height: 14, rx: 2 }], p('M8 21h8M12 17v4')],
   out: [p('M14 4h5v16h-5M10 8l-4 4 4 4M6 12h10')],
 } as const satisfies Record<string, readonly Shape[]>;
 export type IconName = keyof typeof ICONS;

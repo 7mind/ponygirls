@@ -590,6 +590,7 @@ try {
     await input.evaluate((element) => element.setSelectionRange(3, 3));
     await input.press("Control+Space");
     await page.getByRole("option", { name: "type:", exact: true }).waitFor();
+    await input.press("ArrowDown");
     await input.press("Enter");
     assert.equal(await input.inputValue(), "(type:) AND importance:high");
     assert.equal(await input.evaluate((element) => element.selectionStart), 6);
@@ -617,6 +618,7 @@ try {
     const input = query(page);
     await input.fill("ty");
     await page.getByRole("option", { name: "type:", exact: true }).waitFor();
+    await input.press("ArrowDown");
     await input.press("Enter");
     await page.getByRole("option", { name: "type:fact", exact: true }).waitFor();
     assert.equal(await input.inputValue(), "type:");
@@ -747,22 +749,21 @@ try {
     const first = await options.first().textContent();
     await input.press("Enter");
     assert.equal(await input.inputValue(), `${first} `, "Enter inserts the suggestion the reader chose");
-    // A term that is complete as typed is searched, although other values of its field are offered.
+    // A term that is complete as typed is searched immediately.
     await input.fill("type:todo");
-    await page.getByRole("option", { name: "type:fact", exact: true }).waitFor();
     assert.equal(await input.getAttribute("aria-activedescendant"), null, "a complete term preselects nothing");
     submitted = analyzed("type:todo");
     await input.press("Enter");
     await submitted;
     await list(page).getByRole("button", { name: "ui:todo", exact: true }).waitFor();
     assert.equal(await input.inputValue(), "type:todo");
-    // The beginning of a field or of a value preselects the suggestion that continues it, wherever it is in the list.
+    // Bare field prefixes never hijack Enter; committed field: values preselect the matching value.
     await input.fill("ty");
     await page.getByRole("option", { name: "type:", exact: true }).waitFor();
-    assert.deepEqual(await selected(), ["type:"]);
+    assert.deepEqual(await selected(), []);
     await input.fill("type:t");
     await page.getByRole("option", { name: "type:todo", exact: true }).waitFor();
-    assert.deepEqual(await options.allTextContents(), ["type:fact", "type:todo"], "the server offers every value of the field");
+    assert.deepEqual(await options.allTextContents(), ["type:todo"], "the server prefix-filters values of the field");
     assert.deepEqual(await selected(), ["type:todo"]);
     await input.press("Enter");
     assert.equal(await input.inputValue(), "type:todo ");
@@ -792,33 +793,36 @@ try {
     const options = listbox.getByRole("option");
     const shown = (texts) => page.waitForFunction((expected) => JSON.stringify([...document.querySelectorAll('[role="listbox"][aria-label="Query suggestions"] [role="option"]')]
       .map((option) => option.textContent)) === JSON.stringify(expected), texts);
-    await input.fill("t");
+    await input.fill("type:");
     await page.clock.runFor(250);
-    await shown(["type:", "tag:", "tags:"]);
+    await shown(["type:fact", "type:todo"]);
     assert.equal(await input.getAttribute("aria-activedescendant"), await options.first().getAttribute("id"));
     // The next key: no time has passed and no answer has come, and the list has not gone.
-    await input.press("a");
-    assert.equal(await input.inputValue(), "ta");
-    assert.deepEqual(await options.allTextContents(), ["type:", "tag:", "tags:"], "the earlier suggestions stay in place");
+    await input.press("t");
+    assert.equal(await input.inputValue(), "type:t");
+    assert.deepEqual(await options.allTextContents(), ["type:fact", "type:todo"], "the earlier suggestions stay in place");
     assert.equal(await listbox.getAttribute("aria-busy"), "true");
     assert.equal(await input.getAttribute("aria-activedescendant"), null, "a suggestion for an earlier text is not preselected");
     await input.press("ArrowDown");
     assert.equal(await input.getAttribute("aria-activedescendant"), null, "nor chosen with the arrows");
     await options.first().click();
-    assert.equal(await input.inputValue(), "ta", "nor inserted with the pointer");
+    assert.equal(await input.inputValue(), "type:t", "nor inserted with the pointer");
     // The pointer leaves the list: a suggestion under it becomes the active one when the pointer moves.
     await page.mouse.move(0, 0);
     await page.clock.runFor(250);
-    await shown(["tag:", "tags:"]);
+    await shown(["type:todo"]);
     assert.equal(await listbox.getAttribute("aria-busy"), "false");
     assert.equal(await input.getAttribute("aria-activedescendant"), await options.first().getAttribute("id"));
     // A choice belongs to the state it was made in: a text typed and deleted again starts from the preselected suggestion.
+    await input.fill("type:");
+    await page.clock.runFor(250);
+    await shown(["type:fact", "type:todo"]);
     await input.press("ArrowDown");
     assert.equal(await input.getAttribute("aria-activedescendant"), await options.last().getAttribute("id"));
     await input.press("z");
     await input.press("Backspace");
-    assert.equal(await input.inputValue(), "ta");
-    assert.deepEqual(await options.allTextContents(), ["tag:", "tags:"]);
+    assert.equal(await input.inputValue(), "type:");
+    assert.deepEqual(await options.allTextContents(), ["type:fact", "type:todo"]);
     assert.equal(await input.getAttribute("aria-activedescendant"), null, "the earlier choice does not come back with the earlier text");
     assert.equal(await listbox.getAttribute("aria-busy"), "true");
     await page.clock.runFor(250);

@@ -104,7 +104,21 @@ function Rows({ rows, previewOf, onPreview, problemsAt, addButton, onRows, onAdd
   addButton: RefObject<HTMLButtonElement | null>; onRows: (rows: FieldRow[]) => void; onAdd: (row: FieldRow) => void; nextId: () => number;
 }) {
   const change = (id: number, patch: Partial<Omit<FieldRow, "id">>) => onRows(rows.map((row) => row.id === id ? { ...row, ...patch } : row));
-  const remove = (id: number) => { onRows(rows.filter((row) => row.id !== id)); addButton.current!.focus(); };
+  const remove = (id: number) => {
+    const idx = rows.findIndex((row) => row.id === id);
+    const next = rows.filter((row) => row.id !== id);
+    onRows(next);
+    const neighbor = next[Math.min(idx, next.length - 1)];
+    if (neighbor !== undefined) {
+      requestAnimationFrame(() => {
+        const el = document.getElementById(fieldNameAnchor(neighbor.id)) ?? document.getElementById(fieldAnchor(neighbor.id));
+        if (el !== null) el.focus();
+        else addButton.current?.focus();
+      });
+    } else {
+      addButton.current?.focus();
+    }
+  };
   const groups: FieldRow[][] = [];
   for (const row of rows) {
     const last = groups.at(-1);

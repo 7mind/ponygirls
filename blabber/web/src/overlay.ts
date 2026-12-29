@@ -1,5 +1,6 @@
 // Adapted from Haystack (haystack/web/src/overlay.ts): one anchored menu or popover and its keyboard rules.
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { clampAnchoredPanel, focusFirstMenuItem, handleMenuKeydown } from "ui-web/overlay-menu.js";
 
 export interface Overlay {
   readonly open: boolean;
@@ -47,22 +48,18 @@ export function useOverlay(): Overlay {
   return { open, anchor, trigger, toggle: () => setOpen((value) => !value), show, close };
 }
 
-const MENU_ITEMS = '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]';
-
 /** Moves focus between the items of an open `role="menu"` with the arrow, Home and End keys. */
 export function menuKeys(event: KeyboardEvent<HTMLElement>): void {
-  const items = [...event.currentTarget.querySelectorAll<HTMLElement>(MENU_ITEMS)];
-  const current = items.findIndex((item) => item === document.activeElement);
-  const next = event.key === "ArrowDown" ? (current + 1) % items.length : event.key === "ArrowUp" ? (current - 1 + items.length) % items.length :
-    event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : null;
-  if (next === null || items.length === 0) return;
-  event.preventDefault();
-  items[next]!.focus();
+  if (event.key === "Escape" || event.key === "Tab") return;
+  handleMenuKeydown(event, event.currentTarget);
 }
 
-/** Focuses the checked item of a radio menu that just opened, else its first item. */
+/** Clamps and focuses the checked item of a radio menu that just opened, else its first visible item. */
 export function focusMenu(menu: HTMLElement | null): void {
   if (menu === null) return;
-  const target = menu.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]') ?? menu.querySelector<HTMLElement>(MENU_ITEMS);
+  const anchor = menu.closest<HTMLElement>(".anchor");
+  if (anchor !== null) clampAnchoredPanel(menu, anchor);
+  const target = menu.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]');
   if (target !== null) target.focus();
+  else focusFirstMenuItem(menu);
 }

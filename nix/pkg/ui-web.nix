@@ -7,6 +7,8 @@ lib.fileset.toSource {
     ../../shared/ui-web/components.css
     ../../shared/ui-web/theme-init.js
     ../../shared/ui-web/icons.js
+    ../../shared/ui-web/query-combobox.js
+    ../../shared/ui-web/overlay-menu.js
     ../../shared/ui-web/fonts
   ];
 }

@@ -78,11 +78,26 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Po
   override def complete(fragment:String):IO[Vector[String]]=database.transaction { c=>
     val colon=fragment.indexOf(':')
     val field=if(colon>=0)fragment.take(colon).toLowerCase(java.util.Locale.ROOT)else ""
-    val observed=if(field=="tag" || field=="tags") {
-      val prefix=fragment.substring(colon+1).toLowerCase(java.util.Locale.ROOT)
-      rows(c,"SELECT DISTINCT tag COLLATE \"C\" AS value FROM item_tag_values WHERE starts_with(tag_folded,?) ORDER BY value LIMIT 100",Seq(prefix))(_.getString(1))
-    } else if(Set("type","status","importance").contains(field))values(c,field)else Vector.empty
-    val ids=if(fragment.length<2)Vector.empty else rows(c,"SELECT project_id,item_id FROM items WHERE strpos(project_id||':'||item_id,?)>0 ORDER BY (haystack_encode_component(project_id)||':'||haystack_encode_component(item_id)) COLLATE \"C\" LIMIT 20",Seq(fragment))(r=>QualifiedId.encodeKey(ItemKey(r.getString(1),r.getString(2))))
+    val prefix=if(colon>=0)fragment.substring(colon+1).stripPrefix("\"").toLowerCase(java.util.Locale.ROOT)else ""
+    val observed=haystack.query.Search.ClosedValues.getOrElse(field, field match {
+      case "tag"|"tags" =>
+        rows(c,"SELECT DISTINCT tag COLLATE \"C\" AS value FROM item_tag_values WHERE starts_with(tag_folded,?) ORDER BY value LIMIT 100",Seq(prefix))(_.getString(1))
+      case "type"|"status"|"importance" =>
+        rows(c,s"SELECT DISTINCT (document->>'$field') COLLATE \"C\" AS value FROM items WHERE (document->>'$field') IS NOT NULL AND starts_with(lower(document->>'$field'),?) ORDER BY value LIMIT 100",Seq(prefix))(_.getString(1))
+      case "project" =>
+        rows(c,"SELECT DISTINCT project_id COLLATE \"C\" AS value FROM items WHERE starts_with(lower(project_id),?) ORDER BY value LIMIT 100",Seq(prefix))(_.getString(1))
+      case "created-by" =>
+        rows(c,"SELECT DISTINCT created_by COLLATE \"C\" AS value FROM items WHERE starts_with(lower(created_by),?) ORDER BY value LIMIT 100",Seq(prefix))(_.getString(1))
+      case "modified-by" =>
+        rows(c,"SELECT DISTINCT modified_by COLLATE \"C\" AS value FROM items WHERE starts_with(lower(modified_by),?) ORDER BY value LIMIT 100",Seq(prefix))(_.getString(1))
+      case _ => Vector.empty
+    })
+    val ids=
+      if(haystack.query.Search.IdFields.contains(field))
+        rows(c,"SELECT project_id,item_id FROM items WHERE (?='' OR strpos(lower(project_id||':'||item_id),?)>0) ORDER BY (haystack_encode_component(project_id)||':'||haystack_encode_component(item_id)) COLLATE \"C\" LIMIT 20",Seq(prefix,prefix))(r=>QualifiedId.encodeKey(ItemKey(r.getString(1),r.getString(2))))
+      else if((colon<0 || !haystack.query.Search.KnownFields.contains(field)) && fragment.length>=2)
+        rows(c,"SELECT project_id,item_id FROM items WHERE strpos(lower(project_id||':'||item_id),lower(?))>0 ORDER BY (haystack_encode_component(project_id)||':'||haystack_encode_component(item_id)) COLLATE \"C\" LIMIT 20",Seq(fragment))(r=>QualifiedId.encodeKey(ItemKey(r.getString(1),r.getString(2))))
+      else Vector.empty
     haystack.query.Search.completeChoices(fragment,observed,ids)
   }
   def allCurrent(): IO[Vector[StoredItem]] = database.transaction(c => rows(c, s"SELECT $columns FROM items")(stored))

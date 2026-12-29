@@ -11,6 +11,7 @@
 .archive-table .cell-title{white-space:nowrap}
 .archive-table .cell-title:focus-visible{outline:2px solid var(--focus);outline-offset:-2px;border-radius:var(--radius-sm)}
 .archive-table .col-pin{position:sticky;left:0}
+.archive-table th.col-pin{z-index:var(--z-sticky)}
 .archive-table td.col-pin{z-index:1;background:var(--bg-surface)}
 .archive-table tbody tr:hover td.col-pin{background:var(--bg-hover)}
 .archive-table .col-mono{font-family:var(--font-mono);font-size:var(--text-xs);color:var(--text-muted)}

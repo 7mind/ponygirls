@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
+import { clampAnchoredPanel, DEFAULT_MENU_SELECTOR, focusFirstMenuItem, handleMenuKeydown } from 'ui-web/overlay-menu.js';
 import './popover.css';
 
 export function closePopovers() {
@@ -16,36 +17,37 @@ export function dismissPopoverOnExternalFocus(event: { target: EventTarget | nul
   }
 }
 
-const MENU_ITEM = '[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"]';
+const MENU_ITEM = DEFAULT_MENU_SELECTOR;
 export type AnchoredPanel = 'menu' | 'dialog';
 /**
  * A trigger with a panel anchored below it (shared `.anchor` + `.menu`/`.popover`), not in the top layer.
  * Closes on Escape (focus returns to the trigger), on a pointer press or focus outside, and after a menu item
- * was chosen. A `menu` panel is labelled by its trigger and supports the arrow, Home and End keys.
+ * was chosen. A `menu` panel is labelled by its trigger and supports the arrow, Home and End keys via shared `overlay-menu.js`.
  */
-export function Anchored({ className, buttonClassName, buttonState, label, ariaLabel, describedBy, panel, panelClassName, panelLabel, children }: {
+export function Anchored({ className, buttonClassName, buttonState, label, ariaLabel, describedBy, panel, panelClassName, panelLabel, onOpenChange, children }: {
   className: string; buttonClassName: string; buttonState: string | undefined; label: ReactNode; ariaLabel: string | undefined; describedBy: string | undefined;
-  panel: AnchoredPanel; panelClassName: string; panelLabel: string | undefined; children: ReactNode;
+  panel: AnchoredPanel; panelClassName: string; panelLabel: string | undefined; onOpenChange?: (open: boolean) => void; children: ReactNode;
 }) {
   const [open, setOpen] = useState(false), anchor = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panelRef = useRef<HTMLDivElement>(null), triggerId = useId(), panelId = useId();
+  useEffect(() => { onOpenChange?.(open); }, [open, onOpenChange]);
+  useLayoutEffect(() => {
+    if (!open || panelRef.current === null || trigger.current === null) return;
+    clampAnchoredPanel(panelRef.current, trigger.current);
+  }, [open]);
   useEffect(() => {
     if (!open) return;
     const outside = (event: PointerEvent) => { if (event.target instanceof Node && !anchor.current!.contains(event.target)) setOpen(false); };
     document.addEventListener('pointerdown', outside, true);
-    if (panel === 'menu') panelRef.current!.querySelector<HTMLElement>(MENU_ITEM)?.focus();
+    if (panel === 'menu') focusFirstMenuItem(panelRef.current, MENU_ITEM);
     return () => document.removeEventListener('pointerdown', outside, true);
   }, [open, panel]);
   function keyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (!open) return;
-    if (event.key === 'Escape') { event.stopPropagation(); setOpen(false); trigger.current!.focus(); return; }
-    if (panel !== 'menu' || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-    const items = [...panelRef.current!.querySelectorAll<HTMLElement>(MENU_ITEM)], at = items.indexOf(document.activeElement as HTMLElement);
-    if (items.length === 0) return;
-    event.preventDefault();
-    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (at + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
-    const target = items[next];
-    if (target === undefined) throw new Error('Menu item index out of range');
-    target.focus();
+    if (panel === 'menu') {
+      handleMenuKeydown(event, panelRef.current, { selector: MENU_ITEM, onClose: () => setOpen(false), returnFocusTo: trigger.current });
+      return;
+    }
+    if (event.key === 'Escape') { event.stopPropagation(); setOpen(false); trigger.current!.focus(); }
   }
   function chosen(event: MouseEvent<HTMLDivElement>) { if (event.target instanceof Element && event.target.closest(MENU_ITEM) !== null) setOpen(false); }
   return <div className={`anchor ${className}`} ref={anchor} onKeyDown={keyDown} onBlur={event => { if (event.relatedTarget instanceof Node && !anchor.current!.contains(event.relatedTarget)) setOpen(false); }}>

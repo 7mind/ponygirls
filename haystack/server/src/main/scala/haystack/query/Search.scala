@@ -144,19 +144,35 @@ object Search {
     SearchResult(page, if (eligible.length > input.limit) Some(encodeCursor(fp, searchPosition(page.last, input.sort))) else None)
   }
   val Builtins = Vector("project:", "id:", "type:", "status:", "importance:", "human-attention:", "created-by:", "modified-by:",
-    "created-at", "modified-at", "archived:", "tag:", "tags:", "link:", "linked-to:", "linked-from:", "exists", "field", "AND", "OR", "NOT")
+    "created-at", "modified-at", "archived:", "tag:", "link:", "linked-to:", "linked-from:", "exists", "field", "AND", "OR", "NOT", "tags:")
+  val ClosedValues: Map[String, Vector[String]] = Map(
+    "archived" -> Vector("false", "true", "all"),
+    "human-attention" -> Vector("required", "cleared"),
+  )
+  val IdFields: Set[String] = Set("id", "linked-to", "linked-from")
+  val KnownFields: Set[String] = Builtins.filter(_.endsWith(":")).map(_.stripSuffix(":")).toSet
   def analyze(query: String): Vector[QueryDiagnostic] = try { Parser.parseQuery(query); Vector.empty } catch { case e: InvalidQuery => e.diagnostics }
   def complete(items: Vector[StoredItem], fragment: String, limit: Int = 20): Vector[String] = {
     val colon=fragment.indexOf(':')
     val field=if(colon>=0)fragment.take(colon).toLowerCase(java.util.Locale.ROOT)else ""
-    val values=items.flatMap { s=>field match{
+    val valuePrefix=if(colon>=0)fragment.drop(colon+1).stripPrefix("\"").toLowerCase(java.util.Locale.ROOT)else ""
+    val values=ClosedValues.getOrElse(field, items.flatMap { s=>field match{
+      case "project"=>Vector(s.project)
+      case "created-by"=>Vector(s.metadata.createdBy)
+      case "modified-by"=>Vector(s.metadata.modifiedBy)
       case "type"=>Vector(s.document.docType)
       case "status"=>Vector(s.document.status)
       case "importance"=>Vector(s.document.importance)
       case "tag"|"tags"=>s.document.tags
       case _=>Vector.empty
-    }}
-    val ids=if(fragment.length<2)Vector.empty else items.filter(s=>s"${s.project}:${s.item}".contains(fragment)).map(_.key.qualified)
+    }})
+    val ids=
+      if(IdFields.contains(field))
+        items.filter(s=>valuePrefix.isEmpty || s"${s.project}:${s.item}".toLowerCase(java.util.Locale.ROOT).contains(valuePrefix)).map(_.key.qualified)
+      else if((colon<0 || !KnownFields.contains(field)) && fragment.length>=2) {
+        val low=fragment.toLowerCase(java.util.Locale.ROOT)
+        items.filter(s=>s"${s.project}:${s.item}".toLowerCase(java.util.Locale.ROOT).contains(low)).map(_.key.qualified)
+      } else Vector.empty
     completeChoices(fragment,values,ids,limit)
   }
   /** Formatting is shared by pure reference and bounded PostgreSQL metadata
@@ -165,12 +181,15 @@ object Search {
     val low=fragment.toLowerCase(java.util.Locale.ROOT)
     val colon=fragment.indexOf(':')
     val field=if(colon>=0)low.take(colon)else ""
+    val valuePrefix=if(colon>=0)low.drop(colon+1).stripPrefix("\"")else ""
     val builtins=Builtins.filter(_.toLowerCase(java.util.Locale.ROOT).startsWith(low))
-    val values=observedValues.filter(v=>field!="tag" && field!="tags" || v.toLowerCase(java.util.Locale.ROOT).startsWith(low.drop(colon+1)))
+    val values=if(colon<0)Vector.empty else observedValues
+      .filter(v=>v!=null && v.toLowerCase(java.util.Locale.ROOT).startsWith(valuePrefix))
       .distinct.sortWith(compareSearchText(_,_)<0).map { value=>
         fragment.take(colon)+":"+(if(!value.matches("[A-Za-z0-9._~\\-]+"))quote(value)else value)
       }
-    val ids=qualifiedIds.distinct.sortWith(compareSearchText(_,_)<0).map(id=>"id:"+quote(id))
+    val idPrefix=if(IdFields.contains(field))fragment.take(colon)+":"else "id:"
+    val ids=qualifiedIds.distinct.sortWith(compareSearchText(_,_)<0).map(id=>idPrefix+quote(id))
     (builtins++values++ids).distinct.take(math.max(0,limit))
   }
 }

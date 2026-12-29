@@ -3,6 +3,7 @@ import type { Limits } from "@ponygirls/blabber-api/blabber/api/Limits.js";
 import type { Participant } from "@ponygirls/blabber-api/blabber/api/Participant.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
+import { isComposingEvent, isPrimaryPointerEvent, moveActiveIndex, scrollOptionIntoView } from "ui-web/query-combobox.js";
 import { UiIcon } from "./Masthead.tsx";
 import { allowedRecipient, unsendable, type Draft, type RoomParticipation } from "./participation.ts";
 import { roomHash } from "./router.ts";
@@ -90,10 +91,12 @@ export function Composer({ room, account, limits, part, participants, paced, off
   const draft = part.draft;
   const text = useRef<HTMLTextAreaElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+  const composing = useRef(false);
   const listId = useId();
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
-  const [active, setActive] = useState(0);
+  const [active, setActive] = useState<number | null>(0);
   useTicking(paced, now);
   useEffect(() => { if (focusKey > 0) text.current?.focus(); }, [focusKey]);
 
@@ -101,22 +104,33 @@ export function Composer({ room, account, limits, part, participants, paced, off
   const restricted = reply !== null && reply.parties !== null;
   const you = personHandle(account);
   const full = draft.to.length >= limits.recipients;
+  const trimmed = query.trim().toLowerCase();
   const candidates: Candidate[] = participants
     .filter((participant) => participant.presence !== Presence.Left && participant.handle !== you && !draft.to.includes(participant.handle))
-    .filter((participant) => query === "" || participant.handle.includes(query.trim()) || participant.displayName.toLowerCase().includes(query.trim().toLowerCase()))
+    .filter((participant) => trimmed === "" || participant.handle.toLowerCase().includes(trimmed) || participant.displayName.toLowerCase().includes(trimmed))
     .map((participant) => ({ handle: participant.handle, participant, available: allowedRecipient(participant.handle, reply) }));
-  const choosable = candidates.filter((candidate) => candidate.available);
+  const selectableItems = candidates.map((candidate) => ({ disabled: !candidate.available }));
+  const firstAvailable = candidates.findIndex((candidate) => candidate.available);
+  const activeIndex = active !== null && active >= 0 && active < candidates.length && candidates[active]!.available
+    ? active
+    : (firstAvailable >= 0 ? firstAvailable : null);
   const shownOpen = open && !full && candidates.length + (restricted ? 1 : 0) > 0;
-  const activeIndex = Math.min(active, Math.max(0, choosable.length - 1));
-  const activeHandle = choosable[activeIndex]?.handle ?? null;
-  const optionId = (handle: string) => `${listId}-${handle.replace(/[^a-z0-9]/g, "-")}`;
+  const activeHandle = activeIndex !== null ? candidates[activeIndex]!.handle : null;
+  const optionId = (index: number) => `${listId}-opt-${index}`;
+  const activeOptionDomIndex = activeIndex !== null ? activeIndex + (restricted ? 1 : 0) : null;
+
+  useEffect(() => {
+    if (shownOpen && activeOptionDomIndex !== null) scrollOptionIntoView(listRef.current, activeOptionDomIndex);
+  }, [shownOpen, activeOptionDomIndex]);
 
   const choose = (handle: string) => { actions.add(handle); setQuery(""); setActive(0); input.current?.focus(); };
   const pickerKeys = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (isComposingEvent(event, composing.current)) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       setOpen(true);
-      if (choosable.length > 0) setActive((activeIndex + (event.key === "ArrowDown" ? 1 : choosable.length - 1)) % choosable.length);
+      const next = moveActiveIndex(activeIndex, event.key === "ArrowDown" ? 1 : -1, selectableItems);
+      setActive(next);
     } else if (event.key === "Enter") {
       event.preventDefault();
       if (shownOpen && activeHandle !== null) choose(activeHandle);
@@ -163,12 +177,16 @@ export function Composer({ room, account, limits, part, participants, paced, off
       ? <button type="button" className="chip to-room to-room-choose" title={chooseLabel} onClick={actions.chooseRoom}><UiIcon name="hash" small /><span className="truncate">{chooseLabel}</span></button>
       : <span className="chip chip-accent to-room" title={roomLabel}><UiIcon name="hash" small /><span className="truncate">{roomLabel}</span></span>;
   const placeholder = full ? `At most ${limits.recipients} recipients` : restricted ? `Add a participant of ${listNames(parties)}` : draft.to.length > 0 ? "Add another recipient" : "Add a recipient to send directly";
-  const option = (candidate: Candidate): ReactNode => {
+  const option = (candidate: Candidate, index: number): ReactNode => {
     const participant = candidate.participant;
     const person = participant.kind === ParticipantKind.Human;
-    return <li key={candidate.handle} role="option" id={optionId(candidate.handle)} aria-selected={candidate.available && candidate.handle === activeHandle}
+    return <li key={candidate.handle} role="option" id={optionId(index)} aria-selected={candidate.available && index === activeIndex}
       aria-disabled={candidate.available ? undefined : true} className={candidate.available ? undefined : "is-unavailable"}
-      onPointerDown={(event) => { event.preventDefault(); if (candidate.available) choose(candidate.handle); }}>
+      onPointerDown={(event) => {
+        if (!isPrimaryPointerEvent(event)) return;
+        event.preventDefault();
+        if (candidate.available) choose(candidate.handle);
+      }}>
       <span className="h-handle">{candidate.handle}</span>{person && participant.displayName !== "" && <> {participant.displayName}</>}
       {isOwnAgent(candidate.handle, account) && <> <span className="chip chip-yours">yours</span></>}
       <span>{candidate.available ? `${person ? "person" : participant.agent?.harness ?? "agent"} · ${presenceWords(participant)}` : `not available: ${ownerOf(candidate.handle)} did not take part in #${reply!.seq}`}</span>
@@ -186,11 +204,13 @@ export function Composer({ room, account, limits, part, participants, paced, off
         <Name handle={handle} participants={participants} account={account} />
         <button type="button" className="chip-x" aria-label={`Remove ${handle} from recipients`} onClick={() => actions.remove(handle)}><UiIcon name="x" small /></button></span>)}</div>
       <input ref={input} className="to-input" type="text" role="combobox" aria-labelledby={`${listId}-to`} aria-autocomplete="list" aria-expanded={shownOpen}
-        aria-controls={listId} aria-activedescendant={shownOpen && activeHandle !== null ? optionId(activeHandle) : undefined} placeholder={placeholder}
+        aria-controls={listId} aria-activedescendant={shownOpen && activeIndex !== null ? optionId(activeIndex) : undefined} placeholder={placeholder}
         value={query} disabled={full} autoComplete="off" spellCheck={false}
+        onCompositionStart={() => { composing.current = true; }}
+        onCompositionEnd={() => { composing.current = false; }}
         onChange={(event) => { setQuery(event.target.value); setOpen(true); setActive(0); }} onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} onKeyDown={pickerKeys} />
       {shownOpen && <div className="query-suggest to-suggest">
-        <ul role="listbox" id={listId} aria-label="Participants">
+        <ul ref={listRef} role="listbox" id={listId} aria-label="Participants">
           {restricted && <li role="option" id={`${listId}-room`} aria-selected={false} aria-disabled={true} className="is-unavailable"><span className="h-handle">Room: everyone in {room}</span> <span>not available: {R14_REASON}</span></li>}
           {candidates.map(option)}
         </ul>

@@ -1,3 +1,4 @@
+import { useState, type ReactNode } from "react";
 import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js";
 import { UiIcon } from "./Masthead.tsx";
 import { Counts } from "./RoomPage.tsx";
@@ -5,7 +6,6 @@ import { CONNECT_HASH, roomHash } from "./router.ts";
 import { RetryButton } from "./Retry.tsx";
 import { localClock, localDay, localTime, utcTitle } from "./words.ts";
 import type { ReadError, Readable } from "./workspace.ts";
-import type { ReactNode } from "react";
 
 const SKELETON_ROWS = 5;
 
@@ -53,8 +53,11 @@ export interface RoomListProps {
 /** The room list (9.4, 1a to 1k): the account's rooms, and for an administrator every room (1k); archived ones collapsed
  * (choice 13); the join form. */
 export function RoomList({ rooms, offline, now, notice, retry, reconnect, join, openJoin, all }: RoomListProps) {
+  const [filterText, setFilterText] = useState("");
   const everyRoom = all !== null && all.shown;
-  const entries = (rooms.value ?? []).filter((entry) => everyRoom || entry.member);
+  const allEntries = (rooms.value ?? []).filter((entry) => everyRoom || entry.member);
+  const needle = filterText.trim().toLowerCase();
+  const entries = needle === "" ? allEntries : allEntries.filter((entry) => entry.room.id.toLowerCase().includes(needle) || entry.room.topic.toLowerCase().includes(needle));
   const open = entries.filter((entry) => entry.room.archivedAt === undefined);
   const archived = entries.filter((entry) => entry.room.archivedAt !== undefined);
   const today = localDay(new Date(now()).toISOString());
@@ -63,15 +66,24 @@ export function RoomList({ rooms, offline, now, notice, retry, reconnect, join, 
   if (rooms.value === null && rooms.error === null) {
     content = <div aria-busy="true"><p className="sr-only" role="status">Loading rooms…</p>
       <ul className="rl-list">{Array.from({ length: SKELETON_ROWS }, (_, index) => <li key={index} className="rl-row rl-sk"><span className="skeleton sk-30" /><span className="skeleton sk-60" /></li>)}</ul></div>;
-  } else if (rooms.value !== null && entries.length === 0) {
+  } else if (rooms.value !== null && allEntries.length === 0) {
     content = <div className="empty"><UiIcon name="inbox" /><h2>No rooms yet</h2><p>No rooms yet. Join a room by its id, or enable Blabber in a session.</p>
       <div className="row"><a className="btn" href={CONNECT_HASH}><UiIcon name="terminal" />Connect an agent</a></div></div>;
   } else if (rooms.value !== null) {
+    const countLabel = entries.length === 1 ? "1 room" : `${entries.length} rooms`;
     content = <>
-      <ul className="rl-list" aria-label="Open rooms">{open.map((entry) => <Row key={entry.room.id} entry={entry} today={today} offline={offline} openJoin={openJoin} />)}</ul>
-      {archived.length > 0 && <details className="rl-group"><summary><UiIcon name="chevron-right" small />Archived rooms · {archived.length}</summary>
-        <ul className="rl-list" aria-label="Archived rooms">{archived.map((entry) => <Row key={entry.room.id} entry={entry} today={today} offline={offline} openJoin={openJoin} />)}</ul></details>}
-      <div className="list-foot list-end">End of list · {entries.length} rooms</div>
+      {allEntries.length > 5 && <div className="rooms-filter">
+        <input type="search" className="input" aria-label="Filter rooms" placeholder="Filter rooms by id or topic…" value={filterText} onChange={(event) => setFilterText(event.target.value)} />
+        {filterText !== "" && <button type="button" className="btn btn-ghost btn-sm" onClick={() => setFilterText("")}>Clear</button>}
+      </div>}
+      {entries.length === 0
+        ? <div className="empty"><UiIcon name="search" /><p>No rooms match “{filterText}”.</p></div>
+        : <>
+          <ul className="rl-list" aria-label="Open rooms">{open.map((entry) => <Row key={entry.room.id} entry={entry} today={today} offline={offline} openJoin={openJoin} />)}</ul>
+          {archived.length > 0 && <details className="rl-group"><summary><UiIcon name="chevron-right" small />Archived rooms · {archived.length}</summary>
+            <ul className="rl-list" aria-label="Archived rooms">{archived.map((entry) => <Row key={entry.room.id} entry={entry} today={today} offline={offline} openJoin={openJoin} />)}</ul></details>}
+          <div className="list-foot list-end">{needle === "" ? `End of list · ${countLabel}` : `${entries.length} of ${allEntries.length} ${allEntries.length === 1 ? "room" : "rooms"}`}</div>
+        </>}
     </>;
   } else content = null;
   return <main className="page page-narrow rooms-page" id="main" tabIndex={-1}>

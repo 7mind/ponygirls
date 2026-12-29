@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js";
+import { isComposingEvent } from "ui-web/query-combobox.js";
 import { focusMenu, menuKeys, useOverlay } from "./overlay.ts";
 import { CONNECT_HASH, ROOMS_HASH, roomHash, SEARCH_HASH } from "./router.ts";
 import { countText, localClock } from "./words.ts";
@@ -140,10 +141,15 @@ function ConnectionIndicator({ view, now }: { view: ConnectionView; now: () => n
  * search page instead (N13). */
 function MastSearch({ offline, updateRequired, search }: { offline: boolean; updateRequired: boolean; search(query: string): void }) {
   const [query, setQuery] = useState("");
+  const composing = useRef(false);
   return <form className="mast-search hide-sm" role="search" aria-label="Search all your rooms"
-    onSubmit={(event) => { event.preventDefault(); if (!offline && !updateRequired) search(query); }}>
+    onSubmit={(event) => { event.preventDefault(); if (!offline && !updateRequired && !composing.current) search(query); }}>
     <div className="querybar"><UiIcon name="search" /><input type="search" aria-label="Search messages in all your rooms" placeholder="Search messages" value={query}
-      disabled={offline || updateRequired} title={offline ? "Offline: search needs the server" : undefined} onChange={(event) => setQuery(event.target.value)} /></div>
+      disabled={offline || updateRequired} title={offline ? "Offline: search needs the server" : undefined}
+      onCompositionStart={() => { composing.current = true; }}
+      onCompositionEnd={() => { composing.current = false; }}
+      onKeyDown={(event) => { if (event.key === "Enter" && isComposingEvent(event, composing.current)) event.preventDefault(); }}
+      onChange={(event) => setQuery(event.target.value)} /></div>
   </form>;
 }
 

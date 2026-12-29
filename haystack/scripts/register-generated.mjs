@@ -3,10 +3,12 @@
 // Never redirect arbitrary application imports or replace an existing .js file.
 import { registerHooks } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { transformSync } from "rolldown/experimental";
 
 const generated = new URL("../generated/typescript/", import.meta.url).href;
+const uiRoot = process.env.UI_WEB_ROOT ?? fileURLToPath(new URL("../../shared/ui-web/", import.meta.url));
 registerHooks({
   load(url, context, nextLoad) {
     if (url.startsWith(generated) && url.endsWith(".ts")) {
@@ -17,6 +19,9 @@ registerHooks({
     return nextLoad(url, context);
   },
   resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("ui-web/")) {
+      return { url: pathToFileURL(join(uiRoot, specifier.slice("ui-web/".length))).href, shortCircuit: true };
+    }
     try {
       return nextResolve(specifier, context);
     } catch (error) {

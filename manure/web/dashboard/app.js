@@ -10,77 +10,126 @@ import { createUpload } from "./upload.js";
 import { createAccountClient, ACCOUNT_REQUEST_TIMEOUT_MS } from "./account-client.js";
 import { MODELS_REQUEST_TIMEOUT_MS } from "./models-client.js";
 import { parseExpression, serializeExpression, completeExpression, acceptCompletion, preselectedCompletion } from "./current-protocol.js";
+import { createHoverIntent, highlightMatchParts, isComposingEvent, isPrimaryPointerEvent, measureCaretAnchor, moveActiveIndex, nextEscapeAction, positionPopupVertical, scrollOptionIntoView } from "./ui/query-combobox.js";
 
 "use strict";
 
-function expressionInput(input, list, change, compositionChange) {
+function expressionInput(input, popup, change, compositionChange, getOptions) {
   const document = input.ownerDocument;
   // `choice` is the hint Enter inserts; with none chosen (null) Enter is the form's.
-  let composing = false, hints = [], choice = null, dismissed = null;
+  let composing = false, hints = [], choice = null, dismissed = null, escapeArmed = false;
+  const hoverIntent = createHoverIntent(3);
   const stamp = () => JSON.stringify([input.value,input.selectionStart,input.selectionEnd]);
+  const listEl = document.createElement('div');
+  listEl.setAttribute('role', 'listbox');
+  listEl.setAttribute('aria-label', 'Expression suggestions');
+  const footEl = document.createElement('footer');
+  footEl.setAttribute('aria-hidden', 'true');
+  function updateFooter() {
+    footEl.textContent = '↑↓ select · Enter ' + (choice === null ? 'search' : 'insert') + ' · Ctrl+Space hints · Esc close';
+  }
   function close() {
-    hints = []; choice = null; list.replaceChildren(); list.hidden = true;
+    hints = []; choice = null; listEl.replaceChildren(); popup.replaceChildren(); popup.hidden = true;
     input.setAttribute('aria-expanded','false'); input.removeAttribute('aria-activedescendant');
   }
-  function select(index) {
+  function select(index, fromKeyboard) {
     choice = index;
-    [...list.children].forEach((node,i)=>node.setAttribute('aria-selected',String(i === choice)));
+    [...listEl.children].forEach((node,i)=>node.setAttribute('aria-selected',String(i === choice)));
+    updateFooter();
     if (choice === null) { input.removeAttribute('aria-activedescendant'); return; }
-    input.setAttribute('aria-activedescendant',list.id+'-'+choice);
-    list.children[choice].scrollIntoView({block:'nearest'});
-  }
-  function refresh() {
-    close();
-    if (composing || document.activeElement !== input || input.selectionStart !== input.selectionEnd || dismissed === stamp()) return;
-    hints = completeExpression(input.value,input.selectionStart);
-    for (const [index,hint] of hints.entries()) {
-      const option = document.createElement('div'); option.id = list.id+'-'+index;
-      option.setAttribute('role','option');
-      const label = document.createElement('span'); label.textContent = hint.label;
-      const detail = document.createElement('small'); detail.textContent = hint.detail;
-      option.append(label,detail);
-      option.addEventListener('pointerdown',event=>{ event.preventDefault(); if (!composing) accept(index); });
-      option.addEventListener('pointermove',()=>select(index));
-      list.append(option);
+    input.setAttribute('aria-activedescendant',popup.id+'-'+choice);
+    if (fromKeyboard) {
+      hoverIntent.markProgrammaticScroll();
+      scrollOptionIntoView(listEl, choice);
     }
-    if (hints.length) { list.hidden = false; input.setAttribute('aria-expanded','true'); select(preselectedCompletion(input.selectionStart,hints)); }
+  }
+  function refresh(force) {
+    close();
+    if (composing || document.activeElement !== input || input.selectionStart !== input.selectionEnd || (!force && dismissed === stamp())) return;
+    const opts = typeof getOptions === 'function' ? getOptions() : undefined;
+    hints = completeExpression(input.value, input.selectionStart, opts);
+    hoverIntent.reset();
+    const matchNeedle = hints.length > 0 ? input.value.slice(hints[0].start, input.selectionStart).replace(/^"/, '') : '';
+    for (const [index,hint] of hints.entries()) {
+      const option = document.createElement('div'); option.id = popup.id+'-'+index;
+      option.setAttribute('role','option');
+      const label = document.createElement('span'); label.className = 'suggest-label';
+      for (const part of highlightMatchParts(hint.label, matchNeedle)) {
+        if (part.match) { const m = document.createElement('mark'); m.textContent = part.text; label.append(m); }
+        else label.append(document.createTextNode(part.text));
+      }
+      const detail = document.createElement('small');
+      detail.textContent = hint.scope ? hint.scope + ' · ' + hint.detail : hint.detail;
+      option.append(label, detail);
+      option.addEventListener('mousedown', event => { if (isPrimaryPointerEvent(event)) event.preventDefault(); });
+      option.addEventListener('mousemove', event => {
+        if (hoverIntent.shouldActivate(event.clientX, event.clientY) && choice !== index) select(index, false);
+      });
+      option.addEventListener('click', event => { if (isPrimaryPointerEvent(event) && !composing) accept(index); });
+      listEl.append(option);
+    }
+    if (hints.length) {
+      popup.replaceChildren(listEl, footEl);
+      popup.hidden = false;
+      input.setAttribute('aria-expanded','true');
+      const bar = input.closest('.querybar');
+      measureCaretAnchor(input, bar, popup, hints[0].start, 440);
+      positionPopupVertical(popup, bar);
+      select(preselectedCompletion(input.selectionStart, hints), false);
+    }
   }
   function accept(index) {
     if (composing || !hints[index]) return;
     const next = acceptCompletion(input.value,hints[index]);
     input.value = next.expression; input.focus(); input.setSelectionRange(next.caret,next.caret);
     dismissed = input.value[next.caret-1] === ':' ? null : stamp();
-    close(); change(); refresh();
+    escapeArmed = false;
+    close(); change(); refresh(false);
   }
-  input.addEventListener('input',()=>{ dismissed = null; change(); refresh(); });
-  input.addEventListener('focus',()=>{ dismissed = null; refresh(); });
-  input.addEventListener('click',refresh);
-  input.addEventListener('select',refresh);
-  input.addEventListener('keyup',event=>{ if (['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) refresh(); });
-  input.addEventListener('blur',close);
+  listEl.addEventListener('mouseleave', () => {
+    if (choice !== null && hints[0]?.kind === 'field') select(null, false);
+  });
+  input.addEventListener('input',()=>{ dismissed = null; escapeArmed = false; change(); refresh(false); });
+  input.addEventListener('focus',()=>{ dismissed = null; escapeArmed = false; refresh(false); });
+  input.addEventListener('click',()=>{ escapeArmed = false; refresh(false); });
+  input.addEventListener('select',()=>refresh(false));
+  input.addEventListener('keyup',event=>{ if (['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) refresh(false); });
+  input.addEventListener('blur',()=>{ escapeArmed = false; close(); });
   input.addEventListener('compositionstart',()=>{ composing = true; compositionChange(true); close(); });
-  input.addEventListener('compositionend',()=>{ composing = false; compositionChange(false); dismissed = null; change(); refresh(); });
+  input.addEventListener('compositionend',()=>{ composing = false; compositionChange(false); dismissed = null; change(); refresh(false); });
   input.addEventListener('keydown',event=>{
-    if (composing || event.isComposing || event.keyCode === 229) { if (event.key === 'Enter') event.preventDefault(); return; }
+    if (isComposingEvent(event, composing)) { if (event.key === 'Enter') event.preventDefault(); return; }
+    if (event.key === ' ' && event.ctrlKey) {
+      event.preventDefault();
+      dismissed = null;
+      escapeArmed = false;
+      refresh(true);
+      return;
+    }
     if (event.key === 'Escape') {
       event.preventDefault(); event.stopPropagation();
-      if (hints.length) { dismissed = stamp(); close(); }
-      else reset();
-    } else if (event.key === 'Tab') { dismissed = stamp(); close(); }
-    else if (hints.length && ['ArrowDown','ArrowUp'].includes(event.key)) {
+      const action = nextEscapeAction(hints.length > 0, input.value.length > 0, hints.length === 0);
+      if (action === 'dismiss') { dismissed = stamp(); escapeArmed = true; close(); }
+      else if (action === 'clear') { escapeArmed = false; reset(); }
+      else if (action === 'arm') { escapeArmed = true; }
+    } else if (event.key === 'Tab') { dismissed = stamp(); escapeArmed = false; close(); }
+    else if (!hints.length && event.key === 'ArrowDown' && dismissed !== null) {
+      event.preventDefault(); dismissed = null; refresh(true);
+    } else if (hints.length && ['ArrowDown','ArrowUp'].includes(event.key)) {
       event.preventDefault();
-      const down = event.key === 'ArrowDown';
-      // From no hint, down enters the list at its top and up at its bottom.
-      select(choice === null ? (down ? 0 : hints.length-1) : (choice+(down ? 1 : hints.length-1))%hints.length);
+      select(moveActiveIndex(choice, event.key === 'ArrowDown' ? 1 : -1, hints), true);
     } else if (event.key === 'Enter' && choice !== null) { event.preventDefault(); accept(choice); }
     // Enter with no hint chosen is the form's: it applies the expression as typed. The hints close.
-    else if (event.key === 'Enter') { dismissed = stamp(); close(); }
+    else if (event.key === 'Enter') { dismissed = stamp(); escapeArmed = false; close(); }
+    else if (['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) {
+      window.requestAnimationFrame(() => refresh(false));
+    }
   });
   function reset() {
     if (composing) return;
-    input.value = ''; input.focus(); input.setSelectionRange(0,0); dismissed = stamp(); close(); change();
+    input.value = ''; input.focus(); input.setSelectionRange(0,0); dismissed = stamp(); escapeArmed = false; close(); change();
   }
-  return {reset,close};
+  return {reset,close,isOpen:()=>!popup.hidden};
 }
 
 
@@ -376,10 +425,11 @@ function expressionInput(input, list, change, compositionChange) {
     var differs = draft === null || JSON.stringify(draft) !== JSON.stringify(state);
     // Only an explicit mode is refused; search text without mode: falls back to lexical, visibly, when it runs.
     var unavailable = draft !== null && draft.mode !== "catalogue" && draft.modeExplicit && retrievalRequest(draft).mode === null;
-    $("query-diagnostic").hidden = diagnostic === null && !unavailable;
+    var invalid = diagnostic !== null || unavailable;
+    $("query-diagnostic").hidden = !invalid;
     $("query-diagnostic").textContent = diagnostic !== null ? diagnostic.message : unavailable ? "Retrieval mode " + draft.mode + " unavailable; no fallback will be sent." : "";
-    $("filter-text").setAttribute("aria-invalid", String(diagnostic !== null));
-    $("list-form").dataset.invalid = String(diagnostic !== null);
+    $("filter-text").setAttribute("aria-invalid", String(invalid));
+    $("list-form").dataset.invalid = String(invalid);
     $("refresh-button").disabled = readRoute().error !== null || idle();
     $("clear-search-button").hidden = $("filter-text").value.length === 0;
     $("clear-search-button").disabled = composing;
@@ -915,7 +965,30 @@ function expressionInput(input, list, change, compositionChange) {
     copy.disabled = linkUnavailable(item) !== null;
     copy.append(overlays.iconNode("link", "icon-sm"), "Copy link");
     copy.addEventListener("click", function () { copyLink(item, label); });
-    actions.append(openControl(item), copy);
+    var cardMoreAnchor = element("span", null, "anchor");
+    var cardMore = element("button", null, "btn btn-sm btn-ghost btn-icon");
+    cardMore.type = "button"; cardMore.dataset.artifactId = id; cardMore.dataset.action = "more";
+    cardMore.setAttribute("aria-label", "More actions for " + label);
+    cardMore.setAttribute("aria-haspopup", "menu"); cardMore.setAttribute("aria-expanded", "false");
+    cardMore.setAttribute("aria-controls", "card-menu-" + id);
+    cardMore.appendChild(overlays.iconNode("more", ""));
+    var cardMenu = element("div", null, "menu"); cardMenu.id = "card-menu-" + id; cardMenu.setAttribute("role", "menu"); cardMenu.hidden = true;
+    cardMenu.setAttribute("aria-label", "Actions for " + label);
+    function cardItem(text, iconName, action, handler) {
+      var entry = element("button", null, "menu-item" + (action === "delete" ? " is-danger" : ""));
+      entry.type = "button"; entry.setAttribute("role", "menuitem"); entry.dataset.action = action; entry.dataset.artifactId = id;
+      entry.append(overlays.iconNode(iconName, ""), text);
+      entry.addEventListener("click", handler);
+      return entry;
+    }
+    var cardRemove = cardItem("Delete…", "trash", "delete", function () { detail.deleteArtifact(id, item); });
+    cardRemove.disabled = ctx.deleting.has(id) || ctx.accessMutations.has(id);
+    cardMenu.append(
+      cardItem("Copy ID", "copy", "copy-id", function () { overlays.copyText("Artifact ID · " + label, id, "Artifact ID copied"); }),
+      cardItem("Details", "info", "details-menu", function () { openArtifact(id); }),
+      element("div", null, "menu-sep"), cardRemove);
+    cardMoreAnchor.append(cardMore, cardMenu);
+    actions.append(openControl(item), copy, cardMoreAnchor);
     head.appendChild(actions);
     var facts = element("div", null, "result-card-facts");
     facts.append(element("span", id, "hex"),
@@ -993,7 +1066,7 @@ function expressionInput(input, list, change, compositionChange) {
     renderSummary(cards && retrieval ? searchPage : null, cards && !retrieval && !idle());
     renderFoot(retrieval, count, settled);
     if (settled) {
-      setCounter(retrieval ? count + " hits · " + searchPage.effective_mode : count === 0 ? "No matches" : nextCursor !== null ? count + " loaded · more available" : "All " + count + " artifacts loaded");
+      setCounter(retrieval ? count + (count === 1 ? " hit · " : " hits · ") + searchPage.effective_mode : count === 0 ? "No matches" : nextCursor !== null ? count + " loaded · more available" : "All " + count + (count === 1 ? " artifact loaded" : " artifacts loaded"));
       if (!listError) { retrievalNotice(retrieval); }
     }
     updateDraft();
@@ -1020,7 +1093,7 @@ function expressionInput(input, list, change, compositionChange) {
     var foot = $("list-foot");
     var text;
     if (pendingPage !== null && !pendingReset) { text = "Loading more artifacts… (" + count + " loaded)"; foot.dataset.state = "loading"; }
-    else if (settled && count > 0 && (retrieval || nextCursor === null)) { text = retrieval ? "End of results · " + count + " hits" : "End of list · " + count + " artifacts"; foot.dataset.state = "end"; }
+    else if (settled && count > 0 && (retrieval || nextCursor === null)) { text = retrieval ? "End of results · " + count + (count === 1 ? " hit" : " hits") : "End of list · " + count + (count === 1 ? " artifact" : " artifacts"); foot.dataset.state = "end"; }
     else if (settled && nextCursor !== null) { text = count + " loaded · scroll to load more"; foot.dataset.state = "more"; }
     else { text = ""; foot.dataset.state = "idle"; }
     foot.className = "list-foot" + (foot.dataset.state === "end" ? " list-end" : "");
@@ -1180,6 +1253,8 @@ function expressionInput(input, list, change, compositionChange) {
     if (dragDepth === 0) { $("drop-overlay").hidden = true; }
   });
   document.addEventListener("dragover", function (event) { if (ctx.authenticated && hasFiles(event)) { event.preventDefault(); } });
+  window.addEventListener("dragend", function () { dragDepth = 0; $("drop-overlay").hidden = true; });
+  document.addEventListener("keydown", function (event) { if (event.key === "Escape" && !$("drop-overlay").hidden) { dragDepth = 0; $("drop-overlay").hidden = true; } });
   document.addEventListener("drop", function (event) {
     dragDepth = 0; $("drop-overlay").hidden = true;
     if (!ctx.authenticated || event.dataTransfer === null) { return; }
@@ -1208,7 +1283,9 @@ function expressionInput(input, list, change, compositionChange) {
     try { navigateList(listView, appliedState(listView, draftState(), $("filter-text").value), true); }
     catch (error) { updateDraft(); $("filter-text").focus(); $("filter-text").setSelectionRange(error.start,error.end); }
   });
-  var queryEditor = expressionInput($("filter-text"), $("query-suggestions"), updateDraft, function (active) { composing = active; updateDraft(); });
+  var queryEditor = expressionInput($("filter-text"), $("query-suggestions"), updateDraft, function (active) { composing = active; updateDraft(); }, function () {
+    return capabilities === null ? undefined : { offeredModes: ["catalogue"].concat(capabilities.search_modes) };
+  });
   $("search-submit").addEventListener("pointerdown", function (event) {
     pointerCompositionBlocked = composing;
     if (composing) { event.preventDefault(); }
@@ -1229,6 +1306,7 @@ function expressionInput(input, list, change, compositionChange) {
   $("clear-search-button").addEventListener("click", queryEditor.reset);
   $("empty-clear-button").addEventListener("click", function () { navigateList(listView, parseExpression(""), true); });
   $("query-diagnostic").addEventListener("click", function () {
+    if (window.getSelection && window.getSelection().toString().length > 0) { return; }
     try { draftState(); } catch (error) { $("filter-text").focus(); $("filter-text").setSelectionRange(error.start,error.end); }
   });
   document.addEventListener("keydown", function (event) {
@@ -1276,15 +1354,27 @@ function expressionInput(input, list, change, compositionChange) {
   document.querySelector('[data-toggle-preset="expired"]').addEventListener("click", function () {
     applyShortcut({ includeExpired: !state.includeExpired });
   });
-  // Field inserters edit the draft at the caret and open completion; they never send a request.
+  // Field inserters edit the draft at a safe token boundary and open completion; they never send a request.
   document.querySelectorAll("[data-insert-field]").forEach(function (button) {
     button.addEventListener("click", function () {
       if (composing) { return; }
       var input = $("filter-text"), text = button.dataset.insertField;
-      var at = input.selectionStart === null ? input.value.length : input.selectionStart;
-      var before = input.value.slice(0, at), after = input.value.slice(input.selectionEnd === null ? at : input.selectionEnd);
+      var value = input.value;
+      var at = input.selectionStart === null ? value.length : input.selectionStart;
+      var end = input.selectionEnd === null ? at : input.selectionEnd;
+      // Avoid injecting inside a quoted string or mid-word: move to end of input when caret is mid-token/quote.
+      var inQuote = false, esc = false;
+      for (var i = 0; i < at; i++) {
+        if (esc) { esc = false; continue; }
+        if (inQuote && value[i] === "\\") { esc = true; continue; }
+        if (value[i] === '"') { inQuote = !inQuote; }
+      }
+      var midWord = at > 0 && at < value.length && !/\s/.test(value[at - 1]) && !/\s/.test(value[at]);
+      if (inQuote || midWord) { at = value.length; end = value.length; }
+      var before = value.slice(0, at), after = value.slice(end);
       var prefix = before === "" || /\s$/.test(before) ? "" : " ";
-      input.value = before + prefix + text + after;
+      var suffix = after !== "" && !/^\s/.test(after) ? " " : "";
+      input.value = before + prefix + text + suffix + after;
       input.focus();
       var caret = before.length + prefix.length + text.length;
       input.setSelectionRange(caret, caret);

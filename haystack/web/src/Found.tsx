@@ -60,10 +60,23 @@ export function RecordRow({ record, onOpen }: { record: FoundRecord; onOpen: (ke
     if (window.getSelection()?.isCollapsed === false) return;
     onOpen(key);
   };
+  const openButton = (event: MouseEvent<HTMLButtonElement>) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      window.open(itemHash(key, false), "_blank", "noopener,noreferrer");
+      return;
+    }
+    onOpen(key);
+  };
+  const openAux = (event: MouseEvent<HTMLButtonElement>) => {
+    if (event.button === 1) {
+      event.preventDefault();
+      window.open(itemHash(key, false), "_blank", "noopener,noreferrer");
+    }
+  };
   return <tr data-row-id={key} className={archived ? "is-archived" : undefined} onClick={open}>
     <td><div className="rec">
       <TypeIcon type={item.type} />
-      <button type="button" className="rec-open" aria-label={key} onClick={() => onOpen(key)}>
+      <button type="button" className="rec-open" aria-label={key} onClick={openButton} onAuxClick={openAux}>
         <span className="cell-title" title={item.title}>{item.title}</span>
         <span className="cell-sub"><span className="rec-key" title={key}>{key}</span>
           <StatusChip status={item.status} />

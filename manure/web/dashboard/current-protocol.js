@@ -395,6 +395,7 @@ export function serializeExpression(state) {
   }
   throw new ExpressionError('Query cannot be represented within the expression limit.',0,0);
 }
+import { preselectedIndex } from './ui/query-combobox.js';
 export function acceptCompletion(expression, hint) {
   if (!scalarBoundary(expression,hint.start) || !scalarBoundary(expression,hint.end) || hint.start > hint.end ||
       typeof hint.insertText !== 'string' || !scalarBoundary(hint.insertText,hint.caret)) throw new Error('Invalid completion edit.');
@@ -403,50 +404,61 @@ export function acceptCompletion(expression, hint) {
   unicode(result,0,result.length);
   return {expression:result,caret:hint.start+hint.caret};
 }
-export function completeExpression(expression, caret) {
+export function completeExpression(expression, caret, options) {
   if (!scalarBoundary(expression,caret) || expression.length > QUERY_LIMIT) return [];
   try { unicode(expression,0,expression.length); } catch (_) { return []; }
+  const offeredModes = Array.isArray(options?.offeredModes) ? new Set(options.offeredModes) : null;
   const tokens = scan(expression,true);
   const token = tokens.find(t=>caret >= t.start && caret <= t.end);
   if (token && (token.unfinished || token.raw.startsWith('"'))) return [];
   const start = token ? token.start : caret, end = token ? token.end : caret;
   const raw = token ? token.raw : '', colon = raw.indexOf(':');
-  const modeToken = tokens.find(t=>/^mode:/i.test(t.raw));
-  const mode = modeToken ? modeToken.raw.slice(5).replace(/^"|"$/g,'') : null;
-  const used = new Set(tokens.filter(t=>t!==token && t.raw.includes(':') && !t.raw.startsWith('"')).map(t=>t.raw.split(':')[0].toLowerCase()));
+  const otherTokens = tokens.filter(t=>t!==token);
+  const modeToken = otherTokens.find(t=>/^mode:/i.test(t.raw));
+  const rawMode = modeToken ? modeToken.raw.slice(5).replace(/^"|"$/g,'').toLowerCase() : null;
+  const mode = rawMode && FIELDS.mode.values.includes(rawMode) ? rawMode : null;
+  const used = new Set(otherTokens.filter(t=>t.raw.includes(':') && !t.raw.startsWith('"')).map(t=>t.raw.split(':')[0].toLowerCase()));
+  const hasBareText = otherTokens.some(t=>t.raw.startsWith('"') || !t.raw.includes(':'));
+  const hasCatOnly = [...used].some(f=>FIELDS[f]?.scope === 'catalogue');
+  const hasRetOnly = [...used].some(f=>FIELDS[f]?.scope === 'retrieval');
   // Without mode:, a catalogue-only field selects the catalogue and a retrieval-only field the default retrieval:
   // offer a scoped field unless a used field has the other scope.
   const offers = scope => mode === null ? ![...used].some(field=>FIELDS[field]?.scope && FIELDS[field].scope !== scope) :
     (scope === 'catalogue') === (mode === 'catalogue');
   const hints = [];
-  const add = (kind,label,detail,from,to,insertText) => {
-    const hint = {kind,label,detail,start:from,end:to,insertText,caret:insertText.length};
+  const add = (kind,label,detail,from,to,insertText,extra) => {
+    const hint = Object.assign({kind,label,detail,start:from,end:to,insertText,caret:insertText.length}, extra || null);
     try { acceptCompletion(expression,hint); hints.push(hint); } catch (_) { /* Omit edits that exceed the query boundary. */ }
   };
   if (colon >= 0 && caret > start+colon) {
     const field = raw.slice(0,colon).toLowerCase(), spec = FIELDS[field];
     const prefix = expression.slice(start+colon+1,caret);
     if (!spec || !spec.values || prefix.includes('"') || used.has(field)) return [];
-    for (const value of spec.values) if (value.startsWith(prefix) && raw.slice(colon+1) !== value) {
+    for (const value of spec.values) {
+      if (!value.startsWith(prefix) || raw.slice(colon+1) === value) continue;
+      if (field === 'mode') {
+        if (offeredModes !== null && !offeredModes.has(value)) continue;
+        if (value === 'catalogue' && hasRetOnly) continue;
+        if (value !== 'catalogue' && hasCatOnly) continue;
+      }
       const separator = end === expression.length ? ' ' : '';
-      add('value',value,spec.detail,start+colon+1,end,value+separator);
+      add('value',value,spec.detail,start+colon+1,end,value+separator,{scope:field === 'mode' ? (value === 'catalogue' ? 'catalogue' : 'retrieval') : (spec.scope || null)});
     }
   } else {
     const prefix = expression.slice(start,caret).toLowerCase();
     for (const [field,spec] of Object.entries(FIELDS)) {
       if (!field.startsWith(prefix) || used.has(field) && !spec.repeatable || spec.scope && !offers(spec.scope)) continue;
-      add('field',field+':',spec.detail,start,colon >= 0 ? start+colon+1 : end,field+':');
+      if (field === 'text' && hasBareText) continue;
+      add('field',field+':',spec.detail,start,colon >= 0 ? start+colon+1 : end,field+':',{scope:spec.scope || null});
     }
   }
   return hints.slice(0,12);
 }
-// The hint of completeExpression(expression, caret) that Enter inserts when the reader has chosen none, or null. A hint is
-// preselected only when it continues the term as it is typed up to the caret: a value of the field before it, or a field
-// of whose name a beginning is typed. None is when nothing of a field name is typed (after whitespace), or when the term
-// goes on after the caret (a hint replaces all of it, or the field name up to its colon): Enter then applies the
-// expression as typed. A value that is complete as typed has no hints: no closed value begins another.
+// Uses the shared safe preselection contract (`./ui/query-combobox.js`): auto-preselects ONLY committed `field:` value
+// completions at the end of the token. Never hijacks bare words (`release tag`, `build host`, `final text`) on Enter.
 export function preselectedCompletion(caret, hints) {
-  if (hints.length === 0) return null;
+  if (!Array.isArray(hints) || hints.length === 0) return null;
   const first = hints[0];
-  return caret === first.end && (first.kind === 'value' || caret > first.start) ? 0 : null;
+  if (caret !== first.end || first.kind !== 'value') return null;
+  return preselectedIndex('value', hints);
 }

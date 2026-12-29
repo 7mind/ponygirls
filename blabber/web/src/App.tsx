@@ -268,6 +268,21 @@ function SignedIn({ workspace, previous, route, replace, now, models }: {
   }, []);
   useBody(shown.name === "room" && !modelsOpen ? "split-shell bb-room" : "on-canvas");
   useEffect(() => { document.title = pageTitle(snapshot.rooms.value, room); }, [snapshot.rooms.value, room]);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
+        if (modelsOpen || document.querySelector("[data-account-view]:not([hidden])") !== null) return;
+        const target = document.querySelector<HTMLInputElement>("#search-form input, .mast-search input");
+        if (target !== null && !target.disabled && target.offsetParent !== null) {
+          event.preventDefault();
+          target.focus();
+          target.select();
+        }
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [modelsOpen]);
 
   const networkFailed = (snapshot.rooms.error?.network ?? false) || (snapshot.room?.timeline.error?.network ?? false) || (snapshot.room?.roster.error?.network ?? false);
   const tone = connectionTone(snapshot.live, networkFailed);
@@ -382,7 +397,7 @@ function SignedIn({ workspace, previous, route, replace, now, models }: {
     </main>;
   } else if (shown.name === "connect") page = <Connect account={identity.userId} origin={location.origin} notice={update} />;
   // An administrator's search in a room the last list did not show as a member room is the search of 9i.
-  else if (shown.name === "search") page = <SearchPage key={snapshot.search.generation} search={snapshot.search} account={identity.userId}
+  else if (shown.name === "search") page = <SearchPage key={snapshot.search.generation} search={snapshot.search} account={identity.userId} rooms={snapshot.rooms.value}
     privileged={(id) => identity.admin && membership.current.get(id) !== true} pacedUntil={snapshot.paced.get("search") ?? null} offline={offline}
     updateRequired={snapshot.updateRequired} notice={update} now={now} actions={searchActions} />;
   // An administrator's room whose membership no list has told yet: the list's failure, with its Retry, while it fails.

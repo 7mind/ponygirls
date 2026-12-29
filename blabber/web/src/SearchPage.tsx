@@ -12,10 +12,15 @@
  * ids, the server's messages and excerpts are plain text; an excerpt is a chunk of a Markdown body, cut anywhere, so it
  * is shown as text with the words of the search text marked, never formatted (`excerptOf`).
  */
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
+import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js";
 import type { SearchHit } from "@ponygirls/blabber-api/blabber/api/SearchHit.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
+import {
+  createHoverIntent, highlightMatchParts, isComposingEvent, isPrimaryPointerEvent, measureCaretAnchor,
+  moveActiveIndex, nextEscapeAction, positionPopupVertical, preselectedIndex, scrollOptionIntoView,
+} from "ui-web/query-combobox.js";
 import { UiIcon } from "./Masthead.tsx";
 import { useOverlay } from "./overlay.ts";
 import { draftScope, parseQuery, TERM_NAMES, withArchived, withField, withoutRoom, withRoom, type TermName } from "./query.ts";
@@ -115,6 +120,8 @@ export interface SearchActions {
 export interface SearchPageProps {
   search: SearchSnapshot;
   account: string;
+  /** Known rooms for `room:` IntelliSense completion. */
+  rooms?: readonly RoomEntry[] | null;
   /** An administrator's room of which the account is no member (9i). */
   privileged(room: string): boolean;
   /** The route's `Retry-After` deadline (P5), if any. */
@@ -124,6 +131,125 @@ export interface SearchPageProps {
   notice: ReactNode;
   now: () => number;
   actions: SearchActions;
+}
+
+const TERM_DETAILS: Readonly<Record<TermName, string>> = {
+  room: "limit to one room",
+  sender: "messages from one account",
+  kind: "room or direct messages",
+  archived: "include archived rooms",
+  mode: "lexical, semantic, or hybrid",
+};
+
+interface Suggestion {
+  readonly label: string;
+  readonly insertText: string;
+  readonly description: string;
+  readonly appendSpace: boolean;
+  readonly disabled?: boolean;
+}
+
+interface CompletionSite {
+  readonly kind: "field" | "value";
+  readonly start: number;
+  readonly end: number;
+  readonly query: string;
+  readonly items: readonly Suggestion[];
+}
+
+function usedTermsExcluding(draft: string, activeStart: number, activeEnd: number): Set<TermName> {
+  const used = new Set<TermName>();
+  const re = /\S+/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(draft)) !== null) {
+    const start = match.index, end = start + match[0].length;
+    if (start === activeStart && end === activeEnd) continue;
+    const colon = match[0].indexOf(":");
+    if (colon > 0 && !match[0].slice(0, colon).includes('"')) {
+      const name = match[0].slice(0, colon).toLowerCase() as TermName;
+      if ((TERM_NAMES as readonly string[]).includes(name)) used.add(name);
+    }
+  }
+  return used;
+}
+
+function computeCompletions(
+  draft: string,
+  caret: number,
+  rooms: readonly RoomEntry[] | null | undefined,
+  account: string,
+  capabilities: SearchSnapshot["capabilities"],
+  manual: boolean,
+): CompletionSite | null {
+  if (caret < 0 || caret > draft.length) return null;
+  // Find token boundaries around caret; skip if inside quotes.
+  let inQuote = false, escaped = false;
+  for (let i = 0; i < caret; i++) {
+    const ch = draft[i]!;
+    if (escaped) { escaped = false; continue; }
+    if (inQuote && ch === "\\") { escaped = true; continue; }
+    if (ch === '"') inQuote = !inQuote;
+  }
+  if (inQuote) return null;
+
+  let start = caret;
+  while (start > 0 && !/\s/u.test(draft[start - 1]!)) start--;
+  let end = caret;
+  while (end < draft.length && !/\s/u.test(draft[end]!)) end++;
+  const token = draft.slice(start, end);
+  const beforeCaret = draft.slice(start, caret);
+  const used = usedTermsExcluding(draft, start, end);
+  const colon = beforeCaret.indexOf(":");
+
+  if (colon === -1) {
+    const query = beforeCaret.toLowerCase();
+    if (query === "" && !manual) return null;
+    const items: Suggestion[] = TERM_NAMES
+      .filter((name) => !used.has(name) && `${name}:`.startsWith(query))
+      .map((name) => ({ label: `${name}:`, insertText: `${name}:`, description: TERM_DETAILS[name], appendSpace: false }));
+    return items.length > 0 ? { kind: "field", start, end, query, items } : null;
+  }
+
+  const name = beforeCaret.slice(0, colon).toLowerCase();
+  if (!(TERM_NAMES as readonly string[]).includes(name) || used.has(name as TermName)) return null;
+  const typedValue = beforeCaret.slice(colon + 1);
+  const lower = typedValue.toLowerCase();
+  const candidates: Array<{ value: string; description: string }> = [];
+
+  if (name === "kind") {
+    candidates.push({ value: "room", description: "room messages only" }, { value: "direct", description: "direct messages only" });
+  } else if (name === "archived") {
+    candidates.push({ value: "true", description: "include archived rooms" }, { value: "false", description: "active rooms only" });
+  } else if (name === "mode") {
+    const parsed = parseQuery(draft);
+    const kind = parsed.query === null ? "all" : parsed.query.terms.direct === true ? "direct" : parsed.query.terms.direct === false ? "room" : "all";
+    const allowed = capabilities === null ? [SearchMode.Hybrid, SearchMode.Lexical, SearchMode.Semantic] : offeredModes(capabilities, kind);
+    const order: Array<{ mode: SearchMode; value: string; description: string }> = [
+      { mode: SearchMode.Hybrid, value: "hybrid", description: "words and meaning" },
+      { mode: SearchMode.Lexical, value: "lexical", description: "exact words" },
+      { mode: SearchMode.Semantic, value: "semantic", description: "meaning" },
+    ];
+    for (const entry of order) {
+      if (allowed.includes(entry.mode)) candidates.push({ value: entry.value, description: entry.description });
+    }
+  } else if (name === "room") {
+    for (const entry of rooms ?? []) {
+      candidates.push({ value: entry.room.id, description: entry.room.archivedAt !== undefined ? "archived room" : entry.joined ? "joined" : "room" });
+    }
+  } else if (name === "sender") {
+    candidates.push({ value: account, description: "your account" });
+  }
+
+  const matched = candidates.filter((entry) => entry.value.toLowerCase().startsWith(lower));
+  if (matched.length === 0) return null;
+  if (!manual && matched.length === 1 && matched[0]!.value.toLowerCase() === lower && end === caret) return null;
+  const items: Suggestion[] = matched.slice(0, 16).map((entry) => ({
+    label: entry.value,
+    insertText: `${name}:${entry.value}`,
+    description: entry.description,
+    appendSpace: true,
+  }));
+  return { kind: "value", start, end, query: lower, items };
 }
 
 /** Re-renders every second while `until` lies ahead (a wait shown in seconds). */
@@ -159,6 +285,7 @@ function Hit({ hit, query, mode, account, now, open }: { hit: SearchHit; query: 
  * it and a space (choice 10), or nothing. */
 function initialDraft(search: SearchSnapshot): string {
   if (search.page !== null) return search.page.spec.source;
+  if (search.check !== null && search.draftSource !== undefined && search.draftSource !== null) return search.draftSource;
   return search.scoped && search.origin !== null ? withRoom("", search.origin) : "";
 }
 
@@ -178,11 +305,48 @@ function QuerySyntax() {
   </div>;
 }
 
-export function SearchPage({ search, account, privileged, pacedUntil, offline, updateRequired, notice, now, actions }: SearchPageProps) {
+export function SearchPage({ search, account, rooms, privileged, pacedUntil, offline, updateRequired, notice, now, actions }: SearchPageProps) {
   const [draft, setDraft] = useState(() => initialDraft(search));
   // A search afresh starts with the caret at the end of its draft; a page shown again keeps the focus where it is.
   const [selection, select] = useState<Selection | null>(() => search.page === null ? { start: draft.length, end: draft.length } : null);
   const field = useRef<HTMLInputElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+  const popupRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+  const hoverIntent = useRef(createHoverIntent());
+  const composing = useRef(false);
+  const listId = useId();
+  const [caret, setCaret] = useState(() => draft.length);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [active, setActive] = useState<number | null>(null);
+  const [escapeArmed, setEscapeArmed] = useState(false);
+
+  const site = useMemo(
+    () => suggestOpen && !offline ? computeCompletions(draft, caret, rooms, account, search.capabilities, manualOpen) : null,
+    [suggestOpen, offline, draft, caret, rooms, account, search.capabilities, manualOpen],
+  );
+  const items = site?.items ?? [];
+  const popupShown = site !== null && items.length > 0;
+
+  useEffect(() => {
+    if (!popupShown || site === null) { setActive(null); return; }
+    setActive(preselectedIndex(site.kind, site.items));
+    hoverIntent.current.reset();
+  }, [popupShown, site?.kind, site?.start, site?.query, items.length]);
+
+  useLayoutEffect(() => {
+    if (!popupShown || site === null) return;
+    measureCaretAnchor(field.current, barRef.current, popupRef.current, site.start);
+    positionPopupVertical(popupRef.current, barRef.current);
+  }, [popupShown, site?.start, items.length]);
+
+  useEffect(() => {
+    if (!popupShown || active === null) return;
+    hoverIntent.current.markProgrammaticScroll();
+    scrollOptionIntoView(listRef.current, active);
+  }, [popupShown, active]);
+
   // With the render that put an edit's draft into the field, before anything else sees the document: the field has the
   // focus and the edit's selection.
   useLayoutEffect(() => {
@@ -191,6 +355,7 @@ export function SearchPage({ search, account, privileged, pacedUntil, offline, u
     if (input === null) throw new Error("search invariant: a selection for a field that is not in the document");
     input.focus();
     input.setSelectionRange(selection.start, selection.end);
+    setCaret(selection.end);
   }, [selection]);
   // The capabilities are read once the page is shown (and by a search when stale).
   useEffect(() => { actions.wantModes(); }, []);
@@ -198,27 +363,117 @@ export function SearchPage({ search, account, privileged, pacedUntil, offline, u
   const waitUntil = pacedUntil !== null && pacedUntil > now() ? pacedUntil : null;
   useSeconds(page !== null && page.status === "loading" ? waitUntil : null, now);
   const disabled = offline || updateRequired;
+  const isDraftModified = page !== null && draft !== page.spec.source;
+
+  const acceptSuggestion = (item: Suggestion) => {
+    if (site === null) return;
+    const after = draft.slice(site.end);
+    const pad = item.appendSpace && (after === "" || !/^\s/u.test(after)) ? " " : "";
+    const next = draft.slice(0, site.start) + item.insertText + pad + after;
+    const nextCaret = site.start + item.insertText.length + pad.length;
+    setDraft(next);
+    setCaret(nextCaret);
+    select({ start: nextCaret, end: nextCaret });
+    setEscapeArmed(false);
+    if (!item.appendSpace) {
+      setSuggestOpen(true);
+      setManualOpen(true);
+    } else {
+      setSuggestOpen(false);
+      setManualOpen(false);
+    }
+  };
+
   /** Submits `query`; when the dialect refuses it, the range of what is wrong is selected in the field (the same
    * reading of the string as the search's own check before sending, whose refusal the page shows). */
   const submit = (query: string) => {
+    setSuggestOpen(false);
+    setManualOpen(false);
     actions.submit(query);
     const refusal = parseQuery(query).refusal;
     if (refusal !== null) select({ start: refusal.start, end: refusal.end });
   };
-  const submitForm = (event: FormEvent) => { event.preventDefault(); if (!disabled) submit(draft); };
+  const submitForm = (event: FormEvent) => { event.preventDefault(); if (!disabled && !composing.current) submit(draft); };
+
+  const onInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (isComposingEvent(event, composing.current)) return;
+    if (event.key === " " && event.ctrlKey && !event.altKey && !event.metaKey) {
+      event.preventDefault();
+      setCaret(event.currentTarget.selectionEnd ?? draft.length);
+      setSuggestOpen(true);
+      setManualOpen(true);
+      setEscapeArmed(false);
+      return;
+    }
+    if (popupShown) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setActive((prev) => moveActiveIndex(prev, 1, items));
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setActive((prev) => moveActiveIndex(prev, -1, items));
+        return;
+      }
+      if (event.key === "Tab" && items.length > 0) {
+        event.preventDefault();
+        acceptSuggestion(items[active ?? 0]!);
+        return;
+      }
+      if (event.key === "Enter" && active !== null && items[active] !== undefined) {
+        event.preventDefault();
+        acceptSuggestion(items[active]!);
+        return;
+      }
+    } else if (event.key === "ArrowDown" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      const nextSite = computeCompletions(draft, event.currentTarget.selectionEnd ?? draft.length, rooms, account, search.capabilities, true);
+      if (nextSite !== null && nextSite.items.length > 0) {
+        event.preventDefault();
+        setCaret(event.currentTarget.selectionEnd ?? draft.length);
+        setSuggestOpen(true);
+        setManualOpen(true);
+        return;
+      }
+    }
+    if (event.key === "Escape") {
+      const action = nextEscapeAction(popupShown, draft.length > 0, escapeArmed);
+      if (action === "dismiss") {
+        event.preventDefault();
+        setSuggestOpen(false);
+        setManualOpen(false);
+        setEscapeArmed(false);
+      } else if (action === "arm") {
+        event.preventDefault();
+        setEscapeArmed(true);
+      } else if (action === "clear") {
+        event.preventDefault();
+        setDraft("");
+        setCaret(0);
+        setEscapeArmed(false);
+      }
+      return;
+    }
+    if (escapeArmed) setEscapeArmed(false);
+  };
   /** A scope button edited the draft: a search already made (or refused) runs again with the draft as it then stands,
    * as Enter does. */
   const rescope = (edited: string) => {
+    setSuggestOpen(false);
+    setManualOpen(false);
     setDraft(edited);
     if ((search.page !== null || search.check !== null) && !disabled) submit(edited);
   };
   /** An inserter: an edit of the draft alone, at the field's caret. */
   const insert = (name: TermName) => {
-    const caret = field.current === null ? null : field.current.selectionEnd;
-    if (caret === null) throw new Error("search invariant: an inserter without the field's caret");
-    const edit = withField(draft, caret, name);
+    const caretPos = field.current === null ? null : field.current.selectionEnd;
+    if (caretPos === null) throw new Error("search invariant: an inserter without the field's caret");
+    const edit = withField(draft, caretPos, name);
     setDraft(edit.text);
+    setCaret(edit.end);
     select({ start: edit.start, end: edit.end });
+    setSuggestOpen(true);
+    setManualOpen(true);
   };
   const origin = search.origin;
   const scope = draftScope(draft);
@@ -238,12 +493,61 @@ export function SearchPage({ search, account, privileged, pacedUntil, offline, u
   // The notice of 9i belongs to the result page and follows its scope; the draft's scope has the chip.
   if (shownSpec !== null && shownSpec.room !== null && privileged(shownSpec.room)) notices.push(<div key="administrator" className="notice notice-warn" role="status" data-search-notice="administrator"><UiIcon name="shield" /><div className="grow"><strong>{SEARCH_WORDS.administrator}</strong>{SEARCH_WORDS.administratorRest}</div></div>);
 
+  const describedBy = [offline ? "search-off" : null, search.check !== null ? "search-check-msg" : null].filter(Boolean).join(" ") || undefined;
+  const activeOptionId = popupShown && active !== null ? `${listId}-opt-${active}` : undefined;
+
   return <main className="search-page" id="main" tabIndex={-1}>
     {notice}
     <form className="viewbar" role="search" aria-label="Search messages" id="search-form" onSubmit={submitForm}>
-      <div className="querybar"><UiIcon name="search" /><input ref={field} type="search" aria-label="Search text" placeholder="Search messages by words or meaning" value={draft}
-        disabled={offline} aria-describedby={offline ? "search-off" : undefined} onChange={(event) => setDraft(event.target.value)} />
-        <button className="btn btn-primary" type="submit" disabled={disabled}>Search</button></div>
+      <div className="querybar" ref={barRef} data-invalid={search.check !== null ? "true" : undefined}>
+        <UiIcon name="search" />
+        <input ref={field} type="search" role="combobox" aria-label="Search text" aria-autocomplete="list"
+          aria-expanded={popupShown} aria-controls={popupShown ? listId : undefined} aria-activedescendant={activeOptionId}
+          aria-invalid={search.check !== null || undefined} aria-describedby={describedBy}
+          placeholder="Search messages by words or meaning" value={draft} disabled={offline} autoComplete="off" spellCheck={false}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={(event) => { composing.current = false; setCaret(event.currentTarget.selectionEnd ?? event.currentTarget.value.length); }}
+          onChange={(event) => {
+            const val = event.target.value;
+            setDraft(val);
+            setCaret(event.target.selectionEnd ?? val.length);
+            setSuggestOpen(true);
+            setManualOpen(false);
+            setEscapeArmed(false);
+          }}
+          onSelect={(event) => setCaret(event.currentTarget.selectionEnd ?? draft.length)}
+          onBlur={() => { setSuggestOpen(false); setManualOpen(false); setEscapeArmed(false); }}
+          onKeyDown={onInputKeyDown} />
+        {isDraftModified && <span className="chip search-draft" title="Draft differs from the results shown">Draft</span>}
+        {draft.length > 0 && !offline && <button type="button" tabIndex={-1} className="btn btn-ghost btn-sm btn-icon" aria-label="Clear search" title="Clear search"
+          onClick={() => { setDraft(""); setCaret(0); setSuggestOpen(false); setManualOpen(false); setEscapeArmed(false); field.current?.focus(); }}><UiIcon name="x" small /></button>}
+        <button className="btn btn-primary" type="submit" disabled={disabled}>Search</button>
+        {popupShown && site !== null && <div ref={popupRef} className="query-suggest">
+          <ul ref={listRef} role="listbox" id={listId} aria-label="Query suggestions">
+            {items.map((item, index) => {
+              const parts = highlightMatchParts(item.label, site.query);
+              return <li key={item.insertText} id={`${listId}-opt-${index}`} role="option" aria-selected={active === index}
+                onMouseMove={(event) => { if (hoverIntent.current.shouldActivate(event.clientX, event.clientY)) setActive(index); }}
+                onPointerDown={(event) => {
+                  if (!isPrimaryPointerEvent(event)) return;
+                  event.preventDefault();
+                  acceptSuggestion(item);
+                }}>
+                <span className="suggest-main">
+                  <span className="suggest-label">{parts.map((part, pIndex) => part.match ? <mark key={pIndex}>{part.text}</mark> : <Fragment key={pIndex}>{part.text}</Fragment>)}</span>
+                  <span className="suggest-desc">{item.description}</span>
+                </span>
+              </li>;
+            })}
+          </ul>
+          <footer>
+            <span><kbd className="kbd">↑↓</kbd> move</span>
+            <span><kbd className="kbd">Tab</kbd> accept</span>
+            <span><kbd className="kbd">⏎</kbd> {active !== null ? "accept" : "search"}</span>
+            <span><kbd className="kbd">Esc</kbd> close</span>
+          </footer>
+        </div>}
+      </div>
     </form>
     {offline && <p className="search-offline" id="search-off"><UiIcon name="alert" small />{SEARCH_WORDS.offline}</p>}
     {/* The row edits the field: its scope buttons and inserters are disabled while the field is. A label that holds a
@@ -257,7 +561,7 @@ export function SearchPage({ search, account, privileged, pacedUntil, offline, u
       {TERM_NAMES.map((name) => <button key={name} type="button" className="filter filter-field" aria-label={`Add ${name} filter`} disabled={offline} onClick={() => insert(name)}>{`${name}:`}</button>)}
       <div className="sortline"><QuerySyntax /></div>
     </div>
-    {search.check !== null && <p className="search-check" role="alert" data-search-check={search.check.kind}>{checkWords(search.check)}</p>}
+    {search.check !== null && <div id="search-check-msg"><p className="search-check" role="alert" data-search-check={search.check.kind}>{checkWords(search.check)}</p></div>}
     {done !== null && <p className="search-summary" data-search-summary="">Mode <strong>{MODE_WORDS[done.page.mode!]}</strong>{` ${done.page.automatic ? "(automatic)" : "(chosen)"} · ${countWords(done)} · ${scopeWords(done.page)}`}</p>}
     {notices.length > 0 && <div className="search-notices">{notices}</div>}
     <section className={`search-results${offline ? " is-stale" : ""}`} aria-label="Search results">

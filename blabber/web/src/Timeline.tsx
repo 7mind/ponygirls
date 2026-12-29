@@ -169,7 +169,7 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
   const shown = directOnly ? view.messages.filter((message) => message.to.length > 0 || message.seq === target) : view.messages;
   const pendingShown = directOnly ? pending.filter((entry) => entry.to.length > 0) : pending;
   const first = shown[0]?.seq ?? null, last = shown.at(-1)?.seq ?? null;
-  const before = useRef<{ first: number | null; last: number | null; height: number; top: number; positioned: boolean; pending: number }>({ first: null, last: null, height: 0, top: 0, positioned: false, pending: 0 });
+  const before = useRef<{ first: number | null; last: number | null; height: number; top: number; positioned: boolean; pending: number; directOnly: boolean }>({ first: null, last: null, height: 0, top: 0, positioned: false, pending: 0, directOnly });
   /** The sequences whose rows have been in the viewport of a visible tab (this generation of the room's data). */
   const seen = useRef(new Set<number>());
 
@@ -210,6 +210,8 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
       if (linked !== null) { linked.scrollIntoView({ block: "center" }); following.current = false; }
       else element.scrollTop = element.scrollHeight;
       previous.positioned = !view.loading;
+    } else if (previous.directOnly !== directOnly) {
+      if (following.current) element.scrollTop = element.scrollHeight;
     } else if (previous.first !== null && first !== null && first < previous.first) {
       // Older messages arrived above: the first visible message stays where it was.
       element.scrollTop = previous.top + (element.scrollHeight - previous.height);
@@ -223,7 +225,7 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
       if (following.current) element.scrollTop = element.scrollHeight;
       else setFresh((count) => count + shown.filter((message) => message.seq > previous.last!).length);
     }
-    before.current = { first, last, height: element.scrollHeight, top: element.scrollTop, positioned: previous.positioned, pending: pendingShown.length };
+    before.current = { first, last, height: element.scrollHeight, top: element.scrollTop, positioned: previous.positioned, pending: pendingShown.length, directOnly };
     observe();
     // Older pages are read until the view is filled or the start is reached: a view that cannot be scrolled (a short
     // page, or a filter that hides what was read) gets no scroll event to ask for them.

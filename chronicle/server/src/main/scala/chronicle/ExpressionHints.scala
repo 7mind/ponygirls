@@ -21,11 +21,14 @@ private[chronicle] trait ExpressionHintStore {
 }
 
 private[chronicle] object ExpressionHintVocabulary {
-  private val archive=List(HintField.After,HintField.Agent,HintField.Before,HintField.Branch,HintField.Format,HintField.Mode,HintField.Model,HintField.Producer,HintField.Project,HintField.Status,HintField.Tag,HintField.Tags,HintField.User,HintField.YoloProfile)
+  // Domain priority order so primary filters (status, project, tag, user, agent, branch) are never truncated
+  // ahead of secondary metadata or the redundant `tags` alias.
+  private val archive=List(HintField.Status,HintField.Project,HintField.Tag,HintField.User,HintField.Agent,HintField.Branch,HintField.After,HintField.Before,HintField.Mode,HintField.Model,HintField.Producer,HintField.Format,HintField.YoloProfile,HintField.Tags)
   def fields(target: ExpressionHintTarget): List[HintField] = target match {
     case _: ExpressionHintTarget.Archive => archive
-    case _: ExpressionHintTarget.ActivityCollectors => List(HintField.After,HintField.Before,HintField.Collector,HintField.Freshness,HintField.Phase)
-    case _: ExpressionHintTarget.ActivityJobs => (archive.filterNot(_==HintField.Mode)++List(HintField.Classification,HintField.Collector,HintField.Lease,HintField.Profile,HintField.Reason)).sortBy(_.name)
+    case _: ExpressionHintTarget.ActivityCollectors => List(HintField.Collector,HintField.Freshness,HintField.Phase,HintField.After,HintField.Before)
+    case _: ExpressionHintTarget.ActivityJobs =>
+      List(HintField.Status,HintField.Classification,HintField.Lease,HintField.Project,HintField.Collector,HintField.Reason,HintField.Tag,HintField.User,HintField.Agent,HintField.Branch,HintField.Profile,HintField.After,HintField.Before,HintField.Model,HintField.Producer,HintField.Format,HintField.YoloProfile,HintField.Tags)
   }
   def fixed(target: ExpressionHintTarget,field: HintField): Option[List[String]] = field match {
     case HintField.Agent => Some(List("main","subagent"))
@@ -75,7 +78,7 @@ private[chronicle] final class CorpusExpressionHintIndex(store: ExpressionHintSt
       case HintFocus.Field(prefix,binary,mode) =>
         val names=fields.filter(field => (field!=HintField.Mode || mode) && matching(field.name,prefix)).map(field => hint(ExpressionHintKind.Field,field.name,field.name+":"))
         val operators=(if(binary) List("AND","NOT","OR") else List("NOT")).filter(matching(_,prefix)).map(value => hint(ExpressionHintKind.Operator,value,value))
-        (names++operators).sortBy(value => (value.label,value.kind.toString))
+        if(binary && prefix.isEmpty) operators++names else names++operators
       case _: HintFocus.Value => selected.toList.flatMap { case (field,prefix) =>
         val values=ExpressionHintVocabulary.fixed(query.target,field).fold(corpus.values)(_.filter(matching(_,prefix)))
         values.flatMap { value => ExpressionHintVocabulary.literal(value) match {

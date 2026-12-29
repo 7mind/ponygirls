@@ -13,7 +13,10 @@ const shots = process.env.REINS_SHOTS_DIR ?? null;
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.txt': 'text/plain' };
 const server = createServer(async (request, response) => {
   const path = normalize(new URL(request.url, 'http://x').pathname);
-  const file = path === '/fixture.html' ? join(web, 'tests/fixture.html') : path.startsWith('/t/') ? join(compiled, path.slice(3)) : join(dist, path);
+  const file = path === '/fixture.html' ? join(web, 'tests/fixture.html')
+    : path.startsWith('/t/ui/') ? join(dist, 'assets', path.slice(3))
+    : path.startsWith('/t/') ? join(compiled, path.slice(3))
+    : join(dist, path);
   try { const body = await readFile(file); response.writeHead(200, { 'Content-Type': TYPES[extname(file)] ?? 'application/octet-stream' }); response.end(body); }
   catch { response.writeHead(404); response.end(); }
 });

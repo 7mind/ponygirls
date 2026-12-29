@@ -8,6 +8,7 @@ let
     fileset = fs.unions [
       ../../reins/integration
       ../../reins/generated/typescript
+      ../../reins/ui
       ../../reins/web/src
       ../../reins/web/tests
       ../../reins/web/tsconfig.json

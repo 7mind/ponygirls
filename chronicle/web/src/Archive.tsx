@@ -104,14 +104,14 @@ const plural = (count: bigint, noun: string) => `${count.toLocaleString()} ${nou
  * conversation whose page was opened from the list.
  */
 export function Archive({ connection, requests, stats, user, draft, setDraft, archive, setArchive, presentation, openSession, withdrawn }: { connection: ChronicleConnection; requests: ArchiveReadLane; stats: ManagerStats; user: UserInfo; draft: string; setDraft: (value: string) => void; archive: ArchiveState; setArchive: Dispatch<SetStateAction<ArchiveState>>; presentation: PresentationLinks; openSession: (route: Route) => void; withdrawn: (sessionId: string) => void }) {
-  const [refresh, setRefresh] = useState(0), [composing, setComposing] = useState(false);
+  const [refresh, setRefresh] = useState(0), [composing, setComposing] = useState(false), [suggestionsOpen, setSuggestionsOpen] = useState(false);
   const [readScope] = useState(() => Symbol('Archive mount')), mounted = useRef(true), timer = useRef<number | null>(null), input = useRef<HTMLInputElement>(null), main = useRef<HTMLElement>(null), sortline = useRef<HTMLDivElement>(null);
   const cache = useContext(RouteStateContext);
   if (cache === null) throw new Error('Archive requires a RouteStateContext provider');
   const chains = cache.read(ARCHIVE_CHAINS, ARCHIVE_CHAINS_INSTANCE), choices = useMemo(() => browserColumnChoices(window.localStorage, COLUMN_CHOICES_KEY), []), narrowChoices = useMemo(() => browserColumnChoices(window.localStorage, NARROW_COLUMN_CHOICES_KEY), []);
   const queryStamp = JSON.stringify([user.id, stats.generation, stats.activeId, archive.submitted, archive.sort, archive.direction, archive.preferRelevance]);
   const currentQuery = useRef(queryStamp); currentQuery.current = queryStamp;
-  const liveStamp = JSON.stringify([queryStamp, draft, composing]), currentLive = useRef(liveStamp); currentLive.current = liveStamp;
+  const liveStamp = JSON.stringify([queryStamp, draft, composing, suggestionsOpen]), currentLive = useRef(liveStamp); currentLive.current = liveStamp;
   const incomplete = incompleteExpression(draft);
   function cancelTimer() { if (timer.current !== null) { window.clearTimeout(timer.current); timer.current = null; } }
   function refreshArchive() { if (!requests.queued(readScope)) setRefresh(value => value + 1); }
@@ -120,10 +120,10 @@ export function Archive({ connection, requests, stats, user, draft, setDraft, ar
   useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; cancelTimer(); requests.cancel(readScope); }; }, [requests, readScope]);
   useEffect(() => {
     cancelTimer();
-    if (composing || incomplete || stats.activeId === null || draft === archive.submitted) return;
+    if (composing || incomplete || suggestionsOpen || stats.activeId === null || draft === archive.submitted) return;
     timer.current = window.setTimeout(() => { timer.current = null; if (mounted.current && currentLive.current === liveStamp) submit(draft); }, ARCHIVE_DEBOUNCE_MS);
     return cancelTimer;
-  }, [connection, requests, liveStamp, incomplete]);
+  }, [connection, requests, liveStamp, incomplete, suggestionsOpen]);
   const results = useSettledInfiniteResource<ArchiveRow, ArchiveResult, string>(chains, connection, stats, `${user.id}:${JSON.stringify([archive.submitted, archive.sort, archive.direction, archive.preferRelevance])}`, `${refresh}`, true, undefined, async cursor => {
     const query = new ArchiveQuery(archive.submitted, archive.sort, archive.direction, cursor, ARCHIVE_PAGE_SIZE, archive.preferRelevance);
     const result = await requests.request(readScope, () => mounted.current && currentQuery.current === queryStamp, () => read(connection, new Operation_Archive(query), value => value instanceof Result_Archive ? value.result : null));
@@ -144,6 +144,7 @@ export function Archive({ connection, requests, stats, user, draft, setDraft, ar
   const colgroup = <TableColumnGroup layout={table}/>;
   const relevanceOrdered = results.meta !== null && results.meta.relevanceOrdered, columnOrdered = !relevanceOrdered;
   const failed = results.error !== null && results.appendError === null;
+  const querySyntaxError = failed && archive.submitted.trim() !== '' && /\b(at character \d+|invalid|unknown field|expected|unterminated|unexpected|mode)\b/i.test(results.error ?? '');
   const sentinel = useInfiniteSentinel<HTMLDivElement>(results.hasMore && results.error === null, results.loadingMore || results.refreshing, results.loadMore);
   // Focus returns to the row last opened when the list is shown again (Back from its session page, a tab round trip): the
   // shell hides a retained view (`hidden` on an ancestor) and renders it again when it is shown. Showing the list ends the
@@ -201,7 +202,7 @@ export function Archive({ connection, requests, stats, user, draft, setDraft, ar
   const now = Date.now();
   return <main className="archive-view" aria-label="Archive" ref={main}>
     <div className="viewbar archive-viewbar">
-      <QueryBar inputRef={input} label="Archive search" placeholder={PLACEHOLDER} value={draft} applied={archive.submitted} change={change} submit={submit} disabled={stats.activeId === null} completion={{ connection, stats, owner: user.id, target: new ExpressionHintTarget_Archive() }} compositionChange={compositionChange} composing={composing} submission="live"/>
+      <QueryBar inputRef={input} label="Archive search" placeholder={PLACEHOLDER} value={draft} applied={archive.submitted} change={change} submit={submit} disabled={stats.activeId === null} invalid={querySyntaxError} onSuggestionsOpenChange={setSuggestionsOpen} completion={{ connection, stats, owner: user.id, target: new ExpressionHintTarget_Archive() }} compositionChange={compositionChange} composing={composing} submission="live"/>
       <div className="viewbar-meta" role="status" aria-label="Archive status">{counter}</div>
       <PresentationSwitch current="list" links={{ list: presentation.list, cards }}/>
       <button type="button" className="btn btn-ghost btn-icon" aria-label="Refresh archive" title="Refresh" onClick={refreshArchive}><Icon name="refresh" small={false}/></button>
@@ -214,7 +215,7 @@ export function Archive({ connection, requests, stats, user, draft, setDraft, ar
       </div></>}
       <SyntaxHelp extra={boundedHelp} reader={stats.archiveReader}/>
     </div>}/>
-    {failed && <div className="page archive-notice"><div className="notice notice-danger" role="alert"><Icon name="alert" small={false}/><div><div className="notice-title">Conversations could not be loaded</div>{results.error} No fallback search was used.<div className="notice-actions"><button type="button" className="btn btn-sm" onClick={refreshArchive}>Retry</button><button type="button" className="btn btn-sm btn-ghost" onClick={showConnection}>Connection details</button></div></div></div></div>}
+    {failed && <div className="page archive-notice"><div className="notice notice-danger" role="alert"><Icon name="alert" small={false}/><div><div className="notice-title">{querySyntaxError ? 'Invalid search expression' : 'Conversations could not be loaded'}</div>{results.error}{querySyntaxError ? '' : ' No fallback search was used.'}<div className="notice-actions">{querySyntaxError ? <button type="button" className="btn btn-sm" onClick={showSyntax}>Show search syntax</button> : <><button type="button" className="btn btn-sm" onClick={refreshArchive}>Retry</button><button type="button" className="btn btn-sm btn-ghost" onClick={showConnection}>Connection details</button></>}</div></div></div></div>}
     {results.updateAvailable && <div className="update-pill"><button type="button" onClick={results.applyUpdates}><Icon name="arrow-up" small={true}/>Updates available · show latest</button></div>}
     {/* The frame and table stay mounted through a load error (hidden table): the column layout observes and measures them. */}
     <ScrollAnchor><div className="archive-table-frame" ref={table.container} data-scroll-container="">

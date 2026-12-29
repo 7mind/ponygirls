@@ -312,6 +312,7 @@ await check("caret-aware completion supports keyboard, pointer, dismissal and IM
   const before=await page.evaluate(()=>window.__ux.readCommands.length);
   await query.fill('ac');
   await page.locator('#query-suggestions [role=option]').first().waitFor();
+  await query.press('ArrowDown');
   await query.press('Enter');
   assert.equal(await query.inputValue(),'access:');
   assert.equal(await page.evaluate(()=>document.querySelector('#filter-text').selectionStart),7);
@@ -366,17 +367,17 @@ await check("a suggestion is preselected only when it completes the typed term: 
   await options.first().waitFor();
   await query.press('ArrowUp');
   assert.equal(await query.getAttribute('aria-activedescendant'),await options.last().getAttribute('id'));
-  assert.deepEqual(await selected(),['text:']);
+  assert.deepEqual(await selected(),['direction:']);
   await query.press('ArrowDown');
   assert.equal(await query.getAttribute('aria-activedescendant'),await options.first().getAttribute('id'));
   assert.deepEqual(await selected(),['access:']);
   await query.press('Enter');
   assert.equal(await query.inputValue(),'mode:catalogue ux-record- access:','Enter inserts the suggestion the reader chose');
-  // A field's colon preselects the first of its values; the beginning of a field name preselects that field.
+  // A field's colon preselects the first of its values; bare field prefixes do NOT hijack Enter.
   assert.deepEqual(await selected(),['internal']);
   await query.fill('ac');
-  assert.deepEqual(await selected(),['access:']);
-  assert.equal(await query.getAttribute('aria-activedescendant'),await options.first().getAttribute('id'));
+  assert.deepEqual(await selected(),[]);
+  assert.equal(await query.getAttribute('aria-activedescendant'),null);
   // The caret inside a term: a suggestion would replace the value after it. None is preselected, Enter applies the term.
   await query.fill('access:public');
   await query.evaluate(node=>{node.setSelectionRange(7,7);node.dispatchEvent(new Event('select'));});

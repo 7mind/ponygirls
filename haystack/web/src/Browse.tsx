@@ -127,8 +127,8 @@ function SkeletonCell({ shape }: { shape: Skeleton }) {
   }
 }
 
-/** The query with every diagnostic span marked, and one caret line per diagnostic (mockup "invalid"). */
-function QueryDiagnostics({ query, diagnostics }: { query: string; diagnostics: readonly Diagnostic[] }) {
+/** The query with every diagnostic span marked, and clickable diagnostic items that jump to the offending UTF-16 span. */
+function QueryDiagnostics({ id, query, diagnostics, onSelect }: { id?: string; query: string; diagnostics: readonly Diagnostic[]; onSelect?: (start: number, end: number) => void }) {
   const marked = (index: number) => diagnostics.some((d) => index >= d.start && index < Math.max(d.end, d.start + 1));
   const segments: Array<{ text: string; marked: boolean }> = [];
   // A span at the end of the query marks the position after it.
@@ -138,10 +138,12 @@ function QueryDiagnostics({ query, diagnostics }: { query: string; diagnostics: 
     if (last !== undefined && last.marked === marked(index)) last.text += text[index];
     else segments.push({ text: text[index]!, marked: marked(index) });
   }
-  return <div className="query-diag">
+  return <div id={id} className="query-diag">
     <div aria-hidden="true">{segments.map((segment, index) => segment.marked ? <span key={index} className="diag-span">{segment.text}</span> : segment.text)}</div>
     <ul className="diag-caret" aria-label="Search errors">{diagnostics.map((d, index) => <li key={index}>
-      <span aria-hidden="true">{" ".repeat(d.start)}^ </span>position {d.start + 1}: {d.message}</li>)}</ul>
+      <span>position {d.start + 1}: {d.message}</span>
+      {onSelect !== undefined && <button type="button" className="link-button diag-jump" onClick={() => onSelect(d.start, Math.max(d.end, d.start))}>Select span</button>}
+    </li>)}</ul>
   </div>;
 }
 
@@ -228,7 +230,10 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
   const settledLoad = useRef(0);
   // A submitted query the server's analyzer rejected: it is not applied, the list keeps the applied query's rows.
   const [rejected, setRejected] = useState<{ query: string; diagnostics: Diagnostic[] } | null>(null);
+  const [shortcutError, setShortcutError] = useState<string | null>(null);
+  const [analyzing, setAnalyzing] = useState(false);
   const validation = useRef(0);
+  const diagId = useId();
   const anchor = useRef<Anchor | null>(null);
   const section = useRef<HTMLElement>(null);
   const kept = useRef(new Map<string, Kept>());
@@ -503,9 +508,11 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
     // A submission the reader has navigated away from (a record, another list) is dropped.
     const from = location.hash;
     const current = () => check === validation.current && location.hash === from;
+    setAnalyzing(true);
     let result: { valid: boolean; diagnostics: Diagnostic[] };
     try { result = await api.findAnalyze(query); }
     catch (err) {
+      if (current()) setAnalyzing(false);
       if (!current()) return;
       if (err instanceof AuthError) { onAuthLost(); return; }
       // The search reports what the analyzer could not.
@@ -513,25 +520,37 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
       return;
     }
     if (!current()) return;
-    if (result.valid) apply(state);
+    setAnalyzing(false);
+    if (result.valid) { setRejected(null); apply(state); }
     else setRejected({ query, diagnostics: result.diagnostics });
   }
 
   function changeDraft(next: string) {
-    setRejected(null);
+    setShortcutError(null);
+    if (next.trim() === "") setRejected(null);
     setQuery(next);
   }
 
-  function editDraft(next: string | null) {
-    if (next === null) return;
-    editedByShortcut.current = true;
+  function editDraft(next: string | null, focusInput: boolean) {
+    if (next === null) {
+      setShortcutError("Complete the current quote, group or operator before applying a filter shortcut.");
+      return;
+    }
+    setShortcutError(null);
+    if (focusInput) editedByShortcut.current = true;
     changeDraft(next);
+  }
+
+  function selectDiagnosticSpan(start: number, end: number) {
+    if (queryInput.current === null) return;
+    queryInput.current.focus({ preventScroll: true });
+    queryInput.current.setSelectionRange(Math.min(start, query.length), Math.min(end, query.length));
   }
 
   /** A field inserter: the field's prefix as the next term of the draft; for a draft that holds a directive, `mode:` inserts nothing and selects its value. */
   function insertField(field: string) {
     const held = field === DIRECTIVE_FIELD ? directiveValueRange(query) : null;
-    if (held === null) { editDraft(appendField(query, field)); return; }
+    if (held === null) { editDraft(appendField(query, field), true); return; }
     if (queryInput.current === null) return;
     queryInput.current.focus({ preventScroll: true });
     queryInput.current.setSelectionRange(held.start, held.end);
@@ -616,17 +635,17 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
       if (composing.current) return;
       void submit();
     }}>
-      <QueryInput value={query} draft={draft && rejected === null} inputRef={queryInput} onChange={changeDraft} onAuthLost={onAuthLost} onCompositionChange={(state) => { composing.current = state; }}>
-        <button className="btn btn-primary" type="submit" disabled={migration}
+      <QueryInput value={query} draft={draft && rejected === null} invalid={rejected !== null || diagnostics.length > 0} errorId={rejected !== null || diagnostics.length > 0 ? diagId : undefined} inputRef={queryInput} onChange={changeDraft} onAuthLost={onAuthLost} onCompositionChange={(state) => { composing.current = state; }}>
+        <button className="btn btn-primary" type="submit" disabled={migration || analyzing}
           onPointerDownCapture={(event) => { blockedSearchPointer.current = composing.current; if (composing.current) event.preventDefault(); }}
-          onClickCapture={(event) => { if (composing.current || blockedSearchPointer.current) { event.preventDefault(); event.stopPropagation(); } blockedSearchPointer.current = false; }}>Search</button>
+          onClickCapture={(event) => { if (composing.current || blockedSearchPointer.current) { event.preventDefault(); event.stopPropagation(); } blockedSearchPointer.current = false; }}>{analyzing ? "Checking…" : "Search"}</button>
       </QueryInput>
       <div className="viewbar-meta" role="status" aria-live="polite">{counter}</div>
       <PresentationSwitch view={view} applied={applied.current} place="hide-sm" />
     </form>
     <div className="filterbar" role="group" aria-label="Filter shortcuts">
       {toggles(userId).map(({ label, term }) => <button key={term} type="button" className="filter" aria-pressed={hasConjunct(query, term)} title={term}
-        disabled={migration} onClick={() => editDraft(toggleConjunct(query, term))}>{label}</button>)}
+        disabled={migration} onClick={() => editDraft(toggleConjunct(query, term), true)}>{label}</button>)}
       <span className="filter-divider hide-sm" aria-hidden="true" />
       {FIELD_INSERTERS.map(({ field, hide }) => <button key={field} type="button" className={`filter filter-field ${hide}`} aria-label={`Add ${field} filter`}
         disabled={migration} onClick={() => insertField(field)}>{field}:</button>)}
@@ -636,13 +655,14 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
         {!cards && line !== null && <><span aria-hidden="true">Order</span><div className="segmented" role="group" aria-label="Result order">
           <button type="button" aria-pressed={order.kind === "relevance"} onClick={() => { if (order.kind !== "relevance") changeOrder(BY_RELEVANCE); }}>Relevance</button>
           {order.kind === "column"
-            ? <button type="button" aria-pressed="true">{columnName(order.sort.field)} <span aria-hidden="true">{order.sort.direction === "asc" ? "↑" : "↓"}</span></button>
+            ? <button type="button" aria-pressed="true" aria-label={`${columnName(order.sort.field)}, ${order.sort.direction === "asc" ? "ascending" : "descending"}; activate to reverse`} onClick={() => changeSort(order.sort.field)}>{columnName(order.sort.field)} <span aria-hidden="true">{order.sort.direction === "asc" ? "↑" : "↓"}</span></button>
             : <button type="button" aria-pressed="false" onClick={() => changeOrder({ kind: "column", sort: DEFAULT_SORT })}>Modified</button>}
         </div></>}
         {/* At phone widths the switch stands here and scrolls away with the row: the sticky view bar keeps its width for the query. */}
         <PresentationSwitch view={view} applied={applied.current} place="show-sm" />
         <button type="button" className="link-button" aria-haspopup="dialog" aria-controls={syntaxOpen ? syntaxId : undefined} onClick={() => setSyntaxOpen(true)}>Query syntax</button>
       </div>
+      {shortcutError !== null && <p className="field-error" role="alert">{shortcutError}</p>}
     </div>
     {answer !== null && line !== null && <p className="retrieve-summary" data-effective-mode={answer.mode}>Mode <strong>{line.mode}</strong> ({line.origin}) · {line.rule}</p>}
     {cards && answer !== null && line === null && found.length > 0 && <p className="retrieve-summary">No search text: ordered by Modified, newest first</p>}
@@ -650,14 +670,14 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
       <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
         <div className="notice-title">{INVALID_QUERY}</div>
         The query was not applied; the list below still shows the previous query.
-        <QueryDiagnostics query={rejected.query} diagnostics={rejected.diagnostics} />
+        <QueryDiagnostics id={diagId} query={rejected.query} diagnostics={rejected.diagnostics} onSelect={selectDiagnosticSpan} />
       </div></div>
     </div>}
     {firstFailure !== null && (migration || diagnostics.length > 0) && <div className="inline-notice">
       <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
         {migration ? firstFailure.message : <>
           <div className="notice-title">{INVALID_QUERY}</div>
-          <QueryDiagnostics query={appliedQuery} diagnostics={diagnostics} />
+          <QueryDiagnostics id={diagId} query={appliedQuery} diagnostics={diagnostics} onSelect={selectDiagnosticSpan} />
         </>}
       </div></div>
     </div>}
@@ -701,7 +721,7 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
         <p>The same query language as Browse. Text is searched by words and by meaning (hybrid) unless the query says <code>mode:lexical</code> or <code>mode:semantic</code>.</p>
         {/* An example fills the query bar: Enter or Search applies it. */}
         <div className="row row-wrap retrieve-examples">{EXAMPLES.map((example) => <button key={example} type="button" className="filter filter-field"
-          onClick={() => editDraft(example)}>{example}</button>)}</div>
+          onClick={() => editDraft(example, true)}>{example}</button>)}</div>
       </div>}
       {emptyState}
       {foot}

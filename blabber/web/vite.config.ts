@@ -14,6 +14,8 @@ function sharedRoot(variable: string, fallback: string): string {
 
 /** The shared account module, Models view and design system, served in development and emitted beside the bundle (as
  * Haystack's). */
+const UI_WEB_MODULES = new Set(["ui-web/query-combobox.js", "ui-web/overlay-menu.js"]);
+
 function sharedAssets(): Plugin {
   const account = sharedRoot("ACCOUNT_WEB_ROOT", "../../shared/account-web/");
   const models = sharedRoot("MODELS_WEB_ROOT", "../../shared/models-web/");
@@ -29,12 +31,21 @@ function sharedAssets(): Plugin {
     file(ui, "tokens.css", "ui/tokens.css", "text/css"),
     file(ui, "components.css", "ui/components.css", "text/css"),
     file(ui, "theme-init.js", "ui/theme-init.js", "text/javascript"),
+    file(ui, "query-combobox.js", "ui/query-combobox.js", "text/javascript"),
+    file(ui, "overlay-menu.js", "ui/overlay-menu.js", "text/javascript"),
     file(ui, "fonts/InterVariable.woff2", "ui/fonts/InterVariable.woff2", "font/woff2"),
     file(ui, "fonts/LICENSE.txt", "ui/fonts/LICENSE.txt", "text/plain"),
     { name: "ui/icons.svg", contentType: "image/svg+xml", read: async () => (await import(pathToFileURL(join(ui, "icons.js")).href) as IconModule).iconSprite() },
   ];
   return {
     name: "shared-assets",
+    resolveId(source) { return UI_WEB_MODULES.has(source) ? `\0${source}` : null; },
+    load(id) {
+      if (!id.startsWith("\0ui-web/")) return null;
+      const source = join(ui, id.slice("\0ui-web/".length));
+      this.addWatchFile(source);
+      return readFileSync(source, "utf8");
+    },
     configureServer(server) {
       server.middlewares.use((request, response, next) => {
         const name = new URL(request.url!, "http://localhost").pathname.slice(1);

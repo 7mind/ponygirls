@@ -4,6 +4,7 @@
 // Pages ask for a toast with document.dispatchEvent(new CustomEvent('manure:toast', { detail: message })).
 
 const ICONS_URL = new URL('./ui/icons.js', import.meta.url).href;
+const OVERLAY_URL = new URL('./ui/overlay-menu.js', import.meta.url).href;
 const TOAST_EVENT = 'manure:toast';
 const TOAST_MS = 3000;
 const MINUTE = 60;
@@ -14,7 +15,7 @@ const THEME_ICONS = { light: 'sun', dark: 'moon' };
 // The only extra classes a placeholder may pass on to its icon.
 const ICON_CLASSES = new Set(['icon-sm']);
 
-const { icon, ICON_NAMES } = await import(ICONS_URL);
+const [{ icon, ICON_NAMES }, { clampAnchoredPanel, handleMenuKeydown }] = await Promise.all([import(ICONS_URL), import(OVERLAY_URL)]);
 
 /** Placeholders never reach markup: the icon is parsed from the shared set's own markup for a known name,
  * and only allowlisted classes are copied through the DOM. Uploaded documents cannot carry data-icon
@@ -81,7 +82,13 @@ function themeMenu() {
     const open = menu.hidden;
     menu.hidden = !open;
     button.setAttribute('aria-expanded', String(open));
-    if (open) (items.find(item => item.getAttribute('aria-checked') === 'true') || items[0]).focus();
+    if (open) {
+      clampAnchoredPanel(menu, button);
+      (items.find(item => item.getAttribute('aria-checked') === 'true') || items[0]).focus();
+    }
+  });
+  menu.addEventListener('keydown', event => {
+    handleMenuKeydown(event, menu, { onClose: () => close(false), returnFocusTo: button });
   });
   for (const item of items) item.addEventListener('click', () => {
     document.dispatchEvent(new CustomEvent('ui:theme-choice', { detail: item.dataset.themeSet }));

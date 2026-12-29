@@ -183,7 +183,7 @@ export function McpTester({ tester }: { tester: McpTesterState }) {
         <section className="card">
           <div className="card-head"><h2>Fresh prompt</h2><span className="xs muted">{bytes === null ? 'Invalid Unicode scalar input' : `${bytes} / ${MAX_PROMPT_BYTES} UTF-8 bytes`}</span></div>
           <form className="card-body stack" onSubmit={event => { event.preventDefault(); void tester.run(); }}>
-            <textarea id={promptId} className="textarea" value={tester.prompt} onChange={event => tester.setPrompt(event.target.value)} rows={4} disabled={tester.starting} aria-label="Fresh prompt" placeholder="Ask something the archive should be able to answer, e.g. “Where did we decide the retry cap for the uploader?”"/>
+            <textarea id={promptId} className="textarea" value={tester.prompt} onChange={event => tester.setPrompt(event.target.value)} onKeyDown={event => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !running && !blocked && bytes !== null && bytes <= MAX_PROMPT_BYTES && tester.prompt.trim().length > 0) { event.preventDefault(); void tester.run(); } }} rows={4} disabled={tester.starting} aria-label="Fresh prompt" placeholder="Ask something the archive should be able to answer, e.g. “Where did we decide the retry cap for the uploader?”"/>
             <div className="form-actions">
               {running
                 ? <button type="button" className="btn btn-danger-quiet" disabled={tester.cancelling || tester.starting || !tester.connected} onClick={() => void tester.cancel()}>{tester.cancelling ? 'Requesting cancel…' : 'Request cancellation'}</button>
