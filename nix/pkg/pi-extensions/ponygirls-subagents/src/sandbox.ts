@@ -22,7 +22,7 @@ import { accessSync, constants, existsSync, readFileSync, readdirSync, realpathS
 import type { Writable } from "node:stream";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { err } from "./errors.ts";
-import { verifyOwnership } from "./process-identity.ts";
+import { observeChild, type ProcessIdentity, verifyOwnership } from "./process-identity.ts";
 import type { AccessDirectory } from "../../child-context/contract.ts";
 
 /** The restricted filesystem view of one sandboxed tool job. */
@@ -243,7 +243,7 @@ export function resolveRuntimeRoots(explicit: string[]): string[] {
   return [...roots];
 }
 
-/** Signal an owned process group or just the launcher of a foreground sandbox job. */
+/** Signal an owned process group or just the launcher. */
 function signalJob(child: ChildProcess, signal: NodeJS.Signals, processGroup: boolean): void {
   try {
     if (processGroup && child.pid !== undefined) process.kill(-child.pid, signal);
@@ -315,17 +315,29 @@ function namespaceStopped(info: string): boolean {
   return pid !== null && verifyOwnership(pid, null) === "dead";
 }
 
+interface NamespaceInit {
+  pid: number;
+  identity: ProcessIdentity;
+}
+
+function killNamespaceInit(init: NamespaceInit): void {
+  if (verifyOwnership(init.pid, init.identity) !== "live-match") return;
+  try { process.kill(init.pid, "SIGKILL"); }
+  catch { /* Only observed death confirms the stop. */ }
+}
+
 function runTaskProcess(
   file: string, args: string[], spawnOpts: { cwd: string | undefined; env: Record<string, string> | undefined },
   operationId: string, host: boolean, stream: TaskStream,
 ): Promise<ToolJobResult> {
   return new Promise((resolve) => {
-    // setsid here, not inside bwrap: init must stay in the launcher's group
-    // even before --die-with-parent is armed. The last pipe holds --block-fd.
+    // bwrap init stays in this private group until it reads --block-fd (even EOF),
+    // then calls setsid and forks the command before arming --die-with-parent.
     const child = spawn(file, args, { ...spawnOpts, detached: true,
       stdio: host ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", "pipe", "pipe"] });
     let info = "";
     let ready = host;
+    let released: NamespaceInit | undefined;
     let stopping = false;
     let fault = "";
     let exited = false;
@@ -350,14 +362,15 @@ function runTaskProcess(
     };
     const bound = () => {
       if (!done) deadline ??= setTimeout(() => {
-        if (!host && !exited) signalJob(child, "SIGKILL", true);
+        if (!host && !exited) signalJob(child, "SIGKILL", !released);
         finish(false);
       }, TASK_STOP_BOUND_MS);
     };
     const stop = () => {
       stopping = true;
       bound();
-      if (ready && !exited) signalJob(child, "SIGKILL", true);
+      if (released) killNamespaceInit(released);
+      if ((host || released) && !exited) signalJob(child, "SIGKILL", host);
     };
     child.once("spawn", stream.launched);
     child.once("error", (e) => {
@@ -365,25 +378,34 @@ function runTaskProcess(
       if (child.pid === undefined) finish(true); // No launcher or namespace was created.
       else bound();
     });
-    if (child.pid === undefined) return;
+    const launcherPid = child.pid;
+    if (launcherPid === undefined) return;
     if (!host) {
       bound();
       const report = child.stdio[BWRAP_INFO_FD]!;
       const barrier = child.stdio[BWRAP_BARRIER_FD] as Writable;
       report.on("data", (data: Buffer) => { info += data.toString(); });
-      report.once("error", stop);
+      report.once("error", () => {
+        if (!done && !exited && !released) {
+          stopping = true;
+          signalJob(child, "SIGKILL", true);
+        }
+      });
       // Setup failure can close the barrier while the launcher is reporting its own exit code.
       barrier.once("error", bound);
       report.once("end", () => {
         if (done) return;
-        ready = namespacePid(info) !== null;
+        const pid = namespacePid(info);
+        ready = pid !== null;
         if (closed) return confirm();
         if (exited) return;
-        if (!ready) return signalJob(child, "SIGKILL", true);
-        // Closing the barrier would also release it. Kill before closing on abort.
-        if (stopping) return stop();
+        if (pid === null) return signalJob(child, "SIGKILL", true);
+        const identity = observeChild(pid, launcherPid);
+        if (identity === "dead") return; // Let the launcher report its own setup failure.
+        if (identity === "unknown" || stopping) return signalJob(child, "SIGKILL", true);
         clearTimeout(deadline);
         deadline = undefined;
+        released = { pid, identity };
         barrier.end("1");
       });
     }
@@ -409,7 +431,8 @@ function runTaskProcess(
     child.once("exit", () => {
       exited = true;
       bound();
-      signalJob(child, "SIGKILL", true);
+      if (!released) signalJob(child, "SIGKILL", true);
+      else if (!stopping && !done) killNamespaceInit(released);
       if (host && !done) confirm();
     });
     child.once("close", () => {
@@ -585,7 +608,8 @@ export class BwrapToolExecutor implements ToolExecutor {
       "--unshare-net",
       "--unshare-cgroup-try",
       "--die-with-parent",
-      ...(task ? ["--block-fd", String(BWRAP_BARRIER_FD)] : ["--new-session"]),
+      "--new-session",
+      ...(task ? ["--block-fd", String(BWRAP_BARRIER_FD)] : []),
       "--clearenv",
       "--proc", "/proc",
       "--dev", "/dev",

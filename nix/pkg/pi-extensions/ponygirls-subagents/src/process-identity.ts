@@ -27,7 +27,7 @@ function valid(identity: ProcessIdentity): boolean {
   return typeof identity.bootId === "string" && BOOT_UUID.test(identity.bootId) && typeof identity.starttime === "string" && BIRTH.test(identity.starttime);
 }
 
-function observe(pid: number): Observation {
+function observe(pid: number, expectedParent?: number): Observation {
   if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) return "unknown";
   try {
     let identity: ProcessIdentity;
@@ -46,6 +46,7 @@ function observe(pid: number): Observation {
       const starttime = rest[STAT_STARTTIME_INDEX] ?? "";
       if (!/^\d+$/.test(starttime) || !/^[RSDZTtXxKWPI]$/.test(rest[0] ?? "")) return "unknown";
       if (rest[0] === "Z" || rest[0] === "X" || rest[0] === "x") return "dead";
+      if (expectedParent !== undefined && rest[1] !== String(expectedParent)) return "unknown";
       identity = { bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(), starttime };
     } else return "unknown";
     return valid(identity) ? identity : "unknown";
@@ -54,6 +55,11 @@ function observe(pid: number): Observation {
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return "dead"; }
     return "unknown";
   }
+}
+
+/** Check parentage in the same Linux stat snapshot as the child's start time. */
+export function observeChild(pid: number, parentPid: number): Observation {
+  return process.platform === "linux" ? observe(pid, parentPid) : "unknown";
 }
 
 export function readProcessIdentity(pid: number): ProcessIdentity | null {
