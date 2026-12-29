@@ -265,7 +265,8 @@ for (const identity of ["wrong parent", "changed start time", "match"] as const)
   const kill = t.mock.method(process, "kill");
   syncBuiltinESMExports();
   try {
-    const task = await launch(captureFailure ? ": > started" : `echo ready; exec "${resolveExe("sleep")}" 5`);
+    // Keep bash live until the stop: resolving Nix's sleep symlink can execute the multicall binary as coreutils.
+    const task = await launch(captureFailure ? ": > started" : "echo ready; while (( SECONDS < 5 )); do :; done");
     if (!captureFailure) {
       await Promise.race([started.promise, task.committed]);
       assert.equal(task.runner.evidence, null);
