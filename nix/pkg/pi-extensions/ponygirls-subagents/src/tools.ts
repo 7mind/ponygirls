@@ -13,7 +13,7 @@
  */
 
 import { MAX_NOTES, MAX_OPEN_ITEMS, MAX_OPEN_TEXT, MAX_STATEMENT_BYTES, OPEN_KINDS } from "./structured-result.ts";
-import { MAX_SCOPE_PATTERNS, MAX_SCOPE_PATTERN_BYTES, pathMatcher } from "./scope.ts";
+import { MAX_SCOPE_PATTERNS, MAX_SCOPE_PATTERN_BYTES, MAX_SCOPE_REF_BYTES, pathMatcher } from "./scope.ts";
 import { isDigestSpec } from "../../task-digest/index.ts";
 import { err } from "./errors.ts";
 import type { SupervisorPolicy } from "./policy.ts";
@@ -384,7 +384,9 @@ export function gateParameters<S>(T: TypeBuilder<S>, ceiling: number): S {
   return T.Object({
     ...reviewProperties(T, true),
     maxRounds: T.Optional(T.Union([T.Integer({ minimum: 1 }), T.Null()], { description: "Review rounds (default 3; null: unlimited if policy allows)" })),
-    enforceScope: T.Optional(T.Object({ ref: T.Optional(T.String()) }, {
+    enforceScope: T.Optional(T.Object({
+      ref: T.Optional(T.String({ description: `Git ref name or full commit ID, at most ${MAX_SCOPE_REF_BYTES} UTF-8 bytes.` })),
+    }, {
       additionalProperties: false, description: "Fail the scope check on changes outside a Git writer’s scope since its base (or merge base with ref), without limiting writes.",
     })),
     checks: T.Optional(T.Array(T.Object({

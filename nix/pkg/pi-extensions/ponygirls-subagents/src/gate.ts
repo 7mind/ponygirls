@@ -20,7 +20,7 @@ import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } fro
 import type { StreamedCheckResult } from "./broker.ts";
 import type { ReviewCopyReport } from "./review-copy.ts";
 import { hookDetail, hookResult, noExit, type OnPassedResult } from "./on-passed.ts";
-import { SCOPE_CHECK_ID, validScopeRef, type ScopePolicy, type ScopeSnapshot } from "./scope.ts";
+import { MAX_SCOPE_REF_BYTES, SCOPE_CHECK_ID, validScopeRef, type ScopePolicy, type ScopeSnapshot } from "./scope.ts";
 import type { CandidateCommit } from "./workspace.ts";
 import { fitsReviewPrompt, quoteReviewField, recheckPrompt, type Evaluation, type ReviewInput, type ReviewSnapshot } from "./recheck.ts";
 import type { RunStore } from "./store.ts";
@@ -365,7 +365,7 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
       return { ok: false, error: err("INVALID", "gate.enforceScope accepts only an optional ref") };
     }
     if (policy.ref !== undefined && (typeof policy.ref !== "string" || !validScopeRef(policy.ref))) {
-      return { ok: false, error: err("INVALID", "enforceScope.ref must be a Git ref name or full commit id") };
+      return { ok: false, error: err("INVALID", `enforceScope.ref must be a Git ref name or full commit id, at most ${MAX_SCOPE_REF_BYTES} UTF-8 bytes`) };
     }
     enforceScope = policy.ref === undefined ? {} : { ref: policy.ref };
   }

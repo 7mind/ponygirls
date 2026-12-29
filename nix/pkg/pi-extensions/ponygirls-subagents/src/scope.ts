@@ -65,12 +65,13 @@ export function validateScope(raw: unknown): string[] {
 }
 
 export const SCOPE_CHECK_ID = "scope";
+export const MAX_SCOPE_REF_BYTES = 1024;
 export interface ScopePolicy { ref?: string }
 export interface ScopeSnapshot { head: string; base: string }
 
 /** Git refname rules, without revision syntax or a subprocess at registration. */
 export function validScopeRef(ref: string): boolean {
-  return ref.length > 0 && ref !== "@" && !ref.startsWith("-") && !ref.endsWith(".") &&
+  return ref.length > 0 && Buffer.byteLength(ref) <= MAX_SCOPE_REF_BYTES && ref !== "@" && !ref.startsWith("-") && !ref.endsWith(".") &&
     !ref.includes("..") && !ref.includes("@{") && !/[\x00-\x20\x7f~^:?*\[\\]/.test(ref) && ref.isWellFormed() &&
     ref.split("/").every(part => part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock"));
 }

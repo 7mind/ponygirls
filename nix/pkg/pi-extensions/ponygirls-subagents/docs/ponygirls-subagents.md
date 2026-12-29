@@ -554,6 +554,7 @@ writer's shell or the later facts record. It compares with the allocation
 commit by default. To exclude changes merged from another line, use
 `enforceScope: {ref: "refs/heads/main"}`. Supply a full ref, an unambiguous
 short branch or tag name, or a full commit ID, not a revision expression.
+The ref may be at most 1024 UTF-8 bytes.
 The helper takes Git's merge base with HEAD and reports if Git chose among
 several. Choose a separate integration line: if the ref points to HEAD or
 a descendant (for example, the writer's own branch), the merge base is HEAD

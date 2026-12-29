@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OBSERVATION_DEADLINE_MS, ProcessWorkspaceObserver, type WorkspaceFacts } from "../src/observations.ts";
 import test, { type TestContext } from "node:test";
+import { MAX_SCOPE_REF_BYTES } from "../src/scope.ts";
 import { InMemoryRunStore } from "../src/store.ts";
 import { GitWorkspaceManager } from "../src/workspace.ts";
 import { approve, gateSpec, mkSup, terminals } from "./ctl-worker.ts";
@@ -52,6 +53,16 @@ test("scope gates reject unusable workspaces, id collisions and revision express
   }
   await assert.rejects(h.sup.spawn("governor", { ...scoped, gate: { ...gate, checks: [command] } }, "spawn"), /INVALID/);
   assert.deepEqual(h.sup.list("governor"), []);
+});
+
+test("scope ref registration accepts the byte limit but rejects one extra byte before allocation", async t => {
+  const { sup } = fixture(t);
+  const spawn = (ref: string) => sup.spawn("governor", { ...writer, scope: [], gate: { ...gate, enforceScope: { ref } } }, "spawn");
+  const prefix = "refs/heads/é";
+  const ref = prefix + "a".repeat(MAX_SCOPE_REF_BYTES - Buffer.byteLength(prefix));
+  await assert.rejects(spawn(ref + "a"), /INVALID/);
+  assert.deepEqual(sup.list("governor"), []);
+  await spawn(ref);
 });
 
 test("legacy scope command evidence is byte-identical; followup and retry cannot add enforcement without a scope", async t => {
