@@ -79,6 +79,8 @@ class ProcessRunner:
                             return ProbeError.INTERRUPTED
                         if selector.select(min(remaining, MAX_WAIT_SECONDS)) and not read(OUTPUT_BYTES):
                             selector.unregister(fd)
+                    if self._clock.now() >= until:
+                        return ProbeError.TIMEOUT
             finally:
                 _kill_group(process.pid)
                 process.wait()

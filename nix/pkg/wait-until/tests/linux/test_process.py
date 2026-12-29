@@ -57,7 +57,7 @@ if os.fork() == 0:
             f.write(b'.')
             time.sleep(0.01)
     os._exit(0)
-while not path.exists() and time.monotonic() < end:
+while (not path.exists() or not path.stat().st_size) and time.monotonic() < end:
     time.sleep(0.01)
 if sys.argv[2] == 'hang':
     time.sleep(6)
@@ -119,6 +119,38 @@ print("done")
         self.assertGreaterEqual(record["elapsed_seconds"], 1)
         self.assertLess(record["elapsed_seconds"], 2)
 
+    def wait_for_heartbeat(self, path):
+        end = time.monotonic() + 2
+        while time.monotonic() < end:
+            if path.exists() and path.stat().st_size:
+                return
+            time.sleep(0.01)
+        self.fail("probe did not start writing")
+
+    def test_success_first_seen_after_deadline_is_blind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ready"
+            probe = python('import pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text("ready"); time.sleep(1.2)', str(path))
+            cmd = [COMMAND, *REHEARSE, *EXIT, "--", *probe]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                self.wait_for_heartbeat(path)
+                process.send_signal(signal.SIGSTOP)
+                try:
+                    time.sleep(1.5)  # Resume after the deadline and the probe's successful exit.
+                finally:
+                    process.send_signal(signal.SIGCONT)
+                stdout, stderr = process.communicate(timeout=TEST_TIMEOUT)
+            record = self.record(process.returncode, stdout, stderr, (40, "unavailable"))
+            self.assertEqual(record["blind_reason"], "timeout")
+
+    def test_ignored_sigchld_does_not_fabricate_success(self):
+        cmd = python('import os, signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); '
+                     'os.execvp(sys.argv[1], sys.argv[1:])', COMMAND, *REHEARSE, *EXIT, "--",
+                     *python('raise SystemExit(1)'))
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=TEST_TIMEOUT)
+        record = self.record(result.returncode, result.stdout, result.stderr, (30, "deadline"))
+        self.assertEqual(record["last_observation"], 1)
+
     def test_start_error_is_blind_without_leaking_argv(self):
         record = self.run_command(REHEARSE + EXIT, ["/missing/" + SECRET], (40, "unavailable"))
         self.assertEqual((record["blind_polls"], record["blind_reason"]), (1, "start_error"))
@@ -164,10 +196,7 @@ print("done")
             with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
                 try:
                     if signum is not None:
-                        end = time.monotonic() + 2
-                        while not path.exists() and time.monotonic() < end:
-                            time.sleep(0.01)
-                        self.assertTrue(path.exists())
+                        self.wait_for_heartbeat(path)
                         process.send_signal(signum)
                     stdout, stderr = process.communicate(timeout=TEST_TIMEOUT)
                 finally:
@@ -186,7 +215,8 @@ print("done")
                 self.family("hang", sig, (1, "signal"))
 
     def test_normal_exit_does_not_wait_for_pipe_holder(self):
-        self.family("exit", None, (0, "met"))
+        record = self.family("exit", None, (0, "met"))
+        self.assertLess(record["elapsed_seconds"], 2)
 
     def test_probe_timeout_stops_the_family(self):
         record = self.family("hang", None, (40, "unavailable"))

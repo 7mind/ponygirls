@@ -112,6 +112,8 @@ def _record(verdict: Verdict, elapsed: float) -> str:
 def main() -> int:
     clock = SystemClock()
     started = clock.now()
+    # Inherited SIG_IGN auto-reaps probes, losing their exit status.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, clock.stop)
     config, probe = parse(sys.argv[1:])
