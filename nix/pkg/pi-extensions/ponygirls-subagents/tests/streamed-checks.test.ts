@@ -7,6 +7,7 @@ import { serialize } from "node:v8";
 import { CheckPrefix } from "../src/broker.ts";
 import { normalizeGateSpec, type GateCheckSpec } from "../src/gate.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
+import { MAX_PAYLOAD_BYTES, MAX_TEXT_BYTES, validateInitializePayload } from "../src/protocol.ts";
 import { BwrapToolExecutor, HostToolExecutor, resolveExe, type ToolJobResult } from "../src/sandbox.ts";
 import { FileRunStore } from "../src/store.ts";
 import { GitWorkspaceManager } from "../src/workspace.ts";
@@ -472,4 +473,50 @@ test("a tighter policy on reopen prevents restarting an over-ceiling approval ch
   await until(() => terminals(reopened.sup, h.taskRunId).length === 1);
   assert.deepEqual(terminals(reopened.sup, h.taskRunId), ["gate_error"]);
   assert.equal(reopened.executors.host.specs.length, 0);
+});
+
+for (const kind of ["six digests", "seventeen legacy checks", "JSON-escaped legacy outputs"]) test(`${kind} fit a real reviewer initialization`, async t => {
+  const streamed = kind === "six digests";
+  const checks = Array.from({ length: streamed ? 6 : 17 }, (_, i) => ({
+    id: `result[${i}]`, command: "true", ...(streamed ? { digest: "report" } : {}),
+  }));
+  const h = await candidate(t, checks);
+  const text = streamed ? "🦄".repeat(3000) : (kind === "seventeen legacy checks" ? "x" : "\0").repeat(4000);
+  h.executors.host.handler = spec => {
+    if (!spec.task) return { ...ok, stdout: text };
+    if (spec.argv[2] !== "true") spec.task.output(Buffer.from(JSON.stringify({ status: "ran", text }) + "\n"), "stdout");
+    return ok;
+  };
+  h.writer.settle();
+  await until(() => !!h.review());
+  const init = h.byAgent(h.reviewerId)[0]!.init;
+  const checked = validateInitializePayload(init);
+  assert.ok(checked.ok, checked.ok ? "" : checked.error.message);
+  assert.ok(Buffer.byteLength(JSON.stringify(init)) <= MAX_PAYLOAD_BYTES);
+  const prompt = h.review()!;
+  assert.ok(prompt.isWellFormed() && !prompt.includes("\ufffd"));
+  assert.equal(h.evidence().length, checks.length);
+  let offset = 0;
+  for (const row of h.evidence()) {
+    const id = prompt.indexOf(row.id, offset);
+    const exit = prompt.indexOf(String(row.exitCode), id + row.id.length);
+    const output = prompt.indexOf(text.slice(0, 100), exit);
+    assert.ok(id >= offset && exit > id && output > exit, row.id);
+    offset = output + 100;
+    if (streamed) {
+      const log = prompt.indexOf(row.streamed!.logPath, offset);
+      assert.ok(log >= offset);
+      offset = log + row.streamed!.logPath.length;
+    }
+  }
+});
+
+test("oversized mandatory check metadata errors after execution, before reviewer launch", async t => {
+  const h = await candidate(t, [{ id: "A".repeat(MAX_TEXT_BYTES), command: "true" }]);
+  h.writer.settle();
+  await until(() => !!h.review() || terminals(h.sup, h.taskRunId).length > 0);
+  assert.equal(h.executors.host.specs.length, 1);
+  assert.deepEqual(terminals(h.sup, h.taskRunId), ["gate_error"]);
+  assert.equal(h.byAgent(h.reviewerId).length, 0);
+  assert.match(String(h.records().find(r => r.kind === "gate.review_failed")!.body.error), /PAYLOAD_TOO_LARGE/);
 });

@@ -5,7 +5,7 @@ import { chmodSync, existsSync, linkSync, statSync, mkdirSync, readFileSync, rea
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { reviewCopySummaries } from "../src/gate.ts";
-import { COPY_TIMEOUT_MS, GitCheckout, InMemoryCheckout, ReviewCopies, reviewCopyPrompt, type Checkout } from "../src/review-copy.ts";
+import { COPY_TIMEOUT_MS, GitCheckout, InMemoryCheckout, ReviewCopies, type Checkout } from "../src/review-copy.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
 import { AgentReferences } from "../src/references.ts";
 import { FileRunStore, InMemoryRunStore } from "../src/store.ts";
@@ -449,10 +449,19 @@ for (const confirmed of [true, false]) test(`verdict stops a running command bef
   }
 });
 
-test("the copy paragraph fits the worker prompt and retains the end of the gate contract", () => {
-  const prompt = reviewCopyPrompt(`start${"猫".repeat(22000)}end`, { copied: true, path: "/copy" }, "/source");
+test("the copy paragraph fits the worker prompt and retains the end of the gate contract", async t => {
+  const h = fixture(t);
+  const checks = Array.from({ length: 6 }, (_, i) => ({ id: `evidence-${i}`, command: "test" }));
+  const gate = { ...running, prompt: "start", checks };
+  const a = await h.sup.spawn("governor", { ...writer, gate }, "work");
+  h.executors.host.handler = () => ({ exitCode: 0, stdout: "猫".repeat(4000), stderr: "", signal: null, truncated: false, timedOut: false });
+  h.workers[0]!.settle();
+  const w = await reviewer(h, a.taskRunId, 0, 1);
+  const prompt = w.initText!;
   assert.ok(Buffer.byteLength(prompt) <= MAX_TEXT_BYTES);
-  assert.ok(prompt.includes("start") && prompt.endsWith("end"));
+  assert.ok(prompt.includes(String(w.init!.workdir)) && prompt.includes(gate.prompt));
+  for (const check of checks) assert.ok(prompt.includes(check.id), check.id);
+  assert.ok(prompt.lastIndexOf(`${checks[0]!.id}:output`) > prompt.lastIndexOf("猫"));
   assert.ok(!prompt.includes("\ufffd"));
 });
 

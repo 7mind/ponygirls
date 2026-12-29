@@ -13,8 +13,10 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import type { ModelIdentity } from "../../model-generations.ts";
 import { err } from "./errors.ts";
+import { MAX_TEXT_BYTES } from "./protocol.ts";
 import { isDigestSpec } from "../../task-digest/index.ts";
 import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } from "./tools.ts";
 import type { StreamedCheckResult } from "./broker.ts";
@@ -82,14 +84,18 @@ function recordedCheck(e: GateCheckEvidence): GateCheckEvidence {
   return { ...e, output, ...(remainder ? { outputRemainder: remainder } : {}) };
 }
 
-function streamedOutput(e: GateCheckEvidence, check: StreamedCheckResult["streamed"], field: (value: string) => string): string {
+const CHECK_CUT = "…[cut]";
+
+function checkOutput(e: GateCheckEvidence, field: (value: string) => string, show: (text: string) => string): string {
+  const check = e.streamed;
+  if (!check) return `- ${field(e.id)}: exit=${e.exitCode}\n${show(e.output)}`;
   const { signal, timedOut, digest, sandbox, logCut, logPath } = check;
   const detail = `${signal ? ` signal=${field(signal)}` : ""}${timedOut ? " timedOut=true" : ""}`;
   const text = digest?.status === "ran" ? digest.text
     : digest ? `${digest.note}\n${check.tail}` : sandbox ? check.tail : e.output + (e.outputRemainder ?? "");
   const label = logCut ? "Log (truncated)" : "Log";
   const log = sandbox ? `${label}: not readable from this sandbox.` : `${label}: ${field(logPath)}`;
-  return `- ${field(e.id)}: exit=${e.exitCode}${detail}\n${field(text ?? "")}\n${log}`;
+  return `- ${field(e.id)}: exit=${e.exitCode}${detail}\n${show(text ?? "")}\n${log}`;
 }
 
 export interface ReviewerSpecInput {
@@ -782,6 +788,7 @@ export class GateController {
     evidence: GateCheckEvidence[],
     hasFailures: boolean,
     reviewerIndex: number,
+    prefixBytes: number,
     corrections?: string,
   ): string {
     const candidate = task.candidate!;
@@ -803,12 +810,10 @@ export class GateController {
       field(task.lastResponse),
       ``,
     );
+    const evidenceStart = lines.length + 1;
     if (evidence.length > 0) {
       lines.push(`Trusted check evidence (controller-executed; model assertions are not evidence):`);
-      for (const e of evidence) {
-        if (e.streamed) lines.push(streamedOutput(e, e.streamed, field));
-        else lines.push(`- ${field(e.id)}: exit=${e.exitCode}\n${field(e.output)}`);
-      }
+      for (const e of evidence) lines.push(checkOutput(e, field, field));
       lines.push(``);
     }
     const findingsStart = lines.length;
@@ -834,7 +839,37 @@ export class GateController {
     if (findingsEnd > findingsStart && task.spec.reviewers[reviewerIndex]!.retain && !fitsReviewPrompt(lines.join("\n"))) {
       lines.splice(findingsStart, findingsEnd - findingsStart, "Previous findings omitted for size.");
     }
-    return lines.join("\n");
+    const full = lines.join("\n");
+    const fits = (text: string) => Buffer.byteLength(text) + prefixBytes <= MAX_TEXT_BYTES && fitsReviewPrompt(text);
+    // recheckPrompt owns trimming and fresh fallback for a retained conversation.
+    if (corrections !== undefined || fits(full)) return full;
+
+    // Share a byte cap across checks, returning unused space from short outputs.
+    // Measure the whole result, including metadata, markers and JSON expansion.
+    const minimum = Buffer.byteLength(CHECK_CUT);
+    const render = (limit: number) => {
+      const show = (text: string) => Buffer.byteLength(text) <= limit ? text
+        : new StringDecoder("utf8").write(Buffer.from(text).subarray(0, limit - minimum)) + CHECK_CUT;
+      evidence.forEach((e, i) => { lines[evidenceStart + i] = checkOutput(e, field, show); });
+      return lines.join("\n");
+    };
+    let low = minimum, high = MAX_TEXT_BYTES;
+    let result = render(low);
+    if (!fits(result)) {
+      const withoutChecks = [...lines.slice(0, evidenceStart), ...lines.slice(evidenceStart + evidence.length)].join("\n");
+      let part = "task context, findings and verdict form";
+      if (!fits(task.spec.reviewers[reviewerIndex]!.prompt + task.taskText)) part = "task and rubric";
+      else if (evidence.some(e => !fits(e.id)) || fits(withoutChecks)) part = "check metadata and cut markers";
+      throw err("PAYLOAD_TOO_LARGE", `reviewer ${part} exceed the available prompt budget`);
+    }
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      const next = render(middle);
+      // When cutting, charge escaped control bytes too: the initialize envelope also carries tools and settings.
+      if (Buffer.byteLength(JSON.stringify(next)) + prefixBytes <= MAX_TEXT_BYTES) { result = next; low = middle; }
+      else high = middle - 1;
+    }
+    return result;
   }
 
   private newReview(task: GateTaskState): PanelReview {
@@ -857,7 +892,7 @@ export class GateController {
     if (tokens === null || tokens <= 0 || window === null || window <= 0) return fresh("context size unknown");
     if (tokens > window / 2) return fresh("context over half the window");
     const prompt = recheckPrompt(task.previousFingerprint, task.candidate!.fingerprint, previous, own,
-      section => this.buildReviewPrompt(task, evidence, evidence.some(checkFailed), member.reviewerIndex, section));
+      section => this.buildReviewPrompt(task, evidence, evidence.some(checkFailed), member.reviewerIndex, 0, section));
     if (prompt === null) return fresh("required recheck content exceeds prompt limit");
     return { round, evaluation: { form: "retained" }, restore: { pin, prompt } };
   }
@@ -870,12 +905,13 @@ export class GateController {
       try {
         const retention = task.spec.reviewers[member.reviewerIndex]!.retain ? this.retentionPlan(task, member, resumed, evidence) : undefined;
         if (retention) member.evaluation = retention.evaluation;
+        const prompt = (prefixBytes: number) => this.buildReviewPrompt(task, evidence, evidence.some(checkFailed), member.reviewerIndex, prefixBytes);
         this.host.startReviewerExecution(member.reviewerId, {
           ...(retention ? { retention } : {}),
           taskRunId: task.taskRunId,
           reviewId: task.reviewerIds.length === 1 ? review.reviewId : `${review.reviewId}/reviewer-${member.reviewerIndex + 1}`,
           candidateId: review.candidateId,
-          prompt: this.buildReviewPrompt(task, evidence, evidence.some(checkFailed), member.reviewerIndex),
+          prompt: task.spec.reviewers[member.reviewerIndex]!.run ? prompt : prompt(0),
         });
       } catch (e) {
         this.executionFailed(member.reviewerId, (e as Error).message);

@@ -12,7 +12,7 @@ export interface ReviewInput {
   taskRunId: string;
   reviewId: string;
   candidateId: string;
-  prompt: string;
+  prompt: string | ((prefixBytes: number) => string);
   retention?: { round: number; evaluation: Evaluation; restore?: { pin: ReviewPin; prompt: string } };
 }
 

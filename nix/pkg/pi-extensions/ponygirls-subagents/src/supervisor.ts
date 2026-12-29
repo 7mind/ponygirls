@@ -6403,7 +6403,7 @@ export class Supervisor implements GateHost {
     return { prior, restore: { sessionFile: source.sessionFile, leafEntryId: pin.leafEntryId, reviewPin: pin } };
   }
 
-  private async prepareReview(rt: AgentRuntime, run: ActiveRun, input: ReviewInput): Promise<string> {
+  private async prepareReview(rt: AgentRuntime, run: ActiveRun, input: ReviewInput): Promise<string | null> {
     const task = this.gate.inspect(run.taskRunId)!;
     const reviewerIndex = task.reviewerIds.indexOf(rt.record.id);
     const main = this.agents.get(task.agentId)!;
@@ -6424,7 +6424,7 @@ export class Supervisor implements GateHost {
     };
     run.review = prep;
     const copy = await prep.result;
-    if (rt.activeRun !== run || run.settling || run.interruptRequested || this.suspended || this.disposed || task.terminal) return input.prompt;
+    if (rt.activeRun !== run || run.settling || run.interruptRequested || this.suspended || this.disposed || task.terminal) return null;
     const report: ReviewCopyReport = {
       reviewerId: rt.record.id, reviewerIndex, round: task.roundsAdmitted, candidateId: input.candidateId,
       copied: copy.copied, ...(copy.copied ? {} : { reason: copy.reason }),
@@ -6435,7 +6435,7 @@ export class Supervisor implements GateHost {
       prep.access = { path: copy.path, grants: { ...rt.record.grants, tools: [...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL], shell: true } };
     }
     const recheck = input.retention?.restore?.prompt;
-    return reviewCopyPrompt(recheck ?? input.prompt, copy, git?.workTree ?? allocation.workdir, recheck !== undefined);
+    return reviewCopyPrompt(recheck ?? input.prompt, copy, git?.workTree ?? allocation.workdir);
   }
 
   /** A replacement evaluation cannot inherit an old checkout or race its teardown. */
@@ -6509,6 +6509,8 @@ export class Supervisor implements GateHost {
         const task = this.gate.inspect(input.taskRunId)!;
         const requested = task.spec.reviewers[task.reviewerIds.indexOf(rt.record.id)]?.run;
         const prompt = requested ? await this.prepareReview(rt, run, input) : retained?.restore?.prompt ?? input.prompt;
+        if (prompt === null) return;
+        if (typeof prompt !== "string") throw err("INVALID", "unexpected reviewer copy request");
         if (requested && (rt.activeRun !== run || run.settling || run.interruptRequested || this.disposed || this.suspended || task.terminal)) return;
         const worker = await this.launchWorker(rt);
         // Re-check AFTER the launch await at the actual send boundary: a
