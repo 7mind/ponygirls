@@ -20,6 +20,7 @@ import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } fro
 import type { StreamedCheckResult } from "./broker.ts";
 import type { ReviewCopyReport } from "./review-copy.ts";
 import { hookDetail, hookResult, noExit, type OnPassedResult } from "./on-passed.ts";
+import { MAX_SCOPE_REF_BYTES, SCOPE_CHECK_ID, validScopeRef, type ScopePolicy, type ScopeSnapshot } from "./scope.ts";
 import type { CandidateCommit } from "./workspace.ts";
 import { fitsReviewPrompt, quoteReviewField, recheckPrompt, type Evaluation, type ReviewInput, type ReviewSnapshot } from "./recheck.ts";
 import type { RunStore } from "./store.ts";
@@ -62,6 +63,7 @@ export interface GateCheckResult {
 export interface GateCheckEvidence extends Omit<GateCheckResult, "cancelled"> {
   id: string;
   outputRemainder?: string;
+  scopeSnapshot?: ScopeSnapshot;
 }
 
 const RECORDED_CHECK_CHARS = 2000;
@@ -72,6 +74,8 @@ function checkFailed(result: GateCheckResult): boolean {
 }
 
 function recordedCheck(e: GateCheckEvidence): GateCheckEvidence {
+  // The helper already bounds the sample to twenty escaped, shortened paths.
+  if (e.scopeSnapshot) return e;
   const output = e.output.slice(0, RECORDED_CHECK_CHARS);
   if (!e.streamed) return { id: e.id, exitCode: e.exitCode, output };
   const remainder = !e.streamed.sandbox && !e.streamed.digest ? e.output.slice(RECORDED_CHECK_CHARS) : "";
@@ -110,6 +114,7 @@ export interface OnPassedSpec {
 }
 
 export interface GateSpecInput extends ReviewSpecInput {
+  enforceScope?: ScopePolicy;
   onPassed?: OnPassedSpec;
   retain?: boolean;
   maxRounds?: number | null;
@@ -126,6 +131,7 @@ export interface NormalizedReviewerSpec {
 }
 
 export interface NormalizedGateSpec {
+  enforceScope?: ScopePolicy;
   onPassed?: Required<OnPassedSpec>;
   mode: "gate" | "review";
   reviewers: NormalizedReviewerSpec[];
@@ -330,6 +336,7 @@ export interface GateHost {
   fingerprintWorkspace(agentId: AgentId, promisedOutputs: string[]): WorkspaceFingerprint;
   /** Check execution carries the EXPECTED task run: admission verifies identity/nonterminal before intent/execution. */
   runCheck(agentId: AgentId, expectedTaskRunId: TaskRunId, check: NormalizedGateCheck, passing?: CandidateRecord): Promise<GateCheckResult>;
+  runScopeCheck(agentId: AgentId, taskRunId: TaskRunId, comparison: ScopePolicy | ScopeSnapshot): Promise<GateCheckEvidence | null>;
   candidateCommit(agentId: AgentId): CandidateCommit | undefined;
   gateSuspended(): boolean;
   settleGatedTask(agentId: AgentId, taskRunId: TaskRunId, outcome: string, detail: string): void;
@@ -351,6 +358,17 @@ export function checkTimeoutError(id: string, timeoutMs: number, policy: Supervi
 
 export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy, mode: "gate" | "review" = "gate"): { ok: true; spec: NormalizedGateSpec } | { ok: false; error: ReturnType<typeof err> } {
   if (!input || typeof input !== "object") return { ok: false, error: err("INVALID", "review configuration must be an object") };
+  let enforceScope: ScopePolicy | undefined;
+  if (input.enforceScope !== undefined) {
+    const policy = input.enforceScope;
+    if (mode !== "gate" || !policy || typeof policy !== "object" || Array.isArray(policy) || Object.keys(policy).some(k => k !== "ref")) {
+      return { ok: false, error: err("INVALID", "gate.enforceScope accepts only an optional ref") };
+    }
+    if (policy.ref !== undefined && (typeof policy.ref !== "string" || !validScopeRef(policy.ref))) {
+      return { ok: false, error: err("INVALID", `enforceScope.ref must be a Git ref name or full commit id, at most ${MAX_SCOPE_REF_BYTES} UTF-8 bytes`) };
+    }
+    enforceScope = policy.ref === undefined ? {} : { ref: policy.ref };
+  }
   let onPassed: Required<OnPassedSpec> | undefined;
   if (input.onPassed !== undefined) {
     if (mode !== "gate") return { ok: false, error: err("INVALID", "review does not accept onPassed") };
@@ -414,6 +432,7 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
   const seen = new Set<string>();
   for (const c of input.checks ?? []) {
     if (typeof c.id !== "string" || !c.id || seen.has(c.id)) return { ok: false, error: err("INVALID", "gate checks need unique ids") };
+    if (enforceScope && c.id === SCOPE_CHECK_ID) return { ok: false, error: err("INVALID", "enforceScope reserves check id scope") };
     seen.add(c.id);
     if (typeof c.command !== "string" || !c.command) return { ok: false, error: err("INVALID", `gate check ${c.id} needs a command`) };
     if (Buffer.byteLength(c.command, "utf8") > MAX_COMMAND_BYTES) return { ok: false, error: err("PAYLOAD_TOO_LARGE", `gate check ${c.id} command exceeds ${MAX_COMMAND_BYTES} bytes`) };
@@ -434,6 +453,7 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
       reviewers,
       maxRounds,
       checks,
+      ...(enforceScope ? { enforceScope } : {}),
       ...(onPassed ? { onPassed } : {}),
       promisedOutputs,
       // Conversation reuse changes neither the rubric nor its first-round prompt.
@@ -715,6 +735,11 @@ export class GateController {
     try {
       if (task.terminal) return;
       const evidence: GateCheckEvidence[] = [];
+      if (task.spec.enforceScope) {
+        const scope = await this.host.runScopeCheck(task.agentId, task.taskRunId, task.spec.enforceScope);
+        if (!scope || task.terminal) return;
+        evidence.push(scope);
+      }
       for (const check of task.spec.checks) {
         // Revalidate termination between awaits so an obsolete check never executes on (or phases) a newer run.
         if (task.terminal) return;
@@ -798,9 +823,10 @@ export class GateController {
       lines.push(``);
     }
     const files = candidate.fingerprint.files.map((f) => `${candidate.candidateId}:${f.path}`).slice(0, 20);
+    const exampleCheck = task.spec.enforceScope ? SCOPE_CHECK_ID : task.spec.checks[0]?.id;
     lines.push(
       `Return your verdict ONLY through submit_gate_decision with schemaVersion 1, candidateId "${candidate.candidateId}", and one of: approve (advisories only); revise (at least one blocker); blocked (reason + missingPrerequisites). Advisory improvements alone must not force another round.`,
-      `Every finding's evidenceRefs entries must be exactly one of: "${candidate.candidateId}:answer" (the recorded answer text)${files.length > 0 ? `, a changed file such as ${files.map(example).join(", ")}` : ""}${task.spec.checks.length > 0 ? `, or a check output such as ${example(`${task.spec.checks[0]!.id}:output`)}` : ""}.`,
+      `Every finding's evidenceRefs entries must be exactly one of: "${candidate.candidateId}:answer" (the recorded answer text)${files.length > 0 ? `, a changed file such as ${files.map(example).join(", ")}` : ""}${exampleCheck ? `, or a check output such as ${example(`${exampleCheck}:output`)}` : ""}.`,
     );
     // Oversized findings that forced a fresh start must not also prevent that start.
     if (findingsEnd > findingsStart && task.spec.reviewers[reviewerIndex]!.retain && !fitsReviewPrompt(lines.join("\n"))) {
@@ -887,7 +913,9 @@ export class GateController {
     }
     const previous = member.evaluation?.form === "retained" ? task.feedback.find(f => f.round === task.roundsAdmitted - 1 && f.reviewerId === reviewerId)?.verdict : null;
     const previousBlockers = previous?.decision === "revise" ? new Set(previous.blockers.map(b => b.id)) : undefined;
-    const checked = validateGateDecision(rawArgs, task.candidate.candidateId, new Set(task.candidate.fingerprint.files.map((f) => f.path)), new Set(task.spec.checks.map((c) => c.id)), previousBlockers);
+    const checkIds = new Set(task.spec.checks.map((c) => c.id));
+    if (task.spec.enforceScope) checkIds.add(SCOPE_CHECK_ID);
+    const checked = validateGateDecision(rawArgs, task.candidate.candidateId, new Set(task.candidate.fingerprint.files.map((f) => f.path)), checkIds, previousBlockers);
     this.recordFeedback(task, member, checked.ok ? checked.decision : null, checked.ok ? null : checked.error.message, snapshot);
     return checked.ok ? { ok: true } : { ok: false, error: checked.error };
   }
@@ -1137,6 +1165,13 @@ export class GateController {
         return { ok: false, message: `required check ${check.id} unavailable: ${(e as Error).message}` };
       }
     }
+    if (task.spec.enforceScope && this.applying(task, review, application)) {
+      const snapshot = task.evidence.find(e => e.round === task.roundsAdmitted && e.id === SCOPE_CHECK_ID)?.scopeSnapshot;
+      if (!snapshot) return { ok: false, message: "required check scope failed: no recorded result" };
+      const result = await this.host.runScopeCheck(task.agentId, task.taskRunId, snapshot);
+      if (!result) return null;
+      if (checkFailed(result)) return { ok: false, message: `required check scope failed (exit 1): ${result.output}` };
+    }
     return { ok: true };
   }
 
@@ -1375,7 +1410,7 @@ export class GateController {
       stagnationWarning: prior.stagnationWarning,
     });
     this.host.beginLinkedRun(prior.agentId, taskRunId);
-    this.host.settleGatedTask(prior.agentId, taskRunId, "gate_bypassed", bypassDetail(reason, prior.evidence));
+    this.host.settleGatedTask(prior.agentId, taskRunId, "gate_bypassed", bypassDetail(reason, prior));
     return taskRunId;
   }
 
@@ -1487,7 +1522,12 @@ export class GateController {
   /** Rebuild an interrupted panel, including a fully reported but unapplied barrier. */
   restoreReview(taskRunId: TaskRunId): void {
     const task = this.tasks.get(taskRunId)!;
-    if (task.terminal || !task.candidate || task.roundsAdmitted === 0 || task.repairCommandId === `repair:review-${task.roundsAdmitted}`) return;
+    if (!task.candidate || task.roundsAdmitted === 0 || task.repairCommandId === `repair:review-${task.roundsAdmitted}`) return;
+    // A crash between admission and gate.evidence must not turn a missing check into a pass.
+    if (task.spec.enforceScope && !task.evidence.some(e => e.round === task.roundsAdmitted && e.id === SCOPE_CHECK_ID)) {
+      task.evidence.unshift({ round: task.roundsAdmitted, id: SCOPE_CHECK_ID, exitCode: 1, output: "no recorded result" });
+    }
+    if (task.terminal) return;
     const review = this.newReview(task);
     review.status = "interrupted";
     for (const member of review.members) {
@@ -1519,11 +1559,13 @@ export function fingerprintSummary(f: WorkspaceFingerprint): string {
   return `${f.files.length} files @${f.baseCommit?.slice(0, 12) ?? "none"} #${digest}`;
 }
 
-function bypassDetail(reason: string, evidence: Array<GateCheckEvidence & { round: number }>): string {
-  const failed = evidence.filter(checkFailed).slice(-MAX_FAILURE_DETAILS);
-  const lines = [`bypass: ${reason}`];
-  for (const e of failed) {
-    lines.push(`unperformed/failed check ${e.id} (round ${e.round}, exit ${e.exitCode}): ${e.output.slice(0, 300)}`);
-  }
+function bypassDetail(reason: string, prior: GateTaskState): string {
+  const failures = prior.evidence.filter(checkFailed);
+  const scope = prior.spec.enforceScope && failures.find(e => e.round === prior.roundsAdmitted && e.id === SCOPE_CHECK_ID);
+  const failed = scope ? failures.filter(e => e !== scope).slice(1 - MAX_FAILURE_DETAILS) : failures.slice(-MAX_FAILURE_DETAILS);
+  const failureLine = (e: GateTaskState["evidence"][number]) =>
+    `unperformed/failed check ${e.id} (round ${e.round}, exit ${e.exitCode}): ${e.output.slice(0, 300)}`;
+  const lines = [`bypass: ${reason}`, ...failed.map(failureLine)];
+  if (scope) lines.unshift(failureLine(scope));
   return lines.join("\n").slice(0, GATE_DETAIL_CHARS);
 }

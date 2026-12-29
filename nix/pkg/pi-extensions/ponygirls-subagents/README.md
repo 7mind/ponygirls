@@ -141,12 +141,19 @@ read_agent(target="<id>", view="status")
 ```
 
 `scope` reports changes outside a writer's expected paths. **It never blocks
-writes or affects the gate.** It requires a writable Git workspace and stays
+writes.** It requires a writable Git workspace and stays
 with the agent across task runs and reloads. Use up to 64 relative `find`
 globs of 1–256 UTF-8 bytes each, without `..` or NUL. A pattern containing
 `/` matches from the worktree root (not necessarily the working directory);
 otherwise it matches basenames anywhere. `[]` reports every changed path.
 Omitting `scope` omits outside-scope reporting.
+
+By default scope is advisory. For a non-sandboxed Git writer with `scope`,
+set `gate.enforceScope: {}` to fail the `scope` check on changes outside
+those paths since the writer's base. Use `{ref: "refs/heads/main"}` instead
+to compare against the merge base with a moving line. This check can prevent
+approval, not writes. [The scope check section](docs/ponygirls-subagents.md#scope-check)
+explains how the comparison is pinned across review.
 
 `list_agents` and `read_agent view=status` show `lastFacts` for the latest
 ended run, even during a follow-up. A Git writer's facts start as
@@ -165,6 +172,8 @@ outside paths/count in `workspace`. `tasks` lists the first 64 background jobs
 rest. `tasksFailed` counts non-completed jobs across the run's generations.
 
 These are observations, not proof of authorship, correctness or a clean handoff.
+Facts and the scope check see what Git shows; neither protects against a host
+writer changing Git configuration, refs or filters.
 `shared: true` means isolation `none`; other people can change that tree too.
 `overlapped: true` warns that a later run or generation started before collection
 finished and its changes may be included. The head identifies a commit, not a
