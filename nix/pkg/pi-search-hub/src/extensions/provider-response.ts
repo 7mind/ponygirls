@@ -1,23 +1,41 @@
 type Redact = (text: string) => string;
 
-/** Only fold the case of percent escapes, never the key or the returned text. */
+/** Match literal characters and percent escapes in any mixture. Only the hex
+ * digits of an escape consumed by this match are case-insensitive. */
 export function credentialRedactor(key: string): Redact {
-	const encoded = new Set([encodeURIComponent(key), new URLSearchParams({ key }).toString().slice("key=".length)]);
-	encoded.delete(key);
+	// Fetch strips HTTP whitespace from field values. Also cover the token
+	// without padding when it follows the Bearer scheme.
+	const token = key.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+	if (!token) return text => text;
+	const parts = Array.from(token, literal => ({
+		literal,
+		escape: Array.from(Buffer.from(literal), byte => `%${byte.toString(16).padStart(2, "0")}`).join("").toUpperCase(),
+	}));
 	// A separator outside the HTTP header alphabet cannot join two fragments into another match.
 	const marker = "█";
 	return text => {
-		for (const value of encoded) {
-			const folded = text.replace(/%[\da-f]{2}/gi, escape => escape.toUpperCase());
-			let start = 0;
-			let result = "";
-			for (let index = folded.indexOf(value); index !== -1; index = folded.indexOf(value, start)) {
-				result += text.slice(start, index) + marker;
-				start = index + value.length;
+		if (!text.includes("%") && !(token.includes(" ") && text.includes("+"))) return text.replaceAll(token, marker);
+		let result = "";
+		let start = 0;
+		for (let index = 0; index <= text.length - token.length; index++) {
+			if (text[index] !== token[0] && text[index] !== "%") continue;
+			// A literal '%' and a %25 escape can start at the same offset.
+			let positions = new Set([index]);
+			for (const { literal, escape } of parts) {
+				const next = new Set<number>();
+				for (const pos of positions) {
+					if (text.startsWith(literal, pos) || (literal === " " && text[pos] === "+")) next.add(pos + literal.length);
+					if (text[pos] === "%" && text.slice(pos, pos + escape.length).toUpperCase() === escape) next.add(pos + escape.length);
+				}
+				positions = next;
+				if (!positions.size) break;
 			}
-			if (start) text = result + text.slice(start);
+			if (!positions.size) continue;
+			result += text.slice(start, index) + marker;
+			start = Math.max(...positions);
+			index = start - 1;
 		}
-		return text.replaceAll(key, marker);
+		return start ? result + text.slice(start) : text;
 	};
 }
 

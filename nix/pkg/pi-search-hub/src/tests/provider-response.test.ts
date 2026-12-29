@@ -4,7 +4,7 @@ import { fetchExaContents, searchExa } from "../extensions/backends/exa.js";
 import { DEFAULT_READER_FALLBACK, fetchWithReader } from "../extensions/readers/dispatch.js";
 
 const url = "https://example.org/page";
-const key = "fixture/+A?b=7";
+const key = "fixture12345678+privateTail/A?b=7";
 const encoded = encodeURIComponent(key);
 const keyed = Object.entries(BACKEND_DEFS).filter(([, def]) => def.needsKey || def.optionalKey);
 const searches = keyed.map(([name, def]) => ({
@@ -21,13 +21,14 @@ afterEach(() => vi.restoreAllMocks());
 describe.each([...searches, ...readers])("$name", ({ invoke }) => {
 	it("keeps the HTTP failure but not the echoed credential", async () => {
 		const transport = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json(
-			{ error: `Invalid API key: ${key} (${encoded})` }, { status: 401 },
+			{ error: `Invalid API key: ${key} (${encoded}); Authorization: Bearer ${key}; api_key=${encoded}` }, { status: 401 },
 		));
 		const failure = await invoke().catch((error: Error) => error.message);
 		expect(JSON.stringify(transport.mock.calls[0][1]?.headers)).toContain(key);
 		expect(failure).toContain("401");
 		expect(failure).not.toContain(key);
 		expect(failure).not.toContain(encoded);
+		expect(failure).not.toContain("privateTail");
 	});
 
 	it("removes a key echoed in a network error URL without rewriting unrelated escapes", async () => {
@@ -60,4 +61,48 @@ it("retains clean text and different credentials from unrelated requests byte fo
 	vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(text));
 	const result = await fetchWithReader(url, "jina", {}, undefined, { backends: { jina: { apiKey: key } } });
 	expect(result.content).toBe(text);
+});
+
+it("uses the credential as transmitted after HTTP header normalization", async () => {
+	const padded = ` \t${key} \r\n`;
+	vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+		const sent = new Headers(init?.headers).get("x-api-key");
+		expect(sent).toBe(key);
+		return Response.json({ results: [{ title: "fixture", url, text: `page ${sent}` }] });
+	});
+	const result = await searchExa("fixture", 1, padded);
+	expect(result.results[0].snippet).toContain("page");
+	expect(result.results[0].snippet).not.toContain(key);
+});
+
+it("removes a normalized Bearer credential from reader errors", async () => {
+	vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+		const sent = new Headers(init?.headers).get("Authorization")?.slice("Bearer ".length);
+		expect(sent).toBe(key);
+		return new Response(`rejected ${sent}`, { status: 401 });
+	});
+	const failure = await fetchWithReader(url, "jina", {}, undefined, { backends: { jina: { apiKey: `${key}\n` } } })
+		.catch((error: Error) => error.message);
+	expect(failure).toContain("rejected");
+	expect(failure).not.toContain(key);
+});
+
+it.each([
+	["fixture*7/a", "fixture%2A7%2Fa"],
+	["ab/cd+ef=gh 12~34", "ab/cd%2bef%3Dgh+12~34"],
+	["ab/fixture", "prefix%ab%2Ffixture"],
+	["a%bc/a", "a%25bc%2fa"],
+])("removes mixed escapes of %s from a page", async (apiKey, echo) => {
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(`before ${echo} after`));
+	const page = await fetchWithReader(url, "jina", {}, undefined, { backends: { jina: { apiKey } } });
+	expect(page.content).toContain("before");
+	expect(page.content).toContain("after");
+	expect(page.content).not.toContain(echo);
+});
+
+it("does not fold literal key bytes after a neighboring percent sign", async () => {
+	const text = "prefix%ab%2Ffixture";
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(text));
+	const page = await fetchWithReader(url, "jina", {}, undefined, { backends: { jina: { apiKey: "AB/fixture" } } });
+	expect(page.content).toBe(text);
 });
