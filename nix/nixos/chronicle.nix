@@ -89,7 +89,8 @@ let
       ++ lib.optional (cfg.indexing.largeLanes == 1) "largeLanes")
       // indexingPolicy.renderFlags cfg.indexing;
     inherit (cfg.limits) maxBodyBytes maxFiles maxFileBytes maxMessages sessionTtlSeconds;
-    annotation = endpointJson "annotation" cfg.annotation // { inherit (cfg.annotation) requestPolicy; };
+    annotation = endpointJson "annotation" cfg.annotation // { inherit (cfg.annotation) requestPolicy; }
+      // lib.optionalAttrs (cfg.annotation.protocol != "openai") { inherit (cfg.annotation) protocol transitionMargin; };
     embedding = if embeddingReported
       then builtins.removeAttrs (endpointJson "embedding" cfg.embedding) [ "model" "revision" ] // { inherit (cfg.embedding) manifestUrl; }
       else endpointJson "embedding" cfg.embedding // {
@@ -163,6 +164,8 @@ in
         responseTokens = lib.mkOption { type = lib.types.int; description = "Completion-token cap of every annotation request."; };
         body = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; description = "Extra top-level request fields merged into every annotation request. Chronicle-owned fields (model, messages, max_tokens, temperature, response_format, stream) are refused at configuration decode."; };
       }; }; description = "Structured-output request policy: index identity, completion cap and extra request body."; };
+      protocol = lib.mkOption { type = lib.types.enum [ "openai" "block-tagger" ]; default = "openai"; description = "Annotation wire protocol: openai (/v1/chat/completions) or block-tagger (/v1/tag-scores single-pass 3-way logits with native Scala extract-v1 grounding)."; };
+      transitionMargin = lib.mkOption { type = lib.types.number; default = 1.0; description = "Interior NEW-task logit penalty for block-tagger protocol."; };
     }; }; description = "Annotation model endpoint and explicit profile identity."; };
     embedding = lib.mkOption {
       type = lib.types.submodule {

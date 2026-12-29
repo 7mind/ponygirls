@@ -6,7 +6,12 @@ import ponygirls.retrieval.{DeclaredEmbeddings, EmbeddingClient, EmbeddingServic
 import ponygirls.storage.Store
 
 private[chronicle] object ModelProviders extends ModuleDef {
-  make[ProblemPassageAnnotator].tagged(World.Real).from[OpenAIProblemPassageAnnotator]
+  make[ProblemPassageAnnotator].tagged(World.Real).from { (http: ModelHttp, config: Config) =>
+    config.annotation.protocol match {
+      case AnnotationProtocol.OpenAI      => new OpenAIProblemPassageAnnotator(http, config)
+      case AnnotationProtocol.BlockTagger => new TaggerProblemPassageAnnotator(http, config)
+    }
+  }
   make[Embedder].tagged(World.Real).from[OpenAIEmbedder]
   make[McpTestModel].tagged(World.Real).from[OpenAIMcpTestModel]
 

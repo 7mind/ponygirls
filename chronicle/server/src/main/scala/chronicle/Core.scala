@@ -96,7 +96,18 @@ object DeclaredDirectoryRule {
 }
 /** `operateJobs`: the account-plane scope OperateJobs (JobOperations), given only by naming it in `scopes`. */
 final case class StaticTokenConfig(id: UUID, userId: String, name: String, scopes: List[Scope], tokenFile: String, operateJobs: Boolean = false)
-final case class ModelConfig(endpoint: String, model: String, revision: String, credentialFile: String, timeoutSeconds: Int, maxResponseBytes: Int, requestPolicy: AnnotationRequestPolicy)
+enum AnnotationProtocol(val key: String) {
+  case OpenAI extends AnnotationProtocol("openai")
+  case BlockTagger extends AnnotationProtocol("block-tagger")
+}
+object AnnotationProtocol {
+  def parse(raw: String): Either[String, AnnotationProtocol] = raw match {
+    case "openai"       => Right(OpenAI)
+    case "block-tagger" => Right(BlockTagger)
+    case _              => Left(s"unknown annotation protocol: $raw")
+  }
+}
+final case class ModelConfig(endpoint: String, model: String, revision: String, credentialFile: String, timeoutSeconds: Int, maxResponseBytes: Int, requestPolicy: AnnotationRequestPolicy, protocol: AnnotationProtocol = AnnotationProtocol.OpenAI, transitionMargin: Double = 1.0)
 final case class EmbeddingConfig(endpoint: String, model: String, revision: String, credentialFile: String, timeoutSeconds: Int, maxResponseBytes: Int, dimensions: Int, queryPrefix: String, documentPrefix: String, sendDimensions: Boolean)
 /** How the embedding operation is reached: what an `embedding` block states whichever way it states the identity. */
 final case class EmbeddingAccess(endpoint: String, credentialFile: String, timeoutSeconds: Int, maxResponseBytes: Int) {
@@ -447,7 +458,24 @@ object Config {
     responseTokens <- cursor.get[Int]("responseTokens")
     body <- cursor.get[Option[Json]]("body").map(_.getOrElse(Json.obj()))
   } yield (identity,responseTokens,body) }.emap((identity,responseTokens,body) => AnnotationRequestPolicy.validate(identity,responseTokens,body))
-  given Decoder[ModelConfig] = Decoder.forProduct7("endpoint","model","revision","credentialFile","timeoutSeconds","maxResponseBytes","requestPolicy")(ModelConfig.apply)
+  given Decoder[ModelConfig] = Decoder.instance { cursor => for {
+    endpoint <- cursor.get[String]("endpoint")
+    model <- cursor.get[String]("model")
+    revision <- cursor.get[String]("revision")
+    credential <- cursor.get[String]("credentialFile")
+    timeout <- cursor.get[Int]("timeoutSeconds")
+    bound <- cursor.get[Int]("maxResponseBytes")
+    policy <- cursor.get[AnnotationRequestPolicy]("requestPolicy")
+    protocol <- cursor.get[Option[String]]("protocol").flatMap {
+      case None      => Right(AnnotationProtocol.OpenAI)
+      case Some(raw) => AnnotationProtocol.parse(raw).left.map(msg => io.circe.DecodingFailure(msg, cursor.history))
+    }
+    margin <- cursor.get[Option[Double]]("transitionMargin").flatMap {
+      case None => Right(1.0)
+      case Some(m) if m.isFinite && m >= 0.0 => Right(m)
+      case Some(_) => Left(io.circe.DecodingFailure("annotation.transitionMargin must be finite and >= 0", cursor.history))
+    }
+  } yield ModelConfig(endpoint,model,revision,credential,timeout,bound,policy,protocol,margin) }
   private val omittedSendDimensions = false
   given Decoder[EmbeddingConfig] = Decoder.instance { cursor => for {
     endpoint <- cursor.get[String]("endpoint")

@@ -181,7 +181,7 @@ private[chronicle] object TransferCommandConfig {
     }
     val transport = Set("endpoint", "credentialFile", "timeoutSeconds", "maxResponseBytes")
     section(root, "embedding", "embedding", transport ++ EmbeddingBlock.identityKeys + EmbeddingBlock.reportedKey)
-    section(root, "annotation", "annotation", transport ++ Set("model", "revision", "requestPolicy")).foreach { annotation =>
+    section(root, "annotation", "annotation", transport ++ Set("model", "revision", "requestPolicy", "protocol", "transitionMargin")).foreach { annotation =>
       section(annotation, "requestPolicy", "annotation.requestPolicy", Set("identity", "responseTokens", "body"))
     }
     section(root, "databaseLimits", "databaseLimits", Set("maxConnections", "maxQueued", "queueTimeoutMs", "connectTimeoutMs",
