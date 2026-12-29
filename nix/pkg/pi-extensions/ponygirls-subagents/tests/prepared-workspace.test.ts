@@ -141,6 +141,10 @@ test("a writer works in the caller's worktree: host jobs run there and the exten
     const { sup: s, byAgent, executors } = sup(f, { workspace });
     const before = git(f.repo, "worktree", "list", "--porcelain");
     const w = await s.spawn("governor", { taskName: "w", message: "m", profile: "writer", workspacePath: f.wt }, "rw");
+    const feed = s.runs("governor", new AbortController().signal, () => true);
+    assert.equal(feed.writing(), true);
+    const assignment = feed.read(0, 100).events.find(e => e.kind === "agent.spawned");
+    assert.ok(assignment?.kind === "agent.spawned" && assignment.shared);
     assert.deepEqual({ workdir: w.workdir, isolation: w.isolation }, { workdir: f.wt, isolation: "worktree" });
     const worker = byAgent(w.agentId)[0]!;
     assert.equal(worker.init!["workdir"], f.wt);

@@ -69,6 +69,34 @@ async function fixture(t, replies, options = {}) {
 
 const complete = [{ type: "toolCall", id: "complete", name: "update_goal", arguments: { status: "complete" } }];
 
+function observeGoal(states) {
+  return pi => {
+    pi.events.on("ponygirls-codex-goals:state-v1:ready", ({ rootSessionId }) => {
+      pi.events.emit("ponygirls-codex-goals:state-v1", {
+        rootSessionId, respond(source) {
+          const record = () => states.push(source.read());
+          record();
+          source.subscribe(record);
+        },
+      });
+    });
+  };
+}
+
+test("host: direct SDK disposal revokes the goal source without session_shutdown", async (t) => {
+  let source;
+  const observer = pi => {
+    pi.events.on("ponygirls-codex-goals:state-v1:ready", ({ rootSessionId }) => {
+      pi.events.emit("ponygirls-codex-goals:state-v1", { rootSessionId, respond: value => { source = value; } });
+    });
+  };
+  const f = await fixture(t, [], { beside: [observer] });
+  assert.equal(source.read().sessionId, f.manager.getSessionId());
+  f.session.dispose();
+  assert.throws(() => source.read());
+  assert.throws(() => source.subscribe(() => {}));
+});
+
 test("host: the model goal tool advertises only completion and blocking", async (t) => {
   const f = await fixture(t, []);
   const update = f.loader.getExtensions().extensions[0].tools.get("update_goal").definition;
@@ -358,9 +386,11 @@ test("host: interrupted-dispatch recovery reconciles persisted usage before rese
 
 test("host: a model-created goal excludes history and the response that requested its creation", async (t) => {
   const create = [{ type: "toolCall", id: "create", name: "create_goal", arguments: { objective: "generic objective" } }];
-  const f = await fixture(t, ["unrelated history", create, complete, "final report"]);
+  const states = [];
+  const f = await fixture(t, ["unrelated history", create, complete, "final report"], { beside: [observeGoal(states)] });
   await f.session.prompt("Unrelated question");
   await f.session.prompt("Explicitly create a goal now");
+  assert.deepEqual(states.slice(1).map(s => [s.goalId, s.status]), [[f.envelope().goal.id, "active"], [f.envelope().goal.id, "complete"]]);
   assert.equal(f.envelope().goal.status, "complete");
   assert.equal(f.envelope().goal.tokensUsed, 6);
 });
@@ -421,11 +451,13 @@ test("host: an actual user abort pauses and retains reported usage", { timeout: 
 });
 
 test("host: only three empty automatic executions block, not the preceding user execution", async (t) => {
-  const f = await fixture(t, [[], [], [], []]);
+  const states = [];
+  const f = await fixture(t, [[], [], [], []], { beside: [observeGoal(states)] });
   await f.session.prompt("/goal generic objective");
   await f.session.prompt("Start the goal");
   assert.equal(f.calls(), 4);
   assert.equal(f.envelope().goal.status, "blocked");
+  assert.deepEqual(states.slice(1).map(s => s.status), ["active", "blocked"]);
 });
 
 test("host: a provider's aborted stop reason alone is not a user pause", async (t) => {
@@ -473,7 +505,8 @@ test("host: final-report usage preserves verified completion after an exhausted 
 });
 
 test("host: reload reconciles an interrupted user run before admitting budgeted work", async (t) => {
-  const f = await fixture(t, ["must not run"]);
+  const states = [];
+  const f = await fixture(t, ["must not run"], { beside: [observeGoal(states)] });
   await f.session.prompt("/goal --tokens 3 -- generic objective");
   f.manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "persisted user-run work" }],
     api: "openai-completions", provider: "goals-fixture", model: "scripted", usage: { ...usage }, stopReason: "stop", timestamp: Date.now() });
@@ -482,6 +515,7 @@ test("host: reload reconciles an interrupted user run before admitting budgeted 
   assert.equal(f.calls(), 0);
   assert.equal(f.envelope().goal.tokensUsed, 3);
   assert.equal(f.envelope().goal.status, "budget_limited");
+  assert.deepEqual(states.slice(1).map(s => s.status), ["active", "budget_limited"]);
 });
 
 test("host: reloading settled active state admits work without another user prompt", async (t) => {

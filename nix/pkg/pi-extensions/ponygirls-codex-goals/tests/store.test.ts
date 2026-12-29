@@ -15,6 +15,7 @@ import {
   type SidecarEnvelope,
 } from "../src/store.ts";
 import type { GoalId, GoalRecord, SessionId } from "../src/goal.ts";
+import { observeGoals } from "../src/state.ts";
 
 function sampleGoal(): GoalRecord {
   return {
@@ -28,6 +29,41 @@ function sampleGoal(): GoalRecord {
     updatedAt: "2026-10-05T00:00:00.000Z",
   };
 }
+
+test("goal observers distinguish failed and uncertain clears and cannot interfere with a commit", async (t) => {
+  const inner = new InMemoryGoalStore("observed" as SessionId);
+  const { store, open } = observeGoals(inner);
+  const { source, close } = open(() => false, () => true);
+  const seen: string[] = [];
+  const error = new Error("listener failure");
+  const failures = t.mock.method(console, "error", (..._args: unknown[]) => {});
+  const stop = source.subscribe(() => { throw error; });
+  source.subscribe(() => seen.push(source.read().kind));
+  assert.ok(store.commit(0, current => ({ ...current, goal: sampleGoal() })).ok);
+  assert.deepEqual(seen, []);
+  await Promise.resolve();
+  stop();
+  assert.ok(failures.mock.calls.some(call => call.arguments.includes(error)));
+  assert.deepEqual(seen, ["committed"]);
+  assert.ok(store.commit(1, current => ({ ...current, goal: { ...current.goal!, tokensUsed: 42 } })).ok);
+  const clear = (current: SidecarEnvelope) => ({ ...current, goal: null, cleared: true });
+  inner.failWriteOnce = true;
+  assert.equal(store.commit(2, clear).ok, false);
+  assert.equal(source.read().kind, "committed");
+  await Promise.resolve();
+  assert.deepEqual(seen, ["committed"]);
+  inner.failDirFlushOnce = true;
+  assert.equal(store.commit(2, clear).ok, false);
+  await Promise.resolve();
+  assert.deepEqual(seen, ["committed", "unavailable"]);
+  assert.ok(store.commit(3, clear).ok);
+  await Promise.resolve();
+  assert.deepEqual(seen, ["committed", "unavailable", "cleared"]);
+  assert.ok(store.commit(4, current => ({ ...current, goal: sampleGoal(), cleared: false })).ok);
+  close();
+  await Promise.resolve();
+  assert.equal(seen.length, 3);
+});
 
 type Factory = (sessionId: SessionId) => { store: GoalStore; cleanup?: () => void };
 

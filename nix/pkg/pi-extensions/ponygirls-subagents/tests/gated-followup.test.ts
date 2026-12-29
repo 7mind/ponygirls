@@ -40,6 +40,8 @@ test("a retained writer gets a separate gated run, checks, and repair, then acce
     return { exitCode: 0, signal: null, stdout: "required check success", stderr: "", truncated: false, timedOut: false };
   };
   const original = await sup.spawn("governor", { taskName: "writer", profile: "writer", isolation: "none", message: "initial task" }, "spawn");
+  const feed = sup.runs("governor", new AbortController().signal, () => true);
+  assert.equal(feed.writing(), true);
   const writer = h.byAgent(original.agentId)[0]!;
   writer.settle("succeeded", "original result");
   await until(() => sup.quiescent(original.agentId));
@@ -76,6 +78,20 @@ test("a retained writer gets a separate gated run, checks, and repair, then acce
   await until(() => terminals(sup, run).length > 0);
   assert.deepEqual(terminals(sup, run), ["passed"]);
   assert.equal(checkCount, 3);
+  const events = feed.read(0, 256).events.filter(e => e.taskRunId === run);
+  assert.ok(events.every(e => e.agentId === original.agentId));
+  const candidates = events.filter(e => e.kind === "gate.candidate");
+  assert.equal(candidates.length, 2);
+  assert.notEqual(candidates[0]!.fingerprint, candidates[1]!.fingerprint);
+  assert.deepEqual(events.filter(e => e.kind === "gate.evidence").map(e => e.checks), [
+    [{ id: "check", exitCode: 0 }], [{ id: "check", exitCode: 0 }],
+  ]);
+  const decisions = events.flatMap(e => e.kind === "gate.decision" ? [e] : []);
+  assert.deepEqual(decisions.map(e => e.decision), ["revise", "approve", "approve", "approve"]);
+  assert.deepEqual(decisions.map(e => e.reviewerId), [...reviewers, ...reviewers].map(r => r.id));
+  assert.equal(events.find(e => e.kind === "gate.repair_command")?.reviewId, decisions[0]!.reviewId);
+  assert.doesNotMatch(JSON.stringify(events), /improve work|out\.txt|required check success|repaired candidate|Inspect the follow-up/);
+  assert.equal(feed.writing(), false);
   assert.equal(sup.readReviews("governor", original.agentId, run, { offset: 0, length: null }, 0).result?.reviewCount, 4);
   const plain = await sup.sendMessage("governor", original.agentId, "task", "ordinary", {}, "plain");
   writer.settle("succeeded", "ordinary result");
@@ -172,8 +188,16 @@ test("a committed parked gate survives reopen with original run, panel and reque
   const bytes = checkpoint(h.store, writer.agentId, writer.taskRunId, writer.generation, repo);
   await h.sup.spawn("governor", { ...writerParams, taskName: "holder", profile: "reader" }, "holder");
   const request = () => h.sup.sendMessage("governor", writer.agentId, "task", "resume under gate", gated, "followup");
+  const feed = h.sup.runs("governor", new AbortController().signal, () => true);
+  const start = feed.watermark();
   const accepted = await request();
   const run = accepted.taskRunId!;
+  const registration = feed.read(start, 256).events.find(e => e.kind === "gate.registered");
+  assert.ok(registration);
+  assert.equal(registration.taskRunId, run);
+  assert.equal(registration.agentId, writer.agentId);
+  assert.deepEqual(registration.origin, { from: "governor", fromTaskRunId: null, requestId: "followup" });
+  assert.equal(feed.writing(), true);
   const reviewer = h.sup.list("governor").find((v) => v.managedGateFor === run)!;
   assert.equal(h.byAgent(writer.agentId)[0]!.delivered.length, 0);
   assert.equal(h.sup.list("governor").find((v) => v.id === writer.agentId)?.currentTaskRunId, writer.taskRunId);
@@ -182,6 +206,13 @@ test("a committed parked gate survives reopen with original run, panel and reque
   h = fileHarness(repo, dir, { maxRunnable: 1 });
   assert.equal(h.sup.list("governor").find((v) => v.id === reviewer.id)?.managedGateFor, run);
   assert.deepEqual(await request(), accepted);
+  assert.throws(() => feed.watermark(), /revoked/);
+  const restored = h.sup.runs("governor", new AbortController().signal, () => true);
+  const mailbox = restored.read(registration.seq, 1).events[0];
+  assert.ok(mailbox?.kind === "mailbox.accepted");
+  assert.equal(mailbox.taskRunId, run);
+  assert.deepEqual(mailbox.origin, registration.origin);
+  assert.deepEqual(restored.read(start, 256).events.filter(e => e.taskRunId === run), [registration, mailbox]);
   await assert.rejects(h.sup.sendMessage("governor", writer.agentId, "task", "resume under gate", { gate: gateSpec(2) }, "followup"), /DUPLICATE_REQUEST/);
   assert.deepEqual((await h.sup.recover()).requeued, [run]);
   assert.equal(h.workers.length, 0);
@@ -217,6 +248,9 @@ test("a real manifest commit fault exposes none of the gated admission and permi
   checkpoint(h.store, writer.agentId, writer.taskRunId, writer.generation, repo);
   const before = h.store.durableSeq();
   const request = () => h.sup.sendMessage("governor", writer.agentId, "task", "gated", gated, "followup");
+  const feed = h.sup.runs("governor", new AbortController().signal, () => true);
+  let wakes = 0;
+  feed.subscribe(() => wakes++);
   const rename = fs.renameSync;
   t.mock.method(fs, "renameSync", (...[from, to]: Parameters<typeof rename>) => {
     if (to === join(dir, "MANIFEST.json")) throw Object.assign(new Error("injected manifest fault"), { code: "ENOSPC" });
@@ -230,6 +264,8 @@ test("a real manifest commit fault exposes none of the gated admission and permi
     syncBuiltinESMExports();
   }
   assert.equal(h.store.durableSeq(), before);
+  assert.deepEqual(feed.read(before, 1), { events: [], nextSeq: before, eof: true });
+  assert.equal(wakes, 0);
   assert.equal(h.store.loadCommand("followup"), null);
   assert.deepEqual(h.sup.list("governor").map((v) => v.id), [writer.agentId]);
   assert.equal(h.sup.admissionScheduler.agentsCreatedCount, 1);

@@ -19,6 +19,7 @@ import { ProfileGates } from "./src/gate-stats.ts";
 import { STATS_ARG, statsCount } from "./src/gate-stats-view.ts";
 import { hostChildContext, type ChildContextContributor } from "../child-context/contract.ts";
 import { HISTORY_CHANNEL, type HistoryRequest } from "./src/history.ts";
+import { RUNS_CHANNEL, type RunRequest } from "./src/runs.ts";
 import { CUSTOM_NOTICE, NoticeDelivery, type NoticeSink } from "./src/notice-delivery.ts";
 import { renderNotice, renderSpawnCall, renderSpawnResult } from "./src/render.ts";
 import { Supervisor, TOOL_RESULT_MAX, type AgentView, type CallerId } from "./src/supervisor.ts";
@@ -249,6 +250,13 @@ export default function (pi: ExtensionAPI): void {
   const capacityPreferences = new CapacityPreferences(agentBaseDir(), capacityPreferenceFiles, record => pi.appendEntry(CAPACITY_SESSION_SETTING, record));
   let settingsView = new ScopedSettingsView("fullscreen");
   let currentBinding: SessionBinding | null = null;
+  pi.events.on(RUNS_CHANNEL, value => {
+    const request = value as Partial<RunRequest> | null;
+    const binding = currentBinding;
+    if (!binding || !request || typeof request.respond !== "function" || request.rootSessionId !== binding.sessionId) return;
+    const active = () => currentBinding === binding && binding.governingActive && binding.currentCtx?.sessionManager.getSessionId() === binding.sessionId;
+    if (active() && typeof binding.supervisor.runs === "function") request.respond(binding.supervisor.runs("governor", binding.historyAbort.signal, active));
+  });
   let contextHost: ReturnType<typeof hostChildContext> | undefined;
   pi.events.on(HISTORY_CHANNEL, (value) => {
     const request = value as Partial<HistoryRequest> | null;
@@ -335,6 +343,10 @@ export default function (pi: ExtensionAPI): void {
     binding.notices.attach(noticeSink(ctx));
     bindings.set(binding.sessionId, binding);
     binding.onSupervisorChange();
+    if (typeof binding.supervisor.runs === "function") {
+      try { pi.events.emit(`${RUNS_CHANNEL}:ready`, { rootSessionId: binding.sessionId }); }
+      catch (error) { console.error("subagents: run feed discovery failed:", error); }
+    }
     return binding;
   }
 

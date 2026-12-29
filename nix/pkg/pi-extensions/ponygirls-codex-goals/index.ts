@@ -41,6 +41,7 @@ import {
   renderStaleCancellation,
 } from "./src/prompts.ts";
 import { GoalController, type ClockPort, type SenderPort, type SessionView } from "./src/runtime.ts";
+import { observeGoals, STATE_CHANNEL, type GoalRequest, type GoalState } from "./src/state.ts";
 import {
   FileGoalStore,
   type GoalStore,
@@ -94,6 +95,7 @@ interface SessionBinding {
   sessionId: SessionId;
   sessionFile: string | undefined;
   store: GoalStore;
+  openState(everCommitted: () => boolean, isCurrent: () => boolean): GoalState;
   controller: GoalController;
   pane: CustomViewToggle;
   pendingKickoff: { purpose: "kickoff" | "resync"; revision: number } | null;
@@ -251,6 +253,26 @@ export default function (pi: ExtensionAPI): void {
 
   const bindings = new Map<string, SessionBinding>();
   const clk = clocks();
+  let session: { rootSessionId: string | null; state?: GoalState } | undefined;
+  pi.events.on(STATE_CHANNEL, value => {
+    const request = value as Partial<GoalRequest> | null;
+    if (session?.state && request && request.rootSessionId === session.rootSessionId && typeof request.respond === "function" && session.state.active()) {
+      request.respond(session.state.source);
+    }
+  });
+
+  function offerState(binding: SessionBinding, ctx: ExtensionContext): void {
+    if (!session || session.rootSessionId !== binding.sessionId || session.state) return;
+    // Direct SDK disposal invalidates the context without emitting session_shutdown.
+    session.state = binding.openState(() => binding.controller.everCommitted, () => {
+      try { return sessionKey(ctx) === binding.sessionId; }
+      catch (error) {
+        if (!isStaleError(error)) throw error;
+        return false;
+      }
+    });
+    pi.events.emit(`${STATE_CHANNEL}:ready`, { rootSessionId: binding.sessionId });
+  }
 
   function sessionKey(ctx: ExtensionContext): string {
     return ctx.sessionManager.getSessionId();
@@ -329,12 +351,13 @@ export default function (pi: ExtensionAPI): void {
       sessionFile = undefined;
     }
     if (!sessionFile) return null;
-    let store: GoalStore;
+    let storage: GoalStore;
     try {
-      store = new FileGoalStore(sessionId, sessionFile);
+      storage = new FileGoalStore(sessionId, sessionFile);
     } catch {
       return null;
     }
+    const { store, open } = observeGoals(storage);
     const sender: SenderPort = {
       sendGoalInstruction: (content, details) => {
         pi.sendMessage(
@@ -358,12 +381,15 @@ export default function (pi: ExtensionAPI): void {
       sessionId,
       sessionFile,
       store,
+      openState: open,
       controller,
       pane: new CustomViewToggle(),
       pendingKickoff: null,
       parentGoal: null,
     };
     bindings.set(key, binding);
+    // A session first saved after startup gets its binding on the first /goal command.
+    offerState(binding, ctx);
     return binding;
   }
 
@@ -1012,14 +1038,22 @@ export default function (pi: ExtensionAPI): void {
 
   let collisionChecked = false;
   pi.on("session_start", async (event, ctx) => {
+    session?.state?.close();
+    const starting = { rootSessionId: null };
+    session = starting;
     try {
       await sessionStartInner(event, ctx);
     } catch (err) {
       if (!isStaleError(err)) throw err;
     }
     try {
+      if (session !== starting) return;
       const binding = bindingFor(ctx);
-      if (binding) publishGoalStatus(binding, ctx);
+      session = { rootSessionId: sessionKey(ctx) };
+      if (binding) {
+        offerState(binding, ctx);
+        publishGoalStatus(binding, ctx);
+      }
     } catch (err) {
       if (!isStaleError(err)) throw err;
     }
@@ -1156,6 +1190,8 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    session?.state?.close();
+    session = undefined;
     let binding: SessionBinding | null;
     try {
       binding = bindingFor(ctx);
