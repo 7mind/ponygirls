@@ -1,5 +1,7 @@
 # Evidence-first 4B experiment
 
+For the later opt-in torch-free serving functions, long-session training and sequential replay, see [Dense output blocks](BLOCKS.md).
+
 This research pilot separates selecting source evidence from writing summaries. One Qwen3.5-4B text model loads two LoRA adapters. The first scores three class tokens at line ends in a causal pass. The second sees only selected work for the current task and, on continuation, the prior goal. Code supplies half-open Unicode coordinates, groups runs and serializes the result. Nothing here changes Chronicle’s production indexing policy.
 
 The gate is on a frozen synthetic exam: at least 95% structurally exact, at least 90% of all work-bearing windows exact and accepted by **both** independent summary reviewers, and no whole task silently omitted. Reviewers must pass the calibration requirements below. Check the original 280 development windows for regressions as well. This is not a production or speed qualification. In particular, the tagger can split at line and fragment boundaries, not at arbitrary positions inside a line. Each example has fixed earlier state, not the output of an earlier model call.
