@@ -798,6 +798,11 @@ See [the digester contract](../task-digest/README.md).
 Tasks stop at the end of the writer's turn (generation), on interruption,
 close, recovery or supervisor shutdown. Compatible `/reload` keeps the same
 owner and tasks; a policy-changing reload or expired handoff stops them.
+A sandbox task runs in a separate session and process group from its
+launcher. An early stop kills the launcher's private group before the
+command starts. After startup the supervisor kills the namespace's first
+process only if its recorded identity still matches, then kills the
+launcher. Confirmation requires launcher close and observed namespace death.
 On the host, a process that leaves the task's group is neither tracked
 nor stopped with the task. Once the group is empty the supervisor drains
 output for up to one second. If a detached process still holds a pipe,

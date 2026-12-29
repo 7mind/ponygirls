@@ -292,16 +292,16 @@ These limits must be integers from 1 to 2147483647 with `perAgent <= total`.
   `/reload` retains the supervisor and tasks. A policy change, expired
   handoff or quit stops them before releasing journal ownership. Sandbox
   confirmation requires executor close and death of the PID namespace.
-  For sandbox tasks the launcher starts a new session (`setsid` via Node's
-  `detached` spawn) instead of asking bubblewrap for `--new-session`. The
-  launcher is a session leader without a controlling terminal, with stdin
-  disabled and stdout/stderr piped, so tasks inherit no controlling terminal.
-  This keeps namespace init in the launcher's process group. A startup barrier
-  holds the command until the supervisor knows the namespace PID; an early
-  stop kills the group instead of releasing the command.
-  A command that signals its entire group (for example, `kill 0`) also
-  signals the launcher. This can end the task even if the command itself
-  traps or ignores the signal. Signal individual children instead.
+  The sandbox launcher starts in a private session without a controlling
+  terminal (`detached` spawn). A startup barrier holds namespace init in
+  the launcher's group until the supervisor verifies it is a live child
+  of the launcher and records its PID, boot ID and start time. An early
+  stop kills that group instead of releasing the command. After release,
+  bubblewrap's `--new-session` gives the command a separate session and
+  process group, so `kill 0` does not reach the launcher.
+  A stop after release kills namespace init with `SIGKILL` only if its
+  identity still matches, then kills the launcher. If the check fails,
+  only the launcher is killed. Neither signal alone proves the task ended.
 - On the host, confirmation requires an empty process group. A process
   that leaves the group is not tracked or stopped with the task. After
   confirmation the supervisor allows up to one second for buffered output

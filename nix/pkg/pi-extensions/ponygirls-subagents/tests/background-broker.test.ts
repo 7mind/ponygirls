@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
+import type { Socket } from "node:net";
 import { PassThrough, type Readable } from "node:stream";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -214,6 +215,80 @@ for (const [preferred, available] of [["hidden", false], ["hidden", true], ["inc
   }
 });
 
+for (const [signal, script] of [
+  ["HUP", `trap '' HUP; kill -HUP 0; sleep 0.2; echo survived > a; exit 0`],
+  ["TERM", `cleanup() { trap '' TERM; kill 0; wait; sleep 0.2; echo survived > a; }; trap cleanup EXIT; exit 0`],
+  ["USR1", `trap 'sleep 0.2; echo survived > a' USR1; kill -USR1 0; exit 0`],
+] as const) test(`bwrap task group SIG${signal} does not reach the launcher`, async t => {
+  const exec = new BwrapToolExecutor();
+  if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
+  const { launch, caller } = setup(exec, true, dirname(resolveExe("sleep")));
+  const task = await launch(script);
+  await task.committed;
+  const { state, exitCode, signal: received } = task.runner.evidence!;
+  const marker = join(caller.workdir, "a");
+  assert.deepEqual([state, exitCode, received, existsSync(marker)], ["completed", 0, null, true]);
+  assert.equal(readFileSync(marker, "utf8"), "survived\n");
+});
+
+// Bash holds the write end open while it waits. No external sleep (its realpath can be Nix's multicall coreutils).
+function holdShell(ms: number): string {
+  return `coproc { read -r -t ${ms / 1000}; }; wait`;
+}
+
+for (const identity of ["wrong parent", "changed start time", "match"] as const) test(`bwrap task verifies namespace init: ${identity}`, async t => {
+  const exec = new BwrapToolExecutor();
+  if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
+  const { launch, caller, broker } = setup(exec, true);
+  const captureFailure = identity === "wrong parent";
+  const started = Promise.withResolvers<void>();
+  let pid: number | undefined;
+  let barrier: Socket | undefined;
+  const spawn = childProcess.spawn;
+  t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+    const child = spawn(...args);
+    const report = child.stdio[3] as Readable;
+    barrier = child.stdio[4] as Socket;
+    let info = "";
+    report.on("data", chunk => { info += chunk; });
+    report.once("end", () => { pid = JSON.parse(info)["child-pid"]; });
+    child.stdout!.once("data", () => started.resolve());
+    return child;
+  });
+  let stopping = false;
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+    const stat = read(...args);
+    if (args[0] !== `/proc/${pid}/stat` || typeof stat !== "string") return stat;
+    const offset = stat.lastIndexOf(") ") + 2;
+    const fields = stat.slice(offset).split(" ");
+    const parentIndex = 1, startIndex = 19;
+    if (captureFailure) fields[parentIndex] = "0";
+    if (stopping && identity === "changed start time") fields[startIndex] = `9${fields[startIndex]}`;
+    return stat.slice(0, offset) + fields.join(" ");
+  });
+  const kill = t.mock.method(process, "kill");
+  syncBuiltinESMExports();
+  try {
+    const task = await launch(captureFailure ? ": > started" : `echo ready; ${holdShell(5000)}`);
+    if (!captureFailure) {
+      await Promise.race([started.promise, task.committed]);
+      assert.equal(task.runner.evidence, null);
+      stopping = true;
+      await broker.stopBackground(caller.agentId);
+    }
+    await task.committed;
+    assert.ok(barrier);
+    if (captureFailure) assert.equal(barrier.bytesWritten, 0);
+    else assert.ok(barrier.bytesWritten > 0);
+    assert.equal(task.runner.evidence?.state, captureFailure ? "failed" : "terminated");
+    if (captureFailure) assert.ok(!existsSync(join(caller.workdir, "started")));
+    assert.ok(pid !== undefined);
+    const signals = kill.mock.calls.filter(call => call.arguments[0] === pid && call.arguments[1] !== 0);
+    assert.deepEqual(signals.map(call => call.arguments[1]), identity === "match" ? ["SIGKILL"] : []);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
 test("bwrap early stops and short timeouts end the namespace before retirement", async t => {
   const exec = new BwrapToolExecutor();
   if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
@@ -224,7 +299,7 @@ test("bwrap early stops and short timeouts end the namespace before retirement",
   assert.equal(check.runner.evidence?.state, "completed", JSON.stringify(check.runner.result()));
 
   const sleepMs = 5600, marginMs = 600, promptStopMs = 1000;
-  const command = `printf start > started; "${resolveExe("sleep")}" ${sleepMs / 1000} && printf late > late`;
+  const command = `printf start > started; ${holdShell(sleepMs)} && printf late > late`;
   const cases = [...[50, 10, 8, 4].map(ms => ({ ms, stop: false })), ...[5, 0].map(ms => ({ ms, stop: true }))];
   const probes = await Promise.all(cases.map(async ({ ms, stop }) => {
     const { broker, caller } = setup(exec, true);
