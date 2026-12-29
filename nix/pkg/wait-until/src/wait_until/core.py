@@ -145,4 +145,7 @@ def watch(config: Config, clock: Clock, runner: Runner, started: float) -> Itera
                 unchanged_since = finished
             observation = last.observation
         yield last
+        if result is ProbeError.UNKILLABLE:
+            outcome = Outcome.UNAVAILABLE
+            break
     yield Verdict(outcome, observed, blind, observation, last)

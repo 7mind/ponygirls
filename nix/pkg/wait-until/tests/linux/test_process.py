@@ -34,7 +34,7 @@ def real(reply):
             "import sys, time; time.sleep(float(sys.argv[1])); sys.stdout.buffer.write(sys.argv[2].encode()); "
             "sys.exit(int(sys.argv[3]))", str(reply.duration), reply.stdout.decode(), str(reply.exit_code),
         )
-    return clock, ProcessRunner(clock, argv)
+    return clock, ProcessRunner.command(clock, argv)
 
 
 class RealContractTests(unittest.TestCase):

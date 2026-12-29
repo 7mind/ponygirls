@@ -29,12 +29,14 @@ class Reply:
 
 
 class ScriptedRunner:
-    def __init__(self, clock: Clock, replies: Iterable[Reply | None]) -> None:
+    def __init__(self, clock: Clock, replies: Iterable[Reply | ProbeError | None]) -> None:
         self._clock = clock
         self._replies = iter(replies)
 
     def run(self, until: float) -> Sample | ProbeError:
         reply = next(self._replies)
+        if isinstance(reply, ProbeError):
+            return reply
         if reply is None:
             return ProbeError.START
         finish = self._clock.now() + reply.duration

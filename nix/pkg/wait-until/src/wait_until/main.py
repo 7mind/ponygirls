@@ -46,6 +46,7 @@ blind poll's launch, resets on observation and interrupts the wait, not a
 running probe: allow up to the probe timeout for recovery. Equal expiry gives 40.
 Probes run directly in a new session with null stdin. At every poll end the
 probe group is killed. Processes that leave the group are outside this guarantee.
+If the leader cannot be reaped, exit 40 immediately without another probe.
 SIGKILL of wait-until prevents it from stopping a running probe.
 
 Progress goes to stderr; stdout gets one final JSON record (no record on usage
@@ -134,7 +135,7 @@ def main() -> int:
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, clock.stop)
     config, probe = parse(sys.argv[1:])
-    runner = ProcessRunner(clock, probe)
+    runner = ProcessRunner.command(clock, probe)
     for event in watch(config, clock, runner, started):
         if isinstance(event, Poll):
             reason = f" {event.blind_reason}" if event.blind_reason else ""

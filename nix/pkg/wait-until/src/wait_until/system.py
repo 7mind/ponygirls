@@ -6,11 +6,13 @@ import signal
 import subprocess
 import termios
 import time
+from collections.abc import Callable
 
 from wait_until.ports import OUTPUT_BYTES, Clock, ProbeError, Sample
 
 
 MAX_WAIT_SECONDS = 0.1
+REAP_TIMEOUT_SECONDS = 3
 
 
 class SystemClock:
@@ -31,32 +33,48 @@ class SystemClock:
             time.sleep(min(remaining, MAX_WAIT_SECONDS))
 
 
-def _kill_group(pid: int) -> None:
-    # Even after poll() reaps the leader with waitpid, members pin its group ID; an empty group gives ESRCH.
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-
-
 class ProcessRunner:
-    def __init__(self, clock: Clock, argv: list[str]) -> None:
+    def __init__(self, clock: Clock, start: Callable[[], subprocess.Popen[bytes]],
+                 kill_group: Callable[[int, int], None]) -> None:
         self._clock = clock
-        self._argv = argv
+        self._start = start
+        self._kill_group = kill_group
+
+    @classmethod
+    def command(cls, clock: Clock, argv: list[str]) -> "ProcessRunner":
+        def start() -> subprocess.Popen[bytes]:
+            return subprocess.Popen(
+                argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+            )
+        return cls(clock, start, os.killpg)
+
+    def _collect(self, process: subprocess.Popen[bytes], fd: int, read: Callable[[int], int],
+                 until: float) -> ProbeError | None:
+        os.set_blocking(fd, False)
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while process.poll() is None:
+                remaining = until - self._clock.now()
+                if remaining <= 0:
+                    return ProbeError.TIMEOUT
+                if self._clock.stopped():
+                    return ProbeError.INTERRUPTED
+                if selector.select(min(remaining, MAX_WAIT_SECONDS)) and not read(OUTPUT_BYTES):
+                    selector.unregister(fd)
+            return ProbeError.TIMEOUT if self._clock.now() >= until else None
 
     def run(self, until: float) -> Sample | ProbeError:
         try:
-            process = subprocess.Popen(
-                self._argv, start_new_session=True, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
-            )
+            process = self._start()
         except OSError:
             return ProbeError.START
 
         tail = bytearray()
         size = 0
-        with process:
-            assert process.stdout is not None
+        # Popen.__exit__ would wait again without the reap timeout.
+        assert process.stdout is not None
+        with process.stdout:
             fd = process.stdout.fileno()
 
             def read(limit: int) -> int:
@@ -68,22 +86,19 @@ class ProcessRunner:
                 return len(chunk)
 
             try:
-                os.set_blocking(fd, False)
-                with selectors.DefaultSelector() as selector:
-                    selector.register(fd, selectors.EVENT_READ)
-                    while process.poll() is None:
-                        remaining = until - self._clock.now()
-                        if remaining <= 0:
-                            return ProbeError.TIMEOUT
-                        if self._clock.stopped():
-                            return ProbeError.INTERRUPTED
-                        if selector.select(min(remaining, MAX_WAIT_SECONDS)) and not read(OUTPUT_BYTES):
-                            selector.unregister(fd)
-                    if self._clock.now() >= until:
-                        return ProbeError.TIMEOUT
+                error = self._collect(process, fd, read, until)
             finally:
-                _kill_group(process.pid)
-                process.wait()
+                # After poll() reaps the leader, members pin its group ID; an empty group gives ESRCH.
+                try:
+                    self._kill_group(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass  # The leader may already be gone; the bounded wait decides.
+                try:
+                    process.wait(timeout=REAP_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    error = ProbeError.UNKILLABLE
+            if error is not None:
+                return error
 
             # Drain only bytes already queued: even a writer that escaped the group cannot hold us here.
             queued = array.array("i", [0])

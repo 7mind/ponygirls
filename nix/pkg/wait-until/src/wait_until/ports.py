@@ -25,6 +25,7 @@ class ProbeError(StrEnum):
     START = "start_error"
     TIMEOUT = "timeout"
     INTERRUPTED = "interrupted"
+    UNKILLABLE = "unkillable"
 
 
 class Runner(Protocol):
