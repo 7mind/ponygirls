@@ -42,7 +42,7 @@ spanning ten minutes mean stuck; a change or blind poll resets the stall timer.
 
 ```sh
 wait-until --deadline-seconds 21600 --unavailable-seconds 300 \
-  --success-regex '^BUILD SUCCESS$' --failure-regex '^BUILD FAILURE$' \
+  --success-regex '^BUILD SUCCESS\r?$' --failure-regex '^BUILD FAILURE\r?$' \
   --stall-seconds 600 -- tail -n 50 build.log
 ```
 
