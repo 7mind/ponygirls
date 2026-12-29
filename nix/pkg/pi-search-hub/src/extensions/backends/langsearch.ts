@@ -2,16 +2,17 @@
  * LangSearch backend — genuinely free tier, needs API key.
  */
 
-import { timeoutSignal, sanitizeError } from "../utils.js";
+import { providerJson, keyedSearch } from "../provider-response.js";
+import { timeoutSignal, providerError } from "../utils.js";
 import { parseLangSearch } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
-export async function searchLangSearch(
+export const searchLangSearch = keyedSearch(async (
 	query: string,
 	numResults: number,
 	apiKey: string,
 	signal?: AbortSignal,
-): Promise<{ results: SearchResult[] }> {
+): Promise<{ results: SearchResult[] }> => {
 	const body = { query, max_results: Math.min(numResults, 20) };
 	const response = await fetch("https://api.langsearch.com/v1/web-search", {
 		method: "POST",
@@ -24,8 +25,8 @@ export async function searchLangSearch(
 	});
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`LangSearch ${sanitizeError(response.status, text)}`);
+		throw new Error(`LangSearch ${providerError(response.status, text, apiKey)}`);
 	}
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return { results: parseLangSearch(data, numResults) };
-}
+});

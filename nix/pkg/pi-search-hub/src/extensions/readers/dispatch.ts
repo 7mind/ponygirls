@@ -6,6 +6,7 @@
  */
 
 import { boundedOperation, TimeoutError, type SharedRuntime } from "../engine/runtime.js";
+import { isAuthenticationError } from "../provider-response.js";
 import { resolveTimeouts } from "../engine/policy.js";
 import type { SearchConfig } from "../types.js";
 import { fetchWithReader, readerLabel } from "./single.js";
@@ -16,22 +17,6 @@ export { fetchWithReader, readerLabel } from "./single.js";
 
 /** Default fallback order for readers. */
 export const DEFAULT_READER_FALLBACK = ["jina", "sofya", "firecrawl", "exa", "exa_mcp"];
-
-/**
- * Determine whether a reader error is retryable (transient) or fatal (auth).
- *
- * Retryable: 422, 5xx, network errors, timeouts, "no content" messages.
- * Fatal: 401, 403 — configuration problems, not transient.
- */
-function isRetryableError(err: Error): boolean {
-	const msg = err.message;
-	// Auth errors — do NOT retry
-	if (/\b(401|403)\b/.test(msg) || /unauthorized|forbidden/i.test(msg)) {
-		return false;
-	}
-	// Everything else is retryable
-	return true;
-}
 
 /**
  * Try readers in fallback order until one succeeds.
@@ -101,7 +86,7 @@ export async function fetchWithFallback(
 			errors.push({ reader: candidate, error: errorMsg });
 
 			// Auth errors are fatal — do not fall through
-			if (!isRetryableError(err as Error)) {
+			if (isAuthenticationError(err as Error)) {
 				throw err;
 			}
 

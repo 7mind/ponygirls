@@ -2,6 +2,7 @@
  * Shared utilities for pi-search-hub extension.
  */
 
+import { redactErrorText, RedactedProviderError } from "./provider-response.js";
 import { DEFAULT_TIMEOUTS, validateTimeout } from "./engine/policy.js";
 import { join } from "node:path";
 import { readJsonPreferences, withFileLock, writeJsonPreferences } from "@ponygirls/pi-settings";
@@ -328,15 +329,27 @@ export function assertSafeUrl(url: string): void {
 
 /** Sanitize API error text — truncate and strip potential secrets. */
 export function sanitizeError(status: number, text: string): string {
-	const safe = text
+	return providerError(status, text, undefined);
+}
+
+export function providerError(status: number, text: string, key: string | undefined): string {
+	const rules: [RegExp, string][] = [
 		// Redact "Bearer <token>" and "Token <value>" patterns
-		.replace(/(bearer|token)\s+[\w.\/-]{8,}/gi, "$1 [redacted]")
+		[/(bearer|token)\s+[\w.\/-]{8,}/gi, "$1 [redacted]"],
 		// Redact key=value or "key": "value" pairs for known secret keys
-		.replace(/(api[-_]?key|bearer|token|authorization|secret|password)["']?\s*[:=]\s*["']?[\w.\/-]{8,}/gi, "[redacted]")
+		[/(api[-_]?key|bearer|token|authorization|secret|password)["']?\s*[:=]\s*["']?[\w.\/-]{8,}/gi, "[redacted]"],
 		// Redact JSON key-value pairs where the value looks like a key
-		.replace(/"(?:api[-_]?key|apiKey|token|secret|password|bearer)"\s*:\s*"[^"']{8,}"/gi, '"[redacted]"')
+		[/"(?:api[-_]?key|apiKey|token|secret|password|bearer)"\s*:\s*"[^"']{8,}"/gi, '"[redacted]"'],
 		// Redact x-api-key / Authorization header values in raw text
-		.replace(/(x-api-key|authorization)\s*:\s*[\w.\/-]{8,}/gi, "$1: [redacted]")
-		.slice(0, 300);
-	return `API error (${status}): ${safe}`;
+		[/(x-api-key|authorization)\s*:\s*[\w.\/-]{8,}/gi, "$1: [redacted]"],
+	];
+	const safe = redactErrorText(text, key, rules)
+		?? rules.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), text);
+	return `API error (${status}): ${safe.slice(0, 300)}`;
+}
+
+export function readerError(prefix: string, status: number, text: string, key: string | undefined): Error {
+	const original = new Error(`${prefix} ${sanitizeError(status, text)}`);
+	if (!key) return original;
+	return new RedactedProviderError(`${prefix} ${providerError(status, text, key)}`, original);
 }

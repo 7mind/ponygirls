@@ -3,17 +3,18 @@
  * Needs instance URL configured in search.json.
  */
 
-import { timeoutSignal, sanitizeError } from "../utils.js";
+import { providerJson, keyedSearch } from "../provider-response.js";
+import { timeoutSignal, providerError } from "../utils.js";
 import { parseSearXNG } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
-export async function searchSearXNG(
+export const searchSearXNG = keyedSearch(async (
 	query: string,
 	numResults: number,
 	apiKey: string | undefined,
 	instanceUrl: string | undefined,
 	signal?: AbortSignal,
-): Promise<{ results: SearchResult[] }> {
+): Promise<{ results: SearchResult[] }> => {
 	if (!instanceUrl) {
 		throw new Error("SearXNG instance URL not configured. Set searxng.instanceUrl in search.json (e.g. http://localhost:8888)");
 	}
@@ -40,9 +41,9 @@ export async function searchSearXNG(
 
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`SearXNG ${sanitizeError(response.status, text)}`);
+		throw new Error(`SearXNG ${providerError(response.status, text, apiKey)}`);
 	}
 
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return { results: parseSearXNG(data, numResults) };
-}
+});

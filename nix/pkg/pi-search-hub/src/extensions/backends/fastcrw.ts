@@ -4,17 +4,18 @@
  * Endpoint: POST /v1/search (Firecrawl-compatible)
  */
 
-import { timeoutSignal, sanitizeError } from "../utils.js";
+import { providerJson, keyedSearch } from "../provider-response.js";
+import { timeoutSignal, providerError } from "../utils.js";
 import { parseFastcrw } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
-export async function searchFastcrw(
+export const searchFastcrw = keyedSearch(async (
 	query: string,
 	numResults: number,
 	apiKey: string,
 	signal?: AbortSignal,
 	baseUrl?: string,
-): Promise<{ results: SearchResult[] }> {
+): Promise<{ results: SearchResult[] }> => {
 	const url = `${baseUrl || "https://api.fastcrw.com"}/v1/search`;
 	const body = { query, limit: Math.min(numResults, 20) };
 
@@ -29,8 +30,8 @@ export async function searchFastcrw(
 	});
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`fastCRW ${sanitizeError(response.status, text)}`);
+		throw new Error(`fastCRW ${providerError(response.status, text, apiKey)}`);
 	}
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return { results: parseFastcrw(data, numResults) };
-}
+});

@@ -4,7 +4,8 @@
  * free credits/month with no key. Bring your own key for higher volume.
  */
 
-import { timeoutSignal, sanitizeError } from "../utils.js";
+import { providerJson, keyedSearch, keyedReader } from "../provider-response.js";
+import { timeoutSignal, providerError, readerError } from "../utils.js";
 import { parseFirecrawl } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
@@ -13,11 +14,11 @@ import type { SearchResult } from "../types.js";
  * Keyless mode: omit Authorization header when no key configured.
  * Docs: https://docs.firecrawl.dev/api-reference/endpoint/scrape
  */
-export async function fetchFirecrawl(
+export const fetchFirecrawl = keyedReader(async (
 	url: string,
 	apiKey?: string,
 	signal?: AbortSignal,
-): Promise<{ title: string; url: string; content: string }> {
+): Promise<{ title: string; url: string; content: string }> => {
 	const body = { url, formats: ["markdown"] };
 	const headers: Record<string, string> = {
 		"Content-Type": "application/json",
@@ -33,9 +34,9 @@ export async function fetchFirecrawl(
 	});
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`Firecrawl scrape ${sanitizeError(response.status, text)}`);
+		throw readerError("Firecrawl scrape", response.status, text, apiKey);
 	}
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "reader");
 	const result = data.data as Record<string, unknown> | undefined;
 	if (!result) {
 		throw new Error(`Firecrawl scrape returned no data for ${url}`);
@@ -52,14 +53,14 @@ export async function fetchFirecrawl(
 		url: (metadata?.sourceURL as string) || url,
 		content,
 	};
-}
+});
 
-export async function searchFirecrawl(
+export const searchFirecrawl = keyedSearch(async (
 	query: string,
 	numResults: number,
 	apiKey?: string,
 	signal?: AbortSignal,
-): Promise<{ results: SearchResult[] }> {
+): Promise<{ results: SearchResult[] }> => {
 	const body = { query, limit: Math.min(numResults, 20) };
 	const headers: Record<string, string> = {
 		"Content-Type": "application/json",
@@ -77,8 +78,8 @@ export async function searchFirecrawl(
 	});
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`Firecrawl ${sanitizeError(response.status, text)}`);
+		throw new Error(`Firecrawl ${providerError(response.status, text, apiKey)}`);
 	}
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return { results: parseFirecrawl(data, numResults) };
-}
+});

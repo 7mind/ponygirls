@@ -5,7 +5,8 @@
 
 import { resolveTimeouts } from "../engine/policy.js";
 import type { SearchConfig } from "../types.js";
-import { timeoutSignal, sanitizeError, MISSING_KEY_HELP } from "../utils.js";
+import { keyedRequest } from "../provider-response.js";
+import { timeoutSignal, readerError, MISSING_KEY_HELP } from "../utils.js";
 import { resolveBackendKey } from "../credentials.js";
 import { fetchSofya } from "../backends/sofya.js";
 import { fetchFirecrawl } from "../backends/firecrawl.js";
@@ -115,24 +116,26 @@ export async function fetchWithReader(
 				headers["x-target-selector"] = params.objective;
 			}
 
-			const response = await fetch(readerUrl.toString(), {
-				signal: timeoutSignal(signal),
-				headers,
+			return keyedRequest(jinaKey, async () => {
+				const response = await fetch(readerUrl.toString(), {
+					signal: timeoutSignal(signal),
+					headers,
+				});
+
+				if (!response.ok) {
+					const text = await response.text().catch(() => "");
+					throw readerError(`Failed to read ${url}:`, response.status, text, jinaKey);
+				}
+
+				// Size guard — refuse oversized payloads before buffering into memory.
+				const contentLength = parseInt(response.headers.get("content-length") ?? "", 10);
+				if (Number.isFinite(contentLength) && contentLength > READ_MAX_BYTES) {
+					throw new Error(`Failed to read ${url}: response too large (${contentLength} bytes, limit ${READ_MAX_BYTES})`);
+				}
+
+				const content = await response.text();
+				return { content, reader: "jina" };
 			});
-
-			if (!response.ok) {
-				const text = await response.text().catch(() => "");
-				throw new Error(`Failed to read ${url}: ${sanitizeError(response.status, text)}`);
-			}
-
-			// Size guard — refuse oversized payloads before buffering into memory.
-			const contentLength = parseInt(response.headers.get("content-length") ?? "", 10);
-			if (Number.isFinite(contentLength) && contentLength > READ_MAX_BYTES) {
-				throw new Error(`Failed to read ${url}: response too large (${contentLength} bytes, limit ${READ_MAX_BYTES})`);
-			}
-
-			const content = await response.text();
-			return { content, reader: "jina" };
 		}
 	}
 }

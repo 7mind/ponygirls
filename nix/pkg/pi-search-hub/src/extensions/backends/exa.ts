@@ -3,7 +3,8 @@
  * Tracks monthly usage (1000 req/month, warns at 800).
  */
 
-import { timeoutSignal, sanitizeError, checkExaUsage, incrementExaUsage } from "../utils.js";
+import { providerJson, keyedSearch, keyedReader } from "../provider-response.js";
+import { timeoutSignal, providerError, readerError, checkExaUsage, incrementExaUsage } from "../utils.js";
 import { parseExa } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
@@ -12,11 +13,11 @@ import type { SearchResult } from "../types.js";
  * Shares the 1,000 req/month quota with Exa search.
  * Docs: https://exa.ai/docs/reference/contents-api-guide-for-coding-agents
  */
-export async function fetchExaContents(
+export const fetchExaContents = keyedReader(async (
 	url: string,
 	apiKey: string,
 	signal?: AbortSignal,
-): Promise<{ title: string; url: string; content: string; warning?: string }> {
+): Promise<{ title: string; url: string; content: string; warning?: string }> => {
 	// Check quota before making request
 	const preWarning = checkExaUsage();
 
@@ -38,13 +39,13 @@ export async function fetchExaContents(
 		} catch {
 			// use raw
 		}
-		throw new Error(`Exa contents ${sanitizeError(response.status, detail)}`);
+		throw readerError("Exa contents", response.status, detail, apiKey);
 	}
 
 	// Increment usage after successful request
 	const warning = incrementExaUsage();
 
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "reader");
 	const results = Array.isArray(data.results)
 		? (data.results as Array<Record<string, unknown>>)
 		: [];
@@ -67,14 +68,14 @@ export async function fetchExaContents(
 		content: (first.text as string) || "",
 		warning: warning || undefined,
 	};
-}
+});
 
-export async function searchExa(
+export const searchExa = keyedSearch(async (
 	query: string,
 	numResults: number,
 	apiKey: string,
 	signal?: AbortSignal,
-): Promise<{ results: SearchResult[]; warning?: string }> {
+): Promise<{ results: SearchResult[]; warning?: string }> => {
 	const body = {
 		query,
 		numResults: Math.min(numResults, 25),
@@ -98,15 +99,15 @@ export async function searchExa(
 		} catch {
 			// use raw
 		}
-		throw new Error(`Exa ${sanitizeError(response.status, detail)}`);
+		throw new Error(`Exa ${providerError(response.status, detail, apiKey)}`);
 	}
 
 	// Increment usage after successful request
 	const warning = incrementExaUsage();
 
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return {
 		results: parseExa(data, numResults),
 		warning: warning || undefined,
 	};
-}
+});

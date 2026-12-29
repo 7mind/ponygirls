@@ -3,16 +3,17 @@
  * Endpoint: GET https://api.you.com/v1/search
  */
 
-import { timeoutSignal, sanitizeError } from "../utils.js";
+import { providerJson, keyedSearch } from "../provider-response.js";
+import { timeoutSignal, providerError } from "../utils.js";
 import { parseYoucom } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
-export async function searchYoucom(
+export const searchYoucom = keyedSearch(async (
 	query: string,
 	numResults: number,
 	apiKey: string,
 	signal?: AbortSignal,
-): Promise<{ results: SearchResult[] }> {
+): Promise<{ results: SearchResult[] }> => {
 	const params = new URLSearchParams({
 		query,
 		num_web_results: String(Math.min(numResults, 100)),
@@ -27,8 +28,8 @@ export async function searchYoucom(
 	});
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		throw new Error(`You.com ${sanitizeError(response.status, text)}`);
+		throw new Error(`You.com ${providerError(response.status, text, apiKey)}`);
 	}
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return { results: parseYoucom(data, numResults) };
-}
+});

@@ -842,13 +842,14 @@ in
         Each entry is an exact tool name or full-name pattern with `*`
         wildcard matching (e.g. `mcp__codegraph__*`); the runtime feature
         implements the glob. Empty grants no generic tools.
-        The default approves `ast_grep_search`, the
-        read-only structural search tool this module loads, and, when a
-        `codegraph` server exists in {option}`programs.mcp.servers`,
-        `mcp__codegraph__codegraph_explore`, and, when the Haystack client
-        ({option}`smind.hm.dev.llm.haystack.enable`) is enabled, its read tools
+        The default approves `ast_grep_search`, the read-only structural
+        search tool this module loads, `web_search` and `web_read` when
+        pi-search-hub is installed, and `mcp__codegraph__codegraph_explore`
+        when a `codegraph` server exists in {option}`programs.mcp.servers`.
+        When the Haystack client ({option}`smind.hm.dev.llm.haystack.enable`)
+        is enabled and its server is registered, the default also approves
         `mcp__haystack__get`, `mcp__haystack__search` and
-        `mcp__haystack__retrieve` when its server is registered. Set `[ ]` explicitly to grant
+        `mcp__haystack__retrieve`. Set `[ ]` explicitly to grant
         nothing, or a list of your own, such as `[ "mcp__codegraph__*" ]`,
         to replace the default. A non-empty list, the default included,
         manages `subagents-policy.json` declaratively (see
@@ -864,9 +865,10 @@ in
         Named lists of full-name patterns selected with `spawn_agent` `tools`.
         Modules can contribute patterns to the same set. Names match
         `[a-z0-9][a-z0-9-]*`; `all` is built in. With a nonempty allowlist
-        the shipped sets are `ast-grep`, `codegraph` (server configured),
-        and `haystack-read` (client enabled and server registered). A set
-        never adds to the allowlist and may grant nothing.
+        the shipped sets are `ast-grep`, `web` (pi-search-hub installed),
+        `codegraph` (server configured), and `haystack-read` (client enabled
+        and server registered). A set never adds to the allowlist and may
+        grant nothing.
       '';
     };
 
@@ -1091,6 +1093,8 @@ in
       groups = lib.optional (config.programs.mcp.servers ? codegraph)
         (lib.nameValuePair "codegraph" [ "mcp__codegraph__codegraph_explore" ])
         ++ [ (lib.nameValuePair "ast-grep" [ "ast_grep_search" ]) ]
+        ++ lib.optional (cfg.enable && builtins.elem "${piSearchHub}" (piCfg.settings.packages or [ ]))
+          (lib.nameValuePair "web" [ "web_search" "web_read" ])
         ++ lib.optional ((cfg.haystack.enable or false) && (config.programs.mcp.servers ? haystack))
           (lib.nameValuePair "haystack-read" [ "mcp__haystack__get" "mcp__haystack__search" "mcp__haystack__retrieve" ]);
     in {
