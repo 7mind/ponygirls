@@ -568,3 +568,27 @@ for (const run of [undefined, true] as const) test(`escaped evidence fits the ex
   assert.ok(cut.size <= MAX_PAYLOAD_BYTES, String(cut.size));
   for (const { id } of checks) assert.ok(cut.prompt.includes(id));
 });
+
+test("eight escaped evidence bytes can be cut when only a marker fits the initialize payload", async t => {
+  async function review(id: string, stdout: string) {
+    const h = await candidate(t, [{ id, command: "true" }]);
+    h.executors.host.handler = () => ({ ...ok, stdout });
+    h.writer.settle();
+    await until(() => !!h.review() || !!terminals(h.sup, h.taskRunId).length);
+    const prompt = h.review();
+    assert.ok(prompt, h.sup.gateController.inspect(h.taskRunId)!.feedback.at(-1)?.error ?? "no prompt");
+    assert.ok(prompt.includes(id) && prompt.includes(`${id}:output`));
+    return { prompt, size: Buffer.byteLength(JSON.stringify(h.byAgent(h.reviewerId)[0]!.init)) };
+  }
+  const empty = await review("k", "");
+  const cheap = "ordinary";
+  const perNul = Buffer.byteLength(JSON.stringify("\0")) - Buffer.byteLength(JSON.stringify(""));
+  // The ID appears both in the evidence and in the example reference.
+  const id = "k" + "\0".repeat(Math.floor((MAX_PAYLOAD_BYTES - empty.size - cheap.length) / (2 * perNul)));
+  const kept = await review(id, cheap);
+  assert.ok(kept.prompt.includes(cheap));
+  const fixed = kept.size - cheap.length;
+  assert.ok(fixed + cheap.length * perNul > MAX_PAYLOAD_BYTES);
+  const cut = await review(id, "\0".repeat(cheap.length));
+  assert.ok(cut.size > fixed && cut.size <= MAX_PAYLOAD_BYTES);
+});

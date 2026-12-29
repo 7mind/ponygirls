@@ -849,14 +849,25 @@ export class GateController {
       // Share a byte cap across checks, returning unused space from short outputs.
       // Measure the whole result, including metadata, markers and JSON expansion.
       const minimum = Buffer.byteLength(CHECK_CUT);
+      const encodedMarker = Buffer.byteLength(JSON.stringify(CHECK_CUT));
+      let cutEscapes = false;
       const render = (limit: number) => {
-        const show = (text: string) => Buffer.byteLength(text) <= limit ? text
-          : new StringDecoder("utf8").write(Buffer.from(text).subarray(0, limit - minimum)) + CHECK_CUT;
+        const show = (text: string) => {
+          const bytes = Buffer.byteLength(text);
+          if (cutEscapes && bytes <= minimum && Buffer.byteLength(JSON.stringify(text)) > encodedMarker) return CHECK_CUT;
+          if (bytes <= limit) return text;
+          return new StringDecoder("utf8").write(Buffer.from(text).subarray(0, limit - minimum)) + CHECK_CUT;
+        };
         evidence.forEach((e, i) => { lines[evidenceStart + i] = checkOutput(e, field, show); });
         return lines.join("\n");
       };
       let low = minimum, high = MAX_TEXT_BYTES;
       let result = render(low);
+      if (!fits(result)) {
+        // A short control string can cost less than the marker in UTF-8 but more in JSON.
+        cutEscapes = true;
+        result = render(low);
+      }
       if (!fits(result)) {
         const withoutChecks = [...lines.slice(0, evidenceStart), ...lines.slice(evidenceStart + evidence.length)].join("\n");
         let part = "task context, findings and verdict form";
