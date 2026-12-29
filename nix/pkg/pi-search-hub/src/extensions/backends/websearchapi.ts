@@ -2,7 +2,7 @@
  * WebSearchAPI.ai backend — Google-powered, needs API key.
  */
 
-import { keyedSearch } from "../provider-response.js";
+import { providerJson, keyedSearch } from "../provider-response.js";
 import { timeoutSignal, providerError } from "../utils.js";
 import { parseWebSearchAPI } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
@@ -33,6 +33,6 @@ export const searchWebSearchAPI = keyedSearch(async (
 		const text = await response.text().catch(() => "");
 		throw new Error(`WebSearchAPI ${providerError(response.status, text, apiKey)}`);
 	}
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return { results: parseWebSearchAPI(data, numResults) };
 });

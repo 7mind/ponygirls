@@ -4,7 +4,7 @@
  * free credits/month with no key. Bring your own key for higher volume.
  */
 
-import { keyedSearch, keyedReader } from "../provider-response.js";
+import { providerJson, keyedSearch, keyedReader } from "../provider-response.js";
 import { timeoutSignal, providerError } from "../utils.js";
 import { parseFirecrawl } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
@@ -36,7 +36,7 @@ export const fetchFirecrawl = keyedReader(async (
 		const text = await response.text().catch(() => "");
 		throw new Error(`Firecrawl scrape ${providerError(response.status, text, apiKey)}`);
 	}
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "reader");
 	const result = data.data as Record<string, unknown> | undefined;
 	if (!result) {
 		throw new Error(`Firecrawl scrape returned no data for ${url}`);
@@ -80,6 +80,6 @@ export const searchFirecrawl = keyedSearch(async (
 		const text = await response.text().catch(() => "");
 		throw new Error(`Firecrawl ${providerError(response.status, text, apiKey)}`);
 	}
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return { results: parseFirecrawl(data, numResults) };
 });

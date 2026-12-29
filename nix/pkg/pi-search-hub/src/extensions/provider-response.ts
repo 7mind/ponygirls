@@ -39,22 +39,49 @@ export function credentialRedactor(key: string): Redact {
 	};
 }
 
-// Adapter result and row names are fixed. Inside a field, even property names
-// can be provider data: the parsers' casts do not validate malformed JSON rows.
-function clean(value: unknown, redact: Redact, insideField: boolean): unknown {
+// Keep JSON schema names intact. Within an adapter's result fields even
+// property names and non-string values can come from malformed provider data.
+function clean(value: unknown, redact: Redact, location: "payload" | "result" | "field"): unknown {
 	if (typeof value === "string") return redact(value);
-	if (value === null || typeof value !== "object") return value;
-	if (Array.isArray(value)) return value.map(item => clean(item, redact, insideField));
+	if (value === null || typeof value !== "object") {
+		if (location !== "field" || value === undefined) return value;
+		const text = String(value);
+		const safe = redact(text);
+		return text === safe ? value : safe;
+	}
+	if (Array.isArray(value)) return value.map(item => clean(item, redact, location));
 	return Object.fromEntries(Object.entries(value).map(([field, item]) => [
-		insideField ? redact(field) : field, clean(item, redact, insideField || field !== "results"),
+		location === "field" ? redact(field) : field,
+		clean(item, redact, location === "result" && field !== "results" ? "field" : location),
 	]));
+}
+
+async function decodeJson(response: Response, redact: Redact): Promise<unknown> {
+	if (!response.body) return response.json();
+	const text = await response.text();
+	try {
+		return JSON.parse(text);
+	} catch (error) {
+		// V8 may quote a truncated credential in a JSON syntax error.
+		if (redact(text) !== text) throw new SyntaxError("Invalid provider JSON");
+		throw error;
+	}
+}
+
+export async function providerJson(response: Response, key: string | undefined, role: "search" | "reader"): Promise<Record<string, unknown>> {
+	if (!key) return await response.json() as Record<string, unknown>;
+	const redact = credentialRedactor(key);
+	const data = await decodeJson(response, redact);
+	// Search parsers clip snippets. Readers need their unmodified per-URL
+	// statuses and do not clip until after keyedRequest has cleaned the fields.
+	return (role === "search" ? clean(data, redact, "payload") : data) as Record<string, unknown>;
 }
 
 export async function keyedRequest<T>(key: string | undefined, request: () => Promise<T>): Promise<T> {
 	if (!key) return request();
 	const redact = credentialRedactor(key);
 	try {
-		return clean(await request(), redact, false) as T;
+		return clean(await request(), redact, "result") as T;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		const safe = redact(message);

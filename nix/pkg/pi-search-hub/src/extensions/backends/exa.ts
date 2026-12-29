@@ -3,7 +3,7 @@
  * Tracks monthly usage (1000 req/month, warns at 800).
  */
 
-import { keyedSearch, keyedReader } from "../provider-response.js";
+import { providerJson, keyedSearch, keyedReader } from "../provider-response.js";
 import { timeoutSignal, providerError, checkExaUsage, incrementExaUsage } from "../utils.js";
 import { parseExa } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
@@ -45,7 +45,7 @@ export const fetchExaContents = keyedReader(async (
 	// Increment usage after successful request
 	const warning = incrementExaUsage();
 
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "reader");
 	const results = Array.isArray(data.results)
 		? (data.results as Array<Record<string, unknown>>)
 		: [];
@@ -105,7 +105,7 @@ export const searchExa = keyedSearch(async (
 	// Increment usage after successful request
 	const warning = incrementExaUsage();
 
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return {
 		results: parseExa(data, numResults),
 		warning: warning || undefined,

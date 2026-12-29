@@ -6,7 +6,7 @@
  *   • fetch  (web_read):   POST /v1/fetch, URL(s) to clean markdown (250+ parsers)
  */
 
-import { keyedSearch, keyedReader } from "../provider-response.js";
+import { providerJson, keyedSearch, keyedReader } from "../provider-response.js";
 import { timeoutSignal, providerError } from "../utils.js";
 import { parseSofya } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
@@ -40,7 +40,7 @@ export const searchSofya = keyedSearch(async (
 		const text = await response.text().catch(() => "");
 		throw new Error(`Sofya ${providerError(response.status, text, apiKey)}`);
 	}
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return { results: parseSofya(data, numResults) };
 });
 
@@ -69,7 +69,7 @@ export const fetchSofya = keyedReader(async (
 		const text = await response.text().catch(() => "");
 		throw new Error(`Sofya fetch ${providerError(response.status, text, apiKey)}`);
 	}
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "reader");
 	const results = Array.isArray(data.results)
 		? (data.results as Array<Record<string, unknown>>)
 		: [];

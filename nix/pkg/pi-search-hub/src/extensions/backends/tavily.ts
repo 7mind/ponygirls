@@ -2,7 +2,7 @@
  * Tavily backend — AI-agent search, needs API key.
  */
 
-import { keyedSearch } from "../provider-response.js";
+import { providerJson, keyedSearch } from "../provider-response.js";
 import { timeoutSignal, providerError } from "../utils.js";
 import { parseTavily } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
@@ -31,6 +31,6 @@ export const searchTavily = keyedSearch(async (
 		const text = await response.text().catch(() => "");
 		throw new Error(`Tavily ${providerError(response.status, text, apiKey)}`);
 	}
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return { results: parseTavily(data, numResults) };
 });

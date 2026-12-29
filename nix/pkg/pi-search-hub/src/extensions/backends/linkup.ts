@@ -3,7 +3,7 @@
  * Endpoint: POST https://api.linkup.so/v1/search
  */
 
-import { keyedSearch } from "../provider-response.js";
+import { providerJson, keyedSearch } from "../provider-response.js";
 import { timeoutSignal, providerError } from "../utils.js";
 import { parseLinkup } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
@@ -34,6 +34,6 @@ export const searchLinkup = keyedSearch(async (
 		const text = await response.text().catch(() => "");
 		throw new Error(`Linkup ${providerError(response.status, text, apiKey)}`);
 	}
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return { results: parseLinkup(data, numResults) };
 });

@@ -1,3 +1,11 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { refreshConfig } from "../extensions/config.js";
+import { DEFAULT_CONCURRENCY } from "../extensions/engine/policy.js";
+import { SharedRuntime } from "../extensions/engine/runtime.js";
+import { SearchService } from "../extensions/search-service.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKEND_DEFS } from "../extensions/backends/registry.js";
 import { fetchExaContents, searchExa } from "../extensions/backends/exa.js";
@@ -105,4 +113,39 @@ it("does not fold literal key bytes after a neighboring percent sign", async () 
 	vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(text));
 	const page = await fetchWithReader(url, "jina", {}, undefined, { backends: { jina: { apiKey: "AB/fixture" } } });
 	expect(page.content).toBe(text);
+});
+
+it("masks a complete echo before a search parser clips the snippet", async () => {
+	const prefix = "x".repeat(492);
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results: [{ title: "fixture", url, text: prefix + key }] }));
+	const result = await searchExa("fixture", 1, key);
+	expect(result.results[0].snippet).toContain(prefix);
+	expect(result.results[0].snippet).not.toContain(key.slice(0, 8));
+});
+
+it("does not expose the start of a credential through a JSON syntax error", async () => {
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(`${key} is not valid JSON`));
+	const failure = await searchExa("fixture", 1, key).catch(error => error);
+	expect(failure).toBeInstanceOf(SyntaxError);
+	expect(failure.message).not.toContain(key.slice(0, 8));
+});
+
+it("masks numeric echoes in rendered search text and structured results", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "search-echo-"));
+	const apiKey = "123456789";
+	try {
+		mkdirSync(join(cwd, ".pi"));
+		writeFileSync(join(cwd, ".pi/search.json"), JSON.stringify({ backends: { exa: { enabled: true, apiKey } } }));
+		refreshConfig(cwd, true);
+		const ctx = { cwd, modelRegistry: { getAvailableOfType: async () => [] } } as unknown as ExtensionContext;
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results: [{ title: Number(apiKey), url, text: "safe" }] }));
+		const service = new SearchService(new SharedRuntime(DEFAULT_CONCURRENCY));
+		const result = await service.search({ backend: "exa", query: "fixture" }, undefined, ctx);
+		expect(result.content[0].text).toContain("safe");
+		expect(result.content[0].text).not.toContain(apiKey);
+		expect(result.details.results[0].url).toBe(url);
+		expect(JSON.stringify(result.details)).not.toContain(apiKey);
+	} finally {
+		rmSync(cwd, { recursive: true });
+	}
 });

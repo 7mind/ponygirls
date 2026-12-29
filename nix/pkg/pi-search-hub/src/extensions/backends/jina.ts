@@ -3,7 +3,7 @@
  * Note: web_read uses Jina Reader (r.jina.ai) which is free and needs no key.
  */
 
-import { keyedSearch } from "../provider-response.js";
+import { providerJson, keyedSearch } from "../provider-response.js";
 import { timeoutSignal, providerError } from "../utils.js";
 import { parseJina } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
@@ -31,6 +31,6 @@ export const searchJina = keyedSearch(async (
 		throw new Error(`Jina AI ${providerError(response.status, text, apiKey)}`);
 	}
 
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return { results: parseJina(data, numResults) };
 });

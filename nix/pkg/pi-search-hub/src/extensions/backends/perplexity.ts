@@ -2,7 +2,7 @@
  * Perplexity Sonar backend — citation-based answers, needs API key.
  */
 
-import { keyedSearch } from "../provider-response.js";
+import { providerJson, keyedSearch } from "../provider-response.js";
 import { timeoutSignal, providerError } from "../utils.js";
 import { parsePerplexity } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
@@ -40,6 +40,6 @@ export const searchPerplexity = keyedSearch(async (
 		throw new Error(`Perplexity ${providerError(response.status, text, apiKey)}`);
 	}
 
-	const data = (await response.json()) as Record<string, unknown>;
+	const data = await providerJson(response, apiKey, "search");
 	return { results: parsePerplexity(data, query, numResults) };
 });
