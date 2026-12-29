@@ -145,7 +145,7 @@ function worktreeGit(worktreePath: string, gitDir: string, args: string[]): { ok
 
 const MAX_POINTER_BYTES = 8192;
 
-function readPointer(path: string): string {
+export function readPointer(path: string): string {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = fstatSync(fd);

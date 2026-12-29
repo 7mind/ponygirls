@@ -633,3 +633,43 @@ for (const action of ["interrupt", "close", "shutdown"]) {
     assert.deepEqual(host.specs.map(spec => spec.argv.at(-1)), [phase]);
   });
 }
+
+for (const layout of ["separate", "bare-linked"]) test(`run reviewer copies a ${layout} Git checkout outside the source`, async t => {
+  const original = repository();
+  const root = testDir("run-layout-");
+  const admin = join(root, "meta");
+  const repo = layout === "separate" ? original : join(root, "linked");
+  if (layout === "separate") git(original, "init", "--separate-git-dir", admin);
+  else {
+    git(root, "clone", "--bare", original, admin);
+    git(root, "--git-dir", admin, "worktree", "add", "--detach", repo);
+  }
+  const workspace = new GitWorkspaceManager();
+  const tree = workspace.describeCheckout(repo)!;
+  const frozen = { head: tree.head, clean: true };
+  const nested = new ReviewCopies(repo, new InMemoryCheckout());
+  assert.ok(!(await nested.prepare(randomUUID(), tree, frozen, () => true, new AbortController().signal)).copied);
+  const h = mkSup({ dir: root, workspace, governor: () => ({ ...testGovernor(), cwd: repo }) });
+  t.after(() => h.sup.shutdown());
+  const a = await h.sup.spawn("governor", { ...writer, gate: running }, "work");
+  h.workers[0]!.settle();
+  await until(() => !!h.workers[1]?.init);
+  const w = h.workers[1]!;
+  assert.ok(w.initTools.includes("bash"), JSON.stringify(h.sup.gateController.inspect(a.taskRunId)!.copies));
+  const copy = String(w.init!.workdir);
+  assert.notEqual(copy, repo);
+  assert.equal(git(copy, "rev-parse", "HEAD"), tree.head);
+  assert.equal(readFileSync(join(copy, "tracked"), "utf8"), "first\n");
+});
+
+test("linked writer cannot place its copy inside a separately administered main checkout", async () => {
+  const main = repository();
+  const outside = testDir("run-common-");
+  git(main, "init", "--separate-git-dir", join(outside, "meta"));
+  const linked = join(outside, "linked");
+  git(main, "worktree", "add", "--detach", linked);
+  const tree = new GitWorkspaceManager().describeCheckout(linked)!;
+  const copies = new ReviewCopies(main, new InMemoryCheckout());
+  const result = await copies.prepare(randomUUID(), tree, { head: tree.head, clean: true }, () => true, new AbortController().signal);
+  assert.ok(!result.copied);
+});

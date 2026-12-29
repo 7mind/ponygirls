@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lchmodSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, lchmodSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { err } from "./errors.ts";
 import { MAX_TEXT_BYTES } from "./protocol.ts";
 import { fitsReviewPrompt } from "./recheck.ts";
@@ -10,7 +10,7 @@ import { BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS } from "./tools.ts";
 import { pathWithin } from "./policy.ts";
 import { resolveExe } from "./sandbox.ts";
 import type { GitTree } from "./types.ts";
-import { GIT_HARDENING, STAGED_ID, type CandidateCommit } from "./workspace.ts";
+import { GIT_HARDENING, readPointer, STAGED_ID, type CandidateCommit } from "./workspace.ts";
 
 export const COPY_TIMEOUT_MS = 120_000;
 
@@ -66,6 +66,20 @@ function commonDirectory(git: Pick<GitTree, "workTree" | "gitDir">): string {
   const common = realpathSync(resolve(admin, readFileSync(link, "utf8").trimEnd()));
   if (join(common, "worktrees") !== dirname(admin)) throw err("WORKSPACE_UNAVAILABLE", "unexpected worktree administration");
   return common;
+}
+
+// A linked writer may have a separate main checkout. Its .git marker can
+// veto placement, never supply the alternate used for the copy.
+function insideSource(root: string, workTree: string, common: string): boolean {
+  if (pathWithin(root, realpathSync(workTree)) || pathWithin(root, common)) return true;
+  for (let dir = dirname(root); dir !== dirname(dir); dir = dirname(dir)) {
+    const marker = join(dir, ".git");
+    if (marker === common) return true;
+    if (!lstatSync(marker, { throwIfNoEntry: false })?.isFile()) continue;
+    const target = /^gitdir: (.+)$/.exec(readPointer(marker));
+    if (target && pathWithin(realpathSync(resolve(dir, target[1]!)), common)) return true;
+  }
+  return false;
 }
 
 // A surviving job can still swap directory entries. Linux O_PATH (not exposed by Node)
@@ -152,10 +166,14 @@ export class ReviewCopies {
     try {
       const common = commonDirectory(git);
       const objects = join(common, "objects");
-      if (basename(common) !== ".git" || /[\r\n]/.test(objects) || realpathSync(objects) !== objects || !lstatSync(objects).isDirectory() || !readable(objects)) {
+      if (/[\r\n]/.test(objects) || realpathSync(objects) !== objects || !lstatSync(objects).isDirectory()) {
+        return { copied: false, reason: "unsafe Git alternate path" };
+      }
+      accessSync(objects, constants.R_OK | constants.X_OK);
+      if (!readable(objects)) {
         return { copied: false, reason: "Git objects not accessible in reviewer view" };
       }
-      if (pathWithin(this.root, realpathSync(git.workTree)) || pathWithin(this.root, dirname(common))) {
+      if (insideSource(this.root, git.workTree, common)) {
         return { copied: false, reason: "review copy location inside source checkout" };
       }
       mkdirSync(this.root, { recursive: true, mode: 0o700 });
