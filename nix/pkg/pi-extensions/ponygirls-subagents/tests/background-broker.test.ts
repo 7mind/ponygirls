@@ -231,6 +231,11 @@ for (const [signal, script] of [
   assert.equal(readFileSync(marker, "utf8"), "survived\n");
 });
 
+// Bash holds the write end open while it waits. No external sleep (its realpath can be Nix's multicall coreutils).
+function holdShell(ms: number): string {
+  return `coproc { read -r -t ${ms / 1000}; }; wait`;
+}
+
 for (const identity of ["wrong parent", "changed start time", "match"] as const) test(`bwrap task verifies namespace init: ${identity}`, async t => {
   const exec = new BwrapToolExecutor();
   if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
@@ -265,8 +270,7 @@ for (const identity of ["wrong parent", "changed start time", "match"] as const)
   const kill = t.mock.method(process, "kill");
   syncBuiltinESMExports();
   try {
-    // Keep bash live until the stop: resolving Nix's sleep symlink can execute the multicall binary as coreutils.
-    const task = await launch(captureFailure ? ": > started" : "echo ready; while (( SECONDS < 5 )); do :; done");
+    const task = await launch(captureFailure ? ": > started" : `echo ready; ${holdShell(5000)}`);
     if (!captureFailure) {
       await Promise.race([started.promise, task.committed]);
       assert.equal(task.runner.evidence, null);
@@ -295,7 +299,7 @@ test("bwrap early stops and short timeouts end the namespace before retirement",
   assert.equal(check.runner.evidence?.state, "completed", JSON.stringify(check.runner.result()));
 
   const sleepMs = 5600, marginMs = 600, promptStopMs = 1000;
-  const command = `printf start > started; "${resolveExe("sleep")}" ${sleepMs / 1000} && printf late > late`;
+  const command = `printf start > started; ${holdShell(sleepMs)} && printf late > late`;
   const cases = [...[50, 10, 8, 4].map(ms => ({ ms, stop: false })), ...[5, 0].map(ms => ({ ms, stop: true }))];
   const probes = await Promise.all(cases.map(async ({ ms, stop }) => {
     const { broker, caller } = setup(exec, true);
