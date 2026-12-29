@@ -7,13 +7,15 @@ import { timeoutSignal, providerError } from "../utils.js";
 import { parseMarginalia } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
 
-export const searchMarginalia = keyedSearch(async (
+const PUBLIC_KEY = "public";
+
+const search = keyedSearch(async (
 	query: string,
 	numResults: number,
 	apiKey: string | undefined,
 	signal?: AbortSignal,
 ): Promise<{ results: SearchResult[] }> => {
-	const key = apiKey || "public";
+	const key = apiKey || PUBLIC_KEY;
 	const response = await fetch(
 		`https://api2.marginalia-search.com/search?${new URLSearchParams({ query, count: String(Math.min(numResults, 100)) })}`,
 		{
@@ -33,3 +35,6 @@ export const searchMarginalia = keyedSearch(async (
 	const data = await providerJson(response, apiKey, "search");
 	return { results: parseMarginalia(data, numResults) };
 });
+
+export const searchMarginalia: typeof search = (query, numResults, key, signal) =>
+	search(query, numResults, key === PUBLIC_KEY ? undefined : key, signal);

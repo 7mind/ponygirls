@@ -208,3 +208,17 @@ describe.each(["shadowed toString", "deep array"])("clean Exa title: %s", kind =
 		expect(search.results[0].snippet).toBe("clean");
 	});
 });
+
+it("keeps ordinary public text when Marginalia's shared key is explicit", async () => {
+	const title = "public records";
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results: [{ title, url }] }));
+	const search = await BACKEND_DEFS.marginalia.search("fixture", 1, { key: "public" });
+	expect(search.results[0].title).toBe(title);
+});
+
+it("still masks a private Marginalia credential in a result", async () => {
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results: [{ title: `public records ${key}`, url }] }));
+	const search = await BACKEND_DEFS.marginalia.search("fixture", 1, { key });
+	expect(search.results[0].title).toContain("public records");
+	expect(search.results[0].title).not.toContain(key);
+});
