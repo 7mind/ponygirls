@@ -221,6 +221,10 @@ With `none` even the last end stays silent: join it with `wait_agent`.
 `send_message` in task mode can override the setting for one run. Questions
 still arrive immediately.
 
+For a non-sandboxed Git writer with `scope`, `gate.enforceScope: {}` fails a
+check on changes outside those paths since the writer's base (`{ref}` uses
+the merge base with that ref) without restricting writes.
+
 For a routine handover, `gate.onPassed` can name a command to run once on
 an unchanged, clean Git commit after approval and rechecks. It is off unless
 `gateOnPassedAllowed` enables it; then it runs without a governing turn.

@@ -494,7 +494,7 @@ is cached again at full price; long repairs can erode the saving.
 
 ## Gate checks
 
-Each writer check has its own `timeoutMs` (integer milliseconds from 1 through
+Each command check has its own `timeoutMs` (integer milliseconds from 1 through
 `gateCheckTimeoutCeilingMs`). The default timeout is 120000. The policy
 ceiling is an integer from 1 through 2147483647, default 600000 without the
 key or 7200000 in a Home Manager generated policy. Below 120000 set a timeout
@@ -538,6 +538,31 @@ interrupted panel retains the round's original evidence.
   as for [writer tasks](#writer-background-tasks). An unconfirmed stop ends
   the gate as `gate_error` and quarantines the writer against reuse. Inspect
   the log, workspace and outstanding processes before starting a replacement.
+
+### Scope check
+
+For a Git writer with `scope` and isolation `worktree` or `none`, add
+`enforceScope: {}` to the gate at spawn, in `send_message` task mode or in
+a replacement `retry_review` gate. This reserves the check ID `scope` and
+fails the check if any changed path is outside the writer's patterns.
+**No write is restricted.** Without the option, scope is advisory and a
+command can use that ID. A reviewer can cite `scope:output`.
+
+The supervisor observes the paused candidate before command checks, using
+[the facts helper and its limits](#observations-after-settlement), not the
+writer's shell or the later facts record. It compares with the allocation
+commit by default. To exclude changes merged from another line, use
+`enforceScope: {ref: "refs/heads/main"}`. Supply a full ref, an unambiguous
+short branch or tag name, or a full commit ID, not a revision expression.
+The helper takes Git's merge base with HEAD and reports if Git chose among
+several. An unresolved or ambiguous ref, missing merge base, read error or
+timeout fails the check.
+
+The round records the observed HEAD and comparison base, outside count,
+first twenty escaped paths and omitted count. A failed check rules out
+approval. Approval rechecks use the recorded pair even if the ref moves;
+a changed HEAD fails. Resume reuses evidence (a missing result counts as
+failure); retry resolves anew. Post-run facts still use the allocation base.
 
 ### Post-pass command
 
@@ -597,7 +622,8 @@ nonempty relative patterns, each at most 256 UTF-8 bytes, without `..` or
 NUL. The `find` matcher handles `*`, `?`, `**`, `**/`, character classes
 and brace alternatives. With `/` it matches worktree-relative paths;
 without `/` it matches basenames. Scope belongs to `agent.spawned`, not to
-a single run. It is advisory, never a write restriction or review rule.
+a single run. It never restricts writes and is advisory unless the gate
+requests a [scope check](#scope-check).
 
 After `task.terminal`, on any outcome, a separate `task.facts` record names
 `agentId` and `taskRunId`. Settlement, joins, follow-ups and the gate never
@@ -620,6 +646,8 @@ who made the change, that it is correct or that a check passed.
   user and repository Git configuration still apply: ignore rules (including
   `.git/info/exclude`) can hide untracked files, and configured clean filters
   can run during status. A clean tree is not a complete filesystem inventory.
+  Facts and the scope check see what Git shows; neither protects against a
+  host writer changing Git configuration, refs or filters.
 - If scoped, `outsideScope` lists the first 20 sorted unmatched paths, escaped
   and shortened to 256 characters each. `outsideOmitted` counts the rest.
   Empty scope matches nothing. Match before display escaping or shortening.
