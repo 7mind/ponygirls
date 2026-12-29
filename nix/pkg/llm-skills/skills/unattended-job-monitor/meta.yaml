@@ -1,0 +1,6 @@
+name: unattended-job-monitor
+description: >-
+  Set up, audit or recover unattended monitoring of a background job or build.
+  Use when choosing a watcher, waiting for a condition, writing a polling loop,
+  or reconstructing progress after a gap. Not for dashboards or controllers
+  that act on observations (use tass for controllers).

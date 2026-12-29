@@ -416,6 +416,7 @@ in
         pkgs.nodejs # required by claude-code plugins (.mjs scripts)
         codegraphPkg # host CLI; Pi prepares indexes in-session, yolo bootstraps Claude/Codex
         (pkgs.callPackage ../pkg/tokemon/package.nix { }) # quota dashboard
+        (pkgs.callPackage ../pkg/wait-until/package.nix { })
         (pkgs.callPackage ../pkg/tui-tmux/default.nix { }) # bypass clipboard-only tmux shim
       ] ++ lib.optionals isDarwin [
         inputs.claude-code-sandbox.packages.${system}.default
