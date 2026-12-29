@@ -176,6 +176,30 @@ test("the question interface shares native revisions, activity and generation wi
   assert.deepEqual([f.messages, f.userMessages, f.entries], [[], [], []]);
 });
 
+test("conditional asks use the bound project and reject a stale question or session", (t) => {
+  const f = fixture(t); f.start();
+  const questions = discoverQuestions(f, f.ctx.cwd, "origin").questions();
+  const external = new SqliteInboxStore(f.path); t.after(() => external.close());
+  const input = { question: "Proceed?", context: "", options: [], recommended: [], recommendation: "", sessionId: "other", toolCallId: "ask" };
+  const asked = questions.ask(input);
+  const closed = questions.resolve(asked.id, asked.revision, { status: "dismissed", note: null });
+  const next = { ...input, question: "Proceed tomorrow?", toolCallId: "next" };
+  const reopened = external.resolve(questions.project, closed.id, closed.revision, { status: "pending" });
+  const before = questions.generation();
+  assert.throws(() => questions.askIfUnchanged(next, { id: closed.id, revision: closed.revision }), { code: "conflict" });
+  for (const guard of [undefined, null, {}, { id: asked.id }, { revision: reopened.revision }, { id: "OA1", revision: 1 }]) {
+    assert.throws(() => questions.askIfUnchanged(next, guard), { code: "validation" });
+  }
+  assert.equal(questions.generation(), before);
+  assert.deepEqual(questions.list(), [reopened]);
+  const retired = questions.resolve(reopened.id, reopened.revision, { status: "dismissed", note: null });
+  const created = questions.askIfUnchanged(next, { id: retired.id, revision: retired.revision });
+  assert.deepEqual(external.get(questions.project, created.id), created);
+  assert.deepEqual(questions.askIfUnchanged(next, closed), created);
+  f.start();
+  assert.throws(() => questions.askIfUnchanged(next, retired));
+});
+
 test("the question interface excludes actions and model answers and refuses reopening", (t) => {
   const f = fixture(t); f.start();
   const questions = discoverQuestions(f, f.ctx.cwd, "origin").questions();

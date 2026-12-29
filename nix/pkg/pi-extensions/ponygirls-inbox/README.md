@@ -571,6 +571,22 @@ return a [Question](src/store.ts). Supply an `AskInput` with a stable
 `{ status: "answered", answer: "Yes" }` or `{ status: "dismissed", note: null }`.
 Stale revisions fail. Rediscover after reload or a session change.
 
+To ask a replacement question, check for `askIfUnchanged` before dismissing
+the original. Older v1 hosts lack it. Give the replacement a new origin by
+choosing an unused `toolCallId` for `input.sessionId`. Reuse both on retry.
+
+```js
+if (typeof questions.askIfUnchanged !== "function") throw new Error("Update Inbox and reload");
+const original = questions.get("Q1");
+const closed = questions.resolve(original.id, original.revision, { status: "dismissed", note: null });
+const replacement = questions.askIfUnchanged(input, { id: closed.id, revision: closed.revision });
+```
+
+Inbox checks the revision in the same transaction that creates the question.
+Any change, including a comment, raises `conflict` before allocation. A retry
+with the same origin returns the question already created, even if the
+original has since changed.
+
 ## Persistence and isolation
 
 **SQLite is the default.** With `PI_INBOX_POSTGRES_CONFIG` unset, Pi uses
