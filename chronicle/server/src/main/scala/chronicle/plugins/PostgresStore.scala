@@ -26,8 +26,10 @@ private[chronicle] object PostgresStore extends ModuleDef {
   // and its plane are of the adoption that the archive's start of this process answers once it has succeeded.
   make[ModelsTiming].fromValue(ModelsTiming.production)
   make[ModelMeasurements].from { (db: Database,catalog: IndexProfileCatalog,timing: ModelsTiming) => new ModelMeasurements(db,catalog.preferred,timing.probeDeadline,timing.readDeadline) }
-  make[ServingModels].from { (measurements: ModelMeasurements,recorder: ponygirls.retrieval.ModelRecorder,identity: EmbeddingIdentity,config: Config,lifecycle: PostgresLifecycle,timing: ModelsTiming,logger: logstage.IzLogger) =>
-    new ServingModels(measurements,recorder,identity,ponygirls.retrieval.AnnotationModel(config.annotation.model,config.annotation.revision,config.annotation.requestPolicy.identity),() => lifecycle.adopted,timing,
+  make[ServingModels].from { (measurements: ModelMeasurements,recorder: ponygirls.retrieval.ModelRecorder,identity: EmbeddingIdentity,config: Config,catalog: IndexProfileCatalog,lifecycle: PostgresLifecycle,timing: ModelsTiming,logger: logstage.IzLogger) =>
+    val ann = config.annotation
+    val profileId = Option.when(ann.hasDistinctProfileIdentity)(s"${ann.model} (${catalog.preferred.profile.take(16)})")
+    new ServingModels(measurements,recorder,identity,ponygirls.retrieval.AnnotationModel(ann.effectiveModel,ann.effectiveRevision,ann.effectivePolicy,profileId),() => lifecycle.adopted,timing,
       line => IO(logger.log(izumi.logstage.api.Log.Level.Warn)(izumi.logstage.api.Log.Message.raw(line))))
   }
   make[ModelsMount].from { (models: ServingModels) => ModelsMount.Mounted(models): ModelsMount }

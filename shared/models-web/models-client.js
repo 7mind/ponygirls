@@ -233,7 +233,7 @@ function checkSummary(value) {
   need(isInstant(value.at), 'at');
   if (value.embedding !== null) checkEmbedding(value.embedding);
   const annotation = value.annotation;
-  need(annotation === undefined || (isObject(annotation) && isNonEmptyText(annotation.model) && isNonEmptyText(annotation.revision) && isNonEmptyText(annotation.policy)), 'annotation');
+  need(annotation === undefined || (isObject(annotation) && isNonEmptyText(annotation.model) && isNonEmptyText(annotation.revision) && isNonEmptyText(annotation.policy) && (annotation.profileIdentity === undefined || isNonEmptyText(annotation.profileIdentity))), 'annotation');
   const index = value.index;
   need(index === null || (isObject(index) && isInstant(index.minute) && ['sources', 'embedded', 'pending', 'failed'].every(member => isCount(index[member]))), 'index');
   return value;
@@ -479,12 +479,14 @@ function embeddingCard(embedding, ages, at) {
   };
 }
 function annotationCard(annotation) {
+  const second = [{ label: 'Identity', pieces: [chip('Declared in configuration', 'outline', null)], copy: null }];
+  if (annotation.profileIdentity !== undefined) second.push({ label: 'Index profile', pieces: [code(annotation.profileIdentity)], copy: null });
   return {
     role: 'annotation', heading: 'Annotation', state: 'in-use', chip: chip('In use', 'ok', null), title: annotation.model.slice(annotation.model.lastIndexOf('/') + 1), id: annotation.model, none: null,
     facts: [[
       { label: 'Revision', pieces: [revisionOf(annotation.revision)], copy: { what: 'revision', value: annotation.revision } },
       { label: 'Request policy', pieces: [code(annotation.policy)], copy: null }
-    ], [{ label: 'Identity', pieces: [chip('Declared in configuration', 'outline', null)], copy: null }]]
+    ], second]
   };
 }
 function unconfiguredCard(words) {

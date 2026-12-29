@@ -107,7 +107,12 @@ object AnnotationProtocol {
     case _              => Left(s"unknown annotation protocol: $raw")
   }
 }
-final case class ModelConfig(endpoint: String, model: String, revision: String, credentialFile: String, timeoutSeconds: Int, maxResponseBytes: Int, requestPolicy: AnnotationRequestPolicy, protocol: AnnotationProtocol = AnnotationProtocol.OpenAI, transitionMargin: Double = 1.0)
+final case class ModelConfig(endpoint: String, model: String, revision: String, credentialFile: String, timeoutSeconds: Int, maxResponseBytes: Int, requestPolicy: AnnotationRequestPolicy, protocol: AnnotationProtocol = AnnotationProtocol.OpenAI, transitionMargin: Double = 1.0, servingModel: Option[String] = None, servingRevision: Option[String] = None, servingPolicy: Option[String] = None) {
+  def effectiveModel: String = servingModel.getOrElse(model)
+  def effectiveRevision: String = servingRevision.getOrElse(revision)
+  def effectivePolicy: String = servingPolicy.getOrElse(requestPolicy.identity)
+  def hasDistinctProfileIdentity: Boolean = servingModel.isDefined || servingRevision.isDefined || servingPolicy.isDefined
+}
 final case class EmbeddingConfig(endpoint: String, model: String, revision: String, credentialFile: String, timeoutSeconds: Int, maxResponseBytes: Int, dimensions: Int, queryPrefix: String, documentPrefix: String, sendDimensions: Boolean)
 /** How the embedding operation is reached: what an `embedding` block states whichever way it states the identity. */
 final case class EmbeddingAccess(endpoint: String, credentialFile: String, timeoutSeconds: Int, maxResponseBytes: Int) {
@@ -475,7 +480,10 @@ object Config {
       case Some(m) if m.isFinite && m >= 0.0 => Right(m)
       case Some(_) => Left(io.circe.DecodingFailure("annotation.transitionMargin must be finite and >= 0", cursor.history))
     }
-  } yield ModelConfig(endpoint,model,revision,credential,timeout,bound,policy,protocol,margin) }
+    servingModel <- cursor.get[Option[String]]("servingModel")
+    servingRevision <- cursor.get[Option[String]]("servingRevision")
+    servingPolicy <- cursor.get[Option[String]]("servingPolicy")
+  } yield ModelConfig(endpoint,model,revision,credential,timeout,bound,policy,protocol,margin,servingModel,servingRevision,servingPolicy) }
   private val omittedSendDimensions = false
   given Decoder[EmbeddingConfig] = Decoder.instance { cursor => for {
     endpoint <- cursor.get[String]("endpoint")

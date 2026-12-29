@@ -90,7 +90,10 @@ let
       // indexingPolicy.renderFlags cfg.indexing;
     inherit (cfg.limits) maxBodyBytes maxFiles maxFileBytes maxMessages sessionTtlSeconds;
     annotation = endpointJson "annotation" cfg.annotation // { inherit (cfg.annotation) requestPolicy; }
-      // lib.optionalAttrs (cfg.annotation.protocol != "openai") { inherit (cfg.annotation) protocol transitionMargin; };
+      // lib.optionalAttrs (cfg.annotation.protocol != "openai") { inherit (cfg.annotation) protocol transitionMargin; }
+      // lib.optionalAttrs (cfg.annotation.servingModel != null) { inherit (cfg.annotation) servingModel; }
+      // lib.optionalAttrs (cfg.annotation.servingRevision != null) { inherit (cfg.annotation) servingRevision; }
+      // lib.optionalAttrs (cfg.annotation.servingPolicy != null) { inherit (cfg.annotation) servingPolicy; };
     embedding = if embeddingReported
       then builtins.removeAttrs (endpointJson "embedding" cfg.embedding) [ "model" "revision" ] // { inherit (cfg.embedding) manifestUrl; }
       else endpointJson "embedding" cfg.embedding // {
@@ -166,6 +169,9 @@ in
       }; }; description = "Structured-output request policy: index identity, completion cap and extra request body."; };
       protocol = lib.mkOption { type = lib.types.enum [ "openai" "block-tagger" ]; default = "openai"; description = "Annotation wire protocol: openai (/v1/chat/completions) or block-tagger (/v1/tag-scores single-pass 3-way logits with native Scala extract-v1 grounding)."; };
       transitionMargin = lib.mkOption { type = lib.types.number; default = 1.0; description = "Interior NEW-task logit penalty for block-tagger protocol."; };
+      servingModel = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Actual serving annotator model name shown in UI and recorded per generation in ch_generations, decoupled from the index profile compatibility key."; };
+      servingRevision = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Actual serving annotator checkpoint/revision shown in UI and recorded per generation."; };
+      servingPolicy = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Actual serving annotator policy/protocol shown in UI and recorded per generation."; };
     }; }; description = "Annotation model endpoint and explicit profile identity."; };
     embedding = lib.mkOption {
       type = lib.types.submodule {

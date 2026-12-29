@@ -174,9 +174,11 @@ object PassageStorage {
     }
   /** P0: a new staged generation of the claim's run, no row written yet. It is a root (spec §5.6.2): the first version
     * of its own lineage, whose segments hold all its own rows, invisible (`since` NULL) until its switch. */
-  def stage(c: Connection,claim: Claim,horizon: Int): StagedGeneration = {
+  def stage(c: Connection,claim: Claim,horizon: Int,annotator: Option[(String,String,String)] = None): StagedGeneration = {
     val generation=UUID.randomUUID()
-    Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id,lineage) VALUES(?,?,?,?,?,0,?,?)",generation,claim.sessionId,claim.revision,claim.profile,PassageFormat.ContextAwareProblems.toString,claim.runId,generation)
+    Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id,lineage,annotator_model,annotator_revision,annotator_policy) VALUES(?,?,?,?,?,0,?,?,?,?,?)",
+      generation,claim.sessionId,claim.revision,claim.profile,PassageFormat.ContextAwareProblems.toString,claim.runId,generation,
+      annotator.map(_._1).orNull,annotator.map(_._2).orNull,annotator.map(_._3).orNull)
     batch(c,"INSERT INTO ch_lineage_segments(lineage,origin,kind,since,until,lo_major,lo,hi_major,hi,staged_by) VALUES(?,?,?,NULL,NULL,0,0,?,?,?)",
       GenerationRows.Kind.values.toList.map(kind => List(generation,generation,kind.sql,GenerationRows.openMajor,GenerationRows.openEnd,generation)))
     val staged=StagedGeneration(generation,StagedPhase.Passages,0,None,lineageTags=true,horizon=Some(horizon))
@@ -185,9 +187,11 @@ object PassageStorage {
   }
   /** P0 of an incremental publication (spec §5.6.2): the next version of the parent's lineage, labeled as a lineage
     * generation, without a version until its switch; its segment rows are written by its switch. */
-  def stageIncremental(c: Connection,claim: Claim,parent: PublicationParent,horizon: Int): StagedGeneration = {
+  def stageIncremental(c: Connection,claim: Claim,parent: PublicationParent,horizon: Int,annotator: Option[(String,String,String)] = None): StagedGeneration = {
     val generation=UUID.randomUUID()
-    Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id,lineage) VALUES(?,?,?,?,?,0,?,?)",generation,claim.sessionId,claim.revision,claim.profile,GenerationRows.lineageFormat,claim.runId,parent.lineage)
+    Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id,lineage,annotator_model,annotator_revision,annotator_policy) VALUES(?,?,?,?,?,0,?,?,?,?,?)",
+      generation,claim.sessionId,claim.revision,claim.profile,GenerationRows.lineageFormat,claim.runId,parent.lineage,
+      annotator.map(_._1).orNull,annotator.map(_._2).orNull,annotator.map(_._3).orNull)
     val staged=StagedGeneration(generation,StagedPhase.Passages,0,None,parent=Some(parent.generation),horizon=Some(horizon))
     Sql.exec(c,"INSERT INTO ch_staged_generations(generation,job_id,run_id,phase,resume) VALUES(?,?,?,'Passages',?::jsonb)",generation,claim.jobId,claim.runId,resumeJson(staged))
     staged

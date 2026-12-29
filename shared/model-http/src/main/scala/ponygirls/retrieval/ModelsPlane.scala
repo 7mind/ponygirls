@@ -29,7 +29,7 @@ trait AdoptionHistory {
 }
 /** The annotation model a service declares in its configuration: its name, its revision and the name of its request
   * policy. */
-final case class AnnotationModel(model: String,revision: String,policy: String)
+final case class AnnotationModel(model: String,revision: String,policy: String,profileIdentity: Option[String] = None)
 /** A mounting service's part of the models' plane. */
 final case class ModelsPlaneSettings(
   /** Whether the service lets this request read the models' answer: it fails with the service's own refusal, which
@@ -243,7 +243,8 @@ object ModelsPlane {
       }
     }
     private def current(now: Instant,embedding: Json,index: Json): Json = Json.obj(List("version" -> Json.fromInt(Version),"at" -> time(now),"embedding" -> embedding)++
-      annotation.map(model => "annotation" -> Json.obj("model" -> Json.fromString(model.model),"revision" -> Json.fromString(model.revision),"policy" -> Json.fromString(model.policy)))++
+      annotation.map(model => "annotation" -> Json.obj((List("model" -> Json.fromString(model.model),"revision" -> Json.fromString(model.revision),"policy" -> Json.fromString(model.policy)) ++
+        model.profileIdentity.map(id => "profileIdentity" -> Json.fromString(id)))*))++
       List("index" -> index)*)
 
     private def past(range: HistoryRange,now: Instant): F[Problem, Json] = {

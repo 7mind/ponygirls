@@ -1077,7 +1077,8 @@ class PostgresArchive(private[chronicle] val db: Database, config: Config, layou
       val other=current.filterNot(PublicationRules.continues(_,parent,horizon))
       other.foreach(value => PassageStorage.abandon(c,value.generation))
       val resumed=current.filter(_ => other.isEmpty)
-      val staged=resumed.getOrElse(parent.fold(PassageStorage.stage(c,claim,horizon))(PassageStorage.stageIncremental(c,claim,_,horizon)))
+      val annotatorProvenance=Some((config.annotation.effectiveModel,config.annotation.effectiveRevision,config.annotation.effectivePolicy))
+      val staged=resumed.getOrElse(parent.fold(PassageStorage.stage(c,claim,horizon,annotatorProvenance))(PassageStorage.stageIncremental(c,claim,_,horizon,annotatorProvenance)))
       val invalidWrite=Option.when(staged.invalid)(Sql.one(c,"SELECT xmin::text,ctid::text FROM ch_staged_generations WHERE generation=?",
         staged.generation)(r => PostgresPublicationPieces.StagedWrite(r.getString(1),r.getString(2)))
         .getOrElse(throw DomainError("internal","locked invalid publication stage disappeared")))
