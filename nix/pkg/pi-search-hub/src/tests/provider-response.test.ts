@@ -197,10 +197,11 @@ describe.each(["shadowed toString", "deep array"])("clean Exa title: %s", kind =
 	});
 });
 
-it("keeps ordinary public text when Marginalia's shared key is explicit", async () => {
+it.each(["public", "public\n", " \tpublic "])("keeps public text when Marginalia sends the shared key from %j", async apiKey => {
 	const title = "public records";
-	vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results: [{ title, url }] }));
-	const search = await BACKEND_DEFS.marginalia.search("fixture", 1, { key: "public" });
+	const transport = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results: [{ title, url }] }));
+	const search = await BACKEND_DEFS.marginalia.search("fixture", 1, { key: apiKey });
+	expect(new Headers(transport.mock.calls[0][1]?.headers).get("API-Key")).toBe("public");
 	expect(search.results[0].title).toBe(title);
 });
 

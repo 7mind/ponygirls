@@ -2,12 +2,16 @@ type Redact = (text: string) => string;
 
 type Span = { start: number; end: number };
 
+// Fetch strips HTTP whitespace from field values. Also cover the token
+// without padding when it follows the Bearer scheme.
+export function headerCredential(key: string): string {
+	return key.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+}
+
 /** Match literal characters and percent escapes in any mixture. Only the hex
  * digits of an escape consumed by this match are case-insensitive. */
 function credentialMatcher(key: string) {
-	// Fetch strips HTTP whitespace from field values. Also cover the token
-	// without padding when it follows the Bearer scheme.
-	const token = key.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+	const token = headerCredential(key);
 	const parts = Array.from(token, literal => ({
 		literal,
 		escape: Array.from(Buffer.from(literal), byte => `%${byte.toString(16).padStart(2, "0")}`).join("").toUpperCase(),

@@ -2,7 +2,7 @@
  * Marginalia Search backend — anti-SEO, free with "public" key.
  */
 
-import { providerJson, keyedSearch } from "../provider-response.js";
+import { headerCredential, providerJson, keyedSearch } from "../provider-response.js";
 import { timeoutSignal, providerError } from "../utils.js";
 import { parseMarginalia } from "../../backends/parsers.js";
 import type { SearchResult } from "../types.js";
@@ -37,4 +37,4 @@ const search = keyedSearch(async (
 });
 
 export const searchMarginalia: typeof search = (query, numResults, key, signal) =>
-	search(query, numResults, key === PUBLIC_KEY ? undefined : key, signal);
+	search(query, numResults, key !== undefined && headerCredential(key) === PUBLIC_KEY ? undefined : key, signal);
