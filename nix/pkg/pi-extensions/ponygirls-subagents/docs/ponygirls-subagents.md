@@ -299,6 +299,9 @@ These limits must be integers from 1 to 2147483647 with `perAgent <= total`.
   This keeps namespace init in the launcher's process group. A startup barrier
   holds the command until the supervisor knows the namespace PID; an early
   stop kills the group instead of releasing the command.
+  A command that signals its entire group (for example, `kill 0`) also
+  signals the launcher. This can end the task even if the command itself
+  traps or ignores the signal. Signal individual children instead.
 - On the host, confirmation requires an empty process group. A process
   that leaves the group is not tracked or stopped with the task. After
   confirmation the supervisor allows up to one second for buffered output
