@@ -212,10 +212,15 @@ export class CuckooView {
   }
 
   private projectSource(ctx: ExtensionContext): ProjectSource | undefined {
+    if (this.events === undefined) return undefined;
     const sources: ProjectSource[] = [];
-    this.events?.emit('ponygirls-cuckoo:project:v1', {
-      cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId(), accept(source: ProjectSource) { sources.push(source); },
+    const discovered = projectCall(ctx, () => {
+      this.events!.emit('ponygirls-cuckoo:project:v1', {
+        cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId(), accept(source: ProjectSource) { sources.push(source); },
+      });
+      return true;
     });
+    if (!discovered) return undefined;
     if (sources.length > 1) {
       ctx.ui.notify('Cuckoo: multiple project sources responded. Project details are hidden.', 'warning');
       return undefined;
@@ -283,6 +288,7 @@ export class CuckooView {
         return next;
       }
       let project = updateProject();
+      let closed = false;
       // Comments made in this panel; persisted together when it closes.
       const staged: CommentDraft[] = [];
       let saved: readonly SavedComment[] = [];
@@ -360,6 +366,7 @@ export class CuckooView {
 
         /** Every close path ends here: nothing typed in this panel is dropped silently. */
         dispose(): void {
+          closed = true;
           if (unsubscribe) projectCall(ctx, unsubscribe);
           const open = draft;
           draft = null;
@@ -915,6 +922,7 @@ export class CuckooView {
       })();
 
       const unsubscribe = source && projectCall(ctx, () => source.subscribe(() => {
+        if (closed) return;
         // Only the project row can change. Keep the exact native row, draft and node across insertions.
         const selected = opts.items[state.selectedIndex];
         const previous = project;

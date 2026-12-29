@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, describe, test, type TestContext } from "node:test";
+import { storageKey } from "../src/backend.ts";
 import { PostgresInboxStore } from "../src/postgres.ts";
 import { ownedPostgres } from "./postgres-fixture.ts";
 import { promisify } from "node:util";
@@ -240,7 +241,16 @@ for (const adapter of [
 			assert.equal(store.generation(), before);
 			assert.deepEqual(store.list("b"), [foreign]);
 			assert.equal(store.ask("a", input()).id, "Q1");
+			store.close();
+			assert.throws(() => store.askIfUnchanged("a", input(), {} as never), errorCode("closed"));
 		});
+
+		if (adapter.name === "MemoryInboxStore") {
+			test("storageKey identifies an in-memory store without touching sqlitePath", () => {
+				const store = new MemoryInboxStore();
+				assert.equal(storageKey(store, "/nonexistent/inbox.sqlite"), `memory:${store.storeIdentity()}`);
+			});
+		}
 
 		test("asks are idempotent by project, session, and tool call, including after answering", (t) => {
 			const store = fresh(t);

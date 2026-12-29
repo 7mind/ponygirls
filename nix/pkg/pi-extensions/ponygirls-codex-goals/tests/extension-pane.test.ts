@@ -190,15 +190,50 @@ test("a session first saved after startup offers its goal when the command creat
   let file: string | undefined;
   const ctx = { ...f.ctx, sessionManager: { ...f.ctx.sessionManager, getSessionId: () => sessionId, getSessionFile: () => file } };
   const sources: GoalSource[] = [];
+  const onReadySnapshots: unknown[] = [];
   f.bus.on("ponygirls-codex-goals:state-v1:ready", () => {
-    f.bus.emit("ponygirls-codex-goals:state-v1", { rootSessionId: sessionId, respond: (source: GoalSource) => sources.push(source) });
+    f.bus.emit("ponygirls-codex-goals:state-v1", {
+      rootSessionId: sessionId,
+      respond: (source: GoalSource) => {
+        sources.push(source);
+        onReadySnapshots.push(source.read());
+      },
+    });
   });
   await f.handlers.get("session_start")!({ reason: "new" } as never, ctx as never);
   assert.equal(sources.length, 0);
   file = f.ctx.sessionManager.getSessionFile() + ".saved";
   await f.commands.get("goal")!.handler("saved session" as never, ctx as never);
   assert.equal(sources.length, 1);
+  assert.deepEqual(onReadySnapshots, [{ kind: "cleared", sessionId, revision: 0 }]);
   assert.equal(sources[0]!.read().kind, "committed");
+
+  // A non-mutating /goal show on a late-saved session also acquires the lock so read() is available immediately.
+  const showSessionId = "late-save-show";
+  let showFile: string | undefined;
+  const showCtx = { ...f.ctx, hasUI: false, mode: "rpc", sessionManager: { ...f.ctx.sessionManager, getSessionId: () => showSessionId, getSessionFile: () => showFile } };
+  const showSnapshots: unknown[] = [];
+  f.bus.on("ponygirls-codex-goals:state-v1:ready", (data) => {
+    if ((data as { rootSessionId: string }).rootSessionId !== showSessionId) return;
+    f.bus.emit("ponygirls-codex-goals:state-v1", { rootSessionId: showSessionId, respond: (source: GoalSource) => showSnapshots.push(source.read()) });
+  });
+  await f.handlers.get("session_start")!({ reason: "new" } as never, showCtx as never);
+  showFile = f.ctx.sessionManager.getSessionFile() + ".show";
+  await f.commands.get("goal")!.handler("" as never, showCtx as never);
+  assert.deepEqual(showSnapshots, [{ kind: "cleared", sessionId: showSessionId, revision: 0 }]);
+});
+
+test("a throwing goal discovery listener cannot break session start or /goal", async (t) => {
+  const bus = eventBus();
+  const logged = t.mock.method(console, "error", () => {});
+  bus.on("ponygirls-codex-goals:state-v1:ready", () => { throw new Error("ready boom"); });
+  const f = await load(t, bus);
+  assert.equal(logged.mock.callCount(), 1);
+  const sessionId = f.ctx.sessionManager.getSessionId();
+  bus.emit("ponygirls-codex-goals:state-v1", { rootSessionId: sessionId, respond: () => { throw new Error("respond boom"); } });
+  assert.equal(logged.mock.callCount(), 2);
+  await f.commands.get("goal")!.handler("survives faulty consumer" as never, f.ctx as never);
+  assert.equal(f.goal()!.objective, "survives faulty consumer");
 });
 
 test("pane keys pause, resume, edit, and clear through the /goal subcommands", async (t) => {

@@ -157,6 +157,8 @@ test("the question interface shares native revisions, activity and generation wi
   const before = questions.generation();
   const asked = questions.ask(input);
   assert.notEqual(questions.generation(), before);
+  const theme = { bg: (_color, text) => text, fg: (_color, text) => text };
+  assert.equal(f.widgets.at(-1)[1]({ requestRender() {} }, theme).render(80)[0], " 📥 1 ");
   assert.equal(asked.sessionId, input.sessionId);
   assert.equal(asked.toolCallId, input.toolCallId);
   assert.deepEqual(questions.ask(input), asked);
@@ -168,6 +170,7 @@ test("the question interface shares native revisions, activity and generation wi
   const answer = { status: "answered", answer: "Yes" };
   assert.throws(() => questions.resolve(asked.id, asked.revision, answer), { code: "conflict" });
   const saved = questions.resolve(asked.id, updated.revision, answer);
+  assert.equal(f.widgets.at(-1)[1], undefined);
   assert.deepEqual(saved, external.get("project-a", asked.id));
   assert.equal(saved.answer, answer.answer);
   assert.deepEqual(saved.activity, updated.activity);
@@ -218,6 +221,9 @@ test("the question interface excludes actions and model answers and refuses reop
   const closed = questions.resolve(question.id, question.revision, dismiss);
   assert.equal(closed.status, "dismissed");
   assert.throws(() => questions.resolve(closed.id, closed.revision, { status: "pending" }), { code: "validation" });
+  for (const bad of [null, undefined]) {
+    assert.throws(() => questions.resolve(closed.id, closed.revision, bad), { code: "validation" });
+  }
   let checked = false;
   const changing = { get status() { if (checked) return "pending"; checked = true; return "answered"; }, answer: "" };
   assert.throws(() => questions.resolve(closed.id, closed.revision, changing), { code: "validation" });

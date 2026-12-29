@@ -32,6 +32,7 @@ test("run pages count filtered records, bound check data and fail closed on lost
   assert.equal(feed.read(page.nextSeq, 256).events.length + page.events.length, 80);
   for (const bad of [-1, 0.5, feed.watermark() + 1]) assert.throws(() => feed.read(bad, 1), /cursor/);
   for (const bad of [0, 1.5, 257]) assert.throws(() => feed.read(0, bad), /limit/);
+  assert.throws(() => feed.subscribe(null as never), /INVALID/);
   const read = store.readSince.bind(store);
   const mock = t.mock.method(store, "readSince", (cursor: number, count: number) => read(cursor + 1, count));
   assert.throws(() => feed.read(start, 1), /RECOVERY_CORRUPT/);

@@ -550,6 +550,43 @@ test("run discovery works before or after attachment and capabilities expire on 
   assert.throws(() => first.watermark(), /revoked/);
 });
 
+test("direct SDK disposal revokes the run feed cleanly without logging observer errors or throwing on discovery", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-run-dispose-"));
+  const extension = await loadExtension(dir);
+  const sessionManager = (extension.ctx as { sessionManager: { getSessionId: () => string } }).sessionManager;
+  t.after(async () => {
+    sessionManager.getSessionId = () => "sess-1";
+    await extension.handlers.get("session_shutdown")!({ reason: "quit" }, extension.ctx);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await extension.handlers.get("session_start")!({}, extension.ctx);
+  const feeds: RunFeed[] = [];
+  const request = () => extension.events.emit(RUNS_CHANNEL, { rootSessionId: "sess-1", respond: (feed: RunFeed) => feeds.push(feed) });
+  request();
+  assert.equal(feeds.length, 1);
+  const feed = feeds[0]!;
+  let wakes = 0;
+  feed.subscribe(() => { wakes++; });
+  const logged = t.mock.method(console, "error", () => {});
+  // Queue a commit notification, then simulate direct SDK disposal invalidating ctx before the microtask drains.
+  await extension.tools.get("spawn_agent")!("call-dispose", { task_name: "probe", message: "brief", profile: "reader", isolation: "none" }, undefined, undefined, extension.ctx);
+  wakes = 0;
+  const runtime = (globalThis as Record<symbol, unknown>)[Symbol.for("ponygirls.subagents.process-runtime.v1")] as {
+    bindings: Map<string, { supervisor: { runStore: { append(kind: string, body: Record<string, unknown>): void } } }>;
+  };
+  runtime.bindings.get(join(dir, "subagents", "sess-1"))!.supervisor.runStore.append("tool.outcome", { operationId: "disposed" });
+  sessionManager.getSessionId = () => { throw new Error("This extension ctx is stale after session replacement or reload."); };
+  assert.doesNotThrow(request);
+  assert.equal(feeds.length, 1);
+  assert.throws(() => feed.watermark(), /STALE_GENERATION.*revoked/);
+  assert.throws(() => feed.writing(), /STALE_GENERATION.*revoked/);
+  assert.throws(() => feed.read(0, 1), /STALE_GENERATION.*revoked/);
+  assert.throws(() => feed.subscribe(() => {}), /STALE_GENERATION.*revoked/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wakes, 0);
+  assert.equal(logged.mock.callCount(), 0);
+});
+
 test("an incompatible retained pre-bridge binding fails clearly without cancelling its retirement timer", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-history-upgrade-"));
   const first = await loadExtension(agentDir);

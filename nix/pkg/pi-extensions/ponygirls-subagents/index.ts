@@ -254,7 +254,14 @@ export default function (pi: ExtensionAPI): void {
     const request = value as Partial<RunRequest> | null;
     const binding = currentBinding;
     if (!binding || !request || typeof request.respond !== "function" || request.rootSessionId !== binding.sessionId) return;
-    const active = () => currentBinding === binding && binding.governingActive && binding.currentCtx?.sessionManager.getSessionId() === binding.sessionId;
+    const active = () => {
+      if (currentBinding !== binding || !binding.governingActive) return false;
+      try { return binding.currentCtx?.sessionManager.getSessionId() === binding.sessionId; }
+      catch (error) {
+        if (error instanceof Error && error.message.includes("This extension ctx is stale")) return false;
+        throw error;
+      }
+    };
     if (active() && typeof binding.supervisor.runs === "function") request.respond(binding.supervisor.runs("governor", binding.historyAbort.signal, active));
   });
   let contextHost: ReturnType<typeof hostChildContext> | undefined;

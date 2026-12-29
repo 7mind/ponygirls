@@ -249,8 +249,11 @@ export function projectContent(snapshot: ProjectSnapshot): ProjectSnapshot | und
 }
 
 export function projectTitle(theme: UiTheme, width: number, project: ProjectSnapshot): string {
+  const w = Math.max(1, width);
   const stale = project.stale ? theme.fg('muted', ' · stale') : '';
-  return truncateToWidth(project.title, Math.max(1, width - visibleWidth(stale)), '…') + stale;
+  const staleWidth = visibleWidth(stale);
+  if (staleWidth > 0 && w <= staleWidth) return truncateToWidth(project.title + stale, w, '…');
+  return truncateToWidth(project.title, w - staleWidth, '…') + stale;
 }
 
 export function projectLines(theme: UiTheme, width: number, project: ProjectSnapshot): string[] {

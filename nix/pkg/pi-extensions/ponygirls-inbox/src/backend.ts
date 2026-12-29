@@ -27,6 +27,7 @@ export function inboxOpener(postgresConfig: string | undefined): (path: string) 
 
 export function storageKey(store: InboxStore, sqlitePath: string): string {
 	if (store instanceof PostgresInboxStore) return `postgres:${store.storeIdentity()}`;
+	if (!(store instanceof SqliteInboxStore)) return `memory:${store.storeIdentity()}`;
 	// A database copy also copies its id. Distinguish files at the same path after a restore.
 	const { dev, ino, birthtimeNs } = statSync(sqlitePath, { bigint: true });
 	return `${store.storeIdentity()}:${dev}:${ino}:${birthtimeNs}`;

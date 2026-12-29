@@ -464,6 +464,7 @@ test("a long load failure leaves room for the consequence and confirmation of le
   assert.match(armed, /cannot load|load failed/i);
   assert.match(armed, /esc again/);
   assert.match(armed, /cannot (be )?resume/i);
+  assert.doesNotMatch(armed, /\^R/);
   h.press(PGDOWN);
   assert.match(h.screen(60), /primary site[\s\S]*PostgreSQL[\s\S]*\/reload/);
   assert.equal(h.writes.length, 1);
@@ -506,12 +507,25 @@ test("a pending draft shortcut expires when the selection changes in the backgro
   h.saveFails(new InboxStoreError("not_found", "Question not found"));
   h.press(SAVE);
   assert.match(h.screen(), /Save failed; draft retained: Q2 no longer exists/);
+  h.press("!");
+  assert.match(h.screen(), /Q2 no longer exists; draft kept/);
+  assert.doesNotMatch(h.screen(), /Changed elsewhere|\^R/);
   h.press(ESC);
   assert.match(h.screen(60), /Q2 no longer exists.*cannot be resumed[\s\S]*Press esc again/);
   assert.doesNotMatch(h.screen(60), /Draft will be kept|\^R/);
   h.press(ESC);
   h.press(PGDOWN);
   assert.match(h.screen(), /Q2 no longer exists.*cannot be resumed/);
+});
+
+test("a retained draft hidden by an active search in the all tab tells the user to clear search", () => {
+  const h = open([decision(1, { question: "Alpha question" }), decision(2, { question: "Beta question" })]);
+  h.press(TAB, "/", ..."Beta", ENTER);
+  h.press("c", "beta note");
+  h.setRecords([decision(1, { question: "Alpha question" }), decision(2, { question: "Gamma question", revision: 2 })]);
+  h.press(ESC, ESC);
+  assert.match(h.screen(100), /Draft kept for Q2\. Clear search and press c on Q2 to resume\./);
+  assert.doesNotMatch(h.screen(100), /\(in all\)/);
 });
 
 test("a follow-up or blocker left on a closed question belongs to that question", () => {

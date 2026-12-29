@@ -150,6 +150,7 @@ export function runFeed(store: RunStore, identity: (agentId: string) => AgentRec
     },
     subscribe(wake) {
       guard();
+      if (typeof wake !== "function") throw err("INVALID", "run feed listener must be a function");
       const remove = store.commits.subscribe(() => { if (available()) return wake(); });
       const unsubscribe = () => { remove(); signal.removeEventListener("abort", unsubscribe); };
       signal.addEventListener("abort", unsubscribe, { once: true });

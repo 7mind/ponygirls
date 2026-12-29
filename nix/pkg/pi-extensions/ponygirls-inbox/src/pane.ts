@@ -780,7 +780,10 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     if (typeof notice === "string") {
       if (!this.changed()) return notice;
       const separator = !notice ? "" : /[.!?]$/.test(notice) ? " " : ". ";
-      return `${notice}${separator}Changed elsewhere; draft kept. ${REBASE_KEY} adopts latest revision.`;
+      const change = this.latest()
+        ? `Changed elsewhere; draft kept. ${REBASE_KEY} adopts latest revision.`
+        : `${this.draft!.base.id} no longer exists; draft kept.`;
+      return `${notice}${separator}${change}`;
     }
     if (notice.kind === "conflict") {
       const reason = this.latest() ? `changed elsewhere. ${REBASE_KEY} adopts latest revision.` : "no longer exists.";
@@ -796,6 +799,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     const key = DRAFT_KEYS[intent];
     if (this.selectedId === id) return `Draft kept. Press ${key} to resume.`;
     return this.visible().some(item => item.id === id) ? `Draft kept for ${id}. Select ${id} and press ${key} to resume.`
+      : this.all ? `Draft kept for ${id}. Clear search and press ${key} on ${id} to resume.`
       : `Draft kept for ${id} (in all). Press ${key} on ${id} to resume.`;
   }
 
@@ -809,7 +813,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     const dim = (s: string) => this.theme.fg("dim", s);
     const draft = this.draft, d = draft?.base ?? this.current();
     const choice = draft?.mode === "choice" ? draft.choice : null;
-    const latest = this.exitArmed ? this.latest() : undefined;
+    const latest = draft?.mode === "editor" ? this.latest() : undefined;
     let warning: string;
     if (this.exitArmed && draft && (!latest || !canResume(draft.base, latest, draft.intent))) {
       const reason = latest ? "Changed elsewhere" : this.loadError ? "Item no longer exists" : `${draft.base.id} no longer exists`;
@@ -819,7 +823,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       warning = [this.exitArmed ? `Press ${KEY.esc} again to leave. Draft will be kept.` : "", this.loadError, this.draftWarning(),
         choice !== null ? `Option ${choice + 1} chosen. ${SAVE_KEY} saves it as the answer; e edits it first.` : ""].filter(Boolean).join(" ");
     }
-    const hints: (readonly KeyHint[])[] = draft?.mode === "editor" ? [editorHints(draft.base), this.exitArmed && !latest ? [] : REBASE_HINTS]
+    const hints: (readonly KeyHint[])[] = draft?.mode === "editor" ? [editorHints(draft.base), !latest || (this.exitArmed && !!this.loadError) ? [] : REBASE_HINTS]
       : draft?.mode === "choice" ? [CHOICE_HINTS]
       : draft ? [[{ key: SAVE_KEY, action: `confirm ${draft.intent}` }, { key: KEY.esc, action: "cancel" }]]
       : this.searching ? [SEARCH_HINTS]

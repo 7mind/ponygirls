@@ -528,6 +528,7 @@ export class MemoryInboxStore implements InboxStore {
 	}
 
 	askIfUnchanged(project: string, input: AskInput, guard: QuestionRevision): Question {
+		this.ensureOpen();
 		return this.askOnce(project, input, questionRevision(guard));
 	}
 
@@ -1011,6 +1012,7 @@ export class RelationalInboxStore implements InboxStore {
 	}
 
 	askIfUnchanged(project: string, input: AskInput, guard: QuestionRevision): Question {
+		this.ensureOpen();
 		return this.askOnce(project, input, questionRevision(guard));
 	}
 

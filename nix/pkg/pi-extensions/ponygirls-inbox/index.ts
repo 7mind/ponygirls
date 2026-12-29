@@ -490,15 +490,31 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
           generation: () => store().generation(),
           list: () => store().list(project).filter(item => item.kind === "question"),
           get: id => questionOf(store().get(project, questionId(id))),
-          ask: input => store().ask(project, input),
-          askIfUnchanged: (input, guard) => store().askIfUnchanged(project, input, guard),
+          ask(input) {
+            const b = bound();
+            const saved = storeFor(b).ask(project, input);
+            refreshState(b, false);
+            return saved;
+          },
+          askIfUnchanged(input, guard) {
+            const b = bound();
+            const saved = storeFor(b).askIfUnchanged(project, input, guard);
+            refreshState(b, false);
+            return saved;
+          },
           resolve(id, revision, resolution) {
+            if (!resolution || typeof resolution !== "object") {
+              throw new InboxStoreError("validation", "A resolution is required");
+            }
             const { status } = resolution;
             if (status !== "answered" && status !== "dismissed") {
               throw new InboxStoreError("validation", "A question can only be answered or dismissed here");
             }
             const update: Resolution = status === "answered" ? { status, answer: resolution.answer } : { status, note: resolution.note };
-            return questionOf(store().resolve(project, questionId(id), revision, update));
+            const b = bound();
+            const saved = questionOf(storeFor(b).resolve(project, questionId(id), revision, update));
+            refreshState(b, false);
+            return saved;
           },
         };
       },

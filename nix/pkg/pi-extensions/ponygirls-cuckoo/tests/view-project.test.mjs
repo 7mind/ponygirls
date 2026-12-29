@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui';
 import { renderLayoutFrame } from '@earendil-works/pi-tui/dist/layout.js';
 import { CuckooView } from '../src/view.ts';
+import { projectContent, projectTitle } from '../src/presentation.ts';
 import { checkpoint } from '../src/report.ts';
 import { EMPTY_SET } from '../src/current.ts';
 import { eventBus } from './fixtures/event-bus.mjs';
@@ -301,4 +302,53 @@ test('a failed subscription leaves the report usable', async () => {
   assert.match(panel.render(100).join('\n'), /recent/);
   panel.handleInput(escape);
   await done;
+});
+
+test('a throwing discovery listener leaves native reports usable in plain and TUI modes', async () => {
+  const events = eventBus(), notices = [];
+  events.on(channel, () => { throw new Error('discovery boom'); });
+  const rpcCtx = { cwd: '/fixture', sessionManager: { getSessionId: () => 'session' }, mode: 'rpc',
+    ui: { notify: (message, level) => notices.push({ message, level }) } };
+  const view = new CuckooView(assert.fail, { saved: () => [], save: assert.fail }, Date.now, events);
+  await view.showReports(rpcCtx, reports, '', current);
+  assert.equal(notices[0]?.level, 'error');
+  assert.match(notices[1]?.message ?? '', /recent.*early/s);
+
+  notices.length = 0;
+  let panel;
+  const tuiCtx = { cwd: '/fixture', sessionManager: { getSessionId: () => 'session' }, mode: 'tui', hasUI: true,
+    ui: { notify: (message, level) => notices.push({ message, level }),
+      custom: factory => new Promise(done => { panel = factory({ terminal: { rows: 30 }, requestRender() {} }, theme, keys, done); }) } };
+  const done = view.showReports(tuiCtx, reports, '', current);
+  assert.equal(notices[0]?.level, 'error');
+  assert.match(panel.render(100).join('\n'), /recent/);
+  panel.handleInput(escape);
+  await done;
+});
+
+test('post-dispose project notifications are ignored and narrow stale titles stay within width', async () => {
+  const events = eventBus(), notices = [];
+  let changed, reads = 0, renders = 0, panel;
+  events.on(channel, request => request.accept({
+    read() { reads++; return snapshot; },
+    subscribe(cb) { changed = cb; return () => {}; },
+  }));
+  const ctx = { cwd: '/fixture', sessionManager: { getSessionId: () => 'session' }, mode: 'tui', hasUI: true,
+    ui: { notify: (message, level) => notices.push({ message, level }),
+      custom: factory => new Promise(done => { panel = factory({ terminal: { rows: 20 }, requestRender() { renders++; } }, theme, keys, done); }) } };
+  const view = new CuckooView(assert.fail, { saved: () => [], save: assert.fail }, Date.now, events);
+  const done = view.showReports(ctx, [], '', EMPTY_SET);
+  const cleaned = projectContent(snapshot);
+  for (const width of [4, 6, 8, 12]) {
+    const title = projectTitle(theme, width, cleaned);
+    assert.ok(visibleWidth(title) <= width, `title width ${width}: ${title}`);
+    assert.ok(panel.render(width).includes(title), `panel width ${width} missing ${title}`);
+  }
+  panel.handleInput(escape);
+  await done;
+  const readsAfterClose = reads, rendersAfterClose = renders;
+  changed();
+  assert.equal(reads, readsAfterClose);
+  assert.equal(renders, rendersAfterClose);
+  assert.deepEqual(notices, []);
 });

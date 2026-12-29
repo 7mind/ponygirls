@@ -257,7 +257,8 @@ export default function (pi: ExtensionAPI): void {
   pi.events.on(STATE_CHANNEL, value => {
     const request = value as Partial<GoalRequest> | null;
     if (session?.state && request && request.rootSessionId === session.rootSessionId && typeof request.respond === "function" && session.state.active()) {
-      request.respond(session.state.source);
+      try { request.respond(session.state.source); }
+      catch (error) { console.error("Goal state discovery failed", error); }
     }
   });
 
@@ -271,7 +272,8 @@ export default function (pi: ExtensionAPI): void {
         return false;
       }
     });
-    pi.events.emit(`${STATE_CHANNEL}:ready`, { rootSessionId: binding.sessionId });
+    try { pi.events.emit(`${STATE_CHANNEL}:ready`, { rootSessionId: binding.sessionId }); }
+    catch (error) { console.error("Goal state ready announcement failed", error); }
   }
 
   function sessionKey(ctx: ExtensionContext): string {
@@ -389,6 +391,7 @@ export default function (pi: ExtensionAPI): void {
     };
     bindings.set(key, binding);
     // A session first saved after startup gets its binding on the first /goal command.
+    if (session?.rootSessionId === binding.sessionId && !binding.store.lockHeld) binding.store.acquireLock();
     offerState(binding, ctx);
     return binding;
   }
