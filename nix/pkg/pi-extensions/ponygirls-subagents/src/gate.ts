@@ -20,6 +20,7 @@ import { BASH_DEFAULT_TIMEOUT_MS, MAX_DIGEST_SPEC_BYTES, MAX_COMMAND_BYTES } fro
 import type { StreamedCheckResult } from "./broker.ts";
 import type { ReviewCopyReport } from "./review-copy.ts";
 import { hookDetail, hookResult, noExit, type OnPassedResult } from "./on-passed.ts";
+import { SCOPE_CHECK_ID, validScopeRef, type ScopePolicy } from "./scope.ts";
 import type { CandidateCommit } from "./workspace.ts";
 import { fitsReviewPrompt, quoteReviewField, recheckPrompt, type Evaluation, type ReviewInput, type ReviewSnapshot } from "./recheck.ts";
 import type { RunStore } from "./store.ts";
@@ -110,6 +111,7 @@ export interface OnPassedSpec {
 }
 
 export interface GateSpecInput extends ReviewSpecInput {
+  enforceScope?: ScopePolicy;
   onPassed?: OnPassedSpec;
   retain?: boolean;
   maxRounds?: number | null;
@@ -126,6 +128,7 @@ export interface NormalizedReviewerSpec {
 }
 
 export interface NormalizedGateSpec {
+  enforceScope?: ScopePolicy;
   onPassed?: Required<OnPassedSpec>;
   mode: "gate" | "review";
   reviewers: NormalizedReviewerSpec[];
@@ -351,6 +354,17 @@ export function checkTimeoutError(id: string, timeoutMs: number, policy: Supervi
 
 export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy, mode: "gate" | "review" = "gate"): { ok: true; spec: NormalizedGateSpec } | { ok: false; error: ReturnType<typeof err> } {
   if (!input || typeof input !== "object") return { ok: false, error: err("INVALID", "review configuration must be an object") };
+  let enforceScope: ScopePolicy | undefined;
+  if (input.enforceScope !== undefined) {
+    const policy = input.enforceScope;
+    if (mode !== "gate" || !policy || typeof policy !== "object" || Array.isArray(policy) || Object.keys(policy).some(k => k !== "ref")) {
+      return { ok: false, error: err("INVALID", "gate.enforceScope accepts only an optional ref") };
+    }
+    if (policy.ref !== undefined && (typeof policy.ref !== "string" || !validScopeRef(policy.ref))) {
+      return { ok: false, error: err("INVALID", "enforceScope.ref must be a Git ref name or full commit id") };
+    }
+    enforceScope = policy.ref === undefined ? {} : { ref: policy.ref };
+  }
   let onPassed: Required<OnPassedSpec> | undefined;
   if (input.onPassed !== undefined) {
     if (mode !== "gate") return { ok: false, error: err("INVALID", "review does not accept onPassed") };
@@ -414,6 +428,7 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
   const seen = new Set<string>();
   for (const c of input.checks ?? []) {
     if (typeof c.id !== "string" || !c.id || seen.has(c.id)) return { ok: false, error: err("INVALID", "gate checks need unique ids") };
+    if (enforceScope && c.id === SCOPE_CHECK_ID) return { ok: false, error: err("INVALID", "enforceScope reserves check id scope") };
     seen.add(c.id);
     if (typeof c.command !== "string" || !c.command) return { ok: false, error: err("INVALID", `gate check ${c.id} needs a command`) };
     if (Buffer.byteLength(c.command, "utf8") > MAX_COMMAND_BYTES) return { ok: false, error: err("PAYLOAD_TOO_LARGE", `gate check ${c.id} command exceeds ${MAX_COMMAND_BYTES} bytes`) };
@@ -434,6 +449,7 @@ export function normalizeGateSpec(input: GateSpecInput, policy: SupervisorPolicy
       reviewers,
       maxRounds,
       checks,
+      ...(enforceScope ? { enforceScope } : {}),
       ...(onPassed ? { onPassed } : {}),
       promisedOutputs,
       // Conversation reuse changes neither the rubric nor its first-round prompt.

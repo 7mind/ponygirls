@@ -63,3 +63,14 @@ export function validateScope(raw: unknown): string[] {
   }
   return [...raw];
 }
+
+export const SCOPE_CHECK_ID = "scope";
+export interface ScopePolicy { ref?: string }
+export interface ScopeSnapshot { head: string; base: string }
+
+/** Git refname rules, without revision syntax or a subprocess at registration. */
+export function validScopeRef(ref: string): boolean {
+  return ref.length > 0 && ref !== "@" && !ref.startsWith("-") && !ref.endsWith(".") &&
+    !ref.includes("..") && !ref.includes("@{") && !/[\x00-\x20\x7f~^:?*\[\\]/.test(ref) && ref.isWellFormed() &&
+    ref.split("/").every(part => part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock"));
+}

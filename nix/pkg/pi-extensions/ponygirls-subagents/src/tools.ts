@@ -384,6 +384,9 @@ export function gateParameters<S>(T: TypeBuilder<S>, ceiling: number): S {
   return T.Object({
     ...reviewProperties(T, true),
     maxRounds: T.Optional(T.Union([T.Integer({ minimum: 1 }), T.Null()], { description: "Review rounds (default 3; null: unlimited if policy allows)" })),
+    enforceScope: T.Optional(T.Object({ ref: T.Optional(T.String()) }, {
+      additionalProperties: false, description: "Fail the scope check on changes outside a Git writer’s scope since its base (or merge base with ref), without limiting writes.",
+    })),
     checks: T.Optional(T.Array(T.Object({
       id: T.String({ description: "Unique id; the reviewer cites its output as <id>:output" }),
       command: T.String({ description: "bash command run in the writer's workspace" }),

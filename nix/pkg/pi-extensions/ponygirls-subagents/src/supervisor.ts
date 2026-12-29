@@ -1892,6 +1892,7 @@ export class Supervisor implements GateHost {
         throw err("INVALID", `result_limit must be an integer from ${RESULT_TEXT_MAX} to ${RESULT_TEXT_HARD_MAX} characters`);
       }
       const governor = parentRt ? null : this.opts.governor();
+      if (params.gate?.enforceScope !== undefined && isolation === "sandbox") throw err("INVALID", "enforceScope cannot observe sandbox isolation");
       const granted = intersectGrants(this.policy, ownerGrants, {
         tools: params.tools,
         profile: params.profile,
@@ -1911,7 +1912,7 @@ export class Supervisor implements GateHost {
       this.assertLatestModel(model);
       if (this.opts.parentModels !== undefined) { if (this.opts.backends === undefined || this.opts.backends().select(model) === null) this.opts.parentModels.describe(model); }
       const gateSpec = params.gate ? this.gate.validateSpec(params.gate) : params.review ? this.gate.validateSpec(params.review, "review") : null;
-      if (gateSpec) assertGateFits(gateSpec, params.profile === "writer", granted.grants);
+      if (gateSpec) assertGateFits(gateSpec, params.profile === "writer", granted.grants, scope);
       const path = PathRegistry.childPath(parentRt ? parentRt.record.path : "/root", params.taskName);
       if (this.paths.isTaken(path)) throw err("CONFLICT", `task path ${path} already used`);
       const reg = params.repoId ? this.policy.repos.find((r) => r.repoId === params.repoId) : undefined;
@@ -1920,10 +1921,12 @@ export class Supervisor implements GateHost {
       const available = parentRt ? parentRt.context.held() : governor!.instructions;
       const preparation = planChildContext(this.opts.childContext, parentRt?.context ?? null, ownerWorkdir, available, params.skills ?? null, params.contextFiles ?? null);
       if (preparation.workspace && parentRt && (parentRt.activeRun !== ownerRun || ownerRun?.interruptRequested)) throw err("STALE_GENERATION", "spawn owner generation changed");
-      const prepared = workspacePath !== null ? this.prepareWorkspace(workspacePath, ownerWorkdir) : null;
-      const selectedCheckout = repoPath !== null ? this.selectSourceRepository(repoPath, ownerWorkdir) : null;
+      const needsScope = gateSpec?.enforceScope !== undefined;
+      const prepared = workspacePath !== null ? this.prepareWorkspace(workspacePath, ownerWorkdir, needsScope) : null;
+      const selectedCheckout = repoPath !== null ? this.selectSourceRepository(repoPath, ownerWorkdir, needsScope) : null;
       const sourceWorkdir = selectedCheckout !== null ? selectedCheckout.workTree : ownerWorkdir;
       const checkout = selectedCheckout ?? (prepared === null && isolation !== "sandbox" && params.profile === "writer" ? this.workspace.describeCheckout(ownerWorkdir) : null);
+      if (needsScope && !prepared && !checkout) throw err("INVALID", "enforceScope requires a Git writer workspace");
       if (prepared === null && isolation === "worktree" && params.profile === "writer" && !checkout) {
         throw err("WORKSPACE_UNAVAILABLE", `worktree isolation needs a git checkout with a commit at ${ownerWorkdir}`);
       }
@@ -2245,7 +2248,7 @@ export class Supervisor implements GateHost {
     return { ...result, contextRevision: commit(this.store), stdout: prefix + result.stdout };
   }
 
-  private selectSourceRepository(path: string, ownerWorkdir: string): CheckoutInfo {
+  private selectSourceRepository(path: string, ownerWorkdir: string, needsScope: boolean): CheckoutInfo {
     if (!isAbsolute(path) || path.includes("\0")) throw err("INVALID", "repo_path must be an absolute path without NUL characters");
     const resolved = realDirectory(path);
     if (resolved === null) throw err("WORKSPACE_UNAVAILABLE", `repo_path ${path} is not an existing directory`);
@@ -2258,7 +2261,7 @@ export class Supervisor implements GateHost {
       if (storage !== null && (pathWithin(resolved, storage) || pathWithin(storage, resolved))) throw err("POLICY_DENIED", `repo_path ${resolved} overlaps the supervisor's storage`);
     }
     const checkout = this.workspace.describeCheckout(resolved);
-    if (checkout === null) throw err("WORKSPACE_UNAVAILABLE", `repo_path ${resolved} is not a git work tree with a commit`);
+    if (checkout === null) throw err(needsScope ? "INVALID" : "WORKSPACE_UNAVAILABLE", `repo_path ${resolved} is not a git work tree with a commit`);
     if (realDirectory(checkout.workTree) !== resolved) throw err("WORKSPACE_UNAVAILABLE", `repo_path ${resolved} is not the top-level directory of its git work tree (${checkout.workTree})`);
     return { ...checkout, workTree: resolved };
   }
@@ -2269,7 +2272,7 @@ export class Supervisor implements GateHost {
    * from the supervisor's own storage and (unless the policy allows it) the
    * governing checkout. Nothing here writes to it.
    */
-  private prepareWorkspace(path: string, ownerWorkdir: string): PreparedWorkspace {
+  private prepareWorkspace(path: string, ownerWorkdir: string, needsScope: boolean): PreparedWorkspace {
     if (!isAbsolute(path)) throw err("INVALID", "workspace_path must be an absolute path");
     const resolved = realDirectory(path);
     if (resolved === null) throw err("WORKSPACE_UNAVAILABLE", `workspace ${path} is not an existing directory`);
@@ -2282,7 +2285,7 @@ export class Supervisor implements GateHost {
       throw err("POLICY_DENIED", `workspace ${resolved} is the governing session's own checkout; the policy must set workspaceOwnerCheckoutAllowed to assign it`);
     }
     const checkout = this.workspace.describeCheckout(resolved);
-    if (!checkout) throw err("WORKSPACE_UNAVAILABLE", `workspace ${resolved} is not a git work tree with a commit`);
+    if (!checkout) throw err(needsScope ? "INVALID" : "WORKSPACE_UNAVAILABLE", `workspace ${resolved} is not a git work tree with a commit`);
     if (realDirectory(checkout.workTree) !== resolved) throw err("WORKSPACE_UNAVAILABLE", `workspace ${resolved} is not the top-level directory of its git work tree (${checkout.workTree})`);
     return { path: resolved, checkout };
   }
@@ -4760,7 +4763,7 @@ export class Supervisor implements GateHost {
     if (hold !== null) throw hold;
     if (allocation.external) this.assertPreparedWorkspace(allocation);
     const spec = this.gate.validateSpec(input);
-    assertGateFits(spec, true, rt.record.grants);
+    assertGateFits(spec, true, rt.record.grants, rt.record.scope);
     const charged = this.scheduler.reserveAgentCreation(spec.reviewers.length);
     if (!charged.ok) {
       throw err(charged.code, `${charged.message}. A gated follow-up needs open-agent slots for the entire reviewer panel. Close an unneeded subtree to reclaim slots.`, { capacity: "open_agents", ...this.scheduler.snapshot() });
@@ -6211,7 +6214,7 @@ export class Supervisor implements GateHost {
           const spec = this.gate.validateSpec(action.gate ?? state.spec);
           if (spec.onPassed && !isGovernor(caller)) throw err("FORBIDDEN", "only the governing session may set onPassed");
           if (spec.onPassed && !main.record.allocation.git) throw err("INVALID", "onPassed requires a Git writer workspace");
-          assertGateFits(spec, main.record.allocation.writableRoot !== null && main.record.allocation.git !== null, main.record.grants);
+          assertGateFits(spec, main.record.allocation.writableRoot !== null && main.record.allocation.git !== null, main.record.grants, main.record.scope);
           return { taskRunId: this.gate.retryReview(action.taskRunId, action.candidateId, spec, commandId) };
         }
         case "bypass":
@@ -6984,7 +6987,12 @@ export class Supervisor implements GateHost {
 }
 
 /** Checks run in, and promised outputs belong to, a writer workspace; text-only candidates have neither. */
-function assertGateFits(spec: NormalizedGateSpec, writer: boolean, grants: GrantSet): void {
+function assertGateFits(spec: NormalizedGateSpec, writer: boolean, grants: GrantSet, scope: string[] | undefined): void {
+  if (spec.enforceScope) {
+    if (!writer) throw err("INVALID", "enforceScope requires a Git writer workspace");
+    if (grants.isolation === "sandbox") throw err("INVALID", "enforceScope cannot observe sandbox isolation");
+    if (scope === undefined) throw err("INVALID", "enforceScope requires a writer with scope");
+  }
   if (spec.reviewers.some(r => r.run)) {
     if (!writer) throw err("INVALID", "reviewer.run requires a Git writer workspace");
     if (!grants.shell || !grants.tools.includes(SHELL_TOOL)) throw err("POLICY_DENIED", "reviewer.run requires a writer with shell authority");
