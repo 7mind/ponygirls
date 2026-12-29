@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
+import type { Socket } from "node:net";
 import { PassThrough, type Readable } from "node:stream";
 import { randomUUID } from "node:crypto";
 import fs, { existsSync, mkdirSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -237,10 +238,12 @@ for (const identity of ["wrong parent", "changed start time", "match"] as const)
   const captureFailure = identity === "wrong parent";
   const started = Promise.withResolvers<void>();
   let pid: number | undefined;
+  let barrier: Socket | undefined;
   const spawn = childProcess.spawn;
   t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
     const child = spawn(...args);
     const report = child.stdio[3] as Readable;
+    barrier = child.stdio[4] as Socket;
     let info = "";
     report.on("data", chunk => { info += chunk; });
     report.once("end", () => { pid = JSON.parse(info)["child-pid"]; });
@@ -270,6 +273,9 @@ for (const identity of ["wrong parent", "changed start time", "match"] as const)
       await broker.stopBackground(caller.agentId);
     }
     await task.committed;
+    assert.ok(barrier);
+    if (captureFailure) assert.equal(barrier.bytesWritten, 0);
+    else assert.ok(barrier.bytesWritten > 0);
     assert.equal(task.runner.evidence?.state, captureFailure ? "failed" : "terminated");
     if (captureFailure) assert.ok(!existsSync(join(caller.workdir, "started")));
     assert.ok(pid !== undefined);
