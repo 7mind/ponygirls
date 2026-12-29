@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { PassThrough, type Readable } from "node:stream";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -228,6 +228,54 @@ for (const [signal, script] of [
   const marker = join(caller.workdir, "a");
   assert.deepEqual([state, exitCode, received, existsSync(marker)], ["completed", 0, null, true]);
   assert.equal(readFileSync(marker, "utf8"), "survived\n");
+});
+
+for (const identity of ["wrong parent", "changed start time", "match"] as const) test(`bwrap task verifies namespace init: ${identity}`, async t => {
+  const exec = new BwrapToolExecutor();
+  if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
+  const { launch, caller, broker } = setup(exec, true);
+  const captureFailure = identity === "wrong parent";
+  const started = Promise.withResolvers<void>();
+  let pid: number | undefined;
+  const spawn = childProcess.spawn;
+  t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+    const child = spawn(...args);
+    const report = child.stdio[3] as Readable;
+    let info = "";
+    report.on("data", chunk => { info += chunk; });
+    report.once("end", () => { pid = JSON.parse(info)["child-pid"]; });
+    child.stdout!.once("data", () => started.resolve());
+    return child;
+  });
+  let stopping = false;
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+    const stat = read(...args);
+    if (args[0] !== `/proc/${pid}/stat` || typeof stat !== "string") return stat;
+    const offset = stat.lastIndexOf(") ") + 2;
+    const fields = stat.slice(offset).split(" ");
+    const parentIndex = 1, startIndex = 19;
+    if (captureFailure) fields[parentIndex] = "0";
+    if (stopping && identity === "changed start time") fields[startIndex] = `9${fields[startIndex]}`;
+    return stat.slice(0, offset) + fields.join(" ");
+  });
+  const kill = t.mock.method(process, "kill");
+  syncBuiltinESMExports();
+  try {
+    const task = await launch(captureFailure ? ": > started" : `echo ready; exec "${resolveExe("sleep")}" 5`);
+    if (!captureFailure) {
+      await Promise.race([started.promise, task.committed]);
+      assert.equal(task.runner.evidence, null);
+      stopping = true;
+      await broker.stopBackground(caller.agentId);
+    }
+    await task.committed;
+    assert.equal(task.runner.evidence?.state, captureFailure ? "failed" : "terminated");
+    if (captureFailure) assert.ok(!existsSync(join(caller.workdir, "started")));
+    assert.ok(pid !== undefined);
+    const signals = kill.mock.calls.filter(call => call.arguments[0] === pid && call.arguments[1] !== 0);
+    assert.deepEqual(signals.map(call => call.arguments[1]), identity === "match" ? ["SIGKILL"] : []);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 });
 
 test("bwrap early stops and short timeouts end the namespace before retirement", async t => {
