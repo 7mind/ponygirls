@@ -78,18 +78,21 @@ def classify(patterns: StatePatterns | None, result: Sample | ProbeError) -> Pol
     if result.truncated:
         if "\n" in text:
             text = text.partition("\n")[2]
+            if not text:
+                return Poll(Classification.BLIND, None, "truncated_line")
         else:
             # Keep a long line's suffix searchable without manufacturing a ^ match.
             text = " " + text
             start = 1
+    if text.endswith("\n"):
+        text = text[:-1].removesuffix("\r")
     observation = text[start:]
     if patterns.failure is not None and patterns.failure.search(text, start):
         return Poll(Classification.FAILED, observation, None)
     if patterns.success.search(text, start):
         return Poll(Classification.MET, observation, None)
     if not observation.strip():
-        reason = "truncated_line" if result.truncated and not observation else "empty"
-        return Poll(Classification.BLIND, None, reason)
+        return Poll(Classification.BLIND, None, "empty")
     if patterns.state is not None and not patterns.state.search(text, start):
         return Poll(Classification.BLIND, None, "unrecognised")
     return Poll(Classification.NOT_YET, observation, None)

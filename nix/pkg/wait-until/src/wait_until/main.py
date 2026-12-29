@@ -37,6 +37,7 @@ def parse(argv: list[str]) -> tuple[Config, list[str]]:
 regexes (case-sensitive multiline search; ^ starts a line). Match the final
 {OUTPUT_BYTES} stdout bytes, UTF-8 with replacement. Drop a cut first line through
 its newline; without a newline the suffix is searchable but not a line start.
+Matching and reporting omit one final LF or CRLF, so ^$ finds empty output or an empty line.
 Failure wins over success, then blank or unrecognised answers are blind.
 Start errors and timeouts are blind in both modes. Stderr is discarded.
 

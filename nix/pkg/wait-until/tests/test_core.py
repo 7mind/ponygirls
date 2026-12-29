@@ -86,6 +86,27 @@ class DecisionTests(unittest.TestCase):
                 self.assertEqual((verdict.outcome, elapsed), (Outcome.SIGNAL, stop_at))
                 self.assertEqual(verdict.blind_polls, int(stop_at == 1))
 
+    def test_empty_line_match_ignores_only_one_final_break(self):
+        patterns = StatePatterns.compile("^$", None, None)
+        for output, expected, observation in (
+            (b"running\n", Outcome.DEADLINE, "running"),
+            (b"running\r\n", Outcome.DEADLINE, "running"),
+            (b"running\n\n", Outcome.MET, "running\n"),
+            (b"\n", Outcome.MET, ""),
+            (b"", Outcome.MET, ""),
+        ):
+            with self.subTest(output=output):
+                verdict, _ = self.run_watch([Reply(0, 0, output)], patterns=patterns, deadline=1)
+                self.assertEqual((verdict.outcome, verdict.last_observation), (expected, observation))
+
+    def test_discarded_line_cannot_match_empty_string(self):
+        output = b"x" * OUTPUT_BYTES + b"\n"
+        for failure in (None, "^$"):
+            with self.subTest(failure=failure):
+                patterns = StatePatterns.compile("^$", failure, None)
+                verdict, _ = self.run_watch([Reply(0, 0, output)], patterns=patterns, deadline=1, unavailable=1)
+                self.assertEqual((verdict.outcome, verdict.last_poll.blind_reason), (Outcome.UNAVAILABLE, "truncated_line"))
+
     def test_truncation_does_not_invent_line_start(self):
         suffix = b"bad" + b"!" * (OUTPUT_BYTES - 7) + b"done"
         patterns = StatePatterns.compile("done$", "^bad", None)
@@ -101,4 +122,4 @@ class DecisionTests(unittest.TestCase):
     def test_cut_first_line_removed_and_malformed_utf8_replaced(self):
         output = b"xxbad" + b"!" * (OUTPUT_BYTES - 10) + b"\n\xffdone\n"
         verdict, _ = self.run_watch([Reply(0, 0, output)])
-        self.assertEqual((verdict.outcome, verdict.last_observation), (Outcome.MET, "\ufffddone\n"))
+        self.assertEqual((verdict.outcome, verdict.last_observation), (Outcome.MET, "\ufffddone"))

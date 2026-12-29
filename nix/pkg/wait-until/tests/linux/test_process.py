@@ -101,7 +101,7 @@ print("y" * 1_000)
 print("done")
 ''', SECRET)
         record = self.run_command(REHEARSE + STATE, probe, (0, "met"))
-        self.assertEqual(record["last_observation"], "y" * 506 + "\ndone\n")
+        self.assertEqual(record["last_observation"], "y" * 507 + "\ndone")
 
     def test_failure_over_success(self):
         self.run_command(REHEARSE + STATE, python('print("done\\nbad")'), (10, "failed"))
