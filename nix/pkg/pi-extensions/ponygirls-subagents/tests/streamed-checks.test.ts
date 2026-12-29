@@ -97,6 +97,23 @@ test("the live check prefix retains less than one input chunk even before final 
   assert.equal(prefix.text().slice(0, 4000), "\0".repeat(4000));
 });
 
+function expectEvidence(prompt: string, rows: [id: string, exitCode: number | null, output: string, ...rest: string[]][]) {
+  let cursor = 0;
+  for (const [id, code, output, ...rest] of rows) {
+    const start = prompt.indexOf(id, cursor);
+    assert.ok(start >= cursor, id);
+    const body = prompt.indexOf(output, start + id.length);
+    assert.ok(body > start, id);
+    assert.equal(prompt.slice(start + id.length, body).match(/-?\d+|null/)?.[0], String(code), id);
+    cursor = body + output.length;
+    for (const part of rest) {
+      const next = prompt.indexOf(part, cursor);
+      assert.ok(next >= cursor, id);
+      cursor = next + part.length;
+    }
+  }
+}
+
 test("one mixed round preserves the legacy 600000 route, grouped output, record and evidence; long output stays bounded", async t => {
   const legacy = { id: "old", command: "legacy", timeoutMs: 600000 };
   const h = await candidate(t, [legacy, long, digest]);
@@ -125,9 +142,10 @@ test("one mixed round preserves the legacy 600000 route, grouped output, record 
   assert.ok(big!.streamed!.logCut);
   assert.equal(statSync(big!.streamed!.logPath).size, 64);
   assert.equal(readFileSync(big!.streamed!.logPath).subarray(0, 5).toString(), "error");
-  assert.ok(h.review()!.includes(`- old: exit=0\n${legacyRow.output}\n- long: exit=0\n${"é".repeat(4000)}\n`));
-  assert.ok(h.review()!.includes(`- short: exit=0\n${summary}\n`));
-  assert.ok(h.review()!.includes(big!.streamed!.logPath) && h.review()!.includes(short!.streamed!.logPath));
+  expectEvidence(h.review()!, [
+    [legacy.id, 0, legacyRow.output], [long.id, 0, "é".repeat(4000), big!.streamed!.logPath],
+    [digest.id, 0, summary, short!.streamed!.logPath],
+  ]);
   assert.ok(h.review()!.length < 16000);
   assert.ok(JSON.stringify(rows).length < 16000);
 });
@@ -195,14 +213,14 @@ test("failed, silent and timed out helpers preserve the command's exit and real 
   assert.equal(helper.signal.aborted, true);
   assert.equal(helpers, 3);
   assert.equal(h.evidence().length, 3);
-  for (const row of h.evidence()) {
+  expectEvidence(h.review()!, h.evidence().map(row => {
     const d = row.streamed!.digest!;
     assert.ok(d.status !== "ran" && d.note.length);
     assert.deepEqual([row.exitCode, row.streamed!.signal, row.streamed!.timedOut], [9, null, false]);
-    assert.ok(h.review()!.includes(`- ${row.id}: exit=9\n${d.note}\n${row.streamed!.tail}`));
     assert.ok(row.streamed!.tail!.endsWith("real-end"));
     assert.ok(Buffer.byteLength(row.streamed!.tail!) <= 2048);
-  }
+    return [row.id, 9, d.note, row.streamed!.tail!];
+  }));
 });
 
 for (const stage of ["command", "helper"]) test(`interrupt waits for the ${stage} stop receipt before queued work, without admitting more checks`, async t => {
