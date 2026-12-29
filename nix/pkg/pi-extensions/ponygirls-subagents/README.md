@@ -173,7 +173,9 @@ rest. `tasksFailed` counts non-completed jobs across the run's generations.
 
 These are observations, not proof of authorship, correctness or a clean handoff.
 Facts and the scope check see what Git shows; neither protects against a host
-writer changing Git configuration, refs or filters.
+writer changing Git configuration, refs or filters. Like the gate fingerprint,
+the facts trust `git` on the supervisor's `PATH`. If a writer can write to a
+directory ahead of Git there, it can install a substitute and forge the facts.
 `shared: true` means isolation `none`; other people can change that tree too.
 `overlapped: true` warns that a later run or generation started before collection
 finished and its changes may be included. The head identifies a commit, not a
@@ -1166,6 +1168,9 @@ uses the same names, paths and limits as `bg_task`. It replaces the output
 preview, not the exit evidence; failure gives the tail and a reason.
 Host reviewers can read the log at the supplied path. Sandboxed reviewers
 cannot; without a digest they get the tail instead of the prefix.
+To fit the review prompt, the controller can shorten check texts with a cut
+marker. It keeps IDs, exit codes and visible log paths. If the required
+content alone is too large, the gate reports `gate_error` after checks.
 See [gate checks](docs/ponygirls-subagents.md#gate-checks).
 
 ### Post-pass command
@@ -1179,6 +1184,9 @@ owner's explicit permission before using this to push or open review requests.
 
 The controller requires a clean commit at candidate freeze and the same
 clean, unchanged candidate after unanimous approval and successful rechecks.
+Any `assume-unchanged` or `skip-worktree` entry prevents verification, even
+an absent path in a sparse checkout. There is then no handover and `run`
+reviewers get no shell; the handover result and review explain why.
 It records intent before launch and never automatically retries. The gate
 still ends `passed` if the command fails, cannot start, times out, is
 interrupted or has an uncertain result. All these cases wake the governing
@@ -1350,7 +1358,9 @@ read_agent(target="<id>", view="reviews")
 After successful main work, every requested reviewer runs once. Approval,
 revision, blocked verdicts, and reviewer failures are returned as feedback;
 none triggers acceptance/rejection or another main generation. The task ends
-`succeeded`, not `passed`. Main execution failure still ends the task normally
+`succeeded`, not `passed`, unless a `run` reviewer's command stop or copy
+removal cannot be confirmed: then it ends `gate_error`.
+Main execution failure still ends the task normally
 without reviewing a nonexistent candidate. The candidate stays paused until
 all reviews finish, so queued tasks cannot change it under the reviewers.
 
