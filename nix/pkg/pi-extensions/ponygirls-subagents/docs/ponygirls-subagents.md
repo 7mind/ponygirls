@@ -292,6 +292,13 @@ These limits must be integers from 1 to 2147483647 with `perAgent <= total`.
   `/reload` retains the supervisor and tasks. A policy change, expired
   handoff or quit stops them before releasing journal ownership. Sandbox
   confirmation requires executor close and death of the PID namespace.
+  For sandbox tasks the launcher starts a new session (`setsid` via Node's
+  `detached` spawn) instead of asking bubblewrap for `--new-session`. The
+  launcher is a session leader without a controlling terminal, with stdin
+  disabled and stdout/stderr piped, so tasks inherit no controlling terminal.
+  This keeps namespace init in the launcher's process group. A startup barrier
+  holds the command until the supervisor knows the namespace PID; an early
+  stop kills the group instead of releasing the command.
 - On the host, confirmation requires an empty process group. A process
   that leaves the group is not tracked or stopped with the task. After
   confirmation the supervisor allows up to one second for buffered output
