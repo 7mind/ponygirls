@@ -576,10 +576,10 @@ was granted.
 
 Pages a worker reads are untrusted input. The search package masks literal
 and percent-encoded echoes of the key sent with each request. Short keys may
-also mask ordinary text. Other transformations, such as HTML entities,
-JSON escapes in raw error text and repeated encoding, are not covered. The
-package cannot redact native providers' credentials by value because Pi's
-registry handles them.
+also mask ordinary text. Masking does not cover keys returned as numbers,
+split across values, used as property names, or encoded in other ways.
+The package cannot redact native providers' credentials by value because
+Pi's registry handles them.
 
 Built-in and declarative `models.json` providers retain live access to the
 approved `~/.pi/agent/auth.json` through `PI_SUBAGENTS_HOST_AGENT_DIR`;

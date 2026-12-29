@@ -70,15 +70,14 @@ export function credentialRedactor(key: string): Redact {
 
 /** Match both detectors against the original. Either one can split a match
  * of the other (a short key in 'Bearer', or a pattern matching half a key). */
-export function redactErrorText(text: string, key: string | undefined, rules: readonly [RegExp, string][]): string {
+export function redactErrorText(text: string, key: string | undefined, rules: readonly [RegExp, string][]): string | undefined {
+	if (!key || typeof text !== "string") return undefined;
 	let covered: Uint8Array | undefined;
-	if (key) {
-		for (const { start, end } of credentialMatcher(key)(text)) {
-			covered ??= new Uint8Array(text.length);
-			covered.fill(1, start, end);
-		}
+	for (const { start, end } of credentialMatcher(key)(text)) {
+		covered ??= new Uint8Array(text.length);
+		covered.fill(1, start, end);
 	}
-	if (!covered) return rules.reduce((safe, [pattern, replacement]) => safe.replace(pattern, replacement), text);
+	if (!covered) return undefined;
 	for (const [pattern] of rules) {
 		for (const match of text.matchAll(pattern)) covered.fill(1, match.index, match.index + match[0].length);
 	}
@@ -92,35 +91,17 @@ export function redactErrorText(text: string, key: string | undefined, rules: re
 	return safe + text.slice(offset);
 }
 
-// Use the same stack-safe walk before clipping and on the fresh adapter rows.
-// Only within result fields can property names and coerced values be echoes.
-function clean(data: unknown, redact: Redact, scope: "payload" | "result" | "field"): void {
-	const pending = [{ item: data, scope }];
+// Fresh payloads and adapter results may be deeply nested. Visit string
+// values only, without interpreting field names or coercing malformed rows.
+function cleanPayload(data: unknown, redact: Redact): void {
+	const pending = [data];
 	while (pending.length) {
-		const { item, scope } = pending.pop()!;
+		const item = pending.pop();
 		if (item === null || typeof item !== "object") continue;
 		const fields = item as Record<string, unknown>;
 		for (const [field, value] of Object.entries(fields)) {
-			const name = scope === "field" && !Array.isArray(item) ? redact(field) : field;
-			if (name !== field) {
-				delete fields[field];
-				fields[name] = value;
-			}
-			if (typeof value === "string") {
-				fields[name] = redact(value);
-				continue;
-			}
-			const child = scope === "result" && !Array.isArray(item) && field !== "results" ? "field" : scope;
-			if (child === "field" && value !== undefined) {
-				let text: string;
-				try { text = String(value); } catch { continue; } // No rendered form to mask.
-				const safe = redact(text);
-				if (safe !== text) {
-					fields[name] = safe;
-					continue;
-				}
-			}
-			if (value !== null && typeof value === "object") pending.push({ item: value, scope: child });
+			if (typeof value === "string") fields[field] = redact(value);
+			else if (value !== null && typeof value === "object") pending.push(value);
 		}
 	}
 }
@@ -143,7 +124,7 @@ export async function providerJson(response: Response, key: string | undefined, 
 	const data = await decodeJson(response, redact);
 	// Search parsers clip snippets. Readers need their unmodified per-URL
 	// statuses and do not clip until after keyedRequest has cleaned the fields.
-	if (role === "search") clean(data, redact, "payload");
+	if (role === "search") cleanPayload(data, redact);
 	return data as Record<string, unknown>;
 }
 
@@ -169,10 +150,11 @@ export async function keyedRequest<T>(key: string | undefined, request: () => Pr
 	try {
 		const result = await request();
 		if (typeof result === "string") return redact(result) as T;
-		clean(result, redact, "result");
+		cleanPayload(result, redact);
 		return result;
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
+		const message = error !== null && typeof error === "object" && "message" in error ? error.message : error;
+		if (typeof message !== "string") throw error;
 		const safe = redact(message);
 		if (safe === message) throw error;
 		throw new RedactedProviderError(safe, error instanceof Error ? error : new Error(message));

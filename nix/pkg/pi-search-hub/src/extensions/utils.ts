@@ -333,7 +333,7 @@ export function sanitizeError(status: number, text: string): string {
 }
 
 export function providerError(status: number, text: string, key: string | undefined): string {
-	const safe = redactErrorText(text, key, [
+	const rules: [RegExp, string][] = [
 		// Redact "Bearer <token>" and "Token <value>" patterns
 		[/(bearer|token)\s+[\w.\/-]{8,}/gi, "$1 [redacted]"],
 		// Redact key=value or "key": "value" pairs for known secret keys
@@ -342,7 +342,9 @@ export function providerError(status: number, text: string, key: string | undefi
 		[/"(?:api[-_]?key|apiKey|token|secret|password|bearer)"\s*:\s*"[^"']{8,}"/gi, '"[redacted]"'],
 		// Redact x-api-key / Authorization header values in raw text
 		[/(x-api-key|authorization)\s*:\s*[\w.\/-]{8,}/gi, "$1: [redacted]"],
-	]);
+	];
+	const safe = redactErrorText(text, key, rules)
+		?? rules.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), text);
 	return `API error (${status}): ${safe.slice(0, 300)}`;
 }
 

@@ -1,11 +1,3 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { refreshConfig } from "../extensions/config.js";
-import { DEFAULT_CONCURRENCY } from "../extensions/engine/policy.js";
-import { SharedRuntime } from "../extensions/engine/runtime.js";
-import { SearchService } from "../extensions/search-service.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKEND_DEFS } from "../extensions/backends/registry.js";
 import { fetchExaContents, searchExa } from "../extensions/backends/exa.js";
@@ -139,26 +131,22 @@ it("ignores deeply nested metadata outside the result rows", async () => {
 	expect(result.results).toEqual([{ title: row.title, url, snippet: row.text }]);
 });
 
-it.each([
-	{ query: "numeric", apiKey: "123456789", title: 123456789 },
-	{ query: "array", apiKey: "fixture,Secret7", title: ["fixture", "Secret7"] },
-])("masks $query echoes in rendered search text and structured results", async ({ query, apiKey, title }) => {
-	const cwd = mkdtempSync(join(tmpdir(), "search-echo-"));
-	try {
-		mkdirSync(join(cwd, ".pi"));
-		writeFileSync(join(cwd, ".pi/search.json"), JSON.stringify({ backends: { exa: { enabled: true, apiKey } } }));
-		refreshConfig(cwd, true);
-		const ctx = { cwd, modelRegistry: { getAvailableOfType: async () => [] } } as unknown as ExtensionContext;
-		vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results: [{ title, url, text: "safe" }] }));
-		const service = new SearchService(new SharedRuntime(DEFAULT_CONCURRENCY));
-		const result = await service.search({ backend: "exa", query }, undefined, ctx);
-		expect(result.content[0].text).toContain("safe");
-		expect(result.content[0].text).not.toContain(apiKey);
-		expect(result.details.results[0].url).toBe(url);
-		expect(JSON.stringify(result.details)).not.toContain(apiKey);
-	} finally {
-		rmSync(cwd, { recursive: true });
+it("masks nested string leaves even when the enclosing field cannot render", async () => {
+	const title = { toString: "label", nested: [{ note: [key, "safe"] }] };
+	vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ results: [{ title, url, text: "clean" }] }));
+	const search = await searchExa("fixture", 1, key);
+	const read = await fetchExaContents(url, key);
+	for (const result of [search.results[0], read]) {
+		expect(result.title).toEqual({ toString: "label", nested: [{ note: [expect.not.stringContaining(key), "safe"] }] });
 	}
+});
+
+it("preserves malformed fields without converting them to text", async () => {
+	const titles = [123, ["one", false, null], { toString: "label", nested: [true] }];
+	const results = titles.map(title => ({ title, url, text: "clean" }));
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results }));
+	const search = await searchExa("fixture", titles.length, "tru");
+	expect(search.results.map(result => result.title)).toEqual(titles);
 });
 
 it.each([
