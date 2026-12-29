@@ -214,6 +214,22 @@ for (const [preferred, available] of [["hidden", false], ["hidden", true], ["inc
   }
 });
 
+for (const [signal, script] of [
+  ["HUP", `trap '' HUP; kill -HUP 0; sleep 0.2; echo survived > a; exit 0`],
+  ["TERM", `cleanup() { trap '' TERM; kill 0; wait; sleep 0.2; echo survived > a; }; trap cleanup EXIT; exit 0`],
+  ["USR1", `trap 'sleep 0.2; echo survived > a' USR1; kill -USR1 0; exit 0`],
+] as const) test(`bwrap task group SIG${signal} does not reach the launcher`, async t => {
+  const exec = new BwrapToolExecutor();
+  if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
+  const { launch, caller } = setup(exec, true, dirname(resolveExe("sleep")));
+  const task = await launch(script);
+  await task.committed;
+  const { state, exitCode, signal: received } = task.runner.evidence!;
+  const marker = join(caller.workdir, "a");
+  assert.deepEqual([state, exitCode, received, existsSync(marker)], ["completed", 0, null, true]);
+  assert.equal(readFileSync(marker, "utf8"), "survived\n");
+});
+
 test("bwrap early stops and short timeouts end the namespace before retirement", async t => {
   const exec = new BwrapToolExecutor();
   if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
