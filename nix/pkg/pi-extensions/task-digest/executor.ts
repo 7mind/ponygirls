@@ -52,8 +52,14 @@ export class HostExecutor implements Executor {
       const child = spawn(input.file, input.args, {
         cwd: input.cwd, env: input.env, stdio: ["ignore", "pipe", "pipe"], detached: true,
       });
+      // EMFILE/ENFILE schedule a spawn error but leave stdio uninitialized.
+      if (!child.stdout || !child.stderr) {
+        child.once("error", reject);
+        return;
+      }
       let timedOut = false;
       const stop = () => {
+        cleanup();
         // A child of the digester may still hold the pipes after its parent exits.
         try {
           if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
@@ -63,6 +69,15 @@ export class HostExecutor implements Executor {
         child.stdout.destroy();
         child.stderr.destroy();
       };
+      const cleanup = () => {
+        clearTimeout(deadline);
+        this.signal.removeEventListener("abort", stop);
+      };
+      const fail = (error: Error) => {
+        cleanup();
+        reject(error);
+      };
+      child.once("error", fail);
       this.signal.addEventListener("abort", stop, { once: true });
       const deadline = setTimeout(() => {
         timedOut = true;
@@ -70,12 +85,14 @@ export class HostExecutor implements Executor {
       }, input.timeoutMs);
       child.stdout.on("data", bytes => stdout.append(bytes));
       child.stderr.on("data", bytes => stderr.append(bytes));
-      child.stdout.on("error", reject);
-      child.stderr.on("error", reject);
-      child.once("error", reject);
+      const pipeError = (error: Error) => { fail(error); stop(); };
+      child.stdout.on("error", pipeError);
+      child.stderr.on("error", pipeError);
       child.once("close", code => {
-        clearTimeout(deadline);
-        this.signal.removeEventListener("abort", stop);
+        cleanup();
+        child.off("error", fail);
+        child.stdout.off("error", pipeError);
+        child.stderr.off("error", pipeError);
         if (this.signal.aborted) return reject(this.signal.reason);
         resolve({ code, timedOut, stdout: stdout.bytes(), stderr: stderr.bytes(), truncated: stdout.truncated });
       });
