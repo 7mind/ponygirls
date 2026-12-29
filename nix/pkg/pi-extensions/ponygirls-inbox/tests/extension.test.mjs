@@ -112,6 +112,94 @@ function fixture(t, { exchangeDirectory = null, sessionReference } = {}) {
     command: (text) => commands.get("inbox").handler(text, ctx), question: (text) => commands.get("question").handler(text, ctx), handlers, commands };
 }
 
+function discoverQuestions(f, cwd, sessionId) {
+  const replies = [];
+  f.pi.events.emit("ponygirls-inbox:questions:v1", { cwd, sessionId, accept: api => replies.push(api) });
+  assert.equal(replies.length, 1);
+  return replies[0];
+}
+
+test("question discovery before and after session start is lazy and cannot follow a replacement binding", (t) => {
+  const f = fixture(t);
+  f.preferences.value.enabled = false;
+  const early = discoverQuestions(f, f.ctx.cwd, "origin");
+  assert.equal(early.projectFor(f.ctx.cwd), "project-a");
+  assert.throws(() => early.questions());
+  f.start();
+  const late = discoverQuestions(f, f.ctx.cwd, "origin");
+  assert.throws(() => discoverQuestions(f, f.ctx.cwd, "another").questions());
+  assert.throws(() => discoverQuestions(f, join(f.ctx.cwd, "elsewhere"), "origin").questions());
+  assert.equal(existsSync(f.path), false);
+  const questions = early.questions();
+  assert.equal(early.questions(), questions);
+  assert.equal(questions.project, early.projectFor(f.ctx.cwd));
+  assert.equal(questions.storageKey, late.questions().storageKey);
+  const unused = discoverQuestions(f, f.ctx.cwd, "origin");
+  f.start();
+  assert.throws(() => early.projectFor(f.ctx.cwd));
+  assert.throws(() => late.questions());
+  assert.throws(() => unused.questions());
+  assert.throws(() => questions.generation());
+  assert.throws(() => questions.list());
+  assert.throws(() => questions.ask({ question: "Stale?", context: "", options: [], recommended: [], recommendation: "", sessionId: "origin", toolCallId: "old" }));
+  const fresh = discoverQuestions(f, f.ctx.cwd, "origin").questions();
+  assert.equal(fresh.storageKey, questions.storageKey);
+  f.handlers.get("session_shutdown")({}, f.ctx);
+  assert.throws(() => fresh.list());
+});
+
+test("the question interface shares native revisions, activity and generation within one project", (t) => {
+  const f = fixture(t); f.start();
+  const questions = discoverQuestions(f, f.ctx.cwd, "origin").questions();
+  const external = new SqliteInboxStore(f.path); t.after(() => external.close());
+  const input = { question: "Proceed?", context: "", options: ["Yes"], recommended: [1], recommendation: "Yes", sessionId: "other", toolCallId: "ask" };
+  const foreign = external.ask("project-b", input);
+  const before = questions.generation();
+  const asked = questions.ask(input);
+  assert.notEqual(questions.generation(), before);
+  assert.equal(asked.sessionId, input.sessionId);
+  assert.equal(asked.toolCallId, input.toolCallId);
+  assert.deepEqual(questions.ask(input), asked);
+  assert.throws(() => questions.ask({ ...input, question: "" }), { code: "validation" });
+  const posted = questions.generation();
+  const updated = external.discuss("project-a", asked.id, asked.revision, { kind: "comment", comment: "Wait" });
+  assert.notEqual(questions.generation(), posted);
+  assert.deepEqual(questions.get(asked.id), updated);
+  const answer = { status: "answered", answer: "Yes" };
+  assert.throws(() => questions.resolve(asked.id, asked.revision, answer), { code: "conflict" });
+  const saved = questions.resolve(asked.id, updated.revision, answer);
+  assert.deepEqual(saved, external.get("project-a", asked.id));
+  assert.equal(saved.answer, answer.answer);
+  assert.deepEqual(saved.activity, updated.activity);
+  assert.deepEqual(questions.list(), [saved]);
+  assert.deepEqual(external.get("project-b", foreign.id), foreign);
+  assert.deepEqual([f.messages, f.userMessages, f.entries], [[], [], []]);
+});
+
+test("the question interface excludes actions and model answers and refuses reopening", (t) => {
+  const f = fixture(t); f.start();
+  const questions = discoverQuestions(f, f.ctx.cwd, "origin").questions();
+  const external = new SqliteInboxStore(f.path); t.after(() => external.close());
+  const origin = { context: "", sessionId: "other", toolCallId: "ask" };
+  const action = external.request("project-a", { ...origin, request: "Merge", instructions: "", marker: null });
+  const answer = external.pose("project-a", { ...origin, question: "Why?" });
+  const question = questions.ask({ ...origin, question: "Proceed?", options: [], recommended: [], recommendation: "" });
+  assert.deepEqual(questions.list(), [question]);
+  const dismiss = { status: "dismissed", note: null };
+  for (const item of [action, answer]) {
+    assert.throws(() => questions.get(item.id), { code: "validation" });
+    assert.throws(() => questions.resolve(item.id, item.revision, dismiss), { code: "validation" });
+    assert.deepEqual(external.get("project-a", item.id), item);
+  }
+  const closed = questions.resolve(question.id, question.revision, dismiss);
+  assert.equal(closed.status, "dismissed");
+  assert.throws(() => questions.resolve(closed.id, closed.revision, { status: "pending" }), { code: "validation" });
+  let checked = false;
+  const changing = { get status() { if (checked) return "pending"; checked = true; return "answered"; }, answer: "" };
+  assert.throws(() => questions.resolve(closed.id, closed.revision, changing), { code: "validation" });
+  assert.deepEqual(external.get("project-a", closed.id), closed);
+});
+
 test("index insertion is durable, bounded, title-free and unchanged revisions do not repeat", async (t) => {
   const f = fixture(t); f.start();
   for (let i = 0; i < 7; i++) await f.call({ action: "ask", question: `PRIVATE TITLE ${i}` }, `index-${i}`);
@@ -1191,6 +1279,7 @@ test("scrolling the open inbox and completing ids read the stored questions once
 
 // Specified by the user: an agent that needs the operator to do something posts an operator action into the inbox.
 test("an operator action is requested without blocking, counted by the badge, and listed and read with its kind", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-06T15:00:00Z") });
   const f = fixture(t); f.start();
   const result = await f.call({ action: "request", request: "Merge MR !12", instructions: "Press **Merge**.", context: "Part 2 waits on it." }, "request-1");
   assert.deepEqual([result.details.id, result.details.kind, result.details.status, result.details.note], ["OA1", "action", "pending", null]);
@@ -1198,6 +1287,7 @@ test("an operator action is requested without blocking, counted by the badge, an
   const theme = { bg: (_color, text) => text, fg: (_color, text) => text };
   assert.equal(f.widgets.at(-1)[1]({ requestRender() {} }, theme).render(80)[0], " 📥 1 ");
   assert.equal((await f.call({ action: "request", request: "Another text, same call" }, "request-1")).details.id, "OA1", "a repeated call creates nothing");
+  t.mock.timers.tick(1); // A question created at the same millisecond would sort first.
   assert.equal((await f.call({ action: "ask", question: "And a question?" }, "ask-1")).details.id, "Q1");
   const listed = (await f.call({ action: "list" }, "list")).details;
   assert.deepEqual(listed.items, [
