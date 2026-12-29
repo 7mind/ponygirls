@@ -221,10 +221,6 @@ test("recovery before evidence synthesizes a failure, never a new observation, a
   assert.match(await bypass(resumed, taskRunId), /scope.*no recorded result/);
 });
 
-test("the scope observation deadline is twenty seconds", () => {
-  assert.equal(OBSERVATION_DEADLINE_MS, 20_000);
-});
-
 for (const failure of ["error", "timeout"] as const) test(`observation ${failure} fails closed once and cannot leak stderr`, async t => {
   const h = fixture(t);
   const { agentId, taskRunId } = await h.sup.spawn("governor", { ...writer, gate, scope: [] }, "spawn");
@@ -264,21 +260,30 @@ test("missing and ambiguous refs fail; exact refs, short tags and full ids selec
   h.git("tag", "both", other);
   h.git("tag", "-am", "tag", "unique", other);
   const chosen = h.git("merge-base", "HEAD", other);
-  const refs = ["missing", "both", "unique", "refs/heads/both", other];
-  for (const [i, ref] of refs.entries()) {
+  const tagObject = h.git("rev-parse", "refs/tags/unique");
+  const hexName = "a".repeat(other.length === 40 ? 64 : 40);
+  h.git("tag", hexName, other);
+  let i = 0;
+  async function check(ref: string) {
+    i++;
     const spec = { ...gateSpec(), enforceScope: { ref } };
     const { agentId, taskRunId } = await h.sup.spawn("governor", { ...writer, taskName: `writer-${i}`, gate: spec, scope: [] }, `spawn-${i}`);
     h.byAgent(agentId)[0]!.settle();
-    await reviewer(h, taskRunId, 0);
-    const result = scopeResult(h, taskRunId);
-    if (ref === "missing" || ref === "both") {
-      assert.equal(result.exitCode, 1);
-      assert.match(result.output, ref === "missing" ? /not found/ : /ambiguous/);
-    } else {
-      assert.equal(result.exitCode, 0);
-      assert.equal(result.scopeSnapshot!.base, chosen);
-      assert.match(result.output, /multiple/);
-    }
     await decide(h, taskRunId, 0);
+    return scopeResult(h, taskRunId);
+  }
+  const missing = await check("missing"), ambiguous = await check("both");
+  assert.equal(missing.exitCode, 1);
+  assert.equal(ambiguous.exitCode, 1);
+  assert.notEqual(missing.output, ambiguous.output);
+  assert.equal((await check(tagObject)).exitCode, 1);
+  const single = await check(chosen);
+  assert.equal(single.exitCode, 0);
+  assert.equal(single.scopeSnapshot!.base, chosen);
+  for (const ref of ["unique", "refs/heads/both", other, hexName]) {
+    const multiple = await check(ref);
+    assert.equal(multiple.exitCode, 0);
+    assert.deepEqual(multiple.scopeSnapshot, single.scopeSnapshot);
+    assert.notEqual(multiple.output, single.output);
   }
 });

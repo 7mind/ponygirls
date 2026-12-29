@@ -22,22 +22,28 @@ const COMMIT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 /** Only these diagnostics may cross the process boundary, never Git stderr or workspace paths. */
 class ScopeError extends Error {}
 
-function comparisonBase(git: (...args: string[]) => string, head: string, ref: string): { base: string; multipleBases?: true } {
-  // Match exact refs, never Git's revision DWIM (abbreviated hashes, reflogs, etc.).
-  let oid = ref.toLowerCase();
-  if (!COMMIT_ID.test(oid)) {
-    const names = ref.startsWith("refs/") ? [ref] : [`refs/heads/${ref}`, `refs/tags/${ref}`];
-    const matches = git("for-each-ref", "--format=%(refname)%00%(objectname)", "--", ...names)
-      .split("\n").map(line => line.split("\0")).filter(([name]) => names.includes(name!));
-    if (!matches.length) throw new ScopeError("scope ref not found");
-    if (matches.length > 1) throw new ScopeError("ambiguous scope ref: both branch and tag exist");
-    oid = matches[0]![1]!;
-  }
+function scopeCommit(git: (...args: string[]) => string, head: string, ref: string): string {
+  // Only an existing, full-width commit ID takes precedence over a hexadecimal ref name.
+  const raw = ref.toLowerCase();
+  if (raw.length === head.length && COMMIT_ID.test(raw) && git("rev-parse", `--disambiguate=${raw}`).trim() === raw &&
+      git("cat-file", "-t", raw).trim() === "commit") return raw;
+
+  const names = ref.startsWith("refs/") ? [ref] : [`refs/heads/${ref}`, `refs/tags/${ref}`];
+  const matches = git("for-each-ref", "--format=%(refname)%00%(objectname)", "--", ...names)
+    .split("\n").map(line => line.split("\0")).filter(([name]) => names.includes(name!));
+  if (!matches.length) throw new ScopeError("scope ref not found");
+  if (matches.length > 1) throw new ScopeError("ambiguous scope ref: both branch and tag exist");
+  const oid = matches[0]![1]!;
   if (!COMMIT_ID.test(oid) || oid.length !== head.length) throw new ScopeError("invalid scope commit id");
   let commit: string;
   try { commit = git("rev-parse", "--verify", "--end-of-options", `${oid}^{commit}`).trim(); }
   catch { throw new ScopeError("scope ref does not resolve to a commit"); }
   if (!COMMIT_ID.test(commit)) throw new ScopeError("invalid scope commit");
+  return commit;
+}
+
+function comparisonBase(git: (...args: string[]) => string, head: string, ref: string): { base: string; multipleBases?: true } {
+  const commit = scopeCommit(git, head, ref);
   try {
     const bases = git("merge-base", "--all", head, commit).trim().split("\n");
     const base = bases.length === 1 ? bases[0]! : git("merge-base", head, commit).trim();
