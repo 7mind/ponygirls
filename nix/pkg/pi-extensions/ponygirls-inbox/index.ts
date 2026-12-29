@@ -9,7 +9,7 @@ import { Box, Container, Markdown, Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, cutText, formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type BorderBadge, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { projectDisplayName, resolveProject } from "./src/project.ts";
 import { inboxOpener, storageKey } from "./src/backend.ts";
-import { INBOX_LIMITS, InboxStoreError, awaitsMarker, blockerOf, isDecision, isWaiting, parseItemId, type Answer, type AskInput, type DiscussionUpdate, type InboxItem, type InboxStore, type MarkedAction, type Question, type Resolution } from "./src/store.ts";
+import { INBOX_LIMITS, InboxStoreError, awaitsMarker, blockerOf, isDecision, isWaiting, parseItemId, questionId, type Answer, type AskInput, type DiscussionUpdate, type InboxItem, type InboxStore, type MarkedAction, type Question, type QuestionRevision, type Resolution } from "./src/store.ts";
 import { assistantTextBefore, locateQuestion, questionPrefix, type BranchEntry } from "./src/anchor.ts";
 import { InboxPane, type RetainedDrafts } from "./src/pane.ts";
 import { contextLine, summarizeContext } from "./src/context.ts";
@@ -154,6 +154,7 @@ interface ProjectQuestions {
   list(): Question[];
   get(id: string): Question;
   ask(input: AskInput): Question;
+  askIfUnchanged(input: AskInput, guard: QuestionRevision): Question;
   resolve(id: string, revision: number, resolution: Extract<Resolution, { status: "answered" | "dismissed" }>): Question;
 }
 
@@ -161,11 +162,6 @@ interface QuestionsRequest {
   cwd: string;
   sessionId: string;
   accept(api: { projectFor(directory: string): string; questions(): ProjectQuestions }): void;
-}
-
-function questionId(id: string): string {
-  if (parseItemId(id).kind !== "question") throw new InboxStoreError("validation", "Expected a question ID");
-  return id;
 }
 
 function questionOf(item: InboxItem): Question {
@@ -495,6 +491,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
           list: () => store().list(project).filter(item => item.kind === "question"),
           get: id => questionOf(store().get(project, questionId(id))),
           ask: input => store().ask(project, input),
+          askIfUnchanged: (input, guard) => store().askIfUnchanged(project, input, guard),
           resolve(id, revision, resolution) {
             const { status } = resolution;
             if (status !== "answered" && status !== "dismissed") {

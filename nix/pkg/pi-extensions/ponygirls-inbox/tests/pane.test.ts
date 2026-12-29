@@ -7,7 +7,7 @@ import test from "node:test";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { VStack, CURSOR_MARKER, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { InboxPane } from "../src/pane.ts";
-import { MemoryInboxStore, type Answer, type DiscussionUpdate, type InboxItem, type OperatorAction, type Question, type Resolution } from "../src/store.ts";
+import { InboxStoreError, MemoryInboxStore, type Answer, type DiscussionUpdate, type InboxItem, type OperatorAction, type Question, type Resolution } from "../src/store.ts";
 
 const ENTER = "\r", ESC = "\x1b", TAB = "\t", UP = "\x1b[A", DOWN = "\x1b[B";
 const SAVE = "\x13", REBASE = "\x12", PGUP = "\x1b[5~", PGDOWN = "\x1b[6~", END = "\x1b[F", HOME = "\x1b[H";
@@ -422,6 +422,109 @@ test("CAS conflicts preserve text and original revision; explicit reload adopts 
   assert.equal(h.writes[1]!.base.revision, 2);
   assert.equal(h.writes[1]!.answer, "my-draft");
   assert.equal((h.records()[0] as Question).answer, "my-draft");
+});
+
+test("a rejected stale answer shows one recovery warning while keeping the original draft", () => {
+  const h = open();
+  h.press("a", "primary site");
+  h.setRecords([decision(1, { revision: 2, status: "dismissed" }), decision(2)]);
+  h.saveFails(new InboxStoreError("conflict", "Q1 changed (expected revision 1, current 2)"));
+  h.press(SAVE);
+  assert.deepEqual(h.writes.map(w => [w.base.id, w.base.revision]), [["Q1", 1]]);
+  for (const width of [60, 140]) {
+    const screen = h.screen(width);
+    assert.match(screen, /primary site[\s\S]*Save failed; draft retained.*Q1[\s\S]*\^R adopts\s+latest/);
+    assert.doesNotMatch(screen, /InboxStoreError|expected revision|Changed elsewhere; draft kept/);
+  }
+  h.press(ESC);
+  for (const width of [60, 140]) {
+    const screen = h.screen(width);
+    assert.match(screen, /primary site[\s\S]*cannot be resumed after leaving[\s\S]*Press esc again.*\^R to adopt latest/);
+    assert.doesNotMatch(screen, /Draft will be kept|Save failed/);
+  }
+  h.press("!");
+  assert.doesNotMatch(h.screen(), /Save failed/);
+  assert.match(h.screen(), /primary site![\s\S]*Changed elsewhere/);
+  h.saveFails(new InboxStoreError("storage", "disk unavailable"));
+  h.press(SAVE);
+  assert.match(h.screen(), /disk unavailable/);
+});
+
+test("a long load failure leaves room for the consequence and confirmation of leaving a stale draft", () => {
+  const h = open();
+  h.press("a", "primary site");
+  h.setRecords([decision(1, { revision: 2, status: "dismissed" }), decision(2)]);
+  h.saveFails(new InboxStoreError("conflict", "Q1 changed"));
+  h.press(SAVE);
+  h.loadFails(new InboxStoreError("storage", "PostgreSQL inbox unavailable or deadline expired; check access and /reload"));
+  const before = h.screen(60);
+  assert.match(before, /PostgreSQL[\s\S]*\/reload/);
+  h.press(ESC);
+  const armed = h.screen(60).replace(/\s+/g, " ");
+  assert.match(armed, /cannot load|load failed/i);
+  assert.match(armed, /esc again/);
+  assert.match(armed, /cannot (be )?resume/i);
+  h.press(PGDOWN);
+  assert.match(h.screen(60), /primary site[\s\S]*PostgreSQL[\s\S]*\/reload/);
+  assert.equal(h.writes.length, 1);
+});
+
+test("leaving an obsolete answer never offers to resume it on a replacement", () => {
+  const h = open();
+  h.press("a", "primary site");
+  h.setRecords([decision(1, { revision: 2, status: "dismissed" }), decision(2)]);
+  h.press(ESC, ESC);
+  for (const width of [60, 140]) {
+    assert.match(h.screen(width), /Q2[\s\S]*Q1.*cannot be resumed/);
+    assert.doesNotMatch(h.screen(width), /a\/e to resume/);
+  }
+  h.press("a");
+  assert.doesNotMatch(h.screen(), /primary site/);
+  assert.equal(h.writes.length, 0);
+});
+
+test("a resume shortcut follows neither selection nor a changed answer revision", () => {
+  const h = open([decision(1), decision(2)]);
+  h.press("a", "draft", ESC, ESC, PGDOWN);
+  assert.match(h.screen(), /a\/e to resume/);
+  h.press(DOWN);
+  assert.doesNotMatch(h.screen(), /to resume/);
+  h.press(UP, "a");
+  assert.match(h.screen(), /draft/);
+  h.press(ESC, ESC);
+  h.setRecords([decision(1, { revision: 2 }), decision(2)]);
+  assert.doesNotMatch(h.screen(), /to resume/);
+});
+
+test("a pending draft shortcut expires when the selection changes in the background", () => {
+  const h = open([decision(1), decision(2)]);
+  h.press("a", "primary", ESC, ESC);
+  h.setRecords([decision(1, { revision: 2, status: "dismissed" }), decision(2)]);
+  assert.doesNotMatch(h.screen(), /to resume/);
+  h.press("a", "secondary");
+  h.setRecords([]);
+  h.saveFails(new InboxStoreError("not_found", "Question not found"));
+  h.press(SAVE);
+  assert.match(h.screen(), /Save failed; draft retained: Q2 no longer exists/);
+  h.press(ESC);
+  assert.match(h.screen(60), /Q2 no longer exists.*cannot be resumed[\s\S]*Press esc again/);
+  assert.doesNotMatch(h.screen(60), /Draft will be kept|\^R/);
+  h.press(ESC);
+  h.press(PGDOWN);
+  assert.match(h.screen(), /Q2 no longer exists.*cannot be resumed/);
+});
+
+test("a follow-up or blocker left on a closed question belongs to that question", () => {
+  for (const key of ["c", "b"]) {
+    const h = open();
+    h.press(key, "site notes");
+    h.setRecords([decision(1, { revision: 2, status: "dismissed" }), decision(2)]);
+    h.press(ESC, ESC);
+    assert.match(h.screen(60), /Q2[\s\S]*Draft kept for Q1/);
+    assert.doesNotMatch(h.screen(), /Press [bc] to resume/);
+    h.press(TAB);
+    assert.doesNotMatch(h.screen(), /Draft kept/);
+  }
 });
 
 test("save/load failures retain draft; cancellation never writes or closes the interaction", () => {
