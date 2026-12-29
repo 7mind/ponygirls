@@ -6,7 +6,7 @@ import { parseNotices } from "../src/render.ts";
 import { FileRunStore, InMemoryRunStore, type JournalKind } from "../src/store.ts";
 import type { SpawnParams, SpawnResult } from "../src/supervisor.ts";
 import type { Notify } from "../src/types.ts";
-import { approve, blocked, gateSpec, mkSup, terminals } from "./ctl-worker.ts";
+import { approve, blocked, CtlWorker, gateSpec, mkSup, terminals } from "./ctl-worker.ts";
 import { testDir } from "./test-dirs.ts";
 
 class Sink implements NoticeSink {
@@ -402,4 +402,53 @@ test("a task accepted while admission is held for a missing receipt does not blo
   const queued = await f.sup.sendMessage("governor", writer.agentId, "task", "later", {}, "later");
   await expectIdleDespiteQueue(f, quiet, busy, writer, queued.taskRunId!);
   assert.ok(f.sup.toolBroker.hasPendingReceipts());
+});
+
+for (const cut of ["agent.spawned", "command.accepted", "gate.registered"]) test(`recovery after ${cut} settles interrupted startup and releases held successes once`, async t => {
+  const dir = testDir("notice-start-");
+  const before = fixture(t, { dir, store: new FileRunStore(dir, "root-1") });
+  await before.spawn("busy", "none");
+  const quiet = await before.spawn("quiet", "failure");
+  await before.settle(quiet);
+  const orphan = await before.spawn("starting", "none", cut === "gate.registered" ? { gate: gateSpec() } : undefined);
+  const records = before.sup.runStore.readSince(0, 100).records;
+  const end = records.findLast(r => r.kind === cut)!;
+  const store = new InMemoryRunStore("root-1");
+  for (const r of records.slice(0, end.seq)) store.append(r.kind, r.body);
+  await before.stop();
+  const after = fixture(t, { store });
+  assert.deepEqual((await after.sup.recover()).requeued, []);
+  await drain();
+  assert.deepEqual([terminals(after.sup, orphan.taskRunId), after.runs()], [["interrupted"], [[quiet.taskRunId]]]);
+  const terminal = store.readSince(0, 100).records.find(r => r.kind === "task.terminal" && r.body.taskRunId === orphan.taskRunId)!;
+  assert.equal(terminal.body.agentId, orphan.agentId);
+  await after.sup.close("governor", orphan.agentId, "close");
+  const later = await after.spawn("later", "failure");
+  await after.settle(later);
+  assert.deepEqual(after.runs(), [[quiet.taskRunId], [later.taskRunId]]);
+  await after.stop();
+  const again = fixture(t, { store });
+  await again.sup.recover();
+  await drain();
+  assert.deepEqual(terminals(again.sup, orphan.taskRunId), ["interrupted"]);
+  assert.deepEqual(again.runs(), []);
+});
+
+test("a live spawn still holds notices until the silent run ends", async t => {
+  const h = fixture(t, {});
+  const quiet = await h.spawn("quiet", "failure");
+  h.pump.detach();
+  await h.settle(quiet);
+  const launching = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  t.mock.method(CtlWorker.prototype, "launch", () => { launching.resolve(); return release.promise; });
+  const pending = h.spawn("starting", "none");
+  await launching.promise;
+  try {
+    h.pump.attach(h.sink);
+    await drain();
+    assert.deepEqual(h.runs(), []);
+    assert.equal(h.sup.needsRecovery, false);
+  } finally { release.resolve(); }
+  await h.settle(await pending);
+  assert.deepEqual(h.runs(), [[quiet.taskRunId]]);
 });

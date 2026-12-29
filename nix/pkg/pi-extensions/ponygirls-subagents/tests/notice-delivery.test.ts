@@ -284,3 +284,30 @@ test("a throwing error observer cannot terminate ingress retry", () => {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "delivered");
 });
+
+test("accepted page after two rejections drains the storage alert and question on watermark failure", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sink = new Sink();
+  const failure = new Error("ENOSPC");
+  const delivery = new NoticeDelivery({
+    noticesSince(cursor) {
+      if (cursor === 0) return { lines: ["held"], cursor: 1, acknowledgeHeld() {
+        delivery.storageFailed(failure.message);
+        throw failure;
+      } };
+      return { lines: cursor === 1 ? ["question"] : [], cursor: 2 };
+    },
+  }, sink, 0);
+  t.after(() => delivery.dispose());
+  sink.reject = true;
+  delivery.changed();
+  await tick();
+  t.mock.timers.tick(100);
+  await tick();
+  assert.equal(sink.errors.length, 2);
+  sink.reject = false;
+  t.mock.timers.tick(100);
+  await tick();
+  assert.equal(sink.errors.at(-1), failure);
+  assert.deepEqual(sink.messages.map(m => m.details.volatile ? "alert" : m.details.cursor), [1, "alert", 2]);
+});

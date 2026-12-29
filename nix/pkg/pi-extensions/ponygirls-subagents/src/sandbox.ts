@@ -19,6 +19,7 @@
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import type { Writable } from "node:stream";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { err } from "./errors.ts";
 import { verifyOwnership } from "./process-identity.ts";
@@ -242,7 +243,7 @@ export function resolveRuntimeRoots(explicit: string[]): string[] {
   return [...roots];
 }
 
-/** Signal a job: its whole process group for host jobs, the bwrap launcher otherwise. */
+/** Signal an owned process group or just the launcher of a foreground sandbox job. */
 function signalJob(child: ChildProcess, signal: NodeJS.Signals, processGroup: boolean): void {
   try {
     if (processGroup && child.pid !== undefined) process.kill(-child.pid, signal);
@@ -298,22 +299,34 @@ function groupStopped(pid: number): boolean {
   } catch { return false; }
 }
 
-/** For bwrap the namespace init exits only after the kernel has killed its namespace. */
-function namespaceStopped(info: string): boolean {
+const BWRAP_INFO_FD = 3;
+const BWRAP_BARRIER_FD = 4;
+
+function namespacePid(info: string): number | null {
   try {
     const pid = JSON.parse(info)["child-pid"];
-    return Number.isSafeInteger(pid) && pid > 1 && verifyOwnership(pid, null) === "dead";
-  } catch { return false; }
+    return Number.isSafeInteger(pid) && pid > 1 ? pid : null;
+  } catch { return null; }
+}
+
+/** For bwrap the namespace init exits only after the kernel has killed its namespace. */
+function namespaceStopped(info: string): boolean {
+  const pid = namespacePid(info);
+  return pid !== null && verifyOwnership(pid, null) === "dead";
 }
 
 function runTaskProcess(
   file: string, args: string[], spawnOpts: { cwd: string | undefined; env: Record<string, string> | undefined },
-  operationId: string, group: boolean, stream: TaskStream,
+  operationId: string, host: boolean, stream: TaskStream,
 ): Promise<ToolJobResult> {
   return new Promise((resolve) => {
-    const child = spawn(file, args, { ...spawnOpts, detached: group, stdio: group ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", "pipe"] });
+    // setsid here, not inside bwrap: init must stay in the launcher's group
+    // even before --die-with-parent is armed. The last pipe holds --block-fd.
+    const child = spawn(file, args, { ...spawnOpts, detached: true,
+      stdio: host ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", "pipe", "pipe"] });
     let info = "";
-    child.stdio[3]?.on("data", (data: Buffer) => { info += data.toString(); });
+    let ready = host;
+    let stopping = false;
     let fault = "";
     let exited = false;
     let closed = false;
@@ -335,20 +348,53 @@ function runTaskProcess(
       resolve({ operationId, exitCode: child.exitCode, signal: child.signalCode, stdout: "", stderr: fault,
         timedOut: stream.signal.reason === "timeout", truncated: false, stopConfirmed, ...(detachedOutput ? { detachedOutput } : {}) });
     };
-    const bound = () => { deadline ??= setTimeout(() => finish(false), TASK_STOP_BOUND_MS); };
+    const bound = () => {
+      if (!done) deadline ??= setTimeout(() => {
+        if (!host && !exited) signalJob(child, "SIGKILL", true);
+        finish(false);
+      }, TASK_STOP_BOUND_MS);
+    };
     const stop = () => {
+      stopping = true;
       bound();
-      if (!exited) signalJob(child, "SIGKILL", group);
+      if (ready && !exited) signalJob(child, "SIGKILL", true);
     };
     child.once("spawn", stream.launched);
-    child.once("error", (e) => { fault = e.message; bound(); });
+    child.once("error", (e) => {
+      fault = e.message;
+      if (child.pid === undefined) finish(true); // No launcher or namespace was created.
+      else bound();
+    });
+    if (child.pid === undefined) return;
+    if (!host) {
+      bound();
+      const report = child.stdio[BWRAP_INFO_FD]!;
+      const barrier = child.stdio[BWRAP_BARRIER_FD] as Writable;
+      report.on("data", (data: Buffer) => { info += data.toString(); });
+      report.once("error", stop);
+      // Setup failure can close the barrier while the launcher is reporting its own exit code.
+      barrier.once("error", bound);
+      report.once("end", () => {
+        if (done) return;
+        ready = namespacePid(info) !== null;
+        if (closed) return confirm();
+        if (exited) return;
+        if (!ready) return signalJob(child, "SIGKILL", true);
+        // Closing the barrier would also release it. Kill before closing on abort.
+        if (stopping) return stop();
+        clearTimeout(deadline);
+        deadline = undefined;
+        barrier.end("1");
+      });
+    }
     for (const source of ["stdout", "stderr"] as const) {
       const pipe = child[source];
       pipe!.on("data", (bytes: Buffer) => stream.output(bytes, source));
       pipe!.on("error", (e) => { fault = e.message; stop(); });
     }
     const confirm = () => {
-      if (child.pid !== undefined && !(group ? groupStopped(child.pid) : namespaceStopped(info))) {
+      if (!ready) return;
+      if (host ? child.pid !== undefined && !groupStopped(child.pid) : !namespaceStopped(info)) {
         poll = setTimeout(confirm, GROUP_POLL_MS);
       } else if (closed) {
         finish(true);
@@ -363,15 +409,13 @@ function runTaskProcess(
     child.once("exit", () => {
       exited = true;
       bound();
-      if (group) {
-        signalJob(child, "SIGKILL", true);
-        if (!done) confirm();
-      }
+      signalJob(child, "SIGKILL", true);
+      if (host && !done) confirm();
     });
     child.once("close", () => {
       if (done) return;
       closed = true;
-      if (group && exited) {
+      if (host && exited) {
         if (drain) finish(true);
         return;
       }
@@ -522,7 +566,7 @@ export class BwrapToolExecutor implements ToolExecutor {
     } catch {
       return { ok: false, error: err("SANDBOX_UNAVAILABLE", "no shell for probe") };
     }
-    const p = spawnSync(this.bwrapPath, [...this.baseArgs(), ...this.runtimeArgs([shell]), shell, "-c", "true"], { encoding: "utf8", timeout: PROBE_TIMEOUT_MS });
+    const p = spawnSync(this.bwrapPath, [...this.baseArgs(false), ...this.runtimeArgs([shell]), shell, "-c", "true"], { encoding: "utf8", timeout: PROBE_TIMEOUT_MS });
     if (p.error ?? p.status !== 0) {
       return {
         ok: false,
@@ -533,7 +577,7 @@ export class BwrapToolExecutor implements ToolExecutor {
     return { ok: true };
   }
 
-  private baseArgs(): string[] {
+  private baseArgs(task: boolean): string[] {
     return [
       "--unshare-pid",
       "--unshare-ipc",
@@ -541,7 +585,7 @@ export class BwrapToolExecutor implements ToolExecutor {
       "--unshare-net",
       "--unshare-cgroup-try",
       "--die-with-parent",
-      "--new-session",
+      ...(task ? ["--block-fd", String(BWRAP_BARRIER_FD)] : ["--new-session"]),
       "--clearenv",
       "--proc", "/proc",
       "--dev", "/dev",
@@ -573,7 +617,7 @@ export class BwrapToolExecutor implements ToolExecutor {
     if (!spec.argv[0]?.startsWith("/")) {
       throw err("INVALID", "sandbox argv must use an absolute executable path");
     }
-    const args: string[] = [...this.baseArgs(), ...this.runtimeArgs(spec.argv.slice(0, 1), view.runtimeRoots)];
+    const args: string[] = [...this.baseArgs(spec.task !== undefined), ...this.runtimeArgs(spec.argv.slice(0, 1), view.runtimeRoots)];
     for (const [k, v] of Object.entries(spec.env)) {
       args.push("--setenv", k, v);
     }
@@ -582,9 +626,9 @@ export class BwrapToolExecutor implements ToolExecutor {
       else if (statSync(root).isDirectory()) args.push("--tmpfs", root);
       else args.push("--ro-bind", "/dev/null", root);
     }
-    if (spec.task || spec.confirmStop) args.push("--info-fd", "3");
+    if (spec.task || spec.confirmStop) args.push("--info-fd", String(BWRAP_INFO_FD));
     args.push("--chdir", spec.cwd, "--");
-    // --die-with-parent and the PID namespace end the whole job with the launcher.
+    // Foreground jobs rely on --die-with-parent; tasks also own the launcher group.
     return runJob(this.bwrapPath, [...args, ...spec.argv], { cwd: undefined, env: undefined }, spec, false, this.running);
   }
 }

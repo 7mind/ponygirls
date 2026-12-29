@@ -12,7 +12,9 @@ export interface ReviewInput {
   taskRunId: string;
   reviewId: string;
   candidateId: string;
-  prompt: string;
+  /** A plain fresh evaluation starts with its gate input. Copies and restored attempts defer the fresh budget. */
+  prompt: string | null;
+  freshPrompt(prefixBytes: number, envelopeBytes: number): string;
   retention?: { round: number; evaluation: Evaluation; restore?: { pin: ReviewPin; prompt: string } };
 }
 

@@ -2056,7 +2056,7 @@ test("catch-up: post-snapshot receipt bills on FIRST recover (no second call)", 
 });
 
 test("catch-up: fresh attach bills known receipt with no recover call", async () => {
-  // Hand-built journal: agent + intent + ok outcome carrying valid 5/7, but
+  // Hand-built journal: settled task + late ok outcome carrying valid 5/7, but
   // NO usage.reported (crash window). A fresh supervisor attach (no recover
   // call at all) must account it exactly once via constructor catch-up.
   const USAGE = {
@@ -2073,7 +2073,10 @@ test("catch-up: fresh attach bills known receipt with no recover call", async ()
       allocation: { kind: "reader", workdir: "/tmp", readRoots: [], writableRoot: null, git: null, repoId: null, tmpDir: "/tmp" },
       instructions: { contextFiles: [], skills: [] }, model: null, taskRunId: "t-hand",
     });
+    seed.append("generation.started", { agentId, taskRunId: "t-hand", generation: 1 });
     seed.append("tool.intent", { operationId: "op-hand-1", agentId, taskRunId: "t-hand", generation: 1, tool: CG, external: true, parentOperationId: null });
+    seed.append("generation.settled", { agentId, taskRunId: "t-hand", generation: 1, outcome: "interrupted" });
+    seed.append("task.terminal", { agentId, taskRunId: "t-hand", outcome: "interrupted" });
     seed.append("tool.outcome", { operationId: "op-hand-1", status: "ok", external: true, durationMs: 5, preview: "x", usage: { ...USAGE } });
     seed.close();
     const store2 = new FileRunStore(dir, "root-1");

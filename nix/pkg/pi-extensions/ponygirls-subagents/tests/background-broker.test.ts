@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import { PassThrough, type Readable } from "node:stream";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { ToolBroker, type BrokerCaller } from "../src/broker.ts";
 import { BwrapToolExecutor, DummyToolExecutor, HostToolExecutor, resolveExe, type ToolExecutor } from "../src/sandbox.ts";
 import { InMemoryRunStore } from "../src/store.ts";
@@ -207,4 +212,103 @@ for (const [preferred, available] of [["hidden", false], ["hidden", true], ["inc
     assert.equal(result.status, "failed");
     assert.ok("note" in result && result.note.length > 0);
   }
+});
+
+test("bwrap early stops and short timeouts end the namespace before retirement", async t => {
+  const exec = new BwrapToolExecutor();
+  if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
+  const { launch } = setup(exec, true);
+  const check = await launch(`read -r pid comm state ppid pgid sid tty rest </proc/self/stat
+    [[ $tty == 0 ]] && ! (: </dev/tty) 2>/dev/null`);
+  await check.committed;
+  assert.equal(check.runner.evidence?.state, "completed", JSON.stringify(check.runner.result()));
+
+  const sleepMs = 5600, marginMs = 600, promptStopMs = 1000;
+  const command = `printf start > started; "${resolveExe("sleep")}" ${sleepMs / 1000} && printf late > late`;
+  const cases = [...[50, 10, 8, 4].map(ms => ({ ms, stop: false })), ...[5, 0].map(ms => ({ ms, stop: true }))];
+  const probes = await Promise.all(cases.map(async ({ ms, stop }) => {
+    const { broker, caller } = setup(exec, true);
+    const task = await broker.spawnBackground(caller, randomUUID(), randomUUID(), {
+      action: "spawn", label: "probe", command, ...(stop ? {} : { timeoutMs: ms }),
+    });
+    if (stop) {
+      if (ms) await delay(ms);
+      await broker.stopBackground(caller.agentId);
+    }
+    await task.committed;
+    broker.retireBackground(caller.agentId);
+    const { state, durationMs } = task.runner.evidence!;
+    await delay(Math.max(0, sleepMs + marginMs - durationMs));
+    return { ms, state, durationMs, late: existsSync(join(caller.workdir, "late")), stop };
+  }));
+  for (const { state, durationMs, late, stop } of probes) {
+    assert.deepEqual([state, durationMs < promptStopMs, late], [stop ? "terminated" : "timed_out", true, false], JSON.stringify(probes));
+  }
+});
+
+test("an incomplete namespace report cannot release a command or confirm a sandbox stop", async t => {
+  const dir = testDir("sa-incomplete-info-");
+  const launcher = join(dir, "launcher"), marker = join(dir, "released");
+  writeFileSync(launcher, `#!${resolveExe("bash")}
+    if [[ " $* " == *" --info-fd "* ]]; then
+      printf '{"child-pid":' >&3
+      exec 3>&-
+      read -t 1 -N 1 -u 4
+      : > '${marker}'
+    fi\n`, { mode: 0o700 });
+  const { launch } = setup(new BwrapToolExecutor(launcher), true);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stopped = Promise.withResolvers<void>();
+  const kill = process.kill;
+  t.mock.method(process, "kill", (pid: number, sig: NodeJS.Signals | number) => {
+    if (sig === "SIGKILL" && pid < -1) stopped.resolve();
+    return kill(pid, sig);
+  });
+  const task = await launch("true");
+  await stopped.promise;
+  const boundMs = 5000;
+  t.mock.timers.tick(boundMs - 1);
+  assert.equal(task.runner.evidence, null);
+  t.mock.timers.tick(1);
+  await task.committed;
+  assert.equal((await task.runner.done).state, "uncertain");
+  assert.ok(!existsSync(marker));
+});
+
+test("sandbox setup failure remains confirmed when the launcher exits before info EOF", async t => {
+  const exec = new BwrapToolExecutor();
+  if (!exec.probe().ok) { t.skip("bwrap unavailable"); return; }
+  const { launch, caller, broker } = setup(exec, true);
+  rmdirSync(caller.sandbox!.tmpDir);
+  // Hold just the supervisor's EOF until both the real report and launcher have finished.
+  const spawn = childProcess.spawn;
+  t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+    const child = spawn(...args);
+    const report = child.stdio[3] as Readable;
+    const delayed = new PassThrough();
+    report.pipe(delayed, { end: false });
+    child.stdio[3] = delayed;
+    void Promise.all([once(child, "exit"), once(report, "end")]).then(() => delayed.end());
+    return child;
+  });
+  syncBuiltinESMExports();
+  try {
+    const task = await launch("true");
+    await task.committed;
+    const result = await task.runner.done;
+    assert.deepEqual([result.state, result.exitCode, result.durationMs < 1000], ["failed", 1, true]);
+    assert.equal(broker.unconfirmedBackground(caller.agentId), false);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+});
+
+test("a missing sandbox launcher is a failed spawn, not an unconfirmed task", async () => {
+  const launcher = join(testDir("sa-missing-launcher-"), "launcher");
+  writeFileSync(launcher, `#!${resolveExe("bash")}\nexit 0\n`, { mode: 0o700 });
+  const exec = new BwrapToolExecutor(launcher);
+  assert.ok(exec.probe().ok);
+  unlinkSync(launcher);
+  const { launch, caller, broker, store } = setup(exec, true);
+  await assert.rejects(launch("true"), /ENOENT/);
+  const outcome = store.readSince(0, 100).records.find(r => r.kind === "tool.outcome")!.body;
+  assert.deepEqual([outcome.status, outcome.state, broker.unconfirmedBackground(caller.agentId)], ["error", "failed", false]);
 });

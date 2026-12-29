@@ -58,6 +58,11 @@ export class NoticeDelivery {
     this.changed();
   }
 
+  private report(error: unknown): void {
+    try { this.sink.error(error); }
+    catch (reporterError) { console.error("subagents: notice delivery error reporter failed:", error, reporterError); }
+  }
+
   changed(): void {
     if (this.scheduled || this.disposed || !this.attached) return;
     if (this.retryTimer !== undefined) clearTimeout(this.retryTimer);
@@ -76,6 +81,7 @@ export class NoticeDelivery {
               details: { schemaVersion: 1, cursor: this.cursor, volatile: true },
             });
             this.flushHeld = true;
+            this.failures = 0;
             this.deliveredFailure = failure;
             this.pendingFailure = null;
           }
@@ -93,13 +99,14 @@ export class NoticeDelivery {
             });
           }
           this.cursor = cursor;
-          if (lines.length > 0) acknowledgeHeld?.();
           this.failures = 0;
           if (lines.length === 0) break;
+          // Ingress succeeded. A failed watermark may itself have queued a storage alert.
+          try { acknowledgeHeld?.(); }
+          catch (error) { this.report(error); }
         }
       } catch (error) {
-        try { this.sink.error(error); }
-        catch (reporterError) { console.error("subagents: notice delivery error reporter failed:", error, reporterError); }
+        this.report(error);
         this.failures++;
         if (this.failures < NOTICE_MAX_ATTEMPTS && !this.disposed && this.attached) {
           this.retryTimer = setTimeout(() => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
+import { closeSync, constants, existsSync, openSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -223,7 +223,7 @@ function finding(id: string) {
   return { id, target: `target:${id.slice(0, 20)}`, problem: "problem", requiredChange: "fix", evidenceRefs: [] };
 }
 
-for (const reason of ["missing", "same-size edit", "replaced inode", "restore rejected", "model", "thinking", "over half", "unknown size", "oversized ids"]) {
+for (const reason of ["FIFO", "missing", "same-size edit", "replaced inode", "restore rejected", "model", "thinking", "over half", "unknown size", "oversized ids"]) {
   test(`fresh fallback with an explicit recorded reason: ${reason}`, async t => {
     const h = await first(t, retained);
     if (reason === "over half") h.control.tokens = 501;
@@ -232,6 +232,12 @@ for (const reason of ["missing", "same-size edit", "replaced inode", "restore re
     if (reason === "oversized ids") verdict.blockers = [finding("λ".repeat(MAX_TEXT_BYTES / 2))];
     await h.one.decide(verdict);
     const file = h.one.sessionFile!;
+    if (reason === "FIFO") {
+      renameSync(file, file + ".old");
+      execFileSync("mkfifo", [file], { timeout: 5000 });
+      // Release a blocked reader if the regression returns.
+      t.after(() => closeSync(openSync(file, constants.O_RDWR | constants.O_NONBLOCK)));
+    }
     if (reason === "missing") unlinkSync(file);
     if (reason === "same-size edit") writeFileSync(file, readFileSync(file, "utf8").replace("original", "altered!"));
     if (reason === "replaced inode") { renameSync(file, file + ".old"); writeFileSync(file, readFileSync(file + ".old")); }
@@ -616,4 +622,24 @@ for (const length of [512, 3000]) test(`panel return identifies the second of tw
   await reopened.sup.manageGate("governor", retry, "retry-after-replay");
   const replayed = (await reopened.reviewer(peer, 0)).initText!;
   assert.ok(replayed.includes("reviewer-2/last-blocker") && !replayed.includes("reviewer-2/intermediate"));
+});
+
+for (const refuse of [false, true]) test(`oversized fresh fallback is budgeted only if selected (restore refused: ${refuse})`, async t => {
+  const h = await first(t, { ...retained, prompt: "R".repeat(62000) });
+  await h.one.decide(revise("candidate-1"));
+  await until(() => h.writer.generation === 2);
+  h.control.refuse = refuse;
+  h.writer.settle("succeeded", "A".repeat(4000));
+  await until(() => !!h.task.terminal || !!h.byId(h.reviewerId)[1]?.delivered.length);
+  const second = h.byId(h.reviewerId)[1];
+  assert.ok(second?.init?.restore, `restore skipped: ${h.task.terminal}`);
+  if (refuse) {
+    assert.equal(h.task.terminal, "gate_error");
+    assert.match(h.task.feedback.at(-1)!.error!, /PAYLOAD_TOO_LARGE/);
+  } else {
+    assert.equal(h.task.terminal, null);
+    assert.ok(second.delivered[0]!.text.includes("A".repeat(4000)));
+    await second.decide(approve("candidate-2"));
+    await until(() => h.task.terminal === "passed");
+  }
 });

@@ -45,7 +45,7 @@ export async function openRegisteredHistoryFile(rootDir: string, source: Pick<Re
   const expected = join(canonicalRoot, "sessions", source.agentId);
   const parent = await realpath(directory);
   if (parent !== expected || !canonical.startsWith(`${parent}${sep}`)) throw err("FORBIDDEN", "history source symlink escapes its agent directory");
-  const file = await open(canonical, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const file = await open(canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     if (process.platform === "linux" && await realpath(`/proc/self/fd/${file.fd}`) !== canonical) throw err("FORBIDDEN", "history source changed during open");
     if (!(await file.stat()).isFile()) throw err("RECOVERY_CORRUPT", "history source is not a regular file");

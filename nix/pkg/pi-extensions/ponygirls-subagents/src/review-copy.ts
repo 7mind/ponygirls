@@ -1,16 +1,14 @@
 import { spawn } from "node:child_process";
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lchmodSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, lchmodSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { err } from "./errors.ts";
-import { MAX_TEXT_BYTES } from "./protocol.ts";
-import { fitsReviewPrompt } from "./recheck.ts";
 import { BASH_DEFAULT_TIMEOUT_MS, BASH_MAX_TIMEOUT_MS } from "./tools.ts";
 import { pathWithin } from "./policy.ts";
 import { resolveExe } from "./sandbox.ts";
 import type { GitTree } from "./types.ts";
-import { GIT_HARDENING, STAGED_ID, type CandidateCommit } from "./workspace.ts";
+import { GIT_HARDENING, indexFlagReason, readPointer, STAGED_ID, type CandidateCommit } from "./workspace.ts";
 
 export const COPY_TIMEOUT_MS = 120_000;
 
@@ -66,6 +64,26 @@ function commonDirectory(git: Pick<GitTree, "workTree" | "gitDir">): string {
   const common = realpathSync(resolve(admin, readFileSync(link, "utf8").trimEnd()));
   if (join(common, "worktrees") !== dirname(admin)) throw err("WORKSPACE_UNAVAILABLE", "unexpected worktree administration");
   return common;
+}
+
+// A linked writer may have a separate main checkout. Its .git marker can
+// veto placement, never supply the alternate used for the copy.
+function insideSource(root: string, workTree: string, common: string): boolean {
+  if (pathWithin(root, realpathSync(workTree)) || pathWithin(root, common)) return true;
+  for (let dir = dirname(root); dir !== dirname(dir); dir = dirname(dir)) {
+    const marker = join(dir, ".git");
+    if (marker === common) return true;
+    if (!lstatSync(marker, { throwIfNoEntry: false })?.isFile()) continue;
+    try {
+      const target = /^gitdir: (.+)$/.exec(readPointer(marker));
+      if (target && pathWithin(realpathSync(resolve(dir, target[1]!)), common)) return true;
+    } catch (error) {
+      // A stale gitfile cannot point to the existing common directory.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+    }
+  }
+  return false;
 }
 
 // A surviving job can still swap directory entries. Linux O_PATH (not exposed by Node)
@@ -144,30 +162,38 @@ export class ReviewCopies {
 
   async prepare(id: string, git: Pick<GitTree, "workTree" | "gitDir">, commit: CandidateCommit | undefined, readable: (objects: string) => boolean, signal: AbortSignal): Promise<ReviewCopy> {
     if (!commit) return { copied: false, reason: "candidate commit unknown" };
+    if (commit.indexFlags) return { copied: false, reason: indexFlagReason(commit.indexFlags) };
     if (!commit.clean) return { copied: false, reason: "uncommitted or untracked changes at freeze" };
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), COPY_TIMEOUT_MS);
     const stop = AbortSignal.any([signal, deadline.signal]);
     let created = false;
+    let failure = "cannot verify Git administration";
     try {
       const common = commonDirectory(git);
       const objects = join(common, "objects");
-      if (basename(common) !== ".git" || /[\r\n]/.test(objects) || realpathSync(objects) !== objects || !lstatSync(objects).isDirectory() || !readable(objects)) {
-        return { copied: false, reason: "Git objects not accessible in reviewer view" };
+      failure = "Git objects not accessible in reviewer view";
+      if (/[\r\n]/.test(objects) || realpathSync(objects) !== objects || !lstatSync(objects).isDirectory()) {
+        return { copied: false, reason: "unsafe Git alternate path" };
       }
-      if (pathWithin(this.root, realpathSync(git.workTree)) || pathWithin(this.root, dirname(common))) {
+      accessSync(objects, constants.R_OK | constants.X_OK);
+      if (!readable(objects)) return { copied: false, reason: failure };
+      failure = "cannot verify review copy location";
+      if (insideSource(this.root, git.workTree, common)) {
         return { copied: false, reason: "review copy location inside source checkout" };
       }
+      failure = "cannot create review copy directory";
       mkdirSync(this.root, { recursive: true, mode: 0o700 });
       const path = this.directory(id);
       mkdirSync(path, { mode: 0o700 });
       created = true;
+      failure = "checkout failed";
       await this.checkout.create(path, objects, commit.head, stop);
       stop.throwIfAborted();
       return { copied: true, path };
     } catch {
       if (created) await this.remove(id);
-      return { copied: false, reason: deadline.signal.aborted ? "checkout timed out" : signal.aborted ? "checkout cancelled" : "checkout failed" };
+      return { copied: false, reason: deadline.signal.aborted ? "checkout timed out" : signal.aborted ? "checkout cancelled" : failure };
     } finally {
       clearTimeout(timer);
     }
@@ -183,19 +209,9 @@ export interface ReviewCopyReport {
   reason?: string;
 }
 
-export function reviewCopyPrompt(prompt: string, copy: ReviewCopy, original: string, recheck?: boolean): string {
+export function reviewCopyPrefix(copy: ReviewCopy, original: string): string {
   const paragraph = copy.copied
     ? `Your shell (default ${BASH_DEFAULT_TIMEOUT_MS / 1000}s, maximum ${BASH_MAX_TIMEOUT_MS / 1000}s), write and edit tools are for the disposable checkout ${JSON.stringify(copy.path)}. Its changes are discarded and never part of the candidate. Filtered files are as stored in Git; ignored outputs and submodule contents are absent. Read expanded files and any missing outputs in the original ${JSON.stringify(original)}, which you must not modify. Cite only the candidate and controller checks as instructed; describe your runs as your observations in the finding text.`
     : `Read-only review without a shell: ${copy.reason}.`;
-  const prefix = `${paragraph}\n\n`;
-  if (fitsReviewPrompt(prefix + prompt)) return prefix + prompt;
-  if (recheck) throw err("PAYLOAD_TOO_LARGE", "required recheck content and review copy instructions exceed prompt limit");
-  // Preserve the verdict contract at the end of the prompt as well as the rubric at the start.
-  const cut = "\n[review prompt shortened]\n";
-  const half = Math.floor((MAX_TEXT_BYTES - Buffer.byteLength(prefix + cut)) / 2);
-  const bytes = Buffer.from(prompt);
-  let first = half, last = bytes.length - half;
-  while ((bytes[first]! & 0xc0) === 0x80) first--;
-  while ((bytes[last]! & 0xc0) === 0x80) last++;
-  return prefix + bytes.toString("utf8", 0, first) + cut + bytes.toString("utf8", last);
+  return `${paragraph}\n\n`;
 }

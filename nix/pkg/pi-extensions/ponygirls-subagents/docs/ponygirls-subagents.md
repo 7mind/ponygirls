@@ -292,6 +292,16 @@ These limits must be integers from 1 to 2147483647 with `perAgent <= total`.
   `/reload` retains the supervisor and tasks. A policy change, expired
   handoff or quit stops them before releasing journal ownership. Sandbox
   confirmation requires executor close and death of the PID namespace.
+  For sandbox tasks the launcher starts a new session (`setsid` via Node's
+  `detached` spawn) instead of asking bubblewrap for `--new-session`. The
+  launcher is a session leader without a controlling terminal, with stdin
+  disabled and stdout/stderr piped, so tasks inherit no controlling terminal.
+  This keeps namespace init in the launcher's process group. A startup barrier
+  holds the command until the supervisor knows the namespace PID; an early
+  stop kills the group instead of releasing the command.
+  A command that signals its entire group (for example, `kill 0`) also
+  signals the launcher. This can end the task even if the command itself
+  traps or ignores the signal. Signal individual children instead.
 - On the host, confirmation requires an empty process group. A process
   that leaves the group is not tracked or stopped with the task. After
   confirmation the supervisor allows up to one second for buffered output
@@ -432,7 +442,7 @@ continues: each round and each fresh attempt after a failed recheck gets a
 new checkout at the same path, subject to the same read-only fallbacks.
 
 - A moving or unknown HEAD, staged, unstaged or untracked non-ignored changes
-  at freeze, inaccessible objects or an unsuccessful checkout (120 s total)
+  at freeze, [index flags](#post-pass-command), inaccessible objects or an unsuccessful checkout (120 s total)
   fall back to ordinary read-only review. The prompt, `gate.review_copy`
   and `read_agent view=reviews` identify the copy or the fallback reason.
 - `write` and `edit` only change regular files inside the copy, not links.
@@ -445,8 +455,9 @@ new checkout at the same path, subject to the same read-only fallbacks.
   the approval-time fingerprint check remains the safeguard. Observations
   from reviewer commands go in finding text, not controller evidence refs.
 - Evaluation teardown stops foreground commands as for a writer, then removes
-  the copy. A detached host process is not covered. An unconfirmed stop ends
-  the run as `gate_error` without erasing a submitted verdict. The supervisor
+  the copy. A detached host process is not covered. An unconfirmed stop or
+  failed copy removal ends even an advisory review as `gate_error` without
+  erasing a submitted verdict. On an unconfirmed stop the supervisor
   leaves that copy in place to avoid racing a surviving process and records
   the reason in `gate.review_copy_left`. Reopening removes abandoned copies;
   any unremovable leftovers are reported and
@@ -509,6 +520,11 @@ success. A non-zero or absent exit code in that round forbids approval:
 no successful recheck can rescue it, so no recheck starts. If the panel
 unanimously approves an unchanged candidate whose checks all passed,
 the controller reruns them; each recheck must also exit zero.
+
+When check texts together would overflow the 64 KiB review prompt, the
+controller shortens them with a cut marker, keeping every ID, exit code
+and visible log path. If even the required content with markers does not
+fit, the gate reports `gate_error` after running the checks.
 
 A reviewer can request a revision to let the writer repair the failure
 in a new round. Unanimous approval despite a failed check, or a failing
@@ -598,6 +614,12 @@ Staged, unstaged and untracked changes count; ignored files do not make
 Git status dirty. The hook should use the supplied commit, not assume a
 shared checkout cannot change after launch.
 
+Git can hide tracked changes under `assume-unchanged` and `skip-worktree`.
+Any such index entry prevents a handover and leaves `run` reviewers without
+a shell, even when a sparse checkout deliberately leaves the file absent.
+The handover result and the review identify the cause. The same restrictions
+apply if the index inventory exceeds 64 MiB and cannot be verified.
+
 Once intent is durable the run ends `passed` regardless of command result.
 `task.terminal.onPassed` records the status, exit code, signal, timeout and
 up to 2000 characters of output. The end detail summarizes it. Read
@@ -650,7 +672,10 @@ who made the change, that it is correct or that a check passed.
   `.git/info/exclude`) can hide untracked files, and configured clean filters
   can run during status. A clean tree is not a complete filesystem inventory.
   Facts and the scope check see what Git shows; neither protects against a
-  host writer changing Git configuration, refs or filters.
+  host writer changing Git configuration, refs or filters. Like the gate
+  fingerprint, the facts resolve `git` on the supervisor's `PATH`. A writer
+  with write access to a directory ahead of Git can install a substitute
+  and forge the facts.
 - If scoped, `outsideScope` lists the first 20 sorted unmatched paths, escaped
   and shortened to 256 characters each. `outsideOmitted` counts the rest.
   Empty scope matches nothing. Match before display escaping or shortening.
@@ -1099,7 +1124,7 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   outcomes. `gate` retains unanimous approval and round-limit semantics. Both
   modes pause the candidate while reviews run, use the same protected
   workers, and charge all reviewer identities before dispatch. An unconfirmed
-  reviewer command stop overrides either outcome with `gate_error`.
+  reviewer command stop or copy removal overrides either outcome with `gate_error`.
 
 ## Genuine limitations
 

@@ -7,6 +7,7 @@ import { serialize } from "node:v8";
 import { CheckPrefix } from "../src/broker.ts";
 import { normalizeGateSpec, type GateCheckSpec } from "../src/gate.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
+import { MAX_PAYLOAD_BYTES, MAX_TEXT_BYTES, validateInitializePayload } from "../src/protocol.ts";
 import { BwrapToolExecutor, HostToolExecutor, resolveExe, type ToolJobResult } from "../src/sandbox.ts";
 import { FileRunStore } from "../src/store.ts";
 import { GitWorkspaceManager } from "../src/workspace.ts";
@@ -19,7 +20,7 @@ const long = { id: "long", command: "true", timeoutMs: 650_000 };
 const digest = { id: "short", command: "true", digest: "report" };
 const turn = () => new Promise<void>(resolve => setImmediate(resolve));
 
-async function candidate(t: TestContext, checks: GateCheckSpec[], sandbox = false) {
+async function candidate(t: TestContext, checks: GateCheckSpec[], sandbox = false, run?: true) {
   const repo = testDir("gate-work-"), dir = testDir("gate-stream-");
   const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { timeout: 5000 });
   git("init", "-q");
@@ -33,7 +34,7 @@ async function candidate(t: TestContext, checks: GateCheckSpec[], sandbox = fals
   const h = open();
   t.after(() => h.sup.shutdown());
   const g = await h.sup.spawn("governor", { taskName: "checks", message: "make changes", profile: "writer",
-    ...(sandbox ? { isolation: "sandbox", repoId: "repo" } : { isolation: "none" }), gate: { ...gateSpec(), checks } }, "start");
+    ...(sandbox ? { isolation: "sandbox", repoId: "repo" } : { isolation: "none" }), gate: { ...gateSpec(), checks, ...(run ? { run } : {}) } }, "start");
   const reviewerId = h.sup.gateController.inspect(g.taskRunId)!.reviewerId!;
   return { ...h, ...g, open, reviewerId, writer: h.byAgent(g.agentId)[0]!,
     review: () => h.byAgent(reviewerId).at(-1)?.initText,
@@ -96,6 +97,23 @@ test("the live check prefix retains less than one input chunk even before final 
   assert.equal(prefix.text().slice(0, 4000), "\0".repeat(4000));
 });
 
+function expectEvidence(prompt: string, rows: [id: string, exitCode: number | null, output: string, ...rest: string[]][]) {
+  let cursor = 0;
+  for (const [id, code, output, ...rest] of rows) {
+    const start = prompt.indexOf(id, cursor);
+    assert.ok(start >= cursor, id);
+    const body = prompt.indexOf(output, start + id.length);
+    assert.ok(body > start, id);
+    assert.equal(prompt.slice(start + id.length, body).match(/-?\d+|null/)?.[0], String(code), id);
+    cursor = body + output.length;
+    for (const part of rest) {
+      const next = prompt.indexOf(part, cursor);
+      assert.ok(next >= cursor, id);
+      cursor = next + part.length;
+    }
+  }
+}
+
 test("one mixed round preserves the legacy 600000 route, grouped output, record and evidence; long output stays bounded", async t => {
   const legacy = { id: "old", command: "legacy", timeoutMs: 600000 };
   const h = await candidate(t, [legacy, long, digest]);
@@ -124,9 +142,10 @@ test("one mixed round preserves the legacy 600000 route, grouped output, record 
   assert.ok(big!.streamed!.logCut);
   assert.equal(statSync(big!.streamed!.logPath).size, 64);
   assert.equal(readFileSync(big!.streamed!.logPath).subarray(0, 5).toString(), "error");
-  assert.ok(h.review()!.includes(`- old: exit=0\n${legacyRow.output}\n- long: exit=0\n${"é".repeat(4000)}\n`));
-  assert.ok(h.review()!.includes(`- short: exit=0\n${summary}\n`));
-  assert.ok(h.review()!.includes(big!.streamed!.logPath) && h.review()!.includes(short!.streamed!.logPath));
+  expectEvidence(h.review()!, [
+    [legacy.id, 0, legacyRow.output], [long.id, 0, "é".repeat(4000), big!.streamed!.logPath],
+    [digest.id, 0, summary, short!.streamed!.logPath],
+  ]);
   assert.ok(h.review()!.length < 16000);
   assert.ok(JSON.stringify(rows).length < 16000);
 });
@@ -194,14 +213,14 @@ test("failed, silent and timed out helpers preserve the command's exit and real 
   assert.equal(helper.signal.aborted, true);
   assert.equal(helpers, 3);
   assert.equal(h.evidence().length, 3);
-  for (const row of h.evidence()) {
+  expectEvidence(h.review()!, h.evidence().map(row => {
     const d = row.streamed!.digest!;
     assert.ok(d.status !== "ran" && d.note.length);
     assert.deepEqual([row.exitCode, row.streamed!.signal, row.streamed!.timedOut], [9, null, false]);
-    assert.ok(h.review()!.includes(`- ${row.id}: exit=9\n${d.note}\n${row.streamed!.tail}`));
     assert.ok(row.streamed!.tail!.endsWith("real-end"));
     assert.ok(Buffer.byteLength(row.streamed!.tail!) <= 2048);
-  }
+    return [row.id, 9, d.note, row.streamed!.tail!];
+  }));
 });
 
 for (const stage of ["command", "helper"]) test(`interrupt waits for the ${stage} stop receipt before queued work, without admitting more checks`, async t => {
@@ -472,4 +491,104 @@ test("a tighter policy on reopen prevents restarting an over-ceiling approval ch
   await until(() => terminals(reopened.sup, h.taskRunId).length === 1);
   assert.deepEqual(terminals(reopened.sup, h.taskRunId), ["gate_error"]);
   assert.equal(reopened.executors.host.specs.length, 0);
+});
+
+for (const kind of ["six digests", "seventeen legacy checks", "JSON-escaped legacy outputs"]) test(`${kind} fit a real reviewer initialization`, async t => {
+  const streamed = kind === "six digests";
+  const checks = Array.from({ length: streamed ? 6 : 17 }, (_, i) => ({
+    id: `result[${i}]`, command: "true", ...(streamed ? { digest: "report" } : {}),
+  }));
+  const h = await candidate(t, checks);
+  const text = streamed ? "🦄".repeat(3000) : (kind === "seventeen legacy checks" ? "x" : "\0").repeat(4000);
+  h.executors.host.handler = spec => {
+    if (!spec.task) return { ...ok, stdout: text };
+    if (spec.argv[2] !== "true") spec.task.output(Buffer.from(JSON.stringify({ status: "ran", text }) + "\n"), "stdout");
+    return ok;
+  };
+  h.writer.settle();
+  await until(() => !!h.review());
+  const init = h.byAgent(h.reviewerId)[0]!.init;
+  const checked = validateInitializePayload(init);
+  assert.ok(checked.ok, checked.ok ? "" : checked.error.message);
+  assert.ok(Buffer.byteLength(JSON.stringify(init)) <= MAX_PAYLOAD_BYTES);
+  const prompt = h.review()!;
+  assert.ok(prompt.isWellFormed() && !prompt.includes("\ufffd"));
+  assert.equal(h.evidence().length, checks.length);
+  let offset = 0;
+  for (const row of h.evidence()) {
+    const id = prompt.indexOf(row.id, offset);
+    const exit = prompt.indexOf(String(row.exitCode), id + row.id.length);
+    const output = prompt.indexOf(text.slice(0, 100), exit);
+    assert.ok(id >= offset && exit > id && output > exit, row.id);
+    offset = output + 100;
+    if (streamed) {
+      const log = prompt.indexOf(row.streamed!.logPath, offset);
+      assert.ok(log >= offset);
+      offset = log + row.streamed!.logPath.length;
+    }
+  }
+});
+
+test("oversized mandatory check metadata errors after execution, before reviewer launch", async t => {
+  const h = await candidate(t, [{ id: "A".repeat(MAX_TEXT_BYTES), command: "true" }]);
+  h.writer.settle();
+  await until(() => !!h.review() || terminals(h.sup, h.taskRunId).length > 0);
+  assert.equal(h.executors.host.specs.length, 1);
+  assert.deepEqual(terminals(h.sup, h.taskRunId), ["gate_error"]);
+  assert.equal(h.byAgent(h.reviewerId).length, 0);
+  assert.match(String(h.records().find(r => r.kind === "gate.review_failed")!.body.error), /PAYLOAD_TOO_LARGE/);
+});
+
+for (const run of [undefined, true] as const) test(`escaped evidence fits the exact initialize envelope (run=${run})`, async t => {
+  const checks = Array.from({ length: 11 }, (_, i) => ({ id: `row[${i}]`, command: "true" }));
+  async function review(nuls: number) {
+    const h = await candidate(t, checks, false, run);
+    let remaining = nuls;
+    h.executors.host.handler = () => {
+      const stdout = "\0".repeat(Math.min(remaining, 4000));
+      remaining -= stdout.length;
+      return { ...ok, stdout };
+    };
+    h.writer.settle();
+    await until(() => !!h.review() || !!terminals(h.sup, h.taskRunId).length);
+    assert.equal(remaining, 0);
+    const prompt = h.review();
+    assert.ok(prompt && Buffer.byteLength(prompt) < MAX_TEXT_BYTES);
+    const init = h.byAgent(h.reviewerId)[0]!.init;
+    return { prompt, size: Buffer.byteLength(JSON.stringify(init)) };
+  }
+  // Measure non-output bytes from the same layout; one more NUL would exceed the IPC limit.
+  const empty = await review(0);
+  const escaped = Buffer.byteLength(JSON.stringify("\0")) - Buffer.byteLength(JSON.stringify(""));
+  const count = Math.floor((MAX_PAYLOAD_BYTES - empty.size) / escaped);
+  const fits = await review(count);
+  assert.equal(fits.prompt.split("\0").length - 1, count);
+  assert.ok(fits.size <= MAX_PAYLOAD_BYTES && fits.size + escaped > MAX_PAYLOAD_BYTES);
+  const cut = await review(count + 1);
+  assert.ok(cut.size <= MAX_PAYLOAD_BYTES, String(cut.size));
+  for (const { id } of checks) assert.ok(cut.prompt.includes(id));
+});
+
+test("eight escaped evidence bytes can be cut when only a marker fits the initialize payload", async t => {
+  async function review(id: string, stdout: string) {
+    const h = await candidate(t, [{ id, command: "true" }]);
+    h.executors.host.handler = () => ({ ...ok, stdout });
+    h.writer.settle();
+    await until(() => !!h.review() || !!terminals(h.sup, h.taskRunId).length);
+    const prompt = h.review();
+    assert.ok(prompt, h.sup.gateController.inspect(h.taskRunId)!.feedback.at(-1)?.error ?? "no prompt");
+    assert.ok(prompt.includes(id) && prompt.includes(`${id}:output`));
+    return { prompt, size: Buffer.byteLength(JSON.stringify(h.byAgent(h.reviewerId)[0]!.init)) };
+  }
+  const empty = await review("k", "");
+  const cheap = "ordinary";
+  const perNul = Buffer.byteLength(JSON.stringify("\0")) - Buffer.byteLength(JSON.stringify(""));
+  // The ID appears both in the evidence and in the example reference.
+  const id = "k" + "\0".repeat(Math.floor((MAX_PAYLOAD_BYTES - empty.size - cheap.length) / (2 * perNul)));
+  const kept = await review(id, cheap);
+  assert.ok(kept.prompt.includes(cheap));
+  const fixed = kept.size - cheap.length;
+  assert.ok(fixed + cheap.length * perNul > MAX_PAYLOAD_BYTES);
+  const cut = await review(id, "\0".repeat(cheap.length));
+  assert.ok(cut.size > fixed && cut.size <= MAX_PAYLOAD_BYTES);
 });

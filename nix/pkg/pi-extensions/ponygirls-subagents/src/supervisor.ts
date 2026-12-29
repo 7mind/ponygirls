@@ -40,7 +40,7 @@ import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./pro
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
 import { BwrapToolExecutor, HostToolExecutor, installedInView, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
-import { ReviewCopies, GitCheckout, reviewCopyPrompt, type Checkout, type ReviewCopy, type ReviewCopyReport } from "./review-copy.ts";
+import { ReviewCopies, GitCheckout, reviewCopyPrefix, type Checkout, type ReviewCopy, type ReviewCopyReport } from "./review-copy.ts";
 import { renderHistory, renderUnits, type UnitRow } from "./campaign-views.ts";
 import { omittedStatement, parseStatement, statementView, type RunStatement, type StatementView } from "./structured-result.ts";
 import { SUBMIT_RESULT, backgroundArgs, listArgs, toolSetDescription, TOOL_RESULT_MAX, BG_TASK, CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
@@ -75,10 +75,10 @@ import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { Tool as AiTool, ToolCall as AiToolCall } from "@earendil-works/pi-ai";
 import type { InitializeResponse, IpcEnvelope, ProviderAdmissionPayload, ProviderAdmissionResponse, WorkerCompaction, WorkerEvent } from "./protocol.ts";
 import { verifyReviewFile, type ReviewPin } from "./review-session.ts";
-import type { Evaluation, ReviewInput, ReviewSnapshot } from "./recheck.ts";
+import { fitsReviewPrompt, type Evaluation, type ReviewInput, type ReviewSnapshot } from "./recheck.ts";
 import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction, taskHeader } from "./protocol.ts";
 import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, releaseAllocationIntent, type AllocationIntent, parseAllocationIntent, parsePendingWorkspace, pendingWorkspace, publicationCheck, releasePendingWorkspace, unlockPublishedWorkspace, type PendingWorkspace } from "./pending-workspace.ts";
-import { candidateCommit, type CandidateCommit, GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
+import { candidateCommit, indexFlagReason, type CandidateCommit, GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from "./cache-window.ts";
 import { MemoryIdStore } from "../../model-ids.ts";
 import { hookDetail, hookNotice, noExit, type OnPassedResult } from "./on-passed.ts";
@@ -770,6 +770,7 @@ export class Supervisor implements GateHost {
     const { records } = this.store.readSince(0, Number.MAX_SAFE_INTEGER);
     let spawned = 0;
     const started = new Map<TaskRunId, { agentId: AgentId; generation: number; workerPid: number | null; workerBoot: ProcessIdentity | null }>();
+    const initialRuns = new Map<AgentId, TaskRunId>();
     const settledGen = new Set<string>();
     const checksRequiringStop = new Map<string, TaskRunId>();
     const reviewJobs = new Map<string, TaskRunId>();
@@ -901,7 +902,7 @@ export class Supervisor implements GateHost {
             record.observed = "settled";
             record.detail = "managed gate reviewer (idle)";
             reviewerLinks.push({ reviewerId: agentId, taskRunId: (b["taskRunId"] as string) ?? "", mainAgentId: typeof b["mainAgentId"] === "string" ? b["mainAgentId"] : null });
-          }
+          } else if (record.currentTaskRunId) initialRuns.set(agentId, record.currentTaskRunId);
           if (b["gated"] === true) this.agents.get(agentId)!.gateTaskRunId = record.currentTaskRunId;
           spawned++;
           break;
@@ -1333,7 +1334,14 @@ export class Supervisor implements GateHost {
     // current generation reached a resumable review or committed repair.
     for (const rt of this.agents.values()) {
       const cur = rt.record.currentTaskRunId;
-      if (!cur || this.terminalRuns.has(cur) || this.pendingLost.has(rt.record.id) || rt.record.desiredLifecycle === "closed") continue;
+      if (!cur || this.terminalRuns.has(cur) || this.pendingLost.has(rt.record.id)) continue;
+      // A crash during initialize can leave only the spawn, even in a journal
+      // where a later owner already closed the agent. There is no queued text to resume.
+      if (initialRuns.get(rt.record.id) === cur && !started.has(cur) && !settledRuns.has(cur) && !rt.queue.some(q => q.id === cur)) {
+        this.pendingSettle.set(cur, { agentId: rt.record.id, outcome: "interrupted", error: "PROCESS_LOST: startup interrupted before generation start was recorded" });
+        continue;
+      }
+      if (rt.record.desiredLifecycle === "closed") continue;
       const gated = rt.gateTaskRunId === cur;
       const gate = gated ? this.gate.inspect(cur) : null;
       if (gate?.onPassed) continue;
@@ -6395,7 +6403,7 @@ export class Supervisor implements GateHost {
     return { prior, restore: { sessionFile: source.sessionFile, leafEntryId: pin.leafEntryId, reviewPin: pin } };
   }
 
-  private async prepareReview(rt: AgentRuntime, run: ActiveRun, input: ReviewInput): Promise<string> {
+  private async prepareReview(rt: AgentRuntime, run: ActiveRun, input: ReviewInput): Promise<string | null> {
     const task = this.gate.inspect(run.taskRunId)!;
     const reviewerIndex = task.reviewerIds.indexOf(rt.record.id);
     const main = this.agents.get(task.agentId)!;
@@ -6416,7 +6424,7 @@ export class Supervisor implements GateHost {
     };
     run.review = prep;
     const copy = await prep.result;
-    if (rt.activeRun !== run || run.settling || run.interruptRequested || this.suspended || this.disposed || task.terminal) return input.prompt;
+    if (rt.activeRun !== run || run.settling || run.interruptRequested || this.suspended || this.disposed || task.terminal) return null;
     const report: ReviewCopyReport = {
       reviewerId: rt.record.id, reviewerIndex, round: task.roundsAdmitted, candidateId: input.candidateId,
       copied: copy.copied, ...(copy.copied ? {} : { reason: copy.reason }),
@@ -6426,8 +6434,7 @@ export class Supervisor implements GateHost {
     if (copy.copied) {
       prep.access = { path: copy.path, grants: { ...rt.record.grants, tools: [...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL], shell: true } };
     }
-    const recheck = input.retention?.restore?.prompt;
-    return reviewCopyPrompt(recheck ?? input.prompt, copy, git?.workTree ?? allocation.workdir, recheck !== undefined);
+    return reviewCopyPrefix(copy, git?.workTree ?? allocation.workdir);
   }
 
   /** A replacement evaluation cannot inherit an old checkout or race its teardown. */
@@ -6500,7 +6507,10 @@ export class Supervisor implements GateHost {
         if (rt.activeRun !== run || this.suspended || this.disposed) return;
         const task = this.gate.inspect(input.taskRunId)!;
         const requested = task.spec.reviewers[task.reviewerIds.indexOf(rt.record.id)]?.run;
-        const prompt = requested ? await this.prepareReview(rt, run, input) : retained?.restore?.prompt ?? input.prompt;
+        const prefix = requested ? await this.prepareReview(rt, run, input) : "";
+        if (prefix === null) return;
+        const recheck = retained?.restore ? prefix + retained.restore.prompt : null;
+        if (recheck !== null && !fitsReviewPrompt(recheck)) throw err("PAYLOAD_TOO_LARGE", "review content and copy instructions exceed prompt limit");
         if (requested && (rt.activeRun !== run || run.settling || run.interruptRequested || this.disposed || this.suspended || task.terminal)) return;
         const worker = await this.launchWorker(rt);
         // Re-check AFTER the launch await at the actual send boundary: a
@@ -6528,12 +6538,17 @@ export class Supervisor implements GateHost {
           return;
         }
         if (rt.activeRun !== run || rt.worker !== worker) return;
-        const init = this.initPayload(rt, prompt, this.workdirOf(rt));
+        const init = { ...this.initPayload(rt, prefix, this.workdirOf(rt)), ...(retained ? { retainReview: true as const } : {}), restore: null };
+        if (!previous) {
+          // Only launch resolves the model, tools and settings. Count the escaped prefix in this exact envelope.
+          const overhead = Buffer.byteLength(JSON.stringify(init)) - Buffer.byteLength(JSON.stringify(""));
+          init.taskText = input.prompt !== null && Buffer.byteLength(JSON.stringify(input.prompt)) + overhead <= MAX_PAYLOAD_BYTES
+            ? input.prompt : prefix + input.freshPrompt(Buffer.byteLength(prefix), overhead);
+        }
         const scope = { taskRunId: run.taskRunId, generation };
         // A restore is load-only. Verify what opened before allowing a single model request.
-        const res = await this.initializeWorker(worker, { ...init, ...(retained ? { retainReview: true as const } : {}),
-          ...(previous ? { taskText: null, executionGeneration: generation - 1, restore: previous.restore } : { restore: null }),
-        }, scope);
+        const res = await this.initializeWorker(worker, previous
+          ? { ...init, taskText: null, executionGeneration: generation - 1, restore: previous.restore } : init, scope);
         if (!res || res.ok !== true) throw new Error(`reviewer initialize rejected: ${res?.message ?? "unknown"}`);
         const thinkingLevel = observedThinkingLevel(res.thinkingLevel);
         let startByte = 0;
@@ -6572,9 +6587,9 @@ export class Supervisor implements GateHost {
         };
         if (!retained) this.detached(recordSession);
         else recordSession();
-        if (previous && retained?.restore) {
+        if (previous && recheck !== null) {
           const ids = init.promptIds!;
-          const text = taskHeader(ids.agentId, ids.taskRunId) + prompt;
+          const text = taskHeader(ids.agentId, ids.taskRunId) + recheck;
           run.started = true;
           const sent = await worker.request("deliver", { mode: "task", text }, scope) as { ok?: boolean; message?: string };
           if (!sent?.ok) throw new Error(`recheck delivery rejected: ${sent?.message ?? "unknown"}`);
@@ -6752,9 +6767,11 @@ export class Supervisor implements GateHost {
     if (invalid) throw invalid;
     if (rt.record.desiredLifecycle !== "open" || rt.quarantined) throw err("CONFLICT", "writer closed or quarantined");
     if (!candidate.commit || !candidate.baseCommit) throw err("CONFLICT", "unverified commit at freeze");
+    if (candidate.commit.indexFlags) throw err("CONFLICT", indexFlagReason(candidate.commit.indexFlags));
     if (!candidate.commit.clean) throw err("CONFLICT", "candidate was not a clean commit at freeze");
     if (!this.workspaceMatches(rt.record.id, candidate)) throw err("CONFLICT", "candidate workspace changed before handover");
     const commit = this.candidateCommit(rt.record.id);
+    if (commit?.indexFlags) throw err("CONFLICT", indexFlagReason(commit.indexFlags));
     if (!commit || !commit.clean) throw err("CONFLICT", "cannot verify a clean workspace before handover");
     if (commit.head !== candidate.commit.head) throw err("CONFLICT", "candidate HEAD moved before handover");
     return {
