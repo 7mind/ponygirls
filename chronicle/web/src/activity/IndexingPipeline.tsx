@@ -114,18 +114,29 @@ function WindowHistogram({ buckets }: { buckets: readonly WindowBucket[] }) {
 
 export function IndexingPipeline({ ownerId, refreshKey }: { ownerId: string; refreshKey: string }) {
   const [data, setData] = useState<IndexingProgressData | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
     fetch('/api/indexing/v1/progress', { credentials: 'same-origin', signal: controller.signal })
-      .then(res => (res.ok ? res.json() : null))
-      .then((json: IndexingProgressData | null) => {
-        if (json !== null && json.owner === ownerId) setData(json);
+      .then(async res => {
+        if (res.status === 404) { setError(null); return null; }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return (await res.json()) as IndexingProgressData;
       })
-      .catch(() => { /* optional postgres-backed summary */ });
+      .then(json => {
+        if (json !== null && json.owner === ownerId) { setData(json); setError(null); }
+      })
+      .catch(err => {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        setError(err instanceof Error ? err.message : 'failed to load indexing progress');
+      });
     return () => controller.abort();
   }, [ownerId, refreshKey]);
 
+  if (error !== null && data === null) {
+    return <div className="notice notice-danger" role="alert"><div>Indexing progress unavailable: {error}</div></div>;
+  }
   if (data === null) return null;
 
   const { sessions, annotation, tagging, embedding, failures } = data;

@@ -83,9 +83,10 @@ private[chronicle] object IndexingProgressReader {
     // 4. Active running annotation/indexing jobs
     val activeJobs = Sql.rows(
       c,
-      """SELECT j.id::text, coalesce(s.project, ''), j.completed_windows, j.total_windows, coalesce(j.bulk, false)
+      """SELECT j.id::text, coalesce(ri.metadata->>'project', ''), j.completed_windows, j.total_windows, coalesce(j.bulk, false)
         |FROM ch_sources s
         |JOIN ch_jobs j ON j.session_id = s.id AND j.revision = s.revision AND j.profile = ?
+        |LEFT JOIN ch_revision_info ri ON ri.session_id = s.id AND ri.revision = s.revision
         |WHERE s.owner = ? AND NOT s.tombstone AND j.state = 'Running'
         |ORDER BY j.waiting_since NULLS LAST, j.id
         |LIMIT 16""".stripMargin,
