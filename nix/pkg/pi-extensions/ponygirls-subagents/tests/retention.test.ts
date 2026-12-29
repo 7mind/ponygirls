@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
+import { closeSync, constants, existsSync, openSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -223,7 +223,7 @@ function finding(id: string) {
   return { id, target: `target:${id.slice(0, 20)}`, problem: "problem", requiredChange: "fix", evidenceRefs: [] };
 }
 
-for (const reason of ["missing", "same-size edit", "replaced inode", "restore rejected", "model", "thinking", "over half", "unknown size", "oversized ids"]) {
+for (const reason of ["FIFO", "missing", "same-size edit", "replaced inode", "restore rejected", "model", "thinking", "over half", "unknown size", "oversized ids"]) {
   test(`fresh fallback with an explicit recorded reason: ${reason}`, async t => {
     const h = await first(t, retained);
     if (reason === "over half") h.control.tokens = 501;
@@ -232,6 +232,12 @@ for (const reason of ["missing", "same-size edit", "replaced inode", "restore re
     if (reason === "oversized ids") verdict.blockers = [finding("λ".repeat(MAX_TEXT_BYTES / 2))];
     await h.one.decide(verdict);
     const file = h.one.sessionFile!;
+    if (reason === "FIFO") {
+      renameSync(file, file + ".old");
+      execFileSync("mkfifo", [file], { timeout: 5000 });
+      // Release a blocked reader if the regression returns.
+      t.after(() => closeSync(openSync(file, constants.O_RDWR | constants.O_NONBLOCK)));
+    }
     if (reason === "missing") unlinkSync(file);
     if (reason === "same-size edit") writeFileSync(file, readFileSync(file, "utf8").replace("original", "altered!"));
     if (reason === "replaced inode") { renameSync(file, file + ".old"); writeFileSync(file, readFileSync(file + ".old")); }
