@@ -770,6 +770,7 @@ export class Supervisor implements GateHost {
     const { records } = this.store.readSince(0, Number.MAX_SAFE_INTEGER);
     let spawned = 0;
     const started = new Map<TaskRunId, { agentId: AgentId; generation: number; workerPid: number | null; workerBoot: ProcessIdentity | null }>();
+    const initialRuns = new Map<AgentId, TaskRunId>();
     const settledGen = new Set<string>();
     const checksRequiringStop = new Map<string, TaskRunId>();
     const reviewJobs = new Map<string, TaskRunId>();
@@ -901,7 +902,7 @@ export class Supervisor implements GateHost {
             record.observed = "settled";
             record.detail = "managed gate reviewer (idle)";
             reviewerLinks.push({ reviewerId: agentId, taskRunId: (b["taskRunId"] as string) ?? "", mainAgentId: typeof b["mainAgentId"] === "string" ? b["mainAgentId"] : null });
-          }
+          } else if (record.currentTaskRunId) initialRuns.set(agentId, record.currentTaskRunId);
           if (b["gated"] === true) this.agents.get(agentId)!.gateTaskRunId = record.currentTaskRunId;
           spawned++;
           break;
@@ -1333,7 +1334,14 @@ export class Supervisor implements GateHost {
     // current generation reached a resumable review or committed repair.
     for (const rt of this.agents.values()) {
       const cur = rt.record.currentTaskRunId;
-      if (!cur || this.terminalRuns.has(cur) || this.pendingLost.has(rt.record.id) || rt.record.desiredLifecycle === "closed") continue;
+      if (!cur || this.terminalRuns.has(cur) || this.pendingLost.has(rt.record.id)) continue;
+      // A crash during initialize can leave only the spawn, even in a journal
+      // where a later owner already closed the agent. There is no queued text to resume.
+      if (initialRuns.get(rt.record.id) === cur && !started.has(cur) && !settledRuns.has(cur) && !rt.queue.some(q => q.id === cur)) {
+        this.pendingSettle.set(cur, { agentId: rt.record.id, outcome: "interrupted", error: "PROCESS_LOST: startup interrupted before generation start was recorded" });
+        continue;
+      }
+      if (rt.record.desiredLifecycle === "closed") continue;
       const gated = rt.gateTaskRunId === cur;
       const gate = gated ? this.gate.inspect(cur) : null;
       if (gate?.onPassed) continue;
