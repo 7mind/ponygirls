@@ -47,9 +47,9 @@ private[chronicle] object IndexingProgressReader {
         |FROM ch_sources s
         |JOIN ch_generations g ON g.id = s.published
         |WHERE s.owner = ? AND NOT s.tombstone AND g.profile = ?
-        |GROUP BY coalesce(g.annotator_model, ?)
+        |GROUP BY 1
         |ORDER BY n DESC, model ASC""".stripMargin,
-      config.annotation.model, owner, targetProfile, config.annotation.model,
+      config.annotation.model, owner, targetProfile,
     )(r => Json.obj("model" -> Json.fromString(r.getString(1)), "count" -> Json.fromLong(r.getLong(2))))
 
     // 3. Windows-per-session distribution (for head jobs with known total_windows)
@@ -131,7 +131,7 @@ private[chronicle] object IndexingProgressReader {
         |FROM ch_sources s
         |JOIN ch_jobs j ON j.session_id = s.id AND j.revision = s.revision AND j.profile = ?
         |WHERE s.owner = ? AND NOT s.tombstone AND j.state = 'Failed'
-        |GROUP BY coalesce(j.failure_stage, 'Unknown'), coalesce(j.error, 'unknown')
+        |GROUP BY 1, 2
         |ORDER BY n DESC""".stripMargin,
       targetProfile, owner,
     )(r => Json.obj(
