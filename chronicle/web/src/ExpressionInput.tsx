@@ -71,7 +71,7 @@ export function ExpressionInput({
   const [dismissed, setDismissed] = useState<string | null>(null), [manualTrigger, setManualTrigger] = useState(0);
   const busy = useRef(false), serial = useRef(0), pendingCaret = useRef<number | null>(null);
   const immediateNext = useRef(false);
-  const composerRef = useRef<HTMLDivElement>(null), popupRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLDivElement>(null), popupRef = useRef<HTMLDivElement>(null), listRef = useRef<HTMLDivElement>(null);
   const hoverIntent = useRef(createHoverIntent(3));
   const targetKey = JSON.stringify(target.toJSON());
   const scope = JSON.stringify([owner, stats.generation, stats.activeId, epoch, targetKey]);
@@ -137,9 +137,9 @@ export function ExpressionInput({
   }, [open, hints?.replaceStartUtf16, value, caret]);
 
   useEffect(() => {
-    if (!open || chosen === null || popupRef.current === null) return;
+    if (!open || chosen === null || listRef.current === null) return;
     hoverIntent.current.markProgrammaticScroll();
-    scrollOptionIntoView(popupRef.current, chosen);
+    scrollOptionIntoView(listRef.current, chosen);
   }, [open, chosen]);
 
   function selection(input: HTMLInputElement) {
@@ -179,6 +179,20 @@ export function ExpressionInput({
     }
   }
   const matchPrefix = hints !== null && caret >= hints.replaceStartUtf16 ? value.slice(hints.replaceStartUtf16, caret).replace(/^"/, '') : '';
+  const headerLabel = (() => {
+    if (hints === null) return 'Suggestions';
+    const allValues = hints.hints.every(h => h.kind === ExpressionHintKind.Value);
+    if (allValues) {
+      const m = /([a-z][a-z0-9-]*):\s*$/i.exec(value.slice(0, hints.replaceStartUtf16));
+      if (m !== null) return `${m[1]}: values`;
+      return 'Values';
+    }
+    if (value.trim() === '') return 'Filter fields (priority order)';
+    if (hints.hints.every(h => h.kind === ExpressionHintKind.Field)) return 'Filter fields';
+    if (hints.hints.every(h => h.kind === ExpressionHintKind.Operator)) return 'Operators';
+    return 'Matching fields & operators';
+  })();
+  const submitVerb = submitActionLabel === 'filter' ? 'Filter' : 'Search';
 
   return <div className="expression-composer" ref={composerRef}>
     <input id={id} ref={inputRef} role="combobox" aria-label={label} aria-autocomplete="list" aria-expanded={open}
@@ -217,22 +231,36 @@ export function ExpressionInput({
     <button type="button" className="btn btn-ghost btn-icon btn-sm expression-clear" aria-label={`Clear ${label}`}
       title="Clear search · Escape (after closing suggestions)" aria-keyshortcuts="Escape" disabled={!canClear}
       onMouseDown={event => event.preventDefault()} onClick={reset}><Icon name="x" small={true}/></button>
-    {open && <div className="query-suggest expression-hints" ref={popupRef} id={listId} role="listbox" aria-label="Expression suggestions" aria-busy={!fresh}>
-      {hints.hints.map((hint, index) => {
-        const desc = hint.kind === ExpressionHintKind.Field ? FIELD_DESCRIPTIONS[hint.label] : undefined;
-        const parts = highlightMatchParts(hint.label, matchPrefix);
-        return <div role="option" id={`${listId}-${index}`} key={`${index}:${hint.insertText}`} aria-selected={index === chosen}
-          onMouseDown={event => { if (isPrimaryPointerEvent(event)) event.preventDefault(); }}
-          onMouseMove={event => { if (fresh && hoverIntent.current.shouldActivate(event.clientX, event.clientY)) setChoice(index); }}
-          onClick={event => { if (isPrimaryPointerEvent(event)) accept(index); }}>
-          <span className="suggest-main">
-            <span className="suggest-label">{parts.map((part, i) => part.match ? <mark key={i}>{part.text}</mark> : part.text)}</span>
-            {desc !== undefined && <span className="suggest-desc">{desc}</span>}
-          </span>
-          <small>{hint.kind}</small>
-        </div>;
-      })}
-      <p className="expression-hints-foot suggest-foot">{hints.truncated ? 'more suggestions available · ' : ''}↑↓ select · Enter {chosen === null ? submitActionLabel : 'insert'} · Ctrl+Space hints · Escape close</p>
+    {open && <div className="query-suggest expression-hints" ref={popupRef}>
+      <div className="suggest-head">
+        <span>{headerLabel}</span>
+        <span>{!fresh ? 'Updating…' : `${hints.hints.length} ${hints.hints.length === 1 ? 'option' : 'options'}${hints.truncated ? '+' : ''}`}</span>
+      </div>
+      <div className="suggest-list" ref={listRef} id={listId} role="listbox" aria-label="Expression suggestions" aria-busy={!fresh}>
+        {hints.hints.map((hint, index) => {
+          const desc = hint.kind === ExpressionHintKind.Field ? FIELD_DESCRIPTIONS[hint.label] : undefined;
+          const parts = highlightMatchParts(hint.label, matchPrefix);
+          const kindText = hint.kind === ExpressionHintKind.Operator ? 'OP' : hint.kind;
+          return <div role="option" id={`${listId}-${index}`} key={`${index}:${hint.insertText}`} aria-selected={index === chosen}
+            onMouseDown={event => { if (isPrimaryPointerEvent(event)) event.preventDefault(); }}
+            onMouseMove={event => { if (fresh && hoverIntent.current.shouldActivate(event.clientX, event.clientY)) setChoice(index); }}
+            onClick={event => { if (isPrimaryPointerEvent(event)) accept(index); }}>
+            <span className="suggest-main">
+              <span className="suggest-label">{parts.map((part, i) => part.match ? <mark key={i}>{part.text}</mark> : part.text)}</span>
+              {desc !== undefined && <span className="suggest-desc">{desc}</span>}
+            </span>
+            <span className="suggest-meta">
+              <span className="suggest-kind" data-kind={hint.kind}>{kindText}</span>
+            </span>
+          </div>;
+        })}
+      </div>
+      <footer className="expression-hints-foot suggest-foot" aria-hidden="true">
+        <span><kbd className="kbd">↑</kbd> <kbd className="kbd">↓</kbd> select</span>
+        <span><kbd className="kbd">Ctrl</kbd>+<kbd className="kbd">Space</kbd> reopen</span>
+        <span><kbd className="kbd">Esc</kbd> close</span>
+        <span className="suggest-enter">Enter → {chosen === null ? submitVerb : 'Insert'}</span>
+      </footer>
     </div>}
     {focused && error !== null && <span className="completion-error" role="status">Completions unavailable: {error}</span>}
   </div>;

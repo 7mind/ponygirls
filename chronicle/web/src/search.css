@@ -6,7 +6,7 @@
 .search-page{display:flex;flex-wrap:wrap;align-items:flex-start;column-gap:var(--space-3);padding:0 var(--gutter)}
 .search-editor,.search-editor>.expression-editor{display:contents}
 .search-editor .querybar,.search-bar{position:sticky;top:calc(var(--masthead-h) + var(--space-2));z-index:var(--z-sticky);margin-top:var(--space-3);margin-bottom:var(--space-2);outline:var(--space-3) solid var(--bg-surface)}
-.search-editor .querybar{flex:1 1 0;min-width:0}
+.search-editor .querybar{flex:1 1 0;min-width:0;z-index:var(--z-viewbar)}
 .search-bar{flex:none;align-self:stretch;background:var(--bg-surface);display:flex;align-items:center;gap:var(--space-2)}
 .search-bar .viewbar-meta{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .search-editor .filterbar{flex:0 0 100%}

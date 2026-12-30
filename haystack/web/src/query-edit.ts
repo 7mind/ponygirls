@@ -502,14 +502,33 @@ export function withDirectivePrefix(fragment: string, suggestions: readonly stri
   return [...suggestions.slice(0, at), DIRECTIVE_PREFIX, ...suggestions.slice(at)];
 }
 
-/** Inline detail shown beside `mode:` values (field descriptions are exposed via `suggestionTitle` tooltips). */
+/** Inline detail shown beside `mode:` values (field descriptions are exposed via `suggestionDescription`). */
 export function suggestionDetail(suggestion: string): string | null {
   const mode = directiveMode(suggestion);
   if (mode !== null) return DIRECTIVE_MODES.find((candidate) => candidate.mode === mode)!.detail;
   return null;
 }
 
+/** Semantic kind of a Haystack completion entry for badge styling. */
+export function suggestionKind(suggestion: string): "field" | "value" | "operator" {
+  if (/^(AND|OR|NOT|>=|<=|!=|=|>|<)$/i.test(suggestion)) return "operator";
+  if (suggestion.endsWith(":") || suggestion === "created-at" || suggestion === "modified-at" || suggestion === "exists" || suggestion === "field") return "field";
+  return "value";
+}
+
+/** Description line rendered beneath a suggestion label in `.query-suggest`. */
+export function suggestionDescription(suggestion: string): string | null {
+  const direct = suggestionDetail(suggestion) ?? FIELD_DETAILS[suggestion];
+  if (direct !== undefined) return direct;
+  const colon = suggestion.indexOf(":");
+  if (colon > 0) {
+    const fieldDesc = FIELD_DETAILS[suggestion.slice(0, colon + 1).toLowerCase()];
+    if (fieldDesc !== undefined) return fieldDesc;
+  }
+  return null;
+}
+
 /** Tooltip hint for fields, operators, and mode values. */
 export function suggestionTitle(suggestion: string): string | undefined {
-  return suggestionDetail(suggestion) ?? FIELD_DETAILS[suggestion];
+  return suggestionDescription(suggestion) ?? undefined;
 }

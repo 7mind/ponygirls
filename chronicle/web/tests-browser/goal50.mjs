@@ -85,16 +85,16 @@ try {
     // Paused: the Archive's own delayed application of a draft (350 ms) does not run, so a search below is Enter's.
     await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 1000));
     const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }), listbox = page.getByRole('listbox', { name: 'Expression suggestions', exact: true }), options = listbox.getByRole('option');
-    const selected = () => listbox.locator('[role="option"][aria-selected="true"] .suggest-label').allTextContents(), legend = () => listbox.locator('.expression-hints-foot').textContent();
+    const selected = () => listbox.locator('[role="option"][aria-selected="true"] .suggest-label').allTextContents(), legend = () => page.locator('.expression-hints-foot .suggest-enter').textContent();
     const offered = async (text, labels) => { await input.fill(text); await page.clock.runFor(200); await page.waitForFunction(expected => JSON.stringify([...document.querySelectorAll('[role="listbox"][aria-label="Expression suggestions"] [role="option"] .suggest-label')].map(option => option.textContent)) === JSON.stringify(expected), labels); };
     // After a space nothing of the next term is typed: fields and operators are offered, none is preselected, Enter searches.
     await offered('test ', ['AND', 'NOT', 'OR', 'after', 'agent']);
-    assert.deepEqual(await selected(), []); assert.equal(await input.getAttribute('aria-activedescendant'), null, 'an empty term preselects nothing'); assert.equal(await legend(), '↑↓ select · Enter search · Ctrl+Space hints · Escape close');
+    assert.deepEqual(await selected(), []); assert.equal(await input.getAttribute('aria-activedescendant'), null, 'an empty term preselects nothing'); assert.equal(await legend(), 'Enter → Search');
     await input.press('Enter'); await fixture.waitUntil(() => archiveExpressions(fixture).at(-1) === 'test ', 'Enter did not search the text as typed');
     assert.equal(await input.inputValue(), 'test '); assert.equal(await listbox.count(), 0, 'the submission closes the suggestions');
     // The arrows choose among hints that are not preselected: up from the bottom, down from the top.
     await input.fill(''); await offered('test ', ['AND', 'NOT', 'OR', 'after', 'agent']);
-    await input.press('ArrowUp'); assert.deepEqual(await selected(), ['agent']); assert.equal(await input.getAttribute('aria-activedescendant'), await options.last().getAttribute('id')); assert.equal(await legend(), '↑↓ select · Enter insert · Ctrl+Space hints · Escape close');
+    await input.press('ArrowUp'); assert.deepEqual(await selected(), ['agent']); assert.equal(await input.getAttribute('aria-activedescendant'), await options.last().getAttribute('id')); assert.equal(await legend(), 'Enter → Insert');
     await input.press('ArrowDown'); assert.deepEqual(await selected(), ['AND']); await input.press('Enter'); assert.equal(await input.inputValue(), 'test AND');
     // A value, or an operator, that is complete as typed is searched, although a longer value is offered beside it.
     for (const [text, labels] of [['status:failed', ['failed']], ['status:FAILED', ['failed']], ['tag:arch', ['arch', 'architecture']]]) {

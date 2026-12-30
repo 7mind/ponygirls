@@ -285,7 +285,7 @@ try {
     assert.equal(await counter(page).innerText(), "Query not applied · 3 loaded");
     await input(page).fill("mo");
     await options.nth(2).waitFor();
-    assert.deepEqual(await options.allInnerTexts(), ["modified-by:", "modified-at", "mode:"], "mode: joins the server's field names for a beginning of it");
+    assert.deepEqual(await options.locator(".suggest-label").allInnerTexts(), ["modified-by:", "modified-at", "mode:"], "mode: joins the server's field names for a beginning of it");
     await input(page).fill("deploy MODE:Hybrid");
     // The suggestions of the token at the caret lie over the shortcut row: they are dismissed first.
     await options.nth(2).waitFor();

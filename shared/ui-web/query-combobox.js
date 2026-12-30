@@ -209,17 +209,22 @@ export function measureCaretAnchor(inputEl, containerEl, popupEl, tokenStartUtf1
  * Computes available viewport height below vs above `anchorEl`, flips `popupEl` above when needed,
  * and sets `--suggest-max-h` via CSSOM so the listbox always scrolls inside the viewport.
  */
-export function positionPopupVertical(popupEl, anchorEl, { maxHeight = 320, gap = 4, margin = 12 } = {}) {
+export function positionPopupVertical(popupEl, anchorEl, { maxHeight = 248, gap = 4, margin = 12 } = {}) {
   if (!popupEl || !anchorEl) return 'below';
   const view = anchorEl.ownerDocument?.defaultView;
   if (!view) return 'below';
   const rect = anchorEl.getBoundingClientRect();
   const zoom = anchorEl.clientWidth > 0 ? (rect.width / anchorEl.clientWidth) : 1;
   const viewHeight = view.innerHeight / zoom;
+  const headEl = popupEl.querySelector('.suggest-head');
+  const footEl = popupEl.querySelector('footer, .suggest-foot');
+  const chromeHeight = (headEl ? headEl.getBoundingClientRect().height / zoom : 0)
+    + (footEl ? footEl.getBoundingClientRect().height / zoom : 0);
   const spaceBelow = Math.max(0, viewHeight - (rect.bottom / zoom) - gap - margin);
   const spaceAbove = Math.max(0, (rect.top / zoom) - gap - margin);
-  const flipAbove = spaceBelow < 160 && spaceAbove > spaceBelow;
-  const available = Math.max(120, Math.min(maxHeight, Math.floor(flipAbove ? spaceAbove : spaceBelow)));
+  const flipAbove = spaceBelow < 160 + chromeHeight && spaceAbove > spaceBelow;
+  const space = flipAbove ? spaceAbove : spaceBelow;
+  const available = Math.max(100, Math.min(maxHeight, Math.floor(space - chromeHeight)));
   popupEl.style.setProperty('--suggest-max-h', `${available}px`);
   if (flipAbove) popupEl.setAttribute('data-placement', 'above');
   else popupEl.removeAttribute('data-placement');

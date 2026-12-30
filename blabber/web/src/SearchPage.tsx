@@ -151,6 +151,7 @@ interface Suggestion {
 
 interface CompletionSite {
   readonly kind: "field" | "value";
+  readonly field?: TermName;
   readonly start: number;
   readonly end: number;
   readonly query: string;
@@ -249,7 +250,7 @@ function computeCompletions(
     description: entry.description,
     appendSpace: true,
   }));
-  return { kind: "value", start, end, query: lower, items };
+  return { kind: "value", field: name as TermName, start, end, query: lower, items };
 }
 
 /** Re-renders every second while `until` lies ahead (a wait shown in seconds). */
@@ -523,10 +524,15 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
           onClick={() => { setDraft(""); setCaret(0); setSuggestOpen(false); setManualOpen(false); setEscapeArmed(false); field.current?.focus(); }}><UiIcon name="x" small /></button>}
         <button className="btn btn-primary" type="submit" disabled={disabled}>Search</button>
         {popupShown && site !== null && <div ref={popupRef} className="query-suggest">
+          <div className="suggest-head">
+            <span>{site.kind === "value" && site.field !== undefined ? `${site.field}: values` : "Search filters"}</span>
+            <span>{`${items.length} ${items.length === 1 ? "option" : "options"}`}</span>
+          </div>
           <ul ref={listRef} role="listbox" id={listId} aria-label="Query suggestions">
             {items.map((item, index) => {
               const parts = highlightMatchParts(item.label, site.query);
-              return <li key={item.insertText} id={`${listId}-opt-${index}`} role="option" aria-selected={active === index}
+              const kind = site.kind === "value" ? "value" : "field";
+              return <li key={item.insertText} id={`${listId}-opt-${index}`} role="option" aria-label={item.label} aria-selected={active === index}
                 onMouseMove={(event) => { if (hoverIntent.current.shouldActivate(event.clientX, event.clientY)) setActive(index); }}
                 onPointerDown={(event) => {
                   if (!isPrimaryPointerEvent(event)) return;
@@ -537,14 +543,17 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
                   <span className="suggest-label">{parts.map((part, pIndex) => part.match ? <mark key={pIndex}>{part.text}</mark> : <Fragment key={pIndex}>{part.text}</Fragment>)}</span>
                   <span className="suggest-desc">{item.description}</span>
                 </span>
+                <span className="suggest-meta">
+                  <span className="suggest-kind" data-kind={kind}>{kind}</span>
+                </span>
               </li>;
             })}
           </ul>
-          <footer>
-            <span><kbd className="kbd">↑↓</kbd> move</span>
-            <span><kbd className="kbd">Tab</kbd> accept</span>
-            <span><kbd className="kbd">⏎</kbd> {active !== null ? "accept" : "search"}</span>
+          <footer className="suggest-foot" aria-hidden="true">
+            <span><kbd className="kbd">↑</kbd> <kbd className="kbd">↓</kbd> select</span>
+            <span><kbd className="kbd">Ctrl</kbd>+<kbd className="kbd">Space</kbd> reopen</span>
             <span><kbd className="kbd">Esc</kbd> close</span>
+            <span className="suggest-enter">Enter → {active !== null ? "Insert" : "Search"}</span>
           </footer>
         </div>}
       </div>

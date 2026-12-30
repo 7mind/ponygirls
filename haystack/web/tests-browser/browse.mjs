@@ -576,7 +576,7 @@ try {
     await page.getByRole("option", { name: "type:fact", exact: true }).waitFor();
     const options = page.getByRole("option");
     assert.ok(await options.count() > 1);
-    const second = await options.nth(1).textContent();
+    const second = await options.nth(1).locator(".suggest-label").textContent();
     assert.match(second, /^type:.+/);
     const secondId = await options.nth(1).getAttribute("id");
     await input.press("ArrowDown");
@@ -713,16 +713,16 @@ try {
     const input = query(page);
     const listbox = page.getByRole("listbox", { name: "Query suggestions" });
     const options = listbox.getByRole("option");
-    const selected = () => listbox.locator('[role="option"][aria-selected="true"]').allTextContents();
+    const selected = () => listbox.locator('[role="option"][aria-selected="true"] .suggest-label').allTextContents();
     /** What the popup's key legend says Enter does. */
-    const enterDoes = () => list(page).locator(".query-suggest footer > span").nth(1).textContent();
+    const enterDoes = () => list(page).locator(".query-suggest .suggest-enter").textContent();
     const analyzed = (text) => page.waitForRequest((request) => request.url().endsWith("/api/v1/find-analyze") && request.postDataJSON().query === text);
     // "ui" begins no field and no operator: the keys that contain it are offered and none of them is preselected.
     await input.fill("ui");
     await page.getByRole("option", { name: 'id:"ui:note"', exact: true }).waitFor();
     assert.equal(await input.getAttribute("aria-activedescendant"), null, "plain text preselects nothing");
     assert.deepEqual(await selected(), []);
-    assert.equal(await enterDoes(), "Enter search");
+    assert.equal(await enterDoes(), "Enter → Search");
     let submitted = analyzed("ui");
     await input.press("Enter");
     await submitted;
@@ -745,8 +745,8 @@ try {
     assert.equal(await input.getAttribute("aria-activedescendant"), await options.last().getAttribute("id"));
     await input.press("ArrowDown");
     assert.equal(await input.getAttribute("aria-activedescendant"), await options.first().getAttribute("id"));
-    assert.equal(await enterDoes(), "Enter insert");
-    const first = await options.first().textContent();
+    assert.equal(await enterDoes(), "Enter → Insert");
+    const first = await options.first().locator(".suggest-label").textContent();
     await input.press("Enter");
     assert.equal(await input.inputValue(), `${first} `, "Enter inserts the suggestion the reader chose");
     // A term that is complete as typed is searched immediately.
@@ -763,14 +763,14 @@ try {
     assert.deepEqual(await selected(), []);
     await input.fill("type:t");
     await page.getByRole("option", { name: "type:todo", exact: true }).waitFor();
-    assert.deepEqual(await options.allTextContents(), ["type:todo"], "the server prefix-filters values of the field");
+    assert.deepEqual(await options.locator(".suggest-label").allTextContents(), ["type:todo"], "the server prefix-filters values of the field");
     assert.deepEqual(await selected(), ["type:todo"]);
     await input.press("Enter");
     assert.equal(await input.inputValue(), "type:todo ");
     // A field prefix offers its values, not itself, and preselects the first of them.
     await input.fill("type:");
     await page.getByRole("option", { name: "type:fact", exact: true }).waitFor();
-    assert.deepEqual(await options.allTextContents(), ["type:fact", "type:todo"]);
+    assert.deepEqual(await options.locator(".suggest-label").allTextContents(), ["type:fact", "type:todo"]);
     assert.deepEqual(await selected(), ["type:fact"]);
     // The caret inside a term: the field's own prefix is offered and would replace the whole term. Enter searches the term.
     await input.fill("type:fact");
@@ -791,7 +791,7 @@ try {
     const input = query(page);
     const listbox = page.getByRole("listbox", { name: "Query suggestions" });
     const options = listbox.getByRole("option");
-    const shown = (texts) => page.waitForFunction((expected) => JSON.stringify([...document.querySelectorAll('[role="listbox"][aria-label="Query suggestions"] [role="option"]')]
+    const shown = (texts) => page.waitForFunction((expected) => JSON.stringify([...document.querySelectorAll('[role="listbox"][aria-label="Query suggestions"] [role="option"] .suggest-label')]
       .map((option) => option.textContent)) === JSON.stringify(expected), texts);
     await input.fill("type:");
     await page.clock.runFor(250);
@@ -800,7 +800,7 @@ try {
     // The next key: no time has passed and no answer has come, and the list has not gone.
     await input.press("t");
     assert.equal(await input.inputValue(), "type:t");
-    assert.deepEqual(await options.allTextContents(), ["type:fact", "type:todo"], "the earlier suggestions stay in place");
+    assert.deepEqual(await options.locator(".suggest-label").allTextContents(), ["type:fact", "type:todo"], "the earlier suggestions stay in place");
     assert.equal(await listbox.getAttribute("aria-busy"), "true");
     assert.equal(await input.getAttribute("aria-activedescendant"), null, "a suggestion for an earlier text is not preselected");
     await input.press("ArrowDown");
@@ -822,7 +822,7 @@ try {
     await input.press("z");
     await input.press("Backspace");
     assert.equal(await input.inputValue(), "type:");
-    assert.deepEqual(await options.allTextContents(), ["type:fact", "type:todo"]);
+    assert.deepEqual(await options.locator(".suggest-label").allTextContents(), ["type:fact", "type:todo"]);
     assert.equal(await input.getAttribute("aria-activedescendant"), null, "the earlier choice does not come back with the earlier text");
     assert.equal(await listbox.getAttribute("aria-busy"), "true");
     await page.clock.runFor(250);

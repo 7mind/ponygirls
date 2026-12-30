@@ -20,13 +20,25 @@ function expressionInput(input, popup, change, compositionChange, getOptions) {
   let composing = false, hints = [], choice = null, dismissed = null, escapeArmed = false;
   const hoverIntent = createHoverIntent(3);
   const stamp = () => JSON.stringify([input.value,input.selectionStart,input.selectionEnd]);
+  const headEl = document.createElement('div');
+  headEl.className = 'suggest-head';
+  const headTitleEl = document.createElement('span');
+  const headCountEl = document.createElement('span');
+  headEl.append(headTitleEl, headCountEl);
   const listEl = document.createElement('div');
   listEl.setAttribute('role', 'listbox');
   listEl.setAttribute('aria-label', 'Expression suggestions');
   const footEl = document.createElement('footer');
+  footEl.className = 'suggest-foot';
   footEl.setAttribute('aria-hidden', 'true');
+  const kbd = (t) => { const k = document.createElement('kbd'); k.className = 'kbd'; k.textContent = t; return k; };
+  const sMove = document.createElement('span'); sMove.append(kbd('↑'), ' ', kbd('↓'), ' select');
+  const sOpen = document.createElement('span'); sOpen.append(kbd('Ctrl'), '+', kbd('Space'), ' reopen');
+  const sEsc = document.createElement('span'); sEsc.append(kbd('Esc'), ' close');
+  const sEnter = document.createElement('span'); sEnter.className = 'suggest-enter';
+  footEl.append(sMove, sOpen, sEsc, sEnter);
   function updateFooter() {
-    footEl.textContent = '↑↓ select · Enter ' + (choice === null ? 'search' : 'insert') + ' · Ctrl+Space hints · Esc close';
+    sEnter.textContent = 'Enter → ' + (choice === null ? 'Search' : 'Insert');
   }
   function close() {
     hints = []; choice = null; listEl.replaceChildren(); popup.replaceChildren(); popup.hidden = true;
@@ -53,14 +65,29 @@ function expressionInput(input, popup, change, compositionChange, getOptions) {
     for (const [index,hint] of hints.entries()) {
       const option = document.createElement('div'); option.id = popup.id+'-'+index;
       option.setAttribute('role','option');
+      const main = document.createElement('div'); main.className = 'suggest-main';
       const label = document.createElement('span'); label.className = 'suggest-label';
       for (const part of highlightMatchParts(hint.label, matchNeedle)) {
         if (part.match) { const m = document.createElement('mark'); m.textContent = part.text; label.append(m); }
         else label.append(document.createTextNode(part.text));
       }
-      const detail = document.createElement('small');
-      detail.textContent = hint.scope ? hint.scope + ' · ' + hint.detail : hint.detail;
-      option.append(label, detail);
+      main.append(label);
+      if (hint.detail) {
+        const desc = document.createElement('div'); desc.className = 'suggest-desc';
+        desc.textContent = hint.detail;
+        main.append(desc);
+      }
+      const meta = document.createElement('div'); meta.className = 'suggest-meta';
+      if (hint.scope) {
+        const scopePill = document.createElement('small'); scopePill.className = 'suggest-kind';
+        scopePill.dataset.kind = 'scope'; scopePill.textContent = hint.scope;
+        meta.append(scopePill);
+      }
+      const kindPill = document.createElement('small'); kindPill.className = 'suggest-kind';
+      const kind = hint.kind === 'field' ? 'field' : 'value';
+      kindPill.dataset.kind = kind; kindPill.textContent = kind;
+      meta.append(kindPill);
+      option.append(main, meta);
       option.addEventListener('mousedown', event => { if (isPrimaryPointerEvent(event)) event.preventDefault(); });
       option.addEventListener('mousemove', event => {
         if (hoverIntent.shouldActivate(event.clientX, event.clientY) && choice !== index) select(index, false);
@@ -69,7 +96,10 @@ function expressionInput(input, popup, change, compositionChange, getOptions) {
       listEl.append(option);
     }
     if (hints.length) {
-      popup.replaceChildren(listEl, footEl);
+      const fieldMatch = hints[0].kind !== 'field' ? /([a-z][a-z0-9-]*):\s*$/i.exec(input.value.slice(0, hints[0].start)) : null;
+      headTitleEl.textContent = fieldMatch ? (fieldMatch[1].toLowerCase() + ': values') : 'Filter fields';
+      headCountEl.textContent = hints.length + (hints.length === 1 ? ' option' : ' options');
+      popup.replaceChildren(headEl, listEl, footEl);
       popup.hidden = false;
       input.setAttribute('aria-expanded','true');
       const bar = input.closest('.querybar');
