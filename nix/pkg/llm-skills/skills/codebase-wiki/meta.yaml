@@ -1,0 +1,16 @@
+name: codebase-wiki
+description: >-
+  Produce a wiki of a software product (what each component is, offers, owns,
+  how it behaves and is deployed) from its codebase, so that pages are
+  complete and true, not only well packaged. Use when asked to write, rewrite
+  or audit architecture or reference documentation of a codebase, or when
+  such documentation was rejected as shallow or misleading. Not for guides,
+  tutorials, runbooks, generated API reference, a README, comments in code or
+  the design of a planned change. Separates three jobs per unit: a scout
+  builds an evidenced inventory and check lists from production source, a
+  writer who never opens the source writes from it, a reviewer builds its own
+  lists from source first and compares. Covers the owner's bar and decision
+  boundaries, denominators and exclusions, the content standard, plan review,
+  the pilot unit, the mechanical gate, system pages, the three-lens review of
+  the whole, the compiled site and the defect list. Grants no commit, push or
+  owner-decision authority.
