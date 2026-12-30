@@ -103,6 +103,7 @@ export function Overview({ user, snapshots, usage, refreshKey = '' }: { user: Us
     {summaryResource.error !== null && <Notice>Owner summary unavailable: {summaryResource.error}</Notice>}
     {staleResource.error !== null && <Notice>Stale collector count unavailable: {staleResource.error}</Notice>}
     {unreportedResource.error !== null && <Notice>Unreported collector count unavailable: {unreportedResource.error}</Notice>}
+    <IndexingPipeline ownerId={user.id} refreshKey={refreshKey}/>
     <div className="tiles activity-tiles">
       <Tile label="Archive HEADs" value={summary === null ? null : summary.archiveHeads} note="conversations you own" link={archiveWith(user.id, null)} variant=""/>
       <Tile label="Without target job" value={summary === null ? null : summary.headsWithoutTargetJob} note="unscheduled · not Queued" link={archiveWith(user.id, 'unscheduled')} variant={summary !== null && summary.headsWithoutTargetJob > 0n ? 'tile-warn' : ''}/>
@@ -129,6 +130,5 @@ export function Overview({ user, snapshots, usage, refreshKey = '' }: { user: Us
       <CollectorsCard summary={summary} stale={stale} unreported={unreportedResource.meta}/>
       <UsageCard usage={usage}/>
     </div>
-    <IndexingPipeline ownerId={user.id} refreshKey={refreshKey}/>
   </section>;
 }

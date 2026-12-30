@@ -111,19 +111,18 @@ private[chronicle] object IndexingProgressReader {
       targetProfile, targetProfile, owner,
     )(r => (r.getLong(1), r.getLong(2))).getOrElse((0L, 0L))
 
-    // 5b. Tagging coverage among this owner's published current-profile passages
-    val (totalPassages, taggedPassages, totalTags) = Sql.one(
+    // 5b. Tagging coverage among this owner's published current-profile generations (indexed ch_generation_tags, no JSONB scan)
+    val (taggedGenerations, totalTags) = Sql.one(
       c,
       """SELECT
-        |  count(*)::bigint AS total_passages,
-        |  count(*) FILTER (WHERE jsonb_array_length(coalesce(pp.value->'tags', '[]'::jsonb)) > 0)::bigint AS tagged_passages,
-        |  coalesce(sum(jsonb_array_length(coalesce(pp.value->'tags', '[]'::jsonb))), 0)::bigint AS total_tags
+        |  count(DISTINCT gt.generation)::bigint AS tagged_generations,
+        |  count(gt.tag)::bigint AS total_tags
         |FROM ch_sources s
         |JOIN ch_generations g ON g.id = s.published AND g.profile = ?
-        |JOIN ch_problem_passages pp ON pp.generation = g.id
+        |JOIN ch_generation_tags gt ON gt.generation = g.id
         |WHERE s.owner = ? AND NOT s.tombstone""".stripMargin,
       targetProfile, owner,
-    )(r => (r.getLong(1), r.getLong(2), r.getLong(3))).getOrElse((0L, 0L, 0L))
+    )(r => (r.getLong(1), r.getLong(2))).getOrElse((0L, 0L))
 
     // 6. Grouped head-job failures
     val failures = Sql.rows(
@@ -171,8 +170,8 @@ private[chronicle] object IndexingProgressReader {
         "activeJobs" -> Json.arr(activeJobs*),
       ),
       "tagging" -> Json.obj(
-        "totalPassages" -> Json.fromLong(totalPassages),
-        "taggedPassages" -> Json.fromLong(taggedPassages),
+        "totalPassages" -> Json.fromLong(embeddedPieces),
+        "taggedSessions" -> Json.fromLong(taggedGenerations),
         "totalTags" -> Json.fromLong(totalTags),
       ),
       "embedding" -> Json.obj(

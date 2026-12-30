@@ -54,7 +54,7 @@ export interface IndexingProgressData {
   };
   readonly tagging: {
     readonly totalPassages: number;
-    readonly taggedPassages: number;
+    readonly taggedSessions: number;
     readonly totalTags: number;
   };
   readonly embedding: {
@@ -202,7 +202,7 @@ export function IndexingPipeline({ ownerId, refreshKey }: { ownerId: string; ref
               <dt>Index profile</dt><dd className="mono xs">{annotation.profileIdentity}</dd>
               <dt>Tag coverage</dt>
               <dd className="small">
-                <strong>{tagging.taggedPassages.toLocaleString()}</strong> / {tagging.totalPassages.toLocaleString()} passages tagged ({pct(tagging.taggedPassages, tagging.totalPassages)}) · {tagging.totalTags.toLocaleString()} tags
+                <strong>{tagging.taggedSessions.toLocaleString()}</strong> / {sessions.indexedCurrent.toLocaleString()} indexed sessions tagged ({pct(tagging.taggedSessions, sessions.indexedCurrent)}) · {tagging.totalTags.toLocaleString()} tags across {tagging.totalPassages.toLocaleString()} passages
               </dd>
             </dl>
             {annotation.provenance.length > 0 && (
