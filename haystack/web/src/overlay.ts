@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { bindOutsideDismiss, clampAnchoredPanel, focusFirstMenuItem, handleMenuKeydown } from "ui-web/overlay-menu.js";
 
 export interface Overlay {
   readonly open: boolean;
@@ -22,20 +23,12 @@ export function useOverlay(): Overlay {
   }, []);
   useEffect(() => {
     if (!open) return;
-    const outside = (target: EventTarget | null) => !(target instanceof Node) || anchor.current === null || !anchor.current.contains(target);
-    const pointer = (event: PointerEvent) => { if (outside(event.target)) close(false); };
-    const focus = (event: FocusEvent) => { if (event.target !== null && outside(event.target)) close(false); };
-    const key = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); close(true); } };
     const navigated = () => close(false);
     window.addEventListener("hashchange", navigated);
-    document.addEventListener("pointerdown", pointer);
-    document.addEventListener("focusin", focus);
-    document.addEventListener("keydown", key);
+    const unbind = bindOutsideDismiss(anchor.current, (reason) => close(reason === "escape"));
     return () => {
       window.removeEventListener("hashchange", navigated);
-      document.removeEventListener("pointerdown", pointer);
-      document.removeEventListener("focusin", focus);
-      document.removeEventListener("keydown", key);
+      unbind();
     };
   }, [open, close]);
   const show = useCallback(() => {
@@ -46,22 +39,18 @@ export function useOverlay(): Overlay {
   return { open, anchor, trigger, toggle: () => setOpen((value) => !value), show, close };
 }
 
-const MENU_ITEMS = '[role="menuitem"], [role="menuitemradio"]';
-
 /** Moves focus between the items of an open `role="menu"` with the arrow, Home and End keys. */
 export function menuKeys(event: KeyboardEvent<HTMLElement>): void {
-  const items = [...event.currentTarget.querySelectorAll<HTMLElement>(MENU_ITEMS)];
-  const current = items.findIndex((item) => item === document.activeElement);
-  const next = event.key === "ArrowDown" ? (current + 1) % items.length : event.key === "ArrowUp" ? (current - 1 + items.length) % items.length :
-    event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : null;
-  if (next === null || items.length === 0) return;
-  event.preventDefault();
-  items[next]!.focus();
+  if (event.key === "Escape" || event.key === "Tab") return;
+  handleMenuKeydown(event, event.currentTarget);
 }
 
-/** Focuses the checked item of a menu that just opened, else its first item. */
+/** Clamps and focuses the checked item of a menu that just opened, else its first visible item. */
 export function focusMenu(menu: HTMLElement | null): void {
   if (menu === null) return;
-  const target = menu.querySelector<HTMLElement>('[aria-checked="true"]') ?? menu.querySelector<HTMLElement>(MENU_ITEMS);
+  const anchor = menu.closest<HTMLElement>(".anchor");
+  if (anchor !== null) clampAnchoredPanel(menu, anchor);
+  const target = menu.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"], [aria-checked="true"]');
   if (target !== null) target.focus();
+  else focusFirstMenuItem(menu);
 }

@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
-import { clampAnchoredPanel, DEFAULT_MENU_SELECTOR, focusFirstMenuItem, handleMenuKeydown } from 'ui-web/overlay-menu.js';
+import { bindOutsideDismiss, clampAnchoredPanel, DEFAULT_MENU_SELECTOR, focusFirstMenuItem, handleMenuKeydown } from 'ui-web/overlay-menu.js';
 import './popover.css';
 
 export function closePopovers() {
@@ -36,10 +36,11 @@ export function Anchored({ className, buttonClassName, buttonState, label, ariaL
   }, [open]);
   useEffect(() => {
     if (!open) return;
-    const outside = (event: PointerEvent) => { if (event.target instanceof Node && !anchor.current!.contains(event.target)) setOpen(false); };
-    document.addEventListener('pointerdown', outside, true);
     if (panel === 'menu') focusFirstMenuItem(panelRef.current, MENU_ITEM);
-    return () => document.removeEventListener('pointerdown', outside, true);
+    return bindOutsideDismiss(anchor.current, reason => {
+      setOpen(false);
+      if (reason === 'escape') trigger.current?.focus();
+    });
   }, [open, panel]);
   function keyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (!open) return;

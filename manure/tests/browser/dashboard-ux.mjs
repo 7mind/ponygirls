@@ -324,6 +324,10 @@ await check("caret-aware completion supports keyboard, pointer, dismissal and IM
   assert.equal(await query.inputValue(),'text:"kept literal" access:public sort:name');
   assert.equal(await page.evaluate(()=>document.querySelector('#filter-text').selectionStart),33);
   assert.equal(await page.evaluate(()=>document.activeElement.id),'filter-text');
+  await query.fill('ac');
+  await page.locator('#query-suggestions [role=option]').first().waitFor();
+  await query.press('Tab');
+  assert.equal(await query.inputValue(),'access:');
   await query.fill('ac'); await query.press('Escape');
   assert.equal(await popup.isVisible(),false); assert.equal(await query.inputValue(),'ac');
   await query.press('Tab'); assert.notEqual(await page.evaluate(()=>document.activeElement.id),'filter-text');

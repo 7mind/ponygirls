@@ -18,8 +18,8 @@ import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js"
 import type { SearchHit } from "@ponygirls/blabber-api/blabber/api/SearchHit.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 import {
-  createHoverIntent, highlightMatchParts, isComposingEvent, isPrimaryPointerEvent, measureCaretAnchor,
-  moveActiveIndex, nextEscapeAction, positionPopupVertical, preselectedIndex, scrollOptionIntoView,
+  createHoverIntent, formatEnterAction, formatOptionCount, handleComboboxKeydown, highlightMatchParts,
+  isPrimaryPointerEvent, measureCaretAnchor, positionPopupVertical, preselectedIndex, scrollOptionIntoView,
 } from "ui-web/query-combobox.js";
 import { UiIcon } from "./Masthead.tsx";
 import { useOverlay } from "./overlay.ts";
@@ -397,65 +397,34 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
   const submitForm = (event: FormEvent) => { event.preventDefault(); if (!disabled && !composing.current) submit(draft); };
 
   const onInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (isComposingEvent(event, composing.current)) return;
-    if (event.key === " " && event.ctrlKey && !event.altKey && !event.metaKey) {
-      event.preventDefault();
-      setCaret(event.currentTarget.selectionEnd ?? draft.length);
-      setSuggestOpen(true);
-      setManualOpen(true);
-      setEscapeArmed(false);
-      return;
-    }
-    if (popupShown) {
-      if (event.key === "ArrowDown") {
-        event.preventDefault();
-        setActive((prev) => moveActiveIndex(prev, 1, items));
-        return;
-      }
-      if (event.key === "ArrowUp") {
-        event.preventDefault();
-        setActive((prev) => moveActiveIndex(prev, -1, items));
-        return;
-      }
-      if (event.key === "Tab" && items.length > 0) {
-        event.preventDefault();
-        acceptSuggestion(items[active ?? 0]!);
-        return;
-      }
-      if (event.key === "Enter" && active !== null && items[active] !== undefined) {
-        event.preventDefault();
-        acceptSuggestion(items[active]!);
-        return;
-      }
-    } else if (event.key === "ArrowDown" && !event.altKey && !event.ctrlKey && !event.metaKey) {
-      const nextSite = computeCompletions(draft, event.currentTarget.selectionEnd ?? draft.length, rooms, account, search.capabilities, true);
-      if (nextSite !== null && nextSite.items.length > 0) {
-        event.preventDefault();
-        setCaret(event.currentTarget.selectionEnd ?? draft.length);
+    const caretPos = event.currentTarget.selectionEnd ?? draft.length;
+    const canReopen = !popupShown && (() => {
+      const nextSite = computeCompletions(draft, caretPos, rooms, account, search.capabilities, true);
+      return nextSite !== null && nextSite.items.length > 0;
+    })();
+    const res = handleComboboxKeydown(event, {
+      composing: composing.current,
+      open: popupShown,
+      fresh: true,
+      items,
+      active,
+      hasTypedPrefix: site !== null && site.query.length > 0,
+      hasText: draft.length > 0,
+      escapeArmed,
+      canReopenOnArrowDown: canReopen,
+      onManualOpen: () => {
+        setCaret(caretPos);
         setSuggestOpen(true);
         setManualOpen(true);
-        return;
-      }
-    }
-    if (event.key === "Escape") {
-      const action = nextEscapeAction(popupShown, draft.length > 0, escapeArmed);
-      if (action === "dismiss") {
-        event.preventDefault();
-        setSuggestOpen(false);
-        setManualOpen(false);
         setEscapeArmed(false);
-      } else if (action === "arm") {
-        event.preventDefault();
-        setEscapeArmed(true);
-      } else if (action === "clear") {
-        event.preventDefault();
-        setDraft("");
-        setCaret(0);
-        setEscapeArmed(false);
-      }
-      return;
-    }
-    if (escapeArmed) setEscapeArmed(false);
+      },
+      onMove: (next) => setActive(next),
+      onAccept: (index) => { if (items[index] !== undefined) acceptSuggestion(items[index]!); },
+      onDismiss: () => { setSuggestOpen(false); setManualOpen(false); setEscapeArmed(false); },
+      onArmEscape: () => setEscapeArmed(true),
+      onClear: () => { setDraft(""); setCaret(0); setEscapeArmed(false); },
+    });
+    if (!res.handled && escapeArmed) setEscapeArmed(false);
   };
   /** A scope button edited the draft: a search already made (or refused) runs again with the draft as it then stands,
    * as Enter does. */
@@ -526,7 +495,7 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
         {popupShown && site !== null && <div ref={popupRef} className="query-suggest">
           <div className="suggest-head">
             <span>{site.kind === "value" && site.field !== undefined ? `${site.field}: values` : "Search filters"}</span>
-            <span>{`${items.length} ${items.length === 1 ? "option" : "options"}`}</span>
+            <span>{formatOptionCount(items.length)}</span>
           </div>
           <ul ref={listRef} role="listbox" id={listId} aria-label="Query suggestions">
             {items.map((item, index) => {
@@ -551,9 +520,9 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
           </ul>
           <footer className="suggest-foot" aria-hidden="true">
             <span><kbd className="kbd">↑</kbd> <kbd className="kbd">↓</kbd> select</span>
-            <span><kbd className="kbd">Ctrl</kbd>+<kbd className="kbd">Space</kbd> reopen</span>
+            <span><kbd className="kbd">Tab</kbd> complete</span>
             <span><kbd className="kbd">Esc</kbd> close</span>
-            <span className="suggest-enter">Enter → {active !== null ? "Insert" : "Search"}</span>
+            <span className="suggest-enter">{formatEnterAction(active !== null, "Search")}</span>
           </footer>
         </div>}
       </div>

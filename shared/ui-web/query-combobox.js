@@ -126,6 +126,115 @@ export function nextEscapeAction(open, hasText, armed) {
 }
 
 /**
+ * Resolves which suggestion index `Tab` should complete:
+ * - If an enabled option is already active (`active !== null`), complete it.
+ * - Else if the user has typed a non-empty token prefix (`hasTypedPrefix`), complete the first enabled option.
+ * - Otherwise return `null` so `Tab` on an empty/whitespace site moves focus naturally without trapping keyboard navigation.
+ */
+export function resolveTabAcceptIndex(items, active, hasTypedPrefix) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  if (typeof active === 'number' && Number.isInteger(active) && active >= 0 && active < items.length) {
+    if (!(items[active] && items[active].disabled === true)) return active;
+  }
+  if (!hasTypedPrefix) return null;
+  const first = items.findIndex(item => !(item && item.disabled === true));
+  return first >= 0 ? first : null;
+}
+
+/**
+ * Unified keyboard dispatcher for query comboboxes across all tools:
+ * IME guard, Ctrl+Space manual hints, two-stage Escape, ArrowDown reopen, ArrowUp/Down wrap,
+ * Tab completion (never hijacking Shift+Tab or empty-prefix Tab), and safe Enter (insert only when active & fresh).
+ */
+export function handleComboboxKeydown(event, ctx) {
+  if (!event || !ctx) return { handled: false, action: 'noop' };
+  if (isComposingEvent(event, Boolean(ctx.composing))) {
+    if (event.key === 'Enter') event.preventDefault();
+    return { handled: true, action: 'ime' };
+  }
+  const open = Boolean(ctx.open);
+  const fresh = ctx.fresh !== false;
+  const items = Array.isArray(ctx.items) ? ctx.items : [];
+  const active = typeof ctx.active === 'number' && Number.isInteger(ctx.active) && ctx.active >= 0 && ctx.active < items.length
+    ? ctx.active
+    : null;
+
+  if (event.key === ' ' && event.ctrlKey && !event.altKey && !event.metaKey) {
+    event.preventDefault();
+    ctx.onManualOpen?.();
+    return { handled: true, action: 'manual-open' };
+  }
+  if (event.key === 'Escape') {
+    const action = nextEscapeAction(open, Boolean(ctx.hasText), Boolean(ctx.escapeArmed));
+    if (action === 'dismiss') {
+      event.preventDefault();
+      event.stopPropagation?.();
+      ctx.onDismiss?.();
+      return { handled: true, action: 'dismiss' };
+    }
+    if (action === 'clear') {
+      event.preventDefault();
+      event.stopPropagation?.();
+      ctx.onClear?.();
+      return { handled: true, action: 'clear' };
+    }
+    if (action === 'arm') {
+      event.preventDefault();
+      event.stopPropagation?.();
+      ctx.onArmEscape?.();
+      return { handled: true, action: 'arm' };
+    }
+    return { handled: false, action: 'noop' };
+  }
+  if (!open && event.key === 'ArrowDown' && ctx.canReopenOnArrowDown) {
+    event.preventDefault();
+    ctx.onManualOpen?.();
+    return { handled: true, action: 'reopen' };
+  }
+  if (open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+    event.preventDefault();
+    if (fresh && items.length > 0) {
+      const next = moveActiveIndex(active, event.key === 'ArrowDown' ? 1 : -1, items);
+      ctx.onMove?.(next);
+    }
+    return { handled: true, action: 'move' };
+  }
+  if (event.key === 'Tab') {
+    if (!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && open && fresh) {
+      const idx = resolveTabAcceptIndex(items, active, Boolean(ctx.hasTypedPrefix));
+      if (idx !== null) {
+        event.preventDefault();
+        ctx.onAccept?.(idx);
+        return { handled: true, action: 'tab-accept' };
+      }
+    }
+    ctx.onDismiss?.();
+    return { handled: false, action: 'tab-leave' };
+  }
+  if (event.key === 'Enter') {
+    if (open && fresh && active !== null && !(items[active] && items[active].disabled === true)) {
+      event.preventDefault();
+      ctx.onAccept?.(active);
+      return { handled: true, action: 'enter-accept' };
+    }
+    ctx.onDismiss?.();
+    return { handled: false, action: 'enter-submit' };
+  }
+  return { handled: false, action: 'noop' };
+}
+
+/** Formats the right-aligned option count in `.suggest-head`. */
+export function formatOptionCount(count, { busy = false, truncated = false } = {}) {
+  if (busy) return 'Updating…';
+  return `${count} ${count === 1 ? 'option' : 'options'}${truncated ? '+' : ''}`;
+}
+
+/** Formats the right-aligned Enter legend in `.suggest-foot`. */
+export function formatEnterAction(hasActive, submitVerb = 'Search') {
+  return hasActive ? 'Enter → Insert' : `Enter → ${submitVerb}`;
+}
+
+/**
  * Splits `label` into segments `{ text, match }` highlighting the first case-insensitive match of `query`
  * (preferring prefix match when present). Safe for DOM text nodes / React JSX with zero HTML injection.
  */

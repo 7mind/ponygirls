@@ -597,7 +597,12 @@ try {
     await input.fill("ty");
     await page.getByRole("option", { name: "type:", exact: true }).waitFor();
     await input.press("Tab");
-    assert.equal(await input.inputValue(), "ty", "Tab must not accept a suggestion");
+    assert.equal(await input.inputValue(), "type:", "Tab completes the matching suggestion");
+    await input.fill("ty");
+    await page.getByRole("option", { name: "type:", exact: true }).waitFor();
+    await input.press("Escape");
+    await input.press("Tab");
+    assert.equal(await input.inputValue(), "ty", "Tab moves focus after closing suggestions");
     assert.equal(await list(page).getByRole("button", { name: "Clear search expression" }).evaluate((element) => element === document.activeElement), true);
     await input.fill("status:actual AND ui:no");
     await page.getByRole("option", { name: 'id:"ui:note"', exact: true }).click();

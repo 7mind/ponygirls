@@ -10,7 +10,7 @@ import { createUpload } from "./upload.js";
 import { createAccountClient, ACCOUNT_REQUEST_TIMEOUT_MS } from "./account-client.js";
 import { MODELS_REQUEST_TIMEOUT_MS } from "./models-client.js";
 import { parseExpression, serializeExpression, completeExpression, acceptCompletion, preselectedCompletion } from "./current-protocol.js";
-import { createHoverIntent, highlightMatchParts, isComposingEvent, isPrimaryPointerEvent, measureCaretAnchor, moveActiveIndex, nextEscapeAction, positionPopupVertical, scrollOptionIntoView } from "./ui/query-combobox.js";
+import { createHoverIntent, formatEnterAction, formatOptionCount, handleComboboxKeydown, highlightMatchParts, isPrimaryPointerEvent, measureCaretAnchor, positionPopupVertical, scrollOptionIntoView } from "./ui/query-combobox.js";
 
 "use strict";
 
@@ -33,12 +33,12 @@ function expressionInput(input, popup, change, compositionChange, getOptions) {
   footEl.setAttribute('aria-hidden', 'true');
   const kbd = (t) => { const k = document.createElement('kbd'); k.className = 'kbd'; k.textContent = t; return k; };
   const sMove = document.createElement('span'); sMove.append(kbd('↑'), ' ', kbd('↓'), ' select');
-  const sOpen = document.createElement('span'); sOpen.append(kbd('Ctrl'), '+', kbd('Space'), ' reopen');
+  const sTab = document.createElement('span'); sTab.append(kbd('Tab'), ' complete');
   const sEsc = document.createElement('span'); sEsc.append(kbd('Esc'), ' close');
   const sEnter = document.createElement('span'); sEnter.className = 'suggest-enter';
-  footEl.append(sMove, sOpen, sEsc, sEnter);
+  footEl.append(sMove, sTab, sEsc, sEnter);
   function updateFooter() {
-    sEnter.textContent = 'Enter → ' + (choice === null ? 'Search' : 'Insert');
+    sEnter.textContent = formatEnterAction(choice !== null, 'Search');
   }
   function close() {
     hints = []; choice = null; listEl.replaceChildren(); popup.replaceChildren(); popup.hidden = true;
@@ -98,7 +98,7 @@ function expressionInput(input, popup, change, compositionChange, getOptions) {
     if (hints.length) {
       const fieldMatch = hints[0].kind !== 'field' ? /([a-z][a-z0-9-]*):\s*$/i.exec(input.value.slice(0, hints[0].start)) : null;
       headTitleEl.textContent = fieldMatch ? (fieldMatch[1].toLowerCase() + ': values') : 'Filter fields';
-      headCountEl.textContent = hints.length + (hints.length === 1 ? ' option' : ' options');
+      headCountEl.textContent = formatOptionCount(hints.length);
       popup.replaceChildren(headEl, listEl, footEl);
       popup.hidden = false;
       input.setAttribute('aria-expanded','true');
@@ -128,30 +128,25 @@ function expressionInput(input, popup, change, compositionChange, getOptions) {
   input.addEventListener('compositionstart',()=>{ composing = true; compositionChange(true); close(); });
   input.addEventListener('compositionend',()=>{ composing = false; compositionChange(false); dismissed = null; change(); refresh(false); });
   input.addEventListener('keydown',event=>{
-    if (isComposingEvent(event, composing)) { if (event.key === 'Enter') event.preventDefault(); return; }
-    if (event.key === ' ' && event.ctrlKey) {
-      event.preventDefault();
-      dismissed = null;
-      escapeArmed = false;
-      refresh(true);
-      return;
-    }
-    if (event.key === 'Escape') {
-      event.preventDefault(); event.stopPropagation();
-      const action = nextEscapeAction(hints.length > 0, input.value.length > 0, hints.length === 0);
-      if (action === 'dismiss') { dismissed = stamp(); escapeArmed = true; close(); }
-      else if (action === 'clear') { escapeArmed = false; reset(); }
-      else if (action === 'arm') { escapeArmed = true; }
-    } else if (event.key === 'Tab') { dismissed = stamp(); escapeArmed = false; close(); }
-    else if (!hints.length && event.key === 'ArrowDown' && dismissed !== null) {
-      event.preventDefault(); dismissed = null; refresh(true);
-    } else if (hints.length && ['ArrowDown','ArrowUp'].includes(event.key)) {
-      event.preventDefault();
-      select(moveActiveIndex(choice, event.key === 'ArrowDown' ? 1 : -1, hints), true);
-    } else if (event.key === 'Enter' && choice !== null) { event.preventDefault(); accept(choice); }
-    // Enter with no hint chosen is the form's: it applies the expression as typed. The hints close.
-    else if (event.key === 'Enter') { dismissed = stamp(); escapeArmed = false; close(); }
-    else if (['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) {
+    const hasTypedPrefix = hints.length > 0 && input.selectionStart > hints[0].start;
+    const res = handleComboboxKeydown(event, {
+      composing,
+      open: hints.length > 0,
+      fresh: true,
+      items: hints,
+      active: choice,
+      hasTypedPrefix,
+      hasText: input.value.length > 0,
+      escapeArmed: hints.length === 0,
+      canReopenOnArrowDown: dismissed !== null,
+      onManualOpen: () => { dismissed = null; escapeArmed = false; refresh(true); },
+      onMove: next => select(next, true),
+      onAccept: index => accept(index),
+      onDismiss: () => { dismissed = stamp(); escapeArmed = event.key === 'Escape'; close(); },
+      onClear: () => { escapeArmed = false; reset(); },
+      onArmEscape: () => { escapeArmed = true; },
+    });
+    if (!res.handled && ['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) {
       window.requestAnimationFrame(() => refresh(false));
     }
   });

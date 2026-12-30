@@ -8,11 +8,12 @@ import { acceptExpressionHint, preselectedHint, scalarBoundary } from './complet
 import { Icon } from './Icon.tsx';
 import {
   createHoverIntent,
+  formatEnterAction,
+  formatOptionCount,
+  handleComboboxKeydown,
   highlightMatchParts,
-  isComposingEvent,
   isPrimaryPointerEvent,
   measureCaretAnchor,
-  moveActiveIndex,
   positionPopupVertical,
   scrollOptionIntoView,
 } from 'ui-web/query-combobox.js';
@@ -205,28 +206,26 @@ export function ExpressionInput({
       onCompositionStart={() => { composition(true); setResult(null); }}
       onCompositionEnd={event => { composition(false); selection(event.currentTarget); }}
       onKeyDown={event => {
-        if (isComposingEvent(event, composing)) { if (event.key === 'Enter') event.preventDefault(); return; }
-        if (event.key === ' ' && event.ctrlKey) {
-          event.preventDefault();
-          immediateNext.current = true;
-          setDismissed(null);
-          setManualTrigger(n => n + 1);
-          return;
-        }
-        if (event.key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); dismiss(); }
-        else if (event.key === 'Escape' && canClear) { event.preventDefault(); event.stopPropagation(); reset(); }
-        else if (!open && event.key === 'ArrowDown' && suppressed) {
-          event.preventDefault();
-          immediateNext.current = true;
-          setDismissed(null);
-          setManualTrigger(n => n + 1);
-        }
-        else if (open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
-          event.preventDefault();
-          if (fresh) setChoice(moveActiveIndex(chosen, event.key === 'ArrowDown' ? 1 : -1, hints.hints));
-        }
-        else if (open && chosen !== null && event.key === 'Enter') { event.preventDefault(); accept(chosen); }
-        else if (event.key === 'Enter' || event.key === 'Tab') dismiss();
+        handleComboboxKeydown(event, {
+          composing,
+          open,
+          fresh,
+          items: hints?.hints ?? [],
+          active: chosen,
+          hasTypedPrefix: matchPrefix.length > 0,
+          hasText: canClear,
+          escapeArmed: true,
+          canReopenOnArrowDown: suppressed,
+          onManualOpen: () => {
+            immediateNext.current = true;
+            setDismissed(null);
+            setManualTrigger(n => n + 1);
+          },
+          onMove: next => setChoice(next),
+          onAccept: index => accept(index),
+          onDismiss: () => dismiss(),
+          onClear: () => reset(),
+        });
       }}/>
     <button type="button" className="btn btn-ghost btn-icon btn-sm expression-clear" aria-label={`Clear ${label}`}
       title="Clear search · Escape (after closing suggestions)" aria-keyshortcuts="Escape" disabled={!canClear}
@@ -234,7 +233,7 @@ export function ExpressionInput({
     {open && <div className="query-suggest expression-hints" ref={popupRef}>
       <div className="suggest-head">
         <span>{headerLabel}</span>
-        <span>{!fresh ? 'Updating…' : `${hints.hints.length} ${hints.hints.length === 1 ? 'option' : 'options'}${hints.truncated ? '+' : ''}`}</span>
+        <span>{formatOptionCount(hints.hints.length, { busy: !fresh, truncated: hints.truncated })}</span>
       </div>
       <div className="suggest-list" ref={listRef} id={listId} role="listbox" aria-label="Expression suggestions" aria-busy={!fresh}>
         {hints.hints.map((hint, index) => {
@@ -257,9 +256,9 @@ export function ExpressionInput({
       </div>
       <footer className="expression-hints-foot suggest-foot" aria-hidden="true">
         <span><kbd className="kbd">↑</kbd> <kbd className="kbd">↓</kbd> select</span>
-        <span><kbd className="kbd">Ctrl</kbd>+<kbd className="kbd">Space</kbd> reopen</span>
+        <span><kbd className="kbd">Tab</kbd> complete</span>
         <span><kbd className="kbd">Esc</kbd> close</span>
-        <span className="suggest-enter">Enter → {chosen === null ? submitVerb : 'Insert'}</span>
+        <span className="suggest-enter">{formatEnterAction(chosen !== null, submitVerb)}</span>
       </footer>
     </div>}
     {focused && error !== null && <span className="completion-error" role="status">Completions unavailable: {error}</span>}

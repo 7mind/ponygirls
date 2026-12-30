@@ -3,7 +3,7 @@ import type { Limits } from "@ponygirls/blabber-api/blabber/api/Limits.js";
 import type { Participant } from "@ponygirls/blabber-api/blabber/api/Participant.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
-import { isComposingEvent, isPrimaryPointerEvent, moveActiveIndex, scrollOptionIntoView } from "ui-web/query-combobox.js";
+import { isComposingEvent, isPrimaryPointerEvent, moveActiveIndex, resolveTabAcceptIndex, scrollOptionIntoView } from "ui-web/query-combobox.js";
 import { UiIcon } from "./Masthead.tsx";
 import { allowedRecipient, unsendable, type Draft, type RoomParticipation } from "./participation.ts";
 import { roomHash } from "./router.ts";
@@ -131,6 +131,12 @@ export function Composer({ room, account, limits, part, participants, paced, off
       setOpen(true);
       const next = moveActiveIndex(activeIndex, event.key === "ArrowDown" ? 1 : -1, selectableItems);
       setActive(next);
+    } else if (event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && shownOpen) {
+      const idx = resolveTabAcceptIndex(selectableItems, trimmed !== "" ? activeIndex : null, trimmed !== "");
+      if (idx !== null && candidates[idx]?.available) {
+        event.preventDefault();
+        choose(candidates[idx]!.handle);
+      }
     } else if (event.key === "Enter") {
       event.preventDefault();
       if (shownOpen && activeHandle !== null) choose(activeHandle);

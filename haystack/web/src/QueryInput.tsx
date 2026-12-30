@@ -4,11 +4,12 @@ import { UiIcon } from "./Masthead";
 import { completionEdit, completionRange, directiveValues, NO_SUGGESTION, suggestionDescription, suggestionKind, suggestionList, suggestionTitle, withDirectivePrefix } from "./query-edit";
 import {
   createHoverIntent,
+  formatEnterAction,
+  formatOptionCount,
+  handleComboboxKeydown,
   highlightMatchParts,
-  isComposingEvent,
   isPrimaryPointerEvent,
   measureCaretAnchor,
-  moveActiveIndex,
   positionPopupVertical,
   scrollOptionIntoView,
 } from "ui-web/query-combobox.js";
@@ -154,39 +155,32 @@ export function QueryInput({ value, draft, invalid = false, errorId, inputRef, o
     setComposing(false); onCompositionChange(false); edit("", 0, false);
   }
 
-  function keydown(event: KeyboardEvent<HTMLInputElement>) {
-    if (isComposingEvent(event, composing)) {
-      if (event.key === "Enter") event.preventDefault();
-      return;
-    }
-    if (event.key === "Escape") {
-      if (expanded) { event.preventDefault(); event.stopPropagation(); setDismissed(true); setCompletion(null); }
-      else if (value !== "") { event.preventDefault(); event.stopPropagation(); clear(); }
-    } else if (event.key === " " && event.ctrlKey) {
-      event.preventDefault();
-      immediateNext.current = true;
-      manualRequested.current = true;
-      locate(event.currentTarget);
-      setRequest((n) => n + 1);
-    } else if (!expanded && event.key === "ArrowDown" && dismissed) {
-      event.preventDefault();
-      immediateNext.current = true;
-      locate(event.currentTarget);
-      setRequest((n) => n + 1);
-    } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && values.length > 0 && expanded) {
-      event.preventDefault();
-      if (fresh) {
-        const nextIdx = moveActiveIndex(chosen === NO_SUGGESTION ? null : chosen, event.key === "ArrowDown" ? 1 : -1, values.map(() => ({})));
-        setActive(nextIdx === null ? NO_SUGGESTION : nextIdx);
-      }
-    } else if (event.key === "Enter" && expanded && chosen !== NO_SUGGESTION) {
-      event.preventDefault(); accept(values[chosen]!);
-    } else if (event.key === "Enter" || event.key === "Tab") {
-      setDismissed(true);
-    }
-  }
-
   const matchNeedle = range === null ? "" : range.fragment.includes(":") ? range.fragment.slice(range.fragment.indexOf(":") + 1) : range.fragment;
+  const hasTypedPrefix = range !== null && range.fragment.length > 0;
+
+  function keydown(event: KeyboardEvent<HTMLInputElement>) {
+    handleComboboxKeydown(event, {
+      composing,
+      open: expanded,
+      fresh,
+      items: values.map(() => ({})),
+      active: chosen === NO_SUGGESTION ? null : chosen,
+      hasTypedPrefix,
+      hasText: value !== "",
+      escapeArmed: true,
+      canReopenOnArrowDown: dismissed,
+      onManualOpen: () => {
+        immediateNext.current = true;
+        manualRequested.current = event.key === " ";
+        locate(event.currentTarget);
+        setRequest((n) => n + 1);
+      },
+      onMove: (nextIdx) => setActive(nextIdx === null ? NO_SUGGESTION : nextIdx),
+      onAccept: (index) => { if (values[index] !== undefined) accept(values[index]!); },
+      onDismiss: () => { setDismissed(true); setCompletion(null); },
+      onClear: () => clear(),
+    });
+  }
   const headerLabel = (() => {
     if (range !== null && range.fragment.includes(":")) {
       return `${range.fragment.slice(0, range.fragment.indexOf(":") + 1).toLowerCase()} values`;
@@ -217,7 +211,7 @@ export function QueryInput({ value, draft, invalid = false, errorId, inputRef, o
     {expanded && <div className="query-suggest" ref={popupRef}>
       <div className="suggest-head">
         <span>{headerLabel}</span>
-        <span>{completion !== null && !fresh ? "Updating…" : `${values.length} ${values.length === 1 ? "option" : "options"}`}</span>
+        <span>{formatOptionCount(values.length, { busy: completion !== null && !fresh })}</span>
       </div>
       <ul ref={list} id={`${id}-options`} role="listbox" aria-label="Query suggestions" aria-busy={completion !== null && !fresh}
         onMouseLeave={() => { if (range !== null && !range.fragment.includes(":")) setActive(NO_SUGGESTION); }}>
@@ -243,9 +237,9 @@ export function QueryInput({ value, draft, invalid = false, errorId, inputRef, o
       {error !== "" && <p role="status">{error}</p>}
       {values.length > 0 && <footer className="suggest-foot" aria-hidden="true">
         <span><kbd className="kbd">↑</kbd> <kbd className="kbd">↓</kbd> select</span>
-        <span><kbd className="kbd">Ctrl</kbd>+<kbd className="kbd">Space</kbd> reopen</span>
+        <span><kbd className="kbd">Tab</kbd> complete</span>
         <span><kbd className="kbd">Esc</kbd> close</span>
-        <span className="suggest-enter">Enter → {chosen === NO_SUGGESTION ? "Search" : "Insert"}</span>
+        <span className="suggest-enter">{formatEnterAction(chosen !== NO_SUGGESTION, "Search")}</span>
       </footer>}
     </div>}
   </div>;

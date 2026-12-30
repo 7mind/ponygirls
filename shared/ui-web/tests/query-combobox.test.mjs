@@ -9,6 +9,10 @@ import {
   isComposingEvent,
   isPrimaryPointerEvent,
   nextEscapeAction,
+  resolveTabAcceptIndex,
+  handleComboboxKeydown,
+  formatOptionCount,
+  formatEnterAction,
   highlightMatchParts,
 } from '../query-combobox.js';
 
@@ -91,4 +95,67 @@ test('highlightMatchParts splits case-insensitive prefix or substring safely', (
     { text: 'atus:', match: false },
   ]);
   assert.deepEqual(highlightMatchParts('project:', ''), [{ text: 'project:', match: false }]);
+});
+
+test('resolveTabAcceptIndex completes active or typed-prefix suggestions without trapping empty Tab', () => {
+  const items = [{ disabled: true }, { id: 'a' }, { id: 'b' }];
+  assert.equal(resolveTabAcceptIndex(items, 2, false), 2);
+  assert.equal(resolveTabAcceptIndex(items, 0, true), 1);
+  assert.equal(resolveTabAcceptIndex(items, null, true), 1);
+  assert.equal(resolveTabAcceptIndex(items, null, false), null);
+  assert.equal(resolveTabAcceptIndex([], null, true), null);
+});
+
+test('handleComboboxKeydown unifies Tab completion, Shift+Tab leave, safe Enter, and Escape', () => {
+  const makeEvent = (key, extra = {}) => {
+    let prevented = false, stopped = false;
+    return {
+      key, ...extra,
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+      get prevented() { return prevented; },
+      get stopped() { return stopped; },
+    };
+  };
+  const items = [{ id: 'type:' }, { id: 'tag:' }];
+
+  // Tab with typed prefix accepts first option even when active is null
+  let accepted = null;
+  let ev = makeEvent('Tab');
+  let res = handleComboboxKeydown(ev, { open: true, fresh: true, items, active: null, hasTypedPrefix: true, hasText: true, escapeArmed: false, onAccept: (i) => { accepted = i; } });
+  assert.equal(res.action, 'tab-accept');
+  assert.equal(accepted, 0);
+  assert.equal(ev.prevented, true);
+
+  // Tab on empty prefix with active=null dismisses without preventDefault (no keyboard trap)
+  let dismissed = false;
+  ev = makeEvent('Tab');
+  res = handleComboboxKeydown(ev, { open: true, fresh: true, items, active: null, hasTypedPrefix: false, hasText: false, escapeArmed: false, onDismiss: () => { dismissed = true; } });
+  assert.equal(res.action, 'tab-leave');
+  assert.equal(dismissed, true);
+  assert.equal(ev.prevented, false);
+
+  // Shift+Tab never accepts even with active option
+  dismissed = false; accepted = null;
+  ev = makeEvent('Tab', { shiftKey: true });
+  res = handleComboboxKeydown(ev, { open: true, fresh: true, items, active: 0, hasTypedPrefix: true, hasText: true, escapeArmed: false, onAccept: (i) => { accepted = i; }, onDismiss: () => { dismissed = true; } });
+  assert.equal(res.action, 'tab-leave');
+  assert.equal(accepted, null);
+  assert.equal(dismissed, true);
+  assert.equal(ev.prevented, false);
+
+  // Enter with active=null submits rather than accepting
+  dismissed = false; accepted = null;
+  ev = makeEvent('Enter');
+  res = handleComboboxKeydown(ev, { open: true, fresh: true, items, active: null, hasTypedPrefix: true, hasText: true, escapeArmed: false, onAccept: (i) => { accepted = i; }, onDismiss: () => { dismissed = true; } });
+  assert.equal(res.action, 'enter-submit');
+  assert.equal(accepted, null);
+  assert.equal(dismissed, true);
+  assert.equal(ev.prevented, false);
+
+  assert.equal(formatOptionCount(1), '1 option');
+  assert.equal(formatOptionCount(14, { truncated: true }), '14 options+');
+  assert.equal(formatOptionCount(4, { busy: true }), 'Updating…');
+  assert.equal(formatEnterAction(false, 'Search'), 'Enter → Search');
+  assert.equal(formatEnterAction(true, 'Filter'), 'Enter → Insert');
 });

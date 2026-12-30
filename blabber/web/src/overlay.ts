@@ -1,6 +1,6 @@
 // Adapted from Haystack (haystack/web/src/overlay.ts): one anchored menu or popover and its keyboard rules.
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
-import { clampAnchoredPanel, focusFirstMenuItem, handleMenuKeydown } from "ui-web/overlay-menu.js";
+import { bindOutsideDismiss, clampAnchoredPanel, focusFirstMenuItem, handleMenuKeydown } from "ui-web/overlay-menu.js";
 
 export interface Overlay {
   readonly open: boolean;
@@ -24,20 +24,12 @@ export function useOverlay(): Overlay {
   }, []);
   useEffect(() => {
     if (!open) return;
-    const outside = (target: EventTarget | null) => !(target instanceof Node) || anchor.current === null || !anchor.current.contains(target);
-    const pointer = (event: PointerEvent) => { if (outside(event.target)) close(false); };
-    const focus = (event: FocusEvent) => { if (event.target !== null && outside(event.target)) close(false); };
-    const key = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); close(true); } };
     const navigated = () => close(false);
     window.addEventListener("hashchange", navigated);
-    document.addEventListener("pointerdown", pointer);
-    document.addEventListener("focusin", focus);
-    document.addEventListener("keydown", key);
+    const unbind = bindOutsideDismiss(anchor.current, (reason) => close(reason === "escape"));
     return () => {
       window.removeEventListener("hashchange", navigated);
-      document.removeEventListener("pointerdown", pointer);
-      document.removeEventListener("focusin", focus);
-      document.removeEventListener("keydown", key);
+      unbind();
     };
   }, [open, close]);
   const show = useCallback(() => {

@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { api, type RevisionMeta } from "./api";
 import { UiIcon } from "./Masthead";
 import { addTag, type Draft } from "./edit-draft";
-import { isComposingEvent, isPrimaryPointerEvent, moveActiveIndex, scrollOptionIntoView } from "ui-web/query-combobox.js";
+import { isComposingEvent, isPrimaryPointerEvent, moveActiveIndex, resolveTabAcceptIndex, scrollOptionIntoView } from "ui-web/query-combobox.js";
 
 const TYPE_SUGGESTIONS = ["todo", "fact", "decision", "note", "github-issue", "github-pr", "skill-draft"];
 const STATUS_SUGGESTIONS = ["actual", "archived"];
@@ -68,6 +68,10 @@ function Combo({ id, value, suggestions, onChange }: { id: string; value: string
     if (event.key === "ArrowDown") { event.preventDefault(); move(1); }
     else if (event.key === "ArrowUp") { event.preventDefault(); move(-1); }
     else if (event.key === "Enter" && open && active !== NO_OPTION && shown[active] !== undefined) { event.preventDefault(); choose(shown[active]!); }
+    else if (event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && open) {
+      const idx = resolveTabAcceptIndex(shown.map(() => ({})), active === NO_OPTION ? null : active, lower !== "" && !isExact);
+      if (idx !== null && shown[idx] !== undefined) { event.preventDefault(); choose(shown[idx]!); }
+    }
     else if (event.key === "Escape" && open) { event.preventDefault(); event.stopPropagation(); close(); }
   };
   return <div className="combo">
