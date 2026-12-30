@@ -8,15 +8,12 @@ import { acceptExpressionHint, preselectedHint, scalarBoundary } from './complet
 import { Icon } from './Icon.tsx';
 import {
   createHoverIntent,
-  formatEnterAction,
-  formatOptionCount,
   handleComboboxKeydown,
-  highlightMatchParts,
-  isPrimaryPointerEvent,
   measureCaretAnchor,
   positionPopupVertical,
   scrollOptionIntoView,
 } from 'ui-web/query-combobox.js';
+import { SuggestPopup, type SuggestItem } from 'ui-web/react/SuggestPopup.tsx';
 
 export interface CompletionContext { connection: ChronicleConnection; stats: ManagerStats; owner: string; target: ExpressionHintTarget }
 interface Props {
@@ -230,37 +227,29 @@ export function ExpressionInput({
     <button type="button" className="btn btn-ghost btn-icon btn-sm expression-clear" aria-label={`Clear ${label}`}
       title="Clear search · Escape (after closing suggestions)" aria-keyshortcuts="Escape" disabled={!canClear}
       onMouseDown={event => event.preventDefault()} onClick={reset}><Icon name="x" small={true}/></button>
-    {open && <div className="query-suggest expression-hints" ref={popupRef}>
-      <div className="suggest-head">
-        <span>{headerLabel}</span>
-        <span>{formatOptionCount(hints.hints.length, { busy: !fresh, truncated: hints.truncated })}</span>
-      </div>
-      <div className="suggest-list" ref={listRef} id={listId} role="listbox" aria-label="Expression suggestions" aria-busy={!fresh}>
-        {hints.hints.map((hint, index) => {
-          const desc = hint.kind === ExpressionHintKind.Field ? FIELD_DESCRIPTIONS[hint.label] : undefined;
-          const parts = highlightMatchParts(hint.label, matchPrefix);
-          const kindText = hint.kind === ExpressionHintKind.Operator ? 'OP' : hint.kind;
-          return <div role="option" id={`${listId}-${index}`} key={`${index}:${hint.insertText}`} aria-selected={index === chosen}
-            onMouseDown={event => { if (isPrimaryPointerEvent(event)) event.preventDefault(); }}
-            onMouseMove={event => { if (fresh && hoverIntent.current.shouldActivate(event.clientX, event.clientY)) setChoice(index); }}
-            onClick={event => { if (isPrimaryPointerEvent(event)) accept(index); }}>
-            <span className="suggest-main">
-              <span className="suggest-label">{parts.map((part, i) => part.match ? <mark key={i}>{part.text}</mark> : part.text)}</span>
-              {desc !== undefined && <span className="suggest-desc">{desc}</span>}
-            </span>
-            <span className="suggest-meta">
-              <span className="suggest-kind" data-kind={hint.kind}>{kindText}</span>
-            </span>
-          </div>;
-        })}
-      </div>
-      <footer className="expression-hints-foot suggest-foot" aria-hidden="true">
-        <span><kbd className="kbd">↑</kbd> <kbd className="kbd">↓</kbd> select</span>
-        <span><kbd className="kbd">Tab</kbd> complete</span>
-        <span><kbd className="kbd">Esc</kbd> close</span>
-        <span className="suggest-enter">{formatEnterAction(chosen !== null, submitVerb)}</span>
-      </footer>
-    </div>}
+    {open && <SuggestPopup
+      popupRef={popupRef}
+      listRef={listRef}
+      className="expression-hints"
+      footerClassName="expression-hints-foot"
+      listId={listId}
+      listAriaLabel="Expression suggestions"
+      optionId={index => `${listId}-${index}`}
+      headerLabel={headerLabel}
+      items={hints.hints.map((hint, index): SuggestItem => ({
+        key: `${index}:${hint.insertText}`,
+        label: hint.label,
+        description: hint.kind === ExpressionHintKind.Field ? FIELD_DESCRIPTIONS[hint.label] : undefined,
+        kind: hint.kind === ExpressionHintKind.Field ? 'field' : hint.kind === ExpressionHintKind.Operator ? 'operator' : 'value',
+      }))}
+      activeIndex={chosen}
+      matchNeedle={matchPrefix}
+      busy={!fresh}
+      truncated={hints.truncated}
+      submitVerb={submitVerb}
+      onOptionHover={(index, clientX, clientY) => { if (fresh && hoverIntent.current.shouldActivate(clientX, clientY)) setChoice(index); }}
+      onOptionAccept={index => accept(index)}
+    />}
     {focused && error !== null && <span className="completion-error" role="status">Completions unavailable: {error}</span>}
   </div>;
 }

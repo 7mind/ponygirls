@@ -4,7 +4,8 @@
     "module": "ESNext", "moduleResolution": "Bundler", "jsx": "react-jsx",
     "strict": true, "noUncheckedIndexedAccess": true, "exactOptionalPropertyTypes": true,
     "allowImportingTsExtensions": true, "skipLibCheck": true, "noEmit": true,
-    "types": ["node", "vite/client"]
+    "types": ["node", "vite/client"],
+    "paths": { "ui-web/*": ["./node_modules/ui-web/*", "../../shared/ui-web/*"] }
   },
   "include": ["src", "tests", "tests-browser/*.tsx", "vite.config.ts"]
 }

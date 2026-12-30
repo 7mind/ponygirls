@@ -10,7 +10,7 @@ function sharedRoot(variable: string, fallback: string): string { const value = 
 // take of it (src/models-web.d.ts), and the id that module is loaded under: its own source, read under the view's root where the
 // dashboard is built or served, wherever that root is (the sources of a Nix build hold no path to it).
 const MODELS_CLIENT = 'models-web/models-client.js', LOADED_MODELS_CLIENT = `\0${MODELS_CLIENT}`;
-const UI_WEB_MODULES = new Set(['ui-web/query-combobox.js', 'ui-web/overlay-menu.js']);
+const APP_ENTRY = fileURLToPath(new URL('./src/main.tsx', import.meta.url));
 function sharedAssets(): Plugin {
   const account = sharedRoot('ACCOUNT_WEB_ROOT', '../../shared/account-web/'), models = sharedRoot('MODELS_WEB_ROOT', '../../shared/models-web/'), ui = sharedRoot('UI_WEB_ROOT', '../../shared/ui-web/');
   const file = (root: string, path: string, name: string, contentType: string): SharedAsset => ({ name, contentType, read: async () => readFileSync(join(root, path)) });
@@ -24,20 +24,18 @@ function sharedAssets(): Plugin {
   ];
   return {
     name: 'shared-assets',
-    resolveId(source) {
+    resolveId(source, importer) {
       if (source === MODELS_CLIENT) return LOADED_MODELS_CLIENT;
-      if (UI_WEB_MODULES.has(source)) return `\0${source}`;
+      if (source.startsWith('ui-web/')) return join(ui, source.slice('ui-web/'.length));
+      if (importer && importer.startsWith(ui) && (source === 'react' || source.startsWith('react/'))) {
+        return this.resolve(source, APP_ENTRY, { skipSelf: true });
+      }
       return null;
     },
     load(id) {
       if (id === LOADED_MODELS_CLIENT) {
         const source = join(models, 'models-client.js');
         // The module is made of this file: an edit of it invalidates the module in a running development server.
-        this.addWatchFile(source);
-        return readFileSync(source, 'utf8');
-      }
-      if (id.startsWith('\0ui-web/')) {
-        const source = join(ui, id.slice('\0ui-web/'.length));
         this.addWatchFile(source);
         return readFileSync(source, 'utf8');
       }
@@ -79,5 +77,6 @@ export default defineConfig({
   cacheDir: process.env.CHRONICLE_VITE_CACHE_DIR === undefined ? DEFAULT_CACHE_DIR : process.env.CHRONICLE_VITE_CACHE_DIR,
   optimizeDeps: bundle === undefined ? { include: PREBUNDLED_DEPENDENCIES } : { noDiscovery: true, include: [] },
   plugins: bundle === undefined ? [react(), sharedAssets()] : [prebuiltBundle(bundle), react(), sharedAssets()],
-  server: { fs: { allow: ['..'] } },
+  resolve: { dedupe: ['react', 'react-dom'] },
+  server: { fs: { allow: ['..', sharedRoot('UI_WEB_ROOT', '../../shared/ui-web/')] } },
 });

@@ -31,6 +31,7 @@ buildNpmPackage {
   buildPhase = ''
     runHook preBuild
     cd web
+    rm -rf node_modules/ui-web && cp -r ${uiWeb} node_modules/ui-web
     npm run typecheck
     ACCOUNT_WEB_ROOT=${accountWeb} MODELS_WEB_ROOT=${modelsWeb} UI_WEB_ROOT=${uiWeb} npm run build
     cd ..

@@ -7,10 +7,8 @@ import { CONNECT_HASH, ROOMS_HASH, roomHash, SEARCH_HASH } from "./router.ts";
 import { countText, localClock } from "./words.ts";
 import type { LiveState } from "./live.ts";
 
-/** An icon of the shared design system, from the sprite the build emits (shared/ui-web/README.md, "Consumption"). */
-export function UiIcon({ name, small }: { name: string; small?: boolean }) {
-  return <svg className={small === true ? "icon icon-sm" : "icon"} aria-hidden="true"><use href={`/ui/icons.svg#${name}`} /></svg>;
-}
+import { UiIcon } from "ui-web/react/UiIcon.tsx";
+export { UiIcon };
 
 function Brand() {
   return <a className="brand" href={ROOMS_HASH}><span className="brand-mark"><UiIcon name="hash" /></span><span className="brand-name">blabber</span></a>;

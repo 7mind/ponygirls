@@ -12,7 +12,6 @@ in buildNpmPackage {
     fileset = fs.unions [
       manifests
       ../../../reins/generated/typescript
-      ../../../reins/ui
       ../../../reins/web/index.html
       ../../../reins/web/public
       ../../../reins/web/scripts
@@ -29,6 +28,7 @@ in buildNpmPackage {
       ../../../shared/ui-web/icons.js
       ../../../shared/ui-web/query-combobox.js
       ../../../shared/ui-web/overlay-menu.js
+      ../../../shared/ui-web/overlay-menu.d.ts
       ../../../shared/ui-web/fonts
     ];
   };
@@ -39,6 +39,7 @@ in buildNpmPackage {
   };
   buildPhase = ''
     runHook preBuild
+    mkdir -p reins/ui && cp shared/ui-web/overlay-menu.d.ts reins/ui/overlay-menu.d.ts
     npm --prefix reins/web run typecheck
     npm --prefix reins/web run build
     runHook postBuild

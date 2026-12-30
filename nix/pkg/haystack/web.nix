@@ -22,6 +22,7 @@ in buildNpmPackage {
   npmDepsHash = "sha256-WlhsXvvdzXnucSg0stQCCbL3u4ZqBauo3h4LMMBjPKE=";
   buildPhase = ''
     runHook preBuild
+    rm -rf node_modules/ui-web && cp -r ${uiWeb} node_modules/ui-web
     npm run typecheck -w web
     ACCOUNT_WEB_ROOT=${accountWeb} MODELS_WEB_ROOT=${modelsWeb} UI_WEB_ROOT=${uiWeb} npm run build:web
     runHook postBuild

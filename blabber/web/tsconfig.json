@@ -21,6 +21,10 @@
     "paths": {
       "@ponygirls/blabber-api/*": [
         "../generated/typescript/*"
+      ],
+      "ui-web/*": [
+        "./node_modules/ui-web/*",
+        "../../shared/ui-web/*"
       ]
     }
   },

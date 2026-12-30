@@ -3,10 +3,8 @@ import { ConnectionIndicator } from "./Live";
 import { focusMenu, menuKeys, useOverlay } from "./overlay";
 import { originLabel, type Origin } from "./router";
 
-// Shared design-system icons (shared/ui-web/icons.js), referenced from the emitted sprite.
-export function UiIcon({ name, small }: { name: string; small?: boolean }) {
-  return <svg className={small === true ? "icon icon-sm" : "icon"} aria-hidden="true"><use href={`/ui/icons.svg#${name}`} /></svg>;
-}
+import { UiIcon } from "ui-web/react/UiIcon.tsx";
+export { UiIcon };
 
 function Brand() {
   return <a className="brand" href="#/browse"><span className="brand-mark"><UiIcon name="layers" /></span><span className="brand-name">haystack</span></a>;

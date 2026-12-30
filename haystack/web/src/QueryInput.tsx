@@ -4,15 +4,12 @@ import { UiIcon } from "./Masthead";
 import { completionEdit, completionRange, directiveValues, NO_SUGGESTION, suggestionDescription, suggestionKind, suggestionList, suggestionTitle, withDirectivePrefix } from "./query-edit";
 import {
   createHoverIntent,
-  formatEnterAction,
-  formatOptionCount,
   handleComboboxKeydown,
-  highlightMatchParts,
-  isPrimaryPointerEvent,
   measureCaretAnchor,
   positionPopupVertical,
   scrollOptionIntoView,
 } from "ui-web/query-combobox.js";
+import { SuggestPopup, type SuggestItem } from "ui-web/react/SuggestPopup.tsx";
 
 /** The suggestions last received: `state` numbers the state of the input they answer, `start` and `end` are its token. */
 interface Completion { state: number; start: number; end: number; values: string[] }
@@ -31,7 +28,7 @@ export function QueryInput({ value, draft, invalid = false, errorId, inputRef, o
   const input = inputRef;
   const barRef = useRef<HTMLDivElement | null>(null);
   const popupRef = useRef<HTMLDivElement | null>(null);
-  const list = useRef<HTMLUListElement | null>(null);
+  const list = useRef<HTMLDivElement | null>(null);
   const pendingCaret = useRef<number | null>(null);
   const busy = useRef(false);
   const serial = useRef(0);
@@ -208,39 +205,29 @@ export function QueryInput({ value, draft, invalid = false, errorId, inputRef, o
     {draft && <span className="query-draft" role="status"><span className="hide-sm">Draft · press Enter to apply</span><span className="show-sm">Draft</span></span>}
     {!draft && !invalid && <span className="kbd hide-md" aria-hidden="true">Ctrl K</span>}
     {children}
-    {expanded && <div className="query-suggest" ref={popupRef}>
-      <div className="suggest-head">
-        <span>{headerLabel}</span>
-        <span>{formatOptionCount(values.length, { busy: completion !== null && !fresh })}</span>
-      </div>
-      <ul ref={list} id={`${id}-options`} role="listbox" aria-label="Query suggestions" aria-busy={completion !== null && !fresh}
-        onMouseLeave={() => { if (range !== null && !range.fragment.includes(":")) setActive(NO_SUGGESTION); }}>
-        {values.map((suggestion, index) => {
-          const desc = suggestionDescription(suggestion);
-          const kind = suggestionKind(suggestion);
-          const title = suggestionTitle(suggestion);
-          const parts = highlightMatchParts(suggestion, matchNeedle);
-          return <li key={`${index}:${suggestion}`} id={`${id}-option-${index}`} role="option"
-            aria-label={suggestion} aria-selected={chosen === index} title={title}
-            onMouseDown={(event) => { if (isPrimaryPointerEvent(event)) event.preventDefault(); }}
-            onMouseMove={(event) => { if (fresh && hoverIntent.current.shouldActivate(event.clientX, event.clientY)) setActive(index); }}
-            onClick={(event) => { if (isPrimaryPointerEvent(event)) accept(suggestion); }}>
-            <div className="suggest-label">{parts.map((part, i) => part.match ? <mark key={i}>{part.text}</mark> : part.text)}</div>
-            {desc !== null && <span className="suggest-desc">{desc}</span>}
-            <div className="suggest-meta">
-              <small className="suggest-kind" data-kind={kind}>{kind === "operator" ? "OP" : kind}</small>
-            </div>
-          </li>;
-        })}
-      </ul>
-      {showEmptyNotice && <p className="suggest-guidance" role="status">No matching suggestions.</p>}
-      {error !== "" && <p role="status">{error}</p>}
-      {values.length > 0 && <footer className="suggest-foot" aria-hidden="true">
-        <span><kbd className="kbd">↑</kbd> <kbd className="kbd">↓</kbd> select</span>
-        <span><kbd className="kbd">Tab</kbd> complete</span>
-        <span><kbd className="kbd">Esc</kbd> close</span>
-        <span className="suggest-enter">{formatEnterAction(chosen !== NO_SUGGESTION, "Search")}</span>
-      </footer>}
-    </div>}
+    {expanded && <SuggestPopup
+      popupRef={popupRef}
+      listRef={list}
+      listId={`${id}-options`}
+      listAriaLabel="Query suggestions"
+      optionId={(index) => `${id}-option-${index}`}
+      headerLabel={headerLabel}
+      items={values.map((suggestion, index): SuggestItem => ({
+        key: `${index}:${suggestion}`,
+        label: suggestion,
+        description: suggestionDescription(suggestion) ?? undefined,
+        title: suggestionTitle(suggestion),
+        kind: suggestionKind(suggestion),
+      }))}
+      activeIndex={chosen === NO_SUGGESTION ? null : chosen}
+      matchNeedle={matchNeedle}
+      busy={completion !== null && !fresh}
+      submitVerb="Search"
+      emptyNotice={showEmptyNotice ? "No matching suggestions." : undefined}
+      errorMessage={error !== "" ? error : undefined}
+      onOptionHover={(index, clientX, clientY) => { if (fresh && hoverIntent.current.shouldActivate(clientX, clientY)) setActive(index); }}
+      onOptionAccept={(index) => { if (values[index] !== undefined) accept(values[index]!); }}
+      onListMouseLeave={() => { if (range !== null && !range.fragment.includes(":")) setActive(NO_SUGGESTION); }}
+    />}
   </div>;
 }

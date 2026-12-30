@@ -11,9 +11,13 @@ import { transformSync } from 'rolldown/experimental';
 const PACKAGE = '@ponygirls/blabber-api/';
 const GENERATED = new URL('../../generated/typescript/', import.meta.url);
 const uiRoot = process.env.UI_WEB_ROOT ?? fileURLToPath(new URL('../../../shared/ui-web/', import.meta.url));
+const uiRootUrl = pathToFileURL(uiRoot).href;
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier.startsWith('ui-web/')) return next(pathToFileURL(join(uiRoot, specifier.slice('ui-web/'.length))).href, context);
+    if (context.parentURL?.startsWith(uiRootUrl) && (specifier === 'react' || specifier.startsWith('react/'))) {
+      return next(specifier, { ...context, parentURL: import.meta.url });
+    }
     if (specifier.startsWith(PACKAGE)) return next(new URL(specifier.slice(PACKAGE.length).replace(/\.js$/, '.ts'), GENERATED).href, context);
     try { return next(specifier, context); }
     catch (error) {

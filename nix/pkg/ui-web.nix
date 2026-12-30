@@ -8,7 +8,10 @@ lib.fileset.toSource {
     ../../shared/ui-web/theme-init.js
     ../../shared/ui-web/icons.js
     ../../shared/ui-web/query-combobox.js
+    ../../shared/ui-web/query-combobox.d.ts
     ../../shared/ui-web/overlay-menu.js
+    ../../shared/ui-web/overlay-menu.d.ts
+    ../../shared/ui-web/react
     ../../shared/ui-web/fonts
   ];
 }

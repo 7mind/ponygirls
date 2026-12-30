@@ -10,7 +10,8 @@
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "types": [],
     "rootDir": "..",
-    "outDir": "dist/reins-web/assets"
+    "outDir": "dist/reins-web/assets",
+    "paths": { "../../ui/overlay-menu.js": ["../ui/overlay-menu.d.ts", "../../shared/ui-web/overlay-menu.d.ts"] }
   },
   "include": ["src"]
 }

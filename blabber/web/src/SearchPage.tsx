@@ -18,9 +18,9 @@ import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js"
 import type { SearchHit } from "@ponygirls/blabber-api/blabber/api/SearchHit.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 import {
-  createHoverIntent, formatEnterAction, formatOptionCount, handleComboboxKeydown, highlightMatchParts,
-  isPrimaryPointerEvent, measureCaretAnchor, positionPopupVertical, preselectedIndex, scrollOptionIntoView,
+  createHoverIntent, handleComboboxKeydown, measureCaretAnchor, positionPopupVertical, preselectedIndex, scrollOptionIntoView,
 } from "ui-web/query-combobox.js";
+import { SuggestPopup, type SuggestItem } from "ui-web/react/SuggestPopup.tsx";
 import { UiIcon } from "./Masthead.tsx";
 import { useOverlay } from "./overlay.ts";
 import { draftScope, parseQuery, TERM_NAMES, withArchived, withField, withoutRoom, withRoom, type TermName } from "./query.ts";
@@ -313,7 +313,7 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
   const field = useRef<HTMLInputElement>(null);
   const barRef = useRef<HTMLDivElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
-  const listRef = useRef<HTMLUListElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const hoverIntent = useRef(createHoverIntent());
   const composing = useRef(false);
   const listId = useId();
@@ -492,39 +492,25 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
         {draft.length > 0 && !offline && <button type="button" tabIndex={-1} className="btn btn-ghost btn-sm btn-icon" aria-label="Clear search" title="Clear search"
           onClick={() => { setDraft(""); setCaret(0); setSuggestOpen(false); setManualOpen(false); setEscapeArmed(false); field.current?.focus(); }}><UiIcon name="x" small /></button>}
         <button className="btn btn-primary" type="submit" disabled={disabled}>Search</button>
-        {popupShown && site !== null && <div ref={popupRef} className="query-suggest">
-          <div className="suggest-head">
-            <span>{site.kind === "value" && site.field !== undefined ? `${site.field}: values` : "Search filters"}</span>
-            <span>{formatOptionCount(items.length)}</span>
-          </div>
-          <ul ref={listRef} role="listbox" id={listId} aria-label="Query suggestions">
-            {items.map((item, index) => {
-              const parts = highlightMatchParts(item.label, site.query);
-              const kind = site.kind === "value" ? "value" : "field";
-              return <li key={item.insertText} id={`${listId}-opt-${index}`} role="option" aria-label={item.label} aria-selected={active === index}
-                onMouseMove={(event) => { if (hoverIntent.current.shouldActivate(event.clientX, event.clientY)) setActive(index); }}
-                onPointerDown={(event) => {
-                  if (!isPrimaryPointerEvent(event)) return;
-                  event.preventDefault();
-                  acceptSuggestion(item);
-                }}>
-                <span className="suggest-main">
-                  <span className="suggest-label">{parts.map((part, pIndex) => part.match ? <mark key={pIndex}>{part.text}</mark> : <Fragment key={pIndex}>{part.text}</Fragment>)}</span>
-                  <span className="suggest-desc">{item.description}</span>
-                </span>
-                <span className="suggest-meta">
-                  <span className="suggest-kind" data-kind={kind}>{kind}</span>
-                </span>
-              </li>;
-            })}
-          </ul>
-          <footer className="suggest-foot" aria-hidden="true">
-            <span><kbd className="kbd">↑</kbd> <kbd className="kbd">↓</kbd> select</span>
-            <span><kbd className="kbd">Tab</kbd> complete</span>
-            <span><kbd className="kbd">Esc</kbd> close</span>
-            <span className="suggest-enter">{formatEnterAction(active !== null, "Search")}</span>
-          </footer>
-        </div>}
+        {popupShown && site !== null && <SuggestPopup
+          popupRef={popupRef}
+          listRef={listRef}
+          listId={listId}
+          listAriaLabel="Query suggestions"
+          optionId={(index) => `${listId}-opt-${index}`}
+          headerLabel={site.kind === "value" && site.field !== undefined ? `${site.field}: values` : "Search filters"}
+          items={items.map((item): SuggestItem => ({
+            key: item.insertText,
+            label: item.label,
+            description: item.description,
+            kind: site.kind === "value" ? "value" : "field",
+          }))}
+          activeIndex={active}
+          matchNeedle={site.query}
+          submitVerb="Search"
+          onOptionHover={(index, clientX, clientY) => { if (hoverIntent.current.shouldActivate(clientX, clientY)) setActive(index); }}
+          onOptionAccept={(index) => { if (items[index] !== undefined) acceptSuggestion(items[index]!); }}
+        />}
       </div>
     </form>
     {offline && <p className="search-offline" id="search-off"><UiIcon name="alert" small />{SEARCH_WORDS.offline}</p>}

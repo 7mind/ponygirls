@@ -28,6 +28,7 @@ in buildNpmPackage {
   buildPhase = ''
     runHook preBuild
     export HOME="$TMPDIR"
+    rm -rf web/node_modules/ui-web && cp -r "$UI_WEB_ROOT" web/node_modules/ui-web
     status=0
     (cd web && CHRONICLE_BROWSER_JUNIT_DIR="$out" node tests-browser/run-all.mjs) || status=$?
     python3 ${../../scripts/junit-gate.py} --counts "$out/counts.json" "$out"

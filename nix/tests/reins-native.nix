@@ -3,12 +3,12 @@
 { pkgs, reinsPackage, pi, extensions }:
 let
   fs = pkgs.lib.fileset;
+  uiWeb = pkgs.callPackage ../pkg/ui-web.nix { };
   source = fs.toSource {
     root = ../../reins;
     fileset = fs.unions [
       ../../reins/integration
       ../../reins/generated/typescript
-      ../../reins/ui
       ../../reins/web/src
       ../../reins/web/tests
       ../../reins/web/tsconfig.json
@@ -38,7 +38,8 @@ in pkgs.runCommand "reins-native" {
     echo 'reins-server is not a static ELF' >&2
     exit 1
   fi
-  mkdir -p web/node_modules "$out/reports"
+  mkdir -p ui web/node_modules "$out/reports"
+  cp ${uiWeb}/overlay-menu.d.ts ui/overlay-menu.d.ts
   ln -s ${pkgs.playwright-driver} web/node_modules/playwright-core
   tsc -p web/tsconfig.test.json
   status=0

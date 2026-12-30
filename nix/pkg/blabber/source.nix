@@ -11,7 +11,9 @@ lib.fileset.toSource {
     ../../../blabber/web/src ../../../blabber/web/tests ../../../blabber/web/tests-browser
     ../../../blabber/generated/typescript ../../../blabber/api-shapes ../../../blabber/contract-suite/src
     ../../../shared/ui-web/tokens.css ../../../shared/ui-web/components.css ../../../shared/ui-web/theme-init.js ../../../shared/ui-web/icons.js
-    ../../../shared/ui-web/query-combobox.js ../../../shared/ui-web/overlay-menu.js
+    ../../../shared/ui-web/query-combobox.js ../../../shared/ui-web/query-combobox.d.ts
+    ../../../shared/ui-web/overlay-menu.js ../../../shared/ui-web/overlay-menu.d.ts
+    ../../../shared/ui-web/react
     ../../../shared/ui-web/fonts ../../../shared/ui-web/tests/census.mjs
     ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account.css
     ../../../shared/models-web/models.js ../../../shared/models-web/models-client.js ../../../shared/models-web/models.css

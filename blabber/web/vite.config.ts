@@ -14,7 +14,7 @@ function sharedRoot(variable: string, fallback: string): string {
 
 /** The shared account module, Models view and design system, served in development and emitted beside the bundle (as
  * Haystack's). */
-const UI_WEB_MODULES = new Set(["ui-web/query-combobox.js", "ui-web/overlay-menu.js"]);
+const APP_ENTRY = fileURLToPath(new URL("./src/main.tsx", import.meta.url));
 
 function sharedAssets(): Plugin {
   const account = sharedRoot("ACCOUNT_WEB_ROOT", "../../shared/account-web/");
@@ -39,12 +39,12 @@ function sharedAssets(): Plugin {
   ];
   return {
     name: "shared-assets",
-    resolveId(source) { return UI_WEB_MODULES.has(source) ? `\0${source}` : null; },
-    load(id) {
-      if (!id.startsWith("\0ui-web/")) return null;
-      const source = join(ui, id.slice("\0ui-web/".length));
-      this.addWatchFile(source);
-      return readFileSync(source, "utf8");
+    resolveId(source, importer) {
+      if (source.startsWith("ui-web/")) return join(ui, source.slice("ui-web/".length));
+      if (importer && importer.startsWith(ui) && (source === "react" || source.startsWith("react/"))) {
+        return this.resolve(source, APP_ENTRY, { skipSelf: true });
+      }
+      return null;
     },
     configureServer(server) {
       server.middlewares.use((request, response, next) => {
@@ -63,8 +63,8 @@ function sharedAssets(): Plugin {
 export default defineConfig({
   plugins: [react(), sharedAssets()],
   // The contract's codecs, as the contract suite imports them, are the generated sources themselves.
-  resolve: { alias: [{ find: /^@ponygirls\/blabber-api\/(.*)\.js$/, replacement: fileURLToPath(new URL("../generated/typescript/", import.meta.url)) + "$1.ts" }] },
+  resolve: { dedupe: ["react", "react-dom"], alias: [{ find: /^@ponygirls\/blabber-api\/(.*)\.js$/, replacement: fileURLToPath(new URL("../generated/typescript/", import.meta.url)) + "$1.ts" }] },
   cacheDir: process.env.BLABBER_VITE_CACHE_DIR ?? ".cache/vite",
   build: { outDir: process.env.BLABBER_WEB_OUT_DIR ?? "dist", emptyOutDir: true },
-  server: { fs: { allow: [".."] } },
+  server: { fs: { allow: ["..", sharedRoot("UI_WEB_ROOT", "../../shared/ui-web/")] } },
 });
