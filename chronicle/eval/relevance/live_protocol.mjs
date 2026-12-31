@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { decodeTextResult, resolvedSession } from './text_presentation_v1.mjs';
-const bytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
 export const terminal = state => !['Queued', 'Running'].includes(state);
 
 export function assembled(events) {
@@ -31,7 +30,8 @@ export function assembled(events) {
 export function appendPage(events, page, identity, limits) {
   assert.equal(page.instanceId, identity.instanceId); assert.equal(page.runId, identity.runId);
   assert.ok(['Queued', 'Running', 'Complete', 'Failed', 'Cancelled', 'AuthorizationLost', 'Expired'].includes(page.state));
-  assert.ok(page.events.length <= 40 && bytes(page) <= limits.pageBytes);
+  // pageBytes bounds the complete binary ServerEnvelope before decode (probe_transport), not this local projection.
+  assert.ok(page.events.length <= 40);
   let cursor = events.length === 0 ? 0n : BigInt(events.at(-1).sequence);
   for (const event of page.events) {
     assert.equal(BigInt(event.sequence), cursor + 1n, 'sequence gap or duplicate'); cursor += 1n;
@@ -39,7 +39,8 @@ export function appendPage(events, page, identity, limits) {
   assert.ok(BigInt(page.lastSequence) >= cursor);
   assert.ok(!page.hasMore || page.events.length > 0, 'non-progressing page');
   const combined = [...events, ...page.events];
-  assert.ok(combined.length <= limits.maximumEvents && bytes(combined) <= limits.maximumTraceBytes);
+  // chargeTrace measures the server's one-event envelopes before committing this prefix.
+  assert.ok(combined.length <= limits.maximumEvents);
   const items = assembled(combined);
   if (terminal(page.state) && !page.hasMore) {
     assert.equal(BigInt(page.lastSequence), cursor, 'terminal trace high-water exceeds received sequence');

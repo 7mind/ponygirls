@@ -57,11 +57,15 @@ publication-input, data inventory, private-credential and offline-copy checks;
 it also compares `generatedProject` and checks explicit source/fingerprint
 policy before copying data. Never rewrite seed bindings to admit an executor.
 
-The probe uses only the independently verified/frozen `workflow.executorCodecs`.
-Fresh prepare requires exact publisher/executor file-set/hash agreement, not
-identical absolute project paths. An archived ELF can use a private frozen
-codec project; historical codecs need not exist in the current repository.
-Hello uses that project's loaded `ClientEnvelope.BaboonDomainVersion` only.
+The probe and both ingestion policies use only the independently verified/frozen
+`workflow.executorCodecs`. Fresh prepare requires exact publisher/executor
+file-set/hash agreement, not identical absolute project paths. The bound Node
+executable runs the frozen `ingest_ueba.mjs` and `agent_probe.mjs` with the
+frozen resolver. Generated imports resolve to the copied `.ts` files, never to
+adjacent JavaScript or the repository. Hello uses that project's loaded
+`ClientEnvelope.BaboonDomainVersion` only. Both clients require a UEBA-capable
+executor and codecs. An archived publication may still supply a seed, but
+JSON-only executors require their original frozen workflow, not a fallback.
 
 The original full-state fingerprint function remains as it was (16 tables,
 six selected jobs columns, the same statements) but for one member: it drops
@@ -97,7 +101,10 @@ fallback starts an agent.
 Only opaque task id/question enter `uniformPromptV3`. Protocol policy, actual
 loaded API version, catalog variant and schedule identity are recorded outside
 the prompt. Exact catalog/limit checks and `finalAnswerV3` are shared helpers,
-not copies. Conditional context instructions are identical across arms. Raw
+not copies. The page bound applies before decoding a binary `ServerEnvelope`.
+The trace byte limit counts each event once, in its own binary tester envelope
+at capture time, not the JSON evidence size or repeated polling overhead.
+Conditional context instructions are identical across arms. Raw
 native pages, pre-normalization controller outcome, normalized outcome, trace,
 answer and controller exit remain separate artifacts.
 
@@ -113,8 +120,9 @@ actual prompt; it is not an independent preregistration claim.
 
 ## Freezing and validation limits
 
-`frozenInputs` must cover all 15 local Python/JS runtime files, including the
-Python/JS text-presentation validators, plus fixture, config,
+`frozenInputs` must cover [all local Python/JS runtime files](README.md#portable-real-provider-workflow-linux),
+including the Python/JS text-presentation validators, `ingest_ueba.py`,
+`ingest_ueba.mjs` and `probe_transport.mjs`, plus fixture, config,
 embedding proof, both profiles, V3 rubric and bound master schedule (run), plus
 all declared `runtimeFiles` and the Playwright entry file. External runtime
 closure declarations remain the caller's responsibility; copying declared

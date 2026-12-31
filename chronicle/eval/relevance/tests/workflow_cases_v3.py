@@ -1,11 +1,14 @@
 """Manual controlled stores/transports. No SQL engine, provider or native process."""
 import ast
+from email.message import Message
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
+import shutil
 import uuid
+from ingest_ueba import IngestCodecs
 from workflow_v3 import BoundFile, WorkflowManifest, IngestLimits, IngestReceipt, FINGERPRINT_TABLES, canonical
 
 
@@ -90,38 +93,51 @@ class Case:
         result = self.root/name; result.mkdir(mode=0o700); return result
 
 
+def ingest_codecs():
+    root = Path(__file__).resolve().parents[1]
+    return IngestCodecs(Path(shutil.which('node')).resolve(), root, root.parents[1])
+
+
 class MemoryIngest:
     def __init__(self):
+        self.codecs = ingest_codecs()
         self.requests = []; self.sources = set()
 
     def submit(self, prepared):
-        value = json.loads(prepared.body); key = (prepared.principal,value['source']['producerSessionId'])
+        value = self.codecs.decode('IngestRequest', prepared.body); key = (prepared.principal,value['source']['producerSessionId'])
         if key in self.sources:
             raise ValueError('no automatic revision retry')
         self.sources.add(key); self.requests.append(prepared)
         receipt = {'requestId':prepared.request_id,'sessionId':str(uuid.uuid5(uuid.NAMESPACE_URL,'ingested/'+key[1])),
                    'revision':1,'jobId':str(uuid.uuid5(uuid.NAMESPACE_URL,'ingested-job/'+key[1]))}
-        return IngestReceipt.parse(receipt,prepared.request_id)
+        return IngestReceipt.parse_wire(self.codecs.encode('IngestReceipt', receipt), prepared.request_id, self.codecs)
 
 
 class MemoryResponse:
-    def __init__(self, raw): self.raw = raw; self.status = 200
+    def __init__(self, raw, media):
+        self.raw = raw; self.status = 200; self.headers = Message()
+        for value in media: self.headers['Content-Type'] = value
     def __enter__(self): return self
     def __exit__(self, *args): return False
     def read(self, maximum): return self.raw[:maximum]
 
 
 class MemoryOpener:
-    def __init__(self): self.requests = []; self.raw_reply = None
+    def __init__(self):
+        self.requests = []; self.raw_reply = None
+        self.media = ['application/x-baboon-ueba']
+        self.codecs = ingest_codecs()
     def open(self, request, timeout):
         if request.full_url != 'http://127.0.0.1:12345/api/ingest' or request.method != 'POST':
             raise AssertionError('unbounded route')
+        if any(request.get_header(header) != 'application/x-baboon-ueba' for header in ['Accept', 'Content-type']):
+            raise AssertionError('missing UEBA ingest negotiation')
         self.requests.append((request.full_url,request.data,timeout))
-        value = json.loads(request.data)
-        raw = self.raw_reply if self.raw_reply is not None else json.dumps({'requestId':value['requestId'],
-          'sessionId':str(uuid.uuid5(uuid.NAMESPACE_URL,'http-session')),'revision':1,'jobId':str(uuid.uuid5(uuid.NAMESPACE_URL,'http-job'))},indent=2).encode()
+        value = self.codecs.decode('IngestRequest', request.data)
+        raw = self.raw_reply if self.raw_reply is not None else self.codecs.encode('IngestReceipt', {'requestId':value['requestId'],
+          'sessionId':str(uuid.uuid5(uuid.NAMESPACE_URL,'http-session')),'revision':1,'jobId':str(uuid.uuid5(uuid.NAMESPACE_URL,'http-job'))})
         self.last_raw = raw
-        return MemoryResponse(raw)
+        return MemoryResponse(raw, self.media)
 
 
 class MemoryPublication:

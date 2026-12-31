@@ -17,6 +17,7 @@ import uuid
 from urllib.parse import urlsplit
 
 from bridge import Bridge, loopback
+from ingest_ueba import IngestCodecs
 from evaluate import ROOT, digest, facts_match, load, save, score_task
 from runtime import Run, cleanup_adopted_children, enable_subreaper, finish, identity, listener_proof, port, terminate
 from runner_integration_v3 import (WorkflowBinding, LEGACY_SOURCE_POLICY, bound_schedule,
@@ -156,6 +157,7 @@ def freeze(bindings, directory):
     save(archive / 'index.json', sources)
     required = {str((ROOT / name).resolve()) for name in (
         'run_real.py', 'runtime.py', 'bridge.py', 'evaluate.py', 'agent_probe.mjs', 'live_protocol.mjs', 'resolve-live-generated.mjs',
+        'ingest_ueba.py', 'ingest_ueba.mjs', 'probe_transport.mjs',
         'runner_integration_v3.py', 'workflow_v3.py', 'assessment_v3.py', 'source_observations_v3.py',
         'probe_policy_v3.mjs', 'agent_protocol_v3.mjs', 'text_presentation_v1.py', 'text_presentation_v1.mjs')}
     required.update(str(bound(bindings[key])) for key in ('fixture', 'configTemplate', 'embeddingProof'))
@@ -187,6 +189,15 @@ def freeze(bindings, directory):
         if digest(target) != entry['sha256']:
             raise ValueError('generated input changed during snapshot')
     return workflow, project
+
+
+def probe_web_root(directory):
+    # A real same-origin document gives Chromium the loopback address space for the socket.
+    # Serve only this inert page, never the workflow, proofs or credentials beside the directory.
+    root = directory / 'probe-web'
+    root.mkdir(mode=0o700)
+    trusted.save_bytes(root / 'probe.html', b'<!doctype html><meta charset="utf-8">')
+    return root
 
 
 def fingerprint(sql):
@@ -375,6 +386,8 @@ def main():
     if set(bindings['environment']) - {'FONTCONFIG_FILE', 'PLAYWRIGHT_BROWSERS_PATH', 'SSL_CERT_FILE'}:
         raise ValueError('only explicitly bound font/browser/TLS environment allowed')
     environment.update(bindings['environment'])
+    if args.phase == 'run':
+        environment['CHRONICLE_WEB_ROOT'] = str(probe_web_root(directory))
     if any('TOKEN' in key or 'KEY' in key or 'PASSWORD' in key or 'PROXY' in key.upper() for key in environment):
         raise ValueError('credentials/proxies forbidden in child environment')
     enable_subreaper(); run = Run(directory, environment, seconds)
@@ -460,10 +473,12 @@ def main():
         trusted_inputs = trusted_manifest(directory, fixture_path) if policy.source_policy == trusted.POLICY else None
         if args.phase == 'prepare':
             if policy.source_policy == LEGACY_SOURCE_POLICY:
-                run.command('ingest', bridge + ['ingest', *common, '--mode', modes[0], '--principal', 'reader', '--out', str(directory / 'ingest')])
+                run.command('ingest', bridge + ['ingest', *common, '--mode', modes[0], '--principal', 'reader',
+                    '--node', str(tools['node']), '--codec-project', str(codec_project), '--out', str(directory / 'ingest')])
             else:
                 (directory / 'ingest').mkdir()
-                trusted.provision_documents(trusted_inputs, fixture, directory / 'ingest', trusted.IngestLimits.from_config(config))
+                trusted.provision_documents(trusted_inputs, fixture, directory / 'ingest', trusted.IngestLimits.from_config(config),
+                    IngestCodecs(tools['node'], workflow, codec_project))
             receipts = load(directory / 'ingest/receipts.json')
             ids = ','.join("'" + str(uuid.UUID(receipt['jobId'])) + "'" for receipt in receipts.values())
             last_jobs = []

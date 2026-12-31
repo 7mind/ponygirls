@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { appendPage, assembled, evaluationTrace, terminal, conditionViolations } from './live_protocol.mjs';
 import { verifyCatalogV3, finalAnswerV3 } from './agent_protocol_v3.mjs';
 import { verifyProbeInput, probeRunMetadata } from './probe_policy_v3.mjs';
+import { chargeTrace, connectProbe } from './probe_transport.mjs';
 const [project, inputPath, output] = process.argv.slice(2);
 assert.ok(project && inputPath && output);
 const input = JSON.parse(readFileSync(inputPath, 'utf8'));
@@ -15,9 +16,11 @@ assert.equal(input.relatedPolicy, 'deny');
 const origin = new URL(input.origin);
 assert.equal(origin.hostname, '127.0.0.1'); assert.equal(origin.protocol, 'http:'); assert.equal(origin.origin, input.origin);
 const load = name => import(pathToFileURL(`${project}/generated/typescript/${name}`).href);
-const api = Object.assign({}, ...await Promise.all(['Operation', 'Result', 'ClientEnvelope', 'ServerEnvelope', 'LoginRequest', 'LoginResponse', 'McpTestCatalog', 'McpTestSnapshot'].map(name => load(`chronicle/api/${name}.ts`))));
-const { BaboonCodecContext } = await load('BaboonSharedRuntime.ts');
-const ctx = BaboonCodecContext.Default;
+assert.equal(project, process.env.LIVE_CODEC_PROJECT, 'isolated executor codec project required');
+const api = Object.assign({}, ...await Promise.all(['Operation', 'Result', 'ArchiveHelpOffer', 'ClientEnvelope', 'ServerEnvelope',
+  'LoginRequest', 'LoginResponse', 'McpTestCatalog', 'McpTestSnapshot', 'McpTestState'].map(name => load(`chronicle/api/${name}.ts`))));
+const runtime = await load('BaboonSharedRuntime.ts');
+const ctx = runtime.BaboonCodecContext.Default;
 const save = (path, value) => writeFileSync(path, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
 const { chromium } = await import(pathToFileURL(input.playwright).href);
 const browser = await chromium.launch({ headless: true, executablePath: input.chromium });
@@ -61,48 +64,13 @@ for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, async () => {
   process.exit(signal === 'SIGTERM' ? 143 : 130);
 });
 try {
-  context = await browser.newContext();
-  await context.route('**/*', route => new URL(route.request().url()).origin === input.origin ? route.continue() : route.abort());
-  page = await context.newPage(); await page.goto(input.origin + '/api/versions');
-  const login = api.LoginRequest_JsonCodec.instance.encode(ctx, new api.LoginRequest(input.login, readFileSync(input.passwordFile, 'utf8').trim()));
-  const authenticated = await page.evaluate(async body => {
-    const response = await fetch('/api/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    return { status: response.status, body: await response.json() };
-  }, login);
-  assert.equal(authenticated.status, 200);
-  assert.equal(api.LoginResponse_JsonCodec.instance.decode(ctx, authenticated.body).user.id, input.login);
-  await page.evaluate(() => {
-    const url = new URL('/api/ws', location.href); url.protocol = 'ws:';
-    const socket = new WebSocket(url), pending = new Map();
-    const rejectAll = error => { for (const waiter of pending.values()) { clearTimeout(waiter.timer); waiter.reject(error); } pending.clear(); };
-    window.liveOpen = new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => { socket.close(); reject(new Error('socket-open timeout')); }, 10000);
-      socket.onopen = () => { clearTimeout(timeout); resolve(); };
-      socket.onerror = () => { clearTimeout(timeout); reject(new Error('socket-open error')); };
-      socket.onclose = () => { clearTimeout(timeout); reject(new Error('socket closed')); rejectAll(new Error('originating socket closed')); };
-    });
-    socket.onmessage = event => {
-      try {
-        const frame = JSON.parse(event.data);
-        if (Object.hasOwn(frame.result, 'Ping')) {
-          socket.send(JSON.stringify({ requestId: frame.requestId, operation: { Pong: { nonce: frame.result.Ping.nonce } } })); return;
-        }
-        const waiter = pending.get(frame.requestId);
-        if (waiter !== undefined) { pending.delete(frame.requestId); clearTimeout(waiter.timer); waiter.resolve(frame); }
-      } catch (error) { rejectAll(error); socket.close(); }
-    };
-    window.liveRpc = frame => new Promise((resolve, reject) => {
-      if (socket.readyState !== WebSocket.OPEN) { reject(new Error('originating socket unavailable')); return; }
-      const timer = setTimeout(() => { pending.delete(frame.requestId); reject(new Error('RPC timeout; execution uncertain')); }, 15000);
-      pending.set(frame.requestId, { resolve, reject, timer }); socket.send(JSON.stringify(frame));
-    });
-    window.liveClose = () => socket.close();
-  });
-  await page.evaluate(() => window.liveOpen);
+  context = await browser.newContext({ serviceWorkers: 'block' });
+  page = await context.newPage();
+  const login = new api.LoginRequest(input.login, readFileSync(input.passwordFile, 'utf8').trim());
+  const request = await connectProbe(page, input.origin, api, runtime, login);
   async function rpc(operation) {
-    const id = randomUUID(), frame = api.ClientEnvelope_JsonCodec.instance.encode(ctx, new api.ClientEnvelope(id, operation));
-    const raw = await page.evaluate(value => window.liveRpc(value), frame);
-    const envelope = api.ServerEnvelope_JsonCodec.instance.decode(ctx, raw);
+    const id = randomUUID();
+    const envelope = await request(id, operation);
     assert.equal(envelope.requestId, id);
     controls.push({ requestId: id, operation: operation.constructor.name, result: envelope.result.constructor.name });
     if (envelope.result instanceof api.Result_Error) throw new Error('RPC domain error: ' + envelope.result.failure.code);
@@ -124,7 +92,7 @@ try {
     const metadata = probeRunMetadata(input, task, identity, api.ClientEnvelope.BaboonDomainVersion);
     const prompt = metadata.prompt;
     save(directory + '/run.json', metadata);
-    let events = [], pageNumber = 0, lastState = 'NotStarted', lastFailure = null, failed = null, terminalUnconfirmed = false, abortAfterTask = false, normalDrainComplete = false;
+    let events = [], traceBytes = 0, pageNumber = 0, lastState = 'NotStarted', lastFailure = null, failed = null, terminalUnconfirmed = false, abortAfterTask = false, normalDrainComplete = false;
     const deadline = performance.now() + 930000;
     try {
       let result;
@@ -138,7 +106,9 @@ try {
         const snapshot = api.McpTestSnapshot_JsonCodec.instance.encode(ctx, result.result);
         save(`${directory}/page-${String(pageNumber++).padStart(4, '0')}.json`, snapshot);
         lastState = snapshot.state; lastFailure = snapshot.failure;
-        events = appendPage(events, snapshot, identity, encodedCatalog.limits);
+        const combined = appendPage(events, snapshot, identity, encodedCatalog.limits);
+        traceBytes = chargeTrace(api, runtime, result.result, traceBytes, encodedCatalog.limits);
+        events = combined;
         activeCursor = events.length === 0 ? 0n : BigInt(events.at(-1).sequence);
         if (terminal(snapshot.state) && !snapshot.hasMore) { normalDrainComplete = true; break; }
         assert.ok(performance.now() < deadline, 'client whole-run deadline');
