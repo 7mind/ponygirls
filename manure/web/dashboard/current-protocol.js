@@ -2,19 +2,15 @@
  * No storage, no secret logging, no alternate REST requests or DTO decoders.
  */
 import * as p from './current/manure/api/index.js';
-import { BaboonCodecContext } from './current/BaboonSharedRuntime.js';
+import { BaboonCodecContext, UEBA_MEDIA_TYPE, encodeUeba, decodeUeba } from './current/BaboonSharedRuntime.js';
 import { schema } from './current-schema.js';
+import { API, NIL_REQUEST_ID, errorCode, readUebaBody, requestId } from './common.js';
 import { ACCOUNT_API_PATH } from './account-client.js';
+import { decodeAccountResponse } from './account-ueba.js';
+import { decodeModelsResponse } from './models-ueba.js';
+export { requestId, UEBA_MEDIA_TYPE };
 const ctx = BaboonCodecContext.Default;
 const version = p.ClientEnvelope.BaboonDomainVersion;
-// randomUUID is secure-context-only; explicitly opted-in HTTP hosting still
-// has getRandomValues. Never replace correlation UUID generation with Math.random.
-export function requestId() {
-  const bytes=crypto.getRandomValues(new Uint8Array(16));
-  bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
-  const hex=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
-  return hex.slice(0,8)+'-'+hex.slice(8,12)+'-'+hex.slice(12,16)+'-'+hex.slice(16,20)+'-'+hex.slice(20);
-}
 const bad = () => { throw new Error('bad-response'); };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -47,47 +43,14 @@ export function validate(type, value) {
   keys.forEach(k=>validate(spec.fields[k],value[k]));
 }
 
-// A complete JSON parser, not a duplicate-key regex. JSON.parse's reviver cannot
-// see duplicate keys; reject those before generated decoding, including nested.
-export function parseStrict(text) {
-  let pos = 0;
-  function whitespace() { while (pos < text.length && /[\x20\t\r\n]/.test(text[pos])) { pos++; } }
-  function string() {
-    const start = pos++;
-    while (pos < text.length) {
-      if (text[pos] === '\\') { pos += 2; }
-      else if (text[pos++] === '"') { return JSON.parse(text.slice(start,pos)); }
-    }
-    bad();
-  }
-  function value(depth) {
-    if (depth > 128) { bad(); }
-    whitespace();
-    if (text[pos] === '"') { return string(); }
-    if (text[pos] === '{') {
-      pos++; whitespace(); const result = Object.create(null);
-      if (text[pos] === '}') { pos++; return result; }
-      while (true) {
-        whitespace(); if (text[pos] !== '"') { bad(); }
-        const key = string(); if (Object.hasOwn(result,key)) { bad(); }
-        whitespace(); if (text[pos++] !== ':') { bad(); }
-        result[key] = value(depth+1); whitespace();
-        const separator = text[pos++]; if (separator === '}') { return result; } if (separator !== ',') { bad(); }
-      }
-    }
-    if (text[pos] === '[') {
-      pos++; whitespace(); const result=[];
-      if (text[pos] === ']') { pos++; return result; }
-      while (true) {
-        result.push(value(depth+1)); whitespace(); const separator=text[pos++];
-        if (separator === ']') { return result; } if (separator !== ',') { bad(); }
-      }
-    }
-    const token = /^(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/.exec(text.slice(pos));
-    if (!token) { bad(); } pos+=token[0].length; return JSON.parse(token[0]);
-  }
-  try { const result=value(0); whitespace(); if (pos !== text.length) { bad(); } return result; }
-  catch (_error) { bad(); }
+// The generated JSON projections are local to schema validation (including finite scores); only compact UEBA
+// crosses the boundary. Never surface decoder diagnostics or the contents of a malformed answer.
+function decode(type, bytes) {
+  try {
+    const value = decodeUeba(p[type].binCodec(),bytes);
+    validate(type,p[type].jsonCodec().encode(ctx,value));
+    return value;
+  } catch { bad(); }
 }
 
 function local(value) {
@@ -112,17 +75,13 @@ async function exchange(fetch, descriptor, init) {
   const [command, expected, project] = descriptor;
   const id = requestId();
   const envelope = new p.ClientEnvelope(id,version,command);
-  const wire = p.ClientEnvelope_JsonCodec.instance.encode(ctx,envelope);
-  validate('ClientEnvelope',wire);
-  const res = await fetch('/api/current',{method:'POST',...init,
-    headers:{Accept:'application/json','Content-Type':'application/json'},body:JSON.stringify(wire)});
-  const text = await res.text();
-  if (text.length > 4*1024*1024) { bad(); }
-  const json=parseStrict(text);validate('ServerEnvelope',json);
-  const result=p.ServerEnvelope_JsonCodec.instance.decode(ctx,json);
-  if (result.requestId !== id && !(result.requestId === '00000000-0000-0000-0000-000000000000' && result.result instanceof p.Result_Error && !res.ok)) { bad(); }
+  validate('ClientEnvelope',p.ClientEnvelope.jsonCodec().encode(ctx,envelope));
+  const res = await fetch(API,{method:'POST',...init,
+    headers:{Accept:UEBA_MEDIA_TYPE,'Content-Type':UEBA_MEDIA_TYPE},body:encodeUeba(p.ClientEnvelope.binCodec(),envelope)});
+  const result=decode('ServerEnvelope',await readUebaBody(res));
+  if (result.requestId !== id && !(result.requestId === NIL_REQUEST_ID && result.result instanceof p.Result_Error && !res.ok)) { bad(); }
   if (result.result instanceof p.Result_Error) {
-    const code=result.result.failure.code.replace(/[A-Z]/g,(letter,index)=>(index?'-':'')+letter.toLowerCase());
+    const code=errorCode(result.result.failure.code);
     const error=new Error(code);error.status=res.status;
     if (code === SEARCH_UNAVAILABLE) { error.reason=SEARCH_UNAVAILABLE_REASONS.get(result.result.failure.message) ?? code; }
     throw error;
@@ -162,36 +121,28 @@ export const fallsBack = (plan, mode, error) => !plan.modeExplicit && mode === D
 const versionCommand = () => [new p.Command_Version(),p.Result_Version,r=>({current:r.versions.current,supported:r.versions.supported})];
 // Whether a response with a gateway status (502, 503, 504) was produced by Manure rather than by a gateway in front of
 // it. Manure answers 503 only, as an error envelope for the request (its nil-id overload answer included) on the API
-// path, as its `unavailable` body (or the overload envelope) on the account API, or as the nil-id envelope on the
-// paths of the Models view, whose requests carry no id; a gateway's error page, JSON or not, is none of these.
-const NIL_REQUEST_ID = '00000000-0000-0000-0000-000000000000';
-const API_PATH = '/api/current';
+// path, as its `unavailable` body on the account API, or as the nil-id envelope on the paths of the Models view,
+// whose requests carry no id; a gateway's error page, JSON or not, is none of these.
 const MODELS_API_PATH = '/api/models';
 const MANURE_GATEWAY_STATUS = 503;
 const under = (path, prefix) => path === prefix || path.startsWith(prefix + '/');
-function requestIdOf(init) {
-  try { return JSON.parse(init.body).requestId; } catch (_error) { return null; }
-}
-function errorEnvelopeFor(text, id) {
+export function answeredByManure(path, init, status, bytes) {
+  if (status !== MANURE_GATEWAY_STATUS) return false;
   try {
-    const json = parseStrict(text); validate('ServerEnvelope',json);
-    const envelope = p.ServerEnvelope_JsonCodec.instance.decode(ctx,json);
-    return envelope.result instanceof p.Result_Error && (envelope.requestId === id || envelope.requestId === NIL_REQUEST_ID);
-  } catch (_error) { return false; } // anything that does not decode is not Manure's envelope
-}
-function accountUnavailable(text) {
-  try {
-    const body = parseStrict(text);
-    return object(body) && Object.keys(body).join() === 'error' && object(body.error) && Object.keys(body.error).sort().join() === 'code,message' &&
-      body.error.code === 'unavailable' && typeof body.error.message === 'string';
-  } catch (_error) { return false; }
-}
-export function answeredByManure(path, init, status, text) {
-  if (status !== MANURE_GATEWAY_STATUS) { return false; }
-  // The server's overload answer is the nil-id envelope on every path.
-  if (under(path,ACCOUNT_API_PATH)) { return accountUnavailable(text) || errorEnvelopeFor(text,null); }
-  if (under(path,MODELS_API_PATH)) { return errorEnvelopeFor(text,null); }
-  return under(path,API_PATH) && errorEnvelopeFor(text,requestIdOf(init));
+    if (under(path,ACCOUNT_API_PATH)) {
+      const body = decodeAccountResponse(init?.method ?? 'GET',path,status,bytes);
+      return body.error?.code === 'unavailable' && typeof body.error.message === 'string';
+    }
+    if (under(path,MODELS_API_PATH)) {
+      const body = decodeModelsResponse(path,status,bytes);
+      validate('ServerEnvelope',body);
+      return body.requestId === NIL_REQUEST_ID && Object.hasOwn(body.result,'Error');
+    }
+    if (!under(path,API)) return false;
+    const envelope = decode('ServerEnvelope',bytes);
+    return envelope.result instanceof p.Result_Error && (envelope.requestId === NIL_REQUEST_ID ||
+      (path === API && envelope.requestId === decodeUeba(p.ClientEnvelope.binCodec(),init.body).requestId));
+  } catch { return false; }
 }
 // The liveness heartbeat: the unauthenticated Version command, which the server answers from memory (no session lookup,
 // no database access, none of the per-user or per-client request limits); `signal` bounds the wait.
@@ -202,26 +153,26 @@ export const login = token => [new p.Command_Login(token),p.Result_Identity,r=>l
 export const logout = () => [new p.Command_Logout(),p.Result_Ok,()=>({ok:true})];
 export const search = (state,limit) => [new p.Command_Search(new p.SearchQuery(
   state.q,p.SearchMode[state.mode[0].toUpperCase()+state.mode.slice(1)],
-  new p.SearchFilter(state.visibility ? p.Visibility[state.visibility[0].toUpperCase()+state.visibility.slice(1)] : null,
-    state.kind ? p.ArtifactKind[state.kind === 'dir' ? 'Directory' : 'File'] : null,state.createdByUser || null,state.tags,state.hostname,state.projectPath),
-  limit,null)),p.Result_SearchResults,r=>local(r.page)];
+  new p.SearchFilter(state.visibility ? p.Visibility[state.visibility[0].toUpperCase()+state.visibility.slice(1)] : undefined,
+    state.kind ? p.ArtifactKind[state.kind === 'dir' ? 'Directory' : 'File'] : undefined,state.createdByUser || undefined,state.tags,state.hostname ?? undefined,state.projectPath ?? undefined),
+  limit,undefined)),p.Result_SearchResults,r=>local(r.page)];
 export const catalogue = (cursor,state,limit) => [new p.Command_ListArtifacts(new p.CatalogueQuery(
-  state.q,state.includeExpired,state.visibility ? p.Visibility[state.visibility[0].toUpperCase()+state.visibility.slice(1)] : null,
-  state.itemState ? p.ArtifactState[state.itemState[0].toUpperCase()+state.itemState.slice(1)] : null,
+  state.q,state.includeExpired,state.visibility ? p.Visibility[state.visibility[0].toUpperCase()+state.visibility.slice(1)] : undefined,
+  state.itemState ? p.ArtifactState[state.itemState[0].toUpperCase()+state.itemState.slice(1)] : undefined,
   p.CatalogueSort[state.sort.split('_').map(s=>s[0].toUpperCase()+s.slice(1)).join('')],
-  state.direction === 'asc' ? p.SortDirection.Asc : p.SortDirection.Desc,limit,cursor,state.tags,state.hostname,state.projectPath)),p.Result_Catalogue,r=>local(r.page)];
+  state.direction === 'asc' ? p.SortDirection.Asc : p.SortDirection.Desc,limit,cursor ?? undefined,state.tags,state.hostname ?? undefined,state.projectPath ?? undefined)),p.Result_Catalogue,r=>local(r.page)];
 export const artifact = id => [new p.Command_GetArtifact(id),p.Result_ArtifactInfo,r=>local(r.artifact)];
 export const manifest = id => [new p.Command_GetManifest(id),p.Result_ArtifactManifest,r=>local(r.manifest)];
 export const grant = id => [new p.Command_CreateGrant(id),p.Result_GrantCreated,r=>local(r)];
 export const remove = id => [new p.Command_DeleteArtifact(id),p.Result_Ok,()=>({ok:true})];
-export const access = (id,visibility) => [new p.Command_PatchArtifact(id,new p.ArtifactPatch(null,
+export const access = (id,visibility) => [new p.Command_PatchArtifact(id,new p.ArtifactPatch(undefined,
   p.Visibility[visibility[0].toUpperCase()+visibility.slice(1)],new p.ExpiryChange_Keep())),p.Result_ArtifactPatched,r=>{
     const value=local(r.artifact);if(r.externalPassword !== null){value.external_password=r.externalPassword;}return value;
   }];
-export const rename = (id,name) => [new p.Command_PatchArtifact(id,new p.ArtifactPatch(name,null,new p.ExpiryChange_Keep())),
+export const rename = (id,name) => [new p.Command_PatchArtifact(id,new p.ArtifactPatch(name,undefined,new p.ExpiryChange_Keep())),
   p.Result_ArtifactPatched,r=>local(r.artifact)];
 // seconds: from now (the server bounds it); null removes the expiry.
-export const expiry = (id,seconds) => [new p.Command_PatchArtifact(id,new p.ArtifactPatch(null,null,
+export const expiry = (id,seconds) => [new p.Command_PatchArtifact(id,new p.ArtifactPatch(undefined,undefined,
   seconds === null ? new p.ExpiryChange_Clear() : new p.ExpiryChange_Set(seconds))),p.Result_ArtifactPatched,r=>local(r.artifact)];
 export const uploadStatus = id => [new p.Command_GetUploadStatus(id),p.Result_UploadProgress,r=>local(r.status)];
 export const rotate = id => [new p.Command_RotateExternalPassword(id),p.Result_PasswordRotated,r=>local(r)];
@@ -234,27 +185,23 @@ export const capabilities = () => [new p.Command_GetCapabilities(),p.Result_Capa
   return value;
 }];
 export const initUpload = (file,visibility,sha256,expiresInSeconds,tags) => [new p.Command_InitUpload(file.name,p.ArtifactKind.File,
-  p.Visibility[visibility[0].toUpperCase()+visibility.slice(1)],expiresInSeconds,
-  [new p.ManifestEntry_File(file.name,BigInt(file.size),sha256)],tags,null,null),p.Result_UploadInitialized,r=>{
+  p.Visibility[visibility[0].toUpperCase()+visibility.slice(1)],expiresInSeconds ?? undefined,
+  [new p.ManifestEntry_File(file.name,BigInt(file.size),sha256)],tags,undefined,undefined),p.Result_UploadInitialized,r=>{
     const value=local(r);value.external_password=r.externalPassword === undefined ? null : r.externalPassword;return value;
   }];
 export const finishUpload = id => [new p.Command_FinishUpload(id),p.Result_UploadFinished,r=>local(r)];
 export async function putChunk(fetch,id,path,offset,data,sha256,signal) {
   const response=await fetch('/api/current/artifacts/'+id+'/chunks?'+new URLSearchParams({path,offset:String(offset)}),{
     method:'PUT',credentials:'same-origin',signal,
-    headers:{Accept:'application/json','Content-Type':'application/octet-stream','X-Chunk-Sha256':sha256},body:data});
-  const text=await response.text();
-  if(text.length>4*1024*1024) bad();
-  const json=parseStrict(text);
+    headers:{Accept:UEBA_MEDIA_TYPE,'Content-Type':'application/octet-stream','X-Chunk-Sha256':sha256},body:data});
+  const bytes=await readUebaBody(response);
   if(!response.ok) {
-    validate('ServerEnvelope',json);
-    const decoded=p.ServerEnvelope_JsonCodec.instance.decode(ctx,json);
-    if(!(decoded.result instanceof p.Result_Error)) bad();
-    const error=new Error(decoded.result.failure.code.replace(/[A-Z]/g,(s,i)=>(i?'-':'')+s.toLowerCase()));
+    const decoded=decode('ServerEnvelope',bytes);
+    if(decoded.requestId!==NIL_REQUEST_ID || !(decoded.result instanceof p.Result_Error)) bad();
+    const error=new Error(errorCode(decoded.result.failure.code));
     error.status=response.status;throw error;
   }
-  validate('ChunkReceipt',json);
-  const receipt=p.ChunkReceipt_JsonCodec.instance.decode(ctx,json);
+  const receipt=decode('ChunkReceipt',bytes);
   if(receipt.path!==path || receipt.offset!==BigInt(offset) || receipt.length!==data.size ||
     receipt.receivedBytes<BigInt(offset+data.size)) bad();
 }

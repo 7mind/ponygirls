@@ -1,9 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ValuesError, valueText, valueChange, valuesOf, valuesClient } from '../src/values.js';
-// Behavioral / Active / Blackbox / Atomic: the content protocol of an artifact's values as a page's script speaks it.
+import { BaboonCodecContext, UEBA_MEDIA_TYPE, encodeUeba, decodeUeba } from '../../dashboard/current/BaboonSharedRuntime.js';
+import { ContentEnvelope, ServerEnvelope } from '../../dashboard/current/manure/api/index.js';
+// Behavioral / Active / Blackbox / Group: the content protocol of an artifact's values as a page's script speaks it.
 
 const ENDPOINT = 'https://artifact.example/__manure/current';
+const headers = { 'Content-Type': UEBA_MEDIA_TYPE };
+const ctx = BaboonCodecContext.Default;
+const sent = init => ContentEnvelope.jsonCodec().encode(ctx, decodeUeba(ContentEnvelope.binCodec(), init.body));
+function reply(requestId, result, status, contentType = UEBA_MEDIA_TYPE) {
+  const envelope = ServerEnvelope.jsonCodec().decode(ctx, { requestId, result });
+  return new Response(encodeUeba(ServerEnvelope.binCodec(), envelope), { status, headers: { 'Content-Type': contentType } });
+}
 function info(overrides = {}) {
   return { ValuesInfo: { values: { artifactId: 'a'.repeat(32), editable: true, revision: '3', updatedAt: '2026-12-04T17:00:00Z', entries: [], ...overrides } } };
 }
@@ -11,11 +20,10 @@ function info(overrides = {}) {
 function service(answer) {
   const calls = [];
   const request = async (url, init) => {
-    const envelope = JSON.parse(init.body);
+    const envelope = sent(init);
     calls.push({ url, init, envelope });
-    const { status = 200, result, body } = answer(envelope.command, init, url);
-    const text = body ?? JSON.stringify({ requestId: envelope.requestId, result });
-    return { ok: status >= 200 && status < 300, status, json: async () => JSON.parse(text) };
+    const { status = 200, result } = answer(envelope.command, init, url);
+    return reply(envelope.requestId, result, status);
   };
   return { calls, request };
 }
@@ -76,7 +84,7 @@ test('load and save speak the content commands to the given address with the pag
   for (const { url, init, envelope } of calls) {
     assert.equal(url, ENDPOINT);
     assert.deepEqual([init.method, init.credentials, init.redirect], ['POST', 'same-origin', 'error']);
-    assert.deepEqual(Object.keys(init.headers).sort(), ['Accept', 'Content-Type']);
+    assert.deepEqual(init.headers, { Accept: UEBA_MEDIA_TYPE, ...headers });
     assert.equal(envelope.apiVersion, '1.0.0');
     assert.match(envelope.requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   }
@@ -99,8 +107,12 @@ test('a refusal is a ValuesError with the server\'s code and status; an edit of 
 
 test('a refusal is taken from the answer to this request; an answer made before the request was read can only say why it was not read; a refusal of another request is no answer', async () => {
   const ZEROS = '00000000-0000-0000-0000-000000000000';
-  const answering = (requestId, code, status) => async (url, init) => ({ ok: false, status,
-    json: async () => ({ requestId: requestId(JSON.parse(init.body).requestId), result: { Error: { failure: { code, message: 'x', retryAfterSeconds: null } } } }) });
+  const answering = (requestId, code, status) => async (url, init) => {
+    const id = requestId(sent(init).requestId);
+    // The request id is mandatory: a response without one is an incomplete frame.
+    if (!id) return new Response(new Uint8Array([0]), { status, headers });
+    return reply(id, { Error: { failure: { code, message: 'x', retryAfterSeconds: null } } }, status);
+  };
   const refusal = (requestId, code, status = 409) => valuesClient(ENDPOINT, answering(requestId, code, status)).save({ k: 1 }).then(() => 'accepted', error => error.code);
   assert.equal(await refusal(id => id, 'NotEditable'), 'not-editable');
   // Under the id of zeros: the request was too large to be read, or the service did not take it.
@@ -113,13 +125,17 @@ test('a refusal is taken from the answer to this request; an answer made before 
   assert.equal(await refusal(() => undefined, 'NotEditable'), 'unavailable');
 });
 
-test('no answer, an answer that is not JSON, an answer to another request and a failure without a code are unavailable', async () => {
+test('no answer, invalid UEBA, legacy JSON, a mismatched id or a failure without a code are unavailable', async () => {
   const cases = [
     async () => { throw new TypeError('network'); },
-    async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('not JSON'); } }),
-    async () => ({ ok: true, status: 200, json: async () => ({ requestId: '00000000-0000-4000-8000-000000000000', result: info() }) }),
-    async () => ({ ok: false, status: 502, json: async () => ({ error: 'bad gateway' }) }),
-    async (url, init) => ({ ok: false, status: 500, json: async () => ({ requestId: JSON.parse(init.body).requestId, result: info() }) }),
+    async () => new Response('not UEBA', { headers }),
+    async () => reply('00000000-0000-4000-8000-000000000000', info(), 200),
+    async () => Response.json({ error: 'bad gateway' }, { status: 502 }),
+    async (url, init) => reply(sent(init).requestId, info(), 500),
+    async (url, init) => reply(sent(init).requestId, info(), 200, 'application/json'),
+    async (url, init) => Response.json({ requestId: sent(init).requestId, result: info() }),
+    async (url, init) => new Response(JSON.stringify({ requestId: sent(init).requestId, result: info() }), { headers }),
+    async (url, init) => new Response(new Blob([await reply(sent(init).requestId, info(), 200).arrayBuffer(), 'x']), { headers }),
   ];
   for (const request of cases) {
     await assert.rejects(valuesClient(ENDPOINT, request).load(), error => error instanceof ValuesError && error.code === 'unavailable');

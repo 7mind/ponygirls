@@ -162,7 +162,9 @@ Source/copy controls remain usable if Markdown rendering fails after loading.
 
 Normative text: `manure/docs/editable-artifacts.md` §5. A Markdown document that declares a control (an HTML
 control with a `name`, or a task-list item) asks once for the values of its artifact (`GetValues` on
-`<mount>/__manure/current`). When the artifact is open for editing or holds a value, the document is a form:
+`<mount>/__manure/current`). The viewer and `editable.js` both bundle the generated codecs from
+`../dashboard/current`: `ContentEnvelope` and `ServerEnvelope` travel as compact Baboon UEBA. Only the values
+inside `ValueEntry` are still JSON texts. When the artifact is open for editing or holds a value, the document is a form:
 
 - `renderMarkdown` marks what a document declares: a named `input`, `textarea`, `select` or `button` carries its
   name as `data-manure-key`, the glyph of a task-list item its number as `data-manure-task` (under a nonce while

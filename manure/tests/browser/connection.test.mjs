@@ -5,8 +5,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CONNECTION, createConnection } from '../../web/dashboard/common.js';
 import { answeredByManure } from '../../web/dashboard/current-protocol.js';
+import { encodeAccountResponse } from '../../web/dashboard/account-ueba.js';
+import { encodeModelsResponse } from '../../web/dashboard/models-ueba.js';
+import { ClientEnvelope } from '../../web/dashboard/current/manure/api/index.js';
+import { encode, headers, unavailable, UEBA_MEDIA_TYPE } from './wire.mjs';
 
 const json = { 'Content-Type': 'application/json' };
+const ueba = { 'Content-Type': UEBA_MEDIA_TYPE };
 
 // A page with a fake clock whose timers fire in order, a visibility state, listeners, and a scripted network.
 function harness() {
@@ -50,8 +55,8 @@ function harness() {
 }
 const refused = () => Promise.reject(new TypeError('Failed to fetch'));
 // What Manure answers on the API path: an error envelope for the request, and a request that carries its id.
-const envelope = (requestId) => JSON.stringify({ requestId, result: { Error: { failure: { code: 'Unavailable', message: 'controlled', retryAfterSeconds: 1 } } } });
-const post = (requestId) => ({ method: 'POST', body: JSON.stringify({ requestId, apiVersion: '1.0.0', command: { Whoami: {} } }) });
+const envelope = unavailable;
+const post = (requestId) => ({ method: 'POST', headers, body: encode(ClientEnvelope, { requestId, apiVersion: ClientEnvelope.BaboonDomainVersion, command: { Whoami: {} } }) });
 const mine = '0f4c5b1e-6a3d-4c52-8c1b-2d9e7a6b5c41', other = '9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d', nil = '00000000-0000-0000-0000-000000000000';
 
 test('an answer of any kind is a connection, a refusal, a gateway page or a timeout is not, and a cancelled request is neither', async () => {
@@ -62,7 +67,7 @@ test('an answer of any kind is a connection, a refusal, a gateway page or a time
   assert.equal(page.connection.snapshot().phase, 'connecting', 'a cancelled request tells nothing');
   await request(() => Promise.resolve(new Response('{}', { status: 401, headers: json })));
   assert.equal(page.connection.snapshot().phase, 'live', 'a 401 is an answer');
-  page.respond(() => Promise.resolve(new Response(envelope(mine), { status: 503, headers: json })));
+  page.respond(() => Promise.resolve(new Response(envelope(mine), { status: 503, headers: ueba })));
   await page.connection.fetch('/api/current', post(mine));
   await page.settle();
   assert.equal(page.connection.snapshot().phase, 'live', "Manure's own 503 error is an answer");
@@ -171,10 +176,10 @@ test('an answer counts when its body is complete: headers followed by a failing 
 
 test('a gateway status is an answer only when Manure produced it: JSON error pages of a gateway are not, its own error envelope and unavailable body are', async () => {
   const page = harness();
-  const answerTo = async (path, status, body, init) => {
-    page.respond(() => Promise.resolve(new Response(body, { status, headers: json })));
+  const answerTo = async (path, status, body, init, content = typeof body === 'string' ? json : ueba) => {
+    page.respond(() => Promise.resolve(new Response(body, { status, headers: content })));
     const response = await page.connection.fetch(path, init);
-    await response.text();
+    await response.arrayBuffer();
     await page.settle();
     return page.connection.snapshot().phase;
   };
@@ -192,21 +197,25 @@ test('a gateway status is an answer only when Manure produced it: JSON error pag
     assert.equal(await answerTo('/api/current', status, envelope(mine), post(mine)), 'offline', `Manure never answers ${status}`);
     await answerTo('/api/current', 200, '{}', undefined);
   }
-  assert.equal(await answerTo('/api/current', 503, '{"requestId":"' + mine + '","result":{"Error":{"failure":{"code":"Nope"}}}}', post(mine)), 'offline', 'an envelope the codec rejects');
-  const unavailable = '{"error":{"code":"unavailable","message":"unavailable"}}';
-  assert.equal(await answerTo('/api/account/v1/login', 503, unavailable, { method: 'POST', body: '{}' }), 'live', "the account plane's unavailable answer");
-  assert.equal(await answerTo('/api/account/v1/login', 503, envelope(nil), { method: 'POST', body: '{}' }), 'live', 'the overload answer on the account API');
-  assert.equal(await answerTo('/api/account/v1/login', 503, envelope(other), { method: 'POST', body: '{}' }), 'offline');
-  assert.equal(await answerTo('/api/account/v1/login', 503, '{"error":{"code":"upstream","message":"x"}}', { method: 'POST', body: '{}' }), 'offline');
-  assert.equal(await answerTo('/api/account/v1/login', 502, unavailable, { method: 'POST', body: '{}' }), 'offline');
+  assert.equal(await answerTo('/api/current', 503, envelope(mine).subarray(0,-1), post(mine)), 'offline', 'an envelope the codec rejects');
+  assert.equal(await answerTo('/api/current', 503, envelope(mine), post(mine), json), 'offline', 'wrong media type');
+  const login = '/api/account/v1/login', init = { method: 'POST', headers };
+  const accountError = code => encodeAccountResponse('POST', login, 503, { error: { code, message: 'controlled' } });
+  assert.equal(await answerTo(login, 503, accountError('unavailable'), init), 'live', "the account plane's unavailable answer (including overload)");
+  assert.equal(await answerTo(login, 503, envelope(nil), init), 'offline', 'the account API never speaks the management envelope');
+  assert.equal(await answerTo(login, 503, envelope(other), init), 'offline');
+  assert.equal(await answerTo(login, 503, accountError('upstream'), init), 'offline');
+  assert.equal(await answerTo(login, 503, '{"error":{"code":"unavailable","message":"x"}}', init), 'offline');
+  assert.equal(await answerTo(login, 502, accountError('unavailable'), init), 'offline');
   // The resources of the Models view are asked without a request id: Manure refuses them under the nil id.
-  const view = { headers: { Accept: 'application/json' } };
+  const view = { headers: { Accept: UEBA_MEDIA_TYPE } };
   for (const path of ['/api/models/v1', '/api/models/v1/history/1h']) {
-    assert.equal(await answerTo(path, 503, envelope(nil), view), 'live', "Manure's unavailable answer of the Models view");
-    assert.equal(await answerTo(path, 503, envelope(other), view), 'offline', 'an envelope of some request');
+    const modelsError = requestId => encodeModelsResponse(path, 503, { requestId, result: { Error: { failure: { code: 'Unavailable', message: 'controlled', retryAfterSeconds: 1 } } } });
+    assert.equal(await answerTo(path, 503, modelsError(nil), view), 'live', "Manure's unavailable answer of the Models view");
+    assert.equal(await answerTo(path, 503, modelsError(other), view), 'offline', 'an envelope of some request');
     await answerTo(path, 200, '{}', view);
     assert.equal(await answerTo(path, 503, '{"error":"bad gateway","detail":"upstream"}', view), 'offline', "a gateway's page on the view's path");
-    assert.equal(await answerTo(path, 502, envelope(nil), view), 'offline');
+    assert.equal(await answerTo(path, 502, modelsError(nil), view), 'offline');
     await answerTo(path, 200, '{}', view);
   }
 });

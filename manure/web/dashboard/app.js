@@ -781,7 +781,10 @@ function expressionInput(input, popup, change, compositionChange, getOptions) {
     var limit = window.setTimeout(function () {
       question.abort(new window.DOMException("No answer within " + MODELS_REQUEST_TIMEOUT_MS + " ms", "TimeoutError"));
     }, MODELS_REQUEST_TIMEOUT_MS);
-    fetch(MODELS_PATH, { headers: { Accept: "application/json" }, signal: question.signal }).then(function (response) { return response.status !== NO_SUCH_OPERATION; }, function () { return true; }).then(function (offered) {
+    fetch(MODELS_PATH, { headers: { Accept: current.UEBA_MEDIA_TYPE }, signal: question.signal }).then(function (response) {
+      response.body?.cancel().catch(function () {}); // Only the status is needed. The connection observes its own clone.
+      return response.status !== NO_SUCH_OPERATION;
+    }, function () { return true; }).then(function (offered) {
       window.clearTimeout(limit);
       if (epoch !== ctx.sessionEpoch) { return; }
       modelsView = offered;
