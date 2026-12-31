@@ -90,7 +90,12 @@ class HttpTest extends munit.FunSuite {
                 mode match {
                   case "text" => ws.sendText(Wire.encode(ClientEnvelope.codecJson,hello).noSpaces,true).get(10,TimeUnit.SECONDS)
                   case "malformed" => binary(Array.emptyByteArray)
-                  case "oversized" => binary(bytes,false); binary(new Array[Byte](65537-bytes.length))
+                  case "oversized" | "pong-timeout" =>
+                    def offer(n: Int) = UebaClient.frame(hello.copy(operation=Operation.Hello(List("x"*n,Wire.versions.current))))
+                    val size=if(mode=="oversized") 65537 else 65536
+                    val frame=offer(size-(offer(32768).length-32768))
+                    assertEquals(frame.length,size)
+                    binary(frame.take(32768),false); binary(frame.drop(32768))
                   case "trailing" => binary(bytes :+ 0.toByte)
                   case _ => binary(bytes.take(9),false); binary(bytes.drop(9))
                 }

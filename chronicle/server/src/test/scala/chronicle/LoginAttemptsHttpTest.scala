@@ -113,12 +113,12 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     private val local=SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(config.listenPort).get)
     def request(path: String,client: String,body: fs2.Stream[IO,Byte],cookie: Option[String]): Request[IO] =
       Request[IO](Method.POST,Uri.unsafeFromString(path)).withBodyStream(body)
-        .putHeaders((List("Host"->authority,"Origin"->config.allowedOrigin,"Content-Type"->"application/json")++cookie.map(secret => "Cookie"->s"chronicle_session=$secret")).map((k,v) => Header.Raw(CIString(k),v))*)
+        .putHeaders((List("Host"->authority,"Origin"->config.allowedOrigin,"Content-Type"->UebaClient.media,"Accept"->UebaClient.media)++cookie.map(secret => "Cookie"->s"chronicle_session=$secret")).map((k,v) => Header.Raw(CIString(k),v))*)
         .withAttribute(Request.Keys.ConnectionInfo,Request.Connection(local,SocketAddress(IpAddress.fromString(client).get,Port.fromInt(40000).get),false))
     def signInRequest(route: Route,client: String,body: fs2.Stream[IO,Byte],cookie: Option[String]): Request[IO] =
       route match {
         case Route.Account => request(Http.accountPrefix+"/login",client,body,cookie)
-        case Route.Legacy => request("/api/login",client,body,cookie).putHeaders(UebaClient.accept,UebaClient.content)
+        case Route.Legacy => request("/api/login",client,body,cookie)
       }
     def send(request: Request[IO]): IO[Reply] = app.run(request).flatMap(r => UebaClient.read(request,r).map(text =>
       Reply(r.status.code,text,r.headers.get(CIString("Retry-After")).map(_.head.value),r.headers.get(CIString("Set-Cookie")).nonEmpty)))
@@ -132,19 +132,19 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     /** An account-route sign-in with a TOTP code, whole as `exchange` gives it. */
     def codeExchange(client: String,login: String,password: String,totp: String): IO[(Int,String,List[(String,String)])] = {
       val body=io.circe.Json.obj("login"->io.circe.Json.fromString(login),"password"->io.circe.Json.fromString(password),"totp"->io.circe.Json.fromString(totp))
-      app.run(signInRequest(Route.Account,client,bytes(body.noSpaces),None)).flatMap(r =>
-        r.as[String].map(text => (r.status.code,text,r.headers.headers.map(header => header.name.toString -> header.value))))
+      val request=signInRequest(Route.Account,client,accountStream("/login",body.noSpaces),None)
+      app.run(request).flatMap(r => UebaClient.read(request,r).map(text => (r.status.code,text,r.headers.headers.map(header => header.name.toString -> header.value))))
     }
     /** A sign-in body whose password field is missing. */
     def malformed(route: Route,client: String): IO[Reply] = {
-      val body=if(route==Route.Legacy) credentials(route,"a","synthetic").take(3) else bytes("""{"login":"a"}""")
+      val body=credentials(route,"a","synthetic").take(3)
       send(signInRequest(route,client,body,None))
     }
     def notJson(route: Route,client: String): IO[Reply] = send(signInRequest(route,client,bytes("not json"),None))
     /** `count` malformed sign-ins of `client`, each answered 400. */
     def fill(route: Route,client: String,count: Int): IO[Unit] = (1 to count).toList.traverse_(_ => malformed(route,client).map(reply => assertEquals(reply.status,400,"a malformed sign-in")))
     def signup(client: String,name: String,requireTotp: Boolean): IO[Reply] = IO(Totp.code(Totp.decodeSecret(totpSecret).get,Totp.stepAt(clock.instant()))).flatMap { code =>
-      send(request(Http.accountPrefix+"/signup",client,bytes(s"""{"username":"$name","email":"$name@example.test","password":"$imperativePassword","totpSecret":"$totpSecret","totpCode":"$code","requireTotp":$requireTotp}"""),None))
+      send(request(Http.accountPrefix+"/signup",client,accountStream("/signup",s"""{"username":"$name","email":"$name@example.test","password":"$imperativePassword","totpSecret":"$totpSecret","totpCode":"$code","requireTotp":$requireTotp}"""),None))
     }
     /** `io` while preparing a statement that starts with `sql` fails with SQLSTATE `state`. */
     def faulted[A](sql: String,state: String)(io: IO[A]): IO[A] =
@@ -160,8 +160,9 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     } yield (result,seen)
   }
   private def bytes(text: String): fs2.Stream[IO,Byte] = fs2.Stream.emits(text.getBytes(StandardCharsets.UTF_8).toSeq).covary[IO]
+  private def accountStream(path: String,text: String): fs2.Stream[IO,Byte] = fs2.Stream.emits(UebaClient.accountBytes(Http.accountPrefix+path,text)).covary[IO]
   private def credentials(route: Route,login: String,password: String): fs2.Stream[IO,Byte] = route match {
-    case Route.Account => bytes(io.circe.Json.obj("login"->io.circe.Json.fromString(login),"password"->io.circe.Json.fromString(password)).noSpaces)
+    case Route.Account => accountStream("/login",io.circe.Json.obj("login"->io.circe.Json.fromString(login),"password"->io.circe.Json.fromString(password)).noSpaces)
     case Route.Legacy => fs2.Stream.emits(ponygirls.wire.Ueba.encode(LoginRequest.codecUeba,LoginRequest(login,password))).covary[IO]
   }
   private def username(): String="u"+UUID.randomUUID().toString.take(8)
@@ -385,8 +386,8 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     test(s"$path: two sign-ins that hold their bodies open do not stall a third") {
       fixture(Settings(accounts=false,approval=false),now()).use { f =>
         Deferred[IO,Unit].flatMap { release =>
-          val body=ponygirls.wire.Ueba.encode(LoginRequest.codecUeba,LoginRequest("a","synthetic"))
-          val opened=if(route==Route.Account) io.circe.Json.obj("login"->io.circe.Json.fromString("a"),"password"->io.circe.Json.fromString("synthetic")).noSpaces.getBytes(StandardCharsets.UTF_8) else body
+          val opened=if(route==Route.Account) UebaClient.accountBytes(Http.accountPrefix+"/login","""{"login":"a","password":"synthetic"}""")
+            else ponygirls.wire.Ueba.encode(LoginRequest.codecUeba,LoginRequest("a","synthetic"))
           def held(client: String): IO[(cats.effect.FiberIO[Reply],Deferred[IO,Unit])] = Deferred[IO,Unit].flatMap { pulling =>
             val stream=fs2.Stream.emits(opened.take(4).toSeq).covary[IO] ++ fs2.Stream.exec(pulling.complete(()).void) ++ fs2.Stream.exec(release.get) ++ fs2.Stream.emits(opened.drop(4).toSeq)
             f.send(f.signInRequest(route,client,stream,None)).start.map(_ -> pulling)

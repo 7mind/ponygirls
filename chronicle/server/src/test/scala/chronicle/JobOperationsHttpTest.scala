@@ -41,8 +41,8 @@ class JobOperationsHttpTest extends munit.FunSuite {
     def send(request: Request[IO]): Reply = reply(request).unsafeRunSync()
     def login(owner: String): String = Fixtures.signIn(auth,LoginRequest(owner,"synthetic"))._2
     def account(method: Method,path: String,owner: String,cookie: String,body: String,extra: List[(String,String)]): Reply = {
-      val headers=List("Host"->java.net.URI.create(config.allowedOrigin).getRawAuthority,"Origin"->config.allowedOrigin,"Content-Type"->"application/json","Cookie"->s"chronicle_session=$cookie","X-Account-Actor"->ponygirls.auth.AccountJson.actor(owner))++extra
-      send(Request[IO](method,Uri.unsafeFromString(Http.accountPrefix+path)).withEntity(body).putHeaders(headers.map((k,v) => Header.Raw(CIString(k),v))*))
+      val headers=List("Host"->java.net.URI.create(config.allowedOrigin).getRawAuthority,"Origin"->config.allowedOrigin,"Cookie"->s"chronicle_session=$cookie","X-Account-Actor"->ponygirls.auth.AccountJson.actor(owner))++Option.when(method==Method.POST)("Content-Type"->UebaClient.media)++extra
+      send(UebaClient.account(Request[IO](method,Uri.unsafeFromString(Http.accountPrefix+path)),body,headers))
     }
     def settings(owner: String,cookie: String,extra: List[(String,String)]): Reply = account(Method.GET,"",owner,cookie,"",extra)
     def issue(owner: String,cookie: String,scopes: String,extra: List[(String,String)]): Reply = account(Method.POST,"/tokens",owner,cookie,s"""{"name":"agent","scopes":$scopes}""",extra)
@@ -260,7 +260,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
     val json=Header.Raw(CIString("Content-Type"),"application/json")
     def answer(method: Method,path: String,body: String,token: String): Reply = {
       val base=Request[IO](method,Uri.unsafeFromString(path)).putHeaders(bearer(token),origin,host)
-      f.send(if(!UebaClient.domain(path)) base.withEntity(body).putHeaders(json)
+      f.send(if(!UebaClient.domain(path)) base.withEntity(UebaClient.accountBytes(path,body)).putHeaders(UebaClient.accept,UebaClient.content)
         else if(method==Method.POST) base.withEntity(Array.emptyByteArray).putHeaders(UebaClient.accept,UebaClient.content)
         else base.putHeaders(UebaClient.accept))
     }

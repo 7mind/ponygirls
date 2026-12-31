@@ -550,6 +550,42 @@ final class UploadBoundaryTest extends munit.FunSuite {
     }
   }
 
+  test("UEBA resumes a staged JSON-era part and replays its receipt without changing raw data") {
+    val config=Fixtures.config()
+    routes(config) { (app,graph,token) =>
+      val chunks=header(3)++pi("u1","s","user","line\n\"λ\"",1)
+      val more=pi("a1","u1","assistant","answer 🐎",2)
+      val whole=chunks++more
+      val oldIntent=Wire.encode(UploadOpen.codecJson,declaration(source(),0,whole,None)).noSpaces
+      val oldPart=Wire.encode(UploadPart.codecJson,part(0,chunks)).noSpaces
+      val base="/api/ingest/uploads"
+      def posted(path: String,payload: String): IO[io.circe.Json] = call(app,httpRequest(Method.POST,path,token,payload)).map { (status,body) =>
+        assertEquals(status,Status.Ok)
+        Wire.parse(body)
+      }
+      for {
+        staged <- IO.blocking {
+          val previous=new PostgresUploads(graph.services.database,config,UploadPolicy.production)
+          val attempt=previous.open("a",Wire.decode(UploadOpen.codecJson,Wire.parse(oldIntent)))
+          previous.appendPart("a",attempt.uploadId,Wire.decode(UploadPart.codecJson,Wire.parse(oldPart)),oldPart.getBytes(UTF_8).length.toLong)
+        }
+        resumed <- posted(base,oldIntent).map(Wire.decode(UploadState.codecJson,_))
+        _ = assertEquals((resumed.uploadId,resumed.receivedParts,resumed.lastPartSha256),(staged.uploadId,1,staged.lastPartSha256))
+        path=s"$base/${resumed.uploadId}"
+        retried <- posted(path+"/parts",oldPart).map(Wire.decode(UploadState.codecJson,_))
+        _ = assertEquals(retried.receivedParts,1)
+        _ <- posted(path+"/parts",Wire.encode(UploadPart.codecJson,part(1,more)).noSpaces)
+        receipt <- posted(path+"/commit","").map(Wire.decode(IngestReceipt.codecJson,_))
+        replayed <- posted(base,oldIntent).map(Wire.decode(UploadState.codecJson,_))
+        _ <- IO.blocking {
+          assertEquals(replayed.receipt,Some(receipt))
+          assertEquals(graph.services.archive.raw("a",receipt.sessionId,None).files.head.content,whole.raw)
+          assertEquals(graph.services.archive.messages("a",receipt.sessionId,0,10,None).messages,whole.messages)
+        }
+      } yield ()
+    }
+  }
+
   test("a 9 MiB record goes alone in a large part through the admission permit; a record over maxRecordBytes is refused as record-too-large, a large part of two records as too-large") {
     val config=Fixtures.config().copy(maxRecordBytes=10L*mebibyte,maxFileBytes=64*mebibyte)
     routes(config) { (app,graph,token) =>

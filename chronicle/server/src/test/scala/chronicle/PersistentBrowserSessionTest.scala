@@ -24,7 +24,7 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
     def post(path: String,headers: List[(String,String)],body: String): IO[Reply] = {
       val bare=Request[IO](Method.POST,Uri.unsafeFromString(base+path))
       val sent: List[Header.ToRaw]=headers.map { case (k,v) => Header.Raw(CIString(k),v) }
-      val request=if(UebaClient.domain(path)) UebaClient.request(bare.putHeaders(sent*),body) else bare.withEntity(body).putHeaders(sent*)
+      val request=if(UebaClient.domain(path)) UebaClient.request(bare.putHeaders(sent*),body) else UebaClient.account(bare,body,headers)
       client.run(request).use(r => UebaClient.read(request,r).map(text => Reply(r.status,text,r.headers))).timeout(10.seconds)
     }
     def browserPost(path: String,cookie: String): IO[Reply]=post(path,List("Origin"->config.allowedOrigin,"Cookie"->cookie),"")
@@ -299,7 +299,7 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
       fixture(2592000,false).use { f =>
         def signOut(path: String,cookie: String): IO[Reply] =
           if(path=="/api/logout") f.browserPost(path,cookie)
-          else f.post(path,List("Host"->java.net.URI.create(f.config.allowedOrigin).getRawAuthority,"Origin"->f.config.allowedOrigin,"Cookie"->cookie,"Content-Type"->"application/json","X-Account-Actor"->ponygirls.auth.AccountJson.actor("a")),"{}")
+          else f.post(path,List("Host"->java.net.URI.create(f.config.allowedOrigin).getRawAuthority,"Origin"->f.config.allowedOrigin,"Cookie"->cookie,"Content-Type"->UebaClient.media,"X-Account-Actor"->ponygirls.auth.AccountJson.actor("a")),"{}")
         def held(holder: java.sql.Connection,path: String,cookie: String): Resource[IO,cats.effect.FiberIO[Reply]] =
           Resource.make(signOut(path,cookie).start)(fiber => IO.blocking(holder.rollback()) *> fiber.cancel)
         for {
