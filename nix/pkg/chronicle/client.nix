@@ -21,6 +21,10 @@ buildNpmPackage {
   inherit src;
   nodejs = nodejs_24;
   npmRoot = "cli";
+  ACCOUNT_WEB_ROOT = lib.fileset.toSource {
+    root = ../../../shared/account-web;
+    fileset = ../../../shared/account-web/account-ueba.js;
+  };
   nativeBuildInputs = [ makeWrapper ];
   npmDeps = fetchNpmDeps {
     name = "chronicle-cli-npm-dependencies";

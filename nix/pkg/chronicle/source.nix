@@ -116,7 +116,7 @@ in {
   ritesTests = backendSource "rites-tests-source" (common ++ shared ++ [ "rites/generated/scala" "rites/server/src" "rites/migrations" "rites/models" "rites/tests" "rites/scripts" "rites/config.example.json" ]);
   haystackServer = backendSource "haystack-native-source" (common ++ shared ++ [ "haystack/generated/scala" "haystack/models" "haystack/server/src/main" "haystack/migrations" ]);
   manureServer = backendSource "manure-native-source" (common ++ shared ++ [ "manure/generated/scala" "manure/models" "manure/migration/schema.sql" "manure/backend/src/main" "manure/migrations" "manure/server/src/main" ] ++ posixJniJava ++ posixJniImage);
-  haystackTests = backendSource "haystack-native-tests-source" (common ++ shared ++ [ "haystack/generated/scala" "haystack/migrations" "haystack/tests" "haystack/server/tests-current"
+  haystackTests = backendSource "haystack-native-tests-source" (common ++ shared ++ [ "haystack/generated/scala" "haystack/migrations" "haystack/tests" "haystack/server/tests-current" "shared/account-web/account-ueba.js"
     "haystack/scripts/test-current.sh" "haystack/scripts/test-migrate-store-native.sh" "haystack/scripts/register-generated.mjs" "scripts/junit-gate.py"
     "haystack/docs/scala-config.example.json" "haystack/generated/typescript" "haystack/package.json" "haystack/package-lock.json" "haystack/web/package.json" "haystack/server/package.json" ]);
   # The server's test sources hold the ClickHouse and MongoDB legs too; their owned-server fixtures (sbt test->test)
@@ -162,7 +162,8 @@ in {
   # The native executable: the server's main sources, its generated contract code and the migrations it embeds.
   blabberServer = backendSource "blabber-native-source" (common ++ shared ++ [ "blabber/generated/scala" "blabber/server/src/main" "blabber/migrations" ]);
   # The native check's runner and its HTTP driver; the executable comes from the package.
-  blabberNativeTests = backendSource "blabber-native-tests-source" [ "blabber/server/tests-native" "blabber/scripts/test-native.sh" "scripts/junit-gate.py" ];
+  blabberNativeTests = backendSource "blabber-native-tests-source" [ "blabber/server/tests-native" "blabber/scripts/test-native.sh" "scripts/junit-gate.py"
+    "shared/account-web/account-ueba.js" "shared/models-web/models-ueba.js" ];
   # The backend compiles all the contract legs; the ClickHouse and MongoDB fixtures come from test->test dependencies.
   manureJvmTests = backendSource "manure-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ manureSharedTestFixtures ++ manureServedAssets ++ [
     "manure/generated/scala" "manure/backend/src" "manure/server/src" "manure/migration/schema.sql" "manure/models/fixtures"
@@ -241,6 +242,8 @@ in {
     ++ [ "shared/posix-jni/native-tests/PosixExtensionsProbe.java" ]);
   manureAcceptance = backendSource "manure-posix-acceptance-source" (common ++ manure ++ manureScripts);
   developer = backendSource "ponygirls-dev-source" (runtime ++ posixJniJava ++ [
+    "developer/tests/launcher.py" "scripts/ueba_fixture.py" "scripts/ueba_fixture.mjs" "shared/account-web/account-ueba.js"
+    "chronicle/generated/typescript" "haystack/generated/typescript" "manure/generated/typescript" "blabber/generated/typescript"
     "developer/src" "haystack/generated/scala" "haystack/server/src/main" "haystack/migrations"
     "manure/generated/scala" "manure/backend/src/main" "manure/server/src/main" "manure/migrations" "manure/migration/schema.sql"
     "blabber/generated/scala" "blabber/server/src/main" "blabber/migrations"
