@@ -1263,9 +1263,12 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
   // the provider `corp` too, and signed in there before configuration assigned their identities to them: the names
   // the account library derived for their accounts had to avoid the declared ones. The people are invented. ----
 
-  /** `corp`: alice and bob are for review by a rule, carol is admitted by a rule. */
+  /** A person whom a rule admits and whose provider reports the name of `of`. */
+  private def namesake(id: String,of: String): Json = person(id,"staff").mapObject(_.add("login",text(of)))
+  /** `corp`: alice and bob are for review by a rule, carol is admitted by a rule, and so is erin, bob's namesake. */
   private val corp = SignInConfig(None,7,"deny","shown",
-    Vector(ProviderConfig("corp","dummy",true,"Corp",Json.obj("people" -> Json.arr(person("alice","guests"),person("bob","guests"),person("carol","staff"))))),
+    Vector(ProviderConfig("corp","dummy",true,"Corp",Json.obj("people" -> Json.arr(person("alice","guests"),person("bob","guests"),person("carol","staff"),
+      namesake("erin","bob"))))),
     Vector(RuleConfig("staff","corp",false,Vector("team" -> Vector("staff")),None,"admit"),RuleConfig("guests","corp",false,Vector("team" -> Vector("guests")),None,"review")))
   /** Imperative accounts with `corp` as `block` has it, and the declared users alice, bob and carol, each with a
     * password; those in `assigned` have their identity of `corp` assigned to them. */
@@ -1304,11 +1307,17 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     answer(h,actor(withCookie(json(request(Method.POST,Root + "/tokens",None,Some(Origin)),"""{"name":"kept","scopes":["api"]}"""),cookie),user)).map { (status,body,_) =>
       (status,CurrentWire.parse(body).hcursor.get[String]("secret").toOption.getOrElse(fail("no token was issued")))
     }
+  /** What the deletion of the account `id` answers the administrator of `cookie`, by its status and the code of its
+    * error, and the account events it wrote. */
+  private def deleting(h: Http,cookie: String,id: String): IO[((Int,Option[String]),Vector[Map[String,String]])] =
+    writing(answer(h,actor(withCookie(json(request(Method.POST,s"$Root/admin/users/$id/delete",None,Some(Origin)),"{}"),cookie),"loginonly")).map { (status,body,_) =>
+      (status,CurrentWire.parse(body).hcursor.downField("error").get[String]("code").toOption)
+    })
   /** What the service's own routes answer a session's cookie, at the account read, and a token, at the API. */
   private def taken(h: Http,cookie: String,token: String): IO[(Int,Int)] =
     (answer(h,withCookie(request(Method.GET,Root),cookie)).map(_._1),answer(h,command(wire.Command.Whoami(),Some(token))).map(_._1)).tupled
 
-  test("a start on a store that holds an application and an approved account that nobody signed in to, of identities that configuration now assigns to declared users, and an account in use of a third: before any request of an administrator the two are gone and the third's session and token are refused at the service's routes, and the start wrote one account event for each of the three, with the account and its declared user; the users list then shows the third as superseded") {
+  test("a start on a store that holds an application and an approved account that nobody signed in to, of identities that configuration now assigns to declared users, and an account in use of a third: before any request of an administrator the application is gone, the two accounts are disabled and the third's session and token are refused at the service's routes, and the start wrote one account event for each of the three, with the account and its declared user; the users list then shows the two accounts as superseded and not for deleting, a deletion of the one that nobody signed in to is forbidden and writes nothing, and its name is given to nobody else") {
     signInCase { (f,registry) => for
       before <- served(f,registry,declaring(f,Set.empty))
       // alice applies. bob applies, is approved, and does not sign in again. carol is admitted, and issues a token.
@@ -1327,17 +1336,23 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       // Only now an administrator asks.
       asking <- signedIn(after.http,"loginonly")
       ((status,body,_),later) <- writing(answer(after.http,withCookie(request(Method.GET,Root + "/admin/users"),asking)))
+      (refused,told) <- deleting(after.http,asking,"bob-2")
+      erin <- arriving(after.http,"erin")
       _ <- IO {
         def superseded(account: String,outcome: String,declared: String): Map[String,String] = Map("event" -> "account.sso.superseded","target" -> account,
           "outcome" -> outcome,"clientAddress" -> "installation","provider" -> "corp","declared" -> declared)
         assertEquals((sentTo(alice),sentTo(bob)),(List("/#account-sso=pending&provider=corp&user=alice-2"),List("/#account-sso=pending&provider=corp&user=bob-2")))
         assertEquals((approved._1,issued,held),(200,200,(200,200)))
-        assertEquals((ended,events),((401,401),Vector(superseded("alice-2","deleted","alice"),superseded("bob-2","deleted","bob"),superseded("carol-2","disabled","carol"))),
+        assertEquals((ended,events),((401,401),Vector(superseded("alice-2","deleted","alice"),superseded("bob-2","disabled","bob"),superseded("carol-2","disabled","carol"))),
           "after the start: (the session's account read, the token's Whoami), and the events the start wrote")
-        val listed = CurrentWire.parse(body).hcursor.downField("users").values.toVector.flatten.map(_.hcursor).map(user =>
-          user.get[String]("id").toOption.get -> (user.get[String]("status").toOption,user.downField("superseded").get[String]("by").toOption)).toMap
-        assertEquals((status,listed.get("alice-2"),listed.get("bob-2"),listed.get("carol-2")),(200,None,None,Some((Some("disabled"),Some("carol")))))
+        val listed = CurrentWire.parse(body).hcursor.downField("users").values.toVector.flatten.map(_.hcursor).map(user => user.get[String]("id").toOption.get ->
+          (user.get[String]("status").toOption,user.downField("superseded").get[String]("by").toOption,user.get[Boolean]("deletable").toOption)).toMap
+        assertEquals((status,listed.get("alice-2"),listed.get("bob-2"),listed.get("carol-2")),
+          (200,None,Some((Some("disabled"),Some("bob"),Some(false))),Some((Some("disabled"),Some("carol"),Some(false)))),
+          "the list's status, and the three as listed: (status, superseded by, for deleting)")
         assertEquals(later,Vector.empty,"the events of the list's reply: the start left nothing to end")
+        assertEquals((refused,told),((403,Some("forbidden")),Vector.empty),"the deletion of bob-2: (status, the code of its error), and the events it wrote")
+        assertEquals(sentTo(erin),List("/#account-sso=ok&provider=corp&user=bob-3"),"where the first sign-in of bob's namesake is sent")
       }
     yield () }
   }
@@ -1386,13 +1401,13 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     }
   }
 
-  /** `corp` where alice is admitted as carol is, and dave too, whose provider reports carol's name. */
+  /** `corp` where alice is admitted as carol is, and so is dave, carol's namesake. */
   private val namesakes = corp.copy(providers=Vector(ProviderConfig("corp","dummy",true,"Corp",Json.obj("people" -> Json.arr(
-    person("alice","staff"),person("bob","guests"),person("carol","staff"),person("dave","staff").mapObject(_.add("login",text("carol"))))))))
+    person("alice","staff"),person("bob","guests"),person("carol","staff"),namesake("dave","carol"))))))
   /** A command of the management API as a browser sends it with a session's cookie. */
   private def bySession(c: wire.Command,cookie: String): Request[IO] = withCookie(command(c,None),cookie).putHeaders(Header.Raw(CIString("Origin"),Origin))
 
-  test("a start disables an account of an identity that configuration now assigns to a declared user, and does not delete it, where the service keeps the account's id as the author of an edit, though the account holds no session and no token: the start's event says disabled, the users list shows the account as superseded and not for deleting, and the next person whose provider reports the same name is given another; an account that only signed in and out is deleted at the same start") {
+  test("a start disables an account of an identity that configuration now assigns to a declared user, and does not delete it, where the service keeps the account's id as the author of an edit, though the account holds no session and no token: the start's event says disabled, the users list shows the account as superseded and not for deleting, and the next person whose provider reports the same name is given another; an account that only signed in and out is disabled at the same start as well, and a deletion of either is forbidden and writes nothing") {
     signInCase { (f,registry) =>
       /** What the sign-out of `user` answers, and the account read its cookie is answered then. */
       def leaving(h: Http,cookie: String,user: String): IO[(Int,Int)] =
@@ -1419,6 +1434,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
         (_,events) <- writing(after.accounts.initialize())
         admin <- signedIn(after.http,"loginonly")
         (status,body,_) <- answer(after.http,withCookie(request(Method.GET,Root + "/admin/users"),admin))
+        deletions <- Vector("alice-2","carol-2").traverse(deleting(after.http,admin,_))
         dave <- arriving(after.http,"dave")
         _ <- IO {
           def superseded(account: String,outcome: String,declared: String): Map[String,String] = Map("event" -> "account.sso.superseded","target" -> account,
@@ -1429,9 +1445,11 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
           val listed = CurrentWire.parse(body).hcursor.downField("users").values.toVector.flatten.map(_.hcursor).map(user => user.get[String]("id").toOption.get ->
             (user.get[String]("status").toOption,user.downField("superseded").get[String]("by").toOption,user.get[Boolean]("deletable").toOption)).toMap
           assertEquals((events,status,listed.get("alice-2"),listed.get("carol-2"),sentTo(dave)),
-            (Vector(superseded("alice-2","deleted","alice"),superseded("carol-2","disabled","carol")),200,None,Some((Some("disabled"),Some("carol"),Some(false))),
-              List("/#account-sso=ok&provider=corp&user=carol-3")),
+            (Vector(superseded("alice-2","disabled","alice"),superseded("carol-2","disabled","carol")),200,Some((Some("disabled"),Some("alice"),Some(false))),
+              Some((Some("disabled"),Some("carol"),Some(false))),List("/#account-sso=ok&provider=corp&user=carol-3")),
             "the events the start wrote; the list's status; alice-2 and carol-2 as listed: (status, superseded by, for deleting); where dave's first sign-in is sent")
+          assertEquals(deletions,Vector.fill(2)(((403,Option("forbidden")),Vector.empty[Map[String,String]])),
+            "the deletion of alice-2 and of carol-2, each: (status, the code of its error), and the events it wrote")
         }
       yield ()
     }

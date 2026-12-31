@@ -1056,9 +1056,11 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
   ClickHouse adapter the rows of a unit of the engine (`ClickHouseAccounts.writing`). Manure's own in it: the owner
   keys (`OwnerKeys`: the library keeps a user's rows under a digest of the user id, since Manure's ids are byte-exact
   UTF-8 that the library's rows refuse; the same keys on every store, so a migration carries the rows as they are),
-  the start-up of the store's account rows, and Manure's part of the identity history (whether an artifact records
+  the start-up of the store's account rows, Manure's part of the identity history (whether an artifact records
   a name as its creator, and whether an edit records it as its author), which each store reads from its own
-  artifacts and edits.
+  artifacts and edits, and the sessions it gives the imperative core (`ManureSessions`: the library's own of the
+  unit with `holds` not stated, so that the core finds no account unused and deletes none; see
+  [`../docs/account-auth.md`](../docs/account-auth.md)).
 - `SearchStore` (`Search.scala`), beside it and over the same data. `transaction[A](SearchTxn => A)` is a unit of
   work over the accounts, `index: RetrievalUnit` of `shared/retrieval-core` and the snapshots of the projected
   versions, and takes no part in that exclusion; `read[A](SearchReads => A)` is one that only reads, which both

@@ -304,13 +304,16 @@ security events are.
 An identity under `identities` of a declared user signs in that user and
 nothing else. What it signed in to before it was assigned (an application, an
 account), and an account that no identity signs in to, is ended as the shared
-module's README says ("The accounts that nobody can sign in to"): an
-application is deleted, and so is an unused account of an assigned identity; any
-other is disabled and loses the administrator flag, its sessions and its tokens.
-What Manure retains under an account's id is what it retains under any name:
-the creator of an artifact and the author of an edit of an artifact's values.
-An account whose id is either is not unused: it is disabled, stays in the users
-list without the offer to delete it, and its name is given to nobody else.
+module's README says ("The accounts that nobody can sign in to"), with one
+difference: in Manure an application is deleted and an account never is. An
+account is disabled and loses the administrator flag, its sessions and its
+tokens; it stays in the users list, superseded, without the offer to delete it
+(its deletion is `403 forbidden`), and its name is given to nobody else. Manure
+cannot tell that nothing is kept under an account's id: beyond what it can ask
+(the creator of an artifact, the author of an edit of an artifact's values),
+the rows of the grants that the account's sessions and tokens made keep the id
+until they are swept, and the shared retrieval index keeps the creator and the
+owner keys of a deleted artifact for the life of the store.
 The sessions and the tokens are ended under the owner keys they are kept under
 and stay ended when the account is enabled again; a content grant that one of
 them made is refused from then on and leaves with the sweep of the grants.
@@ -319,9 +322,10 @@ installed and before it listens, and with every users list, sign-in of an
 assigned identity and approval. A start writes one line for each account it
 changed, before `MANURE_READY`:
 `MANURE_ACCOUNT_EVENT {"event":"account.sso.superseded","target":...,"outcome":...,"clientAddress":"installation","provider":...,"declared":...}`
-with the `outcome` `deleted`, `disabled` or `admin-revoked` (a disabled account
-lost the administrator flag), and without `provider` and `declared` for an
-account that no identity signs in to. A deleted account leaves no other record.
+with the `outcome` `deleted` (an application), `disabled` or `admin-revoked` (a
+disabled account lost the administrator flag), and without `provider` and
+`declared` for an account that no identity signs in to. A deleted application
+leaves no other record.
 The first start of a build that does this is the repair of a store on which the
 builds before left such accounts. A failure of it fails the start at
 `stage=auth`, as a failure to install the declared directory does: what the

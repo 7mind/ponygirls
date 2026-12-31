@@ -8,7 +8,7 @@ import ponygirls.storage.StorageFailure
 import ponygirls.auth.boundary.{ConfigRefusal,ConfiguredTokens,DeclaredIdentityConfig,DeclaredTokenConfig,DeclaredUserConfig,DigestReader,IdentityConfig,KeyFilePolicy,SignInSettings}
 import ponygirls.auth.sso.{SignInAnswer,SignInDispatch,SignInProviderRegistry,SignInProviders,SignInReturn,SignInStart,SignInStarted}
 import ponygirls.runtime.CheckedIO
-import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReads,AccountReply,AccountRequest,AccountSession,AccountStore,AccountToken,AccountUser,DeclaredDirectory,Derived,IdentityHistory,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccounts,ImperativeSettings,LoginAttempt,Secrets}
+import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReads,AccountReply,AccountRequest,AccountSession,AccountSessions,AccountStore,AccountToken,AccountUser,DeclaredDirectory,Derived,IdentityHistory,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccounts,ImperativeSettings,LoginAttempt,Secrets}
 
 object SecretCodec:
   private val random = new SecureRandom()
@@ -257,7 +257,7 @@ private[manure] object OwnerKeys:
   *
   * The declared path maps ids to keys itself, call by call. The imperative core's sessions are the library's under
   * the same mapping (`AccountStore.sessions(directory,ownerKey)`): their own reads name the key and the name
-  * together.
+  * together. Manure's own stand in front of them ([[ManureSessions]]), by which the core deletes no account.
   */
 /** [[AuthReads]] on every store: over the account library's reads of the unit of work (`AccountReads`), under
   * Manure's owner keys, as [[StoreAuthTxn]] is over its store. The reads are the library's on the unit's connection,
@@ -270,6 +270,25 @@ private[manure] class StoreAuthReads(reads: AccountReads) extends AuthReads:
   def bearer(users: Vector[AccountUser],secret: String): Option[AccountCredential] = reads.bearer(keyed(users),secret).map(exposed(users,_))
   def live(users: Vector[AccountUser],user: String,token: String,digest: String): Boolean = reads.live(keyed(users),key(user),token,digest)
   def tokens(owner: String): Vector[AccountToken] = reads.tokens(key(owner))
+
+/** The sessions Manure gives the imperative core: the library's own of the unit, every call passed on, but `holds`
+  * is not stated. So it answers as the port has it for sessions that state nothing of it, and the core finds no
+  * account unused: it deletes an application and no account, and a duplicate is disabled and stays listed. An
+  * account's id outlives the account in two places that Manure cannot ask: the rows of the grants that its sessions
+  * and tokens made, until they are swept, and the shared retrieval index, which keeps the creator and the owner
+  * keys of a deleted artifact and has no member that answers for a removed source. */
+private[manure] final class ManureSessions(library: AccountSessions) extends AccountSessions:
+  def lockOwners(declarative: Vector[String],imperative: Vector[String]): Unit = library.lockOwners(declarative,imperative)
+  def sessionOwner(secret: String): Option[String] = library.sessionOwner(secret)
+  def live(session: AccountCredential): Boolean = library.live(session)
+  def establish(user: AccountUser,replaced: Option[String]): AccountSession = library.establish(user,replaced)
+  override def establishEnding(user: AccountUser,replaced: Option[String],lifetime: java.time.Duration): AccountSession =
+    library.establishEnding(user,replaced,lifetime)
+  def revokeSessions(userId: String,keep: Option[AccountCredential]): Unit = library.revokeSessions(userId,keep)
+  def revokeTokens(userId: String): Unit = library.revokeTokens(userId)
+  def activated(user: AccountUser): Unit = library.activated(user)
+  def updated(user: AccountUser): Unit = library.updated(user)
+  override def adminChanged(userId: String): Unit = library.adminChanged(userId)
 
 private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit,creator: String => Boolean,author: String => Boolean)
     extends StoreAuthReads(store),AuthTxn:
@@ -286,7 +305,7 @@ private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit
     val sessions = store.sessions(() => directory(settings,declared),key)
     val history = new IdentityHistory:
       def retained(username: String): Boolean = sessions.retained(username) || creator(username) || author(username)
-    store.imperativeOver(settings,declared,sessions,history,derived,clock)
+    store.imperativeOver(settings,declared,new ManureSessions(sessions),history,derived,clock)
   def indexingPreferences(policy: IndexingPolicy): IndexingPreferences = store.indexing(IndexingService.Manure,policy)
   def loginReplacing(users: Vector[AccountUser],login: String,password: String,derived: Derived,previous: Option[String]): AccountLogin =
     val result = store.loginReplacing(keyed(users),login,password,derived,previous)
