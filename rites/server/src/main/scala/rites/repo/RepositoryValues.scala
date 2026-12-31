@@ -44,9 +44,10 @@ object RepoPath {
   val MaxBytes = 4096
   enum Refusal { case Empty, TooLong, MalformedUnicode, EmptyComponent, DotComponent, GitComponent, ControlCharacter }
 
-  private def reserved(component: String): Boolean = {
-    val folded = component.map(c => if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c)
-    folded == "git~1" || folded.take(folded.lastIndexWhere(c => c != '.' && c != ' ') + 1) == ".git"
+  private def reserved(piece: String): Boolean = {
+    val folded = piece.takeWhile(_ != ':').map(c => if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c)
+    val name = folded.take(folded.lastIndexWhere(c => c != '.' && c != ' ') + 1)
+    name == ".git" || name == "git~1"
   }
 
   def parse(raw: String): Either[Refusal, RepoPath] = {
@@ -57,9 +58,10 @@ object RepoPath {
     else if (raw.exists(c => c < ' ' || c == 127)) Left(ControlCharacter)
     else {
       val parts = raw.split("/", -1)
+      val pieces = parts.flatMap(_.split('\\'))
       if (parts.contains("")) Left(EmptyComponent)
-      else if (parts.exists(c => c == "." || c == "..")) Left(DotComponent)
-      else if (parts.exists(reserved)) Left(GitComponent)
+      else if (pieces.exists(c => c == "." || c == "..")) Left(DotComponent)
+      else if (pieces.exists(reserved)) Left(GitComponent)
       else Right(new RepoPath(raw))
     }
   }

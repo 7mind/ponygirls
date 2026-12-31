@@ -11,12 +11,14 @@ final class RepoPathTest extends munit.FunSuite {
   test("no absolute, empty, dot or control components") {
     assertEquals(RepoPath.parse(""), Left(Empty))
     for (p <- List("/x", "x/", "a//b")) assertEquals(RepoPath.parse(p), Left(EmptyComponent))
-    for (p <- List("./x", "x/..", "a/../b")) assertEquals(RepoPath.parse(p), Left(DotComponent))
+    for (p <- List("./x", "x/..", "a/../b", "a\\.\\b", "..\\file", "x/dir\\..")) assertEquals(RepoPath.parse(p), Left(DotComponent))
     for (c <- (0 until 32) :+ 127) assertEquals(RepoPath.parse("x/" + c.toChar), Left(ControlCharacter))
   }
   test("Git aliases at any depth, without folding ordinary lookalikes") {
-    for (p <- List(".git", "x/.GIT", ".GiT . . /a", "x/git~1/y", "GIT~1")) assertEquals(RepoPath.parse(p), Left(GitComponent))
-    for (p <- List(".gitignore", "x/.gitx/y", ".gıt", "git~11", "...", " a/é 🐎")) assertEquals(RepoPath.parse(p).map(_.value), Right(p))
+    for (p <- List(".git", "x/.GIT", ".GiT . . /a", "x/git~1/y", "GIT~1", ".git:x", "git~1.", ".git\\x", "a\\.GIT \\b", "dir/git~1 .:x/y"))
+      assertEquals(RepoPath.parse(p), Left(GitComponent))
+    for (p <- List(".github", ".git.x", "git~10", ".gitignore", "x/.gitx/y", ".gıt", "git~11", "...", " a/é 🐎"))
+      assertEquals(RepoPath.parse(p).map(_.value), Right(p))
   }
 }
 

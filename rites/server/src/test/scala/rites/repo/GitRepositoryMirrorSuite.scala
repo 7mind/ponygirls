@@ -17,6 +17,15 @@ final class GitRepositoryMirrorSuite extends RepositoryMirrorContract(GitLeg) {
     new GitRepositoryMirror(f.mirrors, f.temp, CommandSeconds, timeout, file.toString)
   }
 
+  check("every accepted Git lookalike is actually recorded by update-index") { f =>
+    val candidates = Vector(".git:x", "git~1.", ".git\\x", "a\\.GIT \\b", "x/.Git.. :x", "dir/Git~1 .:x/y",
+      "a\\..\\b", "a\\.\\b", ".github", ".gitignore", ".git.x", "git~10", "dir\\.git.x", "git~1x:y")
+    val accepted = candidates.filter(p => RepoPath.parse(p).isRight)
+    val (indexed, diagnostic) = f.index(accepted)
+    assert(!diagnostic.contains("Ignoring path"), diagnostic)
+    assertEquals(indexed, accepted.toSet)
+  }
+
   check("no objects are received when the server would ignore the filter") { f =>
     val a = f.base(Map("secret" -> regular("do not download")))
     f.setFilter(false)

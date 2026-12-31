@@ -36,6 +36,14 @@ final class GitFixture(val root: Path, format: String) extends MirrorFixture {
   run(root, List("init", "-q", "--bare", s"--object-format=$format", dir.toString))
   run(dir, List("config", "uploadpack.allowAnySHA1InWant", "true"))
   setFilter(true)
+  def index(names: Vector[String]): (Set[String], String) = {
+    run(root, List("init", "-q"))
+    val blob = parse(run(root, List("hash-object", "-w", "--stdin")).stdout)
+    val edits = names.map(name => s"100644 ${blob.value}\t$name\u0000").mkString.getBytes(UTF_8)
+    val out = run(root, List("update-index", "-z", "--index-info"), edits)
+    val files = new String(run(root, List("ls-files", "-z")).stdout, UTF_8).split("\u0000").toSet
+    (files, new String(out.stderr, UTF_8))
+  }
   def setFilter(supported: Boolean): Unit = { run(dir, List("config", "uploadpack.allowFilter", supported.toString)) }
   def setBranch(branch: BranchName, commit: CommitId): Unit = { run(dir, List("update-ref", "refs/heads/" + branch.value, commit.value)) }
   private def parse(bytes: Array[Byte]) = CommitId.parse(new String(bytes, UTF_8).trim).toOption.get
