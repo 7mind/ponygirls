@@ -483,6 +483,28 @@ abstract class AccountsContract(store: Store.AxisChoiceDef) extends FixtureContr
     }
   }
 
+  check("a start installs the declared directory in one unit of work; while imperative accounts are on it then ends the accounts that nobody can sign in to, in units of work of their own: one, which finds none, on a store that has none, and no unit while the accounts are off; a unit of them that the store fails fails the start with that failure") { f =>
+    val faults = new StoreFaults
+    val key = Files.writeString(f.rootPath.resolveSibling("accounts.key"),Secrets.generate())
+    val settings = AccountsConfig(true,Some(key),AccountSignupConfig(true,false,100),AccountsConfig.defaultEnrollment,"Manure (fixture)",Vector.empty)
+    /** A start of the accounts under `auth`: how it ended, and the units of work it began. */
+    def start(auth: Auth): IO[(Either[Throwable,Unit],Vector[String])] =
+      faults.units *> AccountFixture.accounts(faults.metadata(f.metadata),auth).initialize().attempt.flatMap(ended => faults.units.map(ended -> _))
+    val installation = Vector("metadata.transaction")
+    for
+      off <- start(new Auth(f.config.users))
+      on <- start(new Auth(f.config.users,Some(settings)))
+      _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.Refused,1)
+      failed <- start(new Auth(f.config.users,Some(settings)))
+      _ <- IO {
+        assertEquals(off,(Right(()),installation),"imperative accounts off")
+        assertEquals(on,(Right(()),installation ++ installation),"imperative accounts on")
+        assert(failed._1.left.exists(_ eq StoreFaults.unknown),"the start did not end with the failure of its second unit")
+        assertEquals(failed._2,installation ++ installation,"the units of the start that failed")
+      }
+    yield ()
+  }
+
   // ---- Units of work that only read (slice S2-PM, design 2.2). ----
 
   check("a credential whose password file changed is refused in a unit that only reads as in one that may write: the read finds the directory changed, judges and writes nothing, and the same work as a unit that may write reconciles, ends the session and keeps the token; while the directory is unchanged a credential costs one unit that only reads") { f =>

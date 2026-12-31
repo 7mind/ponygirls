@@ -9,7 +9,7 @@ import org.http4s.{Header,Method,Request,Response,Uri}
 import org.typelevel.ci.CIString
 import manure.{api => wire}
 import ponygirls.auth.{AccountJson,CredentialGate,FastPasswordHasher,GateOccupancy,ImperativeAccountApi,IndexingPolicy,Password,Secrets,Totp}
-import ponygirls.auth.boundary.{DigestReader,ProviderConfig,RuleConfig,SignInConfig}
+import ponygirls.auth.boundary.{DigestReader,IdentityConfig,ProviderConfig,RuleConfig,SignInConfig}
 import ponygirls.auth.sso.SignInProviders
 import ponygirls.runtime.CheckedIO
 import io.circe.Json
@@ -1254,6 +1254,133 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
           assertEquals((out._1,member._1,read._1),(401,403,200))
           assertEquals(CurrentWire.parse(read._2).hcursor.downField("providers").values.toVector.flatten.map(_.hcursor.get[String]("redirect").toOption),
             Vector(Some(s"$Origin$SignIn/people/callback"),Some(s"$Origin$SignIn/off/callback")))
+        }
+      yield ()
+    }
+  }
+
+  // ---- The accounts that nobody can sign in to, at a start. The declared users alice, bob and carol are people of
+  // the provider `corp` too, and signed in there before configuration assigned their identities to them: the names
+  // the account library derived for their accounts had to avoid the declared ones. The people are invented. ----
+
+  /** `corp`: alice and bob are for review by a rule, carol is admitted by a rule. */
+  private val corp = SignInConfig(None,7,"deny","shown",
+    Vector(ProviderConfig("corp","dummy",true,"Corp",Json.obj("people" -> Json.arr(person("alice","guests"),person("bob","guests"),person("carol","staff"))))),
+    Vector(RuleConfig("staff","corp",false,Vector("team" -> Vector("staff")),None,"admit"),RuleConfig("guests","corp",false,Vector("team" -> Vector("guests")),None,"review")))
+  /** Imperative accounts with `corp`, and the declared users alice, bob and carol, each with a password; those in
+    * `assigned` have their identity of `corp` assigned to them. */
+  private def declaring(f: BackendFixture,assigned: Set[String]): Config => Config = c =>
+    val on = imperative(f)(c)
+    val people = Vector("alice","bob","carol").map(id => UserConfig(id,"human",Vector.empty,id,login=Some(id),passwordHashFile=Some(ownerFile(f)),
+      identities=if assigned(id) then Vector(UserIdentity("corp",IdentityConfig(None,"subject-of-" + id))) else Vector.empty))
+    on.copy(users=on.users ++ people,accounts=on.accounts.map(_.copy(sso=Some(corp))))
+  /** A service over the fixture's store, as a start with `adjust`'s configuration builds it over `registry`: the
+    * account service, which a start initializes, and the adapter, of one graph; and the artifacts, which judge a
+    * grant by the directory of that configuration. */
+  private final case class Served(accounts: Accounts,http: Http,artifacts: Artifacts)
+  private def served(f: BackendFixture,registry: SignInProviders[CheckedIO],adjust: Config => Config): IO[Served] = Gate.single.map { exclusion =>
+    val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329))
+    val auth = new Auth(config.users,config.accounts,DigestReader.Bounded,registry,config.origins)
+    val artifacts = TestArtifacts(f.metadata,f.payloads,config.limits,f.clock,auth,f.lease,exclusion,f.faults,LaterParts.classified)
+    val search = SearchFixture.query(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
+    val service = AccountFixture.service(config,artifacts,BackendFixture.catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,
+      f.metadata,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),BackendFixture.unmeasured,registry)
+    Served(service.accounts,service.http,artifacts)
+  }
+  /** `work`, and the account events the service wrote to its standard output while it ran: the fields of each line,
+    * in the order of the lines. */
+  private def writing[A](work: IO[A]): IO[(A,Vector[Map[String,String]])] =
+    val captured = new java.io.ByteArrayOutputStream()
+    val capture = new java.io.PrintStream(captured,true,"UTF-8")
+    val original = System.out
+    IO(System.setOut(capture)).bracket(_ => work)(_ => IO(System.setOut(original))).map { result =>
+      (result,captured.toString("UTF-8").linesIterator.filter(_.startsWith("MANURE_ACCOUNT_EVENT ")).toVector.map { line =>
+        CurrentWire.parse(line.stripPrefix("MANURE_ACCOUNT_EVENT ")).as[Map[String,String]].fold(throw _,identity)
+      })
+    }
+  /** A provider sign-in of the person `id` of `corp`. */
+  private def arriving(h: Http,id: String): IO[Response[IO]] = started(h,"corp").flatMap(start => h.app.run(returning("corp",start,id)))
+  private def issuing(h: Http,cookie: String,user: String): IO[(Int,String)] =
+    answer(h,actor(withCookie(json(request(Method.POST,Root + "/tokens",None,Some(Origin)),"""{"name":"kept","scopes":["api"]}"""),cookie),user)).map { (status,body,_) =>
+      (status,CurrentWire.parse(body).hcursor.get[String]("secret").toOption.getOrElse(fail("no token was issued")))
+    }
+  /** What the service's own routes answer a session's cookie, at the account read, and a token, at the API. */
+  private def taken(h: Http,cookie: String,token: String): IO[(Int,Int)] =
+    (answer(h,withCookie(request(Method.GET,Root),cookie)).map(_._1),answer(h,command(wire.Command.Whoami(),Some(token))).map(_._1)).tupled
+
+  test("a start on a store that holds an application and an approved account that nobody signed in to, of identities that configuration now assigns to declared users, and an account in use of a third: before any request of an administrator the two are gone and the third's session and token are refused at the service's routes, and the start wrote one account event for each of the three, with the account and its declared user; the users list then shows the third as superseded") {
+    signInCase { (f,registry) => for
+      before <- served(f,registry,declaring(f,Set.empty))
+      // alice applies. bob applies, is approved, and does not sign in again. carol is admitted, and issues a token.
+      alice <- arriving(before.http,"alice")
+      bob <- arriving(before.http,"bob")
+      carol <- arriving(before.http,"carol")
+      cookie = sessionOf(carol).getOrElse(fail("the admitted person got no session"))
+      admin <- signedIn(before.http,"loginonly")
+      approved <- answer(before.http,actor(withCookie(json(request(Method.POST,Root + "/admin/users/bob-2/approve",None,Some(Origin)),"""{"distinctFrom":"bob"}"""),admin),"loginonly"))
+      (issued,token) <- issuing(before.http,cookie,"carol-2")
+      held <- taken(before.http,cookie,token)
+      // The start of a service whose configuration assigns the three identities.
+      after <- served(f,registry,declaring(f,Set("alice","bob","carol")))
+      (_,events) <- writing(after.accounts.initialize())
+      ended <- taken(after.http,cookie,token)
+      // Only now an administrator asks.
+      asking <- signedIn(after.http,"loginonly")
+      ((status,body,_),later) <- writing(answer(after.http,withCookie(request(Method.GET,Root + "/admin/users"),asking)))
+      _ <- IO {
+        def superseded(account: String,outcome: String,declared: String): Map[String,String] = Map("event" -> "account.sso.superseded","target" -> account,
+          "outcome" -> outcome,"clientAddress" -> "installation","provider" -> "corp","declared" -> declared)
+        assertEquals((sentTo(alice),sentTo(bob)),(List("/#account-sso=pending&provider=corp&user=alice-2"),List("/#account-sso=pending&provider=corp&user=bob-2")))
+        assertEquals((approved._1,issued,held),(200,200,(200,200)))
+        assertEquals((ended,events),((401,401),Vector(superseded("alice-2","deleted","alice"),superseded("bob-2","deleted","bob"),superseded("carol-2","disabled","carol"))),
+          "after the start: (the session's account read, the token's Whoami), and the events the start wrote")
+        val listed = CurrentWire.parse(body).hcursor.downField("users").values.toVector.flatten.map(_.hcursor).map(user =>
+          user.get[String]("id").toOption.get -> (user.get[String]("status").toOption,user.downField("superseded").get[String]("by").toOption)).toMap
+        assertEquals((status,listed.get("alice-2"),listed.get("bob-2"),listed.get("carol-2")),(200,None,None,Some((Some("disabled"),Some("carol")))))
+        assertEquals(later,Vector.empty,"the events of the list's reply: the start left nothing to end")
+      }
+    yield () }
+  }
+
+  test("a start that supersedes an account ends its session and its token where they are kept, under the owner keys: with the assignment taken back and the account enabled again neither is taken, and the token is listed as revoked; a grant that the session made is refused from the start on") {
+    signInCase { (f,registry) =>
+      def word[A](asked: IO[A]): IO[String] = asked.attempt.map(_.fold({ case refused: DomainError => refused.code; case other => throw other },_ => "honoured"))
+      for
+        before <- served(f,registry,declaring(f,Set.empty))
+        carol <- arriving(before.http,"carol")
+        cookie = sessionOf(carol).getOrElse(fail("the admitted person got no session"))
+        (_,token) <- issuing(before.http,cookie,"carol-2")
+        session <- before.accounts.browser(cookie.stripPrefix("manure-dev=")).map(_.getOrElse(fail("the session is not live")))
+        // An artifact of the fixture's owner, and two grants of it that the session made: one waits, one was redeemed.
+        initialized <- f.artifacts.init(f.identity,InitUpload("superseded",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
+        id = initialized.artifact.id
+        _ <- f.artifacts.finish(f.identity,id)
+        pending <- before.artifacts.createGrant(session,id)
+        handoff <- before.artifacts.createGrant(session,id)
+        (content,_) <- before.artifacts.redeem(id,handoff)
+        honoured <- word(before.artifacts.contentInfo(id,Some(content),None,None))
+        // What a service answers the grant that waits, at its redemption, and the content grant.
+        grants = (artifacts: Artifacts) => (word(artifacts.redeem(id,pending)),word(artifacts.contentInfo(id,Some(content),None,None))).tupled
+        after <- served(f,registry,declaring(f,Set("carol")))
+        _ <- after.accounts.initialize()
+        ended <- (taken(after.http,cookie,token),grants(after.artifacts)).tupled
+        // The assignment is taken back, and an administrator enables the account: carol signs in to it again.
+        undone <- served(f,registry,declaring(f,Set.empty))
+        _ <- undone.accounts.initialize()
+        admin <- signedIn(undone.http,"loginonly")
+        enabled <- answer(undone.http,actor(withCookie(json(request(Method.POST,Root + "/admin/users/carol-2/enabled",None,Some(Origin)),"""{"enabled":true}"""),admin),"loginonly"))
+        back <- arriving(undone.http,"carol")
+        again = sessionOf(back).getOrElse(fail("the enabled account got no session"))
+        read <- answer(undone.http,withCookie(request(Method.GET,Root),again))
+        still <- (taken(undone.http,cookie,token),grants(undone.artifacts)).tupled
+        _ <- IO {
+          val refused = ((401,401),("grant-invalid","grant-required"))
+          assertEquals(honoured,"honoured","the content grant before the start")
+          assertEquals(ended,refused,"after the start: (the session's account read, the token's Whoami), (the grant that waits, the content grant)")
+          assertEquals((enabled._1,sentTo(back)),(200,List("/#account-sso=ok&provider=corp&user=carol-2")))
+          assertEquals(CurrentWire.parse(read._2).hcursor.downField("tokens").values.toVector.flatten.map(_.hcursor.get[Boolean]("revoked").toOption),Vector(Some(true)),
+            "the tokens the account read lists, each by whether it is revoked")
+          assertEquals(still,refused,"with the account enabled again")
         }
       yield ()
     }

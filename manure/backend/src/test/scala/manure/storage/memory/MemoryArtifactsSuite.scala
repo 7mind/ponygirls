@@ -47,6 +47,7 @@ private[manure] object MemoryArtifactsFixture extends StoreFixtures[ArtifactsFix
       make[Config].fromValue(config)
       make[RootLease].fromValue(lease)
       make[Semaphore[IO]].fromEffect(() => Semaphore[IO](1L))
+      make[ponygirls.auth.CredentialGate].fromEffect(() => ponygirls.auth.CredentialGate.resource.use(IO.pure))
       make[ponygirls.auth.sso.SignInProviders[CheckedIO]].fromValue(AccountFixture.noProviders)
       make[Tokens].fromValue(tokens)
       make[TestClock].from(() => new TestClock(1700000000.125))

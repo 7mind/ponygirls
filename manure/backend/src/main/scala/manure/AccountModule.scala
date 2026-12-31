@@ -58,8 +58,9 @@ private object AccountIO:
     }
 
 /** The service's one writer of account events: a security event once the unit of work it is of has ended, as one
-  * JSON line on the standard output, with the allowlisted fields only. The adapter writes the events of a reply
-  * through it ([[Http]]). */
+  * JSON line on the standard output, with the allowlisted fields only. It has two users: the adapter, for the events
+  * of a reply ([[Http]]), and the dispatcher, for those of what a start reconciled, which no reply carries
+  * ([[AccountDispatcher.reconcile]]). */
 private[manure] final class AccountEventLog:
   def write(event: AccountEvent): IO[Unit] =
     IO.println("MANURE_ACCOUNT_EVENT " + io.circe.Json.fromFields(event.fields.map((k,v) => k -> io.circe.Json.fromString(v))).noSpaces)
@@ -91,8 +92,16 @@ private[manure] sealed trait AccountDispatcher[F[+_,+_]]:
   /** Its unit of work is one of `core`'s. A refusal is never its answer: the answer is the outcome then. */
   def signInReturn(settings: Option[ImperativeSettings],core: AccountCore,request: SignInReturn): F[Nothing,SignInAnswer]
   def signInMethods(settings: Option[ImperativeSettings],core: AccountCore,request: AccountRequest): F[AccountProblem,AccountReply]
+  /** The account library's reconciliation for a service that runs its own units of work, made once at a start
+    * (`ImperativeAccountApi.reconcile`): units of work of `core` until one leaves no account that nobody can sign in
+    * to under `settings`, and no unit while `settings` is empty. What a unit changed is written to the service's
+    * log of account events ([[AccountEventLog]]) once the unit has ended and before the next begins: nothing else
+    * records it, so no caller is left a way around that log. The failure of a unit ends the reconciliation, and so
+    * does a failure to write. */
+  def reconcile(settings: Option[ImperativeSettings],core: AccountCore): F[AccountProblem,Unit]
 
-private final class SharedAccountDispatcher(metadata: Metadata,api: ImperativeAccountApi,signIn: SignInApi,gate: CredentialGate) extends AccountDispatcher[CheckedIO]:
+private final class SharedAccountDispatcher(metadata: Metadata,api: ImperativeAccountApi,signIn: SignInApi,gate: CredentialGate,
+  events: AccountEventLog) extends AccountDispatcher[CheckedIO]:
   private def transactions(core: AccountCore): ImperativeTransactions = new ImperativeTransactions:
     def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] = metadata.transaction(tx => work(core(tx,derived)))
   def handle(settings: Option[ImperativeSettings],declared: DeclaredDirectory,core: AccountCore,request: AccountRequest): CheckedIO[AccountProblem,AccountReply] =
@@ -113,6 +122,8 @@ private final class SharedAccountDispatcher(metadata: Metadata,api: ImperativeAc
     signIn.complete(settings,transactions(core),request).map(Right(_))
   def signInMethods(settings: Option[ImperativeSettings],core: AccountCore,request: AccountRequest): CheckedIO[AccountProblem,AccountReply] =
     AccountIO.checked(signIn.methods(settings,transactions(core),request))
+  def reconcile(settings: Option[ImperativeSettings],core: AccountCore): CheckedIO[AccountProblem,Unit] =
+    AccountIO.checked(api.reconcile(settings,transactions(core),events.write))
 
 /** Cats-facing edges of startup and HTTP; restore the original failure objects on the caller's fiber. */
 final class Accounts(private[manure] val service: AccountService[CheckedIO]):

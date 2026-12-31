@@ -332,8 +332,16 @@ private[manure] trait AccountService[F[+_,+_]]:
   * `derivations`, which verify between two of its transactions.
   */
 private[manure] final class AccountServiceImpl[F[+_,+_]: Error2](metadata: AccountUnits[F],auth: AccountDirectory,
-  derivations: DeclaredPasswords[F]) extends AccountService[F]:
-  def initialize(): F[AccountProblem,Unit] = metadata.transaction { tx => tx.accounts.initialize(); auth.install(tx.accounts) }
+  derivations: DeclaredPasswords[F],dispatcher: AccountDispatcher[F],instants: java.time.Clock) extends AccountService[F]:
+  /** A start's part of the accounts, before the service accepts a request. The declared directory is installed.
+    * Then the accounts that nobody can sign in to under the configuration just installed are ended, in units of
+    * work of their own ([[AccountDispatcher.reconcile]]): what an identity signed in to before configuration
+    * assigned it to a declared user, and what no identity signs in to. Each of those units reads the declared
+    * directory as the files give it then; while imperative accounts are off there is none. A failure of the
+    * reconciliation fails the start as a failure of the installation does. */
+  def initialize(): F[AccountProblem,Unit] =
+    metadata.transaction { tx => tx.accounts.initialize(); auth.install(tx.accounts) } *>
+      dispatcher.reconcile(auth.imperative,(tx,derived) => tx.accounts.imperative(auth.imperative,auth.declared,derived,instants))
   /** A unit of work that judges a credential and writes nothing: one that only reads, and again as one that may
     * write when it finds the declared directory changed ([[DirectoryRetry]]). */
   private def reading[A](work: MetadataReads => A): F[AccountProblem,A] = DirectoryRetry.read[F,AccountProblem,A](metadata.read(work))(metadata.transaction(work))
