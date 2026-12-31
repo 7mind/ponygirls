@@ -3,12 +3,12 @@ package haystack.storage.mongodb
 import cats.effect.{IO,Resource}
 import haystack.{EmbeddingMain,Main,RefusedProjectionStart,api}
 import haystack.auth.{AuthFixtures,MainFixtures}
-import haystack.http.Wire
+import haystack.http.{ApiClient,Wire}
 import haystack.retrieval.ProjectionPolicy
 import haystack.storage.{HaystackStorage,TestSupport}
 import io.circe.Json
 import java.net.URI
-import java.net.http.{HttpClient,HttpRequest,HttpResponse}
+import java.net.http.HttpClient
 import java.time.Duration as JavaDuration
 import ponygirls.auth.IndexingPolicy
 import ponygirls.mongodb.TestDatabase
@@ -79,12 +79,10 @@ final class MongoMainTest extends haystack.storage.ContractSuite {
       assertEquals(child(dir,Vector.empty,ExitBound,"check-config",path),(0,Nil,""))
       assertEquals(child(dir,Vector.empty,ExitBound,"migrate",path),(0,Nil,""))
       val client=HttpClient.newBuilder().connectTimeout(JavaDuration.ofSeconds(5)).build()
-      def post(route:String,json:Json):String={
-        val request=HttpRequest.newBuilder(URI.create(s"http://$Loopback:$port/api/v1/$route")).timeout(JavaDuration.ofSeconds(30))
-          .header("Content-Type","application/json").header("Authorization","Bearer "+AliceToken).POST(HttpRequest.BodyPublishers.ofString(json.noSpaces)).build()
-        val response=client.send(request,HttpResponse.BodyHandlers.ofString())
-        assertEquals(response.statusCode,200,response.body())
-        response.body()
+      def post(route:String,json:Json):Json={
+        val (status,body)=ApiClient.post(client,URI.create(s"http://$Loopback:$port/api/v1/$route"),JavaDuration.ofSeconds(30),AliceToken,json)
+        assertEquals(status,200,body.noSpaces)
+        body
       }
       def serving(body: => Unit):Unit={
         val process=start(dir,Vector.empty,"serve",path)
@@ -104,7 +102,7 @@ final class MongoMainTest extends haystack.storage.ContractSuite {
       }
       serving {
         val body=post("get",Wire.encode(api.GetRequest.codecJson,api.GetRequest(operation.key.qualified,None)))
-        assertEquals(Wire.decode(api.Item.codecJson,io.circe.parser.parse(body).toOption.get).document.json,operation.documentCanonical)
+        assertEquals(Wire.decode(api.Item.codecJson,body).document.json,operation.documentCanonical)
       }
     }}) }
   }

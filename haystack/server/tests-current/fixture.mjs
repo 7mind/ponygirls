@@ -13,16 +13,52 @@ import {once} from 'node:events';
 import {randomBytes,createHash,pbkdf2} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import * as api from '../../generated/typescript/haystack/api/index.ts';
-import {BaboonCodecContext} from '../../generated/typescript/BaboonSharedRuntime.ts';
+import {BaboonCodecContext,decodeUeba,encodeUeba,UEBA_MEDIA_TYPE} from '../../generated/typescript/BaboonSharedRuntime.ts';
+import {decodeAccountResponse,encodeAccountRequest} from '../../../shared/account-web/account-ueba.js';
 import {ownedServer,createDatabase} from './clickhouse-lane.mjs';
-export {api};
+export {api,UEBA_MEDIA_TYPE};
 export const context=BaboonCodecContext.Default;
 export const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../..');
 export const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 export const rid=()=>{const bytes=randomBytes(16);let stamp=BigInt(Date.now());for(let i=5;i>=0;i--){bytes[i]=Number(stamp&255n);stamp>>=8n;}bytes[6]=(bytes[6]&15)|112;bytes[8]=(bytes[8]&63)|128;const h=bytes.toString('hex');return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;};
 export const document=(over={})=>JSON.stringify({title:'t',description:'d',fields:{},type:'fact',status:'actual',importance:'low','human-attention':'cleared',links:[],tags:[],...over});
+// Keep the fixture's JSON projections for the cases comparing object shapes and for the real CLI leg.
+// A structured HTTP body or WS message is always one compact value, never this projection.
 export const encode=(Type,value)=>Type.jsonCodec().encode(context,value);
 export const decode=(Type,value)=>Type.jsonCodec().decode(context,value);
+export const binary=(Type,value)=>encodeUeba(Type.binCodec(),value);
+export const fromBinary=(Type,bytes)=>decodeUeba(Type.binCodec(),bytes);
+export const liveMessage=(bytes,isBinary)=>{
+  assert.equal(isBinary,true,'live messages must be binary');
+  return fromBinary(api.LiveFrame,bytes);
+};
+const endpoints=new Map([
+  ['/api/versions',[null,api.VersionInfo]],['/api/v1/health',[null,api.Ack]],
+  ['/api/v1/login',[api.LoginRequest,api.LoginResult]],['/api/v1/logout',[null,api.Ack]],['/api/v1/whoami',[null,api.Identity]],
+  ['/api/v1/get',[api.GetRequest,api.Item]],['/api/v1/put',[api.PutRequest,api.PutResult]],
+  ['/api/v1/history',[api.HistoryRequest,api.HistoryResult]],['/api/v1/search',[api.SearchRequest,api.SearchResult]],
+  ['/api/v1/find',[api.FindRequest,api.FindResult]],['/api/v1/find-analyze',[api.QueryRequest,api.AnalyzeResult]],
+  ['/api/v1/query/analyze',[api.QueryRequest,api.AnalyzeResult]],['/api/v1/complete',[api.QueryRequest,api.CompletionResult]],
+  ['/api/v1/values',[api.ValuesRequest,api.ValuesResult]],['/api/v1/retrieve',[api.RetrieveRequest,api.RetrieveResult]],
+  ['/api/v1/capabilities',[null,api.RetrievalCapabilities]]
+]);
+export function requestBody(route,value,method='POST'){
+  if(value===undefined||value instanceof Uint8Array)return value;
+  const path=route.split('?')[0];
+  if(path.startsWith('/api/account/'))return encodeAccountRequest(method,path,value);
+  const [Type]=endpoints.get(path);
+  return binary(Type,decode(Type,value));
+}
+export function projected(response,route,method='POST'){
+  assert.equal(response.headers.get('content-type'),UEBA_MEDIA_TYPE,`${route} HTTP ${response.status}`);
+  response.json=async()=>{
+    const path=route.split('?')[0];const bytes=new Uint8Array(await response.arrayBuffer());
+    if(path.startsWith('/api/account/'))return decodeAccountResponse(method,path,response.status,bytes);
+    const Type=response.ok?endpoints.get(path)[1]:api.Failure;
+    return encode(Type,fromBinary(Type,bytes));
+  };
+  return response;
+}
 export async function passwordHash(value){const salt=randomBytes(16);const rounds=600000;return `pbkdf2-sha256$${rounds}$${salt.toString('base64')}$${(await promisify(pbkdf2)(value,salt,rounds,32,'sha256')).toString('base64')}`;}
 // One production-strength PBKDF2 derivation per process: every fixture human shares this password.
 const fixturePassword=randomBytes(24).toString('base64url');
@@ -132,19 +168,21 @@ export async function fixture(overrides={},configure=async()=>{},{humans=['alice
     processHandle=spawn('/bin/sh',['-c','exec '+serverCommand+' serve "$1"','haystack-test',configPath],{cwd:root,stdio:['ignore','pipe','pipe']});
     processHandle.stdout.on('data',bytes=>{output+=bytes;currentOutput=(currentOutput+bytes.toString()).slice(-16384);ownReady ||= currentOutput.split(/\r?\n/u).includes('haystack: ready');});processHandle.stderr.on('data',bytes=>{errors+=bytes;});
     const deadline=Date.now()+readinessMs;let ready=false;
-    while(Date.now()<deadline){if(processHandle.exitCode!==null||processHandle.signalCode!==null)throw new Error('server exited before readiness: '+output);if(ownReady){try{const r=await fetch(base+'/api/v1/health',{headers:{Connection:'close'}});await r.text();if(r.ok&&processHandle.exitCode===null&&processHandle.signalCode===null){ready=true;break;}}catch{}}await sleep(50);}
+    while(Date.now()<deadline){if(processHandle.exitCode!==null||processHandle.signalCode!==null)throw new Error('server exited before readiness: '+output);if(ownReady){try{const r=await fetch(base+'/api/v1/health',{headers:{Connection:'close',Accept:UEBA_MEDIA_TYPE}});await r.arrayBuffer();if(r.ok&&processHandle.exitCode===null&&processHandle.signalCode===null){ready=true;break;}}catch{}}await sleep(50);}
     assert.ok(ready,'server readiness deadline');
   };
   const stop=async()=>{if(!processHandle)return [0,null];if(processHandle.exitCode!==null||processHandle.signalCode!==null)return [processHandle.exitCode,processHandle.signalCode];const exited=once(processHandle,'exit');processHandle.kill('SIGTERM');const timeout=setTimeout(()=>processHandle.kill('SIGKILL'),3000);const result=await exited;clearTimeout(timeout);return result;};
   try{await start(ReadinessMs);}catch(error){await stop();await dropDatabase();throw error;}
   const call=async(route,value,options={})=>{
-    const headers={'Content-Type':'application/json','X-Haystack-Version':'1.0.0',...(options.token?{Authorization:'Bearer '+options.token}:{}),...options.headers};
-    const body=value===undefined?undefined:typeof value==='string'?value:JSON.stringify(value);
-    if(Object.keys(headers).some(key=>key.toLowerCase()==='host'))return new Promise((resolve,reject)=>{
-      const request=http.request(base+route,{method:options.method??'POST',headers},response=>{const chunks=[];response.on('data',chunk=>chunks.push(chunk));response.on('end',()=>{const responseHeaders=new Headers();for(let i=0;i<response.rawHeaders.length;i+=2)responseHeaders.append(response.rawHeaders[i],response.rawHeaders[i+1]);resolve(new Response(Buffer.concat(chunks),{status:response.statusCode,headers:responseHeaders}));});});
+    const method=options.method??'POST';const structured=route.startsWith('/api/');
+    const body=structured?requestBody(route,value,method):JSON.stringify(value);
+    const media=structured?{Accept:UEBA_MEDIA_TYPE,...(body===undefined?{}:{'Content-Type':UEBA_MEDIA_TYPE})}:{'Content-Type':'application/json'};
+    const headers={...media,'X-Haystack-Version':'1.0.0',...(options.token?{Authorization:'Bearer '+options.token}:{}),...options.headers};
+    const answer=Object.keys(headers).some(key=>key.toLowerCase()==='host')?await new Promise((resolve,reject)=>{
+      const request=http.request(base+route,{method,headers},response=>{const chunks=[];response.on('data',chunk=>chunks.push(chunk));response.on('end',()=>{const responseHeaders=new Headers();for(let i=0;i<response.rawHeaders.length;i+=2)responseHeaders.append(response.rawHeaders[i],response.rawHeaders[i+1]);resolve(new Response(Buffer.concat(chunks),{status:response.statusCode,headers:responseHeaders}));});});
       request.on('error',reject);request.end(body);
-    });
-    return fetch(base+route,{method:options.method??'POST',headers,...(body===undefined?{}:{body})});
+    }):await fetch(base+route,{method,headers,...(body===undefined?{}:{body})});
+    return structured?projected(answer,route,method):answer;
   };
   const login=async(headers={},name='alice')=>{
     const response=await call('/api/account/v1/login',{login:name,password:passwords[name]},{headers:{Origin:base,...headers}});
@@ -159,7 +197,7 @@ export async function fixture(overrides={},configure=async()=>{},{humans=['alice
     let status;
     try{
       status=await new Promise((resolve,reject)=>{
-        const request=http.request({host:'127.0.0.1',port,path:ReloadProbePath,method:'GET',headers:{'X-Haystack-Version':'1.0.0',...headers},signal},response=>{
+        const request=http.request({host:'127.0.0.1',port,path:ReloadProbePath,method:'GET',headers:{Accept:UEBA_MEDIA_TYPE,'X-Haystack-Version':'1.0.0',...headers},signal},response=>{
           response.on('data',()=>{});response.on('end',()=>resolve(response.statusCode));response.on('error',reject);
         });
         request.on('error',reject);request.end();

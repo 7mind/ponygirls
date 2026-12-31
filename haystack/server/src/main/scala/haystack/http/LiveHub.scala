@@ -6,7 +6,6 @@ import cats.syntax.all.*
 import org.http4s.websocket.WebSocketFrame
 import haystack.auth.{AccountService,Authenticated}
 import java.util.UUID
-import io.circe.Json
 
 final case class LiveSession(id:UUID,auth:Authenticated,queue:Queue[IO,WebSocketFrame],closed:Ref[IO,Boolean],queuedBytes:Ref[IO,Long])
 final class LiveHub private(sessions:Ref[IO,Map[UUID,LiveSession]]) {
@@ -46,7 +45,7 @@ final class LiveHub private(sessions:Ref[IO,Map[UUID,LiveSession]]) {
   }
   def endSession(token:String):IO[Unit]=sessions.get.flatMap(_.values.filter(_.auth.token==token).toList.traverse_(close(_,4401)))
   def changed(key:String,revision:Long,accounts:AccountService):IO[Unit]={
-    val frame=WebSocketFrame.Text(Wire.encode(haystack.api.LiveFrame.codecJson,haystack.api.LiveFrame("changed",Some(key),Some(revision.toInt),None,None,None)).noSpaces)
+    val frame=Wire.live(haystack.api.LiveFrame("changed",Some(key),Some(revision.toInt),None,None,None))
     sessions.get.flatMap(_.values.toList.traverse_(session=>authorized(session,accounts).flatMap(ok=>if(ok)send(session,frame)else IO.unit)))
   }
 }

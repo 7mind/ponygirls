@@ -79,7 +79,7 @@ class HttpAccountReadsTest extends ContractSuite {
         session=signedUp.headers.get(CIString("Set-Cookie")).map(_.head.value).getOrElse(fail("session cookie expected")).takeWhile(_!=';').dropWhile(_!='=').drop(1)
         _=recorder.statements.clear()
         whoami<-http.routes(ws).orNotFound(Request[IO](Method.GET,Uri.unsafeFromString("/api/v1/whoami"))
-          .putHeaders(Header.Raw(CIString(Host._1),Host._2),Header.Raw(CIString("Cookie"),"__Host-haystack="+session)))
+          .putHeaders(haystack.http.ApiClient.accept,Header.Raw(CIString(Host._1),Host._2),Header.Raw(CIString("Cookie"),"__Host-haystack="+session)))
         _<-whoami.body.compile.drain
         _=assertEquals(whoami.status,Status.Ok)
         statements=recorder.statements.asScala.toVector.map(_.trim.replaceAll("\\s+"," ")).filter(_.contains("ponygirls_"))

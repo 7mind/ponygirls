@@ -2,7 +2,8 @@ package haystack.auth
 
 import cats.effect.IO
 import haystack.{api}
-import haystack.http.{Http,ServerUnderTest,Wire}
+import haystack.http.{ApiClient,Http,ServerUnderTest}
+import ponygirls.wire.Ueba
 import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
 import cats.effect.Deferred
 import cats.syntax.all.*
@@ -27,7 +28,7 @@ abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite
       server<-ServerUnderTest.start(store,auth,imperative)
       http=server.http
       ws<-WebSocketBuilder2[IO]
-      request=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/login")).withEntity(Wire.encode(api.LoginRequest.codecJson,api.LoginRequest(AliceToken)).noSpaces).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Content-Type"),"application/json"))
+      request=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/login")).withEntity(Ueba.encode(api.LoginRequest.codecUeba,api.LoginRequest(AliceToken))).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),ApiClient.accept,ApiClient.contentType)
       response<-http.routes(ws).orNotFound(request)
       _=assertEquals(response.status,Status.Unauthorized)
       _=assert(response.headers.get(CIString("Set-Cookie")).isEmpty)
@@ -107,8 +108,11 @@ abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite
         cookie.map(secret=>Header.Raw(CIString("Cookie"),"__Host-haystack="+secret))++actor.map(id=>Header.Raw(CIString("X-Account-Actor"),AccountJson.actor(id)))++
         bearer.map(token=>Header.Raw(CIString("Authorization"),"Bearer "+token))++body.map(_=>Header.Raw(CIString("Content-Type"),"application/json"))++
         fetchSite.map(value=>Header.Raw(CIString("Sec-Fetch-Site"),value))
-      val request=body.fold(Request[IO](method,Uri.unsafeFromString(path)))(bytes=>Request[IO](method,Uri.unsafeFromString(path)).withBodyStream(bytes))
-      http.routes(ws).orNotFound(headers.foldLeft(request)((r,header)=>r.putHeaders(header))).flatMap(response=>response.bodyText.compile.string.map(response->_))
+      val plain=Request[IO](method,Uri.unsafeFromString(path))
+      val request=if(ApiClient.domain(path)) plain.putHeaders(ApiClient.accept) else body.fold(plain)(plain.withBodyStream(_))
+      http.routes(ws).orNotFound(headers.foldLeft(request)((r,header)=>r.putHeaders(header))).flatMap { response=>
+        (if(ApiClient.domain(path))ApiClient.text(path,response)else response.bodyText.compile.string).map(response->_)
+      }
     }
     def login(name:String,password:String):IO[(Response[IO],String)]=
       send(Method.POST,"/api/account/v1/login",Some(s"""{"login":"$name","password":"$password"}"""))

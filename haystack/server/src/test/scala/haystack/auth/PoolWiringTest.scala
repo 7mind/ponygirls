@@ -3,7 +3,9 @@ package haystack.auth
 import cats.effect.{IO,Ref}
 import cats.syntax.all.*
 import haystack.application.{TestItems,TestQueries}
-import haystack.http.LiveHub
+import haystack.api
+import haystack.http.{ApiClient,LiveHub}
+import ponygirls.wire.Ueba
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
 import haystack.storage.{ContractSuite,TestSupport}
 import haystack.storage.postgres.{Migrations,PostgresStorage}
@@ -50,9 +52,9 @@ class PoolWiringTest extends ContractSuite {
       hub <- LiveHub.create
       http=TestQueries(retrieval).http(()=>auth,TestItems(repository),hub,None,new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts),()=>auth,imperative),None)
       ws <- WebSocketBuilder2[IO]
-      get=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/get")).withEntity("""{"key":"p:pool","revision":null}""")
-        .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+AliceToken),Header.Raw(CIString("Content-Type"),"application/json"))
-      item=http.routes(ws).orNotFound(get).flatMap(response => response.as[String].map(body => (response.status,body)))
+      get=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/get")).withEntity(Ueba.encode(api.GetRequest.codecUeba,api.GetRequest("p:pool",None)))
+        .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+AliceToken),ApiClient.accept,ApiClient.contentType)
+      item=http.routes(ws).orNotFound(get).flatMap(response => ApiClient.text(get.uri.path.renderString,response).map(body => (response.status,body)))
       events <- Ref[IO].of(Vector.empty[String])
       worker=retrieval.worker(event => events.update(_ :+ event.line)).get
       releaseBackground <- held(3)(f => db.background.transaction(f))

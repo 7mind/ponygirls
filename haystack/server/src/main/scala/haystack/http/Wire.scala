@@ -1,17 +1,36 @@
 package haystack.http
 
-import baboon.runtime.shared.{BaboonCodecContext,BaboonJsonCodec}
+import baboon.runtime.shared.{BaboonBinCodec,BaboonCodecContext,BaboonJsonCodec}
 import haystack.domain.*
 import haystack.api
 import haystack.application.RetrievalSettings
 import io.circe.Json
 import ponygirls.losslessjson.LosslessJson
 import ponygirls.retrieval.{RetrievalMode,RetrievalPage}
+import ponygirls.wire.Ueba
+import org.http4s.websocket.WebSocketFrame
+import scodec.bits.ByteVector
 
 object Wire {
   val ctx = BaboonCodecContext.Default
   val versions = api.VersionInfo("1.0.0","1.0.0",List("1.0.0"))
-  val envelopeLimits = LosslessJson.Limits(3*1024*1024,72,4096,999999)
+  val MaxBodyBytes = 3*1024*1024
+
+  /** The old envelope rejected NUL in every string, including optionals and nested fields. UEBA's UTF-8
+    * decoder checks Unicode scalars, but NUL is a scalar. Requests are fixed-depth products and options. */
+  private def containsNul(value:Any):Boolean=value match {
+    case s:String=>s.indexOf(0)>=0
+    case p:Product=>p.productIterator.exists(containsNul)
+    case _=>false
+  }
+  def request[A](codec:BaboonBinCodec[A],bytes:Array[Byte]):A=Ueba.decode(codec,bytes) match {
+    case Right(value) if !containsNul(value)=>value
+    case _=>throw Fault("bad-envelope","invalid current-contract payload")
+  }
+  def live(frame:api.LiveFrame):WebSocketFrame.Binary=WebSocketFrame.Binary(ByteVector.view(Ueba.encode(api.LiveFrame.codecUeba,frame)))
+
+  /** JSON is read only for local configuration and the external MCP route. */
+  private val envelopeLimits = LosslessJson.Limits(MaxBodyBytes,72,4096,999999)
   def parse(bytes: Array[Byte]): Json = {
     val value=LosslessJson.parseUtf8(bytes,envelopeLimits).fold(_=>throw Fault("bad-envelope","invalid JSON envelope"),value=>value)
     io.circe.parser.parse(LosslessJson.encode(value)).fold(_=>throw Fault("bad-envelope","invalid JSON envelope"),value=>value)

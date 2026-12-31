@@ -44,10 +44,24 @@ next one. Only the literal prefix
 `$CREDENTIALS_DIRECTORY/` expands to that runtime environment directory. JDBC URL
 must be `jdbc:postgresql://HOST:PORT/DB` without credentials/options. One per-host
 PG provider supplies isolated role/database/password; pgvector must be provisioned
-in the Haystack database. HTTP accepts only current Baboon1.0.0 generated DTOs;
+in the Haystack database. The Haystack HTTP contract uses current Baboon 1.0.0 generated DTOs;
 `X-Haystack-Version: 1.0.0` is explicit current negotiation, old/future values fail.
-Version info is `GET /api/versions`. Assets are served from `webRoot`; null disables
-UI serving. Dynamic responses are no-store. No legacy routes/codecs are registered.
+Assets are served from `webRoot`; null disables UI serving. Dynamic responses are no-store.
+
+**Wire cutover.** Upgrade the server, dashboard and CLI together. `GET /api/versions` and all
+`/api/v1/` operations except the WebSocket handshake require `Accept: application/x-baboon-ueba`.
+Requests with a DTO also require `Content-Type: application/x-baboon-ueba`, without parameters.
+Each header must occur once; incompatible clients receive an empty 406 or 415 respectively,
+before the operation. Send `POST /api/v1/logout` with no bytes and no Content-Type. Each structured
+body, including a `Failure`, is one compact generated UEBA value. The request size limit remains
+3 MiB. `DocumentPayload.json` is still lossless document text, not a parsed floating-point object.
+Neither the storage format nor the operation digest changes: replay an uncertain write under its
+original UUID and CAS revision. Do not retry with a fresh ID.
+
+`GET /api/v1/live` upgrades as before. Send and receive `LiveFrame` in binary WebSocket messages.
+Text is unsupported (1003); invalid binary pings close with 1007, incoming messages above 1,024
+bytes with 1009. Protocol ping/pong and session revocation are independent of this encoding.
+`/mcp` remains the external JSON-RPC endpoint.
 
 Auth is reloaded every `authReloadMs` (100..60000); invalid replacement fails
 closed: a failed reload (an unreadable digest file included) is published, requests that need the credentials answer

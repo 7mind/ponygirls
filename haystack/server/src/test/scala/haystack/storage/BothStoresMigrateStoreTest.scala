@@ -4,7 +4,8 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import haystack.api
 import haystack.auth.{AuthFixtures, MainFixtures}
-import haystack.http.Wire
+import haystack.http.{ApiClient, Wire}
+import ponygirls.wire.Ueba
 import haystack.storage.clickhouse.{ClickHouseStorage, HaystackKinds}
 import haystack.storage.postgres.{Migrations, PostgresItemRepository, PostgresStorage, Sql}
 import io.circe.Json
@@ -136,12 +137,8 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
 
   private val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(JavaDuration.ofSeconds(5)).build()
   /** One request under a configured token: the status and the body. */
-  private def post(port: Int, path: String, body: Json, token: String = AliceToken): (Int, Json) = {
-    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(60))
-      .header("Content-Type", "application/json").header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
-    val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
-    answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)
-  }
+  private def post(port: Int, path: String, body: Json, token: String = AliceToken): (Int, Json) =
+    ApiClient.post(client, URI.create(s"http://127.0.0.1:$port$path"), JavaDuration.ofSeconds(60), token, body)
   private def put(key: String, revision: Int, document: String): Json =
     Wire.encode(api.PutRequest.codecJson, api.PutRequest(key, api.DocumentPayload(document), revision, java.util.UUID.fromString(TestSupport.requestId())))
   private def document(title: String, status: String = "actual", fields: String = "{}", tags: String = "[]", links: String = "[]"): String =
@@ -195,8 +192,9 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     reads.map((path, body) => post(port, path, body)), writes.map((body, token) => post(port, "/api/v1/put", body, token)),
     { val shown = account(port, "GET", "/api/account/v1", None, Some(cookie)); shown._1 -> shown._2 },
     Vector(AliceToken, BotToken, issued).map { token =>
-      val who = client.send(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/whoami")).header("Authorization", "Bearer " + token).GET().build(), HttpResponse.BodyHandlers.ofString())
-      who.statusCode -> who.body
+      val (status, who) = ApiClient.send(client, HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/whoami"))
+        .header("Authorization", "Bearer " + token).header("Accept", Ueba.MediaType).GET().build())
+      status -> who.noSpaces
     }, Words.map(retrieved(port, _)))
   /** A server on PostgreSQL takes the corpus through HTTP, a sign-in and an issued token, answers [[answers]] and is
     * stopped: what the writes were answered, the session's cookie, the issued token's secret, and those answers. */
