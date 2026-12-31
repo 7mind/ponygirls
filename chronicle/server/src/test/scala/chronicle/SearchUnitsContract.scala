@@ -331,11 +331,14 @@ abstract class SearchUnitsContract extends munit.FunSuite {
       assert(UploadHooks.outcome(other).failed.toOption.exists(_.isInstanceOf[IllegalStateException]))
       (() => pieces.manifestHead(source),() => account.enabled(owner),accounts)
     }
-    val (writeAgain,accountUnit,store,sessions,preferences)=f.port.write { (account,_,heads) =>
+    val (writeAgain,accountUnit,store,sessions,preferences,held)=f.port.write { (account,_,heads) =>
       val store=account.accounts
+      val sessions=store.sessions(() => Vector.empty)
       (() => heads.createIncarnation(source,Incarnation.Initial)(true),account,store,
-        store.sessions(() => Vector.empty),store.indexing(IndexingService.Chronicle,indexing))
+        sessions,store.indexing(IndexingService.Chronicle,indexing),sessions.holds(owner))
     }
+    // What the sessions' view is asked reaches the store: it holds no session and no token of the owner.
+    assert(!held)
     intercept[IllegalStateException](readAgain())
     intercept[IllegalStateException](accountAgain())
     intercept[IllegalStateException](reads.tokens(owner))
@@ -343,6 +346,7 @@ abstract class SearchUnitsContract extends munit.FunSuite {
     intercept[IllegalStateException](accountUnit.shared(owner))
     intercept[IllegalStateException](store.tokens(owner))
     intercept[IllegalStateException](sessions.sessionOwner("retained subview"))
+    intercept[IllegalStateException](sessions.holds(owner))
     intercept[IllegalStateException](sessions.retained(owner))
     intercept[IllegalStateException](preferences.get(owner))
     assertEquals(f.port.read((_,_,heads) => heads.incarnation(source)),Incarnation.Initial)

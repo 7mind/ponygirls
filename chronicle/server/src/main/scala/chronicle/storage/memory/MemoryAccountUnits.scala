@@ -414,6 +414,7 @@ object MemoryAccountUnits {
     def revokeTokens(userId: String): Unit = { asked(); sessions.revokeTokens(userId) }
     def activated(user: AccountUser): Unit = { asked(); sessions.activated(user) }
     def updated(user: AccountUser): Unit = { asked(); sessions.updated(user) }
+    override def holds(userId: String): Boolean = { asked(); sessions.holds(userId) }
     def retained(username: String): Boolean = { asked(); sessions.retained(username) }
   }
 }

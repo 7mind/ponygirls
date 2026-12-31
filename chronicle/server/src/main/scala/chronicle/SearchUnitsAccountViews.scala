@@ -95,6 +95,7 @@ private[chronicle] final class SearchUnitsAccountViews(check: () => Unit) {
     def activated(user: AccountUser): Unit = view.activated(user)
     def updated(user: AccountUser): Unit = view.updated(user)
     override def adminChanged(userId: String): Unit = view.adminChanged(userId)
+    override def holds(userId: String): Boolean = view.holds(userId)
     def retained(username: String): Boolean = view.retained(username)
   }
 }

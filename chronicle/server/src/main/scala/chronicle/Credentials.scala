@@ -49,6 +49,8 @@ private final class ChronicleSessions(unit: AccountUnit,holdActor: Boolean,direc
   }
   /** Issued tokens are kept: a disabled owner's tokens are refused by the projection row's gate. */
   def revokeTokens(userId: String): Unit = ()
+  /** The library's answer: a session or a token of the owner in its rows, a token that the gate refuses among them. */
+  override def holds(userId: String): Boolean = library.holds(userId)
   /** Insert only: an existing id or login ends the unit, so nothing is ever adopted. */
   def activated(user: AccountUser): Unit = unit.activated(user.id,required(user.login),required(user.passwordHash))
   /** Update only, exactly the projection row. The sessions of a changed credential or of a disabled account are ended
