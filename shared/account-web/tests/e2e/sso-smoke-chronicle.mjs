@@ -49,3 +49,7 @@ export function accountEvent(line) {
     return [field.slice(0, cut), field.slice(cut + 1)];
   }));
 }
+
+// What a start does with an account that was active and holds nothing, once its identity is assigned: Chronicle
+// deletes no account that was active.
+export const unusedAccount = 'disabled';

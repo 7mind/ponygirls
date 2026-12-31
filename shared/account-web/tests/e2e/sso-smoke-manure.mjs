@@ -36,3 +36,7 @@ export const tokenRequest = secret => ({ method: 'POST', path: '/api/current', h
 // The fields of the account event that a line of Manure's output is, null for any other line: Manure writes an
 // account event as one JSON object of its fields after its mark.
 export const accountEvent = jsonEvents('MANURE_ACCOUNT_EVENT ');
+
+// What a start does with an account that was active and holds nothing, once its identity is assigned: Manure deletes
+// no account that was active.
+export const unusedAccount = 'disabled';

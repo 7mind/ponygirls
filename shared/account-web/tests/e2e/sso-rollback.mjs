@@ -18,15 +18,18 @@
 //      users list gave for it is in `identities` of that user. Before any request of an administrator the service's
 //      output has one line of the event `account.sso.superseded` for each of the three accounts, with the account as
 //      `target` and the user as `declared`, and no other line of that event; the session and the token of the third
-//      account are refused, and those of the fourth authenticate, so it is not a start that ends them. Then the users
-//      list has neither of the first two accounts, has the third disabled and superseded by its declared user and
-//      the fourth active, and lists no declared user as waiting for approval. Two of the declared users then sign in
+//      account are refused, and those of the fourth authenticate, so it is not a start that ends them. The lines say
+//      `deleted` of the application and `disabled` of the third account; of the second, the approved account that
+//      holds nothing, what the service does with such an account (`unusedAccount` of its launch data): a service that
+//      gives a name again deletes it, one that never does disables it. Then the users list has not the first
+//      account, has the second accordingly (gone, or disabled and superseded), has the third disabled and superseded
+//      by its declared user and the fourth active, and lists no declared user as waiting for approval. Two of the declared users then sign in
 //      through the issuer and have a session as themselves: the first, whose identity has no row since its application
 //      went, and the third, whose identity's row names the account that was kept. The list is as before; the third
 //      account is still superseded by its declared user.
 //   3. The earlier build, on the same database with the same configuration. It starts. The session and the token of
 //      the third account are refused there too, and those of the fourth authenticate. Its users list answers: without
-//      the first two accounts, with the third disabled and the fourth active, with no declared user waiting. So it
+//      the accounts that were deleted, with those that were kept disabled and the fourth active, with no declared user waiting. So it
 //      reads the rows of 2: of an identity that has none, of one whose row this build wrote without an account, and
 //      of one whose row names a disabled account. Each of the three declared users signs in through the issuer with
 //      its identity and has a session as itself. The users list answers again, with the same.
@@ -51,7 +54,9 @@
 //
 // What a service gives the run is in sso-smoke-<service>.mjs: `ready`, `launchDeclared({ directory, port, origin, block,
 // users, keyFile })`, `tokenRequest(secret)` (a request of the service's own API as a client that holds a token makes
-// it) and `accountEvent(line)` (the fields of the account event that a line of the service's output is).
+// it), `accountEvent(line)` (the fields of the account event that a line of the service's output is) and
+// `unusedAccount` (`deleted` or `disabled`: what the service does with an account that was active and holds nothing
+// when its identity is assigned).
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readFile, realpath, writeFile } from 'node:fs/promises';
@@ -155,15 +160,16 @@ async function afterRepair({ service, origin, password, left, step, title }) {
   const admin = await administrator(origin, password);
   const users = await listed(origin, admin);
   show(`${step}: ${title}`, users);
-  repaired(users, left, step);
+  repaired(service, users, left, step);
   return { admin, users };
 }
-// The accounts that were deleted are not listed, the one that was kept is disabled, the one whose identity is
+// The accounts that were deleted are not listed, those that were kept are disabled, the one whose identity is
 // nobody's is active, and no declared user is listed as waiting for approval.
-function repaired(users, left, step) {
+function repaired(service, users, left, step) {
   const [application, approved] = left.accounts;
   assert.equal(byId(users, application.id), undefined, `${step}: the application ${application.id} is listed`);
-  assert.equal(byId(users, approved.id), undefined, `${step}: the approved account ${approved.id}, which nobody signed in to, is listed`);
+  assert.equal(byId(users, approved.id)?.status, service.unusedAccount === 'deleted' ? undefined : 'disabled',
+    `${step}: the approved account ${approved.id}, which nobody signed in to and which this service leaves ${service.unusedAccount}`);
   assert.equal(byId(users, left.used.id)?.status, 'disabled', `${step}: the status of ${left.used.id}, the account that was in use`);
   assert.equal(byId(users, left.bystander.id)?.status, 'active', `${step}: the status of ${left.bystander.id}, the account whose identity is assigned to nobody`);
   for (const { login } of ASSIGNED) {
@@ -245,8 +251,12 @@ async function goingBack({ service, current, earlier, directory, children }) {
       for (const line of lines) console.log(line);
       assert.deepEqual(lines.map(line => service.accountEvent(line)).map(({ target, declared: by }) => `${target} by ${by}`).sort(),
         ASSIGNED.map(({ login }, index) => `${left.accounts[index].id} by ${login}`).sort(), 'one line for each account that the start ended, with its target and its declared user');
+      const outcomes = new Map(lines.map(line => service.accountEvent(line)).map(({ target, outcome }) => [target, outcome]));
+      assert.deepEqual(left.accounts.map(account => outcomes.get(account.id)), ['deleted', service.unusedAccount, 'disabled'],
+        'the application is deleted, the approved account that holds nothing is left as the service leaves such an account, the account in use is disabled');
       const { admin, users } = await afterRepair({ service, origin, password, left, step: '2', title: 'the users, the identities assigned' });
       assert.deepEqual(byId(users, left.used.id).superseded, { by: IN_USE.login }, 'the account that was in use is listed as superseded by its declared user');
+      if (service.unusedAccount === 'disabled') assert.deepEqual(byId(users, left.accounts[1].id).superseded, { by: APPROVED.login }, 'the approved account that was kept is listed as superseded by its declared user');
 
       // The rows that a declared user's sign-in writes under this build, for the earlier build to find: the identity
       // of the first has no row since its application went, and the row of the third's names the account that was
@@ -254,7 +264,7 @@ async function goingBack({ service, current, earlier, directory, children }) {
       for (const who of [APPLICANT, IN_USE]) await signsInAsDeclared(origin, who, '2');
       const after = await listed(origin, admin);
       show('2: the users after two declared users signed in', after);
-      repaired(after, left, '2, after two declared users signed in');
+      repaired(service, after, left, '2, after two declared users signed in');
       assert.deepEqual(byId(after, left.used.id).superseded, { by: IN_USE.login }, 'the account that was kept is still superseded by its declared user after that user signed in');
     });
 
@@ -263,7 +273,7 @@ async function goingBack({ service, current, earlier, directory, children }) {
       for (const who of ASSIGNED) await signsInAsDeclared(origin, who, '3');
       const after = await listed(origin, admin);
       show('3: the users of the earlier build after the declared users signed in', after);
-      repaired(after, left, '3, after the declared users signed in');
+      repaired(service, after, left, '3, after the declared users signed in');
     });
 
     await started(current, '4-this-build-again', assigned, async ({ origin, logFile }) => {
@@ -282,6 +292,7 @@ async function main() {
   assert.ok(SERVICES.includes(serviceName) && executables.length === 2 && executables.every(executable => path.isAbsolute(executable)),
     `Usage: sso-rollback.mjs <${SERVICES.join('|')}> <absolute executable of this build> <absolute executable of the earlier build>`);
   const service = await import(`./sso-smoke-${serviceName}.mjs`);
+  assert.ok(['deleted', 'disabled'].includes(service.unusedAccount), `sso-smoke-${serviceName}.mjs says what the service does with an unused account`);
   const [current, earlier] = await Promise.all(executables.map(executable => realpath(executable)));
   say(`${serviceName}: this build is ${current}`);
   say(`${serviceName}: the earlier build is ${earlier}`);

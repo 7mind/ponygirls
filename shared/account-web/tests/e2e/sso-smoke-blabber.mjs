@@ -37,3 +37,6 @@ export const tokenRequest = secret => ({ method: 'GET', path: '/api/v1/whoami', 
 // The fields of the account event that a line of Blabber's output is, null for any other line: Blabber writes an
 // account event as one JSON object of its fields on a line of its log, after the service's name.
 export const accountEvent = jsonEvents('blabber: ');
+
+// What a start does with an account that was active and holds nothing, once its identity is assigned.
+export const unusedAccount = 'deleted';
