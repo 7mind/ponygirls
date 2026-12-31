@@ -3,7 +3,54 @@
  */
 "use strict";
 
+import { UEBA_MEDIA_TYPE } from "./current/BaboonSharedRuntime.js";
+
 export var API = "/api/current";
+export const NIL_REQUEST_ID = "00000000-0000-0000-0000-000000000000";
+export const MAX_REPLY_BYTES = 4 * 1024 * 1024;
+
+// randomUUID needs a secure context; getRandomValues is also available on opted-in HTTP hosts.
+export function requestId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64; bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+export function errorCode(name) { return name.replace(/[A-Z]/g, (letter, index) => (index > 0 ? '-' : '') + letter.toLowerCase()); }
+
+// Bound the decoded HTTP body as it arrives, even with no Content-Length or with compression. The connection
+// monitor drains its own branch without collecting bytes except when it has to recognise a gateway response.
+async function readBody(response, collect) {
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  let bytes = new Uint8Array(), size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return bytes.subarray(0, size);
+      if (!collect) continue;
+      if (size + value.length > MAX_REPLY_BYTES) {
+        // Do not wait on cancellation: the other branch of a clone may still be reading.
+        reader.cancel().catch(() => {});
+        throw new Error('bad-response');
+      }
+      if (size + value.length > bytes.length) {
+        const grown = new Uint8Array(Math.min(MAX_REPLY_BYTES, Math.max(bytes.length * 2, size + value.length)));
+        grown.set(bytes); bytes = grown;
+      }
+      bytes.set(value, size);
+      size += value.length;
+    }
+  } finally { reader.releaseLock(); }
+}
+const isUeba = response => response.headers.get('Content-Type')?.toLowerCase() === UEBA_MEDIA_TYPE;
+export function readUebaBody(response) {
+  if (!isUeba(response)) {
+    response.body?.cancel().catch(() => {});
+    throw new Error('bad-response');
+  }
+  return readBody(response, true);
+}
 export var ID_RE = /^[0-9a-f]{32}$/;
 // A control that opens a new tab says so in its title and ends its accessible name with this note.
 export var NEW_TAB_NOTE = " (opens in a new tab)";
@@ -117,7 +164,7 @@ export function workspaceAddress(hash, modelsView) { return parseAddress(modelsF
 // "live" (the latest request or heartbeat was answered), "offline" (it was not: connection refused or lost, in the
 // middle of the answer too, no answer in time, or a gateway's error page). Any answer counts, a 401 or an application
 // error included: the server is there.
-// env: { fetch, document, window, now(), probe(fetch, signal), answeredByManure(path, init, status, text) } — probe sends one
+// env: { fetch, document, window, now(), probe(fetch, signal), answeredByManure(path, init, status, bytes) } — probe sends one
 // unauthenticated heartbeat through the fetch it is given, so its outcome is recorded like every other request's;
 // answeredByManure tells a gateway-status response Manure produced from a gateway's own.
 export function createConnection(env) {
@@ -179,9 +226,10 @@ export function createConnection(env) {
   function observedFetch(input, init) {
     pending++;
     return env.fetch(input, init).then(function (response) {
-      response.clone().text().then(function (text) {
+      var gateway = CONNECTION.GATEWAY_STATUSES.includes(response.status);
+      readBody(response.clone(), gateway).then(function (bytes) {
         pending--;
-        if (CONNECTION.GATEWAY_STATUSES.includes(response.status) && !env.answeredByManure(pathOf(input), init, response.status, text)) {
+        if (gateway && !(isUeba(response) && env.answeredByManure(pathOf(input), init, response.status, bytes))) {
           failed("HTTP " + response.status + " from a gateway");
         } else { answered(); }
       }, function (error) { pending--; transportFailed(error); });

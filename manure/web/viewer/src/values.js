@@ -4,9 +4,10 @@
  *
  * A value is any JSON value. It travels and is stored as JSON text; `load` and `save` give and take values.
  */
-const API_VERSION = '1.0.0';
+import { BaboonCodecContext, UEBA_MEDIA_TYPE, encodeUeba, decodeUeba } from '../../dashboard/current/BaboonSharedRuntime.js';
+import { ContentEnvelope, ContentCommand_GetValues, ContentCommand_PutValues, ServerEnvelope, Result_Error, ValueChange } from '../../dashboard/current/manure/api/index.js';
+import { NIL_REQUEST_ID, errorCode, readUebaBody, requestId } from '../../dashboard/common.js';
 const FETCH_DEADLINE_MS = 30000;
-const UNREAD_REQUEST = '00000000-0000-0000-0000-000000000000';
 /** What an answer under the id of zeros can refuse with: made before the request was read, it says why the request
  * was not read, and nothing about the artifact. */
 const UNREAD_REFUSALS = new Set(['bad-envelope', 'too-large', 'bad-host', 'tls-required', 'unavailable']);
@@ -23,15 +24,6 @@ export class ValuesError extends Error {
   }
 }
 
-// randomUUID needs a secure context; getRandomValues does not. A request id only pairs an answer with its request.
-function requestId() {
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = (bytes[6] & 15) | 64; bytes[8] = (bytes[8] & 63) | 128;
-  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-/** `NotEditable` → `not-editable`. */
-function errorCode(name) { return name.replace(/[A-Z]/g, (letter, index) => (index > 0 ? '-' : '') + letter.toLowerCase()); }
 function isObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
 
 /** The JSON text of one value, as `JSON.stringify` writes it: a value it cannot write (undefined, a function, a
@@ -84,30 +76,32 @@ export function valuesClient(endpoint, request) {
     try {
       response = await request(endpoint, {
         method: 'POST', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ requestId: id, apiVersion: API_VERSION, command: body }),
+        headers: { 'Content-Type': UEBA_MEDIA_TYPE, Accept: UEBA_MEDIA_TYPE },
+        body: encodeUeba(ContentEnvelope.binCodec(), new ContentEnvelope(id, ContentEnvelope.BaboonDomainVersion, body)),
         signal: deadline.signal,
       });
-      answer = await response.json();
+      answer = decodeUeba(ServerEnvelope.binCodec(), await readUebaBody(response));
     } catch { throw new ValuesError('unavailable', response ? response.status : 0); }
     finally { clearTimeout(timer); }
     // An answer is this request's by its id; a request refused before its envelope was read is answered under the
     // id of zeros.
-    const own = isObject(answer) && answer.requestId === id;
-    if (!own && !(isObject(answer) && answer.requestId === UNREAD_REQUEST)) throw new ValuesError('unavailable', response.status);
-    const failure = isObject(answer.result) && isObject(answer.result.Error) ? answer.result.Error.failure : null;
-    if (isObject(failure) && typeof failure.code === 'string') {
-      const code = errorCode(failure.code);
+    const own = answer.requestId === id;
+    if (!own && answer.requestId !== NIL_REQUEST_ID) throw new ValuesError('unavailable', response.status);
+    if (answer.result instanceof Result_Error) {
+      const code = errorCode(answer.result.failure.code);
       throw new ValuesError(own || UNREAD_REFUSALS.has(code) ? code : 'unavailable', response.status);
     }
     if (!response.ok || !own) throw new ValuesError('unavailable', response.status);
-    return valuesOf(answer.result);
+    return valuesOf(ServerEnvelope.jsonCodec().encode(BaboonCodecContext.Default, answer).result);
   }
   return {
     /** The values as they are stored now. */
-    async load() { return command({ GetValues: {} }); },
+    async load() { return command(new ContentCommand_GetValues()); },
     /** One edit: `values` are set and `remove` are removed together; of two edits of a key the later holds.
      * Answers the values after it. Refused as a whole with a `ValuesError`; what is no edit is a `TypeError`. */
-    async save(values = {}, { remove = [] } = {}) { return command({ PutValues: { change: valueChange(values, remove) } }); },
+    async save(values = {}, { remove = [] } = {}) {
+      const change = ValueChange.jsonCodec().decode(BaboonCodecContext.Default, valueChange(values, remove));
+      return command(new ContentCommand_PutValues(change));
+    },
   };
 }

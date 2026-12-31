@@ -483,6 +483,12 @@ server that is reached without a proxy in between.
 
 ## Artifact workspace
 
+The dashboard and viewer must ship with the matching server. They use compact Baboon UEBA
+(`application/x-baboon-ueba`) for commands, replies and chunk receipts; there is no JSON wire fallback.
+Upload chunks and downloads still carry the file bytes. Rebuild the viewer and its editable-page module
+when the generated dashboard codecs change; the JavaScript `load` and `save` interface and the stored
+JSON texts of editable values are unchanged.
+
 The dashboard uses the shared design system (`shared/ui-web`): a masthead with
 Artifacts / Search / Upload / CLI views (fragment routes `#/artifacts`, `#/search`,
 `#/artifact/<id>`, `#/upload`, `#/cli`), a System / Light / Dark theme menu and a user menu with the
@@ -947,7 +953,7 @@ No host/DNS/deployment change is implied here — operator configuration only.
   form POST yields `Origin: null`, which exact-Origin checks always
   reject — so **trusted HTML only** (the dashboard shell and the
   server-generated unlock/password forms) is served
-  `Referrer-Policy: strict-origin`, while API JSON/dynamic responses
+  `Referrer-Policy: strict-origin`, while API UEBA/dynamic responses
   **and** uploaded untrusted bytes keep `no-referrer`. `Origin: null`
   is never accepted anywhere, and no secret ever travels in a URL.
 - Opening needs no click, in either mode. A signed-in browser that is sent to an internal artifact's address
