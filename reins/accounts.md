@@ -35,7 +35,7 @@ auth {
 
 Keep secrets in service-private runtime files outside the Nix store. Use the shared PBKDF2 format (Chronicle's `password-hash` command reads stdin). The TOTP key is 32 random bytes encoded as unpadded base64url. Back it up separately from the database. With `accounts.enabled`, keep at least one enabled declared human administrator with a login. The shared [account protocol](../shared/service-auth/README.md#account-http-protocol-v1) handles approval, invitations, recovery and second-factor challenges. A declared login is password-only. To disable runtime accounts, turn off both creation switches and the master switch.
 
-Users can issue and revoke their own `api` tokens. Alternatively declare a token with `tokens = [{id = "laptop", hashFile = "/run/secrets/reins-laptop-digest"}]`. Its file contains the lowercase hex SHA-256 digest of the canonical token, not the bearer secret. Only configuration can revoke it. Give the bridge the secret, never the digest. Account audit events contain the event kind only, except the two that end an account: `account.sso.superseded` (an account that nobody can sign in to any more was ended) and `account.deleted` (an administrator deleted an account) are written with their fields, as one JSON object, because nothing else records an account once it is deleted. Reins does not offer indexing preferences.
+Users can issue and revoke their own `api` tokens. Alternatively declare a token with `tokens = [{id = "laptop", hashFile = "/run/secrets/reins-laptop-digest"}]`. Its file contains the lowercase hex SHA-256 digest of the canonical token, not the bearer secret. Only configuration can revoke it. Give the bridge the secret, never the digest. Account audit events contain the event kind only, except the two that end an account: `account.sso.superseded` (an account that nobody can sign in to any more was ended, as [provider sign-in](#provider-sign-in) says) and `account.deleted` (an administrator deleted an account) are written with their fields, as one JSON object, because nothing else records an account once it is deleted. Reins does not offer indexing preferences.
 
 ## Provider sign-in
 
@@ -72,6 +72,14 @@ auth {
 ```
 
 The members and their meaning are those of the shared library's [provider sign-in](../shared/service-auth/README.md#provider-sign-in-ponygirlsauthsso); `settings` belongs to the provider's kind and is described there. `sessionDays`, `otherwise` and `passwordForm` may be left out and then have the values shown; `origin` is left out here and is then `allowedOrigin`. A rule has exactly one of `asserted`, `identity` and `everyone = true`. `identities` of a declared user sign that user in without any rule; give `scope` only for a provider that has no one scope. The demo takes the block too, without declared users.
+
+An identity given to a declared user signs in that user and nothing else. What it signed in to before is ended at the next start, before Reins listens: an application is deleted, and so is an account that holds no session and no token, not a revoked one either, and that approved and invited nobody; any other account is disabled and loses its administrator flag, its sessions and its tokens. An account that no identity signs in to any more is disabled in the same way. Each is one line of the log:
+
+```
+Account event={"event":"account.sso.superseded","target":"alice-2","outcome":"deleted","clientAddress":"installation","provider":"work","declared":"alice"}
+```
+
+`outcome` is `deleted`, `disabled` or `admin-revoked` (a disabled account lost the flag). `declared` is the user the identity was given to; it and `provider` are absent for an account that no identity signs in to. `clientAddress` is the word `installation` at a start, and the client's address where a request ended the account: the user list, an approval, the declared user's sign-in. A deletion cannot be undone, and a disabled account keeps its tokens revoked: issue them again as the declared user. The rules are those of the shared library's [accounts that nobody can sign in to](../shared/service-auth/README.md#the-accounts-that-nobody-can-sign-in-to).
 
 Register this redirect address with each provider, with the provider's `name` in it:
 

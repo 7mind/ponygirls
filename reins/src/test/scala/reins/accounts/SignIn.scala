@@ -19,20 +19,22 @@ private object SignIn {
 
   private def person(id: String, team: String): String =
     s"""{ id = $id, scope = "people.example.org", subject = "subject-of-$id", login = $id, asserted { team = [$team] } }"""
-  /** `stan` and `ruth` are admitted, `gail` is for review, and no rule names `dana`. `sven`, whom one case alone
-    * signs in, is admitted. */
+  /** `stan` and `ruth` are admitted, `gail` is for review, and no rule names `dana`. Of the people that one case
+    * alone signs in, `seth` and `sven` are admitted, and `gwen`, `greg` and `gina` are for review. */
   val Block: String = s"""
     otherwise = deny
     providers = [{ name = people, kind = dummy, enabled = true, label = "People", settings { people = [
       ${person("stan", "staff")}, ${person("gail", "guests")}, ${person("ruth", "staff")}, ${person("dana", "nobody")},
-      ${person("sven", "staff")} ] } }]
+      ${person("seth", "staff")}, ${person("sven", "staff")}, ${person("gwen", "guests")}, ${person("greg", "guests")},
+      ${person("gina", "guests")} ] } }]
     rules = [
       { name = staff, provider = people, asserted { team = staff }, outcome = admit }
       { name = guests, provider = people, asserted { team = [guests] }, outcome = review }
     ]"""
-  /** Gives `dana` to the administrator that `OwnedPostgres` declares. */
-  val DeclaredIdentity: String = """auth.users = [{ id = fixture-admin, userType = human, displayName = Fixture, tokens = [], enabled = true, admin = true,
-    identities = [{ provider = people, subject = subject-of-dana }] }]"""
+  /** Gives the identities of `people` to the declared user `user`, as an operator writes it. */
+  def declared(user: String, people: String*): String =
+    s"""auth.users = [{ id = $user, userType = human, displayName = Fixture, tokens = [], enabled = true, admin = true,
+    identities = [${people.map(person => s"{ provider = people, subject = subject-of-$person }").mkString(", ")}] }]"""
 
   /** The example of `reins/accounts.md`, with `secret` for both of its secret files. */
   def documented(secret: String): String = s"""
@@ -82,6 +84,16 @@ private object SignIn {
   }
 
   final class Scene(val running: Running)
+
+  /** A store that outlives the services started on it one after the other, and `admin`, the declared administrator
+    * that each of them has. */
+  final class Ground(val admin: String, base: AccountsConfig,
+      open: (AccountsConfig, String => IO[Unit], SignInProviders[CheckedIO]) => Resource[IO, Accounts]) {
+    /** A service on the store whose configuration gives the identities of `people` to the administrator: read as an
+      * operator writes them and put on `base`, since the demo's own configuration declares no user to give one to. */
+    def started(people: String*): Resource[IO, Running] = running(audit =>
+      registry.flatMap(open(on(base, Block).copy(identities = decode(declared(admin, people*)).identities), audit, _)))
+  }
 
   /** What a callback answered: the outcome's word and the session cookie, if one was set. */
   final class Outcome(val word: String, val cookie: Option[(String, String)])

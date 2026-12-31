@@ -10,10 +10,11 @@ import izumi.distage.testkit.model.TestConfig
 import izumi.distage.testkit.scalatest.Spec2
 import java.net.URI
 import java.nio.file.Files
-import java.time.Instant
+import java.time.{Clock, Instant}
 import org.http4s.{Header, Headers, Method, Request, Response, SameSite, Status, Uri}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountEventKind, AccountJson, AccountSql, ImperativeAccountSql, IndexingAccountEndpoint, Secrets, Totp}
+import ponygirls.auth.{AccountEvent, AccountEventKind, AccountJson, AccountSql, ImperativeAccountSql, IndexingAccountEndpoint, MemoryAccountStorage,
+  Secrets, Totp}
 import ponygirls.auth.http4s.AccountPlane
 import scala.util.Using
 import zio.{Task, ZIO}
@@ -29,13 +30,12 @@ private object Fixtures {
   def lifecycle[A](resource: Resource[IO, A]): Lifecycle[Task, A] =
     Lifecycle.make[Task, (A, IO[Unit])](fromCats(resource.allocated))(pair => fromCats(pair._2).orDie).map(_._1)
 
-  def managed(start: (String => IO[Unit]) => Resource[IO, Accounts]): Lifecycle[Task, Running] = {
-    val resources = for {
-      events <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
-      accounts <- start(kind => events.update(_ :+ kind))
-    } yield new Running(accounts, events.get)
-    lifecycle(resources)
-  }
+  def running(start: (String => IO[Unit]) => Resource[IO, Accounts]): Resource[IO, Running] = for {
+    events <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
+    accounts <- start(line => events.update(_ :+ line))
+  } yield new Running(accounts, events.get)
+
+  def managed(start: (String => IO[Unit]) => Resource[IO, Accounts]): Lifecycle[Task, Running] = lifecycle(running(start))
 
   /** `events`: what the service gave its writer of account events, one text for each event. */
   final class Running(val accounts: Accounts, val events: IO[Vector[String]])
@@ -113,9 +113,15 @@ abstract class AccountsContract extends Spec2[zio.IO] {
       make[SignIn.Scene].tagged(Repo.Dummy).fromResource(
         managed(audit => SignIn.registry.flatMap(Accounts.memory(SignIn.on(demo, SignIn.Block), audit, _))).map(new SignIn.Scene(_)))
       make[SignIn.Scene].tagged(Repo.Prod).fromResource((settings: AccountsConfig) => managed { audit =>
-        val declared = SignIn.on(settings, SignIn.Block).copy(identities = SignIn.decode(SignIn.DeclaredIdentity).identities)
+        val declared = SignIn.on(settings, SignIn.Block).copy(identities = SignIn.decode(SignIn.declared(settings.users.head.id, "dana")).identities)
         SignIn.registry.flatMap(Accounts.postgres(declared, audit, _))
       }.map(new SignIn.Scene(_)))
+      make[SignIn.Ground].tagged(Repo.Dummy).from { () =>
+        val rows = new MemoryAccountStorage(Clock.systemUTC())
+        new SignIn.Ground(Snapshot.DemoLogin, demo, Accounts.memory(_, _, _, rows))
+      }
+      make[SignIn.Ground].tagged(Repo.Prod).from((settings: AccountsConfig) =>
+        new SignIn.Ground(settings.users.head.id, settings, Accounts.postgres(_, _, _)))
     })
 
   "The shared account boundary" should {
@@ -328,6 +334,62 @@ abstract class AccountsContract extends Spec2[zio.IO] {
         written <- scene.running.events
         _ <- IO(assert(written.flatMap(fields).map(_.removed("clientAddress")) == Vector(Map("event" -> AccountEventKind.Deleted.text,
           "actor" -> profile.hcursor.downField("user").get[String]("id").toOption.get, "target" -> person))))
+      } yield ())
+    }
+  }
+
+  "A start on the rows that an earlier one left" should {
+    "end what an identity signed in to before configuration assigned it, before a request is served, and write each ending" in { (ground: SignIn.Ground) =>
+      val (applicant, approved, used) = ("gwen", "greg", "seth")
+      def ended(account: String, outcome: String): Map[String, String] = Map("event" -> AccountEventKind.SsoSuperseded.text, "target" -> account,
+        "outcome" -> outcome, "clientAddress" -> AccountEvent.Installation, "provider" -> "people", "declared" -> ground.admin)
+      fromCats(for {
+        left <- ground.started().use { service =>
+          val c = new Client(service.accounts)
+          val visit = new SignIn.Visit(c)
+          for {
+            waiting <- Vector(applicant, approved).traverse(visit.arrive)
+            _ <- IO(assert(waiting.forall(_.word == "pending")))
+            admin <- c.login
+            _ <- c.reply(c.post(s"/admin/users/$approved/approve", empty, admin.cookie, admin.binding), Status.Ok)
+            session <- visit.arrive(used).flatMap(visit.session)
+            token <- c.issued(session).map(_._2)
+            _ <- c.admitted(c.browser(session), Use.Browser)
+            _ <- c.admitted(c.bridge(token), Use.Bridge)
+          } yield session -> token
+        }
+        (session, token) = left
+        _ <- ground.started(applicant, approved, used).use { service =>
+          val c = new Client(service.accounts)
+          for {
+            _ <- c.denied(c.browser(session), Use.Browser, Status.Unauthorized)
+            _ <- c.denied(c.bridge(token), Use.Bridge, Status.Unauthorized)
+            _ <- c.reply(c.get("", session.cookie), Status.Unauthorized)
+            written <- service.events
+            _ <- IO(assert(written.size == 3 && written.flatMap(fields).toSet == Set(ended(applicant, "deleted"), ended(approved, "deleted"),
+              ended(used, "disabled")), s"written at the start: $written"))
+            admin <- c.login
+            listed <- c.json(c.get("/admin/users", admin.cookie), Status.Ok)
+            users = listed.hcursor.downField("users").values.toVector.flatten.map(user => user.hcursor.get[String]("id").toOption.get -> user.hcursor).toMap
+            _ <- IO {
+              assert(!users.contains(applicant) && !users.contains(approved))
+              assert(users(used).get[String]("status").contains("disabled") && users(used).downField("superseded").get[String]("by").contains(ground.admin))
+            }
+          } yield ()
+        }
+      } yield ())
+    }
+
+    "write a deletion as one line that names the account and its declared user" in { (ground: SignIn.Ground) =>
+      val applicant = "gina"
+      fromCats(for {
+        _ <- ground.started().use(service => new SignIn.Visit(new Client(service.accounts)).arrive(applicant).map(outcome => assert(outcome.word == "pending")))
+        written <- ground.started(applicant).use(_.events)
+        _ <- IO {
+          assert(written.size == 1 && !written.exists(_.exists(_.isControl)), s"written at the start: $written")
+          val line = fields(written.head).getOrElse(Map.empty)
+          assert(line.get("target").contains(applicant) && line.get("declared").contains(ground.admin), s"written at the start: $written")
+        }
       } yield ())
     }
   }

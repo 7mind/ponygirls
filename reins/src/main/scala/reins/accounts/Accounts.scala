@@ -38,10 +38,14 @@ object Accounts {
     IdentityProviders.resource.flatMap(postgres(config, audit, _))
 
   /** `providers`: the provider kinds a block of provider sign-in may name. */
-  def memory(config: AccountsConfig, audit: String => IO[Unit], providers: SignInProviders[CheckedIO]): Resource[IO, Accounts] = for {
+  def memory(config: AccountsConfig, audit: String => IO[Unit], providers: SignInProviders[CheckedIO]): Resource[IO, Accounts] =
+    Resource.eval(IO(new MemoryAccountStorage(Clock.systemUTC()))).flatMap(memory(config, audit, providers, _))
+
+  /** On `rows`, which outlive the service: a start on what an earlier one left. */
+  private[accounts] def memory(config: AccountsConfig, audit: String => IO[Unit], providers: SignInProviders[CheckedIO],
+      rows: MemoryAccountStorage): Resource[IO, Accounts] = for {
     snapshot <- Resource.eval(Snapshot.memory(config, providers))
-    clock = Clock.systemUTC()
-    adapter <- open(snapshot, new MemoryAccountStorage(clock), clock, audit, providers)
+    adapter <- open(snapshot, rows, Clock.systemUTC(), audit, providers)
   } yield adapter
 
   private val DatabaseLimits = JdbcLimits(maxConnections = 4, maxQueued = 64, queueTimeout = 5.seconds, connectTimeout = 5.seconds,
@@ -81,12 +85,15 @@ object Accounts {
   private def open(snapshot: Snapshot, storage: AccountStorage, clock: Clock, audit: String => IO[Unit],
       providers: SignInProviders[CheckedIO]): Resource[IO, Accounts] = for {
     runtime <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2, providers)
+    // The one writer of account events. The plane gives it those of a reply. The service, built with it, gives it
+    // those of its installation, which at a start ends the accounts that nobody can sign in to any more.
+    events = (event: AccountEvent) => audit(written(event))
     // The shared constructor requires a service even with indexing off. No indexing endpoint reaches this service.
     service = new DeclarativeAccountService[Snapshot](storage, () => snapshot, runtime, IndexingService.Blabber,
       IndexingPolicy(defaultEnabled = false, allowOptIn = false, allowOptOut = false), BearerSecretPasswords.Refused,
-      DeclaredInstallation.Reconciled, AccountLifecycle.Unobserved)
+      DeclaredInstallation.Reconciled, AccountLifecycle.Unobserved, Some(events))
     _ <- Resource.eval(service.install(snapshot))
-  } yield new Adapter(snapshot, service, event => audit(written(event)))
+  } yield new Adapter(snapshot, service, events)
 
   /** What Reins writes of an account event: its kind alone. An event that ends or deletes an account is written with
     * all its fields, as one JSON object in one line: its kind does not name the account, and nothing else records an
