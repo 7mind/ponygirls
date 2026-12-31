@@ -11,6 +11,7 @@ import unittest
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import UUID
 
+from current_fixture import ueba_reply
 from manure import current_protocol as p
 from manure.client import ManureClient, ManureError
 
@@ -39,12 +40,15 @@ class CurrentTransport:
 
     def request(self,method,url,headers,body):
         self.requests.append((method,url,dict(headers),body));path=urlsplit(url).path
+        if method in ('POST', 'PUT'):
+            assert headers.get('Accept') == p.UEBA_MEDIA_TYPE
+            assert headers.get('Content-Type') == (p.UEBA_MEDIA_TYPE if method == 'POST' else 'application/octet-stream')
         if self.override is not None:
             result=self.override(method,url,headers,body)
             if result is not None:return result
         if method=='POST' and path.endswith('/__manure/current'):
             self.assert_content(headers)
-            req=p.decode(p.ContentEnvelope,p.loads(body));command=req.command;extra={}
+            req=p.decode_ueba(p.ContentEnvelope,body);command=req.command;extra={}
             if isinstance(command,p.ContentCommand_Unlock):
                 assert command.password==PASSWORD
                 assert headers['Origin']==ORIGIN if self.content_base.startswith(ORIGIN) else headers['Origin']==CONTENT
@@ -54,9 +58,9 @@ class CurrentTransport:
                 if self.visibility is not p.Visibility.Public:assert headers.get('Cookie')=='mgrant-dev=grant-cookie'
                 result=p.Result_ArtifactManifest(p.Manifest(AID,self.state,self.files))
             else:result=p.Result_Ok()
-            return 200,extra,p.dumps(p.ServerEnvelope(req.requestId,result))
+            return ueba_reply(200,p.ServerEnvelope(req.requestId,result),extra)
         if method=='POST' and path=='/api/current':
-            req=p.decode(p.ClientEnvelope,p.loads(body));assert req.apiVersion==p.API_VERSION
+            req=p.decode_ueba(p.ClientEnvelope,body);assert req.apiVersion==p.API_VERSION
             command=req.command;self.commands.append(command)
             assert headers.get('Authorization')=='Bearer '+TOKEN
             assert 'Cookie' not in headers
@@ -89,10 +93,10 @@ class CurrentTransport:
                     4*CHUNK,2**29,2**31,10000,31536000,'fixture'))
             elif isinstance(command,p.Command_Search) and command.query.mode in self.search_failures:
                 code,message=self.search_failures[command.query.mode]
-                return 503,{},p.dumps(p.ServerEnvelope(req.requestId,p.Result_Error(p.Failure(code,message,None))))
+                return ueba_reply(503,p.ServerEnvelope(req.requestId,p.Result_Error(p.Failure(code,message,None))))
             elif isinstance(command,p.Command_Search):result=p.Result_SearchResults(self.search_page)
             else:result=p.Result_Ok()
-            return 200,{},p.dumps(p.ServerEnvelope(req.requestId,result))
+            return ueba_reply(200,p.ServerEnvelope(req.requestId,result))
         if method=='PUT' and path==f'/api/current/artifacts/{AID}/chunks':
             assert headers['Authorization']=='Bearer '+TOKEN
             q=parse_qs(urlsplit(url).query);name=q['path'][0];offset=int(q['offset'][0])
@@ -100,7 +104,7 @@ class CurrentTransport:
             data=self.received.get(name,b'')
             if offset < len(data):assert data[offset:offset+len(body)]==body
             else:assert offset==len(data);self.received[name]=data+body
-            return 200,{},p.dumps(p.ChunkReceipt(name,offset,len(body),len(self.received[name])))
+            return ueba_reply(200,p.ChunkReceipt(name,offset,len(body),len(self.received[name])))
         if method=='GET' and path.endswith('/content'):
             if '/__manure/files/' in path:self.assert_content(headers);enc=path.split('/__manure/files/')[1][:-8]
             else:
@@ -187,7 +191,7 @@ class CurrentClientTests(unittest.TestCase):
                     self.assertNotIn('Authorization',headers)
                     self.assertNotIn(PASSWORD,url)
                     if body:
-                        env=p.decode(p.ContentEnvelope,p.loads(body))
+                        env=p.decode_ueba(p.ContentEnvelope,body)
                         self.assertIsInstance(env.command,(p.ContentCommand_Unlock,p.ContentCommand_GetManifest))
                 self.assertEqual(len(client._grants),1)
 
@@ -196,18 +200,54 @@ class CurrentClientTests(unittest.TestCase):
                                (200,b'{"result":{"Ok":{}},"result":{"Ok":{}}}'),
                                (503,b'canary-'+TOKEN.encode())]:
             with self.subTest(status=status):
-                transport=CurrentTransport();transport.override=lambda *_:(status,{},payload)
+                transport=CurrentTransport();transport.override=lambda *_:(status,{'Content-Type':p.UEBA_MEDIA_TYPE},payload)
                 client=ManureClient(ORIGIN,TOKEN,transport=transport)
                 with self.assertRaises(ManureError) as error:client.whoami()
                 self.assertNotIn(TOKEN,str(error.exception));self.assertNotIn('canary',str(error.exception))
+
+    def test_only_one_complete_ueba_reply_is_accepted_for_commands_receipts_and_errors(self):
+        transport = CurrentTransport()
+        client = ManureClient(ORIGIN, TOKEN, transport=transport)
+        for status in (200, 409):
+            for headers, encode in [({}, p.encode_ueba), ({'Content-Type': 'application/json'}, p.encode_ueba),
+                                    ({'Content-Type': p.UEBA_MEDIA_TYPE + '; charset=utf-8'}, p.encode_ueba),
+                                    ({'Content-Type': p.UEBA_MEDIA_TYPE}, p.dumps),
+                                    ({'Content-Type': p.UEBA_MEDIA_TYPE}, lambda v: p.encode_ueba(v) + b'!')]:
+                def reply(method, url, _, body):
+                    request_id = p.decode_ueba(p.ClientEnvelope, body).requestId if method == 'POST' else UUID(int=0)
+                    if status == 409:
+                        message = p.ServerEnvelope(request_id, p.Result_Error(p.Failure(p.ErrorCode.ChunkConflict, TOKEN, None)))
+                    elif method == 'POST':
+                        message = p.ServerEnvelope(request_id, p.Result_Identity(p.Principal('u', 't', p.PrincipalType.Human)))
+                    else:
+                        message = p.ChunkReceipt('f', 0, 1, 1)
+                    return status, headers, encode(message)
+                transport.override = reply
+                for call in (client.whoami, lambda: client.put_chunk(AID, 'f', 0, b'x')):
+                    with self.subTest(headers=headers, status=status, call=call.__name__):
+                        with self.assertRaises(ManureError) as error:
+                            call()
+                        self.assertEqual(error.exception.code, 'bad-envelope' if status == 200 else 'unavailable')
+                        self.assertNotIn(TOKEN, str(error.exception))
+
+    def test_unauthenticated_chunk_failure_and_error_correlation(self):
+        transport = CurrentTransport()
+        client = ManureClient(ORIGIN, TOKEN, transport=transport)
+        for request_id, expected in [(UUID(int=0), 'unauthorized'), (UUID(int=1), 'unavailable')]:
+            refusal = p.ServerEnvelope(request_id, p.Result_Error(p.Failure(p.ErrorCode.Unauthorized, TOKEN, None)))
+            transport.override = lambda *_: ueba_reply(401, refusal)
+            for call in (client.whoami, lambda: client.put_chunk(AID, 'f', 0, b'x')):
+                with self.assertRaises(ManureError) as error:
+                    call()
+                self.assertEqual((error.exception.code, error.exception.http_status), (expected, 401))
 
     def test_domain_error_retry_after_and_chunk_receipt_mismatch(self):
         transport=CurrentTransport()
         def fail(method,url,headers,body):
             if method=='POST':
-                req=p.decode(p.ClientEnvelope,p.loads(body))
-                return 429,{'Retry-After':'7'},p.dumps(p.ServerEnvelope(req.requestId,p.Result_Error(p.Failure(p.ErrorCode.RateLimited,TOKEN,7))))
-            return 200,{},p.dumps(p.ChunkReceipt('other',0,1,1))
+                req=p.decode_ueba(p.ClientEnvelope,body)
+                return ueba_reply(429,p.ServerEnvelope(req.requestId,p.Result_Error(p.Failure(p.ErrorCode.RateLimited,TOKEN,7))),{'Retry-After':'7'})
+            return ueba_reply(200,p.ChunkReceipt('other',0,1,1))
         transport.override=fail;client=ManureClient(ORIGIN,TOKEN,transport=transport)
         with self.assertRaises(ManureError) as error:client.whoami()
         self.assertEqual(error.exception.code,'rate-limited');self.assertEqual(error.exception.retry_after,'7')

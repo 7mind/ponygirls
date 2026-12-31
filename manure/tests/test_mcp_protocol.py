@@ -31,19 +31,19 @@ def _dummy_routes():
     def jb(o):
         return o
     return {
-        ('Whoami', ''): (200, {"Content-Type": "application/json"},
+        ('Whoami', ''): (200, {},
             jb({"user_id": "u", "type": "agent", "token_id": "t"})),
-        ('ListArtifacts', ''): (200, {"Content-Type": "application/json"},
+        ('ListArtifacts', ''): (200, {},
             jb({"artifacts": [], "next_cursor": None})),
-        ('GetArtifact', ART_ID): (200, {"Content-Type": "application/json"},
+        ('GetArtifact', ART_ID): (200, {},
             jb({"artifact_id": ART_ID, "name": "n", "kind": "file", "visibility": "internal",
                 "state": "ready", "created_by_user": "u", "created_at": "2026-10-08T00:00:00Z",
                 "expires_at": None, "total_bytes": 1, "file_count": 1, "content_url": "http://x"})),
-        ('GetManifest', ART_ID): (200, {"Content-Type": "application/json"},
+        ('GetManifest', ART_ID): (200, {},
             jb({"artifact_id": ART_ID, "state": "ready", "files": []})),
-        ('DeleteArtifact', ART_ID): (200, {"Content-Type": "application/json"},
+        ('DeleteArtifact', ART_ID): (200, {},
             jb({"ok": True})),
-        ('RotateExternalPassword', ART_ID): (200, {"Content-Type": "application/json"},
+        ('RotateExternalPassword', ART_ID): (200, {},
             jb({"external_password": _VALID_PW})),
     }
 
@@ -61,7 +61,7 @@ class DummyTransport:
         if key not in self.routes:
             key = (method, parsed.path)
         if key not in self.routes:
-            return (404, {"Content-Type": "application/json"},
+            return (404, {},
                     {"error":{"code":"not-found","message":"x"}})
         s, h, b = self.routes[key]
         return (s, dict(h), b)
@@ -239,7 +239,7 @@ class TestMcpProtocol(unittest.TestCase):
         @current_fixture
         class FailTransport:
             def request(self, method, url, headers, body):
-                return (404, {"Content-Type": "application/json"},
+                return (404, {},
                         {"error":{"code":"not-found","message":"gone"}})
 
         with unittest.mock.patch.object(client_mod, "ManureClient",
@@ -331,13 +331,14 @@ await client.close();
                     pass
                 def do_POST(self):
                     assert self.path=="/api/current"
-                    request=cp.decode(cp.ClientEnvelope,cp.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                    assert self.headers.get("Accept") == self.headers.get("Content-Type") == cp.UEBA_MEDIA_TYPE
+                    request=cp.decode_ueba(cp.ClientEnvelope,self.rfile.read(int(self.headers["Content-Length"])))
                     if isinstance(request.command,cp.Command_Whoami) and self.headers.get("Authorization")==f"Bearer {VALID}":
                         result=cp.Result_Identity(cp.Principal("u","t",cp.PrincipalType.Agent));status=200
                     else:
                         result=cp.Result_Error(cp.Failure(cp.ErrorCode.NotFound,"not-found",None));status=404
-                    body=cp.dumps(cp.ServerEnvelope(request.requestId,result))
-                    self.send_response(status);self.send_header("Content-Type","application/json")
+                    body=cp.encode_ueba(cp.ServerEnvelope(request.requestId,result))
+                    self.send_response(status);self.send_header("Content-Type",cp.UEBA_MEDIA_TYPE)
                     self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
             _srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _H)
             _port = _srv.server_address[1]

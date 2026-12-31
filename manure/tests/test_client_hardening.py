@@ -50,11 +50,10 @@ class TestB1RedirectBody(unittest.TestCase):
         # Direct _request with body cross-origin 307 must refuse, not forward.
         with self.assertRaisesRegex(Exception, "cross-origin redirect with body"):
             c._request("POST", "http://127.0.0.1:8000/__manure/current",
-                       {"Content-Type": "application/json"}, cp.dumps(cp.ContentEnvelope(cp.UUID(int=1),cp.API_VERSION,cp.ContentCommand_Unlock("P"))),
+                       {"Content-Type": cp.UEBA_MEDIA_TYPE, "Accept": cp.UEBA_MEDIA_TYPE}, cp.encode_ueba(cp.ContentEnvelope(cp.UUID(int=1),cp.API_VERSION,cp.ContentCommand_Unlock("P"))),
                        send_auth=False, send_grant=False, origin="http://127.0.0.1:8000")
         # evil destination never received the password body
-        for b in seen_bodies:
-            self.assertNotIn(b"password", b or b"")
+        self.assertEqual(seen_bodies, [])
 
     def test_308_chunk_body_refused_canary(self):
         from manure.client import ManureClient
@@ -72,7 +71,7 @@ class TestB1RedirectBody(unittest.TestCase):
                          cache_dir=tempfile.mkdtemp(), transport=tr)
         with self.assertRaises(Exception):
             c._request("PUT", "http://127.0.0.1:8000/api/current/artifacts/x/chunks?path=f&offset=0",
-                       {"Content-Type": "application/octet-stream"}, canary, send_auth=True)
+                       {"Content-Type": "application/octet-stream", "Accept": cp.UEBA_MEDIA_TYPE}, canary, send_auth=True)
         for r in got:
             if "evil.example" in r["url"]:
                 self.fail("evil destination was contacted")
@@ -116,7 +115,7 @@ class TestB2Bounds(unittest.TestCase):
             Path(src).write_bytes(b"hi")
             for bad in (0, 1, 262143, 4194305, 1 << 30, "x", -5):
                 routes = {
-                    ('InitUpload', ''): (200, {"Content-Type": "application/json"},
+                    ('InitUpload', ''): (200, {},
                         _jb({"artifact_id": ART_ID, "chunk_bytes": bad, "content_url": "http://x"})),
                 }
                 tr = Dummy(lambda m, u, h, b, _r=routes: _route(_r, m, u))
@@ -132,7 +131,7 @@ class TestB2Bounds(unittest.TestCase):
 
         def fn(method, url, headers, body):
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready",
                              "files": [{"path": "f", "kind": "file", "size": 10, "sha256": sha}]}))
             # Range requested but server returns full 10 bytes as 200 with wrong size? Use oversize:
@@ -217,13 +216,13 @@ def _route(routes, method, url):
         except ValueError:
             off = 0
         path = qs.get("path", ["f"])[0]
-        return (200, {"Content-Type": "application/json"},
+        return (200, {},
                 _jb({"path": path, "offset": off, "length": 1, "received_bytes": off + 1}))
     key = (method, parsed.path + (("?" + parsed.query) if parsed.query else ""))
     if key not in routes:
         key = (method, parsed.path)
     if key not in routes:
-        return (404, {"Content-Type": "application/json"}, _jb({"error": {"code": "not-found", "message": "x"}}))
+        return (404, {}, _jb({"error": {"code": "not-found", "message": "x"}}))
     s, h, b = routes[key]
     return (s, dict(h), b)
 
@@ -236,7 +235,7 @@ class TestB3Staging(unittest.TestCase):
 
         def fn(method, url, headers, body):
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready",
                              "files": [{"path": "a", "kind": "file", "size": 5, "sha256": sha}]}))
             return (200, {"Content-Type": "application/octet-stream"}, data)
@@ -287,7 +286,7 @@ class TestB3Staging(unittest.TestCase):
             def fn(method, url, headers, body, _files=files):
                 import urllib.parse
                 if method == "GetManifest":
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                             _jb({"artifact_id": ART_ID, "state": "ready", "files": _files}))
                 for f in _files:
                     enc = "/".join(urllib.parse.quote(s, safe="") for s in f["path"].split("/"))
@@ -312,7 +311,7 @@ class TestB4Symlink(unittest.TestCase):
         from manure.client import ManureClient
 
         def fn(method, url, headers, body):
-            return (200, {"Content-Type": "application/json"},
+            return (200, {},
                     _jb({"artifact_id": ART_ID, "state": "ready", "files": []}))
 
         tr = Dummy(fn)
@@ -333,7 +332,7 @@ class TestB4Symlink(unittest.TestCase):
         from manure.client import ManureClient
 
         def fn(method, url, headers, body):
-            return (200, {"Content-Type": "application/json"},
+            return (200, {},
                     _jb({"artifact_id": ART_ID, "state": "ready", "files": []}))
 
         tr = Dummy(fn)
@@ -398,17 +397,17 @@ class TestB5ResumeAccess(unittest.TestCase):
                         off = int(qs.get("offset", ["0"])[0])
                     except ValueError:
                         off = 0
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                             _jb({"path": "f.txt", "offset": off, "length": len(body),
                                  "received_bytes": off + len(body)}))
                 if method == "FinishUpload":
                     _published["flag"] = True
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                             _jb({"artifact_id": ART_ID, "state": "ready",
                                  "content_url": "http://x"}))
                 if method == "GetArtifact":
                     st = "ready" if (_published["flag"] or state == "ready") else state
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                         _jb({"artifact_id": ART_ID, "name": "n", "kind": "file",
                              "visibility": access_server, "state": st,
                              "created_by_user": "u", "created_at": "2026-10-08T00:00:00Z",
@@ -417,13 +416,13 @@ class TestB5ResumeAccess(unittest.TestCase):
                 return _route(self.routes, method, url)
 
         routes = {
-            ('GetUploadStatus', ART_ID): (200, {"Content-Type": "application/json"},
+            ('GetUploadStatus', ART_ID): (200, {},
                 _jb({"artifact_id": ART_ID, "state": state, "chunk_bytes": 262144,
                      "files": [{"path": "f.txt", "size": 11, "received_bytes": 0, "received_ranges": []}]})),
-            ('GetManifest', ART_ID): (200, {"Content-Type": "application/json"},
+            ('GetManifest', ART_ID): (200, {},
                 _jb({"artifact_id": ART_ID, "state": state,
                      "files": [{"path": "f.txt", "kind": "file", "size": 11, "sha256": _sha_hw}]})),
-            ('FinishUpload', ART_ID): (200, {"Content-Type": "application/json"},
+            ('FinishUpload', ART_ID): (200, {},
                 _jb({"artifact_id": ART_ID, "state": "ready", "content_url": "http://x"})),
         }
         return src, _Stateful(routes)
@@ -495,7 +494,7 @@ class TestB7Credentials(unittest.TestCase):
 
         def fn(method, url, headers, body):
             hit.append({"url": url})
-            return (200, {"Content-Type": "application/json"},
+            return (200, {},
                     _jb({"artifact_id": ART_ID, "state": "ready", "files": []}))
 
         tr = Dummy(fn)
@@ -515,7 +514,7 @@ class TestB10Patch(unittest.TestCase):
             parsed = urllib.parse.urlparse(url)
             if method == "PatchArtifact":
                 bodies.append(cp.encode(body.patch))
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id":ART_ID,"name":"fixture","kind":"dir","visibility":"internal","state":"ready","created_by_user":"u","created_at":"2026-10-08T00:00:00Z","expires_at":None,"total_bytes":0,"file_count":0,"content_url":"http://x"}))
             return (404, {}, b"")
 
@@ -584,7 +583,7 @@ class TestB4SwapDeterministic(unittest.TestCase):
 
         def fn(method, url, headers, body):
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready",
                              "files": [{"path": "v", "kind": "file", "size": len(data), "sha256": sha}]}))
             return (200, {"Content-Type": "application/octet-stream"}, data)
@@ -660,26 +659,26 @@ class TestB5RecoveryManifest(unittest.TestCase):
                     calls["status"] += 1
                     # First: publishing, then uploading (recovery).
                     state = "publishing" if calls["status"] == 1 else "uploading"
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                             _jb({"artifact_id": ART_ID, "state": state, "chunk_bytes": 262144,
                                  "files": [{"path": "f.txt", "size": 11, "received_bytes": 0, "received_ranges": []}]}))
                 if method == "GetManifest":
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                             _jb({"artifact_id": ART_ID, "state": "uploading",
                                  "files": [{"path": "f.txt", "kind": "file", "size": 11, "sha256": hw}]}))
                 if method == "GetArtifact":
                     # Authoritative info: uploading until publish, ready after.
                     st = "ready" if calls["published"] else "uploading"
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                             _jb({"artifact_id": ART_ID, "name": "n", "kind": "file", "visibility": "internal",
                                  "state": st, "created_by_user": "u", "created_at": "2026-10-08T00:00:00Z",
                                  "expires_at": None, "total_bytes": 11, "file_count": 1, "content_url": "http://x"}))
                 if method == "PUT":
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                             _jb({"path": "f.txt", "offset": 0, "length": 11, "received_bytes": 11}))
                 if method == "FinishUpload":
                     calls["published"] = True
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                             _jb({"artifact_id": ART_ID, "state": "ready", "content_url": "http://x"}))
                 return (404, {}, b"")
 
@@ -711,16 +710,16 @@ class TestB5RecoveryManifest(unittest.TestCase):
                 import urllib.parse
                 parsed = urllib.parse.urlparse(url)
                 if method == "GetUploadStatus":
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                             _jb({"artifact_id": ART_ID, "state": "uploading", "chunk_bytes": 262144,
                                  "files": [{"path": "f.txt", "size": 11, "received_bytes": 0, "received_ranges": []}]}))
                 if method == "GetManifest":
                     # Server manifest differs (different sha).
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                             _jb({"artifact_id": ART_ID, "state": "uploading",
                                  "files": [{"path": "f.txt", "kind": "file", "size": 11, "sha256": "c" * 64}]}))
                 if method == "GetArtifact":
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                             _jb({"artifact_id": ART_ID, "name": "n", "kind": "file", "visibility": "internal",
                                  "state": "uploading", "created_by_user": "u", "created_at": "2026-10-08T00:00:00Z",
                                  "expires_at": None, "total_bytes": 11, "file_count": 1, "content_url": "http://x"}))
@@ -738,7 +737,7 @@ class TestB3NamespaceOwnership(unittest.TestCase):
         def fn(method, url, headers, body):
             import urllib.parse
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready", "files": files}))
             for f in files:
                 if f["kind"] != "file":
@@ -780,7 +779,7 @@ class TestB3NamespaceOwnership(unittest.TestCase):
 
         def fn(method, url, headers, body):
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready", "files": []}))
             return (404, {}, b"")
 
@@ -1061,13 +1060,13 @@ class TestB4SwapHooks(unittest.TestCase):
             hw = entries[0]["sha256"] if entries[0]["kind"] == "file" else None
             # Server manifest mirrors the built (good) manifest.
             routes = {
-                ('GetUploadStatus', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetUploadStatus', ART_ID): (200, {},
                     _jb({"artifact_id": ART_ID, "state": "uploading", "chunk_bytes": 262144,
                          "files": [{"path": "f.txt", "size": 13, "received_bytes": 0, "received_ranges": []}]})),
-                ('GetManifest', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetManifest', ART_ID): (200, {},
                     _jb({"artifact_id": ART_ID, "state": "uploading",
                          "files": [{"path": "f.txt", "kind": "file", "size": 13, "sha256": hw}]})),
-                ('GetArtifact', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetArtifact', ART_ID): (200, {},
                     _jb({"artifact_id": ART_ID, "name": "n", "kind": "dir", "visibility": "internal",
                          "state": "uploading", "created_by_user": "u", "created_at": "2026-10-08T00:00:00Z",
                          "expires_at": None, "total_bytes": 13, "file_count": 1, "content_url": "http://x"})),
@@ -1080,7 +1079,7 @@ class TestB4SwapHooks(unittest.TestCase):
                     parsed = urllib.parse.urlparse(url)
                     if method == "PUT":
                         sent.append(bytes(body))
-                        return (200, {"Content-Type": "application/json"},
+                        return (200, {},
                                 _jb({"path": "f.txt", "offset": 0, "length": len(body),
                                      "received_bytes": len(body)}))
                     return _route(routes, method, url)
@@ -1117,7 +1116,7 @@ class TestB4SwapHooks(unittest.TestCase):
 
         def fn(method, url, headers, body):
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready",
                              "files": [{"path": "v", "kind": "file", "size": len(data),
                                         "sha256": sha}]}))
@@ -1167,7 +1166,7 @@ class TestB11LongPaths(unittest.TestCase):
         def fn(method, url, headers, body):
             import urllib.parse
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready",
                              "files": [{"path": rel, "kind": "file",
                                         "size": len(data), "sha256": sha}]}))
@@ -1192,7 +1191,7 @@ class TestB11LongPaths(unittest.TestCase):
         def fn(method, url, headers, body):
             import urllib.parse
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready",
                              "files": [{"path": rel, "kind": "file",
                                         "size": len(payload), "sha256": sha}]}))
@@ -1243,7 +1242,7 @@ class TestB11LongPaths(unittest.TestCase):
         def fn(method, url, headers, body):
             import urllib.parse
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready",
                              "files": [fa, fb]}))
             if "a%2Fb" in url or url.endswith("/a/b/content"):
@@ -1269,7 +1268,7 @@ class TestB4BoundaryHooks(unittest.TestCase):
 
         def fn(method, url, headers, body):
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready",
                              "files": [{"path": "sub/f", "kind": "file",
                                         "size": len(data), "sha256": sha}]}))
@@ -1320,7 +1319,7 @@ class TestB4BoundaryHooks(unittest.TestCase):
 
         def fn(method, url, headers, body):
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready",
                              "files": [{"path": "v", "kind": "file",
                                         "size": len(data), "sha256": sha}]}))
@@ -1378,7 +1377,7 @@ class TestB4BoundaryHooks(unittest.TestCase):
 
         def fn(method, url, headers, body):
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready",
                              "files": [{"path": "a", "kind": "file",
                                         "size": len(data), "sha256": sha}]}))
@@ -1429,7 +1428,7 @@ class TestB3SidecarRace(unittest.TestCase):
 
         def fn(method, url, headers, body):
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready",
                              "files": [{"path": "r", "kind": "file",
                                         "size": len(data), "sha256": sha}]}))
@@ -1516,17 +1515,17 @@ class TestB4AncestorSwaps(unittest.TestCase):
                 "manifest_sha256": msha, "access": "internal"}))
             hw = entries[0]["sha256"]
             routes = {
-                ('GetUploadStatus', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetUploadStatus', ART_ID): (200, {},
                     _jb({"artifact_id": ART_ID, "state": "uploading", "chunk_bytes": 262144,
                          "files": [{"path": "f.txt", "size": 13, "received_bytes": 0, "received_ranges": []}]})),
-                ('GetManifest', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetManifest', ART_ID): (200, {},
                     _jb({"artifact_id": ART_ID, "state": "uploading",
                          "files": [{"path": "f.txt", "kind": "file", "size": 13, "sha256": hw}]})),
-                ('GetArtifact', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetArtifact', ART_ID): (200, {},
                     _jb({"artifact_id": ART_ID, "name": "n", "kind": "file", "visibility": "internal",
                          "state": "uploading", "created_by_user": "u", "created_at": "2026-10-08T00:00:00Z",
                          "expires_at": None, "total_bytes": 13, "file_count": 1, "content_url": "http://x"})),
-                ('FinishUpload', ART_ID): (200, {"Content-Type": "application/json"},
+                ('FinishUpload', ART_ID): (200, {},
                     _jb({"artifact_id": ART_ID, "state": "ready", "content_url": "http://x"})),
             }
             sent: list[bytes] = []
@@ -1739,7 +1738,7 @@ class TestB4ParentOpenHook(unittest.TestCase):
 
         def fn(method, url, headers, body):
             if method == "GetManifest":
-                return (200, {"Content-Type": "application/json"},
+                return (200, {},
                         _jb({"artifact_id": ART_ID, "state": "ready",
                              "files": [{"path": "sub/f", "kind": "file",
                                         "size": len(data), "sha256": sha}]}))

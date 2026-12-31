@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 
+from current_fixture import ueba_reply
 from manure import current_protocol as p
 from test_cli_resume import run_cli
 from test_current_client import AID, ORIGIN, TOKEN, CurrentTransport
@@ -202,8 +203,8 @@ class CliUsageTests(unittest.TestCase):
                 'report\ntext\x1b[31m', 0.125)], 0.25)], 2**63 - 1,
             p.SearchCountScope.CandidateWindow, 1000, None, 0)
         def reply(method, url, headers, body):
-            request = p.decode(p.ClientEnvelope, p.loads(body))
-            return 200, {}, p.dumps(p.ServerEnvelope(request.requestId, p.Result_SearchResults(page)))
+            request = p.decode_ueba(p.ClientEnvelope, body)
+            return ueba_reply(200, p.ServerEnvelope(request.requestId, p.Result_SearchResults(page)))
         self.transport.override = reply
         args = ['search', 'mode:hybrid report']
         code, plain, err = run_cli(args, self.env, self.transport)

@@ -47,10 +47,10 @@ class DummyTransport:
                 if method == "PUT" and parsed.path.endswith("/chunks"):
                     qs = urllib.parse.parse_qs(parsed.query)
                     off = int(qs.get("offset", ["0"])[0])
-                    return (200, {"Content-Type": "application/json"},
+                    return (200, {},
                             _json({"path": qs.get("path", ["f"])[0], "offset": off,
                                    "length": len(body or b""), "received_bytes": off + len(body or b"")}))
-                return (404, {"Content-Type": "application/json"},
+                return (404, {},
                         _json({"error": {"code": "not-found", "message": "no route"}}))
         s, h, b = self.routes[key]
         return (s, dict(h), b)
@@ -162,17 +162,17 @@ class TestEnvPrecedence(unittest.TestCase):
 class TestUploadCacheResume(unittest.TestCase):
     def _upload_routes(self, artifact_id, chunk_bytes, content_url, external_pw=None, fname="f.txt", size=11):
         routes: dict = {
-            ('InitUpload', ''): (200, {"Content-Type": "application/json"},
+            ('InitUpload', ''): (200, {},
                 _json({"artifact_id": artifact_id, "chunk_bytes": chunk_bytes, "content_url": content_url}
                       | ({"external_password": external_pw} if external_pw else {}))),
-            ('GetUploadStatus', artifact_id): (200, {"Content-Type": "application/json"},
+            ('GetUploadStatus', artifact_id): (200, {},
                 _json({"artifact_id": artifact_id, "state": "uploading", "chunk_bytes": chunk_bytes,
                        "files": [{"path": fname, "size": size, "received_bytes": 0, "received_ranges": []}]})),
-            ('GetArtifact', artifact_id): (200, {"Content-Type": "application/json"},
+            ('GetArtifact', artifact_id): (200, {},
                 _json({"artifact_id": artifact_id, "name": "n", "kind": "file", "visibility": "external" if external_pw else "internal",
                        "state": "ready", "created_by_user": "u", "created_at": "2026-10-08T00:00:00Z",
                        "expires_at": None, "total_bytes": size, "file_count": 1, "content_url": content_url})),
-            ('FinishUpload', artifact_id): (200, {"Content-Type": "application/json"},
+            ('FinishUpload', artifact_id): (200, {},
                 _json({"artifact_id": artifact_id, "state": "ready", "content_url": content_url})),
         }
         return routes
@@ -254,17 +254,17 @@ class TestUploadCacheResume(unittest.TestCase):
                 "local_path": str(Path(src).resolve()), "manifest_sha256": msha, "access": "external"}))
             # resume: init NOT called; status shows progress; publish ok; no password generated
             routes: dict = {
-                ('GetUploadStatus', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetUploadStatus', ART_ID): (200, {},
                     _json({"artifact_id": ART_ID, "state": "uploading", "chunk_bytes": 262144,
                            "files": [{"path": "f.txt", "size": 11, "received_bytes": 0, "received_ranges": []}]})),
-                ('GetManifest', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetManifest', ART_ID): (200, {},
                     _json({"artifact_id": ART_ID, "state": "uploading",
                            "files": [{"path": "f.txt", "kind": "file", "size": 11, "sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"}]})),
-                ('GetArtifact', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetArtifact', ART_ID): (200, {},
                     _json({"artifact_id": ART_ID, "name": "n", "kind": "file", "visibility": "external",
                            "state": "ready", "created_by_user": "u", "created_at": "2026-10-08T00:00:00Z",
                            "expires_at": None, "total_bytes": 11, "file_count": 1, "content_url": "http://x"})),
-                ('FinishUpload', ART_ID): (200, {"Content-Type": "application/json"},
+                ('FinishUpload', ART_ID): (200, {},
                     _json({"artifact_id": ART_ID, "state": "ready", "content_url": "http://x"})),
             }
             tr = DummyTransport(routes)
@@ -313,17 +313,17 @@ class TestUploadCacheResume(unittest.TestCase):
                 "artifact_id": ART_ID, "api_base": "http://127.0.0.1:8000",
                 "local_path": str(Path(src).resolve()), "manifest_sha256": msha, "access": "internal"}))
             routes: dict = {
-                ('GetUploadStatus', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetUploadStatus', ART_ID): (200, {},
                     _json({"artifact_id": ART_ID, "state": "uploading", "chunk_bytes": 262144,
                            "files": [{"path": "f.txt", "size": 11, "received_bytes": 0, "received_ranges": []}]})),
-                ('GetManifest', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetManifest', ART_ID): (200, {},
                     _json({"artifact_id": ART_ID, "state": "uploading",
                            "files": [{"path": "f.txt", "kind": "file", "size": 11, "sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"}]})),
-                ('GetArtifact', ART_ID): (200, {"Content-Type": "application/json"},
+                ('GetArtifact', ART_ID): (200, {},
                     _json({"artifact_id": ART_ID, "name": "n", "kind": "file", "visibility": "internal",
                            "state": "ready", "created_by_user": "u", "created_at": "2026-10-08T00:00:00Z",
                            "expires_at": None, "total_bytes": 11, "file_count": 1, "content_url": "http://x"})),
-                ('FinishUpload', ART_ID): (200, {"Content-Type": "application/json"},
+                ('FinishUpload', ART_ID): (200, {},
                     _json({"artifact_id": ART_ID, "state": "ready", "content_url": "http://x"})),
             }
             tr = DummyTransport(routes)

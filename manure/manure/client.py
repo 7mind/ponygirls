@@ -42,8 +42,8 @@ MAX_REDIRECTS = 3
 FETCH_RANGE_BYTES = 1048576
 MIN_CHUNK_BYTES = 262144
 MAX_CHUNK_BYTES = 4194304
-# A default-maximum 200-row metadata page needs about 20 MiB when JSON escapes
-# astral scalars. Keep reads bounded, including replies without Content-Length.
+# Budget for full metadata pages and manifests. Bound every read, including
+# replies without Content-Length, before decoding UEBA or writing file data.
 MAX_TRANSPORT_BYTES = 32 * 1024 * 1024
 # Keep-alive (StdlibTransport.keep_alive). A kept connection that was idle for longer is closed instead of
 # reused: the Manure server closes idle connections after its request timeout (30 s by default), and a NAT or
@@ -1343,6 +1343,10 @@ class StdlibTransport:
             raw = resp.getheaders()
             set_cookies: list[str] = []
             for k, v in raw:
+                if k.lower() == "content-type":
+                    # getheader joins duplicate fields; a combined value is not a single media type.
+                    hdrs["Content-Type"] = resp.getheader("Content-Type")
+                    continue
                 if k.lower() == "set-cookie":
                     set_cookies.append(v)
                 if k not in hdrs:
@@ -1403,15 +1407,35 @@ def _current_failure(failure: cp.Failure, status: int,
     return ManureError(code, message, http_status=status, retry_after=retry)
 
 
-def _error_from_body(status: int, hdrs: dict[str, str], body: bytes) -> ManureError:
+def _ueba_body(headers: dict[str, str], payload: bytes) -> bytes:
+    types = [v.strip(' \t').lower() for k, v in headers.items() if k.lower() == 'content-type']
+    if types != [cp.UEBA_MEDIA_TYPE] or len(payload) > MAX_TRANSPORT_BYTES:
+        raise cp.ProtocolError()
+    return payload
+
+
+def _error_from_body(status: int, hdrs: dict[str, str], body: bytes, request_id=None) -> ManureError:
     try:
-        envelope = cp.decode(cp.ServerEnvelope, cp.loads(body))
-        if isinstance(envelope.result, cp.Result_Error):
+        envelope = cp.decode_ueba(cp.ServerEnvelope, _ueba_body(hdrs, body))
+        # Raw paths and failures before the server could read a request use the nil ID.
+        if (envelope.requestId.int == 0 or envelope.requestId == request_id) and isinstance(envelope.result, cp.Result_Error):
             return _current_failure(envelope.result.failure, status, hdrs)
     except cp.ProtocolError:
         pass
     return ManureError("unavailable", "request failed", http_status=status,
                        retry_after=_lower_headers(hdrs).get("retry-after"))
+
+
+def _current_result(status, headers, payload, request_id, expected):
+    if not 200 <= status < 300:
+        raise _error_from_body(status, headers, payload, request_id)
+    try:
+        result = cp.response(_ueba_body(headers, payload), request_id, expected)
+    except cp.ProtocolError:
+        raise ManureError("bad-envelope", "invalid current response", http_status=status) from None
+    if isinstance(result, cp.Result_Error):
+        raise _current_failure(result.failure, status, headers)
+    return result
 
 
 def pending_note(pending: int) -> str | None:
@@ -1726,46 +1750,30 @@ class ManureClient:
     def _current(self, command: cp.Command, expected):
         request_id = uuid4()
         try:
-            body = cp.dumps(cp.ClientEnvelope(request_id, cp.API_VERSION, command))
+            body = cp.encode_ueba(cp.ClientEnvelope(request_id, cp.API_VERSION, command))
         except cp.ProtocolError:
             raise ManureError("bad-envelope", "invalid current command") from None
         status, headers, payload = self._request(
             "POST", self.api_base + "/api/current",
-            {"Accept": "application/json", "Content-Type": "application/json"},
+            {"Accept": cp.UEBA_MEDIA_TYPE, "Content-Type": cp.UEBA_MEDIA_TYPE},
             body, send_auth=True, send_grant=False, replayable=isinstance(command, _REPLAYABLE_COMMANDS))
-        if not 200 <= status < 300:
-            raise _error_from_body(status, headers, payload)
-        try:
-            result = cp.response(payload, request_id, expected)
-        except cp.ProtocolError:
-            raise ManureError("bad-envelope", "invalid current response", http_status=status) from None
-        if isinstance(result, cp.Result_Error):
-            raise _current_failure(result.failure, status, headers)
-        return result
+        return _current_result(status, headers, payload, request_id, expected)
 
     def _content_current(self, content_base: str, command: cp.ContentCommand,
                          expected, *, send_grant: bool = True):
         request_id = uuid4()
         try:
-            body = cp.dumps(cp.ContentEnvelope(request_id, cp.API_VERSION, command))
+            body = cp.encode_ueba(cp.ContentEnvelope(request_id, cp.API_VERSION, command))
         except cp.ProtocolError:
             raise ManureError("bad-envelope", "invalid current command") from None
         origin = self.api_origin if isinstance(command, cp.ContentCommand_RedeemGrant) else origin_of(content_base)
         status, headers, payload = self._request(
             "POST", content_base + "/__manure/current",
-            {"Accept": "application/json", "Content-Type": "application/json"},
+            {"Accept": cp.UEBA_MEDIA_TYPE, "Content-Type": cp.UEBA_MEDIA_TYPE},
             body, send_auth=False, send_grant=send_grant, origin=origin,
             # Reading the manifest changes nothing; Unlock, RedeemGrant and Logout are sent at most once.
             replayable=isinstance(command, cp.ContentCommand_GetManifest))
-        if not 200 <= status < 300:
-            raise _error_from_body(status, headers, payload)
-        try:
-            result = cp.response(payload, request_id, expected)
-        except cp.ProtocolError:
-            raise ManureError("bad-envelope", "invalid current response", http_status=status) from None
-        if isinstance(result, cp.Result_Error):
-            raise _current_failure(result.failure, status, headers)
-        return result, headers
+        return _current_result(status, headers, payload, request_id, expected), headers
 
     # ------------------------------------------------- low-level API
     def _require_token(self) -> str:
@@ -1892,11 +1900,11 @@ class ManureClient:
         url = self.api_base + f"/api/current/artifacts/{artifact_id}/chunks?" + urllib.parse.urlencode(q)
         # CONTRACT §8: an identical chunk re-PUT is a no-op, and an unacknowledged chunk is always safe to resend.
         status, headers, payload = self._request("PUT", url,
-            {"Content-Type": "application/octet-stream", "Accept": "application/json", "X-Chunk-Sha256": sha},
+            {"Content-Type": "application/octet-stream", "Accept": cp.UEBA_MEDIA_TYPE, "X-Chunk-Sha256": sha},
             data, send_auth=True, send_grant=False, replayable=True)
         if not 200 <= status < 300: raise _error_from_body(status, headers, payload)
         try:
-            receipt = cp.decode(cp.ChunkReceipt, cp.loads(payload))
+            receipt = cp.decode_ueba(cp.ChunkReceipt, _ueba_body(headers, payload))
             if receipt.path != path or receipt.offset != offset or receipt.length != len(data):
                 raise cp.ProtocolError()
             return cp.local(receipt)
