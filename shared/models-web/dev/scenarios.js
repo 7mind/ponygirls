@@ -53,11 +53,11 @@ export const SCENARIOS = new Map([
   state('annotation-usage-partial', { app: 'chronicle', summary: STEADY, history: { '24h': example('history/24h-annotation-usage-partial') }, steps: d => d.choose('Model', 'Annotation') }),
   state('history-unavailable', { app: 'haystack', summary: STEADY, history: { '24h': { status: 503 } }, ready: '[data-notice="history-unavailable"]' }),
   state('history-failed', { app: 'haystack', summary: STEADY, history: { '24h': { text: 'no answer of the plane' } }, ready: '[data-notice="history-failed"]' }),
-  state('history-version', { app: 'haystack', summary: STEADY, history: { '24h': { text: '{"version":2}' } }, ready: '[data-notice="history-version"]' }),
+  state('history-version', { app: 'haystack', summary: STEADY, history: { '24h': { ...example('history/24h'), version: 2 } }, ready: '[data-notice="history-version"]' }),
   state('history-unauthorized', { app: 'haystack', summary: STEADY, history: { '24h': { status: 401 } }, ready: '[data-notice="history-unauthorized"]' }),
   state('summary-unavailable', { app: 'haystack', summary: { status: 503 }, history: {}, ready: '[data-notice="summary-unavailable"]' }),
   state('summary-failed', { app: 'haystack', summary: { status: 500 }, history: {}, ready: '[data-notice="summary-failed"]' }),
-  state('summary-version', { app: 'haystack', summary: { text: '{"version":2}' }, history: {}, ready: '[data-notice="summary-version"]' }),
+  state('summary-version', { app: 'haystack', summary: { ...STEADY, version: 2 }, history: {}, ready: '[data-notice="summary-version"]' }),
   state('unauthorized', { app: 'haystack', summary: { status: 401 }, history: {}, ready: '[data-notice="summary-unauthorized"]' }),
   state('signed-out', { app: 'haystack', summary: STEADY, outlet: false, ready: '[data-host-main]' })
 ]);

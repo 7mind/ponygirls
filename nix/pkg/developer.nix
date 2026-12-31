@@ -1,9 +1,9 @@
-{ lib, runCommand, callPackage, makeWrapper, python3, squishLib }:
+{ lib, runCommand, callPackage, makeWrapper, python3, nodejs_24, squishLib }:
 let
   sources = callPackage ./chronicle/source.nix { };
   environment = callPackage ./chronicle/sbt-environment.nix { inherit squishLib; };
 in runCommand "ponygirls-dev" {
-  nativeBuildInputs = [ environment.tools.graal makeWrapper python3 ];
+  nativeBuildInputs = [ environment.tools.graal makeWrapper python3 nodejs_24 ];
   LANG = "C.UTF-8";
   LC_ALL = "C.UTF-8";
   meta = {
@@ -22,5 +22,5 @@ in runCommand "ponygirls-dev" {
   install -m644 developer/target/ponygirls-dev.jar "$out/share/ponygirls/"
   makeWrapper ${environment.tools.graal}/bin/java "$out/bin/ponygirls-dev" \
     --add-flags "-jar $out/share/ponygirls/ponygirls-dev.jar"
-  python3 ${../../developer/tests/launcher.py} "$out/bin/ponygirls-dev"
+  python3 developer/tests/launcher.py "$out/bin/ponygirls-dev"
 ''

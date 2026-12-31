@@ -16,6 +16,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { runAccountFlow } from '../../shared/account-web/tests/e2e/flow.mjs';
+import { codec, mediaType } from '../../scripts/ueba_fixture.mjs';
 
 const ADMIN = 'operator';
 const PBKDF2_ITERATIONS = 600_000;
@@ -59,7 +60,7 @@ async function startServer(executable, webRoot, configFile, base, logFile) {
   const deadline = Date.now() + STARTUP_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (child.exitCode !== null || child.signalCode !== null) break;
-    try { if ((await fetch(`${base}/api/versions`, { signal: AbortSignal.timeout(1000) })).ok) return child; } catch {}
+    try { if ((await fetch(`${base}/api/versions`, { headers: { Accept: mediaType }, signal: AbortSignal.timeout(1000) })).ok) return child; } catch {}
     await new Promise(resolve => setTimeout(resolve, POLL_MS));
   }
   await stopServer(child); await log;
@@ -120,13 +121,13 @@ try {
   await writeFile(memoryFile, JSON.stringify(memory), { mode: 0o600 });
   server = await startServer(executable, webRoot, memoryFile, base, path.join(dir, 'memory.log'));
   const login = await fetch(`${base}/api/login`, {
-    method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json', Connection: 'close' },
-    body: JSON.stringify({ login: ADMIN, password }), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    method: 'POST', headers: { Origin: base, Accept: mediaType, 'Content-Type': mediaType, Connection: 'close' },
+    body: (await codec('chronicle', 'LoginRequest')).encode({ login: ADMIN, password }), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
   const cookie = login.headers.get('set-cookie')?.split(';', 1)[0];
   if (!login.ok || !cookie?.startsWith('chronicle_session=')) throw new Error(`Memory sign-in failed: HTTP ${login.status}`);
   const account = await fetch(`${base}/api/account/v1`, {
-    headers: { Origin: base, Cookie: cookie, Connection: 'close' }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    headers: { Origin: base, Cookie: cookie, Accept: mediaType, Connection: 'close' }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
   if (!account.ok) throw new Error(`Memory account read failed: HTTP ${account.status}`);
   console.log('ok - declared account signs in and reads its account on the native memory server');

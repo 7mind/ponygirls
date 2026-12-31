@@ -6,7 +6,9 @@
   ...
 }:
 let
-  proxyFailure = (import ../lib/haystack-proxy.nix { }).unavailableJson;
+  mcpFailure = (import ../lib/haystack-proxy.nix { }).unavailableJson;
+  # error_page fixes the status at 503; return 503 itself would manufacture an HTML body.
+  emptyUnavailable = ''types { } default_type application/octet-stream; add_header Cache-Control no-store always; return 200 "";'';
   cfg = config.smind.hm.services.agentic;
   host = cfg.host;
   endpoints = {
@@ -412,16 +414,16 @@ let
     root ${cfg.haystack.package}/share/haystack/web;
     location / { try_files $uri $uri/ =404; add_header Cache-Control no-cache; add_header Referrer-Policy no-referrer always; add_header X-Content-Type-Options nosniff always; }
     location /api/ { proxy_pass http://${cfg.haystack.listenAddress}:${toString cfg.haystack.port}; ${proxyHeaders} client_max_body_size 2m; proxy_intercept_errors on; error_page 502 504 =503 @unavailable; }
-    location /mcp { proxy_pass http://${cfg.haystack.listenAddress}:${toString cfg.haystack.port}; ${proxyHeaders} proxy_read_timeout 300s; proxy_intercept_errors on; error_page 502 504 =503 @unavailable; }
-    location @unavailable { default_type application/json; add_header Cache-Control no-store always; return 503 '${proxyFailure}'; }
+    location /mcp { proxy_pass http://${cfg.haystack.listenAddress}:${toString cfg.haystack.port}; ${proxyHeaders} proxy_read_timeout 300s; proxy_intercept_errors on; error_page 502 504 =503 @mcp_unavailable; }
+    location @mcp_unavailable { default_type application/json; add_header Cache-Control no-store always; return 503 '${mcpFailure}'; }
+    location @unavailable { ${emptyUnavailable} }
   '';
   # The server, not the proxy, answers too-large: its largest request (six escaped bytes per body byte, the
   # recipients, the envelope) stays below this bound for every limit the options admit.
   blabberMaxRequestBody = "8m";
   # Above the longest pull (limits.pullMaxWaitMs, at most 50 s) and the live socket's 30 s ping interval.
   blabberApiReadTimeoutSeconds = 90;
-  # blabber.api Failure; every 503 carries Retry-After (ruling R51).
-  blabberUnavailable = builtins.toJSON { code = "unavailable"; message = "service unavailable"; reason = null; };
+  # Every 503 carries Retry-After (ruling R51).
   blabberUnavailableRetrySeconds = 5;
   # The listener's own authority and, behind an edge, the public one: an edge that keeps the browser's Host reaches the
   # backend with the authority the browser's Origin names, as the account routes require.
@@ -438,8 +440,7 @@ let
     # root"); without a web root nothing is served outside /api/.
     ${if blabber.webRoot == null then "location / { return 404; }"
       else "location / { proxy_pass http://${blabber.listenAddress}:${toString blabber.port}; ${proxyHeaders} proxy_intercept_errors on; error_page 502 504 =503 @unavailable; }"}
-    # No types: the fixed Failure is JSON whatever the extension of the path that failed (/index.html would be text/html).
-    location @unavailable { types { } default_type application/json; add_header Cache-Control no-store always; add_header Retry-After ${toString blabberUnavailableRetrySeconds} always; return 503 '${blabberUnavailable}'; }
+    location @unavailable { add_header Retry-After ${toString blabberUnavailableRetrySeconds} always; ${emptyUnavailable} }
   '';
   manureLocations = ''
     # Suppress native request-line errors, which can contain capability URLs.

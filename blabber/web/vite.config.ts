@@ -24,9 +24,11 @@ function sharedAssets(): Plugin {
   const assets: readonly SharedAsset[] = [
     file(account, "account.js", "account.js", "text/javascript"),
     file(account, "account-client.js", "account-client.js", "text/javascript"),
+    file(account, "account-ueba.js", "account-ueba.js", "text/javascript"),
     file(account, "account.css", "account.css", "text/css"),
     file(models, "models.js", "models.js", "text/javascript"),
     file(models, "models-client.js", "models-client.js", "text/javascript"),
+    file(models, "models-ueba.js", "models-ueba.js", "text/javascript"),
     file(models, "models.css", "models.css", "text/css"),
     file(ui, "tokens.css", "ui/tokens.css", "text/css"),
     file(ui, "components.css", "ui/components.css", "text/css"),

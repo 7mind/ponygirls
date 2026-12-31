@@ -11,7 +11,8 @@ in buildNpmPackage {
   src = lib.fileset.toSource {
     root = ../..;
     fileset = lib.fileset.unions [ ../../chronicle/web/package.json ../../chronicle/web/package-lock.json
-      ../../chronicle/scripts/account-e2e.mjs ../../shared/account-web/tests/e2e/flow.mjs ];
+      ../../chronicle/scripts/account-e2e.mjs ../../shared/account-web/tests/e2e/flow.mjs
+      ../../shared/account-web/account-ueba.js ../../chronicle/generated/typescript ../../scripts/ueba_fixture.mjs ];
   };
   nodejs = nodejs_24;
   npmRoot = "chronicle/web";
