@@ -1,8 +1,9 @@
 import WebSocket from 'ws';
 import {randomBytes} from 'node:crypto';
 import {type Client} from './client.ts';
-import {CliError,envelope,key,PROTOCOL} from './core.ts';
-import {api,check,materialize,liveSchema,decode,encode} from './protocol.ts';
+import {CliError,key,PROTOCOL} from './core.ts';
+import {api,check,liveSchema,encode} from './protocol.ts';
+import {decodeUeba,encodeUeba} from '../../generated/typescript/BaboonSharedRuntime.js';
 const HEARTBEAT_MS = 10_000;
 const LIVE_QUEUE_BYTES = 64 * 1024;
 const LIVE_FRAME_BYTES = LIVE_QUEUE_BYTES;
@@ -30,7 +31,7 @@ export async function watch(client:Client,duration:number,maxEvents:number,emit:
       if(socket.readyState!==WebSocket.OPEN||pending!==undefined)return;
       const nonce=randomBytes(12).toString('hex');const stamp=Date.now();
       pending={nonce,stamp,deadline:setTimeout(()=>finish(new CliError('unavailable','live application heartbeat deadline exceeded',6,{})),client.config.timeout)};
-      socket.send(JSON.stringify(encode(api.LiveFrame.jsonCodec(),new api.LiveFrame('ping',undefined,undefined,nonce,stamp,undefined))),error=>{
+      socket.send(encodeUeba(api.LiveFrame.binCodec(),new api.LiveFrame('ping',undefined,undefined,nonce,stamp,undefined)),error=>{
         if(error!==undefined&&error!==null)finish(new CliError('unavailable','live heartbeat could not be sent',6,{}));
       });
     };
@@ -57,18 +58,18 @@ export async function watch(client:Client,duration:number,maxEvents:number,emit:
     socket.on('message',(bytes,binary)=>{
       if(settled)return;
       try{
-        if(binary)throw new Error();
-        const raw=Buffer.from(bytes as Buffer);const parsed=envelope(new TextDecoder('utf-8',{fatal:true}).decode(raw));
-        if(!check(liveSchema,parsed))throw new Error();
-        const frame=decode(api.LiveFrame.jsonCodec(),materialize(liveSchema,parsed));
+        if(!binary||!Buffer.isBuffer(bytes))throw new Error();
+        const frame=decodeUeba(api.LiveFrame.binCodec(),bytes);
+        const event=encode(api.LiveFrame.jsonCodec(),frame);
+        if(!check(liveSchema,event))throw new Error();
         if(frame.kind==='pong'){
           if(pending===undefined||frame.nonce!==pending.nonce||frame.clientTs!==pending.stamp||typeof frame.serverTs!=='number')throw new Error();
           clearTimeout(pending.deadline);pending=undefined;observed=true;return;
         }
         if(frame.kind!=='changed'||typeof frame.key!=='string'||typeof frame.revision!=='number'||frame.revision<1)throw new Error();
         key(frame.key);observed=true;
-        if(queue.length+(deliveryPending?1:0)>=QUEUED_FRAMES||queuedBytes+raw.length>LIVE_QUEUE_BYTES){finish(new CliError('output-failed','live delivery queue limit exceeded; no complete stream delivery is claimed',6,{}));return;}
-        queuedBytes+=raw.length;queue.push({frame:encode(api.LiveFrame.jsonCodec(),frame),bytes:raw.length});void drain();
+        if(queue.length+(deliveryPending?1:0)>=QUEUED_FRAMES||queuedBytes+bytes.length>LIVE_QUEUE_BYTES){finish(new CliError('output-failed','live delivery queue limit exceeded; no complete stream delivery is claimed',6,{}));return;}
+        queuedBytes+=bytes.length;queue.push({frame:event,bytes:bytes.length});void drain();
       }catch{finish(new CliError('invalid-response','invalid or over-limit current-protocol live frame',6,{}));}
     });
   });
