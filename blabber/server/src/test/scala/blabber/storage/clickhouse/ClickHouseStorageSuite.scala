@@ -608,9 +608,9 @@ final class ClickHouseStorageSuite extends ChatSuite {
     }.use { (routes, wire) =>
       for {
         _ <- routes.session("alice")
-        _ <- routes.browser("join", "alice", blabber.api.JoinRequest.codecJson, blabber.api.JoinRequest(MainRoom, "", None)).map(reply => assertEquals(reply.status, 200))
+        _ <- routes.browser("join", "alice", blabber.api.JoinRequest.codecUeba, blabber.api.JoinRequest(MainRoom, "", None)).map(reply => assertEquals(reply.status, 200))
         before <- IO(wire.requests.size)
-        said <- routes.browser("say", "alice", blabber.api.SayRequest.codecJson, blabber.api.SayRequest(MainRoom, Nil, "judged in its unit", None, "the-request"))
+        said <- routes.browser("say", "alice", blabber.api.SayRequest.codecUeba, blabber.api.SayRequest(MainRoom, Nil, "judged in its unit", None, "the-request"))
         sent = wire.requests.drop(before).map(ClickHouseStorageSuite.named)
         _ = assertEquals(said.status, 200)
         (identifying, serving) = sent.splitAt(sent.lastIndexOf("opening read"))

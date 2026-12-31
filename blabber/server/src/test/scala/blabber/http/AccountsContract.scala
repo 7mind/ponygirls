@@ -16,6 +16,7 @@ import org.typelevel.ci.CIString
 import ponygirls.auth.{Totp, UnitsOpen}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig}
 import ponygirls.runtime.JdbcDatabase
+import ponygirls.wire.Ueba
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -146,11 +147,11 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
   // ---- every route against every kind of caller ----
 
   /** A route of the table. `plane`: an account-plane route (the shared protocol's bodies). */
-  private final case class Route(name: String, method: Method, path: String, body: Option[String], served: Served, plane: Boolean = false)
-  private def post[A](name: String, codec: baboon.runtime.shared.BaboonJsonCodec[A], value: A, served: Served): Route =
-    Route(name, Method.POST, "/api/v1/" + name.takeWhile(_ != ' '), Some(Wire.encode(codec, value).noSpaces), served)
+  private final case class Route(name: String, method: Method, path: String, body: Option[Array[Byte]], served: Served, plane: Boolean = false)
+  private def post[A](name: String, codec: baboon.runtime.shared.BaboonBinCodec[A], value: A, served: Served): Route =
+    Route(name, Method.POST, "/api/v1/" + name.takeWhile(_ != ' '), Some(Ueba.encode(codec, value)), served)
   private def plane(name: String, method: Method, path: String, body: Option[String]): Route =
-    Route(name, method, "/api/account/v1" + path, body, Served.BrowserSession, plane = true)
+    Route(name, method, "/api/account/v1" + path, body.map(_.getBytes(java.nio.charset.StandardCharsets.UTF_8)), Served.BrowserSession, plane = true)
   private val Main = "r-main"
   private val Live = "live upgrade"
   private val Override = "account indexing override"
@@ -165,19 +166,19 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
     Route("rooms", Method.GET, "/api/v1/rooms", None, Served.Either),
     Route("capabilities", Method.GET, "/api/v1/capabilities", None, Served.Either),
     Route(Live, Method.GET, "/api/v1/live", None, Served.BrowserSession),
-    post("attach", api.AttachRequest.codecJson, api.AttachRequest("r-attach", "pi:a5", Routes.agent("pi:a5"), "five", "", api.Accept.Room, None), Served.Bearer),
-    post("post", api.PostRequest.codecJson, api.PostRequest(Main, "pi:a1", Nil, s"posted by $tag", None, s"post-$tag"), Served.Bearer),
-    post("pull", api.PullRequest.codecJson, api.PullRequest(Main, "pi:a1", 0, 10, 0, api.Activity.Busy), Served.Bearer),
-    post("detach by session key", api.DetachRequest.codecJson, api.DetachRequest("r-detach", Some("pi:a3"), None), Served.Either),
-    post("detach by handle", api.DetachRequest.codecJson, api.DetachRequest(Main, None, Some("alice/spare")), Served.Either),
-    post("history", api.HistoryRequest.codecJson, api.HistoryRequest(Main, None, None, 10, false), Served.Either),
-    post("roster", api.RosterRequest.codecJson, api.RosterRequest(Main), Served.Either),
-    post("search", api.SearchRequest.codecJson, api.SearchRequest("kestrel", api.SearchMode.Lexical, Some(Main), None, None, false, false, 0, 10), Served.Either),
-    post("join", api.JoinRequest.codecJson, api.JoinRequest(Main, "", None), Served.BrowserSession),
-    post("say", api.SayRequest.codecJson, api.SayRequest(Main, Nil, s"said by $tag", None, s"say-$tag"), Served.BrowserSession),
-    post("read-mark", api.MarkReadRequest.codecJson, api.MarkReadRequest(Main, 1), Served.BrowserSession),
-    post("leave", api.LeaveRequest.codecJson, api.LeaveRequest(Main), Served.BrowserSession),
-    post("archive", api.ArchiveRequest.codecJson, api.ArchiveRequest("r-archive", false), Served.BrowserSession),
+    post("attach", api.AttachRequest.codecUeba, api.AttachRequest("r-attach", "pi:a5", Routes.agent("pi:a5"), "five", "", api.Accept.Room, None), Served.Bearer),
+    post("post", api.PostRequest.codecUeba, api.PostRequest(Main, "pi:a1", Nil, s"posted by $tag", None, s"post-$tag"), Served.Bearer),
+    post("pull", api.PullRequest.codecUeba, api.PullRequest(Main, "pi:a1", 0, 10, 0, api.Activity.Busy), Served.Bearer),
+    post("detach by session key", api.DetachRequest.codecUeba, api.DetachRequest("r-detach", Some("pi:a3"), None), Served.Either),
+    post("detach by handle", api.DetachRequest.codecUeba, api.DetachRequest(Main, None, Some("alice/spare")), Served.Either),
+    post("history", api.HistoryRequest.codecUeba, api.HistoryRequest(Main, None, None, 10, false), Served.Either),
+    post("roster", api.RosterRequest.codecUeba, api.RosterRequest(Main), Served.Either),
+    post("search", api.SearchRequest.codecUeba, api.SearchRequest("kestrel", api.SearchMode.Lexical, Some(Main), None, None, false, false, 0, 10), Served.Either),
+    post("join", api.JoinRequest.codecUeba, api.JoinRequest(Main, "", None), Served.BrowserSession),
+    post("say", api.SayRequest.codecUeba, api.SayRequest(Main, Nil, s"said by $tag", None, s"say-$tag"), Served.BrowserSession),
+    post("read-mark", api.MarkReadRequest.codecUeba, api.MarkReadRequest(Main, 1), Served.BrowserSession),
+    post("leave", api.LeaveRequest.codecUeba, api.LeaveRequest(Main), Served.BrowserSession),
+    post("archive", api.ArchiveRequest.codecUeba, api.ArchiveRequest("r-archive", false), Served.BrowserSession),
     plane("account read", Method.GET, "", None),
     plane("account indexing read", Method.GET, "/indexing", None),
     plane("account token issue", Method.POST, "/tokens", Some("""{"name":"table","scopes":["api"]}""")),
@@ -329,13 +330,12 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
       case Live => kind.present(routes.liveRequest)
       case _ if route.plane =>
         val base = org.http4s.Request[IO](route.method, org.http4s.Uri.unsafeFromString(route.path)).putHeaders(Header.Raw(CIString("Host"), Accounts.Host))
-        kind.present(route.body.fold(base)(text => base.withEntity(text).putHeaders(Header.Raw(CIString("Content-Type"), "application/json"))))
+        kind.present(route.body.fold(base)(bytes => base.withEntity(bytes).putHeaders(Header.Raw(CIString("Content-Type"), "application/json"))))
       case _ => kind.present(routes.request(route.method, route.path, None, route.body))
     }
     def refusal(reply: Reply): Expect =
       if (reply.status == 200) Answered
-      else Refused(reply.status, reply.code.getOrElse("(no code)"),
-        io.circe.parser.parse(reply.body).toOption.flatMap(_.hcursor.get[Option[String]]("reason").toOption.flatten))
+      else Refused(reply.status, reply.code.getOrElse("(no code)"), if (route.plane) reply.json.hcursor.get[Option[String]]("reason").toOption.flatten else reply.failure.reason)
     for {
       // Nothing committed earlier is still to be offered to a socket this cell opens.
       _ <- routes.world.commits.whenSettled
@@ -346,7 +346,7 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
   }
   /** The live route over the listener, as a browser drives a socket: a ping, and once the server sent its first frame
     * the client's close unless that frame was a close; then the server's end of the connection (the socket released).
-    * The frames the server sent, each as its kind (a text frame's `kind`) or its close code, and whether the 101 set the
+    * The frames the server sent, each as its kind (a binary frame's `kind`) or its close code, and whether the 101 set the
     * cookie. */
   private def live(port: Int, request: Request[IO]): IO[(Either[String, Expect], Option[Reply])] = {
     val host = request.headers.get(CIString("Host")).map(_.head.value).getOrElse(Accounts.Host)
@@ -354,14 +354,14 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
     val key = request.headers.get(CIString("Sec-WebSocket-Key")).map(_.head.value).getOrElse(fail("no Sec-WebSocket-Key"))
     def shown(frame: RawFrame): String =
       if (frame.opcode == RawFrame.Close) frame.closeCode.toString
-      else if (frame.opcode == RawFrame.Text) io.circe.parser.parse(frame.text).toOption.flatMap(_.hcursor.get[String]("kind").toOption).getOrElse("text")
+      else if (frame.opcode == RawFrame.Binary && frame.fin) Ueba.decode(api.LiveFrame.codecUeba, frame.payload).fold(throw _, _.kind)
       else s"opcode ${frame.opcode}"
     val closing = Array[Byte](0x03, 0xe8.toByte)
     RawWebSocket.open(port, host, "/api/v1/live", key, headers).flatMap {
-      case Left(refused) => IO.pure((Right(refused.code.fold[Expect](Refused(refused.status, "(no code)", None))((code, reason) => Refused(refused.status, code, reason))), None))
+      case Left(refused) => IO.pure((Right(Refused(refused.status, refused.body.code, refused.body.reason)), None))
       case Right(socket) =>
         val exchange = for {
-          _ <- socket.text("""{"kind":"ping","nonce":"n","clientTs":1,"serverTs":null,"room":null,"head":null}""")
+          _ <- socket.binary(api.LiveFrame("ping", Some("n"), Some(1.0), None, None, None))
           first <- socket.frame
           second <- if (first.opcode == RawFrame.Close) IO.pure(Vector.empty) else socket.send(RawFrame.Close, closing, fin = true) *> socket.frame.map(Vector(_))
           // The client answers a close it did not start; then the server ends the connection.
@@ -411,8 +411,8 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
       // A refusal of /api/v1 is Blabber's Failure (with a reason only for another account's actor), of the plane the
       // shared protocol's error.
       _ = all.collect { case Cell(kind, route, Refused(_, _, _), _, Some(reply), _) => (kind, route, reply) }.foreach { (kind, route, reply) =>
-        val members = reply.json.asObject.map(_.keys.toSet)
-        assert(members == Some(if (route.startsWith("account")) Set("error") else Set("code", "message", "reason")), s"$kind, $route: the body's members")
+        if (route.startsWith("account")) assert(reply.json.asObject.map(_.keys.toSet) == Some(Set("error")), s"$kind, $route: the body's members")
+        else assert(reply.bytes.sameElements(Ueba.encode(api.Failure.codecUeba, reply.failure)), s"$kind, $route: expected one Failure")
       }
     } yield ()
     }
@@ -445,31 +445,31 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
       _ <- routes.attach(Accounts.Alice, "pi:a1", "api", room = "private").map(ok("attach"))
       _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer", room = "private").map(ok("attach"))
       _ <- routes.post(Accounts.Alice, "pi:a1", "kestrel between alice and bob", to = List("bob/reviewer"), room = "private").map(ok("post"))
-      token <- routes.get("/api/v1/whoami", Some(Accounts.Root)).map(_.as(api.Identity.codecJson))
-      session <- routes.browserGet("/api/v1/whoami", "root").map(_.as(api.Identity.codecJson))
+      token <- routes.get("/api/v1/whoami", Some(Accounts.Root)).map(_.as(api.Identity.codecUeba))
+      session <- routes.browserGet("/api/v1/whoami", "root").map(_.as(api.Identity.codecUeba))
       _ = assertEquals((token.admin, token.browser, session.admin, session.browser), (false, false, true, true))
-      tokenRooms <- routes.get("/api/v1/rooms", Some(Accounts.Root)).map(_.as(api.RoomsResult.codecJson).rooms.map(_.room.id))
-      sessionRooms <- routes.browserGet("/api/v1/rooms", "root").map(_.as(api.RoomsResult.codecJson).rooms.map(_.room.id))
+      tokenRooms <- routes.get("/api/v1/rooms", Some(Accounts.Root)).map(_.as(api.RoomsResult.codecUeba).rooms.map(_.room.id))
+      sessionRooms <- routes.browserGet("/api/v1/rooms", "root").map(_.as(api.RoomsResult.codecUeba).rooms.map(_.room.id))
       _ = assertEquals((tokenRooms, sessionRooms), (Nil, List("private")))
       history = api.HistoryRequest("private", None, None, 10, true)
-      byToken <- routes.call("history", Accounts.Root, api.HistoryRequest.codecJson, history)
-      bySession <- routes.browser("history", "root", api.HistoryRequest.codecJson, history)
+      byToken <- routes.call("history", Accounts.Root, api.HistoryRequest.codecUeba, history)
+      bySession <- routes.browser("history", "root", api.HistoryRequest.codecUeba, history)
       _ = assertEquals((byToken.status, byToken.code, bySession.status), (404, Some("not-found"), 200))
       detach = api.DetachRequest("private", None, Some("bob/reviewer"))
-      _ <- routes.call("attach", Accounts.Root, api.AttachRequest.codecJson, api.AttachRequest("private", "pi:r1", Routes.agent("pi:r1"), "ops", "", api.Accept.Room, None))
+      _ <- routes.call("attach", Accounts.Root, api.AttachRequest.codecUeba, api.AttachRequest("private", "pi:r1", Routes.agent("pi:r1"), "ops", "", api.Accept.Room, None))
         .map(ok("attach"))
-      tokenDetach <- routes.call("detach", Accounts.Root, api.DetachRequest.codecJson, detach)
+      tokenDetach <- routes.call("detach", Accounts.Root, api.DetachRequest.codecUeba, detach)
       _ = assertEquals((tokenDetach.status, tokenDetach.code), (403, Some("forbidden")))
-      tokenSearch <- routes.call("search", Accounts.Root, api.SearchRequest.codecJson, api.SearchRequest("kestrel", api.SearchMode.Lexical, Some("private"), None, None, false, true, 0, 10))
+      tokenSearch <- routes.call("search", Accounts.Root, api.SearchRequest.codecUeba, api.SearchRequest("kestrel", api.SearchMode.Lexical, Some("private"), None, None, false, true, 0, 10))
       _ = assertEquals((tokenSearch.status, tokenSearch.code), (403, Some("forbidden")))
-      _ <- routes.browser("detach", "root", api.DetachRequest.codecJson, detach).map(ok("detach by an administrator"))
+      _ <- routes.browser("detach", "root", api.DetachRequest.codecUeba, detach).map(ok("detach by an administrator"))
     } yield ()
   }
 
   check("history judges the room before the page: an absent and an unreadable room with the same invalid page fields are the same not-found") { f =>
     val routes = f.routes
     def history(room: String, limit: Int, before: Option[Int], after: Option[Int], othersDirect: Boolean): IO[Reply] =
-      routes.call("history", Accounts.Bob, api.HistoryRequest.codecJson, api.HistoryRequest(room, before, after, limit, othersDirect))
+      routes.call("history", Accounts.Bob, api.HistoryRequest.codecUeba, api.HistoryRequest(room, before, after, limit, othersDirect))
     for {
       _ <- routes.attach(Accounts.Alice, "pi:a1", "api", room = "unread").map(ok("attach"))
       _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer", room = "readable").map(ok("attach"))
@@ -478,7 +478,7 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
       unreadable <- cases.traverse((limit, before, after, others) => history("unread", limit, before, after, others))
       readable <- cases.traverse((limit, before, after, others) => history("readable", limit, before, after, others))
       _ = assertEquals(absent.map(reply => (reply.status, reply.code)), Vector.fill(cases.size)((404, Some("not-found"))))
-      _ = assert(absent.map(_.body) == unreadable.map(_.body), "an absent and an unreadable room answer alike")
+      _ = assert(absent.map(_.bytes.toVector) == unreadable.map(_.bytes.toVector), "an absent and an unreadable room answer alike")
       _ = assertEquals(readable.map(reply => (reply.status, reply.code)), Vector.fill(4)((400, Some("invalid"))) :+ (403, Some("forbidden")))
     } yield ()
   }
@@ -553,7 +553,7 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
       (still, kept) <- routes.login("erin", "a synthetic password for erin")
       _ = assertEquals((still.status, kept.nonEmpty), (200, true))
       who <- routes.send(routes.request(Method.GET, "/api/v1/whoami", None, None).putHeaders(Header.Raw(CIString("Cookie"), session.cookie)))
-      _ = assertEquals((who.status, who.as(api.Identity.codecJson).userType), (200, "human"))
+      _ = assertEquals((who.status, who.as(api.Identity.codecUeba).userType), (200, "human"))
     } yield ()
   }
 
@@ -681,8 +681,8 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
 
   check("a caller that stood at the route's last check and stands no more when the store's transaction judges it is refused there and writes nothing: a revoked issued token, a signed-out session, a configured token removed and an administrator demoted by a reload") { f =>
     val routes = f.routes
-    def join(room: String): IO[Reply] = routes.browser("join", "bob", api.JoinRequest.codecJson, api.JoinRequest(room, "", None))
-    val archive = routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest(Main, true))
+    def join(room: String): IO[Reply] = routes.browser("join", "bob", api.JoinRequest.codecUeba, api.JoinRequest(room, "", None))
+    val archive = routes.browser("archive", "root", api.ArchiveRequest.codecUeba, api.ArchiveRequest(Main, true))
     for {
       alice <- routes.session("alice")
       bob <- routes.session("bob")
@@ -720,11 +720,11 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
   private def drain(socket: LiveSocket): IO[Vector[WebSocketFrame]] = socket.take.flatMap(_.fold(IO.pure(Vector.empty[WebSocketFrame]))(f => drain(socket).map(f +: _)))
   private def closed(frames: Vector[WebSocketFrame]): Option[Int] = frames.collectFirst { case WebSocketFrame.Close(data) => ((data(0) & 0xff) << 8) | (data(1) & 0xff) }
   private def kinds(frames: Vector[WebSocketFrame]): Vector[String] = frames.collect {
-    case text: WebSocketFrame.Text => io.circe.parser.parse(text.str).toOption.flatMap(_.hcursor.get[String]("kind").toOption).getOrElse("?")
+    case WebSocketFrame.Binary(data, true) => Ueba.decode(api.LiveFrame.codecUeba, data.toArray).fold(throw _, _.kind)
     case WebSocketFrame.Close(_) => "close"
   }
-  private def roomsOf(frames: Vector[WebSocketFrame]): Vector[String] = frames.collect { case text: WebSocketFrame.Text =>
-    io.circe.parser.parse(text.str).toOption.flatMap(_.hcursor.get[Option[String]]("room").toOption.flatten) }.flatten
+  private def roomsOf(frames: Vector[WebSocketFrame]): Vector[String] = frames.collect { case WebSocketFrame.Binary(data, true) =>
+    Ueba.decode(api.LiveFrame.codecUeba, data.toArray).fold(throw _, _.room) }.flatten
 
   check("live sockets: a sign-out, a replacing sign-in and a disabled account close the session's sockets with 4401 at once; others stay") { f =>
     val routes = f.routes
@@ -764,7 +764,7 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
           _ <- reloaded(routes, changed("root")(_.copy(admin = false)))
           demoted <- drain(r)
           _ = assertEquals((kinds(demoted).contains("rooms"), closed(demoted)), (true, None))
-          who <- routes.browserGet("/api/v1/whoami", "root").map(_.as(api.Identity.codecJson))
+          who <- routes.browserGet("/api/v1/whoami", "root").map(_.as(api.Identity.codecUeba))
           _ = assertEquals(who.admin, false)
           _ <- routes.post(Accounts.Bob, "pi:b1", "no longer read by root", room = "elsewhere").map(ok("post"))
           _ <- routes.post(Accounts.Root, "pi:r1", "the barrier", room = "zz-barrier").map(ok("post"))

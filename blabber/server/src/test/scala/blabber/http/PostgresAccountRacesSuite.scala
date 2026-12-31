@@ -47,7 +47,7 @@ final class PostgresAccountRacesSuite extends ChatSuite {
   /** An archive of `room` by Root's browser session that waits for the room's lock while `meanwhile` runs. */
   private def archiveAtTheLock(r: Raced, room: String, meanwhile: IO[Unit]): IO[Reply] =
     whileHeld(r, HeldLock.row("rooms", "id", room), r.hooks.beforeLock, meanwhile)(
-      r.routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest(room, true)))
+      r.routes.browser("archive", "root", api.ArchiveRequest.codecUeba, api.ArchiveRequest(room, true)))
   /** `operation` while the row of participant `id` is held: it reaches the row after the room's lock (when it takes one). */
   private def atTheRow[A](r: Raced, id: Long, meanwhile: IO[Unit])(operation: IO[A]): IO[A] =
     whileHeld(r, HeldLock.row("participants", "id", id), r.hooks.beforeParticipantLock, meanwhile)(operation)
@@ -94,7 +94,7 @@ final class PostgresAccountRacesSuite extends ChatSuite {
   }
 
   /** Root's browser asks a room it is no member of for others' direct messages by meaning. */
-  private def search(r: Raced): IO[Reply] = r.routes.browser("search", "root", api.SearchRequest.codecJson,
+  private def search(r: Raced): IO[Reply] = r.routes.browser("search", "root", api.SearchRequest.codecUeba,
     api.SearchRequest("kestrel", api.SearchMode.Semantic, Some("secret"), None, None, false, true, 0, 10))
 
   check("search: an administrator demoted or signed out during the embedding wait, or between the query vector and the page's transaction, reads nothing") { r =>
@@ -137,7 +137,7 @@ final class PostgresAccountRacesSuite extends ChatSuite {
       _ <- routes.post(Accounts.Bob, "pi:b1", "for the room", room = "held").map(reply => assert(reply.status == 200, "post"))
       _ <- routes.world.time.advance(scala.concurrent.duration.FiniteDuration(1, "minute"))
       before <- participant(r, "held", "alice/api")
-      reply <- atTheRow(r, before.id, tokenRemoved(routes))(routes.call("pull", Accounts.Alice, api.PullRequest.codecJson, api.PullRequest("held", "pi:a1", 1, 10, 0, api.Activity.Busy)))
+      reply <- atTheRow(r, before.id, tokenRemoved(routes))(routes.call("pull", Accounts.Alice, api.PullRequest.codecUeba, api.PullRequest("held", "pi:a1", 1, 10, 0, api.Activity.Busy)))
       _ = assertEquals((reply.status, reply.code), (401, Some("unauthorized")))
       after <- participant(r, "held", "alice/api")
       _ = assert(written(after) == written(before), "the refused pull wrote its participant's row")
@@ -148,11 +148,11 @@ final class PostgresAccountRacesSuite extends ChatSuite {
     val routes = r.routes
     for {
       _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer", room = "held").map(reply => assert(reply.status == 200, "attach"))
-      _ <- routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("held", "", None)).map(reply => assert(reply.status == 200, "join"))
+      _ <- routes.browser("join", "alice", api.JoinRequest.codecUeba, api.JoinRequest("held", "", None)).map(reply => assert(reply.status == 200, "join"))
       _ <- routes.post(Accounts.Bob, "pi:b1", "for the room", room = "held").map(reply => assert(reply.status == 200, "post"))
       _ <- routes.world.time.advance(scala.concurrent.duration.FiniteDuration(1, "minute"))
       person <- participant(r, "held", "alice/human")
-      marked <- atTheRow(r, person.id, signedOutOf(routes, "alice"))(routes.browser("read-mark", "alice", api.MarkReadRequest.codecJson, api.MarkReadRequest("held", 1)))
+      marked <- atTheRow(r, person.id, signedOutOf(routes, "alice"))(routes.browser("read-mark", "alice", api.MarkReadRequest.codecUeba, api.MarkReadRequest("held", 1)))
       _ = assertEquals((marked.status, marked.code), (401, Some("unauthorized")))
       afterMark <- participant(r, "held", "alice/human")
       _ = assert(written(afterMark) == written(person), "the refused read mark wrote the person's row")
@@ -161,7 +161,7 @@ final class PostgresAccountRacesSuite extends ChatSuite {
       _ = assertEquals(shown.left.toOption.collect { case fault: blabber.domain.Fault => fault.code }, Some(blabber.domain.FaultCode.Unauthorized))
       afterSight <- participant(r, "held", "alice/human")
       _ = assert(written(afterSight) == written(person), "the refused sight wrote the person's row")
-      left <- atTheRow(r, person.id, signedOutOf(routes, "alice"))(routes.browser("leave", "alice", api.LeaveRequest.codecJson, api.LeaveRequest("held")))
+      left <- atTheRow(r, person.id, signedOutOf(routes, "alice"))(routes.browser("leave", "alice", api.LeaveRequest.codecUeba, api.LeaveRequest("held")))
       _ = assertEquals((left.status, left.code), (401, Some("unauthorized")))
       afterLeave <- participant(r, "held", "alice/human")
       _ = assert(written(afterLeave) == written(person), "the refused leave wrote the person's row")
@@ -176,12 +176,12 @@ final class PostgresAccountRacesSuite extends ChatSuite {
       _ <- routes.session("root")
       before <- participants(r, "held")
       bob = before.find(_.handle.text == "bob/reviewer").get
-      archive <- atTheRow(r, bob.id, demoted(routes))(routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest("held", true)))
+      archive <- atTheRow(r, bob.id, demoted(routes))(routes.browser("archive", "root", api.ArchiveRequest.codecUeba, api.ArchiveRequest("held", true)))
       _ = assertEquals((archive.status, archive.code), (403, Some("forbidden")))
       still <- archived(r, "held")
       _ = assertEquals(still, false)
       _ <- restored(routes)
-      detach <- atTheRow(r, bob.id, demoted(routes))(routes.browser("detach", "root", api.DetachRequest.codecJson, api.DetachRequest("held", None, Some("bob/reviewer"))))
+      detach <- atTheRow(r, bob.id, demoted(routes))(routes.browser("detach", "root", api.DetachRequest.codecUeba, api.DetachRequest("held", None, Some("bob/reviewer"))))
       _ = assertEquals((detach.status, detach.code), (403, Some("forbidden")))
       after <- participants(r, "held")
       _ = assert(after.map(written) == before.map(written), "the refused moderation wrote a participant's row")
@@ -195,8 +195,8 @@ final class PostgresAccountRacesSuite extends ChatSuite {
       _ <- routes.session("root")
       answers <- Vector("present", "absent").flatTraverse { room =>
         Vector(
-          r.hooks.beforeTransaction(demoted(routes)) *> routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest(room, true)) <* restored(routes),
-          r.hooks.beforeTransaction(demoted(routes)) *> routes.browser("detach", "root", api.DetachRequest.codecJson, api.DetachRequest(room, None, Some("bob/reviewer"))) <*
+          r.hooks.beforeTransaction(demoted(routes)) *> routes.browser("archive", "root", api.ArchiveRequest.codecUeba, api.ArchiveRequest(room, true)) <* restored(routes),
+          r.hooks.beforeTransaction(demoted(routes)) *> routes.browser("detach", "root", api.DetachRequest.codecUeba, api.DetachRequest(room, None, Some("bob/reviewer"))) <*
             restored(routes)
         ).sequence.map(_.map(reply => (room, reply.status, reply.code)))
       }

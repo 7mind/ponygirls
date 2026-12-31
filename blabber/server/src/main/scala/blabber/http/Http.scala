@@ -1,6 +1,6 @@
 package blabber.http
 
-import baboon.runtime.shared.BaboonJsonCodec
+import baboon.runtime.shared.{BaboonBinCodec, BaboonCodecContext}
 import blabber.{api, ChatApi, SearchApi}
 import blabber.application.{ChatService, SearchService, StoreFailures}
 import blabber.storage.TransferRefused
@@ -15,6 +15,8 @@ import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.auth.http4s.AccountPlane
 import ponygirls.retrieval.{ModelsPlane, ModelsPlaneSettings}
+import ponygirls.runtime.UebaHttp
+import ponygirls.wire.Ueba
 import scala.concurrent.duration.*
 
 /** Transport: the version header, credentials, bounded decoding, status codes and the access log. Every rule of the
@@ -34,7 +36,14 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
 
   private def all(request: Request[IO], name: String): Vector[String] = request.headers.headers.filter(_.name == CIString(name)).map(_.value).toVector
   private def json(status: Status, value: Json): Response[IO] = Http.json(status, value)
-  private def ok[A](codec: BaboonJsonCodec[A], value: A): Response[IO] = json(Status.Ok, Wire.encode(codec, value))
+  private def ok[A](codec: BaboonBinCodec[A], value: A): Response[IO] = UebaHttp.response(Status.Ok, codec, value)
+
+  /** A client must be able to read its receipt before the operation starts, including on discovery and reads.
+    * Every chat POST has a DTO. The socket upgrade, page navigation and shared planes are not chat requests. */
+  private def structured(request: Request[IO])(operation: => IO[(Response[IO], Option[Http.Label])]): IO[(Response[IO], Option[Http.Label])] =
+    if (!UebaHttp.accepts(request)) IO.pure((UebaHttp.notAcceptable, None))
+    else if (request.method == Method.POST && !UebaHttp.hasBodyType(request)) IO.pure((UebaHttp.unsupportedMediaType, None))
+    else operation
 
   /** What a request is answered when it failed. A refusal of the service is itself. A unit of work that the store
     * refused because another writer committed first ([[StoreFailures.refusedForWriter]]) is no fault and is logged as
@@ -44,7 +53,7 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
     * request may have taken effect, and a post is sent again under its request id; `unit-too-long`, `unit-too-large`:
     * no request of this service changes more than its own bounds allow, so either says that the store was too slow
     * or that a bound is wrong), otherwise the class of the error. */
-  private def failure(route: String, error: Throwable): IO[Response[IO]] = {
+  private def failure(route: String, error: Throwable, modelsResponse: Boolean = false): IO[Response[IO]] = {
     val (fault, unexpected) = error match {
       case fault: Fault => (fault, false)
       case TransferRefused.RetiredWrite => (RetiredStore, true)
@@ -52,14 +61,16 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
       // Everything else (admission, pool and database failures included) has nothing the caller may be told.
       case _ => (Unavailable, true)
     }
-    IO.whenA(unexpected)(log(s"blabber failure route=$route error=${StoreFailures.name(error)}")).as(refused(fault))
+    IO.whenA(unexpected)(log(s"blabber failure route=$route error=${StoreFailures.name(error)}")).as(refused(fault, modelsResponse))
   }
   /** The answer of a refusal: its `Failure` under the status of its code. */
-  private def refused(fault: Fault): Response[IO] = {
+  private def refused(fault: Fault, modelsResponse: Boolean): Response[IO] = {
     // Every 429 and every 503 carries Retry-After (R29, R51): its own wait, or for an outage the account protocol's.
     val retryAfter = fault.retryAfterSeconds.orElse(Option.when(fault.code == FaultCode.Unavailable)(UnavailableRetryAfterSeconds))
-    json(status(fault.code), Wire.encode(api.Failure.codecJson, Wire.failure(fault)))
-      .putHeaders(retryAfter.toList.map(seconds => Header.Raw(CIString("Retry-After"), seconds.toString))*)
+    val value = Wire.failure(fault)
+    val answer = if (modelsResponse) json(status(fault.code), api.Failure.codecJson.encode(BaboonCodecContext.Default, value))
+      else UebaHttp.response(status(fault.code), api.Failure.codecUeba, value)
+    answer.putHeaders(retryAfter.toList.map(seconds => Header.Raw(CIString("Retry-After"), seconds.toString))*)
   }
 
   /** At most one `X-Blabber-Version`, and only the version this server speaks; a request without it is admitted. */
@@ -83,26 +94,28 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
   /** The version, then the caller, before a byte of the body is read. */
   private def admitted(request: Request[IO], admission: Admission): IO[Admitted] = IO(version(request)) *> callers.admit(request, admission)
   /** `bound`: the largest body of the route. */
-  private def body[A](request: Request[IO], codec: BaboonJsonCodec[A], bound: Int): IO[A] = IO {
+  private def body[A](request: Request[IO], codec: BaboonBinCodec[A], bound: Int): IO[A] = IO {
     if (request.uri.query.nonEmpty) throw QueryParameters
-    if (!request.contentType.exists(_.mediaType == MediaType.application.json)) throw Fault.invalid("application/json required")
     if (request.contentLength.exists(_ > bound)) throw TooLarge
   } *> request.body.take(bound.toLong + 1).compile.to(Array).timeoutTo(BodyReadTimeout, IO.raiseError(Fault.invalid("request body not received in time"))).map { bytes =>
     if (bytes.length > bound) throw TooLarge
-    Wire.decode(codec, Wire.parse(bytes, bound))
+    Ueba.decode(codec, bytes).getOrElse(throw Fault.invalid("request does not match the contract"))
   }
   /** The answer of a request that succeeded: rendered for the caller checked last, whose browser session's cookie it renews. */
-  private def answered[B](output: BaboonJsonCodec[B], result: B, current: Admitted): (Response[IO], Option[Http.Label]) =
+  private def answered[B](output: BaboonBinCodec[B], result: B, current: Admitted): (Response[IO], Option[Http.Label]) =
     (callers.delivered(ok(output, result), current), Some(Http.Label(current.caller.accountId, current.caller.credentialId)))
-  private def call[A, B](request: Request[IO], admission: Admission, input: BaboonJsonCodec[A], output: BaboonJsonCodec[B])(handler: (Admitted, A) => IO[B]): IO[(Response[IO], Option[Http.Label])] =
+  private def call[A, B](request: Request[IO], admission: Admission, input: BaboonBinCodec[A], output: BaboonBinCodec[B])(handler: (Admitted, A) => IO[B]): IO[(Response[IO], Option[Http.Label])] =
     callWithin(request, admission, input, output, maxRequestBytes)(handler)
   /** Admitted before the body, checked again after it: the handler runs for the caller as it is then. */
-  private def callWithin[A, B](request: Request[IO], admission: Admission, input: BaboonJsonCodec[A], output: BaboonJsonCodec[B], bound: Int)(handler: (Admitted, A) => IO[B]): IO[(Response[IO], Option[Http.Label])] =
+  private def callWithin[A, B](request: Request[IO], admission: Admission, input: BaboonBinCodec[A], output: BaboonBinCodec[B], bound: Int)(handler: (Admitted, A) => IO[B]): IO[(Response[IO], Option[Http.Label])] = structured(request) {
     admitted(request, admission).flatMap(first => body(request, input, bound).flatMap(value => callers.recheck(request, admission, first).flatMap(current =>
       handler(current, value).map(answered(output, _, current)))))
-  private def read[B](request: Request[IO], admission: Admission, output: BaboonJsonCodec[B])(handler: Caller => IO[B]): IO[(Response[IO], Option[Http.Label])] =
+  }
+  private def read[B](request: Request[IO], admission: Admission, output: BaboonBinCodec[B])(handler: Caller => IO[B]): IO[(Response[IO], Option[Http.Label])] = structured(request) {
     admitted(request, admission).flatMap(current => handler(current.caller).map(answered(output, _, current)))
-  private def open[B](output: BaboonJsonCodec[B], value: B): IO[(Response[IO], Option[Http.Label])] = IO.pure((ok(output, value), None))
+  }
+  private def open[B](request: Request[IO], output: BaboonBinCodec[B], value: B): IO[(Response[IO], Option[Http.Label])] =
+    structured(request)(IO.pure((ok(output, value), None)))
   private val acknowledged = api.Ack(true)
 
   /** The shared plane of the dashboard's Models view, with Blabber's answers. Who reads is decided by [[modelsRoute]]:
@@ -116,7 +129,7 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
       case "not-found" => UnknownOperation
       case "invalid" => QueryParameters
       case "unavailable" | "internal" => Unavailable
-    }), report = line => log(s"blabber: $line"))))
+    }, modelsResponse = true), report = line => log(s"blabber: $line"))))
   /** Every request under `/api/models/` of a server that has the Models view; of one that has none, nothing. It is
     * admitted as every route admits its caller (the version, the transport, one credential), for a browser session
     * only and without the actor ([[Admission.Models]]): no credential is `unauthorized` and a bearer token
@@ -164,49 +177,51 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
     }
 
   private def dispatch(request: Request[IO], ws: WebSocketBuilder2[IO]): (String, IO[(Response[IO], Option[Http.Label])]) = request match {
-    case GET -> Root / "api" / "versions" => "versions" -> open(api.VersionInfo.codecJson, Wire.versions)
-    case GET -> Root / "api" / "v1" / "health" => "health" -> open(api.Ack.codecJson, acknowledged)
-    case GET -> Root / "api" / "v1" / "whoami" => "whoami" -> read(request, Admission.Identity, api.Identity.codecJson)(caller => IO.pure(Wire.identity(caller, service.limits)))
+    case GET -> Root / "api" / "versions" => "versions" -> open(request, api.VersionInfo.codecUeba, Wire.versions)
+    case GET -> Root / "api" / "v1" / "health" => "health" -> open(request, api.Ack.codecUeba, acknowledged)
+    case GET -> Root / "api" / "v1" / "whoami" => "whoami" -> read(request, Admission.Identity, api.Identity.codecUeba)(caller => IO.pure(Wire.identity(caller, service.limits)))
     case GET -> Root / "api" / "v1" / "live" => "live" -> live(request, ws)
     case GET -> Root / "api" / "v1" / "rooms" =>
-      "rooms" -> read(request, Admission.EitherRead, api.RoomsResult.codecJson)(caller => service.rooms(caller).rethrow.map(rooms => api.RoomsResult(rooms.map(Wire.entry).toList)))
+      "rooms" -> read(request, Admission.EitherRead, api.RoomsResult.codecUeba)(caller => service.rooms(caller).rethrow.map(rooms => api.RoomsResult(rooms.map(Wire.entry).toList)))
     case POST -> Root / "api" / "v1" / "attach" =>
-      "attach" -> call(request, Admission.Bearer, api.AttachRequest.codecJson, api.AttachResult.codecJson)((caller, input) => service.attach(caller.caller, Wire.attach(input)).rethrow.map(Wire.attached))
+      "attach" -> call(request, Admission.Bearer, api.AttachRequest.codecUeba, api.AttachResult.codecUeba)((caller, input) => service.attach(caller.caller, Wire.attach(input)).rethrow.map(Wire.attached))
     case POST -> Root / "api" / "v1" / "detach" =>
-      "detach" -> call(request, Admission.Either, api.DetachRequest.codecJson, api.Ack.codecJson)((caller, input) => service.detach(caller.caller, Wire.detach(input)).rethrow.as(acknowledged))
+      "detach" -> call(request, Admission.Either, api.DetachRequest.codecUeba, api.Ack.codecUeba)((caller, input) => service.detach(caller.caller, Wire.detach(input)).rethrow.as(acknowledged))
     case POST -> Root / "api" / "v1" / "post" =>
-      "post" -> call(request, Admission.Bearer, api.PostRequest.codecJson, api.PostResult.codecJson)((caller, input) => service.post(caller.caller, Wire.post(input)).rethrow.map(Wire.posted))
+      "post" -> call(request, Admission.Bearer, api.PostRequest.codecUeba, api.PostResult.codecUeba)((caller, input) => service.post(caller.caller, Wire.post(input)).rethrow.map(Wire.posted))
     case POST -> Root / "api" / "v1" / "pull" =>
-      "pull" -> admitted(request, Admission.Bearer).flatMap(first => body(request, api.PullRequest.codecJson, maxRequestBytes).flatMap { input =>
-        val standing = callers.recheck(request, Admission.Bearer, first)
-        // The loser is cancelled: a pull whose client is gone leaves no waiter behind. The credential is checked after the
-        // body, in the transaction of every read (after every wake: `Caller.current`) and once more before the answer is
-        // written (design 4.7).
-        standing.flatMap(current => IO.race(connections.closed(request), service.pull(current.caller, Wire.pull(input)).rethrow))
-          .flatMap(_.fold(_ => IO.raiseError(ClientClosed), pulled => standing.map(answered(api.PullResult.codecJson, Wire.pulled(pulled), _))))
-      })
+      "pull" -> structured(request) {
+        admitted(request, Admission.Bearer).flatMap(first => body(request, api.PullRequest.codecUeba, maxRequestBytes).flatMap { input =>
+          val standing = callers.recheck(request, Admission.Bearer, first)
+          // The loser is cancelled: a pull whose client is gone leaves no waiter behind. The credential is checked after the
+          // body, in the transaction of every read (after every wake: `Caller.current`) and once more before the answer is
+          // written (design 4.7).
+          standing.flatMap(current => IO.race(connections.closed(request), service.pull(current.caller, Wire.pull(input)).rethrow))
+            .flatMap(_.fold(_ => IO.raiseError(ClientClosed), pulled => standing.map(answered(api.PullResult.codecUeba, Wire.pulled(pulled), _))))
+        })
+      }
     case POST -> Root / "api" / "v1" / "history" =>
-      "history" -> call(request, Admission.Either, api.HistoryRequest.codecJson, api.HistoryResult.codecJson)((caller, input) => service.history(caller.caller, Wire.history(input)).rethrow.map(Wire.historyResult))
+      "history" -> call(request, Admission.Either, api.HistoryRequest.codecUeba, api.HistoryResult.codecUeba)((caller, input) => service.history(caller.caller, Wire.history(input)).rethrow.map(Wire.historyResult))
     case POST -> Root / "api" / "v1" / "roster" =>
-      "roster" -> call(request, Admission.Either, api.RosterRequest.codecJson, api.RosterResult.codecJson)((caller, input) => service.roster(caller.caller, input.room).rethrow.map(Wire.roster))
+      "roster" -> call(request, Admission.Either, api.RosterRequest.codecUeba, api.RosterResult.codecUeba)((caller, input) => service.roster(caller.caller, input.room).rethrow.map(Wire.roster))
     case POST -> Root / "api" / "v1" / "join" =>
-      "join" -> call(request, Admission.Person, api.JoinRequest.codecJson, api.JoinResult.codecJson)((caller, input) => service.join(caller.caller, Wire.join(input)).rethrow.map(Wire.joined))
+      "join" -> call(request, Admission.Person, api.JoinRequest.codecUeba, api.JoinResult.codecUeba)((caller, input) => service.join(caller.caller, Wire.join(input)).rethrow.map(Wire.joined))
     case POST -> Root / "api" / "v1" / "leave" =>
-      "leave" -> call(request, Admission.Person, api.LeaveRequest.codecJson, api.Ack.codecJson)((caller, input) => service.leave(caller.caller, input.room).rethrow.as(acknowledged))
+      "leave" -> call(request, Admission.Person, api.LeaveRequest.codecUeba, api.Ack.codecUeba)((caller, input) => service.leave(caller.caller, input.room).rethrow.as(acknowledged))
     case POST -> Root / "api" / "v1" / "say" =>
-      "say" -> call(request, Admission.Person, api.SayRequest.codecJson, api.PostResult.codecJson)((caller, input) => service.say(caller.caller, Wire.say(input)).rethrow.map(Wire.posted))
+      "say" -> call(request, Admission.Person, api.SayRequest.codecUeba, api.PostResult.codecUeba)((caller, input) => service.say(caller.caller, Wire.say(input)).rethrow.map(Wire.posted))
     case POST -> Root / "api" / "v1" / "read-mark" =>
-      "read-mark" -> call(request, Admission.Person, api.MarkReadRequest.codecJson, api.MarkReadResult.codecJson)((caller, input) =>
+      "read-mark" -> call(request, Admission.Person, api.MarkReadRequest.codecUeba, api.MarkReadResult.codecUeba)((caller, input) =>
         service.markRead(caller.caller, Wire.markRead(input)).rethrow.map(api.MarkReadResult(input.room, _)))
     case POST -> Root / "api" / "v1" / "archive" =>
-      "archive" -> call(request, Admission.Person, api.ArchiveRequest.codecJson, api.ArchiveResult.codecJson)((caller, input) =>
+      "archive" -> call(request, Admission.Person, api.ArchiveRequest.codecUeba, api.ArchiveResult.codecUeba)((caller, input) =>
         service.archive(caller.caller, Wire.archive(input)).rethrow.map(room => api.ArchiveResult(Wire.room(room))))
     // Both credential kinds (owner decision Q208); the scope follows the account, for a token as for a browser session.
     case POST -> Root / "api" / "v1" / "search" =>
-      "search" -> callWithin(request, Admission.Either, api.SearchRequest.codecJson, api.SearchResult.codecJson, SearchRequestBytes)((caller, input) =>
+      "search" -> callWithin(request, Admission.Either, api.SearchRequest.codecUeba, api.SearchResult.codecUeba, SearchRequestBytes)((caller, input) =>
         search.search(caller.caller, Wire.search(input)).rethrow.map(Wire.searchResult))
     case GET -> Root / "api" / "v1" / "capabilities" =>
-      "capabilities" -> read(request, Admission.EitherRead, api.SearchCapabilities.codecJson)(_ => IO.pure(Wire.capabilities(search.capabilities)))
+      "capabilities" -> read(request, Admission.EitherRead, api.SearchCapabilities.codecUeba)(_ => IO.pure(Wire.capabilities(search.capabilities)))
     // The Models view, where the storage keeps the models' readings: no operation of the contract.
     case _ if modelsRoute.isDefinedAt(request) => "models" -> modelsRoute(request)
     // The shared account plane answers every request under /api/account/ with the account protocol's bodies.
@@ -225,7 +240,7 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
       val (route, operation) = dispatch(request, ws)
       IO.defer(operation).handleErrorWith {
         case ClientClosed => IO.pure((Response[IO](ClientClosedRequest), None))
-        case error => failure(route, error).map((_, None))
+        case error => failure(route, error, modelsResponse = request.uri.path.renderString.startsWith("/api/models/")).map((_, None))
       }.flatMap { case (response, caller) =>
         IO.monotonic.flatMap { end =>
           // An upgrade's response is the listener's to write: it switches protocols.
@@ -261,19 +276,14 @@ object Http {
   def labelled(response: Response[IO], account: String, credential: String): Response[IO] = response.withAttribute(Labelled, Label(account, credential))
   /** How long a declared body may take to arrive. */
   val BodyReadTimeout: FiniteDuration = 30.seconds
-  /** The largest request: a post. JSON may spell each byte of the message body as a six-character escape; each
-    * recipient is a quoted handle (two 32-character parts and a separator) and a comma; everything else (identifiers,
-    * member names, and for an attach the agent's self-description and the 200-character about and topic, also
-    * escaped) fits the fixed part. */
-  val EscapedByte = 6
-  val RecipientBytes = 68
-  val EnvelopeBytes = 8192
-  def maxRequestBytes(limits: Limits): Int = limits.bodyBytes * EscapedByte + limits.recipients * RecipientBytes + EnvelopeBytes
-  /** A room id (63), a sender (32) and the longest mode name (8). */
-  private val SearchStringChars = 63 + 32 + 8
-  /** The largest search request, whatever the posting limits (F11): its strings, every character spelled as a six-byte
-    * escape (the query of its largest length, a room id, a sender, the mode's name), and the fixed part. */
-  val SearchRequestBytes: Int = (SearchService.MaxQueryUnits + SearchStringChars) * EscapedByte + EnvelopeBytes
+  /** Preserve the transport budgets across the cutover. These cap the actual frame, not a projection of it;
+    * the limits of each decoded field (notably a message's UTF-8 bytes) are enforced independently. */
+  private val StringAllowance = 6
+  private val RecipientBytes = 68
+  private val EnvelopeBytes = 8192
+  def maxRequestBytes(limits: Limits): Int = limits.bodyBytes * StringAllowance + limits.recipients * RecipientBytes + EnvelopeBytes
+  /** Search has its own budget whatever the posting limits (F11): query, room id, sender and mode. */
+  val SearchRequestBytes: Int = (SearchService.MaxQueryUnits + 63 + 32 + 8) * StringAllowance + EnvelopeBytes
 
   /** The log's status of a request whose client went away before the answer; nobody receives it. */
   val ClientClosedRequest: Status = Status.fromInt(499).fold(throw _, identity)

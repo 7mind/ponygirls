@@ -1,41 +1,17 @@
 package blabber.http
 
-import baboon.runtime.shared.{BaboonCodecContext, BaboonJsonCodec}
 import blabber.api
 import blabber.application.*
 import blabber.domain.*
 import blabber.storage.RoomSummary
-import io.circe.Json
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
-import ponygirls.losslessjson.LosslessJson
 import ponygirls.retrieval.RetrievalMode
 
-/** The wire contract 0.2.0: bounded strict JSON in, generated Baboon DTOs both ways. */
+/** The mappings between the domain and the generated Baboon DTOs of contract 0.2.0. */
 object Wire {
-  val ctx: BaboonCodecContext = BaboonCodecContext.Default
   val Version = "0.2.0"
   val versions: api.VersionInfo = api.VersionInfo(Version, Version, List(Version))
-
-  /** A request is an object of scalars, one array of strings and one object of strings. */
-  private val MaxDepth = 2
-  private val MaxNumberChars = 32
-  private val MaxExponent = 9
-  private val MalformedJson = Fault.invalid("malformed JSON")
-  private val NotCanonical = Fault.invalid("request does not match the contract: every member is required (an absent optional value is null), numbers are 32-bit integers, no other member is accepted")
-
-  /** Strict UTF-8 JSON without duplicate keys, NUL or unpaired surrogates, of at most `maxBytes`. */
-  def parse(bytes: Array[Byte], maxBytes: Int): Json =
-    LosslessJson.parseUtf8(bytes, LosslessJson.Limits(maxBytes, MaxDepth, MaxNumberChars, MaxExponent)).toOption
-      .flatMap(value => io.circe.parser.parse(LosslessJson.encode(value)).toOption).getOrElse(throw MalformedJson)
-  def encode[A](codec: BaboonJsonCodec[A], value: A): Json = codec.encode(ctx, value)
-  /** The generated decoder narrows an integer beyond 32 bits, reads a number from a string, trims an enum name and
-    * ignores members it does not know. A request is accepted only when it is the encoding of what it decodes to. */
-  def decode[A](codec: BaboonJsonCodec[A], value: Json): A = {
-    val decoded = codec.decode(ctx, value).getOrElse(throw NotCanonical)
-    if (codec.encode(ctx, decoded) != value) throw NotCanonical
-    decoded
-  }
 
   /** Every timestamp on the wire: UTC with exactly three fraction digits, also when the milliseconds are zero. */
   private val TimestampFormat = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)

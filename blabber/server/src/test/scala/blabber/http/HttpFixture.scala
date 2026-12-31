@@ -1,6 +1,6 @@
 package blabber.http
 
-import baboon.runtime.shared.BaboonJsonCodec
+import baboon.runtime.shared.{BaboonBinCodec, BaboonCodecContext}
 import blabber.api
 import blabber.application.{ChatFailure, LiveReads}
 import blabber.auth.{AccountLayer, AuthConfig, BlabberAuth, PublishedAuth}
@@ -13,10 +13,12 @@ import java.time.{Clock, Instant, ZoneId}
 import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header, Headers, HttpApp, Method, Request, Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
+import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
 import ponygirls.auth.{ImperativeRuntime, IndexingPolicy, PasswordHasher, Totp, UnitsOpen}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{CheckedIO, JdbcDatabase}
+import ponygirls.wire.Ueba
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, DigestReader, ImperativeAccountsConfig}
 import ponygirls.auth.sso.{IdentityProviders, MemoryHosts, SignInProviders}
 import scala.concurrent.duration.*
@@ -95,14 +97,22 @@ object TestSessions {
 }
 
 /** An answer. Its `toString` shows the status only: a failing assertion never prints a body, a cookie or a credential. */
-final case class Reply(status: Int, body: String, headers: Headers) {
+final case class Reply(status: Int, bytes: Array[Byte], headers: Headers, path: String) {
   override def toString: String = s"Reply($status)"
   /** The failure code of a refusal (Blabber's `Failure` or the account protocol's error), for diagnostics. */
-  def code: Option[String] = io.circe.parser.parse(body).toOption.flatMap(json =>
-    json.hcursor.get[String]("code").toOption.orElse(json.hcursor.downField("error").get[String]("code").toOption))
+  def code: Option[String] =
+    if (status < 400) None
+    else if (path.startsWith("/api/account/")) json.hcursor.downField("error").get[String]("code").toOption
+    else Some(failure.code)
+  def body: String = new String(bytes, java.nio.charset.StandardCharsets.UTF_8)
   def json: Json = io.circe.parser.parse(body).fold(throw _, identity)
-  def as[A](codec: BaboonJsonCodec[A]): A = codec.decode(Wire.ctx, json).fold(throw _, identity)
-  def failure: api.Failure = as(api.Failure.codecJson)
+  def as[A](codec: BaboonBinCodec[A]): A = {
+    require(all("Content-Type") == List(Ueba.MediaType), s"expected UEBA on $status")
+    Ueba.decode(codec, bytes).fold(throw _, identity)
+  }
+  def failure: api.Failure =
+    if (path.startsWith("/api/models/")) api.Failure.codecJson.decode(BaboonCodecContext.Default, json).fold(throw _, identity)
+    else as(api.Failure.codecUeba)
   def header(name: String): Option[String] = headers.get(CIString(name)).map(_.head.value)
   def all(name: String): List[String] = headers.headers.filter(_.name == CIString(name)).map(_.value)
 }
@@ -136,26 +146,27 @@ final class Routes(val world: World, val http: Http, val hub: LiveHub, val accou
   providers: SignInProviders[CheckedIO]) {
   val app: HttpApp[IO] = http.app(ws)
   def send(request: Request[IO]): IO[Reply] =
-    app.run(request).flatMap(response => response.bodyText.compile.string.map(Reply(response.status.code, _, response.headers)))
+    app.run(request).flatMap(response => response.body.compile.to(Array).map(Reply(response.status.code, _, response.headers, request.uri.path.renderString)))
   /** An upgrade of the live route: `Right` when the route switched protocols (what the 101 carries is the listener's to
     * write: `LiveSuite` reads it over a socket), `Left` the refusal. */
   def upgrade(request: Request[IO]): IO[Either[Reply, Unit]] = app.run(request).flatMap { response =>
     if (Http.upgraded(response)) IO.pure(Right(()))
-    else response.bodyText.compile.string.map(body => Left(Reply(response.status.code, body, response.headers)))
+    else response.body.compile.to(Array).map(bytes => Left(Reply(response.status.code, bytes, response.headers, request.uri.path.renderString)))
   }
   /** A valid upgrade request of the live route, from the service's own origin, without a credential. */
   def liveRequest: Request[IO] = request(Method.GET, "/api/v1/live", None, None).putHeaders(Header.Raw(CIString("Origin"), Accounts.Origin),
     Header.Raw(CIString("Upgrade"), "websocket"), Header.Raw(CIString("Connection"), "Upgrade"),
     Header.Raw(CIString("Sec-WebSocket-Key"), java.util.Base64.getEncoder.encodeToString(Array.fill[Byte](16)(7))), Header.Raw(CIString("Sec-WebSocket-Version"), "13"))
   /** A request to the service's host with the version header, and with `token` as a bearer credential. */
-  def request(method: Method, path: String, token: Option[String], body: Option[String]): Request[IO] = {
-    val base = Request[IO](method, Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"), Accounts.Host), Header.Raw(CIString(Http.VersionHeader), Wire.Version))
-    val entity = body.fold(base)(text => base.withEntity(text).putHeaders(Header.Raw(CIString("Content-Type"), "application/json")))
+  def request(method: Method, path: String, token: Option[String], body: Option[Array[Byte]]): Request[IO] = {
+    val base = Request[IO](method, Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"), Accounts.Host),
+      Header.Raw(CIString(Http.VersionHeader), Wire.Version), Header.Raw(CIString("Accept"), Ueba.MediaType))
+    val entity = body.fold(base)(bytes => base.withEntity(bytes).putHeaders(Header.Raw(CIString("Content-Type"), Ueba.MediaType)))
     token.fold(entity)(value => entity.putHeaders(Header.Raw(CIString("Authorization"), "Bearer " + value)))
   }
   def get(path: String, token: Option[String]): IO[Reply] = send(request(Method.GET, path, token, None))
-  def raw(operation: String, token: String, body: String): IO[Reply] = send(request(Method.POST, "/api/v1/" + operation, Some(token), Some(body)))
-  def call[A](operation: String, token: String, codec: BaboonJsonCodec[A], value: A): IO[Reply] = raw(operation, token, Wire.encode(codec, value).noSpaces)
+  def raw(operation: String, token: String, body: Array[Byte]): IO[Reply] = send(request(Method.POST, "/api/v1/" + operation, Some(token), Some(body)))
+  def call[A](operation: String, token: String, codec: BaboonBinCodec[A], value: A): IO[Reply] = raw(operation, token, Ueba.encode(codec, value))
 
   /** A request of the account plane from the service's origin, with `cookie` when given. */
   def account(method: Method, path: String, cookie: Option[String], body: Option[Json], headers: (String, String)*): IO[Reply] = {
@@ -188,7 +199,7 @@ final class Routes(val world: World, val http: Http, val hub: LiveHub, val accou
   def signIn(account: String): IO[Session] = login(account, Accounts.password(account)).flatMap {
     case (_, Some(cookie)) => send(request(Method.GET, "/api/v1/whoami", None, None).putHeaders(Header.Raw(CIString("Cookie"), cookie),
         Header.Raw(CIString("Origin"), Accounts.Origin))).map { reply =>
-      val identity = reply.as(api.Identity.codecJson)
+      val identity = reply.as(api.Identity.codecUeba)
       Session(cookie, identity.actor, identity.tokenId)
     }
     case (reply, None) => IO.raiseError(new AssertionError(s"the sign-in of $account set no cookie: ${reply.status}"))
@@ -202,8 +213,8 @@ final class Routes(val world: World, val http: Http, val hub: LiveHub, val accou
   def asBrowser(request: Request[IO], session: Session): Request[IO] = request.putHeaders(Header.Raw(CIString("Cookie"), session.cookie),
     Header.Raw(CIString("Origin"), Accounts.Origin), Header.Raw(CIString(Routes.ActorHeader), session.actor))
   /** A request of the browser session of `account`. */
-  def browser[A](operation: String, account: String, codec: BaboonJsonCodec[A], value: A): IO[Reply] = session(account).flatMap(found =>
-    send(asBrowser(request(Method.POST, "/api/v1/" + operation, None, Some(Wire.encode(codec, value).noSpaces)), found)))
+  def browser[A](operation: String, account: String, codec: BaboonBinCodec[A], value: A): IO[Reply] = session(account).flatMap(found =>
+    send(asBrowser(request(Method.POST, "/api/v1/" + operation, None, Some(Ueba.encode(codec, value))), found)))
   def browserGet(path: String, account: String): IO[Reply] = session(account).flatMap(found => send(asBrowser(request(Method.GET, path, None, None), found)))
   /** The browser session of `account` is forgotten: the next request of the account signs in afresh. */
   def forget(account: String): IO[Unit] = sessions.update(_ - account)
@@ -215,11 +226,11 @@ final class Routes(val world: World, val http: Http, val hub: LiveHub, val accou
   def reload(config: AuthConfig): IO[Either[Throwable, BlabberAuth]] = accounts.reload(IO(BlabberAuth.withDigests(config, DigestReader.Bounded, providers)))
 
   def attach(token: String, session: String, nick: String, room: String = "deploy-sync", topic: Option[String] = None, accept: api.Accept = api.Accept.Room): IO[Reply] =
-    call("attach", token, api.AttachRequest.codecJson, api.AttachRequest(room, session, Routes.agent(session), nick, "", accept, topic))
+    call("attach", token, api.AttachRequest.codecUeba, api.AttachRequest(room, session, Routes.agent(session), nick, "", accept, topic))
   def post(token: String, session: String, body: String, to: List[String] = Nil, requestId: String = blabber.support.Fixtures.requestId(), room: String = "deploy-sync"): IO[Reply] =
-    call("post", token, api.PostRequest.codecJson, api.PostRequest(room, session, to, body, None, requestId))
+    call("post", token, api.PostRequest.codecUeba, api.PostRequest(room, session, to, body, None, requestId))
   def pull(token: String, session: String, after: Int, waitMs: Int = 0, room: String = "deploy-sync"): IO[Reply] =
-    call("pull", token, api.PullRequest.codecJson, api.PullRequest(room, session, after, 50, waitMs, api.Activity.Idle))
+    call("pull", token, api.PullRequest.codecUeba, api.PullRequest(room, session, after, 50, waitMs, api.Activity.Idle))
 }
 object Routes {
   /** The session cookie of the fixture's plain-HTTP origin. */
@@ -227,6 +238,9 @@ object Routes {
   val ActorHeader = "X-Account-Actor"
   /** What the fixture's clients report for a `pi:<id>` session. */
   def agent(session: String): api.AgentInfo = api.AgentInfo("tester", "host-1.example", "pi", session.stripPrefix("pi:"), "anthropic/claude-sonnet-4-5", "medium")
+
+  def ping(room: Option[String], nonce: String = "n"): WebSocketFrame = WebSocketFrame.Binary(scodec.bits.ByteVector.view(
+    Ueba.encode(api.LiveFrame.codecUeba, api.LiveFrame("ping", Some(nonce), Some(1.0), None, room, None))))
 
   /** The interval a test of the live socket injects; the production heartbeat is asserted on its own. */
   val Heartbeat: FiniteDuration = 7.seconds

@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets
 import org.http4s.{Header, Method}
 import org.http4s.ember.server.EmberServerBuilder
 import org.typelevel.ci.CIString
+import ponygirls.wire.Ueba
 import scala.concurrent.duration.*
 
 /** The live socket behind the production listener (http4s Ember with the watched connections, as `Main` builds it),
@@ -33,7 +34,7 @@ final class LiveSuite extends ChatSuite {
       routes.world.commits.whenSettled *> open(Some(account)).map(_.fold(refusal => fail("refused: " + refusal), identity))
     /** A socket of `account`'s browser session, registered: a ping was answered (a barrier, no poll). */
     def registered(account: String): IO[RawWebSocket] = open(Some(account)).map(_.fold(refusal => fail("refused: " + refusal), identity)).flatTap { socket =>
-      socket.text(ping("registered", "1", "null")) *> textOf(socket).map(pong => assertEquals(frame(pong).nonce, Some("registered")))
+      socket.binary(ping("registered")) *> received(socket).map(pong => assertEquals(pong.nonce, Some("registered")))
     }
   }
   private def listening(live: LiveLimits, told: Boolean): Resource[IO, Listening] = for {
@@ -45,16 +46,15 @@ final class LiveSuite extends ChatSuite {
   private def check(name: String, live: LiveLimits = Fixtures.live, told: Boolean = true)(body: Listening => IO[Unit]): Unit =
     test(name) { run(listening(live, told).use(body)) }
 
-  private def ping(nonce: String, clientTs: String, room: String): String =
-    s"""{"kind":"ping","nonce":"$nonce","clientTs":$clientTs,"serverTs":null,"room":$room,"head":null}"""
-  private def frame(text: String): api.LiveFrame = Wire.decode(api.LiveFrame.codecJson, io.circe.parser.parse(text).fold(throw _, identity))
+  private def ping(nonce: String, clientTs: Double = 1.0, room: Option[String] = None): api.LiveFrame =
+    api.LiveFrame("ping", Some(nonce), Some(clientTs), None, room, None)
   /** The next frame, which must be a close frame with `code`. */
   private def closesWith(socket: RawWebSocket, code: Int): IO[Unit] = socket.frame.map { received =>
     assertEquals((received.opcode, received.closeCode), (RawFrame.Close, code), received.text)
   }
-  private def textOf(socket: RawWebSocket): IO[String] = socket.frame.map { received =>
-    assertEquals(received.opcode, RawFrame.Text, received.text)
-    received.text
+  private def received(socket: RawWebSocket): IO[api.LiveFrame] = socket.frame.map { frame =>
+    assertEquals((frame.opcode, frame.fin), (RawFrame.Binary, true))
+    Ueba.decode(api.LiveFrame.codecUeba, frame.payload).fold(throw _, identity)
   }
 
   test("the production heartbeat is 30 s") {
@@ -64,7 +64,7 @@ final class LiveSuite extends ChatSuite {
   check("a socket is upgraded through the watched listener while a pull on another connection still notices that its client went away") { server =>
     val world = server.routes.world
     for {
-      _ <- server.routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("deploy-sync", "", None))
+      _ <- server.routes.browser("join", "alice", api.JoinRequest.codecUeba, api.JoinRequest("deploy-sync", "", None))
       _ <- server.routes.attach(Accounts.Bob, "pi:b1", "reviewer")
       socket <- server.socket("alice")
       _ <- eventually("the socket is registered")(server.routes.hub.open.map(_ == 1))
@@ -72,9 +72,9 @@ final class LiveSuite extends ChatSuite {
       watched <- server.routes.connections.count
       _ = assertEquals(watched, 1)
       pulling <- IO.blocking(new Socket("127.0.0.1", server.port))
-      body = """{"room":"deploy-sync","sessionKey":"pi:b1","after":0,"limit":50,"waitMs":25000,"activity":"Idle"}""".getBytes(StandardCharsets.UTF_8)
+      body = Ueba.encode(api.PullRequest.codecUeba, api.PullRequest("deploy-sync", "pi:b1", 0, 50, 25000, api.Activity.Idle))
       _ <- IO.blocking {
-        pulling.getOutputStream.write((s"POST /api/v1/pull HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${Accounts.Bob}\r\nContent-Type: application/json\r\n" +
+        pulling.getOutputStream.write((s"POST /api/v1/pull HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${Accounts.Bob}\r\nAccept: ${Ueba.MediaType}\r\nContent-Type: ${Ueba.MediaType}\r\n" +
           s"Content-Length: ${body.length}\r\n\r\n").getBytes(StandardCharsets.US_ASCII) ++ body)
         pulling.getOutputStream.flush()
       }
@@ -83,18 +83,18 @@ final class LiveSuite extends ChatSuite {
       _ <- eventually("the pull's waiter is gone")(world.signals.rooms.map(_ == 0))
       _ <- eventually("the pull is logged as closed by its client")(server.routes.lines.get.map(_.exists(line => line.contains("\"route\":\"pull\"") && line.contains("\"status\":499"))))
       // The socket still serves, and a commit reaches it.
-      _ <- socket.text(ping("n1", "1", "null"))
-      pong <- textOf(socket)
-      _ = assertEquals(frame(pong).kind, "pong")
+      _ <- socket.binary(ping("n1"))
+      pong <- received(socket)
+      _ = assertEquals(pong.kind, "pong")
       _ <- server.routes.post(Accounts.Bob, "pi:b1", "after the pull")
-      hint <- textOf(socket)
-      _ = assertEquals(hint, """{"kind":"room","nonce":null,"clientTs":null,"serverTs":null,"room":"deploy-sync","head":1}""")
+      hint <- received(socket)
+      _ = assertEquals(hint, api.LiveFrame("room", None, None, None, Some("deploy-sync"), Some(1)))
       _ <- socket.close
       _ <- eventually("the socket is forgotten")((server.routes.hub.open, server.routes.connections.count).mapN((open, connections) => open == 0 && connections == 0))
     } yield ()
   }
 
-  // The live route's refusals carry no reason (ruling R27 lists none for them): the member is present and null.
+  // The live route's refusals carry no reason (ruling R27 lists none for them).
   check("without a credential the upgrade is switched and closed with 4401; a bearer caller, another origin and an invalid handshake are refused before it") { server =>
     val routes = server.routes
     for {
@@ -108,18 +108,18 @@ final class LiveSuite extends ChatSuite {
       _ = assert(authenticated.renewed, "the 101 answer of an authenticated upgrade renews the session's cookie")
       _ <- authenticated.close
       bearer <- server.open(None, Vector("Authorization" -> s"Bearer ${Accounts.Alice}"))
-      _ = assertEquals(bearer.left.map(r => (r.status, r.code)), Left((403, Some(("forbidden", None)))))
+      _ = assertEquals(bearer.left.map(r => (r.status, r.body.code, r.body.reason)), Left((403, "forbidden", None)))
       // R49: the scheme in any case is a bearer token, refused alike; R50: a token beside a session is no credential (4401).
       lower <- server.open(None, Vector("Authorization" -> s"bEARER ${Accounts.Alice}"))
-      _ = assertEquals(lower.left.map(r => (r.status, r.code)), Left((403, Some(("forbidden", None)))))
+      _ = assertEquals(lower.left.map(r => (r.status, r.body.code, r.body.reason)), Left((403, "forbidden", None)))
       bobSession <- routes.session("bob")
       both <- server.open(None, Vector("Authorization" -> s"Bearer ${Accounts.Alice}", "Cookie" -> bobSession.cookie)).map(_.fold(r => fail(s"refused: $r"), identity))
       _ <- closesWith(both, LiveHub.SignedOut)
       _ = assertEquals(both.renewed, false)
       tokenOnly <- routes.send(routes.request(Method.GET, "/api/v1/live", Some(Accounts.Root), None))
       _ = assertEquals((tokenOnly.status, tokenOnly.failure.code), (403, "forbidden"))
-      foreignOrigin = """{"code":"forbidden","message":"the live socket needs the service's own origin","reason":null}"""
-      disallowedOrigin = """{"code":"forbidden","message":"disallowed origin","reason":null}"""
+      foreignOrigin = api.Failure("forbidden", "the live socket needs the service's own origin", None)
+      disallowedOrigin = api.Failure("forbidden", "disallowed origin", None)
       alice <- routes.session("alice")
       key = RawWebSocket.key()
       withoutOrigin <- RawWebSocket.open(server.port, Accounts.Host, "/api/v1/live", key, RawWebSocket.upgrade(key) :+ ("Cookie" -> alice.cookie))
@@ -131,18 +131,18 @@ final class LiveSuite extends ChatSuite {
       _ = List(foreign, twice, signedOutForeign).foreach(reply => assertEquals(reply.left.map(r => (r.status, r.body == disallowedOrigin)), Left((403, true))))
       browser = (request: org.http4s.Request[IO]) => routes.asBrowser(request, alice)
       plain <- routes.send(browser(routes.request(Method.GET, "/api/v1/live", None, None)))
-      _ = assert(plain.status == 400 && plain.body == """{"code":"invalid","message":"websocket upgrade required","reason":null}""", "no upgrade: invalid")
+      _ = assert(plain.status == 400 && plain.failure == api.Failure("invalid", "websocket upgrade required", None), "no upgrade: invalid")
       _ = assert(plain.all("Set-Cookie").isEmpty, "a refused upgrade sets no cookie")
       upgrade = (key: String, version: String) => browser(routes.request(Method.GET, "/api/v1/live", None, None)).putHeaders(
         Header.Raw(CIString("Upgrade"), "websocket"), Header.Raw(CIString("Connection"), "keep-alive, Upgrade"), Header.Raw(CIString("Sec-WebSocket-Key"), key),
         Header.Raw(CIString("Sec-WebSocket-Version"), version))
       badKey <- routes.send(upgrade("not-a-key", "13"))
       badVersion <- routes.send(upgrade(RawWebSocket.key(), "8"))
-      _ = List(badKey, badVersion).foreach(reply => assert(reply.status == 400 && reply.body == """{"code":"invalid","message":"invalid websocket handshake","reason":null}""",
+      _ = List(badKey, badVersion).foreach(reply => assert(reply.status == 400 && reply.failure == api.Failure("invalid", "invalid websocket handshake", None),
         "an invalid handshake: invalid"))
       mismatch <- routes.send(upgrade(RawWebSocket.key(), "13").putHeaders(Header.Raw(CIString(Http.VersionHeader), "0.1.0")))
       _ = assertEquals((mismatch.status, mismatch.failure.code), (400, "version-mismatch"))
-      posted <- routes.send(browser(routes.request(Method.POST, "/api/v1/live", None, Some("{}"))))
+      posted <- routes.send(browser(routes.request(Method.POST, "/api/v1/live", None, Some(Array.emptyByteArray))))
       _ = assertEquals((posted.status, posted.failure.code), (404, "not-found"))
       opened <- routes.hub.open
       _ = assertEquals(opened, 0)
@@ -156,53 +156,59 @@ final class LiveSuite extends ChatSuite {
   check("a ping is answered with a pong that echoes its nonce and client time and adds the server's; a ping naming a room is a sight of the person") { server =>
     val routes = server.routes
     for {
-      _ <- routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("deploy-sync", "", None))
+      _ <- routes.browser("join", "alice", api.JoinRequest.codecUeba, api.JoinRequest("deploy-sync", "", None))
       socket <- server.socket("alice")
       before <- routes.world.participant(Fixtures.AlicePerson, "alice/human")
       _ = assertEquals(before.presence, Presence.Away)
-      _ <- socket.text(ping("tab-1", "1764183600000", "\"deploy-sync\""))
+      _ <- socket.binary(ping("tab-1", 1764183600000.0, Some("deploy-sync")))
       // The pong and, as the sight is a change of the roster, a hint to the room's members, the person's own sockets
       // included; in either order.
-      reported <- (textOf(socket), textOf(socket)).tupled
-      _ = assertEquals(Set(reported._1, reported._2).map(frame), Set(
+      reported <- (received(socket), received(socket)).tupled
+      _ = assertEquals(Set(reported._1, reported._2), Set(
         api.LiveFrame("pong", Some("tab-1"), Some(1764183600000.0), Some(Fixtures.Start.toEpochMilli.toDouble), None, None),
         api.LiveFrame("room", None, None, None, Some("deploy-sync"), Some(0))))
       after <- routes.world.participant(Fixtures.AlicePerson, "alice/human")
       _ = assertEquals(after.presence, Presence.Online)
       // A ping naming no room ends the report: the person is Away at once, which is a change of the roster too.
-      _ <- socket.text(ping("tab-2", "12.5", "null"))
-      withdrawn <- (textOf(socket), textOf(socket)).tupled.map((one, two) => Set(one, two).map(frame))
+      _ <- socket.binary(ping("tab-2", 12.5))
+      withdrawn <- (received(socket), received(socket)).tupled.map((one, two) => Set(one, two))
       _ = assertEquals(withdrawn.flatMap(_.clientTs), Set(12.5))
       _ = assert(withdrawn.exists(_.kind == "room"), withdrawn)
       away <- routes.world.participant(Fixtures.AlicePerson, "alice/human")
       _ = assertEquals(away.presence, Presence.Away)
-      // A clock value is any JSON number whose value is finite.
-      _ <- socket.text(ping("tab-e", "1e-10", "null"))
-      exponent <- textOf(socket)
-      _ = assertEquals(frame(exponent).clientTs, Some(1e-10))
+      // A clock value is any finite double; the nonce limit counts code points, not code units or bytes.
+      nonce = "🐴" * LiveSocket.MaxNonceChars
+      _ <- socket.binary(ping(nonce, 1e-10))
+      exponent <- received(socket)
+      _ = assertEquals((exponent.clientTs, exponent.nonce), (Some(1e-10), Some(nonce)))
       // A control ping is answered by one pong with its data.
       _ <- socket.send(RawFrame.Ping, Array[Byte](1, 2, 3), fin = true)
       control <- socket.frame
       _ = assertEquals((control.opcode, control.payload.toVector), (RawFrame.Pong, Vector[Byte](1, 2, 3)))
-      _ <- socket.text(ping("tab-3", "1", "null"))
-      next <- textOf(socket)
-      _ = assertEquals(frame(next).nonce, Some("tab-3"))
+      _ <- socket.binary(ping("tab-3"))
+      next <- received(socket)
+      _ = assertEquals(next.nonce, Some("tab-3"))
     } yield ()
   }
 
   check("anything but a valid ping closes the socket: 1003 unsupported, 1007 invalid, 1009 a fragment at once; a close from the client ends it") { server =>
     def closing(send: RawWebSocket => IO[Unit], code: Int): IO[Unit] = server.socket("alice").flatMap(socket => send(socket) *> closesWith(socket, code) *> socket.close) *>
       eventually("the socket is forgotten")(server.routes.hub.open.map(_ == 0))
+    val legacy = """{"kind":"ping","nonce":"n","clientTs":1,"serverTs":null,"room":null,"head":null}"""
+    val valid = ping("n")
+    val bytes = Ueba.encode(api.LiveFrame.codecUeba, valid)
     for {
-      _ <- closing(_.send(RawFrame.Binary, Array[Byte](1), fin = true), LiveHub.Unsupported)
+      _ <- closing(_.text(legacy), LiveHub.Unsupported)
       // A fragment is refused when it arrives, small as it is, without a final fragment; so is a lone continuation.
+      _ <- closing(_.send(RawFrame.Binary, bytes.take(1), fin = false), LiveHub.TooLarge)
       _ <- closing(_.send(RawFrame.Text, "{".getBytes(StandardCharsets.UTF_8), fin = false), LiveHub.TooLarge)
-      _ <- closing(_.send(RawFrame.Continuation, "{".getBytes(StandardCharsets.UTF_8), fin = true), LiveHub.TooLarge)
-      _ <- List("{", "[]", """{"kind":"ping","nonce":"n","clientTs":1}""", ping("n", "1", "null").replace("ping", "pong"), ping("", "1", "null"),
-        ping("n" * (LiveSocket.MaxNonceChars + 1), "1", "null"), ping("n", "null", "null"), ping("n", "1", "\"Not A Room\""),
-        ping("n", "1", "null").replace("\"serverTs\":null", "\"serverTs\":1"), ping("n", "1", "null").replace("\"head\":null", "\"head\":1"),
-        ping("n", "1", "null").replace("}", ",\"extra\":1}"), ping("n", "1e400", "null"), ping("n", "1", "null").replace("\"head\":null", "\"head\":null,\"head\":null"))
-        .traverse_(text => closing(_.text(text), LiveHub.Invalid))
+      _ <- closing(_.send(RawFrame.Continuation, bytes.take(1), fin = true), LiveHub.TooLarge)
+      _ <- List(legacy.getBytes(StandardCharsets.UTF_8), Array.emptyByteArray, bytes.dropRight(1), bytes :+ 0.toByte, bytes ++ bytes,
+        bytes.updated(bytes.length - 1, 2.toByte)).traverse_(data => closing(_.send(RawFrame.Binary, data, fin = true), LiveHub.Invalid))
+      _ <- List(valid.copy(kind = "pong"), valid.copy(nonce = None), ping(""), ping("\u0000"), ping("n\n"),
+        ping("n" * (LiveSocket.MaxNonceChars + 1)), valid.copy(clientTs = None), valid.copy(room = Some("Not A Room")),
+        valid.copy(serverTs = Some(1.0)), valid.copy(head = Some(1)), ping("n", Double.NaN), ping("n", Double.PositiveInfinity),
+        ping("n", Double.NegativeInfinity)).traverse_(frame => closing(_.binary(frame), LiveHub.Invalid))
       socket <- server.socket("alice")
       _ <- eventually("the sockets before are forgotten")(server.routes.hub.open.map(_ == 1))
       _ <- socket.send(RawFrame.Close, Array[Byte](3, -24), fin = true)
@@ -224,14 +230,14 @@ final class LiveSuite extends ChatSuite {
       _ <- socket.send(RawFrame.Pong, first.payload, fin = true)
       _ <- eventually("the next heartbeat waits")(time.sleepers.map(_.contains(start.plusMillis(2 * Routes.Heartbeat.toMillis))))
       // The pong is taken before the next beat: a ping that it answers is not unanswered.
-      _ <- socket.text(ping("barrier", "1", "null"))
-      _ <- textOf(socket)
+      _ <- socket.binary(ping("barrier"))
+      _ <- received(socket)
       _ <- time.advance(Routes.Heartbeat)
       second <- socket.frame
       _ = assert(second.opcode == RawFrame.Ping && !second.payload.sameElements(first.payload))
       _ <- socket.send(RawFrame.Pong, first.payload, fin = true)
-      _ <- socket.text(ping("barrier", "1", "null"))
-      _ <- textOf(socket)
+      _ <- socket.binary(ping("barrier"))
+      _ <- received(socket)
       _ <- eventually("the third heartbeat waits")(time.sleepers.map(_.contains(start.plusMillis(3 * Routes.Heartbeat.toMillis))))
       _ <- time.advance(Routes.Heartbeat)
       _ <- closesWith(socket, LiveHub.HeartbeatMissed)
@@ -262,7 +268,7 @@ final class LiveSuite extends ChatSuite {
       bob <- server.registered("bob")
       root <- server.registered("root")
       _ <- routes.session("bob").flatMap(routes.signOut)
-      _ <- bob.text(ping("n", "1", "null"))
+      _ <- bob.binary(ping("n"))
       _ <- closesWith(bob, LiveHub.SignedOut)
       _ <- routes.session("root").flatMap(routes.signOut)
       start <- routes.world.time.now
@@ -277,22 +283,22 @@ final class LiveSuite extends ChatSuite {
     _ <- eventually("the first socket is registered")(server.routes.hub.open.map(_ == 1))
     second <- server.socket("alice")
     _ <- closesWith(second, LiveHub.TryLater)
-    _ <- first.text(ping("n", "1", "null"))
-    pong <- textOf(first)
-    _ = assertEquals(frame(pong).nonce, Some("n"))
+    _ <- first.binary(ping("n"))
+    pong <- received(first)
+    _ = assertEquals(pong.nonce, Some("n"))
   } yield () }
 
   check("a frame whose declared length exceeds frameBytes ends the connection in the listener, before its payload is read and without a close frame") { server => for {
     socket <- server.socket("alice")
     _ <- eventually("the socket is registered")(server.routes.hub.open.map(_ == 1))
     // The header declares a mebibyte; ten bytes of it are sent, and the connection ends nevertheless.
-    _ <- socket.declaring(RawFrame.Text, 1024L * 1024L, Array.fill[Byte](10)('x'.toByte), fin = true)
+    _ <- socket.declaring(RawFrame.Binary, 1024L * 1024L, Array.fill[Byte](10)('x'.toByte), fin = true)
     ended <- socket.frame.attempt
     _ = assert(ended.left.exists(_.isInstanceOf[java.io.EOFException]), ended)
     _ <- eventually("the socket is forgotten")(server.routes.hub.open.map(_ == 0))
     // A frame of exactly frameBytes reaches the socket: it is no valid ping, and is refused as such.
     second <- server.socket("alice")
-    _ <- second.text("x" * Fixtures.live.frameBytes)
+    _ <- second.send(RawFrame.Binary, Array.fill[Byte](Fixtures.live.frameBytes)('x'.toByte), fin = true)
     _ <- closesWith(second, LiveHub.Invalid)
   } yield () }
 
@@ -303,7 +309,7 @@ final class LiveSuite extends ChatSuite {
     /** A socket of Alice's that reports the room, then `end`; Alice is Away once the socket is gone. */
     def ending(what: String)(end: RawWebSocket => IO[Unit]): IO[Unit] = for {
       socket <- server.socket("alice")
-      _ <- socket.text(ping("report", "1", "\"deploy-sync\""))
+      _ <- socket.binary(ping("report", room = Some("deploy-sync")))
       _ <- eventually("the report stands")(presence.map(_ == Presence.Online))
       _ <- end(socket)
       _ <- eventually(s"the report ends: $what")(presence.map(_ == Presence.Away))
@@ -311,13 +317,13 @@ final class LiveSuite extends ChatSuite {
       _ <- socket.close
     } yield ()
     for {
-      _ <- routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("deploy-sync", "", None))
+      _ <- routes.browser("join", "alice", api.JoinRequest.codecUeba, api.JoinRequest("deploy-sync", "", None))
       _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer")
       _ <- ending("a close from the client")(_.send(RawFrame.Close, Array[Byte](3, -24), fin = true))
       _ <- ending("the connection dropped")(_.close)
-      _ <- ending("1003")(_.send(RawFrame.Binary, Array[Byte](1), fin = true))
-      _ <- ending("1007")(_.text("{"))
-      _ <- ending("1009")(_.send(RawFrame.Text, Array[Byte](123), fin = false))
+      _ <- ending("1003")(_.text("{"))
+      _ <- ending("1007")(_.send(RawFrame.Binary, Array[Byte](1), fin = true))
+      _ <- ending("1009")(_.send(RawFrame.Binary, Array[Byte](123), fin = false))
       _ <- ending("4401, the session ended")(_ => routes.session("alice").flatMap(routes.signOut).void *> routes.forget("alice"))
       _ <- ending("4401, the account disabled")(_ => routes.reload(Accounts.config(Accounts.users.map(user => if (user.id == "alice") user.copy(enabled = false) else user)))
         .flatMap(result => IO(assert(result.isRight))))
