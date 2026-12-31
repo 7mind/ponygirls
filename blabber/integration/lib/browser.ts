@@ -4,9 +4,10 @@
  * them. Sign-in through the page uses the shared account module's login card; a device signed in by the driver (a
  * `Device` of `http.ts`) gives its session cookie to a profile, as the browser would have stored it.
  */
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
-import { PLAIN_HTTP_COOKIE } from "../../contract-suite/src/http.ts";
-import type { Device } from "./http.ts";
+import { chromium, type APIResponse, type Browser, type BrowserContext, type Page, type Response } from "playwright-core";
+import { UEBA_MEDIA_TYPE } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { MAX_RESPONSE_BYTES, PLAIN_HTTP_COOKIE } from "../../contract-suite/src/http.ts";
+import { ACCOUNT_API, accountBytes, type Device } from "./http.ts";
 import { HOSTNAME } from "./environment.ts";
 import { redacted } from "../../web/tests-browser/scenes.ts";
 
@@ -61,6 +62,33 @@ export class Browsers {
 
 export const loginCard = (page: Page) => page.locator("form[data-account-login]");
 export const userButton = (page: Page, id: string) => page.getByRole("button", { name: `Account: ${id}` });
+
+/** A browser exchange read by the scenario itself, including route.fetch() intercepted answers. */
+export async function pageBytes(response: Response | APIResponse): Promise<Buffer> {
+  const headers = response.headers();
+  if (headers["content-type"]?.toLowerCase() !== UEBA_MEDIA_TYPE || Number(headers["content-length"]) > MAX_RESPONSE_BYTES) {
+    throw new Error(`expected a bounded UEBA reply (status ${response.status()})`);
+  }
+  const bytes = await response.body();
+  if (bytes.length > MAX_RESPONSE_BYTES) throw new Error("oversized browser reply");
+  return bytes;
+}
+
+/** Replace a second tab's account without a page reload or navigating through the sign-in card. */
+export async function signInFromTab(page: Page, login: string, password: string): Promise<number> {
+  const path = `${ACCOUNT_API}/login`;
+  const bytes = accountBytes("POST", path, { login, password });
+  let status = 0;
+  await redacted(async () => {
+    status = await page.evaluate(async ({ path, media, body }) => {
+      const response = await fetch(path, { method: "POST", credentials: "same-origin", redirect: "manual",
+        headers: { Accept: media, "Content-Type": media, "X-Account-Request": "1" }, body: Uint8Array.from(body) });
+      if (response.headers.get("Content-Type")?.toLowerCase() !== media) throw new Error("unexpected account response");
+      return response.status;
+    }, { path, media: UEBA_MEDIA_TYPE, body: Array.from(bytes) });
+  }, `sign ${login} in from the other tab`);
+  return status;
+}
 
 /** Signs in through the shared module's login card (password, then the code when the account requires one). */
 export async function signInThroughPage(page: Page, login: string, password: string, code?: () => string): Promise<void> {

@@ -17,10 +17,12 @@
  * and the server's close frame with 4401 on that connection.
  */
 import assert from "node:assert/strict";
+import { decodeUeba } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
+import { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import type { Page, WebSocket } from "playwright-core";
 import { closeCode, OPCODE, type ControlFrame } from "../lib/capture.ts";
-import { loginCard, signInThroughPage, signOutThroughPage, userButton } from "../lib/browser.ts";
+import { loginCard, pageBytes, signInThroughPage, signOutThroughPage, userButton } from "../lib/browser.ts";
 import type { Journal } from "../lib/journal.ts";
 import type { Scenario, World } from "../lib/world.ts";
 
@@ -84,7 +86,7 @@ async function run(world: World, journal: Journal): Promise<void> {
   let tokenId: string | null = null;
   page.on("response", (response) => {
     if (new URL(response.url()).pathname === "/api/v1/whoami" && response.status() === 200) {
-      void response.json().then((identity: { tokenId: string }) => { tokenId = identity.tokenId; }).catch(() => undefined);
+      void pageBytes(response).then((bytes) => { tokenId = decodeUeba(Identity.binCodec(), bytes).tokenId; }).catch(() => undefined);
     }
   });
   const sockets: WebSocket[] = [];
@@ -128,6 +130,9 @@ async function run(world: World, journal: Journal): Promise<void> {
   const pings = pingsOf(frames);
   const pongs = frames.filter((frame) => frame.destinationPort === listener && frame.masked && frame.opcode === OPCODE.pong);
   const server = backendLeg(world.capture.frames(), backend, since);
+  const data = frames.filter((frame) => frame.opcode < OPCODE.close);
+  assert.ok(data.some((frame) => frame.masked) && data.some((frame) => !frame.masked), "the browser and server exchanged data");
+  assert.ok(data.every((frame) => frame.opcode === OPCODE.binary), "all live data crossed the proxy as binary messages");
   for (const [index, ping] of pings.slice(0, PINGS).entries()) {
     assert.ok(server.some((frame) => frame.sourcePort === backend && !frame.masked && frame.opcode === OPCODE.ping && frame.payload.equals(ping.payload)),
       `ping ${index + 1} left the server on the backend's port`);

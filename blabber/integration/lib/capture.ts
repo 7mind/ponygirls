@@ -4,7 +4,7 @@
  * each TCP stream in memory and keeps nothing of a stream that does not begin with a WebSocket upgrade (a `GET` with
  * `Upgrade: websocket`, or a `101` answer): requests, cookies and bodies are discarded unread and never written. Of an
  * upgraded stream it keeps the control frames (close, ping, pong, with their payloads: nonces and close codes) and, of a
- * text frame (a hint, or the page's own ping and its pong; never a message), its length only. Those frames go to
+ * binary data frame (a hint, or the page's own ping and its pong; never a message), its length only. Those frames go to
  * `logs/frames.log`.
  *
  * A server's frame is unmasked, a browser's masked. Each frame is read twice: between the browser and the proxy's
@@ -21,7 +21,7 @@ const START_BOUND_MS = 15_000;
 const SYN = 0x02, FIN = 0x01, RST = 0x04;
 /** The longest head of a request or an answer the reassembly reads before it gives up on a stream. */
 const HEAD_LIMIT = 16_384;
-export const OPCODE = { text: 0x1, close: 0x8, ping: 0x9, pong: 0xa } as const;
+export const OPCODE = { text: 0x1, binary: 0x2, close: 0x8, ping: 0x9, pong: 0xa } as const;
 
 export interface ControlFrame {
   at: number;
@@ -29,7 +29,7 @@ export interface ControlFrame {
   destinationPort: number;
   opcode: number;
   masked: boolean;
-  /** The payload, unmasked (empty for a text frame, which is not kept). */
+  /** The payload, unmasked (empty for data frames, which are not kept). */
   payload: Buffer;
   length: number;
 }
