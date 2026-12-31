@@ -146,6 +146,43 @@ final class ClickHouseUnitAccountsSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
+  /** The row of an edit as the storage writes it. Its change holds `held`, and the word of the author's member. */
+  private def edit(artifact: String,revision: Long,author: Option[String],held: String): Row =
+    import MetadataRows.given
+    MetadataRows.encode(ManureKinds.Edit,MetadataRows.editKey(artifact,revision),
+      Edit(artifact,revision,1d,author,ValueChange(Vector(ValueEntry("author","\"" + held + "\"")),Vector(held))))
+
+  test("the author check is one statement over manure.edit at the unit's state: it finds a name that an edit records as its author, byte for byte, U+0000 included; no name that an edit holds elsewhere, no part of an author's name, no author of an edit that was removed, and no empty name in an edit without an author; it sees what the unit itself wrote; a name that UTF-8 cannot encode is refused before a statement is sent") {
+    serving.use { s =>
+      def asked(names: Vector[String]): IO[Vector[(String,Boolean)]] = s.units.read(unit => names.map(name => name -> AuthorCheck.wrote(unit.rows,name)))
+      for
+        _ <- s.store.own.write { view =>
+          view.put(edit("01",1L,Some("alice"),"bob"))
+          view.put(edit("01",2L,Some(Owner),"carol"))
+          view.put(edit("02",1L,None,"dave"))
+          view.put(edit("02",2L,Some("grace"),"erin"))
+        }
+        _ <- s.store.own.write(_.delete(ManureKinds.Edit,MetadataRows.editKey("02",2L)))
+        found <- asked(Vector("alice",Owner))
+        absent <- asked(Vector("alic","alice ","Alice","bob","carol","dave","erin","grace","owner","owner\u0000","author","null","01",""))
+        one <- sent(s)(s.units.read(unit => AuthorCheck.wrote(unit.rows,"alice")))
+        writing <- s.units.transaction { unit =>
+          val before = AuthorCheck.wrote(unit.rows,"ivan")
+          unit.rows.put(edit("03",1L,Some("ivan"),"judy"))
+          unit.rows.delete(ManureKinds.Edit,MetadataRows.editKey("01",1L))
+          (before,AuthorCheck.wrote(unit.rows,"ivan"),AuthorCheck.wrote(unit.rows,"alice"))
+        }
+        unencodable <- sent(s)(failed(s.units.read(unit => AuthorCheck.wrote(unit.rows,"\ud800"))))
+      yield
+        assertEquals(found.filterNot(_._2),Vector.empty,"an author was not found")
+        assertEquals(absent.filter(_._2),Vector.empty,"a name that wrote no edit was found")
+        assertEquals(one,(true,3),"the opening read, the statement, and the floor's statement that the engine sends after a statement of an adapter's own")
+        assertEquals(writing,(false,true,false))
+        assert(unencodable._1.isInstanceOf[java.nio.charset.CharacterCodingException],unencodable._1)
+        assertEquals(unencodable._2,1,"the opening read alone")
+    }.unsafeRunSync()
+  }
+
   test("the imperative accounts of a unit count the creators of the artifacts into their identity history: a signup under a name that a row of manure.listed records as its creator is refused as a name that is not available, in the unit that reads the row, and a signup under another name is taken") {
     serving.use { s =>
       val key = Files.writeString(s.config.dataDir.resolveSibling("accounts.key"),Secrets.generate())

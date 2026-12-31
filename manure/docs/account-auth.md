@@ -108,8 +108,9 @@ Imperative accounts are never reconciled; their sessions and tokens use the same
 digest-mapped owner keys as configured users. A name can never be registered
 when it is declared (id or login, ASCII case-insensitively), reserved, an existing
 imperative account, or a retained identity: any user id that ever had a
-reconciled account row (including removed users) or that is the
-`created_by_user` of an artifact. An active or disabled imperative account whose
+reconciled account row (including removed users), that is the
+`created_by_user` of an artifact, or that is the author of an edit of an
+artifact's values. An active or disabled imperative account whose
 id equals a declared id or login fails startup with `config`, with the master on
 or off; choose another declarative id or login. Imperative users get the rights
 of a regular human user: they read internal artifacts, upload, and can delete any
@@ -306,6 +307,10 @@ account), and an account that no identity signs in to, is ended as the shared
 module's README says ("The accounts that nobody can sign in to"): an
 application is deleted, and so is an unused account of an assigned identity; any
 other is disabled and loses the administrator flag, its sessions and its tokens.
+What Manure retains under an account's id is what it retains under any name:
+the creator of an artifact and the author of an edit of an artifact's values.
+An account whose id is either is not unused: it is disabled, stays in the users
+list without the offer to delete it, and its name is given to nobody else.
 The sessions and the tokens are ended under the owner keys they are kept under
 and stay ended when the account is enabled again; a content grant that one of
 them made is refused from then on and leaves with the sweep of the grants.

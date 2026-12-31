@@ -103,7 +103,8 @@ private[clickhouse] final class ClickHouseUnits(engine: ClickHouseEngine,root: R
       val result = underRoot {
         val rows = UnitRows.writing(view,fence)
         val result = ClickHouseAccounts.writing(view,clock,fingerprints => fingerprints,AccountRules.standard,AccountEffects.none) { store =>
-          work(new WritingUnit(rows,new StoreAuthTxn(store,() => rows.kept(ClickHouseAccounts.initialize(view)),CreatorCheck.created(rows,_))))
+          work(new WritingUnit(rows,new StoreAuthTxn(store,() => rows.kept(ClickHouseAccounts.initialize(view)),CreatorCheck.created(rows,_),
+            AuthorCheck.wrote(rows,_))))
         }
         rows.verify()
         result
@@ -153,3 +154,16 @@ private[clickhouse] object CreatorCheck:
   def created(rows: UnitRows,username: String): Boolean =
     Exact.utf8(username)
     rows.select(SnapshotQuery(text,List(SnapshotTable("listed",ManureKinds.Listed,"")),List("creator" -> Parameter.Text(username))))(_.text("key")).nonEmpty
+
+/** The other part of that history: whether an edit records the name as its author, where PostgreSQL asks
+  * `EXISTS(SELECT 1 FROM manure.artifact_edits WHERE author=?)`. It is one statement at the unit's snapshot over
+  * `manure.edit` with `LIMIT 1`, as [[CreatorCheck]] is over `manure.listed`, with what that one sees, refuses and
+  * costs. A row of an edit has no typed column: its author is read from its body, the edit as [[MetadataRows]] writes
+  * it, where the author is a string or, of an edit without one, `null`, which is no name.
+  */
+private[clickhouse] object AuthorCheck:
+  private val text = "SELECT key FROM edits WHERE JSONExtract(body, 'author', 'Nullable(String)') = {author:String} LIMIT 1"
+  /** Whether an edit of the unit's state records `username` as its author. */
+  def wrote(rows: UnitRows,username: String): Boolean =
+    Exact.utf8(username)
+    rows.select(SnapshotQuery(text,List(SnapshotTable("edits",ManureKinds.Edit,"")),List("author" -> Parameter.Text(username))))(_.text("key")).nonEmpty

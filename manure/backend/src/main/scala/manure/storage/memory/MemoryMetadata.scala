@@ -16,11 +16,13 @@ private[manure] final case class MemoryData(artifacts: Map[String,Artifact],rece
 
 /** What one unit of work changes of the data, and the accounts of the unit: the one [[StoreAuthTxn]], which PostgreSQL
   * has over the shared tables, here over the account library's in-memory rows, under the same owner keys. The store's
-  * start-up of those rows is nothing; the creators' history reads the artifacts as this unit has them. */
+  * start-up of those rows is nothing; the creators' history reads the artifacts as this unit has them, the authors'
+  * its edits. */
 private[manure] final class MemoryChanges(initial: MemoryData,rows: MemoryAccountRows,val choices: MemoryChoices):
   var data: MemoryData = initial
   private val store = rows.store(fingerprints => fingerprints,AccountRules.standard,AccountEffects.none)
-  val accounts: AuthTxn = new StoreAuthTxn(store,() => (),user => data.artifacts.values.exists(_.createdByUser == user))
+  val accounts: AuthTxn = new StoreAuthTxn(store,() => (),user => data.artifacts.values.exists(_.createdByUser == user),
+    user => data.edits.values.exists(_.author.contains(user)))
   /** The accounts of a unit of work that only reads: [[StoreAuthReads]], which PostgreSQL has over the shared tables,
     * here over the reads of the account library's in-memory rows, which have no call that writes. */
   val reading: AuthReads = new StoreAuthReads(rows.reads(AccountRules.standard))

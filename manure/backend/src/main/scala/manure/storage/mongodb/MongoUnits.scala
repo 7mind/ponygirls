@@ -17,6 +17,8 @@ private[mongodb] object Collections:
   val Receipt = "receipt"
   val Artifacts = "manure_artifacts"
   val Creator = "creator"
+  val Edits = "manure_edits"
+  val Author = "author"
 
 /** None for `binding` means startup did not enforce a persistent binding. Such a start is still fenced by the
   * migration receipt. The documents are compared in the writer's snapshot; the runtime's head check prevents a
@@ -49,9 +51,14 @@ private[mongodb] final class MongoUnits(store: MongoStore,root: RootLease,fence:
     val result = root.run {
       fence.verify(view)
       MongoAccounts.writing(view,clock,identity) { accounts =>
+        // The creators are read by their index. The edits have none on the author: every edit is read for a name
+        // that no edit records.
         val auth = new StoreAuthTxn(accounts,() => MongoAccounts.initializeLayout(view),username => {
           Exact.utf8(username)
           view.in(Collections.Artifacts).first(Query(Filters.eq(Collections.Creator,username))).nonEmpty
+        },username => {
+          Exact.utf8(username)
+          view.in(Collections.Edits).first(Query(Filters.eq(Collections.Author,username))).nonEmpty
         })
         work(new WritingUnit(view,auth))
       }

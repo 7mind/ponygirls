@@ -1267,13 +1267,13 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
   private val corp = SignInConfig(None,7,"deny","shown",
     Vector(ProviderConfig("corp","dummy",true,"Corp",Json.obj("people" -> Json.arr(person("alice","guests"),person("bob","guests"),person("carol","staff"))))),
     Vector(RuleConfig("staff","corp",false,Vector("team" -> Vector("staff")),None,"admit"),RuleConfig("guests","corp",false,Vector("team" -> Vector("guests")),None,"review")))
-  /** Imperative accounts with `corp`, and the declared users alice, bob and carol, each with a password; those in
-    * `assigned` have their identity of `corp` assigned to them. */
-  private def declaring(f: BackendFixture,assigned: Set[String]): Config => Config = c =>
+  /** Imperative accounts with `corp` as `block` has it, and the declared users alice, bob and carol, each with a
+    * password; those in `assigned` have their identity of `corp` assigned to them. */
+  private def declaring(f: BackendFixture,assigned: Set[String],block: SignInConfig = corp): Config => Config = c =>
     val on = imperative(f)(c)
     val people = Vector("alice","bob","carol").map(id => UserConfig(id,"human",Vector.empty,id,login=Some(id),passwordHashFile=Some(ownerFile(f)),
       identities=if assigned(id) then Vector(UserIdentity("corp",IdentityConfig(None,"subject-of-" + id))) else Vector.empty))
-    on.copy(users=on.users ++ people,accounts=on.accounts.map(_.copy(sso=Some(corp))))
+    on.copy(users=on.users ++ people,accounts=on.accounts.map(_.copy(sso=Some(block))))
   /** A service over the fixture's store, as a start with `adjust`'s configuration builds it over `registry`: the
     * account service, which a start initializes, and the adapter, of one graph; and the artifacts, which judge a
     * grant by the directory of that configuration. */
@@ -1381,6 +1381,57 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
           assertEquals(CurrentWire.parse(read._2).hcursor.downField("tokens").values.toVector.flatten.map(_.hcursor.get[Boolean]("revoked").toOption),Vector(Some(true)),
             "the tokens the account read lists, each by whether it is revoked")
           assertEquals(still,refused,"with the account enabled again")
+        }
+      yield ()
+    }
+  }
+
+  /** `corp` where alice is admitted as carol is, and dave too, whose provider reports carol's name. */
+  private val namesakes = corp.copy(providers=Vector(ProviderConfig("corp","dummy",true,"Corp",Json.obj("people" -> Json.arr(
+    person("alice","staff"),person("bob","guests"),person("carol","staff"),person("dave","staff").mapObject(_.add("login",text("carol"))))))))
+  /** A command of the management API as a browser sends it with a session's cookie. */
+  private def bySession(c: wire.Command,cookie: String): Request[IO] = withCookie(command(c,None),cookie).putHeaders(Header.Raw(CIString("Origin"),Origin))
+
+  test("a start disables an account of an identity that configuration now assigns to a declared user, and does not delete it, where the service keeps the account's id as the author of an edit, though the account holds no session and no token: the start's event says disabled, the users list shows the account as superseded and not for deleting, and the next person whose provider reports the same name is given another; an account that only signed in and out is deleted at the same start") {
+    signInCase { (f,registry) =>
+      /** What the sign-out of `user` answers, and the account read its cookie is answered then. */
+      def leaving(h: Http,cookie: String,user: String): IO[(Int,Int)] =
+        answer(h,actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),cookie),user)).map(_._1)
+          .product(answer(h,withCookie(request(Method.GET,Root),cookie)).map(_._1))
+      for
+        before <- served(f,registry,declaring(f,Set.empty,namesakes))
+        // An artifact of the fixture's owner, open for editing, with an edit of the owner's.
+        initialized <- f.artifacts.init(f.identity,InitUpload("edited",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
+        id = initialized.artifact.id
+        _ <- f.artifacts.finish(f.identity,id)
+        _ <- f.artifacts.setEditable(f.identity,id,true)
+        _ <- f.artifacts.putValues(f.identity,id,ValueChange(Vector(ValueEntry("k","1")),Vector.empty))
+        // carol signs in, edits the artifact and signs out. alice signs in and out.
+        carol <- arriving(before.http,"carol")
+        cookie = sessionOf(carol).getOrElse(fail("the admitted person got no session"))
+        edited <- answer(before.http,bySession(wire.Command.PutValues(id,wire.ValueChange(List(wire.ValueEntry("k","2")),Nil)),cookie))
+        left <- leaving(before.http,cookie,"carol-2")
+        alice <- arriving(before.http,"alice")
+        other <- leaving(before.http,sessionOf(alice).getOrElse(fail("the admitted person got no session")),"alice-2")
+        (edits,_) <- f.artifacts.edits(f.identity,id,None,10)
+        // The start of a service whose configuration assigns the two identities.
+        after <- served(f,registry,declaring(f,Set("alice","carol"),namesakes))
+        (_,events) <- writing(after.accounts.initialize())
+        admin <- signedIn(after.http,"loginonly")
+        (status,body,_) <- answer(after.http,withCookie(request(Method.GET,Root + "/admin/users"),admin))
+        dave <- arriving(after.http,"dave")
+        _ <- IO {
+          def superseded(account: String,outcome: String,declared: String): Map[String,String] = Map("event" -> "account.sso.superseded","target" -> account,
+            "outcome" -> outcome,"clientAddress" -> "installation","provider" -> "corp","declared" -> declared)
+          assertEquals((sentTo(carol),sentTo(alice)),(List("/#account-sso=ok&provider=corp&user=carol-2"),List("/#account-sso=ok&provider=corp&user=alice-2")))
+          assertEquals((edited._1,left,other),(200,(200,401),(200,401)),"carol's edit, and of each of the two: (the sign-out, the account read after it)")
+          assertEquals(edits.map(edit => edit.revision -> edit.author),Vector(2L -> Some("carol-2"),1L -> Some(f.identity.userId)),"the edits the store keeps, each with its author")
+          val listed = CurrentWire.parse(body).hcursor.downField("users").values.toVector.flatten.map(_.hcursor).map(user => user.get[String]("id").toOption.get ->
+            (user.get[String]("status").toOption,user.downField("superseded").get[String]("by").toOption,user.get[Boolean]("deletable").toOption)).toMap
+          assertEquals((events,status,listed.get("alice-2"),listed.get("carol-2"),sentTo(dave)),
+            (Vector(superseded("alice-2","deleted","alice"),superseded("carol-2","disabled","carol")),200,None,Some((Some("disabled"),Some("carol"),Some(false))),
+              List("/#account-sso=ok&provider=corp&user=carol-3")),
+            "the events the start wrote; the list's status; alice-2 and carol-2 as listed: (status, superseded by, for deleting); where dave's first sign-in is sent")
         }
       yield ()
     }

@@ -58,7 +58,7 @@ private[mongodb] object MetadataDocuments:
   val Passwords = new Documents("manure_external_passwords",Vector.empty)
   val EditingRows = new Documents("manure_editing",Vector.empty)
   val Values = new Documents("manure_values",Vector(index("artifact_key",ArtifactId,Key)))
-  val Edits = new Documents("manure_edits",Vector(index("artifact_revision",ArtifactId,Revision)))
+  val Edits = new Documents(Collections.Edits,Vector(index("artifact_revision",ArtifactId,Revision)))
   val OneTime = new Documents("manure_one_time_grants",Vector(index(ArtifactId,ArtifactId),index("credential",User,Token),index(Expires,Expires)))
   val Content = new Documents("manure_content_grants",Vector(Index("artifact_created",Indexes.compoundIndex(
     Indexes.ascending(ArtifactId),Indexes.descending(Created,"_id")),false),index("credential",User,Token),index(Expires,Expires)))
@@ -109,8 +109,8 @@ private[mongodb] object MetadataDocuments:
     "updated" -> Doc.optional(e.updatedAt)(bits),"history" -> Doc.long(e.historyBytes))
   def editing(e: Stored): Editing = Editing(e.id,e.flag("editable"),e.long(Revision),e.longOption("updated").map(time),e.long("history"))
   def edit(e: Edit): BsonDocument = child(e.artifactId,key(e.artifactId,e.revision.toString),Revision -> Doc.long(e.revision),Created -> bits(e.createdAt),
-    "author" -> optional(e.author),"change" -> text(EditRules.encode(e.change)))
-  def edit(e: Stored): Edit = Edit(e.text(ArtifactId),e.long(Revision),time(e.long(Created)),e.textOption("author"),EditRules.decode(e.text("change")))
+    Collections.Author -> optional(e.author),"change" -> text(EditRules.encode(e.change)))
+  def edit(e: Stored): Edit = Edit(e.text(ArtifactId),e.long(Revision),time(e.long(Created)),e.textOption(Collections.Author),EditRules.decode(e.text("change")))
   def value(id: String,e: ValueEntry): BsonDocument = child(id,key(id,e.key),Key -> text(e.key),"json" -> text(e.json))
   def value(e: Stored): ValueEntry = ValueEntry(e.text(Key),e.text("json"))
   def snapshot(id: String,version: String,metadata: String): BsonDocument = child(id,key(id,version),Version -> text(version),Metadata -> text(metadata))

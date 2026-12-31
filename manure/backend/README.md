@@ -1056,8 +1056,9 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
   ClickHouse adapter the rows of a unit of the engine (`ClickHouseAccounts.writing`). Manure's own in it: the owner
   keys (`OwnerKeys`: the library keeps a user's rows under a digest of the user id, since Manure's ids are byte-exact
   UTF-8 that the library's rows refuse; the same keys on every store, so a migration carries the rows as they are),
-  the start-up of the store's account rows, and the creators' part of the identity history (whether an artifact
-  records a name as its creator), which each store reads from its own artifacts.
+  the start-up of the store's account rows, and Manure's part of the identity history (whether an artifact records
+  a name as its creator, and whether an edit records it as its author), which each store reads from its own
+  artifacts and edits.
 - `SearchStore` (`Search.scala`), beside it and over the same data. `transaction[A](SearchTxn => A)` is a unit of
   work over the accounts, `index: RetrievalUnit` of `shared/retrieval-core` and the snapshots of the projected
   versions, and takes no part in that exclusion; `read[A](SearchReads => A)` is one that only reads, which both
@@ -1260,13 +1261,16 @@ where the store cannot equal PostgreSQL.
   credential reads them again. The creators'
   part of the identity history of the imperative accounts is `CreatorCheck`: one statement with `LIMIT 1` over
   `manure.listed` at the unit's snapshot, by the place of the creator in that kind's `a1` (the design's 3.2); the
-  storage of the artifacts writes those rows, and none exists before.
+  storage of the artifacts writes those rows, and none exists before. The authors' part is `AuthorCheck`: one
+  statement with `LIMIT 1` over `manure.edit`, by the author in the body of an edit's row, which has no typed
+  column; it is asked for a name that no artifact records as its creator.
 - **What a unit costs**, in statements of the engine (`ClickHouseUnitsSuite` pins them; `ClickHouseUnitMeasurements`
   prints them with their times): a unit that may write and uses nothing, 2 (its opening read, and the fence's two
   rows when its work has returned); one that reads rows by their keys, 2 (the fence's rows ride); one that writes,
   4 (the opening read, the fence's rows, the block, its read-back); a unit that only reads a row, 2. The creator
   check is 2 more: the statement, and the floor's statement that the engine sends after a statement of an adapter's
-  own. The first unit of a process that may write pays the writer's registration once. A credential judged through
+  own; the author check, where it is asked, 2 more again. The first unit of a process that may write pays the
+  writer's registration once. A credential judged through
   the accounts is 3 or 4 statements more, and in a unit that may write it is the unit's first use where the body
   judges its credential first, as the service's bodies do: the fence's two rows are then a statement of their own.
   A body that asks again whether the caller it judged is still live (`Auth.live`, as a query does for each hit)
@@ -1397,7 +1401,7 @@ unit's bound on a clock the case moves, a refusal of the engine's queue), `Click
 (what `migrate` and `initialize` prepare, the fence by what each kind of start accepted, the root replaced while
 the unit prepares, the lease held at each statement of the preparations, a start cancelled inside its unit, an index
 it cannot lay out) and `ClickHouseUnitAccountsSuite`
-the accounts in the unit and the creator check. In these no case is decided by real
+the accounts in the unit, the creator check and the author check. In these no case is decided by real
 time: a wait for the other side of a case has a guard of 20 s, as the engine's suites' waits have, which fails a
 case whose other side never comes. `ClickHouseUnitMeasurements` is no suite either: it prints the statements and the
 time of a start and of each kind of unit.

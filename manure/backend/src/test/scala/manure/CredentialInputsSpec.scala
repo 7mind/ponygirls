@@ -17,7 +17,7 @@ abstract class CredentialInputsSpec extends CredentialInputSpec:
     def start = new Auth(users(inputs),None,reader)
     val auth = start
     val rows = new MemoryAccountRows
-    val tx = new StoreAuthTxn(rows.store(identity,AccountRules.standard,AccountEffects.none),() => (),_ => false)
+    val tx = new StoreAuthTxn(rows.store(identity,AccountRules.standard,AccountEffects.none),() => (),_ => false,_ => false)
     val read = new StoreAuthReads(rows.reads(AccountRules.standard))
     rows.unit(auth.install(tx))
     def bearer = rows.unit(auth.bearer(read,original).map(_.userId))

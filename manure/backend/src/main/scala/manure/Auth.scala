@@ -251,8 +251,9 @@ private[manure] object OwnerKeys:
   * (`ClickHouseAccounts.writing`): the account rules exist once, in the library, and this class adds none.
   *
   * What is Manure's own here, beside the keys: `bringUp`, the store's start-up of the account rows (the schema of
-  * the shared tables; nothing where the rows need none), and `creator`, Manure's part of the identity history: whether
-  * an artifact records the name as its creator, read in the same unit of work.
+  * the shared tables; nothing where the rows need none), and `creator` and `author`, Manure's part of the identity
+  * history: whether an artifact records the name as its creator, and whether an edit records it as its author, each
+  * read in the same unit of work.
   *
   * The declared path maps ids to keys itself, call by call. The imperative core's sessions are the library's under
   * the same mapping (`AccountStore.sessions(directory,ownerKey)`): their own reads name the key and the name
@@ -270,7 +271,8 @@ private[manure] class StoreAuthReads(reads: AccountReads) extends AuthReads:
   def live(users: Vector[AccountUser],user: String,token: String,digest: String): Boolean = reads.live(keyed(users),key(user),token,digest)
   def tokens(owner: String): Vector[AccountToken] = reads.tokens(key(owner))
 
-private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit,creator: String => Boolean) extends StoreAuthReads(store),AuthTxn:
+private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit,creator: String => Boolean,author: String => Boolean)
+    extends StoreAuthReads(store),AuthTxn:
   import OwnerKeys.{exposed,key,keyed,stored}
   def initialize(): Unit = bringUp()
   def reconcile(users: Vector[AccountUser]): Unit = store.reconcile(keyed(users))
@@ -283,7 +285,7 @@ private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit
   def imperative(settings: Option[ImperativeSettings],declared: DeclaredDirectory,derived: Derived,clock: java.time.Clock): ImperativeAccounts =
     val sessions = store.sessions(() => directory(settings,declared),key)
     val history = new IdentityHistory:
-      def retained(username: String): Boolean = sessions.retained(username) || creator(username)
+      def retained(username: String): Boolean = sessions.retained(username) || creator(username) || author(username)
     store.imperativeOver(settings,declared,sessions,history,derived,clock)
   def indexingPreferences(policy: IndexingPolicy): IndexingPreferences = store.indexing(IndexingService.Manure,policy)
   def loginReplacing(users: Vector[AccountUser],login: String,password: String,derived: Derived,previous: Option[String]): AccountLogin =
