@@ -1,6 +1,4 @@
-# Current generated haystack.api.Failure JSON shape. Transport failures are NOT
-# wrapped in the retired Node { error: ... } envelope. The proxy codec check
-# decodes this using the real current Baboon TypeScript codec.
+# MCP's existing proxy-level transport failure. First-party API outages have no payload.
 { }:
 {
   unavailableJson = builtins.toJSON {

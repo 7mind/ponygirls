@@ -753,7 +753,9 @@ export class BinTools {
     }
 
     static readF64(reader: BaboonBinReader): number {
-        return reader.readF64();
+        const value = reader.readF64();
+        if (!Number.isFinite(value)) throw new BaboonDecoderFailure("invalid UEBA F64");
+        return value;
     }
 
     static readDecimal(reader: BaboonBinReader): BaboonDecimal {

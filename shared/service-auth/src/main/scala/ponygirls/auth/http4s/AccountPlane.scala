@@ -7,7 +7,7 @@ import io.circe.Json
 import java.net.URI
 import java.time.Duration
 import ponygirls.auth.sso.{SignInAnswer, SignInReturn, SignInStart, SignInStarted}
-import org.http4s.{Header, MediaType, Method, Request, Response, Status}
+import org.http4s.{Header, Method, Request, Response, Status}
 import org.http4s.dsl.io.*
 import org.typelevel.ci.CIString
 import org.typelevel.vault.Key
@@ -15,7 +15,7 @@ import ponygirls.auth.{AccountEvent, AccountFailure, AccountIssued, AccountJson,
   DeclarativeAccountService, ImperativeAccountApi, ImperativeSettings, IndexingAccountEndpoint, LoginAttempt, SignedIn}
 import ponygirls.auth.boundary.{BoundaryRefused, CredentialAccept, CredentialSelection, FlowCookie, OriginPolicy, Presented, PresentedCallback,
   PresentedHeaders, Refusal, SecureAttribute, SessionCookie, SessionCookies}
-import ponygirls.runtime.{CheckedIO, CheckedModule}
+import ponygirls.runtime.{CheckedIO, CheckedModule, UebaHttp}
 import scala.concurrent.duration.FiniteDuration
 
 /** A service's choices for its account plane. `current` is the configuration supplier of its transport decisions
@@ -25,7 +25,7 @@ final case class AccountPlaneSettings[S](
   origins: S => OriginPolicy,
   cookies: SessionCookies,
   cookieOrder: SecureAttribute,
-  /** A JSON response with the service's headers. */
+  /** A UebaHttp.projected response with the service's headers. */
   respond: (Status, Json) => Response[IO],
   /** The account failure code of an error; the plane sends a code the protocol does not know as `unavailable`. */
   failureCode: Throwable => String,
@@ -46,7 +46,7 @@ final case class AccountPlaneSettings[S](
 
 /** The account plane under `/api/account/v1` over http4s: the five endpoints of the account protocol (login, account
   * read, token issue and revoke, logout), the imperative and indexing dispatch, and the boundary they share — exactly
-  * one Host, at most one `Sec-Fetch-Site`, no query, `OriginPolicy.accountTransport`, bounded JSON bodies. A password
+  * one Host, at most one `Sec-Fetch-Site`, no query, `OriginPolicy.accountTransport`, bounded UEBA bodies. A password
   * sign-in, with imperative accounts on or off, passes the boundary, then the per-client sign-in window (a full one is
   * `429` with `Retry-After`, before the body is read), then its body is read, then its password is verified in the
   * credential gate (a full one is `503` with `Retry-After`). Session
@@ -77,14 +77,14 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
     }
     def bodyHeaders: CheckedIO[BoundaryRefused, Unit] = IO {
       if (r.uri.query.nonEmpty) Left(BoundaryRefused(Refusal.QueryParameters))
-      else if (!r.contentType.exists(_.mediaType == MediaType.application.json)) Left(BoundaryRefused(Refusal.JsonRequired))
+      else if (!UebaHttp.hasBodyType(r)) Left(BoundaryRefused(Refusal.OneContentTypeRequired))
       else if (r.contentLength.exists(_ > BodyLimit)) Left(BoundaryRefused(Refusal.BodyTooLarge))
       else Right(())
     }
     /** The body of a request whose headers `bodyHeaders` admitted. */
     def readBody: CheckedIO[BoundaryRefused | AccountFailure, Json] = r.body.take(BodyLimit.toLong + 1).compile.to(Array).timeout(settings.bodyTimeout).map { bytes =>
       if (bytes.length > BodyLimit) Left(BoundaryRefused(Refusal.BodyTooLarge))
-      else try Right(AccountJson.parseUtf8(bytes)) catch { case refused: AccountFailure => Left(refused) }
+      else try Right(AccountHttp.decode(r, bytes)) catch { case refused: AccountFailure => Left(refused) }
     }
     def emptyGet: CheckedIO[BoundaryRefused, Unit] = r.body.take(1).compile.last.timeout(settings.bodyTimeout).map { first =>
       if (first.nonEmpty || r.contentLength.exists(_ > 0)) Left(BoundaryRefused(Refusal.BodyOnGet)) else Right(())
@@ -174,7 +174,9 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
     else response.removeHeader(CacheControl).putHeaders(Header.Raw(CacheControl, NoStore))
 
   /** Every request under `/api/account/`. */
-  val routes: PartialFunction[Request[IO], IO[Response[IO]]] = account.andThen(_.map(noStore))
+  val routes: PartialFunction[Request[IO], IO[Response[IO]]] = {
+    case r if account.isDefinedAt(r) => AccountHttp.serve(r)(account(r).map(noStore))
+  }
   private def account: PartialFunction[Request[IO], IO[Response[IO]]] = {
     case r @ POST -> Root / "api" / "account" / "v1" / "login" => handled(flow.login(new Incoming(r)))
     case r @ GET -> Root / "api" / "account" / "v1" => handled(flow.account(new Incoming(r)))
