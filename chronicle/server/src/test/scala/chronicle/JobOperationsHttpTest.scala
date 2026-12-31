@@ -37,7 +37,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
   }
   private final class Fixture(val config: Config,val services: PostgresTestServices,app: HttpApp[IO],val clock: TestClock,val budget: JobBudget) {
     val auth=new Auth(services.database,config,budget,java.time.Clock.systemUTC())
-    def reply(request: Request[IO]): IO[Reply] = app.run(request).flatMap(r => r.as[String].map(Reply(r.status,_,r.headers)))
+    def reply(request: Request[IO]): IO[Reply] = app.run(request).flatMap(r => UebaClient.read(request,r).map(Reply(r.status,_,r.headers)))
     def send(request: Request[IO]): Reply = reply(request).unsafeRunSync()
     def login(owner: String): String = Fixtures.signIn(auth,LoginRequest(owner,"synthetic"))._2
     def account(method: Method,path: String,owner: String,cookie: String,body: String,extra: List[(String,String)]): Reply = {
@@ -58,9 +58,9 @@ class JobOperationsHttpTest extends munit.FunSuite {
       issued.json.hcursor.get[String]("secret").toOption.get
     }
     def revoke(owner: String,id: UUID): Unit = assertEquals(account(Method.POST,s"/tokens/$id/revoke",owner,login(owner),"{}",Nil).status,Status.Ok)
-    def jobRequest(secret: String,body: String): Request[IO] = Request[IO](Method.POST,Uri.unsafeFromString("/api/jobs/v1")).withEntity(body)
-      .putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $secret"),Header.Raw(CIString("Content-Type"),"application/json"))
-    def post(secret: String,envelope: ClientEnvelope): Reply = send(jobRequest(secret,Wire.encode(ClientEnvelope.codecJson,envelope).noSpaces))
+    def jobRequest(secret: String,body: Array[Byte]): Request[IO] = Request[IO](Method.POST,Uri.unsafeFromString("/api/jobs/v1")).withEntity(body)
+      .putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $secret"),UebaClient.accept,UebaClient.content)
+    def post(secret: String,envelope: ClientEnvelope): Reply = send(jobRequest(secret,ponygirls.wire.Ueba.encode(ClientEnvelope.codecUeba,envelope)))
     def operate(secret: String,operation: Operation): Reply = post(secret,ClientEnvelope(UUID.randomUUID(),operation))
     def result(reply: Reply): Result = { assertEquals(reply.status,Status.Ok,reply.body); Wire.decode(ServerEnvelope.codecJson,reply.json).result }
     /** A Failed job of the owner's new source (fence 7). */
@@ -184,11 +184,39 @@ class JobOperationsHttpTest extends munit.FunSuite {
     assertEquals(List(a1,a2,b1).map(f.job),List(("Queued",8L),("Queued",8L),("Failed",7L)))
   }}
 
+  test("legacy, ambiguous and malformed job requests cannot retry a job or consume its request id") { withFixture { f =>
+    val job=f.failed("a","legacy"); val (secret,_)=f.operator("a")
+    val value=ClientEnvelope(UUID.randomUUID(),Operation.RetryJob(job))
+    val encoded=UebaClient.frame(value)
+    val call=f.jobRequest(secret,encoded)
+    val json=Wire.encode(ClientEnvelope.codecJson,value).noSpaces
+    val legacy=call.withEntity(json).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
+    def refused(req: Request[IO],status: Status): Unit = {
+      val reply=f.send(req)
+      assertEquals((reply.status,reply.body),(status,""))
+      assertEquals(reply.headers.get(CIString("Cache-Control")).map(_.head.value),Some("no-store"))
+    }
+    refused(legacy.removeHeader(CIString("Accept")),Status.NotAcceptable)
+    refused(call.putHeaders(Header.Raw(CIString("Accept"),"*/*")),Status.NotAcceptable)
+    refused(call.withHeaders(Headers(call.headers.headers :+ UebaClient.accept)),Status.NotAcceptable)
+    refused(legacy,Status.UnsupportedMediaType)
+    refused(call.removeHeader(CIString("Content-Type")),Status.UnsupportedMediaType)
+    refused(call.putHeaders(Header.Raw(CIString("Content-Type"),UebaClient.media+"; charset=utf-8")),Status.UnsupportedMediaType)
+    refused(call.withHeaders(Headers(call.headers.headers :+ UebaClient.content)),Status.UnsupportedMediaType)
+    List(encoded.dropRight(1),encoded :+ 0.toByte,json.getBytes(java.nio.charset.StandardCharsets.UTF_8)).foreach { bytes =>
+      val reply=f.send(f.jobRequest(secret,bytes))
+      assertEquals((reply.status,Wire.decode(Failure.codecJson,reply.json).code),(Status.BadRequest,"invalid"))
+    }
+    assertEquals((f.job(job),f.receipts),(("Failed",7L),0))
+    assertEquals(f.result(f.send(call)),Result.Mutation(MutationReceipt(value.requestId,"RetryJob",Some(job))))
+    assertEquals((f.job(job),f.receipts),(("Queued",8L),1))
+  }}
+
   test("R-f S2: a token without OperateJobs is refused every job operation with today's bearer refusal, before its body is read") { withFixture { f =>
     val job=f.failed("a","a1")
     List("""["Read"]""","""["Ingest","Read","Raw"]""").map(f.token("a",_)).foreach { secret =>
       operations(job).foreach(operation => refused(f.operate(secret,operation)))
-      refused(f.send(f.jobRequest(secret,"").withBodyStream(fs2.Stream.raiseError[IO](new Exception("body must not be read")))))
+      refused(f.send(f.jobRequest(secret,Array.emptyByteArray).withBodyStream(fs2.Stream.raiseError[IO](new Exception("body must not be read")))))
     }
     assertEquals(f.job(job),("Failed",7L)); assertEquals(f.receipts,0)
   }}
@@ -230,12 +258,19 @@ class JobOperationsHttpTest extends munit.FunSuite {
     val origin=Header.Raw(CIString("Origin"),f.config.allowedOrigin)
     val host=Header.Raw(CIString("Host"),java.net.URI.create(f.config.allowedOrigin).getRawAuthority)
     val json=Header.Raw(CIString("Content-Type"),"application/json")
-    def answer(method: Method,path: String,body: String,token: String): Reply = f.send(Request[IO](method,Uri.unsafeFromString(path)).withEntity(body).putHeaders(bearer(token),origin,host,json))
+    def answer(method: Method,path: String,body: String,token: String): Reply = {
+      val base=Request[IO](method,Uri.unsafeFromString(path)).putHeaders(bearer(token),origin,host)
+      f.send(if(!UebaClient.domain(path)) base.withEntity(body).putHeaders(json)
+        else if(method==Method.POST) base.withEntity(Array.emptyByteArray).putHeaders(UebaClient.accept,UebaClient.content)
+        else base.putHeaders(UebaClient.accept))
+    }
     val ws=answer(Method.GET,"/api/ws","",secret)
     assertEquals((ws.status,ws.body),(Status.Forbidden,"""{"code":"forbidden","message":"browser cookie transport only"}"""))
     val accountRefusal="""{"error":{"code":"forbidden","message":"forbidden"}}"""
-    List(answer(Method.GET,Http.accountPrefix,"",secret),answer(Method.POST,Http.accountPrefix+"/tokens","""{"name":"x","scopes":["Read"]}""",secret),
-      answer(Method.GET,"/api/maintenance/v1/profile-switch","",secret)).foreach(reply => assertEquals((reply.status,reply.body),(Status.Forbidden,accountRefusal)))
+    List(answer(Method.GET,Http.accountPrefix,"",secret),answer(Method.POST,Http.accountPrefix+"/tokens","""{"name":"x","scopes":["Read"]}""",secret))
+      .foreach(reply => assertEquals((reply.status,reply.body),(Status.Forbidden,accountRefusal)))
+    val maintenance=answer(Method.GET,"/api/maintenance/v1/profile-switch","",secret)
+    assertEquals((maintenance.status,maintenance.json),(Status.Forbidden,Wire.parse(accountRefusal).hcursor.downField("error").focus.get))
     val raw=answer(Method.GET,s"/api/raw/${UUID.randomUUID()}","",secret)
     assertEquals((raw.status,raw.body),(Status.Forbidden,pinned))
     val progress=answer(Method.POST,"/api/collector/progress","{}",secret)
@@ -380,7 +415,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
   test("R-f S7: two tokens of one owner racing for its last slot get exactly one") { withFixture { f =>
     val (first,_)=f.operator("a"); val (second,_)=f.operator("a")
     f.result(f.operate(first,Operation.PreviewRetryFailed()))
-    def preview(secret: String): IO[Reply] = f.reply(f.jobRequest(secret,Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),Operation.PreviewRetryFailed())).noSpaces))
+    def preview(secret: String): IO[Reply] = f.reply(f.jobRequest(secret,UebaClient.frame(ClientEnvelope(UUID.randomUUID(),Operation.PreviewRetryFailed()))))
     f.clock.barrier=Some(new CyclicBarrier(2))
     val (one,other)=try (preview(first),preview(second)).parTupled.unsafeRunSync() finally f.clock.barrier=None
     assertEquals(List(one.status,other.status).map(_.code).sorted,List(200,429))

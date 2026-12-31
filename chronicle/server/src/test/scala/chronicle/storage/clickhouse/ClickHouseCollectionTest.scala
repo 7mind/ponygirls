@@ -372,8 +372,8 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
     val wire = new McpTestWire(protocol)
     val record = new OperationRecord(quiet, cats.effect.Clock[IO])
     val request = revision(identity(), 0, List("m0" -> "arrives beside a collection pass"))
-    val post = Request[IO](Method.POST, Uri.unsafeFromString("/api/ingest")).withEntity(chronicle.Wire.encode(IngestRequest.codecJson, request).noSpaces)
-      .putHeaders(Header.Raw(CIString("Authorization"), s"Bearer $token"))
+    val post = Request[IO](Method.POST, Uri.unsafeFromString("/api/ingest")).withEntity(ponygirls.wire.Ueba.encode(IngestRequest.codecUeba, request))
+      .putHeaders(chronicle.UebaClient.accept,chronicle.UebaClient.content,Header.Raw(CIString("Authorization"), s"Bearer $token"))
     val before = blocks.get()
     val receipt = (for {
       tools <- Resource.eval(McpTestFixtures.ordinaryTools)
@@ -389,7 +389,7 @@ final class ClickHouseCollectionTest extends munit.FunSuite with SessionReadsFix
     } yield http.routes(ws, plane).orNotFound).use { routes =>
       IO(armed.set(true)) *> routes(post).flatMap { response =>
         assertEquals(response.status, Status.Ok)
-        response.as[String].map(body => chronicle.Wire.decode(IngestReceipt.codecJson, chronicle.Wire.parse(body)))
+        response.body.compile.to(Array).map(chronicle.UebaClient.decode(IngestReceipt.codecUeba,_))
       }
     }.unsafeRunSync()
     assert(!armed.get())

@@ -29,8 +29,8 @@ class NulIngestionTest extends munit.FunSuite {
             val raw=io.circe.Json.obj("id"->io.circe.Json.fromString("u"),"text"->io.circe.Json.fromString(text)).noSpaces+"\n"
             val request=base.copy(digest=Wire.hash(raw),messages=List(Message("u",None,"user",text,None,0)),files=List(RawFile("session.jsonl",Wire.hash(raw),raw)))
             def post(r: IngestRequest,token: String): IO[(Status,String)] = {
-              val req=Request[IO](Method.POST,Uri.unsafeFromString(s"http://127.0.0.1:${server.address.getPort}/api/ingest")).withEntity(Wire.encode(IngestRequest.codecJson,r).noSpaces).putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $token"),Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Connection"),"close"))
-              client.run(req).use(out => out.as[String].map(out.status -> _))
+              val req=Request[IO](Method.POST,Uri.unsafeFromString(s"http://127.0.0.1:${server.address.getPort}/api/ingest")).withEntity(ponygirls.wire.Ueba.encode(IngestRequest.codecUeba,r)).putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $token"),UebaClient.accept,UebaClient.content,Header.Raw(CIString("Connection"),"close"))
+              client.run(req).use(out => UebaClient.read(req,out).map(out.status -> _))
             }
             for {
               token <- IO.blocking {

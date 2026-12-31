@@ -4,7 +4,6 @@ import chronicle.api.*
 import io.circe.Json
 import java.time.Instant
 import java.util.UUID
-import java.nio.charset.StandardCharsets.UTF_8
 
 class McpTestWireTest extends munit.FunSuite {
   private val protocol=new VersionedWire
@@ -38,21 +37,23 @@ class McpTestWireTest extends munit.FunSuite {
       assertEquals(dto.failure,Some(Failure("sanitized","fixed failure")))
       wire.supportedVersions.foreach { version =>
         val encoded=wire.encode(ServerEnvelope(requestId,wire.snapshot(domain)),version)
-        assertEquals(wire.bytes(domain),encoded.noSpaces.getBytes(UTF_8).length.toLong)
-        assertEquals(Wire.decode(ServerEnvelope.codecJson,encoded).result,wire.snapshot(domain))
+        assertEquals(wire.bytes(domain),encoded.length.toLong)
+        assertEquals(UebaClient.server(encoded).result,wire.snapshot(domain))
       }
     }
   }
 
   test("BA: exact full Result plus ServerEnvelope payload admits48KiB and rejects the next byte") {
     val empty=snapshot("",McpRunState.Failed)
-    val overhead=wire.bytes(empty).toInt
+    // Size with a three-byte UTF-8 length prefix, as at the page boundary.
+    val sample=32768
+    val overhead=wire.bytes(snapshot("x"*sample,McpRunState.Failed)).toInt-sample
     val exact=empty.copy(events=List(McpRunEvent(Long.MaxValue,now,McpRunItem.Response(Int.MaxValue,Int.MaxValue,"x"*(McpRunLimits.pageBytes-overhead)))))
     assertEquals(wire.bytes(exact),McpRunLimits.pageBytes.toLong)
     val excessive=exact.copy(events=List(McpRunEvent(Long.MaxValue,now,McpRunItem.Response(Int.MaxValue,Int.MaxValue,"x"*(McpRunLimits.pageBytes-overhead+1)))))
     wire.supportedVersions.foreach { version =>
-      val json=wire.encode(ServerEnvelope(requestId,wire.snapshot(exact)),version)
-      assertEquals(json.noSpaces.getBytes(UTF_8).length,McpRunLimits.pageBytes)
+      val frame=wire.encode(ServerEnvelope(requestId,wire.snapshot(exact)),version)
+      assertEquals(frame.length,McpRunLimits.pageBytes)
       assertEquals(intercept[DomainError](wire.encode(ServerEnvelope(requestId,wire.snapshot(excessive)),version)).code,"mcp-page-invariant")
     }
   }
@@ -67,13 +68,13 @@ class McpTestWireTest extends munit.FunSuite {
     assertEquals(dto.maximumOutputTokens,65536)
     assertEquals(dto.reasoningPolicy,"max")
     assertEquals(dto.limits,McpTestLimits(McpRunLimits.maximumRounds,McpRunLimits.maximumToolCalls,16384,65536,131072,524288,1048576,256,49152,900,600))
-    val oversized=domain.copy(tools=List(tools.head.copy(description="\u0085"*10000)))
+    val oversized=domain.copy(tools=List(tools.head.copy(description="\u0085"*25000)))
     wire.supportedVersions.foreach { version =>
       val encoded=wire.encode(ServerEnvelope(requestId,wire.catalog(domain)),version)
-      assert(JsonUtf8Size(encoded)<=McpRunLimits.pageBytes)
-      assertEquals(Wire.decode(ServerEnvelope.codecJson,encoded).result,wire.catalog(domain))
+      assert(encoded.length<=McpRunLimits.pageBytes)
+      assertEquals(UebaClient.server(encoded).result,wire.catalog(domain))
       assertEquals(intercept[DomainError](wire.encode(ServerEnvelope(requestId,wire.catalog(oversized)),version)).code,"mcp-catalog-limit")
     }
-    assertEquals(wire.catalog(oversized).result.tools.head.description.length,10000)
+    assertEquals(wire.catalog(oversized).result.tools.head.description.length,25000)
   }
 }

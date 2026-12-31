@@ -75,26 +75,17 @@ final class OperationRecordHttpTest extends munit.FunSuite {
             val auth=new Auth(services.database,config); val (_,secret)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
             val token=auth.mutate(auth.browser(secret),ClientEnvelope(UUID.randomUUID(),Operation.MintToken("operation record",List(Scope.Read)))).asInstanceOf[Result.Token].result.secret.get
             val client=HttpClient.newHttpClient(); val inbox=new LinkedBlockingQueue[ServerEnvelope]()
-            val listener=new WebSocket.Listener {
-              private val frame=new java.lang.StringBuilder()
-              override def onOpen(socket: WebSocket): Unit=socket.request(1)
-              override def onText(socket: WebSocket,part: CharSequence,last: Boolean): CompletionStage[?] = {
-                frame.append(part)
-                if(last) {
-                  val message=Wire.decode(ServerEnvelope.codecJson,Wire.parse(frame.toString)); frame.setLength(0)
-                  message.result match {
-                    case Result.Ping(nonce) => socket.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(message.requestId,Operation.Pong(nonce))).noSpaces,true)
-                    case _ => inbox.offer(message)
-                  }
-                }
-                socket.request(1); CompletableFuture.completedFuture(null)
+            val listener=new UebaClient.Listener {
+              def message(socket: WebSocket,value: ServerEnvelope,bytes: Array[Byte]): Unit = value.result match {
+                case Result.Ping(nonce) => UebaClient.send(socket,ClientEnvelope(value.requestId,Operation.Pong(nonce)))
+                case _ => inbox.offer(value)
               }
             }
             val socket=client.newWebSocketBuilder().header("Origin",config.allowedOrigin).header("Cookie",s"chronicle_session=$secret")
               .buildAsync(URI.create(s"ws://127.0.0.1:${server.address.getPort}/api/ws"),listener).get(waitSeconds,TimeUnit.SECONDS)
             def send(operation: Operation): UUID = {
               val id=UUID.randomUUID()
-              socket.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(id,operation)).noSpaces,true).get(waitSeconds,TimeUnit.SECONDS)
+              UebaClient.send(socket,ClientEnvelope(id,operation)).get(waitSeconds,TimeUnit.SECONDS)
               id
             }
             def receive(): ServerEnvelope = { val reply=inbox.poll(waitSeconds,TimeUnit.SECONDS); assert(reply!=null,"WebSocket response required"); reply }

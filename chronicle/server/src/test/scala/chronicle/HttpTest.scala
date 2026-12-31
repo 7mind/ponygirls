@@ -35,26 +35,17 @@ class HttpTest extends munit.FunSuite {
               val (_,secret)=Fixtures.signIn(new Auth(s.database,c),LoginRequest("a","synthetic"))
               val jclient=JClient.newHttpClient(); val inbox=new LinkedBlockingQueue[ServerEnvelope]()
               val closed=new CompletableFuture[Int](); val pings=new java.util.concurrent.atomic.AtomicInteger()
-              val listener=new WebSocket.Listener {
-                private val text=new java.lang.StringBuilder()
-                override def onOpen(ws: WebSocket): Unit=ws.request(1)
-                override def onText(ws: WebSocket,part: CharSequence,last: Boolean): CompletionStage[?] = {
-                  text.append(part)
-                  if(last) {
-                    val envelope=Wire.decode(ServerEnvelope.codecJson,Wire.parse(text.toString)); text.setLength(0)
-                    envelope.result match {
-                      case Result.Ping(nonce) => pings.incrementAndGet(); ws.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(envelope.requestId,Operation.Pong(nonce))).noSpaces,true)
-                      case _ => inbox.offer(envelope)
-                    }
-                  }
-                  ws.request(1); CompletableFuture.completedFuture(null)
+              val listener=new UebaClient.Listener {
+                def message(ws: WebSocket,envelope: ServerEnvelope,bytes: Array[Byte]): Unit = envelope.result match {
+                  case Result.Ping(nonce) => pings.incrementAndGet(); UebaClient.send(ws,ClientEnvelope(envelope.requestId,Operation.Pong(nonce)))
+                  case _ => inbox.offer(envelope)
                 }
                 override def onClose(ws: WebSocket,code: Int,reason: String): CompletionStage[?] = {
                   closed.complete(code); inbox.offer(ServerEnvelope(new UUID(0,0),Result.Error(Failure("transport-closed",code.toString)))); CompletableFuture.completedFuture(null)
                 }
               }
               val ws=jclient.newWebSocketBuilder().header("Origin",c.allowedOrigin).header("Cookie",s"chronicle_session=$secret").buildAsync(URI.create(s"ws://127.0.0.1:${server.address.getPort}/api/ws"),listener).get(10,TimeUnit.SECONDS)
-              def send(op: Operation): Unit= { ws.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),op)).noSpaces,true).get(10,TimeUnit.SECONDS); () }
+              def send(op: Operation): Unit= { UebaClient.send(ws,ClientEnvelope(UUID.randomUUID(),op)).get(10,TimeUnit.SECONDS); () }
               def receive(): Result= { val envelope=inbox.poll(25,TimeUnit.SECONDS); assert(envelope!=null,s"response missing; close=${closed.getNow(0)}"); envelope.result }
               try {
                 send(Operation.Hello(List("1.9.0"))); assert(receive().isInstanceOf[Result.Hello])
@@ -83,31 +74,32 @@ class HttpTest extends munit.FunSuite {
           EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => s.http.routes(ws,plane).orNotFound).build.use { server => IO.blocking {
             val (_,secret)=Fixtures.signIn(new Auth(s.database,c),LoginRequest("a","synthetic"))
             val jclient=JClient.newHttpClient(); val pings=new java.util.concurrent.atomic.AtomicInteger()
-            val sockets=List("hello-timeout","pong-timeout","malformed","version","oversized").map { mode =>
+            val sockets=List("hello-timeout","pong-timeout","malformed","version","oversized","text","trailing").map { mode =>
               val closed=new CompletableFuture[Int](); val connecting=System.nanoTime(); val closedAt=new java.util.concurrent.atomic.AtomicLong()
-              val listener=new WebSocket.Listener {
-                private val text=new java.lang.StringBuilder()
-                override def onOpen(ws: WebSocket): Unit=ws.request(1)
-                override def onText(ws: WebSocket,part: CharSequence,last: Boolean): CompletionStage[?] = {
-                  text.append(part)
-                  if(last) {
-                    val result=Wire.decode(ServerEnvelope.codecJson,Wire.parse(text.toString)).result; text.setLength(0)
-                    if(mode=="pong-timeout" && result.isInstanceOf[Result.Ping]) pings.incrementAndGet()
-                  }
-                  ws.request(1); CompletableFuture.completedFuture(null)
+              val listener=new UebaClient.Listener {
+                def message(ws: WebSocket,envelope: ServerEnvelope,bytes: Array[Byte]): Unit = {
+                  if(mode=="pong-timeout" && envelope.result.isInstanceOf[Result.Ping]) pings.incrementAndGet()
                 }
                 override def onClose(ws: WebSocket,code: Int,reason: String): CompletionStage[?] = { closedAt.set(System.nanoTime()); closed.complete(code); CompletableFuture.completedFuture(null) }
               }
               val ws=jclient.newWebSocketBuilder().header("Origin",c.allowedOrigin).header("Cookie",s"chronicle_session=$secret").buildAsync(URI.create(s"ws://127.0.0.1:${server.address.getPort}/api/ws"),listener).get(10,TimeUnit.SECONDS)
               if(mode!="hello-timeout") {
-                val payload=if(mode=="malformed") "{}" else if(mode=="oversized") " "*65537+Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),Operation.Hello(List("1.9.0")))).noSpaces else Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),Operation.Hello(List(if(mode=="version") "unsupported" else "1.9.0")))).noSpaces
-                ws.sendText(payload,true).get(10,TimeUnit.SECONDS)
+                val hello=ClientEnvelope(UUID.randomUUID(),Operation.Hello(List(if(mode=="version") "unsupported" else "1.9.0")))
+                val bytes=UebaClient.frame(hello)
+                def binary(data: Array[Byte],last: Boolean=true) = ws.sendBinary(java.nio.ByteBuffer.wrap(data),last).get(10,TimeUnit.SECONDS)
+                mode match {
+                  case "text" => ws.sendText(Wire.encode(ClientEnvelope.codecJson,hello).noSpaces,true).get(10,TimeUnit.SECONDS)
+                  case "malformed" => binary(Array.emptyByteArray)
+                  case "oversized" => binary(bytes,false); binary(new Array[Byte](65537-bytes.length))
+                  case "trailing" => binary(bytes :+ 0.toByte)
+                  case _ => binary(bytes.take(9),false); binary(bytes.drop(9))
+                }
               }
               (mode,ws,closed,() => (closedAt.get()-connecting).nanos)
             }
             try {
               val codes=sockets.map { case (mode,_,closed,_) => mode -> closed.get(40,TimeUnit.SECONDS) }.toMap
-              assertEquals(codes,Map("hello-timeout"->1013,"pong-timeout"->1013,"malformed"->4400,"version"->4406,"oversized"->4400))
+              assertEquals(codes,Map("hello-timeout"->1013,"pong-timeout"->1013,"malformed"->4400,"version"->4406,"oversized"->4400,"text"->4400,"trailing"->4400))
               assert(pings.get()>0,"the negotiated client must withhold an actual server Ping until expiry")
               val lived=sockets.map { case (mode,_,_,lived) => mode -> lived() }.toMap
               assert(lived("hello-timeout")>=ShortLiveness.hello,s"closed before the Hello wait expired: ${lived("hello-timeout")}")
@@ -131,8 +123,9 @@ class HttpTest extends munit.FunSuite {
           EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => s.http.routes(ws,plane).orNotFound).build.use { server =>
             val base=s"http://127.0.0.1:${server.address.getPort}"
             def post(path: String,payload: String,headers: List[(String,String)]): IO[(Status,String,Headers)] = {
-              val request=Request[IO](Method.POST,Uri.unsafeFromString(base+path)).withEntity(payload).putHeaders((List("Content-Type"->"application/json","Connection"->"close")++headers).map { case (k,v) => Header.Raw(CIString(k),v) }*)
-              client.run(request).use(r => r.as[String].map(body => (r.status,body,r.headers))).timeout(10.seconds)
+              val initial=Request[IO](Method.POST,Uri.unsafeFromString(base+path)).putHeaders((("Connection"->"close")::headers).map { case (k,v) => Header.Raw(CIString(k),v) }*)
+              val request=if(path=="/mcp") initial.withEntity(payload).putHeaders(Header.Raw(CIString("Content-Type"),"application/json")) else UebaClient.request(initial,payload)
+              client.run(request).use(r => UebaClient.read(request,r).map(body => (r.status,body,r.headers))).timeout(10.seconds)
             }
             for {
               denied <- post("/api/login",Wire.encode(LoginRequest.codecJson,LoginRequest("a","synthetic")).noSpaces,List("Origin"->"https://evil.invalid"))
@@ -149,26 +142,24 @@ class HttpTest extends munit.FunSuite {
               }
               _ <- IO.blocking {
                 val jclient=JClient.newHttpClient()
-                val inbox=new LinkedBlockingQueue[String]()
+                val inbox=new LinkedBlockingQueue[ServerEnvelope]()
                 val closed=new CompletableFuture[Int]()
-                val listener=new WebSocket.Listener {
-                  override def onOpen(ws: WebSocket): Unit = ws.request(1)
-                  override def onText(ws: WebSocket,text: CharSequence,last: Boolean): CompletionStage[?] = { inbox.offer(text.toString); ws.request(1); CompletableFuture.completedFuture(null) }
+                val listener=new UebaClient.Listener {
+                  def message(ws: WebSocket,value: ServerEnvelope,bytes: Array[Byte]): Unit = { inbox.offer(value); () }
                   override def onClose(ws: WebSocket,code: Int,reason: String): CompletionStage[?] = { closed.complete(code); CompletableFuture.completedFuture(null) }
                 }
                 val ws=jclient.newWebSocketBuilder().header("Origin",c.allowedOrigin).header("Cookie",cookie).buildAsync(URI.create(base.replace("http:","ws:")+"/api/ws"),listener).get(10,TimeUnit.SECONDS)
-                def receive(): ServerEnvelope = { val text=inbox.poll(10,TimeUnit.SECONDS); assert(text!=null); Wire.decode(ServerEnvelope.codecJson,Wire.parse(text)) }
+                def receive(): ServerEnvelope = { val message=inbox.poll(10,TimeUnit.SECONDS); assert(message!=null); message }
                 val hello=ClientEnvelope(UUID.randomUUID(),Operation.Hello(List("1.9.0")))
-                ws.sendText(Wire.encode(ClientEnvelope.codecJson,hello).noSpaces,true).get(10,TimeUnit.SECONDS)
+                UebaClient.send(ws,hello).get(10,TimeUnit.SECONDS)
                 assert(receive().result.isInstanceOf[Result.Hello])
                 val mint=ClientEnvelope(UUID.randomUUID(),Operation.MintToken("http-test",List(Scope.Read,Scope.Ingest)))
-                ws.sendText(Wire.encode(ClientEnvelope.codecJson,mint).noSpaces,true).get(10,TimeUnit.SECONDS)
+                UebaClient.send(ws,mint).get(10,TimeUnit.SECONDS)
                 val minted=receive().result.asInstanceOf[Result.Token].result
-                inbox.offer("TOKEN:"+minted.secret.get)
+                val secret=minted.secret.get
                 // Revocation is observed on the next operation of the SAME open socket.
                 s.database.transaction(x => Sql.exec(x,"DELETE FROM ponygirls_account_sessions WHERE owner='a'"))
-                ws.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),Operation.Whoami())).noSpaces,true).get(10,TimeUnit.SECONDS)
-                val secret=inbox.poll(10,TimeUnit.SECONDS).stripPrefix("TOKEN:")
+                UebaClient.send(ws,ClientEnvelope(UUID.randomUUID(),Operation.Whoami())).get(10,TimeUnit.SECONDS)
                 val response=receive().result.asInstanceOf[Result.Error]
                 assertEquals(response.failure.code,"unauthorized"); assertEquals(closed.get(10,TimeUnit.SECONDS),4401)
                 ws.abort(); jclient.close()

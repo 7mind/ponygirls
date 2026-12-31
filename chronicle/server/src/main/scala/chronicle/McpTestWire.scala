@@ -1,7 +1,6 @@
 package chronicle
 
 import chronicle.api.*
-import io.circe.Json
 import java.util.UUID
 
 final class McpTestWire(protocol: VersionedWire) extends McpRunPageEncoding {
@@ -31,16 +30,16 @@ final class McpTestWire(protocol: VersionedWire) extends McpRunPageEncoding {
       McpRunLimits.maximumTraceBytes,McpRunLimits.maximumEvents,McpRunLimits.pageBytes,McpRunLimits.deadlineSeconds,McpRunLimits.retentionSeconds),
     value.tools.map(tool => McpToolDefinition(tool.name,tool.description,tool.inputSchemaJson.noSpaces))))
 
-  def bytes(value: McpRunSnapshot): Long = JsonUtf8Size(protocol.encodeServer(Wire.versions.current,ServerEnvelope(sizingRequestId,snapshot(value))))
+  def bytes(value: McpRunSnapshot): Long = protocol.encodeServer(Wire.versions.current,ServerEnvelope(sizingRequestId,snapshot(value))).length.toLong
 
-  def encode(envelope: ServerEnvelope,version: String): Json = {
+  def encode(envelope: ServerEnvelope,version: String): Array[Byte] = {
     Check(supportedVersions.contains(version),"version-mismatch",versionRequirement)
-    val json=protocol.encodeServer(version,envelope)
+    val frame=protocol.encodeServer(version,envelope)
     val code=envelope.result match {
       case _: Result.McpTestTools => "mcp-catalog-limit"
       case _ => "mcp-page-invariant"
     }
-    Check(JsonUtf8Size(json)<=McpRunLimits.pageBytes,code,"complete MCP response frame exceeds byte limit")
-    json
+    Check(frame.length<=McpRunLimits.pageBytes,code,"complete MCP response frame exceeds byte limit")
+    frame
   }
 }

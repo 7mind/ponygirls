@@ -204,7 +204,7 @@ class ExpressionHintContextTest extends munit.FunSuite {
     val q=request("project:¦",archive,20)
     val r=index(values).hints("a",q)
     assert(r.truncated); assert(r.hints.nonEmpty && r.hints.size<20)
-    val bytes=Wire.encode(ServerEnvelope.codecJson,ServerEnvelope(new UUID(0,0),Result.ExpressionHints(r))).noSpaces.getBytes(UTF_8).length
+    val bytes=ponygirls.wire.Ueba.encode(ServerEnvelope.codecUeba,ServerEnvelope(new UUID(0,0),Result.ExpressionHints(r))).length
     assert(bytes<=48*1024)
     r.hints.foreach(hint => assert(values.contains(hint.label)))
     val over=hints("project:¦",archive,List("a"*513,"", "whole"))

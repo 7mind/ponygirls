@@ -1,5 +1,6 @@
 package chronicle
 
+import chronicle.api.{ProfileSwitchPreview,ProfileSwitchReceipt,ProfileSwitchRequest}
 import io.circe.Json
 import java.sql.Connection
 import java.util.UUID
@@ -12,27 +13,19 @@ private[chronicle] object OwnerProfileSwitch {
   val superseded = "profile-switch-superseded"
 
   final case class Preview(ownerId: String,currentProfile: String,targetProfile: String,selectionHash: String) {
-    def json: Json = Json.obj("ownerId" -> Json.fromString(ownerId),"actor" -> Json.fromString(AccountJson.actor(ownerId)),
-      "currentProfile" -> Json.fromString(currentProfile),"targetProfile" -> Json.fromString(targetProfile),
-      "selectionHash" -> Json.fromString(selectionHash),"backfillJobs" -> Json.fromInt(0))
+    def response: ProfileSwitchPreview = ProfileSwitchPreview(ownerId,AccountJson.actor(ownerId),currentProfile,targetProfile,selectionHash,0)
   }
   final case class Apply(requestId: UUID,targetProfile: String,selectionHash: String) {
     // A separate domain from the canonical Baboon operation encodings. The ID is the receipt key;
     // explicit confirmation (the only accepted value) remains part of the encoded payload.
     def digest: String = Wire.hash(Json.arr(Json.fromString(operation),Json.fromInt(1),Json.fromString(targetProfile),
       Json.fromString(selectionHash),Json.True).noSpaces)
-    def success: Json = Json.obj("requestId" -> Json.fromString(requestId.toString),"targetProfile" -> Json.fromString(targetProfile),
-      "backfillJobs" -> Json.fromInt(0))
+    def success: ProfileSwitchReceipt = ProfileSwitchReceipt(requestId,targetProfile,0)
   }
-  def decode(value: Json): Apply = {
-    def invalid = DomainError("invalid","invalid profile switch request")
-    def string(key: String): String = value.hcursor.get[String](key).fold(_ => throw invalid,identity)
-    if (!value.asObject.exists(_.keys.toSet == Set("requestId","targetProfile","selectionHash","confirm")) ||
-      !value.hcursor.get[Boolean]("confirm").contains(true)) throw invalid
-    val id=string("requestId"); val profile=string("targetProfile"); val hash=string("selectionHash")
-    if (!id.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}") ||
-      !profile.matches("[0-9a-f]{64}") || !hash.matches("[0-9a-f]{64}")) throw invalid
-    Apply(UUID.fromString(id),profile,hash)
+  def decode(value: ProfileSwitchRequest): Apply = {
+    Check(value.confirm && value.targetProfile.matches("[0-9a-f]{64}") && value.selectionHash.matches("[0-9a-f]{64}"),
+      "invalid","invalid profile switch request")
+    Apply(value.requestId,value.targetProfile,value.selectionHash)
   }
 
   private def plan(c: Connection,owner: String,current: OwnerTarget,catalog: IndexProfileCatalog): Preview = {

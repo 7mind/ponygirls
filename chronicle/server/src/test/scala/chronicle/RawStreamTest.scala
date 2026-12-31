@@ -19,7 +19,7 @@ final class RawStreamTest extends munit.FunSuite {
   private val window=7
   private final case class Answer(status: Status,headers: Map[String,String],chunks: List[Array[Byte]]) {
     def bytes: Array[Byte] = chunks.toArray.flatten
-    def code: String = Wire.decode(Failure.codecJson,Wire.parse(new String(bytes,UTF_8))).code
+    def code: String = UebaClient.decode(Failure.codecUeba,bytes).code
   }
   /** GET requests as a browser on the configured origin sends them, with the session cookie when given. */
   private final class Browser(app: HttpApp[IO],config: Config) {
@@ -27,7 +27,8 @@ final class RawStreamTest extends munit.FunSuite {
     def request(path: String,cookie: Option[String],headers: (String,String)*): Request[IO] = {
       val host="Host" -> java.net.URI.create(origin).getRawAuthority
       val sent=host::cookie.map(secret => "Cookie" -> s"chronicle_session=$secret").toList++headers
-      Request[IO](Method.GET,Uri.unsafeFromString(path)).putHeaders(sent.map((name,value) => Header.Raw(CIString(name),value))*)
+      val req=Request[IO](Method.GET,Uri.unsafeFromString(path)).putHeaders(sent.map((name,value) => Header.Raw(CIString(name),value))*)
+      if(UebaClient.download(req.uri.path.renderString)) req else req.putHeaders(UebaClient.accept)
     }
     def respond(request: Request[IO]): IO[Response[IO]] = app(request)
     def read(response: Response[IO]): IO[Answer] =
@@ -76,10 +77,10 @@ final class RawStreamTest extends munit.FunSuite {
         "Content-Disposition" -> s"""attachment; filename="chronicle-$id-r$revision-f0.jsonl"""","ETag" -> s""""sha256:$sha256"""",
         "Repr-Digest" -> s"sha-256=:${java.util.Base64.getEncoder.encodeToString(java.util.HexFormat.of().parseHex(sha256))}:",
         "Accept-Ranges" -> "bytes","Cache-Control" -> "no-store","X-Content-Type-Options" -> "nosniff"))
-      val manifest=Wire.decode(RawManifest.codecJson,Wire.parse(new String(client.get(s"/api/raw/$id/$revision",ok).unsafeRunSync().bytes,UTF_8)))
+      val manifest=UebaClient.decode(RawManifest.codecUeba,client.get(s"/api/raw/$id/$revision",ok).unsafeRunSync().bytes)
       assertEquals(manifest,RawManifest(id,revision,List(RawFileInfo(0,"session.jsonl",sha256,expected.length.toLong))))
     }
-    assertEquals(Wire.decode(RawManifest.codecJson,Wire.parse(new String(client.get(s"/api/raw/$id",ok).unsafeRunSync().bytes,UTF_8))).revision,3,"the head")
+    assertEquals(UebaClient.decode(RawManifest.codecUeba,client.get(s"/api/raw/$id",ok).unsafeRunSync().bytes).revision,3,"the head")
     val head=raw(graph.archive,id,3).head; val total=head.length; val etag=s""""sha256:${Wire.hash(contents(2).raw)}""""
     def ranged(range: String,headers: (String,String)*): Answer = client.get(s"/api/raw/$id/3/0",ok,(("Range" -> range)+:headers)*).unsafeRunSync()
     List(("bytes=5-40",5,41),("bytes=7-",7,total),("bytes=-10",total-10,total),(s"bytes=${total-3}-99999999999999999999",total-3,total),("BYTES=0-0",0,1)).foreach { (range,from,until) =>
@@ -98,7 +99,7 @@ final class RawStreamTest extends munit.FunSuite {
       .map(file => file.copy(sha256=Wire.hash(file.content)))
     val legacy=graph.archive.ingest("a",request(source(),0,contents(0)).copy(digest=Wire.hash(files.map(_.content).mkString),files=files)).sessionId
     graph.db.transaction(c => assertEquals(epochOf(c,legacy,1),None))
-    assertEquals(Wire.decode(RawManifest.codecJson,Wire.parse(new String(client.get(s"/api/raw/$legacy/1",ok).unsafeRunSync().bytes,UTF_8))).files,
+    assertEquals(UebaClient.decode(RawManifest.codecUeba,client.get(s"/api/raw/$legacy/1",ok).unsafeRunSync().bytes).files,
       files.zipWithIndex.map((file,index) => RawFileInfo(index,file.path,file.sha256,file.content.getBytes(UTF_8).length.toLong)))
     raw(graph.archive,legacy,1).zipWithIndex.foreach { (expected,index) =>
       val whole=client.get(s"/api/raw/$legacy/1/$index",ok).unsafeRunSync()
