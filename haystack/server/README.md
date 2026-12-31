@@ -61,6 +61,9 @@ original UUID and CAS revision. Do not retry with a fresh ID.
 `GET /api/v1/live` upgrades as before. Send and receive `LiveFrame` in binary WebSocket messages.
 Text is unsupported (1003); invalid binary pings close with 1007, incoming messages above 1,024
 bytes with 1009. Protocol ping/pong and session revocation are independent of this encoding.
+The account and Models endpoints use their own generated UEBA contracts with the same media type.
+Account mutations, including logout and token revocation, have a typed body (`EmptyRequest` when
+there are no fields). The provider's sign-in callback is a browser navigation, not an API call.
 `/mcp` remains the external JSON-RPC endpoint.
 
 Auth is reloaded every `authReloadMs` (100..60000); invalid replacement fails
@@ -288,8 +291,8 @@ names (the first; PostgreSQL takes the first by chunk id, which no order of the 
 
 The dashboard's page "Models" (the shared module `shared/models-web`) reads `GET /api/models/v1` and
 `GET /api/models/v1/history/<range>`, which the shared plane answers (`ponygirls.retrieval.ModelsPlane`;
-`shared/model-http/README.md` states the answer member by member). Neither is an operation of the generated
-contract. Haystack gives the plane its own admission, its own refusals and what it measured.
+`shared/model-http/README.md` states the answer member by member). These use the shared Models contract,
+not the Haystack domain DTOs. Haystack gives the plane its own admission, its own refusals and what it measured.
 
 - **Who reads.** Every signed-in user of the dashboard, and nobody else. The route takes its caller as every
   handler that waits does: the version, the host, no query, one credential and the rate limit first, then the read,

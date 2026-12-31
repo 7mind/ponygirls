@@ -10,6 +10,8 @@ import java.util.UUID
 import org.http4s.{Header, Headers, Method, Request, Response, Status, Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
+import ponygirls.auth.http4s.AccountWire
+import ponygirls.retrieval.{ModelsPlane, ModelsWire}
 import ponygirls.wire.Ueba
 
 /** Raw wire cases, independent of the test clients' JSON projections. The storage count includes refused CAS
@@ -79,6 +81,36 @@ final class UebaHttpTest extends ContractSuite {
       _ = assertEquals(saved.document.json, TestSupport.op(key, document = doc).documentCanonical)
       committed <- store.recordedWrites
     } yield assertEquals(committed, 1L) })
+  } }
+
+  test("shared routes reject old clients and use their own typed failures even when Models is not mounted") { directory { dir =>
+    val auth = Auth.load(passwordConfig(dir))
+    val path = "/api/account/v1/login"
+    val credentials = io.circe.Json.obj("login" -> io.circe.Json.fromString("alice"), "password" -> io.circe.Json.fromString(AlicePassword))
+    val login = Request[IO](Method.POST, Uri.unsafeFromString(path)).putHeaders(host, Header.Raw(CIString("Origin"), Secure))
+    val json = login.withEntity(credentials.noSpaces).putHeaders(Header.Raw(content.name, "application/json"))
+    val bytes = AccountWire.encodeRequest("POST", path, credentials)
+    val models = Request[IO](Method.GET, Uri.unsafeFromString(ModelsPlane.Root)).putHeaders(host)
+    run(MemoryStorageAdapter.store.use { store => for {
+      server <- ServerUnderTest.start(store, auth, imperative)
+      ws <- WebSocketBuilder2[IO]
+      send = server.http.routes(ws).orNotFound
+      _ <- send(json).flatMap(empty(_, Status.NotAcceptable))
+      _ <- send(json.putHeaders(accept)).flatMap(empty(_, Status.UnsupportedMediaType))
+      invalid <- send(login.withEntity(bytes :+ 1.toByte).putHeaders(accept, content))
+      _ = assertEquals(invalid.headers.get(CIString("Set-Cookie")), None)
+      rejected <- binary(invalid, Status.BadRequest)
+      error = AccountWire.decodeResponse("POST", path, invalid.status.code, rejected).fold(throw _, identity)
+      _ = assertEquals(error.hcursor.downField("error").get[String]("code").toOption, Some("invalid"))
+      signed <- send(login.withEntity(bytes).putHeaders(accept, content))
+      _ = assert(signed.headers.get(CIString("Set-Cookie")).nonEmpty)
+      result <- binary(signed, Status.Ok)
+      view = AccountWire.decodeResponse("POST", path, signed.status.code, result).fold(throw _, identity)
+      _ = assertEquals(view.hcursor.downField("user").get[String]("id").toOption, Some("alice"))
+      _ <- send(models).flatMap(empty(_, Status.NotAcceptable))
+      failure <- send(models.putHeaders(accept)).flatMap(binary(_, Status.NotFound))
+      refused = ModelsWire.decodeResponse(ModelsPlane.Root, Status.NotFound.code, failure).fold(throw _, identity)
+    } yield assertEquals(refused.hcursor.get[String]("code").toOption, Some("not-found")) })
   } }
 
   test("the bodyless logout cannot end a session without opt-in or with a body, including a stream of unknown length") { directory { dir =>

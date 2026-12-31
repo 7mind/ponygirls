@@ -4,6 +4,7 @@ import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import haystack.auth.{AuthFixtures, MainFixtures}
 import haystack.http.{ApiClient, Wire}
+import ponygirls.wire.Ueba
 import haystack.storage.{HaystackStorage, TestSupport}
 import io.circe.Json
 import java.net.URI
@@ -76,9 +77,11 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
     ApiClient.post(client, URI.create(s"http://127.0.0.1:$port$path"), JavaDuration.ofSeconds(30), AliceToken, body)
   /** A request without a credential, as nobody's browser sends it: the status and the code of the failure. */
   private def unasked(port: Int, path: String): (Int, String) = {
-    val answer = client.send(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(30)).header("Accept", "application/json").GET().build(),
-      HttpResponse.BodyHandlers.ofString())
-    answer.statusCode -> Wire.decode(api.Failure.codecJson, io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)).code
+    val answer = client.send(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(30)).header("Accept", Ueba.MediaType).GET().build(),
+      HttpResponse.BodyHandlers.ofByteArray())
+    assertEquals(answer.headers.firstValue("Content-Type").orElse(""), Ueba.MediaType)
+    val failure = ponygirls.retrieval.ModelsWire.decodeResponse(path, answer.statusCode, answer.body).fold(throw _, identity)
+    answer.statusCode -> Wire.decode(api.Failure.codecJson, failure).code
   }
   private def put(port: Int, key: String, title: String): Int =
     post(port, "/api/v1/put", Wire.encode(api.PutRequest.codecJson, api.PutRequest(key, api.DocumentPayload(TestSupport.doc(title)), 0, java.util.UUID.fromString(TestSupport.requestId()))))._1

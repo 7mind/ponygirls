@@ -6,6 +6,8 @@ import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.file.{Files, Path}
 import java.time.Duration as JavaDuration
 import ponygirls.auth.Secrets
+import ponygirls.auth.http4s.AccountWire
+import ponygirls.wire.Ueba
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -42,10 +44,13 @@ class ProviderSignInMainTest extends munit.FunSuite {
     val path = file(dir, own.foldLeft(base.mapObject(_.remove("database"))) { case (json, (member, value)) => set(json, member, value) })
     /** The status of a start at the provider, and where it sends the browser. */
     def start(): (Int, Option[String]) = {
-      val request = HttpRequest.newBuilder(URI.create(s"$origin/api/account/v1/sso/corp/start")).timeout(JavaDuration.ofSeconds(30))
-        .header("Content-Type", "application/json").header("Origin", origin).POST(HttpRequest.BodyPublishers.ofString("""{"returnTo":"/"}""")).build()
-      val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
-      answer.statusCode -> io.circe.parser.parse(answer.body).toOption.flatMap(_.hcursor.get[String]("location").toOption)
+      val route = "/api/account/v1/sso/corp/start"
+      val body = AccountWire.encodeRequest("POST", route, Json.obj("returnTo" -> text("/")))
+      val request = HttpRequest.newBuilder(URI.create(origin + route)).timeout(JavaDuration.ofSeconds(30))
+        .header("Accept", Ueba.MediaType).header("Content-Type", Ueba.MediaType).header("Origin", origin).POST(HttpRequest.BodyPublishers.ofByteArray(body)).build()
+      val answer = client.send(request, HttpResponse.BodyHandlers.ofByteArray())
+      assertEquals(answer.headers.firstValue("Content-Type").orElse(""), Ueba.MediaType)
+      answer.statusCode -> AccountWire.decodeResponse("POST", route, answer.statusCode, answer.body).fold(throw _, identity).hcursor.get[String]("location").toOption
     }
     def eventually(what: String, bound: FiniteDuration)(holds: => Boolean): Unit = {
       val deadline = System.nanoTime() + bound.toNanos

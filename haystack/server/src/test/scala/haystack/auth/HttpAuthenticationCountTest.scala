@@ -12,6 +12,8 @@ import org.http4s.{Header,Method,Request,Response,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.auth.{AccountJson,IndexingPolicy}
+import ponygirls.auth.http4s.AccountFrames
+import ponygirls.wire.Ueba
 
 /** How many times one request authenticates its caller, and what its access-log row says of the caller, through the
   * production routes over each storage. `AccountService` reads the configuration exactly once per account
@@ -41,8 +43,11 @@ abstract class HttpAuthenticationCountContract(adapter:StorageAdapter) extends C
     def observe(label:String,browser:Browser,method:Method,path:String,body:Option[String],headers:(String,String)*):IO[(Observed,Response[IO],String)]={
       val plain=Request[IO](method,Uri.unsafeFromString(path))
       val domain=ApiClient.domain(path) && path!="/api/v1/live"
-      val asked=if(domain) ApiClient.request(plain,body.map(parsed)) else body.fold(plain)(plain.withEntity(_))
-      val request=headers.foldLeft(asked)((r,header)=>r.putHeaders(Header.Raw(CIString(header._1),header._2)))
+      val account=path.startsWith("/api/account/")
+      val request=if(account) AccountFrames.request(method,path,body,headers*) else {
+        val asked=if(domain) ApiClient.request(plain,body.map(parsed)) else body.fold(plain)(plain.withEntity(_))
+        headers.foldLeft(asked)((r,header)=>r.putHeaders(Header.Raw(CIString(header._1),header._2)))
+      }
       IO {
         val output=new ByteArrayOutputStream();val original=System.out
         System.setOut(new PrintStream(output,true,UTF_8))
@@ -50,7 +55,8 @@ abstract class HttpAuthenticationCountContract(adapter:StorageAdapter) extends C
       }.bracket { (output,_)=>for {
         _<-IO(decisions.set(0))
         response<-http.routes(ws).orNotFound(request)
-        text<-if(domain) ApiClient.text(path,response) else if(path=="/api/v1/live")response.body.compile.drain.as("") else response.as[String]
+        text<-if(domain) ApiClient.text(path,response) else if(account) AccountFrames.result(request,response).map(_.noSpaces)
+          else if(path=="/api/v1/live")response.body.compile.drain.as("") else response.as[String]
         taken=decisions.get()
         row=rows(output) match {
           case Vector(one)=>one
@@ -113,11 +119,12 @@ abstract class HttpAuthenticationCountContract(adapter:StorageAdapter) extends C
       (live,_,_)<-s.observe("live upgrade",alice,Method.GET,"/api/v1/live",None,(Vector(HostHeader,OriginHeader,alice.cookie)++upgrade)*)
       (plain,_,_)<-s.observe("live without upgrade, refused before it authenticates",alice,Method.GET,"/api/v1/live",None,HostHeader,OriginHeader,alice.cookie)
       (account,_,_)<-s.observe("account",alice,Method.GET,"/api/account/v1",None,HostHeader,OriginHeader,alice.cookie)
-      (issue,_,issued)<-s.observe("account token issue",alice,Method.POST,"/api/account/v1/tokens",Some("""{"name":"counted","scopes":["api"]}"""),HostHeader,OriginHeader,JsonBody,alice.cookie,actor)
+      accountBody="Content-Type"->Ueba.MediaType
+      (issue,_,issued)<-s.observe("account token issue",alice,Method.POST,"/api/account/v1/tokens",Some("""{"name":"counted","scopes":["api"]}"""),HostHeader,OriginHeader,accountBody,alice.cookie,actor)
       tokenId=parsed(issued).hcursor.downField("token").get[String]("id").fold(throw _,identity)
-      (revoke,_,_)<-s.observe("account token revoke",alice,Method.POST,s"/api/account/v1/tokens/$tokenId/revoke",Some("{}"),HostHeader,OriginHeader,JsonBody,alice.cookie,actor)
-      (logout,_,_)<-s.observe("account logout",alice,Method.POST,"/api/account/v1/logout",Some("{}"),HostHeader,OriginHeader,JsonBody,alice.cookie,actor)
-      (login,signedIn,_)<-s.observe("account login",alice,Method.POST,"/api/account/v1/login",Some(s"""{"login":"alice","password":"$AlicePassword"}"""),HostHeader,OriginHeader,JsonBody)
+      (revoke,_,_)<-s.observe("account token revoke",alice,Method.POST,s"/api/account/v1/tokens/$tokenId/revoke",Some("{}"),HostHeader,OriginHeader,accountBody,alice.cookie,actor)
+      (logout,_,_)<-s.observe("account logout",alice,Method.POST,"/api/account/v1/logout",Some("{}"),HostHeader,OriginHeader,accountBody,alice.cookie,actor)
+      (login,signedIn,_)<-s.observe("account login",alice,Method.POST,"/api/account/v1/login",Some(s"""{"login":"alice","password":"$AlicePassword"}"""),HostHeader,OriginHeader,accountBody)
       secret=signedIn.headers.get(CIString("Set-Cookie")).map(_.head.value).getOrElse(fail("session cookie expected")).takeWhile(_!=';').dropWhile(_!='=').drop(1)
       second<-s.browser(secret)
       (legacy,_,_)<-s.observe("legacy logout",second,Method.POST,"/api/v1/logout",None,HostHeader,OriginHeader,second.cookie)

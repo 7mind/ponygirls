@@ -144,11 +144,12 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
         http=server.http
         ws<-WebSocketBuilder2[IO]
         entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
-        body=Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits(input.getBytes(java.nio.charset.StandardCharsets.UTF_8)).covary[IO]
+        path="/api/account/v1/tokens"
+        body=Stream.eval(entered.complete(())).drain ++ Stream.eval(release.get).drain ++ Stream.emits(ponygirls.auth.http4s.AccountFrames.bytes("POST",path,input)).covary[IO]
         // The second cookie is the one a plain-HTTP authority of the same host would have set; it is no session.
         cookies="__Host-haystack="+signed.session.secret+(if(change==OtherCookieAndStoreFails)"; haystack-dev="+AliceSession else "")
         storeFails=store.loseSessions
-        request=Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/tokens")).withBodyStream(body).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Cookie"),cookies),Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor("alice")),Header.Raw(CIString("Content-Type"),"application/json"))
+        request=Request[IO](Method.POST,Uri.unsafeFromString(path)).withBodyStream(body).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Cookie"),cookies),Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor("alice")),ApiClient.accept,ApiClient.contentType)
         fiber<-http.routes(ws).orNotFound(request).start
         _<-entered.get.timeout(2.seconds)
         _<-change match {
