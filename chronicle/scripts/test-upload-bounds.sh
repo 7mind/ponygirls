@@ -43,8 +43,9 @@
 #   D  a 2 MB session grows by six appends while its jobs run (stub annotation delay 1 s per window) and ends indexed at
 #      its head; jobs and windows spent; stage l5 (D′): annotation calls at most the head's windows plus two per later
 #      complete job, the first publication a root and every later one incremental. ≤ 30 min.
-#   E  gate O (scripts/test-main-collector.sh) against this tree's server, heaps bounded and the server probed; then the raw
-#      read compatibility (scripts/test-raw-compat.sh: BASE_CLI of 66fce48e) on the same database. ≤ 15 min.
+#   E  gate O (scripts/test-main-collector.sh): old collector refused, current collector delivers its spool, both heaps
+#      bounded and the server probed. Then raw reads and old CLI rejection (scripts/test-raw-compat.sh: BASE_CLI of
+#      66fce48e) on the same database. ≤ 15 min.
 #   H  (stage l5) a 1 GiB session indexed as a root, then 10 appends of +0.5 % each published incrementally: per revision rows
 #      written, every generation-table write and model call bounded by the addition and the passage open at the cut, WAL,
 #      lag and writes not growing across the versions; then the head republished twice as a root (RetryJob,
@@ -92,7 +93,7 @@
 #
 # For H the command above also takes UPLOAD_BOUNDS_STAGE=l5 (the leg is of that stage), UPLOAD_BOUNDS_FORM=piece or text,
 # and the wrapper's --child-timeout-seconds=86400 (the leg ran 13 h 30 min at its own size).
-# MAIN_COLLECTOR and BASE_CLI are needed by E only, CHRONICLE_COLLECTOR by A, B, D, G and H; without
+# MAIN_COLLECTOR and BASE_CLI are needed by E only, CHRONICLE_COLLECTOR by every leg; without
 # CHRONICLE_WEB_ROOT and CHRONICLE_CHROMIUM the dashboard download of A and B is `not run`. UPLOAD_BOUNDS_FORM=piece|text is
 # H's stored form (above; required, no default); A, B and E are of the form piece and refuse text, D and G state no form
 # and refuse any; the form is in the run's summary. UPLOAD_BOUNDS_STAGE=prefix
@@ -114,6 +115,6 @@ case $1 in
      : "${BASE_CLI:?set BASE_CLI to the chronicle CLI built from 66fce48e (test-raw-compat.sh)}" ;;
   H) : "${UPLOAD_BOUNDS_FORM:?set UPLOAD_BOUNDS_FORM to piece or text, the stored form of the embedding space that the leg runs in (no default)}" ;;
 esac
-[[ $1 == E ]] || : "${CHRONICLE_COLLECTOR:?set CHRONICLE_COLLECTOR to the chronicle-collector package built from this tree}"
+: "${CHRONICLE_COLLECTOR:?set CHRONICLE_COLLECTOR to the chronicle-collector package built from this tree}"
 cd "$(dirname "$0")/../.."
 exec python3 chronicle/scripts/upload-bounds.py "$1"

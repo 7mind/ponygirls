@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Old-client check (gate O of docs/drafts/20261120-1201-append-only-ingest-spec.md, §8 and §11): the collector built
-# from main 0aedcfa8, unmodified, uploads synthetic Pi sessions through /api/ingest to a server built from this tree (a
-# new session, an append, a rewrite, and a session above the server's body bound), this tree's CLI reads every
-# revision back exactly, and while an upload attempt of the session is live its next revision meets 409 upload-busy
-# (the old collector's cas-conflict). On demand, from the repository root:
+# Gate O, old client → UEBA cutover: main 0aedcfa8's unmodified collector is refused before any write. Upgrade the
+# binary on the same spool, retry that request through /api/ingest, append, rewrite and exceed the server body bound.
+# This tree's CLI reads every revision back exactly. While an upload attempt of the session is live its next revision
+# meets 409 upload-busy (the whole collector's cas-conflict). On demand, from the repository root with Node 24:
 #
 #   CHRONICLE_SERVER="$(nix build --no-link --print-out-paths .#chronicle.nativeArtifact)/libexec/chronicle-server" \
 #   MAIN_COLLECTOR="$(nix build --no-link --print-out-paths "git+file://$PWD?rev=0aedcfa8bcdbfd93610ba63b3836384240538b83#chronicle-collector")/bin/chronicle-collector" \
+#   CHRONICLE_COLLECTOR="$(nix build --no-link --print-out-paths .#chronicle-collector)/bin/chronicle-collector" \
 #   CHRONICLE_CLI="$(nix build --no-link --print-out-paths .#chronicle-cli)/bin/chronicle" \
 #   "$(nix build --no-link --print-out-paths .#service-test-fixture-tools)/bin/with-service-postgres" \
 #     bash chronicle/scripts/test-main-collector.sh
@@ -16,15 +16,19 @@
 set -euo pipefail
 : "${CHRONICLE_SERVER:?set CHRONICLE_SERVER to the server executable built from this tree}"
 : "${MAIN_COLLECTOR:?set MAIN_COLLECTOR to the chronicle-collector executable built from main 0aedcfa8}"
+: "${CHRONICLE_COLLECTOR:?set CHRONICLE_COLLECTOR to the chronicle-collector executable built from this tree}"
 : "${CHRONICLE_CLI:?set CHRONICLE_CLI to the chronicle CLI built from this tree}"
 : "${PONYGIRLS_OWNED_FIXTURE_ROOT:?run via the owned with-service-postgres wrapper}"
 cd "$(dirname "$0")/../.."
 exec python3 -c "$(cat <<'PY'
-import hashlib, json, os, re, secrets, signal, socket, subprocess, tempfile, time, urllib.error, urllib.request, uuid
+import contextlib, hashlib, json, os, re, secrets, signal, socket, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.request, uuid
 from pathlib import Path
+sys.path.insert(0, str(Path('scripts').resolve()))
+from ueba_fixture import MEDIA_TYPE, UebaFixture
 
 SERVER = Path(os.environ['CHRONICLE_SERVER']).resolve(strict=True)
-COLLECTOR = Path(os.environ['MAIN_COLLECTOR']).resolve(strict=True)
+OLD_COLLECTOR = Path(os.environ['MAIN_COLLECTOR']).resolve(strict=True)
+COLLECTOR = Path(os.environ['CHRONICLE_COLLECTOR']).resolve(strict=True)
 CLI = Path(os.environ['CHRONICLE_CLI']).resolve(strict=True)
 OWNED = Path(os.environ['PONYGIRLS_OWNED_FIXTURE_ROOT']).resolve(strict=True)
 assert (OWNED / '.owned-test-only').read_text() == 'ponygirls-owned-test-v1\n'
@@ -80,7 +84,7 @@ def messages(records):
 
 def main():
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(prefix='chronicle-gate-o-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='chronicle-gate-o-') as temporary, contextlib.closing(UebaFixture()) as codec:
         root = Path(temporary)
         env = {k: v for k, v in os.environ.items() if not k.startswith('CHRONICLE_') and k not in ('NODE_OPTIONS', 'NODE_PATH')}
         env.update(HOME=str(root / 'home'))
@@ -105,9 +109,9 @@ def main():
         (root / 'server.json').write_text(json.dumps(config))
         sessions = root / 'home/.pi/agent/sessions' / PROJECT
         sessions.mkdir(parents=True)
-        (root / 'collector.json').write_text(json.dumps(dict(enabled=True, endpoint=origin, tokenFile=str(root / 'collector-token'),
-                                                             stateDir=str(root / 'collector-state'), homeDir=str(root / 'home'),
-                                                             discoverYolo=False, quietMs=0)))
+        settings = dict(enabled=True, endpoint=origin, tokenFile=str(root / 'collector-token'), stateDir=str(root / 'collector-state'),
+                        homeDir=str(root / 'home'), discoverYolo=False, quietMs=0)
+        (root / 'collector.json').write_text(json.dumps(settings))
         log = (root / 'server.log').open('x')
         server = subprocess.Popen([str(SERVER), 'serve-standby', str(root / 'server.json')], env=env, stdin=subprocess.DEVNULL,
                                   stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -116,22 +120,23 @@ def main():
             while True:
                 assert server.poll() is None, 'the server exited during start'
                 try:
-                    with urllib.request.urlopen(origin + '/api/versions', timeout=1) as response:
-                        if response.status == 200:
+                    probe = urllib.request.Request(origin + '/api/versions', headers={'Accept': MEDIA_TYPE})
+                    with urllib.request.urlopen(probe, timeout=1) as response:
+                        if response.status == 200 and response.headers.get('Content-Type') == MEDIA_TYPE:
                             break
                 except OSError:
                     pass
                 assert time.monotonic() < deadline, 'server readiness'
                 time.sleep(0.1)
 
-            def collect(expected):
-                result = subprocess.run([str(COLLECTOR), '--config', str(root / 'collector.json'), '--once'], env=env, stdin=subprocess.DEVNULL,
+            def collect(expected, binary=COLLECTOR):
+                result = subprocess.run([str(binary), '--config', str(root / 'collector.json'), '--once'], env=env, stdin=subprocess.DEVNULL,
                                         capture_output=True, text=True, timeout=120)
                 assert result.returncode == expected, f'collector --once exit {result.returncode}: {result.stdout} {result.stderr}'
                 return json.loads(result.stdout.strip().splitlines()[-1])
 
-            def status():
-                result = subprocess.run([str(COLLECTOR), '--config', str(root / 'collector.json'), '--status', '--json'], env=env,
+            def status(binary=COLLECTOR):
+                result = subprocess.run([str(binary), '--config', str(root / 'collector.json'), '--status', '--json'], env=env,
                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True)
                 return json.loads(result.stdout)
 
@@ -141,9 +146,9 @@ def main():
                 assert result.returncode == 0 and result.stderr == '', f'chronicle {args[0]}: exit {result.returncode}: {result.stderr}'
                 return json.loads(result.stdout)
 
-            def uploaded_once(counters, label):
+            def uploaded_once(counters, label, enqueued=1):
                 check(label + ': --once uploads one revision, no failure, nothing left queued',
-                      counters['enqueued'] == 1 and counters['uploaded'] == 1 and all(counters[k] == 0 for k in ('uploadFailures', 'quarantined', 'pending', 'stopped', 'conflicts')),
+                      counters['enqueued'] == enqueued and counters['uploaded'] == 1 and all(counters[k] == 0 for k in ('uploadFailures', 'quarantined', 'pending', 'stopped', 'conflicts')),
                       counters)
 
             def revisions(session):
@@ -154,8 +159,51 @@ def main():
                      pi_message('a1', 'u1', 'assistant', 'first answer, Σ and 🙂', 2), pi_message('u2', 'a1', 'user', 'second question', 3)]
             appended = first + [pi_message('a2', 'u2', 'assistant', 'second answer', 4), pi_message('u3', 'a2', 'user', 'third question with the gate needle', 5)]
             rewritten = [first[0], pi_message('u1', 'gate-o-a', 'user', 'first question, rewritten by compaction', 1)] + appended[2:]
-            history = []
-            for label, records in (('new session', first), ('appended lines', appended), ('rewrite', rewritten)):
+            path.write_text(content(first), encoding='utf-8')
+            refused = collect(1, OLD_COLLECTOR)
+            before = status(OLD_COLLECTOR)
+            queue = before['queue']
+            check('old client rejected, exactly one stopped snapshot retained',
+                  refused['enqueued'] == refused['stopped'] == refused['uploadFailures'] == 1 and refused['uploaded'] == 0
+                  and len(queue) == 1 and queue[0]['status'] == 'stopped' and queue[0]['error'] == 'protocol-rejected', refused)
+            request_id = queue[0]['requestId']
+
+            def stored():
+                path = root / 'collector-state/spool.sqlite'
+                with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+                    return json.loads(db.execute("SELECT value FROM kv WHERE bucket='pending' AND key=?", (request_id,)).fetchone()[0])
+
+            old = stored()
+            payload = old['payload'].encode()
+            check('old client kept the original bytes and digest', old['payloadDigest'] == hashlib.sha256(payload).hexdigest()
+                  and json.loads(payload)['files'][0]['content'] == content(first) and json.loads(payload)['requestId'] == request_id)
+            token = (root / 'collector-token').read_text().strip()
+            for accept, expected in (('*/*', 406), (MEDIA_TYPE, 415)):
+                request = urllib.request.Request(origin + '/api/ingest', method='POST', data=payload,
+                                                 headers={'Authorization': f'Bearer {token}', 'Accept': accept, 'Content-Type': 'application/json'})
+                try:
+                    with urllib.request.urlopen(request, timeout=30):
+                        raise AssertionError('old client accepted')
+                except urllib.error.HTTPError as error:
+                    with error:
+                        check(f'legacy request: HTTP {expected}, no representation, no store',
+                              error.code == expected and not error.read(1) and 'no-store' in error.headers.get('Cache-Control', ''), error.code)
+            check('no legacy ingest, receipt or progress write', all(sql(f"SELECT count(*) FROM {table} WHERE owner='alice'") == [['0']]
+                  for table in ('ch_sources', 'ch_ingest_receipts', 'ch_collector_progress')))
+            # Keep the existing identity, policy, source, payload and expected revision. Only the new binary understands
+            # uploadProtocol. Whole mode retains the single-request body bound and live-attempt conflict checks below.
+            (root / 'collector.json').write_text(json.dumps(dict(settings, uploadProtocol='whole')))
+            check('upgrade keeps the stopped request and namespace', status()['namespace'] == before['namespace'] and stored() == old)
+            subprocess.run([str(COLLECTOR), '--config', str(root / 'collector.json'), '--retry', request_id, '--json'], env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=60)
+            retried = stored()
+            check('retry preserves the original binding', retried['status'] == 'pending' and all(retried[k] == old[k] for k in
+                  ('requestId', 'payload', 'payloadDigest', 'policyDigest', 'sourceKey', 'sourceDigest', 'expectedRevision')))
+            uploaded_once(collect(0), 'new session from the old spool', enqueued=0)
+            check('UEBA delivery commits the original request once',
+                  sql("SELECT request_id FROM ch_ingest_receipts WHERE owner='alice'") == [[request_id]] and status()['queue'] == [])
+            history = [first]
+            for label, records in (('appended lines', appended), ('rewrite', rewritten)):
                 path.write_text(content(records), encoding='utf-8')
                 uploaded_once(collect(0), label)
                 history.append(records)
@@ -195,23 +243,24 @@ def main():
             check('a session above the server body bound: one upload failure, stopped, the rest unchanged',
                   counters['uploadFailures'] == 1 and counters['stopped'] == 1 and counters['uploaded'] == 0 and counters['unchanged'] == 1, counters)
             queue = status()['queue']
-            check('the old collector stops it as protocol-rejected (413), unchanged behaviour',
-                  len(queue) == 1 and queue[0]['status'] == 'stopped' and queue[0]['error'] == 'protocol-rejected', queue)
+            check('the collector stops it as server-payload-too-large (413)',
+                  len(queue) == 1 and queue[0]['status'] == 'stopped' and queue[0]['error'] == 'server-payload-too-large', queue)
             check('the server stored nothing for it', sql("SELECT count(*) FROM ch_sources WHERE owner='alice'") == [['1']])
             check('the earlier session is unchanged', revisions(session) == layout)
 
-            # While an upload attempt of the same source is live, /api/ingest answers 409 upload-busy: the old collector
+            # While an upload attempt of the same source is live, /api/ingest answers 409 upload-busy: whole mode
             # keeps the revision as its own conflict, nothing is stored, and the attempt can still be aborted.
-            token = (root / 'collector-token').read_text().strip()
-
             def api(method, path, body=None):
-                request = urllib.request.Request(origin + path, method=method, data=None if body is None else json.dumps(body).encode(),
-                                                 headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'})
-                try:
-                    with urllib.request.urlopen(request, timeout=30) as response:
-                        return response.status, json.loads(response.read())
-                except urllib.error.HTTPError as error:
-                    return error.code, json.loads(error.read())
+                headers = {'Authorization': f'Bearer {token}', 'Accept': MEDIA_TYPE}
+                if body is not None:
+                    headers['Content-Type'] = MEDIA_TYPE
+                request = urllib.request.Request(origin + path, method=method, headers=headers,
+                                                 data=None if body is None else codec.encode('chronicle', 'UploadOpen', body))
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    assert response.headers.get('Content-Type') == MEDIA_TYPE
+                    data = response.read(65_537)
+                    assert len(data) <= 65_536
+                    return response.status, codec.decode('chronicle', 'UploadLimits' if method == 'GET' else 'UploadState', data)
 
             status_code, limits = api('GET', '/api/ingest/uploads')
             check('the upload capability probe answers the limits', status_code == 200 and int(limits['maxPartBytes']) == 8 * 1024 * 1024, limits)
@@ -225,10 +274,10 @@ def main():
             check('an upload attempt of the session opens', status_code == 200 and opened['phase'] == 'Open', opened)
             path.write_text(content(rewritten + [pi_message('a3', 'u3', 'assistant', 'answer while an upload is live', 6)]), encoding='utf-8')
             counters = collect(1)
-            check('the old collector meets the live upload: one upload failure, one conflict, nothing uploaded',
+            check('whole mode meets the live upload: one upload failure, one conflict, nothing uploaded',
                   counters['uploadFailures'] == 1 and counters['conflicts'] == 1 and counters['uploaded'] == 0, counters)
             entries = [entry for entry in status()['queue'] if entry['status'] == 'conflict']
-            check('the 409 upload-busy is the old collector\'s cas-conflict', len(entries) == 1 and entries[0]['error'] == 'cas-conflict', entries)
+            check('the 409 upload-busy is the whole collector\'s cas-conflict', len(entries) == 1 and entries[0]['error'] == 'cas-conflict', entries)
             check('nothing was stored for it', revisions(session) == layout and sql("SELECT revision FROM ch_sources WHERE id=:'arg0'", session) == [['3']])
             status_code, aborted = api('POST', f"/api/ingest/uploads/{opened['uploadId']}/abort")
             check('the attempt aborts', status_code == 200 and aborted['phase'] == 'Aborted', aborted)
@@ -246,7 +295,7 @@ def main():
                     server.wait(timeout=5)
             log.close()
     print(json.dumps(dict(status='passed', checks=len(checks), server=str(SERVER), serverSha256=digest(SERVER), collector=str(COLLECTOR),
-                          cli=str(CLI))), flush=True)
+                          oldCollector=str(OLD_COLLECTOR), cli=str(CLI))), flush=True)
 
 
 main()
