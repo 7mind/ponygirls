@@ -17,6 +17,7 @@ import assert from 'node:assert/strict';
 import { createHmac, randomBytes } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { UEBA_MEDIA_TYPE, decodeAccountResponse, encodeAccountRequest } from '../../account-ueba.js';
 
 const STEP_SECONDS = 30;
 const DIGITS = 6;
@@ -41,7 +42,8 @@ const PASSWORD_LOCK_SECONDS = 60;
 // The least validity left for the code secured in step g2 when it is submitted.
 const CODE_SUBMIT_MARGIN_SECONDS = 5;
 // What the page sends with every account request (account-client.js ACCOUNT_REQUEST_HEADERS).
-const ACCOUNT_REQUEST_HEADERS = { Accept: 'application/json', 'X-Account-Request': '1', 'X-Account-Scopes': 'all' };
+const ACCOUNT_REQUEST_HEADERS = { Accept: UEBA_MEDIA_TYPE, 'X-Account-Request': '1', 'X-Account-Scopes': 'all' };
+const LOGIN_PATH = '/api/account/v1/login';
 // 32 random bytes, base64url without padding (design §4.4).
 const ENROLLMENT_CODE = /^[A-Za-z0-9_-]{43}$/;
 const ALICE = 'alice';
@@ -274,9 +276,22 @@ export async function runAccountFlow({ baseUrl, service, admin, browserType, lau
 
   // An authenticated API call of the service with a bearer token: the one state no page shows.
   const tokenProbe = {
-    haystack: token => fetch(`${baseUrl}/api/v1/whoami`, { headers: { 'X-Haystack-Version': '1.0.0', ...(token === null ? {} : { Authorization: `Bearer ${token}` }) } }),
-    manure: token => fetch(`${baseUrl}/api/current`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token === null ? {} : { Authorization: `Bearer ${token}` }) },
-      body: JSON.stringify({ requestId: crypto.randomUUID(), apiVersion: '1.0.0', command: { Whoami: {} } }) }),
+    haystack: token => fetch(`${baseUrl}/api/v1/whoami`, { headers: { Accept: UEBA_MEDIA_TYPE, 'X-Haystack-Version': '1.0.0', ...(token === null ? {} : { Authorization: `Bearer ${token}` }) } }),
+    // Use the dashboard's command codec but never its browser session: the probe is of the bearer alone.
+    manure: (token, page) => page.evaluate(async token => {
+      const api = await import('/current-protocol.js');
+      let status;
+      const bearer = async (path, init) => {
+        const headers = new Headers(init.headers);
+        if (token !== null) headers.set('Authorization', `Bearer ${token}`);
+        const response = await fetch(path, { ...init, headers, credentials: 'omit' });
+        status = response.status;
+        return response;
+      };
+      try { await api.request(bearer, api.whoami()); }
+      catch (error) { if (status !== 401 || error.status !== status) throw error; }
+      return { status };
+    }, token),
     chronicle: token => fetch(`${baseUrl}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...(token === null ? {} : { Authorization: `Bearer ${token}` }) },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) })
   }[service];
@@ -414,7 +429,7 @@ export async function runAccountFlow({ baseUrl, service, admin, browserType, lau
     });
 
     await step('d. recovery with the authenticator ends other sessions and keeps API tokens', async () => {
-      assert.equal((await tokenProbe(null)).status, 401, 'the API refuses a request without a token');
+      assert.equal((await tokenProbe(null, aliceLaptop)).status, 401, 'the API refuses a request without a token');
       const aliceTablet = await device(alice);
       await openSignedOut(aliceTablet);
       await loginCard(aliceTablet).getByRole('link', { name: 'Forgot password?', exact: true }).click();
@@ -432,7 +447,7 @@ export async function runAccountFlow({ baseUrl, service, admin, browserType, lau
       // The new password is accepted: the code step follows (a wrong password ends at the generic failure).
       await submitLogin(aliceLaptop, ALICE, passwords.aliceRecovered);
       await aliceLaptop.locator('form[data-account-login-totp]').waitFor();
-      const probe = await tokenProbe(apiToken);
+      const probe = await tokenProbe(apiToken, aliceLaptop);
       assert.equal(probe.status, 200, 'an API token minted before recovery still works');
     });
 
@@ -560,18 +575,20 @@ export async function runAccountFlow({ baseUrl, service, admin, browserType, lau
       const stranger = await device(person('stranger'));
       await openSignedOut(stranger);
       const secured = await securedCode(ALICE, keys.alice, PASSWORD_LOCK_SECONDS, 'a code for opening the password lock');
-      const { answers, lastAnswerAt } = await stranger.evaluate(async ({ login, password, attempts, headers }) => {
-        const answers = [];
+      const request = encodeAccountRequest('POST', LOGIN_PATH, { login: ALICE, password: newPassword() });
+      const { frames, lastAnswerAt } = await stranger.evaluate(async ({ path, bytes, attempts, headers }) => {
+        const frames = [];
         let lastAnswerAt = null;
         for (let index = 0; index < attempts; index++) {
-          const response = await fetch('/api/account/v1/login', { method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-            headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ login, password }) });
+          const response = await fetch(path, { method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+            headers: { ...headers, 'Content-Type': headers.Accept }, body: Uint8Array.from(bytes) });
           lastAnswerAt = Date.now();
-          const body = await response.json().catch(() => null);
-          answers.push([response.status, body !== null && typeof body.error === 'object' && body.error !== null ? body.error.code : null, response.headers.has('Retry-After')]);
+          if (response.headers.get('Content-Type') !== headers.Accept) throw new Error('Unexpected account response type');
+          frames.push([response.status, Array.from(new Uint8Array(await response.arrayBuffer())), response.headers.has('Retry-After')]);
         }
-        return { answers, lastAnswerAt };
-      }, { login: ALICE, password: newPassword(), attempts: PASSWORD_LOCK_FAILURES, headers: ACCOUNT_REQUEST_HEADERS });
+        return { frames, lastAnswerAt };
+      }, { path: LOGIN_PATH, bytes: Array.from(request), attempts: PASSWORD_LOCK_FAILURES, headers: ACCOUNT_REQUEST_HEADERS });
+      const answers = frames.map(([status, bytes, wait]) => [status, decodeAccountResponse('POST', LOGIN_PATH, status, Uint8Array.from(bytes)).error?.code, wait]);
       assert.deepEqual(answers, answers.map(() => [401, 'unauthorized', false]), 'every refused sign-in of the stranger is the ordinary refusal');
 
       await rejectedLogin(aliceKiosk, ALICE, passwords.aliceReset);
