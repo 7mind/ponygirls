@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
+import { ack, readIngest, sendReceipt } from './fixtures/chronicle-http.mjs';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,12 +26,11 @@ async function fixture(t) {
   const pi = { events: { emit() {} }, appendEntry() {} };
   const controller = new HistorianController(pi, preferences, ctx, () => {});
   const server = createServer(async (req, res) => {
-    let payload = ''; for await (const chunk of req) payload += chunk;
-    const parsed = JSON.parse(payload); received.push(parsed);
+    const { request } = await readIngest(req); received.push(request);
     const status = statuses.shift();
     if (status === HOLD) return;
     if (status !== undefined) { res.statusCode = status; res.end(); return; }
-    res.end(JSON.stringify({ requestId: parsed.requestId, revision: parsed.expectedRevision + 1, sessionId: '00000000-0000-4000-8000-000000000001', jobId: '00000000-0000-4000-8000-000000000002' }));
+    sendReceipt(res, ack(request));
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(async () => { await controller.dispose(); await new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }); rmSync(directory, { recursive: true, force: true }); });

@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
+import { ack, readIngest, sendReceipt } from './fixtures/chronicle-http.mjs';
 import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -160,9 +161,8 @@ test('with an index that throws at every call, capture, the worker\'s commit and
   scriptedWorker(t);
   const received = [];
   const server = createServer(async (request, response) => {
-    let payload = ''; for await (const chunk of request) payload += chunk;
-    const parsed = JSON.parse(payload); received.push(parsed);
-    response.end(JSON.stringify({ requestId: parsed.requestId, revision: parsed.expectedRevision + 1, sessionId: '00000000-0000-4000-8000-000000000001', jobId: '00000000-0000-4000-8000-000000000002' }));
+    const { request: parsed } = await readIngest(request); received.push(parsed);
+    sendReceipt(response, ack(parsed));
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
+import { ack, readIngest, sendReceipt } from './fixtures/chronicle-http.mjs';
 import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -44,9 +45,8 @@ async function fixture(t) {
   const chronicle = new ChroniclePreferences(join(agentDir, 'historian-chronicle.json'));
   const received = [], statuses = [], held = [], controllers = [], attempts = [], state = { trusted: true };
   const server = createServer(async (req, res) => {
-    let payload = ''; for await (const chunk of req) payload += chunk;
-    const parsed = JSON.parse(payload); received.push(parsed);
-    const acknowledge = () => res.end(JSON.stringify({ requestId: parsed.requestId, revision: parsed.expectedRevision + 1, sessionId: '00000000-0000-4000-8000-000000000001', jobId: '00000000-0000-4000-8000-000000000002' }));
+    const { request } = await readIngest(req); received.push(request);
+    const acknowledge = () => sendReceipt(res, ack(request));
     const status = statuses.shift();
     if (status === HOLD) held.push(acknowledge);
     else if (status !== undefined) { res.statusCode = status; res.end(); }

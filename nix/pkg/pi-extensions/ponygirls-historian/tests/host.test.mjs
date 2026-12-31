@@ -13,6 +13,7 @@ import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { digest } from '../src/evidence.ts';
 import { JournalStore } from '../src/store.ts';
 import { journalAnswer } from './fixtures/journal-answer.ts';
+import { ack, readIngest, sendReceipt } from './fixtures/chronicle-http.mjs';
 
 const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const SHARED_SETTINGS_RELEASE_DELAY_MS = 200;
@@ -148,9 +149,8 @@ test('real Pi: OFF aborts a running worker and prevents its publication; pending
 test('real Pi: Chronicle upload switched on by its own command uploads only new summaries and survives reload without backfill', { timeout: 20000 }, async t => {
   const f = await fixture(t), received = [];
   const server = createServer(async (req, res) => {
-    let body = ''; for await (const chunk of req) body += chunk;
-    const payload = JSON.parse(body); received.push(payload);
-    res.end(JSON.stringify({ requestId: payload.requestId, sessionId: '00000000-0000-4000-8000-000000000001', revision: payload.expectedRevision + 1, jobId: '00000000-0000-4000-8000-000000000002' }));
+    const { request } = await readIngest(req); received.push(request);
+    sendReceipt(res, ack(request));
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));

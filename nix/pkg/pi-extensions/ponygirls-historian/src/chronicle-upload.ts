@@ -1,14 +1,14 @@
 import { constants, openSync, closeSync, fstatSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { IngestRequest, IngestRequest_JsonCodec } from '@ponygirls/chronicle-api/chronicle/api/IngestRequest.js';
-import { IngestReceipt_JsonCodec } from '@ponygirls/chronicle-api/chronicle/api/IngestReceipt.js';
+import { IngestRequest } from '@ponygirls/chronicle-api/chronicle/api/IngestRequest.js';
+import { IngestReceipt } from '@ponygirls/chronicle-api/chronicle/api/IngestReceipt.js';
 import { SourceIdentity } from '@ponygirls/chronicle-api/chronicle/api/SourceIdentity.js';
 import { SourceFormat } from '@ponygirls/chronicle-api/chronicle/api/SourceFormat.js';
 import { Completion } from '@ponygirls/chronicle-api/chronicle/api/Completion.js';
 import { Metadata } from '@ponygirls/chronicle-api/chronicle/api/Metadata.js';
 import { Message } from '@ponygirls/chronicle-api/chronicle/api/Message.js';
 import { RawFile } from '@ponygirls/chronicle-api/chronicle/api/RawFile.js';
-import { BaboonCodecContext } from '@ponygirls/chronicle-api/BaboonSharedRuntime.js';
+import { BaboonCodecContext, decodeUeba, encodeUeba, UEBA_MEDIA_TYPE } from '@ponygirls/chronicle-api/BaboonSharedRuntime.js';
 import { digest } from './evidence.ts';
 import { chronicleTarget, summaryText, type ChronicleBinding, type ChroniclePending, type ChronicleReceipt } from './chronicle-model.ts';
 import { chronicleDestinationComplete, type ChroniclePreferencesValue } from './chronicle-preferences.ts';
@@ -80,6 +80,7 @@ export function enabledChronicleBinding(settings: ChroniclePreferencesValue, upl
   if (binding === null) throw new ChronicleFailure(UPLOAD_BINDING_REQUIRED);
   return binding;
 }
+/** Immutable outbox representation. An earlier build may already have prepared this request or lost its ACK. */
 export function encodeSummary(pending: ChroniclePending): string {
   const document = pending.document, episode = document.episode;
   const content = `${JSON.stringify(document)}\n`;
@@ -89,7 +90,7 @@ export function encodeSummary(pending: ChroniclePending): string {
     new Metadata(episode.title, document.project, undefined, undefined, undefined, undefined, 'Historian', `${document.generator.provider}/${document.generator.model}`, episode.recordedAt, episode.recordedAt, ['historian-summary']),
     [new Message('episode', undefined, 'historian', summaryText(document), episode.recordedAt, 0)],
     [new RawFile('episode.jsonl', digest(content), content)]);
-  const payload = JSON.stringify(IngestRequest_JsonCodec.instance.encode(BaboonCodecContext.Default, request));
+  const payload = JSON.stringify(IngestRequest.jsonCodec().encode(BaboonCodecContext.Default, request));
   if (Buffer.byteLength(payload) > MAX_PAYLOAD_BYTES) throw new ChronicleFailure('payload-too-large');
   return payload;
 }
@@ -100,14 +101,24 @@ export class HttpChronicleTransport implements ChronicleTransport {
   async send(binding: ChronicleBinding, payload: string, signal: AbortSignal): Promise<ChronicleReceipt> {
     const token = tokenFromFile(binding.tokenFile);
     if (digest(token) !== binding.tokenHash) throw new ChronicleFailure('credential-changed');
+    // Project the exact prepared DTO, never regenerate the summary from a possibly newer renderer.
+    if (Buffer.byteLength(payload) > MAX_PAYLOAD_BYTES) throw new ChronicleFailure('payload-too-large');
+    let body: Uint8Array<ArrayBuffer>;
     try {
-      const response = await fetch(binding.endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: payload,
+      const request = IngestRequest.jsonCodec().decode(BaboonCodecContext.Default, JSON.parse(payload) as unknown);
+      body = encodeUeba(IngestRequest.binCodec(), request);
+    } catch { throw new ChronicleFailure('protocol-rejected'); }
+    if (body.byteLength > MAX_PAYLOAD_BYTES) throw new ChronicleFailure('payload-too-large');
+    try {
+      const response = await fetch(binding.endpoint, { method: 'POST', headers: { Accept: UEBA_MEDIA_TYPE, 'Content-Type': UEBA_MEDIA_TYPE, Authorization: `Bearer ${token}` }, body,
         redirect: 'manual', signal: AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]) });
       if (!response.ok) {
         if (response.body !== null) await response.body.cancel();
         throw new ChronicleFailure(response.status === 409 ? 'cas-conflict' : response.status === 401 || response.status === 403 ? 'unauthorized' : response.status === 408 || response.status === 429 || response.status >= 500 ? `http-${response.status}` : 'protocol-rejected');
       }
-      if (response.body === null) throw new ChronicleFailure('invalid-receipt');
+      if (response.body === null || response.headers.get('Content-Type')?.toLowerCase() !== UEBA_MEDIA_TYPE) {
+        await response.body?.cancel(); throw new ChronicleFailure('invalid-receipt');
+      }
       const reader = response.body.getReader(); const chunks: Uint8Array[] = []; let size = 0;
       for (;;) {
         const result = await reader.read(); if (result.done) break;
@@ -115,10 +126,8 @@ export class HttpChronicleTransport implements ChronicleTransport {
         if (size > MAX_RECEIPT_BYTES) { await reader.cancel(); throw new ChronicleFailure('receipt-too-large'); }
         chunks.push(result.value);
       }
-      try {
-        const json: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
-        return IngestReceipt_JsonCodec.instance.decode(BaboonCodecContext.Default, json);
-      } catch { throw new ChronicleFailure('invalid-receipt'); }
+      try { return decodeUeba(IngestReceipt.binCodec(), Buffer.concat(chunks, size)); }
+      catch { throw new ChronicleFailure('invalid-receipt'); }
     } catch (error) { throw error instanceof ChronicleFailure ? error : new ChronicleFailure('network-failed'); }
   }
 }
