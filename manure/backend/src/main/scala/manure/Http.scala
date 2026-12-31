@@ -14,7 +14,8 @@ import java.util.UUID
 import scala.concurrent.duration.*
 import ponygirls.auth.{AccountEvent,AccountFailure,AccountJson,AccountReply,AccountScopes,ClientAddress,ImperativeAccountApi,IndexingAccountEndpoint,PersistentCookie}
 import ponygirls.auth.boundary.{CallbackQuery,FlowCookie,PresentedCallback}
-import ponygirls.auth.http4s.AccountReplies
+import ponygirls.auth.http4s.{AccountHttp,AccountReplies,AccountWire}
+import ponygirls.retrieval.ModelsHttp
 import ponygirls.runtime.{CheckedIO,UebaHttp}
 import ponygirls.wire.Ueba
 
@@ -129,11 +130,9 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
       raw("Cache-Control","no-store"))
       .putHeaders(raw("Referrer-Policy",response.headers.headers.find(_.name == CIString("Referrer-Policy")).map(_.value).getOrElse("no-referrer")))
     if content && !base.headers.headers.exists(_.name == CIString("Content-Security-Policy")) then base.putHeaders(raw("Content-Security-Policy","frame-ancestors 'none'; base-uri 'none'; form-action 'self'")) else base
-  private def json(value: io.circe.Json,status: Int = 200): Response[IO] =
-    Response[IO](Status.fromInt(status).getOrElse(Status.InternalServerError)).withEntity(value.noSpaces)
-      .putHeaders(raw("Content-Type","application/json"))
+  private def httpStatus(status: Int): Status = Status.fromInt(status).getOrElse(Status.InternalServerError)
   private def envelope(id: UUID,result: wire.Result,status: Int = 200): Response[IO] =
-    UebaHttp.response(Status.fromInt(status).getOrElse(Status.InternalServerError),wire.ServerEnvelope.codecUeba,wire.ServerEnvelope(id,result))
+    UebaHttp.response(httpStatus(status),wire.ServerEnvelope.codecUeba,wire.ServerEnvelope(id,result))
   private def failure(id: UUID,error: Throwable,model: Boolean = false): Response[IO] =
     val (code,reason) = error match
       case d: DomainError => (d.code,d.reason)
@@ -141,11 +140,9 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
       case _ => ("unavailable",None)
     val result = CurrentWire.error(code,reason)
     val status = CurrentWire.status(code)
-    val response = if model then json(CurrentWire.encode(wire.ServerEnvelope.codecJson,wire.ServerEnvelope(id,result)),status)
+    val response = if model then UebaHttp.projected(httpStatus(status),CurrentWire.encode(wire.ServerEnvelope.codecJson,wire.ServerEnvelope(id,result)))
       else envelope(id,result,status)
     if Set("unavailable","rate-limited","session-limit")(code) then response.putHeaders(raw("Retry-After","5")) else response
-  private def earlyFailure(req: Request[IO],error: Throwable): Response[IO] =
-    if accountPath(req) then planeAnswer(accountFailure(error)) else failure(new UUID(0L,0L),error,model = modelsPath(req))
   private def body(req: Request[IO],cap: Int): IO[Array[Byte]] = IO {
     Require(header(req,"Transfer-Encoding").isEmpty, "bad-envelope")
     header(req,"Content-Length").foreach { value =>
@@ -195,20 +192,20 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
       case "tls-required" => "forbidden"
       case "config" => "unavailable"
       case _ => code
-    json(AccountJson.failure(normalized),if normalized == "conflict" then 409 else CurrentWire.status(normalized))
+    UebaHttp.projected(if normalized == "conflict" then Status.Conflict else httpStatus(CurrentWire.status(normalized)),AccountJson.failure(normalized))
   private def accountActors(req: Request[IO]): Vector[String] =
     req.headers.headers.filter(_.name == CIString("X-Account-Actor")).map(_.value).toVector
-  private def accountJson(req: Request[IO]): IO[io.circe.Json] =
-    IO(Require(header(req,"Content-Type").exists(_.split(";",2)(0).trim == "application/json"), "bad-envelope")) *>
-      body(req,math.min(AccountJson.maxBodyBytes,config.limits.maxRequestBodyBytes)).map(AccountJson.parseUtf8)
-  /** Empty exactly when the request carried no body bytes. */
-  private def optionalAccountJson(req: Request[IO]): IO[Option[io.circe.Json]] =
-    body(req,math.min(AccountJson.maxBodyBytes,config.limits.maxRequestBodyBytes)).flatMap { bytes =>
-      if bytes.isEmpty then IO.pure(None)
-      else IO {
-        Require(header(req,"Content-Type").exists(_.split(";",2)(0).trim == "application/json"), "bad-envelope")
-        val opaqueTarget = req.method == Method.POST && req.uri.path.renderString == accountPrefix + IndexingAccountEndpoint.SetOverride.path
-        Some(if opaqueTarget then AccountJson.parseOpaqueIndexingTargetUtf8(bytes) else AccountJson.parseUtf8(bytes))
+  private def accountBody(req: Request[IO]): IO[io.circe.Json] =
+    IO(Require(UebaHttp.hasBodyType(req), "bad-envelope")) *>
+      body(req,math.min(AccountJson.maxBodyBytes,config.limits.maxRequestBodyBytes)).map(AccountHttp.decode(req,_))
+  /** Only the target id of an indexing override permits the opaque ids of Manure accounts. */
+  private def optionalAccountBody(req: Request[IO]): IO[Option[io.circe.Json]] =
+    body(req,math.min(AccountJson.maxBodyBytes,config.limits.maxRequestBodyBytes)).map { bytes =>
+      Option.when(bytes.nonEmpty) {
+        Require(UebaHttp.hasBodyType(req), "bad-envelope")
+        if req.method == Method.POST && req.uri.path.renderString == accountPrefix + IndexingAccountEndpoint.SetOverride.path then
+          AccountWire.decodeOpaqueIndexingTarget(bytes).fold(throw _,identity)
+        else AccountHttp.decode(req,bytes)
       }
     }
   /** The socket peer, or the right-most `X-Forwarded-For` element when the peer is a trusted proxy. */
@@ -231,8 +228,8 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
       Require(header(req,"Authorization").isEmpty, "ambiguous-credentials")
       cookie
     })
-    def body: CheckedIO[DomainError | AccountFailure,io.circe.Json] = accountInput(accountJson(req))
-    def optionalBody: CheckedIO[DomainError | AccountFailure,Option[io.circe.Json]] = accountInput(optionalAccountJson(req))
+    def body: CheckedIO[DomainError | AccountFailure,io.circe.Json] = accountInput(accountBody(req))
+    def optionalBody: CheckedIO[DomainError | AccountFailure,Option[io.circe.Json]] = accountInput(optionalAccountBody(req))
     def tokenId: CheckedIO[DomainError,String] = input(IO {
       val encodedId = path.stripPrefix("/tokens/").stripSuffix("/revoke")
       val (id,trailing) = decoded("/" + encodedId)
@@ -261,15 +258,14 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
     IO.println("MANURE_ACCOUNT_EVENT " + io.circe.Json.fromFields(event.fields.map((k,v) => k -> io.circe.Json.fromString(v))).noSpaces)
   /** Manure keeps nothing open for a session, so a replaced session ends nothing here. */
   private def accountReply(ctx: Context,reply: AccountReply): IO[Response[IO]] =
-    AccountReplies.write(reply,(status,body) => json(body,status.code),audit,secret => raw("Set-Cookie",sessionCookie(ctx,secret,false)),IO.unit)
+    AccountReplies.write(reply,UebaHttp.projected,audit,setSession(ctx),IO.unit)
   private def signInReply(ctx: Context,result: SignInResult): CheckedIO[Nothing,Response[IO]] =
     val answer = result match
       case SignInResult.Dispatched(reply) => accountReply(ctx,reply)
-      case SignInResult.Declared(signed) => IO.pure(json(io.circe.Json.obj("user" -> AccountJson.user(signed.user)))
+      case SignInResult.Declared(signed) => IO.pure(UebaHttp.projected(Status.Ok,io.circe.Json.obj("user" -> AccountJson.user(signed.user)))
         .putHeaders(raw("Set-Cookie",sessionCookie(ctx,signed.session.secret,false))))
       case SignInResult.Busy => IO.pure(accountFailure(DomainError("unavailable")).putHeaders(retryAfter(ImperativeAccountApi.UnavailableRetryAfterSeconds)))
     answer.map(Right(_))
-  private def respond(status: Status,body: io.circe.Json): Response[IO] = json(body,status.code)
   private def setSession(ctx: Context)(secret: String): Header.Raw = raw("Set-Cookie",sessionCookie(ctx,secret,false))
   /** `GET /sso/{provider}/callback` of provider sign-in, under a boundary of its own: the account plane's refuses a
     * query and, of a request that brings an `Origin`, any that is not the request's own, and this is a navigation
@@ -290,7 +286,7 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
     header(req,"Sec-Fetch-Site")
     Require(originHeader(req).forall(_ == ctx.origin.value), "forbidden")
   } *> accounts.signInReturn(new AccountHead(req,ctx),provider).rethrow.flatMap { answer =>
-    AccountReplies.signInAnswer(answer,respond,audit,setSession(ctx),IO.unit,flowCookie(ctx,None))
+    AccountReplies.signInAnswer(answer,UebaHttp.projected,audit,setSession(ctx),IO.unit,flowCookie(ctx,None))
   }
   private def account(req: Request[IO],ctx: Context): IO[Response[IO]] = signInReturnRoute(req).fold(dispatched(req,ctx))(signInReturn(req,ctx,_))
   private def dispatched(req: Request[IO],ctx: Context): IO[Response[IO]] = IO {
@@ -298,9 +294,9 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
     Require(!req.uri.renderString.contains("?"), "bad-envelope")
     val offered = originHeader(req)
     Require(if req.method == Method.GET then offered.forall(_ == ctx.origin.value) else offered.contains(ctx.origin.value), "forbidden")
-  } *> {
+  } *> AccountHttp.refusal(req).fold {
     val r = new AccountHead(req,ctx)
-    def ok = json(io.circe.Json.obj("ok" -> io.circe.Json.True))
+    def ok = UebaHttp.projected(Status.Ok,io.circe.Json.obj("ok" -> io.circe.Json.True))
     def renewed(response: Response[IO],secret: RequestSecret) = response.putHeaders(raw("Set-Cookie",sessionCookie(ctx,secret.value,false)))
     if signInRoute(req) then
       accounts.login(r)(signInReply(ctx,_)).rethrow.map {
@@ -308,23 +304,23 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
         case Right(response) => response
       }
     else if IndexingAccountEndpoint.route(r.method,r.path).nonEmpty then accounts.indexing(r).rethrow.flatMap(accountReply(ctx,_))
-    else if req.method == Method.GET && r.path.isEmpty then accounts.read(r).rethrow.map { (view,secret) =>
-      renewed(json(AccountJson.account(view.user,view.tokens,AccountScopes.Api)),secret)
+    else if req.method == Method.GET && r.path.isEmpty then bodiless(req) *> accounts.read(r).rethrow.map { (view,secret) =>
+      renewed(UebaHttp.projected(Status.Ok,AccountJson.account(view.user,view.tokens,AccountScopes.Api)),secret)
     }
     else if req.method == Method.POST && r.path == "/logout" then
       accounts.logout(r).rethrow.as(ok.putHeaders(raw("Set-Cookie",sessionCookie(ctx,"",true))))
     else if req.method == Method.POST && r.path == "/tokens" then
-      accounts.issue(r).rethrow.map((value,secret) => renewed(json(AccountJson.issued(value)),secret))
+      accounts.issue(r).rethrow.map((value,secret) => renewed(UebaHttp.projected(Status.Ok,AccountJson.issued(value)),secret))
     else if req.method == Method.POST && r.path.startsWith("/tokens/") && r.path.endsWith("/revoke") then
       accounts.revoke(r).rethrow.map(renewed(ok,_))
     else if req.method == Method.GET && r.path == "/admin/sign-in" then accounts.signInMethods(r).rethrow.flatMap(accountReply(ctx,_))
     else Option.when(req.method == Method.POST)(req.uri.path.renderString).collect { case signInStartPath(provider) => provider } match
       // The reply as every dispatched reply is written and, for a start that was accepted, the flow cookie.
       case Some(provider) => accounts.signInStart(r,provider).rethrow.flatMap { started =>
-        AccountReplies.signInStarted(started,respond,audit,setSession(ctx),IO.unit,value => flowCookie(ctx,Some(value)))
+        AccountReplies.signInStarted(started,UebaHttp.projected,audit,setSession(ctx),IO.unit,value => flowCookie(ctx,Some(value)))
       }
       case None => accounts.other(r).rethrow.flatMap(accountReply(ctx,_))
-  }
+  }(IO.pure)
   /** The answer to a refusal of the models' plane, in Manure's own codes, as the failure every management path
     * answers ([[failure]], under the nil request id: such a request has none): a path or a method the plane does not
     * have is `not-found`, a query string `bad-envelope`, and a store that failed and an answer that failed otherwise
@@ -345,7 +341,7 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
     * it is given, because it is given only what [[modelsRequest]] admitted. Its log is the standard error, where the
     * indexing events go. */
   private lazy val modelsPlane = models.plane(ponygirls.retrieval.ModelsPlaneSettings(authorized = _ => IO.unit,
-    respond = (status,body) => json(body,status.code),refused = modelsRefused,report = line => IO(System.err.println("manure " + line))))
+    respond = UebaHttp.projected,refused = modelsRefused,report = line => IO(System.err.println("manure " + line))))
   /** A request under `/api/models/` on a management host, admitted as the account read is (`GET /api/account/v1`),
     * the one other answer that only a browser session may read: an `Origin` that is offered is the management
     * origin; the one credential presented is resolved, and only a session's cookie passes (a bearer token is refused
@@ -953,6 +949,21 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
         val query = req.uri.query.renderString
         (id,(if rest.isEmpty then "/" else rest) + (if query.isEmpty then "" else "?" + query))
     }
+  /** Select the response type only after the last credential check or failure. Before host classification, the
+    * path identifies the plane; on a content host neither plane exists, even for an address that starts `/api/`. */
+  private def deliver(req: Request[IO],content: Boolean,answer: Either[Throwable,Response[IO]]): IO[Response[IO]] =
+    val accounts = !content && accountPath(req)
+    val readings = !content && modelsPath(req)
+    def refused(error: Throwable) = if accounts then accountFailure(error) else failure(new UUID(0L,0L),error,model = readings)
+    val response = answer.fold(refused,identity)
+    val sent = if (!accounts && !readings) || response.status == Status.NotAcceptable || response.status == Status.UnsupportedMediaType then IO.pure(response)
+      else
+        def encode(reply: Response[IO]) = if accounts then AccountHttp.deliver(req,planeAnswer(reply)) else ModelsHttp.deliver(req,reply)
+        IO(encode(response)).handleErrorWith { _ => IO {
+          System.err.println("manure internal invariant violation: " + (if accounts then "account" else "models") + " response encoding failed")
+          encode(refused(DomainError("unavailable")).withStatus(Status.InternalServerError).removeHeader(CIString("Retry-After")))
+        }}
+    sent.map(secure(_,content))
   /** The same response-stream counter as MaxActiveRequests, but the overload reply depends on the plane. */
   private[manure] def admitted: IO[HttpApp[IO]] =
     org.http4s.server.middleware.ConcurrentRequests.app[IO](_ => IO.unit,_ => IO.unit).map { count =>
@@ -961,13 +972,10 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
   val app: HttpApp[IO] = org.http4s.HttpApp[IO](req => handle(req,1L))
   private def handle(req: Request[IO],active: Long): IO[Response[IO]] =
     // Rejection has no credential/body effects and cannot retain a keep-alive slot.
-    if active > config.maxConnections then IO.pure(secure(earlyFailure(req,DomainError("unavailable")),false).putHeaders(raw("Connection","close")))
+    if active > config.maxConnections then deliver(req,false,Left(DomainError("unavailable"))).map(_.putHeaders(raw("Connection","close")))
     else IO(context(req)).attempt.flatMap {
-      case Left(error) => IO.pure(secure(earlyFailure(req,error),false))
+      case Left(error) => deliver(req,false,Left(error))
       case Right(ctx) =>
-        // The account plane: an account path under an origin of the service. Under a content host it is no route of
-        // the plane, and is answered by the routes' envelope.
-        val plane = accountPath(req) && !ctx.content
         // A browser puts the header field `Service-Worker` on every request for the script of a service worker, when a
         // page registers one and at each check for an update, and a page cannot take it off. A request that carries
         // the field is refused, on every host and path and before a route is chosen, so the service serves no worker:
@@ -982,9 +990,8 @@ final class Http(config: Config,artifacts: Artifacts,clock: DomainClock,models: 
             case None =>
               if accountPath(req) then account(req,ctx)
               else if modelsPath(req) then
-                if models.available then modelsRequest(req,ctx) else IO.raiseError(DomainError("not-found"))
+                if !UebaHttp.accepts(req) then IO.pure(UebaHttp.notAcceptable)
+                else if models.available then modelsRequest(req,ctx) else IO.raiseError(DomainError("not-found"))
               else api(req,ctx))
-        action.timeoutTo(config.requestTimeout,IO.raiseError(DomainError("unavailable")))
-          .handleError(e => if plane then accountFailure(e) else failure(new UUID(0L,0L),e,model = !ctx.content && modelsPath(req)))
-          .map(response => secure(if plane then planeAnswer(response) else response,ctx.content))
+        action.timeoutTo(config.requestTimeout,IO.raiseError(DomainError("unavailable"))).attempt.flatMap(deliver(req,ctx.content,_))
     }
