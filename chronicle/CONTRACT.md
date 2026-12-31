@@ -112,7 +112,7 @@ For sessions above what one `/api/ingest` request carries. Bearer ONLY, Ingest s
 - `POST /api/ingest/uploads/{id}/abort` (empty body) -> `UploadState`: `Aborted`, or the attempt's final state (`Committed` with its receipt when its commit won).
 - Parts are durable when acknowledged but unreachable to every reader until the commit. The server deletes the staged content of attempts that ended (in the background: at the latest by a later pass of the same upkeep as after a purge, for which no time is promised) and forgets them 7 days later; committed attempts are kept like receipts. Purge ends the source's live attempt first: its later parts and commit are 410 `gone`. `/api/ingest` on a source with a live attempt is 409 `upload-busy` (collectors before part uploads report it as `cas-conflict`).
 - New statuses: `base-mismatch`, `upload-busy`, `content-mismatch`, `upload-expired` 409; `record-too-large` 413. Optional server key `maxRecordBytes` (default 33,554,432; 1,048,576..134,217,728); `UploadLimits.maxRawBytes` is `maxFileBytes`.
-- **Deployment:** deploy this server before collectors with `uploadProtocol = "parts"`: a collector in front of an older server pauses its uploads, with nothing lost, until the server is upgraded or the collector is set to `uploadProtocol = "whole"`. Rollback: set every collector to `whole`, stop the server, run `scripts/down-025-uploads.sql` (read-only preflight, then `mode=apply` with the confirmation it names), deploy the previous server (a rollback that is closed once an embedding space of the form `text` is registered: `docs/operations.md`, "Vectors of a `text` space", "The one-way step"); revisions committed through parts stay.
+- **Deployment:** upgrade collectors and server together. Changing `uploadProtocol` to `whole` is not a transport fallback: both modes require UEBA. This transport change does not call for a database rollback. For the historical rollback of part uploads themselves, use matching versions of all clients and the server: set every collector to `whole`, stop the server, run `scripts/down-025-uploads.sql` (read-only preflight, then `mode=apply` with the confirmation it names), deploy the previous server (a rollback that is closed once an embedding space of the form `text` is registered: `docs/operations.md`, "Vectors of a `text` space", "The one-way step"); revisions committed through parts stay.
 
 ### Raw downloads (additive in 1.9.0)
 
@@ -424,7 +424,7 @@ Run `BABOON=<pinned 0.0.202 executable> scripts/generate.sh`. The executable has
 
 VersionInfo and browser/native workflow Hello offers use the generated current version. The dashboard and server accept only1.9.0; old/future versions are rejected explicitly. Domain↔API mappings remain separate from codecs. PostgreSQL workflow coverage exercises current Hello/Ping/token mint/list/receipt/revoke/status/search, Archive/Activity, passages/spans and MCP controls. `ApiVersionCompatibilityTest` checks sole-version negotiation and removed/future-version rejection. `scripts/test-codecs.sh` exercises current Scala/TypeScript golden payloads, exact i64 values, required flags and bounded context. Recorded historical wire fixtures remain immutable even when their old shapes are no longer accepted.
 
-MCP tester responses on the socket are bounded against the complete UEBA `ServerEnvelope` (48 KiB per page), not the external MCP JSON-RPC protocol. Its call/round ceilings derive from the256-event trace capacity (at least call+result events and a final response):127calls/128rounds, not a token/cost budget. Whole-run900seconds, context/source/result/trace byte limits, fresh authorization and cancellation still apply; multipart items may reach the trace limit sooner.
+MCP tester responses on the socket are bounded against the complete UEBA `ServerEnvelope` (48 KiB per page, 1 MiB per run counted as the sum of single-event envelope sizes), not the external MCP JSON-RPC protocol. Its call/round ceilings derive from the256-event trace capacity (at least call+result events and a final response):127calls/128rounds, not a token/cost budget. Whole-run900seconds, context/source/result/trace byte limits, fresh authorization and cancellation still apply; multipart items may reach the trace limit sooner.
 
 
 ## Archive and Activity (1.3)
@@ -738,8 +738,9 @@ selected JSON framing/metadata is measured and admitted before text transfer to
 the JVM. The endpoint always applies a cumulative64KiB source cap, including
 numeric source projections and excerpt framing, even with an unrestricted
 caller; admitted callers additionally consume their own cumulative budget.
-Generated serialized `Result.MessageContext` and the complete MCP tool-content
-wrapper (including its additional JSON string escaping) are each capped at128KiB. These are
+The store's local JSON projection of `Result.MessageContext` and the complete MCP tool-content
+wrapper (including its additional JSON string escaping) are each capped at 128 KiB;
+these read budgets are independent of socket encoding. These are
 conservative initial resource limits, not measured semantic sufficiency.
 PostgreSQL may inspect/decompress full stored text internally: this bounds
 application transfer, not database CPU independently of source size.
@@ -834,7 +835,7 @@ cumulative source/locator admission is256KiB, including selected page metadata
 lookahead, cursor-anchor materialization, view projections and selected complete
 chunk JSON; admission occurs before selected variable-sized fields are fetched
 or decoded. Caller source budgets are additionally charged, never enlarged.
-Serialized generated `Result.ArchiveSearch` is capped at128KiB. Every statement
+The store's local JSON projection of `Result.ArchiveSearch` is capped at 128 KiB before the socket encodes its response. Every statement
 (including ACL, cursor resolution, page execution and witnesses) has a thirty-second
 deadline or the stricter inherited timeout. Browser source-search requests have a
 sixty-second transport deadline, allowing for query embeddings and multiple bounded
