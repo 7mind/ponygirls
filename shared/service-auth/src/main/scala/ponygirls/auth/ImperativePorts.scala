@@ -95,9 +95,13 @@ trait AccountSessions {
   def updated(user: AccountUser): Unit
   /** The administrator flag of an imperative user changed. A notification hook; nothing by default. */
   def adminChanged(userId: String): Unit = ()
-  /** Whether the store holds a session or a token of the owner: a session, live or past its end; a token, issued or
-    * managed by configuration, revoked or not. Sessions that state nothing of it answer that it does: no account of
-    * theirs is found unused, so none is deleted, only disabled. */
+  /** Whether the store holds a session, a token or an indexing preference of the owner: a session, live or past its
+    * end; a token, issued or managed by configuration, revoked or not; a preference, of whatever service, that is
+    * not the one of an account without any (`IndexingPreference.inherited`), so the account's own choice, an
+    * administrator's override, or an epoch that a change left. The preference is kept by the account's id itself,
+    * whatever key the service keeps its sessions under, and outlives the account's row: the next account of that
+    * name would have it. Sessions that state nothing of this answer that the store does: no account of theirs is
+    * found unused, so none is deleted, only disabled. */
   def holds(userId: String): Boolean = true
 }
 

@@ -41,6 +41,8 @@ private[auth] trait LibraryParts {
   /** `sessions`, for a service whose rows are kept under owner keys of its own. */
   def sessions(directory: () => Vector[AccountUser], ownerKey: String => String): AccountSessions
   def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock): ImperativeAccounts
+  /** The indexing preferences of a service's accounts, as the store keeps them. */
+  def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences
 }
 
 private[auth] object LibraryParts {
@@ -49,6 +51,7 @@ private[auth] object LibraryParts {
     def sessions(directory: () => Vector[AccountUser], ownerKey: String => String): AccountSessions = store.sessions(directory, ownerKey)
     def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock): ImperativeAccounts =
       store.imperativeOver(settings, declared, sessions, history, derived, clock)
+    def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = store.indexing(service, policy)
   }
 }
 
@@ -1016,7 +1019,7 @@ abstract class ImperativeAccountContract(repo: Repo.AxisChoiceDef, sessions: Ses
   }
 
   // Of the library's own sessions, which only a store's public parts give.
-  if (sessions == SessionSource.Library) "26 the library's sessions hold an owner's session, one past its end too, and its token, issued or managed by configuration, revoked or not; an owner without either holds nothing; under a service's owner keys the key is what is asked" in { (fixture: ImperativeFixture) =>
+  if (sessions == SessionSource.Library) "26 the library's sessions hold an owner's session, one past its end too, its token, issued or managed by configuration, revoked or not, and its indexing preference, of whatever service, its own choice, an administrator's override or an epoch that a change left; an owner without any of them holds nothing, and so does one whose preference is again that of an account without one; under a service's owner keys the key is what is asked of the sessions and the tokens, and the id itself of the preferences" in { (fixture: ImperativeFixture) =>
     withinCase { fixture.withBackend { backend =>
       val parts = fixture.library.getOrElse(fail("the fixture gives no public parts of its store"))
       val keyed: String => String = id => s"key-of-$id"
@@ -1034,7 +1037,20 @@ abstract class ImperativeAccountContract(repo: Repo.AxisChoiceDef, sessions: Ses
         rows.insertToken(token("edda", revoked = false, managed = true))
         rows.insertSession(session(keyed("fenja"), None))
         rows.insertToken(token(keyed("gail"), revoked = true, managed = false))
+        val opting = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
+        val (own, other) = (parts.indexing(IndexingService.Haystack, opting), parts.indexing(IndexingService.Blabber, opting))
+        own.setChoice("ines", IndexingChoice.Disable)
+        own.setOverride("jana", IndexingChoice.Enable)
+        other.setChoice("kira", IndexingChoice.Disable)
+        // Turned off and on again: the choices are the inherited ones, and the epoch is not.
+        Vector(IndexingChoice.Disable, IndexingChoice.Inherit).foreach(own.setChoice("lena", _))
+        // Chosen what the policy gives anyway, and given up: all of it is as for an account without a preference.
+        Vector(IndexingChoice.Enable, IndexingChoice.Inherit).foreach(own.setChoice("mara", _))
+        own.setChoice(keyed("nora"), IndexingChoice.Disable)
       }
+      assertEquals(Vector("ines", "jana", "kira", "lena").map(holds), Vector.fill(4)(true))
+      assertEquals(Vector("mara", "nora").map(holds), Vector(false, false))
+      assertEquals(Vector("ines", "jana", "nora").map(holdsKeyed), Vector(true, true, false))
       assertEquals(Vector("anna", "bea", "cleo", "dina", "edda").map(holds), Vector.fill(5)(true))
       assertEquals(Vector("fenja", "gail", "hana").map(holds), Vector.fill(3)(false))
       assertEquals(Vector("fenja", "gail").map(holdsKeyed), Vector(true, true))

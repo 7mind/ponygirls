@@ -63,6 +63,15 @@ object IndexingPreferenceSql {
     Secrets.digest(owner)
   }
 
+  /** Whether the table has, for whatever service, a preference of `owner` that is not the one of an account without
+    * a row (`IndexingPreference.inherited`). Two statements, of which a database without the table (a service that
+    * keeps no such preference makes none) gets the first alone: there the answer is no, and the caller's
+    * transaction goes on. */
+  private[auth] def held(c: Connection, owner: String): Boolean =
+    query(c, s"SELECT to_regclass('$table') IS NOT NULL")(_.getBoolean(1)).head &&
+      query(c, s"SELECT EXISTS(SELECT 1 FROM $table WHERE owner_key=? AND (user_choice IS NOT NULL OR admin_override IS NOT NULL OR epoch<>0))",
+        text(ownerKey(owner)))(_.getBoolean(1)).head
+
   /** Hash of a trusted SQL expression of type text (not a value supplied by a request). */
   def ownerKeySql(ownerSql: String): String = s"encode(sha256(convert_to(($ownerSql),'UTF8')),'hex')"
 

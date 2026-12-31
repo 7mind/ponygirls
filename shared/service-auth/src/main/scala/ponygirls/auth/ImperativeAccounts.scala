@@ -182,18 +182,13 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
       case Vector() => Some(Superseded(None))
       case bound => bound.flatMap(identity => active.sso.flatMap(_.declared.get(identity.key)).map(identity.key -> _)).headOption.map(by => Superseded(Some(by)))
     }
-    /** Made as an application, and its identity vouched for here once only: every sign-in that reaches the rows
-      * writes `checkedAt`, and only such a sign-in gives the account a session. */
-    private def neverSignedIn(row: StoredImperativeUser): Boolean = binding(row) match {
-      case Vector(only) => only.outcome == RuleOutcome.Review && only.checkedAt == only.createdAt
-      case _ => false
-    }
-    /** Whether deleting the account loses its row alone: the store holds no session and no token of it; no account
-      * names it as approver or creator and no enrollment as creator; and either the rows show that nobody ever
-      * signed in to it, or the service retains nothing under its name. */
+    /** Whether deleting the account loses its row alone, and leaves its name free for another: the store holds no
+      * session, no token and no indexing preference of it (`AccountSessions.holds`); no account names it as approver
+      * or creator and no enrollment as creator; and the service retains nothing under its name. That nobody signed
+      * in to it does not make it so: what is kept under a name is the next holder's, however it came there. */
     def unused(row: StoredImperativeUser): Boolean =
       !sessions.holds(row.id) && !users.exists(other => other.approvedBy.contains(row.id) || other.createdBy.contains(row.id)) &&
-        !enrollments.exists(_.createdBy == row.id) && (neverSignedIn(row) || !history.retained(row.id))
+        !enrollments.exists(_.createdBy == row.id) && !history.retained(row.id)
     /** What a whole reconciliation has to change, in the order of the names: the superseded and the stranded
       * accounts that are not at rest, which is disabled and without the administrator flag. */
     def targets: Vector[(StoredImperativeUser, Superseded)] =
@@ -953,8 +948,8 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   }
 
   /** Removes a disabled account without credentials of its own, other than the actor's, that is unused
-    * (`Rows.unused`), with its enrollments and every identity row that names it; its name is free again where the
-    * service retains nothing under it. Any other account is `forbidden`, a declared user too; no row, `not-found`.
+    * (`Rows.unused`), with its enrollments and every identity row that names it; its name is then free again, and
+    * nothing is kept under it. Any other account is `forbidden`, a declared user too; no row, `not-found`.
     * The actor's password is not asked: the account cannot act and holds nothing. */
   def delete(session: AccountCredential, id: String): AccountOutcome[Unit] = administered(session, directory = true, Vector(id)) { (active, actor, _) =>
     val rows = new Rows(active)

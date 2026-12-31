@@ -92,7 +92,7 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
     override def holds(userId: String): Boolean = { calls += s"holds:$userId"; library.holds(userId) }
   }
 
-  private final class Scope(val core: ImperativeAccounts, shared: Accounts, val users: ImperativeUserRepository, val rows: AccountRepository) {
+  private final class Scope(val core: ImperativeAccounts, shared: Accounts, val users: ImperativeUserRepository, val rows: AccountRepository, val preferences: IndexingPreferences) {
     def browser(secret: String): Boolean = shared.browser(core.directory, secret).nonEmpty
     def bearer(secret: String): Boolean = shared.bearer(core.directory, secret).nonEmpty
     /** A session without an end, as a password sign-in makes one and as every release before made every session. */
@@ -128,6 +128,8 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
       AccountUser("idle", "human", "Idle", Some("idle"), Some(declaredHash), false, AccountOrigin.Declarative),
       AccountUser("robot", "agent", "Robot", None, None, true, AccountOrigin.Declarative)), Set("root"))
     val retained = mutable.Set.empty[String]
+    /** The service's indexing policy: an account may choose for itself. */
+    private val opting = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
     /** The calls the core made of the imperative rows and of the sessions, in their order. */
     val calls = mutable.ArrayBuffer.empty[String]
     /** What another unit, which held an owner's exclusion alone, wrote before the core of a case got that exclusion:
@@ -142,7 +144,7 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
         UnitsOpen.unit[Unit, A] { _ =>
           lazy val core: ImperativeAccounts = new ImperativeAccounts(new WatchedRows(users, calls), settings, declared, sessions, name => retained(name), derived, clock)
           lazy val sessions: AccountSessions = new WatchedSessions(library.sessions(() => core.directory), calls, () => writtenBefore(users))
-          work(new Scope(core, new Accounts(rows, clock), users, rows))
+          work(new Scope(core, new Accounts(rows, clock), users, rows, library.indexing(IndexingService.Haystack, opting)))
         }(())
       }
     }
@@ -214,6 +216,10 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
     }
     /** The administrator flag, by the declared administrator. */
     def promote(id: String): Unit = { completed(apply(_.setAdmin(root, id, true, password))); () }
+    /** The account's own indexing choice, over the store's preferences. */
+    def choose(session: AccountSession, choice: IndexingChoice): Unit = { completed(scope(inner => inner.core.setIndexingChoice(session.credential, choice, opting, inner.preferences))); () }
+    /** An override of an account's indexing, by the declared administrator. */
+    def overrule(id: String, choice: IndexingChoice): Unit = { completed(scope(inner => inner.core.setIndexingOverride(root, id, choice, password, inner.preferences))); () }
     /** The identity row as the sign-in of a declared user wrote it in the release before: it names no account, and the
       * account that the row bound stays as it is, without a row that binds it. */
     def strand(identity: ExternalIdentity): Unit = scope { inner =>
@@ -769,27 +775,28 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
     }
   }
 
-  "20 an approved account that nobody signed in to is deleted when its identity is assigned, also where the service retains its name: the service is told that it stopped standing before the row is gone, and the row is not written first" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+  "20 an account that holds nothing, that no row names and under whose name nothing is retained is deleted when its identity is assigned, whether or not somebody signed in to it: the service is told that it stopped standing before the row is gone, and the row is not written first" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
     withWorld(fixture, keys) { world =>
       val gina = world.approved("subject-gina", "gina")
-      world.retained += "gina"
       world.assigned = Map(gina.key -> "Ops")
       world.calls.clear()
       assertEquals(world.reconcile(), Vector(changed("gina", ReconciledAction.Deleted, Some("Ops"))))
       assertEquals(about(world, "gina"), Vector("lockOwners:|gina", "holds:gina", "revokeSessions:gina", "revokeTokens:gina", "updated:gina:false", "removeUser:gina"))
       assertEquals((world.stored("gina"), world.held.identities), (None, Vector.empty))
-      // Checked again while it waited, an account is unused only where the service retains nothing under its name.
+      // One whose applicant tried again while it waited, and one that was signed in to and signed out of.
       val hana = world.applied("subject-hana", "hana")
       world.tick()
       assertEquals(world.signIn(hana), ProviderSignIn.Waiting("hana", created = false, byRule = true))
       completed(world(_.approve(world.root, "hana")))
-      world.assigned = world.assigned + (hana.key -> "Ops")
-      assertEquals(world.reconcile(), Vector(changed("hana", ReconciledAction.Deleted, Some("Ops"))))
-      assertEquals(world.stored("hana"), None)
+      val (ivo, ivoSession) = world.used("subject-ivo", "ivo")
+      world.scope(_.signOut(ivoSession))
+      world.assigned = world.assigned ++ Vector(hana.key -> "Ops", ivo.key -> "Ops")
+      assertEquals(world.reconcile(), Vector(changed("hana", ReconciledAction.Deleted, Some("Ops")), changed("ivo", ReconciledAction.Deleted, Some("Ops"))))
+      assertEquals(world.accounts, Vector.empty)
     }
   }
 
-  "21 an account is superseded in the store, and not deleted, when it holds a session, a token or a revoked token, when an account names it as approver or as creator or an enrollment as creator, or when its identity was checked again while the service retains its name: it is disabled, without the administrator flag, a session or a token that authenticates, its identity row still binding it, by the sessions' calls of a disabling" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+  "21 an account is superseded in the store, and not deleted, when it holds a session, a token or a revoked token, when an account names it as approver or as creator or an enrollment as creator, when the service retains its name, although nobody signed in to it, or when the store holds an indexing preference of it, its own choice or an administrator's override: it is disabled, without the administrator flag, a session or a token that authenticates, its identity row still binding it, by the sessions' calls of a disabling" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
     withWorld(fixture, keys) { world =>
       // What an administrator's disabling tells the sessions, of an account that is nobody's duplicate.
       world.used("subject-zoe", "zoe")
@@ -817,15 +824,19 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
       completed(world(_.issueInvitation(fenjaSession.credential, "jane")))
       Vector(dinaSession, eddaSession, fenjaSession).foreach(session => world.scope(_.signOut(session)))
       assertEquals((world.row("pat").approvedBy, world.row("ivan").createdBy, world.held.enrollments.map(_.createdBy)), (Some("dina"), Some("edda"), Vector("fenja")))
-      // Its applicant tried again while it waited, and the service retains its name.
-      val gail = world.applied("subject-gail", "gail")
-      world.tick()
-      assertEquals(world.signIn(gail), ProviderSignIn.Waiting("gail", created = false, byRule = true))
-      completed(world(_.approve(world.root, "gail")))
+      // Nobody signed in to it, and the service retains its name.
+      val gail = world.approved("subject-gail", "gail")
       world.retained += "gail"
+      // An indexing preference: the choice of an account that then signed out, and an administrator's override of one
+      // that nobody signed in to.
+      val (hedda, heddaSession) = world.used("subject-hedda", "hedda")
+      world.choose(heddaSession, IndexingChoice.Disable)
+      world.scope(_.signOut(heddaSession))
+      val ines = world.approved("subject-ines", "ines")
+      world.overrule("ines", IndexingChoice.Disable)
 
-      val kept = Vector(anna, bea, cleo, dina, edda, fenja, gail).map(identity => identity.display.login.get -> identity).sortBy(_._1)
-      assertEquals(kept.map((id, _) => world.sessionCount(id)), Vector(1, 0, 0, 0, 0, 0, 0), "only the first holds a session")
+      val kept = Vector(anna, bea, cleo, dina, edda, fenja, gail, hedda, ines).map(identity => identity.display.login.get -> identity).sortBy(_._1)
+      assertEquals(kept.map((id, _) => world.sessionCount(id)), Vector(1, 0, 0, 0, 0, 0, 0, 0, 0), "only the first holds a session")
       world.promote("anna")
       world.assigned = kept.map((_, identity) => identity.key -> "Ops").toMap
       world.tick()
@@ -998,7 +1009,7 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
     }
   }
 
-  "27 an administrator deletes a disabled unused account without credentials of its own, with the rows that name it; an active one, one with credentials of its own, one that holds a session or a token, one that an account or an enrollment names, one that the service retains without proof that nobody signed in, the caller's own, an application and a declared user are refused, and nothing changes" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+  "27 an administrator deletes a disabled unused account without credentials of its own, with the rows that name it; an active one, one with credentials of its own, one that holds a session or a token, one that an account or an enrollment names, one that the service retains, signed in to or not, one that the store holds an indexing preference of, the caller's own, an application and a declared user are refused, and nothing changes" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
     withWorld(fixture, keys) { world =>
       def disable(id: String): Unit = { completed(world(_.setEnabled(world.root, id, false))); () }
       // Refused: each holds something, or is not an account this deletion is for.
@@ -1014,26 +1025,30 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
       completed(world(_.approve(dinaSession.credential, "pat")))
       completed(world(_.issueInvitation(fredSession.credential, "jane")))
       world.used("subject-rex", "rex")
-      world.retained += "rex"
+      world.approved("subject-nell", "nell")
+      world.retained ++= Vector("rex", "nell")
+      val (_, wimSession) = world.used("subject-wim", "wim")
+      world.choose(wimSession, IndexingChoice.Disable)
+      world.approved("subject-uwe", "uwe")
+      world.overrule("uwe", IndexingChoice.Enable)
       val (_, amySession) = world.used("subject-amy", "amy")
       world.promote("amy")
       world.applied("subject-zed", "zed")
-      Vector("paula", "tom", "sue", "dina", "fred", "rex").foreach(disable)
+      Vector("paula", "tom", "sue", "dina", "fred", "rex", "nell", "wim", "uwe").foreach(disable)
       // A session that the rows hold of a disabled account: no operation of the library leaves one.
       world.scope(inner => inner.rows.insertSession(StoredSession("session-left", "sue", Secrets.digest("synthetic session left behind"), Secrets.digest(inner.users.user("sue").get.passwordHash), None)))
-      // Deleted: one that signed in and holds nothing, and one that the service retains but nobody signed in to.
+      // Deleted: one that was signed in to and holds nothing, and one that nobody signed in to.
       val (pia, _) = world.used("subject-pia", "pia")
-      val nell = world.approved("subject-nell", "nell")
-      world.retained += "nell"
-      Vector("pia", "nell").foreach(disable)
+      val olaf = world.approved("subject-olaf", "olaf")
+      Vector("pia", "olaf").foreach(disable)
       val left = StoredIdentity(IdentityKey(acme, "tenant-one", "subject-left"), Some("pia"), None, None, None, RuleOutcome.Review, None, start.minusSeconds(60), start.minusSeconds(60))
       world.scope { inner => inner.users.lockDirectory(); inner.users.putIdentity(left) }
 
       val before = world.held
-      val others = world.accounts.filterNot(row => Set("pia", "nell")(row.id))
+      val others = world.accounts.filterNot(row => Set("pia", "olaf")(row.id))
       def sessions: Vector[Int] = others.map(row => world.sessionCount(row.id))
       val held = sessions
-      Vector("ada", "paula", "tom", "sue", "dina", "fred", "rex", "zed", "Ops", "idle").foreach(id => assertEquals(world(_.delete(world.root, id)), rejected(Forbidden), id))
+      Vector("ada", "paula", "tom", "sue", "dina", "fred", "rex", "nell", "wim", "uwe", "zed", "Ops", "idle").foreach(id => assertEquals(world(_.delete(world.root, id)), rejected(Forbidden), id))
       assertEquals(world(_.delete(amySession.credential, "amy")), rejected(Forbidden))
       assertEquals(world(_.delete(adaSession.credential, "pia")), rejected(Forbidden), "a caller that is no administrator")
       assertEquals(world(_.delete(world.root, "nobody")), rejected(NotFound))
@@ -1042,8 +1057,8 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
       world.calls.clear()
       assertEquals(world.reconciling(_.delete(world.root, "pia")), (Completed(()), Vector.empty))
       assertEquals(about(world, "pia"), Vector("lockOwners:root|pia", "holds:pia", "revokeSessions:pia", "revokeTokens:pia", "updated:pia:false", "removeUser:pia"))
-      completed(world(_.delete(world.root, "nell")))
-      assertEquals(world.held, Held(others.map(new AccountRecord.Imperative(_)), before.identities.filterNot(row => Set(pia.key, nell.key, left.key)(row.key)), before.enrollments))
+      completed(world(_.delete(world.root, "olaf")))
+      assertEquals(world.held, Held(others.map(new AccountRecord.Imperative(_)), before.identities.filterNot(row => Set(pia.key, olaf.key, left.key)(row.key)), before.enrollments))
       // The name is free where the service retains nothing under it: the identity's next sign-in is a first one.
       assertEquals(world.established(pia)._2, true)
       assertEquals(world.identity(pia.key).flatMap(_.account), Some("pia"))
@@ -1088,7 +1103,7 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
     }
   }
 
-  "29 the listings: an account is listed as superseded by a declared user or by nobody, then without a standing and without a namesake; a disabled account without credentials of its own says whether it can be deleted; a declared user stands admitted by a stored row of its identity, whatever account and judgement the row has" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
+  "29 the listings: an account is listed as superseded by a declared user or by nobody, then without a standing and without a namesake; a disabled account without credentials of its own says whether it can be deleted, which one that holds a token or an indexing preference cannot; a declared user stands admitted by a stored row of its identity, whatever account and judgement the row has" in { (fixture: ImperativeFixture, keys: AccountKeys) =>
     withWorld(fixture, keys) { world =>
       val (erin, _) = world.used("subject-erin", "erin")
       world.tick()
@@ -1102,9 +1117,11 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
       val (tom, tomSession) = world.used("subject-tom", "tom")
       world.scope(_.issue(tomSession))
       val (uma, _) = world.used("subject-uma", "uma")
+      val (wim, wimSession) = world.used("subject-wim", "wim")
+      world.choose(wimSession, IndexingChoice.Disable)
       world.used("subject-vic", "vic")
       assert(world.signup("paula").isInstanceOf[Completed[?]])
-      Vector("tom", "uma", "paula").foreach(id => completed(world(_.setEnabled(world.root, id, false))))
+      Vector("tom", "uma", "wim", "paula").foreach(id => completed(world(_.setEnabled(world.root, id, false))))
       def signIn(id: String): Option[ListedSignIn] = world.listed(id).signIn
       def own(identity: ExternalIdentity): ListedIdentity = ListedIdentity(identity.key, "Acme sign-in", identity.display.login, identity.display.name, identity.display.email,
         world.identity(identity.key).map(_.checkedAt), Some(RuleOutcome.Admit), Some("staff"))
@@ -1118,6 +1135,7 @@ abstract class ProviderSignInContract(repo: Repo.AxisChoiceDef) extends AccountS
       assertEquals(signIn("hugo"), Some(ListedSignIn(Vector.empty, None, superseded(None), None, Some(true))))
       assertEquals(signIn("tom"), Some(ListedSignIn(Vector(own(tom)), Some(SignInStanding.Admitted), None, None, Some(false))))
       assertEquals(signIn("uma"), Some(ListedSignIn(Vector(own(uma)), Some(SignInStanding.Admitted), None, None, Some(true))))
+      assertEquals(signIn("wim"), Some(ListedSignIn(Vector(own(wim)), Some(SignInStanding.Admitted), None, None, Some(false))))
       assertEquals(signIn("vic").map(listed => (listed.superseded, listed.deletable)), Some((None, None)))
       assertEquals(signIn("paula"), Some(ListedSignIn(Vector.empty, None, None, None, None)))
       // The declared users: each with the identity configuration assigns it and the values of its row, of whatever judgement.

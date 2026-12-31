@@ -43,8 +43,8 @@ MongoDB implementation in `shared/service-auth-mongodb`, and a contract suite th
 | `AccountStorage` | `transaction(work)` is one unit of work over all account rows: kept whole when `work` returns, not at all when it throws, durable when the effect succeeds. Of two units that change one owner's sessions or tokens, and of two installations of the declared directory, one takes effect after the other, or one fails with the store's `conflict-with-writer`: they never interleave for one owner. `read(work)` is a unit of work that only reads: its view, `AccountReads`, has no call that writes or excludes; it reads what units that ended wrote; a store may give all its calls one state and need not; where the store can, it does not wait for units that write, nor they for it. A unit fails with what `work` threw, and then nothing of it exists, or by the store itself: `unit-too-long`, `unit-too-large` and `conflict-with-writer` say that nothing of the unit exists (after the last it may be run again); any other failure of the store leaves the outcome unknown, the whole unit or nothing, unless `afterCommit(failure)` tells that it came after the commit (`outcome-unknown` where the store knows it could not tell). The codes are those of `ponygirls.storage.StorageFailureClass` (`shared/service-runtime`) |
 | `AccountReads` | The reads of `AccountStore`, and the view of a unit that only reads: `directory`, `activeImperativeUsers`, `tokens` and `administrator` each answer from one state of the store; `browser` and `bearer` read the credential and then its owner's fingerprint, without a lock, and a store may read the two at different states |
 | `AccountStore` | The view of one transaction, which extends `AccountReads`: sessions, issued tokens, the declared directory's fingerprints, imperative accounts and indexing preferences are read and changed together. A session is unique by id and by secret, an issued token by id and by secret; `tokens(owner)` lists active tokens first, then by creation time |
-| `AccountSessions` | The sessions, tokens and owner exclusion of the service the imperative core runs in, in the caller's transaction. One `lockOwners` call per operation, after any directory lock: of two units that name a common owner in it, one takes effect after the other and reads of that owner, after its call, what the earlier one left, or one fails with the store's `conflict-with-writer`. A store that excludes by a lock takes the locks in one order, declared owners sorted, then imperative owners sorted. `establish` creates a session and ends the presented one in the same transaction. `holds(userId)` says whether the store holds a session or a token of the owner (a session past its end, a managed and a revoked token too); its body in the trait answers that it does, so the accounts of sessions that state nothing of it are never found unused, and are disabled and never deleted ("The accounts that nobody can sign in to") |
-| `IdentityHistory` | Whether the service still holds an identity under a name, read in the caller's transaction |
+| `AccountSessions` | The sessions, tokens and owner exclusion of the service the imperative core runs in, in the caller's transaction. One `lockOwners` call per operation, after any directory lock: of two units that name a common owner in it, one takes effect after the other and reads of that owner, after its call, what the earlier one left, or one fails with the store's `conflict-with-writer`. A store that excludes by a lock takes the locks in one order, declared owners sorted, then imperative owners sorted. `establish` creates a session and ends the presented one in the same transaction. `holds(userId)` says whether the store holds a session, a token or an indexing preference of the owner (a session past its end, a managed and a revoked token too; a preference of whatever service that is not the one of an account without any, kept by the account's id itself); its body in the trait answers that it does, so the accounts of sessions that state nothing of it are never found unused, and are disabled and never deleted ("The accounts that nobody can sign in to") |
+| `IdentityHistory` | Whether the service still holds an identity under a name, read in the caller's transaction. It keeps a name from being given to a new account, and an account of that name from being deleted: a service answers for every place of its own data that holds an account's id and can outlive the account's row (an author, a creator, an owner, a member), in the form the place keeps the id ("The accounts that nobody can sign in to") |
 | `IndexingPreferences` | One preference per service and exact account id. After `lock(owner)` no change that another unit of work makes to that preference takes effect before this unit ends: of two units that lock one owner, one takes effect after the other, or one fails with the store's `conflict-with-writer`. `epoch` never falls and advances exactly when a change turns effective indexing on or off. An id that UTF-8 cannot encode is `invalid` |
 | `ImperativeTransactions`, `IndexingAccountTransactions` | One unit of work per call, committed whatever `work` returns (a rejection is a value and may carry a failure counter), rolled back when it throws; the second gives the account core and the indexing preferences the same unit. No call is known to only read before it runs: an operation that answers a read may still exclude the other units of its owner or of the directory and delete expired enrollments, and one that is refused early does neither. A failure of the store itself is as `AccountStorage` states |
 | `AccountEffects` | What a service changes beside the account rows, told inside the unit of the change and taking effect with it or not at all: `installing`, `sessionEnded` ("The operations and the hook of a service that keeps its own credential boundary") |
@@ -852,11 +852,13 @@ choices, by its contract (`blabber/models/current.baboon`) and design (§4):
 val published = new PublishedAuth(auth)  // what every decision and every caller is judged against
 // Everything Blabber keeps, behind one composition (blabber.storage.BlabberStorage); here its PostgreSQL side.
 val storage: BlabberStorage = PostgresBlabberStorage(database, projection, space, indexingPolicy, new Standing(() => published.current))
+val audit: AccountEvent => IO[Unit] = AccountPlanes.audit(log)  // one JSON object of an event's fields on one line
 val service = new DeclarativeAccountService[BlabberAuth](storage.accounts, () => published.current, runtime, IndexingService.Blabber,
   indexingPolicy, BearerSecretPasswords.Refused, new DeclaredIds(log).installation(storage.declared),
-  AccountLifecycle.Observed(credentialEnded = hub.endSession, accountChanged = hub.accountChanged, log = line => log(line)))  // ids, not secrets
+  AccountLifecycle.Observed(credentialEnded = hub.endSession, accountChanged = hub.accountChanged, log = line => log(line)),  // ids, not secrets
+  events = Some(audit))  // the writer of its account events: what a start or a reload ended is written by it
 val reload = service.reloaded(load, result => IO(published.publish(result)))  // published first, told afterwards
-val plane = new AccountPlane[BlabberAuth](service, AccountPlaneSettings(/* its responses, codes, statuses, audit */
+val plane = new AccountPlane[BlabberAuth](service, AccountPlaneSettings(/* its responses, codes, statuses, */ audit = audit,
   endSession = _ => IO.unit,  // keyed by the session secret; Blabber's hub is told by credential id above
   /* ... */))
 val callers = new ServiceCallers[BlabberAuth, Identified](service, ServiceCallerSettings(_.originPolicy,
@@ -872,7 +874,9 @@ Declared users load with `DeclaredIdRules.Blabber`. `CallerRefused(ActorMismatch
 `conflict` with reason `actor-mismatch`, `ActorRequired` its `invalid`,
 `CredentialKindNotServed` its `forbidden`. Its reload loop publishes a failed reload as
 Haystack's does (the supplier then throws the failure, and every decision fails closed);
-`reloaded` publishes through the function it is given, before it tells.
+`reloaded` publishes through the function it is given, before it tells. `audit` is one function with two users: the
+plane writes the events of a reply with it, and the service layer those of the accounts that an installation ended
+("The accounts that nobody can sign in to"), which no reply carries; without `events` a start reconciles nothing.
 
 What Blabber composes with the accounts is its storage's (`blabber.storage.BlabberStorage`), on each store by this
 module's member for that store:
@@ -1344,16 +1348,20 @@ by the library: it is known by a row that is not there, and a store that lost it
 account stranded. A row with credentials of its own is never touched, nor an account whose identity is assigned to
 nobody.
 
-**Unused**: the store holds no session and no token of it (`AccountSessions.holds`, a revoked token included); no
-imperative row names it as `approvedBy` or `createdBy` and no enrollment as `createdBy`; and either the rows show
-that nobody ever signed in to it (exactly one identity row binds it, sent to review, whose `checkedAt` is its
-`createdAt`: every sign-in that reaches the rows writes `checkedAt`), or the service retains nothing under its name
-(`IdentityHistory.retained`). A disabling writes what `setEnabled(false)` writes and removes the flag; the identity
+**Unused**: the store holds no session, no token and no indexing preference of it (`AccountSessions.holds`: a
+revoked token included; a preference that is the account's own choice, an administrator's override or an epoch that
+a change left, of whatever service); no imperative row names it as `approvedBy` or `createdBy` and no enrollment as
+`createdBy`; and the service retains nothing under its name (`IdentityHistory.retained`). All three, always: that
+nobody ever signed in to an account does not make it unused, because what is kept under a name would be the next
+holder's however it came there. So the deletion of an unused account loses its row and nothing else, and leaves
+nothing under its name. A service that never gives a name twice answers `retained` for every account that was ever
+active (Reins, Chronicle): there the library deletes applications only. A disabling writes what `setEnabled(false)` writes and removes the flag; the identity
 row is not touched and keeps naming the account, which is what says who superseded it and lets the assignment be
 undone. A deletion tells the service that an account that was active stopped standing (`revokeSessions`,
 `revokeTokens`, `updated`) before the row goes, and deletes the enrollments of the name and every identity row that
-names it; the row goes by `deleteUser` when it is pending and by `removeUser` otherwise. The name is free again
-exactly where the service retains nothing under it.
+names it; the row goes by `deleteUser` when it is pending and by `removeUser` otherwise. The name of a deleted
+account is then free again for a first sign-in; the name of an application is, as after a rejection, exactly where
+the service retains nothing under it.
 
 Where it runs, under the configuration of the core that runs it and nothing else:
 
@@ -1369,8 +1377,8 @@ are as before, and a flag given to a disabled account gives nothing and goes at 
 `delete` removes a disabled account without credentials of its own, other than the caller's, that is unused, whether
 it is superseded, stranded or neither; anything else that exists is `forbidden`, a declared user too. The
 administrator's password is not asked: the account cannot act and holds nothing. An account that left something
-that lasts (a token row, also a revoked one; what the service retains under its name; an approval or an invitation
-it gave) stays a disabled row, which keeps its name from being given to someone else.
+that lasts (a token row, also a revoked one; an indexing preference; what the service retains under its name; an
+approval or an invitation it gave) stays a disabled row, which keeps its name from being given to someone else.
 
 **The name that had to avoid a declared user.** The library matches nobody by a name. It knows why a derived name
 has a suffix: the *namesake* of an account without credentials of its own is the first declared user, in the order
@@ -1986,7 +1994,8 @@ callback's query as a text); and the cases of `AccountPlaneContract` on the four
 boundaries, the cookies of both security classes, each outcome's redirect, the additions to `/policy`, `/profile`
 and `/admin/users` with the answers of before beside them, `/admin/sign-in`). The accounts that nobody can sign in
 to are held by `ProviderSignInContract` and `ImperativeAccountContract` on the four stores (the reconciliation, its
-bound, `removeUser`, `holds`) and by `ProviderSignInRaceSuite`, `ClickHouseProviderSignInRaceSuite` and
+bound, `removeUser`, `holds` with the indexing preference, each thing that keeps an account from being deleted) and,
+for a PostgreSQL database without the preferences' table, by `PostgresSessionsWithoutPreferencesSuite`; by `ProviderSignInRaceSuite`, `ClickHouseProviderSignInRaceSuite` and
 `PostgresSignInExclusionSuite` (the reconciliation beside a sign-in, a token issue and a password sign-in);
 `ImperativeAccountApiSuite` and `SignInDispatcherSuite` hold the route of a deletion, the confirmation of an
 approval, the three members of the list and the events of a reply that reconciled, a refusal's too; and

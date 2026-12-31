@@ -81,9 +81,12 @@ private[auth] final class RepositoryAccountStore(rows: AccountRepository, impera
     def revokeTokens(userId: String): Unit = accounts.revokeTokens(ownerKey(userId))
     def activated(user: AccountUser): Unit = ()
     def updated(user: AccountUser): Unit = ()
+    /** The sessions and the tokens under the owner's key; the indexing preference under the id itself, of every
+      * service, as the preferences keep it. */
     override def holds(userId: String): Boolean = {
       val key = ownerKey(userId)
-      rows.ownerSessions(key).nonEmpty || rows.tokens(key).nonEmpty
+      rows.ownerSessions(key).nonEmpty || rows.tokens(key).nonEmpty ||
+        IndexingService.values.exists(service => preferences(service, IndexingPolicy.defaults).get(userId) != IndexingPreference.inherited)
     }
     /** A fingerprint row, live or tombstoned, under the name's owner key or whose id, lower-cased in ASCII only,
       * equals the name: the comparison `SharedAccountSessions.retained` makes in SQL. */

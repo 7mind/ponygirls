@@ -30,6 +30,7 @@ private[auth] final class PostgresLibraryFixture(database: PostgresImperativeCon
     def sessions(directory: () => Vector[AccountUser], ownerKey: String => String): AccountSessions = new SharedAccountSessions(database.connection(), ownerKey, directory)
     def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: java.time.Clock): ImperativeAccounts =
       ImperativeAccountSql.accounts(database.connection(), settings, declared, sessions, history, derived, clock)
+    def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = IndexingPreferenceSql.store(database.connection(), service, policy)
   })
 }
 
@@ -51,6 +52,7 @@ private[auth] final class PostgresImperativeConnection {
     created.setAutoCommit(false)
     AccountSql.initialize(created)
     ImperativeAccountSql.initialize(created)
+    IndexingPreferenceSql.initialize(created)
     created.commit()
     created
   }
@@ -61,7 +63,7 @@ private[auth] class PostgresImperativeFixture(database: PostgresImperativeConnec
   def withBackend(body: ImperativeBackend => Unit): Unit = {
     val c = database.connection()
     Using.resource(c.createStatement())(_.execute("""TRUNCATE ponygirls_imperative_users,ponygirls_imperative_enrollments,
-      ponygirls_account_identities,ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens"""))
+      ponygirls_account_identities,ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens,ponygirls_indexing_preferences"""))
     c.commit()
     // The identity rows of a case are removed when it ends: the suites of the account plane, which run on this
     // database too, empty the tables they know.
@@ -134,6 +136,42 @@ final class PostgresIdentityTableSuite extends munit.FunSuite {
           Some("staff"), java.time.Instant.parse("2026-01-01T00:00:00Z"), java.time.Instant.parse("2026-02-01T00:00:00Z"))
         users.putIdentity(identity)
         assertEquals((users.identity(identity.key), users.identities), (Some(identity), Vector(identity)))
+      } finally c.rollback()
+    }
+  }
+}
+
+/** PostgreSQL only: the library's sessions in a database that has the account tables and no table of indexing
+  * preferences, which a service that keeps no such preference never makes. */
+final class PostgresSessionsWithoutPreferencesSuite extends munit.FunSuite {
+  private def exec(c: Connection, sql: String): Unit = Using.resource(c.createStatement()) { statement => statement.execute(sql); () }
+
+  test("without the preferences' table the sessions hold what the sessions' and the tokens' tables hold and nothing else, and the unit that asked goes on; once the table is there, a preference in it is held") {
+    val jdbc = sys.env.get("ACCOUNT_TEST_JDBC")
+    if (jdbc.isEmpty) {
+      assert(!sys.env.contains("ACCOUNT_REQUIRE_POSTGRES"), "PostgreSQL required")
+      assume(false, "PostgreSQL explicitly skipped: use shared/service-auth/scripts/test-postgres.sh")
+    }
+    Using.resource(DriverManager.getConnection(jdbc.get, "account_test", "synthetic-test-password")) { c =>
+      c.setAutoCommit(false)
+      try {
+        // A schema of this case's own, with the tables a service's start makes and no other.
+        exec(c, "CREATE SCHEMA sessions_without_preferences")
+        exec(c, "SET LOCAL search_path TO sessions_without_preferences")
+        AccountSql.initialize(c)
+        ImperativeAccountSql.initialize(c)
+        val rows = new PostgresAccounts(c)
+        val sessions = new SharedAccountSessions(c, identity, () => Vector.empty)
+        def token(owner: String): StoredToken =
+          StoredToken(s"token-of-$owner", owner, Secrets.digest(s"synthetic token of $owner"), "Contract client", java.time.Instant.parse("2026-01-01T00:00:00Z"), false, Vector("api"), false)
+        rows.insertSession(StoredSession("session-of-anna", "anna", Secrets.digest("synthetic session of anna"), Secrets.digest("synthetic password hash"), None))
+        assertEquals(Vector("anna", "bea").map(sessions.holds), Vector(true, false))
+        // What the unit writes and asks after the answer about an owner that holds nothing.
+        rows.insertToken(token("bea"))
+        assertEquals(Vector("anna", "bea", "cleo").map(sessions.holds), Vector(true, true, false))
+        IndexingPreferenceSql.initialize(c)
+        IndexingPreferenceSql.store(c, IndexingService.Manure, IndexingPolicy.defaults).setOverride("cleo", IndexingChoice.Disable)
+        assertEquals(Vector("cleo", "dina").map(sessions.holds), Vector(true, false))
       } finally c.rollback()
     }
   }
