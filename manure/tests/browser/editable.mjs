@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { management as postCurrent, posted } from "./wire.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -76,12 +76,9 @@ const check = async (name, run, hostile = false) => {
 };
 
 const management = async (page, command) => {
-  const response = await page.request.post(input.base + "/api/current", {
-    headers: { Authorization: "Bearer " + input.token, Origin: input.base },
-    data: { requestId: randomUUID(), apiVersion: "1.0.0", command },
-  });
-  assert.equal(response.status(), 200);
-  return response.json();
+  const { status, body } = await postCurrent(page, input.base, command, { Authorization: "Bearer " + input.token });
+  assert.equal(status, 200);
+  return body;
 };
 /** The stored values of an artifact as the management API gives them: `{ key: JSON value }`. */
 const stored = async (page, key) => {
@@ -208,7 +205,7 @@ await check("while a save is on its way the form says so, takes no second save, 
   const held = new Promise((resolve) => { release = resolve; });
   let writes = 0;
   await context.route("**/__manure/current", async (route) => {
-    if (!route.request().postData().includes('"PutValues"')) return route.continue();
+    if (!posted(route.request())?.command.PutValues) return route.continue();
     writes++;
     await held;
     return route.continue();

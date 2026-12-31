@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { installWire, management } from "./wire.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -31,27 +32,26 @@ const check = async (name, run) => {
     watch(page);
     context.on("page", watch);
     context.on("request", (request) => urls.push(request.url()));
+    await installWire(page);
     await page.addInitScript(() => {
       // commands: names of the API commands sent; failPatch: answer the next PatchArtifact with 503; holdInfo: hold a GetArtifact reply.
       // dropDelete: send the next DeleteArtifact, then lose its answer; refuseClipboard: set while a held clipboard write waits.
       window.__artifact = { commands: [], patches: [], failPatch: false, holdInfo: null, releaseInfo: null, dropDelete: false, refuseClipboard: null };
       const original = window.fetch.bind(window);
-      window.fetch = (url, options) => {
+      window.fetch = async (url, options) => {
         const state = window.__artifact;
-        let envelope = null;
-        try { envelope = JSON.parse(options?.body || "null"); } catch (_) { envelope = null; }
-        const command = new URL(String(url), location.href).pathname === "/api/current" ? envelope?.command ?? null : null;
-        if (command !== null) state.commands.push(Object.keys(command)[0]);
+        const { command, unavailable } = await window.__manureCurrent(url, options);
+        if (command) state.commands.push(Object.keys(command)[0]);
         if (command?.PatchArtifact) {
           state.patches.push(command.PatchArtifact);
           if (state.failPatch) {
             state.failPatch = false;
-            return Promise.resolve(new Response(JSON.stringify({ requestId: envelope.requestId, result: { Error: { failure: { code: "Unavailable", message: "controlled fixture", retryAfterSeconds: 1 } } } }), { status: 503, headers: { "Content-Type": "application/json" } }));
+            return unavailable();
           }
         }
         if (command?.DeleteArtifact && state.dropDelete) {
           state.dropDelete = false;
-          return original(url, options).then((res) => res.text()).then(() => { throw new Error("test-response-lost"); });
+          return original(url, options).then((res) => res.arrayBuffer()).then(() => { throw new Error("test-response-lost"); });
         }
         const response = original(url, options);
         if (command?.GetArtifact && command.GetArtifact.artifactId === state.holdInfo) {
@@ -110,11 +110,7 @@ const openTab = async (page, context) => {
 };
 const commands = (page, name) => page.evaluate((command) => window.__artifact.commands.filter((sent) => sent === command).length, name);
 const settle = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-const api = async (page, command) => {
-  const response = await page.request.post(input.base + "/api/current", { headers: { Origin: input.base },
-    data: { requestId: crypto.randomUUID(), apiVersion: "1.0.0", command } });
-  return { status: response.status(), body: await response.json() };
-};
+const api = (page, command) => management(page, input.base, command);
 const info = async (page, id) => {
   const { status, body } = await api(page, { GetArtifact: { artifactId: id } });
   assert.equal(status, 200);

@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { installWire } from "./wire.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -41,6 +42,7 @@ const scenario = async (name, hybridOffered, run) => {
     page.on("pageerror", (error) => problems.push("pageerror: " + error.message));
     page.on("console", (message) => { if (/Content Security Policy/i.test(message.text())) problems.push("console: " + message.text()); });
     page.on("dialog", (dialog) => { problems.push("native dialog: " + dialog.type()); dialog.dismiss().catch(() => {}); });
+    await installWire(page);
     await page.addInitScript(([further, offerHybrid]) => {
       // hold: the request whose next answer is held (null: none): a command, or FURTHER_PAGE for a list's page after
       // its first, which "ListArtifacts" does not name. The request is sent and answered, and the dashboard is handed
@@ -82,36 +84,34 @@ const scenario = async (name, hybridOffered, run) => {
         if (destination.origin !== location.origin) state.departures.push(destination.pathname);
       });
       const original = window.fetch.bind(window);
-      window.fetch = (url, options) => {
-        let envelope = null;
-        try { envelope = JSON.parse(options?.body || "null"); } catch (_) { envelope = null; }
-        const command = new URL(String(url), location.href).pathname === "/api/current" ? envelope?.command ?? null : null;
-        if (command === null) return original(url, options);
+      window.fetch = async (url, options) => {
+        const { command, read, reply, unavailable } = await window.__manureCurrent(url, options);
+        if (!command) return original(url, options);
         const kind = command.ListArtifacts && command.ListArtifacts.query.cursor != null ? further : Object.keys(command)[0];
         state.sent.push(kind);
         if (kind === "GetCapabilities" && offerHybrid) {
           return original(url, options).then(async (answer) => {
-            const body = JSON.parse(await answer.text());
+            const body = await read(answer);
             body.result.CapabilityInfo.capabilities.searchModes = ["Lexical", "Hybrid"];
-            return new Response(JSON.stringify(body), { status: answer.status, headers: { "Content-Type": "application/json" } });
+            return reply(body, answer.status);
           });
         }
-        const failure = () => new Response(JSON.stringify({ requestId: envelope.requestId, result: { Error: { failure: { code: "Unavailable", message: "controlled fixture", retryAfterSeconds: 1 } } } }),
-          { status: 503, headers: { "Content-Type": "application/json" } });
         if (state.fault !== null && state.fault.request === kind) {
           const how = state.fault.how;
           state.fault = null;
-          if (how === "refuse") return Promise.resolve(failure());
-          return original(url, options).then((answer) => answer.text()).then(() => { throw new Error("test-response-lost"); });
+          if (how === "refuse") return unavailable();
+          return original(url, options).then((answer) => answer.arrayBuffer()).then(() => { throw new Error("test-response-lost"); });
         }
         if (state.hold !== kind) return original(url, options);
         state.hold = null;
         const failing = state.failing;
         return original(url, options).then(async (answer) => {
-          const body = failing ? await failure().text() : await answer.text();
-          const held = new Response(body, { status: failing ? 503 : answer.status, headers: { "Content-Type": "application/json" } });
-          held.text = () => new Promise((resolve) => { state.release = () => resolve(body); });
-          return held;
+          const chosen = failing ? unavailable() : answer;
+          const bytes = new Uint8Array(await chosen.arrayBuffer());
+          return new Response(new ReadableStream({
+            start(controller) { controller.enqueue(bytes); },
+            pull(controller) { state.release = () => controller.close(); },
+          }, { highWaterMark: 0 }), { status: chosen.status, headers: chosen.headers });
         });
       };
     }, [FURTHER_PAGE, hybridOffered]);

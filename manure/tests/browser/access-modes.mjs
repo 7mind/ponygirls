@@ -4,9 +4,9 @@ import http from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
 import * as api from "../../web/dashboard/current/manure/api/index.js";
-import {BaboonCodecContext} from "../../web/dashboard/current/BaboonSharedRuntime.js";
+import { decodeUeba, encodeUeba } from "../../web/dashboard/current/BaboonSharedRuntime.js";
+import { headers as wireHeaders, installWire, UEBA_MEDIA_TYPE } from "./wire.mjs";
 import {randomUUID} from "node:crypto";
-const codecContext=BaboonCodecContext.Default;
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -29,30 +29,36 @@ const content = (name) => input.artifacts[name].content_url.replace(/\/$/, "");
 // resolver rules, and these requests must exercise the real content dispatcher.
 const wire = (url, { method = "GET", body, headers = {} } = {}) => new Promise((resolve, reject) => {
   const target = new URL(url);
-  const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
   const request = http.request({ hostname: "127.0.0.1", port: target.port, path: target.pathname + target.search,
-    method, headers: { Host: target.host, ...headers, ...(bytes ? { "Content-Type": "application/json", "Content-Length": bytes.length } : {}) } }, (response) => {
+    method, headers: { Host: target.host, ...headers, ...(body ? { ...wireHeaders, "Content-Length": body.length } : {}) } }, (response) => {
     const chunks = [];
     response.on("data", (chunk) => chunks.push(chunk));
     response.on("end", () => {
-      const text = Buffer.concat(chunks).toString();
-      resolve({ status: response.statusCode, text, cookie: (response.headers["set-cookie"] || [""])[0].split(";")[0] });
+      resolve({ status: response.statusCode, bytes: Buffer.concat(chunks), type: response.headers['content-type'],
+        cookie: (response.headers["set-cookie"] || [""])[0].split(";")[0] });
     });
     response.on("error", reject);
   });
   request.on("error", reject);
-  request.end(bytes);
+  request.end(body);
 });
 const management = async (page,command) => {
-  const request=new api.ClientEnvelope(randomUUID(),"1.0.0",command);
-  const response=await page.request.post(input.base+"/api/current",{data:api.ClientEnvelope_JsonCodec.instance.encode(codecContext,request),headers:{Origin:input.base}});
-  const result=api.ServerEnvelope_JsonCodec.instance.decode(codecContext,await response.json());
+  const request=new api.ClientEnvelope(randomUUID(),api.ClientEnvelope.BaboonDomainVersion,command);
+  const data=Buffer.from(encodeUeba(api.ClientEnvelope.binCodec(),request));
+  const response=await page.request.post(input.base+"/api/current",{data,headers:{...wireHeaders,Origin:input.base}});
+  assert.equal(response.headers()['content-type'],UEBA_MEDIA_TYPE);
+  const result=decodeUeba(api.ServerEnvelope.binCodec(),await response.body());
   assert.equal(result.requestId,request.requestId);
   return {response,result:result.result};
 };
-const contentWire = (base,command,headers={}) => {
-  const envelope=new api.ContentEnvelope(randomUUID(),"1.0.0",command);
-  return wire(base+"/__manure/current",{method:"POST",body:api.ContentEnvelope_JsonCodec.instance.encode(codecContext,envelope),headers:{Origin:new URL(base).origin,...headers}});
+const contentWire = async (base,command,headers={}) => {
+  const envelope=new api.ContentEnvelope(randomUUID(),api.ContentEnvelope.BaboonDomainVersion,command);
+  const body=encodeUeba(api.ContentEnvelope.binCodec(),envelope);
+  const response=await wire(base+"/__manure/current",{method:"POST",body,headers:{Origin:new URL(base).origin,...headers}});
+  assert.equal(response.type,UEBA_MEDIA_TYPE);
+  const answer=decodeUeba(api.ServerEnvelope.binCodec(),response.bytes);
+  assert.equal(answer.requestId,envelope.requestId);
+  return response;
 };
 const info = async (page,name) => {
   const {response,result}=await management(page,new api.Command_GetArtifact(input.artifacts[name].artifact_id));
@@ -138,20 +144,19 @@ const check = async (name, run) => {
   page.on("pageerror", (error) => pageErrors.push(error.message));
   page.on("dialog", (dialog) => { pageErrors.push("native dialog: " + dialog.type()); dialog.dismiss().catch(() => {}); });
   try {
+    await installWire(page);
     await page.addInitScript(() => {
       const realFetch = window.fetch.bind(window);
       const state = window.__accessProbe = { patches: [], completed: 0, metadataPending: 0, fault: null, hold: null, release: null, failMetadata: false, lost: false };
-      window.fetch = (url, options = {}) => {
+      window.fetch = async (url, options = {}) => {
         const target = new URL(String(url), location.href);
-        let envelope;
-        try { envelope=JSON.parse(options.body || "null"); } catch (_) { envelope=null; }
-        const command=target.pathname==="/api/current" ? envelope?.command : null;
+        const { command, unavailable } = await window.__manureCurrent(url, options);
         if (!command?.PatchArtifact) {
           if (command?.GetArtifact) {
             if (state.failMetadata) { state.failMetadata = false; return Promise.reject(new Error("test-metadata-offline")); }
             state.metadataPending++;
             return realFetch(url, options).then(async (response) => {
-              await response.clone().text();
+              await response.clone().arrayBuffer();
               return response;
             }).finally(() => { state.metadataPending--; });
           }
@@ -162,12 +167,12 @@ const check = async (name, run) => {
         const fault = state.fault;
         state.fault = null;
         if (fault === "network") return Promise.reject(new Error("test-offline"));
-        if (fault === "server") return Promise.resolve(new Response(JSON.stringify({requestId:envelope.requestId,result:{Error:{failure:{code:"Unavailable",message:"controlled fixture",retryAfterSeconds:1}}}}), { status: 503, headers: { "Content-Type": "application/json" } }));
+        if (fault === "server") return unavailable();
         const hold = state.hold;
         state.hold = null;
         const send = () => realFetch(url, options).then(async (response) => {
-          await response.clone().text();
-          if (fault === "lost") { await response.text(); state.lost = true; throw new Error("test-response-lost"); }
+          await response.clone().arrayBuffer();
+          if (fault === "lost") { await response.arrayBuffer(); state.lost = true; throw new Error("test-response-lost"); }
           if (hold === "response") return new Promise((resolve) => { state.release = () => { state.completed++; resolve(response); }; });
           state.completed++;
           return response;
@@ -444,7 +449,7 @@ if (input.includeRaces) {
     await page.waitForFunction(() => window.__accessProbe.release !== null);
     await openDetail(page, "other");
     const {response:newer}=await management(page,new api.Command_PatchArtifact(input.artifacts[name].artifact_id,
-      new api.ArtifactPatch(null,api.Visibility.Public,new api.ExpiryChange_Keep())));
+      new api.ArtifactPatch(undefined,api.Visibility.Public,new api.ExpiryChange_Keep())));
     assert.equal(newer.status(), 200);
     await openDetail(page, name);
     await savedMode(page, "public");

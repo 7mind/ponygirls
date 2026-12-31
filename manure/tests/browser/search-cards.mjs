@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { installWire } from "./wire.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -34,22 +35,22 @@ const check = async (name, run) => {
     });
     // Every list and search request the page sends, with its answer; one named request can be held until released, and
     // the evidence of the first hit of the next search answer can be replaced.
+    await installWire(context);
     await context.addInitScript(() => {
       window.__cards = { sent: [], answers: [], hold: null, release: null, evidence: null, statuses: [] };
       const original = window.fetch.bind(window);
-      window.fetch = (url, options) => {
-        let command = null;
-        try { command = JSON.parse(options?.body || "null")?.command ?? null; } catch (_) { command = null; }
+      window.fetch = async (url, options) => {
+        const { command, read: readReply, reply } = await window.__manureCurrent(url, options);
         const read = command?.Search ? { kind: "Search", ...command.Search.query } : command?.ListArtifacts ? { kind: "ListArtifacts", ...command.ListArtifacts.query } : null;
         if (read === null) return original(url, options);
         window.__cards.sent.push(read);
         const response = original(url, options).then(async (answer) => {
-          const body = await answer.clone().json();
+          const body = await readReply(answer.clone());
           window.__cards.answers.push({ kind: read.kind, body });
           if (read.kind !== "Search" || window.__cards.evidence === null) return answer;
           body.result.SearchResults.page.hits[0].evidence = window.__cards.evidence;
           window.__cards.evidence = null;
-          return new Response(JSON.stringify(body), { status: answer.status, headers: { "Content-Type": "application/json" } });
+          return reply(body, answer.status);
         });
         if (window.__cards.hold !== read.kind) return response;
         window.__cards.hold = null;

@@ -4,6 +4,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { encodeAccountResponse } from "../dashboard/account-ueba.js";
+import { ServerEnvelope } from "../dashboard/current/manure/api/index.js";
+import { decode, encode, posted, unavailable, UEBA_MEDIA_TYPE } from "../../tests/browser/wire.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -53,8 +56,7 @@ async function newPage({ vp = VP.d, scheme = "light", storageState = undefined, 
   page.on("pageerror", (e) => metrics.notes.push(`pageerror in ${currentScene}: ${e.message}`));
   page.on("response", async (res) => {
     if (res.url().endsWith("/api/current") && res.request().method() === "POST") {
-      const body = res.request().postData() || "";
-      if (body.includes('"ListArtifacts"')) page.__listCalls.push({ t: Date.now(), status: res.status() });
+      if (posted(res.request()).command.ListArtifacts) page.__listCalls.push({ t: Date.now(), status: res.status() });
     }
   });
   return page;
@@ -156,8 +158,14 @@ async function domProbe(page) {
   });
 }
 
-const isList = (route) => (route.request().postData() || "").includes('"ListArtifacts"');
-const errorBody = (route, code) => JSON.stringify({ requestId: route.request().postDataJSON().requestId, result: { Error: { failure: { code, message: "controlled fixture", retryAfterSeconds: null } } } });
+const isList = route => posted(route.request())?.command.ListArtifacts;
+const refuse = route => route.fulfill({ status: 503, contentType: UEBA_MEDIA_TYPE, body: unavailable(posted(route.request()).requestId) });
+function accountFailure(route, status) {
+  const request = route.request();
+  const code = status === 401 ? 'unauthorized' : status === 403 ? 'forbidden' : 'unavailable';
+  const body = encodeAccountResponse(request.method(), new URL(request.url()).pathname, status, { error: { code, message: 'controlled fixture' } });
+  return route.fulfill({ status, contentType: UEBA_MEDIA_TYPE, body: Buffer.from(body) });
+}
 
 // Settled catalogue: the counter reports loaded rows, no matches or a failure (notice).
 async function waitList(page) {
@@ -234,13 +242,13 @@ SCENES.login = async () => {
     // session check in flight
     if (primary) {
       const page = await newPage({ vp, scheme });
-      await page.route("**/api/current", async (route) => { if ((route.request().postData() || "").includes('"Whoami"')) await sleep(4000); await route.continue().catch(() => {}); });
+      await page.route("**/api/current", async (route) => { if (posted(route.request())?.command.Whoami) await sleep(4000); await route.continue().catch(() => {}); });
       await page.goto(BASE + "/", { waitUntil: "domcontentloaded" });
       await sleep(900);
       await shot(page, "login-session-checking", "Initial 'Checking session…' card while Whoami is pending (delayed 4 s by the harness)", "goto / with Whoami response held", {});
       await page.context().close();
       const down = await newPage({ vp, scheme });
-      await down.route("**/api/current", async (route) => { if ((route.request().postData() || "").includes('"Whoami"')) await route.abort("connectionrefused").catch(() => {}); else await route.continue().catch(() => {}); });
+      await down.route("**/api/current", async (route) => { if (posted(route.request())?.command.Whoami) await route.abort("connectionrefused").catch(() => {}); else await route.continue().catch(() => {}); });
       await down.goto(BASE + "/", { waitUntil: "load" });
       await down.waitForSelector("#session-retry-button:not([hidden])");
       await shot(down, "login-service-unavailable", "Session check failed: 'service is unavailable' card with Retry connection", "goto / with Whoami aborted", {});
@@ -381,7 +389,7 @@ SCENES.catalogue = async () => {
 
   // --- list failure
   const bad = await newPage({ storageState: AUTH });
-  await bad.route("**/api/current", async (route) => { if (isList(route)) await route.fulfill({ status: 503, contentType: "application/json", body: errorBody(route, "Unavailable") }).catch(() => {}); else await route.continue().catch(() => {}); });
+  await bad.route("**/api/current", async (route) => { if (isList(route)) await refuse(route).catch(() => {}); else await route.continue().catch(() => {}); });
   await bad.goto(BASE + "/", { waitUntil: "load" });
   await bad.waitForSelector("#retry-list-button:not([hidden])", { timeout: 20000 });
   await shot(bad, "catalogue-list-error", "List failure: red alert banner + footer status + 'Retry loading' (503 injected)", "ListArtifacts answered 503 by the harness", { probe: true });
@@ -440,7 +448,7 @@ SCENES.detail = async () => {
   await page.goto(BASE + "/", { waitUntil: "load" }); await page.waitForSelector("#workspace-shell:not([hidden])"); await waitList(page);
   // loading state
   const held = await newPage({ storageState: AUTH });
-  await held.route("**/api/current", async (route) => { if ((route.request().postData() || "").includes('"GetArtifact"')) await sleep(4000); await route.continue().catch(() => {}); });
+  await held.route("**/api/current", async (route) => { if (posted(route.request())?.command.GetArtifact) await sleep(4000); await route.continue().catch(() => {}); });
   await held.goto(BASE + "/#/artifact/" + ROLES.md_report.artifact_id, { waitUntil: "load" });
   await sleep(1200);
   await shot(held, "detail-loading", "While GetArtifact is pending the detail view is NOT shown: the catalogue stays on screen with only the footer status 'Loading artifact details…' (no skeleton)", "deep link to #/artifact/<id> with GetArtifact held 4 s", {});
@@ -576,7 +584,7 @@ SCENES.account = async () => {
       for (const [name, what, match, status] of faults) {
         const p = await newPage({ vp, scheme, storageState: AUTH });
         await p.goto(BASE + "/", { waitUntil: "load" }); await p.waitForSelector("#workspace-shell:not([hidden])"); await waitList(p);
-        await p.route("**/api/account/v1", async (route) => { if (match(route)) await route.fulfill({ status, contentType: "application/json", body: "{}" }).catch(() => {}); else await route.continue().catch(() => {}); });
+        await p.route("**/api/account/v1", async (route) => { if (match(route)) await accountFailure(route, status).catch(() => {}); else await route.continue().catch(() => {}); });
         await open(p); await sleep(900);
         await shot(p, name, what, `open dialog with GET /api/account/v1 answered ${status}`, {});
         await p.context().close();
@@ -584,7 +592,7 @@ SCENES.account = async () => {
       for (const [name, status, what] of [["account-error-mint-500", 500, "Token creation fails (500) AFTER being sent: error + 'creation outcome unknown' recovery block"], ["account-error-mint-403", 403, "Token creation 403: same unknown-outcome recovery block plus permission error"]]) {
         const p = await newPage({ vp, scheme, storageState: AUTH });
         await p.goto(BASE + "/", { waitUntil: "load" }); await p.waitForSelector("#workspace-shell:not([hidden])"); await waitList(p);
-        await p.route("**/api/account/v1/tokens", async (route) => { await route.fulfill({ status, contentType: "application/json", body: "{}" }).catch(() => {}); });
+        await p.route("**/api/account/v1/tokens", async (route) => { await accountFailure(route, status).catch(() => {}); });
         await open(p); await loaded(p);
         await p.fill(".account-token-form input[name=name]", "will fail");
         await p.click(".account-token-form button[type=submit]"); await sleep(900);
@@ -596,7 +604,7 @@ SCENES.account = async () => {
       {
         const p = await newPage({ vp, scheme, storageState: AUTH });
         await p.goto(BASE + "/", { waitUntil: "load" }); await p.waitForSelector("#workspace-shell:not([hidden])"); await waitList(p);
-        await p.route("**/api/account/v1/tokens/*/revoke", async (route) => route.fulfill({ status: 500, contentType: "application/json", body: "{}" }));
+        await p.route("**/api/account/v1/tokens/*/revoke", async (route) => accountFailure(route, 500));
         p.__dialogMode = "accept";
         await open(p); await loaded(p);
         await p.locator(".account-token button:has-text('Revoke')").first().click(); await sleep(900);
@@ -628,7 +636,7 @@ async function stateShot(page, name, what, how) {
   log(`shot ${file}`);
 }
 const unlockAnswer = (status) => async (route) => (route.request().method() === "POST"
-  ? route.fulfill({ status, contentType: "application/json", body: "{}" }) : route.continue());
+  ? route.fulfill({ status, body: "" }) : route.continue());
 
 SCENES.unlock = async () => {
   for (const [vp, scheme] of [[VP.d, "light"], [VP.d, "dark"], [VP.m, "light"]]) {
@@ -810,7 +818,7 @@ SCENES.m1 = async () => {
   await snap(empty, "manure-catalogue-empty-1440", "No matching artifacts");
   await empty.context().close();
   const failing = await newPage({ storageState: AUTH });
-  await failing.route("**/api/current", async (route) => { if (isList(route)) await route.fulfill({ status: 503, contentType: "application/json", body: errorBody(route, "Unavailable") }); else await route.continue().catch(() => {}); });
+  await failing.route("**/api/current", async (route) => { if (isList(route)) await refuse(route); else await route.continue().catch(() => {}); });
   await failing.goto(BASE + "/#/artifacts", { waitUntil: "load" }); await waitList(failing);
   await snap(failing, "manure-catalogue-error-1440", "First page failed: notice with Retry, nothing else");
   await failing.context().close();
@@ -882,7 +890,13 @@ SCENES.m2 = async () => {
   await page.getByRole("dialog").waitFor();
   await away(page, "manure-upload-done-external-confirm-1440", "Dismissing a password asks first; Cancel has the focus");
   await page.context().close();
-  const chunkBytes = await (async () => { const p = await newPage({ storageState: AUTH }); await p.goto(BASE + "/#/upload"); const value = await p.evaluate(async () => (await (await fetch("/api/current", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ requestId: "00000000-0000-4000-8000-000000000001", apiVersion: "1.0.0", command: { GetCapabilities: {} } }) })).json()).result.CapabilityInfo.capabilities.chunkBytes); await p.context().close(); return value; })();
+  const probe = await newPage({ storageState: AUTH });
+  await probe.goto(BASE + "/#/upload");
+  const chunkBytes = await probe.evaluate(async () => {
+    const current = await import('/current-protocol.js');
+    return (await current.request(fetch, current.capabilities())).chunk_bytes;
+  });
+  await probe.context().close();
   // progress: file 2 spans two chunks; its second chunk is held.
   page = await uploadPage(VP.d, "light", (url, held) => /offset=[1-9]/.test(url) && held.release === null);
   await page.locator("#upload-files").setInputFiles(names.map((name, i) => ({ name, mimeType: "application/octet-stream", buffer: Buffer.alloc([70, Math.floor(chunkBytes * 1.4), 15][i], 0x61 + i) })));
@@ -984,7 +998,7 @@ SCENES.m3 = async () => {
   await snap(missing, "manure-detail-not-found-1440", "Unknown artifact: a state of the page");
   await missing.context().close();
   const loading = await newPage({ storageState: AUTH });
-  await loading.route("**/api/current", async (route) => { if ((route.request().postData() || "").includes('"GetArtifact"')) await sleep(5000); await route.continue().catch(() => {}); });
+  await loading.route("**/api/current", async (route) => { if (posted(route.request())?.command.GetArtifact) await sleep(5000); await route.continue().catch(() => {}); });
   await loading.goto(BASE + "/#/artifact/" + ROLES.external_site.artifact_id, { waitUntil: "load" });
   await loading.waitForSelector("#detail-section:not([hidden])"); await sleep(800);
   await snap(loading, "manure-detail-loading-1440", "Metadata pending: skeletons in place of the cards");
@@ -996,11 +1010,13 @@ SCENES.m3 = async () => {
 // artifact stays unindexed. A lexical-only server is shown by rewriting the GetCapabilities answer to Lexical alone.
 async function lexicalOnly(page) {
   await page.route("**/api/current", async (route) => {
-    if (!route.request().postDataJSON()?.command?.GetCapabilities) { await route.continue().catch(() => {}); return; }
+    if (!posted(route.request())?.command.GetCapabilities) { await route.continue().catch(() => {}); return; }
     const response = await route.fetch();
-    const json = await response.json();
-    json.result.CapabilityInfo.capabilities.searchModes = ["Lexical"];
-    await route.fulfill({ response, json });
+    if (response.headers()['content-type'] !== UEBA_MEDIA_TYPE) throw new Error('unexpected capabilities reply type');
+    const value = decode(ServerEnvelope, await response.body());
+    value.result.CapabilityInfo.capabilities.searchModes = ["Lexical"];
+    const body = encode(ServerEnvelope, value);
+    await route.fulfill({ response, body, headers: { ...response.headers(), 'content-length': String(body.length) } });
   });
 }
 async function retrieval(vp, scheme, { lexical = false } = {}) {
